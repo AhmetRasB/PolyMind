@@ -4,6 +4,9 @@
 //!
 //! Defaults to `apps/ui/dist/control-ui`. Prints the URL (with `#token=`); Ctrl+C stops it.
 //! Data lives in a temp dir that is deleted on exit. Provider keys use the OS keychain.
+//!
+//! `--demo`: scripted fake provider, in-memory secrets, fake keys and a sample project: for screenshots, touches
+//! neither the keychain nor any real account.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,6 +14,7 @@ use std::sync::Arc;
 use pm_ui_server::{UiConfig, UiDeps, UiEventHub, UiPermissionGate, UiServer};
 use pm_engine::{Engine, EngineConfig, EngineDeps};
 use pm_router::{KeyringSecrets, Router};
+use futures::StreamExt;
 use pm_types::*;
 
 #[tokio::main]
@@ -19,15 +23,18 @@ async fn main() -> anyhow::Result<()> {
     let mut static_dir = PathBuf::from("apps/ui/dist/control-ui");
     let mut port = 0u16;
     let mut seed_from: Option<PathBuf> = None;
+    let mut demo = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
             // copy of an existing data dir (providers, key metadata, sessions): the original is never touched
+            "--demo" => demo = true,
             "--seed-from" => seed_from = args.next().map(PathBuf::from),
             "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or(0),
             other => static_dir = PathBuf::from(other),
         }
     }
+    static_dir = std::fs::canonicalize(&static_dir).unwrap_or(static_dir);
     if !static_dir.join("index.html").is_file() {
         anyhow::bail!("no index.html in {} (build the UI first)", static_dir.display());
     }
@@ -45,11 +52,24 @@ async fn main() -> anyhow::Result<()> {
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
 
-    let router = Router::new(store.clone(), Arc::new(KeyringSecrets::new()), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await?;
+    let secrets: Arc<dyn SecretStore> = if demo { Arc::new(pm_router::MemorySecrets::new()) } else { Arc::new(KeyringSecrets::new()) };
+    let factory: Arc<dyn ProviderFactory> = if demo { Arc::new(DemoFactory) } else { Arc::new(pm_providers::DefaultProviderFactory) };
+    let router = Router::new(store.clone(), secrets.clone(), factory, Router::builtin_catalog()).await?;
+    if demo {
+        for (provider, key) in [("groq", "demo-key-0001"), ("openrouter", "demo-key-0002"), ("nvidia", "demo-key-0003"), ("gemini", "demo-key-0004"), ("cerebras", "demo-key-0005")] {
+            router.add_key(provider, "key-1", key).await?;
+        }
+        let project_dir = tmp.path().join("acme-api");
+        std::fs::create_dir_all(project_dir.join("src"))?;
+        std::fs::write(project_dir.join("src/config.rs"), DEMO_CONFIG)?;
+        std::fs::write(project_dir.join("Cargo.toml"), "[package]\nname = \"acme-api\"\nversion = \"0.3.0\"\nedition = \"2021\"\n")?;
+        store.upsert_project(&Project { id: "demo-project".into(), name: "acme-api".into(), path: project_dir, created_at: 1_766_000_000_000, last_opened_at: Some(1_766_000_000_000) }).await?;
+        std::env::set_current_dir(tmp.path().join("acme-api"))?; // the main session works in the sample project
+    }
     router.set_event_sink(hub.event_sink());
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
     // POLYMIND: studio (media hub, knowledge library, documents folder)
-    let media = pm_media::MediaHub::new(store.clone(), Arc::new(KeyringSecrets::new()), tmp.path().join("media"), hub.event_sink());
+    let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), tmp.path().join("media"), hub.event_sink());
     let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(tmp.path().join("knowledge.db"))?);
     let artifacts_dir = tmp.path().join("documents");
     let studio_tools: Vec<Arc<dyn ToolRegistry>> = vec![pm_ui_server::library_tools(knowledge.clone(), store.clone()), pm_ui_server::document_tools(artifacts_dir.clone())];
@@ -72,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
     engine.set_home_dir(Some(tmp.path().join("home"))); // POLYMIND: skills (throw-away ~/.polymind: plugins, skills, state)
     engine.set_compaction(Some((pm_compact::Compactor::from_config(&pm_compact::CompactConfig::free_tier()), pm_compact::CompactSettings::default()))); // POLYMIND: compact
     let mut extras = pm_ui_server::UiExtras::default();
-    extras.github = Some(pm_ui_server::GithubLogin::new(Arc::new(KeyringSecrets::new()), store.clone()));
+    extras.github = Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone()));
     extras.media = Some(media); // POLYMIND: studio
     extras.knowledge = Some(knowledge); // POLYMIND: studio
     extras.artifacts_dir = Some(artifacts_dir); // POLYMIND: studio
@@ -89,4 +109,77 @@ async fn main() -> anyhow::Result<()> {
     tokio::signal::ctrl_c().await?;
     server.stop().await;
     Ok(())
+}
+
+// ------------------------------------------------------------------ --demo
+
+const DEMO_CONFIG: &str = "pub struct Config {\n    pub host: String,\n    pub port: u16,\n}\n\nimpl Default for Config {\n    fn default() -> Self {\n        Self { host: \"0.0.0.0\".into(), port: 8080 }\n    }\n}\n";
+
+struct DemoProvider {
+    cfg: ProviderConfig,
+}
+
+fn last_user_text(req: &ChatRequest) -> String {
+    req.messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.parts.iter().filter_map(|p| if let ContentPart::Text { text } = p { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join(" "))
+        .unwrap_or_default()
+}
+
+fn demo_answer(prompt: &str, after_tool: bool) -> String {
+    let en = prompt.starts_with("Explain") || prompt.starts_with("Change");
+    match (after_tool, en, prompt.contains("port")) {
+        (true, true, _) => "Done: the default port in `src/config.rs` is now **3000** instead of 8080. Nothing else changed; run `cargo test` to confirm the config tests still pass.".into(),
+        (true, false, _) => "Tamam: `src/config.rs` içindeki varsayılan port artık **3000** (eskiden 8080). Başka bir şey değişmedi; yapılandırma testlerinin geçtiğini görmek için `cargo test` çalıştırabilirsin.".into(),
+        (false, true, _) => "In Rust a fallible function returns `Result<T, E>`; the caller decides what to do with the error.\n\n```rust\nfn read_port(s: &str) -> Result<u16, std::num::ParseIntError> {\n    s.trim().parse::<u16>()\n}\n```\n\nUse `?` to pass the error up, `match` to handle it, and `anyhow` or `thiserror` once errors need context.".into(),
+        (false, false, _) => "Rust'ta hata üretebilen bir fonksiyon `Result<T, E>` döndürür; hatayla ne yapılacağına çağıran karar verir.\n\n```rust\nfn read_port(s: &str) -> Result<u16, std::num::ParseIntError> {\n    s.trim().parse::<u16>()\n}\n```\n\nHatayı yukarı iletmek için `?`, ele almak için `match` kullanılır. Hatalara bağlam eklemek gerektiğinde `anyhow` veya `thiserror` işe yarar.".into(),
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for DemoProvider {
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(self.cfg.default_models.clone())
+    }
+    async fn chat_stream(&self, req: ChatRequest, _c: tokio_util::sync::CancellationToken) -> Result<ChatStream, ProviderError> {
+        let prompt = last_user_text(&req);
+        let after_tool = req.messages.last().is_some_and(|m| m.role == Role::Tool);
+        let wants_edit = !after_tool && !req.tools.is_empty() && prompt.contains("port") && (prompt.contains("config") || prompt.contains("yapılandır"));
+        let mut events: Vec<Result<StreamEvent, ProviderError>> = vec![];
+        if wants_edit {
+            let lead = if prompt.starts_with("Change") { "Changing the default port in `src/config.rs`." } else { "Varsayılan portu `src/config.rs` içinde değiştiriyorum." };
+            events.push(Ok(StreamEvent::TextDelta { text: lead.into() }));
+            events.push(Ok(StreamEvent::ToolCallEnd {
+                id: "call_demo_1".into(),
+                name: "edit_file".into(),
+                arguments: serde_json::json!({ "path": "src/config.rs", "old_string": "port: 8080", "new_string": "port: 3000" }),
+            }));
+            events.push(Ok(StreamEvent::Done { stop_reason: StopReason::ToolUse }));
+        } else {
+            let text = demo_answer(&prompt, after_tool);
+            let words: Vec<&str> = text.split_inclusive(' ').collect();
+            for chunk in words.chunks(4) {
+                events.push(Ok(StreamEvent::TextDelta { text: chunk.concat() }));
+            }
+            events.push(Ok(StreamEvent::Usage { usage: Usage { input_tokens: 412, output_tokens: 96, ..Default::default() } }));
+            events.push(Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn }));
+        }
+        let s = futures::stream::iter(events).then(|e| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            e
+        });
+        Ok(Box::pin(s))
+    }
+}
+
+struct DemoFactory;
+impl ProviderFactory for DemoFactory {
+    fn build(&self, cfg: &ProviderConfig, _key: Option<String>) -> Arc<dyn Provider> {
+        Arc::new(DemoProvider { cfg: cfg.clone() })
+    }
 }

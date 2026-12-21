@@ -1,0 +1,155 @@
+// POLYMIND: Channels page strings (EN + TR). Read through `tc()`, which follows the UI locale reactively and falls back to
+// English for locales other than Turkish. The route title/subtitle used by the sidebar live in the regular catalogs
+// (tabs.channels / subtitles.channels).
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+type Entry = readonly [en: string, tr: string];
+
+const S = {
+  unavailable: ["Channels are not available on this gateway.", "Kanallar bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading channels…", "Kanallar yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  cancel: ["Cancel", "Vazgeç"],
+  show: ["Show", "Göster"],
+  hide: ["Hide", "Gizle"],
+  intro: [
+    "Let people talk to your Polymind agents from Telegram, Discord, Slack or any service that can call a webhook. Tokens are kept in the system keychain, never in the settings file.",
+    "İnsanların Polymind ajanlarınızla Telegram, Discord, Slack veya webhook çağırabilen herhangi bir servisten konuşmasını sağlayın. Anahtarlar sistem anahtar zincirinde saklanır, ayar dosyasında asla.",
+  ],
+  detachedTitle: ["The channel service is not running in this session", "Kanal servisi bu oturumda çalışmıyor"],
+  detachedBody: [
+    "Your changes are saved, but channels only connect when Polymind runs with its background gateway (the desktop app). Tokens entered here are kept in memory only and the connection test is simulated.",
+    "Değişiklikleriniz kaydedilir, ancak kanallar yalnızca Polymind arka plan ağ geçidiyle (masaüstü uygulaması) çalışırken bağlanır. Burada girilen anahtarlar yalnızca bellekte tutulur ve bağlantı testi simülasyondur.",
+  ],
+  // channels list
+  listTitle: ["Your channels", "Kanallarınız"],
+  listDesc: ["Each channel is one bot or endpoint. Turn it off to disconnect it without deleting it.", "Her kanal bir bot veya uç noktadır. Silmeden bağlantıyı kesmek için kapatın."],
+  listEmpty: ["No channels yet. Add one below to let people reach your agents from a chat app.", "Henüz kanal yok. İnsanların ajanlarınıza bir sohbet uygulamasından ulaşabilmesi için aşağıdan ekleyin."],
+  // states
+  stateRunning: ["Connected", "Bağlı"],
+  stateConnecting: ["Connecting…", "Bağlanıyor…"],
+  stateError: ["Connection problem", "Bağlantı sorunu"],
+  stateDisabled: ["Off", "Kapalı"],
+  stateDetached: ["Saved, not connected", "Kaydedildi, bağlı değil"],
+  stateWebhookReady: ["Ready for calls", "Çağrıya hazır"],
+  // row facts
+  factMessages: ["messages answered: {n}", "yanıtlanan mesaj: {n}"],
+  factNoMessages: ["No messages yet", "Henüz mesaj yok"],
+  factLast: ["last {ago}", "son {ago}"],
+  factSenders: ["allowed senders: {n}", "izinli gönderen: {n}"],
+  factNoSenders: ["nobody allowed yet", "henüz kimseye izin verilmedi"],
+  factAllSenders: ["everyone allowed", "herkese izin verildi"],
+  factAgent: ["answers as {name}", "{name} olarak yanıtlar"],
+  factModel: ["model {model}", "model {model}"],
+  factAutoModel: ["model chosen automatically", "model otomatik seçilir"],
+  factPending: ["waiting for approval: {n}", "onay bekleyen: {n}"],
+  tokenSet: ["token ending {hint}", "{hint} ile biten anahtar"],
+  tokenMissing: ["no token", "anahtar yok"],
+  toggleLabel: ["Turn {name} on or off", "{name} kanalını aç veya kapat"],
+  // actions
+  test: ["Test connection", "Bağlantıyı dene"],
+  testing: ["Testing…", "Deneniyor…"],
+  edit: ["Edit", "Düzenle"],
+  remove: ["Delete", "Sil"],
+  removeConfirm: ["Delete the channel {name}? Its token is removed from the keychain and people can no longer reach your agents through it.", "{name} kanalı silinsin mi? Anahtarı anahtar zincirinden kaldırılır ve insanlar artık ajanlarınıza bu kanal üzerinden ulaşamaz."],
+  removed: ["Channel {name} deleted.", "{name} kanalı silindi."],
+  testOk: ["Connection works.", "Bağlantı çalışıyor."],
+  testOkAs: ["Connection works ({who}).", "Bağlantı çalışıyor ({who})."],
+  testFail: ["Connection failed: {detail}", "Bağlantı kurulamadı: {detail}"],
+  testSimulated: ["Simulated check, nothing was sent to the platform.", "Simülasyon denemesi, platforma hiçbir şey gönderilmedi."],
+  testAt: ["checked {ago}", "{ago} denendi"],
+  // add
+  addTitle: ["Add a channel", "Kanal ekle"],
+  addDesc: ["Pick where people will talk to Polymind.", "İnsanların Polymind ile nerede konuşacağını seçin."],
+  add: ["Add", "Ekle"],
+  notAvailable: ["Not available", "Kullanılamıyor"],
+  // kind help
+  helpTelegram: [
+    "Create a bot with @BotFather in Telegram and paste the token it gives you. Polymind checks for new messages from this computer, so no public address is needed.",
+    "Telegram'da @BotFather ile bir bot oluşturun ve verdiği anahtarı yapıştırın. Polymind yeni mesajları bu bilgisayardan kontrol eder, herkese açık bir adres gerekmez.",
+  ],
+  helpDiscord: [
+    "In the Discord developer portal create an application, add a bot, turn on the Message Content intent and paste the bot token. Invite the bot to your server.",
+    "Discord geliştirici portalında bir uygulama oluşturun, bir bot ekleyin, Message Content iznini açın ve bot anahtarını yapıştırın. Botu sunucunuza davet edin.",
+  ],
+  helpSlack: [
+    "Create a Slack app with Socket Mode, install it to your workspace, then paste the bot token (xoxb-…) and the app-level token (xapp-…).",
+    "Socket Mode açık bir Slack uygulaması oluşturun, çalışma alanınıza kurun, sonra bot anahtarını (xoxb-…) ve uygulama düzeyi anahtarı (xapp-…) yapıştırın.",
+  ],
+  helpWebhook: [
+    "Any service can send a message by calling this channel's address (shown after you add it) with the secret in the X-Polymind-Hook-Secret header. The agent's answer is returned in the response.",
+    "Herhangi bir servis, bu kanalın adresini (eklediğinizde gösterilir) gizli anahtar X-Polymind-Hook-Secret başlığında olacak şekilde çağırarak mesaj gönderebilir. Ajanın yanıtı cevapta döner.",
+  ],
+  // form
+  formAddTitle: ["New {kind} channel", "Yeni {kind} kanalı"],
+  formEditTitle: ["Edit {name}", "{name} kanalını düzenle"],
+  fName: ["Name", "Ad"],
+  fNameHint: ["Only shown to you.", "Yalnızca sizin göreceğiniz ad."],
+  fToken: ["Bot token", "Bot anahtarı"],
+  fTokenSecret: ["Webhook secret", "Webhook gizli anahtarı"],
+  fAppToken: ["App-level token (Socket Mode)", "Uygulama düzeyi anahtar (Socket Mode)"],
+  fSecretSet: ["Set (ends {hint}). Leave empty to keep it.", "Ayarlı ({hint} ile biter). Korumak için boş bırakın."],
+  fSecretEmpty: ["Paste the token", "Anahtarı yapıştırın"],
+  fSecretNone: ["Not set yet", "Henüz ayarlanmadı"],
+  fAgent: ["Agent that answers", "Yanıtlayan ajan"],
+  fAgentDefault: ["Default agent", "Varsayılan ajan"],
+  fModel: ["Model", "Model"],
+  fModelAuto: ["Default model", "Varsayılan model"],
+  fModelFree: ["Free models only", "Yalnızca ücretsiz modeller"],
+  fModelAny: ["Automatic (any model)", "Otomatik (herhangi bir model)"],
+  fAllow: ["Allowed senders", "İzinli göndericiler"],
+  fAllowHint: [
+    "One id or username per line. Anyone else who writes to the bot gets a pairing code that you approve below. Use * to allow everyone.",
+    "Her satıra bir kimlik veya kullanıcı adı. Bota yazan diğer herkes aşağıda onaylayacağınız bir eşleştirme kodu alır. Herkese izin vermek için * yazın.",
+  ],
+  fMention: ["Only answer when mentioned in groups", "Gruplarda yalnızca anıldığında yanıtla"],
+  fMentionDesc: ["Direct messages are always answered.", "Doğrudan mesajlar her zaman yanıtlanır."],
+  fEnabled: ["Connect this channel", "Bu kanalı bağla"],
+  fDefaultTo: ["Default destination (optional)", "Varsayılan hedef (isteğe bağlı)"],
+  fDefaultToHint: ["Chat or channel id used when an automation sends here without a target.", "Bir otomasyon hedef belirtmeden buraya gönderdiğinde kullanılan sohbet veya kanal kimliği."],
+  fUrl: ["Send answers to this address (optional)", "Yanıtları bu adrese gönder (isteğe bağlı)"],
+  fUrlHint: ["Used by automations that deliver to this webhook channel.", "Bu webhook kanalına teslim eden otomasyonlar tarafından kullanılır."],
+  fRotate: ["Create a new secret when saving", "Kaydederken yeni gizli anahtar oluştur"],
+  fRotateHint: ["The old secret stops working immediately.", "Eski gizli anahtar hemen çalışmaz hale gelir."],
+  save: ["Save", "Kaydet"],
+  saveAdd: ["Add channel", "Kanalı ekle"],
+  saved: ["Channel saved.", "Kanal kaydedildi."],
+  added: ["Channel {name} added.", "{name} kanalı eklendi."],
+  // webhook
+  hookUrl: ["Address", "Adres"],
+  hookPath: ["Path (the API server address is added when it runs)", "Yol (API sunucusu çalışınca adresi eklenir)"],
+  hookHeader: ["Send the secret in the header X-Polymind-Hook-Secret.", "Gizli anahtarı X-Polymind-Hook-Secret başlığında gönderin."],
+  hookApiOff: ["The local API server is off, so nothing can reach this address yet. Start it under Accounts & models.", "Yerel API sunucusu kapalı, bu yüzden bu adrese henüz ulaşılamıyor. Hesaplar ve modeller bölümünden başlatın."],
+  secretOnceTitle: ["Copy the webhook secret now", "Webhook gizli anahtarını şimdi kopyalayın"],
+  secretOnceBody: ["It is shown only this once. Afterwards Polymind keeps only the last four characters on screen.", "Yalnızca bir kez gösterilir. Sonrasında ekranda yalnızca son dört karakter tutulur."],
+  copy: ["Copy", "Kopyala"],
+  // pairing
+  pairTitle: ["Pairing requests", "Eşleştirme istekleri"],
+  pairDesc: [
+    "Someone who is not on a channel's allowed list wrote to the bot and received a code. Approve the person you know, deny the rest. Requests expire after {min} minutes.",
+    "Bir kanalın izinli listesinde olmayan biri bota yazdı ve bir kod aldı. Tanıdığınız kişiyi onaylayın, diğerlerini reddedin. İstekler {min} dakika sonra sona erer.",
+  ],
+  pairEmpty: ["No one is waiting for approval.", "Onay bekleyen kimse yok."],
+  pairEmptyDetached: ["Pairing requests appear here once channels are connected.", "Kanallar bağlandığında eşleştirme istekleri burada görünür."],
+  pairFrom: ["Sender {sender} on {channel}", "{channel} üzerinde gönderen {sender}"],
+  pairCode: ["code {code}", "kod {code}"],
+  pairExpires: ["expires {ago}", "{ago} sona erer"],
+  pairApprove: ["Approve", "Onayla"],
+  pairDeny: ["Deny", "Reddet"],
+  pairApproved: ["{sender} can now talk to your agent.", "{sender} artık ajanınızla konuşabilir."],
+  pairDenied: ["Request from {sender} denied.", "{sender} isteği reddedildi."],
+  pairLimit: ["At most {n} waiting requests per channel; extra ones are refused.", "Kanal başına en fazla {n} bekleyen istek; fazlası reddedilir."],
+  // errors
+  actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  needName: ["Give the channel a name.", "Kanala bir ad verin."],
+} as const satisfies Record<string, Entry>;
+
+export type ChannelStringKey = keyof typeof S;
+
+export function tc(key: ChannelStringKey, params?: Record<string, string | number>): string {
+  const entry: Entry = S[key];
+  const text = getLocale() === "tr" ? entry[1] : entry[0];
+  return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}

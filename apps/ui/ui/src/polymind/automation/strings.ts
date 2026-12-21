@@ -1,0 +1,82 @@
+// POLYMIND: Automations strings that have no upstream counterpart (project folder, permissions, schedule preview and
+// the Workboard page). EN + TR, read through `ta()`, which follows the UI locale like the council strings do.
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+type Entry = readonly [en: string, tr: string];
+
+const S = {
+  // editor: project folder and permissions
+  projectFolder: ["Project folder", "Proje klasörü"],
+  projectFolderHelp: [
+    "The folder the agent works in. Without one it has no files to read.",
+    "Ajanın çalıştığı klasör. Klasör seçilmezse okuyacağı dosya olmaz.",
+  ],
+  projectFolderPlaceholder: ["Absolute path, e.g. /Users/you/Projects/app", "Tam yol, ör. /Users/siz/Projeler/uygulama"],
+  chooseFolder: ["Choose…", "Seç…"],
+  permissionsTitle: ["What it may do", "Neler yapabilir"],
+  permissionsHelp: [
+    "Unattended runs can only read the project folder. Allow more only for tasks you trust.",
+    "Gözetimsiz çalışmalar yalnızca proje klasörünü okuyabilir. Fazlasına yalnızca güvendiğiniz görevlerde izin verin.",
+  ],
+  permEdit: ["Edit files in the project", "Projedeki dosyaları düzenle"],
+  permEditHelp: ["Create and change files inside the project folder.", "Proje klasörü içinde dosya oluşturur ve değiştirir."],
+  permExec: ["Run safe commands", "Güvenli komutları çalıştır"],
+  permExecHelp: ["Read-only commands such as listing files or git status.", "Dosya listeleme veya git durumu gibi salt okunur komutlar."],
+  permNetwork: ["Use the network", "Ağı kullan"],
+  permNetworkHelp: ["Fetch web pages and call web APIs.", "Web sayfalarını ve web arayüzlerini çağırır."],
+  readOnlyNote: ["Read-only: it can read the project folder only.", "Salt okunur: yalnızca proje klasörünü okuyabilir."],
+  // editor: schedule preview
+  nextRuns: ["Next runs", "Sonraki çalışmalar"],
+  previewLoading: ["Checking the schedule…", "Zamanlama denetleniyor…"],
+  previewNone: ["No upcoming runs.", "Yaklaşan çalışma yok."],
+  previewPast: ["This time has passed: the run starts as soon as you save.", "Bu zaman geçti: kaydedince hemen çalışır."],
+  previewLocalTime: ["Times are in your computer's time zone (UTC{offset}).", "Saatler bilgisayarınızın saat dilimindedir (UTC{offset})."],
+  // workboard
+  boardTitle: ["Workboard", "Çalışma panosu"],
+  boardIntro: [
+    "Scheduled agent work at a glance. Cards come from your automations and their runs.",
+    "Zamanlanmış ajan işleri tek bakışta. Kartlar otomasyonlarınızdan ve çalışmalarından gelir.",
+  ],
+  colScheduled: ["Scheduled", "Zamanlandı"],
+  colRunning: ["Running", "Çalışıyor"],
+  colDone: ["Done", "Bitti"],
+  colFailed: ["Failed", "Hata"],
+  emptyScheduled: ["Nothing scheduled. Create an automation to see it here.", "Zamanlanmış iş yok. Burada görmek için bir otomasyon oluşturun."],
+  emptyRunning: ["Nothing is running right now.", "Şu anda çalışan bir şey yok."],
+  emptyDone: ["No finished runs yet.", "Henüz biten çalışma yok."],
+  emptyFailed: ["No failed runs.", "Hatalı çalışma yok."],
+  newAutomation: ["New automation", "Yeni otomasyon"],
+  allAutomations: ["Automations", "Otomasyonlar"],
+  refresh: ["Refresh", "Yenile"],
+  runNow: ["Run now", "Şimdi çalıştır"],
+  retry: ["Run again", "Yeniden çalıştır"],
+  openSession: ["Open session", "Oturumu aç"],
+  edit: ["Edit", "Düzenle"],
+  paused: ["Paused", "Duraklatıldı"],
+  nextRun: ["Next run {when}", "Sonraki çalışma {when}"],
+  noNextRun: ["No next run", "Sonraki çalışma yok"],
+  startedAgo: ["Started {when}", "Başladı {when}"],
+  finishedAt: ["{when}", "{when}"],
+  duration: ["{n} s", "{n} sn"],
+  tokens: ["{n} tokens", "{n} belirteç"],
+  manualRun: ["manual", "elle"],
+  scheduleRun: ["scheduled", "zamanlı"],
+  webhookRun: ["webhook", "web kancası"],
+  loading: ["Loading…", "Yükleniyor…"],
+  unavailable: ["Automations are not available in this build.", "Otomasyonlar bu sürümde kullanılamıyor."],
+  loadFailed: ["The board could not be loaded.", "Pano yüklenemedi."],
+  actionFailed: ["That did not work", "Bu işlem olmadı"],
+  everyMinutes: ["Every {n} min", "Her {n} dk"],
+  everyHours: ["Every {n} h", "Her {n} sa"],
+  once: ["Once", "Bir kez"],
+  cron: ["Cron", "Cron"],
+  total: ["{n} total", "toplam {n}"],
+} as const satisfies Record<string, Entry>;
+
+export type AutomationStringKey = keyof typeof S;
+
+export function ta(key: AutomationStringKey, params?: Record<string, string | number>): string {
+  const entry: Entry = S[key];
+  const text = getLocale() === "tr" ? entry[1] : entry[0];
+  return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}

@@ -1,0 +1,106 @@
+// POLYMIND: Templates strings (EN + TR).
+import { makeTranslator, type Entry } from "../common/translate.ts";
+
+const S = {
+  title: ["Templates", "Şablonlar"],
+  subtitle: [
+    "Reusable starting points: a prompt with the model, mode and project you want. Start a chat from one with a click.",
+    "Yeniden kullanılabilir başlangıç noktaları: istediğiniz model, mod ve projeyle bir istem. Tek tıkla bir sohbet başlatın.",
+  ],
+  unavailable: ["Templates are not available on this gateway.", "Şablonlar bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading…", "Yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  cancel: ["Cancel", "Vazgeç"],
+  loadFailed: ["Could not load the templates: {e}", "Şablonlar yüklenemedi: {e}"],
+  actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  newTemplate: ["New template", "Yeni şablon"],
+  import: ["Import", "İçe aktar"],
+  export: ["Export", "Dışa aktar"],
+  // empty
+  emptyTitle: ["No templates yet", "Henüz şablon yok"],
+  emptyText: [
+    "Save a prompt you use often, then start a chat from it whenever you need it. You can begin with these ready-made ones or write your own.",
+    "Sık kullandığınız bir istemi kaydedin, gerektiğinde ondan sohbet başlatın. Hazır olanlarla başlayabilir ya da kendinizinkini yazabilirsiniz.",
+  ],
+  addStarters: ["Add the ready-made templates", "Hazır şablonları ekle"],
+  startersAdded: ["Added {n} templates.", "{n} şablon eklendi."],
+  // card
+  start: ["Start chat", "Sohbet başlat"],
+  starting: ["Starting…", "Başlatılıyor…"],
+  edit: ["Edit", "Düzenle"],
+  duplicate: ["Duplicate", "Çoğalt"],
+  remove: ["Delete", "Sil"],
+  modeAct: ["Act", "Uygula"],
+  modePlan: ["Plan (read only)", "Plan (salt okunur)"],
+  modelAuto: ["Automatic (free first)", "Otomatik (önce ücretsiz)"],
+  project: ["Project: {name}", "Proje: {name}"],
+  projectGone: ["Project removed", "Proje kaldırıldı"],
+  usedN: ["Used {n} times", "{n} kez kullanıldı"],
+  usedOne: ["Used once", "1 kez kullanıldı"],
+  lastUsed: ["last {t}", "son: {t}"],
+  copySuffix: ["{name} (copy)", "{name} (kopya)"],
+  startFailed: ["Could not start the chat: {e}", "Sohbet başlatılamadı: {e}"],
+  // edit dialog
+  dlgNewTitle: ["New template", "Yeni şablon"],
+  dlgEditTitle: ["Edit template", "Şablonu düzenle"],
+  fName: ["Name", "Ad"],
+  fDesc: ["Description (optional)", "Açıklama (isteğe bağlı)"],
+  fPrompt: ["Prompt", "İstem"],
+  fPromptPh: ["What should the model do?", "Model ne yapsın?"],
+  fModel: ["Model", "Model"],
+  fMode: ["Mode", "Mod"],
+  fProject: ["Project", "Proje"],
+  noProject: ["No project", "Proje yok"],
+  notReady: ["(not ready)", "(hazır değil)"],
+  save: ["Save", "Kaydet"],
+  saving: ["Saving…", "Kaydediliyor…"],
+  saved: ["Template saved.", "Şablon kaydedildi."],
+  needName: ["Give the template a name.", "Şablona bir ad verin."],
+  needPrompt: ["Write the prompt.", "İstemi yazın."],
+  // delete
+  delTitle: ["Delete this template?", "Bu şablon silinsin mi?"],
+  delText: ["\"{name}\" will be deleted. Chats you already started from it are not affected.", "\"{name}\" silinecek. Ondan daha önce başlattığınız sohbetler etkilenmez."],
+  delConfirm: ["Delete template", "Şablonu sil"],
+  deleted: ["Template deleted.", "Şablon silindi."],
+  // import / export
+  impTitle: ["Import templates", "Şablonları içe aktar"],
+  impDesc: ["Choose a JSON file exported from Polymind, or paste its contents.", "Polymind'dan dışa aktarılmış bir JSON dosyası seçin ya da içeriğini yapıştırın."],
+  impFile: ["Choose a file…", "Dosya seçin…"],
+  impPaste: ["JSON", "JSON"],
+  impRun: ["Import", "İçe aktar"],
+  impRunning: ["Importing…", "İçe aktarılıyor…"],
+  impDone: ["Imported {n} templates.", "{n} şablon içe aktarıldı."],
+  impSkipped: ["{n} skipped: {e}", "{n} atlandı: {e}"],
+  expDone: ["Exported {n} templates.", "{n} şablon dışa aktarıldı."],
+  expEmpty: ["There is nothing to export.", "Dışa aktarılacak bir şey yok."],
+  // starters
+  s1Name: ["Explain this project", "Bu projeyi açıkla"],
+  s1Desc: ["A read-only tour of the code.", "Kodun salt okunur bir turu."],
+  s1Prompt: [
+    "Explain what this project does. Describe its structure, the main entry points and how the parts fit together. Do not change any file.",
+    "Bu projenin ne yaptığını açıkla. Yapısını, ana giriş noktalarını ve parçaların birbirine nasıl bağlandığını anlat. Hiçbir dosyayı değiştirme.",
+  ],
+  s2Name: ["Review my changes", "Değişikliklerimi incele"],
+  s2Desc: ["Reads the uncommitted changes and lists problems.", "İşlenmemiş değişiklikleri okur ve sorunları sıralar."],
+  s2Prompt: [
+    "Review the uncommitted changes in this project (use git diff). List bugs, risks and unclear parts, most important first, and suggest a fix for each. Do not change any file.",
+    "Bu projedeki işlenmemiş değişiklikleri incele (git diff kullan). Hataları, riskleri ve belirsiz yerleri en önemlisinden başlayarak sırala ve her biri için bir çözüm öner. Hiçbir dosyayı değiştirme.",
+  ],
+  s3Name: ["Write tests", "Test yaz"],
+  s3Desc: ["Adds tests for code that has none.", "Testi olmayan koda test ekler."],
+  s3Prompt: [
+    "Find the most important code in this project that has no tests and write tests for it with the project's existing test tools. Run them and fix what fails.",
+    "Bu projede testi olmayan en önemli kodu bul ve projenin mevcut test araçlarıyla testlerini yaz. Çalıştır ve başarısız olanları düzelt.",
+  ],
+  s4Name: ["Summarize a text", "Metni özetle"],
+  s4Desc: ["Short summary with the key points.", "Ana noktalarla kısa özet."],
+  s4Prompt: [
+    "Summarize the text I paste below in five bullet points, then add one sentence that says what to do next.\n\n",
+    "Aşağıya yapıştıracağım metni beş maddede özetle, sonra bundan sonra ne yapılacağını söyleyen tek bir cümle ekle.\n\n",
+  ],
+} as const satisfies Record<string, Entry>;
+
+export type TplKey = keyof typeof S;
+export const tt = makeTranslator<TplKey>(S);

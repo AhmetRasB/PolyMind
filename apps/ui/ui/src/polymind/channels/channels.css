@@ -1,0 +1,161 @@
+/* POLYMIND: Channels page. Only layout glue; colours, radii, controls come from the shared tokens. */
+.pm-ch-page {
+  display: block;
+}
+
+.pm-ch-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-ch-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-ch-pad {
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4));
+}
+
+.pm-ch-item + .pm-ch-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-ch-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-ch-badge {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--muted);
+  background: var(--secondary);
+}
+
+.pm-ch-facts {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.pm-ch-error {
+  display: block;
+  color: var(--danger);
+  font-size: var(--control-ui-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.pm-ch-mono,
+.pm-ch-code code {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.pm-ch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.pm-ch-test {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: baseline;
+  padding: var(--space-2) var(--list-row-padding-inline, var(--space-4));
+  font-size: var(--control-ui-text-sm);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+}
+
+.pm-ch-test--ok {
+  color: var(--ok);
+}
+
+.pm-ch-test--bad {
+  color: var(--danger);
+}
+
+.pm-ch-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4)) var(--space-4);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-ch-form {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.pm-ch-form-title {
+  margin: 0;
+  font-size: var(--control-ui-text-md, 1rem);
+  font-weight: 600;
+}
+
+.pm-ch-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  align-content: start;
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-ch-field > span:first-child {
+  color: var(--muted);
+}
+
+.pm-ch-field textarea.settings-input {
+  min-height: 72px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.pm-ch-check {
+  display: flex;
+  gap: var(--space-2);
+  align-items: flex-start;
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-ch-code {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--card);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-ch-code code {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.pm-ch-secret-once {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.pm-ch-span {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 720px) {
+  .pm-ch-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pm-ch-actions {
+    justify-content: flex-start;
+  }
+}

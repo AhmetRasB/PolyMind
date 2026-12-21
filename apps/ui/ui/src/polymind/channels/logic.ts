@@ -1,0 +1,77 @@
+// POLYMIND: pure helpers of the Channels page (no DOM, no gateway).
+
+export type ChannelState = "running" | "connecting" | "error" | "disabled" | "detached";
+
+export type ChannelRow = {
+  id: string;
+  kind: string;
+  kindLabel: string;
+  name: string;
+  enabled: boolean;
+  state: ChannelState;
+  connected: boolean;
+  error: string | null;
+  agentProfileId: string | null;
+  model: string | null;
+  allowFrom: string[];
+  requireMention: boolean;
+  settings: { default_to?: string; url?: string };
+  tokenSet: boolean;
+  tokenHint: string | null;
+  appTokenSet: boolean;
+  appTokenHint: string | null;
+  messagesHandled: number;
+  lastActivityAt: number | null;
+  pendingPairings: number;
+  webhookPath: string | null;
+  webhookUrl: string | null;
+};
+
+/** One sender id per line (commas and semicolons also separate); blanks and duplicates (ignoring case and a leading @) dropped. */
+export function parseAllowList(text: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of text.split(/[\n,;]+/)) {
+    const item = raw.trim();
+    const key = item.replace(/^@/, "").toLowerCase();
+    if (!item || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    out.push(item);
+  }
+  return out;
+}
+
+export function allowListText(list: readonly string[]): string {
+  return list.join("\n");
+}
+
+/** Which status wording to show. A running webhook has no connection of its own, so it reads "ready". */
+export function stateKey(row: Pick<ChannelRow, "state" | "kind">): "running" | "connecting" | "error" | "disabled" | "detached" | "webhookReady" {
+  if (row.kind === "webhook" && row.state === "running") {
+    return "webhookReady";
+  }
+  return row.state;
+}
+
+export function stateTone(state: ChannelState): "ok" | "warn" | "danger" | "muted" {
+  switch (state) {
+    case "running":
+      return "ok";
+    case "connecting":
+      return "warn";
+    case "error":
+      return "danger";
+    default:
+      return "muted";
+  }
+}
+
+/** A channel kind needs a secret field of this label. */
+export function secretFields(kind: string): { token: boolean; appToken: boolean; tokenIsHookSecret: boolean } {
+  return { token: kind !== "webhook", appToken: kind === "slack", tokenIsHookSecret: kind === "webhook" };
+}
+
+/** Model values the picker always offers; real models are appended by the page. */
+export const MODEL_PRESETS = ["", "polymind/free", "polymind/auto"] as const;

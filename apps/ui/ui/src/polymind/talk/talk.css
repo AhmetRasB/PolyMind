@@ -1,0 +1,212 @@
+/* POLYMIND: Talk page. Only layout glue; colours, radii, controls come from the shared tokens. */
+.pm-talk-page {
+  display: block;
+}
+
+.pm-talk-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-talk-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-talk-stage {
+  display: grid;
+  gap: var(--space-4);
+  justify-items: center;
+  padding: var(--space-6) var(--space-4);
+}
+
+.pm-talk-orb {
+  display: grid;
+  place-items: center;
+  width: 88px;
+  height: 88px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--accent) 10%, var(--card, transparent));
+  color: var(--accent);
+  cursor: pointer;
+  transition: box-shadow 120ms ease, background 120ms ease;
+  box-shadow: 0 0 0 calc(var(--pm-talk-level, 0) * 18px) color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.pm-talk-orb:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 18%, var(--card, transparent));
+}
+
+.pm-talk-orb:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.pm-talk-orb[data-active="true"] {
+  background: var(--accent);
+  color: var(--accent-foreground, #fff);
+}
+
+.pm-talk-orb svg {
+  width: 34px;
+  height: 34px;
+}
+
+.pm-talk-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  justify-content: center;
+}
+
+.pm-talk-phase {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.pm-talk-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.pm-talk-dot[data-phase="listening"] {
+  background: var(--ok, #2e9e5b);
+}
+
+.pm-talk-dot[data-phase="transcribing"],
+.pm-talk-dot[data-phase="thinking"] {
+  background: var(--warn, #c98a1b);
+}
+
+.pm-talk-dot[data-phase="speaking"] {
+  background: var(--accent);
+}
+
+.pm-talk-dot[data-phase="error"] {
+  background: var(--danger);
+}
+
+.pm-talk-meter {
+  width: min(320px, 80%);
+  height: 6px;
+  border-radius: 3px;
+  background: color-mix(in srgb, var(--border) 70%, transparent);
+  overflow: hidden;
+}
+
+.pm-talk-meter > span {
+  display: block;
+  height: 100%;
+  width: calc(var(--pm-talk-level, 0) * 100%);
+  background: var(--accent);
+  transition: width 60ms linear;
+}
+
+.pm-talk-log {
+  display: grid;
+  gap: var(--space-3);
+  max-height: 380px;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-4);
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-talk-turn {
+  display: grid;
+  gap: 2px;
+  max-width: 92%;
+}
+
+.pm-talk-turn[data-role="user"] {
+  justify-self: end;
+  text-align: right;
+}
+
+.pm-talk-who {
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs, 12px);
+}
+
+.pm-talk-text {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.pm-talk-turn[data-pending="true"] .pm-talk-text:empty::after {
+  content: "…";
+  color: var(--muted);
+}
+
+.pm-talk-range {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+.pm-talk-range input[type="range"] {
+  width: 160px;
+}
+
+.pm-talk-value {
+  min-width: 3.2em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-talk-locked {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+}
+
+.pm-talk-style {
+  width: 220px;
+  max-width: 100%;
+}
+
+.pm-talk-guide-wrap {
+  padding: var(--space-3) var(--space-4);
+}
+
+.pm-talk-guide {
+  margin: 0 0 var(--space-3);
+  padding-left: 1.4em;
+  display: grid;
+  gap: var(--space-3);
+}
+
+.pm-talk-guide li {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.pm-talk-cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.pm-talk-cmd code {
+  flex: 1;
+  min-width: 0;
+  padding: var(--space-2);
+  border-radius: 6px;
+  background: var(--bg-muted, rgba(127, 127, 127, 0.12));
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 720px) {
+  .pm-talk-log {
+    max-height: 300px;
+  }
+}

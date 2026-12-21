@@ -1,0 +1,157 @@
+// POLYMIND: Talk page strings (EN + TR). The page reads them through `tt()`, which follows the UI locale
+// (reactively, via lib/reactive/i18n) and falls back to English for locales other than Turkish.
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+type Entry = readonly [en: string, tr: string];
+
+const S = {
+  intro: [
+    "Talk to Polymind out loud. Your speech is turned into text by a transcription model, the chat answers, and the answer is read back with a speech model or your browser's voice.",
+    "Polymind ile sesli konuşun. Konuşmanız bir yazıya çevirme modeliyle metne dönüşür, sohbet yanıt verir ve yanıt bir ses modeliyle veya tarayıcınızın sesiyle okunur.",
+  ],
+  unavailable: ["Voice conversation is not available on this gateway.", "Sesli konuşma bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading voice settings…", "Ses ayarları yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh models", "Modelleri yenile"],
+  close: ["Dismiss", "Kapat"],
+  // conversation
+  convTitle: ["Conversation", "Konuşma"],
+  convDesc: [
+    "The answer goes to the main chat session, so you will find this conversation in Chat as well.",
+    "Yanıt ana sohbet oturumuna gider; bu konuşmayı Sohbet sayfasında da bulursunuz.",
+  ],
+  phaseIdle: ["Ready", "Hazır"],
+  phaseListening: ["Listening…", "Dinliyor…"],
+  phaseTranscribing: ["Transcribing…", "Yazıya çevriliyor…"],
+  phaseThinking: ["Thinking…", "Düşünüyor…"],
+  phaseSpeaking: ["Speaking…", "Konuşuyor…"],
+  phaseError: ["Stopped", "Durdu"],
+  start: ["Start conversation", "Konuşmayı başlat"],
+  stop: ["End conversation", "Konuşmayı bitir"],
+  hold: ["Hold to talk", "Konuşmak için basılı tutun"],
+  holdActive: ["Release to send", "Göndermek için bırakın"],
+  holdHint: ["You can also hold the space bar.", "Boşluk tuşunu basılı tutmak da çalışır."],
+  interrupt: ["Interrupt", "Sözünü kes"],
+  micLevel: ["Microphone level", "Mikrofon düzeyi"],
+  // transcript
+  transcript: ["Transcript", "Döküm"],
+  transcriptEmpty: ["Nothing said yet. Start the conversation and speak.", "Henüz bir şey söylenmedi. Konuşmayı başlatın ve konuşun."],
+  you: ["You", "Siz"],
+  assistant: ["Polymind", "Polymind"],
+  clear: ["Clear transcript", "Dökümü temizle"],
+  // notices
+  micDenied: [
+    "Microphone access is blocked. Allow it in the browser's address bar, then start again.",
+    "Mikrofon erişimi engellendi. Tarayıcının adres çubuğundan izin verip yeniden başlatın.",
+  ],
+  micMissing: ["No microphone was found on this device.", "Bu cihazda mikrofon bulunamadı."],
+  micUnsupported: ["This browser cannot record audio.", "Bu tarayıcı ses kaydedemiyor."],
+  nothingHeard: ["Nothing was recognised. Try again a little closer to the microphone.", "Bir şey anlaşılamadı. Mikrofona biraz daha yakın konuşup yeniden deneyin."],
+  silenceStop: ["Stopped listening after a long silence.", "Uzun süre ses gelmediği için dinleme durdu."],
+  noStt: [
+    "No transcription model is usable yet. Add a free Google AI Studio (Gemini) or Groq key in Accounts & models, or start a local whisper server.",
+    "Henüz kullanılabilir bir yazıya çevirme modeli yok. Hesaplar ve modeller bölümünden ücretsiz bir Google AI Studio (Gemini) veya Groq anahtarı ekleyin ya da yerel bir whisper sunucusu başlatın.",
+  ],
+  heardFailed: ["Could not turn your speech into text: {e}", "Konuşmanız metne çevrilemedi: {e}"],
+  replyFailed: ["The reply failed: {e}", "Yanıt alınamadı: {e}"],
+  speechFailed: ["Speech playback failed: {e}", "Seslendirme başarısız: {e}"],
+  fellBack: ["The speech model did not answer, so the browser voice was used.", "Ses modeli yanıt vermedi, tarayıcı sesi kullanıldı."],
+  actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  // settings
+  modelsTitle: ["Models", "Modeller"],
+  modelsDesc: ["Only models that work right now are listed. Free ones come first.", "Yalnızca şu anda çalışan modeller listelenir. Ücretsiz olanlar öncede."],
+  sttLabel: ["Speech to text", "Sesten yazıya"],
+  sttDesc: ["The model that turns your voice into text.", "Sesinizi metne çeviren model."],
+  ttsLabel: ["Text to speech", "Yazıdan sese"],
+  ttsDesc: ["The voice that reads answers aloud.", "Yanıtları sesli okuyan ses."],
+  automatic: ["Automatic (best available)", "Otomatik (en uygun olan)"],
+  automaticNow: ["Automatic: {name}", "Otomatik: {name}"],
+  browserVoice: ["Browser voice (free, no key)", "Tarayıcı sesi (ücretsiz, anahtarsız)"],
+  noModels: ["No usable model", "Kullanılabilir model yok"],
+  free: ["free", "ücretsiz"],
+  local: ["on this computer", "bu bilgisayarda"],
+  lockedHint: ["More models unlock with a key: {providers}.", "Bir anahtarla daha fazla model açılır: {providers}."],
+  openAccounts: ["Open Accounts & models", "Hesaplar ve modelleri aç"],
+  voiceTitle: ["Voice and language", "Ses ve dil"],
+  language: ["Language you speak", "Konuştuğunuz dil"],
+  languageDesc: ["Helps the transcription model. Automatic works for most languages.", "Yazıya çevirmeye yardımcı olur. Otomatik çoğu dilde çalışır."],
+  voice: ["Voice", "Ses"],
+  voiceDesc: ["The voice of the selected speech model.", "Seçili ses modelinin sesi."],
+  voiceDefault: ["Default voice", "Varsayılan ses"],
+  speed: ["Speaking speed", "Konuşma hızı"],
+  speedDesc: ["Applied to the spoken answer in this page.", "Bu sayfadaki sesli yanıta uygulanır."],
+  autoSpeak: ["Read answers aloud", "Yanıtları sesli oku"],
+  autoSpeakDesc: ["Turn off to read the answers in the transcript only.", "Kapalıysa yanıtlar yalnızca dökümde yazılı görünür."],
+  testVoice: ["Test the voice", "Sesi dene"],
+  testSentence: ["Hello, this is how I sound.", "Merhaba, sesim böyle."],
+  modeLabel: ["How to talk", "Nasıl konuşulur"],
+  modeDesc: ["Continuous listens again after every answer. Push to talk records only while you hold the button.", "Sürekli, her yanıttan sonra yeniden dinler. Bas konuş, yalnızca düğmeyi basılı tutarken kayıt yapar."],
+  modeContinuous: ["Continuous", "Sürekli"],
+  modePush: ["Push to talk", "Bas konuş"],
+  silence: ["Pause that ends your turn", "Sıranızı bitiren sessizlik"],
+  silenceDesc: ["How long a pause counts as the end of what you said.", "Ne kadar sessizliğin konuşmanın sonu sayılacağı."],
+  seconds: ["{n} s", "{n} sn"],
+  micDevice: ["Microphone", "Mikrofon"],
+  micDeviceDesc: ["Chosen in the browser; change it in the address bar permissions.", "Tarayıcıda seçilir; adres çubuğundaki izinlerden değiştirilebilir."],
+  micDefault: ["Browser default", "Tarayıcı varsayılanı"],
+  // language aware models
+  recommendedTr: ["Recommended for Turkish", "Türkçe için önerilir"],
+  noLanguage: ["no Turkish", "Türkçe yok"],
+  noLanguageDesc: ["This model does not speak Turkish; pick another one for Turkish text.", "Bu model Türkçe konuşmaz; Türkçe metin için başka bir model seçin."],
+  lockedTurkish: ["For Turkish, a free {provider} key is the best choice.", "Türkçe için ücretsiz bir {provider} anahtarı en iyi seçimdir."],
+  autoBrowserTr: ["Automatic uses your system's Turkish voice here, which sounds better than the other available voices.", "Otomatik mod burada sisteminizin Türkçe sesini kullanır; bu, diğer kullanılabilir seslerden daha iyi duyulur."],
+  voiceBest: ["Best available ({name})", "En iyi olan ({name})"],
+  voiceInUse: ["Voice in use", "Kullanılan ses"],
+  voiceNone: ["No voice for this language is installed", "Bu dil için kurulu bir ses yok"],
+  betterVoiceHint: [
+    "For a more natural Turkish voice on a Mac: System Settings > Accessibility > Spoken Content > System voice > Manage Voices, then download Yelda (Enhanced or Premium). Reload this page afterwards.",
+    "Mac'te daha doğal bir Türkçe ses için: Sistem Ayarları > Erişilebilirlik > Seslendirilen İçerik > Sistem sesi > Sesleri Yönet bölümünden Yelda'yı (Geliştirilmiş veya Premium) indirin. Sonra bu sayfayı yenileyin.",
+  ],
+  style: ["Speaking style", "Konuşma tarzı"],
+  styleDesc: ["Optional, for Gemini voices: for example \"warm and calm\" or \"cheerful\".", "İsteğe bağlı, Gemini sesleri için: örneğin \"sıcak ve sakin\" veya \"neşeli\"."],
+  stylePlaceholder: ["e.g. cheerful", "örn. neşeli"],
+  // local whisper
+  whisperTitle: ["Local speech recognition (whisper.cpp)", "Yerel ses tanıma (whisper.cpp)"],
+  whisperDesc: [
+    "Runs on this computer, needs no key and knows Turkish well. Polymind shows the commands; you run them yourself.",
+    "Bu bilgisayarda çalışır, anahtar istemez ve Türkçeyi iyi bilir. Polymind komutları gösterir; çalıştırmayı siz yaparsınız.",
+  ],
+  whisperRunning: ["A whisper server is running at {url} and is used first.", "{url} adresinde bir whisper sunucusu çalışıyor ve öncelikle o kullanılır."],
+  whisperPick: ["Suggested model: {model} (about {mb} MB)", "Önerilen model: {model} (yaklaşık {mb} MB)"],
+  whisperNoRun: ["Not running", "Çalışmıyor"],
+  whisperLicence: ["whisper.cpp and the Whisper models are MIT licensed. Nothing is installed by Polymind.", "whisper.cpp ve Whisper modelleri MIT lisanslıdır. Polymind hiçbir şey kurmaz."],
+  whisperReasonLarge: ["This machine has {gb} GB of RAM, enough for the best model.", "Bu makinede {gb} GB RAM var, en iyi model için yeterli."],
+  whisperReasonMedium: ["This machine has {gb} GB of RAM: the medium model is the best that fits comfortably.", "Bu makinede {gb} GB RAM var: rahatça sığan en iyi model medium."],
+  whisperReasonSmall: ["This machine has {gb} GB of RAM: the small model keeps it responsive.", "Bu makinede {gb} GB RAM var: small model bilgisayarı akıcı tutar."],
+  whisperNoteLarge: ["Best Turkish for its speed; needs about 8 GB of RAM.", "Hızına göre en iyi Türkçe; yaklaşık 8 GB RAM ister."],
+  whisperNoteMedium: ["Good Turkish on machines with 6 GB of RAM.", "6 GB RAM'li makinelerde iyi Türkçe."],
+  whisperNoteSmall: ["For weak machines: fast, Turkish is usable but makes more mistakes.", "Zayıf makineler için: hızlı, Türkçe kullanılabilir ama daha çok hata yapar."],
+  stepInstallMac: ["Install whisper.cpp with Homebrew (the package provides the whisper-server program).", "whisper.cpp'yi Homebrew ile kurun (paket whisper-server programını getirir)."],
+  stepInstallWin: ["Download the release zip from https://github.com/ggml-org/whisper.cpp/releases and unpack it; it contains whisper-server.exe.", "https://github.com/ggml-org/whisper.cpp/releases adresinden sürüm zip dosyasını indirip açın; içinde whisper-server.exe vardır."],
+  stepInstallLinux: ["Build whisper.cpp (needs git, cmake and a C++ compiler). The server is build/bin/whisper-server.", "whisper.cpp'yi derleyin (git, cmake ve bir C++ derleyicisi gerekir). Sunucu build/bin/whisper-server dosyasıdır."],
+  stepDownload: ["Download the model (about {mb} MB) from the official ggerganov/whisper.cpp repository on Hugging Face.", "Modeli (yaklaşık {mb} MB) Hugging Face'teki resmi ggerganov/whisper.cpp deposundan indirin."],
+  stepStart: ["Start the server and keep it running. Polymind finds it on 127.0.0.1:8080 by itself; no key is needed and the audio never leaves this computer.", "Sunucuyu başlatın ve açık bırakın. Polymind onu 127.0.0.1:8080 adresinde kendiliğinden bulur; anahtar gerekmez ve ses bu bilgisayardan çıkmaz."],
+  stepTitleInstall: ["1. Install", "1. Kurulum"],
+  stepTitleDownload: ["2. Download the model", "2. Modeli indirin"],
+  stepTitleStart: ["3. Start", "3. Başlatın"],
+  checkAgain: ["Check again", "Yeniden denetle"],
+  copy: ["Copy", "Kopyala"],
+  copied: ["Command copied.", "Komut kopyalandı."],
+  copyFailed: ["Could not copy; select the command and copy it by hand.", "Kopyalanamadı; komutu seçip elle kopyalayın."],
+  // wake word
+  wakeTitle: ["Wake word", "Uyandırma sözcüğü"],
+  wakeLabel: ["Wake word", "Uyandırma sözcüğü"],
+  wakeUnsupported: ["Not supported", "Desteklenmiyor"],
+  wakeReason: [
+    "A wake word needs a microphone that is always listening, which a browser tab cannot do safely. Use the button above or the microphone in the chat box.",
+    "Uyandırma sözcüğü sürekli dinleyen bir mikrofon gerektirir; bir tarayıcı sekmesi bunu güvenle yapamaz. Yukarıdaki düğmeyi veya sohbet kutusundaki mikrofonu kullanın.",
+  ],
+} as const satisfies Record<string, Entry>;
+
+export type TalkStringKey = keyof typeof S;
+
+export function tt(key: TalkStringKey, params?: Record<string, string | number>): string {
+  const entry: Entry = S[key];
+  const text = getLocale() === "tr" ? entry[1] : entry[0];
+  return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}

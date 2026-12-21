@@ -1,0 +1,226 @@
+// POLYMIND: strings of Settings > Memory, Search and Import memory (English + Turkish). Read through `mt()`, which follows
+// the UI locale reactively and falls back to English for locales other than Turkish. The sidebar/palette titles of the
+// routes live in the regular catalogs (tabs.memory, tabs.search, tabs.memoryImport).
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+type Entry = readonly [en: string, tr: string];
+
+const S = {
+  // shared
+  unavailable: ["The memory store is not available on this gateway.", "Bellek deposu bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading…", "Yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  cancel: ["Cancel", "İptal"],
+  save: ["Save", "Kaydet"],
+  edit: ["Edit", "Düzenle"],
+  delete: ["Delete", "Sil"],
+  back: ["Back", "Geri"],
+  failed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  notConnected: ["Not connected to the gateway.", "Ağ geçidine bağlı değil."],
+
+  // memory page
+  memTitle: ["Memory", "Bellek"],
+  memSubtitle: [
+    "What Polymind remembers about you and your projects. Everything stays on this computer and you can read, change or delete all of it.",
+    "Polymind'ın sizin ve projeleriniz hakkında hatırladıkları. Her şey bu bilgisayarda kalır; hepsini görebilir, değiştirebilir veya silebilirsiniz.",
+  ],
+  memIntro: [
+    "Memories are short facts given to the model at the start of a chat. Say \"remember that ...\" in any chat and it shows up here. Turn a memory, or a whole project, off to keep it saved without using it.",
+    "Anılar, sohbetin başında modele verilen kısa bilgilerdir. Herhangi bir sohbette \"şunu hatırla ...\" deyin, burada görünür. Bir anıyı ya da bir projenin tamamını kapatırsanız saklanır ama kullanılmaz.",
+  ],
+  show: ["Show", "Göster"],
+  listTitle: ["Saved memories", "Kayıtlı anılar"],
+  scopeAll: ["All memories", "Tüm anılar"],
+  scopePersonal: ["Personal", "Kişisel"],
+  scopeProject: ["Project: {name}", "Proje: {name}"],
+  scopeOptionCount: ["{label} ({n})", "{label} ({n})"],
+  searchMemories: ["Search memories", "Anılarda ara"],
+  countOne: ["1 memory", "1 anı"],
+  countMany: ["{n} memories", "{n} anı"],
+  countOff: ["{n} turned off", "{n} kapalı"],
+  addTitle: ["Add a memory", "Anı ekle"],
+  addPlaceholder: ["e.g. I prefer short answers in Turkish", "Örnek: Kısa ve Türkçe yanıtları tercih ediyorum"],
+  saveTo: ["Save to", "Kaydedilecek yer"],
+  add: ["Add", "Ekle"],
+  chars: ["{n} / 2000", "{n} / 2000"],
+  badgePersonal: ["Personal", "Kişisel"],
+  badgeProject: ["Project: {name}", "Proje: {name}"],
+  badgeOff: ["Off", "Kapalı"],
+  badgeProjectOff: ["Project off", "Proje kapalı"],
+  useMemory: ["Use this memory", "Bu anıyı kullan"],
+  editMemory: ["Edit memory", "Anıyı düzenle"],
+  deleteTitle: ["Delete this memory?", "Bu anı silinsin mi?"],
+  deleteMessage: [
+    "Polymind forgets it for good. Turn it off instead if you only want to stop using it.",
+    "Polymind bunu kalıcı olarak unutur. Yalnızca kullanmayı bırakmak istiyorsanız bunun yerine kapatın.",
+  ],
+  toastAdded: ["Memory saved", "Anı kaydedildi"],
+  toastUpdated: ["Memory updated", "Anı güncellendi"],
+  toastDeleted: ["Memory deleted", "Anı silindi"],
+  toastOn: ["Memory turned on", "Anı açıldı"],
+  toastOff: ["Memory turned off", "Anı kapatıldı"],
+  noMemories: [
+    "No memories yet. Add one above, import a list, or tell the assistant \"remember that ...\" in a chat.",
+    "Henüz anı yok. Yukarıdan ekleyin, bir liste içe aktarın ya da bir sohbette asistana \"şunu hatırla ...\" deyin.",
+  ],
+  noMatches: ["No memory matches \"{q}\".", "\"{q}\" ile eşleşen anı yok."],
+  noProjects: ["There are no projects yet. Open a project folder in Coding to give it its own memory.", "Henüz proje yok. Kendi belleğini vermek için Kodlama'da bir proje klasörü açın."],
+  orphanProject: ["{name} (folder not in your projects)", "{name} (klasör projelerinizde yok)"],
+  useScopePersonal: ["Use personal memory in chats", "Sohbetlerde kişisel belleği kullan"],
+  useScopePersonalDesc: [
+    "When off, none of your personal memories are given to the model. They stay saved.",
+    "Kapalıyken kişisel anılarınızın hiçbiri modele verilmez. Saklanmaya devam ederler.",
+  ],
+  useScopeProject: ["Use the memory of {name} in chats", "{name} belleğini sohbetlerde kullan"],
+  useScopeProjectDesc: [
+    "When off, this project's memories stay saved but are not given to the model.",
+    "Kapalıyken bu projenin anıları saklanır ama modele verilmez.",
+  ],
+  clearPersonal: ["Delete all personal memories", "Tüm kişisel anıları sil"],
+  clearProject: ["Delete all memories of this project", "Bu projenin tüm anılarını sil"],
+  clearTitle: ["Delete {n} memories?", "{n} anı silinsin mi?"],
+  clearMessage: ["This cannot be undone. Export them first if you may want them back.", "Bu geri alınamaz. Geri isteyebilirseniz önce dışa aktarın."],
+  clearToast: ["{n} memories deleted", "{n} anı silindi"],
+  instrTitle: ["Project instruction files", "Proje yönerge dosyaları"],
+  instrDesc: [
+    "Polymind reads these files from the project folder in every coding chat. Change them in your editor: this list is read-only.",
+    "Polymind bu dosyaları her kodlama sohbetinde proje klasöründen okur. Düzenleyicinizde değiştirin: bu liste salt okunurdur.",
+  ],
+  instrNone: [
+    "No instruction file found. Add AGENTS.md, CLAUDE.md or .polymind/instructions.md to the project folder.",
+    "Yönerge dosyası bulunamadı. Proje klasörüne AGENTS.md, CLAUDE.md veya .polymind/instructions.md ekleyin.",
+  ],
+  instrChars: ["{n} characters", "{n} karakter"],
+  instrTruncated: ["shortened", "kısaltıldı"],
+  exportJson: ["Export JSON", "JSON olarak aktar"],
+  exportMd: ["Export Markdown", "Markdown olarak aktar"],
+  exportCopy: ["Copy as text", "Metin olarak kopyala"],
+  exportCopied: ["Copied {n} memories", "{n} anı kopyalandı"],
+  exportFailed: ["Could not export: {e}", "Dışa aktarılamadı: {e}"],
+  exportDone: ["Saved {n} memories to {file}", "{n} anı {file} dosyasına kaydedildi"],
+  exportNone: ["There is nothing to export yet.", "Henüz dışa aktarılacak bir şey yok."],
+  importBtn: ["Import", "İçe aktar"],
+  openProjectScope: ["Memory of this scope", "Bu kapsamın belleği"],
+  tooLong: ["A memory can be at most 2000 characters.", "Bir anı en fazla 2000 karakter olabilir."],
+
+  // search page
+  searchTitle: ["Search", "Arama"],
+  searchSubtitle: [
+    "Search your memories, library documents and past chats in one place, and see how the agents can search the web.",
+    "Anılarınızda, kütüphane belgelerinizde ve geçmiş sohbetlerinizde tek yerden arayın; ajanların web'de nasıl arayabildiğini görün.",
+  ],
+  searchPlaceholder: ["Search memories, library and chats", "Anılarda, kütüphanede ve sohbetlerde ara"],
+  searchAll: ["Everything", "Hepsi"],
+  searchMemoriesTab: ["Memories", "Anılar"],
+  searchLibraryTab: ["Library", "Kütüphane"],
+  searchChatsTab: ["Chats", "Sohbetler"],
+  searchPrompt: [
+    "Type to search. Results come from your own data on this computer.",
+    "Aramak için yazın. Sonuçlar bu bilgisayardaki kendi verilerinizden gelir.",
+  ],
+  searching: ["Searching…", "Aranıyor…"],
+  searchNone: ["Nothing found for \"{q}\".", "\"{q}\" için bir şey bulunamadı."],
+  searchMore: ["{n} more not shown", "{n} sonuç daha gösterilmiyor"],
+  libraryNotSet: ["The library is not available on this gateway.", "Kütüphane bu ağ geçidinde kullanılamıyor."],
+  libraryEmpty: ["The library has no documents yet.", "Kütüphanede henüz belge yok."],
+  openLibrary: ["Open library", "Kütüphaneyi aç"],
+  openMemory: ["Open memory", "Belleği aç"],
+  openChat: ["Open chat", "Sohbeti aç"],
+  roleUser: ["You", "Siz"],
+  roleAssistant: ["Assistant", "Asistan"],
+  partialError: ["{part} could not be searched: {e}", "{part} aranamadı: {e}"],
+  webTitle: ["Web search for agents", "Ajanlar için web araması"],
+  webDesc: [
+    "Agents search the web with a tool. This shows what is set up and the free options you can add.",
+    "Ajanlar web'de bir araçla arama yapar. Burada nelerin kurulu olduğunu ve ekleyebileceğiniz ücretsiz seçenekleri görürsünüz.",
+  ],
+  webOn: ["On", "Açık"],
+  webOff: ["Not set up", "Kurulu değil"],
+  webBuiltin: ["Built-in search", "Yerleşik arama"],
+  webBuiltinDesc: [
+    "DuckDuckGo, no account or key needed. Used by agents whenever a question needs current information.",
+    "DuckDuckGo; hesap veya anahtar gerekmez. Güncel bilgi gereken sorularda ajanlar tarafından kullanılır.",
+  ],
+  webBuiltinMissing: ["The built-in search tool is not available in this build.", "Yerleşik arama aracı bu sürümde yok."],
+  webServers: ["Installed search servers", "Kurulu arama sunucuları"],
+  webServersNone: ["No search server installed.", "Kurulu arama sunucusu yok."],
+  webServerReady: ["Ready", "Hazır"],
+  webServerOff: ["Off", "Kapalı"],
+  webServerError: ["Error", "Hata"],
+  webServerStarting: ["Starting", "Başlıyor"],
+  webOptions: ["Free options in the catalog", "Katalogdaki ücretsiz seçenekler"],
+  webOptionsDesc: ["Install one from Studio > Marketplace. Nothing is installed until you confirm.", "Stüdyo > Pazar yeri bölümünden kurun. Siz onaylamadan hiçbir şey kurulmaz."],
+  webInstalled: ["Installed", "Kurulu"],
+  webNoKey: ["No key", "Anahtar yok"],
+  webKeyRequired: ["Key needed", "Anahtar gerekir"],
+  webKeyOptional: ["Optional key", "İsteğe bağlı anahtar"],
+  webNeeds: ["Needs {what}", "{what} gerekir"],
+  webSite: ["Website", "Web sitesi"],
+  webMarketplace: ["Open Marketplace", "Pazar yerini aç"],
+  webStatusFailed: ["Could not read the web search status: {e}", "Web arama durumu okunamadı: {e}"],
+
+  // import page
+  impTitle: ["Import memory", "Belleği içe aktar"],
+  impSubtitle: [
+    "Bring memories from another assistant or a notes file. Paste text, Markdown or JSON, or choose a file, then review before anything is saved.",
+    "Başka bir asistandan ya da bir not dosyasından anıları getirin. Metin, Markdown veya JSON yapıştırın ya da dosya seçin; hiçbir şey kaydedilmeden önce gözden geçirirsiniz.",
+  ],
+  impPaste: ["Paste or choose a file", "Yapıştırın veya dosya seçin"],
+  impPasteHint: [
+    "One memory per line or bullet. Markdown sections \"## Personal\" and \"## Project: name\" choose where an entry goes. JSON can be a list of texts or of objects with content and tags; a Polymind export imports as it is.",
+    "Satır veya madde başına bir anı. \"## Kişisel\" ve \"## Proje: ad\" Markdown bölümleri anının nereye gideceğini belirler. JSON, metinlerden ya da içerik ve etiket içeren nesnelerden oluşan bir liste olabilir; Polymind dışa aktarımı olduğu gibi içe aktarılır.",
+  ],
+  impTip: [
+    "Tip: ask your other assistant \"List everything you remember about me, one fact per line\" and paste the answer here.",
+    "İpucu: diğer asistanınıza \"Hakkımda hatırladığın her şeyi, satır başına bir bilgi olacak şekilde yaz\" deyin ve yanıtı buraya yapıştırın.",
+  ],
+  impTextLabel: ["Memories to import", "İçe aktarılacak anılar"],
+  impChooseFile: ["Choose file", "Dosya seç"],
+  impFileLoaded: ["Loaded {name}", "{name} yüklendi"],
+  impFileTooBig: ["That file is larger than 2 MB. Split it and import the parts.", "Bu dosya 2 MB'tan büyük. Bölüp parçalar halinde içe aktarın."],
+  impFormat: ["Format", "Biçim"],
+  impFormatAuto: ["Detect automatically", "Otomatik algıla"],
+  impFormatText: ["Text or Markdown", "Metin veya Markdown"],
+  impFormatJson: ["JSON", "JSON"],
+  impDestination: ["Save to", "Kaydedilecek yer"],
+  impDestinationHint: ["Used for entries that do not name a section.", "Bölüm belirtmeyen kayıtlar için kullanılır."],
+  impPreview: ["Review", "Gözden geçir"],
+  impPreviewing: ["Reading…", "Okunuyor…"],
+  impReviewTitle: ["Review before importing", "İçe aktarmadan önce gözden geçirin"],
+  impReviewDesc: ["Untick what you do not want. Nothing is saved yet.", "İstemediklerinizin işaretini kaldırın. Henüz hiçbir şey kaydedilmedi."],
+  impFound: ["Read as {format}: {n} entries.", "{format} olarak okundu: {n} kayıt."],
+  impFormatNameJson: ["JSON", "JSON"],
+  impFormatNameText: ["text", "Metin"],
+  impNew: ["New", "Yeni"],
+  impDuplicate: ["Already saved", "Zaten kayıtlı"],
+  impTooLong: ["Too long (over 2000 characters)", "Çok uzun (2000 karakterden fazla)"],
+  impEmpty: ["Empty", "Boş"],
+  impTruncated: ["Only the first 1000 entries are shown. Import them, then import the rest again.", "Yalnızca ilk 1000 kayıt gösteriliyor. Bunları içe aktarın, sonra kalanları yeniden içe aktarın."],
+  impInclude: ["Include this entry", "Bu kaydı dahil et"],
+  impRun: ["Import {n} memories", "{n} anıyı içe aktar"],
+  impRunOne: ["Import 1 memory", "1 anıyı içe aktar"],
+  impRunning: ["Importing…", "İçe aktarılıyor…"],
+  impNothing: ["Nothing selected to import.", "İçe aktarmak için seçili bir şey yok."],
+  impNoEntries: ["No entries found in that text.", "Bu metinde kayıt bulunamadı."],
+  impDone: ["Imported {n} memories.", "{n} anı içe aktarıldı."],
+  impDoneDup: ["{d} were already saved.", "{d} tanesi zaten kayıtlıydı."],
+  impDoneFailed: ["{f} could not be saved.", "{f} tanesi kaydedilemedi."],
+  impViewMemory: ["View memories", "Anıları gör"],
+  impAnother: ["Import more", "Daha fazla içe aktar"],
+  impPasteFirst: ["Paste some text or choose a file first.", "Önce metin yapıştırın veya bir dosya seçin."],
+} as const satisfies Record<string, Entry>;
+
+export type MemoryStringKey = keyof typeof S;
+
+export function mt(key: MemoryStringKey, params?: Record<string, string | number>): string {
+  const entry: Entry = S[key];
+  const text = getLocale() === "tr" ? entry[1] : entry[0];
+  return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}
+
+/** All keys with both languages filled in (used by the unit test). */
+export function allMemoryStrings(): ReadonlyArray<[MemoryStringKey, Entry]> {
+  return (Object.keys(S) as MemoryStringKey[]).map((key) => [key, S[key]]);
+}

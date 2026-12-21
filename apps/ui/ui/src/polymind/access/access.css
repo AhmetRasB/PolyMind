@@ -1,0 +1,179 @@
+/* POLYMIND: Access / Roles / Connected apps / Labs / Infrastructure / Exports / Background runs.
+   Layout glue only; colours, radii and controls come from the shared tokens. */
+.pm-acc-page {
+  display: block;
+}
+
+.pm-acc-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-acc-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+  max-width: 72ch;
+}
+
+.pm-acc-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--control-ui-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.pm-acc-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-acc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+
+.pm-acc-meta--error {
+  color: var(--danger);
+}
+
+.pm-acc-meta--warn {
+  color: var(--warn);
+}
+
+.pm-acc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-acc-item + .pm-acc-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-acc-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-acc-field {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.pm-acc-field > label,
+.pm-acc-field > span.pm-acc-label {
+  font-size: var(--control-ui-text-sm);
+  color: var(--muted);
+}
+
+.pm-acc-field input[type="text"],
+.pm-acc-field textarea,
+.pm-acc-input {
+  width: 100%;
+  min-width: 0;
+}
+
+.pm-acc-input--short {
+  width: 7rem;
+}
+
+.pm-acc-confirm {
+  display: inline-flex;
+  max-width: 100%;
+}
+
+.pm-acc-confirm__box {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.pm-acc-confirm__text {
+  font-size: var(--control-ui-text-sm);
+  max-width: 28rem;
+  text-align: right;
+}
+
+.pm-acc-key {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-elevated, transparent);
+}
+
+.pm-acc-matrix {
+  display: grid;
+  gap: 2px var(--space-4);
+  grid-template-columns: repeat(auto-fill, minmax(15rem, 1fr));
+}
+
+.pm-acc-check {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-acc-tools {
+  display: grid;
+  gap: 2px var(--space-4);
+  grid-template-columns: repeat(auto-fill, minmax(14rem, 1fr));
+  max-height: 14rem;
+  overflow: auto;
+  padding: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+
+.pm-acc-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border-radius: 999px;
+  font-size: var(--control-ui-text-xs, 0.75rem);
+  line-height: 1.6;
+  border: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.pm-acc-preview {
+  width: 100%;
+  height: min(60vh, 34rem);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: #fff;
+}
+
+.pm-acc-pre {
+  margin: 0;
+  max-height: min(60vh, 34rem);
+  overflow: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--control-ui-text-sm);
+}
+
+@media (max-width: 900px) {
+  .pm-acc-confirm__text {
+    text-align: left;
+  }
+
+  .pm-acc-confirm__box {
+    justify-content: flex-start;
+  }
+}

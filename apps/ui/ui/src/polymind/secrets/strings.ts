@@ -1,0 +1,77 @@
+// POLYMIND: Secrets strings (EN + TR).
+import { makeTranslator, type Entry } from "../common/translate.ts";
+
+const S = {
+  title: ["Secrets", "Gizli bilgiler"],
+  subtitle: [
+    "API keys kept in this computer's secure keychain. Only names and status are shown here, never the values.",
+    "Bu bilgisayarın güvenli anahtar zincirinde tutulan API anahtarları. Burada yalnızca adlar ve durum görünür, değerler asla.",
+  ],
+  unavailable: ["Secrets are not available on this gateway.", "Gizli bilgiler bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading…", "Yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  cancel: ["Cancel", "Vazgeç"],
+  loadFailed: ["Could not load the secrets: {e}", "Gizli bilgiler yüklenemedi: {e}"],
+  actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  addSecret: ["Add a secret", "Gizli bilgi ekle"],
+  storeNote: [
+    "A key is sent once to the keychain and never comes back to this screen. To change it, replace it.",
+    "Anahtar anahtar zincirine bir kez gönderilir ve bu ekrana asla geri gelmez. Değiştirmek için üzerine yazın.",
+  ],
+  // sections
+  storedTitle: ["Stored keys", "Kayıtlı anahtarlar"],
+  storedDesc: ["Providers that have at least one key.", "En az bir anahtarı olan sağlayıcılar."],
+  storedEmpty: ["No key is stored yet. Add one to use a provider's models.", "Henüz kayıtlı anahtar yok. Bir sağlayıcının modellerini kullanmak için ekleyin."],
+  missingTitle: ["Not set", "Ayarlanmamış"],
+  missingDesc: ["Providers that accept an API key and do not have one yet.", "API anahtarı kabul eden ve henüz anahtarı olmayan sağlayıcılar."],
+  // row
+  statusSet: ["Set", "Ayarlı"],
+  statusNotSet: ["Not set", "Ayarlı değil"],
+  keyOk: ["Working", "Çalışıyor"],
+  keyDisabled: ["Disabled", "Devre dışı"],
+  keyCooldown: ["Cooling down", "Dinleniyor"],
+  keyError: ["Last use failed", "Son kullanım başarısız"],
+  fromEnv: ["From the {name} environment variable", "{name} ortam değişkeninden"],
+  fromEnvUnnamed: ["From an environment variable", "Bir ortam değişkeninden"],
+  updated: ["Updated {t}", "Güncellendi: {t}"],
+  updatedUnknown: ["Added earlier, date unknown", "Daha önce eklendi, tarih bilinmiyor"],
+  providerOff: ["Provider is off", "Sağlayıcı kapalı"],
+  custom: ["Custom", "Özel"],
+  getKey: ["Get a key", "Anahtar al"],
+  // actions
+  test: ["Test", "Dene"],
+  testing: ["Testing…", "Deneniyor…"],
+  testOk: ["Works ({ms} ms)", "Çalışıyor ({ms} ms)"],
+  testFail: ["Did not work: {e}", "Çalışmadı: {e}"],
+  testFailNoText: ["Did not work.", "Çalışmadı."],
+  add: ["Add key", "Anahtar ekle"],
+  replace: ["Replace", "Değiştir"],
+  remove: ["Delete", "Sil"],
+  // dialog
+  dlgAddTitle: ["Add a key", "Anahtar ekle"],
+  dlgReplaceTitle: ["Replace key", "Anahtarı değiştir"],
+  dlgProvider: ["Provider", "Sağlayıcı"],
+  dlgLabel: ["Name of the key", "Anahtarın adı"],
+  dlgLabelHint: ["Optional. Use it to tell several keys of one provider apart.", "İsteğe bağlı. Aynı sağlayıcının birden çok anahtarını ayırt etmek için."],
+  dlgValue: ["API key", "API anahtarı"],
+  dlgValuePh: ["Paste the key here", "Anahtarı buraya yapıştırın"],
+  dlgShow: ["Show or hide the key", "Anahtarı göster veya gizle"],
+  dlgSave: ["Save to keychain", "Anahtar zincirine kaydet"],
+  dlgSaving: ["Saving…", "Kaydediliyor…"],
+  dlgReplaceNote: ["The old value is overwritten and cannot be shown again.", "Eski değerin üzerine yazılır ve bir daha gösterilemez."],
+  dlgPickProvider: ["Choose a provider", "Bir sağlayıcı seçin"],
+  saved: ["Saved. The key is in the keychain.", "Kaydedildi. Anahtar, anahtar zincirinde."],
+  // delete
+  delTitle: ["Delete this key?", "Bu anahtar silinsin mi?"],
+  delText: [
+    "\"{label}\" of {provider} will be removed from the keychain. Chats that use this provider will stop working until you add a key again.",
+    "{provider} sağlayıcısının \"{label}\" anahtarı anahtar zincirinden silinecek. Yeni bir anahtar ekleyene kadar bu sağlayıcıyı kullanan sohbetler çalışmaz."
+  ],
+  delConfirm: ["Delete key", "Anahtarı sil"],
+  deleted: ["The key was deleted.", "Anahtar silindi."],
+} as const satisfies Record<string, Entry>;
+
+export type SecKey = keyof typeof S;
+export const tsec = makeTranslator<SecKey>(S);

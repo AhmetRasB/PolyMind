@@ -1,0 +1,132 @@
+// POLYMIND: building blocks shared by the Access / Roles / Apps / Labs / Infrastructure / Exports / Background runs pages.
+import type { JSX } from "@solidjs/web";
+import { createSignal, Show } from "solid-js";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import {
+  RetryAction,
+  SettingsLoadingSkeleton,
+  SettingsPageHeader,
+  SettingsUnavailable,
+} from "../../components/solid/settings-ui.tsx";
+import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
+import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { advertised, bindApp, type Notice } from "./rpc.ts";
+import { ta } from "./strings.ts";
+import "./access.css";
+
+/** Header + workspace + the "this part is not on this gateway" state shared by every page of the family. */
+export function PageShell(props: {
+  /** Route name of the regular catalogs: `tabs.<name>` / `subtitles.<name>`. */
+  name: string;
+  /** The read method whose presence says the server has this feature. */
+  method: string;
+  intro?: string;
+  /** A top-level page (not under Settings): its header already shows the page name, no subtitle under it. */
+  top?: boolean;
+  actions?: JSX.Element;
+  notice?: Notice | null;
+  onClearNotice?: () => void;
+  error?: string | null;
+  onRetry?: () => void;
+  loading?: boolean;
+  ready?: boolean;
+  children?: JSX.Element;
+}) {
+  registerEnglishCatalog(registerRouteSubtitlesEnglish);
+  const app = useApplication();
+  bindApp(app);
+  return (
+    <div class="pm-acc-page">
+      <SettingsPageHeader title={t(`tabs.${props.name}`)} subtitle={props.top ? undefined : t(`subtitles.${props.name}`)} actions={props.actions} />
+      <SettingsWorkspace>
+        <Show when={advertised(props.method)} fallback={<SettingsUnavailable message={ta("unavailable")} />}>
+          <div class="pm-acc-stack">
+            <Show when={props.intro}>
+              <p class="pm-acc-hint">{props.intro}</p>
+            </Show>
+            <Show when={props.notice}>
+              {(n) => (
+                <InlineAlert tone={n().tone} onDismiss={props.onClearNotice} dismissLabel={ta("close")}>
+                  {n().text}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show when={props.error}>
+              {(e) => (
+                <InlineAlert tone="danger" action={props.onRetry ? <RetryAction onRetry={props.onRetry} label={ta("retry")} /> : undefined}>
+                  {e()}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show when={props.ready} fallback={<Show when={!props.error}><SettingsLoadingSkeleton rows={4} /></Show>}>
+              {props.children}
+            </Show>
+          </div>
+        </Show>
+      </SettingsWorkspace>
+    </div>
+  );
+}
+
+/** A button that asks "are you sure?" in place before it does anything. */
+export function ConfirmButton(props: {
+  label: string;
+  message: string;
+  confirmLabel?: string;
+  onConfirm: () => void | Promise<void>;
+  class?: string;
+  danger?: boolean;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  return (
+    <span class="pm-acc-confirm">
+      <Show
+        when={open()}
+        fallback={
+          <button type="button" class={props.class ?? "btn btn--sm btn--ghost"} disabled={props.disabled} onClick={() => setOpen(true)}>
+            {props.label}
+          </button>
+        }
+      >
+        <span class="pm-acc-confirm__box" role="group" aria-label={props.message}>
+          <span class="pm-acc-confirm__text">{props.message}</span>
+          <button
+            type="button"
+            class={props.danger ? "btn btn--sm danger" : "btn btn--sm primary"}
+            disabled={busy()}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                await props.onConfirm();
+              } finally {
+                setBusy(false);
+                setOpen(false);
+              }
+            }}
+          >
+            {props.confirmLabel ?? ta("confirm")}
+          </button>
+          <button type="button" class="btn btn--sm btn--ghost" disabled={busy()} onClick={() => setOpen(false)}>
+            {ta("cancel")}
+          </button>
+        </span>
+      </Show>
+    </span>
+  );
+}
+
+/** `Date` as a short local time. */
+export function when(ms: number | null | undefined): string {
+  if (!ms) {
+    return "";
+  }
+  try {
+    return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+  } catch {
+    return "";
+  }
+}

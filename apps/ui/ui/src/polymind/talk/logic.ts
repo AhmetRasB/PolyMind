@@ -1,0 +1,259 @@
+// POLYMIND: pure helpers of the Talk page (no DOM, no network), unit tested in logic.test.ts.
+
+export type TalkPhase = "idle" | "listening" | "transcribing" | "thinking" | "speaking" | "error";
+
+export type TalkMode = "continuous" | "push";
+
+export const LANGUAGES: readonly { code: string; en: string; tr: string }[] = [
+  { code: "auto", en: "Detect automatically", tr: "Otomatik algıla" },
+  { code: "en", en: "English", tr: "İngilizce" },
+  { code: "tr", en: "Turkish", tr: "Türkçe" },
+  { code: "de", en: "German", tr: "Almanca" },
+  { code: "fr", en: "French", tr: "Fransızca" },
+  { code: "es", en: "Spanish", tr: "İspanyolca" },
+  { code: "it", en: "Italian", tr: "İtalyanca" },
+  { code: "pt", en: "Portuguese", tr: "Portekizce" },
+  { code: "nl", en: "Dutch", tr: "Felemenkçe" },
+  { code: "pl", en: "Polish", tr: "Lehçe" },
+  { code: "ru", en: "Russian", tr: "Rusça" },
+  { code: "uk", en: "Ukrainian", tr: "Ukraynaca" },
+  { code: "ar", en: "Arabic", tr: "Arapça" },
+  { code: "hi", en: "Hindi", tr: "Hintçe" },
+  { code: "ja", en: "Japanese", tr: "Japonca" },
+  { code: "ko", en: "Korean", tr: "Korece" },
+  { code: "zh", en: "Chinese", tr: "Çince" },
+];
+
+/** BCP 47 tag for the browser's speech synthesis from a two letter code (auto = the page language). */
+export function speechLang(code: string, pageLocale: string): string {
+  const base = code === "auto" ? pageLocale.split("-")[0] || "en" : code;
+  const full: Record<string, string> = { en: "en-US", tr: "tr-TR", de: "de-DE", fr: "fr-FR", es: "es-ES", it: "it-IT", pt: "pt-BR", nl: "nl-NL", pl: "pl-PL", ru: "ru-RU", uk: "uk-UA", ar: "ar-SA", hi: "hi-IN", ja: "ja-JP", ko: "ko-KR", zh: "zh-CN" };
+  return full[base] ?? base;
+}
+
+/** What is said out loud: no code blocks, no markdown marks, no link targets. Mirrors the server's cleaning. */
+export function cleanForSpeech(text: string): string {
+  const out: string[] = [];
+  let fenced = false;
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trimStart();
+    if (line.startsWith("```") || line.startsWith("~~~")) {
+      fenced = !fenced;
+      continue;
+    }
+    if (fenced) {
+      continue;
+    }
+    const cleaned = line
+      .replace(/^[#>]+\s*/, "")
+      .replace(/^[-*+]\s+/, "")
+      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/[*`_~]/g, "")
+      .trim();
+    if (cleaned) {
+      out.push(cleaned);
+    }
+  }
+  return out.join(" ");
+}
+
+/** Sentence-aligned pieces of at most `max` characters, so the first words are heard quickly. */
+export function splitForSpeech(text: string, max = 360): string[] {
+  const clean = cleanForSpeech(text);
+  if (!clean) {
+    return [];
+  }
+  const sentences = clean.match(/[^.!?…。！？]+[.!?…。！？]*\s*/g) ?? [clean];
+  const pieces: string[] = [];
+  let cur = "";
+  const push = () => {
+    if (cur.trim()) {
+      pieces.push(cur.trim());
+    }
+    cur = "";
+  };
+  for (const sentence of sentences) {
+    if (sentence.length > max) {
+      push();
+      for (let i = 0; i < sentence.length; i += max) {
+        pieces.push(sentence.slice(i, i + max).trim());
+      }
+      continue;
+    }
+    if ((cur + sentence).length > max) {
+      push();
+    }
+    cur += sentence;
+  }
+  push();
+  return pieces.filter(Boolean);
+}
+
+export type VadState = { heardSpeech: boolean; quietMs: number; totalMs: number };
+export type VadConfig = { threshold: number; silenceMs: number; maxMs: number; idleTimeoutMs: number };
+export type VadEvent = "none" | "speech" | "endOfTurn" | "maxLength" | "noSpeech";
+
+export const VAD_DEFAULTS: VadConfig = { threshold: 0.02, silenceMs: 1000, maxMs: 90_000, idleTimeoutMs: 45_000 };
+
+export function initialVad(): VadState {
+  return { heardSpeech: false, quietMs: 0, totalMs: 0 };
+}
+
+/** One step of the end-of-turn detector: feed the loudness (rms, 0..1) of the last `dtMs` milliseconds. */
+export function stepVad(state: VadState, rms: number, dtMs: number, cfg: VadConfig): { state: VadState; event: VadEvent } {
+  const totalMs = state.totalMs + dtMs;
+  if (rms >= cfg.threshold) {
+    const first = !state.heardSpeech;
+    return { state: { heardSpeech: true, quietMs: 0, totalMs }, event: first ? "speech" : "none" };
+  }
+  const quietMs = state.quietMs + dtMs;
+  const next = { heardSpeech: state.heardSpeech, quietMs, totalMs };
+  if (totalMs >= cfg.maxMs) {
+    return { state: next, event: "maxLength" };
+  }
+  if (state.heardSpeech && quietMs >= cfg.silenceMs) {
+    return { state: next, event: "endOfTurn" };
+  }
+  if (!state.heardSpeech && totalMs >= cfg.idleTimeoutMs) {
+    return { state: next, event: "noSpeech" };
+  }
+  return { state: next, event: "none" };
+}
+
+export function rmsOf(samples: ArrayLike<number>): number {
+  if (samples.length === 0) {
+    return 0;
+  }
+  let sum = 0;
+  for (let i = 0; i < samples.length; i += 1) {
+    sum += samples[i]! * samples[i]!;
+  }
+  return Math.sqrt(sum / samples.length);
+}
+
+/** The first recording format the browser can produce (Chrome and Firefox: webm/ogg, Safari: mp4). */
+export function pickRecorderMime(isSupported: (mime: string) => boolean): string | undefined {
+  return ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus", "audio/mp4"].find((m) => isSupported(m));
+}
+
+/** Can the user interrupt in this phase? */
+export function canInterrupt(phase: TalkPhase): boolean {
+  return phase === "transcribing" || phase === "thinking" || phase === "speaking";
+}
+
+export function isBusy(phase: TalkPhase): boolean {
+  return phase !== "idle" && phase !== "error";
+}
+
+/** After an answer: listen again (continuous mode) or go back to idle (push to talk). */
+export function phaseAfterTurn(mode: TalkMode, stopped: boolean): TalkPhase {
+  return !stopped && mode === "continuous" ? "listening" : "idle";
+}
+
+export type Turn = { id: string; role: "user" | "assistant"; text: string; pending?: boolean };
+
+/** Text of a gateway chat message (string content, content parts or a `text` field). */
+export function messageText(message: unknown): string {
+  if (!message || typeof message !== "object") {
+    return "";
+  }
+  const m = message as { text?: unknown; content?: unknown };
+  if (typeof m.text === "string") {
+    return m.text;
+  }
+  if (typeof m.content === "string") {
+    return m.content;
+  }
+  if (Array.isArray(m.content)) {
+    return m.content
+      .map((part) => (part && typeof part === "object" && typeof (part as { text?: unknown }).text === "string" ? (part as { text: string }).text : ""))
+      .join("");
+  }
+  return "";
+}
+
+/** base64 of a Blob without the data: prefix. */
+export async function blobToBase64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + step));
+  }
+  return btoa(binary);
+}
+
+export function base64ToBlob(b64: string, mime: string): Blob {
+  const binary = atob(b64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
+// ------------------------------------------------------------------ language aware voices
+
+export type BrowserVoice = { name: string; lang: string; localService?: boolean; default?: boolean };
+
+/** Two letter language the page works in: the chosen one, else the page language. */
+export function effectiveLanguage(chosen: string, pageLocale: string): string {
+  const code = chosen === "auto" ? pageLocale : chosen;
+  return (code.split(/[-_]/)[0] ?? "en").toLowerCase();
+}
+
+/** 0 = basic, 1 = on this device, 2 = natural / neural / enhanced, 3 = premium. From the name the system gives the voice. */
+export function voiceQuality(v: BrowserVoice): number {
+  const n = v.name.toLowerCase();
+  if (/premium|siri|studio/.test(n)) {
+    return 3;
+  }
+  if (/enhanced|improved|natural|neural|online|yüksek/.test(n)) {
+    return 2;
+  }
+  return v.localService === false ? 1 : 0;
+}
+
+function sameLanguage(v: BrowserVoice, lang: string): boolean {
+  return v.lang.split(/[-_]/)[0]?.toLowerCase() === lang.toLowerCase();
+}
+
+/** The voice to speak with: the one the user chose if it still exists, else the best voice of the language
+ *  (premium / enhanced / natural first, the exact region such as tr-TR before others), else none. */
+export function pickBrowserVoice(voices: readonly BrowserVoice[], lang: string, preferredName = "", region = ""): BrowserVoice | undefined {
+  if (preferredName) {
+    const chosen = voices.find((v) => v.name === preferredName);
+    if (chosen) {
+      return chosen;
+    }
+  }
+  const pool = voices.filter((v) => sameLanguage(v, lang));
+  const exact = (v: BrowserVoice) => (region && v.lang.replace("_", "-").toLowerCase() === region.toLowerCase() ? 1 : 0);
+  return [...pool].sort((a, b) => voiceQuality(b) - voiceQuality(a) || exact(b) - exact(a) || Number(b.default ?? false) - Number(a.default ?? false) || a.name.localeCompare(b.name))[0];
+}
+
+/** Should the page offer the "download an enhanced voice" hint? */
+export function wantsBetterVoice(v: BrowserVoice | undefined): boolean {
+  return !v || voiceQuality(v) < 2;
+}
+
+export type ModelLang = { id: string; turkish?: boolean; turkishReason?: string | null; unfitForLanguage?: boolean };
+
+/** The "Recommended for Turkish" badge text and the one-line reason; only when the working language is Turkish. */
+export function turkishBadge(m: ModelLang, lang: string): { reason: string } | null {
+  if (lang !== "tr" || !m.turkishReason) {
+    return null;
+  }
+  return { reason: m.turkishReason };
+}
+
+/**
+ * Does automatic speech use the browser's own voice? True when no server voice exists or none fits the language, and
+ * for Turkish also when the best server voice is not Gemini (tier 0) but the system has a Turkish voice.
+ */
+export function autoUsesBrowserVoice(o: { modelCount: number; auto: string | null; autoTier: number | null | undefined; lang: string; hasLanguageVoice: boolean }): boolean {
+  if (o.modelCount === 0 || !o.auto) {
+    return true;
+  }
+  return o.lang === "tr" && (o.autoTier ?? 9) > 0 && o.hasLanguageVoice;
+}

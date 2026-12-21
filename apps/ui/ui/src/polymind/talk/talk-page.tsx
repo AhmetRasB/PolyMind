@@ -1,0 +1,559 @@
+// POLYMIND: Settings > Talk. A real voice conversation: speak, the transcription model writes it down, the chat
+// answers, the answer is read aloud by a speech model (or the browser's voice). Settings: models, language, voice,
+// speed. The wake word is shown as unsupported with the reason (no toggle).
+import { createEffect, createMemo, For, onCleanup, Show } from "solid-js";
+import { Icon } from "../../components/solid/icon.tsx";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { SettingsSelect } from "../../components/solid/settings-select.tsx";
+import {
+  RetryAction,
+  SettingsEmpty,
+  SettingsLoadingSkeleton,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsSection,
+  SettingsToggleRow,
+  SettingsUnavailable,
+} from "../../components/solid/settings-ui.tsx";
+import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { getLocale, registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { canInterrupt, isBusy, LANGUAGES, speechLang, turkishBadge, voiceQuality, wantsBetterVoice, type TalkMode, type TalkPhase } from "./logic.ts";
+import {
+  advertised,
+  bestBrowserVoice,
+  bindApp,
+  browserVoices,
+  clearTranscript,
+  holding,
+  interrupt,
+  level,
+  loadError,
+  loading,
+  loadState,
+  METHOD,
+  notice,
+  phase,
+  pushEnd,
+  pushStart,
+  saveSettings,
+  setNotice,
+  startConversation,
+  state,
+  stopConversation,
+  testing,
+  testVoice,
+  turns,
+  usesBrowserVoice,
+  workingLanguage,
+  type GuideStep,
+  type ModelGroup,
+  type ModelView,
+  type WhisperLocal,
+} from "./store.ts";
+import { tt, type TalkStringKey } from "./strings.ts";
+import "./talk.css";
+
+const PHASE_LABEL: Record<TalkPhase, TalkStringKey> = {
+  idle: "phaseIdle",
+  listening: "phaseListening",
+  transcribing: "phaseTranscribing",
+  thinking: "phaseThinking",
+  speaking: "phaseSpeaking",
+  error: "phaseError",
+};
+
+const SILENCE_CHOICES = [600, 800, 1000, 1500, 2000, 3000];
+
+function modelLabel(m: ModelView): string {
+  const lang = workingLanguage();
+  const tags = [m.local ? tt("local") : m.provider, m.free ? tt("free") : "", turkishBadge(m, lang) ? tt("recommendedTr") : "", m.unfitForLanguage ? tt("noLanguage") : ""].filter(Boolean).join(" · ");
+  return `${m.displayName} (${tags})`;
+}
+
+/** One line under a model picker: why the active model is recommended for Turkish (only when the language is Turkish). */
+function reasonFor(group: ModelGroup, chosen: string): string {
+  if (workingLanguage() !== "tr") {
+    return "";
+  }
+  const id = chosen || group.auto || "";
+  const m = group.models.find((x) => x.id === id);
+  const badge = m ? turkishBadge(m, "tr") : null;
+  if (badge) {
+    return `${tt("recommendedTr")}: ${trReason(badge.reason)}`;
+  }
+  return m?.unfitForLanguage ? tt("noLanguageDesc") : "";
+}
+
+const TR_REASONS: Record<string, string> = {
+  "whisper-large-v3 / turbo runs on this computer and knows Turkish well": "whisper-large-v3 / turbo bu bilgisayarda çalışır ve Türkçeyi iyi bilir",
+  "Free with a Google AI Studio key, very good Turkish": "Google AI Studio anahtarıyla ücretsiz, çok iyi Türkçe",
+  "Free tier, Whisper large v3 handles Turkish well": "Ücretsiz katman, Whisper large v3 Türkçeyi iyi çözer",
+  "Free with a Google AI Studio key, natural Turkish voices (language is detected from the text)": "Google AI Studio anahtarıyla ücretsiz, doğal Türkçe sesler (dil metinden anlaşılır)",
+};
+
+function trReason(en: string): string {
+  return getLocale() === "tr" ? (TR_REASONS[en] ?? en) : en;
+}
+
+export function TalkPage() {
+  registerEnglishCatalog(registerRouteSubtitlesEnglish);
+  const app = useApplication();
+  bindApp(app);
+  const connected = () => app.gateway.snapshot.phase === "connected";
+  // The microphone only runs while this page is open: leaving it ends the conversation.
+  onCleanup(() => stopConversation());
+  createEffect(
+    () => advertised(METHOD.state) && connected(),
+    (ok) => {
+      if (ok) {
+        void loadState(false);
+      }
+    },
+  );
+  return (
+    <div class="pm-talk-page">
+      <SettingsPageHeader title={t("tabs.talk")} subtitle={t("subtitles.talk")} />
+      <SettingsWorkspace>
+        <Show when={advertised(METHOD.state)} fallback={<SettingsUnavailable message={tt("unavailable")} />}>
+          <div class="pm-talk-stack">
+            <p class="pm-talk-hint">{tt("intro")}</p>
+            <Show when={notice()}>
+              {(n) => (
+                <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tt("close")}>
+                  {n().text}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show when={loadError()}>
+              {(e) => (
+                <InlineAlert tone="danger" action={<RetryAction onRetry={() => void loadState(true)} label={tt("retry")} />}>
+                  {e()}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show
+              when={state()}
+              fallback={
+                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={tt("loading")} />}>
+                  <SettingsLoadingSkeleton rows={4} />
+                </Show>
+              }
+            >
+              <Show when={state()?.available !== false} fallback={<SettingsUnavailable message={state()?.reason ?? tt("unavailable")} />}>
+                <ConversationSection />
+                <ModelsSection />
+                <LocalWhisperCard />
+                <VoiceSection />
+                <WakeSection />
+              </Show>
+            </Show>
+          </div>
+        </Show>
+      </SettingsWorkspace>
+    </div>
+  );
+}
+
+function ConversationSection() {
+  const mode = (): TalkMode => state()?.settings.mode ?? "continuous";
+  const noStt = () => (state()?.stt.models.length ?? 0) === 0;
+  const active = () => isBusy(phase());
+  const onSpace = (e: KeyboardEvent, down: boolean) => {
+    if (e.code !== "Space" || mode() !== "push" || (e.target instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(e.target.tagName) && e.target.dataset.talkOrb !== "true")) {
+      return;
+    }
+    e.preventDefault();
+    if (e.repeat) {
+      return;
+    }
+    if (down) {
+      pushStart();
+    } else {
+      pushEnd();
+    }
+  };
+  return (
+    <SettingsSection title={tt("convTitle")} description={tt("convDesc")}>
+      <div class="pm-talk-stage" style={{ "--pm-talk-level": String(level()) }}>
+        <Show
+          when={mode() === "push"}
+          fallback={
+            <button
+              type="button"
+              class="pm-talk-orb"
+              data-active={active() ? "true" : "false"}
+              data-talk-orb="true"
+              disabled={noStt()}
+              aria-pressed={active()}
+              aria-label={active() ? tt("stop") : tt("start")}
+              title={active() ? tt("stop") : tt("start")}
+              onClick={() => (active() ? stopConversation() : startConversation())}
+            >
+              <Icon name={active() ? "square" : "mic"} />
+            </button>
+          }
+        >
+          <button
+            type="button"
+            class="pm-talk-orb"
+            data-active={holding() ? "true" : "false"}
+            data-talk-orb="true"
+            disabled={noStt() || (active() && !holding())}
+            aria-label={holding() ? tt("holdActive") : tt("hold")}
+            title={tt("holdHint")}
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
+              pushStart();
+            }}
+            onPointerUp={() => pushEnd()}
+            onPointerCancel={() => pushEnd()}
+            onKeyDown={(e) => onSpace(e, true)}
+            onKeyUp={(e) => onSpace(e, false)}
+          >
+            <Icon name="mic" />
+          </button>
+        </Show>
+        <span class="pm-talk-phase" role="status" aria-live="polite">
+          <span class="pm-talk-dot" data-phase={phase()} />
+          {mode() === "push" && phase() === "idle" ? tt("hold") : tt(PHASE_LABEL[phase()])}
+        </span>
+        <Show when={phase() === "listening"}>
+          <div class="pm-talk-meter" role="meter" aria-label={tt("micLevel")} aria-valuemin={0} aria-valuemax={1} aria-valuenow={Math.round(level() * 100) / 100}>
+            <span />
+          </div>
+        </Show>
+        <div class="pm-talk-controls">
+          <button type="button" class="btn btn--sm" disabled={!canInterrupt(phase())} onClick={() => interrupt()}>
+            <Icon name="x" /> {tt("interrupt")}
+          </button>
+          <Show when={turns().length > 0}>
+            <button type="button" class="btn btn--sm" onClick={() => clearTranscript()}>
+              {tt("clear")}
+            </button>
+          </Show>
+          <Show when={active() && mode() === "push"}>
+            <button type="button" class="btn btn--sm" onClick={() => stopConversation()}>
+              {tt("stop")}
+            </button>
+          </Show>
+        </div>
+        <Show when={mode() === "push" && phase() === "idle"}>
+          <p class="pm-talk-hint">{tt("holdHint")}</p>
+        </Show>
+        <Show when={noStt()}>
+          <p class="pm-talk-hint">{tt("noStt")}</p>
+        </Show>
+      </div>
+      <div class="pm-talk-log" aria-label={tt("transcript")} role="log" aria-live="polite">
+        <Show when={turns().length > 0} fallback={<SettingsEmpty message={tt("transcriptEmpty")} />}>
+          <For each={turns()} keyed={(turn) => turn.id}>
+            {(turn) => (
+              <div class="pm-talk-turn" data-role={turn().role} data-pending={turn().pending ? "true" : "false"}>
+                <span class="pm-talk-who">{turn().role === "user" ? tt("you") : tt("assistant")}</span>
+                <p class="pm-talk-text">{turn().text}</p>
+              </div>
+            )}
+          </For>
+        </Show>
+      </div>
+    </SettingsSection>
+  );
+}
+
+function LockedHint(props: { providers: { label: string; turkishRecommended?: boolean }[] }) {
+  const app = useApplication();
+  const turkish = () => {
+    const hits = workingLanguage() === "tr" ? props.providers.filter((p) => p.turkishRecommended) : [];
+    return hits.find((p) => /gemini/i.test(p.label)) ?? hits[0];
+  };
+  return (
+    <Show when={props.providers.length > 0}>
+      <SettingsRow
+        title={tt("lockedHint", { providers: props.providers.map((p) => p.label).join(", ") })}
+        description={turkish() ? tt("lockedTurkish", { provider: turkish()!.label }) : undefined}
+        control={
+          <button type="button" class="btn btn--sm" onClick={() => app.navigate("accounts")}>
+            {tt("openAccounts")}
+          </button>
+        }
+      />
+    </Show>
+  );
+}
+
+/** Automatic Turkish speech that ends up on the system voice says so. */
+function browserNote(): string {
+  const st = state();
+  if (!st || st.settings.ttsModel !== "" || workingLanguage() !== "tr" || !usesBrowserVoice() || st.tts.models.length === 0) {
+    return "";
+  }
+  return tt("autoBrowserTr");
+}
+
+function copyText(text: string) {
+  void navigator.clipboard?.writeText(text).then(() => setNotice({ tone: "success", text: tt("copied") })).catch(() => setNotice({ tone: "danger", text: tt("copyFailed") }));
+}
+
+function stepTitle(step: GuideStep): string {
+  return tt(step.id === "install" ? "stepTitleInstall" : step.id === "download" ? "stepTitleDownload" : "stepTitleStart");
+}
+
+function stepNote(step: GuideStep, w: WhisperLocal): string {
+  if (step.id === "download") {
+    return tt("stepDownload", { mb: w.pick.model.sizeMb });
+  }
+  if (step.id === "start") {
+    return tt("stepStart");
+  }
+  return tt(w.os === "macos" ? "stepInstallMac" : w.os === "windows" ? "stepInstallWin" : "stepInstallLinux");
+}
+
+function whisperReason(w: WhisperLocal): string {
+  const id = w.pick.model.id;
+  const gb = Math.round(w.ramMb / 1024);
+  return tt(id.startsWith("large") ? "whisperReasonLarge" : id.startsWith("medium") ? "whisperReasonMedium" : "whisperReasonSmall", { gb });
+}
+
+function whisperNote(w: WhisperLocal): string {
+  const id = w.pick.model.id;
+  return tt(id.startsWith("large") ? "whisperNoteLarge" : id.startsWith("medium") ? "whisperNoteMedium" : "whisperNoteSmall");
+}
+
+function GuideList(props: { steps: GuideStep[]; whisper: WhisperLocal }) {
+  return (
+    <ol class="pm-talk-guide">
+      <For each={props.steps}>
+        {(step) => (
+          <li>
+            <strong>{stepTitle(step)}</strong>
+            <span class="pm-talk-hint">{stepNote(step, props.whisper)}</span>
+            <Show when={step.command}>
+              <span class="pm-talk-cmd">
+                <code>{step.command}</code>
+                <button type="button" class="btn btn--sm" onClick={() => copyText(step.command!)}>
+                  {tt("copy")}
+                </button>
+              </span>
+            </Show>
+          </li>
+        )}
+      </For>
+    </ol>
+  );
+}
+
+/** Local speech recognition that really knows Turkish: a guided, copy-and-run install (nothing is run for the user). */
+function LocalWhisperCard() {
+  const w = () => state()?.local?.whisper;
+  return (
+    <Show when={w()}>
+      {(whisper) => (
+        <SettingsSection
+          title={tt("whisperTitle")}
+          description={whisper().running ? tt("whisperRunning", { url: whisper().url }) : tt("whisperDesc")}
+          actions={
+            <button type="button" class="btn btn--sm" disabled={loading()} onClick={() => void loadState(true)}>
+              {tt("checkAgain")}
+            </button>
+          }
+        >
+          <Show when={!whisper().running}>
+            <SettingsRow
+              title={tt("whisperPick", { model: whisper().pick.model.id, mb: whisper().pick.model.sizeMb })}
+              description={`${whisperReason(whisper())} ${whisperNote(whisper())}`}
+              control={<span class="pm-talk-hint">{tt("whisperNoRun")}</span>}
+            />
+            <div class="pm-talk-guide-wrap">
+              <GuideList steps={whisper().guide} whisper={whisper()} />
+              <p class="pm-talk-hint">{tt("whisperLicence")}</p>
+            </div>
+          </Show>
+        </SettingsSection>
+      )}
+    </Show>
+  );
+}
+
+function ModelsSection() {
+  const st = () => state()!;
+  const sttOptions = createMemo(() => {
+    const g = st().stt;
+    const auto = g.models.find((m) => m.id === g.auto);
+    return g.models.length === 0
+      ? [{ value: "", label: tt("noModels"), disabled: true }]
+      : [{ value: "", label: auto ? tt("automaticNow", { name: auto.displayName }) : tt("automatic") }, ...g.models.map((m) => ({ value: m.id, label: modelLabel(m) }))];
+  });
+  const ttsOptions = createMemo(() => {
+    const g = st().tts;
+    const auto = g.models.find((m) => m.id === g.auto);
+    const browserAuto = st().settings.ttsModel === "" && usesBrowserVoice();
+    return [
+      { value: "", label: browserAuto ? tt("automaticNow", { name: tt("browserVoice") }) : auto ? tt("automaticNow", { name: auto.displayName }) : tt("automatic") },
+      ...g.models.map((m) => ({ value: m.id, label: modelLabel(m) })),
+      { value: "browser", label: tt("browserVoice") },
+    ];
+  });
+  return (
+    <SettingsSection
+      title={tt("modelsTitle")}
+      description={tt("modelsDesc")}
+      actions={
+        <button type="button" class="btn btn--sm" disabled={loading()} onClick={() => void loadState(true)}>
+          {tt("refresh")}
+        </button>
+      }
+    >
+      <SettingsRow
+        title={tt("sttLabel")}
+        description={[tt("sttDesc"), reasonFor(st().stt, st().settings.sttModel)].filter(Boolean).join(" ")}
+        control={
+          <SettingsSelect
+            aria-label={tt("sttLabel")}
+            value={st().settings.sttModel}
+            options={sttOptions()}
+            onChange={(e) => void saveSettings({ sttModel: e.currentTarget.value })}
+          />
+        }
+      />
+      <LockedHint providers={st().stt.locked} />
+      <SettingsRow
+        title={tt("ttsLabel")}
+        description={[tt("ttsDesc"), reasonFor(st().tts, st().settings.ttsModel), browserNote()].filter(Boolean).join(" ")}
+        control={
+          <SettingsSelect
+            aria-label={tt("ttsLabel")}
+            value={st().settings.ttsModel}
+            options={ttsOptions()}
+            onChange={(e) => void saveSettings({ ttsModel: e.currentTarget.value, voice: "" })}
+          />
+        }
+      />
+      <LockedHint providers={st().tts.locked} />
+    </SettingsSection>
+  );
+}
+
+function VoiceSection() {
+  const st = () => state()!;
+  const usingBrowser = () => usesBrowserVoice();
+  const activeModel = () => st().tts.models.find((m) => m.id === (st().settings.ttsModel || st().tts.active));
+  const bestVoice = () => bestBrowserVoice();
+  const voiceOptions = createMemo(() => {
+    if (usingBrowser()) {
+      const lang = workingLanguage();
+      const best = bestBrowserVoice(lang);
+      const first = { value: "", label: best ? tt("voiceBest", { name: best.name }) : tt("voiceDefault") };
+      const all = browserVoices();
+      const matching = all.filter((v) => v.lang.toLowerCase().startsWith(lang));
+      return [first, ...(matching.length > 0 ? matching : all).sort((a, b) => voiceQuality(b) - voiceQuality(a) || a.name.localeCompare(b.name)).map((v) => ({ value: v.name, label: `${v.name} (${v.lang})` }))];
+    }
+    const first = { value: "", label: tt("voiceDefault") };
+    const model = st().tts.models.find((m) => m.id === st().tts.active);
+    return [first, ...(model?.voices ?? []).map((v) => ({ value: v, label: v }))];
+  });
+  const languageOptions = () => LANGUAGES.map((l) => ({ value: l.code, label: getLocale() === "tr" ? l.tr : l.en }));
+  return (
+    <SettingsSection title={tt("voiceTitle")}>
+      <SettingsRow
+        title={tt("modeLabel")}
+        description={tt("modeDesc")}
+        control={
+          <SettingsSelect
+            aria-label={tt("modeLabel")}
+            value={st().settings.mode}
+            options={[
+              { value: "continuous", label: tt("modeContinuous") },
+              { value: "push", label: tt("modePush") },
+            ]}
+            disabled={isBusy(phase())}
+            onChange={(e) => void saveSettings({ mode: e.currentTarget.value as TalkMode })}
+          />
+        }
+      />
+      <SettingsRow
+        title={tt("language")}
+        description={tt("languageDesc")}
+        control={
+          <SettingsSelect aria-label={tt("language")} value={st().settings.language} options={languageOptions()} onChange={(e) => void saveSettings({ language: e.currentTarget.value })} />
+        }
+      />
+      <SettingsToggleRow title={tt("autoSpeak")} description={tt("autoSpeakDesc")} checked={st().settings.autoSpeak} onChange={(v) => void saveSettings({ autoSpeak: v })} />
+      <SettingsRow
+        title={tt("voice")}
+        description={tt("voiceDesc")}
+        control={
+          <span class="pm-talk-range">
+            <SettingsSelect aria-label={tt("voice")} value={st().settings.voice} options={voiceOptions()} onChange={(e) => void saveSettings({ voice: e.currentTarget.value })} />
+            <button type="button" class="btn btn--sm" onClick={() => void testVoice()}>
+              <Icon name={testing() ? "square" : "volume2"} /> {tt("testVoice")}
+            </button>
+          </span>
+        }
+      />
+      <Show when={usingBrowser()}>
+        <SettingsRow
+          title={tt("voiceInUse")}
+          description={workingLanguage() === "tr" && wantsBetterVoice(bestVoice()) ? tt("betterVoiceHint") : undefined}
+          control={<span class="pm-talk-hint">{bestVoice() ? `${bestVoice()!.name} (${bestVoice()!.lang})` : tt("voiceNone")}</span>}
+        />
+      </Show>
+      <Show when={!usingBrowser() && activeModel()?.provider === "gemini"}>
+        <SettingsRow
+          title={tt("style")}
+          description={tt("styleDesc")}
+          control={
+            <input
+              type="text"
+              class="pm-talk-style"
+              maxlength={200}
+              aria-label={tt("style")}
+              placeholder={tt("stylePlaceholder")}
+              value={st().settings.speechStyle ?? ""}
+              onChange={(e) => void saveSettings({ speechStyle: e.currentTarget.value })}
+            />
+          }
+        />
+      </Show>
+      <SettingsRow
+        title={tt("speed")}
+        description={tt("speedDesc")}
+        control={
+          <span class="pm-talk-range">
+            <input
+              type="range"
+              min="0.5"
+              max="2"
+              step="0.05"
+              aria-label={tt("speed")}
+              value={String(st().settings.speed)}
+              onChange={(e) => void saveSettings({ speed: Number(e.currentTarget.value) })}
+            />
+            <span class="pm-talk-value">{st().settings.speed.toFixed(2)}x</span>
+          </span>
+        }
+      />
+      <SettingsRow
+        title={tt("silence")}
+        description={tt("silenceDesc")}
+        control={
+          <SettingsSelect
+            aria-label={tt("silence")}
+            value={String(st().settings.silenceMs)}
+            options={SILENCE_CHOICES.map((ms) => ({ value: String(ms), label: tt("seconds", { n: (ms / 1000).toString() }) }))}
+            onChange={(e) => void saveSettings({ silenceMs: Number(e.currentTarget.value) })}
+          />
+        }
+      />
+    </SettingsSection>
+  );
+}
+
+function WakeSection() {
+  return (
+    <SettingsSection title={tt("wakeTitle")}>
+      <SettingsRow title={tt("wakeLabel")} description={tt("wakeReason")} control={<span class="pm-talk-hint">{tt("wakeUnsupported")}</span>} />
+    </SettingsSection>
+  );
+}

@@ -1,0 +1,170 @@
+// POLYMIND: unit tests of the Talk page helpers.
+import { describe, expect, it } from "vitest";
+import {
+  autoUsesBrowserVoice,
+  canInterrupt,
+  effectiveLanguage,
+  pickBrowserVoice,
+  turkishBadge,
+  voiceQuality,
+  wantsBetterVoice,
+  cleanForSpeech,
+  initialVad,
+  messageText,
+  phaseAfterTurn,
+  pickRecorderMime,
+  rmsOf,
+  speechLang,
+  splitForSpeech,
+  stepVad,
+  VAD_DEFAULTS,
+} from "./logic.ts";
+
+describe("cleanForSpeech", () => {
+  it("drops code blocks and markdown marks", () => {
+    const text = "# Title\nSome **bold** and `code` with a [link](http://x.y).\n```rust\nfn main() {}\n```\n- item\nDone.";
+    expect(cleanForSpeech(text)).toBe("Title Some bold and code with a link. item Done.");
+  });
+  it("is empty for code only", () => {
+    expect(cleanForSpeech("```\nonly code\n```")).toBe("");
+  });
+});
+
+describe("splitForSpeech", () => {
+  it("keeps short text in one piece", () => {
+    expect(splitForSpeech("Hello there. How are you?")).toEqual(["Hello there. How are you?"]);
+  });
+  it("splits at sentence ends under the limit", () => {
+    const pieces = splitForSpeech("One two three. Four five six. Seven eight nine.", 20);
+    expect(pieces).toEqual(["One two three.", "Four five six.", "Seven eight nine."]);
+  });
+  it("cuts a sentence that is longer than the limit", () => {
+    const pieces = splitForSpeech("a".repeat(25), 10);
+    expect(pieces.map((p) => p.length)).toEqual([10, 10, 5]);
+  });
+  it("returns nothing for nothing", () => {
+    expect(splitForSpeech("   ")).toEqual([]);
+  });
+});
+
+describe("stepVad", () => {
+  const cfg = { ...VAD_DEFAULTS, silenceMs: 500, idleTimeoutMs: 2000, maxMs: 10_000 };
+  it("signals the first speech once and then the end of the turn after silence", () => {
+    let s = initialVad();
+    let r = stepVad(s, 0.1, 100, cfg);
+    expect(r.event).toBe("speech");
+    s = r.state;
+    r = stepVad(s, 0.1, 100, cfg);
+    expect(r.event).toBe("none");
+    s = r.state;
+    for (let i = 0; i < 4; i += 1) {
+      r = stepVad(s, 0.001, 100, cfg);
+      expect(r.event).toBe("none");
+      s = r.state;
+    }
+    r = stepVad(s, 0.001, 100, cfg);
+    expect(r.event).toBe("endOfTurn");
+  });
+  it("gives up when nobody speaks", () => {
+    let s = initialVad();
+    let last = "none";
+    for (let i = 0; i < 25; i += 1) {
+      const r = stepVad(s, 0, 100, cfg);
+      s = r.state;
+      last = r.event;
+      if (last !== "none") {
+        break;
+      }
+    }
+    expect(last).toBe("noSpeech");
+  });
+  it("stops very long turns", () => {
+    const r = stepVad({ heardSpeech: true, quietMs: 0, totalMs: 9950 }, 0, 100, cfg);
+    expect(r.event).toBe("maxLength");
+  });
+});
+
+describe("misc", () => {
+  it("rms", () => {
+    expect(rmsOf([])).toBe(0);
+    expect(rmsOf([1, -1, 1, -1])).toBe(1);
+  });
+  it("picks the first supported recorder type", () => {
+    expect(pickRecorderMime((m) => m === "audio/mp4")).toBe("audio/mp4");
+    expect(pickRecorderMime(() => false)).toBeUndefined();
+  });
+  it("interrupt is possible while the assistant works", () => {
+    expect(canInterrupt("speaking")).toBe(true);
+    expect(canInterrupt("thinking")).toBe(true);
+    expect(canInterrupt("listening")).toBe(false);
+    expect(canInterrupt("idle")).toBe(false);
+  });
+  it("listens again only in continuous mode", () => {
+    expect(phaseAfterTurn("continuous", false)).toBe("listening");
+    expect(phaseAfterTurn("continuous", true)).toBe("idle");
+    expect(phaseAfterTurn("push", false)).toBe("idle");
+  });
+  it("reads message text in its forms", () => {
+    expect(messageText({ text: "a" })).toBe("a");
+    expect(messageText({ content: "b" })).toBe("b");
+    expect(messageText({ content: [{ type: "text", text: "c" }, { type: "tool" }, { text: "d" }] })).toBe("cd");
+    expect(messageText(null)).toBe("");
+  });
+  it("maps language codes", () => {
+    expect(speechLang("tr", "en-US")).toBe("tr-TR");
+    expect(speechLang("auto", "tr")).toBe("tr-TR");
+    expect(speechLang("xx", "en")).toBe("xx");
+  });
+});
+
+describe("browser voices", () => {
+  const voices = [
+    { name: "Samantha", lang: "en-US" },
+    { name: "Yelda", lang: "tr-TR", localService: true },
+    { name: "Yelda (Enhanced)", lang: "tr-TR", localService: true },
+    { name: "Yelda (Premium)", lang: "tr-TR", localService: true },
+    { name: "Cem", lang: "tr_TR" },
+  ];
+  it("grades voices by their name", () => {
+    expect(voiceQuality(voices[3]!)).toBe(3);
+    expect(voiceQuality(voices[2]!)).toBe(2);
+    expect(voiceQuality(voices[1]!)).toBe(0);
+  });
+  it("picks the premium Turkish voice, never another language", () => {
+    expect(pickBrowserVoice(voices, "tr", "", "tr-TR")?.name).toBe("Yelda (Premium)");
+    expect(pickBrowserVoice(voices.slice(0, 2), "tr")?.name).toBe("Yelda");
+    expect(pickBrowserVoice(voices.slice(0, 1), "tr")).toBeUndefined();
+  });
+  it("keeps the voice the user chose", () => {
+    expect(pickBrowserVoice(voices, "tr", "Cem")?.name).toBe("Cem");
+    expect(pickBrowserVoice(voices, "tr", "Gone")?.name).toBe("Yelda (Premium)");
+  });
+  it("hints at a better voice only when the best is basic", () => {
+    expect(wantsBetterVoice(pickBrowserVoice(voices.slice(0, 2), "tr"))).toBe(true);
+    expect(wantsBetterVoice(pickBrowserVoice(voices, "tr"))).toBe(false);
+    expect(wantsBetterVoice(undefined)).toBe(true);
+  });
+});
+
+describe("language aware models", () => {
+  it("resolves the working language", () => {
+    expect(effectiveLanguage("auto", "tr")).toBe("tr");
+    expect(effectiveLanguage("auto", "en-US")).toBe("en");
+    expect(effectiveLanguage("de", "tr")).toBe("de");
+  });
+  it("shows the Turkish badge only for Turkish", () => {
+    const m = { id: "gemini/x", turkish: true, turkishReason: "Free with a key" };
+    expect(turkishBadge(m, "tr")?.reason).toBe("Free with a key");
+    expect(turkishBadge(m, "en")).toBeNull();
+    expect(turkishBadge({ id: "a" }, "tr")).toBeNull();
+  });
+  it("prefers the system Turkish voice over a server voice that is not Gemini", () => {
+    const base = { modelCount: 2, auto: "edge/neural", autoTier: 6, lang: "tr", hasLanguageVoice: true };
+    expect(autoUsesBrowserVoice(base)).toBe(true);
+    expect(autoUsesBrowserVoice({ ...base, auto: "gemini/gemini-3.8-flash-tts", autoTier: 0 })).toBe(false);
+    expect(autoUsesBrowserVoice({ ...base, hasLanguageVoice: false })).toBe(false);
+    expect(autoUsesBrowserVoice({ ...base, auto: null })).toBe(true);
+    expect(autoUsesBrowserVoice({ ...base, modelCount: 0 })).toBe(true);
+    expect(autoUsesBrowserVoice({ ...base, lang: "en" })).toBe(false);
+  });
+});

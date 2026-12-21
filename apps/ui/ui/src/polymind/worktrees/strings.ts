@@ -1,0 +1,105 @@
+// POLYMIND: Worktrees strings (EN + TR).
+import { makeTranslator, type Entry } from "../common/translate.ts";
+
+const S = {
+  title: ["Worktrees", "Çalışma ağaçları"],
+  subtitle: [
+    "Extra folders of the same git project, each on its own branch, so an agent can work without touching your main folder.",
+    "Aynı git projesinin, her biri kendi dalında ekstra klasörleri: bir ajan ana klasörünüze dokunmadan çalışabilir.",
+  ],
+  unavailable: ["Worktrees are not available on this gateway.", "Çalışma ağaçları bu ağ geçidinde kullanılamıyor."],
+  loading: ["Looking at your projects…", "Projeleriniz inceleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  cancel: ["Cancel", "Vazgeç"],
+  loadFailed: ["Could not load the worktrees: {e}", "Çalışma ağaçları yüklenemedi: {e}"],
+  actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
+  noGit: [
+    "git was not found on this computer. Install git to use worktrees.",
+    "Bu bilgisayarda git bulunamadı. Çalışma ağaçlarını kullanmak için git kurun.",
+  ],
+  noProjects: [
+    "No project yet. Add a project folder first (Projects), then its worktrees show up here.",
+    "Henüz proje yok. Önce bir proje klasörü ekleyin (Projeler); çalışma ağaçları burada görünür.",
+  ],
+  noGitProjects: [
+    "None of your projects is a git repository, so there is nothing to show. Run `git init` in a project folder to use worktrees.",
+    "Projelerinizin hiçbiri bir git deposu değil, gösterilecek bir şey yok. Çalışma ağaçlarını kullanmak için bir proje klasöründe `git init` çalıştırın.",
+  ],
+  newWorktree: ["New worktree", "Yeni çalışma ağacı"],
+  // not git
+  notGitTitle: ["Folders without git", "Git olmayan klasörler"],
+  notGitDesc: ["Worktrees need a git repository. These projects are not one.", "Çalışma ağaçları bir git deposu ister. Bu projeler depo değil."],
+  notGitBadge: ["Not a git repository", "Git deposu değil"],
+  unavailableBadge: ["Cannot be read", "Okunamıyor"],
+  // repo section
+  sharedNote: ["Same repository as {name}", "{name} ile aynı depo"],
+  prune: ["Clean up missing", "Eksikleri temizle"],
+  pruned: ["Removed {n} stale entries.", "{n} eski kayıt temizlendi."],
+  prunedNone: ["Nothing to clean up.", "Temizlenecek bir şey yok."],
+  // rows
+  main: ["Main folder", "Ana klasör"],
+  detached: ["detached", "ayrık"],
+  dirtyN: ["{n} changed files", "{n} değişen dosya"],
+  clean: ["No changes", "Değişiklik yok"],
+  locked: ["Locked", "Kilitli"],
+  missing: ["Folder is gone", "Klasör yok"],
+  sessionsN: ["{n} sessions", "{n} oturum"],
+  sessionOne: ["1 session", "1 oturum"],
+  running: ["running", "çalışıyor"],
+  newSession: ["New session here", "Burada yeni oturum"],
+  openSession: ["Open", "Aç"],
+  copyPath: ["Copy path", "Yolu kopyala"],
+  copied: ["Copied", "Kopyalandı"],
+  remove: ["Remove", "Kaldır"],
+  sessionFailed: ["Could not start a session: {e}", "Oturum başlatılamadı: {e}"],
+  // create dialog
+  dlgTitle: ["New worktree", "Yeni çalışma ağacı"],
+  dlgDesc: ["Creates a new folder next to your project, on its own branch.", "Projenizin yanında, kendi dalında yeni bir klasör oluşturur."],
+  dlgProject: ["Project", "Proje"],
+  dlgKindNew: ["New branch", "Yeni dal"],
+  dlgKindExisting: ["Existing branch", "Var olan dal"],
+  dlgBranchName: ["New branch name", "Yeni dalın adı"],
+  dlgBase: ["Start from", "Başlangıç noktası"],
+  dlgExisting: ["Branch to check out", "Çıkış yapılacak dal"],
+  dlgInUse: ["(already open in another folder)", "(başka bir klasörde zaten açık)"],
+  dlgFolder: ["Folder name", "Klasör adı"],
+  dlgWhere: ["Will be created at", "Oluşturulacak yer"],
+  dlgCreate: ["Create worktree", "Çalışma ağacını oluştur"],
+  dlgCreating: ["Creating…", "Oluşturuluyor…"],
+  dlgPick: ["Choose…", "Seçin…"],
+  dlgBranchesLoading: ["Reading branches…", "Dallar okunuyor…"],
+  created: ["Worktree created: {path}", "Çalışma ağacı oluşturuldu: {path}"],
+  // remove dialog
+  rmTitle: ["Remove this worktree?", "Bu çalışma ağacı kaldırılsın mı?"],
+  rmText: [
+    "The folder {path} will be deleted from disk. The branch {branch} and its commits stay in the repository.",
+    "{path} klasörü diskten silinecek. {branch} dalı ve işlenmiş değişiklikleri depoda kalır.",
+  ],
+  rmDirty: [
+    "It has {n} uncommitted changes. They will be lost for good.",
+    "{n} işlenmemiş değişikliği var. Kalıcı olarak kaybolacaklar.",
+  ],
+  rmSessions: [
+    "{n} sessions work in this folder. They stay in your list but can no longer read or change its files.",
+    "{n} oturum bu klasörde çalışıyor. Listenizde kalırlar ama artık dosyalarını okuyamaz veya değiştiremezler.",
+  ],
+  rmSessionOne: [
+    "1 session works in this folder. It stays in your list but can no longer read or change its files.",
+    "1 oturum bu klasörde çalışıyor. Listenizde kalır ama artık dosyalarını okuyamaz veya değiştiremez.",
+  ],
+  rmForce: ["Remove it anyway and discard the changes", "Yine de kaldır ve değişiklikleri at"],
+  rmDeleteBranch: ["Also delete the branch {branch} (only if it is fully merged)", "{branch} dalını da sil (yalnızca tamamen birleştirilmişse)"],
+  rmConfirm: ["Remove worktree", "Çalışma ağacını kaldır"],
+  rmRemoving: ["Removing…", "Kaldırılıyor…"],
+  removed: ["Worktree removed.", "Çalışma ağacı kaldırıldı."],
+  removedBranchKept: ["Worktree removed. The branch was kept: {e}", "Çalışma ağacı kaldırıldı. Dal korundu: {e}"],
+  needForce: [
+    "git refused: the folder has uncommitted changes. Tick the box below to remove it anyway.",
+    "git reddetti: klasörde işlenmemiş değişiklikler var. Yine de kaldırmak için aşağıdaki kutuyu işaretleyin.",
+  ],
+} as const satisfies Record<string, Entry>;
+
+export type WtKey = keyof typeof S;
+export const tw = makeTranslator<WtKey>(S);

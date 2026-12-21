@@ -1,0 +1,522 @@
+// POLYMIND: Worktrees. Real `git worktree` for the projects you added: list, create (new or existing branch), start a session
+// inside one, remove with confirmation. Folders that are not git repositories get a clear message instead.
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
+import { Icon } from "../../components/solid/icon.tsx";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import {
+  SettingsEmpty,
+  SettingsLoadingSkeleton,
+  SettingsPage,
+  SettingsSection,
+  SettingsStatus,
+} from "../../components/solid/settings-ui.tsx";
+import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { copyToClipboard } from "../../lib/clipboard.ts";
+import { formatRelativeTimestamp } from "../../lib/format.ts";
+import { CodingDialog } from "../coding/dialog.tsx";
+import { openChatSession } from "../common/open-session.ts";
+import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
+import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
+import "../common/hub.css";
+import { branchSlug, defaultStartBranch, selectableBranches, type BranchRow } from "./logic.ts";
+import { tw } from "./strings.ts";
+
+type Session = { key: string; title: string; updatedAt: number; running: boolean };
+type Worktree = {
+  id: string;
+  name: string;
+  repoRoot: string;
+  path: string;
+  branch: string;
+  detached: boolean;
+  head: string;
+  headSubject: string | null;
+  isMain: boolean;
+  missing: boolean;
+  locked: boolean;
+  lockReason: string | null;
+  prunable: boolean;
+  dirtyCount: number | null;
+  projectId: string | null;
+  projectName: string | null;
+  sessions: Session[];
+};
+type ProjectRow = { id: string; name: string; path: string; repoRoot?: string; status: "git" | "not_git" | "unavailable"; message?: string; worktreeCount?: number; sharedWith?: boolean };
+type Listing = { worktrees: Worktree[]; projects: ProjectRow[]; gitAvailable: boolean };
+type Branches = { branches: BranchRow[]; defaultBranch?: string; headBranch?: string; repositoryStatus: string };
+
+const METHOD = "worktrees.list";
+
+type CreateForm = { projectId: string; kind: "new" | "existing"; newBranch: string; base: string; existing: string; folder: string; folderTouched: boolean };
+
+export function WorktreesPage() {
+  const { app, gw, advertised } = useHubGateway();
+  const connected = () => app.gateway.snapshot.phase === "connected";
+  const L = createLoader(() => gw.call<Listing>(METHOD, {}));
+  createEffect(
+    () => advertised(METHOD) && connected(),
+    (ok) => {
+      if (ok) {
+        void L.load();
+      }
+    },
+  );
+  const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
+  const say = (tone: "success" | "danger" | "info", text: string) => {
+    setNotice({ tone, text });
+    if (tone !== "danger") {
+      setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
+    }
+  };
+  const [copied, setCopied] = createSignal<string | null>(null);
+  const [busy, setBusy] = createSignal<string | null>(null);
+
+  const gitProjects = createMemo(() => (L.data()?.projects ?? []).filter((p) => p.status === "git" && !p.sharedWith));
+  const otherProjects = createMemo(() => (L.data()?.projects ?? []).filter((p) => p.status !== "git"));
+  const byProject = (id: string) => (L.data()?.worktrees ?? []).filter((w) => w.projectId === id);
+
+  // -------------------------------------------------------------- session
+  async function startSession(w: Worktree) {
+    setBusy(w.id);
+    try {
+      const r = await gw.call<{ key: string; entry?: { agentId?: string } }>("sessions.create", {
+        cwd: w.path,
+        ...(w.projectId ? { projectId: w.projectId } : {}),
+        label: w.isMain ? `${w.projectName ?? w.name}` : `${w.projectName ?? ""} · ${w.branch}`.replace(/^ · /, ""),
+      });
+      openChatSession(app, r.key, { agentId: r.entry?.agentId });
+    } catch (e) {
+      say("danger", tw("sessionFailed", { e: errText(e) }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function copyPath(w: Worktree) {
+    if (await copyToClipboard(w.path)) {
+      setCopied(w.id);
+      setTimeout(() => setCopied((c) => (c === w.id ? null : c)), 1600);
+    }
+  }
+
+  async function prune(p: ProjectRow) {
+    setBusy(`prune:${p.id}`);
+    try {
+      const r = await gw.call<{ pruned: number }>("worktrees.prune", { projectId: p.id });
+      say("info", r.pruned > 0 ? tw("pruned", { n: r.pruned }) : tw("prunedNone"));
+      await L.load(true);
+    } catch (e) {
+      say("danger", tw("actionFailed", { e: errText(e) }));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  // --------------------------------------------------------------- create
+  const [form, setForm] = createSignal<CreateForm | null>(null);
+  const [branches, setBranches] = createSignal<Branches | null>(null);
+  const [branchesLoading, setBranchesLoading] = createSignal(false);
+  const [creating, setCreating] = createSignal(false);
+  const [formError, setFormError] = createSignal<string | null>(null);
+
+  async function loadBranches(projectId: string) {
+    setBranches(null);
+    if (!projectId) {
+      return;
+    }
+    setBranchesLoading(true);
+    try {
+      const b = await gw.call<Branches>("worktrees.branches", { projectId });
+      if (form()?.projectId === projectId) {
+        setBranches(b);
+        const f = form();
+        if (f) {
+          setForm({ ...f, base: defaultStartBranch(b), existing: "" });
+        }
+      }
+    } catch (e) {
+      setFormError(errText(e));
+    } finally {
+      setBranchesLoading(false);
+    }
+  }
+
+  function openCreate(projectId?: string) {
+    const id = projectId ?? gitProjects()[0]?.id ?? "";
+    setFormError(null);
+    setForm({ projectId: id, kind: "new", newBranch: "", base: "", existing: "", folder: "", folderTouched: false });
+    void loadBranches(id);
+  }
+
+  const folderFor = (f: CreateForm) => branchSlug(f.kind === "new" ? f.newBranch : f.existing);
+  const effectiveFolder = (f: CreateForm) => (f.folderTouched ? f.folder : folderFor(f));
+  const project = (id: string) => (L.data()?.projects ?? []).find((p) => p.id === id);
+  const previewPath = (f: CreateForm) => {
+    const p = project(f.projectId);
+    const root = p?.repoRoot ?? p?.path ?? "";
+    const cut = Math.max(root.lastIndexOf("/"), root.lastIndexOf("\\"));
+    const sep = root.includes("\\") ? "\\" : "/";
+    return root ? `${root.slice(0, cut)}${sep}${root.slice(cut + 1)}-worktrees${sep}${effectiveFolder(f) || "…"}` : "";
+  };
+  const canCreate = (f: CreateForm) => Boolean(f.projectId) && Boolean(effectiveFolder(f)) && (f.kind === "new" ? Boolean(f.newBranch.trim()) : Boolean(f.existing));
+
+  async function create() {
+    const f = form();
+    if (!f || creating() || !canCreate(f)) {
+      return;
+    }
+    setCreating(true);
+    setFormError(null);
+    try {
+      const r = await gw.call<{ path: string }>("worktrees.create", {
+        projectId: f.projectId,
+        name: effectiveFolder(f),
+        ...(f.kind === "new" ? { newBranch: f.newBranch.trim(), ...(f.base ? { baseRef: f.base } : {}) } : { branch: f.existing }),
+      });
+      setForm(null);
+      say("success", tw("created", { path: r.path }));
+      await L.load(true);
+    } catch (e) {
+      setFormError(errText(e));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  // --------------------------------------------------------------- remove
+  const [rm, setRm] = createSignal<{ w: Worktree; force: boolean; deleteBranch: boolean; needForce: boolean } | null>(null);
+  const [removing, setRemoving] = createSignal(false);
+  const [rmError, setRmError] = createSignal<string | null>(null);
+
+  async function confirmRemove() {
+    const d = rm();
+    if (!d || removing()) {
+      return;
+    }
+    setRemoving(true);
+    setRmError(null);
+    try {
+      const r = await gw.call<{ branchError?: string }>("worktrees.remove", {
+        projectId: d.w.projectId,
+        path: d.w.path,
+        force: d.force,
+        deleteBranch: d.deleteBranch,
+      });
+      setRm(null);
+      say(r.branchError ? "info" : "success", r.branchError ? tw("removedBranchKept", { e: r.branchError }) : tw("removed"));
+      await L.load(true);
+    } catch (e) {
+      const code = (e as { details?: { code?: string } })?.details?.code;
+      if (code === "DIRTY") {
+        setRm({ ...d, needForce: true });
+        setRmError(tw("needForce"));
+      } else {
+        setRmError(errText(e));
+      }
+    } finally {
+      setRemoving(false);
+    }
+  }
+
+  return (
+    <div class="pm-wt-page">
+      <HubPageHeader<SessionHubTab>
+        active="worktrees"
+        wide
+        tabs={sessionHubTabs("worktrees", (tab) => app.navigate(tab))}
+        title={tw("title")}
+        subtitle={tw("subtitle")}
+        actions={
+          <span class="pm-hub-actions">
+            <button class="btn btn--sm" type="button" disabled={L.loading()} onClick={() => void L.load()}>
+              <Icon name="repeat" /> {tw("refresh")}
+            </button>
+            <button class="btn btn--sm primary" type="button" disabled={gitProjects().length === 0} onClick={() => openCreate()}>
+              <Icon name="folder" /> {tw("newWorktree")}
+            </button>
+          </span>
+        }
+      />
+      <SettingsWorkspace id="sessions-hub-panel">
+        <SettingsPage wide>
+          <div class="pm-hub">
+            <Show when={advertised(METHOD)} fallback={<SettingsEmpty message={tw("unavailable")} />}>
+              <Show when={notice()}>
+                {(n) => (
+                  <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tw("close")}>
+                    {n().text}
+                  </InlineAlert>
+                )}
+              </Show>
+              <Show when={L.error()}>
+                {(e) => (
+                  <InlineAlert tone="danger" role="alert" action={<button class="btn btn--sm" type="button" onClick={() => void L.load()}>{tw("retry")}</button>}>
+                    {tw("loadFailed", { e: e() })}
+                  </InlineAlert>
+                )}
+              </Show>
+              <Show when={L.data()} fallback={<Show when={!L.error()}><SettingsLoadingSkeleton label={tw("loading")} rows={4} /></Show>}>
+                {(d) => (
+                  <>
+                    <Show when={!d().gitAvailable}>
+                      <InlineAlert tone="warning" role="alert">{tw("noGit")}</InlineAlert>
+                    </Show>
+                    <Show when={d().projects.length === 0}>
+                      <SettingsEmpty message={tw("noProjects")} />
+                    </Show>
+                    <Show when={d().projects.length > 0 && gitProjects().length === 0 && d().gitAvailable}>
+                      <SettingsEmpty message={tw("noGitProjects")} />
+                    </Show>
+
+                    <For each={gitProjects()}>
+                      {(p) => (
+                        <SettingsSection
+                          title={p.name}
+                          description={<span class="pm-hub-mono">{p.repoRoot ?? p.path}</span>}
+                          actions={
+                            <span class="pm-hub-actions">
+                              <Show when={byProject(p.id).some((w) => w.prunable)}>
+                                <button class="btn btn--sm" type="button" disabled={busy() !== null} onClick={() => void prune(p)}>
+                                  {tw("prune")}
+                                </button>
+                              </Show>
+                              <button class="btn btn--sm" type="button" onClick={() => openCreate(p.id)}>
+                                {tw("newWorktree")}
+                              </button>
+                            </span>
+                          }
+                        >
+                          <For each={byProject(p.id)}>
+                            {(w) => (
+                              <div class="pm-hub-item">
+                                <span class="pm-hub-item__main">
+                                  <span class="pm-hub-item__title">
+                                    <strong>{w.branch}</strong>
+                                  </span>
+                                  <span class="pm-hub-item__meta">
+                                    <span class="pm-hub-mono">{w.path}</span>
+                                  </span>
+                                  <span class="pm-hub-item__meta">
+                                    <Show when={w.head}>
+                                      <span class="pm-hub-mono">{w.head}</span>
+                                    </Show>
+                                    <Show when={w.headSubject}>
+                                      <span>{w.headSubject}</span>
+                                    </Show>
+                                    <Show when={w.dirtyCount != null}>
+                                      <span>{w.dirtyCount && w.dirtyCount > 0 ? tw("dirtyN", { n: w.dirtyCount }) : tw("clean")}</span>
+                                    </Show>
+                                    <Show when={w.sessions.length > 0}>
+                                      <span>{w.sessions.length === 1 ? tw("sessionOne") : tw("sessionsN", { n: w.sessions.length })}</span>
+                                    </Show>
+                                  </span>
+                                  <Show when={w.sessions.length > 0}>
+                                    <span class="pm-hub-item__meta">
+                                      <For each={w.sessions.slice(0, 3)}>
+                                        {(s) => (
+                                          <button class="btn btn--sm" type="button" onClick={() => openChatSession(app, s.key)} title={formatRelativeTimestamp(s.updatedAt)}>
+                                            {tw("openSession")}: {s.title}
+                                            {s.running ? ` (${tw("running")})` : ""}
+                                          </button>
+                                        )}
+                                      </For>
+                                    </span>
+                                  </Show>
+                                </span>
+                                <span class="pm-hub-item__side">
+                                  <Show when={w.isMain}>
+                                    <span class="pm-hub-badge pm-hub-badge--ok">{tw("main")}</span>
+                                  </Show>
+                                  <Show when={w.detached}>
+                                    <span class="pm-hub-badge">{tw("detached")}</span>
+                                  </Show>
+                                  <Show when={w.locked}>
+                                    <span class="pm-hub-badge pm-hub-badge--warn" title={w.lockReason ?? undefined}>{tw("locked")}</span>
+                                  </Show>
+                                  <Show when={w.missing}>
+                                    <span class="pm-hub-badge pm-hub-badge--danger">{tw("missing")}</span>
+                                  </Show>
+                                  <Show when={!w.missing}>
+                                    <button class="btn btn--sm" type="button" disabled={busy() === w.id} onClick={() => void startSession(w)}>
+                                      {tw("newSession")}
+                                    </button>
+                                  </Show>
+                                  <button class="btn btn--sm" type="button" onClick={() => void copyPath(w)}>
+                                    {copied() === w.id ? tw("copied") : tw("copyPath")}
+                                  </button>
+                                  <Show when={!w.isMain}>
+                                    <button class="btn btn--sm danger" type="button" onClick={() => { setRmError(null); setRm({ w, force: false, deleteBranch: false, needForce: false }); }}>
+                                      {tw("remove")}
+                                    </button>
+                                  </Show>
+                                </span>
+                              </div>
+                            )}
+                          </For>
+                        </SettingsSection>
+                      )}
+                    </For>
+
+                    <Show when={otherProjects().length > 0}>
+                      <SettingsSection title={tw("notGitTitle")} description={tw("notGitDesc")}>
+                        <For each={otherProjects()}>
+                          {(p) => (
+                            <div class="pm-hub-item">
+                              <span class="pm-hub-item__main">
+                                <span class="pm-hub-item__title">{p.name}</span>
+                                <span class="pm-hub-item__meta">
+                                  <span class="pm-hub-mono">{p.path}</span>
+                                </span>
+                                <Show when={p.message}>
+                                  <span class="pm-hub-item__meta">{p.message}</span>
+                                </Show>
+                              </span>
+                              <span class="pm-hub-item__side">
+                                <SettingsStatus kind={p.status === "not_git" ? "muted" : "warn"} label={p.status === "not_git" ? tw("notGitBadge") : tw("unavailableBadge")} />
+                              </span>
+                            </div>
+                          )}
+                        </For>
+                      </SettingsSection>
+                    </Show>
+                  </>
+                )}
+              </Show>
+            </Show>
+          </div>
+        </SettingsPage>
+      </SettingsWorkspace>
+
+      <Show when={form()}>
+        {(f) => (
+          <CodingDialog
+            title={tw("dlgTitle")}
+            description={tw("dlgDesc")}
+            width="560px"
+            onClose={() => setForm(null)}
+            footer={
+              <>
+                <button class="btn" type="button" onClick={() => setForm(null)}>{tw("cancel")}</button>
+                <button class="btn primary" type="button" disabled={creating() || !canCreate(f())} onClick={() => void create()}>
+                  {creating() ? tw("dlgCreating") : tw("dlgCreate")}
+                </button>
+              </>
+            }
+          >
+            <form class="pm-hub-form" onSubmit={(e) => { e.preventDefault(); void create(); }}>
+              <Show when={formError()}>
+                {(e) => <InlineAlert tone="danger" role="alert">{e()}</InlineAlert>}
+              </Show>
+              <label class="pm-hub-field">
+                <span>{tw("dlgProject")}</span>
+                <select
+                  class="settings-input"
+                  value={f().projectId}
+                  onChange={(e) => {
+                    const id = e.currentTarget.value;
+                    setForm({ ...f(), projectId: id });
+                    void loadBranches(id);
+                  }}
+                >
+                  <For each={gitProjects()}>{(p) => <option value={p.id} selected={p.id === f().projectId}>{p.name}</option>}</For>
+                </select>
+              </label>
+              <div class="pm-hub-actions" role="radiogroup">
+                <button class={["btn btn--sm", { primary: f().kind === "new" }]} type="button" role="radio" aria-checked={f().kind === "new" ? "true" : "false"} onClick={() => setForm({ ...f(), kind: "new" })}>
+                  {tw("dlgKindNew")}
+                </button>
+                <button class={["btn btn--sm", { primary: f().kind === "existing" }]} type="button" role="radio" aria-checked={f().kind === "existing" ? "true" : "false"} onClick={() => setForm({ ...f(), kind: "existing" })}>
+                  {tw("dlgKindExisting")}
+                </button>
+              </div>
+              <Show when={branchesLoading()}>
+                <p class="pm-hub-muted">{tw("dlgBranchesLoading")}</p>
+              </Show>
+              <Show when={f().kind === "new"}>
+                <div class="pm-hub-two">
+                  <label class="pm-hub-field">
+                    <span>{tw("dlgBranchName")}</span>
+                    <input class="settings-input" type="text" maxlength="100" autocomplete="off" spellcheck={false} value={f().newBranch} onInput={(e) => setForm({ ...f(), newBranch: e.currentTarget.value })} />
+                  </label>
+                  <label class="pm-hub-field">
+                    <span>{tw("dlgBase")}</span>
+                    <select class="settings-input" value={f().base} onChange={(e) => setForm({ ...f(), base: e.currentTarget.value })}>
+                      <option value="" selected={!f().base}>HEAD</option>
+                      <For each={branches()?.branches ?? []}>{(b) => <option value={b.name} selected={b.name === f().base}>{b.name}</option>}</For>
+                    </select>
+                  </label>
+                </div>
+              </Show>
+              <Show when={f().kind === "existing"}>
+                <label class="pm-hub-field">
+                  <span>{tw("dlgExisting")}</span>
+                  <select class="settings-input" value={f().existing} onChange={(e) => setForm({ ...f(), existing: e.currentTarget.value })}>
+                    <option value="" selected={!f().existing}>{tw("dlgPick")}</option>
+                    <For each={selectableBranches(branches()?.branches ?? [])}>
+                      {(b) => (
+                        <option value={b.name} disabled={Boolean(b.checkedOutAt)} selected={b.name === f().existing}>
+                          {b.name} {b.checkedOutAt ? tw("dlgInUse") : ""}
+                        </option>
+                      )}
+                    </For>
+                  </select>
+                </label>
+              </Show>
+              <label class="pm-hub-field">
+                <span>{tw("dlgFolder")}</span>
+                <input class="settings-input" type="text" maxlength="64" autocomplete="off" spellcheck={false} value={effectiveFolder(f())} onInput={(e) => setForm({ ...f(), folder: e.currentTarget.value, folderTouched: true })} />
+              </label>
+              <Show when={previewPath(f())}>
+                <p class="pm-hub-muted">{tw("dlgWhere")}: <span class="pm-hub-mono">{previewPath(f())}</span></p>
+              </Show>
+            </form>
+          </CodingDialog>
+        )}
+      </Show>
+
+      <Show when={rm()}>
+        {(d) => (
+          <CodingDialog
+            title={tw("rmTitle")}
+            width="520px"
+            onClose={() => setRm(null)}
+            footer={
+              <>
+                <button class="btn" type="button" onClick={() => setRm(null)}>{tw("cancel")}</button>
+                <button class="btn danger" type="button" disabled={removing() || (((d().w.dirtyCount ?? 0) > 0 || d().needForce) && !d().force)} onClick={() => void confirmRemove()}>
+                  {removing() ? tw("rmRemoving") : tw("rmConfirm")}
+                </button>
+              </>
+            }
+          >
+            <div class="pm-hub-form">
+              <Show when={rmError()}>
+                {(e) => <InlineAlert tone="warning" role="alert">{e()}</InlineAlert>}
+              </Show>
+              <p>{tw("rmText", { path: d().w.path, branch: d().w.branch })}</p>
+              <Show when={(d().w.dirtyCount ?? 0) > 0}>
+                <InlineAlert tone="warning">{tw("rmDirty", { n: d().w.dirtyCount ?? 0 })}</InlineAlert>
+              </Show>
+              <Show when={d().w.sessions.length > 0}>
+                <InlineAlert tone="info">{d().w.sessions.length === 1 ? tw("rmSessionOne") : tw("rmSessions", { n: d().w.sessions.length })}</InlineAlert>
+              </Show>
+              <Show when={(d().w.dirtyCount ?? 0) > 0 || d().needForce}>
+                <label class="pm-hub-actions">
+                  <input type="checkbox" checked={d().force} onChange={(e) => setRm({ ...d(), force: e.currentTarget.checked })} />
+                  <span>{tw("rmForce")}</span>
+                </label>
+              </Show>
+              <Show when={!d().w.detached}>
+                <label class="pm-hub-actions">
+                  <input type="checkbox" checked={d().deleteBranch} onChange={(e) => setRm({ ...d(), deleteBranch: e.currentTarget.checked })} />
+                  <span>{tw("rmDeleteBranch", { branch: d().w.branch })}</span>
+                </label>
+              </Show>
+            </div>
+          </CodingDialog>
+        )}
+      </Show>
+    </div>
+  );
+}

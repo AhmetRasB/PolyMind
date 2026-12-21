@@ -406,7 +406,7 @@ pub fn parse_models(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
     let arr = v.get("data").and_then(|d| d.as_array()).or_else(|| v.get("models").and_then(|d| d.as_array())).or_else(|| v.as_array());
     let Some(arr) = arr else { return vec![] };
     let mut out = Vec::new();
-    for e in arr {
+    'models: for e in arr {
         let Some(id) = e.get("id").and_then(|i| i.as_str()).or_else(|| e.get("name").and_then(|i| i.as_str())) else { continue };
         if looks_non_chat(id) {
             continue;
@@ -414,6 +414,21 @@ pub fn parse_models(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
         // Together style `type`
         if let Some(t) = e.get("type").and_then(|t| t.as_str()) {
             if !matches!(t, "chat" | "language" | "code" | "text" | "model") {
+                continue;
+            }
+        }
+        // Explicit type fields (LLM7 `model_type`, others `object`/`task`): anything not chat-like is skipped.
+        for key in ["model_type", "task"] {
+            if let Some(t) = e.get(key).and_then(|t| t.as_str()) {
+                let t = t.to_ascii_lowercase();
+                if matches!(t.as_str(), "embedding" | "embeddings" | "rerank" | "moderation" | "image" | "video" | "audio" | "audio_to_text" | "tts" | "speech" | "text_to_speech" | "transcription" | "text-embedding") {
+                    continue 'models;
+                }
+            }
+        }
+        // LLM7 / Novita style `modalities: {output: [...]}`
+        if let Some(om) = e.pointer("/modalities/output").and_then(|o| o.as_array()) {
+            if !om.is_empty() && !om.iter().any(|m| m.as_str() == Some("text")) {
                 continue;
             }
         }
@@ -657,5 +672,18 @@ data: [DONE]\n\n";
             }
             p => panic!("{p:?}"),
         }
+    }
+
+    #[test]
+    fn non_chat_models_are_filtered() {
+        let v = json!({"data":[
+            {"id":"bge-m3"}, {"id":"Qwen3-Embedding-8B"}, {"id":"whisper-large-v3"}, {"id":"nvr-tts-en-us"},
+            {"id":"flux-2-pro","model_type":"image"}, {"id":"Voxtral-Mini-3B-2507","model_type":"audio_to_text"},
+            {"id":"x-vid","modalities":{"input":["text"],"output":["video"]}},
+            {"id":"gpt-oss-20b","model_type":"chat","modalities":{"input":["text"],"output":["text"]}},
+            {"id":"Meta-Llama-3_3-70B-Instruct"}
+        ]});
+        let ids: Vec<_> = parse_models(&cfg(), &v).into_iter().map(|m| m.id).collect();
+        assert_eq!(ids, vec!["gpt-oss-20b", "Meta-Llama-3_3-70B-Instruct"]);
     }
 }

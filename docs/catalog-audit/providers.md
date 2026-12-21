@@ -1,6 +1,6 @@
 # Provider catalog audit (M5) - checked 2026-12-21
 
-Output: `catalog/providers.next.json` (47 providers, 120 default models). `catalog/providers.json` was NOT edited.
+Output (2026-12-21): merged into `catalog/providers.json` (47 providers, 120 default models); the `providers.next.json` draft was deleted after the merge.
 Legend: ✔ verified, ✎ changed, ? unverifiable (kept best guess, flagged in `freeTier.notes`/description), ✖ removed, ＋ added.
 Method: live curl of keyless endpoints (OpenRouter, NVIDIA, SambaNova, OVH, Chutes, HF router, Novita, LLM7, Vercel, Pollinations) plus official docs via fetch. Facts from docs were read through a summarising fetcher, so numeric limits are second-hand. Dates below are all 2026-12-21.
 

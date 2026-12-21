@@ -6,6 +6,10 @@
 //! polymind chat [-m provider/model] "prompt"
 //! polymind run --cwd <dir> [-m provider/model] [--plan] "task"
 //! polymind ask <alias> "prompt"
+//! polymind providers
+//! polymind keys add <provider> [--label L]   (key read from stdin, never echoed)
+//! polymind keys list [provider]
+//! polymind keys rm <provider> [--label L]
 //! ```
 
 use std::io::Write;
@@ -64,6 +68,31 @@ enum Cmd {
     },
     /// Ask one model alias (claude, gpt, gemini, deepseek, llama, ...) a question.
     Ask { alias: String, prompt: Vec<String> },
+    /// List providers with tier, enabled state, key status and signup URL.
+    Providers,
+    /// Manage API keys stored in the OS keychain (values are never printed).
+    Keys {
+        #[command(subcommand)]
+        cmd: KeysCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum KeysCmd {
+    /// Add or replace a key. Reads the key from the terminal without echo (or from piped stdin).
+    Add {
+        provider: String,
+        #[arg(long, default_value = "default")]
+        label: String,
+    },
+    /// List stored keys (masked), optionally for one provider.
+    List { provider: Option<String> },
+    /// Remove a stored key.
+    Rm {
+        provider: String,
+        #[arg(long, default_value = "default")]
+        label: String,
+    },
 }
 
 /// Auto-allows everything inside the project folder (reads, edits, commands), refuses the rest.
@@ -283,6 +312,87 @@ async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, tas
     }
 }
 
+fn read_secret(provider: &str) -> Result<String, String> {
+    use std::io::{BufRead, IsTerminal};
+    let raw = if std::io::stdin().is_terminal() {
+        rpassword::prompt_password(format!("API key for {provider} (input hidden): ")).map_err(|e| format!("reading key: {e}"))?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).map_err(|e| format!("reading key: {e}"))?;
+        line
+    };
+    let key = raw.trim().to_string();
+    if key.is_empty() {
+        return Err("empty key, nothing stored".into());
+    }
+    Ok(key)
+}
+
+async fn cmd_providers(app: &App) -> Result<(), String> {
+    let list = app.router.list_providers().await;
+    println!("{:<18} {:<13} {:<8} {:<16} {}", "ID", "TIER", "ENABLED", "KEYS", "SIGNUP");
+    for p in &list {
+        let c = &p.config;
+        let tier = format!("{:?}", c.tier).to_lowercase();
+        let keys = match c.auth {
+            AuthMethod::ApiKey => {
+                if p.keys.is_empty() { "missing".to_string() } else { format!("{} stored", p.keys.len()) }
+            }
+            AuthMethod::None => {
+                if p.keys.is_empty() { "none needed".to_string() } else { format!("{} (optional)", p.keys.len()) }
+            }
+            AuthMethod::CliLogin => "cli login".to_string(),
+        };
+        println!(
+            "{:<18} {:<13} {:<8} {:<16} {}",
+            c.id,
+            tier,
+            if p.enabled { "yes" } else { "no" },
+            keys,
+            c.signup_url.as_deref().unwrap_or("-")
+        );
+    }
+    eprintln!("{} provider(s)", list.len());
+    Ok(())
+}
+
+async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
+    match cmd {
+        KeysCmd::Add { provider, label } => {
+            let key = read_secret(&provider)?;
+            let info = app.router.add_key(&provider, &label, &key).await.map_err(|e| e.to_string())?;
+            println!("stored key '{}' for {provider}: {}", info.label, info.masked);
+            Ok(())
+        }
+        KeysCmd::List { provider } => {
+            let mut n = 0;
+            for p in app.router.list_providers().await {
+                if provider.as_deref().is_some_and(|w| w != p.config.id) {
+                    continue;
+                }
+                for k in &p.keys {
+                    n += 1;
+                    println!(
+                        "{}\t{}\t{}\t{}{}",
+                        p.config.id,
+                        k.label,
+                        k.masked,
+                        if k.enabled { "enabled" } else { "disabled" },
+                        k.last_error.as_deref().map(|e| format!("\tlast error: {}", one_line(e, 80))).unwrap_or_default()
+                    );
+                }
+            }
+            eprintln!("{n} key(s)");
+            Ok(())
+        }
+        KeysCmd::Rm { provider, label } => {
+            app.router.remove_key(&provider, &label).await.map_err(|e| e.to_string())?;
+            println!("removed key '{label}' of {provider}");
+            Ok(())
+        }
+    }
+}
+
 async fn real_main() -> Result<(), String> {
     let cli = Cli::parse();
     let mut app = build(cli.data_dir).await.map_err(|e| e.to_string())?;
@@ -302,6 +412,8 @@ async fn real_main() -> Result<(), String> {
             let target = parse_target(Some(h), &aliases)?;
             stream_to_stdout(&app, &target, &join(&prompt)).await
         }
+        Cmd::Providers => cmd_providers(&app).await,
+        Cmd::Keys { cmd } => cmd_keys(&app, cmd).await,
         Cmd::Run { cwd, model, plan, task } => cmd_run(&mut app, &cwd, model.as_deref(), plan, &join(&task)).await,
     }
 }

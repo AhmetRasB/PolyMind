@@ -112,6 +112,13 @@ impl Router {
                 }
             }
         }
+        if let Some(v) = store.kv_get(KV_COOLDOWNS).await? {
+            let now = now_ms();
+            if let Ok(c) = serde_json::from_value::<PersistedCooldowns>(v) {
+                st.model_cooldown = c.models.into_iter().filter(|(_, t)| *t > now).collect();
+                st.provider_cooldown = c.providers.into_iter().filter(|(_, t)| *t > now).collect();
+            }
+        }
         let mut book = StatsBook::default();
         if let Some(v) = store.kv_get(KV_STATS).await? {
             if let Ok(m) = serde_json::from_value::<HashMap<String, StatAcc>>(v) {
@@ -180,6 +187,23 @@ impl Router {
         if let Ok(v) = serde_json::to_value(all) {
             if let Err(e) = self.store.kv_set(KV_MODELS, &v).await {
                 tracing::warn!("persisting model cache failed: {e}");
+            }
+        }
+    }
+
+    /// Keyless model/provider cooldowns survive process restarts (CLI runs, app relaunch).
+    pub(crate) async fn persist_cooldowns(&self) {
+        let now = now_ms();
+        let c = {
+            let st = self.st.read().unwrap();
+            PersistedCooldowns {
+                models: st.model_cooldown.iter().filter(|(_, t)| **t > now).map(|(k, v)| (k.clone(), *v)).collect(),
+                providers: st.provider_cooldown.iter().filter(|(_, t)| **t > now).map(|(k, v)| (k.clone(), *v)).collect(),
+            }
+        };
+        if let Ok(v) = serde_json::to_value(&c) {
+            if let Err(e) = self.store.kv_set(KV_COOLDOWNS, &v).await {
+                tracing::warn!("persisting cooldowns failed: {e}");
             }
         }
     }
@@ -370,7 +394,7 @@ impl Router {
                 let res = tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await;
                 match res {
                     Ok(Ok(models)) => {
-                        let models: Vec<ModelInfo> = models.into_iter().map(|m| enrich_model(&cfg, m)).collect();
+                        let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(&cfg, m)).collect();
                         {
                             let mut st = self.st.write().unwrap();
                             if !models.is_empty() {
@@ -523,24 +547,20 @@ impl Router {
             }
         }
         vec![
-            model("claude", "anthropic/claude-sonnet-5-5", &["claude-cli/sonnet", "openrouter/anthropic/claude-sonnet-4.5"]),
-            model("gpt", "openai/gpt-5", &["codex-cli/gpt-5", "openrouter/openai/gpt-5"]),
-            model("gemini", "gemini/gemini-2.5-flash", &["gemini-cli/gemini-2.5-flash", "openrouter/google/gemini-2.5-flash"]),
-            model("deepseek", "deepseek/deepseek-chat", &["sambanova/DeepSeek-V3.1", "openrouter/deepseek/deepseek-r1-0528:free"]),
-            model("grok", "xai/grok-4", &["github/xai/grok-3-mini"]),
+            model("claude", "anthropic/claude-sonnet-5-5", &["claude-cli/sonnet", "openrouter/anthropic/claude-sonnet-5-5"]),
+            model("gpt", "openai/gpt-6.3-astra", &["codex-cli/gpt-6.3-astra", "openrouter/openai/gpt-6.3-astra"]),
+            model("gemini", "gemini/gemini-3.8-flash", &["gemini-cli/gemini-3.8-flash"]),
+            model("deepseek", "deepseek/deepseek-v4-pro", &["deepseek/deepseek-flash", "huggingface/deepseek-ai/DeepSeek-V4.1-Flash", "ovh/DeepSeek-V4.1-Flash-1017"]),
+            model("grok", "xai/grok-4.7", &["xai/grok-4.3"]),
             model(
                 "llama",
                 "groq/llama-3.3-70b-versatile",
-                &["cerebras/llama-3.3-70b", "nvidia/meta/llama-3.3-70b-instruct", "sambanova/Meta-Llama-3.3-70B-Instruct"],
+                &["ovh/Meta-Llama-3_3-70B-Instruct", "nvidia/nemotron-3.5-lightning-30b-a3b"],
             ),
             model("groq", "groq/llama-3.3-70b-versatile", &["groq/openai/gpt-oss-120b"]),
-            model("mistral", "mistral/mistral-large-latest", &["mistral/mistral-small-latest"]),
-            model(
-                "kimi",
-                "moonshot/kimi-k2-0905-preview",
-                &["groq/moonshotai/kimi-k2-instruct-0905", "nvidia/moonshotai/kimi-k2-instruct"],
-            ),
-            model("qwen", "qwen/qwen3-max", &["cerebras/qwen-3-32b", "groq/qwen/qwen3-32b", "openrouter/qwen/qwen3-coder:free"]),
+            model("mistral", "mistral/mistral-medium-latest", &["mistral/mistral-small-latest"]),
+            model("kimi", "moonshot/kimi-k3.1-pro", &["nvidia/moonshotai/kimi-k3.1-pro", "huggingface/moonshotai/Kimi-K3.1-Pro"]),
+            model("qwen", "qwen/qwen4-max", &["groq/qwen/qwen3.8-27b", "ovh/Qwen3.6-27B", "cerebras/qwen-3.8-27b"]),
             auto("local", &["local"]),
             auto("free", &["free"]),
             auto("fast", &["fast", "free"]),
@@ -623,7 +643,7 @@ impl ModelRouter for Router {
         for (cfg, cred, res) in results {
             match res {
                 Ok(Ok(models)) => {
-                    let models: Vec<ModelInfo> = models.into_iter().map(|m| enrich_model(&cfg, m)).collect();
+                    let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(&cfg, m)).collect();
                     let mut st = self.st.write().unwrap();
                     if !models.is_empty() {
                         st.models.insert(cfg.id.clone(), models);

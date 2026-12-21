@@ -298,9 +298,9 @@ async fn fallback_before_first_token_emits_event() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = events.clone();
     r.set_event_sink(EventSink::new(move |e| ev.lock().unwrap().push(e)));
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/llama-3.3-70b"]);
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
     let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
-    assert_eq!(m.to_string(), "cerebras/llama-3.3-70b");
+    assert_eq!(m.to_string(), "cerebras/gpt-oss-120b");
     assert_eq!(drain(s).await, "from cerebras");
     assert_eq!(calls_of(&calls).len(), 2);
     let evs = events.lock().unwrap();
@@ -317,9 +317,9 @@ async fn equivalent_models_are_tried_when_allowed() {
     .await;
     r.add_key("openai", "a", "o").await.unwrap();
     r.add_key("groq", "a", "g").await.unwrap();
-    let t = model_target("openai/gpt-5", &[]);
+    let t = model_target("openai/gpt-6.3-astra", &[]);
     let (m, _s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
-    assert_eq!(m.provider, "groq", "{:?}", calls_of(&calls));
+    assert_ne!(m.provider, "openai", "{:?}", calls_of(&calls));
 
     // allow_fallbacks=false -> error surfaces
     let prefs = RoutingPrefs { allow_fallbacks: false, ..prefs() };
@@ -334,7 +334,7 @@ async fn non_fallbackable_error_returns_immediately() {
     let (r, calls) = setup(|_, _, _| Behavior::Err(ProviderError::bad_request("nope"))).await;
     r.add_key("groq", "a", "g").await.unwrap();
     r.add_key("cerebras", "a", "c").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/llama-3.3-70b"]);
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
     let e = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
     assert!(matches!(e, ProviderError::BadRequest { .. }));
     assert_eq!(calls_of(&calls).len(), 1);
@@ -347,12 +347,12 @@ async fn auto_free_first_and_filters() {
     r.add_key("groq", "a", "g").await.unwrap();
     let cands = r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default());
     assert!(!cands.is_empty());
-    assert_eq!(cands[0].provider, "groq", "free provider must come first: {cands:?}");
+    assert!(cands[0].provider != "openai", "free provider must come first: {cands:?}");
     assert!(cands.iter().position(|m| m.provider == "openai").unwrap() > cands.iter().rposition(|m| m.provider == "groq").unwrap());
 
     // tag filter + free-only
     let coding = r.auto_candidates(&["coding".into(), "free".into()], &prefs(), &crate::routing::Needs::default());
-    assert!(coding.iter().all(|m| m.provider == "groq" || m.provider == "pollinations" || m.provider == "ovh"));
+    assert!(coding.iter().all(|m| ["groq", "pollinations", "ovh", "llm7"].contains(&m.provider.as_str())));
     // keyless hosted providers are on by default, keyed ones only with a key
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
     assert!(!coding.is_empty());
@@ -431,7 +431,7 @@ async fn preset_resolution() {
         slug: "my-coder".into(),
         name: "My coder".into(),
         description: None,
-        models: vec!["groq/llama-3.3-70b-versatile".parse().unwrap(), "cerebras/llama-3.3-70b".parse().unwrap()],
+        models: vec!["groq/llama-3.3-70b-versatile".parse().unwrap(), "cerebras/gpt-oss-120b".parse().unwrap()],
         routing: prefs(),
         system_prompt: Some("You are terse.".into()),
         temperature: Some(0.1),
@@ -526,7 +526,7 @@ async fn test_provider_and_refresh_cache_models() {
     assert_eq!(s.health, ProviderHealth::Ok);
     assert!(s.model_count > 0);
     assert!(r.get_model(&ModelRef::new("groq", "llama-3.3-70b-versatile")).await.is_some());
-    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| m.provider == "groq" || m.provider == "pollinations" || m.provider == "ovh"));
+    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| ["groq", "pollinations", "ovh", "llm7"].contains(&m.provider.as_str())));
     // keyless hosted providers are on by default, keyed ones only with a key
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
 }
@@ -534,4 +534,48 @@ async fn test_provider_and_refresh_cache_models() {
 /// NOTE: `RoutingPrefs::default()` (derive) has `allow_fallbacks == false`; the serde default is `true`.
 fn prefs() -> RoutingPrefs {
     serde_json::from_str("{}").unwrap()
+}
+
+#[tokio::test]
+async fn keyless_cooldown_survives_restart() {
+    let store = Arc::new(MemStore::default());
+    let calls = Arc::new(Calls::default());
+    let mk = |calls: Arc<Calls>| Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Err(rate_limited(Some(600_000)))), calls });
+    let r1 = Router::build(store.clone(), Arc::new(MemorySecrets::new()), mk(calls.clone()), Router::builtin_catalog(), false).await.unwrap();
+    let t = model_target("ovh/gpt-oss-20b", &[]);
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let _ = r1.chat_stream(&t, &p, req("x"), CancellationToken::new()).await;
+    assert_eq!(calls_of(&calls).len(), 1);
+
+    // New process: the model must still be cooling down, no second request.
+    let calls2 = Arc::new(Calls::default());
+    let r2 = Router::build(store, Arc::new(MemorySecrets::new()), mk(calls2.clone()), Router::builtin_catalog(), false).await.unwrap();
+    let e = r2.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::RateLimited { .. }), "{e:?}");
+    assert!(calls_of(&calls2).is_empty());
+}
+
+#[tokio::test]
+async fn embedding_models_are_not_listed_as_chat() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    {
+        let mut st = r.st.write().unwrap();
+        let mut m = crate::state::enrich_model(&st.config("ovh").unwrap(), st.config("ovh").unwrap().default_models[0].clone());
+        m.id = "bge-m3".into();
+        st.models.entry("ovh".into()).or_default().push(m);
+    }
+    let ids: Vec<String> = ModelRouter::list_models(&*r).await.into_iter().filter(|m| m.provider == "ovh").map(|m| m.id).collect();
+    assert!(!ids.is_empty() && !ids.iter().any(|i| i == "bge-m3"), "{ids:?}");
+}
+
+#[tokio::test]
+async fn keyless_provider_uses_optional_key() {
+    let (r, calls) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let t = model_target("llm7/fast", &[]);
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    r.add_key("llm7", "default", "tok123").await.unwrap();
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    assert_eq!(calls_of(&calls), vec!["llm7||fast", "llm7|tok123|fast"]);
 }

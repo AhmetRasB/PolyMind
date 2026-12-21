@@ -29,7 +29,13 @@ impl AnthropicProvider {
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         let mut rb = rb.header("anthropic-version", "2023-06-01");
         if let Some(k) = &self.key {
-            rb = rb.header("x-api-key", k.as_str());
+            // `Authorization: Bearer` is the primary scheme (works for API keys, OAuth/proxy tokens).
+            // Console API keys additionally get the legacy `x-api-key` header (verified live: the
+            // API accepts either, and evaluates x-api-key first when both are present).
+            rb = rb.bearer_auth(k);
+            if k.starts_with("sk-ant-api") {
+                rb = rb.header("x-api-key", k.as_str());
+            }
         }
         with_extra_headers(rb, &self.cfg.extra_headers)
     }

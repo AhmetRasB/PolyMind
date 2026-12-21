@@ -84,7 +84,10 @@ pub fn looks_like_reasoning(id: &str) -> bool {
 
 pub fn looks_non_chat(id: &str) -> bool {
     let l = id.to_ascii_lowercase();
-    ["embed", "whisper", "tts", "moderation", "rerank", "dall-e", "stable-diffusion", "guard", "transcribe", "speech", "image-gen", "imagen"]
+    [
+        "embed", "bge-", "bge_", "-e5-", "gte-", "whisper", "tts", "moderation", "rerank", "dall-e", "stable-diffusion", "guard",
+        "transcribe", "speech", "image-gen", "imagen",
+    ]
         .iter()
         .any(|k| l.contains(k))
 }

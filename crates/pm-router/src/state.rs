@@ -9,7 +9,16 @@ pub(crate) const KV_CUSTOM: &str = "router/providers/custom";
 pub(crate) const KV_ENABLED: &str = "router/providers/enabled";
 pub(crate) const KV_MODELS: &str = "router/models";
 pub(crate) const KV_STATS: &str = "router/stats";
+pub(crate) const KV_COOLDOWNS: &str = "router/cooldowns";
 pub(crate) const PRESET_PREFIX: &str = "router/presets/";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PersistedCooldowns {
+    #[serde(default)]
+    pub models: HashMap<String, i64>,
+    #[serde(default)]
+    pub providers: HashMap<String, i64>,
+}
 
 #[derive(Default)]
 pub(crate) struct State {
@@ -122,13 +131,18 @@ impl State {
 
     /// Models of one provider: cache, else the catalog defaults.
     pub fn provider_models(&self, cfg: &ProviderConfig) -> Vec<ModelInfo> {
-        match self.models.get(&cfg.id) {
-            Some(m) if !m.is_empty() => m.clone(),
-            _ => cfg.default_models.iter().cloned().map(|mut m| {
+        let cached: Vec<ModelInfo> = self.models.get(&cfg.id).map(|m| m.iter().filter(|m| is_chat_model(m)).cloned().collect()).unwrap_or_default();
+        if !cached.is_empty() {
+            return cached;
+        }
+        cfg.default_models
+            .iter()
+            .cloned()
+            .map(|mut m| {
                 m.provider = cfg.id.clone();
                 m
-            }).collect(),
-        }
+            })
+            .collect()
     }
 
     /// Models of all enabled providers.
@@ -201,7 +215,8 @@ pub(crate) fn enrich_model(cfg: &ProviderConfig, mut mi: ModelInfo) -> ModelInfo
                 None => match cfg.id.as_str() {
                     "openrouter" => mi.id.ends_with(":free") || mi.pricing == Pricing::Free,
                     "together" => mi.id.to_lowercase().contains("free") || mi.pricing == Pricing::Free,
-                    _ => true,
+                    // live listing carries a real price (LLM7 "pro" models need a paid token): not free
+                    _ => !matches!(mi.pricing, Pricing::PerMillion { .. }),
                 },
             };
             mi.free = free;
@@ -252,4 +267,18 @@ pub(crate) fn model_has_tag(m: &ModelInfo, tier: Option<ProviderTier>, tag: &str
         "subscription" => tier == Some(ProviderTier::Subscription),
         other => m.tags.iter().any(|t| t == other),
     }
+}
+
+/// Heuristic: embedding / rerank / moderation / speech / image models are not chat models.
+pub(crate) fn is_chat_model(m: &ModelInfo) -> bool {
+    if m.output_modalities.contains(&Modality::Embedding) || m.input_modalities.contains(&Modality::Embedding) {
+        return false;
+    }
+    if !m.output_modalities.is_empty() && !m.output_modalities.contains(&Modality::Text) {
+        return false;
+    }
+    let l = m.id.to_ascii_lowercase();
+    !["embed", "bge-", "bge_", "-e5-", "gte-", "rerank", "moderation", "whisper", "tts", "guard", "stable-diffusion", "dall-e", "transcribe"]
+        .iter()
+        .any(|k| l.contains(k))
 }

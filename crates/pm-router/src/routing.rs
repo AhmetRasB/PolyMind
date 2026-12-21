@@ -286,8 +286,14 @@ impl Router {
         if honor_cooldown && st.provider_cooldown.get(&cfg.id).is_some_and(|&t| t > now) {
             return Vec::new();
         }
+        // Keyless providers that declare an `api_key_env` accept an OPTIONAL key (stored or env)
+        // that lifts anonymous limits (LLM7, OVH); without one they stay anonymous.
+        let optional_key = cfg.auth == AuthMethod::None
+            && cfg.tier != ProviderTier::Local
+            && cfg.api_key_env.is_some()
+            && (st.keys.get(&cfg.id).is_some_and(|k| k.iter().any(|k| k.enabled)) || env_key(cfg).is_some());
         match cfg.auth {
-            AuthMethod::ApiKey => {
+            AuthMethod::ApiKey | AuthMethod::None if cfg.auth == AuthMethod::ApiKey || optional_key => {
                 let stored = st.keys.get(&cfg.id).cloned().unwrap_or_default();
                 if stored.is_empty() {
                     return match env_key(cfg) {
@@ -486,6 +492,7 @@ impl Router {
         self.stats.lock().unwrap().record_error(mref, now);
         let msg = err.to_string();
         let mut persist_key = false;
+        let mut persist_cd = false;
         {
             let mut st = self.st.write().unwrap();
             let until = match err {
@@ -517,8 +524,10 @@ impl Router {
                     if let Some(u) = until {
                         // anonymous endpoints limit per model: do not lock out the whole provider
                         st.model_cooldown.insert(mref.to_string(), u);
+                        persist_cd = true;
                     } else if is_auth {
                         st.provider_cooldown.insert(mref.provider.clone(), now + AUTH_PROVIDER_COOLDOWN_MS);
+                        persist_cd = true;
                     }
                 }
             }
@@ -532,6 +541,9 @@ impl Router {
         }
         if persist_key {
             self.persist_keys(&mref.provider).await;
+        }
+        if persist_cd {
+            self.persist_cooldowns().await;
         }
         let rec = UsageRecord {
             id: new_id(),
@@ -555,6 +567,7 @@ impl Router {
 
     async fn on_success(&self, mref: &ModelRef, cred: &Cred) {
         let mut changed = false;
+        let cd_changed: bool;
         {
             let mut st = self.st.write().unwrap();
             if let Some(label) = cred.label.as_deref() {
@@ -565,8 +578,7 @@ impl Router {
                     }
                 }
             }
-            st.provider_cooldown.remove(&mref.provider);
-            st.model_cooldown.remove(&mref.to_string());
+            cd_changed = st.provider_cooldown.remove(&mref.provider).is_some() | st.model_cooldown.remove(&mref.to_string()).is_some();
             let h = st.health.entry(mref.provider.clone()).or_insert((ProviderHealth::Unknown, None));
             if h.0 != ProviderHealth::Ok {
                 *h = (ProviderHealth::Ok, None);
@@ -574,6 +586,9 @@ impl Router {
         }
         if changed {
             self.persist_keys(&mref.provider).await;
+        }
+        if cd_changed {
+            self.persist_cooldowns().await;
         }
     }
 

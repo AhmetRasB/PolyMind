@@ -171,6 +171,11 @@ fn git(dir: &std::path::Path, args: &[&str]) {
         .arg(dir)
         .args(["-c", "user.email=t@example.com", "-c", "user.name=T", "-c", "commit.gpgsign=false"])
         .args(args)
+        // A developer's own GIT_AUTHOR_*/GIT_COMMITTER_* variables must not leak into the test repo.
+        .env("GIT_AUTHOR_NAME", "T")
+        .env("GIT_AUTHOR_EMAIL", "t@example.com")
+        .env("GIT_COMMITTER_NAME", "T")
+        .env("GIT_COMMITTER_EMAIL", "t@example.com")
         .output()
         .unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));

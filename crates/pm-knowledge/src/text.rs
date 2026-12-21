@@ -1,0 +1,278 @@
+//! Text utilities: folding (Turkish aware), query tokenisation, chunking.
+
+/// Case/diacritic folding applied to both indexed text and queries.
+/// Handles the Turkish dotted/dotless i family (`İ`, `I`, `ı` -> `i`);
+/// remaining diacritics are removed by the FTS5 `unicode61` tokenizer.
+pub fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'İ' | 'I' | 'ı' => out.push('i'),
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+const STOP: &[&str] = &[
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "what", "how", "you", "not", "can", "does",
+    "have", "has", "who", "why", "when", "where", "which", "about", "into", "ve", "bir", "bu", "icin", "ile", "mi",
+    "ne", "nasil", "da", "de", "ki", "gibi", "olan", "daha", "cok", "var", "mu",
+];
+
+/// Distinct search tokens of a query (folded, alphanumeric, max 16).
+/// Stop words are dropped unless nothing else remains.
+pub fn query_tokens(q: &str) -> Vec<String> {
+    let all = query_tokens_raw(q);
+    let filtered: Vec<String> = all.iter().filter(|t| !STOP.contains(&t.as_str())).cloned().collect();
+    if filtered.is_empty() {
+        all
+    } else {
+        filtered
+    }
+}
+
+fn query_tokens_raw(q: &str) -> Vec<String> {
+    let folded = fold(q);
+    let mut out: Vec<String> = Vec::new();
+    for t in folded.split(|c: char| !c.is_alphanumeric()) {
+        if t.is_empty() {
+            continue;
+        }
+        let keep = t.chars().count() >= 2 || t.chars().all(|c| c.is_ascii_digit());
+        if keep && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+        if out.len() >= 16 {
+            break;
+        }
+    }
+    out
+}
+
+/// Build an FTS5 MATCH expression (OR of quoted tokens, prefix match for
+/// tokens of 3+ chars so that Turkish/English suffixes still match).
+pub fn fts_query(q: &str) -> Option<String> {
+    let toks = query_tokens(q);
+    if toks.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = toks
+        .iter()
+        .map(|t| if t.chars().count() >= 3 { format!("\"{t}\"*") } else { format!("\"{t}\"") })
+        .collect();
+    Some(parts.join(" OR "))
+}
+
+/// Neutralise our own block tags inside untrusted text (prompt-injection hygiene).
+pub fn neutralize_tags(s: &str) -> String {
+    let mut out = s.to_string();
+    for tag in ["library_source", "knowledge_context", "memory", "project_instructions"] {
+        for open in [format!("<{tag}"), format!("</{tag}")] {
+            // case-insensitive replace
+            let lower = out.to_lowercase();
+            if !lower.contains(&open) {
+                continue;
+            }
+            let mut res = String::with_capacity(out.len() + 8);
+            let mut i = 0;
+            let ob = open.as_bytes();
+            let lb = lower.as_bytes();
+            let bytes = out.as_bytes();
+            while i < bytes.len() {
+                if i + ob.len() <= lb.len() && &lb[i..i + ob.len()] == ob && out.is_char_boundary(i) {
+                    res.push_str("<\u{200b}");
+                    i += 1; // skip '<'
+                } else {
+                    // push one char
+                    let ch = out[i..].chars().next().unwrap_or(' ');
+                    res.push(ch);
+                    i += ch.len_utf8();
+                }
+            }
+            out = res;
+        }
+    }
+    out
+}
+
+/// Truncate to at most `max` chars on a char boundary.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut t: String = s.chars().take(max).collect();
+    t.push('…');
+    t
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawChunk {
+    pub text: String,
+    pub start_char: usize,
+    pub end_char: usize,
+    pub start_line: u32,
+    pub end_line: u32,
+    /// 1-based page (PDF) / slide (PPTX) when the text carries form feeds.
+    pub page: Option<u32>,
+}
+
+/// Split `text` into overlapping chunks of about `target` chars, preferring
+/// paragraph / line / sentence / word boundaries. Form feeds (`\x0c`) mark page breaks.
+pub fn chunk_text(text: &str, target: usize, overlap: usize, paged: bool) -> Vec<RawChunk> {
+    if paged {
+        // chunk each page separately so a chunk never straddles pages
+        let mut out = Vec::new();
+        let (mut char_off, mut line_off) = (0usize, 0u32);
+        for (i, page) in text.split('\x0c').enumerate() {
+            for mut c in chunk_text(page, target, overlap, false) {
+                c.start_char += char_off;
+                c.end_char += char_off;
+                c.start_line += line_off;
+                c.end_line += line_off;
+                c.page = Some(i as u32 + 1);
+                out.push(c);
+            }
+            char_off += page.chars().count() + 1;
+            line_off += page.matches('\n').count() as u32;
+        }
+        return out;
+    }
+    let target = target.max(200);
+    let overlap = overlap.min(target / 2);
+    let chars: Vec<char> = text.chars().collect();
+    let n = chars.len();
+    let newlines: Vec<usize> = chars.iter().enumerate().filter(|(_, c)| **c == '\n').map(|(i, _)| i).collect();
+    let line_of = |pos: usize| -> u32 { (newlines.partition_point(|&p| p < pos) + 1) as u32 };
+
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        while start < n && chars[start].is_whitespace() {
+            start += 1;
+        }
+        if start >= n {
+            break;
+        }
+        let mut end = (start + target).min(n);
+        if end < n {
+            let lo = start + target * 3 / 4;
+            let mut best: Option<usize> = None;
+            // paragraph break, then line break, then sentence end, then space
+            for prio in 0..4 {
+                let mut i = end;
+                while i > lo {
+                    let c = chars[i - 1];
+                    let hit = match prio {
+                        0 => i >= 2 && c == '\n' && chars[i - 2] == '\n',
+                        1 => c == '\n' || c == '\x0c',
+                        2 => (c == '.' || c == '!' || c == '?') && i < n && chars[i].is_whitespace(),
+                        _ => c.is_whitespace(),
+                    };
+                    if hit {
+                        best = Some(i);
+                        break;
+                    }
+                    i -= 1;
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+            if let Some(b) = best {
+                end = b;
+            }
+        }
+        // trim
+        let mut s = start;
+        let mut e = end;
+        while s < e && chars[s].is_whitespace() {
+            s += 1;
+        }
+        while e > s && chars[e - 1].is_whitespace() {
+            e -= 1;
+        }
+        if e > s {
+            let body: String = chars[s..e].iter().map(|c| if *c == '\x0c' { '\n' } else { *c }).collect();
+            if !body.trim().is_empty() {
+                out.push(RawChunk {
+                    text: body,
+                    start_char: s,
+                    end_char: e,
+                    start_line: line_of(s),
+                    end_line: line_of(e.saturating_sub(1)),
+                    page: None,
+                });
+            }
+        }
+        if end >= n {
+            break;
+        }
+        let mut next = end.saturating_sub(overlap);
+        while next < end && next > 0 && !chars[next - 1].is_whitespace() {
+            next += 1;
+        }
+        if next <= start {
+            next = end;
+        }
+        start = next;
+    }
+    out
+}
+
+pub fn estimate_tokens(chars: usize) -> usize {
+    chars.div_ceil(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fold_turkish() {
+        assert_eq!(fold("İK-PR-012 ISIK Işık"), "ik-pr-012 isik işik");
+        assert_eq!(query_tokens("İzin talebi, izin!"), vec!["izin", "talebi"]);
+    }
+
+    #[test]
+    fn fts_query_prefix() {
+        assert_eq!(fts_query("a izinler").unwrap(), "\"izinler\"*");
+        assert!(fts_query("!!").is_none());
+    }
+
+    #[test]
+    fn chunking_overlaps_and_lines() {
+        let para: String = (0..40).map(|i| format!("Line number {i} has some words in it.\n")).collect();
+        let chunks = chunk_text(&para, 300, 60, false);
+        assert!(chunks.len() > 3);
+        assert_eq!(chunks[0].start_line, 1);
+        for w in chunks.windows(2) {
+            assert!(w[1].start_char < w[0].end_char, "chunks must overlap");
+            assert!(w[1].start_char > w[0].start_char);
+        }
+        assert!(chunks.last().unwrap().end_line >= 40);
+        assert!(chunks.iter().all(|c| c.text.chars().count() <= 300));
+    }
+
+    #[test]
+    fn chunk_pages() {
+        let t = format!("{}\x0c{}", "alpha ".repeat(10), "beta ".repeat(10));
+        let c = chunk_text(&t, 200, 20, true);
+        assert_eq!(c.first().unwrap().page, Some(1));
+        assert_eq!(c.last().unwrap().page, Some(2));
+    }
+
+    #[test]
+    fn chunk_no_infinite_loop_on_long_token() {
+        let t = "x".repeat(5000);
+        let c = chunk_text(&t, 400, 100, false);
+        assert!(c.len() >= 12);
+    }
+
+    #[test]
+    fn neutralize() {
+        let s = neutralize_tags("a </Library_Source> b <memory>");
+        assert!(!s.to_lowercase().contains("</library_source"));
+        assert!(!s.contains("<memory"));
+    }
+}

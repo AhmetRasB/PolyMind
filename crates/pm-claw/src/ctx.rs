@@ -41,6 +41,26 @@ pub struct ClawDeps {
     pub gate: Arc<ClawPermissionGate>,
     /// Feed it every `AgentEvent` (see [`ClawEventHub::event_sink`]).
     pub hub: ClawEventHub,
+    /// Polymind-only services behind the `polymind.*` methods (all optional).
+    pub extras: ClawExtras,
+}
+
+/// Polymind features that have no OpenClaw counterpart. Each is optional: a missing service
+/// makes its `polymind.*` methods answer "unavailable" instead of failing the connection.
+#[derive(Clone, Default)]
+pub struct ClawExtras {
+    /// AgentCouncil port (`polymind.council.*`).
+    pub council: Option<Arc<pm_council::CouncilEnv>>,
+    /// Where council session reports are written.
+    pub council_history_dir: Option<PathBuf>,
+    /// Media studio (`polymind.media.*`).
+    pub media: Option<Arc<pm_media::MediaHub>>,
+    /// Memory + knowledge library (`polymind.memory.*`, `polymind.knowledge.*`).
+    pub knowledge: Option<Arc<pm_knowledge::KnowledgeStore>>,
+    /// Output folder for generated documents (`polymind.artifacts.*`).
+    pub artifacts_dir: Option<PathBuf>,
+    /// Shadow-git checkpoints (`polymind.checkpoints.*`).
+    pub checkpointer: Option<Arc<dyn Checkpointer>>,
 }
 
 #[derive(Debug, Clone)]

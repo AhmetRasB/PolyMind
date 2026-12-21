@@ -11,6 +11,10 @@ pm-engine.workspace = true
 pm-router.workspace = true
 pm-mcp.workspace = true
 pm-gateway.workspace = true
+pm-media.workspace = true
+pm-council = { path = "../pm-council" }
+pm-knowledge = { path = "../pm-knowledge" }
+pm-artifacts = { path = "../pm-artifacts" }
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

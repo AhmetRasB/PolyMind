@@ -39,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     let tools: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(vec![Arc::new(pm_tools::builtin_tools(pm_tools::ToolsConfig::default())), mcp.clone()]));
 
     let cfg = EngineConfig {
-        default_target: RouteTarget::Model { model: "pollinations/openai-fast".parse().map_err(anyhow::Error::msg)?, fallbacks: vec![] },
+        default_target: RouteTarget::Auto { tags: vec!["free".into()] },
         checkpoints_enabled: false,
         ..Default::default()
     };
@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
         cfg,
     );
 
-    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub };
+    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = ClawServer::new(
         deps,
         ClawConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },

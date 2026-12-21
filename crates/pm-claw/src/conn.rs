@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::ctx::ClawCtx;
-use crate::methods::{self, METHODS};
+use crate::methods;
 use crate::wire::*;
 
 const PROTOCOL: u64 = 4;
@@ -60,7 +60,7 @@ fn hello_ok(ctx: &ClawCtx, conn_id: &str) -> Value {
             "connId": conn_id,
             "controlUiBuildSource": "configured",
         },
-        "features": { "methods": METHODS, "events": methods::EVENTS, "capabilities": [] },
+        "features": { "methods": methods::advertised_methods(), "events": methods::EVENTS, "capabilities": [] },
         "snapshot": {
             "presence": [],
             "health": methods::health_snapshot(ctx),

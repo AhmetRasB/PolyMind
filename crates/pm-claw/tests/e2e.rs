@@ -114,7 +114,7 @@ async fn harness() -> Harness {
         cfg,
     );
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let deps = ClawDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate: gate.clone(), hub };
+    let deps = ClawDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate: gate.clone(), hub, extras: Default::default() };
     let server = ClawServer::new(deps, ClawConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
     Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), gate, server, _store: store }
@@ -433,7 +433,7 @@ async fn refuses_non_loopback_bind() {
     let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
     let engine = Engine::new(EngineDeps { router: router.clone(), tools, store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, EngineConfig::default());
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: None, gate, hub };
+    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: None, gate, hub, extras: Default::default() };
     let cfg = ClawConfig { bind: "0.0.0.0".parse().unwrap(), ..Default::default() };
     assert!(ClawServer::new(deps, cfg).start().await.is_err());
 }

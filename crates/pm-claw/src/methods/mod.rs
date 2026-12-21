@@ -15,10 +15,17 @@ mod config;
 mod sessions;
 mod users;
 
+// Polymind-only feature areas. Each module owns its methods: `pub const METHODS` plus
+// `pub async fn dispatch(ctx, method, params) -> Option<RpcResult>` (None = not mine).
+mod polymind_accounts;
+mod polymind_coding;
+mod polymind_council;
+mod polymind_studio;
+
 #[allow(unused_imports)]
 pub(crate) use config::{config_schema, ConfigDoc};
 
-/// Every method this server implements (advertised verbatim to the UI).
+/// Core OpenClaw methods this server implements. See [`advertised_methods`] for the full list.
 pub const METHODS: &[&str] = &[
     "health",
     "status",
@@ -73,6 +80,20 @@ pub const METHODS: &[&str] = &[
     "exec.approvals.get",
 ];
 
+/// Every method advertised in `hello-ok.features.methods`: the core set plus each Polymind area.
+pub fn advertised_methods() -> Vec<&'static str> {
+    let mut v: Vec<&'static str> = METHODS.to_vec();
+    for extra in [
+        polymind_accounts::METHODS,
+        polymind_coding::METHODS,
+        polymind_council::METHODS,
+        polymind_studio::METHODS,
+    ] {
+        v.extend_from_slice(extra);
+    }
+    v
+}
+
 /// Events the server may emit (advertised in `hello-ok.features.events`).
 pub const EVENTS: &[&str] = &[
     "connect.challenge",
@@ -111,6 +132,21 @@ pub(crate) fn health_snapshot(ctx: &ClawCtx) -> Value {
 }
 
 pub async fn dispatch(ctx: &Arc<ClawCtx>, method: &str, p: Value) -> Result<Reply, RpcError> {
+    if method.starts_with("polymind.") {
+        let hit = match polymind_accounts::dispatch(ctx, method, &p).await {
+            Some(r) => Some(r),
+            None => match polymind_coding::dispatch(ctx, method, &p).await {
+                Some(r) => Some(r),
+                None => match polymind_council::dispatch(ctx, method, &p).await {
+                    Some(r) => Some(r),
+                    None => polymind_studio::dispatch(ctx, method, &p).await,
+                },
+            },
+        };
+        if let Some(r) = hit {
+            return r.map(Reply::from);
+        }
+    }
     let v: RpcResult = match method {
         "health" => Ok(health_snapshot(ctx)),
         "status" => Ok(json!({

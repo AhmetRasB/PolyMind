@@ -14,9 +14,9 @@ mod server;
 mod translate;
 mod wire;
 
-pub use ctx::{ClawConfig, ClawCtx, ClawDeps};
+pub use ctx::{ClawConfig, ClawCtx, ClawDeps, ClawExtras};
 pub use gate::ClawPermissionGate;
 pub use hub::{ClawEventHub, OutFrame};
-pub use methods::{EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
+pub use methods::{advertised_methods, EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
 pub use server::ClawServer;
 pub use wire::RpcError;

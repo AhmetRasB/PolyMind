@@ -474,7 +474,9 @@ async fn abort_stops_a_running_discussion() {
     assert_eq!(busy["ok"], false);
     assert_eq!(busy["error"]["details"]["code"], "COUNCIL_BUSY");
     let runs = c.request("polymind.council.runs", json!({})).await;
-    assert_eq!(runs["runs"][0]["running"], true);
+    // the run list is process-wide (other tests add runs too), so look the run up by id
+    let mine = runs["runs"].as_array().unwrap().iter().find(|r| r["runId"] == "run-abort-1").expect("run listed");
+    assert_eq!(mine["running"], true);
 
     let ab = c.request("polymind.council.abort", json!({ "runId": "run-abort-1" })).await;
     assert_eq!(ab["aborted"], true);

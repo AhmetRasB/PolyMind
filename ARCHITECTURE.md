@@ -31,10 +31,12 @@ crates/
   pm-engine     agent loop, Plan/Act, sub-agents, teams (parallel / council / pipeline / coordinator), mentions, compaction, system prompt
   pm-media      MediaProvider impls + job runner (image / video / tts / stt), multi-model fan-out
   pm-gateway    local OpenAI-compatible HTTP API, webhooks, channels (Telegram/Discord/Slack), automations scheduler
-  pm-cli        phase 2
+  pm-compact    token saver: terse replies, recoverable tool-output compaction
+  pm-ui-server  Axum server that speaks the UI's gateway protocol (v4) and serves the built UI; our own methods are `polymind.*`
+  pm-cli        headless smoke runner (models, chat, run, keys)
+apps/ui/        the UI (SolidJS, rebranded fork of the MIT OpenClaw Control UI; see LICENSE.openclaw)
 apps/desktop/
-  src-tauri/    composition root: builds everything, exposes Tauri commands (names == src/lib/api.ts), forwards AgentEvents
-  src/          React UI
+  src-tauri/    composition root: builds everything and hosts pm-ui-server + the UI in a webview (runtime.rs)
 catalog/
   providers.json  built-in provider catalog (ProviderConfig[])
   mcp.json        MCP marketplace (McpCatalogEntry[])
@@ -51,9 +53,9 @@ Dependency rule: every library crate depends on `pm-types` (+ third-party crates
 - Rust: `crates/pm-types/src/*.rs` — read it first. Do not change it without being told; if you need
   something extra, define it inside your own crate. If a change is unavoidable, make it additive
   (new optional field with `#[serde(default)]`) and report it.
-- UI ↔ backend: `apps/desktop/src/lib/api.ts` (command names/args) and `apps/desktop/src/lib/types.ts`.
-  Tauri commands use the same snake_case names; params named exactly as the JS keys (Tauri maps
-  camelCase JS keys to snake_case Rust params). Single event channel `"agent-event"` carrying `AgentEvent`.
+- UI ↔ backend: WebSocket protocol v4 served by `pm-ui-server` (see `docs/OPENCLAW_PROTOCOL.md`). Our own
+  methods are `polymind.<area>.*` in `crates/pm-ui-server/src/methods/polymind_*.rs`. There is no Tauri IPC for the UI;
+  the only native hook is the `FolderPicker` trait.
 - JSON: structs camelCase; tagged enums `type` + snake_case variants.
 
 ## Key flows

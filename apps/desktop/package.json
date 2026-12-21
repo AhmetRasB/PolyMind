@@ -3,36 +3,11 @@
   "private": true,
   "version": "0.1.0",
   "type": "module",
+  "description": "Tauri shell. The UI lives in apps/ui and is served by the pm-ui-server crate.",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
-    "typecheck": "tsc -b --noEmit",
     "tauri": "tauri"
   },
-  "dependencies": {
-    "@tauri-apps/api": "^2.13.0",
-    "@tauri-apps/plugin-dialog": "^2.9.0",
-    "@tauri-apps/plugin-opener": "^2.7.3",
-    "clsx": "^2.1.1",
-    "cmdk": "^1.1.1",
-    "highlight.js": "^11.13.0",
-    "lucide-react": "^1.94.0",
-    "react": "^19.3.1",
-    "react-dom": "^19.3.1",
-    "react-markdown": "^10.1.0",
-    "rehype-highlight": "^7.0.2",
-    "remark-gfm": "^4.0.1",
-    "zustand": "^5.1.0"
-  },
   "devDependencies": {
-    "@tailwindcss/vite": "^4.3.5",
-    "@tauri-apps/cli": "^2.13.1",
-    "@types/node": "^26.6.12",
-    "@types/react": "^19.3.4",
-    "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.1",
-    "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "@tauri-apps/cli": "^2.13.1"
   }
 }

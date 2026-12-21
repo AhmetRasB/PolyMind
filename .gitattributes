@@ -1,0 +1,5 @@
+# Keep each file's line endings as committed; never rewrite them on checkout or commit.
+* -text
+*.png binary
+*.ico binary
+*.icns binary

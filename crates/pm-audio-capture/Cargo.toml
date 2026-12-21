@@ -1,0 +1,23 @@
+[package]
+name = "pm-audio-capture"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local audio capture for meetings: microphone (cpal) and system/app audio (CoreAudio process tap on macOS, WASAPI loopback on Windows, PulseAudio/PipeWire monitor on Linux), resampled to 16 kHz mono f32, written to WAV while recording, cut into speech chunks."
+publish = false
+
+[dependencies]
+cpal = "0.17"
+rubato = "5.1.1"
+audioadapter-buffers = "5.1"
+thiserror.workspace = true
+serde = { workspace = true }
+tracing.workspace = true
+tokio = { version = "1", default-features = false, features = ["sync"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+cidre = { version = "0.30.1", default-features = false, features = ["core_audio", "ca", "cat", "cf", "ns", "av", "macos_14_2"] }
+libc = "0.2"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+wasapi = "0.23"

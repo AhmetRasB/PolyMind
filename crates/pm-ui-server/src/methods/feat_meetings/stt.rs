@@ -1,0 +1,268 @@
+//! Speech-to-text for live meeting chunks: runs each speech chunk through the user's usable transcription models
+//! (local whisper server first, then free cloud ones) with the same one-shot media path the voice conversation uses,
+//! and cleans the text (overlap between chunks, typical silence hallucinations).
+
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pm_audio_capture::{wav, Source, SpeechChunk, TARGET_RATE};
+use pm_types::*;
+
+use crate::ctx::UiCtx;
+
+const MODEL_TTL: Duration = Duration::from_secs(45);
+
+pub(super) struct Heard {
+    pub text: String,
+    pub model: String,
+}
+
+pub(super) struct Engine {
+    ctx: Arc<UiCtx>,
+    /// A model id (`provider/model`) the user picked; empty = automatic.
+    preferred: String,
+    language: Option<String>,
+    /// Demo mode: scripted lines instead of a model (the capture is generated tones then).
+    scripted: bool,
+    cache: Mutex<Option<(Instant, Vec<MediaModelInfo>)>>,
+    sticky: Mutex<Option<String>>,
+    pub calls: AtomicUsize,
+}
+
+fn provider_rank(provider: &str) -> u8 {
+    match provider {
+        "local" => 0,
+        "groq" => 1,
+        "cloudflare" => 2,
+        "gemini" => 3,
+        "huggingface" => 4,
+        "elevenlabs" => 5,
+        _ => 6,
+    }
+}
+
+/// Usable transcription models, best first: local, then free, then by provider preference.
+pub(super) fn usable_sorted(list: &[MediaModelInfo]) -> Vec<MediaModelInfo> {
+    let mut v: Vec<MediaModelInfo> = list.iter().filter(|m| m.kind == MediaKind::Transcription && !m.needs_key).cloned().collect();
+    v.sort_by_key(|m| (!m.local, !m.free, provider_rank(&m.model.provider)));
+    v
+}
+
+impl Engine {
+    pub fn new(ctx: Arc<UiCtx>, preferred: String, language: Option<String>, scripted: bool) -> Arc<Self> {
+        Arc::new(Self { ctx, preferred, language, scripted, cache: Mutex::new(None), sticky: Mutex::new(None), calls: AtomicUsize::new(0) })
+    }
+
+    pub fn scripted(&self) -> bool {
+        self.scripted
+    }
+
+    async fn models(&self, fresh: bool) -> Vec<MediaModelInfo> {
+        if !fresh {
+            if let Some((at, v)) = self.cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                if at.elapsed() < MODEL_TTL {
+                    return v.clone();
+                }
+            }
+        }
+        let Some(hub) = self.ctx.deps.extras.media.clone() else { return vec![] };
+        let list = usable_sorted(&hub.list_models().await);
+        *self.cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list.clone()));
+        list
+    }
+
+    /// The model the next chunk will try first (for the page: "Transcribing with ...").
+    pub async fn first_model(&self) -> Option<MediaModelInfo> {
+        self.order(self.models(false).await).into_iter().next()
+    }
+
+    fn order(&self, mut list: Vec<MediaModelInfo>) -> Vec<MediaModelInfo> {
+        let sticky = self.sticky.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let first = sticky.filter(|s| list.iter().any(|m| &m.model.to_string() == s)).or_else(|| Some(self.preferred.clone()).filter(|p| !p.is_empty()));
+        if let Some(f) = first {
+            if let Some(i) = list.iter().position(|m| m.model.to_string() == f) {
+                let m = list.remove(i);
+                list.insert(0, m);
+            }
+        }
+        list.truncate(4);
+        list
+    }
+
+    pub async fn transcribe(&self, chunk: &SpeechChunk, tmp: &Path) -> Result<Heard, String> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.scripted {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            return Ok(Heard { text: scripted_line(chunk.source, chunk.seq, self.language.as_deref()), model: "demo/scripted-stt".into() });
+        }
+        let hub = self.ctx.deps.extras.media.clone().ok_or_else(|| "the media studio is not set up in this build".to_string())?;
+        tokio::fs::create_dir_all(tmp).await.map_err(|e| format!("cannot create the temporary folder: {e}"))?;
+        let path = tmp.join(format!("{}-{}.wav", chunk.source.as_str(), chunk.seq));
+        tokio::fs::write(&path, wav::encode(&chunk.samples, TARGET_RATE)).await.map_err(|e| format!("cannot write the chunk: {e}"))?;
+        let result = self.run_models(&hub, &path).await;
+        let _ = tokio::fs::remove_file(&path).await;
+        result
+    }
+
+    async fn run_models(&self, hub: &Arc<pm_media::MediaHub>, path: &Path) -> Result<Heard, String> {
+        let mut last = String::new();
+        for attempt in 0..2 {
+            let cands = self.order(self.models(attempt == 1).await);
+            if cands.is_empty() {
+                last = "no transcription model is usable: add a Groq key (free) in Accounts & models, or start a local whisper server".into();
+                continue;
+            }
+            for m in cands {
+                let req = MediaRequest { kind: Some(MediaKind::Transcription), models: vec![m.model.clone()], input_path: Some(path.to_string_lossy().into_owned()), language: self.language.clone(), ..Default::default() };
+                match hub.run_once(req).await {
+                    Ok(assets) => {
+                        let text = assets.iter().find_map(|a| a.text.clone()).unwrap_or_default().trim().to_string();
+                        pm_media::oneshot::remove_assets(&assets).await;
+                        *self.sticky.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.model.to_string());
+                        return Ok(Heard { text, model: m.model.to_string() });
+                    }
+                    Err(e) => last = format!("{}: {e}", m.model),
+                }
+            }
+        }
+        Err(last)
+    }
+}
+
+// ------------------------------------------------------------------ text cleanup
+
+fn norm(w: &str) -> String {
+    w.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+}
+
+/// Drops from `text` the words that repeat the end of `tail` (the previous chunk of the same speaker): a forced cut
+/// inside long speech makes the next chunk start one second earlier, so its first words are the previous last words.
+pub(super) fn merge_overlap(tail: &str, text: &str) -> (String, usize) {
+    let tw: Vec<String> = tail.split_whitespace().map(norm).collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let nw: Vec<String> = words.iter().map(|w| norm(w)).collect();
+    let max = 14.min(tw.len()).min(nw.len());
+    for k in (1..=max).rev() {
+        let a = &tw[tw.len() - k..];
+        let b = &nw[..k];
+        if a == b && !a.iter().all(|x| x.is_empty()) && (k >= 2 || a[0].chars().count() >= 5) {
+            return (words[k..].join(" "), k);
+        }
+    }
+    (words.join(" "), 0)
+}
+
+/// Phrases speech models invent on silence or music.
+pub(super) fn is_hallucination(text: &str) -> bool {
+    let t: String = text.to_lowercase().chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+    if t.is_empty() {
+        return true;
+    }
+    const JUNK: &[&str] = &[
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subtitles by the amara org community",
+        "altyazı mk",
+        "altyazı",
+        "izlediğiniz için teşekkürler",
+        "izlediğiniz için teşekkür ederim",
+        "bu videoyu izlediğiniz için teşekkürler",
+        "music",
+        "müzik",
+    ];
+    JUNK.contains(&t.as_str())
+}
+
+pub(super) fn tail_words(text: &str, n: usize) -> String {
+    let w: Vec<&str> = text.split_whitespace().collect();
+    w[w.len().saturating_sub(n)..].join(" ")
+}
+
+// ------------------------------------------------------------------ demo script
+
+const SCRIPT_EN_YOU: &[&str] = &[
+    "Good morning everyone, thanks for joining. Let's start with the launch plan for the new release.",
+    "I will send the updated checklist to the whole team by Thursday.",
+    "So we agreed: the beta goes out on the fifteenth, and the public release follows two weeks later.",
+    "Thanks all, that is everything from my side.",
+];
+const SCRIPT_EN_OTHERS: &[&str] = &[
+    "Sounds good. From the design side, the onboarding screens are ready and reviewed.",
+    "One risk is the payment provider review, it can take up to ten days, so we should file it now.",
+    "I can take that. I will file the review request tomorrow morning.",
+];
+const SCRIPT_TR_YOU: &[&str] = &[
+    "Herkese günaydın, katıldığınız için teşekkürler. Yeni sürümün yayın planıyla başlayalım.",
+    "Güncellenmiş kontrol listesini perşembeye kadar tüm ekibe göndereceğim.",
+    "Yani anlaştık: beta ayın on beşinde çıkıyor, herkese açık sürüm iki hafta sonra.",
+    "Teşekkürler, benden bu kadar.",
+];
+const SCRIPT_TR_OTHERS: &[&str] = &[
+    "Güzel. Tasarım tarafında karşılama ekranları hazır ve gözden geçirildi.",
+    "Bir risk ödeme sağlayıcısının incelemesi, on güne kadar sürebilir, o yüzden hemen başvurmalıyız.",
+    "Onu ben alıyorum. İnceleme başvurusunu yarın sabah yapacağım.",
+];
+
+pub(super) fn scripted_line(source: Source, seq: u64, language: Option<&str>) -> String {
+    let tr = language == Some("tr");
+    let list = match (source, tr) {
+        (Source::Mic, false) => SCRIPT_EN_YOU,
+        (Source::System, false) => SCRIPT_EN_OTHERS,
+        (Source::Mic, true) => SCRIPT_TR_YOU,
+        (Source::System, true) => SCRIPT_TR_OTHERS,
+    };
+    list[seq as usize % list.len()].to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlap_words_are_removed() {
+        let (t, k) = merge_overlap("so we agreed the beta goes out on the fifteenth", "on the fifteenth and the public release follows");
+        assert_eq!(k, 3);
+        assert_eq!(t, "and the public release follows");
+    }
+
+    #[test]
+    fn overlap_ignores_case_and_punctuation() {
+        let (t, k) = merge_overlap("we ship on Friday.", "Friday, and then we rest");
+        assert_eq!((k, t.as_str()), (1, "and then we rest"));
+        let (t, k) = merge_overlap("ok.", "ok, next topic");
+        assert_eq!(k, 0, "a short single word is not treated as overlap");
+        assert_eq!(t, "ok, next topic");
+    }
+
+    #[test]
+    fn no_overlap_keeps_text() {
+        let (t, k) = merge_overlap("hello there", "something else entirely");
+        assert_eq!((k, t.as_str()), (0, "something else entirely"));
+    }
+
+    #[test]
+    fn silence_hallucinations_are_dropped() {
+        assert!(is_hallucination("Thanks for watching!"));
+        assert!(is_hallucination("  ♪ "));
+        assert!(is_hallucination("Altyazı M.K."));
+        assert!(!is_hallucination("Thank you all for joining."));
+    }
+
+    #[test]
+    fn scripted_lines_follow_language_and_source() {
+        assert!(scripted_line(Source::Mic, 0, Some("tr")).contains("günaydın"));
+        assert!(scripted_line(Source::System, 4, None).contains("risk"));
+    }
+
+    #[test]
+    fn local_models_come_first() {
+        fn mi(p: &str, free: bool, local: bool) -> MediaModelInfo {
+            MediaModelInfo { model: ModelRef { provider: p.into(), model: "whisper".into() }, kind: MediaKind::Transcription, display_name: p.into(), description: None, free, needs_key: false, local, voices: vec![], sizes: vec![], price_hint: None }
+        }
+        let v = usable_sorted(&[mi("gemini", true, false), mi("groq", true, false), mi("local", true, true), mi("elevenlabs", false, false)]);
+        assert_eq!(v.iter().map(|m| m.model.provider.as_str()).collect::<Vec<_>>(), ["local", "groq", "gemini", "elevenlabs"]);
+    }
+}

@@ -1,0 +1,371 @@
+/* POLYMIND: calendar panel of the Meetings page. Layout glue only; colours, controls and type come from the Control UI tokens. */
+.calpanel {
+  position: relative;
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-5);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--card, transparent);
+}
+
+.calpanel--drag {
+  outline: 2px dashed var(--accent, currentColor);
+  outline-offset: -4px;
+}
+
+.calpanel__drop {
+  padding: var(--space-3);
+  text-align: center;
+  font-weight: 600;
+}
+
+.calpanel__head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.calpanel__title {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin: 0;
+  font-size: 1rem;
+}
+
+.calpanel__subtitle {
+  margin: var(--space-1) 0 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.calpanel__tools {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  flex-shrink: 0;
+}
+
+.calpanel__empty {
+  display: grid;
+  gap: var(--space-2);
+  justify-items: start;
+}
+
+.calpanel__empty p {
+  margin: 0;
+  max-width: 60ch;
+  color: var(--muted);
+}
+
+.calpanel__status {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.calpanel__status--warn {
+  color: var(--warn, var(--danger, currentColor));
+}
+
+.calgroup__title {
+  margin: var(--space-2) 0 var(--space-1);
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.calrows {
+  display: grid;
+  gap: var(--space-1);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.calrow {
+  display: grid;
+  grid-template-columns: 8.5rem auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-hover, rgba(127, 127, 127, 0.07));
+}
+
+.calrow__time {
+  display: grid;
+  font-variant-numeric: tabular-nums;
+  font-size: 0.85rem;
+}
+
+.calrow__time small {
+  color: var(--muted);
+}
+
+.calrow__main {
+  display: grid;
+  min-width: 0;
+}
+
+.calrow__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.calrow__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.calrow__meta > span + span::before {
+  content: "·";
+  margin-right: var(--space-2);
+}
+
+.calrow__actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-1);
+}
+
+@media (max-width: 960px) {
+  .calrow {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .calrow__time {
+    grid-column: 1 / -1;
+    display: flex;
+    gap: var(--space-2);
+  }
+
+  .calrow__actions {
+    grid-column: 1 / -1;
+    justify-content: flex-start;
+  }
+}
+
+.calprov {
+  display: inline-grid;
+  place-items: center;
+  width: 1.75rem;
+  height: 1.75rem;
+  border-radius: 8px;
+  color: var(--muted);
+}
+
+.calprov--meet {
+  color: #00832d;
+  background: rgba(0, 131, 45, 0.12);
+}
+
+.calprov--teams {
+  color: #5b5fc7;
+  background: rgba(91, 95, 199, 0.14);
+}
+
+.calprov--zoom {
+  color: #0b5cff;
+  background: rgba(11, 92, 255, 0.12);
+}
+
+.calbanner {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.calbanner__row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--accent, currentColor);
+  border-radius: var(--radius-md, 8px);
+}
+
+.calbanner__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-weight: 600;
+}
+
+.calbanner__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+}
+
+.calset {
+  display: grid;
+  gap: var(--space-2);
+  padding-bottom: var(--space-4);
+}
+
+.calset__title {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.calset__hint,
+.calset__sub {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.calset__sub {
+  display: block;
+}
+
+.calset__form,
+.calconn {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.calconn {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+
+.calconn__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.calset__buttons {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.calset__steps {
+  margin: 0;
+  padding-left: 1.1rem;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.calset__grid {
+  display: grid;
+  gap: var(--space-2);
+}
+
+.calset__inline {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.calsrc {
+  display: grid;
+  gap: var(--space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.calsrc__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+
+.calsrc__main {
+  display: grid;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.calsrc__name {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 600;
+}
+
+.calsrc__state {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+  overflow-wrap: anywhere;
+}
+
+.calsrc__state--bad {
+  color: var(--danger, currentColor);
+}
+
+.calsrc__host {
+  margin-right: var(--space-2);
+  font-family: var(--font-mono, monospace);
+}
+
+.calsrc__actions {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  flex-shrink: 0;
+}
+
+.caltest {
+  display: grid;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-hover, rgba(127, 127, 127, 0.07));
+  font-size: 0.85rem;
+}
+
+.caltest--bad {
+  color: var(--danger, currentColor);
+}
+
+.caltest ul {
+  margin: 0;
+  padding-left: 1.1rem;
+}
+
+.caltest__label {
+  color: var(--muted);
+}
+
+.calpanel__title svg,
+.calprov svg,
+.calbanner > .calbanner__row > svg,
+.calbanner__row > svg {
+  flex: none;
+  width: 1.1rem;
+  height: 1.1rem;
+}
+
+.calprov svg {
+  width: 1.15rem;
+  height: 1.15rem;
+}
+
+.calconn .calset__steps {
+  list-style: none;
+  padding-left: 0;
+}

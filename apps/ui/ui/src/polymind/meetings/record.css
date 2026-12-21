@@ -1,0 +1,218 @@
+/* POLYMIND: live recording panel of the Meetings page. Layout glue only; colours, controls and type come from the Control UI tokens. */
+.recpanel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 12px);
+}
+.recpanel[data-state="recording"],
+.recpanel[data-state="paused"],
+.recpanel[data-state="finalizing"] {
+  border-color: var(--danger, var(--border));
+}
+.recpanel__title {
+  font-size: 0.95rem;
+}
+.recpanel__hint {
+  margin: var(--space-1) 0 0;
+}
+.recpanel__warn {
+  color: var(--warn, var(--text));
+}
+
+.recbanner {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border-radius: var(--radius-md, 8px);
+  background: #b42318;
+  color: #fff;
+  font-weight: 600;
+}
+.recbanner[data-kind="paused"],
+.recbanner[data-kind="finalizing"] {
+  background: #8a5a00;
+}
+.recbanner__dot {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.recbanner[data-kind="recording"] .recbanner__dot {
+  animation: recpulse 1.2s ease-in-out infinite;
+}
+.recbanner__text {
+  flex: 1;
+}
+.recbanner__time {
+  font-variant-numeric: tabular-nums;
+}
+@keyframes recpulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recbanner[data-kind="recording"] .recbanner__dot {
+    animation: none;
+  }
+}
+
+.recsources {
+  display: grid;
+  gap: var(--space-2);
+}
+.recsource {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+  cursor: pointer;
+}
+.recsource input {
+  margin-top: 0.2rem;
+}
+.recsource__text {
+  display: grid;
+  gap: 2px;
+}
+.recsource__title {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  font-weight: 500;
+}
+
+.recmeters {
+  display: grid;
+  gap: var(--space-1);
+}
+.recmeter {
+  display: grid;
+  grid-template-columns: 5.5rem 1fr 6rem;
+  align-items: center;
+  gap: var(--space-2);
+  font-size: 0.85rem;
+}
+.recmeter[data-off="true"] {
+  opacity: 0.55;
+}
+.recmeter__bar {
+  height: 0.6rem;
+  border-radius: 999px;
+  background: var(--bg-muted, rgba(127, 127, 127, 0.2));
+  overflow: hidden;
+}
+.recmeter__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent, currentColor);
+  transition: width 120ms linear;
+}
+.recmeter__note {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+}
+
+.recbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.recbar__perm {
+  margin-left: auto;
+}
+
+.recperm {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+}
+.recperm__rows {
+  display: grid;
+  gap: var(--space-2);
+}
+.recperm__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+.recperm__row > span:first-child {
+  min-width: 11rem;
+  font-weight: 500;
+}
+.recperm__actions {
+  display: flex;
+  gap: var(--space-2);
+}
+
+.reclive__head {
+  font-weight: 600;
+  margin-bottom: var(--space-1);
+}
+.reclive__box {
+  max-height: 18rem;
+  overflow-y: auto;
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  scroll-behavior: smooth;
+}
+.reclive__line {
+  display: grid;
+  grid-template-columns: 3.5rem 5rem 1fr;
+  gap: var(--space-2);
+  align-items: baseline;
+}
+.reclive__time {
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.8rem;
+}
+.reclive__who {
+  font-weight: 600;
+  font-size: 0.85rem;
+}
+.reclive__who[data-who="you"] {
+  color: var(--accent, inherit);
+}
+@media (max-width: 640px) {
+  .reclive__line {
+    grid-template-columns: 3rem 1fr;
+  }
+  .reclive__text {
+    grid-column: 1 / -1;
+  }
+  .recmeter {
+    grid-template-columns: 4rem 1fr 5rem;
+  }
+}
+
+.recsettings summary {
+  cursor: pointer;
+  font-weight: 500;
+}
+.recsettings__body {
+  display: grid;
+  gap: var(--space-3);
+  padding-top: var(--space-3);
+}
+
+.recpanel svg {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}

@@ -1,0 +1,1464 @@
+//! Polymind "meetings" screens: RPC adapter between the OpenClaw-protocol UI and the Polymind backend.
+//! Owned by one feature; other code only calls `dispatch` / `METHODS` from `methods/mod.rs`.
+//!
+//! A meeting is a record (title, date, participants, optional project) with a transcript (typed, pasted, imported
+//! from a .txt/.md/.vtt/.srt file, or produced by the media studio's transcription models from an audio/video file),
+//! notes, and an AI summary (overview, decisions, action items, risks) written by the user's own models through the
+//! model router. Records live in the store's key-value area under `meetings/m/<id>`; audio files are copied to
+//! `<data dir>/meetings/<id>/`.
+//!
+//! Two method families:
+//! - `polymind.meetings.*`: the full feature (create, edit, delete, transcribe, summarize, export, send to chat).
+//! - `transcripts.*`: the upstream archive protocol (`list`, `get`, `summarize`, `export`, `status`), a read view
+//!   over the same records, so the upstream schema-validated callers keep working.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use base64::Engine as _;
+use futures::StreamExt;
+use pm_types::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::ctx::UiCtx;
+use crate::wire::{now, p_bool, p_str, p_u64, RpcError, RpcResult};
+
+mod detect;
+mod rec;
+mod stt;
+
+/// Methods this module answers (advertised in the hello frame).
+pub const METHODS: &[&str] = &[
+    "polymind.meetings.record.devices",
+    "polymind.meetings.record.permission",
+    "polymind.meetings.record.requestPermission",
+    "polymind.meetings.record.consent",
+    "polymind.meetings.record.openSettings",
+    "polymind.meetings.record.settings",
+    "polymind.meetings.record.setSettings",
+    "polymind.meetings.record.start",
+    "polymind.meetings.record.stop",
+    "polymind.meetings.record.pause",
+    "polymind.meetings.record.resume",
+    "polymind.meetings.record.status",
+    "polymind.meetings.record.detect",
+    "polymind.meetings.record.dismissDetected",
+    "polymind.meetings.record.simulateDetected",
+    "polymind.meetings.capabilities",
+    "polymind.meetings.list",
+    "polymind.meetings.get",
+    "polymind.meetings.create",
+    "polymind.meetings.update",
+    "polymind.meetings.delete",
+    "polymind.meetings.transcribe",
+    "polymind.meetings.cancelTranscription",
+    "polymind.meetings.summarize",
+    "polymind.meetings.export",
+    "polymind.meetings.sendActionItems",
+    "transcripts.list",
+    "transcripts.get",
+    "transcripts.summarize",
+    "transcripts.export",
+    "transcripts.status",
+];
+
+const KV_PREFIX: &str = "meetings/m/";
+const PROVIDER_ID: &str = "polymind-meetings";
+const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TRANSCRIPT_CHARS: usize = 2_000_000;
+/// Transcripts longer than this are summarized in pieces first (small free models have small context windows).
+const CHUNK_CHARS: usize = 14_000;
+const MAX_CHUNKS: usize = 24;
+const SUMMARY_TIMEOUT_SECS: u64 = 180;
+
+// ------------------------------------------------------------------ data model
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Segment {
+    pub seq: u32,
+    /// Offset from the start of the meeting, when the transcript carried timestamps.
+    pub start_ms: Option<u64>,
+    /// Only set when the transcript names speakers (the timeline works without them).
+    pub speaker: Option<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ActionItem {
+    pub id: String,
+    pub text: String,
+    pub owner: Option<String>,
+    pub due: Option<String>,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Summary {
+    pub overview: String,
+    pub decisions: Vec<String>,
+    pub action_items: Vec<ActionItem>,
+    pub risks: Vec<String>,
+    pub model: Option<String>,
+    /// "model" or "heuristic" (the model answered, but not in the requested shape).
+    pub source: String,
+    pub generated_at: i64,
+    pub language: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AudioRef {
+    pub path: String,
+    pub name: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct JobRef {
+    pub job_ids: Vec<String>,
+    pub models: Vec<String>,
+    pub started_at: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Meeting {
+    pub id: String,
+    pub title: String,
+    /// Start of the meeting, ms since the epoch.
+    pub date: i64,
+    pub participants: Vec<String>,
+    pub project_id: Option<String>,
+    /// Calendar event this meeting was created from (set by the calendar feature).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calendar_event_id: Option<String>,
+    pub notes: String,
+    /// "manual" | "transcript" | "audio"
+    pub source: String,
+    /// "empty" | "transcribing" | "ready" | "failed"
+    pub status: String,
+    pub error: Option<String>,
+    pub segments: Vec<Segment>,
+    pub audio: Option<AudioRef>,
+    pub job: Option<JobRef>,
+    pub summary: Option<Summary>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+fn kv_key(id: &str) -> String {
+    format!("{KV_PREFIX}{id}")
+}
+
+async fn load(ctx: &UiCtx, id: &str) -> Result<Meeting, RpcError> {
+    let v = ctx.deps.store.kv_get(&kv_key(id)).await?.ok_or_else(|| RpcError::invalid("meeting not found"))?;
+    serde_json::from_value(v).map_err(|e| RpcError::invalid(format!("meeting record is damaged: {e}")))
+}
+
+async fn save(ctx: &UiCtx, m: &Meeting) -> Result<(), RpcError> {
+    ctx.deps.store.kv_set(&kv_key(&m.id), &serde_json::to_value(m)?).await?;
+    Ok(())
+}
+
+async fn load_all(ctx: &UiCtx) -> Vec<Meeting> {
+    let rows = ctx.deps.store.kv_list(KV_PREFIX).await.unwrap_or_default();
+    rows.into_iter().filter_map(|(_, v)| serde_json::from_value::<Meeting>(v).ok()).collect()
+}
+
+fn need<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
+    p_str(p, k).filter(|s| !s.trim().is_empty()).ok_or_else(|| RpcError::invalid(format!("{k} is required")))
+}
+
+fn clean_list(v: &Value) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    if let Some(a) = v.as_array() {
+        for x in a {
+            if let Some(s) = x.as_str() {
+                let s = s.trim();
+                if !s.is_empty() && s.chars().count() <= 120 && !out.iter().any(|o| o == s) {
+                    out.push(s.to_string());
+                }
+            }
+        }
+    }
+    out.truncate(100);
+    out
+}
+
+fn meetings_dir(ctx: &UiCtx) -> PathBuf {
+    ctx.cfg.data_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("polymind")).join("meetings")
+}
+
+// ------------------------------------------------------------------ transcript parsing
+
+/// `mm:ss`, `h:mm:ss` or `hh:mm:ss[.mmm]` (comma or dot) -> ms.
+fn parse_clock(s: &str) -> Option<u64> {
+    let s = s.trim().replace(',', ".");
+    let (main, frac) = match s.split_once('.') {
+        Some((a, b)) => (a.to_string(), b.to_string()),
+        None => (s.clone(), String::new()),
+    };
+    let parts: Vec<&str> = main.split(':').collect();
+    if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || p.len() > 3 || !p.chars().all(|c| c.is_ascii_digit())) {
+        return None;
+    }
+    let nums: Vec<u64> = parts.iter().map(|p| p.parse::<u64>().unwrap_or(0)).collect();
+    let secs = if nums.len() == 3 { nums[0] * 3600 + nums[1] * 60 + nums[2] } else { nums[0] * 60 + nums[1] };
+    let ms = if frac.is_empty() { 0 } else { format!("{:0<3}", &frac[..frac.len().min(3)]).parse::<u64>().unwrap_or(0) };
+    Some(secs * 1000 + ms)
+}
+
+/// Strips a leading `[00:12]`, `(00:12)` or `00:12` timestamp.
+fn split_timestamp(line: &str) -> (Option<u64>, &str) {
+    let t = line.trim_start();
+    let (open, rest) = match t.chars().next() {
+        Some('[') => (Some(']'), &t[1..]),
+        Some('(') => (Some(')'), &t[1..]),
+        _ => (None, t),
+    };
+    let end = match open {
+        Some(c) => rest.find(c),
+        None => rest.find(|c: char| c.is_whitespace()),
+    };
+    if let Some(e) = end {
+        if let Some(ms) = parse_clock(&rest[..e]) {
+            let after = &rest[e + if open.is_some() { 1 } else { 0 }..];
+            return (Some(ms), after.trim_start_matches(|c: char| c.is_whitespace() || c == '-' || c == '\u{2013}'));
+        }
+    }
+    (None, line.trim())
+}
+
+/// "Name: text" when `Name` looks like a person (short, no sentence punctuation).
+fn split_speaker(line: &str) -> (Option<String>, &str) {
+    if let Some((name, rest)) = line.split_once(':') {
+        let n = name.trim();
+        let words = n.split_whitespace().count();
+        if !n.is_empty()
+            && n.chars().count() <= 40
+            && (1..=4).contains(&words)
+            && !n.chars().any(|c| matches!(c, '.' | '?' | '!' | ',' | ';' | '/' | '\\' | '"' | '(' | ')') || c.is_ascii_digit())
+            && !rest.trim().is_empty()
+            && !rest.trim_start().starts_with("//")
+        {
+            return (Some(n.to_string()), rest.trim());
+        }
+    }
+    (None, line.trim())
+}
+
+/// Splits a long block of text into sentence-aligned chunks of at most `max` characters.
+fn chunk_sentences(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = vec![];
+    let mut cur = String::new();
+    let mut sentence = String::new();
+    let flush_sentence = |sentence: &mut String, cur: &mut String, out: &mut Vec<String>| {
+        let s = sentence.trim();
+        if s.is_empty() {
+            sentence.clear();
+            return;
+        }
+        if !cur.is_empty() && cur.chars().count() + 1 + s.chars().count() > max {
+            out.push(std::mem::take(cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(s);
+        sentence.clear();
+    };
+    let chars: Vec<char> = text.chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        sentence.push(*c);
+        let end = matches!(c, '.' | '!' | '?' | '\u{2026}') && chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(true);
+        if end || sentence.chars().count() >= max {
+            flush_sentence(&mut sentence, &mut cur, &mut out);
+        }
+    }
+    flush_sentence(&mut sentence, &mut cur, &mut out);
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// Turns pasted/uploaded transcript text into timeline segments. Understands WebVTT/SRT cues, `[00:12] Name: text`
+/// lines and plain paragraphs; speaker names and timestamps are optional everywhere.
+pub fn parse_transcript(text: &str) -> Vec<Segment> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let text = text.trim_start_matches('\u{feff}');
+    let mut segs: Vec<Segment> = vec![];
+    let push = |segs: &mut Vec<Segment>, start: Option<u64>, speaker: Option<String>, body: &str| {
+        let body = body.trim();
+        if body.is_empty() {
+            return;
+        }
+        for piece in chunk_sentences(body, 600) {
+            segs.push(Segment { seq: segs.len() as u32, start_ms: start, speaker: speaker.clone(), text: piece });
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    let is_cue = |l: &str| l.contains("-->");
+    if lines.iter().any(|l| is_cue(l)) {
+        // WebVTT / SRT: cue timing line, then text lines until a blank line.
+        let mut i = 0;
+        while i < lines.len() {
+            let l = lines[i].trim();
+            if is_cue(l) {
+                let start = l.split("-->").next().and_then(|s| parse_clock(s.trim()));
+                let mut body = String::new();
+                i += 1;
+                while i < lines.len() && !lines[i].trim().is_empty() {
+                    if !body.is_empty() {
+                        body.push(' ');
+                    }
+                    body.push_str(lines[i].trim());
+                    i += 1;
+                }
+                // Strip WebVTT inline tags such as <c> and <v Name>.
+                let mut clean = String::new();
+                let mut in_tag = false;
+                let mut speaker: Option<String> = None;
+                let raw = body.clone();
+                if let Some(rest) = raw.strip_prefix("<v ") {
+                    if let Some(end) = rest.find('>') {
+                        speaker = Some(rest[..end].trim().to_string());
+                    }
+                }
+                for c in body.chars() {
+                    match c {
+                        '<' => in_tag = true,
+                        '>' => in_tag = false,
+                        _ if !in_tag => clean.push(c),
+                        _ => {}
+                    }
+                }
+                push(&mut segs, start, speaker, &clean);
+            } else {
+                i += 1;
+            }
+        }
+        return segs;
+    }
+    let mut para = String::new();
+    let flush_para = |para: &mut String, segs: &mut Vec<Segment>| {
+        if !para.trim().is_empty() {
+            let body = para.trim().to_string();
+            push(segs, None, None, &body);
+        }
+        para.clear();
+    };
+    for raw in lines {
+        let line = raw.trim();
+        if line.is_empty() {
+            flush_para(&mut para, &mut segs);
+            continue;
+        }
+        let (ts, rest) = split_timestamp(line);
+        let (speaker, body) = split_speaker(rest);
+        if ts.is_some() || speaker.is_some() {
+            flush_para(&mut para, &mut segs);
+            push(&mut segs, ts, speaker, body);
+        } else {
+            if !para.is_empty() {
+                para.push(' ');
+            }
+            para.push_str(line);
+        }
+    }
+    flush_para(&mut para, &mut segs);
+    segs
+}
+
+fn transcript_text(m: &Meeting) -> String {
+    let mut s = String::new();
+    for seg in &m.segments {
+        if let Some(sp) = &seg.speaker {
+            s.push_str(sp);
+            s.push_str(": ");
+        }
+        s.push_str(&seg.text);
+        s.push('\n');
+    }
+    s
+}
+
+fn clock(ms: u64) -> String {
+    let s = ms / 1000;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    }
+}
+
+fn timeline_line(seg: &Segment) -> String {
+    let mut s = String::new();
+    if let Some(ms) = seg.start_ms {
+        s.push_str(&format!("[{}] ", clock(ms)));
+    }
+    if let Some(sp) = &seg.speaker {
+        s.push_str(&format!("{sp}: "));
+    }
+    s.push_str(&seg.text);
+    s
+}
+
+// ------------------------------------------------------------------ summary parsing
+
+fn str_list(v: &Value) -> Vec<String> {
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| match x {
+                    Value::String(s) => Some(s.trim().to_string()),
+                    Value::Object(o) => o.get("text").and_then(Value::as_str).map(|s| s.trim().to_string()),
+                    _ => None,
+                })
+                .filter(|s| !s.is_empty())
+                .take(50)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn opt_str(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null")).map(str::to_string)
+}
+
+/// Extracts the first top-level JSON object from a model reply (tolerates code fences and chatter around it).
+fn extract_json(text: &str) -> Option<Value> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<Value>(&text[start..=end]).ok().filter(Value::is_object)
+}
+
+/// Builds a [`Summary`] from the model's JSON reply. None when the reply is not the requested shape.
+pub fn summary_from_json(v: &Value) -> Option<Summary> {
+    let overview = opt_str(v, "overview").or_else(|| opt_str(v, "summary"))?;
+    let action_items: Vec<ActionItem> = v
+        .get("actionItems")
+        .or_else(|| v.get("action_items"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let (text, owner, due) = match x {
+                        Value::String(s) => (s.trim().to_string(), None, None),
+                        Value::Object(_) => (opt_str(x, "text").or_else(|| opt_str(x, "task"))?, opt_str(x, "owner").or_else(|| opt_str(x, "assignee")), opt_str(x, "due").or_else(|| opt_str(x, "deadline"))),
+                        _ => return None,
+                    };
+                    if text.is_empty() {
+                        return None;
+                    }
+                    Some(ActionItem { id: new_id(), text, owner, due, done: false })
+                })
+                .take(50)
+                .collect()
+        })
+        .unwrap_or_default();
+    Some(Summary {
+        overview,
+        decisions: str_list(v.get("decisions").unwrap_or(&Value::Null)),
+        action_items,
+        risks: str_list(v.get("risks").unwrap_or(&Value::Null)),
+        model: None,
+        source: "model".into(),
+        generated_at: now(),
+        language: None,
+    })
+}
+
+/// Fallback when the model did not answer in the requested shape: the reply (if any) becomes the overview, decisions
+/// and action items are lifted from lines of the transcript that state them explicitly.
+pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
+    let decision_marks = ["decided", "decision", "agreed", "we will go with", "karar", "anlaştık", "kararlaştır"];
+    let action_marks = ["action item", "action:", "todo", "to-do", "will send", "will prepare", "needs to", "should ", "yapılacak", "görev", "eylem", "hazırlayacak", "gönderecek", "takip"];
+    let mut decisions = vec![];
+    let mut actions = vec![];
+    for seg in &m.segments {
+        let low = seg.text.to_lowercase();
+        let line: String = seg.text.chars().take(240).collect();
+        if decision_marks.iter().any(|k| low.contains(k)) && decisions.len() < 12 {
+            decisions.push(line.clone());
+        } else if action_marks.iter().any(|k| low.contains(k)) && actions.len() < 20 {
+            actions.push(ActionItem { id: new_id(), text: line, owner: seg.speaker.clone(), due: None, done: false });
+        }
+    }
+    let overview = {
+        let t = model_text.trim();
+        let base = if t.is_empty() { m.segments.iter().take(3).map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ") } else { t.to_string() };
+        base.chars().take(600).collect::<String>()
+    };
+    Summary { overview, decisions, action_items: actions, risks: vec![], model: None, source: "heuristic".into(), generated_at: now(), language: None }
+}
+
+fn summary_markdown(m: &Meeting, s: &Summary) -> String {
+    let mut out = format!("# {}\n\n", m.title);
+    out.push_str(&s.overview);
+    out.push_str("\n\n");
+    if !s.decisions.is_empty() {
+        out.push_str("## Decisions\n\n");
+        for d in &s.decisions {
+            out.push_str(&format!("- {d}\n"));
+        }
+        out.push('\n');
+    }
+    if !s.action_items.is_empty() {
+        out.push_str("## Action items\n\n");
+        for a in &s.action_items {
+            out.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line(a)));
+        }
+        out.push('\n');
+    }
+    if !s.risks.is_empty() {
+        out.push_str("## Risks\n\n");
+        for r in &s.risks {
+            out.push_str(&format!("- {r}\n"));
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn action_line(a: &ActionItem) -> String {
+    let mut s = a.text.clone();
+    if let Some(o) = &a.owner {
+        s.push_str(&format!(" (owner: {o})"));
+    }
+    if let Some(d) = &a.due {
+        s.push_str(&format!(" (due: {d})"));
+    }
+    s
+}
+
+// ------------------------------------------------------------------ model call
+
+fn language_name(code: &str) -> &'static str {
+    match code.to_lowercase().split(['-', '_']).next().unwrap_or("") {
+        "tr" => "Turkish",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "ru" => "Russian",
+        "ar" => "Arabic",
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        _ => "English",
+    }
+}
+
+fn target_of(model: Option<&str>) -> Result<RouteTarget, RpcError> {
+    match model.map(str::trim).filter(|s| !s.is_empty() && *s != "auto") {
+        None => Ok(RouteTarget::Auto { tags: vec!["free".into()] }),
+        Some(s) => {
+            let model = s.parse::<ModelRef>().map_err(RpcError::invalid)?;
+            Ok(RouteTarget::Model { model, fallbacks: vec![] })
+        }
+    }
+}
+
+/// One tool-less model call returning the full text and the model that answered.
+async fn ask_model(ctx: &UiCtx, target: &RouteTarget, system: &str, prompt: String, max_tokens: u32) -> Result<(String, Option<ModelRef>), RpcError> {
+    let model = match target {
+        RouteTarget::Model { model, .. } => model.model.clone(),
+        _ => String::new(),
+    };
+    let req = ChatRequest { model, system: Some(system.to_string()), messages: vec![Message::user_text(prompt)], max_tokens: Some(max_tokens), temperature: Some(0.2), ..Default::default() };
+    let prefs = RoutingPrefs::default();
+    let cancel = CancellationToken::new();
+    let run = async {
+        let (used, mut stream) = ctx.deps.router.chat_stream(target, &prefs, req, cancel.clone()).await.map_err(|e| RpcError::unavailable(format!("the model could not be reached: {e}")))?;
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
+                Ok(StreamEvent::Done { .. }) => break,
+                Ok(_) => {}
+                Err(e) => return Err(RpcError::unavailable(format!("the model failed: {e}"))),
+            }
+        }
+        Ok((text, Some(used)))
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(SUMMARY_TIMEOUT_SECS), run).await {
+        Ok(r) => r,
+        Err(_) => {
+            cancel.cancel();
+            Err(RpcError::unavailable("the model took too long to answer"))
+        }
+    }
+}
+
+const SUMMARY_SYSTEM: &str = "You turn meeting transcripts into structured notes. You never invent facts: every decision and action item must be stated in the transcript. Speakers may be unlabeled; do not guess who spoke.";
+
+fn summary_prompt(m: &Meeting, body: &str, language: &str, partial: bool) -> String {
+    let lang = language_name(language);
+    let mut p = String::new();
+    p.push_str("Meeting transcript notes\n");
+    p.push_str(&format!("Title: {}\n", m.title));
+    if !m.participants.is_empty() {
+        p.push_str(&format!("Participants: {}\n", m.participants.join(", ")));
+    }
+    if !m.notes.trim().is_empty() {
+        let notes: String = m.notes.chars().take(2000).collect();
+        p.push_str(&format!("The user's own notes (they steer what matters):\n{notes}\n"));
+    }
+    p.push_str("\nTranscript:\n");
+    p.push_str(body);
+    p.push_str("\n\n");
+    if partial {
+        p.push_str(&format!("Write short bullet notes (in {lang}) of the key points, decisions, tasks (with owner and due date when stated) and risks in THIS part of the meeting. Plain text, no JSON."));
+    } else {
+        p.push_str(&format!(
+            "Reply with ONLY one JSON object (no code fences) written in {lang}:\n{{\"overview\": \"2-4 sentence summary\", \"decisions\": [\"...\"], \"actionItems\": [{{\"text\": \"...\", \"owner\": \"name or null\", \"due\": \"date or null\"}}], \"risks\": [\"...\"]}}\nUse empty arrays when the transcript has no decisions, action items or risks."
+        ));
+    }
+    p
+}
+
+/// Summarizes the meeting through the user's chosen model (or the free auto route). Long transcripts are reduced in
+/// pieces first.
+async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &str) -> Result<Summary, RpcError> {
+    let target = target_of(model)?;
+    let full = transcript_text(m);
+    if full.trim().is_empty() {
+        return Err(RpcError::invalid("this meeting has no transcript to summarize yet"));
+    }
+    let mut used: Option<ModelRef> = None;
+    let body = if full.chars().count() > CHUNK_CHARS {
+        let chunks = chunk_sentences(&full.replace('\n', " \n "), CHUNK_CHARS);
+        if chunks.len() > MAX_CHUNKS {
+            return Err(RpcError::invalid("the transcript is too long to summarize in one go (split the meeting)"));
+        }
+        let total = chunks.len();
+        let mut notes = String::new();
+        for (i, c) in chunks.iter().enumerate() {
+            let (t, u) = ask_model(ctx, &target, SUMMARY_SYSTEM, summary_prompt(m, c, language, true), 900).await?;
+            used = u.or(used);
+            notes.push_str(&format!("Part {}/{}:\n{}\n\n", i + 1, total, t.trim()));
+        }
+        notes
+    } else {
+        full
+    };
+    let (reply, u) = ask_model(ctx, &target, SUMMARY_SYSTEM, summary_prompt(m, &body, language, false), 1500).await?;
+    used = u.or(used);
+    let mut s = match extract_json(&reply).as_ref().and_then(summary_from_json) {
+        Some(s) => s,
+        None => heuristic_summary(m, &reply),
+    };
+    s.model = used.map(|u| u.to_string());
+    s.language = Some(language.to_string());
+    Ok(s)
+}
+
+// ------------------------------------------------------------------ transcription
+
+fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
+    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("the media studio is not set up in this build, so audio cannot be transcribed here (you can still paste a transcript)"))
+}
+
+fn safe_file_name(name: &str) -> String {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let cleaned: String = base.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') { c } else { '_' }).collect();
+    let cleaned = cleaned.trim().trim_matches('.').to_string();
+    let cleaned: String = cleaned.chars().take(80).collect();
+    if cleaned.is_empty() {
+        "recording".into()
+    } else {
+        cleaned
+    }
+}
+
+/// Brings a `transcribing` meeting up to date with its media jobs (also after an app restart).
+async fn reconcile(ctx: &UiCtx, m: &mut Meeting) {
+    if m.status == "recording" {
+        rec::recover_interrupted(ctx, m).await;
+        return;
+    }
+    if m.status != "transcribing" {
+        return;
+    }
+    let Some(job) = m.job.clone() else {
+        m.status = "failed".into();
+        m.error = Some("no transcription job is attached to this meeting".into());
+        return;
+    };
+    let Ok(hub) = media(ctx) else {
+        return;
+    };
+    let jobs: Vec<MediaJob> = hub.list_jobs(500).await.into_iter().filter(|j| job.job_ids.contains(&j.id)).collect();
+    if jobs.is_empty() {
+        m.status = "failed".into();
+        m.error = Some("the transcription job was lost (the app was restarted); add the file again".into());
+        let _ = save(ctx, m).await;
+        return;
+    }
+    let active = jobs.iter().any(|j| matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running));
+    if active {
+        return;
+    }
+    let done = jobs.iter().find(|j| j.status == MediaJobStatus::Succeeded && j.assets.iter().any(|a| a.text.as_deref().is_some_and(|t| !t.trim().is_empty())));
+    if let Some(j) = done {
+        let text = j.assets.iter().filter_map(|a| a.text.clone()).collect::<Vec<_>>().join("\n\n");
+        let text: String = text.chars().take(MAX_TRANSCRIPT_CHARS).collect();
+        m.segments = parse_transcript(&text);
+        m.status = "ready".into();
+        m.error = None;
+        m.job = None;
+        m.updated_at = now();
+    } else {
+        let all_cancelled = jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled);
+        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
+        m.error = Some(if all_cancelled {
+            "transcription was cancelled".into()
+        } else {
+            jobs.iter().filter_map(|j| j.error.clone()).next().unwrap_or_else(|| "the transcription returned no text".into())
+        });
+        m.job = None;
+        m.updated_at = now();
+    }
+    let _ = save(ctx, m).await;
+}
+
+async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let id = need(p, "id")?;
+    let mut m = load(ctx, id).await?;
+    if m.status == "transcribing" {
+        return Err(RpcError::invalid("this meeting is already being transcribed"));
+    }
+    let hub = media(ctx)?;
+    let models: Vec<ModelRef> = {
+        let mut v = vec![];
+        for s in crate::wire::p_str_list(p, "models") {
+            v.push(s.parse::<ModelRef>().map_err(RpcError::invalid)?);
+        }
+        v
+    };
+    if models.is_empty() {
+        return Err(RpcError::invalid("choose a transcription model"));
+    }
+    let dir = meetings_dir(ctx).join(&m.id);
+    tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the meeting folder: {e}")))?;
+    let (path, name): (PathBuf, String) = if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
+        if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
+            return Err(RpcError::invalid("the file is too large (64 MB limit); pick it by path instead"));
+        }
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64"))?;
+        let name = safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm"));
+        let target = dir.join(&name);
+        tokio::fs::write(&target, &bytes).await.map_err(|e| RpcError::unavailable(format!("cannot save the file: {e}")))?;
+        (target, name)
+    } else if let Some(src) = p_str(p, "path").filter(|s| !s.trim().is_empty()) {
+        let src = PathBuf::from(src.trim());
+        if !src.is_file() {
+            return Err(RpcError::invalid(format!("file not found: {}", src.display())));
+        }
+        let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        let target = dir.join(&name);
+        tokio::fs::copy(&src, &target).await.map_err(|e| RpcError::unavailable(format!("cannot copy the file: {e}")))?;
+        (target, name)
+    } else {
+        return Err(RpcError::invalid("give a file (audioBase64 + fileName) or a path"));
+    };
+    let size = tokio::fs::metadata(&path).await.map(|md| md.len()).unwrap_or(0);
+    let req = MediaRequest {
+        kind: Some(MediaKind::Transcription),
+        models: models.clone(),
+        input_path: Some(path.to_string_lossy().to_string()),
+        language: p_str(p, "language").map(str::to_string).filter(|s| s != "auto"),
+        ..Default::default()
+    };
+    let jobs = hub.generate(req).await?;
+    m.audio = Some(AudioRef { path: path.to_string_lossy().to_string(), name, size });
+    m.job = Some(JobRef { job_ids: jobs.iter().map(|j| j.id.clone()).collect(), models: models.iter().map(|x| x.to_string()).collect(), started_at: now() });
+    m.status = "transcribing".into();
+    m.error = None;
+    if m.source == "manual" || m.segments.is_empty() {
+        m.source = "audio".into();
+    }
+    m.updated_at = now();
+    save(ctx, &m).await?;
+    Ok(json!({ "meeting": full_view(&m), "jobs": serde_json::to_value(jobs)? }))
+}
+
+async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut m = load(ctx, need(p, "id")?).await?;
+    if let (Some(job), Ok(hub)) = (m.job.clone(), media(ctx)) {
+        for id in &job.job_ids {
+            hub.cancel(id);
+        }
+    }
+    if m.status == "transcribing" {
+        m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
+        m.job = None;
+        m.error = None;
+        m.updated_at = now();
+        save(ctx, &m).await?;
+    }
+    Ok(json!({ "meeting": full_view(&m) }))
+}
+
+// ------------------------------------------------------------------ views
+
+fn list_view(m: &Meeting) -> Value {
+    json!({
+        "id": m.id, "title": m.title, "date": m.date, "participants": m.participants, "projectId": m.project_id, "calendarEventId": m.calendar_event_id,
+        "status": m.status, "source": m.source, "segmentCount": m.segments.len(),
+        "hasSummary": m.summary.is_some(), "actionOpen": m.summary.as_ref().map(|s| s.action_items.iter().filter(|a| !a.done).count()).unwrap_or(0),
+        "overview": m.summary.as_ref().map(|s| s.overview.chars().take(280).collect::<String>()),
+        "hasAudio": m.audio.is_some(), "updatedAt": m.updated_at, "createdAt": m.created_at,
+    })
+}
+
+fn full_view(m: &Meeting) -> Value {
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.insert("segmentCount".into(), json!(m.segments.len()));
+        // The audio path is shown as a file name only.
+        if let Some(a) = o.get_mut("audio") {
+            if let Some(ao) = a.as_object_mut() {
+                ao.remove("path");
+            }
+        }
+    }
+    v
+}
+
+async fn project_names(ctx: &UiCtx) -> std::collections::HashMap<String, String> {
+    ctx.deps.store.list_projects().await.unwrap_or_default().into_iter().map(|p| (p.id, p.name)).collect()
+}
+
+fn live_recording_caps() -> Value {
+    let d = pm_audio_capture::list_devices(pm_audio_capture::BackendMode::from_env());
+    json!({ "microphone": !d.mics.is_empty(), "systemAudio": d.system.supported, "systemAudioReason": d.system.reason, "platform": d.platform, "native": true, "demo": d.fake })
+}
+
+async fn capabilities(ctx: &Arc<UiCtx>) -> RpcResult {
+    rec::ensure_detector(ctx);
+    let mut models = vec![];
+    let transcription = match &ctx.deps.extras.media {
+        Some(hub) => {
+            for mi in hub.list_models().await.into_iter().filter(|m| m.kind == MediaKind::Transcription) {
+                models.push(json!({ "ref": mi.model.to_string(), "name": mi.display_name, "free": mi.free, "needsKey": mi.needs_key, "local": mi.local, "description": mi.description }));
+            }
+            true
+        }
+        None => false,
+    };
+    Ok(json!({
+        "transcription": { "available": transcription, "models": models },
+        // Native recording (`polymind.meetings.record.*`): microphone and the audio of the meeting app, with a live
+        // transcript. `systemAudio` says whether this computer can capture other apps' audio at all.
+        "liveRecording": live_recording_caps(),
+        "summaries": true,
+        "limits": { "uploadBytes": MAX_UPLOAD_BYTES, "transcriptChars": MAX_TRANSCRIPT_CHARS },
+    }))
+}
+
+async fn list(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut all = load_all(ctx).await;
+    for m in all.iter_mut() {
+        reconcile(ctx, m).await;
+    }
+    let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let project = p_str(p, "projectId").filter(|s| !s.is_empty());
+    let names = project_names(ctx).await;
+    all.retain(|m| {
+        project.map(|pid| m.project_id.as_deref() == Some(pid)).unwrap_or(true)
+            && q.as_ref()
+                .map(|q| m.title.to_lowercase().contains(q) || m.participants.iter().any(|x| x.to_lowercase().contains(q)) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q)) || m.notes.to_lowercase().contains(q))
+                .unwrap_or(true)
+    });
+    all.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.created_at.cmp(&a.created_at)));
+    let meetings: Vec<Value> = all
+        .iter()
+        .map(|m| {
+            let mut v = list_view(m);
+            v["projectName"] = json!(m.project_id.as_ref().and_then(|id| names.get(id)));
+            v
+        })
+        .collect();
+    Ok(json!({ "meetings": meetings }))
+}
+
+async fn get(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut m = load(ctx, need(p, "id")?).await?;
+    reconcile(ctx, &mut m).await;
+    let names = project_names(ctx).await;
+    let mut v = full_view(&m);
+    v["projectName"] = json!(m.project_id.as_ref().and_then(|id| names.get(id)));
+    Ok(json!({ "meeting": v }))
+}
+
+// ------------------------------------------------------------------ create / update / delete
+
+async fn check_project(ctx: &UiCtx, id: &str) -> Result<(), RpcError> {
+    if ctx.deps.store.list_projects().await?.iter().any(|p| p.id == id) {
+        Ok(())
+    } else {
+        Err(RpcError::invalid("that project does not exist"))
+    }
+}
+
+fn parse_date(p: &Value) -> Option<i64> {
+    p.get("date").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).filter(|d| *d > 0)
+}
+
+fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
+    if let Some(t) = p.get("transcript").and_then(Value::as_str) {
+        if t.chars().count() > MAX_TRANSCRIPT_CHARS {
+            return Err(RpcError::invalid("the transcript is too long"));
+        }
+        m.segments = parse_transcript(t);
+        if m.status != "transcribing" {
+            m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
+        }
+        if !m.segments.is_empty() && m.source == "manual" {
+            m.source = "transcript".into();
+        }
+        // A new transcript makes the old summary stale; it is kept until the user generates a new one.
+    }
+    Ok(())
+}
+
+async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let title = need(p, "title")?.trim().to_string();
+    if title.chars().count() > 200 {
+        return Err(RpcError::invalid("the title is too long (200 characters)"));
+    }
+    let t = now();
+    let mut m = Meeting {
+        id: new_id(),
+        title,
+        date: parse_date(p).unwrap_or(t),
+        participants: p.get("participants").map(clean_list).unwrap_or_default(),
+        notes: p.get("notes").and_then(Value::as_str).unwrap_or("").chars().take(50_000).collect(),
+        source: "manual".into(),
+        status: "empty".into(),
+        created_at: t,
+        updated_at: t,
+        ..Default::default()
+    };
+    if let Some(pid) = p_str(p, "projectId").filter(|s| !s.is_empty()) {
+        check_project(ctx, pid).await?;
+        m.project_id = Some(pid.to_string());
+    }
+    m.calendar_event_id = p_str(p, "calendarEventId").filter(|s| !s.is_empty()).map(|s| s.chars().take(500).collect());
+    apply_transcript(&mut m, p)?;
+    save(ctx, &m).await?;
+    Ok(json!({ "meeting": full_view(&m) }))
+}
+
+async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut m = load(ctx, need(p, "id")?).await?;
+    if let Some(t) = p_str(p, "title") {
+        let t = t.trim();
+        if t.is_empty() {
+            return Err(RpcError::invalid("the title cannot be empty"));
+        }
+        m.title = t.chars().take(200).collect();
+    }
+    if let Some(d) = parse_date(p) {
+        m.date = d;
+    }
+    if let Some(v) = p.get("participants") {
+        m.participants = clean_list(v);
+    }
+    if let Some(n) = p.get("notes").and_then(Value::as_str) {
+        m.notes = n.chars().take(50_000).collect();
+    }
+    if p.get("projectId").is_some() {
+        match p_str(p, "projectId").filter(|s| !s.is_empty()) {
+            Some(pid) => {
+                check_project(ctx, pid).await?;
+                m.project_id = Some(pid.to_string());
+            }
+            None => m.project_id = None,
+        }
+    }
+    apply_transcript(&mut m, p)?;
+    // Edits to the summary: lists of strings and action items (text/owner/due/done).
+    if let Some(sv) = p.get("summary").filter(|v| v.is_object()) {
+        let mut s = m.summary.clone().unwrap_or(Summary { source: "manual".into(), generated_at: now(), ..Default::default() });
+        if let Some(o) = sv.get("overview").and_then(Value::as_str) {
+            s.overview = o.trim().chars().take(4000).collect();
+        }
+        if let Some(d) = sv.get("decisions") {
+            s.decisions = str_list(d);
+        }
+        if let Some(r) = sv.get("risks") {
+            s.risks = str_list(r);
+        }
+        if let Some(a) = sv.get("actionItems").and_then(Value::as_array) {
+            s.action_items = a
+                .iter()
+                .filter_map(|x| {
+                    let text = opt_str(x, "text")?;
+                    Some(ActionItem { id: opt_str(x, "id").unwrap_or_else(new_id), text, owner: opt_str(x, "owner"), due: opt_str(x, "due"), done: p_bool(x, "done").unwrap_or(false) })
+                })
+                .take(100)
+                .collect();
+        }
+        m.summary = Some(s);
+    }
+    m.updated_at = now();
+    save(ctx, &m).await?;
+    Ok(json!({ "meeting": full_view(&m) }))
+}
+
+async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let id = need(p, "id")?;
+    let m = load(ctx, id).await?;
+    if let (Some(job), Ok(hub)) = (&m.job, media(ctx)) {
+        for j in &job.job_ids {
+            hub.cancel(j);
+        }
+    }
+    ctx.deps.store.kv_delete(&kv_key(id)).await?;
+    let dir = meetings_dir(ctx).join(id);
+    if dir.is_dir() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut m = load(ctx, need(p, "id")?).await?;
+    let language = p_str(p, "language").unwrap_or("en").to_string();
+    let mut s = run_summary(ctx, &m, p_str(p, "model"), &language).await?;
+    // Keep the user's progress on action items that survive a regenerate (matched by text).
+    if let Some(old) = &m.summary {
+        for a in s.action_items.iter_mut() {
+            if let Some(o) = old.action_items.iter().find(|o| o.text.trim().eq_ignore_ascii_case(a.text.trim())) {
+                a.done = o.done;
+            }
+        }
+    }
+    m.summary = Some(s);
+    m.updated_at = now();
+    save(ctx, &m).await?;
+    Ok(json!({ "meeting": full_view(&m) }))
+}
+
+// ------------------------------------------------------------------ export
+
+fn export_markdown(m: &Meeting, project: Option<&str>, with_transcript: bool) -> String {
+    let mut out = format!("# {}\n\n", m.title);
+    let date = chrono_date(m.date);
+    out.push_str(&format!("- Date: {date}\n"));
+    if !m.participants.is_empty() {
+        out.push_str(&format!("- Participants: {}\n", m.participants.join(", ")));
+    }
+    if let Some(p) = project {
+        out.push_str(&format!("- Project: {p}\n"));
+    }
+    out.push('\n');
+    if let Some(s) = &m.summary {
+        out.push_str("## Summary\n\n");
+        out.push_str(&s.overview);
+        out.push_str("\n\n");
+        if !s.decisions.is_empty() {
+            out.push_str("## Decisions\n\n");
+            for d in &s.decisions {
+                out.push_str(&format!("- {d}\n"));
+            }
+            out.push('\n');
+        }
+        if !s.action_items.is_empty() {
+            out.push_str("## Action items\n\n");
+            for a in &s.action_items {
+                out.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line(a)));
+            }
+            out.push('\n');
+        }
+        if !s.risks.is_empty() {
+            out.push_str("## Risks\n\n");
+            for r in &s.risks {
+                out.push_str(&format!("- {r}\n"));
+            }
+            out.push('\n');
+        }
+    }
+    if !m.notes.trim().is_empty() {
+        out.push_str("## Notes\n\n");
+        out.push_str(m.notes.trim());
+        out.push_str("\n\n");
+    }
+    if with_transcript && !m.segments.is_empty() {
+        out.push_str("## Transcript\n\n");
+        for seg in &m.segments {
+            out.push_str(&format!("- {}\n", timeline_line(seg)));
+        }
+    }
+    out
+}
+
+/// `YYYY-MM-DD` (UTC) without a date crate.
+fn chrono_date(ms: i64) -> String {
+    let days = ms.div_euclid(86_400_000);
+    // Howard Hinnant's civil-from-days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let mo = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if mo <= 2 { y + 1 } else { y };
+    format!("{y:04}-{mo:02}-{d:02}")
+}
+
+fn file_stem(m: &Meeting) -> String {
+    let slug: String = m.title.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+    let slug = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
+    let slug: String = slug.chars().take(50).collect();
+    format!("{}-{}", chrono_date(m.date), if slug.is_empty() { "meeting".to_string() } else { slug })
+}
+
+async fn export(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let m = load(ctx, need(p, "id")?).await?;
+    let format = p_str(p, "format").unwrap_or("markdown");
+    let with_transcript = p_bool(p, "includeTranscript").unwrap_or(true);
+    let names = project_names(ctx).await;
+    let project = m.project_id.as_ref().and_then(|id| names.get(id)).map(String::as_str);
+    let (text, ext, mime) = match format {
+        "markdown" | "md" => (export_markdown(&m, project, with_transcript), "md", "text/markdown"),
+        "txt" | "text" => (m.segments.iter().map(timeline_line).collect::<Vec<_>>().join("\n") + "\n", "txt", "text/plain"),
+        "json" => (serde_json::to_string_pretty(&full_view(&m))?, "json", "application/json"),
+        other => return Err(RpcError::invalid(format!("unknown export format: {other}"))),
+    };
+    Ok(json!({ "filename": format!("{}.{ext}", file_stem(&m)), "mimeType": mime, "text": text, "sizeBytes": text.len() }))
+}
+
+// ------------------------------------------------------------------ send to chat
+
+fn actions_message(m: &Meeting, items: &[&ActionItem], project: Option<&str>) -> String {
+    let mut s = format!("Action items from the meeting \"{}\" ({}", m.title, chrono_date(m.date));
+    if let Some(p) = project {
+        s.push_str(&format!(", project {p}"));
+    }
+    s.push_str("):\n\n");
+    for a in items {
+        s.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line(a)));
+    }
+    s
+}
+
+async fn send_action_items(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let m = load(ctx, need(p, "id")?).await?;
+    let key = need(p, "sessionKey")?;
+    let Some(summary) = &m.summary else {
+        return Err(RpcError::invalid("this meeting has no action items yet"));
+    };
+    let wanted = crate::wire::p_str_list(p, "itemIds");
+    let items: Vec<&ActionItem> = summary.action_items.iter().filter(|a| wanted.is_empty() && !a.done || wanted.contains(&a.id)).collect();
+    if items.is_empty() {
+        return Err(RpcError::invalid("there are no open action items to send"));
+    }
+    let session = ctx.resolve_session(key, None, true).await?;
+    let names = project_names(ctx).await;
+    let text = actions_message(&m, &items, m.project_id.as_ref().and_then(|id| names.get(id)).map(String::as_str));
+    let run_id = new_id();
+    let req = crate::send::SendRequest { run_id: run_id.clone(), message: text, attachments: vec![], queue_mode: None, require_idle: false, mentions: vec![] };
+    let status = crate::send::send_message(ctx, &session, req, false).await?;
+    let agents = ctx.load_agents().await;
+    Ok(json!({ "ok": true, "runId": run_id, "status": status.wire(), "sessionKey": ctx.key_of(&session, &agents), "sent": items.len() }))
+}
+
+// ------------------------------------------------------------------ transcripts.* (upstream archive protocol)
+
+fn selector_of(id: &str) -> String {
+    format!("pm:{id}")
+}
+
+fn id_of_selector(p: &Value) -> Result<String, RpcError> {
+    let s = need(p, "selector")?;
+    s.strip_prefix("pm:").map(str::to_string).ok_or_else(|| RpcError::invalid("unknown transcript selector"))
+}
+
+fn iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let rem = secs.rem_euclid(86_400);
+    format!("{}T{:02}:{:02}:{:02}.{:03}Z", chrono_date(ms), rem / 3600, (rem % 3600) / 60, rem % 60, ms.rem_euclid(1000))
+}
+
+fn session_summary(m: &Meeting) -> Value {
+    let mut v = json!({
+        "selector": selector_of(&m.id),
+        "sessionId": m.id,
+        "title": m.title,
+        "providerId": PROVIDER_ID,
+        "providerName": "Polymind meetings",
+        "source": { "providerId": PROVIDER_ID, "kind": match m.source.as_str() { "recording" => "live-audio", "audio" => "recording-stt", _ => "posthoc-transcript" } },
+        "startedAt": iso(m.date),
+        "active": matches!(m.status.as_str(), "transcribing" | "recording"),
+        "utteranceCount": m.segments.len(),
+        "participants": m.participants,
+        "hasSummary": m.summary.is_some(),
+        "agentId": Value::Null,
+        "updatedAt": iso(m.updated_at),
+        "lastUtteranceAt": if m.segments.is_empty() { Value::Null } else { json!(iso(m.updated_at)) },
+        "activeSubscription": false,
+    });
+    if let Some(s) = &m.summary {
+        v["summarySource"] = json!(s.source);
+        v["overview"] = json!(s.overview.chars().take(280).collect::<String>());
+    }
+    v
+}
+
+fn transcripts_get_value(m: &Meeting, include: bool, offset: usize, limit: usize) -> Value {
+    let mut v = json!({ "session": session_summary(m), "nextCursor": Value::Null });
+    if let Some(s) = &m.summary {
+        v["summary"] = json!({
+            "generatedAt": iso(s.generated_at), "overview": s.overview, "decisions": s.decisions,
+            "actionItems": s.action_items.iter().map(action_line).collect::<Vec<_>>(), "risks": s.risks,
+            "participants": m.participants, "source": if s.source == "model" { "model" } else { "heuristic" },
+            "markdown": summary_markdown(m, s), "utteranceCount": m.segments.len(),
+        });
+        if let Some(model) = &s.model {
+            v["summary"]["model"] = json!(model);
+        }
+    }
+    if include {
+        let end = (offset + limit).min(m.segments.len());
+        let page: Vec<Value> = m.segments[offset.min(end)..end]
+            .iter()
+            .map(|seg| {
+                let mut u = json!({ "sequence": seg.seq, "id": format!("{}-{}", m.id, seg.seq), "text": seg.text, "final": true });
+                if let Some(sp) = &seg.speaker {
+                    u["speakerLabel"] = json!(sp);
+                    u["speakerId"] = json!(sp.to_lowercase().replace(' ', "-"));
+                }
+                if let Some(ms) = seg.start_ms {
+                    u["startedAt"] = json!(iso(m.date + ms as i64));
+                }
+                u
+            })
+            .collect();
+        v["utterances"] = json!(page);
+        if end < m.segments.len() {
+            v["nextCursor"] = json!(end.to_string());
+        }
+    }
+    v
+}
+
+async fn transcripts_list(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let limit = p_u64(p, "limit").unwrap_or(50).clamp(1, 200) as usize;
+    let offset: usize = p_str(p, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+    let mut all = load_all(ctx).await;
+    for m in all.iter_mut() {
+        reconcile(ctx, m).await;
+    }
+    let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    all.retain(|m| q.as_ref().map(|q| m.title.to_lowercase().contains(q) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q))).unwrap_or(true));
+    all.sort_by(|a, b| b.date.cmp(&a.date));
+    let end = (offset + limit).min(all.len());
+    let sessions: Vec<Value> = all[offset.min(end)..end].iter().map(session_summary).collect();
+    Ok(json!({ "sessions": sessions, "nextCursor": if end < all.len() { json!(end.to_string()) } else { Value::Null } }))
+}
+
+async fn transcripts_get(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let mut m = load(ctx, &id_of_selector(p)?).await?;
+    reconcile(ctx, &mut m).await;
+    let limit = p_u64(p, "limit").unwrap_or(50).clamp(1, 100) as usize;
+    let offset: usize = p_str(p, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+    Ok(transcripts_get_value(&m, p_bool(p, "includeUtterances").unwrap_or(false), offset, limit))
+}
+
+async fn transcripts_summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let id = id_of_selector(p)?;
+    let r = summarize(ctx, &json!({ "id": id, "language": p_str(p, "language").unwrap_or("en") })).await?;
+    let _ = r;
+    let m = load(ctx, &id).await?;
+    Ok(transcripts_get_value(&m, false, 0, 50))
+}
+
+async fn transcripts_export(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let m = load(ctx, &id_of_selector(p)?).await?;
+    let (data, ext, mime) = match p_str(p, "format").unwrap_or("markdown") {
+        "jsonl" => {
+            let mut s = String::new();
+            for seg in &m.segments {
+                s.push_str(&serde_json::to_string(&json!({ "sequence": seg.seq, "speaker": seg.speaker, "startMs": seg.start_ms, "text": seg.text }))?);
+                s.push('\n');
+            }
+            (s, "jsonl", "application/x-ndjson")
+        }
+        _ => (export_markdown(&m, None, true), "md", "text/markdown"),
+    };
+    if data.len() > 4 * 1024 * 1024 {
+        return Err(RpcError::invalid("the export is larger than 4 MiB"));
+    }
+    Ok(json!({
+        "selector": selector_of(&m.id), "filename": format!("{}.{ext}", file_stem(&m)), "mimeType": mime,
+        "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(data.as_bytes()), "sizeBytes": data.len(),
+    }))
+}
+
+async fn transcripts_status(ctx: &UiCtx) -> RpcResult {
+    let mut all = load_all(ctx).await;
+    all.sort_by(|a, b| b.date.cmp(&a.date));
+    let active: Vec<Value> = all.iter().filter(|m| matches!(m.status.as_str(), "transcribing" | "recording")).take(100).map(session_summary).collect();
+    Ok(json!({
+        "enabled": true,
+        "providers": [{
+            "providerId": PROVIDER_ID, "name": "Polymind meetings", "availability": "enabled",
+            "sourceKinds": ["live-audio", "posthoc-transcript", "recording-stt"], "canStart": true, "canStop": true, "canImport": true,
+        }],
+        "configuredSources": [],
+        "active": active,
+        "latestTranscript": all.first().map(session_summary).unwrap_or(Value::Null),
+        "omitted": { "providers": 0, "configuredSources": 0, "active": 0 },
+    }))
+}
+
+// ------------------------------------------------------------------ dispatch
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    if method.starts_with("polymind.meetings.record.") {
+        return rec::dispatch(ctx, method, p).await;
+    }
+    Some(match method {
+        "polymind.meetings.capabilities" => capabilities(ctx).await,
+        "polymind.meetings.list" => list(ctx, p).await,
+        "polymind.meetings.get" => get(ctx, p).await,
+        "polymind.meetings.create" => create(ctx, p).await,
+        "polymind.meetings.update" => update(ctx, p).await,
+        "polymind.meetings.delete" => delete(ctx, p).await,
+        "polymind.meetings.transcribe" => transcribe(ctx, p).await,
+        "polymind.meetings.cancelTranscription" => cancel_transcription(ctx, p).await,
+        "polymind.meetings.summarize" => summarize(ctx, p).await,
+        "polymind.meetings.export" => export(ctx, p).await,
+        "polymind.meetings.sendActionItems" => send_action_items(ctx, p).await,
+        "transcripts.list" => transcripts_list(ctx, p).await,
+        "transcripts.get" => transcripts_get(ctx, p).await,
+        "transcripts.summarize" => transcripts_summarize(ctx, p).await,
+        "transcripts.export" => transcripts_export(ctx, p).await,
+        "transcripts.status" => transcripts_status(ctx).await,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_paragraphs_become_segments_without_speakers() {
+        let segs = parse_transcript("We reviewed the launch plan. The date is fixed.\n\nSecond paragraph here.");
+        assert_eq!(segs.len(), 2);
+        assert!(segs.iter().all(|s| s.speaker.is_none() && s.start_ms.is_none()));
+        assert_eq!(segs[1].text, "Second paragraph here.");
+    }
+
+    #[test]
+    fn timestamps_and_speakers_are_optional_but_understood() {
+        let segs = parse_transcript("[00:12] Ayse: Merhaba herkese.\n01:05:03 Can: Basliyoruz\nWe can note this: later.");
+        assert_eq!(segs[0].start_ms, Some(12_000));
+        assert_eq!(segs[0].speaker.as_deref(), Some("Ayse"));
+        assert_eq!(segs[0].text, "Merhaba herkese.");
+        assert_eq!(segs[1].start_ms, Some(3_903_000));
+        assert_eq!(segs[1].speaker.as_deref(), Some("Can"));
+        // "We can note this" is not a name (4 words, but it is a sentence start) - still only a speaker if short.
+        assert_eq!(segs.len(), 3);
+    }
+
+    #[test]
+    fn long_blob_is_split_on_sentences() {
+        let blob = "This is a sentence. ".repeat(200);
+        let segs = parse_transcript(&blob);
+        assert!(segs.len() > 3);
+        assert!(segs.iter().all(|s| s.text.chars().count() <= 600));
+        assert!(segs.iter().enumerate().all(|(i, s)| s.seq as usize == i));
+    }
+
+    #[test]
+    fn vtt_and_srt_cues_keep_their_start_time() {
+        let vtt = "WEBVTT\n\n00:00:01.500 --> 00:00:03.000\n<v Deniz>Hello there</v>\n\n00:00:04.000 --> 00:00:05.000\nSecond cue\n";
+        let segs = parse_transcript(vtt);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0].start_ms, Some(1500));
+        assert_eq!(segs[0].speaker.as_deref(), Some("Deniz"));
+        assert_eq!(segs[0].text, "Hello there");
+        let srt = "1\n00:00:02,000 --> 00:00:04,000\nHi\n\n2\n00:00:05,250 --> 00:00:06,000\nBye\n";
+        let segs = parse_transcript(srt);
+        assert_eq!(segs[1].start_ms, Some(5250));
+    }
+
+    #[test]
+    fn summary_json_is_read_even_with_fences_and_alternate_keys() {
+        let reply = "Sure!\n```json\n{\"overview\":\"We shipped.\",\"decisions\":[\"Ship Friday\"],\"actionItems\":[{\"text\":\"Write notes\",\"owner\":\"Ayse\",\"due\":null},\"Call vendor\"],\"risks\":[]}\n```";
+        let s = summary_from_json(&extract_json(reply).unwrap()).unwrap();
+        assert_eq!(s.overview, "We shipped.");
+        assert_eq!(s.decisions, vec!["Ship Friday"]);
+        assert_eq!(s.action_items.len(), 2);
+        assert_eq!(s.action_items[0].owner.as_deref(), Some("Ayse"));
+        assert_eq!(s.action_items[0].due, None);
+        assert!(summary_from_json(&json!({ "decisions": [] })).is_none());
+        assert!(extract_json("no json at all").is_none());
+    }
+
+    #[test]
+    fn heuristic_fallback_lifts_explicit_lines() {
+        let m = Meeting { title: "t".into(), segments: parse_transcript("We decided to ship on Friday.\n\nAyse: Action item: send the deck to Can."), ..Default::default() };
+        let s = heuristic_summary(&m, "");
+        assert_eq!(s.source, "heuristic");
+        assert_eq!(s.decisions.len(), 1);
+        assert_eq!(s.action_items.len(), 1);
+    }
+
+    #[test]
+    fn dates_format_as_iso() {
+        assert_eq!(chrono_date(0), "1970-01-01");
+        assert_eq!(chrono_date(1_766_275_200_000), "2025-12-21");
+        assert_eq!(iso(1_766_275_200_123), "2025-12-21T00:00:00.123Z");
+    }
+
+    #[test]
+    fn markdown_export_contains_every_part() {
+        let mut m = Meeting { title: "Weekly sync".into(), date: 1_766_275_200_000, participants: vec!["Ayse".into(), "Can".into()], notes: "Bring slides".into(), ..Default::default() };
+        m.segments = parse_transcript("[00:10] Ayse: Hello");
+        m.summary = Some(Summary {
+            overview: "A quick sync.".into(),
+            decisions: vec!["Ship".into()],
+            action_items: vec![ActionItem { id: "1".into(), text: "Send deck".into(), owner: Some("Can".into()), due: Some("Friday".into()), done: false }],
+            risks: vec!["Late".into()],
+            source: "model".into(),
+            ..Default::default()
+        });
+        let md = export_markdown(&m, Some("acme-api"), true);
+        for needle in ["# Weekly sync", "2025-12-21", "Ayse, Can", "Project: acme-api", "A quick sync.", "- Ship", "- [ ] Send deck (owner: Can) (due: Friday)", "- Late", "Bring slides", "[00:10] Ayse: Hello"] {
+            assert!(md.contains(needle), "missing {needle:?} in\n{md}");
+        }
+    }
+
+    #[test]
+    fn safe_names_never_escape_the_folder() {
+        assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
+        assert_eq!(safe_file_name("C:\\x\\a b.mp3"), "a b.mp3");
+        assert_eq!(safe_file_name("..."), "recording");
+    }
+
+    #[test]
+    fn model_target_parses_provider_slash_model() {
+        assert!(matches!(target_of(None).unwrap(), RouteTarget::Auto { .. }));
+        assert!(matches!(target_of(Some("auto")).unwrap(), RouteTarget::Auto { .. }));
+        assert!(matches!(target_of(Some("groq/llama-3.3-70b")).unwrap(), RouteTarget::Model { .. }));
+    }
+}

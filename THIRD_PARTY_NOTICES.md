@@ -1,0 +1,16 @@
+# Third-party notices
+
+## OpenClaw Control UI
+
+- Project: OpenClaw (https://github.com/openclaw/openclaw)
+- Commit: adca7a31b8de20c59ec21d8e3b9833ed89c0f7cf
+- License: MIT, Copyright (c) 2026 OpenClaw Foundation (full text: `apps/claw-ui/LICENSE.openclaw`)
+- Taken: the `ui/` web app (SolidJS Control UI) plus the subset of upstream `packages/*` (gateway-client,
+  gateway-protocol, llm-core, media-core, mermaid-renderer, model-catalog-core, net-policy, normalization-core,
+  retry, session-url-contract, workboard-contract, plugin-package-contract), root `src/*` and `scripts/*`
+  files and two `extensions/*/control-ui.presentation.json` files that the UI imports at build time.
+  Copyright headers in source files are kept. Local modifications are marked `POLYMIND:` and listed in
+  `apps/claw-ui/POLYMIND_NOTES.md`.
+- Location: `apps/claw-ui/`
+
+All npm dependencies of `apps/claw-ui` keep their own licenses (see `apps/claw-ui/node_modules/*/package.json`).

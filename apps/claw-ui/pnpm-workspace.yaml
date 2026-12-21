@@ -1,0 +1,10 @@
+packages:
+  - ui
+  - packages/*
+
+# Upstream pins; keep installs reproducible but allow fresh resolution of anything not in the lockfile.
+nodeLinker: isolated
+verifyDepsBeforeRun: false
+# Do not run dependency lifecycle scripts (esbuild/protobufjs postinstall are not needed;
+# esbuild resolves its prebuilt platform binary via optionalDependencies).
+strictDepBuilds: false

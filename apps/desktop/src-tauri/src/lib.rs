@@ -10,6 +10,9 @@ use std::sync::Arc;
 
 use tauri::path::BaseDirectory;
 use tauri::webview::NewWindowResponse;
+use std::sync::Mutex;
+
+use tauri::menu::{Menu, MenuItem, Submenu};
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 
@@ -43,14 +46,75 @@ fn ui_dir(app: &tauri::AppHandle) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist/control-ui")
 }
 
+const ZOOM_MIN: f64 = 0.5;
+const ZOOM_MAX: f64 = 3.0;
+
+/// Next zoom level for a menu action ("in", "out", "reset"): steps of 10 %, clamped, rounded so repeated steps do not drift.
+fn next_zoom(current: f64, action: &str) -> f64 {
+    let v = match action {
+        "in" => current + 0.1,
+        "out" => current - 0.1,
+        _ => 1.0,
+    };
+    ((v.clamp(ZOOM_MIN, ZOOM_MAX)) * 100.0).round() / 100.0
+}
+
+fn zoom_file(app: &tauri::AppHandle) -> Option<std::path::PathBuf> {
+    app.path().app_data_dir().ok().map(|d| d.join("zoom"))
+}
+
+fn load_zoom(app: &tauri::AppHandle) -> f64 {
+    zoom_file(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| t.trim().parse::<f64>().ok())
+        .map(|z| z.clamp(ZOOM_MIN, ZOOM_MAX))
+        .unwrap_or(1.0)
+}
+
+fn apply_zoom(app: &tauri::AppHandle, action: &str) {
+    let state = app.state::<Mutex<f64>>();
+    let z = {
+        let mut g = state.lock().unwrap();
+        *g = next_zoom(*g, action);
+        *g
+    };
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.set_zoom(z);
+    }
+    if let Some(p) = zoom_file(app) {
+        let _ = std::fs::write(p, z.to_string());
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "zoom-in" => apply_zoom(app, "in"),
+            "zoom-out" => apply_zoom(app, "out"),
+            "zoom-reset" => apply_zoom(app, "reset"),
+            _ => {}
+        })
         .setup(|app| {
             let handle = app.handle().clone();
+            // Zoom (Cmd/Ctrl + / - / 0): an extra menu next to the standard ones; the level is remembered.
+            let zoom_menu = Submenu::with_items(
+                &handle,
+                "Zoom",
+                true,
+                &[
+                    &MenuItem::with_id(&handle, "zoom-in", "Zoom In", true, Some("CmdOrCtrl+="))?,
+                    &MenuItem::with_id(&handle, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?,
+                    &MenuItem::with_id(&handle, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?,
+                ],
+            )?;
+            let menu = Menu::default(&handle)?;
+            menu.append(&zoom_menu)?;
+            app.set_menu(menu)?;
+            app.manage(Mutex::new(load_zoom(&handle)));
             let data_dir = app.path().app_data_dir()?;
             let core = tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle)))
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
@@ -81,6 +145,9 @@ pub fn run() {
                 .inner_size(1360.0, 880.0)
                 .min_inner_size(900.0, 600.0)
                 .build()?;
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_zoom(*app.state::<Mutex<f64>>().lock().unwrap());
+            }
             app.manage(Arc::new(core));
             Ok(())
         })
@@ -101,7 +168,23 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::is_internal;
+    use super::{is_internal, next_zoom};
+
+    #[test]
+    fn zoom_steps_are_clamped_and_do_not_drift() {
+        let mut z = 1.0;
+        for _ in 0..3 {
+            z = next_zoom(z, "in");
+        }
+        assert_eq!(z, 1.3);
+        for _ in 0..3 {
+            z = next_zoom(z, "out");
+        }
+        assert_eq!(z, 1.0);
+        assert_eq!(next_zoom(0.5, "out"), 0.5);
+        assert_eq!(next_zoom(3.0, "in"), 3.0);
+        assert_eq!(next_zoom(2.2, "reset"), 1.0);
+    }
 
     #[test]
     fn only_loopback_pages_stay_in_the_window() {

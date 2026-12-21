@@ -1,0 +1,105 @@
+/* POLYMIND: Skills & plugins page. Only layout glue; colours, radii, controls come from the shared tokens. */
+.pm-skills-page {
+  display: block;
+}
+
+.pm-skills-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-skills-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-skills-item + .pm-skills-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-skills-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-skills-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+
+.pm-skills-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  word-break: break-all;
+}
+
+.pm-skills-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+}
+
+.pm-skills-form .settings-input {
+  flex: 1 1 320px;
+  min-width: 0;
+}
+
+.pm-skills-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-4) var(--space-4);
+}
+
+.pm-skills-code {
+  padding: var(--space-2) var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--card);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--control-ui-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.pm-skills-check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-2);
+}
+
+.pm-skills-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+
+.pm-skills-search {
+  padding: var(--space-3) var(--space-4);
+}
+
+.pm-skills-search .settings-input {
+  width: 100%;
+}
+
+.pm-skills-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs, 0.75rem);
+  line-height: 1.6;
+}
+
+.pm-skills-more {
+  padding: var(--space-3) var(--space-4);
+}
+
+.pm-skills-block {
+  display: block;
+  margin-top: var(--space-1);
+}

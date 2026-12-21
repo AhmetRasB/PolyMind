@@ -1,0 +1,258 @@
+// POLYMIND: Routing tab: global routing preferences and named presets (selectable in the chat model picker).
+import { createSignal, For, Show } from "solid-js";
+import { SettingsEmpty, SettingsRow, SettingsSection, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
+import { SettingsSelect } from "../../components/solid/settings-select.tsx";
+import { formatUiError } from "../../lib/format-error.ts";
+import { deletePreset, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
+import { ta } from "./strings.ts";
+
+const split = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+const num = (s: string): number | null => {
+  const n = Number(s.trim().replace(",", "."));
+  return s.trim() !== "" && Number.isFinite(n) && n >= 0 ? n : null;
+};
+
+const SORT_OPTIONS = () => [
+  { value: "free_first", label: ta("sortFreeFirst") },
+  { value: "price", label: ta("sortPrice") },
+  { value: "throughput", label: ta("sortThroughput") },
+  { value: "latency", label: ta("sortLatency") },
+  { value: "quality", label: ta("sortQuality") },
+];
+
+/** Editable routing preferences; used for the global setting and inside the preset editor. */
+function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs) => void; disabled?: boolean }) {
+  const set = (p: Partial<RoutingPrefs>) => props.onChange({ ...props.value, ...p });
+  return (
+    <>
+      <SettingsRow
+        title={ta("sort")}
+        control={<SettingsSelect aria-label={ta("sort")} disabled={props.disabled} value={props.value.sort} options={SORT_OPTIONS()} onChange={(e) => set({ sort: e.currentTarget.value as RoutingPrefs["sort"] })} />}
+      />
+      <SettingsToggleRow title={ta("freeOnly")} description={ta("freeOnlyDesc")} checked={props.value.freeOnly} disabled={props.disabled} onChange={(v) => set({ freeOnly: v })} />
+      <SettingsToggleRow title={ta("allowFallbacks")} description={ta("allowFallbacksDesc")} checked={props.value.allowFallbacks} disabled={props.disabled} onChange={(v) => set({ allowFallbacks: v })} />
+      <SettingsToggleRow title={ta("requireCaps")} description={ta("requireCapsDesc")} checked={props.value.requireCapabilities} disabled={props.disabled} onChange={(v) => set({ requireCapabilities: v })} />
+      <SettingsRow
+        title={ta("onlyProviders")}
+        description={ta("onlyProvidersDesc")}
+        control={<input class="settings-input" aria-label={ta("onlyProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.only.join(", ")} onChange={(e) => set({ only: split(e.currentTarget.value) })} />}
+      />
+      <SettingsRow
+        title={ta("ignoreProviders")}
+        control={<input class="settings-input" aria-label={ta("ignoreProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.ignore.join(", ")} onChange={(e) => set({ ignore: split(e.currentTarget.value) })} />}
+      />
+      <SettingsRow
+        title={ta("orderProviders")}
+        control={<input class="settings-input" aria-label={ta("orderProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.order.join(", ")} onChange={(e) => set({ order: split(e.currentTarget.value) })} />}
+      />
+      <SettingsRow
+        title={ta("maxPriceIn")}
+        control={<input class="settings-input" inputmode="decimal" aria-label={ta("maxPriceIn")} disabled={props.disabled} value={props.value.maxPriceInput ?? ""} onChange={(e) => set({ maxPriceInput: num(e.currentTarget.value) })} />}
+      />
+      <SettingsRow
+        title={ta("maxPriceOut")}
+        control={<input class="settings-input" inputmode="decimal" aria-label={ta("maxPriceOut")} disabled={props.disabled} value={props.value.maxPriceOutput ?? ""} onChange={(e) => set({ maxPriceOutput: num(e.currentTarget.value) })} />}
+      />
+    </>
+  );
+}
+
+function GlobalRouting() {
+  const [draft, setDraft] = createSignal<RoutingPrefs | null>(null);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const value = () => draft() ?? prefs();
+  const save = async () => {
+    const d = draft();
+    if (!d) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await saveRouting(d);
+      setDraft(null);
+      say("success", ta("routingSaved"));
+    } catch (e) {
+      setError(formatUiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SettingsSection title={ta("routingTitle")} description={ta("routingDesc")}>
+      <Show when={value()}>{(v) => <PrefsEditor value={v()} disabled={busy()} onChange={setDraft} />}</Show>
+      <Show when={draft()}>
+        <div class="pm-acc-panel">
+          <div class="pm-acc-actions">
+            <button type="button" class="btn primary" disabled={busy()} onClick={() => void save()}>
+              {busy() ? ta("saving") : ta("save")}
+            </button>
+            <button type="button" class="btn" disabled={busy()} onClick={() => { setDraft(null); setError(null); }}>
+              {ta("cancel")}
+            </button>
+            <Show when={error()}>{(e) => <span class="pm-acc-hint pm-acc-meta--error" role="alert">{e()}</span>}</Show>
+          </div>
+        </div>
+      </Show>
+    </SettingsSection>
+  );
+}
+
+type PresetDraft = { isNew: boolean; slug: string; name: string; description: string; models: string; systemPrompt: string; temperature: string; maxTokens: string; routing: RoutingPrefs };
+
+function blankPrefs(): RoutingPrefs {
+  return { sort: "free_first", order: [], only: [], ignore: [], allowFallbacks: true, requireCapabilities: true, maxPriceInput: null, maxPriceOutput: null, freeOnly: false };
+}
+
+function draftOf(p: PresetView | null): PresetDraft {
+  return p
+    ? { isNew: false, slug: p.slug, name: p.name, description: p.description ?? "", models: p.models.join("\n"), systemPrompt: p.systemPrompt ?? "", temperature: p.temperature != null ? String(p.temperature) : "", maxTokens: p.maxTokens != null ? String(p.maxTokens) : "", routing: p.routing }
+    : { isNew: true, slug: "", name: "", description: "", models: "", systemPrompt: "", temperature: "", maxTokens: "", routing: blankPrefs() };
+}
+
+function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
+  const [d, setD] = createSignal(props.draft);
+  const [busy, setBusy] = createSignal(false);
+  const [error, setError] = createSignal<string | null>(null);
+  const patch = (p: Partial<PresetDraft>) => setD({ ...d(), ...p });
+  const save = async (event: Event) => {
+    event.preventDefault();
+    const v = d();
+    setBusy(true);
+    setError(null);
+    try {
+      await savePreset({
+        slug: v.slug.trim(),
+        name: v.name.trim() || v.slug.trim(),
+        description: v.description.trim(),
+        models: split(v.models),
+        routing: v.routing,
+        systemPrompt: v.systemPrompt.trim(),
+        temperature: num(v.temperature),
+        maxTokens: num(v.maxTokens) != null ? Math.round(num(v.maxTokens) as number) : null,
+      });
+      say("success", ta("presetSaved"));
+      props.onClose();
+    } catch (e) {
+      setError(formatUiError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <form class="pm-acc-panel" onSubmit={(e) => void save(e)} autocomplete="off">
+      <div class="pm-acc-form pm-acc-form--wide">
+        <label class="pm-acc-field">
+          <span>{ta("presetSlug")}</span>
+          <input class="settings-input" required maxlength={48} pattern="[A-Za-z0-9._\-]+" disabled={!d().isNew || busy()} value={d().slug} onInput={(e) => patch({ slug: e.currentTarget.value })} />
+          <span class="pm-acc-hint">{ta("presetSlugHint")}</span>
+        </label>
+        <label class="pm-acc-field">
+          <span>{ta("presetName")}</span>
+          <input class="settings-input" disabled={busy()} value={d().name} onInput={(e) => patch({ name: e.currentTarget.value })} />
+        </label>
+        <label class="pm-acc-field pm-acc-span">
+          <span>{ta("presetDescription")}</span>
+          <input class="settings-input" disabled={busy()} value={d().description} onInput={(e) => patch({ description: e.currentTarget.value })} />
+        </label>
+        <label class="pm-acc-field pm-acc-span">
+          <span>{ta("presetModels")}</span>
+          <textarea class="settings-input" required spellcheck={false} placeholder="groq/llama-3.3-70b-versatile" disabled={busy()} value={d().models} onInput={(e) => patch({ models: e.currentTarget.value })} />
+        </label>
+        <label class="pm-acc-field">
+          <span>{ta("presetTemperature")}</span>
+          <input class="settings-input" inputmode="decimal" disabled={busy()} value={d().temperature} onInput={(e) => patch({ temperature: e.currentTarget.value })} />
+        </label>
+        <label class="pm-acc-field">
+          <span>{ta("presetMaxTokens")}</span>
+          <input class="settings-input" inputmode="numeric" disabled={busy()} value={d().maxTokens} onInput={(e) => patch({ maxTokens: e.currentTarget.value })} />
+        </label>
+        <label class="pm-acc-field pm-acc-span">
+          <span>{ta("presetSystem")}</span>
+          <textarea class="settings-input" disabled={busy()} value={d().systemPrompt} onInput={(e) => patch({ systemPrompt: e.currentTarget.value })} />
+        </label>
+      </div>
+      <div class="settings-group">
+        <PrefsEditor value={d().routing} disabled={busy()} onChange={(routing) => patch({ routing })} />
+      </div>
+      <div class="pm-acc-actions">
+        <button type="submit" class="btn primary" disabled={busy() || !d().slug.trim() || split(d().models).length === 0}>
+          {busy() ? ta("saving") : ta("save")}
+        </button>
+        <button type="button" class="btn" disabled={busy()} onClick={props.onClose}>
+          {ta("cancel")}
+        </button>
+        <Show when={error()}>{(e) => <span class="pm-acc-hint pm-acc-meta--error" role="alert">{e()}</span>}</Show>
+      </div>
+    </form>
+  );
+}
+
+function PresetsSection() {
+  const [editing, setEditing] = createSignal<PresetDraft | null>(null);
+  const del = async (p: PresetView) => {
+    if (!window.confirm(ta("presetDeleteConfirm", { name: p.name }))) {
+      return;
+    }
+    try {
+      await deletePreset(p.slug);
+    } catch (e) {
+      fail(e);
+    }
+  };
+  return (
+    <SettingsSection
+      title={ta("presetsTitle")}
+      description={ta("presetsDesc")}
+      count={presets().length}
+      actions={
+        <button type="button" class="btn btn--sm" disabled={editing() !== null} onClick={() => setEditing(draftOf(null))}>
+          {ta("presetNew")}
+        </button>
+      }
+    >
+      <Show when={editing()}>{(d) => <PresetEditor draft={d()} onClose={() => setEditing(null)} />}</Show>
+      <Show when={presets().length > 0} fallback={<Show when={!editing()}><SettingsEmpty message={ta("presetsNone")} /></Show>}>
+        <div role="list">
+          <For each={presets()} keyed={(p) => p.slug}>
+            {(p) => (
+              <div class="pm-acc-item" role="listitem">
+                <div class="settings-row">
+                  <div class="settings-row__text">
+                    <span class="settings-row__title pm-acc-title">
+                      {p().name}
+                      <span class="pm-acc-badge">{ta("presetVersion", { n: p().version })}</span>
+                    </span>
+                    <Show when={p().description}>{(x) => <span class="settings-row__desc">{x()}</span>}</Show>
+                    <span class="settings-row__desc pm-acc-meta">
+                      <span>{p().models.join(" → ")}</span>
+                    </span>
+                    <span class="settings-row__desc">{ta("presetUse", { ref: `preset/${p().slug}` })}</span>
+                  </div>
+                  <div class="settings-row__control">
+                    <button type="button" class="btn btn--sm" disabled={editing() !== null} onClick={() => setEditing(draftOf(p()))}>
+                      {ta("edit")}
+                    </button>
+                    <button type="button" class="btn btn--sm btn--ghost danger" onClick={() => void del(p())}>
+                      {ta("delete")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    </SettingsSection>
+  );
+}
+
+export function RoutingTab() {
+  return (
+    <div class="pm-acc-stack">
+      <GlobalRouting />
+      <PresetsSection />
+    </div>
+  );
+}

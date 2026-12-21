@@ -22,3 +22,11 @@ All npm dependencies of `apps/claw-ui` keep their own licenses (see `apps/claw-u
 ## caveman (design reference for `crates/pm-compact`)
 
 Token-saving ideas (terse-answer rules, recoverable tool-output compaction) after caveman by Julius Brussee, Apache-2.0, https://github.com/JuliusBrussee/caveman. Independent Rust implementation, no code copied; see `docs/notices/caveman.md`.
+
+## knowledge-work-plugins (Apache-2.0, bundled opt-in catalog)
+
+Anthropic's plugins for knowledge workers (skills, commands, MCP connector lists), bundled unchanged in `skills/knowledge-work-plugins` with their license files, https://github.com/anthropics/knowledge-work-plugins. Nothing is enabled by default; see `docs/notices/knowledge-work-plugins.md`.
+
+## mattpocock/skills (MIT, bundled opt-in catalog)
+
+Matt Pocock's engineering skills, bundled unchanged in `skills/mattpocock-skills` with the MIT license, https://github.com/mattpocock/skills. See `docs/notices/mattpocock-skills.md`.

@@ -31,6 +31,36 @@
       "configHints.gateway%2EopenclawId%2Eprotocol.help.v1-7cbs9g-61",
       "Protocol offered for new setups and upgrades (default: v1). Offering v2 keeps a linked v1 claw on v1 until the local owner upgrades it. Changing this setting cannot downgrade an active v2 claw or enable remote access.",
       "Yeni kurulumlar ve yükseltmeler için sunulan protokol (varsayılan: v1). v2 sunmak, bağlı bir v1 claw'ı yerel sahibi yükseltene kadar v1'de tutar. Bu ayarı değiştirmek etkin bir v2 claw'ı v1'e düşüremez ve uzaktan erişimi açmaz."
+    ],
+    [
+      "tabs.accounts",
+      "Accounts & models",
+      "Hesaplar ve modeller"
+    ],
+    [
+      "subtitles.accounts",
+      "Free, local and paid providers, API keys, models, aliases and routing.",
+      "Ücretsiz, yerel ve ücretli sağlayıcılar, API anahtarları, modeller, takma adlar ve yönlendirme."
+    ],
+    [
+      "tabs.localModels",
+      "Local models",
+      "Yerel modeller"
+    ],
+    [
+      "subtitles.localModels",
+      "Models that run on this computer: recommendations for your hardware, Ollama and LM Studio.",
+      "Bu bilgisayarda çalışan modeller: donanımınıza göre öneriler, Ollama ve LM Studio."
+    ],
+    [
+      "tabs.council",
+      "Council",
+      "Konsey"
+    ],
+    [
+      "subtitles.council",
+      "Several models deliberate on a task, then build it with review, tests and deploy.",
+      "Birkaç model bir görev üzerinde görüşür; ardından inceleme, test ve yayınlama ile hayata geçirir."
     ]
   ],
   "replacements": [

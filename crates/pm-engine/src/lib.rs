@@ -10,6 +10,7 @@ mod mentions;
 mod orchestrate;
 mod prompt;
 mod slash;
+pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
 #[cfg(test)]
 mod tests;
 
@@ -240,6 +241,11 @@ impl Engine {
 
     pub(crate) fn home(&self) -> Option<PathBuf> {
         lock(&self.home).clone()
+    }
+
+    /// Home directory used for `~/.polymind` (skills, plugins, workflows). POLYMIND: skills
+    pub fn home_dir(&self) -> Option<PathBuf> {
+        self.home()
     }
 
     pub(crate) fn emit(&self, e: AgentEvent) {

@@ -10,6 +10,7 @@ mod gate;
 mod hub;
 mod methods;
 mod send;
+mod studio_tools; // POLYMIND: studio
 mod server;
 mod translate;
 mod wire;
@@ -19,4 +20,5 @@ pub use gate::ClawPermissionGate;
 pub use hub::{ClawEventHub, OutFrame};
 pub use methods::{advertised_methods, EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
 pub use server::ClawServer;
+pub use studio_tools::{document_tools, library_tools}; // POLYMIND: studio
 pub use wire::RpcError;

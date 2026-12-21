@@ -736,28 +736,42 @@ impl Tool for LoadSkill {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "load_skill".into(),
-            description: "Load the full instructions (SKILL.md) of a skill listed in the system prompt.".into(),
-            input_schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+            description: "Load the full instructions (SKILL.md) of a skill listed in the system prompt. Pass `file` (a path relative to the skill folder, as listed at the end of the instructions) to read a bundled reference/template/script as text; scripts are only read, never run by this tool.".into(),
+            input_schema: json!({"type":"object","properties":{"name":{"type":"string"},"file":{"type":"string","description":"optional bundled file, relative path"}},"required":["name"]}),
         }
     }
     fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
-        format!("Load skill {}", str_arg(i, "name").unwrap_or(""))
+        match str_arg(i, "file") {
+            Some(f) => format!("Read {f} of skill {}", str_arg(i, "name").unwrap_or("")),
+            None => format!("Load skill {}", str_arg(i, "name").unwrap_or("")),
+        }
     }
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
         let Some(e) = self.me.upgrade() else { return gone() };
         let Some(name) = str_arg(&input, "name") else { return ToolOutput::err("`name` is required") };
-        let skills = e.skills(Some(&ctx.cwd)).await;
-        let Some(s) = skills.iter().find(|s| s.name.eq_ignore_ascii_case(name) || s.id.eq_ignore_ascii_case(name)) else {
-            let names = skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ");
-            return ToolOutput::err(format!("skill '{name}' not found. Available: {names}"));
-        };
-        let path = s.path.clone();
-        match tokio::task::spawn_blocking(move || crate::context::read_skill_file(&path)).await {
-            Ok(Some(c)) => ToolOutput::ok(clip(&c, 60_000)),
-            _ => ToolOutput::err("could not read the skill file"),
+        let file = str_arg(&input, "file").map(String::from);
+        let (cwd, home) = (ctx.cwd.clone(), e.home());
+        let name = name.to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            let roots = crate::skills::Roots::new(Some(&cwd), home.as_deref());
+            let all = crate::skills::discover_enabled(&roots);
+            let Some(rec) = all.iter().find(|s| s.key.eq_ignore_ascii_case(&name) || s.name.eq_ignore_ascii_case(&name)) else {
+                let names = all.iter().map(|s| s.key.clone()).collect::<Vec<_>>().join(", ");
+                return Err(format!("skill '{name}' not found. Available: {names}"));
+            };
+            match file {
+                Some(f) => crate::skills::read_resource(&rec.dir, &f, 400_000).map_err(|e| e.to_string()),
+                None => crate::skills::render_skill_for_model(rec, crate::skills::plugin_root_of(&roots, rec).as_deref()).map_err(|e| format!("could not read the skill file: {e}")),
+            }
+        })
+        .await;
+        match res {
+            Ok(Ok(c)) => ToolOutput::ok(clip(&c, 60_000)),
+            Ok(Err(m)) => ToolOutput::err(m),
+            Err(_) => ToolOutput::err("could not read the skill file"),
         }
     }
 }

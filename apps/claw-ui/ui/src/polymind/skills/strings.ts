@@ -1,0 +1,94 @@
+// POLYMIND: Skills & plugins page strings (EN + TR). Read through `tl()`, which follows the UI locale reactively and falls
+// back to English for locales other than Turkish. The route title/subtitle used by the sidebar live in the regular
+// catalogs (tabs.skillPacks / subtitles.skillPacks).
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+type Entry = readonly [en: string, tr: string];
+
+const S = {
+  unavailable: ["Skills and plugins are not available on this gateway.", "Beceri ve eklentiler bu ağ geçidinde kullanılamıyor."],
+  loading: ["Loading skills…", "Beceriler yükleniyor…"],
+  retry: ["Retry", "Yeniden dene"],
+  refresh: ["Refresh", "Yenile"],
+  close: ["Close", "Kapat"],
+  intro: [
+    "Skills are folders with a SKILL.md that teach the agent a task; plugins bundle skills, slash commands and MCP servers. Only a skill's name and description are sent to the model: the full text is loaded when it is needed. Nothing in a plugin is ever run when you install it.",
+    "Beceriler, ajana bir işi öğreten ve SKILL.md içeren klasörlerdir; eklentiler beceri, slash komutu ve MCP sunucularını bir arada getirir. Modele yalnızca becerinin adı ve açıklaması gönderilir, tam metin gerektiğinde yüklenir. Bir eklentideki hiçbir şey kurulurken çalıştırılmaz.",
+  ],
+  openSkills: ["Open the Skills page", "Beceriler sayfasını aç"],
+  // import
+  impTitle: ["Import", "İçe aktar"],
+  impDesc: [
+    "From a folder on this computer, or a git URL (https:// or owner/repo on GitHub). A plugin, a single skill, or a marketplace.",
+    "Bu bilgisayardaki bir klasörden ya da git adresinden (https:// veya GitHub'da kullanıcı/depo). Bir eklenti, tek bir beceri ya da bir pazar yeri olabilir.",
+  ],
+  impPlaceholder: ["C:\\path\\to\\plugin   or   https://github.com/owner/repo", "C:\\yol\\eklenti   veya   https://github.com/kullanici/depo"],
+  impButton: ["Import", "İçe aktar"],
+  impBusy: ["Importing…", "İçe aktarılıyor…"],
+  impDone: ["Installed {name}: {s} skills, {c} commands.", "{name} kuruldu: {s} beceri, {c} komut."],
+  impMarket: ["Added the marketplace {name} with {n} plugins.", "{name} pazar yeri {n} eklentiyle eklendi."],
+  impHooks: ["Hooks in this plugin are ignored; Polymind never runs them.", "Bu eklentideki kancalar (hooks) yok sayılır, Polymind bunları hiç çalıştırmaz."],
+  // installed
+  instTitle: ["Installed plugins", "Kurulu eklentiler"],
+  instDesc: ["Switch a plugin off to hide all its skills and commands without deleting it.", "Bir eklentiyi kapatınca tüm becerileri ve komutları silinmeden gizlenir."],
+  instEmpty: ["No plugins installed yet. Pick some from the catalog below.", "Henüz eklenti kurulu değil. Aşağıdaki katalogdan seçin."],
+  counts: ["{s} skills · {c} commands", "{s} beceri · {c} komut"],
+  countsMcp: ["{s} skills · {c} commands · {m} MCP servers", "{s} beceri · {c} komut · {m} MCP sunucusu"],
+  sourceCatalog: ["from the catalog", "katalogdan"],
+  sourceFolder: ["from a folder", "klasörden"],
+  sourceGit: ["from git", "git'ten"],
+  uninstall: ["Remove", "Kaldır"],
+  uninstallConfirm: ["Remove {name}? Its skills and commands disappear. MCP servers you imported from it stay.", "{name} kaldırılsın mı? Becerileri ve komutları kaybolur. Ondan içe aktardığınız MCP sunucuları kalır."],
+  removed: ["Removed {name}.", "{name} kaldırıldı."],
+  enabled: ["On", "Açık"],
+  disabled: ["Off", "Kapalı"],
+  mcpReview: ["MCP servers…", "MCP sunucuları…"],
+  mcpTitle: ["MCP servers of {name}", "{name} MCP sunucuları"],
+  mcpIntro: [
+    "These servers are not started. Tick the ones you trust: each will run exactly the command or connect to the address shown, with this computer's permissions.",
+    "Bu sunucular başlatılmadı. Güvendiklerinizi işaretleyin: her biri gösterilen komutu aynen çalıştırır ya da gösterilen adrese bağlanır, bu bilgisayarın yetkileriyle.",
+  ],
+  mcpExists: ["already exists, will not be replaced", "zaten var, değiştirilmeyecek"],
+  mcpImported: ["imported", "içe aktarıldı"],
+  mcpProblem: ["cannot be used as is: {why}", "olduğu gibi kullanılamaz: {why}"],
+  mcpNeedsSetup: ["Fill in the address in the plugin's .mcp.json first (it ships empty).", "Önce eklentinin .mcp.json dosyasında adresi doldurun (boş geliyor)."],
+  mcpRun: ["Run {n} selected", "Seçilen {n} sunucuyu çalıştır"],
+  mcpResult: ["{n} server(s) started.", "{n} sunucu başlatıldı."],
+  // catalog
+  catTitle: ["Catalog", "Katalog"],
+  catDesc: ["Bundled collections and the marketplaces you add. Only what you install is used.", "Uygulamayla gelen koleksiyonlar ve eklediğiniz pazar yerleri. Yalnızca kurduklarınız kullanılır."],
+  catSearch: ["Search plugins", "Eklenti ara"],
+  catInstall: ["Install", "Kur"],
+  catInstalling: ["Installing…", "Kuruluyor…"],
+  catInstalled: ["Installed", "Kurulu"],
+  catRemote: ["Downloads from git", "git'ten indirilir"],
+  catUnavailable: ["Not available", "Kullanılamıyor"],
+  catMore: ["Show {n} more", "{n} tane daha göster"],
+  catNone: ["Nothing matches.", "Eşleşen yok."],
+  catEmpty: ["No bundled catalog was found next to the app.", "Uygulamanın yanında paketli katalog bulunamadı."],
+  fromBundled: ["Bundled", "Uygulamayla gelir"],
+  // marketplaces
+  mkTitle: ["Marketplaces", "Pazar yerleri"],
+  mkDesc: ["A marketplace is a git repository or folder with .claude-plugin/marketplace.json listing plugins.", "Pazar yeri, eklentileri listeleyen .claude-plugin/marketplace.json içeren bir git deposu ya da klasördür."],
+  mkRemove: ["Remove", "Kaldır"],
+  mkPlugins: ["{n} plugins", "{n} eklenti"],
+  mkBundled: ["bundled", "paketli"],
+  // folders
+  dirsTitle: ["Where skills live", "Becerilerin yeri"],
+  dirsDesc: [
+    "The agent also reads .polymind/skills, .claude/skills and .agents/skills in the open project, and ~/.polymind/skills, ~/.claude/skills and ~/.agents/skills.",
+    "Ajan ayrıca açık projedeki .polymind/skills, .claude/skills, .agents/skills klasörlerini ve ~/.polymind/skills, ~/.claude/skills, ~/.agents/skills klasörlerini okur.",
+  ],
+  dirPlugins: ["Installed plugins", "Kurulu eklentiler"],
+  dirUser: ["Your skills", "Kendi becerileriniz"],
+  dirBundled: ["Bundled catalog", "Paketli katalog"],
+  skillTotal: ["{n} skills available to the agent", "Ajanın kullanabildiği {n} beceri"],
+} as const satisfies Record<string, Entry>;
+
+export type SkillStringKey = keyof typeof S;
+
+export function tl(key: SkillStringKey, params?: Record<string, string | number>): string {
+  const entry: Entry = S[key];
+  const text = getLocale() === "tr" ? entry[1] : entry[0];
+  return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}

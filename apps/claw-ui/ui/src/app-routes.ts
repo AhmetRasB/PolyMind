@@ -57,6 +57,9 @@ import { page as logsPage } from "./pages/logs/route.ts";
 import { page as meetingsPage } from "./pages/meetings/route.tsx";
 import { page as memoryImportPage } from "./pages/memory-import/route.ts";
 import { page as modelProvidersPage } from "./pages/model-providers/route.ts";
+import { page as accountsPage } from "./polymind/accounts/route.ts"; // POLYMIND: accounts
+import { page as localModelsPage } from "./polymind/local/route.ts"; // POLYMIND: local
+import { page as skillPacksPage } from "./polymind/skills/route.ts"; // POLYMIND: skills
 import { canonicalModelSetupLocation, page as modelSetupPage } from "./pages/model-setup/route.ts";
 import { page as newSessionPage } from "./pages/new-session/route.ts";
 import { page as pluginPage } from "./pages/plugin/route.tsx";
@@ -79,6 +82,8 @@ import { page as usagePage } from "./pages/usage/route.tsx";
 import { resolveWorkboardRouteLocation } from "./pages/workboard/route-location.ts";
 import { page as workboardPage } from "./pages/workboard/route.tsx";
 import { page as worktreesPage } from "./pages/worktrees/route.tsx";
+import { page as councilPage } from "./polymind/council/route.tsx"; // POLYMIND: council
+import { page as studioPage } from "./polymind/studio/route.tsx"; // POLYMIND: studio
 
 type AppRouteModule = {
   renderSolid: (props: SolidRouteProps) => JSX.Element;
@@ -117,10 +122,15 @@ const APP_ROUTE_TREE = [
   ...configPages,
   modelSetupPage,
   modelProvidersPage,
+  accountsPage, // POLYMIND: accounts
+  localModelsPage, // POLYMIND: local
+  skillPacksPage, // POLYMIND: skills
   memoryImportPage,
   profilePage,
   workboardPage,
   worktreesPage,
+  councilPage, // POLYMIND: council
+  studioPage, // POLYMIND: studio
   projectsPage,
   sessionsPage,
   systemsPage,

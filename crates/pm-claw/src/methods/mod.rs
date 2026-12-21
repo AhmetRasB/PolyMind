@@ -20,7 +20,10 @@ mod users;
 mod polymind_accounts;
 mod polymind_coding;
 mod polymind_council;
+mod polymind_local; // POLYMIND: local
+mod polymind_skills; // POLYMIND: skills
 mod polymind_studio;
+pub(crate) use polymind_studio::KV_LIBRARY_SESSION; // POLYMIND: studio
 
 #[allow(unused_imports)]
 pub(crate) use config::{config_schema, ConfigDoc};
@@ -87,7 +90,9 @@ pub fn advertised_methods() -> Vec<&'static str> {
         polymind_accounts::METHODS,
         polymind_coding::METHODS,
         polymind_council::METHODS,
+        polymind_local::METHODS, // POLYMIND: local
         polymind_studio::METHODS,
+        polymind_skills::METHODS, // POLYMIND: skills
     ] {
         v.extend_from_slice(extra);
     }
@@ -113,6 +118,13 @@ pub const EVENTS: &[&str] = &[
     "health",
     "shutdown",
     "presence",
+    "polymind.accounts.changed", // POLYMIND: accounts
+    "polymind.local.progress", // POLYMIND: local
+    "polymind.council.event", // POLYMIND: council
+    "polymind.media.job", // POLYMIND: studio
+    "polymind.mcp.status", // POLYMIND: studio
+    "skills.changed", // POLYMIND: skills
+    "polymind.knowledge.ingest", // POLYMIND: studio
 ];
 
 /// Successful reply plus an optional hold key to release once the `res` frame was written.
@@ -132,14 +144,20 @@ pub(crate) fn health_snapshot(ctx: &ClawCtx) -> Value {
 }
 
 pub async fn dispatch(ctx: &Arc<ClawCtx>, method: &str, p: Value) -> Result<Reply, RpcError> {
-    if method.starts_with("polymind.") {
+    if method.starts_with("polymind.") || polymind_coding::handles(method) || polymind_skills::handles(method) { // POLYMIND: coding also serves fs.listDir, sessions.fork, users.mentionable
         let hit = match polymind_accounts::dispatch(ctx, method, &p).await {
             Some(r) => Some(r),
             None => match polymind_coding::dispatch(ctx, method, &p).await {
                 Some(r) => Some(r),
                 None => match polymind_council::dispatch(ctx, method, &p).await {
                     Some(r) => Some(r),
-                    None => polymind_studio::dispatch(ctx, method, &p).await,
+                    None => match polymind_local::dispatch(ctx, method, &p).await { // POLYMIND: local
+                        Some(r) => Some(r),
+                        None => match polymind_studio::dispatch(ctx, method, &p).await {
+                            Some(r) => Some(r),
+                            None => polymind_skills::dispatch(ctx, method, &p).await, // POLYMIND: skills
+                        },
+                    },
                 },
             },
         };

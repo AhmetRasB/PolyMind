@@ -31,6 +31,8 @@ import { projectRuntimeConfig } from "../../lib/reactive/domain-capabilities.ts"
 import { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { createMediaQuery } from "../../lib/reactive/platform.ts";
+// POLYMIND: recent folders in the folder browser
+import { RecentFolders } from "../../polymind/coding/recent-folders.tsx";
 import { PlaceBrowser } from "../new-session/place-browser.tsx";
 import { sessionHubTabs, type SessionHubTab } from "../sessions/session-hub-tabs.ts";
 import { SessionSkeletonRows } from "../sessions/session-skeleton-rows.tsx";
@@ -445,6 +447,11 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
             {}
             <DialogHeader title={t("projectsPage.browseTitle")} />
             <div class="oc-dialog__body">
+              {/* POLYMIND: recent folders */}
+              <RecentFolders
+                disabled={view().operation === "register"}
+                onPick={(path) => void model.registerFolder(path)}
+              />
               <PlaceBrowser
                 registeringProject={view().operation === "register"}
                 params={{

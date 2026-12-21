@@ -1,0 +1,203 @@
+/* POLYMIND: Local models page. Only layout glue; colours, radii, controls come from the shared tokens. */
+.pm-local-page {
+  display: block;
+}
+
+.pm-local-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-local-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-local-item + .pm-local-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-local-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-local-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+
+.pm-local-meta--error {
+  color: var(--danger);
+}
+
+.pm-local-meta--warn {
+  color: var(--warn);
+}
+
+.pm-local-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+}
+
+.pm-local-log {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-local-value {
+  color: var(--text);
+  font-size: var(--control-ui-text-sm);
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+
+.pm-local-meter,
+.pm-local-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-local-meter .session-context-meter,
+.pm-local-progress .session-context-meter {
+  width: 96px;
+}
+
+.pm-local-progress {
+  margin-top: 2px;
+}
+
+.pm-local-progress .session-context-meter {
+  width: min(280px, 60vw);
+}
+
+.pm-local-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-local-tabs {
+  margin-bottom: var(--space-3);
+}
+
+.pm-local-subhead {
+  margin: var(--space-4) 0 var(--space-1);
+  padding: 0 var(--list-row-padding-inline, var(--space-4));
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+  font-weight: 600;
+}
+
+.pm-local-tiers {
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-local-badges {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.pm-local-badge {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--muted);
+  background: var(--secondary);
+}
+
+.pm-local-badge--ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  background: var(--ok-subtle);
+}
+
+.pm-local-badge--accent {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.pm-local-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4)) var(--space-4);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-local-panel--flat {
+  background: none;
+  border-top: 0;
+  padding-bottom: 0;
+}
+
+.pm-local-code {
+  display: flex;
+  align-items: center;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--card);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-local-code code {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.pm-local-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.pm-local-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3);
+}
+
+.pm-local-form {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.pm-local-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-local-field > span:first-child {
+  color: var(--muted);
+}
+
+.pm-local-field textarea.settings-input {
+  min-height: 72px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.pm-local-span {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 720px) {
+  .pm-local-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

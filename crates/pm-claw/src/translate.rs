@@ -463,7 +463,14 @@ pub(crate) async fn process_event(ctx: &Arc<ClawCtx>, ev: AgentEvent) {
         AgentEvent::SessionUpdated { session } => {
             ctx.emit_session_changed(&session, "patch").await;
         }
-        AgentEvent::Status { topic, .. } => {
+        AgentEvent::Status { topic, payload } => {
+            // POLYMIND: studio (live MCP server status / media job progress for the Studio page)
+            if topic.starts_with("mcp") {
+                // never forward the config (env values / headers are secrets): the UI re-reads `polymind.mcp.list`
+                ctx.emit_event("polymind.mcp.status", json!({ "name": payload["config"]["name"], "state": payload["state"], "ts": now() }));
+            } else if topic == "media_job" {
+                ctx.emit_event("polymind.media.job", payload.clone());
+            }
             if topic.starts_with("mcp") {
                 ctx.emit_event("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }));
             } else if topic == "catalog" || topic.starts_with("model") || topic.starts_with("provider") {

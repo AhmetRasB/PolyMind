@@ -1,0 +1,155 @@
+// POLYMIND: Skills & plugins state + gateway calls (`polymind.skills.*`).
+import { createSignal } from "solid-js";
+import type { ApplicationContext } from "../../app/context-types.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
+
+export type PluginView = {
+  name: string;
+  version: string | null;
+  description: string;
+  author: string | null;
+  homepage: string | null;
+  license: string | null;
+  skills: number;
+  commands: number;
+  mcpServers: string[];
+  mcpImported: string[];
+  hooksIgnored: string[];
+  enabled: boolean;
+  source: string;
+  installedAt: number;
+};
+
+export type SkillView = {
+  key: string;
+  name: string;
+  description: string;
+  source: "project" | "user" | "compat" | "plugin" | "bundled";
+  plugin: string | null;
+  enabled: boolean;
+};
+
+export type MarketView = { id: string; name: string; owner: string | null; origin: "bundled" | "git" | "folder"; url: string | null; plugins: number };
+
+export type CatalogEntry = {
+  ref: string;
+  collection: string;
+  name: string;
+  displayName: string;
+  description: string;
+  category: string | null;
+  version: string | null;
+  homepage: string | null;
+  kind: "local" | "git" | "unsupported" | "missing";
+  url: string | null;
+  skills: number | null;
+  commands: number | null;
+  mcpServers: string[] | null;
+  license: string | null;
+  installed: boolean;
+  installable: boolean;
+};
+export type CollectionView = { id: string; name: string; owner: string | null; origin: string; url: string | null; plugins: CatalogEntry[] };
+
+export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null };
+export type InstallResult =
+  | { kind: "plugin"; plugin: PluginView; warnings: string[] }
+  | { kind: "marketplace"; id: string; name: string; plugins: number };
+
+export const METHOD = {
+  list: "polymind.skills.list",
+  catalog: "polymind.skills.catalog",
+  install: "polymind.skills.install",
+  uninstall: "polymind.skills.uninstall",
+  setEnabled: "polymind.skills.setEnabled",
+  marketAdd: "polymind.skills.marketplaceAdd",
+  marketRemove: "polymind.skills.marketplaceRemove",
+  mcpPreview: "polymind.skills.mcpPreview",
+  mcpImport: "polymind.skills.mcpImport",
+} as const;
+
+let appRef: ApplicationContext | undefined;
+let subscribed = false;
+
+export const [plugins, setPlugins] = createSignal<PluginView[] | null>(null);
+export const [skills, setSkills] = createSignal<SkillView[]>([]);
+export const [markets, setMarkets] = createSignal<MarketView[]>([]);
+export const [collections, setCollections] = createSignal<CollectionView[]>([]);
+export const [dirs, setDirs] = createSignal<{ userDir: string | null; pluginsDir: string | null; bundledDir: string | null }>({ userDir: null, pluginsDir: null, bundledDir: null });
+export const [loadError, setLoadError] = createSignal<string | null>(null);
+export const [loading, setLoading] = createSignal(false);
+export const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
+
+export function bindApp(app: ApplicationContext) {
+  appRef = app;
+  if (!subscribed) {
+    subscribed = true;
+    app.gateway.subscribeEvents((e) => {
+      if ((e as { event?: string }).event === "skills.changed") {
+        void load(true);
+      }
+    });
+  }
+}
+
+export function advertised(method: string): boolean {
+  return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
+}
+
+export function call<T>(method: string, params: unknown = {}): Promise<T> {
+  const client = appRef?.gateway.snapshot.client;
+  if (!client) {
+    return Promise.reject(new Error("not connected"));
+  }
+  return client.request<T>(method, params);
+}
+
+export function say(tone: "success" | "danger" | "info", text: string) {
+  setNotice({ tone, text });
+  if (tone === "success") {
+    setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
+  }
+}
+
+export function fail(e: unknown) {
+  say("danger", formatUiError(e));
+}
+
+export async function load(quiet = false) {
+  if (!quiet) {
+    setLoading(true);
+  }
+  try {
+    setLoadError(null);
+    const [list, cat] = await Promise.all([
+      call<{ skills: SkillView[]; plugins: PluginView[]; marketplaces: MarketView[]; userDir: string | null; pluginsDir: string | null; bundledDir: string | null }>(METHOD.list),
+      call<{ collections: CollectionView[] }>(METHOD.catalog),
+    ]);
+    setPlugins(list.plugins);
+    setSkills(list.skills);
+    setMarkets(list.marketplaces);
+    setDirs({ userDir: list.userDir, pluginsDir: list.pluginsDir, bundledDir: list.bundledDir });
+    setCollections(cat.collections);
+  } catch (e) {
+    if (!quiet) {
+      setLoadError(formatUiError(e));
+    }
+  } finally {
+    setLoading(false);
+  }
+}
+
+export const installRef = (ref: string) => call<InstallResult>(METHOD.install, { ref });
+export const importFrom = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.install, source);
+export const uninstallPlugin = (name: string) => call(METHOD.uninstall, { name });
+export const setPluginEnabled = (name: string, enabled: boolean) => call(METHOD.setEnabled, { kind: "plugin", key: name, enabled });
+export const addMarketplace = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.marketAdd, source);
+export const removeMarketplace = (id: string) => call(METHOD.marketRemove, { id });
+export const mcpPreview = (plugin: string) => call<{ servers: McpServerPreview[] }>(METHOD.mcpPreview, { plugin });
+export const mcpImport = (plugin: string, names: string[]) =>
+  call<{ servers: { name: string; state: string; error?: string | null; toolCount: number }[]; errors: { name: string; message: string }[] }>(METHOD.mcpImport, {
+    plugin,
+    names,
+    confirmed: true,
+  });

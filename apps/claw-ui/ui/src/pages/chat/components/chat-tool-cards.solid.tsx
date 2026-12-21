@@ -21,6 +21,7 @@ import { t, registerEnglishCatalog } from "../../../lib/reactive/i18n.ts";
 import { createParkedProjection } from "../../../lib/reactive/parked-projection.ts";
 import { projectSource } from "../../../lib/reactive/projection.ts";
 import { ContentPresentation } from "../../../lib/solid/presentation.ts";
+import { ArtifactFileCard } from "../../../polymind/studio/artifact-card.tsx"; // POLYMIND: studio
 import { PluginSurface } from "../../../plugins/control-ui-view.solid.tsx";
 import { addressedSession } from "../chat-spawned-subagent.ts";
 import { DiffStatChips } from "./chat-diff-stat.solid.tsx";
@@ -245,6 +246,7 @@ function ToolCardView(props: ToolCardProps & { output?: ToolCardOutput }) {
               <Show when={props.options.showApprovalReviews !== false}>
                 <ToolApprovalReviews card={card()} />
               </Show>
+              <ArtifactFileCard card={card()} /> {/* POLYMIND: studio */}
             </div>
           }
         >

@@ -1,0 +1,242 @@
+/* POLYMIND: Accounts & models page. Only layout glue; colours, radii, controls come from the shared tokens. */
+.pm-acc-page {
+  display: block;
+}
+
+.pm-acc-tabs {
+  margin-bottom: var(--space-4);
+}
+
+.pm-acc-stack {
+  display: grid;
+  gap: var(--space-6);
+}
+
+.pm-acc-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.pm-acc-toolbar .settings-input {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.pm-acc-item + .pm-acc-item {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-acc-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-acc-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+}
+
+.pm-acc-meta--error {
+  color: var(--danger);
+}
+
+.pm-acc-panel {
+  display: grid;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4)) var(--space-4);
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  border-top: 1px dashed color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-acc-panel h3 {
+  margin: 0;
+  font-size: var(--control-ui-text-sm);
+  font-weight: 600;
+}
+
+.pm-acc-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-acc-keys {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.pm-acc-key {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--card);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-acc-key__name {
+  font-weight: 500;
+}
+
+.pm-acc-key__mask {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  color: var(--muted);
+}
+
+.pm-acc-key__spacer {
+  flex: 1 1 auto;
+}
+
+.pm-acc-key__note {
+  color: var(--warn);
+}
+
+.pm-acc-form {
+  display: grid;
+  gap: var(--space-2);
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr) auto;
+  align-items: end;
+}
+
+.pm-acc-form--wide {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+}
+
+.pm-acc-form--wide .pm-acc-span {
+  grid-column: 1 / -1;
+}
+
+.pm-acc-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-acc-field > span:first-child {
+  color: var(--muted);
+}
+
+.pm-acc-field textarea.settings-input {
+  min-height: 72px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.pm-acc-code {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md, 8px);
+  background: var(--card);
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-acc-code code {
+  flex: 1 1 auto;
+  overflow-wrap: anywhere;
+}
+
+.pm-acc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  align-items: center;
+}
+
+.pm-acc-secret {
+  display: flex;
+  gap: 4px;
+}
+
+.pm-acc-secret .settings-secret {
+  flex: 1 1 auto;
+}
+
+.pm-acc-alias {
+  display: grid;
+  grid-template-columns: 140px 150px minmax(0, 1fr) auto;
+  gap: var(--space-2);
+  align-items: start;
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4));
+}
+
+.pm-acc-alias__handle {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pm-acc-alias__handle::before {
+  content: "@";
+  color: var(--muted);
+}
+
+.pm-acc-alias__body {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.pm-acc-model-row .settings-row__control {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.pm-acc-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.pm-acc-badge {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--muted);
+  background: var(--secondary);
+}
+
+.pm-acc-badge--free,
+.pm-acc-badge--local {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  background: var(--ok-subtle);
+}
+
+.pm-acc-badge--subscription {
+  color: var(--accent-2, var(--accent));
+  border-color: color-mix(in srgb, var(--accent-2, var(--accent)) 30%, transparent);
+}
+
+.pm-acc-more {
+  display: flex;
+  justify-content: center;
+  padding: var(--space-3);
+}
+
+.pm-acc-preset {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .pm-acc-form,
+  .pm-acc-form--wide,
+  .pm-acc-alias {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -9,12 +9,14 @@ description = "OpenClaw Control UI gateway protocol (v4) adapter for Polymind"
 pm-types.workspace = true
 pm-engine.workspace = true
 pm-router.workspace = true
+pm-providers.workspace = true # POLYMIND: accounts (detect_cli, ollama_pull)
 pm-mcp.workspace = true
 pm-gateway.workspace = true
 pm-media.workspace = true
 pm-council = { path = "../pm-council" }
 pm-knowledge = { path = "../pm-knowledge" }
 pm-artifacts = { path = "../pm-artifacts" }
+pm-local = { path = "../pm-local" } # POLYMIND: local
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

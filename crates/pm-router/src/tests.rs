@@ -326,7 +326,7 @@ async fn equivalent_models_are_tried_when_allowed() {
     let e = r.chat_stream(&t, &prefs, req("x"), CancellationToken::new()).await.err().unwrap();
     // the openai key is cooling down after the quota error above
     assert!(matches!(e, ProviderError::RateLimited { .. }), "{e:?}");
-    assert!(e.to_string().contains("Tried"));
+    assert!(e.to_string().contains("Skipped 1 model(s)"), "{e}");
 }
 
 #[tokio::test]
@@ -578,4 +578,29 @@ async fn keyless_provider_uses_optional_key() {
     let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
     drain(s).await;
     assert_eq!(calls_of(&calls), vec!["llm7||fast", "llm7|tok123|fast"]);
+}
+
+#[tokio::test]
+async fn keyless_auth_error_skips_model_not_provider() {
+    // Kilo is anonymous, but some of its models need sign-in: a 401 on one model must not
+    // lock out the provider's free models.
+    let (r, calls) = setup(|_, _, model| match model {
+        "openrouter/auto-code" => {
+            Behavior::Err(ProviderError::Auth { message: "You need to sign in to use this model".into() })
+        }
+        _ => Behavior::Ok("merhaba"),
+    })
+    .await;
+    let t = model_target("kilo/openrouter/auto-code", &["kilo/kilo-auto/free"]);
+    let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "merhaba");
+    assert_eq!(m.to_string(), "kilo/kilo-auto/free");
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "kilo").unwrap();
+    assert_ne!(st.health, ProviderHealth::AuthError);
+
+    // Next request goes straight to the free model.
+    calls.log.lock().unwrap().clear();
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    assert_eq!(calls_of(&calls), vec!["kilo||kilo-auto/free"]);
 }

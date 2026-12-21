@@ -82,9 +82,14 @@ const APP_ROUTE_DEFINITIONS = {
   "ai-agents": { path: "/settings/ai-agents", aliases: ["/ai-agents"] },
   "model-setup": { path: "/settings/model-setup", aliases: ["/model-setup"] },
   "model-providers": { path: "/settings/model-providers", aliases: ["/model-providers"] },
+  accounts: { path: "/settings/accounts", aliases: ["/accounts"] }, // POLYMIND: accounts
+  "local-models": { path: "/settings/local-models", aliases: ["/local-models", "/polymind/local"] }, // POLYMIND: local
+  "skill-packs": { path: "/settings/skill-packs", aliases: ["/skill-packs", "/polymind/skills"] }, // POLYMIND: skills
   "memory-import": { path: "/memory-import", aliases: ["/settings/memory-import"] },
   workboard: { path: "/workboard" },
   worktrees: { path: "/worktrees", aliases: ["/settings/worktrees"] },
+  council: { path: "/council" }, // POLYMIND: council
+  studio: { path: "/studio" }, // POLYMIND: studio
   projects: { path: "/projects" },
   sessions: { path: "/sessions", aliases: ["/settings/sessions"] },
   systems: { path: "/systems" },

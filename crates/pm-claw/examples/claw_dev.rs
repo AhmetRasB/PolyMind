@@ -36,19 +36,36 @@ async fn main() -> anyhow::Result<()> {
     let router = Router::new(store.clone(), Arc::new(KeyringSecrets::new()), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await?;
     router.set_event_sink(hub.event_sink());
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let tools: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(vec![Arc::new(pm_tools::builtin_tools(pm_tools::ToolsConfig::default())), mcp.clone()]));
+    // POLYMIND: studio (media hub, knowledge library, documents folder)
+    let media = pm_media::MediaHub::new(store.clone(), Arc::new(KeyringSecrets::new()), tmp.path().join("media"), hub.event_sink());
+    let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(tmp.path().join("knowledge.db"))?);
+    let artifacts_dir = tmp.path().join("documents");
+    let studio_tools: Vec<Arc<dyn ToolRegistry>> = vec![pm_claw::library_tools(knowledge.clone(), store.clone()), pm_claw::document_tools(artifacts_dir.clone())];
+    let mut tool_sets: Vec<Arc<dyn ToolRegistry>> = vec![Arc::new(pm_tools::builtin_tools(pm_tools::ToolsConfig::default())), mcp.clone()];
+    tool_sets.extend(studio_tools);
+    let tools: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(tool_sets));
 
     let cfg = EngineConfig {
         default_target: RouteTarget::Auto { tags: vec!["free".into()] },
-        checkpoints_enabled: false,
+        checkpoints_enabled: true, // POLYMIND: coding (shadow-git checkpoints)
+        aliases: Router::default_aliases(), // POLYMIND: coding (@mentions)
         ..Default::default()
     };
+    let checkpointer: Arc<dyn Checkpointer> = Arc::new(pm_tools::GitCheckpointer::new(tmp.path().join("checkpoints"))); // POLYMIND: coding
     let engine = Engine::new(
-        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: Some(checkpointer.clone()), permission: gate.clone(), events: hub.event_sink() },
         cfg,
     );
 
-    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    engine.set_home_dir(Some(tmp.path().join("home"))); // POLYMIND: skills (throw-away ~/.polymind: plugins, skills, state)
+    let mut extras = pm_claw::ClawExtras::default();
+    extras.media = Some(media); // POLYMIND: studio
+    extras.knowledge = Some(knowledge); // POLYMIND: studio
+    extras.artifacts_dir = Some(artifacts_dir); // POLYMIND: studio
+    extras.checkpointer = Some(checkpointer); // POLYMIND: coding
+    extras.council = Some(Arc::new(pm_council::CouncilEnv::default())); // POLYMIND: council (runner is completed by the adapter)
+    extras.council_history_dir = Some(tmp.path().join("council-history")); // POLYMIND: council
+    let deps = ClawDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = ClawServer::new(
         deps,
         ClawConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },

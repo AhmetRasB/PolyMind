@@ -54,6 +54,8 @@ import type { ChatComposerProps, ChatComposerState } from "./chat-composer-types
 import { ComposerWidthEdge, prepareComposerWidthEdge } from "./chat-composer-width-ref.tsx";
 import { ChatLazyBoundary } from "./chat-lazy-boundary.tsx";
 import { ChatPermissionPicker } from "./chat-permission-picker.tsx";
+// POLYMIND: coding controls (Plan/Act, approvals, checkpoints, compare)
+import { PolymindComposerControls } from "../../../polymind/coding/composer-controls.tsx";
 import { ChatVoiceStatus, ComposerDictationStatus } from "./chat-voice-activity.tsx";
 
 type ChatComposerViewContext = ReturnType<typeof createChatComposerContext>;
@@ -714,6 +716,11 @@ export function renderChatComposerView(
                   presented={props.composerPresented ?? true}
                 />
                 {composerLeadControl}
+                {/* POLYMIND: coding controls */}
+                <PolymindComposerControls
+                  sessionKey={props.sessionKey}
+                  permissionMode={props.selectedSession?.permissionMode}
+                />
               </div>
               <div class="agent-chat__composer-trail">
                 <div class="agent-chat__composer-meta agent-chat__composer-context">

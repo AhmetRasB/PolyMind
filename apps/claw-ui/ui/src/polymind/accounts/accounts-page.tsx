@@ -1,0 +1,88 @@
+// POLYMIND: Settings > Accounts & models. Providers (free / local / subscription / paid, BYOK key pools),
+// models (defaults, @aliases, catalog with live stats) and routing (preferences, presets).
+import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { HubTabs } from "../../components/solid/hub-tabs.tsx";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { SettingsEmpty, SettingsLoadingSkeleton, SettingsPageHeader, RetryAction, SettingsUnavailable } from "../../components/solid/settings-ui.tsx";
+import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
+import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { ModelsTab } from "./models-tab.tsx";
+import { ProvidersTab } from "./providers-tab.tsx";
+import { RoutingTab } from "./routing-tab.tsx";
+import { advertised, bindApp, clis, loadClis, loadError, METHOD, notice, providers, reloadAll, setNotice } from "./store.ts";
+import { ta } from "./strings.ts";
+import "./accounts.css";
+
+type Tab = "providers" | "models" | "routing";
+const PANEL_ID = "pm-accounts-panel";
+
+export function AccountsPage() {
+  registerEnglishCatalog(registerRouteSubtitlesEnglish);
+  const app = useApplication();
+  bindApp(app);
+  const [tab, setTab] = createSignal<Tab>("providers");
+  const connected = () => app.gateway.snapshot.phase === "connected";
+  onSettled(() => {
+    if (advertised(METHOD.providers)) {
+      void reloadAll();
+      if (!clis()) {
+        void loadClis().catch(() => undefined);
+      }
+    }
+    return undefined;
+  });
+  return (
+    <div class="pm-acc-page">
+      <SettingsPageHeader title={t("tabs.accounts")} subtitle={t("subtitles.accounts")} />
+      <SettingsWorkspace>
+        <Show when={advertised(METHOD.providers)} fallback={<SettingsUnavailable message={ta("unavailable")} />}>
+          <div class="pm-acc-tabs">
+            <HubTabs<Tab>
+              id="pm-accounts"
+              active={tab()}
+              tabs={[
+                { value: "providers", label: ta("tabProviders") },
+                { value: "models", label: ta("tabModels") },
+                { value: "routing", label: ta("tabRouting") },
+              ]}
+              ariaLabel={ta("tablist")}
+              panelId={PANEL_ID}
+              onSelect={(next) => setTab(next)}
+            />
+          </div>
+          <Show when={notice()}>
+            {(n) => (
+              <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={ta("close")}>
+                {n().text}
+              </InlineAlert>
+            )}
+          </Show>
+          <Show when={loadError()}>
+            {(e) => (
+              <InlineAlert tone="danger" action={<RetryAction onRetry={() => void reloadAll()} label={ta("retry")} />}>
+                {e()}
+              </InlineAlert>
+            )}
+          </Show>
+          <div id={PANEL_ID} role="tabpanel">
+            <Show when={providers() !== null} fallback={<Show when={!loadError() && connected()} fallback={<SettingsEmpty message={ta("loading")} />}><SettingsLoadingSkeleton rows={6} /></Show>}>
+              <Switch>
+                <Match when={tab() === "providers"}>
+                  <ProvidersTab />
+                </Match>
+                <Match when={tab() === "models"}>
+                  <ModelsTab />
+                </Match>
+                <Match when={tab() === "routing"}>
+                  <RoutingTab />
+                </Match>
+              </Switch>
+            </Show>
+          </div>
+        </Show>
+      </SettingsWorkspace>
+    </div>
+  );
+}

@@ -7,6 +7,9 @@ import { escapeApprovalReviewText } from "../../../src/infra/exec-approval-text-
 import type { ExecApprovalRequest } from "../app/exec-approval.ts";
 import { useOptionalApplication } from "../lib/reactive/context.ts";
 import { t } from "../lib/reactive/i18n.ts";
+// POLYMIND: write/edit approvals carry a unified diff; render it as a diff, not raw text.
+import { looksLikeUnifiedDiff } from "../polymind/coding/diff-view.tsx";
+import { ApprovalDiff } from "../polymind/coding/approval-diff.tsx";
 
 const TRUNCATION_MARKER = "…[truncated]";
 
@@ -57,9 +60,17 @@ export function PluginApprovalArguments(props: { approval: ExecApprovalRequest }
     <Show when={props.approval.pluginDetail}>
       {(detail) => (
         <>
-          <pre class="exec-approval-command mono" dir="ltr" data-approval-arguments>
-            {expanded() ?? detail()}
-          </pre>
+          <Show
+            when={looksLikeUnifiedDiff(expanded() ?? detail())}
+            fallback={
+              <pre class="exec-approval-command mono" dir="ltr" data-approval-arguments>
+                {expanded() ?? detail()}
+              </pre>
+            }
+          >
+            {/* POLYMIND: diff approval */}
+            <ApprovalDiff diff={expanded() ?? detail()} />
+          </Show>
           <Show when={truncated() && expanded() === null}>
             <button
               type="button"

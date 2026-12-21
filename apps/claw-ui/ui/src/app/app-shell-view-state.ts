@@ -1,3 +1,7 @@
+import { councilRouteEnabled } from "../polymind/council/gating.ts"; // POLYMIND: council
+import { localRouteEnabled } from "../polymind/local/gating.ts"; // POLYMIND: local
+import { skillPacksRouteEnabled } from "../polymind/skills/gating.ts"; // POLYMIND: skills
+import { studioRouteEnabled } from "../polymind/studio/gating.ts"; // POLYMIND: studio
 import { isSettingsTakeover, pageTitleForRoute, sidebarViewForPage } from "../app-navigation.ts";
 import {
   isSessionRouteId,
@@ -288,10 +292,15 @@ export function readShellView(host: ShellViewHost) {
     activeRouteId: activeRoute,
     router: runtime.router,
     activePluginTabId: activePluginKey ?? "",
-    enabledRouteIds:
+    enabledRouteIds: (
       isTemplatesAvailable(context.runtimeConfig.state) === true
         ? APP_ROUTE_IDS
-        : APP_ROUTE_IDS.filter((routeId) => routeId !== "templates"),
+        : APP_ROUTE_IDS.filter((routeId) => routeId !== "templates")
+    )
+      .filter((routeId) => councilRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: council
+      .filter((routeId) => localRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: local
+      .filter((routeId) => skillPacksRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: skills
+      .filter((routeId) => studioRouteEnabled(gatewaySnapshot, routeId)), // POLYMIND: studio
     sessionKey: sessionRoute ? (host.routeState.renderedSessionKey ?? "") : host.activeSessionKey,
     connected: gatewayConnected,
     communityInviteAllowed: host.shellNavigation.communityInviteAllowed,

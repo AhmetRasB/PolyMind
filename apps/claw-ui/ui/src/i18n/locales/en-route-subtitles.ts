@@ -47,8 +47,12 @@ const enRouteSubtitles = {
     updates: "What changed on this Gateway, and what’s next.",
     about: "Web app and connected Gateway build identity.",
     aiAgents: "Global agent defaults: skills, tools, and session.",
+    council: "Several models deliberate on a task, then build it with review, tests and deploy.", // POLYMIND: council
     modelSetup: "Connect a verified AI model",
     modelProviders: "Connect providers and choose the models your agents use.",
+    accounts: "Free, local and paid providers, API keys, models, aliases and routing.", // POLYMIND: accounts
+    localModels: "Models that run on this computer: recommendations for your hardware, Ollama and LM Studio.", // POLYMIND: local
+    skillPacks: "Install skill packs and plugins from the catalog, a folder or a git URL, and choose what the agent can use.", // POLYMIND: skills
     memoryImport: "Bring Codex and Claude Code memory into an agent workspace.",
     notifications: "Choose when you get notifications.",
     security: "Command permissions, tool profiles, and access.",

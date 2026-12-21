@@ -1,0 +1,126 @@
+// POLYMIND: gateway access for the Studio page (`polymind.*` methods).
+import { createSignal, onSettled } from "solid-js";
+import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { ps } from "./i18n.ts";
+
+export const STUDIO_METHODS = ["polymind.studio.capabilities", "polymind.mcp.list"] as const;
+
+/** True when the server advertises the Studio methods (used to gate the sidebar entry and the page). */
+export function studioAdvertised(snapshot: Pick<ApplicationGatewaySnapshot, "hello"> | null | undefined): boolean {
+  const methods = snapshot?.hello?.features?.methods;
+  return Array.isArray(methods) && STUDIO_METHODS.every((m) => methods.includes(m));
+}
+
+export type StudioGateway = ReturnType<typeof useStudioGateway>;
+
+export function useStudioGateway() {
+  const app = useApplication();
+  const [connected, setConnected] = createSignal(app.gateway.snapshot.phase === "connected", {
+    ownedWrite: true,
+  });
+  const [revision, setRevision] = createSignal(0, { ownedWrite: true });
+  onSettled(() => {
+    const stopSnapshot = app.gateway.subscribe((snapshot) => {
+      const now = snapshot.phase === "connected" && Boolean(snapshot.client);
+      if (now !== connected()) {
+        setConnected(now);
+        setRevision((v) => v + 1);
+      }
+    });
+    return stopSnapshot;
+  });
+
+  async function call<T = Record<string, unknown>>(
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<T> {
+    const client = app.gateway.snapshot.client;
+    if (!client) {
+      throw new Error(ps("common.disconnected"));
+    }
+    return client.request<T>(method, params);
+  }
+
+  /** Subscribe to gateway events for the lifetime of the calling component. */
+  function onEvent(handler: (event: string, payload: Record<string, unknown>) => void) {
+    onSettled(() =>
+      app.gateway.subscribeEvents((frame) => {
+        const payload =
+          frame.payload && typeof frame.payload === "object"
+            ? (frame.payload as Record<string, unknown>)
+            : {};
+        handler(frame.event, payload);
+      }),
+    );
+  }
+
+  return {
+    app,
+    call,
+    onEvent,
+    /** Reactive: true while connected. */
+    connected: () => connected(),
+    /** Reactive: bumps whenever the connection state flips (re-fetch on reconnect). */
+    revision: () => revision(),
+  };
+}
+
+export function errorMessage(error: unknown): string {
+  if (error instanceof Error) {
+    return error.message;
+  }
+  if (error && typeof error === "object" && "message" in error) {
+    return String((error as { message: unknown }).message);
+  }
+  return String(error);
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return "";
+  }
+  if (bytes < 1024) {
+    return ps("common.bytes", { n: bytes });
+  }
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return `${value >= 100 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+// ---- file previews (images / video / audio) are read through the gateway and shown from blob URLs.
+
+const blobCache = new Map<string, string>();
+const BLOB_CACHE_MAX = 40;
+
+export async function loadFileBlobUrl(gateway: StudioGateway, path: string): Promise<string> {
+  const hit = blobCache.get(path);
+  if (hit) {
+    return hit;
+  }
+  const res = await gateway.call<{ mime: string; base64: string }>("polymind.media.read", { path });
+  const bin = atob(res.base64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const url = URL.createObjectURL(new Blob([bytes], { type: res.mime }));
+  blobCache.set(path, url);
+  if (blobCache.size > BLOB_CACHE_MAX) {
+    const oldest = blobCache.keys().next().value;
+    if (oldest !== undefined) {
+      URL.revokeObjectURL(blobCache.get(oldest)!);
+      blobCache.delete(oldest);
+    }
+  }
+  return url;
+}
+
+export function fileName(path: string): string {
+  return path.split(/[\\/]/).findLast(Boolean) ?? path;
+}

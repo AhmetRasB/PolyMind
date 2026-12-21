@@ -975,6 +975,10 @@ const startupEnglish = {
     memoryImport: "Import memory",
     security: "Privacy & security",
     secrets: "Secrets",
+    council: "Council", // POLYMIND: council
+    accounts: "Accounts & models", // POLYMIND: accounts
+    localModels: "Local models", // POLYMIND: local
+    skillPacks: "Skills & plugins", // POLYMIND: skills
     debug: "Debug",
     logs: "Logs",
     plugin: "Plugin",

@@ -14,6 +14,8 @@ export const SIDEBAR_NAV_ROUTES = [
   "meetings",
   "plugins",
   "portals",
+  "council", // POLYMIND: council
+  "studio", // POLYMIND: studio
 ] as const satisfies readonly RouteId[];
 
 type PersistedSidebarRoute = (typeof SIDEBAR_NAV_ROUTES)[number];

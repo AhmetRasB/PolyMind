@@ -12,6 +12,7 @@ import type { IconName } from "./components/icon-data.ts";
 import { t } from "./i18n/index.ts";
 // POLYMIND: brand constant
 import { POLYMIND_BRAND_NAME } from "./lib/polymind-brand.ts";
+import { ps } from "./polymind/studio/i18n.ts"; // POLYMIND: studio
 
 export type NavigationRouteId = RouteId;
 export type ShellNavigationIntent = "sidebar-section";
@@ -120,6 +121,9 @@ const SETTINGS_NAVIGATION_GROUPS = [
     routes: [
       "agents",
       "model-providers",
+      "accounts", // POLYMIND: accounts
+      "local-models", // POLYMIND: local
+      "skill-packs", // POLYMIND: skills
       "search",
       "plugin-settings",
       "skill-settings",
@@ -149,6 +153,9 @@ const NON_ADMIN_SETTINGS_ROUTES: ReadonlySet<NavigationRouteId> = new Set([
   "devices",
   "agents",
   "model-providers",
+  "accounts", // POLYMIND: accounts
+  "local-models", // POLYMIND: local
+  "skill-packs", // POLYMIND: skills
   "search",
   "plugin-settings",
   "skill-settings",
@@ -250,6 +257,8 @@ const NAVIGATION_PRESENTATION: Record<NavigationRouteId, NavigationPresentation>
   roles: navigationPresentation("users", "roles"),
   workboard: navigationPresentation("workboard", "workboard"),
   worktrees: navigationPresentation("folder", "worktrees"),
+  council: navigationPresentation("users", "council"), // POLYMIND: council
+  studio: ["shapes", "tabs.studio", "subtitles.studio"], // POLYMIND: studio (labels come from studio/i18n.ts)
   projects: navigationPresentation("folders", "projects"),
   channels: navigationPresentation("link", "channels"),
   connection: navigationPresentation("radio", "connection"),
@@ -288,6 +297,9 @@ const NAVIGATION_PRESENTATION: Record<NavigationRouteId, NavigationPresentation>
   "ai-agents": navigationPresentation("brain", "aiAgents"),
   "model-setup": navigationPresentation("spark", "modelSetup"),
   "model-providers": ["box", "routeTitles.modelProviders", "subtitles.modelProviders"],
+  accounts: ["keyRound", "tabs.accounts", "subtitles.accounts"], // POLYMIND: accounts
+  "local-models": ["cpu", "tabs.localModels", "subtitles.localModels"], // POLYMIND: local
+  "skill-packs": ["puzzle", "tabs.skillPacks", "subtitles.skillPacks"], // POLYMIND: skills
   "memory-import": navigationPresentation("download", "memoryImport"),
   notifications: ["bell", "routeTitles.notifications", "subtitles.notifications"],
   security: navigationPresentation("shieldCheck", "security"),
@@ -321,6 +333,9 @@ export function navigationIconForRoute(routeId: NavigationRouteId): IconName {
 }
 
 export function titleForRoute(routeId: NavigationRouteId, translate = t): string {
+  if (routeId === "studio") {
+    return ps("title"); // POLYMIND: studio
+  }
   const [, titleKey] = NAVIGATION_PRESENTATION[routeId];
   return translate(titleKey);
 }
@@ -352,6 +367,9 @@ export function formatDocumentTitle(options: {
 }
 
 export function subtitleForRoute(routeId: NavigationRouteId, translate = t): string {
+  if (routeId === "studio") {
+    return ps("subtitle"); // POLYMIND: studio
+  }
   const subtitleKey = NAVIGATION_PRESENTATION[routeId][2];
   return subtitleKey ? translate(subtitleKey) : "";
 }

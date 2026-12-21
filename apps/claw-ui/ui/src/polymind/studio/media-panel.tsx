@@ -1,0 +1,601 @@
+// POLYMIND: Studio > Media. Multi-type generation (image / video / speech / transcription / music) with a model
+// picker, job queue with progress + cancel, and a gallery of results.
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { Icon, type IconName } from "../../components/solid/icon.tsx";
+import { SettingsEmpty, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
+import { showToast } from "../../lib/toast.ts";
+import {
+  errorMessage,
+  fileName,
+  loadFileBlobUrl,
+  type StudioGateway,
+} from "./api.ts";
+import { ps, type StudioKey } from "./i18n.ts";
+import { Badge, ErrorNote, Field } from "./ui.tsx";
+
+type Kind = "image" | "video" | "speech" | "transcription" | "music";
+const KINDS: { kind: Kind; icon: IconName }[] = [
+  { kind: "image", icon: "image" },
+  { kind: "video", icon: "play" },
+  { kind: "speech", icon: "volume2" },
+  { kind: "transcription", icon: "mic" },
+  { kind: "music", icon: "music" },
+];
+
+type MediaModel = {
+  id: string;
+  provider: string;
+  providerLabel: string;
+  kind: Kind;
+  displayName: string;
+  description: string | null;
+  free: boolean;
+  needsKey: boolean;
+  keyless: boolean;
+  local: boolean;
+  voices: string[];
+  sizes: string[];
+  priceHint: string | null;
+  signupUrl: string | null;
+  rateLimit: { count: number; perSeconds: number } | null;
+};
+type Asset = {
+  path: string;
+  mime: string;
+  width?: number | null;
+  height?: number | null;
+  durationSecs?: number | null;
+  text?: string | null;
+};
+type Job = {
+  id: string;
+  batchId: string;
+  kind: Kind;
+  model: string;
+  prompt: string;
+  status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
+  progress?: number | null;
+  assets: Asset[];
+  error?: string | null;
+  createdAt: number;
+  finishedAt?: number | null;
+};
+
+const kindLabel = (k: Kind) => ps(`media.${k}` as StudioKey);
+
+export function MediaPanel(props: { gateway: StudioGateway }) {
+  const gw = props.gateway;
+  const [models, setModels] = createSignal<MediaModel[] | null>(null);
+  const [jobs, setJobs] = createSignal<Job[]>([]);
+  const [error, setError] = createSignal<string | null>(null);
+  const [types, setTypes] = createSignal<Kind[]>(["image"]);
+  const [picked, setPicked] = createSignal<Record<Kind, string[]>>({
+    image: [],
+    video: [],
+    speech: [],
+    transcription: [],
+    music: [],
+  });
+  const [prompt, setPrompt] = createSignal("");
+  const [inputPath, setInputPath] = createSignal("");
+  const [size, setSize] = createSignal<Record<string, string>>({});
+  const [count, setCount] = createSignal(1);
+  const [duration, setDuration] = createSignal(5);
+  const [voice, setVoice] = createSignal("");
+  const [language, setLanguage] = createSignal("");
+  const [starting, setStarting] = createSignal(false);
+  const [formError, setFormError] = createSignal<string | null>(null);
+
+  async function loadModels() {
+    try {
+      const res = await gw.call<{ models: MediaModel[]; defaultImageModel: string }>("polymind.media.models");
+      setModels(res.models);
+      // default: the keyless image model
+      setPicked((prev) =>
+        prev.image.length === 0 && res.models.some((m) => m.id === res.defaultImageModel)
+          ? { ...prev, image: [res.defaultImageModel] }
+          : prev,
+      );
+      setError(null);
+    } catch (e) {
+      setError(errorMessage(e));
+      setModels((prev) => prev ?? []);
+    }
+  }
+  async function loadJobs() {
+    try {
+      const res = await gw.call<{ jobs: Job[] }>("polymind.media.jobs", { limit: 60 });
+      setJobs(res.jobs);
+    } catch (e) {
+      setError(errorMessage(e));
+    }
+  }
+  createEffect(
+    () => gw.revision(),
+    () => {
+      if (gw.connected()) {
+        void loadModels();
+        void loadJobs();
+      }
+    },
+  );
+  gw.onEvent((event, payload) => {
+    if (event !== "polymind.media.job" || typeof payload.id !== "string") {
+      return;
+    }
+    const job = payload as unknown as Job;
+    setJobs((prev) => {
+      const i = prev.findIndex((j) => j.id === job.id);
+      if (i < 0) {
+        return [job, ...prev].slice(0, 80);
+      }
+      const next = prev.slice();
+      next[i] = job;
+      return next;
+    });
+  });
+
+  const byKind = (k: Kind) => (models() ?? []).filter((m) => m.kind === k);
+  const modelById = (id: string) => (models() ?? []).find((m) => m.id === id);
+  const selectedModels = (k: Kind) => picked()[k].map(modelById).filter((m): m is MediaModel => Boolean(m));
+  const toggleType = (k: Kind) =>
+    setTypes((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
+  const toggleModel = (k: Kind, id: string) =>
+    setPicked((prev) => ({
+      ...prev,
+      [k]: prev[k].includes(id) ? prev[k].filter((x) => x !== id) : [...prev[k], id],
+    }));
+
+  const sizesFor = (k: Kind) => {
+    const sel = selectedModels(k);
+    const all = sel.flatMap((m) => m.sizes);
+    return [...new Set(all)];
+  };
+  const voicesFor = () => [...new Set(selectedModels("speech").flatMap((m) => m.voices))];
+  const usesSana = () => selectedModels("image").some((m) => m.rateLimit);
+  const onlySpeech = () => types().length === 1 && types()[0] === "speech";
+  const needsPrompt = () => types().some((k) => k !== "transcription");
+  const needsFile = () => types().includes("transcription");
+
+  async function generate() {
+    setFormError(null);
+    const ks = types();
+    if (ks.length === 0) {
+      setFormError(ps("media.pickTypeFirst"));
+      return;
+    }
+    if (needsPrompt() && !prompt().trim()) {
+      setFormError(ps("media.needPrompt"));
+      return;
+    }
+    if (needsFile() && !inputPath().trim()) {
+      setFormError(ps("media.needFile"));
+      return;
+    }
+    for (const k of ks) {
+      if (picked()[k].length === 0) {
+        setFormError(ps("media.pickModel", { type: kindLabel(k) }));
+        return;
+      }
+    }
+    setStarting(true);
+    let started = 0;
+    try {
+      for (const k of ks) {
+        const params: Record<string, unknown> = { kind: k, models: picked()[k], prompt: prompt() };
+        if (k === "image") {
+          params.count = count();
+          const s = size()[k] ?? sizesFor(k)[0];
+          if (s) {
+            params.size = s;
+          }
+        }
+        if (k === "video" || k === "music") {
+          params.durationSecs = duration();
+          const s = size()[k];
+          if (s) {
+            params.size = s;
+          }
+        }
+        if (k === "speech" && voice()) {
+          params.voice = voice();
+        }
+        if (k === "transcription") {
+          params.inputPath = inputPath().trim();
+          if (language().trim()) {
+            params.language = language().trim();
+          }
+          params.prompt = "";
+        }
+        const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", params);
+        started += res.jobs.length;
+        setJobs((prev) => [...res.jobs, ...prev.filter((j) => !res.jobs.some((n) => n.id === j.id))]);
+      }
+      showToast({ message: ps("media.started", { n: started }), severity: "success" });
+    } catch (e) {
+      setFormError(errorMessage(e));
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  const queue = createMemo(() => jobs().filter((j) => j.status !== "succeeded").slice(0, 12));
+  const results = createMemo(() => jobs().filter((j) => j.status === "succeeded"));
+  const cancel = async (id: string) => {
+    try {
+      await gw.call("polymind.media.cancel", { jobId: id });
+    } catch (e) {
+      showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
+    }
+  };
+
+  const promptLabel = () => (onlySpeech() ? ps("media.promptSpeech") : ps("media.prompt"));
+  const promptPlaceholder = () =>
+    types().includes("speech") && onlySpeech()
+      ? ps("media.promptSpeechPlaceholder")
+      : types().length === 1 && types()[0] === "music"
+        ? ps("media.promptMusicPlaceholder")
+        : types().length === 1 && types()[0] === "video"
+          ? ps("media.promptVideoPlaceholder")
+          : ps("media.promptPlaceholder");
+
+  return (
+    <div class="studio-stack">
+      <ErrorNote message={error()} onRetry={() => void loadModels()} />
+      <div class="studio-media">
+        <form
+          class="studio-form"
+          onSubmit={(event) => {
+            event.preventDefault();
+            void generate();
+          }}
+        >
+          <Field label={ps("media.types")}>
+            <div class="studio-types" role="group" aria-label={ps("media.types")}>
+              <For each={KINDS}>
+                {(entry) => (
+                  <button
+                    type="button"
+                    class="studio-type"
+                    aria-pressed={types().includes(entry.kind) ? "true" : "false"}
+                    onClick={() => toggleType(entry.kind)}
+                  >
+                    <Icon name={entry.icon} />
+                    {kindLabel(entry.kind)}
+                  </button>
+                )}
+              </For>
+            </div>
+          </Field>
+
+          <Show when={needsPrompt()}>
+            <Field label={promptLabel()}>
+              <textarea
+                class="settings-input studio-textarea"
+                rows={4}
+                placeholder={promptPlaceholder()}
+                value={prompt()}
+                onInput={(event) => setPrompt(event.currentTarget.value)}
+              />
+            </Field>
+          </Show>
+          <Show when={needsFile()}>
+            <Field label={ps("media.inputFile")}>
+              <input
+                class="settings-input"
+                type="text"
+                spellcheck={false}
+                placeholder={ps("media.inputFilePlaceholder")}
+                value={inputPath()}
+                onInput={(event) => setInputPath(event.currentTarget.value)}
+              />
+            </Field>
+          </Show>
+
+          <For each={KINDS.filter((k) => types().includes(k.kind))} keyed={(k) => k.kind}>
+            {(entry) => {
+              const k = entry().kind;
+              return (
+                <div class="studio-typeblock">
+                  <div class="studio-typeblock__head">
+                    <span>{kindLabel(k)}</span>
+                    <Show when={models()}>
+                      <span class="studio-note">{ps("media.modelsFrom", { n: byKind(k).length })}</span>
+                    </Show>
+                  </div>
+                  <Show
+                    when={byKind(k).length > 0}
+                    fallback={
+                      <p class="studio-note">
+                        {models() ? ps("media.noModels") : ps("common.loading")}
+                      </p>
+                    }
+                  >
+                    <div class="studio-models" role="group" aria-label={`${ps("media.model")}: ${kindLabel(k)}`}>
+                      <For each={byKind(k)} keyed={(m) => m.id}>
+                        {(m) => <ModelOption model={m()} checked={picked()[k].includes(m().id)} onToggle={() => toggleModel(k, m().id)} />}
+                      </For>
+                    </div>
+                  </Show>
+                  <Show when={k === "image" && picked().image.length > 0}>
+                    <div class="studio-grid2">
+                      <Field label={ps("media.size")}>
+                        <select
+                          class="settings-select settings-input"
+                          value={size().image ?? sizesFor("image")[0] ?? ""}
+                          onChange={(event) => setSize((prev) => ({ ...prev, image: event.currentTarget.value }))}
+                        >
+                          <For each={sizesFor("image")}>{(s) => <option value={s}>{s}</option>}</For>
+                        </select>
+                      </Field>
+                      <Field label={ps("media.count")}>
+                        <select
+                          class="settings-select settings-input"
+                          value={String(count())}
+                          onChange={(event) => setCount(Number(event.currentTarget.value))}
+                        >
+                          <For each={[1, 2, 3, 4]}>{(n) => <option value={String(n)}>{n}</option>}</For>
+                        </select>
+                      </Field>
+                    </div>
+                    <Show when={usesSana()}>
+                      <p class="studio-note" role="note">
+                        {ps("media.rate.sana")}
+                        <Show when={count() > 1}> {ps("media.rate.eta", { n: count(), secs: (count() - 1) * 45 + 15 })}</Show>
+                      </p>
+                    </Show>
+                  </Show>
+                  <Show when={k === "video" || k === "music"}>
+                    <div class="studio-grid2">
+                      <Field label={ps("media.duration")}>
+                        <input
+                          class="settings-input"
+                          type="number"
+                          min="1"
+                          max="600"
+                          value={duration()}
+                          onInput={(event) => setDuration(Number(event.currentTarget.value) || 5)}
+                        />
+                      </Field>
+                      <Show when={k === "video" && sizesFor("video").length > 0}>
+                        <Field label={ps("media.size")}>
+                          <select
+                            class="settings-select settings-input"
+                            value={size().video ?? ""}
+                            onChange={(event) => setSize((prev) => ({ ...prev, video: event.currentTarget.value }))}
+                          >
+                            <For each={sizesFor("video")}>{(s) => <option value={s}>{s}</option>}</For>
+                          </select>
+                        </Field>
+                      </Show>
+                    </div>
+                  </Show>
+                  <Show when={k === "speech" && voicesFor().length > 0}>
+                    <Field label={ps("media.voice")}>
+                      <select
+                        class="settings-select settings-input"
+                        value={voice()}
+                        onChange={(event) => setVoice(event.currentTarget.value)}
+                      >
+                        <option value="">{ps("media.voiceDefault")}</option>
+                        <For each={voicesFor()}>{(v) => <option value={v}>{v}</option>}</For>
+                      </select>
+                    </Field>
+                  </Show>
+                  <Show when={k === "transcription"}>
+                    <Field label={ps("media.language")}>
+                      <input
+                        class="settings-input"
+                        type="text"
+                        placeholder={ps("media.languageAuto")}
+                        value={language()}
+                        onInput={(event) => setLanguage(event.currentTarget.value)}
+                      />
+                    </Field>
+                  </Show>
+                </div>
+              );
+            }}
+          </For>
+
+          <ErrorNote message={formError()} />
+          <div>
+            <button type="submit" class="btn primary" disabled={starting() || !gw.connected()}>
+              {starting() ? ps("media.generating") : ps("media.generate")}
+            </button>
+          </div>
+        </form>
+
+        <div class="studio-results">
+          <SettingsSection title={ps("media.queue")} count={queue().length || undefined}>
+            <Show
+              when={queue().length > 0}
+              fallback={<SettingsEmpty message={ps("media.queueEmpty")} />}
+            >
+              <div class="studio-jobs">
+                <For each={queue()} keyed={(j) => j.id}>
+                  {(job) => <JobRow job={job()} models={models() ?? []} onCancel={() => void cancel(job().id)} />}
+                </For>
+              </div>
+            </Show>
+          </SettingsSection>
+          <SettingsSection title={ps("media.gallery")} count={results().length || undefined}>
+            <Show
+              when={results().length > 0}
+              fallback={<SettingsEmpty message={ps("media.galleryEmpty")} />}
+            >
+              <div class="studio-gallery">
+                <For each={results()} keyed={(j) => j.id}>
+                  {(job) => (
+                    <For each={job().assets} keyed={(a) => a.path || job().id}>
+                      {(asset) => <Tile gateway={gw} job={job()} asset={asset()} models={models() ?? []} />}
+                    </For>
+                  )}
+                </For>
+              </div>
+            </Show>
+          </SettingsSection>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () => void }) {
+  const m = () => props.model;
+  return (
+    <label class="studio-model">
+      <input
+        type="checkbox"
+        checked={props.checked}
+        disabled={m().needsKey}
+        onChange={() => props.onToggle()}
+      />
+      <span>
+        <span class="studio-model__name">
+          {m().displayName}
+          <Show when={m().free}>
+            <Badge kind="free">{ps("media.freeBadge")}</Badge>
+          </Show>
+          <Show when={m().keyless && !m().local}>
+            <Badge kind="ok">{ps("media.keyless")}</Badge>
+          </Show>
+          <Show when={m().local}>
+            <Badge>{ps("media.local")}</Badge>
+          </Show>
+          <Show when={m().needsKey}>
+            <Badge kind="key">{ps("media.needsKey")}</Badge>
+          </Show>
+        </span>
+        <span class="studio-model__sub">
+          {m().providerLabel}
+          <Show when={m().rateLimit}> · {ps("media.rate.sana")}</Show>
+          <Show when={m().needsKey && m().signupUrl}>
+            {(url) => (
+              <>
+                {" · "}
+                <a href={url()} target="_blank" rel="noopener noreferrer" title={ps("media.keyHelp")}>
+                  {ps("media.getKey")}
+                </a>
+              </>
+            )}
+          </Show>
+        </span>
+      </span>
+    </label>
+  );
+}
+
+function modelName(models: MediaModel[], id: string) {
+  return models.find((m) => m.id === id)?.displayName ?? id;
+}
+
+function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void }) {
+  const j = () => props.job;
+  const active = () => j().status === "queued" || j().status === "running";
+  const kind = () =>
+    j().status === "failed" ? "danger" : j().status === "running" ? "running" : j().status === "queued" ? "muted" : "muted";
+  return (
+    <div class="studio-job">
+      <div class="studio-job__head">
+        <span class="studio-job__text">
+          <span class="studio-job__title">
+            {kindLabel(j().kind)} · {modelName(props.models, j().model)}
+          </span>
+          <span class="studio-job__prompt">{j().prompt || fileName(j().prompt)}</span>
+        </span>
+        <SettingsStatus kind={kind()} label={ps(`media.status.${j().status}` as StudioKey)} />
+        <Show when={active()}>
+          <button type="button" class="btn btn--sm" onClick={() => props.onCancel()}>
+            {ps("media.cancel")}
+          </button>
+        </Show>
+      </div>
+      <Show when={j().status === "running"}>
+        <div
+          class="studio-progress"
+          role="progressbar"
+          aria-valuemin="0"
+          aria-valuemax="100"
+          aria-valuenow={Math.round((j().progress ?? 0) * 100)}
+        >
+          <span style={{ "inline-size": `${Math.max(3, Math.round((j().progress ?? 0) * 100))}%` }} />
+        </div>
+      </Show>
+      <Show when={j().error}>
+        <span class="studio-job__error">{j().error}</span>
+      </Show>
+    </div>
+  );
+}
+
+function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: MediaModel[] }) {
+  const gw = props.gateway;
+  const a = () => props.asset;
+  const isImage = () => a().mime.startsWith("image/");
+  const isVideo = () => a().mime.startsWith("video/");
+  const isAudio = () => a().mime.startsWith("audio/");
+  const [url, setUrl] = createSignal<string | null>(null);
+  const [failure, setFailure] = createSignal<string | null>(null);
+  onSettled(() => {
+    if (a().path && (isImage() || isVideo() || isAudio())) {
+      loadFileBlobUrl(gw, a().path)
+        .then(setUrl)
+        .catch((e) => setFailure(errorMessage(e)));
+    }
+  });
+  const reveal = () =>
+    void gw.call("polymind.files.reveal", { path: a().path }).catch((e) =>
+      showToast({ message: ps("docs.openFailed", { message: errorMessage(e) }), severity: "error" }),
+    );
+  const copy = () => void navigator.clipboard?.writeText(a().text ?? "");
+  return (
+    <figure class={["studio-tile", { "studio-tile--wide": isVideo() || Boolean(a().text) }]} style={{ margin: 0 }}>
+      <div class="studio-tile__media">
+        <Show when={isImage()}>
+          <Show when={url()} fallback={<span class="studio-note">{failure() ?? ps("common.loading")}</span>}>
+            {(src) => <img src={src()} alt={props.job.prompt} loading="lazy" />}
+          </Show>
+        </Show>
+        <Show when={isVideo()}>
+          <Show when={url()} fallback={<span class="studio-note">{failure() ?? ps("common.loading")}</span>}>
+            {(src) => <video src={src()} controls preload="metadata" />}
+          </Show>
+        </Show>
+        <Show when={isAudio()}>
+          <Show when={url()} fallback={<span class="studio-note">{failure() ?? ps("common.loading")}</span>}>
+            {(src) => <audio src={src()} controls preload="metadata" />}
+          </Show>
+        </Show>
+        <Show when={a().text}>
+          <div class="studio-transcript" aria-label={ps("media.transcript")}>
+            {a().text}
+          </div>
+        </Show>
+      </div>
+      <figcaption class="studio-tile__meta">
+        <span class="studio-tile__prompt" title={props.job.prompt}>
+          {props.job.prompt || kindLabel(props.job.kind)}
+        </span>
+        <span class="studio-tile__sub">
+          {modelName(props.models, props.job.model)}
+          <Show when={a().width && a().height}> · {a().width}×{a().height}</Show>
+        </span>
+      </figcaption>
+      <div class="studio-tile__actions">
+        <Show when={a().path}>
+          <button type="button" class="btn btn--sm btn--ghost" onClick={reveal}>
+            <Icon name="folder" />
+            {ps("common.openFolder")}
+          </button>
+        </Show>
+        <Show when={a().text}>
+          <button type="button" class="btn btn--sm btn--ghost" onClick={copy}>
+            <Icon name="copy" />
+            {ps("media.copyText")}
+          </button>
+        </Show>
+      </div>
+    </figure>
+  );
+}

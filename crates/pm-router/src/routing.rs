@@ -17,6 +17,8 @@ const QUOTA_COOLDOWN_MS: i64 = 3_600_000;
 const DEFAULT_RATE_COOLDOWN_MS: u64 = 60_000;
 const MAX_COOLDOWN_MS: u64 = 86_400_000;
 const AUTH_PROVIDER_COOLDOWN_MS: i64 = 300_000;
+/// A keyless provider refusing one model with 401: skip that model for a day.
+const KEYLESS_MODEL_AUTH_COOLDOWN_MS: i64 = 86_400_000;
 const STATS_FLUSH_MS: i64 = 30_000;
 
 /// A resolved credential for one attempt.
@@ -526,12 +528,22 @@ impl Router {
                         st.model_cooldown.insert(mref.to_string(), u);
                         persist_cd = true;
                     } else if is_auth {
-                        st.provider_cooldown.insert(mref.provider.clone(), now + AUTH_PROVIDER_COOLDOWN_MS);
+                        let keyless = st.config(&mref.provider).is_some_and(|c| c.auth == AuthMethod::None);
+                        if keyless {
+                            // Anonymous gateways (Kilo, OVH...) serve some models only to signed-in
+                            // users: a 401 means "this model needs sign-in", not "provider broken".
+                            st.model_cooldown.insert(mref.to_string(), now + KEYLESS_MODEL_AUTH_COOLDOWN_MS);
+                        } else {
+                            st.provider_cooldown.insert(mref.provider.clone(), now + AUTH_PROVIDER_COOLDOWN_MS);
+                        }
                         persist_cd = true;
                     }
                 }
             }
-            if is_auth {
+            let keyless_model_auth = is_auth
+                && key_label.is_none()
+                && st.config(&mref.provider).is_some_and(|c| c.auth == AuthMethod::None);
+            if is_auth && !keyless_model_auth {
                 st.health.insert(mref.provider.clone(), (ProviderHealth::AuthError, Some(msg.clone())));
             } else if until.is_some() {
                 st.health.insert(mref.provider.clone(), (ProviderHealth::RateLimited, Some(msg.clone())));
@@ -784,11 +796,7 @@ impl Router {
             }
         }
 
-        let summary = format!(
-            "all {} attempt(s) failed. Tried: {}",
-            attempts,
-            if tried.is_empty() { "nothing (no provider had usable credentials)".to_string() } else { tried.join("; ") }
-        );
+        let summary = summarize_attempts(attempts, &tried);
         Err(match last_err {
             Some(e) => rewrap(&e, summary),
             None if tried.iter().any(|t| t.contains("cooling down")) => ProviderError::RateLimited {
@@ -800,4 +808,45 @@ impl Router {
             },
         })
     }
+}
+
+/// Compact "everything failed" message: the real attempt errors (first few), then the
+/// models that were skipped without a call, counted by reason. A free-tier Auto route can
+/// walk 30+ models; listing each one buries the useful line.
+fn summarize_attempts(attempts: usize, tried: &[String]) -> String {
+    const SKIP_REASONS: &[(&str, &str)] = &[
+        ("no usable key", "no usable key (missing, disabled or cooling down)"),
+        ("cooling down", "cooling down"),
+        ("stored key secret missing", "key secret missing"),
+        ("unknown provider", "unknown provider"),
+    ];
+    let mut errors: Vec<&str> = Vec::new();
+    let mut skipped: Vec<(&str, usize)> = Vec::new();
+    for t in tried {
+        match SKIP_REASONS.iter().find(|(pat, _)| t.contains(pat)) {
+            Some((_, label)) => match skipped.iter_mut().find(|(l, _)| l == label) {
+                Some(e) => e.1 += 1,
+                None => skipped.push((label, 1)),
+            },
+            None => errors.push(t),
+        }
+    }
+    if tried.is_empty() {
+        return "no model could be tried (no provider had usable credentials)".to_string();
+    }
+    let mut out = format!("all {attempts} attempt(s) failed");
+    if !errors.is_empty() {
+        const SHOWN: usize = 3;
+        out.push_str(": ");
+        out.push_str(&errors.iter().take(SHOWN).copied().collect::<Vec<_>>().join("; "));
+        if errors.len() > SHOWN {
+            out.push_str(&format!("; +{} more", errors.len() - SHOWN));
+        }
+    }
+    if !skipped.is_empty() {
+        let total: usize = skipped.iter().map(|s| s.1).sum();
+        let parts: Vec<String> = skipped.iter().map(|(l, n)| format!("{l}: {n}")).collect();
+        out.push_str(&format!(". Skipped {total} model(s) ({})", parts.join(", ")));
+    }
+    out
 }

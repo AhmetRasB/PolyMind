@@ -1,0 +1,332 @@
+// POLYMIND: Accounts & models state + gateway calls (`polymind.providers/keys/cli/models/aliases/routing.*`).
+// Module level so the lists survive tab switches; reloaded when the server says `polymind.accounts.changed`.
+import { createSignal } from "solid-js";
+import type { ApplicationContext } from "../../app/context-types.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
+
+export type Tier = "free" | "local" | "subscription" | "paid";
+export type Health = "unknown" | "ok" | "no_key" | "auth_error" | "rate_limited" | "down" | "not_installed";
+
+export type KeyView = {
+  label: string;
+  masked: string;
+  priority: number;
+  enabled: boolean;
+  cooldownUntil: number | null;
+  lastError: string | null;
+  fromEnv: boolean;
+};
+
+export type ProviderView = {
+  id: string;
+  displayName: string;
+  kind: string;
+  tier: Tier;
+  auth: "api_key" | "none" | "cli_login";
+  baseUrl: string | null;
+  signupUrl: string | null;
+  docsUrl: string | null;
+  description: string | null;
+  apiKeyEnv: string | null;
+  freeTier: { rpm?: number | null; rpd?: number | null; tpm?: number | null; tpd?: number | null; notes?: string | null } | null;
+  builtin: boolean;
+  enabled: boolean;
+  health: Health;
+  keys: KeyView[];
+  modelCount: number;
+  requestsToday: number;
+  tokensToday: number;
+  lastError: string | null;
+  cli?: { command: string; loginSteps: string[]; interactiveLogin: boolean };
+};
+
+export type CliView = {
+  provider: string;
+  displayName: string;
+  command: string;
+  installed: boolean;
+  loggedIn: boolean | null;
+  version: string | null;
+  loginSteps: string[];
+  interactiveLogin: boolean;
+  installUrl: string | null;
+  docsUrl: string | null;
+};
+
+export type ModelView = {
+  ref: string;
+  id: string;
+  provider: string;
+  providerName: string;
+  name: string;
+  description: string | null;
+  contextWindow: number | null;
+  tools: boolean;
+  vision: boolean;
+  reasoning: boolean;
+  free: boolean;
+  kind: "free" | "local" | "subscription" | "paid";
+  tags: string[];
+  providerEnabled: boolean;
+  usable: boolean;
+  pricePerMillion?: { input: number; output: number };
+  stats?: { requests: number; errors: number; successRate: number | null; p50TtftMs: number | null; p50TokensPerSec: number | null };
+};
+
+export type Target = { ref: string; target: unknown };
+export type Defaults = { model: Target; planModel: Target | null };
+
+export type AliasView = {
+  handle: string;
+  kind: "model" | "auto" | "preset";
+  target: string;
+  fallbacks: string[];
+  tags: string[];
+  resolved: string | null;
+};
+
+export type RoutingPrefs = {
+  sort: "free_first" | "price" | "throughput" | "latency" | "quality";
+  order: string[];
+  only: string[];
+  ignore: string[];
+  allowFallbacks: boolean;
+  requireCapabilities: boolean;
+  maxPriceInput: number | null;
+  maxPriceOutput: number | null;
+  freeOnly: boolean;
+};
+
+export type PresetView = {
+  slug: string;
+  name: string;
+  description?: string | null;
+  models: string[];
+  routing: RoutingPrefs;
+  systemPrompt?: string | null;
+  temperature?: number | null;
+  maxTokens?: number | null;
+  version: number;
+  updatedAt: number;
+};
+
+export const METHOD = {
+  providers: "polymind.providers.list",
+  setEnabled: "polymind.providers.setEnabled",
+  test: "polymind.providers.test",
+  saveCustom: "polymind.providers.saveCustom",
+  deleteCustom: "polymind.providers.deleteCustom",
+  keyAdd: "polymind.keys.add",
+  keyRemove: "polymind.keys.remove",
+  keyPriority: "polymind.keys.setPriority",
+  cli: "polymind.cli.detect",
+  models: "polymind.models.list",
+  modelsRefresh: "polymind.models.refresh",
+  defaultsSet: "polymind.models.defaults.set",
+  aliases: "polymind.aliases.list",
+  aliasesSet: "polymind.aliases.set",
+  aliasesReset: "polymind.aliases.reset",
+  routing: "polymind.routing.get",
+  routingSet: "polymind.routing.set",
+  presetSave: "polymind.routing.presets.save",
+  presetDelete: "polymind.routing.presets.delete",
+  localRecommend: "polymind.local.recommend",
+} as const;
+
+let appRef: ApplicationContext | undefined;
+let eventsBound = false;
+
+export const [providers, setProviders] = createSignal<ProviderView[] | null>(null);
+export const [clis, setClis] = createSignal<CliView[] | null>(null);
+export const [models, setModels] = createSignal<ModelView[] | null>(null);
+export const [defaults, setDefaults] = createSignal<Defaults | null>(null);
+export const [aliases, setAliases] = createSignal<AliasView[] | null>(null);
+export const [prefs, setPrefs] = createSignal<RoutingPrefs | null>(null);
+export const [presets, setPresets] = createSignal<PresetView[]>([]);
+export const [loadError, setLoadError] = createSignal<string | null>(null);
+export const [notice, setNotice] = createSignal<{ tone: "success" | "danger"; text: string } | null>(null);
+
+export function bindApp(app: ApplicationContext) {
+  appRef = app;
+  if (!eventsBound) {
+    eventsBound = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    app.gateway.subscribeEvents((e) => {
+      if ((e as { event?: string }).event !== "polymind.accounts.changed") {
+        return;
+      }
+      clearTimeout(timer);
+      timer = setTimeout(() => void reloadAll(true), 250);
+    });
+  }
+}
+
+export function advertised(method: string): boolean {
+  return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
+}
+
+function call<T>(method: string, params: unknown = {}): Promise<T> {
+  const client = appRef?.gateway.snapshot.client;
+  if (!client) {
+    return Promise.reject(new Error("not connected"));
+  }
+  return client.request<T>(method, params);
+}
+
+export function say(tone: "success" | "danger", text: string) {
+  setNotice({ tone, text });
+  if (tone === "success") {
+    setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 3500);
+  }
+}
+
+export function fail(e: unknown) {
+  say("danger", formatUiError(e));
+}
+
+export async function loadProviders() {
+  const r = await call<{ providers: ProviderView[] }>(METHOD.providers);
+  setProviders(r.providers);
+}
+
+export async function loadClis() {
+  const r = await call<{ clis: CliView[] }>(METHOD.cli);
+  setClis(r.clis);
+}
+
+export async function loadModels() {
+  const r = await call<{ models: ModelView[]; defaults: Defaults }>(METHOD.models);
+  setModels(r.models);
+  setDefaults(r.defaults);
+}
+
+export async function loadAliases() {
+  const r = await call<{ aliases: AliasView[] }>(METHOD.aliases);
+  setAliases(r.aliases);
+}
+
+export async function loadRouting() {
+  const r = await call<{ prefs: RoutingPrefs; presets: PresetView[] }>(METHOD.routing);
+  setPrefs(r.prefs);
+  setPresets(r.presets);
+}
+
+export async function reloadAll(quiet = false) {
+  try {
+    setLoadError(null);
+    await Promise.all([loadProviders(), loadModels(), loadAliases(), loadRouting()]);
+  } catch (e) {
+    if (!quiet) {
+      setLoadError(formatUiError(e));
+    }
+  }
+}
+
+function replaceProvider(p: ProviderView) {
+  setProviders((list) => list?.map((x) => (x.id === p.id ? p : x)) ?? list);
+}
+
+export async function setEnabled(id: string, enabled: boolean) {
+  try {
+    replaceProvider(await call<ProviderView>(METHOD.setEnabled, { provider: id, enabled }));
+  } catch (e) {
+    fail(e);
+    await loadProviders().catch(() => undefined);
+  }
+}
+
+export async function testProvider(id: string): Promise<{ ok: boolean; latencyMs: number; error: string | null }> {
+  const r = await call<{ provider: ProviderView; ok: boolean; latencyMs: number; error: string | null }>(METHOD.test, { provider: id });
+  replaceProvider(r.provider);
+  return r;
+}
+
+export async function addKey(provider: string, apiKey: string, label: string) {
+  await call(METHOD.keyAdd, { provider, apiKey, ...(label.trim() ? { label: label.trim() } : {}) });
+  await loadProviders();
+}
+
+export async function removeKey(provider: string, label: string) {
+  await call(METHOD.keyRemove, { provider, label });
+  await loadProviders();
+}
+
+export async function reorderKeys(provider: string, order: string[]) {
+  replaceProvider(await call<ProviderView>(METHOD.keyPriority, { provider, order }));
+}
+
+export async function saveCustom(input: { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] }) {
+  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined });
+  await Promise.all([loadProviders(), loadModels()]);
+}
+
+export async function deleteCustom(id: string) {
+  await call(METHOD.deleteCustom, { id });
+  await Promise.all([loadProviders(), loadModels()]);
+}
+
+export async function refreshModels() {
+  const r = await call<{ models: ModelView[]; defaults: Defaults }>(METHOD.modelsRefresh);
+  setModels(r.models);
+  setDefaults(r.defaults);
+  await loadProviders();
+}
+
+export async function setDefaultModel(patch: { model?: string; planModel?: string | null }) {
+  const d = await call<Defaults>(METHOD.defaultsSet, patch);
+  setDefaults(d);
+}
+
+export type AliasInput = { handle: string; kind: AliasView["kind"]; target: string; fallbacks: string[]; tags: string[] };
+
+export async function saveAliases(list: AliasInput[]) {
+  const r = await call<{ aliases: AliasView[] }>(METHOD.aliasesSet, { aliases: list });
+  setAliases(r.aliases);
+}
+
+export async function resetAliases() {
+  const r = await call<{ aliases: AliasView[] }>(METHOD.aliasesReset);
+  setAliases(r.aliases);
+}
+
+export async function saveRouting(next: RoutingPrefs) {
+  const r = await call<{ prefs: RoutingPrefs; presets: PresetView[] }>(METHOD.routingSet, { prefs: next });
+  setPrefs(r.prefs);
+  setPresets(r.presets);
+}
+
+export async function savePreset(input: {
+  slug: string;
+  name: string;
+  description: string;
+  models: string[];
+  routing: RoutingPrefs;
+  systemPrompt: string;
+  temperature: number | null;
+  maxTokens: number | null;
+}) {
+  await call(METHOD.presetSave, {
+    ...input,
+    description: input.description || undefined,
+    systemPrompt: input.systemPrompt || undefined,
+    temperature: input.temperature ?? undefined,
+    maxTokens: input.maxTokens ?? undefined,
+  });
+  await loadRouting();
+}
+
+export async function deletePreset(slug: string) {
+  await call(METHOD.presetDelete, { slug });
+  await loadRouting();
+}
+
+export function formatCount(n: number): string {
+  if (n >= 1_000_000) {
+    return `${+(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  }
+  if (n >= 1000) {
+    return `${Math.round(n / 1000)}K`;
+  }
+  return String(n);
+}

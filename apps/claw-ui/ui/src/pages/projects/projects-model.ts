@@ -20,11 +20,12 @@ import { t } from "../../i18n/index.ts";
 import { registerSessionOrganizationEnglish } from "../../i18n/locales/en-session-organization.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import type { GatewayConnectionScope } from "../../lib/gateway-connection-lifecycle.ts";
-import { canCallGatewayMethod } from "../../lib/gateway-methods.ts";
+import { canCallGatewayMethod, isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { createPageRequest } from "../../lib/page-request.ts";
 import { projectsForGateway } from "../../lib/projects.ts";
 import type { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
 import { showToast } from "../../lib/toast.ts";
+import { pickPolymindFolder } from "../../polymind/coding/pick-folder.ts"; // POLYMIND
 import { PlaceBrowserState } from "../new-session/place-browser-state.ts";
 import { roleProjectsPatch } from "./project-access.ts";
 
@@ -253,10 +254,26 @@ export class ProjectsModel {
     if (!this.operatorAccess.canAdmin || this.operation !== null || !this.gateway.connected) {
       return;
     }
-    const agents = this.context.agents.state.agentsList;
-    const workspace = agents?.agents.find((agent) => agent.id === agents.defaultId)?.workspace;
-    this.update({ browserOpen: true });
-    void this.browser.navigate(workspace || undefined, "initial");
+    const open = () => {
+      const agents = this.context.agents.state.agentsList;
+      const workspace = agents?.agents.find((agent) => agent.id === agents.defaultId)?.workspace;
+      this.update({ browserOpen: true });
+      void this.browser.navigate(workspace || undefined, "initial");
+    };
+    // POLYMIND: desktop (Tauri) hosts answer with a native folder; the browser dev mode answers
+    // `{ unsupported: true }` and the in-page folder browser below is used.
+    const scope = this.gateway.capture();
+    if (!scope || !isGatewayMethodAdvertised(this.context.gateway.snapshot, "polymind.projects.pickFolder")) {
+      open();
+      return;
+    }
+    void pickPolymindFolder(scope.client).then((picked) => {
+      if (picked) {
+        void this.registerFolder(picked);
+      } else {
+        open();
+      }
+    });
   }
 
   closeBrowser() {

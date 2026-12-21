@@ -1,0 +1,520 @@
+// POLYMIND: Settings > Skills & plugins. Import a plugin / skill / marketplace from a folder or git URL, installed plugins
+// (switch, remove, review their MCP servers), the catalog of bundled collections, and added marketplaces.
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { Checkbox } from "../../components/solid/checkbox.tsx";
+import {
+  RetryAction,
+  SettingsEmpty,
+  SettingsLoadingSkeleton,
+  SettingsPageHeader,
+  SettingsRow,
+  SettingsSection,
+  SettingsToggleRow,
+  SettingsUnavailable,
+} from "../../components/solid/settings-ui.tsx";
+import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { pathForRoute } from "../../app-route-paths.ts";
+import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { t } from "../../lib/reactive/i18n.ts";
+import {
+  addMarketplace,
+  advertised,
+  bindApp,
+  collections,
+  dirs,
+  fail,
+  importFrom,
+  installRef,
+  load,
+  loadError,
+  loading,
+  markets,
+  mcpImport,
+  mcpPreview,
+  METHOD,
+  notice,
+  plugins,
+  removeMarketplace,
+  say,
+  setNotice,
+  setPluginEnabled,
+  skills,
+  uninstallPlugin,
+  type CatalogEntry,
+  type McpServerPreview,
+  type PluginView,
+} from "./store.ts";
+import { tl } from "./strings.ts";
+import "./skills.css";
+
+registerRouteSubtitlesEnglish();
+
+const PAGE_SIZE = 24;
+
+export function SkillPacksPage() {
+  const app = useApplication();
+  bindApp(app);
+  const connected = () => app.gateway.snapshot.phase === "connected";
+  onSettled(() => {
+    if (advertised(METHOD.list)) {
+      void load();
+    }
+    return undefined;
+  });
+  return (
+    <div class="pm-skills-page">
+      <SettingsPageHeader title={t("tabs.skillPacks")} subtitle={t("subtitles.skillPacks")} />
+      <SettingsWorkspace>
+        <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={tl("unavailable")} />}>
+          <div class="pm-skills-stack">
+            <p class="pm-skills-hint">{tl("intro")}</p>
+            <Show when={notice()}>
+              {(n) => (
+                <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tl("close")}>
+                  {n().text}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show when={loadError()}>
+              {(e) => (
+                <InlineAlert tone="danger" action={<RetryAction onRetry={() => void load()} label={tl("retry")} />}>
+                  {e()}
+                </InlineAlert>
+              )}
+            </Show>
+            <Show
+              when={plugins() !== null}
+              fallback={
+                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={tl("loading")} />}>
+                  <SettingsLoadingSkeleton rows={5} />
+                </Show>
+              }
+            >
+              <ImportSection />
+              <InstalledSection />
+              <CatalogSection />
+              <MarketsSection />
+              <DirsSection />
+            </Show>
+          </div>
+        </Show>
+      </SettingsWorkspace>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ import
+
+function ImportSection() {
+  const [value, setValue] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const submit = async (event: Event) => {
+    event.preventDefault();
+    const v = value().trim();
+    if (!v) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const looksLikeUrl = /^https:\/\//i.test(v) || /^[\w.-]+\/[\w.-]+$/.test(v);
+      const res = await importFrom(looksLikeUrl ? { url: v } : { path: v });
+      if (res.kind === "marketplace") {
+        say("success", tl("impMarket", { name: res.name, n: res.plugins }));
+      } else {
+        const extra = res.warnings.length > 0 ? ` ${res.warnings.join(" ")}` : "";
+        say("success", tl("impDone", { name: res.plugin.name, s: res.plugin.skills, c: res.plugin.commands }) + extra);
+      }
+      setValue("");
+      await load(true);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SettingsSection title={tl("impTitle")} description={tl("impDesc")}>
+      <form class="pm-skills-form" onSubmit={(e) => void submit(e)} autocomplete="off">
+        <input
+          class="settings-input"
+          aria-label={tl("impTitle")}
+          placeholder={tl("impPlaceholder")}
+          spellcheck={false}
+          value={value()}
+          disabled={busy()}
+          onInput={(e) => setValue(e.currentTarget.value)}
+        />
+        <button type="submit" class="btn primary" disabled={busy() || value().trim() === ""}>
+          {busy() ? tl("impBusy") : tl("impButton")}
+        </button>
+      </form>
+    </SettingsSection>
+  );
+}
+
+// ------------------------------------------------------------------ installed
+
+function sourceLabel(p: PluginView): string {
+  return p.source.startsWith("catalog:") ? tl("sourceCatalog") : p.source.startsWith("git:") ? tl("sourceGit") : tl("sourceFolder");
+}
+
+function InstalledSection() {
+  const [reviewing, setReviewing] = createSignal<string | null>(null);
+  const total = createMemo(() => skills().filter((s) => s.enabled).length);
+  return (
+    <SettingsSection
+      title={tl("instTitle")}
+      description={`${tl("instDesc")} ${tl("skillTotal", { n: total() })}`}
+      actions={
+        <a class="btn btn--sm btn--ghost" href={pathForRoute("skills", "")}>
+          {tl("openSkills")}
+        </a>
+      }
+    >
+      <Show when={(plugins() ?? []).length > 0} fallback={<SettingsEmpty message={tl("instEmpty")} />}>
+        <div role="list">
+          <For each={plugins() ?? []} keyed={(p) => p.name}>
+            {(p) => (
+              <div class="pm-skills-item" role="listitem">
+                <SettingsToggleRow
+                  title={
+                    <span class="pm-skills-title">
+                      {p().name}
+                      <Show when={p().version}>{(v) => <span class="pm-skills-badge">{v()}</span>}</Show>
+                    </span>
+                  }
+                  ariaLabel={p().name}
+                  description={
+                    <>
+                      <span>{p().description}</span>
+                      <span class="pm-skills-meta">
+                        <span>
+                          {p().mcpServers.length > 0
+                            ? tl("countsMcp", { s: p().skills, c: p().commands, m: p().mcpServers.length })
+                            : tl("counts", { s: p().skills, c: p().commands })}
+                        </span>
+                        <span>{sourceLabel(p())}</span>
+                        <Show when={p().hooksIgnored.length > 0}>
+                          <span>{tl("impHooks")}</span>
+                        </Show>
+                      </span>
+                    </>
+                  }
+                  checked={p().enabled}
+                  actions={
+                    <>
+                      <Show when={p().mcpServers.length > 0}>
+                        <button type="button" class="btn btn--sm" aria-expanded={reviewing() === p().name ? "true" : "false"} onClick={() => setReviewing(reviewing() === p().name ? null : p().name)}>
+                          {tl("mcpReview")}
+                        </button>
+                      </Show>
+                      <RemoveButton name={p().name} />
+                    </>
+                  }
+                  onChange={(v) => {
+                    void setPluginEnabled(p().name, v)
+                      .then(() => load(true))
+                      .catch(fail);
+                  }}
+                />
+                <Show when={reviewing() === p().name}>
+                  <McpReview plugin={p().name} onClose={() => setReviewing(null)} />
+                </Show>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+    </SettingsSection>
+  );
+}
+
+function RemoveButton(props: { name: string }) {
+  const [busy, setBusy] = createSignal(false);
+  return (
+    <button
+      type="button"
+      class="btn btn--sm btn--ghost"
+      disabled={busy()}
+      onClick={() => {
+        if (!window.confirm(tl("uninstallConfirm", { name: props.name }))) {
+          return;
+        }
+        setBusy(true);
+        void uninstallPlugin(props.name)
+          .then(() => {
+            say("success", tl("removed", { name: props.name }));
+            return load(true);
+          })
+          .catch(fail)
+          .finally(() => setBusy(false));
+      }}
+    >
+      {tl("uninstall")}
+    </button>
+  );
+}
+
+function McpReview(props: { plugin: string; onClose: () => void }) {
+  const [servers, setServers] = createSignal<McpServerPreview[] | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  const [picked, setPicked] = createSignal<Set<string>>(new Set());
+  const [busy, setBusy] = createSignal(false);
+  onSettled(() => {
+    void mcpPreview(props.plugin)
+      .then((r) => setServers(r.servers))
+      .catch((e) => setError(formatUiError(e)));
+    return undefined;
+  });
+  const toggle = (name: string, on: boolean) => {
+    const next = new Set(picked());
+    if (on) {
+      next.add(name);
+    } else {
+      next.delete(name);
+    }
+    setPicked(next);
+  };
+  const run = async () => {
+    setBusy(true);
+    try {
+      const res = await mcpImport(props.plugin, [...picked()]);
+      const failures = res.errors.map((e) => `${e.name}: ${e.message}`).concat(res.servers.filter((s) => s.error).map((s) => `${s.name}: ${s.error}`));
+      say(failures.length > 0 ? "danger" : "success", failures.length > 0 ? failures.join("; ") : tl("mcpResult", { n: res.servers.length }));
+      await load(true);
+      props.onClose();
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <div class="pm-skills-panel">
+      <p class="pm-skills-hint">{tl("mcpIntro")}</p>
+      <Show when={error()}>{(e) => <InlineAlert tone="danger">{e()}</InlineAlert>}</Show>
+      <Show when={servers()} fallback={<SettingsLoadingSkeleton rows={2} />}>
+        {(list) => (
+          <>
+            <For each={list()} keyed={(s) => s.name}>
+              {(s) => (
+                <label class="pm-skills-check">
+                  <Checkbox checked={picked().has(s().name)} disabled={s().exists || s().problem !== null || busy()} onChange={(e) => toggle(s().name, e.currentTarget.checked)} />
+                  <span>
+                    <strong>{s().name}</strong> <span class="pm-skills-badge">{s().transport}</span>
+                    <Show when={s().exists}>
+                      <span class="pm-skills-hint"> · {s().imported ? tl("mcpImported") : tl("mcpExists")}</span>
+                    </Show>
+                    <Show
+                      when={s().problem === null}
+                      fallback={<span class="pm-skills-hint pm-skills-block">{s().problem?.includes("`url`") ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: s().problem ?? "" })}</span>}
+                    >
+                      <span class="pm-skills-code pm-skills-block">{s().commandLine}</span>
+                    </Show>
+                  </span>
+                </label>
+              )}
+            </For>
+            <div class="pm-skills-actions">
+              <button type="button" class="btn primary" disabled={busy() || picked().size === 0} onClick={() => void run()}>
+                {tl("mcpRun", { n: picked().size })}
+              </button>
+              <button type="button" class="btn btn--ghost" onClick={props.onClose}>
+                {tl("close")}
+              </button>
+            </div>
+          </>
+        )}
+      </Show>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------ catalog
+
+function CatalogSection() {
+  const [query, setQuery] = createSignal("");
+  const [limits, setLimits] = createSignal<Record<string, number>>({});
+  const [busyRef, setBusyRef] = createSignal<string | null>(null);
+  const match = (e: CatalogEntry) => {
+    const q = query().trim().toLowerCase();
+    return q === "" || e.name.toLowerCase().includes(q) || e.displayName.toLowerCase().includes(q) || e.description.toLowerCase().includes(q) || (e.category ?? "").toLowerCase().includes(q);
+  };
+  const install = async (e: CatalogEntry) => {
+    setBusyRef(e.ref);
+    try {
+      const res = await installRef(e.ref);
+      if (res.kind === "plugin") {
+        say("success", tl("impDone", { name: res.plugin.name, s: res.plugin.skills, c: res.plugin.commands }) + (res.warnings.length > 0 ? ` ${res.warnings.join(" ")}` : ""));
+      }
+      await load(true);
+    } catch (err) {
+      fail(err);
+    } finally {
+      setBusyRef(null);
+    }
+  };
+  return (
+    <SettingsSection title={tl("catTitle")} description={tl("catDesc")}>
+      <div class="pm-skills-search">
+        <input class="settings-input" type="search" aria-label={tl("catSearch")} placeholder={tl("catSearch")} value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+      </div>
+      <Show when={collections().length > 0} fallback={<SettingsEmpty message={tl("catEmpty")} />}>
+        <For each={collections()} keyed={(c) => c.id}>
+          {(c) => {
+            const items = createMemo(() => c().plugins.filter(match));
+            const limit = () => limits()[c().id] ?? PAGE_SIZE;
+            return (
+              <Show when={items().length > 0 || query().trim() === ""}>
+                <div role="group" aria-label={c().name}>
+                  <div class="settings-row">
+                    <div class="settings-row__text">
+                      <span class="settings-row__title pm-skills-title">
+                        {c().name}
+                        <span class="pm-skills-badge">{c().origin === "bundled" ? tl("fromBundled") : c().origin}</span>
+                      </span>
+                      <span class="settings-row__desc">{c().owner ?? ""} {tl("mkPlugins", { n: c().plugins.length })}</span>
+                    </div>
+                  </div>
+                  <Show when={items().length > 0} fallback={<SettingsEmpty message={tl("catNone")} />}>
+                    <div role="list">
+                      <For each={items().slice(0, limit())} keyed={(e) => e.ref}>
+                        {(e) => (
+                          <div class="pm-skills-item" role="listitem">
+                            <SettingsRow
+                              title={
+                                <span class="pm-skills-title">
+                                  {e().displayName}
+                                  <Show when={e().kind === "git"}>
+                                    <span class="pm-skills-badge">{tl("catRemote")}</span>
+                                  </Show>
+                                </span>
+                              }
+                              description={
+                                <>
+                                  <span>{e().description}</span>
+                                  <Show when={e().skills !== null}>
+                                    <span class="pm-skills-meta">
+                                      <span>{tl("counts", { s: e().skills ?? 0, c: e().commands ?? 0 })}</span>
+                                      <Show when={(e().mcpServers ?? []).length > 0}>
+                                        <span>{(e().mcpServers ?? []).length} MCP</span>
+                                      </Show>
+                                    </span>
+                                  </Show>
+                                </>
+                              }
+                              control={
+                                <Show
+                                  when={!e().installed}
+                                  fallback={<span class="pm-skills-badge">{tl("catInstalled")}</span>}
+                                >
+                                  <button type="button" class="btn btn--sm primary" disabled={!e().installable || busyRef() !== null} onClick={() => void install(e())}>
+                                    {busyRef() === e().ref ? tl("catInstalling") : e().installable ? tl("catInstall") : tl("catUnavailable")}
+                                  </button>
+                                </Show>
+                              }
+                            />
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                    <Show when={items().length > limit()}>
+                      <div class="pm-skills-more">
+                        <button type="button" class="btn btn--sm btn--ghost" onClick={() => setLimits({ ...limits(), [c().id]: limit() + PAGE_SIZE })}>
+                          {tl("catMore", { n: items().length - limit() })}
+                        </button>
+                      </div>
+                    </Show>
+                  </Show>
+                </div>
+              </Show>
+            );
+          }}
+        </For>
+      </Show>
+    </SettingsSection>
+  );
+}
+
+// ------------------------------------------------------------------ marketplaces + folders
+
+function MarketsSection() {
+  const [value, setValue] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const add = async (event: Event) => {
+    event.preventDefault();
+    const v = value().trim();
+    if (!v) {
+      return;
+    }
+    setBusy(true);
+    try {
+      const looksLikeUrl = /^https:\/\//i.test(v) || /^[\w.-]+\/[\w.-]+$/.test(v);
+      const res = await addMarketplace(looksLikeUrl ? { url: v } : { path: v });
+      if (res.kind === "marketplace") {
+        say("success", tl("impMarket", { name: res.name, n: res.plugins }));
+      }
+      setValue("");
+      await load(true);
+    } catch (e) {
+      fail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <SettingsSection title={tl("mkTitle")} description={tl("mkDesc")}>
+      <div role="list">
+        <For each={markets()} keyed={(m) => m.id}>
+          {(m) => (
+            <div class="pm-skills-item" role="listitem">
+              <SettingsRow
+                title={m().name}
+                description={
+                  <span class="pm-skills-meta">
+                    <span>{tl("mkPlugins", { n: m().plugins })}</span>
+                    <Show when={m().url}>{(u) => <span class="pm-skills-mono">{u()}</span>}</Show>
+                  </span>
+                }
+                control={
+                  <Show when={m().origin !== "bundled"} fallback={<span class="pm-skills-badge">{tl("mkBundled")}</span>}>
+                    <button
+                      type="button"
+                      class="btn btn--sm btn--ghost"
+                      onClick={() => {
+                        void removeMarketplace(m().id)
+                          .then(() => load(true))
+                          .catch(fail);
+                      }}
+                    >
+                      {tl("mkRemove")}
+                    </button>
+                  </Show>
+                }
+              />
+            </div>
+          )}
+        </For>
+      </div>
+      <form class="pm-skills-form" onSubmit={(e) => void add(e)} autocomplete="off">
+        <input class="settings-input" aria-label={tl("mkTitle")} placeholder={tl("impPlaceholder")} spellcheck={false} value={value()} disabled={busy()} onInput={(e) => setValue(e.currentTarget.value)} />
+        <button type="submit" class="btn" disabled={busy() || value().trim() === ""}>
+          {tl("impButton")}
+        </button>
+      </form>
+    </SettingsSection>
+  );
+}
+
+function DirsSection() {
+  return (
+    <SettingsSection title={tl("dirsTitle")} description={tl("dirsDesc")}>
+      <SettingsRow title={tl("dirPlugins")} control={<span class="pm-skills-mono">{dirs().pluginsDir ?? ""}</span>} />
+      <SettingsRow title={tl("dirUser")} control={<span class="pm-skills-mono">{dirs().userDir ?? ""}</span>} />
+      <Show when={dirs().bundledDir}>{(d) => <SettingsRow title={tl("dirBundled")} control={<span class="pm-skills-mono">{d()}</span>} />}</Show>
+    </SettingsSection>
+  );
+}

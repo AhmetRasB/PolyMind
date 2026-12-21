@@ -33,22 +33,9 @@ pub(crate) fn clip(s: &str, max: usize) -> String {
 
 /// Parses a YAML-ish `---` frontmatter block (flat `key: value` pairs only).
 pub(crate) fn parse_frontmatter(s: &str) -> (HashMap<String, String>, String) {
-    let s = s.trim_start_matches('\u{feff}');
-    let lines: Vec<&str> = s.lines().collect();
-    if lines.first().map(|l| l.trim()) != Some("---") {
-        return (HashMap::new(), s.to_string());
-    }
-    let Some(end) = lines.iter().skip(1).position(|l| l.trim() == "---").map(|i| i + 1) else {
-        return (HashMap::new(), s.to_string());
-    };
-    let mut map = HashMap::new();
-    for l in &lines[1..end] {
-        if let Some((k, v)) = l.split_once(':') {
-            let v = v.trim().trim_matches(|c| c == '"' || c == '\'').to_string();
-            map.insert(k.trim().to_lowercase(), v);
-        }
-    }
-    (map, lines[end + 1..].join("\n"))
+    // Full Agent Skills frontmatter (folded/literal blocks, lists): see `skills::parse_skill_md`.
+    let (fm, body) = crate::skills::parse_skill_md(s);
+    (fm.map, body)
 }
 
 fn read_capped(p: &Path, cap: usize) -> Option<String> {
@@ -190,47 +177,22 @@ pub(crate) fn git_branch(cwd: &Path) -> Option<String> {
     None
 }
 
-pub(crate) fn skill_dirs(cwd: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
-    let mut v = Vec::new();
-    if let Some(c) = cwd {
-        v.push(c.join(".polymind").join("skills"));
-        v.push(c.join(".claude").join("skills"));
-    }
-    if let Some(h) = home {
-        v.push(h.join(".polymind").join("skills"));
-        v.push(h.join(".claude").join("skills"));
-    }
-    v
-}
-
+/// Skills the agent may use: project / user / compat folders, enabled plugins and the bundled `skills/` folder.
+/// Description is shortened for the system prompt; `enabled == false` here means "not listed in the prompt"
+/// (`disable-model-invocation`), switched-off skills are not returned at all. See `skills::discover` for the
+/// full records.
 pub(crate) fn discover_skills(cwd: Option<&Path>, home: Option<&Path>) -> Vec<Skill> {
-    let mut out: Vec<Skill> = Vec::new();
-    let mut seen = HashSet::new();
-    for dir in skill_dirs(cwd, home) {
-        let Ok(rd) = fs::read_dir(&dir) else { continue };
-        let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
-        entries.sort();
-        for d in entries {
-            let f = d.join("SKILL.md");
-            if !f.is_file() {
-                continue;
-            }
-            let Ok(text) = fs::read_to_string(&f) else { continue };
-            let (fm, body) = parse_frontmatter(&text);
-            let dir_name = d.file_name().and_then(|n| n.to_str()).unwrap_or("skill").to_string();
-            let name = fm.get("name").cloned().filter(|n| !n.is_empty()).unwrap_or(dir_name);
-            if !seen.insert(name.to_lowercase()) {
-                continue;
-            }
-            let description = fm
-                .get("description")
-                .cloned()
-                .or_else(|| body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(String::from))
-                .unwrap_or_default();
-            out.push(Skill { id: name.clone(), name, description, path: f.display().to_string(), enabled: true });
-        }
-    }
-    out
+    let roots = crate::skills::Roots::new(cwd, home);
+    crate::skills::discover_enabled(&roots)
+        .into_iter()
+        .map(|r| Skill {
+            id: r.key.clone(),
+            name: r.key,
+            description: clip(&r.description, 300),
+            path: r.file.display().to_string(),
+            enabled: !r.model_hidden,
+        })
+        .collect()
 }
 
 pub(crate) fn workflow_dirs(cwd: Option<&Path>, home: Option<&Path>) -> Vec<PathBuf> {
@@ -271,11 +233,17 @@ pub(crate) fn discover_workflows(cwd: Option<&Path>, home: Option<&Path>) -> Vec
             });
         }
     }
+    // commands of enabled installed plugins (`~/.polymind/plugins/*/commands`); `plugin:name` when the name is taken
+    if let Some(h) = home {
+        for (plugin, name, description, template) in crate::skills::discover_plugin_commands(&crate::skills::Roots::new(cwd, Some(h))) {
+            let name = if seen.contains(&name.to_lowercase()) { format!("{plugin}:{name}") } else { name };
+            if !seen.insert(name.to_lowercase()) {
+                continue;
+            }
+            out.push(SlashCommand { name, description, source: "workflow".into(), template: Some(template) });
+        }
+    }
     out
-}
-
-pub(crate) fn read_skill_file(path: &str) -> Option<String> {
-    fs::read_to_string(path).ok()
 }
 
 /// Everything the system prompt needs from disk.

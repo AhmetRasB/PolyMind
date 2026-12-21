@@ -33,6 +33,8 @@ import { useApplication } from "../../lib/reactive/context.ts";
 import { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
 import { getLocale, registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
+// POLYMIND: global auto-approve defaults
+import { GlobalAutoApproveSection } from "../../polymind/coding/global-auto-approve-section.tsx";
 import { ApprovalErrorNotice } from "./approval-error-notice.tsx";
 import { HistoryRow } from "./approval-history-row.tsx";
 import { GrantRow } from "./standing-grant-row.tsx";
@@ -431,6 +433,8 @@ export function ApprovalsPage() {
               retryDisabled={!view().connected}
             />
           ) : null}
+          {/* POLYMIND: auto-approve defaults for all chats */}
+          {view().connected ? <GlobalAutoApproveSection /> : null}
           {view().approvalsAccess ? (
             <>
               <SettingsSection

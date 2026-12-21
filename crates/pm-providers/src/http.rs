@@ -244,12 +244,21 @@ pub async fn get_json(rb: reqwest::RequestBuilder) -> Result<Value, ProviderErro
     serde_json::from_str(&body).map_err(|e| ProviderError::other(format!("invalid JSON from server: {e}")))
 }
 
-/// Apply `extra_headers` from the provider config.
+/// Prefix marking an `extra_headers` entry that is NOT an HTTP header but a JSON
+/// value merged into the request body (e.g. `body.provider` for OpenRouter's
+/// provider-routing object). Lets the static catalog carry body-level options.
+pub const EXTRA_BODY_PREFIX: &str = "body.";
+
+/// Apply `extra_headers` from the provider config (entries with the
+/// [`EXTRA_BODY_PREFIX`] are body options and are skipped here).
 pub fn with_extra_headers(
     mut rb: reqwest::RequestBuilder,
     headers: &std::collections::BTreeMap<String, String>,
 ) -> reqwest::RequestBuilder {
     for (k, v) in headers {
+        if k.starts_with(EXTRA_BODY_PREFIX) {
+            continue;
+        }
         rb = rb.header(k.as_str(), v.as_str());
     }
     rb

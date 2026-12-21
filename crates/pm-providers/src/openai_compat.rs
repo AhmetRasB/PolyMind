@@ -176,6 +176,18 @@ pub fn build_body(cfg: &ProviderConfig, req: &ChatRequest, include_usage: bool) 
     if req.json_mode {
         body["response_format"] = json!({"type": "json_object"});
     }
+    // Catalog-provided body options (`body.<key>` entries in extraHeaders), e.g.
+    // OpenRouter's `provider` routing object. Never overrides core fields.
+    for (k, v) in &cfg.extra_headers {
+        if let Some(key) = k.strip_prefix(crate::http::EXTRA_BODY_PREFIX) {
+            if key.is_empty() || body.get(key).is_some() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<Value>(v) {
+                body[key] = val;
+            }
+        }
+    }
     body
 }
 
@@ -646,6 +658,33 @@ data: [DONE]\n\n";
         assert_eq!(b["response_format"]["type"], "json_object");
         assert_eq!(b["stream_options"]["include_usage"], true);
         assert_eq!(b["max_tokens"], 5);
+    }
+
+    #[test]
+    fn extra_body_options_merge_into_request() {
+        let mut c = cfg();
+        c.extra_headers.insert("X-Title".into(), "Polymind".into());
+        c.extra_headers.insert("body.provider".into(), r#"{"allow_fallbacks":true}"#.into());
+        c.extra_headers.insert("body.model".into(), r#""evil""#.into()); // must not override core fields
+        c.extra_headers.insert("body.bad".into(), "{not json".into()); // ignored
+        let req = ChatRequest {
+            model: "z-ai/glm-5.3:free".into(),
+            system: None,
+            messages: vec![],
+            tools: vec![],
+            temperature: None,
+            top_p: None,
+            max_tokens: None,
+            reasoning: Some(ReasoningEffort::High),
+            stop: vec![],
+            json_mode: false,
+        };
+        let b = build_body(&c, &req, true);
+        assert_eq!(b["provider"], json!({"allow_fallbacks": true}));
+        assert_eq!(b["model"], "z-ai/glm-5.3:free");
+        assert_eq!(b["reasoning"], json!({"effort": "high"}));
+        assert!(b.get("bad").is_none());
+        assert!(b.get("X-Title").is_none());
     }
 
     #[test]

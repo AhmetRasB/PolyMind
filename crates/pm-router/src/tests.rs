@@ -352,7 +352,7 @@ async fn auto_free_first_and_filters() {
 
     // tag filter + free-only
     let coding = r.auto_candidates(&["coding".into(), "free".into()], &prefs(), &crate::routing::Needs::default());
-    assert!(coding.iter().all(|m| ["groq", "pollinations", "ovh", "llm7"].contains(&m.provider.as_str())));
+    assert!(coding.iter().all(|m| ["groq", "pollinations", "ovh", "llm7", "kilo"].contains(&m.provider.as_str())));
     // keyless hosted providers are on by default, keyed ones only with a key
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
     assert!(!coding.is_empty());
@@ -526,7 +526,7 @@ async fn test_provider_and_refresh_cache_models() {
     assert_eq!(s.health, ProviderHealth::Ok);
     assert!(s.model_count > 0);
     assert!(r.get_model(&ModelRef::new("groq", "llama-3.3-70b-versatile")).await.is_some());
-    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| ["groq", "pollinations", "ovh", "llm7"].contains(&m.provider.as_str())));
+    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| ["groq", "pollinations", "ovh", "llm7", "kilo"].contains(&m.provider.as_str())));
     // keyless hosted providers are on by default, keyed ones only with a key
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
 }

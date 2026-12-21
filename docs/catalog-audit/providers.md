@@ -69,3 +69,31 @@ Big picture: the 2025 model lineup is almost entirely gone (gpt-6.x, claude 5.x,
 
 ## Unverified, worth a human look
 Groq real free limits; Mistral free API; Gemini numeric limits; Scaleway/Nebius/Fireworks/Novita/xAI/Vercel free credit sizes; Cloudflare free-eligible model list; OpenAI chat-completions still served; Perplexity Sonar ids and auth; Z.ai/Hyperbolic list formats; per-model tool/vision flags for NVIDIA, Cerebras, SambaNova, OVH (flags there are best guesses).
+
+---
+
+# Free-API sweep (2026-12-21, second pass) - breadth for the multi-model debate mode
+
+Catalog now 50 providers / 149 default models (83 free-priced, excluding CLI bridges). Facts from official docs/public endpoints; limits second-hand where noted.
+
+| id | status | key facts and sources |
+|---|---|---|
+| openrouter | ✎ | Live public /api/v1/models (480): 13 free chat entries in defaults (12 `:free` + `openrouter/free` router), with context/tools/vision/reasoning flags from `supported_parameters`. Skipped `~` alias ids and Lyria music models. Attribution headers now `HTTP-Referer: https://github.com/polymind-ai/polymind`, `X-Title: Polymind`; provider routing object `{"allow_fallbacks":true}` sent on every request; reasoning sent as `reasoning:{effort}`. Limits 20 rpm / 50 rpd (1000 rpd after >=10 credits). |
+| cerebras | ✎ | inference-docs.cerebras.ai/support/rate-limits: $5 trial credit, 30 days, verified payment method; stays tier `paid`. Per-model trial limits in notes. |
+| requesty | ＋ | docs.requesty.ai: base `https://router.requesty.ai/v1` (EU `router.eu.requesty.ai/v1`), Bearer key, public /v1/models (831). 4 free-priced models (gemma-4-31b-it, nemotron-3-ultra, 3.5-lightning, 3-nano-omni) work with zero balance and no card; daily request cap unpublished (429). |
+| kilo | ＋ | kilo.ai/docs/gateway: `https://ai-gateway.kilo.ai/api/v1`; keyless POST to `kilo-auto/free` returned a completion (verified). Anonymous ~200 req/h/IP per Kilo docs (second-hand). 9 free models in defaults, rotating set; free providers may log prompts. Auth `none` + optional KILO_API_KEY. |
+| opencode | ＋ | opencode.ai/docs/zen: base `https://opencode.ai/inference/openai/v1`, public /models (11 free-priced: big-pickle, mimo-v2.6-flash-free, deepseek-v4.1-flash-free, iceman, nemotron x2, hy4-flash, subq-savant, muse-ember, flint, jev). Limited-time promos; keyless calls hit FreeUsageLimitError; training/retention differs per model. Tool flags assumed (?). |
+| mistral | ✔ (unchanged) | docs.mistral.ai tier page re-read: free mode excludes API usage (402). Stays `paid`. |
+| huggingface | ✔ (unchanged) | huggingface.co/docs/inference-providers/pricing: free users $0 monthly credits (PRO $2). Stays `paid`. |
+| venice | ✖ not added | docs.venice.ai/overview/pricing: "no unmetered API tier", no free models. |
+| siliconflow | ✖ not added ? | Official docs do not list free models/base URL; aggregators conflict (international site reportedly only a $1 credit). Needs a human look. |
+| zenmux, llmgateway, glama | ✖ not added ? | Public model lists reachable, but no official free tier confirmed (glama/zenmux/llmgateway docs silent); OpenRouter-style free-priced entries seen only in Glama (`ling-3.1-flash`) unverified. |
+| pollinations | ✎ note | Anonymous legacy endpoint text.pollinations.ai/openai still works (openai-fast); the new gen.pollinations.ai/v1 now demands a key (enter.pollinations.ai/keys). Catalog base unchanged. |
+| deepinfra, featherless, aimlapi, targon, nebius, scaleway, hyperbolic, together, fireworks, novita, inference.net | ✖ no free tier found | deepinfra/featherless/aimlapi public lists have no zero-priced models; targon models endpoint returns 410 (dead). Nebius/Scaleway/Hyperbolic/Fireworks remain paid or trial-credit (already catalogued). |
+| puter | ✖ not added | User-pays JS SDK, no OpenAI-compatible server endpoint for third-party apps. |
+| gpt4free-style proxies, shared keys | ✖ excluded by policy | Unofficial or ToS-violating. |
+
+Not re-checked in depth this pass (kept as audited above): Groq, NVIDIA NIM, Gemini (AI Studio rate-limit page lists numeric free limits only for Live/Transcribe/Decision models; text-model free limits are dashboard-only), Cloudflare, SambaNova, Cohere trial, Z.ai (free: glm-4.7-flash, glm-4.5-flash, glm-4.6v-flash), DashScope, Tencent Hunyuan, Baidu Qianfan.
+
+## Adapter change
+`pm-providers`: `extra_headers` entries whose key starts with `body.` are no longer sent as HTTP headers; their value (JSON) is merged into the request body of openai-compatible calls, never overriding core fields (`http::EXTRA_BODY_PREFIX`, test `extra_body_options_merge_into_request`). Used for OpenRouter `body.provider`. Users can edit it in a custom provider (e.g. add `"sort":"throughput"`, `"data_collection":"deny"` - the latter excludes most free endpoints). `pm-router` test updated: keyless providers list now includes `kilo`.

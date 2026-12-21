@@ -447,7 +447,7 @@
     "auth": "api_key",
     "signupUrl": "https://cloud.cerebras.ai",
     "docsUrl": "https://inference-docs.cerebras.ai",
-    "description": "Wafer-scale fast inference. Only $5 trial credit (30 days) that requires a verified payment method.",
+    "description": "Wafer-scale fast inference. Not a standing free tier: $5 trial credit for 30 days, granted after adding a verified payment method (re-checked 2026-12-21). Public models: gpt-oss-120b, qwen-3.8-27b, inkling-2-small.",
     "defaultModels": [
       {
         "id": "gpt-oss-120b",
@@ -536,7 +536,7 @@
     "freeTier": {
       "rpm": 5,
       "tpd": 1000000,
-      "notes": "Trial credits only: $5 for 30 days, payment method required. Free-trial limits per model: gpt-oss-120b 5 rpm/1M tpd; inkling-2-small 15 rpm/1M tpd; qwen-3.8-27b 300 rpm. Context capped ~64K on trial."
+      "notes": "Trial credits only ($5 for 30 days, payment method required); afterwards pay-as-you-go. Trial limits: inkling-2-small 15 rpm/1M tpd; gpt-oss-120b 5 rpm/1M tpd; qwen-3.8-27b 300 rpm (no daily cap). Context ~64K on trial."
     }
   },
   {
@@ -855,8 +855,9 @@
   {
     "builtin": true,
     "extraHeaders": {
-      "HTTP-Referer": "https://github.com/polymind",
-      "X-Title": "Polymind"
+      "HTTP-Referer": "https://github.com/polymind-ai/polymind",
+      "X-Title": "Polymind",
+      "body.provider": "{\"allow_fallbacks\":true}"
     },
     "id": "openrouter",
     "displayName": "OpenRouter",
@@ -865,174 +866,12 @@
     "auth": "api_key",
     "signupUrl": "https://openrouter.ai/settings/keys",
     "docsUrl": "https://openrouter.ai/docs",
-    "description": "Hundreds of models behind one key; `:free` variants cost nothing (key still required). Public /models list.",
+    "description": "Hundreds of models behind one key; `:free` variants cost nothing (key required, no card). Public /models list; app attribution headers and a provider-routing object (fallbacks on) are sent automatically. `openrouter/free` auto-picks a free model.",
     "defaultModels": [
-      {
-        "id": "z-ai/glm-5.3:free",
-        "provider": "openrouter",
-        "displayName": "GLM 5.3 (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": false,
-          "reasoning": true,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "general",
-          "coding"
-        ],
-        "contextWindow": 1048576
-      },
-      {
-        "id": "google/gemma-4-31b-it:free",
-        "provider": "openrouter",
-        "displayName": "Gemma 4 31B (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": true,
-          "reasoning": false,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text",
-          "image"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "vision",
-          "general"
-        ],
-        "contextWindow": 262144
-      },
-      {
-        "id": "google/gemma-4-26b-a4b-it:free",
-        "provider": "openrouter",
-        "displayName": "Gemma 4 26B A4B (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": true,
-          "reasoning": false,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text",
-          "image"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "vision",
-          "fast"
-        ],
-        "contextWindow": 262144
-      },
-      {
-        "id": "nvidia/nemotron-3.5-super-vl:free",
-        "provider": "openrouter",
-        "displayName": "Nemotron 3.5 Super VL (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": true,
-          "reasoning": true,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text",
-          "image"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "vision"
-        ],
-        "contextWindow": 1000000
-      },
-      {
-        "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
-        "provider": "openrouter",
-        "displayName": "Nemotron 3 Ultra 550B (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": false,
-          "reasoning": true,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "reasoning"
-        ],
-        "contextWindow": 1000000
-      },
-      {
-        "id": "nvidia/nemotron-3.5-lightning:free",
-        "provider": "openrouter",
-        "displayName": "Nemotron 3.5 Lightning (free)",
-        "capabilities": {
-          "tools": true,
-          "vision": false,
-          "reasoning": false,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "fast"
-        ],
-        "contextWindow": 1000000
-      },
       {
         "id": "prime-intellect/intellect-4:free",
         "provider": "openrouter",
-        "displayName": "INTELLECT-4 (free)",
+        "displayName": "Prime Intellect: INTELLECT-4 (free)",
         "capabilities": {
           "tools": true,
           "vision": false,
@@ -1051,14 +890,72 @@
         },
         "free": true,
         "tags": [
-          "reasoning"
+          "reasoning",
+          "large-context",
+          "agentic"
         ],
-        "contextWindow": 1048576
+        "contextWindow": 1048576,
+        "maxOutput": 131072
+      },
+      {
+        "id": "scaledown/toolcall-fast:free",
+        "provider": "openrouter",
+        "displayName": "ScaleDown: Toolcall Fast (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 100000,
+        "maxOutput": 90000
       },
       {
         "id": "recursive/flint-v1.1:free",
         "provider": "openrouter",
-        "displayName": "Flint v1.1 (free)",
+        "displayName": "Recursive: Flint 1.1 (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "agentic"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 235929
+      },
+      {
+        "id": "scaledown/toolcall:free",
+        "provider": "openrouter",
+        "displayName": "ScaleDown: Toolcall (free)",
         "capabilities": {
           "tools": true,
           "vision": false,
@@ -1077,9 +974,276 @@
         },
         "free": true,
         "tags": [
-          "general"
+          "large-context"
         ],
-        "contextWindow": 262144
+        "contextWindow": 1000000,
+        "maxOutput": 900000
+      },
+      {
+        "id": "liquid/lfm-3-1.7b:free",
+        "provider": "openrouter",
+        "displayName": "LiquidAI: LFM3-1.7B (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 8192
+      },
+      {
+        "id": "nvidia/nemotron-3.5-super-vl:free",
+        "provider": "openrouter",
+        "displayName": "NVIDIA: Nemotron 3.5 Super VL (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "large-context",
+          "vision",
+          "agentic"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 131072
+      },
+      {
+        "id": "z-ai/glm-5.3:free",
+        "provider": "openrouter",
+        "displayName": "Z.ai: GLM 5.3 (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "large-context",
+          "agentic"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 943718
+      },
+      {
+        "id": "nvidia/nemotron-3.5-lightning:free",
+        "provider": "openrouter",
+        "displayName": "NVIDIA: Nemotron 3.5 Lightning (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "large-context",
+          "agentic"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "provider": "openrouter",
+        "displayName": "NVIDIA: Nemotron 3 Ultra (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "large-context",
+          "agentic"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "provider": "openrouter",
+        "displayName": "NVIDIA: Nemotron 3 Nano Omni (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "audio",
+          "image",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "vision",
+          "agentic"
+        ],
+        "contextWindow": 256000,
+        "maxOutput": 65536
+      },
+      {
+        "id": "google/gemma-4-26b-a4b-it:free",
+        "provider": "openrouter",
+        "displayName": "Google: Gemma 4 26B A4B (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "image",
+          "text",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "vision"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 32768
+      },
+      {
+        "id": "google/gemma-4-31b-it:free",
+        "provider": "openrouter",
+        "displayName": "Google: Gemma 4 31B (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "image",
+          "text",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "vision"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 32768
+      },
+      {
+        "id": "openrouter/free",
+        "provider": "openrouter",
+        "displayName": "Free Models Router (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "vision"
+        ],
+        "contextWindow": 200000
       }
     ],
     "baseUrl": "https://openrouter.ai/api/v1",
@@ -1087,7 +1251,7 @@
     "freeTier": {
       "rpm": 20,
       "rpd": 50,
-      "notes": "Free models: 20 rpm; 50 requests/day, or 1000/day once >=10 credits were ever purchased. 14 :free models today; the set rotates, list /models live."
+      "notes": "Free models: 20 rpm; 50 requests/day, or 1000/day once >=10 credits were ever purchased. 13 free chat models in defaults today (2026-12-21); the set rotates, the live /models list is authoritative. Free endpoints may log prompts."
     }
   },
   {
@@ -4006,5 +4170,725 @@
     "description": "Executable `copilot`; `-p`, `--output-format=json` (JSONL), `--model`, `--acp`. Needs Copilot subscription.",
     "defaultModels": [],
     "cliCommand": "copilot"
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {
+      "HTTP-Referer": "https://github.com/polymind-ai/polymind",
+      "X-Title": "Polymind"
+    },
+    "id": "requesty",
+    "displayName": "Requesty",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "auth": "api_key",
+    "signupUrl": "https://app.requesty.ai/sign-up",
+    "docsUrl": "https://docs.requesty.ai",
+    "description": "LLM router/gateway (OpenAI-compatible, 800+ models, EU endpoint router.eu.requesty.ai/v1). Free-priced models work with a zero balance and no card; paid models need credits. Public /v1/models.",
+    "defaultModels": [
+      {
+        "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
+        "provider": "requesty",
+        "displayName": "nemotron-3.5-lightning-30b-a3b",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b",
+        "provider": "requesty",
+        "displayName": "nemotron-3-ultra-550b-a55b",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "provider": "requesty",
+        "displayName": "nemotron-3-nano-omni-30b-a3b-reasoning",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 131072,
+        "maxOutput": 20480
+      },
+      {
+        "id": "google/gemma-4-31b-it",
+        "provider": "requesty",
+        "displayName": "gemma-4-31b-it",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 8192
+      }
+    ],
+    "baseUrl": "https://router.requesty.ai/v1",
+    "apiKeyEnv": "REQUESTY_API_KEY",
+    "freeTier": {
+      "notes": "Free models need a key but no payment method; daily request limit (exact number not published, exceeding it returns 429). 4 free-priced models listed 2026-12-21."
+    }
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "kilo",
+    "displayName": "Kilo Gateway",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "auth": "none",
+    "signupUrl": "https://app.kilo.ai",
+    "docsUrl": "https://kilo.ai/docs/gateway",
+    "description": "Kilo Code's OpenAI-compatible gateway. Free-priced models work ANONYMOUSLY (verified 2026-12-21: keyless POST returned a completion); an optional key from app.kilo.ai raises limits and unlocks paid models. `kilo-auto/free` routes to the best available free model. Free providers may log prompts.",
+    "defaultModels": [
+      {
+        "id": "kilo-auto/free",
+        "provider": "kilo",
+        "displayName": "Auto Free",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "auto-router"
+        ],
+        "contextWindow": 256000,
+        "maxOutput": 32768
+      },
+      {
+        "id": "upstage/solar-mini-4-5-free",
+        "provider": "kilo",
+        "displayName": "Upstage: Solar Mini 4.5 (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 524288,
+        "maxOutput": 131072
+      },
+      {
+        "id": "prime-intellect/intellect-4:free",
+        "provider": "kilo",
+        "displayName": "Prime Intellect: INTELLECT-4 (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 131072
+      },
+      {
+        "id": "recursive/flint-v1.1:free",
+        "provider": "kilo",
+        "displayName": "Recursive: Flint 1.1 (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 235929
+      },
+      {
+        "id": "liquid/lfm-3-1.7b:free",
+        "provider": "kilo",
+        "displayName": "LiquidAI: LFM3-1.7B (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 8192
+      },
+      {
+        "id": "nvidia/nemotron-3.5-super-vl:free",
+        "provider": "kilo",
+        "displayName": "NVIDIA: Nemotron 3.5 Super VL (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 131072
+      },
+      {
+        "id": "nvidia/nemotron-3.5-lightning:free",
+        "provider": "kilo",
+        "displayName": "NVIDIA: Nemotron 3.5 Lightning (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "provider": "kilo",
+        "displayName": "NVIDIA: Nemotron 3 Ultra (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1000000,
+        "maxOutput": 65536
+      },
+      {
+        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+        "provider": "kilo",
+        "displayName": "NVIDIA: Nemotron 3 Nano Omni (free)",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "audio",
+          "image",
+          "video"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 256000,
+        "maxOutput": 65536
+      }
+    ],
+    "baseUrl": "https://ai-gateway.kilo.ai/api/v1",
+    "apiKeyEnv": "KILO_API_KEY",
+    "freeTier": {
+      "notes": "Anonymous: ~200 requests/hour per IP (Kilo docs). Free set rotates; upstream providers may throttle individual free models, switch models on 429."
+    }
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "opencode",
+    "displayName": "OpenCode Zen",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "auth": "api_key",
+    "signupUrl": "https://opencode.ai/console",
+    "docsUrl": "https://opencode.ai/docs/zen/",
+    "description": "OpenCode's gateway; a rotating set of free-priced models (limited-time promotions) usable with an OpenCode console key. Paid models need credits. Public model list. Several free models may use prompts for training/retention: do not send confidential data. Keyless calls hit a free-usage cap quickly.",
+    "defaultModels": [
+      {
+        "id": "big-pickle",
+        "provider": "opencode",
+        "displayName": "Big Pickle",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 200000,
+        "maxOutput": 32000
+      },
+      {
+        "id": "mimo-v2.6-flash-free",
+        "provider": "opencode",
+        "displayName": "MiMo-V2.6-Flash Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 200000,
+        "maxOutput": 32000
+      },
+      {
+        "id": "deepseek-v4.1-flash-free",
+        "provider": "opencode",
+        "displayName": "DeepSeek V4.1 Flash 1214 Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 200000,
+        "maxOutput": 32000
+      },
+      {
+        "id": "iceman-free",
+        "provider": "opencode",
+        "displayName": "Iceman Free",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 131072
+      },
+      {
+        "id": "nemotron-3.5-super-vl-free",
+        "provider": "opencode",
+        "displayName": "Nemotron 3.5 Super VL Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 131072
+      },
+      {
+        "id": "jev-1.13-free",
+        "provider": "opencode",
+        "displayName": "Jev 1.13 Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 64000
+      },
+      {
+        "id": "nemotron-3.5-lightning-free",
+        "provider": "opencode",
+        "displayName": "Nemotron 3.5 Lightning Free",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 262144
+      },
+      {
+        "id": "hy4-flash-free",
+        "provider": "opencode",
+        "displayName": "Hy4 flash Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 65536
+      },
+      {
+        "id": "subq-savant-1.4-free",
+        "provider": "opencode",
+        "displayName": "SubQ Savant 1.4 Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 4194304,
+        "maxOutput": 4194304
+      },
+      {
+        "id": "muse-ember-1.1-free",
+        "provider": "opencode",
+        "displayName": "Muse Ember 1.1 Free",
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 1048576,
+        "maxOutput": 270000
+      },
+      {
+        "id": "flint-v1.1-free",
+        "provider": "opencode",
+        "displayName": "Flint 1.1 Free",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144,
+        "maxOutput": 262144
+      }
+    ],
+    "baseUrl": "https://opencode.ai/inference/openai/v1",
+    "apiKeyEnv": "OPENCODE_API_KEY",
+    "freeTier": {
+      "notes": "Free models are limited-time promos with undisclosed rate caps (SubQ Savant has a stated daily request limit); anonymous traffic returns FreeUsageLimitError. Per-model data policies differ (see docs). Tool-call flags are assumed true for chat models (UNVERIFIED)."
+    }
   }
 ]

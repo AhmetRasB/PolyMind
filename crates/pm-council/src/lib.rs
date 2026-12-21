@@ -1,4 +1,4 @@
-//! Rust port of [AgentCouncil](https://github.com/zekigalip/AgentCouncil) (MIT, commit 8da261d).
+//! The Council: a Rust port of AgentCouncil (MIT, commit 8da261d).
 //!
 //! * [`Council::discuss`] - the 5-stage sequential deliberation (`orchestrator.py`).
 //! * [`PlanExecutor::execute_plan`] - the autonomous Code -> Review -> Test -> UI build -> Deploy
@@ -22,7 +22,7 @@ pub mod roles;
 pub mod summary;
 
 pub use agents::{
-    agent_meta, agent_metas, agent_role, detect_agents, discover_bin, AgentAvailability, AgentMeta, AgentResponse, BinLocation,
+    friendly_error, probe_version, shorten, agent_meta, agent_metas, agent_role, detect_agents, discover_bin, AgentAvailability, AgentMeta, AgentResponse, BinLocation,
     CliAgent, ParsedOutput, DEFAULT_TIMEOUT_SECS,
 };
 pub use engine::{
@@ -30,11 +30,11 @@ pub use engine::{
     ExecutionOutcome, AllowAllGate, DenyAllGate, PlanExecutor,
 };
 pub use events::{CouncilEnvelope, CouncilEvent, CouncilEvents, TOPIC};
-pub use history::{list_history, save_session_history, HistoryEntry, SavedHistory};
+pub use history::{list_history, save_session, save_session_history, session_status, task_title, HistoryEntry, SavedHistory};
 pub use i18n::{t, Lang};
-pub use member::{CouncilEnv, Member, ModelMember, ModelMemberRunner, Roster, ShellRunner, SystemShell};
+pub use member::{CouncilEnv, INTERNAL_SESSION_TITLE, Member, ModelMember, ModelMemberRunner, Roster, ShellRunner, SystemShell};
 pub use orchestrator::{Council, CouncilTurn};
 pub use process::{ProcError, ProcOutput};
-pub use projects::{default_source_dir, filter_projects, find_project, scan_projects, ProjectInfo};
+pub use projects::{canonical_project_path, project_key, default_source_dir, filter_projects, find_project, scan_projects, ProjectInfo};
 pub use roles::{role_info, role_step_label, roles_table, RoleConfig, RoleInfo, RoleRow, ROLE_ORDER};
-pub use summary::{CouncilSummary, SummaryRow, SummaryStatus};
+pub use summary::{is_ready, required_successes, CouncilSummary, SummaryRow, SummaryStatus, DEFAULT_MIN_STAGES};

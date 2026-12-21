@@ -7,6 +7,30 @@ use serde::Serialize;
 use crate::agents::agent_role;
 use crate::i18n::{t, Lang};
 use crate::orchestrator::CouncilTurn;
+use crate::roles::RoleConfig;
+use crate::summary::{is_ready, DEFAULT_MIN_STAGES};
+
+/// Short title of a task: its first non-empty line, at most 80 characters.
+pub fn task_title(prompt: &str) -> String {
+    let line = prompt.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if line.chars().count() > 80 {
+        line.chars().take(79).collect::<String>() + "…"
+    } else {
+        line.to_string()
+    }
+}
+
+/// How the last round of a session ended: `completed`, `failed` (not enough usable answers) or `cancelled`.
+pub fn session_status(turns: &[CouncilTurn]) -> &'static str {
+    let Some(last) = turns.last() else { return "failed" };
+    if last.responses.iter().any(|r| r.cancelled) {
+        "cancelled"
+    } else if is_ready(&last.responses, DEFAULT_MIN_STAGES) {
+        "completed"
+    } else {
+        "failed"
+    }
+}
 
 /// `safe_name` of the original: non alphanumeric characters (except `-` and `_`) become `_`.
 pub fn safe_project_name(project_name: &str) -> String {
@@ -25,9 +49,10 @@ pub fn render_report(project_name: &str, project_path: &str, turns: &[CouncilTur
     }
     let members = if names.is_empty() { "Claude Code, OpenAI Codex, Cursor Agent, xAI Grok, Google Antigravity (Agy)".to_string() } else { names.join(", ") };
     let mut lines: Vec<String> = vec![
-        t(lang, "# AgentCouncil Session Report", "# Ajan Sohbeti (AgentCouncil) Oturum Raporu"),
+        t(lang, "# Council Session Report", "# Konsey Oturum Raporu"),
         format!("- **{}:** {now}", t(lang, "Date", "Tarih")),
         format!("- **{}:** {project_name}", t(lang, "Project", "Proje")),
+        format!("- **{}:** {}", t(lang, "Task", "Görev"), turns.first().map(|x| task_title(&x.user_prompt)).unwrap_or_default()),
         format!("- **{}:** `{project_path}`", t(lang, "Directory", "Dizin")),
         format!("- **{}:** {members}", t(lang, "Council Members", "Katılan Ajanlar")),
         String::new(),
@@ -46,9 +71,11 @@ pub fn render_report(project_name: &str, project_path: &str, turns: &[CouncilTur
             };
             lines.push(format!("### 🤖 {} ({})", resp.name, role));
             let err = resp.error.clone().unwrap_or_else(|| "None".into());
-            if resp.is_limited {
+            if resp.cancelled {
+                lines.push(format!("> ⏹ **{}**", t(lang, "Stopped before it finished", "Bitmeden durduruldu")));
+            } else if resp.is_limited {
                 lines.push(format!("> ⚠️ **{}:** {err}", t(lang, "Session Limit", "Oturum Limiti")));
-            } else if !resp.success {
+            } else if !resp.usable() {
                 lines.push(format!("> ❌ **{}:** {err}", t(lang, "Error", "Hata")));
             } else {
                 lines.push(resp.content.clone());
@@ -70,6 +97,11 @@ pub struct SavedHistory {
 
 /// Save the council session as `<history_dir>/<timestamp>_<project>.md` (+ `.json`).
 pub async fn save_session_history(history_dir: &Path, project_name: &str, project_path: &str, turns: &[CouncilTurn], lang: Lang) -> std::io::Result<SavedHistory> {
+    save_session(history_dir, project_name, project_path, turns, lang, None).await
+}
+
+/// [`save_session_history`] that also keeps the roles the session used (so a saved session can be resumed as it was).
+pub async fn save_session(history_dir: &Path, project_name: &str, project_path: &str, turns: &[CouncilTurn], lang: Lang, roles: Option<&RoleConfig>) -> std::io::Result<SavedHistory> {
     tokio::fs::create_dir_all(history_dir).await?;
     let now = chrono::Local::now();
     let timestamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
@@ -83,11 +115,18 @@ pub async fn save_session_history(history_dir: &Path, project_name: &str, projec
     }
     let json_path = md_path.with_extension("json");
     let report = render_report(project_name, project_path, turns, lang, &now.format("%Y-%m-%d %H:%M:%S").to_string());
+    let title = turns.first().map(|t| task_title(&t.user_prompt)).unwrap_or_default();
+    let plan = turns.last().map(|t| crate::engine::plan_from_responses(&t.responses)).unwrap_or_default();
     let json = serde_json::json!({
         "project": project_name,
         "projectPath": project_path,
         "savedAt": now.to_rfc3339(),
         "lang": lang,
+        "title": title,
+        "status": session_status(turns),
+        "rounds": turns.len(),
+        "roles": roles,
+        "plan": plan,
         "turns": turns,
     });
     tokio::fs::write(&md_path, report).await?;
@@ -106,6 +145,12 @@ pub struct HistoryEntry {
     /// `YYYY-MM-DD_HH-MM-SS`
     pub timestamp: String,
     pub size_bytes: u64,
+    /// Task of the first round (first line, at most 80 characters); empty when unknown (older reports).
+    pub title: String,
+    /// `completed` | `failed` | `cancelled`; empty when unknown (older reports).
+    pub status: String,
+    /// Number of rounds in the session (0 when unknown).
+    pub rounds: usize,
 }
 
 /// List saved sessions (newest first), optionally only for `project`.
@@ -139,7 +184,21 @@ pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<Hist
                 }
             }
             let json = p.with_extension("json");
+            let (mut title, mut status, mut rounds) = (String::new(), String::new(), 0usize);
+            if out.len() < 300 && json.exists() {
+                if let Ok(bytes) = std::fs::read(&json) {
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                        let first_prompt = v["turns"][0]["userPrompt"].as_str().unwrap_or("");
+                        title = v["title"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| task_title(first_prompt));
+                        status = v["status"].as_str().unwrap_or("").to_string();
+                        rounds = v["rounds"].as_u64().map(|n| n as usize).or_else(|| v["turns"].as_array().map(Vec::len)).unwrap_or(0);
+                    }
+                }
+            }
             out.push(HistoryEntry {
+                title,
+                status,
+                rounds,
                 file_name: p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
                 size_bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
                 json_path: json.exists().then_some(json),
@@ -161,20 +220,46 @@ mod tests {
     use crate::agents::AgentResponse;
 
     fn resp(id: &str, name: &str, ok: bool, lim: bool) -> AgentResponse {
-        AgentResponse { agent_id: id.into(), name: name.into(), role: "Custom Role".into(), success: ok, content: "BODY".into(), execution_time_secs: 1.0, error: Some("ERR".into()), is_limited: lim }
+        AgentResponse { agent_id: id.into(), name: name.into(), role: "Custom Role".into(), success: ok, content: "BODY".into(), execution_time_secs: 1.0, error: Some("ERR".into()), is_limited: lim, cancelled: false, denied: false }
     }
 
     #[test]
     fn report_content() {
         let turns = vec![CouncilTurn { user_prompt: "do it".into(), responses: vec![resp("claude", "Claude Code", true, false), resp("codex", "OpenAI Codex", false, false), resp("model:a/b", "a/b", false, true)] }];
         let r = render_report("My Proj", "/x", &turns, Lang::En, "2026-01-01 10:00:00");
-        assert!(r.starts_with("# AgentCouncil Session Report\n- **Date:** 2026-01-01 10:00:00"));
+        assert!(r.starts_with("# Council Session Report\n- **Date:** 2026-01-01 10:00:00"));
+        assert!(!r.contains("AgentCouncil") && r.contains("- **Task:** do it"));
         assert!(r.contains("## 👤 User Task (Round 1)\n```text\ndo it\n```"));
         assert!(r.contains("### 🤖 Claude Code (Architect & System Analyst)\nBODY"));
         assert!(r.contains("> ❌ **Error:** ERR"));
         assert!(r.contains("### 🤖 a/b (Custom Role)\n> ⚠️ **Session Limit:** ERR"));
         let tr = render_report("P", "/x", &turns, Lang::Tr, "n");
         assert!(tr.contains("Kullanıcı Komutu (Tur 1)") && tr.contains("**Hata:**"));
+        assert!(!tr.contains("AgentCouncil") && tr.starts_with("# Konsey Oturum Raporu"));
+    }
+
+    #[tokio::test]
+    async fn entries_carry_title_status_and_cancelled_runs_are_not_errors() {
+        let d = tempfile::tempdir().unwrap();
+        let mut stopped = resp("claude", "Claude Code", false, false);
+        stopped.cancelled = true;
+        stopped.error = Some("Cancelled.".into());
+        let turns = vec![CouncilTurn { user_prompt: "\n  Add a login page\nwith details".into(), responses: vec![resp("model:a/b", "a/b", true, false), stopped] }];
+        assert_eq!(session_status(&turns), "cancelled");
+        let md = render_report("P", "/x", &turns, Lang::En, "n");
+        assert!(md.contains("Stopped before it finished") && !md.contains("**Error:**"), "{md}");
+        save_session(d.path(), "p", "/x", &turns, Lang::En, Some(&RoleConfig::default())).await.unwrap();
+        let ok = vec![CouncilTurn { user_prompt: "t".into(), responses: vec![resp("claude", "Claude Code", true, false), resp("codex", "OpenAI Codex", true, false)] }];
+        assert_eq!(session_status(&ok), "completed");
+        let bad = vec![CouncilTurn { user_prompt: "t".into(), responses: vec![resp("claude", "Claude Code", false, false)] }];
+        assert_eq!(session_status(&bad), "failed");
+        let list = list_history(d.path(), None).await;
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].title.as_str(), list[0].status.as_str(), list[0].rounds), ("Add a login page", "cancelled", 1));
+        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(list[0].json_path.as_ref().unwrap()).unwrap()).unwrap();
+        assert_eq!(json["roles"]["coder"], "codex");
+        assert!(json["plan"].as_str().unwrap().contains("BODY"));
+        assert_eq!(task_title(&"x".repeat(200)).chars().count(), 80);
     }
 
     #[tokio::test]

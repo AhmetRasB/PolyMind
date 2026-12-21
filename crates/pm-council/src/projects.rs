@@ -10,12 +10,62 @@ use unicode_normalization::UnicodeNormalization;
 pub struct ProjectInfo {
     /// 1-based, in the sorted order.
     pub index: usize,
+    /// Real location (symlinks and aliases such as macOS `/var` -> `/private/var` resolved): the identity of the
+    /// project for run locks and saved roles.
+    pub canonical_path: String,
     /// NFC-normalised folder name.
     pub name: String,
     pub path: PathBuf,
     /// `YYYY-MM-DD HH:MM` or `-`.
     pub modified: String,
     pub has_git: bool,
+}
+
+/// The real location of a project folder: symlinks and OS aliases resolved (`/var` -> `/private/var` on macOS),
+/// trailing separators and `.` segments dropped, Windows verbatim prefix removed. A path that does not exist (yet)
+/// resolves its nearest existing parent and keeps the rest. Empty stays empty.
+pub fn canonical_project_path(path: &str) -> String {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    let p = Path::new(raw);
+    let mut tail: Vec<std::ffi::OsString> = vec![];
+    let mut cur = p.to_path_buf();
+    let base = loop {
+        if let Ok(c) = std::fs::canonicalize(&cur) {
+            break Some(c);
+        }
+        match (cur.file_name().map(|f| f.to_os_string()), cur.parent().map(Path::to_path_buf)) {
+            (Some(name), Some(parent)) if !parent.as_os_str().is_empty() => {
+                tail.push(name);
+                cur = parent;
+            }
+            _ => break None,
+        }
+    };
+    let mut out = match base {
+        Some(b) => b,
+        None => PathBuf::from(raw),
+    };
+    for seg in tail.iter().rev() {
+        if seg != "." {
+            out.push(seg);
+        }
+    }
+    let mut s = out.to_string_lossy().into_owned();
+    if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        s = rest.to_string();
+    }
+    while s.len() > 1 && (s.ends_with('/') || s.ends_with('\\')) && !s.ends_with(":\\") {
+        s.pop();
+    }
+    s
+}
+
+/// Stable lock / storage key of a project: [`canonical_project_path`], forward slashes, lower case.
+pub fn project_key(path: &str) -> String {
+    canonical_project_path(path).replace('\\', "/").trim_end_matches('/').to_lowercase()
 }
 
 /// `SOURCE_DIR`: `AGENT_COUNCIL_SOURCE_DIR` / `AJAN_SOURCE_DIR`, else the parent of the current directory.
@@ -55,7 +105,7 @@ pub fn scan_projects_blocking(source_dir: &Path) -> Vec<ProjectInfo> {
                 .and_then(|m| m.modified())
                 .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string())
                 .unwrap_or_else(|_| "-".to_string());
-            ProjectInfo { index: i + 1, name: name.nfc().collect(), has_git: path.join(".git").exists(), path, modified }
+            ProjectInfo { index: i + 1, name: name.nfc().collect(), has_git: path.join(".git").exists(), canonical_path: canonical_project_path(&path.to_string_lossy()), path, modified }
         })
         .collect()
 }
@@ -125,7 +175,34 @@ mod tests {
         assert!(ps[0].has_git && !ps[1].has_git);
         assert_eq!(ps[2].index, 3);
         assert_eq!(ps[0].modified.len(), 16);
+        assert!(!ps[0].canonical_path.is_empty());
         assert!(scan_projects_blocking(&d.path().join("missing")).is_empty());
+    }
+
+    #[test]
+    fn canonical_path_resolves_aliases_symlinks_and_slashes() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("acme-api");
+        std::fs::create_dir(&real).unwrap();
+        let canon = canonical_project_path(&real.to_string_lossy());
+        assert_eq!(canon, std::fs::canonicalize(&real).unwrap().to_string_lossy());
+        // trailing slash, "." segments and a not yet existing tail
+        assert_eq!(canonical_project_path(&format!("{}/", real.display())), canon);
+        assert_eq!(canonical_project_path(&format!("{}/./", real.display())), canon);
+        assert_eq!(canonical_project_path(&format!("{}/new-dir", real.display())), format!("{canon}/new-dir"));
+        assert_eq!(project_key(&format!("{}/", real.display())), project_key(&real.to_string_lossy()));
+        assert_eq!(canonical_project_path("  "), "");
+        #[cfg(unix)]
+        {
+            let link = d.path().join("alias");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            assert_eq!(canonical_project_path(&link.to_string_lossy()), canon);
+            assert_eq!(project_key(&link.to_string_lossy()), project_key(&real.to_string_lossy()));
+        }
+        // the macOS temp dir is itself reached through the /var alias: both spellings are one project
+        if let Some(alias) = real.to_string_lossy().strip_prefix("/private") {
+            assert_eq!(project_key(alias), project_key(&real.to_string_lossy()));
+        }
     }
 
     #[test]

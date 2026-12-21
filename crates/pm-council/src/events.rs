@@ -19,25 +19,42 @@ pub enum CouncilEvent {
     /// Discussion stage `stage` (1..=5) of `total` began.
     StageStarted { stage: u8, total: u8, role: String, role_title: String, agent_id: String, agent_name: String, icon: String, message: String },
     /// Discussion stage finished with this member response.
-    StageFinished { stage: u8, role: String, response: AgentResponse },
+    /// `status`: `completed` | `failed` | `limited` | `cancelled`; `error`: short human reason (set unless completed).
+    StageFinished { stage: u8, role: String, response: AgentResponse, #[serde(default)] status: String, #[serde(default)] error: Option<String> },
     /// Execution phase 1..=5 (1 code, 2 review, 3 tests, 4 UI build, 5 deploy) started an attempt.
     PhaseStarted { phase: u8, name: String, attempt: u32, max_attempts: u32, agent_id: String, agent_name: String, message: String },
     /// Raw member output produced inside an execution phase (coder / test writer / fixer).
-    AgentOutput { phase: u8, response: AgentResponse },
+    /// `status`: `completed` | `failed` | `limited` | `cancelled` | `denied`; `error`: short reason when not completed.
+    AgentOutput { phase: u8, response: AgentResponse, #[serde(default)] status: String, #[serde(default)] error: Option<String> },
     /// `git status --short` after the coder finished.
     ModifiedFiles { status: String },
-    ReviewResult { approved: bool, feedback: String, reviewer_id: String, reviewer_name: String, attempt: u32, max_attempts: u32 },
-    TestResult { passed: bool, skipped: bool, command: Option<String>, exit_code: Option<i32>, output_tail: String, attempt: u32, max_attempts: u32 },
+    /// `unavailable`: the reviewer could not run (not installed, not signed in, denied, timed out): this is not a
+    /// verdict, `approved` is false and `feedback` empty; `error` holds the short reason.
+    ReviewResult {
+        approved: bool,
+        feedback: String,
+        reviewer_id: String,
+        reviewer_name: String,
+        attempt: u32,
+        max_attempts: u32,
+        #[serde(default)]
+        unavailable: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// `not_available`: the command itself is missing (exit 127 / "command not found"): the tests did not run, which
+    /// is different from tests that failed.
+    TestResult { passed: bool, skipped: bool, command: Option<String>, exit_code: Option<i32>, output_tail: String, attempt: u32, max_attempts: u32, #[serde(default)] not_available: bool },
     /// LLM swap (developer rotation).
     CoderSwapped { from: String, to: String, reason: String },
-    BuildResult { passed: bool, skipped: bool, command: Option<String>, exit_code: Option<i32>, output_tail: String, attempt: u32, max_attempts: u32 },
+    BuildResult { passed: bool, skipped: bool, command: Option<String>, exit_code: Option<i32>, output_tail: String, attempt: u32, max_attempts: u32, #[serde(default)] not_available: bool },
     DeployResult { success: bool, skipped: bool, command: Option<String>, exit_code: Option<i32>, output_tail: String },
     /// Narrative line (what the Python CLI printed). `level`: info | success | warn | error.
     Message { level: String, text: String },
     /// Summary card data (discussion).
     Summary { summary: CouncilSummary },
-    /// Terminal event of a run.
-    Finished { mode: String, success: bool, message: String },
+    /// Terminal event of a run. `status`: `completed` | `partial` | `failed` | `cancelled`.
+    Finished { mode: String, success: bool, message: String, #[serde(default)] status: String },
 }
 
 /// Wire payload: run id + flattened event.

@@ -133,6 +133,8 @@ async fn discuss_runs_five_stages_with_context_accumulation() {
             execution_time_secs: 1.0,
             error: None,
             is_limited: false,
+            cancelled: false,
+            denied: false,
         }],
     }];
     let out = council.discuss("Proj", "/p", "build X", &roles5(), &prev, Lang::En, &ev, &CancellationToken::new()).await;
@@ -179,9 +181,10 @@ async fn discuss_turkish_prompts_and_limited_failed_sections() {
     let calls = r.calls.lock().unwrap().clone();
     assert!(calls[0].prompt.starts_with("Sen bu projedeki Mimarsın (Architect & Analyst - fake/analyst).\nProje Adı: P\nProje Dizini: /p\n"));
     assert!(calls[1].prompt.contains("=== ARCHITECT (fake/analyst) STATUS ===\n(fake/analyst rate/session limit active. Council continues with remaining members.)\n"));
-    assert!(calls[2].prompt.contains("=== CODER (fake/coder) STATUS ===\n(fake/coder could not respond: boom)\n"));
+    assert!(!calls[2].prompt.contains("boom") && !calls[4].prompt.contains("kaput"), "a failure text must not be handed on as an answer");
+    assert!(calls[2].prompt.contains("=== CODER (fake/coder) STATUS ===\n(fake/coder did not deliver an answer, so there is nothing to build on from this stage.)\n"));
     assert!(calls[3].prompt.contains("=== REVIEWER (fake/reviewer) STATUS ===\n(fake/reviewer awaiting auth/limit. Council continues.)\n"));
-    assert!(calls[4].prompt.contains("=== SECURITY (fake/security) STATUS ===\n(fake/security could not respond: kaput)\n"));
+    assert!(calls[4].prompt.contains("=== SECURITY (fake/security) STATUS ===\n(fake/security did not deliver an answer, so there is nothing to build on from this stage.)\n"));
     assert!(calls[4].prompt.contains("Sen bu projedeki Baş Mühendis ve Test Liderisin (fake/tester)."));
 }
 
@@ -281,11 +284,9 @@ async fn execute_plan_review_rejection_swaps_coder_three_times_then_fails() {
     assert!(!out.success && !out.code_approved);
     assert!(shell.calls.lock().unwrap().is_empty(), "nothing runs when review never approves");
     assert!(gate.commands().is_empty());
+    // no other developer is installed: nothing to swap to, so the run ends after the first developer's 3 attempts
     let swaps: Vec<_> = got.lock().unwrap().iter().filter(|v| v["kind"] == "coderSwapped").cloned().collect();
-    assert_eq!(swaps.len(), 3);
-    assert_eq!(swaps[0]["from"], "fake/coder");
-    assert_eq!(swaps[0]["to"], "OpenAI Codex");
-    // first coder got 3 attempts; the 2nd attempt carries the review feedback
+    assert!(swaps.is_empty(), "{swaps:?}");
     let calls = r.calls.lock().unwrap().clone();
     let coder_calls: Vec<_> = calls.iter().filter(|c| c.model == "fake/coder").collect();
     assert_eq!(coder_calls.len(), 3);
@@ -302,15 +303,16 @@ async fn execute_plan_test_failures_trigger_swap_and_fix() {
     let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|c| if c.starts_with("go test") { 1 } else { 0 }) });
     let env = env_with(r.clone(), Some(shell.clone()), d.path());
     let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
-    let mut ex = PlanExecutor::new(env, gate, exec_roles());
+    let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
     let (ev, got) = collector();
     let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
     assert_eq!(*shell.calls.lock().unwrap(), vec!["go test ./...".to_string(); 3]);
     assert_eq!(out.tests_passed, Some(false));
-    assert!(out.success, "like the original, the pipeline continues after the test fix attempt");
+    assert!(!out.success && out.status == "partial" && out.deploy_skipped, "failed tests are not a success: {out:?}");
+    assert_eq!(gate.commands().iter().filter(|(a, _)| a == "run_tests").count(), 1, "allowed once = asked once for the retries");
     let v = got.lock().unwrap().clone();
     assert_eq!(v.iter().filter(|e| e["kind"] == "testResult" && e["passed"] == false).count(), 3);
-    assert_eq!(v.iter().filter(|e| e["kind"] == "coderSwapped").count(), 1);
+    assert_eq!(v.iter().filter(|e| e["kind"] == "coderSwapped").count(), 0, "no other developer installed: no swap to oneself");
     // the 2nd/3rd tester prompt carries previous errors
     let calls = r.calls.lock().unwrap().clone();
     let tester: Vec<_> = calls.iter().filter(|c| c.model == "fake/tester").collect();
@@ -352,7 +354,9 @@ async fn execute_plan_denied_gate_never_runs_shell_and_failed_deploy_is_reported
     let r = runner(approving_script());
     let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
     let env = env_with(r.clone(), Some(shell.clone()), d.path());
-    let mut ex = PlanExecutor::new(env.clone(), Arc::new(DenyAllGate), exec_roles());
+    // agents may write, but no command is confirmed
+    let gate = Arc::new(RecordingGate { allow: false, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env.clone(), gate, exec_roles());
     let out = ex.execute_plan("P", d.path().to_str().unwrap(), "PLAN", "t", None, Lang::En, &CouncilEvents::noop(), &CancellationToken::new()).await;
     assert!(out.success && out.deploy_skipped);
     assert!(shell.calls.lock().unwrap().is_empty());
@@ -367,7 +371,7 @@ async fn execute_plan_denied_gate_never_runs_shell_and_failed_deploy_is_reported
 
 #[tokio::test]
 async fn plan_from_responses_format() {
-    let ok = |n: &str, c: &str, s: bool| AgentResponse { agent_id: n.into(), name: n.into(), role: "R".into(), success: s, content: c.into(), execution_time_secs: 0.0, error: None, is_limited: false };
+    let ok = |n: &str, c: &str, s: bool| AgentResponse { agent_id: n.into(), name: n.into(), role: "R".into(), success: s, content: c.into(), execution_time_secs: 0.0, error: None, is_limited: false, cancelled: false, denied: false };
     let plan = plan_from_responses(&[ok("A", "one", true), ok("B", "two", false), ok("C", "three", true)]);
     assert_eq!(plan, "### A (R):\none\n\n### C (R):\nthree");
 }
@@ -416,4 +420,249 @@ async fn cli_agent_with_missing_binary_reports_error_not_panic() {
     let r = m.execute(&env, "hi", d.path(), false, Lang::En, "role", &CancellationToken::new()).await;
     assert!(!r.success && r.error.is_some());
     let _ = HashMap::<String, String>::new();
+}
+
+
+// ------------------------------------------------------------ failures are failures
+
+fn events_of(got: &Arc<Mutex<Vec<serde_json::Value>>>, kind: &str) -> Vec<serde_json::Value> {
+    got.lock().unwrap().iter().filter(|v| v["kind"] == kind).cloned().collect()
+}
+
+#[tokio::test]
+async fn failed_stages_are_failed_not_passed_on_and_the_summary_says_not_ready() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(|m, _| match m {
+        "fake/analyst" => Err("Error: spawn /opt/homebrew/bin/claude ENOENT\n    at ChildProcess._handle.onexit (node:internal/child_process:285:19)\n  spawnargs: ['-p', 'THE WHOLE SECRET PROMPT']".into()),
+        "fake/coder" => Err("Not logged in · Please run /login".into()),
+        "fake/reviewer" => Err("boom\n    at foo (/Users/me/proj/x.js:1:1)".into()),
+        "fake/security" => Err("kaput".into()),
+        _ => Ok("fine".into()),
+    });
+    let council = Council::new(env_with(r.clone(), None, d.path()));
+    let (ev, got) = collector();
+    let out = council.discuss("P", "/p", "gorev", &roles5(), &[], Lang::En, &ev, &CancellationToken::new()).await;
+    assert_eq!(out.iter().filter(|x| x.usable()).count(), 1);
+    // nothing of a failure is handed on to the next stage
+    let calls = r.calls.lock().unwrap().clone();
+    for c in &calls[1..] {
+        for bad in ["ENOENT", "spawn", "SECRET", "Not logged in", "/login", "node:internal", "/Users/me"] {
+            assert!(!c.prompt.contains(bad), "{bad} leaked into a later prompt");
+        }
+        assert!(!c.prompt.contains("=== ARCHITECTURAL ANALYSIS"), "a failed analyst must not become 'the analysis'");
+    }
+    // stage events carry status + a short human error
+    let fin = events_of(&got, "stageFinished");
+    assert_eq!(fin.len(), 5);
+    assert_eq!(fin[0]["status"], "failed");
+    assert_eq!(fin[4]["status"], "completed");
+    assert!(fin[4]["error"].is_null());
+    for f in &fin[..4] {
+        let e = f["error"].as_str().unwrap();
+        assert!(e.len() < 120 && !e.contains("ENOENT") && !e.contains("node:internal") && !e.contains("SECRET") && !e.contains('\n'), "{e}");
+    }
+    assert!(fin[0]["error"].as_str().unwrap().contains("could not be started"));
+    assert!(fin[1]["error"].as_str().unwrap().contains("not signed in"), "{}", fin[1]["error"]);
+    // the summary and the final event say it is not ready
+    let sum = &events_of(&got, "summary")[0]["summary"];
+    assert_eq!((sum["succeeded"].as_u64(), sum["failed"].as_u64(), sum["ready"].as_bool(), sum["required"].as_u64()), (Some(1), Some(4), Some(false), Some(2)));
+    assert!(sum["message"].as_str().unwrap().starts_with("Not ready"));
+    assert_eq!(sum["rows"][0]["status"], "failed");
+    assert!(!sum["rows"][0]["error"].as_str().unwrap().is_empty());
+    let fin_ev = events_of(&got, "finished");
+    assert_eq!((fin_ev[0]["success"].as_bool(), fin_ev[0]["status"].as_str()), (Some(false), Some("failed")));
+    assert!(!is_ready(&out, 2) && is_ready(&out, 1));
+}
+
+#[tokio::test]
+async fn enough_answers_make_the_council_ready_and_a_stopped_run_is_cancelled_not_failed() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(|m, _| if m == "fake/security" { Err("kaput".into()) } else { Ok(format!("ok {m}")) });
+    let council = Council::new(env_with(r, None, d.path()));
+    let (ev, got) = collector();
+    let out = council.discuss("P", "/p", "t", &roles5(), &[], Lang::En, &ev, &CancellationToken::new()).await;
+    assert!(is_ready(&out, 2));
+    assert_eq!(events_of(&got, "summary")[0]["summary"]["ready"], true);
+    assert_eq!(events_of(&got, "finished")[0]["status"], "completed");
+
+    // the user stops the run while the coder works
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let r2 = runner(move |m, _| {
+        if m == "fake/coder" {
+            t2.cancel();
+            Err("cancelled".into())
+        } else {
+            Ok("ok".into())
+        }
+    });
+    let council = Council::new(env_with(r2, None, d.path()));
+    let (ev, got) = collector();
+    let out = council.discuss("P", "/p", "t", &roles5(), &[], Lang::En, &ev, &token).await;
+    assert_eq!(out.len(), 2, "no stage starts after the stop");
+    assert!(out[1].cancelled);
+    assert_eq!(events_of(&got, "stageFinished")[1]["status"], "cancelled");
+    let sum = &events_of(&got, "summary")[0]["summary"];
+    assert_eq!((sum["cancelled"].as_u64(), sum["failed"].as_u64(), sum["ready"].as_bool()), (Some(1), Some(0), Some(false)));
+    let fin = &events_of(&got, "finished")[0];
+    assert_eq!((fin["success"].as_bool(), fin["status"].as_str()), (Some(false), Some("cancelled")));
+    assert_eq!(session_status(&[CouncilTurn { user_prompt: "t".into(), responses: out }]), "cancelled");
+}
+
+#[tokio::test]
+async fn an_unavailable_reviewer_is_not_a_verdict_and_never_triggers_a_developer_retry() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "").unwrap();
+    let r = runner(|m, p| {
+        if p.contains("Independent Code Reviewer") {
+            Err("Error: spawn /usr/local/bin/cursor-agent ENOENT".into())
+        } else {
+            Ok(format!("done by {m}"))
+        }
+    });
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
+    let env = env_with(r.clone(), Some(shell.clone()), d.path());
+    let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env, gate, exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    let calls = r.calls.lock().unwrap().clone();
+    assert_eq!(calls.iter().filter(|c| c.model == "fake/coder").count(), 1, "the developer must not be asked to 'fix' anything");
+    assert!(calls.iter().all(|c| !c.prompt.contains("REVIEW FEEDBACK")));
+    let reviews = events_of(&got, "reviewResult");
+    assert_eq!(reviews.len(), 1);
+    assert_eq!((reviews[0]["unavailable"].as_bool(), reviews[0]["approved"].as_bool()), (Some(true), Some(false)));
+    assert!(reviews[0]["feedback"].as_str().unwrap().is_empty());
+    assert!(!reviews[0]["error"].as_str().unwrap().contains("ENOENT"));
+    assert!(events_of(&got, "coderSwapped").is_empty());
+    assert!(out.review_skipped && !out.code_approved && out.success, "{out:?}");
+    assert_eq!(*shell.calls.lock().unwrap(), vec!["cargo test".to_string()], "the tests still ran");
+}
+
+struct CountingGate {
+    deny_write: bool,
+    asked: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl ExecutionGate for CountingGate {
+    async fn confirm(&self, action: &str, _detail: &str) -> bool {
+        self.asked.lock().unwrap().push(action.to_string());
+        !(self.deny_write && action == "agent_write")
+    }
+}
+
+#[tokio::test]
+async fn one_denied_write_is_one_card_and_ends_the_run() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(approving_script());
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
+    let env = env_with(r.clone(), Some(shell.clone()), d.path());
+    let gate = Arc::new(CountingGate { deny_write: true, asked: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    assert_eq!(*gate.asked.lock().unwrap(), vec!["agent_write".to_string()], "exactly one card");
+    assert!(out.write_denied && !out.success && out.status == "failed");
+    assert!(r.calls.lock().unwrap().is_empty(), "no agent was started");
+    assert!(shell.calls.lock().unwrap().is_empty());
+    let fin = &events_of(&got, "finished")[0];
+    assert_eq!(fin["success"], false);
+    assert!(fin["message"].as_str().unwrap().contains("Write access was not allowed"));
+}
+
+#[tokio::test]
+async fn a_developer_that_cannot_run_hands_over_without_a_review_round() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(|m, p| if m == "fake/coder" && !p.contains("Independent Code Reviewer") { Err("Not logged in".into()) } else { Ok("STATUS: APPROVED".into()) });
+    let env = env_with(r.clone(), None, d.path());
+    let mut ex = PlanExecutor::new(env, Arc::new(AllowAllGate), exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    assert!(!out.success && !out.code_approved);
+    let calls = r.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1, "the failed developer is not retried or reviewed: {}", calls.len());
+    assert!(events_of(&got, "reviewResult").is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rejected_reviews_swap_to_an_installed_developer() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = tempfile::tempdir().unwrap();
+    let bin = d.path().join("fake-codex");
+    std::fs::write(&bin, "#!/bin/sh\necho done by the cli\n").unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = runner(|m, p| if p.contains("Independent Code Reviewer") { Ok("STATUS: REJECTED\nfix".into()) } else { Ok(format!("done by {m}")) });
+    let mut env = CouncilEnv::default().with_runner(r.clone());
+    for m in agent_metas() {
+        env.bin_overrides.insert(m.id.to_string(), d.path().join("no-such-bin").join(m.id));
+    }
+    env.bin_overrides.insert("codex".into(), bin);
+    let mut ex = PlanExecutor::new(Arc::new(env), Arc::new(AllowAllGate), exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    assert!(!out.success);
+    let swaps = events_of(&got, "coderSwapped");
+    assert_eq!(swaps.len(), 3);
+    assert_eq!((swaps[0]["from"].as_str(), swaps[0]["to"].as_str()), (Some("fake/coder"), Some("OpenAI Codex")));
+}
+
+#[tokio::test]
+async fn cli_members_never_spawn_when_cli_is_disabled() {
+    let d = tempfile::tempdir().unwrap();
+    let env = Arc::new(CouncilEnv::default().without_cli());
+    let roster = Roster::new(env.clone());
+    assert!(!roster.is_usable("claude") && roster.resolve_usable("claude").is_none());
+    let m = roster.resolve("claude").unwrap();
+    let r = m.execute(&env, "hi", d.path(), false, Lang::En, "role", &CancellationToken::new()).await;
+    assert!(!r.success && r.error.as_deref().unwrap().contains("not available here"), "{r:?}");
+    assert!(r.execution_time_secs < 0.1);
+}
+
+
+#[tokio::test]
+async fn a_missing_test_tool_is_not_a_failing_test_and_the_run_is_not_a_success() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "").unwrap();
+    std::fs::write(d.path().join("deploy.sh"), "echo prod").unwrap();
+    let r = runner(approving_script());
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 127) });
+    let env = env_with(r.clone(), Some(shell.clone()), d.path());
+    let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    assert_eq!(shell.calls.lock().unwrap().len(), 1, "no retry for a command that does not exist");
+    assert_eq!(gate.commands().len(), 1);
+    assert!(out.tests_not_run && out.tests_passed.is_none() && !out.success && out.status == "partial" && out.deploy_skipped && !out.deployed, "{out:?}");
+    assert!(out.message.contains("test command is not available"), "{}", out.message);
+    let res = &events_of(&got, "testResult")[0];
+    assert_eq!((res["notAvailable"].as_bool(), res["passed"].as_bool(), res["skipped"].as_bool()), (Some(true), Some(false), Some(true)));
+    assert!(events_of(&got, "coderSwapped").is_empty());
+    let calls = r.calls.lock().unwrap().clone();
+    assert_eq!(calls.iter().filter(|c| c.model == "fake/tester").count(), 1);
+    assert!(!calls.iter().any(|c| c.prompt.contains("Tests failed with the following output")));
+    assert_eq!(events_of(&got, "finished")[0]["status"], "partial");
+}
+
+#[tokio::test]
+async fn a_denied_write_is_status_denied_and_members_show_their_display_name() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(approving_script());
+    let mut env = CouncilEnv::default().with_runner(r.clone());
+    env.member_names.insert("model:fake/coder".into(), "Fake · Coder 1".into());
+    for m in agent_metas() {
+        env.bin_overrides.insert(m.id.to_string(), d.path().join("no").join(m.id));
+    }
+    let gate = Arc::new(CountingGate { deny_write: true, asked: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(Arc::new(env), gate.clone(), exec_roles());
+    let (ev, got) = collector();
+    ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+    let outs = events_of(&got, "agentOutput");
+    assert_eq!(outs.len(), 1);
+    assert_eq!(outs[0]["status"], "denied");
+    assert_eq!(outs[0]["response"]["denied"], true);
+    assert_eq!(outs[0]["response"]["name"], "Fake · Coder 1");
+    assert_eq!(outs[0]["response"]["agentId"], "model:fake/coder");
 }

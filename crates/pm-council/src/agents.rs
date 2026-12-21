@@ -112,6 +112,94 @@ pub struct AgentResponse {
     pub execution_time_secs: f64,
     pub error: Option<String>,
     pub is_limited: bool,
+    /// The run was stopped by the user (not a failure of the member).
+    #[serde(default)]
+    pub cancelled: bool,
+    /// The user did not allow the member to write to the project folder (it was never started).
+    #[serde(default)]
+    pub denied: bool,
+}
+
+impl AgentResponse {
+    /// A response that carries a usable answer.
+    pub fn usable(&self) -> bool {
+        self.success && !self.content.trim().is_empty()
+    }
+
+    /// Wire status: `completed`, `limited`, `cancelled`, `denied` or `failed`.
+    pub fn status(&self) -> &'static str {
+        if self.denied {
+            "denied"
+        } else if self.cancelled {
+            "cancelled"
+        } else if self.is_limited {
+            "limited"
+        } else if self.usable() {
+            "completed"
+        } else {
+            "failed"
+        }
+    }
+}
+
+/// Short, human error text for a member failure: no stack traces, no prompt, no project path.
+pub fn friendly_error(raw: &str, name: &str, project_dir: &Path, lang: Lang) -> String {
+    let lower = raw.to_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| lower.contains(n));
+    let single_line = raw.trim().lines().count() <= 1;
+    if has(&["enoent", "os error 2", "program not found", "is not recognized as", "cannot find the file"]) || (single_line && lower.contains("no such file or directory")) || (lower.contains("spawn") && lower.contains("error")) {
+        return t(
+            lang,
+            format!("{name} could not be started. Check that it is installed."),
+            format!("{name} başlatılamadı. Kurulu olduğundan emin olun."),
+        );
+    }
+    if has(&["eacces", "permission denied"]) {
+        return t(lang, format!("{name} could not be started (permission denied)."), format!("{name} başlatılamadı (izin reddedildi)."));
+    }
+    if is_auth_failure(&lower) {
+        return t(lang, format!("{name} is not signed in. Sign in to it, then try again."), format!("{name} için oturum açılmamış. Oturum açıp tekrar deneyin."));
+    }
+    let stacky = has(&["\n    at ", "node:internal", "emitted 'error' event", "spawnargs", "traceback (most recent call last)", "panicked at", "stack backtrace"])
+        || raw.lines().any(|l| l.trim_start().starts_with("at ") && l.contains('('));
+    let first = raw.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    if stacky || first.is_empty() {
+        return t(lang, format!("{name} stopped with an error."), format!("{name} bir hatayla durdu."));
+    }
+    shorten(first, project_dir, 160)
+}
+
+/// Single line, project path and home folder masked, capped at `max` characters.
+pub fn shorten(text: &str, project_dir: &Path, max: usize) -> String {
+    let mut s = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_string();
+    let dir = project_dir.display().to_string();
+    if dir.len() > 1 {
+        s = s.replace(&dir, "the project folder");
+        if let Ok(c) = project_dir.canonicalize() {
+            s = s.replace(&c.display().to_string(), "the project folder");
+        }
+    }
+    if let Some(h) = dirs::home_dir() {
+        let h = h.display().to_string();
+        if h.len() > 1 {
+            s = s.replace(&h, "~");
+        }
+    }
+    if s.chars().count() > max {
+        s = s.chars().take(max.saturating_sub(1)).collect::<String>() + "…";
+    }
+    s
+}
+
+/// The text says the CLI is not signed in / not authorised (`lower` is lower-cased).
+fn is_auth_failure(lower: &str) -> bool {
+    [
+        "not logged in", "please run /login", "run /login", "invalid api key", "invalid x-api-key", "authentication required", "authentication_error",
+        "not authenticated", "not signed in", "login required", "oauth token has expired", "401 unauthorized", "please log in", "please sign in",
+        "run 'agent login'", "invalid authentication credentials",
+    ]
+    .iter()
+    .any(|n| lower.contains(n))
 }
 
 /// Result of `parse_output`: `(success, content, error, is_limited)`.
@@ -285,8 +373,26 @@ impl CliAgent {
         c
     }
 
-    /// `parse_output(stdout, stderr, returncode)`.
+    /// `parse_output(stdout, stderr, returncode)`, plus: a short "not signed in" / error message printed on stdout is
+    /// a failure (the CLIs print their login errors there, sometimes with exit code 0), never an answer.
     pub fn parse_output(&self, stdout: &str, stderr: &str, returncode: i32, lang: Lang) -> ParsedOutput {
+        let p = self.parse_output_raw(stdout, stderr, returncode, lang);
+        if !p.success {
+            return p;
+        }
+        let out = stdout.trim();
+        let lower = format!("{out}\n{}", stderr.trim()).to_lowercase();
+        let short = out.chars().count() < 600 && out.lines().count() <= 6;
+        if short && is_auth_failure(&lower) {
+            return ParsedOutput::fail(t(lang, format!("{} is not signed in. Sign in to it, then try again.", self.meta.name), format!("{} için oturum açılmamış. Oturum açıp tekrar deneyin.", self.meta.name)));
+        }
+        if returncode != 0 && out.chars().count() < 300 && out.lines().count() <= 3 && lower.contains("error") {
+            return ParsedOutput::fail(out.to_string());
+        }
+        p
+    }
+
+    fn parse_output_raw(&self, stdout: &str, stderr: &str, returncode: i32, lang: Lang) -> ParsedOutput {
         let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
         let rc_fail = returncode != 0 && stdout.trim().is_empty();
         let err_trim = stderr.trim();
@@ -423,11 +529,14 @@ impl CliAgent {
             execution_time_secs: start.elapsed().as_secs_f64(),
             error,
             is_limited,
+            cancelled: false,
+            denied: false,
         };
         match run_process(Path::new(&cmd[0]), &cmd[1..], project_dir, timeout, cancel).await {
             Ok(o) => {
                 let p = self.parse_output(&o.stdout, &o.stderr, o.code, lang);
-                mk(p.success, p.content, p.error, p.is_limited)
+                let error = p.error.map(|e| if p.is_limited { shorten(&e, project_dir, 300) } else { friendly_error(&e, self.meta.name, project_dir, lang) });
+                mk(p.success, p.content, error, p.is_limited)
             }
             Err(ProcError::Timeout) => mk(
                 false,
@@ -435,8 +544,12 @@ impl CliAgent {
                 Some(t(lang, format!("Timed out ({}s). The agent did not respond.", timeout.as_secs()), format!("Zaman aşımı ({}s). Ajan yanıt vermedi.", timeout.as_secs()))),
                 false,
             ),
-            Err(ProcError::Cancelled) => mk(false, String::new(), Some(t(lang, "Cancelled.", "İptal edildi.")), false),
-            Err(ProcError::Spawn(e)) => mk(false, String::new(), Some(e), false),
+            Err(ProcError::Cancelled) => {
+                let mut r = mk(false, String::new(), Some(t(lang, "Cancelled.", "İptal edildi.")), false);
+                r.cancelled = true;
+                r
+            }
+            Err(ProcError::Spawn(e)) => mk(false, String::new(), Some(friendly_error(&e, self.meta.name, project_dir, lang)), false),
         }
     }
 }
@@ -456,13 +569,24 @@ pub struct AgentAvailability {
     pub installed: bool,
     pub bin_path: String,
     pub version: Option<String>,
+    /// A binary exists but does not run (broken install): reported as not installed.
+    pub broken: bool,
 }
 
-async fn probe_version(path: &Path) -> Option<String> {
+/// `--version` of a binary; `None` when it does not run cleanly (spawn failure, non-zero exit, error text).
+pub async fn probe_version(path: &Path) -> Option<String> {
     let cancel = CancellationToken::new();
     let out = run_process(path, &["--version".to_string()], &std::env::temp_dir(), Duration::from_secs(8), &cancel).await.ok()?;
+    if out.code != 0 {
+        return None;
+    }
     let text = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
-    text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(120).collect())
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let lower = line.to_lowercase();
+    if lower.starts_with("error") || lower.contains("enoent") || lower.contains("no such file") {
+        return None;
+    }
+    Some(line.chars().take(120).collect())
 }
 
 /// Which of the 8 agents are installed (and their `--version`).
@@ -470,6 +594,7 @@ pub async fn detect_agents(overrides: &HashMap<String, PathBuf>) -> Vec<AgentAva
     let futs = METAS.iter().map(|m| async move {
         let loc = discover_bin(m.id, overrides).unwrap_or(BinLocation { path: PathBuf::new(), found: false });
         let version = if loc.found { probe_version(&loc.path).await } else { None };
+        let broken = loc.found && version.is_none();
         AgentAvailability {
             id: m.id.into(),
             name: m.name.into(),
@@ -479,9 +604,10 @@ pub async fn detect_agents(overrides: &HashMap<String, PathBuf>) -> Vec<AgentAva
             role_en: m.role_en.into(),
             role_tr: m.role_tr.into(),
             default_active: m.default_active,
-            installed: loc.found,
+            installed: loc.found && !broken,
             bin_path: loc.path.to_string_lossy().into_owned(),
             version,
+            broken,
         }
     });
     futures::future::join_all(futs).await
@@ -615,6 +741,53 @@ mod tests {
         let raw2 = "2026-01-01 log\nworkdir: x\nmodel: y\nreal answer\n";
         assert_eq!(a.parse_output(raw2, "", 0, Lang::En).content, "real answer");
         assert!(!a.parse_output("workdir: x\n", "", 0, Lang::En).success);
+    }
+
+    #[test]
+    fn login_errors_on_stdout_are_failures_not_answers() {
+        let a = agent("claude", None);
+        // Claude Code prints this on stdout, with or without a non-zero exit code
+        for code in [0, 1] {
+            let o = a.parse_output("Not logged in · Please run /login", "", code, Lang::En);
+            assert!(!o.success && !o.is_limited, "code {code}: {o:?}");
+            assert_eq!(o.error.as_deref(), Some("Claude Code is not signed in. Sign in to it, then try again."));
+        }
+        // a real long answer that merely mentions logging in is still an answer
+        let long = format!("{}\nTo log in run /login if you are not logged in.", "word ".repeat(200));
+        assert!(a.parse_output(&long, "", 0, Lang::En).success);
+        // short error text with a non-zero exit code
+        let o = agent("codex", None).parse_output("Error: stream disconnected", "", 1, Lang::En);
+        assert!(!o.success);
+        assert!(agent("codex", None).parse_output("All done.", "", 0, Lang::En).success);
+    }
+
+    #[test]
+    fn friendly_errors_have_no_stack_prompt_or_paths() {
+        let dir = Path::new("/Users/me/secret-project");
+        let stack = "Error: spawn /opt/homebrew/bin/codex ENOENT\n    at ChildProcess._handle.onexit (node:internal/child_process:285:19)\n  errno: -2,\n  spawnargs: [ 'exec', 'THE FULL PROMPT' ]";
+        let e = friendly_error(stack, "OpenAI Codex", dir, Lang::En);
+        assert_eq!(e, "OpenAI Codex could not be started. Check that it is installed.");
+        assert_eq!(friendly_error("No such file or directory (os error 2)", "Grok", dir, Lang::En), "Grok could not be started. Check that it is installed.");
+        assert!(friendly_error("401 Unauthorized", "Cursor Agent", dir, Lang::Tr).contains("oturum"));
+        let generic = "TypeError: x is not a function\n    at run (/Users/me/secret-project/a.js:1:1)\n    at node:internal/main:1:1";
+        assert_eq!(friendly_error(generic, "Qwen", dir, Lang::En), "Qwen stopped with an error.");
+        let e = friendly_error("failed to open /Users/me/secret-project/src/x.rs for reading", "Hermes", dir, Lang::En);
+        assert_eq!(e, "failed to open the project folder/src/x.rs for reading");
+        let long = "x".repeat(500);
+        assert!(friendly_error(&long, "Muse", dir, Lang::En).chars().count() <= 160);
+        assert_eq!(friendly_error("", "Muse", dir, Lang::En), "Muse stopped with an error.");
+    }
+
+    #[test]
+    fn response_status_names() {
+        let mut r = AgentResponse { agent_id: "a".into(), name: "A".into(), role: "r".into(), success: true, content: "x".into(), execution_time_secs: 0.0, error: None, is_limited: false, cancelled: false, denied: false };
+        assert_eq!(r.status(), "completed");
+        r.content.clear();
+        assert_eq!(r.status(), "failed");
+        r.is_limited = true;
+        assert_eq!(r.status(), "limited");
+        r.cancelled = true;
+        assert_eq!(r.status(), "cancelled");
     }
 
     #[test]

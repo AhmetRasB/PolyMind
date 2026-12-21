@@ -36,6 +36,42 @@ impl Default for RoleConfig {
 }
 
 impl RoleConfig {
+    /// Defaults that only name members that can actually run: a role keeps its classic CLI agent when that one is
+    /// usable, otherwise it gets another usable CLI agent, otherwise one of `models` (member ids `model:<p>/<m>`,
+    /// best first; providers are rotated so the stages are not all answered by one provider). Roles that cannot be
+    /// served at all keep the classic default (the preflight then reports them).
+    pub fn defaults_for(usable_cli: &[String], models: &[String]) -> Self {
+        let mut cfg = Self::default();
+        let classic: Vec<String> = ROLE_ORDER.iter().map(|r| cfg.member_for(r).unwrap_or_default().to_string()).collect();
+        let order = ["claude", "codex", "cursor", "agy", "grok", "qwen", "muse", "hermes"];
+        let usable: Vec<&str> = order.iter().copied().filter(|id| usable_cli.iter().any(|u| u == id)).collect();
+        let mut chosen: Vec<Option<String>> = classic.iter().map(|c| usable.contains(&c.as_str()).then(|| c.clone())).collect();
+        let mut free: Vec<&str> = usable.iter().copied().filter(|id| !chosen.iter().flatten().any(|c| c == id)).collect();
+        free.reverse();
+        let models = rotate_providers(models);
+        let mut next_model = 0usize;
+        for slot in chosen.iter_mut() {
+            if slot.is_some() {
+                continue;
+            }
+            if let Some(id) = free.pop() {
+                *slot = Some(id.to_string());
+            } else if !models.is_empty() {
+                *slot = Some(models[next_model % models.len()].clone());
+                next_model += 1;
+            } else if !usable.is_empty() {
+                *slot = Some(usable[next_model % usable.len()].to_string());
+                next_model += 1;
+            }
+        }
+        for (role, id) in ROLE_ORDER.iter().zip(chosen) {
+            if let Some(id) = id {
+                cfg.set_member(role, id);
+            }
+        }
+        cfg
+    }
+
     /// `getattr(cfg, role_key)`
     pub fn member_for(&self, role: &str) -> Option<&str> {
         match role {
@@ -64,6 +100,33 @@ impl RoleConfig {
 
     pub fn is_active(&self, role: &str) -> bool {
         self.active_steps.iter().any(|s| s == role)
+    }
+}
+
+/// `model:<provider>/<model>` ids reordered so that consecutive entries come from different providers.
+fn rotate_providers(models: &[String]) -> Vec<String> {
+    let mut groups: Vec<(String, Vec<String>)> = vec![];
+    for m in models {
+        let prov = m.strip_prefix("model:").and_then(|x| x.split_once('/')).map(|(p, _)| p.to_string()).unwrap_or_default();
+        match groups.iter_mut().find(|(p, _)| *p == prov) {
+            Some((_, v)) => v.push(m.clone()),
+            None => groups.push((prov, vec![m.clone()])),
+        }
+    }
+    let mut out = vec![];
+    let mut i = 0;
+    loop {
+        let mut any = false;
+        for (_, v) in &groups {
+            if let Some(m) = v.get(i) {
+                out.push(m.clone());
+                any = true;
+            }
+        }
+        if !any {
+            return out;
+        }
+        i += 1;
     }
 }
 
@@ -177,6 +240,35 @@ mod tests {
         let c = RoleConfig::default();
         assert_eq!((c.analyst.as_str(), c.coder.as_str(), c.reviewer.as_str(), c.security.as_str(), c.tester.as_str()), ("claude", "codex", "cursor", "grok", "agy"));
         assert_eq!(c.active_steps, ROLE_ORDER);
+    }
+
+    #[test]
+    fn defaults_only_name_members_that_can_run() {
+        let cli = |ids: &[&str]| ids.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let models: Vec<String> = ["model:groq/a", "model:groq/b", "model:nvidia/c", "model:gemini/d", "model:cerebras/e"].iter().map(|s| s.to_string()).collect();
+        // nothing installed: free API models, rotated across providers
+        let c = RoleConfig::defaults_for(&[], &models);
+        for r in ROLE_ORDER {
+            assert!(c.member_for(r).unwrap().starts_with("model:"), "{r}: {c:?}");
+        }
+        assert_eq!(c.analyst, "model:groq/a");
+        assert_eq!(c.coder, "model:nvidia/c");
+        assert_ne!(c.coder, c.reviewer);
+        // only Claude Code and Codex installed: classic roles stay, the rest are models, never an uninstalled CLI
+        let c = RoleConfig::defaults_for(&cli(&["claude", "codex"]), &models);
+        assert_eq!((c.analyst.as_str(), c.coder.as_str()), ("claude", "codex"));
+        for r in ["reviewer", "security", "tester"] {
+            assert!(c.member_for(r).unwrap().starts_with("model:"), "{r}: {c:?}");
+        }
+        // everything installed: the classic defaults
+        let all = cli(&["claude", "codex", "cursor", "agy", "grok"]);
+        assert_eq!(RoleConfig::defaults_for(&all, &models), RoleConfig::default());
+        // roles whose classic CLI is missing fall back to models when no other CLI is free
+        let c = RoleConfig::defaults_for(&cli(&["claude", "grok"]), &models);
+        assert_eq!((c.analyst.as_str(), c.security.as_str()), ("claude", "grok"));
+        assert!(c.coder.starts_with("model:") && c.reviewer.starts_with("model:") && c.tester.starts_with("model:"), "{c:?}");
+        // nothing at all: the classic defaults (the preflight reports them)
+        assert_eq!(RoleConfig::defaults_for(&[], &[]), RoleConfig::default());
     }
 
     #[test]

@@ -36,7 +36,7 @@ pub fn previous_rounds_context(previous_turns: &[CouncilTurn], lang: Lang) -> St
         let idx = i + 1;
         s.push_str(&t(lang, format!("[Round {idx}] User Prompt: {}\n", turn.user_prompt), format!("[Tur {idx}] Kullanıcı Komutu: {}\n", turn.user_prompt)));
         for r in &turn.responses {
-            if r.success && !r.content.is_empty() {
+            if r.usable() {
                 let brief = r.content.lines().filter(|l| !l.trim().is_empty()).last().map(|l| l.to_string()).unwrap_or_else(|| t(lang, "Completed", "Tamamlandı"));
                 s.push_str(&format!("  • {}: {}\n", r.name, brief));
             }
@@ -44,10 +44,6 @@ pub fn previous_rounds_context(previous_turns: &[CouncilTurn], lang: Lang) -> St
     }
     s.push_str("===============================================\n\n");
     s
-}
-
-fn err_text(r: &AgentResponse) -> String {
-    r.error.clone().unwrap_or_else(|| "None".to_string())
 }
 
 struct P<'a> {
@@ -130,8 +126,20 @@ impl Council {
                 icon: info.icon.clone(),
                 message: stage_status(lang, stage, &name),
             });
-            let resp = member.execute(&self.env, &prompt, Path::new(project_path), false, lang, &info.title, cancel).await;
-            events.emit(CouncilEvent::StageFinished { stage, role: role.to_string(), response: resp.clone() });
+            let mut resp = member.execute(&self.env, &prompt, Path::new(project_path), false, lang, &info.title, cancel).await;
+            if resp.success && resp.content.trim().is_empty() {
+                resp.success = false;
+            }
+            if cancel.is_cancelled() && !resp.usable() {
+                resp.cancelled = true;
+            }
+            events.emit(CouncilEvent::StageFinished {
+                stage,
+                role: role.to_string(),
+                status: resp.status().to_string(),
+                error: if resp.usable() { None } else { resp.error.clone() },
+                response: resp.clone(),
+            });
             let section = section_for(role, &name, &resp);
             match *role {
                 "analyst" => {
@@ -146,16 +154,29 @@ impl Council {
                 "security" => security_section = section,
                 _ => {}
             }
+            let stop = resp.cancelled;
             responses.push(resp);
+            if stop {
+                cancelled = true;
+                break;
+            }
         }
 
-        let summary = CouncilSummary::from_responses(&responses, lang);
+        let summary = CouncilSummary::from_responses_min(&responses, lang, self.env.min_stages);
+        let ready = summary.ready;
+        let not_ready = summary.message.clone();
         events.emit(CouncilEvent::Summary { summary });
-        let any_ok = responses.iter().any(|r| r.success);
         events.emit(CouncilEvent::Finished {
             mode: "discuss".into(),
-            success: any_ok && !cancelled,
-            message: if cancelled { t(lang, "Interrupted.", "İşlem durduruldu.") } else { t(lang, "Council deliberation finished.", "Konsey görüşmesi tamamlandı.") },
+            success: ready && !cancelled,
+            status: if cancelled { "cancelled" } else if ready { "completed" } else { "failed" }.into(),
+            message: if cancelled {
+                t(lang, "Interrupted.", "İşlem durduruldu.")
+            } else if ready {
+                t(lang, "Council deliberation finished.", "Konsey görüşmesi tamamlandı.")
+            } else {
+                not_ready
+            },
         });
         responses
     }
@@ -181,14 +202,14 @@ fn section_for(role: &str, name: &str, r: &AgentResponse) -> String {
             } else if r.is_limited {
                 format!("=== ARCHITECT ({name}) STATUS ===\n({name} rate/session limit active. Council continues with remaining members.)\n")
             } else {
-                format!("=== ARCHITECT ({name}) STATUS ===\n({name} could not respond: {})\n", err_text(r))
+                format!("=== ARCHITECT ({name}) STATUS ===\n({name} did not deliver an answer, so there is nothing to build on from this stage.)\n")
             }
         }
         "coder" => {
             if ok {
                 format!("=== CODING IMPLEMENTATION ({name}) ===\n{}\n", r.content)
             } else {
-                format!("=== CODER ({name}) STATUS ===\n({name} could not respond: {})\n", err_text(r))
+                format!("=== CODER ({name}) STATUS ===\n({name} did not deliver an answer, so there is nothing to build on from this stage.)\n")
             }
         }
         "reviewer" => {
@@ -197,14 +218,14 @@ fn section_for(role: &str, name: &str, r: &AgentResponse) -> String {
             } else if r.is_limited {
                 format!("=== REVIEWER ({name}) STATUS ===\n({name} awaiting auth/limit. Council continues.)\n")
             } else {
-                format!("=== REVIEWER ({name}) STATUS ===\n({name} could not respond: {})\n", err_text(r))
+                format!("=== REVIEWER ({name}) STATUS ===\n({name} did not deliver an answer, so there is nothing to build on from this stage.)\n")
             }
         }
         "security" => {
             if ok {
                 format!("=== SECURITY & EDGE-CASE AUDIT ({name}) ===\n{}\n", r.content)
             } else {
-                format!("=== SECURITY ({name}) STATUS ===\n({name} could not respond: {})\n", err_text(r))
+                format!("=== SECURITY ({name}) STATUS ===\n({name} did not deliver an answer, so there is nothing to build on from this stage.)\n")
             }
         }
         _ => String::new(),

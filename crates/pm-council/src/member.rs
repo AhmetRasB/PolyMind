@@ -9,9 +9,12 @@ use async_trait::async_trait;
 use pm_types::{ModelRef, RouteTarget};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{agent_meta, discover_bin, resolve_model, AgentResponse, CliAgent, DEFAULT_TIMEOUT_SECS};
+use crate::agents::{agent_meta, discover_bin, friendly_error, resolve_model, shorten, AgentResponse, CliAgent, DEFAULT_TIMEOUT_SECS};
 use crate::i18n::{t, Lang};
 use crate::process::{run_shell_line, ProcError, ProcOutput};
+
+/// Title of the throw-away sessions model members run in (hidden from the chat list by the host).
+pub const INTERNAL_SESSION_TITLE: &str = "Council member";
 
 /// Executes a prompt with a Polymind model (the desktop app implements this over `pm-engine::run_headless`).
 #[async_trait]
@@ -75,6 +78,14 @@ pub struct CouncilEnv {
     pub test_timeout: Duration,
     pub deploy_timeout: Duration,
     pub shell: Arc<dyn ShellRunner>,
+    /// `false` = CLI agents are never spawned (demo / test mode): CLI members fail without starting anything and
+    /// are never offered as defaults; every role has to be a Polymind model.
+    pub cli_enabled: bool,
+    /// Display names of model members (member id -> e.g. "Groq · gpt-oss 120B") used in every text the council
+    /// builds (approval cards, review lines, summary rows, reports). Members without an entry show their raw id.
+    pub member_names: HashMap<String, String>,
+    /// Minimum number of members that must have answered for a discussion to count as ready.
+    pub min_stages: usize,
 }
 
 impl Default for CouncilEnv {
@@ -88,6 +99,9 @@ impl Default for CouncilEnv {
             test_timeout: Duration::from_secs(180),
             deploy_timeout: Duration::from_secs(300),
             shell: Arc::new(SystemShell),
+            cli_enabled: true,
+            member_names: HashMap::new(),
+            min_stages: crate::summary::DEFAULT_MIN_STAGES,
         }
     }
 }
@@ -95,6 +109,12 @@ impl Default for CouncilEnv {
 impl CouncilEnv {
     pub fn with_runner(mut self, r: Arc<dyn ModelMemberRunner>) -> Self {
         self.runner = Some(r);
+        self
+    }
+
+    /// Never spawn CLI agents (demo / test mode).
+    pub fn without_cli(mut self) -> Self {
+        self.cli_enabled = false;
         self
     }
 }
@@ -115,6 +135,15 @@ pub enum Member {
 fn looks_limited(err: &str) -> bool {
     let l = err.to_lowercase();
     ["rate limit", "rate_limit", "session limit", "quota", "429", "too many requests"].iter().any(|n| l.contains(n))
+}
+
+/// Short error text of a model member (no raw OS errors, no stack traces, no paths).
+fn model_error(raw: &str, name: &str, project_dir: &Path, lang: Lang) -> String {
+    let lower = raw.to_lowercase();
+    if ["401", "403", "invalid api key", "unauthorized", "no key", "missing key", "not signed in"].iter().any(|n| lower.contains(n)) {
+        return t(lang, format!("{name} rejected the request. Check its key or sign-in in Settings."), format!("{name} isteği reddetti. Anahtarını veya oturumunu Ayarlar'dan kontrol edin."));
+    }
+    friendly_error(raw, name, project_dir, lang)
 }
 
 impl Member {
@@ -154,7 +183,23 @@ impl Member {
     /// (CLI agents report their own role, like the original).
     pub async fn execute(&self, env: &CouncilEnv, prompt: &str, project_dir: &Path, write_mode: bool, lang: Lang, role_hint: &str, cancel: &CancellationToken) -> AgentResponse {
         match self {
-            Member::Cli(a) => a.execute(prompt, project_dir, env.timeout, write_mode, lang, cancel).await,
+            Member::Cli(a) => {
+                if !env.cli_enabled {
+                    return AgentResponse {
+                        agent_id: a.meta.id.to_string(),
+                        name: a.meta.name.to_string(),
+                        role: a.meta.role.to_string(),
+                        success: false,
+                        content: String::new(),
+                        execution_time_secs: 0.0,
+                        error: Some(t(lang, format!("{} is not available here. Pick a Polymind model for this role.", a.meta.name), format!("{} burada kullanılamıyor. Bu rol için bir Polymind modeli seçin.", a.meta.name))),
+                        is_limited: false,
+                        cancelled: false,
+                        denied: false,
+                    };
+                }
+                a.execute(prompt, project_dir, env.timeout, write_mode, lang, cancel).await
+            }
             Member::Model(m) => {
                 let start = Instant::now();
                 let mk = |success: bool, content: String, error: Option<String>, is_limited: bool| AgentResponse {
@@ -166,6 +211,13 @@ impl Member {
                     execution_time_secs: start.elapsed().as_secs_f64(),
                     error,
                     is_limited,
+                    cancelled: false,
+                    denied: false,
+                };
+                let cancelled_resp = || {
+                    let mut r = mk(false, String::new(), Some(t(lang, "Cancelled.", "İptal edildi.")), false);
+                    r.cancelled = true;
+                    r
                 };
                 let Some(runner) = env.runner.clone() else {
                     return mk(false, String::new(), Some(t(lang, "No model runner is configured for Polymind model members.", "Polymind model üyeleri için model çalıştırıcı yapılandırılmamış.")), false);
@@ -173,7 +225,7 @@ impl Member {
                 let child = cancel.child_token();
                 let fut = runner.run(&m.target, prompt, project_dir, write_mode, child.clone());
                 tokio::select! {
-                    _ = cancel.cancelled() => { child.cancel(); mk(false, String::new(), Some(t(lang, "Cancelled.", "İptal edildi.")), false) }
+                    _ = cancel.cancelled() => { child.cancel(); cancelled_resp() }
                     r = tokio::time::timeout(env.timeout, fut) => match r {
                         Err(_) => { child.cancel(); mk(false, String::new(), Some(t(lang, format!("Timed out ({}s). The agent did not respond.", env.timeout.as_secs()), format!("Zaman aşımı ({}s). Ajan yanıt vermedi.", env.timeout.as_secs()))), false) }
                         Ok(Ok(text)) => {
@@ -184,7 +236,14 @@ impl Member {
                                 mk(true, text, None, false)
                             }
                         }
-                        Ok(Err(e)) => { let lim = looks_limited(&e); mk(false, String::new(), Some(e), lim) }
+                        Ok(Err(e)) => {
+                            if cancel.is_cancelled() || e.trim().eq_ignore_ascii_case("cancelled") {
+                                return cancelled_resp();
+                            }
+                            let lim = looks_limited(&e);
+                            let msg = if lim { shorten(&e, project_dir, 200) } else { model_error(&e, &m.name, project_dir, lang) };
+                            mk(false, String::new(), Some(msg), lim)
+                        }
                     },
                 }
             }
@@ -219,7 +278,7 @@ impl Roster {
                 }
                 Some(Member::Model(ModelMember {
                     id: id.to_string(),
-                    name: m.clone(),
+                    name: self.env.member_names.get(id).cloned().unwrap_or_else(|| m.clone()),
                     target: RouteTarget::Model { model: ModelRef::new(provider, model), fallbacks: vec![] },
                 }))
             }
@@ -227,6 +286,23 @@ impl Roster {
                 let target = self.env.aliases.get(&h)?.clone();
                 Some(Member::Model(ModelMember { id: id.to_string(), name: format!("@{h}"), target }))
             }
+        }
+    }
+
+    /// Can this member run at all (CLI installed and enabled / model or alias known)?
+    pub fn is_usable(&self, id: &str) -> bool {
+        match MemberRef::parse(id) {
+            MemberRef::Cli(cid) => self.env.cli_enabled && discover_bin(&cid, &self.env.bin_overrides).is_some_and(|l| l.found),
+            _ => self.resolve(id).is_some(),
+        }
+    }
+
+    /// `resolve` that also refuses members that cannot run (CLI not installed or disabled).
+    pub fn resolve_usable(&self, id: &str) -> Option<Member> {
+        if self.is_usable(id) {
+            self.resolve(id)
+        } else {
+            None
         }
     }
 
@@ -247,6 +323,16 @@ mod tests {
         assert_eq!(MemberRef::parse("claude"), MemberRef::Cli("claude".into()));
         assert_eq!(MemberRef::parse("model:openai/gpt-x"), MemberRef::Model("openai/gpt-x".into()));
         assert_eq!(MemberRef::parse("alias:@fast"), MemberRef::Alias("fast".into()));
+    }
+
+    #[test]
+    fn member_display_names_come_from_the_environment() {
+        let mut env = CouncilEnv::default();
+        env.member_names.insert("model:groq/openai/gpt-oss-120b".into(), "Groq · gpt-oss 120B".into());
+        let r = Roster::new(Arc::new(env));
+        let m = r.resolve("model:groq/openai/gpt-oss-120b").unwrap();
+        assert_eq!((m.name().as_str(), m.id().as_str()), ("Groq · gpt-oss 120B", "model:groq/openai/gpt-oss-120b"));
+        assert_eq!(r.resolve("model:other/x").unwrap().name(), "other/x");
     }
 
     #[test]

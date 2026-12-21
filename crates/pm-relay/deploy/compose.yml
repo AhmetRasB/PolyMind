@@ -1,0 +1,52 @@
+# Compose project `polymind-relay` (docs/REMOTE_ACCESS.md, decision T2 and section 8).
+# The static PWA service lives in its own deploy unit (piece E) and is not part of this file.
+# There is deliberately NO mail service: sign-in mail goes out by authenticated SMTP submission
+# to the existing agotasoft.com mail hosting.
+#
+#   GIT_SHA=<sha> REGISTRY=<registry> docker compose --env-file ../.env -f compose.yml up -d
+name: polymind-relay
+
+services:
+  relay:
+    image: ${REGISTRY:-registry.invalid}/polymind-relay:${GIT_SHA:?set GIT_SHA to the image tag}
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 1.0
+    mem_limit: 512m
+    pids_limit: 256
+    ports: ["127.0.0.1:8100:8080"]          # Cloudflare Tunnel points at http://127.0.0.1:8100
+    volumes: ["relay-data:/data"]            # SQLite (WAL) lives here
+    environment:
+      PM_RELAY_LISTEN: "0.0.0.0:8080"
+      PM_RELAY_DB_PATH: /data/relay.db
+      PM_RELAY_PUBLIC_URL: ${PM_RELAY_PUBLIC_URL:-https://polymind-relay.agotasoft.com}
+      PM_RELAY_ALLOWED_ORIGINS: ${PM_RELAY_ALLOWED_ORIGINS:-https://polymind-app.agotasoft.com}
+      PM_RELAY_TERMS_VERSION: ${PM_RELAY_TERMS_VERSION:-2026-12-1-taslak}
+      PM_RELAY_GITHUB_CLIENT_ID: ${PM_RELAY_GITHUB_CLIENT_ID:-}      # public client id, not a secret
+      PM_RELAY_SMTP_HOST: ${PM_RELAY_SMTP_HOST:-mail.agotasoft.com}
+      PM_RELAY_SMTP_PORT: ${PM_RELAY_SMTP_PORT:-465}                  # 465 implicit TLS, 587 STARTTLS
+      PM_RELAY_SMTP_USER: ${PM_RELAY_SMTP_USER:-info@agotasoft.com}
+      PM_RELAY_SMTP_FROM: ${PM_RELAY_SMTP_FROM:-info@agotasoft.com}
+      PM_RELAY_MAIL_BUDGET_PER_HOUR: ${PM_RELAY_MAIL_BUDGET_PER_HOUR:-60}
+      PM_RELAY_SMTP_PASSWORD_FILE: /run/secrets/smtp_password         # a path, never the value
+    secrets: [smtp_password]
+    healthcheck:
+      test: ["CMD", "/relay", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+volumes:
+  relay-data: {}
+
+secrets:
+  smtp_password:
+    file: ${SMTP_PASSWORD_SECRET_FILE:-/srv/polymind-relay/secrets/smtp_password}   # 0400, outside the repository

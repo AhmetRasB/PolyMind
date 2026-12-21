@@ -166,7 +166,7 @@ impl Tool for Recall {
         let pid = project_key(&self.scope, ctx);
         let res = match str_arg(&input, "query") {
             Some(q) => self.store.search_memories(Some(&pid), q, 50).await,
-            None => self.store.list_memories(Some(&pid), true).await,
+            None => self.store.list_active_memories(Some(&pid), true).await,
         };
         let mems = match res {
             Ok(m) => m,

@@ -399,3 +399,41 @@ async fn tools_roundtrip() {
     let out = get("forget").call(serde_json::json!({"query":"nothing like this"}), &c).await;
     assert!(out.is_error);
 }
+
+#[tokio::test]
+async fn disabled_memories_and_switched_off_scopes_are_kept_but_not_used() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    let a = s.remember(None, "Likes green tea", &[]).await.unwrap();
+    let b = s.remember(Some("p1"), "Project uses pnpm", &[]).await.unwrap();
+    s.remember(Some("p1"), "Project deploys on fly", &[]).await.unwrap();
+
+    // one memory off: still listed for management, gone from retrieval
+    s.set_memory_disabled(&b.id[..8], true).await.unwrap();
+    assert_eq!(s.disabled_memory_ids().await.unwrap(), vec![b.id.clone()]);
+    assert_eq!(s.list_memories(Some("p1"), true).await.unwrap().len(), 3);
+    assert_eq!(s.list_active_memories(Some("p1"), true).await.unwrap().len(), 2);
+    assert!(s.search_memories(Some("p1"), "pnpm", 5).await.unwrap().is_empty());
+    assert_eq!(s.search_all_memories("pnpm", 5).await.unwrap().len(), 1);
+    assert!(!s.memory_context(Some("p1"), "pnpm", 500).await.contains("pnpm"));
+    s.set_memory_disabled(&b.id, false).await.unwrap();
+    assert!(s.memory_context(Some("p1"), "pnpm", 500).await.contains("pnpm"));
+
+    // a whole project off / personal off
+    s.set_scope_enabled("p1", false).await.unwrap();
+    assert_eq!(s.scopes_off().await.unwrap(), vec!["p1".to_string()]);
+    let ctx = s.memory_context(Some("p1"), "pnpm tea", 500).await;
+    assert!(ctx.contains("tea") && !ctx.contains("pnpm") && !ctx.contains("fly"), "{ctx}");
+    assert_eq!(s.list_memories(Some("p1"), false).await.unwrap().len(), 2, "management list still has them");
+    s.set_scope_enabled("", false).await.unwrap();
+    assert_eq!(s.memory_context(Some("p1"), "tea", 500).await, "");
+    s.set_scope_enabled("", true).await.unwrap();
+    s.set_scope_enabled("p1", true).await.unwrap();
+    assert!(s.scopes_off().await.unwrap().is_empty());
+    assert_eq!(s.list_all_memories().await.unwrap().len(), 3);
+
+    // forgetting drops the flag; unknown ids are an error
+    s.set_memory_disabled(&a.id, true).await.unwrap();
+    assert!(s.forget(&a.id).await.unwrap());
+    assert!(s.disabled_memory_ids().await.unwrap().is_empty());
+    assert!(s.set_memory_disabled("deadbeef", true).await.is_err());
+}

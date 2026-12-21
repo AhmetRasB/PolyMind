@@ -27,6 +27,8 @@ CREATE TABLE IF NOT EXISTS memories(
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS memories_project ON memories(project_id);
+CREATE TABLE IF NOT EXISTS memory_disabled(id TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS memory_scopes_off(scope TEXT PRIMARY KEY);
 CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
 
 CREATE TABLE IF NOT EXISTS collections(
@@ -229,6 +231,7 @@ impl KnowledgeStore {
                 tx.query_row("SELECT rowid FROM memories WHERE id=?1", params![full], |r| r.get(0)).map_err(dberr)?;
             tx.execute("DELETE FROM memories_fts WHERE rowid=?1", params![rowid]).map_err(dberr)?;
             tx.execute("DELETE FROM memories WHERE id=?1", params![full]).map_err(dberr)?;
+            tx.execute("DELETE FROM memory_disabled WHERE id=?1", params![full]).map_err(dberr)?;
             tx.commit().map_err(dberr)?;
             Ok(true)
         })
@@ -256,14 +259,103 @@ impl KnowledgeStore {
     /// `Some(p)` => project `p` plus (if `include_global`) personal ones.
     pub async fn list_memories(&self, project_id: Option<&str>, include_global: bool) -> PmResult<Vec<Memory>> {
         let pid = project_id.map(|s| s.to_string());
-        self.with_db(move |c| list_memories_inner(c, pid.as_deref(), include_global)).await
+        self.with_db(move |c| list_memories_inner(c, pid.as_deref(), include_global, false)).await
+    }
+
+    /// Like [`list_memories`](Self::list_memories) but only what the model may see: memories the user did not
+    /// disable, in scopes the user did not switch off.
+    pub async fn list_active_memories(&self, project_id: Option<&str>, include_global: bool) -> PmResult<Vec<Memory>> {
+        let pid = project_id.map(|s| s.to_string());
+        self.with_db(move |c| list_memories_inner(c, pid.as_deref(), include_global, true)).await
+    }
+
+    /// Every memory of every scope (personal and all projects), newest first. For management screens.
+    pub async fn list_all_memories(&self) -> PmResult<Vec<Memory>> {
+        self.with_db(|c| {
+            let mut st = c
+                .prepare("SELECT id,project_id,content,tags,created_at,updated_at FROM memories ORDER BY updated_at DESC")
+                .map_err(dberr)?;
+            let rows = st.query_map([], row_memory).map_err(dberr)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
+        })
+        .await
+    }
+
+    /// BM25 search over every memory (all scopes, disabled ones included). For management screens.
+    pub async fn search_all_memories(&self, query: &str, limit: usize) -> PmResult<Vec<Memory>> {
+        let q = query.to_string();
+        self.with_db(move |c| {
+            let Some(fq) = fts_query(&q) else { return Ok(Vec::new()) };
+            let mut st = c
+                .prepare(
+                    "SELECT m.id,m.project_id,m.content,m.tags,m.created_at,m.updated_at
+                     FROM memories_fts f JOIN memories m ON m.rowid=f.rowid
+                     WHERE memories_fts MATCH ?1 ORDER BY bm25(memories_fts) LIMIT ?2",
+                )
+                .map_err(dberr)?;
+            let rows = st.query_map(params![fq, limit.clamp(1, 200) as i64], row_memory).map_err(dberr)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
+        })
+        .await
+    }
+
+    /// Ids of the memories the user switched off one by one.
+    pub async fn disabled_memory_ids(&self) -> PmResult<Vec<String>> {
+        self.with_db(|c| {
+            let mut st = c.prepare("SELECT id FROM memory_disabled").map_err(dberr)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(dberr)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
+        })
+        .await
+    }
+
+    /// Switch one memory off (kept, but never given to the model) or on again.
+    pub async fn set_memory_disabled(&self, id: &str, disabled: bool) -> PmResult<Memory> {
+        let id = id.to_string();
+        self.with_db(move |c| {
+            let tx = c.transaction().map_err(dberr)?;
+            let full = resolve_memory_id(&tx, &id)?;
+            if disabled {
+                tx.execute("INSERT OR IGNORE INTO memory_disabled(id) VALUES(?1)", params![full]).map_err(dberr)?;
+            } else {
+                tx.execute("DELETE FROM memory_disabled WHERE id=?1", params![full]).map_err(dberr)?;
+            }
+            let m = get_memory(&tx, &full)?.ok_or_else(|| PmError::other("memory vanished"))?;
+            tx.commit().map_err(dberr)?;
+            Ok(m)
+        })
+        .await
+    }
+
+    /// Scopes switched off as a whole: a project id, or the empty string for personal memories.
+    pub async fn scopes_off(&self) -> PmResult<Vec<String>> {
+        self.with_db(|c| {
+            let mut st = c.prepare("SELECT scope FROM memory_scopes_off").map_err(dberr)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0)).map_err(dberr)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
+        })
+        .await
+    }
+
+    /// Switch a whole scope (`""` = personal, otherwise a project id) off or on.
+    pub async fn set_scope_enabled(&self, scope: &str, enabled: bool) -> PmResult<()> {
+        let scope = scope.to_string();
+        self.with_db(move |c| {
+            if enabled {
+                c.execute("DELETE FROM memory_scopes_off WHERE scope=?1", params![scope]).map_err(dberr)?;
+            } else {
+                c.execute("INSERT OR IGNORE INTO memory_scopes_off(scope) VALUES(?1)", params![scope]).map_err(dberr)?;
+            }
+            Ok(())
+        })
+        .await
     }
 
     /// BM25 search over personal + project memories.
     pub async fn search_memories(&self, project_id: Option<&str>, query: &str, limit: usize) -> PmResult<Vec<Memory>> {
         let pid = project_id.map(|s| s.to_string());
         let q = query.to_string();
-        self.with_db(move |c| search_memories_inner(c, pid.as_deref(), &q, limit.clamp(1, 100))).await
+        self.with_db(move |c| search_memories_inner(c, pid.as_deref(), &q, limit.clamp(1, 100), true)).await
     }
 
     /// Text block for the system prompt: memories relevant to `query` first, then the most
@@ -274,8 +366,8 @@ impl KnowledgeStore {
         let q = query.to_string();
         let r = self
             .with_db(move |c| {
-                let all = list_memories_inner(c, pid.as_deref(), true)?;
-                let hits = search_memories_inner(c, pid.as_deref(), &q, 50)?;
+                let all = list_memories_inner(c, pid.as_deref(), true, true)?;
+                let hits = search_memories_inner(c, pid.as_deref(), &q, 50, true)?;
                 Ok((all, hits))
             })
             .await;
@@ -1060,13 +1152,20 @@ fn resolve_memory_id(c: &Connection, id: &str) -> PmResult<String> {
     }
 }
 
-fn list_memories_inner(c: &Connection, pid: Option<&str>, include_global: bool) -> PmResult<Vec<Memory>> {
-    let sql = match (pid, include_global) {
-        (None, _) => "SELECT id,project_id,content,tags,created_at,updated_at FROM memories WHERE project_id IS NULL ORDER BY updated_at DESC",
-        (Some(_), true) => "SELECT id,project_id,content,tags,created_at,updated_at FROM memories WHERE project_id IS NULL OR project_id=?1 ORDER BY updated_at DESC",
-        (Some(_), false) => "SELECT id,project_id,content,tags,created_at,updated_at FROM memories WHERE project_id=?1 ORDER BY updated_at DESC",
+/// SQL condition (on alias `m`) that keeps only memories the model may see.
+const ACTIVE: &str = "m.id NOT IN (SELECT id FROM memory_disabled) AND COALESCE(m.project_id,'') NOT IN (SELECT scope FROM memory_scopes_off)";
+
+fn list_memories_inner(c: &Connection, pid: Option<&str>, include_global: bool, active_only: bool) -> PmResult<Vec<Memory>> {
+    let scope = match (pid, include_global) {
+        (None, _) => "m.project_id IS NULL",
+        (Some(_), true) => "(m.project_id IS NULL OR m.project_id=?1)",
+        (Some(_), false) => "m.project_id=?1",
     };
-    let mut st = c.prepare(sql).map_err(dberr)?;
+    let active = if active_only { format!(" AND {ACTIVE}") } else { String::new() };
+    let sql = format!(
+        "SELECT m.id,m.project_id,m.content,m.tags,m.created_at,m.updated_at FROM memories m WHERE {scope}{active} ORDER BY m.updated_at DESC"
+    );
+    let mut st = c.prepare(&sql).map_err(dberr)?;
     let rows = match pid {
         None => st.query_map([], row_memory),
         Some(p) => st.query_map(params![p], row_memory),
@@ -1075,16 +1174,16 @@ fn list_memories_inner(c: &Connection, pid: Option<&str>, include_global: bool) 
     rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
 }
 
-fn search_memories_inner(c: &Connection, pid: Option<&str>, q: &str, limit: usize) -> PmResult<Vec<Memory>> {
+fn search_memories_inner(c: &Connection, pid: Option<&str>, q: &str, limit: usize, active_only: bool) -> PmResult<Vec<Memory>> {
     let Some(fq) = fts_query(q) else { return Ok(Vec::new()) };
-    let mut st = c
-        .prepare(
-            "SELECT m.id,m.project_id,m.content,m.tags,m.created_at,m.updated_at
-             FROM memories_fts f JOIN memories m ON m.rowid=f.rowid
-             WHERE memories_fts MATCH ?1 AND (m.project_id IS NULL OR m.project_id IS ?2)
-             ORDER BY bm25(memories_fts) LIMIT ?3",
-        )
-        .map_err(dberr)?;
+    let active = if active_only { format!(" AND {ACTIVE}") } else { String::new() };
+    let sql = format!(
+        "SELECT m.id,m.project_id,m.content,m.tags,m.created_at,m.updated_at
+         FROM memories_fts f JOIN memories m ON m.rowid=f.rowid
+         WHERE memories_fts MATCH ?1 AND (m.project_id IS NULL OR m.project_id IS ?2){active}
+         ORDER BY bm25(memories_fts) LIMIT ?3"
+    );
+    let mut st = c.prepare(&sql).map_err(dberr)?;
     let rows = st.query_map(params![fq, pid, limit as i64], row_memory).map_err(dberr)?;
     rows.collect::<Result<Vec<_>, _>>().map_err(dberr)
 }

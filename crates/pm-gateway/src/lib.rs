@@ -24,7 +24,9 @@ use pm_types::*;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 
+pub use channels::{ChannelTest, PairingInfo};
 pub use routing::{parse_single as parse_model_id, target_from as route_target_from};
+pub use sched::{compute_next, in_active_hours, next_cron_in, parse_active_hours, validate_schedule};
 
 /// Runs one agent turn headlessly (implemented by the desktop app on top of the engine).
 #[async_trait]
@@ -79,6 +81,8 @@ pub struct Gateway {
     pub(crate) sched_notify: Notify,
     sched: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
     pub(crate) running_auto: Mutex<HashSet<String>>,
+    /// When each currently running automation started (unix ms).
+    pub(crate) auto_started: Mutex<std::collections::HashMap<String, i64>>,
 }
 
 const CFG_KEY: &str = "gateway/config";
@@ -116,6 +120,7 @@ impl Gateway {
             sched_notify: Notify::new(),
             sched: Mutex::new(None),
             running_auto: Mutex::new(HashSet::new()),
+            auto_started: Mutex::new(Default::default()),
         })
     }
 
@@ -221,6 +226,16 @@ impl Gateway {
 
     pub async fn config(&self) -> GatewayConfig {
         self.cfg.read().await.clone()
+    }
+
+    /// Replace the API keys of the local API and save them (keychain), without restarting the server: the
+    /// request guard reads the keys on every call, so open connections keep working. POLYMIND: access
+    pub async fn set_api_keys(&self, keys: Vec<String>) -> PmResult<()> {
+        let mut cfg = self.cfg.read().await.clone();
+        cfg.api_keys = keys;
+        self.persist_cfg(&cfg).await?;
+        *self.cfg.write().await = cfg;
+        Ok(())
     }
 
     // ------------------------------------------------------ channels ----

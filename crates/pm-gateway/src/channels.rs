@@ -2,7 +2,7 @@
 //! Slack (Socket Mode) and generic webhook, with OpenClaw-style pairing.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,13 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 use crate::common::split_message;
 use crate::routing::parse_single;
 use crate::Gateway;
+
+mod admin;
+pub use admin::{ChannelTest, PairingInfo};
+
+fn chrono_now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
 
 const CH_PREFIX: &str = "gateway/channels/";
 
@@ -49,6 +56,8 @@ pub(crate) struct ChanCtx {
     connected: AtomicBool,
     error: Mutex<Option<String>>,
     handled: AtomicU64,
+    /// Unix ms of the last answered message (0 = none).
+    last_at: AtomicI64,
     pending: Mutex<Vec<(String, String)>>,
     /// When each pending pairing (by sender id) was created: requests expire after `PAIRING_TTL`.
     pending_since: Mutex<HashMap<String, Instant>>,
@@ -109,6 +118,7 @@ impl ChanCtx {
             connected: AtomicBool::new(false),
             error: Mutex::new(None),
             handled: AtomicU64::new(handled),
+            last_at: AtomicI64::new(0),
             pending_since: Mutex::new(pending.iter().map(|(s, _)| (s.clone(), Instant::now())).collect()),
             pairing_attempts: Mutex::new(VecDeque::new()),
             pending: Mutex::new(pending),
@@ -182,6 +192,7 @@ impl ChanCtx {
             connected,
             error: self.error.lock().unwrap().clone(),
             messages_handled: self.handled.load(Ordering::Relaxed),
+            last_activity_at: Some(self.last_at.load(Ordering::Relaxed)).filter(|t| *t > 0),
             pending_pairings: self.pending.lock().unwrap().clone(),
         }
     }
@@ -296,6 +307,7 @@ impl ChanCtx {
         let (sid, reply) = self.gw.runner.run(text, target, cfg.agent_profile_id.as_deref(), None, sid).await?;
         self.gw.store.kv_set(&self.session_key(chat), &json!(sid)).await?;
         self.handled.fetch_add(1, Ordering::Relaxed);
+        self.last_at.store(chrono_now_ms(), Ordering::Relaxed);
         Ok((sid, reply))
     }
 
@@ -939,6 +951,9 @@ impl Gateway {
             None => (vec![], 0),
         };
         let ctx = ChanCtx::new(self.clone(), cfg, pending, handled);
+        if let Some(o) = &old {
+            ctx.last_at.store(o.last_at.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
         ctx.start();
         let mut status = ctx.status();
         if let Some(g) = generated {

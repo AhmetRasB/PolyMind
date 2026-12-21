@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 use crate::Gateway;
 
 const AUTO_PREFIX: &str = "gateway/automations/";
+const RUN_PREFIX: &str = "gateway/automation_runs/";
+const MAX_RUNS_PER_AUTOMATION: usize = 100;
 const HEARTBEAT_ID: &str = "heartbeat";
 const HEARTBEAT_PROMPT: &str = "Proactive check ({{now}}). Look at the current workspace, open todos and recent activity. \
 If something needs the user's attention (a failing build, an overdue todo, an unanswered question), reply with a short, \
@@ -108,6 +110,15 @@ fn truncate(s: &str, n: usize) -> String {
         let t: String = s.chars().take(n).collect();
         format!("{t}…")
     }
+}
+
+/// What one execution produced (the run record is built from it).
+struct RunOutcome {
+    outcome: Result<(String, String), String>,
+    model: Option<String>,
+    tokens: u64,
+    delivered: bool,
+    delivery_error: Option<String>,
 }
 
 // ------------------------------------------------------ Gateway impl ----
@@ -214,6 +225,9 @@ impl Gateway {
         self.automations.lock().unwrap().remove(id);
         self.store.kv_delete(&format!("{AUTO_PREFIX}{id}")).await?;
         let _ = self.secrets.delete(&hook_secret_scope(id), HOOK_SECRET_LABEL).await;
+        for (k, _) in self.store.kv_list(&format!("{RUN_PREFIX}{id}/")).await.unwrap_or_default() {
+            let _ = self.store.kv_delete(&k).await;
+        }
         self.sched_notify.notify_one();
         self.events.emit(AgentEvent::Status { topic: "automation_deleted".into(), payload: json!({"id": id}) });
         Ok(())
@@ -289,25 +303,151 @@ impl Gateway {
 
     /// Execute an automation now. `manual` = triggered by the user / a webhook (ignores nothing else).
     pub(crate) async fn run_automation(self: &Arc<Self>, a: Automation, payload: Option<Value>, manual: bool) -> PmResult<String> {
-        let _ = manual;
         {
             let mut r = self.running_auto.lock().unwrap();
             if !r.insert(a.id.clone()) {
                 return Err(PmError::Invalid("automation is already running".into()));
             }
         }
+        let started = now_ms();
+        self.auto_started.lock().unwrap().insert(a.id.clone(), started);
+        self.events.emit(AgentEvent::Status { topic: "automation".into(), payload: serde_json::to_value(&a).unwrap_or(Value::Null) });
+        let trigger = if !manual {
+            "schedule"
+        } else if payload.is_some() {
+            "webhook"
+        } else {
+            "manual"
+        };
         let res = self.run_inner(&a, payload).await;
+        let finished = now_ms();
         self.running_auto.lock().unwrap().remove(&a.id);
-        res
+        self.auto_started.lock().unwrap().remove(&a.id);
+        // Run history (status, duration, tokens, error): one row per execution.
+        let (status, error, summary, sid) = match &res.outcome {
+            Ok((sid, text)) => ("ok", None, Some(truncate(text.trim(), 2000)).filter(|t| !t.is_empty()), Some(sid.clone())),
+            Err(e) => ("error", Some(truncate(e, 1000)), None, None),
+        };
+        let run = AutomationRun {
+            id: new_id(),
+            automation_id: a.id.clone(),
+            automation_name: a.name.clone(),
+            started_at: started,
+            finished_at: finished,
+            duration_ms: (finished - started).max(0) as u64,
+            status: status.into(),
+            trigger: trigger.into(),
+            error,
+            summary,
+            session_id: sid.filter(|s| !s.is_empty()),
+            model: res.model,
+            tokens: res.tokens,
+            delivered: res.delivered,
+            delivery_error: res.delivery_error,
+        };
+        let _ = self.record_run(&run).await;
+        // The automation (next/last run, running flag) changed: let listeners refresh.
+        let cur = self.automations.lock().unwrap().get(&a.id).cloned();
+        if let Some(cur) = cur {
+            self.emit_automation(&cur);
+        }
+        match res.outcome {
+            Ok((sid, _)) => Ok(sid),
+            Err(e) => Err(PmError::Other(e)),
+        }
     }
 
-    async fn run_inner(self: &Arc<Self>, a: &Automation, payload: Option<Value>) -> PmResult<String> {
+    async fn record_run(&self, run: &AutomationRun) -> PmResult<()> {
+        let prefix = format!("{RUN_PREFIX}{}/", run.automation_id);
+        self.store.kv_set(&format!("{prefix}{:020}-{}", run.finished_at.max(0), run.id), &serde_json::to_value(run)?).await?;
+        let mut rows = self.store.kv_list(&prefix).await?;
+        if rows.len() > MAX_RUNS_PER_AUTOMATION {
+            rows.sort_by(|a, b| a.0.cmp(&b.0));
+            let extra = rows.len() - MAX_RUNS_PER_AUTOMATION;
+            for (k, _) in rows.into_iter().take(extra) {
+                let _ = self.store.kv_delete(&k).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// Run history, newest first. `None` = every automation.
+    pub async fn list_automation_runs(&self, automation_id: Option<&str>) -> Vec<AutomationRun> {
+        let prefix = match automation_id {
+            Some(id) => format!("{RUN_PREFIX}{id}/"),
+            None => RUN_PREFIX.to_string(),
+        };
+        let mut v: Vec<AutomationRun> = self
+            .store
+            .kv_list(&prefix)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|(_, v)| serde_json::from_value(v).ok())
+            .collect();
+        v.sort_by(|a, b| b.finished_at.cmp(&a.finished_at).then_with(|| b.id.cmp(&a.id)));
+        v
+    }
+
+    /// One automation by id.
+    pub fn get_automation(&self, id: &str) -> Option<Automation> {
+        self.automations.lock().unwrap().get(id).cloned()
+    }
+
+    /// Automations running right now, with their start time (unix ms).
+    pub fn running_automations(&self) -> std::collections::HashMap<String, i64> {
+        self.auto_started.lock().unwrap().clone()
+    }
+
+    /// Start an automation in the background (the "Run now" button). Returns as soon as it started; progress and the
+    /// outcome show up as an automation event and in the run history.
+    pub fn start_automation_now(self: &Arc<Self>, id: &str) -> PmResult<()> {
+        let a = self.get_automation(id).ok_or_else(|| PmError::NotFound(format!("automation {id}")))?;
+        if self.running_auto.lock().unwrap().contains(id) {
+            return Err(PmError::Invalid("automation is already running".into()));
+        }
+        let gw = self.clone();
+        tokio::spawn(async move {
+            let name = a.name.clone();
+            if let Err(e) = gw.run_automation(a, None, true).await {
+                tracing::warn!("automation '{name}' failed: {e}");
+            }
+        });
+        Ok(())
+    }
+
+    /// Next `n` run times (unix ms) of a schedule, starting after `after_ms`.
+    pub fn preview_schedule(s: &Schedule, after_ms: i64, n: usize) -> Vec<i64> {
+        let mut out = vec![];
+        let mut at = after_ms;
+        for _ in 0..n {
+            match compute_next(s, at, None) {
+                Some(t) if t > at => {
+                    out.push(t);
+                    at = t;
+                }
+                Some(t) if matches!(s, Schedule::At { .. }) => {
+                    out.push(t);
+                    break;
+                }
+                _ => break,
+            }
+        }
+        out
+    }
+
+    async fn run_inner(self: &Arc<Self>, a: &Automation, payload: Option<Value>) -> RunOutcome {
         let now_str = Local::now().format("%Y-%m-%d %H:%M %Z").to_string();
         let prompt = render_prompt(&a.prompt, &now_str, payload.as_ref());
         let cwd = a.cwd.as_ref().filter(|c| !c.trim().is_empty()).map(PathBuf::from);
         let sid_in = match &a.delivery {
             Delivery::Session { session_id } => session_id.clone(),
             _ => None,
+        };
+        // Tokens of this run = growth of the session's counter (a continued session already has some).
+        let before = match &sid_in {
+            Some(id) => self.store.get_session(id).await.ok().flatten().map(|m| m.total_tokens).unwrap_or(0),
+            None => 0,
         };
         let outcome = self.runner.run_with_policy(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone()).await;
         let finished = now_ms();
@@ -318,6 +458,17 @@ impl Gateway {
             }
             Err(e) => (String::new(), String::new(), format!("error: {e}"), Some(e.to_string())),
         };
+        let (mut model, mut tokens) = (None, 0u64);
+        if !sid.is_empty() {
+            if let Ok(Some(m)) = self.store.get_session(&sid).await {
+                tokens = m.total_tokens.saturating_sub(before);
+                model = Some(match &m.target {
+                    RouteTarget::Model { model, .. } => model.to_string(),
+                    RouteTarget::Auto { .. } => "auto".to_string(),
+                    RouteTarget::Preset { slug } => format!("@preset/{slug}"),
+                });
+            }
+        }
         // update stored automation
         let updated = {
             let mut map = self.automations.lock().unwrap();
@@ -342,19 +493,24 @@ impl Gateway {
         }
         if let Some(e) = err {
             self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' failed: {e}", a.name) });
-            return Err(PmError::Other(e));
+            return RunOutcome { outcome: Err(e), model, tokens, delivered: false, delivery_error: None };
         }
+        let (mut delivered, mut delivery_error) = (false, None);
         if !(a.allow_silent && text.trim() == "NO_REPLY") && !text.trim().is_empty() {
-            if let Err(e) = self.deliver(a, &text).await {
-                self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' delivery failed: {e}", a.name) });
+            match self.deliver(a, &text).await {
+                Ok(()) => delivered = !matches!(a.delivery, Delivery::None),
+                Err(e) => {
+                    delivery_error = Some(e.to_string());
+                    self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' delivery failed: {e}", a.name) });
+                }
             }
         }
-        Ok(sid)
+        RunOutcome { outcome: Ok((sid, text)), model, tokens, delivered, delivery_error }
     }
 
     async fn deliver(&self, a: &Automation, text: &str) -> PmResult<()> {
         match &a.delivery {
-            Delivery::Session { .. } => Ok(()),
+            Delivery::Session { .. } | Delivery::None => Ok(()),
             Delivery::Notification => {
                 self.events.emit(AgentEvent::Notice { level: NoticeLevel::Info, message: format!("{}: {}", a.name, truncate(text, 600)) });
                 Ok(())

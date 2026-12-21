@@ -519,3 +519,48 @@ async fn api_keys_live_in_the_secret_store_not_in_the_saved_config() {
     gw3.start(GatewayConfig { enabled: false, host: "127.0.0.1".into(), port: 0, api_keys: vec![], mcp_server: false }, None).await.unwrap();
     assert!(secrets3.get("gateway", "api-keys").await.is_none());
 }
+
+/// Channels screen helpers: pairing details, reject, masked secret hints and a real (local mock) connection test.
+#[tokio::test]
+async fn channel_admin_reject_hints_and_test() {
+    use axum::routing::post;
+    let app = axum::Router::new()
+        .route("/bot123:abcdWXYZ/getMe", post(|| async { axum::Json(json!({"ok": true, "result": {"username": "pm_bot"}})) }))
+        .route("/bot999:bad0/getMe", post(|| async { axum::Json(json!({"ok": false, "description": "Unauthorized"})) }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (gw, _, _, _) = mk(vec![]);
+    let mut cfg = tg_cfg();
+    cfg.id = "adm".into();
+    cfg.settings.insert("api_base".into(), base.clone());
+    gw.save_channel(cfg.clone(), Some("123:abcdWXYZ".into())).await.unwrap();
+    // hints expose only the last four characters
+    let (t, a) = gw.channel_secret_hints("adm").await;
+    assert_eq!(t.as_deref(), Some("WXYZ"));
+    assert_eq!(a, None);
+    // real call against the mock platform
+    let r = gw.test_channel("adm").await.unwrap();
+    assert!(r.ok, "{}", r.detail);
+    assert_eq!(r.identity.as_deref(), Some("@pm_bot"));
+    assert!(!r.detail.contains("abcd"));
+    // a rejected token reports the platform error, never the token
+    gw.save_channel(cfg.clone(), Some("999:bad0".into())).await.unwrap();
+    let r = gw.test_channel("adm").await.unwrap();
+    assert!(!r.ok);
+    assert!(r.detail.contains("Unauthorized") && !r.detail.contains("999:bad0"), "{}", r.detail);
+    // pairing: details carry creation + expiry, reject drops without allowing
+    let ctx = gw.channels.lock().unwrap().get("adm").cloned().unwrap();
+    let code = ctx.pairing_for("77").unwrap();
+    let d = gw.pairing_details("adm");
+    assert_eq!(d.len(), 1);
+    assert_eq!((d[0].sender.as_str(), d[0].code.as_str()), ("77", code.as_str()));
+    assert!(d[0].expires_at > d[0].created_at && d[0].expires_at - d[0].created_at <= 600_000 + 50);
+    assert!(gw.reject_pairing("adm", "nope").await.is_err());
+    gw.reject_pairing("adm", &code).await.unwrap();
+    let st = gw.list_channels().await;
+    assert!(st[0].pending_pairings.is_empty() && st[0].config.allow_from.is_empty());
+    assert!(gw.test_channel("missing").await.is_err());
+    gw.shutdown().await;
+}

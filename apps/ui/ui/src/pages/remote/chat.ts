@@ -60,6 +60,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     if (stick) el.scrollTop = el.scrollHeight;
   };
 
+  let sendNote = "";
   const caps = () => capabilities(app.state.hello?.scopes ?? []);
   const drawState = () => {
     const ready = app.state.gateway === "ready";
@@ -72,7 +73,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     input.disabled = !canSend;
     sendBtn.disabled = !canSend;
     stopBtn.style.display = model.activeRunId && c.canWrite ? "" : "none";
-    note.textContent = ready && !c.canWrite ? tr("chat.readOnly") : "";
+    note.textContent = ready && !c.canWrite ? tr("chat.readOnly") : sendNote;
     apprLink.textContent = pendingApprovals ? `✓ ${pendingApprovals}` : "✓";
     apprLink.classList.toggle("primary", pendingApprovals > 0);
   };
@@ -100,6 +101,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     const g = app.gateway;
     if (!text || !g || app.state.gateway !== "ready") return;
     const idem = crypto.randomUUID();
+    sendNote = "";
     input.value = "";
     model.addOptimistic(idem, text);
     drawMsgs();
@@ -108,6 +110,12 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     } catch (e) {
       model.markSendFailed(idem);
       if (e instanceof GatewayRequestError && e.code === "NOT_CONNECTED") input.value = text;
+      if (e instanceof GatewayRequestError && e.methodDenied) sendNote = tr("chat.err.denied");
+      else if (e instanceof GatewayRequestError && e.rateLimited) {
+        input.value = text;
+        sendNote = tr("chat.err.rate", { s: e.retryAfterSecs });
+      }
+      drawState();
       drawMsgs();
     }
   };

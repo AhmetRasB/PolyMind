@@ -17,6 +17,18 @@ export class GatewayRequestError extends Error {
   get needsDesktopConfirm(): boolean {
     return this.code === "REMOTE_NEEDS_DESKTOP_CONFIRM" || this.details.code === "REMOTE_NEEDS_DESKTOP_CONFIRM" || this.details.reason === "REMOTE_NEEDS_DESKTOP_CONFIRM";
   }
+  /** The method policy of the desktop refused the call (REMOTE_METHOD_DENIED): scope too low, never-remote or unclassified. */
+  get methodDenied(): boolean {
+    return this.code === "REMOTE_METHOD_DENIED" || this.details.code === "REMOTE_METHOD_DENIED";
+  }
+  /** The session sent more than 30 requests per second sustained (REMOTE_RATE_LIMITED); the session stays open. */
+  get rateLimited(): boolean {
+    return this.code === "REMOTE_RATE_LIMITED" || this.details.code === "REMOTE_RATE_LIMITED";
+  }
+  get retryAfterSecs(): number {
+    const ms = typeof this.details.retryAfterMs === "number" ? this.details.retryAfterMs : 1000;
+    return Math.max(1, Math.ceil(ms / 1000));
+  }
   get approvalGone(): boolean {
     return this.details.code === "APPROVAL_NOT_FOUND" || this.details.reason === "APPROVAL_NOT_FOUND" || this.code === "APPROVAL_NOT_FOUND";
   }
@@ -24,7 +36,7 @@ export class GatewayRequestError extends Error {
 
 export type GatewayStatus = "idle" | "connecting" | "handshaking" | "ready" | "backoff" | "fatal";
 
-export type HelloInfo = { scopes: string[]; mainSessionKey: string; defaultAgentId: string; serverVersion: string; raw: unknown };
+export type HelloInfo = { authMethod: string; scopes: string[]; mainSessionKey: string; defaultAgentId: string; serverVersion: string; raw: unknown };
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 
@@ -163,8 +175,9 @@ export class GatewaySession {
       auth: {},
     }).then(
       (payload) => {
-        const p = payload as { auth?: { scopes?: string[] }; snapshot?: { sessionDefaults?: { mainSessionKey?: string; defaultAgentId?: string } }; server?: { version?: string } };
+        const p = payload as { auth?: { method?: string; scopes?: string[] }; snapshot?: { sessionDefaults?: { mainSessionKey?: string; defaultAgentId?: string } }; server?: { version?: string } };
         this.hello = {
+          authMethod: p.auth?.method ?? "",
           scopes: p.auth?.scopes ?? [],
           mainSessionKey: p.snapshot?.sessionDefaults?.mainSessionKey ?? "agent:main:main",
           defaultAgentId: p.snapshot?.sessionDefaults?.defaultAgentId ?? "main",

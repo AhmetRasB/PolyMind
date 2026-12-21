@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { PairError, pairPhone, parsePairingLink, takeFragmentFromLocation, type PairProgress } from "./pairing.ts";
+import { PairError, pairPhone, parsePairingLink, parsePairingStatus, takeFragmentFromLocation, type PairProgress } from "./pairing.ts";
 import { RemoteSocket } from "./remote-socket.ts";
 import { b64u, toHex } from "./proto.ts";
 import type { RelayClient } from "./relay-client.ts";
@@ -49,6 +49,18 @@ describe("pairing link", () => {
     expect(takeFragmentFromLocation(loc, hist)).toBe("#secret.fragment");
     expect(calls).toEqual([[null, "", "/"]]);
     expect(takeFragmentFromLocation({ pathname: "/", hash: "#x" } as Location, hist)).toBeNull();
+  });
+});
+
+describe("parsePairingStatus (the desktop's sealed JSON, pm-remote)", () => {
+  const enc = (v: unknown) => new TextEncoder().encode(JSON.stringify(v));
+  it("reads approved, denied, cancelled and the waiting keep-alive", () => {
+    for (const status of ["approved", "denied", "cancelled", "waiting"] as const) expect(parsePairingStatus(enc({ polymind: "pairing", status, deviceId: "x" }))).toBe(status);
+  });
+  it("anything else is not a pairing status (gateway frame fallback: counts as approved)", () => {
+    expect(parsePairingStatus(enc({ type: "event", event: "connect.challenge" }))).toBeNull();
+    expect(parsePairingStatus(enc({ polymind: "pairing", status: "mystery" }))).toBeNull();
+    expect(parsePairingStatus(new Uint8Array([1, 2, 3]))).toBeNull();
   });
 });
 

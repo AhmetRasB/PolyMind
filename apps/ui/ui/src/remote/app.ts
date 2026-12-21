@@ -238,9 +238,11 @@ export class App extends EventTarget {
   }
 
   // ---- pairing
+  /** Leaves the pairing screen: stops a running pairing and drops a pending link, otherwise the route guard sends the user back to it. */
   cancelPairing(): void {
     this.pairAbort?.abort();
     this.pairAbort = null;
+    if (this.state.pendingLink) this.set({ pendingLink: null });
   }
 
   async pair(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {

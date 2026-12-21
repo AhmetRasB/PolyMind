@@ -79,6 +79,7 @@ const en: Record<string, string> = {
   "pair.err.BAD_CODE": "That is not a valid short code (10 characters).",
   "pair.err.KEY_MISMATCH": "The computer's key does not match. Pairing was stopped for your safety. Show a new QR code on the computer.",
   "pair.err.PAIR_DENIED": "The computer declined this phone.",
+  "pair.err.PAIR_CANCELLED": "The pairing was cancelled on the computer. Start again.",
   "pair.err.PAIR_TIMEOUT": "Nobody approved on the computer in time. Start again.",
   "pair.err.generic": "Pairing failed. Show a fresh QR code on the computer and try again.",
   "pair.kind.offline": "The pairing offer is not available any more or the computer is offline. Show a fresh QR code.",
@@ -116,6 +117,8 @@ const en: Record<string, string> = {
   "chat.stop": "Stop",
   "chat.empty": "No messages yet. Say something.",
   "chat.failed": "Not sent",
+  "chat.err.denied": "The computer does not allow this phone to send messages. Raise its permission on your computer.",
+  "chat.err.rate": "Too many messages. Try again in {s} s.",
   "chat.readOnly": "This phone can only read. Raise its permission on your computer to send messages.",
   "chat.notPaired": "This computer is not paired on this phone.",
 
@@ -138,6 +141,8 @@ const en: Record<string, string> = {
   "approvals.handledElsewhere": "Handled on another screen.",
   "approvals.failed": "Could not send your decision. Try again.",
   "approvals.noScope": "This phone is not allowed to answer approvals. Raise its permission on your computer.",
+  "approvals.err.denied": "The computer does not allow this phone to do that. Raise its permission on your computer.",
+  "approvals.err.rate": "Too many requests. Try again in {s} s.",
   "approvals.needsDesktop": "Needs confirmation on the desktop",
   "approvals.needsDesktopHelp": "Your computer is asking you to confirm this dangerous action. Open Polymind there and confirm. It is denied if it expires or you decline.",
 
@@ -286,6 +291,7 @@ const tr_: Record<string, string> = {
   "pair.err.BAD_CODE": "Bu geçerli bir kısa kod değil (10 karakter).",
   "pair.err.KEY_MISMATCH": "Bilgisayarın anahtarı uyuşmuyor. Güvenliğin için eşleştirme durduruldu. Bilgisayarda yeni bir QR kod göster.",
   "pair.err.PAIR_DENIED": "Bilgisayar bu telefonu reddetti.",
+  "pair.err.PAIR_CANCELLED": "Eşleştirme bilgisayarda iptal edildi. Yeniden başla.",
   "pair.err.PAIR_TIMEOUT": "Bilgisayarda zamanında kimse onaylamadı. Yeniden başla.",
   "pair.err.generic": "Eşleştirme başarısız oldu. Bilgisayarda yeni bir QR kod göster ve yeniden dene.",
   "pair.kind.offline": "Eşleştirme teklifi artık yok ya da bilgisayar çevrimdışı. Yeni bir QR kod göster.",
@@ -323,6 +329,8 @@ const tr_: Record<string, string> = {
   "chat.stop": "Durdur",
   "chat.empty": "Henüz mesaj yok. Bir şey yaz.",
   "chat.failed": "Gönderilemedi",
+  "chat.err.denied": "Bilgisayar bu telefonun mesaj göndermesine izin vermiyor. İzni bilgisayarında yükselt.",
+  "chat.err.rate": "Çok fazla mesaj. {s} sn sonra yeniden dene.",
   "chat.readOnly": "Bu telefon yalnızca okuyabilir. Mesaj göndermek için izni bilgisayarında yükselt.",
   "chat.notPaired": "Bu bilgisayar bu telefonda eşleşmemiş.",
 
@@ -345,6 +353,8 @@ const tr_: Record<string, string> = {
   "approvals.handledElsewhere": "Başka bir ekranda sonuçlandırıldı.",
   "approvals.failed": "Kararın gönderilemedi. Yeniden dene.",
   "approvals.noScope": "Bu telefonun onay verme izni yok. İzni bilgisayarında yükselt.",
+  "approvals.err.denied": "Bilgisayar bu telefonun bunu yapmasına izin vermiyor. İzni bilgisayarında yükselt.",
+  "approvals.err.rate": "Çok fazla istek. {s} sn sonra yeniden dene.",
   "approvals.needsDesktop": "Masaüstünde onay gerekiyor",
   "approvals.needsDesktopHelp": "Bilgisayarın bu tehlikeli işlemi onaylamanı istiyor. Orada Polymind'i aç ve onayla. Süresi dolarsa ya da reddedersen işlem iptal olur.",
 

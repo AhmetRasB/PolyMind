@@ -27,33 +27,43 @@ Build env: `REMOTE_RELAY_ORIGIN` (CSP connect-src, default `https://polymind-rel
 `REMOTE_CSP_EXTRA_CONNECT`. The relay URL and terms URL used at runtime come from `/config.json` (not baked in).
 If you use pnpm, run `git checkout apps/ui/pnpm-workspace.yaml` afterwards (pnpm rewrites it).
 
-## Local end-to-end stack
+## Local end-to-end stack (REAL desktop)
+
+`crates/pm-remote/examples/remote_dev_desktop.rs` is the dev desktop: the real `pm-relay` (as a library: fake GitHub and fake mailer,
+file database, tracing log in a temp dir), the real `UiServer` with a scripted provider and the real `RemoteLink` (in-memory secret
+store, never the macOS keychain), a recording TCP proxy in front of the relay, the static phone app and a loopback control API.
+Nothing reaches the real relay, GitHub or SMTP.
 
 ```sh
-export PATH=$HOME/.cargo/bin:$PATH; cargo build -p pm-relay        # target/debug/relay
-REMOTE_RELAY_ORIGIN=http://127.0.0.1:19262 REMOTE_OUT_DIR=/tmp/pm-remote-ui node_modules/.bin/vite build --config vite.remote.config.ts
-REMOTE_UI_DIR=/tmp/pm-remote-ui node remote-dev/dev-stack.ts --base 19262     # Node 24 (type stripping)
+export PATH=$HOME/.cargo/bin:$PATH
+REMOTE_RELAY_ORIGIN=http://127.0.0.1:19271 node_modules/.bin/vite build --config vite.remote.config.ts      # -> apps/ui/dist/remote-ui
+cargo run -p pm-remote --example remote_dev_desktop -- --base 19271                                          # prints the URLs, then READY
 ```
 
-`dev-stack.ts` starts, on 127.0.0.1 (base = 19262): the REAL relay binary (base), a fake GitHub (base+1), the static app server with
-SPA fallback, CSP and security headers (base+2), a fake SMTP server (base+3) and a control API (base+4). It signs a fake desktop in with
-the fake GitHub, enrols it, and runs `FakeDesktop` (the WASM module in Node: Noise responder for IK/XXpsk3/XX, stub gateway or a proxy
-to a real `ui_dev --demo` gateway with `--proxy ws://127.0.0.1:PORT/ --proxy-token TOKEN`).
+Ports (base B): relay URL seen by desktop and phone = recording proxy B, phone app B+2, control API B+4, real relay B+5.
+Open `http://127.0.0.1:B+2/`, sign in: GitHub (`POST /github/authorize?on=1`) or email (`GET /mail/last?to=owner@example.test`).
+Desktop side first: `POST /signin` (email, accepts terms) then `POST /enable`.
 
-* Open `http://127.0.0.1:19264/`, tick the terms box, "Continue with GitHub", then
-  `curl -XPOST localhost:19266/github/authorize?on=1` (what you would do on github.com). Email login: the code is at
-  `curl localhost:19266/mail/last?to=dev-user@example.test`.
-* Control API (all on base+4): `GET /state`, `POST /offer` (QR link) and `POST /offer?short=1` (short code), `POST /pair-mode?mode=manual|auto`,
-  `POST /pending/decide?allow=1|0`, `POST /approval[?dangerous=1]`, `POST /confirm?id=..&allow=1`, `POST /revoke-phones`,
-  `POST /forget-phones`, `POST /relay/restart`, `GET /audit`, `GET /relay-log`.
-* The relay has no dev mailer mode. The harness instead gives it a fake SMTP server over implicit TLS with a throw-away self-signed
-  certificate for `localhost`, trusted through `SSL_CERT_FILE` (works with the relay's rustls-native-certs on macOS, verified). If a
-  platform ignores `SSL_CERT_FILE` the email step cannot run; what would remove the need is a relay option such as
-  `PM_RELAY_DEV_MAILER=file` or `PM_RELAY_SMTP_TLS=insecure` (not added: crate is not ours).
-* `e2e/run.sh` builds, starts the stack, drives headless Chrome at 375x812 through `e2e/e2e.mjs`, and stops everything
-  (`CDP_DRIVER=/abs/cdp.mjs`, ports `E2E_BASE`, `E2E_CDP`). Steps: GitHub login with terms gating, QR-link pairing, streamed chat, normal
-  approval, dangerous approval (needs desktop confirm), relay restart reconnect, Turkish switch, email login, short-code pairing with
-  equal 6-digit comparison numbers, denied pairing, revoked device refused. It also asserts no CSP violation and no page error.
+Control API (`GET /` lists it): `GET /state`, `POST /signin|/signout|/enable?on=`, `POST /offer[?short=1]` (QR link, or short code with
+an empty `link`), `POST /pair/approve?scope=&dangerous=`, `/pair/deny`, `/pair/cancel`, `POST /approval?kind=normal|dangerous` (the
+desktop's own chat asks for a Write or a Dangerous tool; any phone message starting with `edit` or `danger` does the same),
+`POST /approval/resolve?id=&decision=`, `GET /confirmations`, `POST /confirm?id=&allow=1|0` (desktop confirmation of a dangerous
+approval), `POST /scope?scope=&dangerous=` (live, all phones), `POST /revoke-phones`, `POST /relay/stop|start|restart`, `GET /audit`,
+`GET /mail/last`, and count-only greps that never echo the needle: `GET /log/count`, `/wire/count`, `/relaydb/count?needle=`,
+`GET /wire/requests` (HTTP request lines seen on the wire), `POST /quit`.
+
+`e2e/run.sh` builds the example and the web client for the local origin, starts the stack, drives headless Chrome at 375x812 through
+`e2e/e2e.mjs`, stops everything and rebuilds the default web build (`CDP_DRIVER=/abs/cdp.mjs`, `E2E_BASE`, `E2E_CDP`, `E2E_SHOTS`).
+Steps: no traffic before sign-in, GitHub login with terms gating, QR-link pairing with desktop approval (candidate shown, scope
+`approve`, reused QR refused, fragment removed), chat streaming in pieces, normal approval (audit row, second answer stale), dangerous
+approval pending until the desktop confirms, dangerous approval declined, scope check (a phone lowered to `chat` is refused with
+`REMOTE_METHOD_DENIED`, a reload shows no approve rights, `read` cannot send), relay stopped and restarted (both sides reconnect),
+wire/log/db check (no chat text, provider key, pairing secret or token), Turkish switch, short-code pairing with equal 6-digit
+numbers (also across the 20 s `waiting` keep-alive), denied and cancelled pairing, email login, revoke closes the live session
+within 5 s and reconnect is refused. It also asserts no CSP violation and no page error.
+
+The old Node harness (`dev-stack.ts`, `fake-desktop.ts`, `memory-relay.ts`) is kept for the unit tests and for UI work without Rust;
+it is no longer the acceptance check.
 
 ## Design notes and decisions
 
@@ -74,9 +84,11 @@ to a real `ui_dev --demo` gateway with `--proxy ws://127.0.0.1:PORT/ --proxy-tok
   client side rate limiter 15 frames/s burst 40 (relay allows 20/s burst 100). Reassembly cap 8 MiB (close 1009).
 * **Pairing**: the `#fragment` is read once from `/p#...`, removed with `history.replaceState`, held in memory, never sent anywhere or
   logged. The phone pins the desktop key from the QR (XXpsk3) and checks it equals the relay's record; short-code pairing (XX) shows the
-  6-digit comparison number. ASSUMPTION (contract section 3 was a placeholder when this was built): pairing is complete when the
-  desktop sends its first DATA frame or CLOSE NORMAL after approving; the phone then closes the pairing session and opens a fresh IK
-  session. If pieces C/D choose another completion signal, only `pairing.ts` changes.
+  6-digit comparison number. The desktop (pm-remote) reports the outcome as one sealed JSON
+  `{"polymind":"pairing","status":"approved|denied|cancelled|waiting"}` and then closes normally (`waiting` is a keep-alive every
+  20 s). `pairing.ts` reads it; the older signals (first gateway DATA frame, bare CLOSE NORMAL = approved) remain as fallback. The phone
+  then closes the pairing session and opens a fresh IK session. The phone is enrolled at the relay (`POST /v1/devices` with the same
+  X25519 key it uses in Noise) before it pairs, which the desktop requires (`PHONE_NOT_ENROLLED` otherwise).
 * **State is per relay origin**: a QR naming a different relay than `config.json` never gets our tokens; the page warns and offers
   "use that relay", which signs in again there.
 * **Key store limits** (`key-store.ts`): device keys (Ed25519 seed, X25519 private) are AES-GCM encrypted with a non-extractable
@@ -112,6 +124,7 @@ Strict-Transport-Security: max-age=31536000
 ## Unverified
 
 Real camera and `BarcodeDetector` scanning, iOS Safari / standalone PWA behaviour (install flow, IndexedDB eviction, background
-suspension), real Web Push, the real Rust desktop side (pieces C and D: the fake desktop follows the frozen contract and the proto
-test vectors), a real SMTP provider, GitHub's real device flow, production hosting headers, the full-UI transport hook against the real
-full UI, long background sleep on a phone (only simulated by relay restart and socket kill).
+suspension), real Web Push, a real SMTP provider, GitHub's real device flow, production hosting headers, the full-UI transport hook
+against the real full UI, long background sleep on a phone (only simulated by relay stop/start), the desktop confirmation dialog in the
+real desktop shell (the e2e answers through the loopback `polymind.remote.confirmApproval`), `hello-ok auth.method:"device"` is only
+recorded (`HelloInfo.authMethod`), not asserted in the browser.

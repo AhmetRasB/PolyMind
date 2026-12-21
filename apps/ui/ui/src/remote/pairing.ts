@@ -6,9 +6,9 @@
 // The #fragment holds the psk. It is parsed locally by the Rust code, it is never sent to any server, never logged and
 // `takeFragmentFromLocation` removes it from the address bar and history right away.
 //
-// ASSUMPTION (contract section 3 is still a placeholder): after the desktop user approves, the desktop either starts the
-// normal gateway flow inside the pairing session (first DATA = `connect.challenge`) or sends CLOSE(NORMAL). Both count as
-// "approved". Any other CLOSE (REVOKED, UNAUTHORIZED, NOT_FOUND, RATE_LIMITED, ...) or the 5 minute offer TTL is a failure.
+// Completion signal (pm-remote): one sealed JSON `{"polymind":"pairing","status":"approved|denied|cancelled|waiting"}` then
+// CLOSE(NORMAL); `waiting` is a keep-alive. Fallback for older desktops: the first other DATA frame (gateway challenge) or
+// a bare CLOSE(NORMAL) counts as "approved". Any other CLOSE (REVOKED, UNAUTHORIZED, NOT_FOUND, RATE_LIMITED, ...) or the 5 minute offer TTL is a failure.
 // The pairing session is then closed on purpose: normal use opens a fresh IK session, which also proves that the desktop
 // stored this phone's key.
 import { FrameType, b64u, equalBytes, fromB64u, toHex, type ProtoModule } from "./proto.ts";
@@ -68,6 +68,17 @@ export class PairError extends Error {
     super(code);
     this.name = "PairError";
   }
+}
+
+/** Status word of the desktop's sealed pairing message, or null when the bytes are something else. */
+export function parsePairingStatus(plain: Uint8Array): "approved" | "denied" | "cancelled" | "waiting" | null {
+  try {
+    const v = JSON.parse(new TextDecoder().decode(plain)) as { polymind?: unknown; status?: unknown };
+    if (v && v.polymind === "pairing" && (v.status === "approved" || v.status === "denied" || v.status === "cancelled" || v.status === "waiting")) return v.status;
+  } catch {
+    /* not JSON: a gateway frame */
+  }
+  return null;
 }
 
 export const PAIR_WAIT_MS = 5 * 60 * 1000;
@@ -138,18 +149,30 @@ export async function pairPhone(a: PairArgs): Promise<PinnedComputer> {
         conn.onClose = () => {};
         err ? reject(err) : resolve();
       };
+      // The desktop (pm-remote) reports the outcome as one sealed JSON message, then closes normally:
+      //   {"polymind":"pairing","status":"approved"|"denied"|"cancelled"|"waiting", ...}   ("waiting" is a keep-alive every 20 s)
+      // Fallback for older desktops: the first other DATA frame (gateway challenge) or a plain CLOSE(NORMAL) means approved.
+      let decided: "approved" | "denied" | "cancelled" | null = null;
       const handle = (f: { type: number; sid: Uint8Array; payload: Uint8Array }) => {
         if (f.type === FrameType.CLOSE) {
           const kind = closeKindOfFrame(f.payload);
+          if (decided === "denied") return done(new PairError("PAIR_DENIED", "revoked"));
+          if (decided === "cancelled") return done(new PairError("PAIR_CANCELLED", "normal"));
           return done(kind === "normal" ? undefined : new PairError(kind === "revoked" || kind === "unauthorized" ? "PAIR_DENIED" : "PAIR_FAILED_" + kind.toUpperCase().replace("-", "_"), kind));
         }
         if (f.type === FrameType.DATA) {
+          let plain: Uint8Array | null | undefined;
           try {
-            est.session.open(f.payload); // the desktop's first gateway frame: proves the desktop accepted this phone
+            plain = est.session.open(f.payload);
           } catch {
             return done(new PairError("PAIR_FAILED_PROTOCOL", "protocol"));
           }
-          done();
+          if (!plain) return; // not the last chunk of a message yet
+          const status = parsePairingStatus(plain);
+          if (status === "waiting") return;
+          if (status === "denied") return void (decided = "denied"), done(new PairError("PAIR_DENIED", "revoked"));
+          if (status === "cancelled") return void (decided = "cancelled"), done(new PairError("PAIR_CANCELLED", "normal"));
+          done(); // approved, or a gateway frame from an older desktop
         }
       };
       for (const f of est.early) handle(f);

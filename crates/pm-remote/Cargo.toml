@@ -30,3 +30,5 @@ pm-engine.workspace = true
 pm-router.workspace = true
 pm-mcp.workspace = true
 tempfile = "3"
+axum.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "fmt", "env-filter", "std"] }

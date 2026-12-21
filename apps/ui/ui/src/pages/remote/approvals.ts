@@ -41,6 +41,14 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       } else if (e instanceof GatewayRequestError && e.approvalGone) {
         cards.delete(c.id);
         notices.unshift({ kind: "warn", text: tr("approvals.gone") });
+      } else if (e instanceof GatewayRequestError && e.methodDenied) {
+        // The scope was lowered on the computer after this phone connected: the policy refuses the call.
+        c.phase = "error";
+        c.error = tr("approvals.err.denied");
+        void app.log("approval_method_denied");
+      } else if (e instanceof GatewayRequestError && e.rateLimited) {
+        c.phase = "error";
+        c.error = tr("approvals.err.rate", { s: e.retryAfterSecs });
       } else {
         c.phase = "error";
         c.error = e instanceof GatewayRequestError && e.code === "NOT_CONNECTED" ? tr("conn.connecting") : tr("approvals.failed");

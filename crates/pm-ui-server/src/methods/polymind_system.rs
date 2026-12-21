@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::ctx::UiCtx;
 use crate::wire::*;
 
-pub const METHODS: &[&str] = &["polymind.system.openUrl"];
+pub const METHODS: &[&str] = &["polymind.system.openUrl", "polymind.system.zoom"];
 
 /// Only these schemes ever leave the app.
 pub(crate) fn openable(url: &str) -> bool {
@@ -17,6 +17,16 @@ pub(crate) fn openable(url: &str) -> bool {
 }
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    if method == "polymind.system.zoom" {
+        let action = p_str(p, "action").unwrap_or("");
+        if !["in", "out", "reset"].contains(&action) {
+            return Some(Err(RpcError::invalid("action must be in, out or reset")));
+        }
+        return Some(match &ctx.deps.extras.url_opener {
+            None => Ok(json!({ "unsupported": true })),
+            Some(o) => o.zoom(action).map(|_| json!({ "ok": true })).map_err(RpcError::unavailable),
+        });
+    }
     if method != "polymind.system.openUrl" {
         return None;
     }

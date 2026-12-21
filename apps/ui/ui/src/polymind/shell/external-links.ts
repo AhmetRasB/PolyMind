@@ -26,7 +26,40 @@ function externalHref(a: HTMLAnchorElement): string | null {
   return null;
 }
 
+/** Cmd/Ctrl + "+", "-", "0" by the character typed, so it works on any keyboard layout (the menu shortcuts cannot). */
+function zoomAction(e: KeyboardEvent): "in" | "out" | "reset" | null {
+  if (!(e.metaKey || e.ctrlKey) || e.altKey) {
+    return null;
+  }
+  if (e.key === "+" || e.key === "=") {
+    return "in";
+  }
+  if (e.key === "-" || e.key === "_") {
+    return "out";
+  }
+  return e.key === "0" ? "reset" : null;
+}
+
 export function installExternalLinks(app: ApplicationContext) {
+  document.addEventListener(
+    "keydown",
+    (e) => {
+      const action = zoomAction(e);
+      const snap = app.gateway.snapshot;
+      if (!action || !snap.client || isGatewayMethodAdvertised(snap, "polymind.system.zoom") !== true) {
+        return;
+      }
+      void snap.client.request<{ ok?: boolean }>("polymind.system.zoom", { action }).then(
+        (r) => {
+          if (r?.ok) {
+            e.preventDefault();
+          }
+        },
+        () => undefined,
+      );
+    },
+    true,
+  );
   document.addEventListener(
     "click",
     (e) => {

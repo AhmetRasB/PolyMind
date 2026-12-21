@@ -72,6 +72,10 @@ pub struct UiExtras {
 /// Opens a web address in the system browser, implemented by the host (the Tauri shell).
 pub trait UrlOpener: Send + Sync {
     fn open_url(&self, url: &str) -> Result<(), String>;
+    /// Page zoom of the window: "in", "out" or "reset". Hosts without zoom keep the default.
+    fn zoom(&self, _action: &str) -> Result<(), String> {
+        Err("zoom is not supported here".into())
+    }
 }
 
 /// Native "choose a folder" dialog, implemented by the host (the Tauri shell).

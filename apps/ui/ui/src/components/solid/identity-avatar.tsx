@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createMemo, Errored, lazy, Loading, Show, type Accessor } from "solid-js";
+import { createMemo, Show, type Accessor } from "solid-js";
 import {
   isThemeAvatarHatId,
   type ThemeBranding,
@@ -22,10 +22,6 @@ import { Icon } from "./icon.tsx";
 import { IdentityAvatarImage, createIdentityAvatarPresentation } from "./identity-avatar-image.tsx";
 import { useAvatarGatewayContext, useIdentityAvatarView } from "./identity-avatar-view.ts";
 import "../../styles/identity-avatar.css";
-
-const AgentAvatarFace = lazy(() => import("../agent-avatar-face.tsx"), {
-  export: "AgentAvatarFace",
-});
 
 const avatarBranding = themeBrandingProjection;
 
@@ -95,11 +91,8 @@ export function AgentIdentityAvatar(props: {
           <Show
             when={props.agent.textAvatar}
             fallback={
-              <Errored fallback={<span class="identity-avatar__text" data-avatar="?" />}>
-                <Loading>
-                  <AgentAvatarFace agentId={props.agent.id} />
-                </Loading>
-              </Errored>
+              // POLYMIND: no generated mascot faces; an agent without a picture gets its initial.
+              <span class="identity-avatar__text" data-avatar={(props.agent.name?.trim()[0] ?? "P").toUpperCase()} />
             }
           >
             <span class="identity-avatar__text" data-avatar={props.agent.textAvatar} />

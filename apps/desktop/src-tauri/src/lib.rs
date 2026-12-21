@@ -71,7 +71,7 @@ fn load_zoom(app: &tauri::AppHandle) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn apply_zoom(app: &tauri::AppHandle, action: &str) {
+pub(crate) fn apply_zoom(app: &tauri::AppHandle, action: &str) {
     let state = app.state::<Mutex<f64>>();
     let z = {
         let mut g = state.lock().unwrap();

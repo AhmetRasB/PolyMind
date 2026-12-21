@@ -52,6 +52,11 @@ impl pm_ui_server::UrlOpener for NativeUrlOpener {
         use tauri_plugin_opener::OpenerExt;
         self.app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
     }
+
+    fn zoom(&self, action: &str) -> Result<(), String> {
+        crate::apply_zoom(&self.app, action);
+        Ok(())
+    }
 }
 
 /// Adapter so the gateway (channels, automations, HTTP) can run agent turns.

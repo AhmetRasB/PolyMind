@@ -26,7 +26,7 @@ pub(crate) async fn agents_list(ctx: &Arc<UiCtx>) -> RpcResult {
         "name": ctx.cfg.assistant_name,
         "kind": "agent",
         "description": "General assistant",
-        "identity": { "name": ctx.cfg.assistant_name, "emoji": "\u{1F9E0}" },
+        "identity": { "name": ctx.cfg.assistant_name },
         "model": { "primary": target_to_string(&cfg.default_target), "fallbacks": target_fallbacks(&cfg.default_target) },
         "thinkingLevels": [{ "id": "off", "label": "Off" }],
         "thinkingDefault": "off",
@@ -69,7 +69,7 @@ pub(crate) async fn identity_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         _ => MAIN_AGENT.into(),
     };
     if agent == MAIN_AGENT {
-        return Ok(json!({ "agentId": MAIN_AGENT, "name": ctx.cfg.assistant_name, "nameSource": "config", "avatarStatus": "none", "emoji": "\u{1F9E0}" }));
+        return Ok(json!({ "agentId": MAIN_AGENT, "name": ctx.cfg.assistant_name, "nameSource": "config", "avatarStatus": "none" }));
     }
     let profiles = ctx.load_agents().await;
     match ctx.find_profile(&profiles, &agent) {

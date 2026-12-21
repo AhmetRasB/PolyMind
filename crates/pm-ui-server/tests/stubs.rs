@@ -153,6 +153,16 @@ async fn unsupported_features_answer_with_empty_results() {
     assert!(c.request("talk.config", json!({})).await["config"].is_object());
     c.request("presence.activity", json!({})).await;
     c.request("update.status", json!({})).await;
+    for m in ["cron.list", "users.listModelAccounts", "users.channelIdentity", "channels.status", "users.github.status", "tools.github.status"] {
+        assert!(methods.contains(&m), "{m} not advertised");
+    }
+    let cron = c.request("cron.list", json!({ "limit": 25, "offset": 0 })).await;
+    assert_eq!((cron["jobs"].clone(), cron["limit"].clone(), cron["hasMore"].clone(), cron["nextOffset"].clone()), (json!([]), json!(25), json!(false), json!(null)));
+    assert_eq!(c.request("users.listModelAccounts", json!({ "profileId": "main" })).await["accounts"], json!([]));
+    assert_eq!(c.request("users.channelIdentity", json!({ "action": "status" })).await["status"], "ready");
+    assert_eq!(c.request("channels.status", json!({})).await["channelOrder"], json!([]));
+    assert_eq!(c.request("users.github.status", json!({})).await["personal"]["state"], "disconnected");
+    assert_eq!(c.request("tools.github.status", json!({ "agentId": "main", "selectedScope": "agent" })).await["selectedScope"], "agent");
     // anything else is still reported as unknown
     let r = c.request_raw("no.such.method", json!({})).await;
     assert_eq!(r["ok"], false);

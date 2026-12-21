@@ -90,6 +90,12 @@ pub const METHODS: &[&str] = &[
     "presence.activity",
     "progressCard.get",
     "update.status",
+    "cron.list",
+    "users.listModelAccounts",
+    "users.channelIdentity",
+    "channels.status",
+    "users.github.status",
+    "tools.github.status",
     "talk.catalog",
     "talk.config",
 ];
@@ -253,6 +259,46 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         "progressCard.get" => Ok(json!({ "card": null })),
         // Updates ship with the desktop app (Tauri updater), not through the gateway.
         "update.status" => Ok(json!({})),
+        "cron.list" => {
+            let n = |k: &str, d: u64| p.get(k).and_then(|v| v.as_u64()).unwrap_or(d);
+            Ok(json!({
+                "jobs": [], "total": 0, "offset": n("offset", 0), "limit": n("limit", 50).max(1),
+                "hasMore": false, "nextOffset": null, "snapshotRevision": "polymind-empty",
+            }))
+        }
+        "users.listModelAccounts" => Ok(json!({
+            "profileId": p.get("profileId").and_then(|v| v.as_str()).unwrap_or("main"),
+            "accounts": [], "links": [],
+        })),
+        "users.channelIdentity" => Ok(json!({ "status": "ready", "accounts": [] })),
+        "channels.status" => Ok(json!({
+            "ts": std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0),
+            "channelOrder": [], "channelLabels": {}, "channels": {},
+            "channelAccounts": {}, "channelDefaultAccountId": {},
+        })),
+        "users.github.status" => Ok(json!({
+            "personal": {
+                "state": "disconnected", "generation": null, "account": null,
+                "accessExpiresAtMs": null, "refreshState": "not_applicable", "pending": null,
+            },
+            "system": json!({
+            "source": "system-detected", "credentialKind": "native", "credentialState": "unavailable",
+            "account": null, "gitAuthor": { "name": null, "email": null }, "evidence": "none",
+            "accessExpiresAtMs": null, "refreshState": "not_applicable", "oauthScopes": [],
+            "repositoryGrants": "unknown",
+        }),
+        })),
+        "tools.github.status" => Ok(json!({
+            "agentId": p.get("agentId").and_then(|v| v.as_str()).unwrap_or("main"),
+            "selectedScope": p.get("selectedScope").cloned().unwrap_or(json!("system")),
+            "selected": { "scope": p.get("selectedScope").cloned().unwrap_or(json!("system")), "configured": false, "identity": null },
+            "effective": json!({
+            "source": "system-detected", "credentialKind": "native", "credentialState": "unavailable",
+            "account": null, "gitAuthor": { "name": null, "email": null }, "evidence": "none",
+            "accessExpiresAtMs": null, "refreshState": "not_applicable", "oauthScopes": [],
+            "repositoryGrants": "unknown",
+        }),
+        })),
         "talk.catalog" => Ok(json!({
             "modes": [], "transports": [], "brains": [],
             "speech": { "providers": [] },

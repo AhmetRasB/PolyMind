@@ -490,7 +490,12 @@ async fn open_in_is_an_allow_list_inside_the_project() {
 
     let r = c.ide("polymind.ide.openIn", json!({ "app": "file-manager", "path": "a.txt" })).await;
     assert_eq!(r["dryRun"], true);
-    assert!(r["args"].as_array().unwrap().iter().any(|a| a.as_str().unwrap().ends_with("a.txt")));
+    // macOS reveals the file itself; Linux opens its folder: either way the argument points inside the project.
+    let dir_s = dir.to_string_lossy().to_string();
+    assert!(r["args"].as_array().unwrap().iter().any(|a| {
+        let a = a.as_str().unwrap();
+        a.ends_with("a.txt") || a.trim_end_matches('/') == dir_s.trim_end_matches('/')
+    }));
     for bad in ["../outside", "/etc/passwd", ""] {
         if bad.is_empty() {
             c.ide("polymind.ide.openIn", json!({ "app": "file-manager", "path": bad })).await;

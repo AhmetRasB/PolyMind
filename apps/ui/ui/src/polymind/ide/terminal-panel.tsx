@@ -133,8 +133,9 @@ export function TerminalPanel(props: { store: IdeStore }) {
     void (async () => {
       try {
         const root = s.root()?.root;
-        const r = await s.gw.call<{ terminals: { terminalId: string; cwd: string; alive: boolean }[] }>("polymind.ide.terminal.list");
-        const mine = r.terminals.filter((t) => t.alive && root && t.cwd.replace(/\\/g, "/").startsWith(root.replace(/\\/g, "/")));
+        const r = await s.gw.call<{ terminals: { terminalId: string; cwd: string; root?: string; alive: boolean }[] }>("polymind.ide.terminal.list");
+        const norm = (v: string) => v.replace(/\\/g, "/").replace(/\/+$/, "");
+        const mine = r.terminals.filter((t) => t.alive && root && t.root && norm(t.root) === norm(root));
         if (mine.length > 0) {
           for (const t of mine) {
             reattached.add(t.terminalId);

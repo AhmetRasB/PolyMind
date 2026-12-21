@@ -510,3 +510,38 @@ async fn raw_http_get(port: u16, path: &str, host: &str) -> String {
     let _ = tokio::time::timeout(Duration::from_secs(5), s.read_to_string(&mut buf)).await;
     buf
 }
+
+/// "Always allow" leaves a grant that the Approvals page lists (and can revoke); every decision lands in the history.
+#[tokio::test]
+async fn approval_history_and_always_allow_grants() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let key = "agent:main:main";
+    assert_eq!(c.request("approval.history", json!({})).await["items"].as_array().unwrap().len(), 0);
+
+    c.request("chat.send", json!({ "sessionKey": key, "message": "write the file", "idempotencyKey": "run-g" })).await;
+    let req = c.next_event_where("plugin approval", |e| e["event"] == "plugin.approval.requested").await;
+    let id = req["payload"]["id"].as_str().unwrap().to_string();
+    let res = c.request("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+    assert_eq!(res["approval"]["decision"], "allow-always");
+    let _ = c.collect_run("run-g").await;
+
+    let hist = c.request("approval.history", json!({})).await;
+    let items = hist["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{hist}");
+    assert_eq!(items[0]["id"], id.as_str());
+    assert_eq!(items[0]["status"], "allowed");
+    assert_eq!(items[0]["source"]["sessionKey"], key);
+
+    let grants = c.request("exec.approval.grants.list", json!({})).await;
+    let list = grants["grants"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{grants}");
+    assert_eq!(list[0]["mintedByApprovalId"], id.as_str());
+    assert!(list[0]["command"].as_str().unwrap().contains("fake_write"), "{grants}");
+
+    let gid = list[0]["grantId"].as_str().unwrap().to_string();
+    assert_eq!(c.request("exec.approval.grants.revoke", json!({ "grantId": gid })).await["outcome"], "revoked");
+    assert_eq!(c.request("exec.approval.grants.revoke", json!({ "grantId": gid })).await["outcome"], "not-found");
+    assert_eq!(c.request("exec.approval.grants.list", json!({})).await["grants"].as_array().unwrap().len(), 0);
+    h.server.stop().await;
+}

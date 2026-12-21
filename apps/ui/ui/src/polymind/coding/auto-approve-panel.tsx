@@ -221,10 +221,11 @@ export function AutoApprovePanel(props: {
               <SettingsRow
                 title={pt("approve.yolo")}
                 description={pt("approve.yolo.hint")}
-                control={<Switch checked={current().yolo} disabled={busy()} ariaLabel={pt("approve.yolo")} onChange={(checked) => toggle("yolo", checked)} />}
+                control={<Switch checked={current().yolo || confirmYolo()} disabled={busy()} ariaLabel={pt("approve.yolo")} onChange={(checked) => toggle("yolo", checked)} />}
               />
             </SettingsSection>
             <Show when={confirmYolo()}>
+              <div ref={(el: HTMLElement) => queueMicrotask(() => el.scrollIntoView({ block: "nearest", behavior: "smooth" }))}>
               <InlineAlert
                 tone="danger"
                 title={pt("approve.yolo")}
@@ -249,6 +250,7 @@ export function AutoApprovePanel(props: {
               >
                 {pt("approve.yolo.warning")}
               </InlineAlert>
+              </div>
             </Show>
             <p class="polymind-approve__note">{pt("approve.dangerAlways")}</p>
             <div class="polymind-approve__actions">

@@ -153,10 +153,7 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
   onSettled(() => {
     const keys = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
-      if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
-        s.setQuickOpen(true);
-      } else if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
+      if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         s.setSideTab("search");
       } else if (mod && e.key.toLowerCase() === "s") {
@@ -169,6 +166,14 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
         setMenuOpen(null);
       }
     };
+    // Cmd/Ctrl+P belongs to quick open here: take it in the capture phase so the global palette never sees it.
+    const quick = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        s.setQuickOpen(true);
+      }
+    };
     const unsaved = (e: BeforeUnloadEvent) => {
       if (Object.values(s.files()).some((f) => f.dirty)) {
         e.preventDefault();
@@ -176,10 +181,12 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
     };
     const click = () => setMenuOpen(null);
     window.addEventListener("keydown", keys);
+    window.addEventListener("keydown", quick, true);
     window.addEventListener("beforeunload", unsaved);
     window.addEventListener("click", click);
     return () => {
       window.removeEventListener("keydown", keys);
+      window.removeEventListener("keydown", quick, true);
       window.removeEventListener("beforeunload", unsaved);
       window.removeEventListener("click", click);
     };

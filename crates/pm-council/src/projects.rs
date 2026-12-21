@@ -80,14 +80,17 @@ pub fn default_source_dir() -> PathBuf {
     std::env::current_dir().ok().and_then(|d| d.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Folders Polymind keeps in its own data directory: they are never projects, even when the scan is pointed there.
+const INTERNAL_DIRS: &[&str] = &["checkpoints", "ide-trash"];
+
 /// Blocking implementation of [`scan_projects`].
 pub fn scan_projects_blocking(source_dir: &Path) -> Vec<ProjectInfo> {
     let Ok(rd) = std::fs::read_dir(source_dir) else { return vec![] };
     let mut dirs: Vec<(String, PathBuf)> = vec![];
     for e in rd.flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue; // also covers "._*"
+        if name.starts_with('.') || INTERNAL_DIRS.contains(&name.as_str()) {
+            continue; // dot-folders (also "._*") and Polymind's own folders
         }
         let p = e.path();
         // is_dir() and not is_symlink()
@@ -164,7 +167,7 @@ mod tests {
     #[test]
     fn scan_rules() {
         let d = tempfile::tempdir().unwrap();
-        for n in ["beta", "Alpha", ".hidden", "._mac", "gamma"] {
+        for n in ["beta", "Alpha", ".hidden", "._mac", "gamma", "checkpoints", "ide-trash"] {
             std::fs::create_dir(d.path().join(n)).unwrap();
         }
         std::fs::create_dir(d.path().join("Alpha/.git")).unwrap();

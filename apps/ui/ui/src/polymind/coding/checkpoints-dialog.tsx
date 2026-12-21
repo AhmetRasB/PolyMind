@@ -7,6 +7,7 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { CodingDialog } from "./dialog.tsx";
 import { parseUnifiedDiff, FileDiffView } from "./diff-view.tsx";
+import { friendlyCheckpointLabel, isBeforeToolCheckpoint } from "./friendly.ts";
 import { pt } from "./i18n.ts";
 import { errorText, type CodingGateway } from "./rpc.ts";
 
@@ -175,14 +176,14 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
                             <span class="polymind-cp__item-title">
                               {pt("cp.number", { n: cp.number })}
                               <Show when={cp.label}>
-                                <span class="polymind-cp__tag mono">{cp.label}</span>
+                                <span class="polymind-cp__tag">{friendlyCheckpointLabel(cp.label)}</span>
                               </Show>
                             </span>
                             <Show when={cp.promptExcerpt}>
                               <span class="polymind-cp__item-prompt">{cp.promptExcerpt}</span>
                             </Show>
                             <span class="polymind-cp__item-meta">
-                              {cp.messageIndex !== null ? `${pt("cp.afterMessage", { n: cp.messageIndex + 1 })} · ` : ""}
+                              {cp.messageIndex !== null && !isBeforeToolCheckpoint(cp.label) ? `${pt("cp.afterMessage", { n: cp.messageIndex + 1 })} · ` : ""}
                               {cp.filesChanged === 1 ? pt("cp.file") : pt("cp.files", { n: cp.filesChanged })} · {formatTime(cp.createdAt)}
                             </span>
                           </span>

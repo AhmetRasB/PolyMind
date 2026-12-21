@@ -242,7 +242,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
         <span class="ide-diffbar__state">
           <Show when={saving()}>{pi("review.saving")}</Show>
           <Show when={!saving() && savedAt()}>{pi("review.saved")}</Show>
-          <Show when={!saving() && !savedAt() && pending() > 0}>{pi("review.pending", { n: pending() })}</Show>
+          <Show when={!saving() && !savedAt() && pending() > 0}>{pending() === 1 ? pi("review.pendingOne") : pi("review.pending", { n: pending() })}</Show>
           <Show when={!saving() && !savedAt() && pending() === 0 && loaded() && !loaded()?.note}>{pi("review.noneLeft")}</Show>
         </span>
         <button type="button" class="ide-iconbtn" title={pi("review.prev")} onClick={() => editor?.prev()}>

@@ -3,7 +3,7 @@
   display: flex;
   flex-direction: column;
   min-height: 0;
-  height: var(--ide-page-height, calc(100dvh - 34px));
+  height: var(--ide-page-height, 100%);
   min-width: 0;
 }
 
@@ -1099,6 +1099,12 @@
 /* xterm inside the terminal screen */
 .ide-terminal__screen .xterm {
   height: 100%;
+}
+/* the leftover strip under the last row follows the theme (xterm paints its viewport black by default) */
+.ide-terminal__screen,
+.ide-terminal__screen .xterm,
+.ide-terminal__screen .xterm .xterm-viewport {
+  background-color: var(--bg) !important;
 }
 
 @media (max-width: 760px) {

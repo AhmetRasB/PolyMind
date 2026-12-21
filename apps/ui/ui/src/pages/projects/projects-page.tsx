@@ -32,6 +32,8 @@ import { t } from "../../lib/reactive/i18n.ts";
 import { createMediaQuery } from "../../lib/reactive/platform.ts";
 // POLYMIND: recent folders in the folder browser
 import { RecentFolders } from "../../polymind/coding/recent-folders.tsx";
+import { ideNavText } from "../../polymind/ide/nav-text.ts"; // POLYMIND: ide
+import { openCodeViewForProject } from "../../polymind/ide/open.ts"; // POLYMIND: ide
 import { PlaceBrowser } from "../new-session/place-browser.tsx";
 import { sessionHubTabs, type SessionHubTab } from "../sessions/session-hub-tabs.ts";
 import { SessionSkeletonRows } from "../sessions/session-skeleton-rows.tsx";
@@ -241,6 +243,7 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
                   trigger={<Icon name="moreHorizontal" />}
                   disabled={!model.gateway.connected || busy()}
                   items={[
+                    { id: "code", label: ideNavText("open"), icon: <Icon name="fileCode" /> },
                     { id: "rename", label: t("projectsPage.rename"), icon: <Icon name="pencil" /> },
                     {
                       id: "remove",
@@ -251,9 +254,11 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
                   ]}
                   onOpenChange={setMenuOpen}
                   onSelect={(item) =>
-                    void (item.id === "rename"
-                      ? model.rename(props.project)
-                      : model.remove(props.project))
+                    void (item.id === "code"
+                      ? openCodeViewForProject(props.project.id)
+                      : item.id === "rename"
+                        ? model.rename(props.project)
+                        : model.remove(props.project))
                   }
                 />
               </span>
@@ -489,6 +494,9 @@ function ProjectDetails(props: {
               onClick={() => void props.model.remove(props.project)}
             >
               {t("projectsPage.remove")}
+            </button>
+            <button type="button" class="btn" onClick={() => openCodeViewForProject(props.project.id)}>
+              {ideNavText("open")}
             </button>
             <button
               type="button"

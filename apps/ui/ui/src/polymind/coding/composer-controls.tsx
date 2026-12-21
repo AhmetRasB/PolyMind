@@ -47,7 +47,9 @@ export function PolymindComposerControls(props: {
   const folder = () => props.workspaceDir?.trim() || "";
   // A plain chat (no project, Act mode) has nothing to plan or restore: the project chip, Plan | Act and
   // checkpoints only appear once a project is bound or the chat is already in Plan mode.
-  const coding = () => Boolean(folder()) || mode() === "plan";
+  const coding = () => Boolean(folder());
+  // A chat without a project that is in Plan mode keeps only the Plan | Act switch (the way back to Act).
+  const modeSwitch = () => coding() || mode() === "plan";
   return (
     <Show when={has("polymind.mode.set") || has("polymind.compare.start")}>
       <div class="polymind-composer-controls">
@@ -62,9 +64,9 @@ export function PolymindComposerControls(props: {
             <span class="polymind-project__text">{folder() ? folderName(folder()) : pt("project.none")}</span>
           </span>
           </Show>
-          <Show when={coding() && has("polymind.mode.set")}>
+          <Show when={modeSwitch() && has("polymind.mode.set")}>
             <PlanActToggle gateway={gateway} sessionKey={key()} mode={mode()} disabled={props.disabled} onError={setError} />
-            <Show when={mode() === "plan"}>
+            <Show when={coding() && mode() === "plan"}>
               {chip("planModel", "target", pt("mode.planModelHint"), pt("mode.planModel"))}
             </Show>
           </Show>

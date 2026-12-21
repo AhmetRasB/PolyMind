@@ -675,6 +675,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     if (!ok) {
       return;
     }
+    // what is on disk now, so "Undo" can put it back
+    const before = await readFile(path).catch(() => null);
+    const beforeText = before?.kind === "text" ? (before.content ?? "") : null;
     try {
       if (source === "git") {
         await call("polymind.ide.git.discard", { path, confirm: true, sessionKey: sessionKey() });
@@ -692,7 +695,24 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           });
         }
       }
-      toast("success", pi("review.reverted", { name: basename(path) }));
+      void showToast({
+        severity: "success",
+        message: pi("review.reverted", { name: basename(path) }),
+        ...(beforeText !== null
+          ? {
+              actionLabel: pi("tree.undo"),
+              onAction: () =>
+                void (async () => {
+                  try {
+                    await call("polymind.ide.file.write", { path, content: beforeText, create: true });
+                    await refreshAll(true);
+                  } catch (e) {
+                    toast("error", pi("review.revertFailed", { error: errorText(e) }));
+                  }
+                })(),
+            }
+          : {}),
+      });
       await refreshAll(true);
     } catch (e) {
       toast("error", pi("review.revertFailed", { error: errorText(e) }));

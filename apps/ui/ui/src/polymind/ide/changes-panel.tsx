@@ -2,6 +2,7 @@
 // folder, with +/- counts, review state and "revert all to checkpoint N".
 import { createMemo, For, Match, Show, Switch } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
+import { friendlyCheckpointLabel } from "../coding/friendly.ts";
 import { pi } from "./i18n.ts";
 import { basename, dirname, gitLetterClass } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
@@ -77,7 +78,7 @@ export function ChangesPanel(props: { store: IdeStore }) {
                   <For each={data()!.checkpoints} keyed={(c) => c.id}>
                     {(c) => (
                       <option value={c().id} selected={c().id === (s.sinceId() ?? data()!.sinceId)}>
-                        {`#${c().number}${c().label ? ` ${c().label}` : ""} · ${when(c().createdAt)}`}
+                        {`#${c().number}${c().label ? ` ${friendlyCheckpointLabel(c().label)}` : ""} · ${when(c().createdAt)}`}
                       </option>
                     )}
                   </For>

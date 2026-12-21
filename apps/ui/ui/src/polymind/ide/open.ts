@@ -29,3 +29,10 @@ export function openCodeView(target: { sessionKey: string; file?: string | null;
   }
   followAppLink(url.pathname + url.search);
 }
+
+/** Opens the Code view for a registered project (Projects page). */
+export function openCodeViewForProject(projectId: string) {
+  const url = new URL(pathForRoute("code", basePath()), window.location.origin);
+  url.searchParams.set("project", projectId);
+  followAppLink(url.pathname + url.search);
+}

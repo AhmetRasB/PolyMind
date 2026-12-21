@@ -1446,6 +1446,8 @@ struct Term {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     cwd: String,
+    /// Absolute project folder the terminal belongs to (the list answer carries it, so a reloaded page can reattach).
+    root: String,
     alive: Arc<AtomicBool>,
     ring: Arc<Mutex<Ring>>,
     last_active: Mutex<Instant>,
@@ -1497,6 +1499,32 @@ fn pick_shell() -> (String, Vec<String>) {
     let name = Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let args = if matches!(name.as_str(), "zsh" | "bash" | "fish") { vec!["-l".to_string()] } else { vec![] };
     (shell, args)
+}
+
+/// A ZDOTDIR whose startup files hand over to the user's own. The only difference: while the user's `.zshrc` runs, a
+/// silent `compdef` stand-in exists, so a `source <(tool completion zsh)` line placed before `compinit` does not print
+/// "command not found: compdef" at the start of every terminal.
+fn zsh_wrapper_dir() -> Option<PathBuf> {
+    let dir = std::env::temp_dir().join(format!("polymind-zdotdir-{}", std::env::var("USER").unwrap_or_default().replace(['/', '\\'], "_")));
+    std::fs::create_dir_all(&dir).ok()?;
+    let real = r#"${PM_REAL_ZDOTDIR:-$HOME}"#;
+    let files: [(&str, String); 3] = [
+        (".zshenv", format!("[[ -f \"{real}/.zshenv\" ]] && source \"{real}/.zshenv\"\n")),
+        (".zprofile", format!("[[ -f \"{real}/.zprofile\" ]] && source \"{real}/.zprofile\"\n")),
+        (
+            ".zshrc",
+            format!(
+                "__pm_real=\"{real}\"\nif [[ -n \"$PM_REAL_ZDOTDIR\" ]]; then ZDOTDIR=\"$PM_REAL_ZDOTDIR\"; else unset ZDOTDIR; fi\nunset PM_REAL_ZDOTDIR\n(( $+functions[compdef] )) || __pm_compdef() {{ :; }}\n(( $+functions[compdef] )) || functions[compdef]='__pm_compdef \"$@\"'\n[[ -f \"$__pm_real/.zshrc\" ]] && source \"$__pm_real/.zshrc\"\n[[ \"${{functions[compdef]}}\" == '__pm_compdef \"$@\"' ]] && unfunction compdef\nunfunction __pm_compdef 2>/dev/null\nunset __pm_real\n"
+            ),
+        ),
+    ];
+    for (name, body) in files {
+        let path = dir.join(name);
+        if std::fs::read_to_string(&path).map(|c| c != body).unwrap_or(true) {
+            std::fs::write(&path, body).ok()?;
+        }
+    }
+    Some(dir)
 }
 
 fn live_count() -> usize {
@@ -1578,6 +1606,13 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        if Path::new(&shell).file_name().map(|n| n == "zsh").unwrap_or(false) && std::env::var_os("POLYMIND_IDE_SHELL").is_none() {
+            if let Some(dir) = zsh_wrapper_dir() {
+                let real = std::env::var("ZDOTDIR").ok().filter(|z| !z.is_empty());
+                cmd.env("PM_REAL_ZDOTDIR", real.unwrap_or_default());
+                cmd.env("ZDOTDIR", dir);
+            }
+        }
         let mut child = pair.slave.spawn_command(cmd).map_err(|e| RpcError::unavailable(format!("could not start the shell: {e}")))?;
         drop(pair.slave);
         let mut reader = pair.master.try_clone_reader().map_err(|e| RpcError::unavailable(e.to_string()))?;
@@ -1593,6 +1628,7 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
             killer: Mutex::new(child.clone_killer()),
             pid,
             cwd: rel_of(&root, &cwd),
+            root: clean(&root),
             alive: alive.clone(),
             ring: ring.clone(),
             last_active: Mutex::new(Instant::now()),
@@ -1674,7 +1710,7 @@ fn term_close(p: &Value) -> RpcResult {
 
 fn term_list() -> Value {
     let r = lock(registry());
-    let mut v: Vec<Value> = r.iter().map(|(id, t)| json!({ "terminalId": id, "cwd": t.cwd, "pid": t.pid, "alive": t.alive.load(Ordering::SeqCst) })).collect();
+    let mut v: Vec<Value> = r.iter().map(|(id, t)| json!({ "terminalId": id, "cwd": t.cwd, "root": t.root, "pid": t.pid, "alive": t.alive.load(Ordering::SeqCst) })).collect();
     v.sort_by_key(|x| x["terminalId"].as_str().unwrap_or("").to_string());
     json!({ "terminals": v })
 }
@@ -1705,6 +1741,27 @@ mod tests {
         ];
         let out: Vec<String> = scrub_env(vars.into_iter().map(|(a, b)| (a.to_string(), b.to_string()))).into_iter().map(|(k, _)| k).collect();
         assert_eq!(out, ["PATH", "HOME", "SSH_AUTH_SOCK", "XDG_DATA_HOME"]);
+    }
+
+    #[test]
+    fn zsh_wrapper_silences_early_compdef() {
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        std::fs::write(home.path().join(".zshrc"), "compdef _x y\nexport PM_RC_RAN=1\n").unwrap();
+        let dir = zsh_wrapper_dir().unwrap();
+        let out = std::process::Command::new("/bin/zsh")
+            .args(["-i", "-c", "print -r -- rc=$PM_RC_RAN"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("ZDOTDIR", &dir)
+            .env("PM_REAL_ZDOTDIR", "")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains("compdef"), "{err}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("rc=1"), "the user's .zshrc must still run");
     }
 
     #[test]

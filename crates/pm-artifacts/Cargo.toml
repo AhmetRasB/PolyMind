@@ -1,0 +1,33 @@
+[package]
+name = "pm-artifacts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64 = "0.23.1"
+chrono = "0.4.46"
+docx-rs = "0.4.22"
+flate2 = "1.1.11"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+pm-types = { version = "0.1.0", path = "../pm-types" }
+pulldown-cmark = "0.13.6"
+rust_xlsxwriter = "0.106.0"
+schemars = "1.2.3"
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+subsetter = "0.2.6"
+thiserror.workspace = true
+tokio = { workspace = true, features = ["rt", "fs"] }
+tokio-util.workspace = true
+ttf-parser = "0.25.1"
+uuid = { workspace = true, features = ["v4"] }
+zip = { version = "9.10.0", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+calamine = "0.40.0"
+lopdf = "0.48.0"
+roxmltree = "0.21.3"
+tempfile = "3.27.0"
+tokio = { workspace = true, features = ["macros", "rt"] }

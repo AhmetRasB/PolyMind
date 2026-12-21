@@ -30,6 +30,7 @@ import type {
   UsageFilterState,
   UsageRouteData,
   UsageSessionEntry,
+  CompactionReport,
 } from "./usage-state-types.ts";
 
 export function createUsagePage(context: ApplicationContext) {
@@ -604,6 +605,7 @@ export function createUsagePage(context: ApplicationContext) {
         totals: usageResult()?.totals ?? null,
         aggregates: usageResult()?.aggregates ?? null,
         costDaily: usageResult("calendar")?.aggregates.costDaily ?? [],
+        compaction: (usageResult()?.compaction ?? null) as CompactionReport | null,
         readChartSnapshot: (projection: "calendar" | "filterOptions") => usageResult(projection),
         cacheRefresh: usageCacheIncomplete()
           ? usageRefreshFailed()

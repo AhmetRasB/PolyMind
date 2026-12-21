@@ -1,7 +1,7 @@
 import type { GatewayStatus } from "../lib/gateway-status.ts";
 
 export function canRetryGatewayStatus(kind: GatewayStatus | "connected" | null): boolean {
-  return kind === "offline";
+  return kind === "offline" || kind === "reconnecting"; // POLYMIND: shell (a visible retry while reconnecting)
 }
 
 export type GatewayStatusProps = {

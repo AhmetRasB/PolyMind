@@ -1,3 +1,5 @@
+// POLYMIND: the Dashboards route shows the Polymind overview (the upstream per-session dashboard gallery needs OpenClaw
+// agents that build dashboards, which Polymind does not have). `dashboardsRouteData` stays for the upstream gallery view.
 import { defineSolidPage } from "../../app-route-types.tsx";
 import type { ApplicationContext } from "../../app/context.ts";
 import type { SessionListSnapshot } from "../../lib/sessions/index.ts";
@@ -28,20 +30,6 @@ export function dashboardsRouteData(
   };
 }
 
-async function loadDashboardsRoute(context: ApplicationContext): Promise<DashboardsRouteData> {
-  const query = dashboardSessionListQuery(context.agentSelection.state.scopeId);
-  let snapshot = context.sessions.listSnapshot(query);
-  if (!snapshot.result && !snapshot.loading) {
-    await context.sessions.refreshList(query);
-    snapshot = context.sessions.listSnapshot(query);
-  }
-  return dashboardsRouteData(context, snapshot);
-}
-
-export const page = defineSolidPage<"dashboards", ApplicationContext, DashboardsRouteData>(
-  "dashboards",
-  () => import("./dashboards-page.tsx").then((module) => module.DashboardsPage),
-  {
-    loader: loadDashboardsRoute,
-  },
+export const page = defineSolidPage("dashboards", () =>
+  import("../../polymind/dashboard/dashboard-page.tsx").then((module) => module.DashboardPage),
 );

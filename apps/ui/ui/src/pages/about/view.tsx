@@ -86,22 +86,23 @@ function BuildRow(props: { title: string; label: string; build: AboutBuild }) {
     formatDateTimeMs(Date.parse(props.build.builtAt ?? ""), BUILT_AT_FORMAT, ""),
   );
   return (
+    <Show when={props.build.version || props.build.commit}>{/* POLYMIND: no "Unavailable" row when the build carries no version */}
     <div class="settings-row about-build" data-settings-info>
       <div class="settings-row__text">
         <span class="settings-row__title">{props.title}</span>
         <dl class="about-build__facts" aria-label={props.label}>
-          <div class="about-build__fact about-build__fact--version">
-            <dt class="sr-only">{t("aboutPage.version")}</dt>
-            <dd>
-              <Show when={props.build.version} fallback={t("aboutPage.unavailable")}>
-                {(version) => (
+          <Show when={props.build.version}>{/* POLYMIND: no "Unavailable" when the web build carries no version */}
+            {(version) => (
+              <div class="about-build__fact about-build__fact--version">
+                <dt class="sr-only">{t("aboutPage.version")}</dt>
+                <dd>
                   <code dir="ltr" title={version()}>
                     {version()}
                   </code>
-                )}
-              </Show>
-            </dd>
-          </div>
+                </dd>
+              </div>
+            )}
+          </Show>
           <Show when={props.build.commit}>
             {(commit) => (
               <div class="about-build__fact">
@@ -121,7 +122,6 @@ function BuildRow(props: { title: string; label: string; build: AboutBuild }) {
                 <dd>
                   <code dir="ltr" title={branch()}>
                     {branch()}
-                    {props.build.dirty === true ? "*" : ""}
                   </code>
                 </dd>
               </div>
@@ -159,6 +159,7 @@ function BuildRow(props: { title: string; label: string; build: AboutBuild }) {
         )}
       </Show>
     </div>
+    </Show>
   );
 }
 

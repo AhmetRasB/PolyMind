@@ -1,0 +1,67 @@
+import { describe, expect, it } from "vitest";
+import { isDestructiveTool, parseMcpImport, toolWords } from "./mcp-logic.ts";
+
+describe("parseMcpImport", () => {
+  it("accepts valid entries and lists the invalid ones with a reason", () => {
+    const res = parseMcpImport(
+      JSON.stringify({
+        mcpServers: {
+          fs: { command: "npx", args: ["-y", "server-filesystem", "/tmp"] },
+          remote: { url: "https://example.com/mcp" },
+          "bad name!": { args: ["x"] },
+          nope: "just a string",
+        },
+      }),
+    );
+    expect(res.fatal).toBeUndefined();
+    expect(res.valid).toEqual([
+      { name: "fs", command: "npx", address: null },
+      { name: "remote", command: null, address: "https://example.com/mcp" },
+    ]);
+    expect(res.invalid).toEqual([
+      { name: "bad name!", reason: "noCommandOrUrl" },
+      { name: "nope", reason: "notObject" },
+    ]);
+    expect(Object.keys(JSON.parse(res.json).mcpServers)).toEqual(["fs", "remote"]);
+  });
+  it("reads the other common layouts", () => {
+    expect(parseMcpImport('{"servers":{"a":{"command":"uvx","args":["x"]}}}').valid).toHaveLength(1);
+    expect(parseMcpImport('{"a":{"command":["node","x.js"]},"b":{"url":"http://localhost:1/mcp"}}').valid).toHaveLength(2);
+    expect(parseMcpImport('"mcpServers": {"a":{"command":"npx"}},').valid).toHaveLength(1);
+  });
+  it("explains a paste that cannot be read at all", () => {
+    expect(parseMcpImport("").fatal).toBe("empty");
+    expect(parseMcpImport("{ nope").fatal).toBe("notJson");
+    expect(parseMcpImport("[1,2]").fatal).toBe("notObject");
+    expect(parseMcpImport('{"mcpServers":{}}').fatal).toBe("noServers");
+    expect(parseMcpImport('{"theme":"dark"}').fatal).toBe("noServers");
+  });
+  it("rejects addresses that are not http(s) and sse without an address", () => {
+    expect(parseMcpImport('{"a":{"url":"ftp://x/y"}}').invalid[0]?.reason).toBe("badAddress");
+    expect(parseMcpImport('{"a":{"type":"sse","command":"x"}}').invalid[0]?.reason).toBe("needsAddress");
+    expect(parseMcpImport('{"a":{"command":"x","args":"oops"}}').invalid[0]?.reason).toBe("badArgs");
+  });
+  it("returns no json when nothing is valid", () => {
+    const res = parseMcpImport('{"a":{"foo":1}}');
+    expect(res.valid).toEqual([]);
+    expect(res.json).toBe("");
+    expect(res.invalid).toHaveLength(1);
+  });
+});
+
+describe("isDestructiveTool", () => {
+  it("flags tools that delete, write, execute or kill", () => {
+    for (const n of ["delete_file", "delete_directory", "write_file", "removeItem", "drop_table", "exec_command", "executeSql", "shell", "kill-process", "danger_wipe"]) {
+      expect(isDestructiveTool(n), n).toBe(true);
+    }
+  });
+  it("leaves read-only tools alone", () => {
+    for (const n of ["read_file", "list_directory", "search_files", "get_file_info", "edit_file", "dropbox_search".replace("dropbox", "files")]) {
+      expect(isDestructiveTool(n), n).toBe(false);
+    }
+  });
+  it("splits names into words", () => {
+    expect(toolWords("deleteDirectory")).toEqual(["delete", "directory"]);
+    expect(toolWords("write_file")).toEqual(["write", "file"]);
+  });
+});

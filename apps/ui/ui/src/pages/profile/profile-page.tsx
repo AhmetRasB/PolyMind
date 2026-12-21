@@ -67,6 +67,9 @@ registerRouteSubtitlesEnglish();
 registerEnglishCatalog(registerModelAccountsEnglish);
 registerEnglishCatalog(registerProfileEnglish);
 
+// POLYMIND: shell. Polymind is a local single-user app: no Discord / GitHub-sign-in / channel accounts, no saved model
+// accounts (those live on "Accounts & models"), no access scopes, no usage page.
+const SHOW_UPSTREAM_ACCOUNT_ROWS = false as boolean;
 const PROFILE_DOCS_URL = "https://docs.openclaw.ai/concepts/user-model";
 
 function accessSummary(scopes: readonly string[] | null) {
@@ -462,9 +465,10 @@ export function ProfilePage(route: { routeData?: string | null }) {
                     }
                   />
                 </Show>
-                <Show when={!isOwnerProfile()}>
+                <Show when={SHOW_UPSTREAM_ACCOUNT_ROWS && !isOwnerProfile()}>
                   <DiscordIdentity />
                 </Show>
+                <Show when={SHOW_UPSTREAM_ACCOUNT_ROWS}>
                 <SettingsRow
                   info
                   title={t("profilePage.identity.githubAccount")}
@@ -497,7 +501,8 @@ export function ProfilePage(route: { routeData?: string | null }) {
                     </span>
                   }
                 />
-                <Show when={!isOwnerProfile()}>
+                </Show>
+                <Show when={SHOW_UPSTREAM_ACCOUNT_ROWS && !isOwnerProfile()}>
                   <OpenClawIdIdentity />
                   <ChannelAccounts />
                 </Show>
@@ -594,7 +599,7 @@ export function ProfilePage(route: { routeData?: string | null }) {
                 true
             }
           />
-          <Show when={hasPresentation() && !initialIdentityPending()}>
+          <Show when={SHOW_UPSTREAM_ACCOUNT_ROWS && hasPresentation() && !initialIdentityPending()}>
             <ModelAccounts
               target={state.modelAccountsTarget}
               personLabel={
@@ -608,6 +613,8 @@ export function ProfilePage(route: { routeData?: string | null }) {
               }
             />
             <GitHubConnections />
+          </Show>
+          <Show when={hasPresentation() && !initialIdentityPending()}>
             <ProfileAttribution
               getView={view}
               canEdit={latest(canWrite)}
@@ -618,7 +625,11 @@ export function ProfilePage(route: { routeData?: string | null }) {
             />
           </Show>
           {}
-          <Show when={hasPresentation() && (!view().selfUser || !initialIdentityPending())}>
+          <Show
+            when={
+              SHOW_UPSTREAM_ACCOUNT_ROWS && hasPresentation() && (!view().selfUser || !initialIdentityPending())
+            }
+          >
             <div id="settings-profile-access">
               <SettingsSection title={t("profilePage.access.title")}>
                 <SettingsRow

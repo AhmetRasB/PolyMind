@@ -5,6 +5,7 @@ import { ShellLayoutBoundary } from "../../app/shell-layout-traits-solid.tsx";
 import type { ConfigSettingPath } from "../../lib/config-setting-id.ts";
 import { buildExternalLinkRel, EXTERNAL_LINK_TARGET } from "../../lib/external-link.ts";
 import { handleNavigationClick } from "../../lib/navigation-click.ts";
+import { rewriteProductUrl } from "../../lib/polymind-brand.ts"; // POLYMIND: upstream docs links point to Polymind
 import { t } from "../../lib/reactive/i18n.ts";
 import type { PluginSettingId } from "../../plugins/plugin-setting-id.ts";
 import { Icon } from "./icon.tsx";
@@ -87,7 +88,11 @@ export function SettingsPage(props: {
 
 export function DocsLink(props: { url: string; children: JSX.Element }) {
   return (
-    <a href={props.url} target={EXTERNAL_LINK_TARGET} rel={buildExternalLinkRel()}>
+    <a
+      href={rewriteProductUrl(props.url)}
+      target={EXTERNAL_LINK_TARGET}
+      rel={buildExternalLinkRel()}
+    >
       {props.children}
     </a>
   );
@@ -97,7 +102,7 @@ export function LearnMoreLink(props: { url: string }) {
   return (
     <a
       class="learn-more-link"
-      href={props.url}
+      href={rewriteProductUrl(props.url)}
       target={EXTERNAL_LINK_TARGET}
       rel={buildExternalLinkRel()}
     >

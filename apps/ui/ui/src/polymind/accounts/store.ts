@@ -269,11 +269,13 @@ export async function deleteCustom(id: string) {
   await Promise.all([loadProviders(), loadModels()]);
 }
 
-export async function refreshModels() {
+/** Re-reads every provider's model list; resolves to the number of models now in the catalog. */
+export async function refreshModels(): Promise<number> {
   const r = await call<{ models: ModelView[]; defaults: Defaults }>(METHOD.modelsRefresh);
   setModels(r.models);
   setDefaults(r.defaults);
   await loadProviders();
+  return r.models.length;
 }
 
 export async function setDefaultModel(patch: { model?: string; planModel?: string | null }) {

@@ -110,8 +110,13 @@ export function prepareApplicationStartup() {
   }
   const focusLocation = parseControlUiFocusLocation(applicationLocation, basePath);
   const startsApplicationRouter = documentMode === null && focusLocation === null;
-  const ownsWarmBoot =
-    startsApplicationRouter && !isRemoteControlUiIngress() && !hasEmbedderTransport();
+  // POLYMIND: no warm boot. A reloaded page restored its cached roster/history and waited for the gateway to certify
+  // an offline recovery scope (`hello.auth.recoveryScope`) that the Polymind server does not send, so after a reload the
+  // sidebar and transcript stayed empty until the browser cache was cleared. Always bootstrap from the server.
+  const ownsWarmBoot = false as boolean;
+  void startsApplicationRouter;
+  void isRemoteControlUiIngress;
+  void hasEmbedderTransport;
   const hasPendingGateway = startup.pendingGatewayUrl !== null;
   const readStartupBootRecord = () =>
     ownsWarmBoot && !hasPendingGateway

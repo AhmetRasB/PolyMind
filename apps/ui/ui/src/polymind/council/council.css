@@ -655,3 +655,44 @@
   padding: var(--space-3) var(--space-4) var(--space-4);
   border-top: 1px solid var(--border);
 }
+
+/* failure notes, approval buttons, role state text */
+.council-fail__more {
+  margin-top: var(--space-2);
+}
+.council-fail__more summary {
+  cursor: pointer;
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs);
+}
+.council-approval {
+  gap: var(--space-1);
+}
+.council-approval__lead {
+  font-size: var(--control-ui-text-sm);
+}
+.council-approval__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+}
+.council-role__state {
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs);
+  white-space: nowrap;
+}
+.council-composer__warn {
+  display: block;
+  white-space: normal;
+  color: var(--warn);
+}
+.council-note {
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  color: var(--muted-strong);
+  font-size: var(--control-ui-text-sm);
+  background: var(--warn-subtle);
+  border-block-end: 1px solid var(--border);
+}

@@ -59,6 +59,7 @@ import {
   type RuntimeView,
   type UseCaseId,
 } from "./store.ts";
+import { downloadBlock, mergeTiers } from "./logic.ts";
 import { tl, type LocalStringKey } from "./strings.ts";
 import "./local.css";
 
@@ -460,7 +461,7 @@ function RecommendSection() {
       { key: "balanced", label: tl("tierBalanced"), desc: tl("tierBalancedDesc"), id: s?.balanced },
       { key: "best", label: tl("tierBest"), desc: tl("tierBestDesc"), id: s?.best },
     ];
-    return rows.map((r) => ({ ...r, model: r.id ? m.get(r.id) : undefined })).filter((r) => r.model !== undefined);
+    return mergeTiers(rows.map((r) => ({ ...r, model: r.id ? m.get(r.id) : undefined })));
   });
   const list = createMemo(() => (set()?.models ?? []).map((id) => byId().get(id)).filter((m): m is RecModel => m !== undefined));
   return (
@@ -507,7 +508,7 @@ function RecommendSection() {
           <Show when={tiers().length > 0 && uc() !== "uncensored"}>
             <div class="pm-local-tiers" role="list">
               <For each={tiers()} keyed={(r) => r.key}>
-                {(r) => <ModelRow m={r().model as RecModel} tier={r().label} tierDesc={r().desc} runtime={chosen()} />}
+                {(r) => <ModelRow m={r().model as RecModel} tier={r().labels.join(" · ")} tierDesc={r().descs[r().descs.length - 1]} runtime={chosen()} />}
               </For>
             </div>
             <h3 class="pm-local-subhead">{tl("allModels")}</h3>
@@ -533,10 +534,26 @@ function RecommendSection() {
 function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtime: RuntimeId | null }) {
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
+  const blockId = `pm-local-dl-${Math.random().toString(36).slice(2, 8)}`;
   const fit = () => fitLabel(props.m);
   const target = () => (props.runtime === "lmstudio" ? props.m.lmstudio : props.m.ollamaTag);
   const pulling = createMemo(() => jobs().some((j) => j.kind === "pull" && j.model === target() && (j.status === "running" || j.status === "awaiting_approval")));
-  const canDownload = () => props.runtime !== null && props.m.fit !== "too_big" && props.m.diskOk && !props.m.installed && !pulling();
+  const block = () => downloadBlock(props.m, props.runtime !== null, pulling());
+  const canDownload = () => block() === null;
+  const blockText = () => {
+    switch (block()) {
+      case "no_runtime":
+        return tl("needRuntime");
+      case "too_big":
+        return tl("blockTooBig");
+      case "no_disk":
+        return tl("blockNoDisk");
+      case "installed":
+        return tl("blockInstalled");
+      default:
+        return undefined;
+    }
+  };
   const download = async () => {
     const rt = props.runtime;
     if (!rt) {
@@ -608,9 +625,10 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
           >
             <Icon name={open() ? "chevronUp" : "chevronsUpDown"} />
           </button>
-          <button type="button" class="btn btn--sm primary" disabled={!canDownload() || busy()} title={props.runtime === null ? tl("needRuntime") : undefined} onClick={() => void download()}>
+          <button type="button" class="btn btn--sm primary" disabled={!canDownload() || busy()} title={blockText()} aria-describedby={blockText() ? `${blockId}-why` : undefined} onClick={() => void download()}>
             {pulling() ? tl("dlRunning") : tl("download")}
           </button>
+          <Show when={blockText()}>{(why) => <span id={`${blockId}-why`} class="pm-local-hint pm-local-why">{why()}</span>}</Show>
         </div>
       </div>
       <Show when={open()}>

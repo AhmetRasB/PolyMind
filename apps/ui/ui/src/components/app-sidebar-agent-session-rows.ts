@@ -154,7 +154,8 @@ export function projectSidebarAgentSessionRows({
       !isSessionHidden(session) &&
       !isMainSession(session.key),
   );
-  const scopedRootRows = rootRows.filter((row) => !isMainSession(row.key));
+  // POLYMIND: the Main chat is a normal row of the list (upstream keeps it behind the Home button only).
+  const scopedRootRows = [...rootRows];
   const lineageRouteAgentId = normalizeAgentId(
     parseAgentSessionKey(navigationState.routeSessionKey)?.agentId ?? "",
   );

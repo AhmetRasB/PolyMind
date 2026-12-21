@@ -13,9 +13,12 @@ import {
   SettingsStatus,
 } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
+import { categoryLabel, entryDescription, paramHint, paramLabel, type Lang } from "./catalog-text.ts";
 import { ps, type StudioKey } from "./i18n.ts";
+import { isDestructiveTool, parseMcpImport, type ParsedImport } from "./mcp-logic.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
 
 type McpTool = { name: string; description: string; autoApprove: boolean };
@@ -80,6 +83,8 @@ type ImportEntry = {
   headerKeys: string[];
 };
 
+const uiLang = (): Lang => (getLocale() === "tr" ? "tr" : "en");
+
 const STATE_KIND = {
   running: "ok",
   starting: "running",
@@ -90,7 +95,10 @@ const STATE_KIND = {
 
 export function McpPanel(props: { gateway: StudioGateway }) {
   const gw = props.gateway;
-  const [view, setView] = createSignal<"installed" | "market">("installed");
+  // POLYMIND: ?view=market opens the marketplace directly (Search > "Open Marketplace")
+  const [view, setView] = createSignal<"installed" | "market">(
+    typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "market" ? "market" : "installed",
+  );
   const [servers, setServers] = createSignal<McpServer[] | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const [catalog, setCatalog] = createSignal<CatalogEntry[]>([]);
@@ -156,17 +164,32 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   const toggle = (s: McpServer, enabled: boolean) =>
     run(s.name, "toggle", () => gw.call("polymind.mcp.setEnabled", { name: s.name, enabled }));
   const restart = (s: McpServer) =>
-    run(s.name, "restart", () => gw.call("polymind.mcp.restart", { name: s.name }));
+    run(s.name, "restart", async () => {
+      await gw.call("polymind.mcp.restart", { name: s.name });
+      showToast({ message: ps("mcp.restarted", { name: s.name }), severity: "success" });
+    });
   const approveChanged = (s: McpServer) =>
     run(s.name, "approve", () => gw.call("polymind.mcp.approveChanged", { name: s.name }));
-  const setAuto = (s: McpServer, tool: string, on: boolean) => {
+  const setAuto = async (s: McpServer, tool: string, on: boolean) => {
+    // tools that delete, overwrite or run things never get a one-click auto-approve
+    if (on && isDestructiveTool(tool)) {
+      const ok = await showConfirmDialog({
+        title: ps("mcp.autoConfirmTitle", { tool }),
+        message: ps("mcp.autoConfirmMessage", { tool }),
+        confirmLabel: ps("mcp.autoConfirmOk"),
+        danger: true,
+      });
+      if (!ok) {
+        return;
+      }
+    }
     const set = new Set(s.tools.filter((t) => t.autoApprove).map((t) => t.name));
     if (on) {
       set.add(tool);
     } else {
       set.delete(tool);
     }
-    return run(s.name, "auto", () =>
+    await run(s.name, "auto", () =>
       gw.call("polymind.mcp.setAutoApprove", { name: s.name, tools: [...set] }),
     );
   };
@@ -189,7 +212,16 @@ export function McpPanel(props: { gateway: StudioGateway }) {
       (e) =>
         (cat === "all" || e.category === cat) &&
         (!q ||
-          [e.name, e.id, e.description, e.category, ...e.tags, e.replaces ?? ""].some((x) =>
+          [
+            e.name,
+            e.id,
+            e.description,
+            entryDescription(e, uiLang()),
+            e.category,
+            categoryLabel(e.category, uiLang()),
+            ...e.tags,
+            e.replaces ?? "",
+          ].some((x) =>
             x.toLowerCase().includes(q),
           )),
     );
@@ -217,7 +249,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
             onChange={(event) => setCategory(event.currentTarget.value)}
           >
             <option value="all">{ps("mcp.category.all")}</option>
-            <For each={categories()}>{(c) => <option value={c}>{c}</option>}</For>
+            <For each={categories()}>{(c) => <option value={c}>{categoryLabel(c, uiLang())}</option>}</For>
           </select>
         </Show>
         <span class="studio-toolbar__fill" />
@@ -348,6 +380,7 @@ function ServerRow(props: {
     ]
       .filter(Boolean)
       .join(" · ");
+  const changed = () => new Set(s().changedTools ?? []);
   const detailId = () => `studio-mcp-${s().name.replace(/[^a-z0-9-]/giu, "-")}`;
   return (
     <div
@@ -363,6 +396,8 @@ function ServerRow(props: {
           class="mcp-server-row__summary"
           aria-expanded={props.open ? "true" : "false"}
           aria-controls={detailId()}
+          aria-label={`${s().name}: ${props.open ? ps("common.collapse") : ps("common.expand")}`}
+          title={props.open ? ps("common.collapse") : ps("common.expand")}
           onClick={() => props.onToggleOpen()}
         >
           <span class="mcp-server-row__name">{s().name}</span>
@@ -403,12 +438,12 @@ function ServerRow(props: {
             )}
           </Show>
           <Show when={s().stderrTail.length > 0}>
-            <div>
-              <p class="mcp-server-row__label">{ps("mcp.logs")}</p>
+            <details class="studio-logs-details" open={s().state === "error"}>
+              <summary class="mcp-server-row__label">{ps("mcp.logs")}</summary>
               <div class="studio-logs">
                 <Code>{s().stderrTail.join("\n")}</Code>
               </div>
-            </div>
+            </details>
           </Show>
           <Show when={(s().changedTools ?? []).length > 0}>
             <div class="mcp-server-changed" role="alert">
@@ -421,59 +456,86 @@ function ServerRow(props: {
             </div>
           </Show>
           <div>
-            <p class="mcp-server-row__label">
-              {ps("mcp.toolsHeading")} · {ps("mcp.autoApprove")}
-            </p>
+            <Show when={s().tools.length > 0}>
+              <p class="mcp-server-row__label">
+                {ps("mcp.toolsHeading")} · {ps("mcp.autoApprove")}
+              </p>
+            </Show>
             <Show
               when={s().tools.length > 0}
-              fallback={<span class="settings-row__desc">{ps("mcp.noTools")}</span>}
+              fallback={
+                <span class="settings-row__desc">{s().enabled ? ps("mcp.noTools") : ps("mcp.serverOff")}</span>
+              }
             >
               <ul class="mcp-server-tools__list">
                 <For each={s().tools} keyed={(t) => t.name}>
-                  {(tool) => (
-                    <li class="studio-tool">
-                      <span class="studio-tool__text">
-                        <span class="studio-tool__name">{tool().name}</span>
-                        <Show when={tool().description}>
-                          <span class="studio-tool__desc">{tool().description}</span>
-                        </Show>
-                      </span>
-                      <Switch
-                        size="sm"
-                        ariaLabel={`${ps("mcp.autoApprove")}: ${tool().name}`}
-                        checked={tool().autoApprove}
-                        saving={props.busy}
-                        onChange={(on) => {
-                          props.onAuto(tool().name, on);
-                          return false;
-                        }}
-                      />
-                    </li>
-                  )}
+                  {(tool) => {
+                    // while the banner is up the server has suspended auto-approval for this tool
+                    const needsAgain = () => changed().has(tool().name);
+                    return (
+                      <li class="studio-tool">
+                        <span class="studio-tool__text">
+                          <span class="studio-tool__name">
+                            {tool().name}
+                            <Show when={needsAgain()}>
+                              <Badge kind="warn">{ps("mcp.toolNeedsApproval")}</Badge>
+                            </Show>
+                            <Show when={!needsAgain() && isDestructiveTool(tool().name)}>
+                              <Badge kind="warn" title={ps("mcp.destructiveHint")}>
+                                {ps("mcp.destructive")}
+                              </Badge>
+                            </Show>
+                          </span>
+                          <Show when={tool().description}>
+                            <span class="studio-tool__desc">{tool().description}</span>
+                          </Show>
+                          <Show when={needsAgain()}>
+                            <span class="studio-tool__desc studio-tool__desc--full">{ps("mcp.toolChangedHint")}</span>
+                          </Show>
+                        </span>
+                        <Switch
+                          size="sm"
+                          ariaLabel={`${ps("mcp.autoApprove")}: ${tool().name}`}
+                          ariaDescription={needsAgain() ? ps("mcp.toolChangedHint") : undefined}
+                          checked={needsAgain() ? false : tool().autoApprove}
+                          disabled={needsAgain()}
+                          saving={props.busy}
+                          onChange={(on) => {
+                            props.onAuto(tool().name, on);
+                            return false;
+                          }}
+                        />
+                      </li>
+                    );
+                  }}
                 </For>
               </ul>
               <span class="settings-row__desc">{ps("mcp.autoApproveHint")}</span>
             </Show>
           </div>
-          <div class="mcp-server-row__footer studio-row-actions">
-            <button
-              type="button"
-              class="btn btn--sm"
-              disabled={props.busy || !s().enabled}
-              onClick={() => props.onRestart()}
+          <div class="mcp-server-row__footer studio-server-footer">
+            <Show
+              when={s().enabled}
+              fallback={
+                <button type="button" class="btn btn--sm" disabled={props.busy} onClick={() => props.onToggle(true)}>
+                  {ps("mcp.enable")}
+                </button>
+              }
             >
-              <Icon name="refresh" />
-              {props.busy ? ps("mcp.restarting") : ps("mcp.restart")}
-            </button>
+              <button type="button" class="btn btn--sm" disabled={props.busy} onClick={() => props.onRestart()}>
+                <Icon name="refresh" />
+                {props.busy ? ps("mcp.restarting") : ps("mcp.restart")}
+              </button>
+            </Show>
+            <CopyButton text={s().commandLine} idleLabel={ps("common.copy")} iconFeedback />
             <button
               type="button"
-              class="btn btn--sm btn--ghost danger"
+              class="btn btn--sm btn--ghost danger studio-server-footer__remove"
               disabled={props.busy}
               onClick={() => props.onRemove()}
             >
               {ps("common.remove")}
             </button>
-            <CopyButton text={s().commandLine} idleLabel={ps("common.copy")} iconFeedback />
           </div>
         </div>
       </Show>
@@ -511,7 +573,7 @@ function MarketRow(props: { entry: CatalogEntry; onInstall: () => void }) {
       }
       description={
         <>
-          {e().description}
+          {entryDescription(e(), uiLang())}
           <Show when={e().replaces}>
             {" "}
             <em>{ps("mcp.replaces", { name: e().replaces ?? "" })}</em>
@@ -600,7 +662,15 @@ function InstallDialog(props: {
   return (
     <StudioDialog
       label={ps("mcp.installTitle", { name: e().name })}
-      description={preview() ? ps("mcp.installLead") : e().params.length ? ps("mcp.installFill") : undefined}
+      description={
+        preview()
+          ? preview()?.transport === "stdio"
+            ? ps("mcp.installLead")
+            : ps("mcp.installLeadRemote")
+          : e().params.length
+            ? ps("mcp.installFill")
+            : undefined
+      }
       busy={working()}
       onClose={props.onClose}
       footer={
@@ -646,8 +716,8 @@ function InstallDialog(props: {
             <For each={e().params} keyed={(p) => p.name}>
               {(param) => (
                 <Field
-                  label={`${param().name}${param().optional ? ` (${ps("common.optional")})` : ""}`}
-                  hint={param().description}
+                  label={`${paramLabel(param(), uiLang())}${param().optional ? ` (${ps("common.optional")})` : ""}`}
+                  hint={paramHint(param(), uiLang())}
                 >
                   <Show
                     when={param().secret}
@@ -664,7 +734,7 @@ function InstallDialog(props: {
                     }
                   >
                     <SettingsSecretInput
-                      ariaLabel={param().name}
+                      ariaLabel={paramLabel(param(), uiLang())}
                       value={values()[param().name] ?? ""}
                       placeholder={ps("mcp.secretPlaceholder")}
                       visible={shown()[param().name] === true}
@@ -685,7 +755,7 @@ function InstallDialog(props: {
               <p class="mcp-server-row__label">
                 {p().transport === "stdio" ? ps("mcp.willRun") : ps("mcp.willConnect")}
               </p>
-              <Code label={ps("mcp.command")}>{p().commandLine}</Code>
+              <Code label={p().transport === "stdio" ? ps("mcp.command") : ps("mcp.url")}>{p().url ?? p().commandLine}</Code>
             </div>
             <Show when={p().env.length > 0}>
               <ul class="studio-env">
@@ -721,38 +791,62 @@ function ImportDialog(props: {
 }) {
   const gw = props.gateway;
   const [text, setText] = createSignal("");
+  const [parsed, setParsed] = createSignal<ParsedImport | null>(null);
   const [entries, setEntries] = createSignal<ImportEntry[] | null>(null);
   const [selected, setSelected] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal<string | null>(null);
   const [working, setWorking] = createSignal(false);
 
   async function preview() {
-    setWorking(true);
     setError(null);
+    // every entry is checked here first: valid ones go on, invalid ones are listed with a plain reason
+    const p = parseMcpImport(text());
+    setParsed(p);
+    if (p.fatal) {
+      setError(ps(`mcp.importFatal.${p.fatal}` as StudioKey));
+      return;
+    }
+    if (p.valid.length === 0) {
+      setError(ps("mcp.importNothing"));
+      return;
+    }
+    setWorking(true);
     try {
-      const res = await gw.call<{ servers: ImportEntry[] }>("polymind.mcp.importPreview", { json: text() });
+      const res = await gw.call<{ servers: ImportEntry[] }>("polymind.mcp.importPreview", { json: p.json });
       setEntries(res.servers);
       setSelected(Object.fromEntries(res.servers.map((s) => [s.name, true])));
-    } catch (err) {
-      setError(errorMessage(err));
+    } catch {
+      setError(ps("mcp.importServerError"));
     } finally {
       setWorking(false);
     }
   }
   const chosen = () => (entries() ?? []).filter((s) => selected()[s.name]);
+  const chosenCommands = () => chosen().filter((s) => s.transport === "stdio");
   async function confirm() {
     setWorking(true);
     setError(null);
     try {
       const res = await gw.call<{ servers: unknown[]; errors: unknown[] }>("polymind.mcp.import", {
-        json: text(),
+        json: parsed()?.json ?? text(),
         confirmed: true,
         names: chosen().map((s) => s.name),
       });
-      props.onDone(res.servers.length, res.errors.length);
+      props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0));
     } catch (err) {
       setError(errorMessage(err));
       setWorking(false);
+    }
+  }
+  async function pasteFromClipboard() {
+    try {
+      const clip = await navigator.clipboard.readText();
+      if (clip) {
+        setText(clip);
+        setError(null);
+      }
+    } catch {
+      // clipboard access denied: the user can still paste into the box
     }
   }
   return (
@@ -801,53 +895,101 @@ function ImportDialog(props: {
       <Show
         when={entries()}
         fallback={
-          <textarea
-            class="settings-input studio-textarea"
-            aria-label={ps("mcp.importTitle")}
-            spellcheck={false}
-            placeholder={ps("mcp.importPlaceholder")}
-            value={text()}
-            onInput={(event) => setText(event.currentTarget.value)}
-          />
+          <>
+            <textarea
+              class="settings-input studio-textarea"
+              aria-label={ps("mcp.importTitle")}
+              spellcheck={false}
+              placeholder={ps("mcp.importPlaceholder")}
+              value={text()}
+              onInput={(event) => setText(event.currentTarget.value)}
+            />
+            <Show when={typeof navigator !== "undefined" && Boolean(navigator.clipboard?.readText)}>
+              <div>
+                <button type="button" class="btn btn--sm" onClick={() => void pasteFromClipboard()}>
+                  <Icon name="copy" />
+                  {ps("mcp.importPaste")}
+                </button>
+              </div>
+            </Show>
+          </>
         }
       >
         {(list) => (
-          <div class="settings-group">
-            <For each={list()} keyed={(s) => s.name}>
-              {(s) => (
-                <label class="settings-row studio-import-row">
-                  <input
-                    type="checkbox"
-                    checked={selected()[s().name] === true}
-                    onChange={(event) =>
-                      setSelected((prev) => ({ ...prev, [s().name]: event.currentTarget.checked }))
-                    }
-                  />
-                  <span class="settings-row__text">
-                    <span class="settings-row__title">
-                      {s().name}
-                      <span class="studio-badges">
-                        <Badge kind={s().replaces ? "warn" : "ok"}>
-                          {s().replaces ? ps("mcp.importReplaces") : ps("mcp.importNew")}
-                        </Badge>
-                        <Show when={!s().enabled}>
-                          <Badge>{ps("mcp.disabledImport")}</Badge>
-                        </Show>
+          <>
+            <Show when={chosenCommands().length > 0}>
+              <div class="studio-import-warn" role="alert">
+                <strong>{ps("mcp.importWarnTitle")}</strong>
+                <span>{ps("mcp.importWarnText", { n: chosenCommands().length })}</span>
+                <ul class="studio-env">
+                  <For each={chosenCommands()}>
+                    {(s) => (
+                      <li>
+                        <strong>{s.name}</strong>: {s.commandLine}
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            </Show>
+            <Show when={(parsed()?.invalid.length ?? 0) > 0}>
+              <div class="studio-import-skipped" role="status">
+                <span>{ps("mcp.importSkipped", { n: parsed()?.invalid.length ?? 0 })}</span>
+                <ul>
+                  <For each={parsed()?.invalid ?? []}>
+                    {(issue) => (
+                      <li>
+                        <strong>{issue.name || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            </Show>
+            <div class="settings-group">
+              <For each={list()} keyed={(s) => s.name}>
+                {(s) => (
+                  <label class="settings-row studio-import-row">
+                    <input
+                      type="checkbox"
+                      checked={selected()[s().name] === true}
+                      onChange={(event) =>
+                        setSelected((prev) => ({ ...prev, [s().name]: event.currentTarget.checked }))
+                      }
+                    />
+                    <span class="settings-row__text">
+                      <span class="settings-row__title">
+                        {s().name}
+                        <span class="studio-badges">
+                          <Badge kind={s().replaces ? "warn" : "ok"}>
+                            {s().replaces ? ps("mcp.importReplaces") : ps("mcp.importNew")}
+                          </Badge>
+                          <Show when={!s().enabled}>
+                            <Badge>{ps("mcp.disabledImport")}</Badge>
+                          </Show>
+                        </span>
                       </span>
+                      <Show
+                        when={s().transport === "stdio"}
+                        fallback={
+                          <span class="settings-row__desc">{ps("mcp.importRemoteLine", { url: s().commandLine })}</span>
+                        }
+                      >
+                        <code class="settings-row__desc">{s().commandLine}</code>
+                      </Show>
+                      <Show when={s().envKeys.length + s().headerKeys.length > 0}>
+                        <span class="settings-row__desc">
+                          {s().envKeys.length
+                            ? ps("mcp.env", { keys: s().envKeys.join(", ") })
+                            : ps("mcp.headers", { keys: s().headerKeys.join(", ") })}
+                        </span>
+                      </Show>
                     </span>
-                    <code class="settings-row__desc">{s().commandLine}</code>
-                    <Show when={s().envKeys.length + s().headerKeys.length > 0}>
-                      <span class="settings-row__desc">
-                        {s().envKeys.length
-                          ? ps("mcp.env", { keys: s().envKeys.join(", ") })
-                          : ps("mcp.headers", { keys: s().headerKeys.join(", ") })}
-                      </span>
-                    </Show>
-                  </span>
-                </label>
-              )}
-            </For>
-          </div>
+                  </label>
+                )}
+              </For>
+            </div>
+          </>
         )}
       </Show>
     </StudioDialog>

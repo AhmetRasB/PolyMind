@@ -1,0 +1,27 @@
+import { describe, expect, it } from "vitest";
+import { installFacts, looksLikeGitSource } from "./logic.ts";
+
+const entry = { displayName: "Sales", name: "sales", kind: "git" as const, url: "https://github.com/o/r", collection: "Bundled", skills: 3, commands: 2, mcpServers: ["crm"], license: "MIT", version: "1.0.0" };
+
+describe("installFacts", () => {
+  it("lists what a catalog install adds", () => {
+    const f = installFacts(entry);
+    expect(f).toMatchObject({ name: "Sales", remote: true, source: "https://github.com/o/r", skills: 3, commands: 2, mcpServers: ["crm"] });
+  });
+  it("uses the collection as source for bundled entries and tolerates missing counts", () => {
+    const f = installFacts({ ...entry, kind: "local", url: null, skills: null, commands: null, mcpServers: null });
+    expect(f.remote).toBe(false);
+    expect(f.source).toBe("Bundled");
+    expect(f.skills).toBeNull();
+    expect(f.mcpServers).toEqual([]);
+  });
+});
+
+describe("looksLikeGitSource", () => {
+  it("separates git sources from folders", () => {
+    expect(looksLikeGitSource("https://github.com/o/r")).toBe(true);
+    expect(looksLikeGitSource("owner/repo")).toBe(true);
+    expect(looksLikeGitSource("~/skills/my-skill")).toBe(false);
+    expect(looksLikeGitSource("/Users/me/skills")).toBe(false);
+  });
+});

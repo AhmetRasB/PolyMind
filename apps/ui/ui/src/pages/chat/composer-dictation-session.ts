@@ -6,7 +6,7 @@ import { t } from "../../i18n/index.ts";
 import { registerChatDictationEnglish } from "../../i18n/locales/en-chat-dictation.ts";
 import { bytesToBase64 } from "../../lib/bytes-base64.ts";
 import { formatUiError, formatUiExternalText } from "../../lib/format-error.ts";
-import { registerEnglishCatalog } from "../../lib/reactive/i18n.ts";
+import { getLocale, registerEnglishCatalog } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import type { ComposerDictationRecoveryTarget } from "./composer-dictation-recovery.ts";
 import {
@@ -254,6 +254,8 @@ export class ComposerDictationSession {
       mode: "transcription",
       transport: "gateway-relay",
       brain: "none",
+      // POLYMIND: lets the server prefer speech models that know the page language (Turkish).
+      uiLanguage: getLocale(),
       ...(this.options?.sessionKey ? { sessionKey: this.options.sessionKey } : {}),
       ...(this.options?.recovery ? { recoverDraft: true } : {}),
     });

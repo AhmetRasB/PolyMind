@@ -148,6 +148,28 @@ export function isToolCardSkipped(card: ToolCard): boolean {
   );
 }
 
+/** POLYMIND: why the server did not run a tool ("denied" by the user, "plan-blocked" in Plan mode). */
+export type PolymindToolOutcome = "denied" | "plan-blocked";
+
+export function readPolymindToolOutcome(
+  card: Pick<ToolCard, "details" | "outputText" | "isError">,
+): PolymindToolOutcome | undefined {
+  const value = readRecord(card.details)?.polymindOutcome;
+  if (value === "denied" || value === "plan-blocked") {
+    return value;
+  }
+  // A transcript reloaded from storage carries only the text the engine returned for these two cases.
+  if (card.isError === true && typeof card.outputText === "string") {
+    if (card.outputText.startsWith("The user denied permission")) {
+      return "denied";
+    }
+    if (card.outputText.startsWith("Plan mode is active")) {
+      return "plan-blocked";
+    }
+  }
+  return undefined;
+}
+
 export function isToolCardError(card: ToolCard): boolean {
   if (isToolCardSkipped(card)) {
     return false;
@@ -165,6 +187,11 @@ export function resolveToolCardOutcome(
 ): ToolCardOutcome {
   if (isToolCardSkipped(card)) {
     return "skipped";
+  }
+  // POLYMIND: a denied or Plan-blocked call is not a failure.
+  const polymind = readPolymindToolOutcome(card);
+  if (polymind) {
+    return polymind === "denied" ? "skipped" : "blocked";
   }
   if (card.toolOutput?.outcome === "unknown") {
     return isToolCardError(card) ? "failed" : "unknown";

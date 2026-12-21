@@ -10,6 +10,7 @@ import {
   resolveGatewayStartupRetryAfterMs,
   readPairingConnectErrorDetails,
 } from "@openclaw/gateway-client/browser";
+import { localizeGatewayResult } from "../polymind/server-text.ts"; // POLYMIND: localized server strings
 import type {
   GatewayScopeUpgrade,
   ScopeUpgradeBinding,
@@ -78,6 +79,8 @@ type SilenceProbe = {
   sent: Map<string, number>;
   abort: AbortController;
 };
+
+const POLYMIND_LOCAL_RECOVERY_SCOPE = "polymind-local";
 
 export class GatewayBrowserClient {
   readonly #client: GatewayProtocolClient<ConnectPlan>;
@@ -436,6 +439,12 @@ export class GatewayBrowserClient {
   }
 
   #handleConnectHello(hello: GatewayHelloOk, plan: ConnectPlan) {
+    // POLYMIND: the local server does not send `auth.recoveryScope`. Without it the warm-boot / outbox code
+    // treats the account as unverifiable: on reload it retired the offline scope, the saved-message store became
+    // "unavailable" (transcript vanished, "Couldn't check saved messages"). One local user: a fixed scope.
+    if (hello.auth && !hello.auth.recoveryScope) {
+      hello = { ...hello, auth: { ...hello.auth, recoveryScope: POLYMIND_LOCAL_RECOVERY_SCOPE } };
+    }
     const catalog = this.#helloFeatureCatalog;
     const features = hello.features;
     if (catalog && !catalog.disabled) {
@@ -807,7 +816,7 @@ export class GatewayBrowserClient {
             requestOptions,
           )
         : this.#chatEvents.request<T>(this.#client, method, params, requestOptions);
-    return trackForegroundActivity(request);
+    return trackForegroundActivity(request.then((result) => localizeGatewayResult(method, result))); // POLYMIND: localized server strings
   }
 
   async requestScopeUpgrade(options: { onPending?: (requestId: string) => void } = {}) {

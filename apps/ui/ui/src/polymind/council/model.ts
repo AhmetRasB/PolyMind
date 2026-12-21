@@ -1,4 +1,5 @@
 // POLYMIND: Council wire types, gateway calls and the event reducer (plain data, no Solid).
+import { isCancelledText, looksLikeFailure } from "./errors.ts";
 
 export type CouncilLang = "en" | "tr";
 
@@ -11,6 +12,8 @@ export type AgentResponse = {
   executionTimeSecs: number;
   error?: string | null;
   isLimited: boolean;
+  /** Newer servers state the outcome explicitly ("failed" | "cancelled" | "limited" | "completed"). */
+  status?: string;
 };
 
 export type CouncilTurn = { userPrompt: string; responses: AgentResponse[] };
@@ -42,7 +45,8 @@ export type RoleRow = {
 export type RolesPayload = {
   roles: RoleConfig;
   table: RoleRow[];
-  scope: "project" | "default" | "builtin";
+  scope: "project" | "default" | "builtin" | "saved";
+  unavailable?: { role: string; member: string; reason: string }[];
 };
 
 export type CliMember = {
@@ -52,6 +56,9 @@ export type CliMember = {
   icon: string;
   installed: boolean;
   modelPin?: string | null;
+  /** Newer servers: false when installed but not working (`reason` says why). */
+  usable?: boolean;
+  reason?: string | null;
 };
 export type ModelMember = {
   id: string;
@@ -76,6 +83,9 @@ export type AgentAvailability = {
   modelPin?: string | null;
   roleEn: string;
   roleTr: string;
+  usable?: boolean;
+  broken?: boolean;
+  reason?: string | null;
 };
 
 export type ProjectInfo = { index: number; name: string; path: string; modified: string; hasGit: boolean };
@@ -90,13 +100,15 @@ export type HistoryEntry = {
   project: string;
   timestamp: string;
   sizeBytes: number;
+  /** Newer servers send the first task as a title; older ones do not. */
+  title?: string;
 };
 
 export type SummaryRow = {
   agentId: string;
   name: string;
   role: string;
-  status: "completed" | "failed" | "limited";
+  status: "completed" | "failed" | "limited" | "cancelled" | "denied";
   statusLabel: string;
   success: boolean;
   isLimited: boolean;
@@ -113,7 +125,7 @@ export type CouncilSummary = {
 
 // --------------------------------------------------------------- run view
 
-export type StageStatus = "running" | "done" | "failed" | "limited" | "cancelled";
+export type StageStatus = "running" | "done" | "failed" | "limited" | "cancelled" | "denied";
 
 export type StageView = {
   stage: number;
@@ -125,6 +137,8 @@ export type StageView = {
   message: string;
   status: StageStatus;
   response?: AgentResponse;
+  /** Short failure text sent by newer servers (the response carries the long one). */
+  error?: string;
 };
 
 export type CommandResult = {
@@ -134,6 +148,8 @@ export type CommandResult = {
   command?: string | null;
   exitCode?: number | null;
   outputTail: string;
+  /** The command does not exist on this computer: it was not run (shown as "not run", never as a failure). */
+  notAvailable?: boolean;
 };
 
 export type AttemptView = {
@@ -144,7 +160,7 @@ export type AttemptView = {
   message: string;
   outputs: AgentResponse[];
   modified?: string;
-  review?: { approved: boolean; feedback: string; reviewerName: string };
+  review?: { approved: boolean; feedback: string; reviewerName: string; unavailable?: boolean };
   result?: CommandResult;
   swaps: { from: string; to: string; reason: string }[];
 };
@@ -166,8 +182,11 @@ export type RunView = {
   phases: PhaseView[];
   log: LogLine[];
   plan?: string;
+  /** Newer servers say whether the plan can be executed (enough stages answered) and why not. */
+  planReady?: boolean;
+  planMessage?: string;
   historyFile?: string | null;
-  finished?: { success: boolean; message: string };
+  finished?: { success: boolean; message: string; cancelled?: boolean; status?: string };
   outcome?: Record<string, unknown>;
   approvals: PendingApproval[];
   /** Number of events folded in (used to resume with `run.get after=`). */
@@ -195,8 +214,34 @@ const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
 const num = (v: unknown, d = 0): number => (typeof v === "number" ? v : d);
 const bool = (v: unknown): boolean => v === true;
 
-function stageStatusOf(r: AgentResponse): StageStatus {
-  return r.isLimited ? "limited" : r.success ? "done" : "failed";
+/** Outcome of one stage. Unknown or missing `status` values behave like the older success/limited flags. */
+export function stageStatusOf(r: AgentResponse, declared?: string): StageStatus {
+  const d = declared || r.status || "";
+  if (d === "cancelled") {
+    return "cancelled";
+  }
+  if (d === "denied") {
+    return "denied";
+  }
+  if (d === "failed") {
+    return "failed";
+  }
+  if (d === "limited" || r.isLimited) {
+    return "limited";
+  }
+  if (!r.success) {
+    return isCancelledText(r.error || r.content) ? "cancelled" : "failed";
+  }
+  return looksLikeFailure(r.content) ? "failed" : "done";
+}
+
+/** A stage that is not "done" never renders its text as an answer: the error (or the odd "answer") becomes the error. */
+function normalizeResponse(r: AgentResponse, status: StageStatus, evError: string): AgentResponse {
+  if (status === "done") {
+    return r;
+  }
+  const error = evError || r.error || (r.success ? r.content : "") || "";
+  return { ...r, success: false, error, content: r.success ? "" : r.content };
 }
 
 function phaseOf(run: RunView, phase: number, name?: string): PhaseView {
@@ -260,11 +305,14 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
     }
     case "stageFinished": {
       const stage = num(ev.stage);
-      const response = ev.response as AgentResponse;
+      const raw = ev.response as AgentResponse;
+      const status = stageStatusOf(raw, str(ev.status));
+      const response = normalizeResponse(raw, status, str(ev.error));
       const existing = run.stages.find((s) => s.stage === stage);
       if (existing) {
         existing.response = response;
-        existing.status = stageStatusOf(response);
+        existing.status = status;
+        existing.error = str(ev.error) || undefined;
       } else {
         run.stages = [
           ...run.stages,
@@ -276,8 +324,9 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
             agentId: response.agentId,
             agentName: response.name,
             message: "",
-            status: stageStatusOf(response),
+            status,
             response,
+            error: str(ev.error) || undefined,
           },
         ].toSorted((a, b) => a.stage - b.stage);
       }
@@ -296,15 +345,26 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       });
       break;
     }
-    case "agentOutput":
-      latestAttempt(run, num(ev.phase)).outputs.push(ev.response as AgentResponse);
+    case "agentOutput": {
+      const raw = ev.response as AgentResponse;
+      const denied = (raw as { denied?: boolean }).denied === true;
+      const status = stageStatusOf(raw, denied ? "denied" : str(ev.status));
+      latestAttempt(run, num(ev.phase)).outputs.push({ ...normalizeResponse(raw, status, str(ev.error)), status });
       break;
+    }
     case "modifiedFiles":
       latestAttempt(run, 1).modified = str(ev.status);
       break;
     case "reviewResult": {
       const a = latestAttempt(run, 2);
-      a.review = { approved: bool(ev.approved), feedback: str(ev.feedback), reviewerName: str(ev.reviewerName) };
+      const unavailable =
+        bool(ev.unavailable) || ["unavailable", "skipped", "error", "failed"].includes(str(ev.status));
+      a.review = {
+        approved: bool(ev.approved),
+        feedback: str(ev.feedback),
+        reviewerName: str(ev.reviewerName),
+        ...(unavailable ? { unavailable: true } : {}),
+      };
       if (!a.maxAttempts || a.maxAttempts === 1) {
         a.attempt = num(ev.attempt, a.attempt);
         a.maxAttempts = num(ev.maxAttempts, a.maxAttempts);
@@ -322,6 +382,7 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
         command: (ev.command as string | null) ?? null,
         exitCode: (ev.exitCode as number | null) ?? null,
         outputTail: str(ev.outputTail),
+        ...(bool(ev.notAvailable) ? { notAvailable: true } : {}),
       };
       a.attempt = num(ev.attempt, a.attempt);
       a.maxAttempts = num(ev.maxAttempts, a.maxAttempts);
@@ -359,13 +420,20 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       break;
     case "planReady":
       run.plan = str(ev.plan);
+      run.planReady = typeof ev.ready === "boolean" ? ev.ready : undefined;
+      run.planMessage = str(ev.message) || undefined;
       run.historyFile = (ev.historyFile as string | null) ?? null;
       break;
     case "outcome":
       run.outcome = ev.outcome as Record<string, unknown>;
       break;
     case "finished":
-      run.finished = { success: bool(ev.success), message: str(ev.message) };
+      run.finished = {
+        success: bool(ev.success),
+        message: str(ev.message),
+        status: str(ev.status) || undefined,
+        cancelled: bool(ev.cancelled) || str(ev.status) === "cancelled" || (!bool(ev.success) && isCancelledText(str(ev.message))),
+      };
       for (const s of run.stages) {
         if (s.status === "running") {
           s.status = "cancelled";
@@ -391,11 +459,11 @@ export function phaseState(run: RunView, phase: number): PhaseState {
   }
   if (phase === 2) {
     if (last.review) {
-      return last.review.approved ? "passed" : "failed";
+      return last.review.unavailable ? "skipped" : last.review.approved ? "passed" : "failed";
     }
   } else if (phase >= 3) {
     if (last.result) {
-      return last.result.skipped ? "skipped" : last.result.passed ? "passed" : "failed";
+      return last.result.skipped || last.result.notAvailable ? "skipped" : last.result.passed ? "passed" : "failed";
     }
   } else if (last.outputs.length > 0) {
     const ok = last.outputs[last.outputs.length - 1]!.success;

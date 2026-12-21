@@ -13,7 +13,9 @@ import {
 } from "../lib/connection-hints.ts";
 import { formatGatewayHost } from "../lib/gateway-host.ts";
 import { classifyGatewaySecret } from "../lib/gateway-secret-shape.ts";
+import { POLYMIND_REPO_URL } from "../lib/polymind-brand.ts"; // POLYMIND: shell
 import { t } from "../lib/reactive/i18n.ts";
+import { pshell } from "../polymind/shell/i18n.ts"; // POLYMIND: shell
 
 const browserSecurityErrorCode: typeof BROWSER_WEBSOCKET_SECURITY_ERROR_CODE =
   "BROWSER_WEBSOCKET_SECURITY_ERROR";
@@ -159,7 +161,54 @@ function buildFeedback(
   };
 }
 
+// POLYMIND: shell. The upstream failure screens tell the user to run `openclaw ...` commands and link to the upstream
+// docs. Polymind has neither: the way back in is the link the app or the server printed.
+const NO_LINK_KINDS = new Set<string>([
+  "auth-required",
+  "auth-failed",
+  "bootstrap-invalid",
+  "pairing-required",
+  "verified-user-required",
+  "access-denied",
+  "trusted-proxy",
+]);
+
 export function resolveLoginFailureFeedback(
+  params: LoginFailureFeedbackParams,
+): LoginFailureFeedback | null {
+  const upstream = resolveUpstreamLoginFailureFeedback(params);
+  if (!upstream) {
+    return null;
+  }
+  const base = { ...upstream, primaryCommand: undefined, docsHref: POLYMIND_REPO_URL };
+  const steps = (keys: readonly Parameters<typeof pshell>[0][]) =>
+    keys.map((key) => ({ text: pshell(key, { host: formatGatewayHost(params.gatewayUrl) }), commands: [] }));
+  if (NO_LINK_KINDS.has(upstream.kind)) {
+    const wrong = upstream.kind === "auth-failed";
+    return {
+      ...base,
+      title: pshell(wrong ? "link.wrong.title" : "link.missing.title"),
+      summary: pshell(wrong ? "link.wrong.summary" : "link.missing.summary"),
+      steps: steps(["link.step.desktop", "link.step.browser", "link.step.then"]),
+      details: undefined,
+    };
+  }
+  if (upstream.kind === "network") {
+    return {
+      ...base,
+      title: pshell("link.network.title"),
+      summary: pshell("link.network.summary", { host: formatGatewayHost(params.gatewayUrl) }),
+      steps: steps(["link.network.step.desktop", "link.network.step.browser"]),
+      details: undefined,
+    };
+  }
+  if (upstream.kind === "protocol-mismatch") {
+    return { ...base, steps: steps(["link.step.desktop"]) };
+  }
+  return base;
+}
+
+function resolveUpstreamLoginFailureFeedback(
   params: LoginFailureFeedbackParams,
 ): LoginFailureFeedback | null {
   if (params.connected || !params.lastError) {

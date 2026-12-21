@@ -25,7 +25,7 @@ export type ProviderSeries = {
   id: string;
   color: string;
   tokens: number;
-  byDate: Map<string, { tokens: number; cost: number }>;
+  byDate: Map<string, { tokens: number }>;
 };
 
 export function buildProviderSeries(rows: readonly SessionDailyModelUsage[]): ProviderSeries[] {
@@ -37,9 +37,8 @@ export function buildProviderSeries(rows: readonly SessionDailyModelUsage[]): Pr
       series = { id, color: "", tokens: 0, byDate: new Map() };
       providers.set(id, series);
     }
-    const day = series.byDate.get(row.date) ?? { tokens: 0, cost: 0 };
+    const day = series.byDate.get(row.date) ?? { tokens: 0 };
     day.tokens += row.tokens;
-    day.cost += row.cost;
     series.byDate.set(row.date, day);
     series.tokens += row.tokens;
   }

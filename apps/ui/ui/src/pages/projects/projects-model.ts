@@ -26,6 +26,7 @@ import { projectsForGateway } from "../../lib/projects.ts";
 import type { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
 import { showToast } from "../../lib/toast.ts";
 import { pickPolymindFolder } from "../../polymind/coding/pick-folder.ts"; // POLYMIND
+import { friendlyFolderError } from "../../polymind/coding/folder-errors.ts";
 import { PlaceBrowserState } from "../new-session/place-browser-state.ts";
 import { roleProjectsPatch } from "./project-access.ts";
 
@@ -303,7 +304,7 @@ export class ProjectsModel {
       await this.settle(scope, true);
     } catch (error) {
       if (this.gateway.isCurrent(scope)) {
-        this.browser.error = formatUiError(error);
+        this.browser.error = friendlyFolderError(formatUiError(error));
       }
       await this.settle(scope, false);
     }

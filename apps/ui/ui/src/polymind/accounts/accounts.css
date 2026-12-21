@@ -249,3 +249,18 @@
 .pm-acc-github-avatar { border-radius: 50%; }
 .pm-acc-github-code { font-size: 18px; letter-spacing: .12em; padding: 2px 8px; border-radius: 6px; background: rgba(127,127,127,.14); }
 .pm-acc-github-error { color: var(--danger, #b42318); font-size: 13px; }
+
+.pm-acc-spinner {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  margin-right: 6px;
+  vertical-align: -2px;
+  border: 2px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: btn-spinner-spin 0.7s linear infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pm-acc-spinner { animation: none; }
+}

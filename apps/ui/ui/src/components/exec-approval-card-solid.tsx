@@ -267,9 +267,7 @@ export function SidebarApprovalRow(props: SidebarApprovalRowProps) {
           <ApprovalTurnLabel actor={approval().request.turnActor} sidebar />
           <Show when={approval().kind === "plugin"}>
             <PluginApprovalArguments approval={approval()} />
-            <a href={approvalReviewPath(approval(), application?.basePath)}>
-              {t("execApproval.details")}
-            </a>
+            {/* POLYMIND: approvals are answered inline; there is no separate review page to open. */}
           </Show>
           <div
             class="sidebar-approval-row__actions"
@@ -538,11 +536,7 @@ function ExecApprovalCardContent(
         fallback={
           <>
             {renderPluginBody(active(), props.variant)}
-            <Show when={active().kind === "plugin"}>
-              <a href={approvalReviewPath(active(), application?.basePath)}>
-                {t("execApproval.details")}
-              </a>
-            </Show>
+            {/* POLYMIND: no "Details" link; Polymind answers approvals inline. */}
           </>
         }
       >

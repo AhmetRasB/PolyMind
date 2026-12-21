@@ -284,7 +284,7 @@ function AgentAvatar(props: {
           />
         </Show>
         <AgentIdentityAvatar
-          agent={{ id: props.id, textAvatar: props.textAvatar }}
+          agent={{ id: props.id, name: props.name, textAvatar: props.textAvatar }}
           class="chat-avatar assistant"
         />
         <AgentAvatarHat agentId={props.id} branding={branding.read()} />

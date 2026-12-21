@@ -9,7 +9,7 @@ import { SettingsDisclosure } from "../../components/solid/settings-disclosure.t
 import { listSelectableAgents, normalizeAgentLabel } from "../../lib/agents/display.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { normalizeAgentId } from "../../lib/sessions/session-key.ts";
-import { CronScratchEditor } from "./scratch-editor.tsx";
+import { ProjectAndPermissions, SchedulePreview } from "../../polymind/automation/editor-extras.tsx"; // POLYMIND
 import { EnabledSwitch } from "./view-controls.tsx";
 import { ConversationFields } from "./view-conversations.tsx";
 import { Advanced } from "./view-delivery.tsx";
@@ -143,6 +143,7 @@ export function Editor(props: EditorProps & { phoneLayout: boolean; selectedJob?
           </Show>
           <fieldset class="cron-editor-section" disabled={formDisabled()}>
             <AgentRow {...props} disabled={formDisabled()} />
+            <ProjectAndPermissions {...props} disabled={formDisabled()} />
             <CronSelect
               {...props}
               field="deliveryMode"
@@ -222,13 +223,6 @@ export function Editor(props: EditorProps & { phoneLayout: boolean; selectedJob?
             </div>
           ) : undefined}
         </fieldset>
-        {props.editingJob && props.canManage ? (
-          <CronScratchEditor
-            jobId={props.editingJob.id}
-            gateway={props.gateway}
-            getRetired={props.getActionRetired}
-          />
-        ) : undefined}
       </div>
       {props.mode === "create" && props.canManage ? (
         <EditorActions {...props} onCancel={() => props.onClosePanel()} />
@@ -433,6 +427,7 @@ function PromptBlock(
           fieldErrors={props.fieldErrors}
           fields={[...TRAY_SCHEDULE_FIELDS, "payloadModel", "payloadThinking"]}
         />
+        <SchedulePreview {...props} />
       </div>
     </div>
   );

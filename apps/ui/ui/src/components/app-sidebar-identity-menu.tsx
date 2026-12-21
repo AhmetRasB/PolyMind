@@ -1,5 +1,5 @@
 import type { JSX as SolidJSX } from "@solidjs/web";
-import { createMemo, onSettled } from "solid-js";
+import { createMemo, onSettled, Show } from "solid-js";
 import {
   DEFAULT_SETTINGS_ROUTE,
   titleForRoute,
@@ -25,6 +25,11 @@ import {
 } from "./sidebar-identity-menu-links.tsx";
 import { Icon } from "./solid/icon.tsx";
 import { KeyboardShortcut } from "./solid/kbd.tsx";
+import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
+import { showUpdateDot } from "../polymind/update/logic.ts"; // POLYMIND: update
+import { updateState } from "../polymind/update/store.ts"; // POLYMIND: update
+import { tu } from "../polymind/update/strings.ts"; // POLYMIND: update
+import "../polymind/update/update.css"; // POLYMIND: update
 import { MenuHeading } from "./solid/menu-heading.tsx";
 import "./solid/viewer-facepile.tsx";
 import "./tooltip.ts";
@@ -334,22 +339,32 @@ export function renderSidebarIdentityMenu(params: SidebarIdentityMenuParams): So
       },
       ...(params.extension?.entries ?? []),
       ...(gateways ? [gatewayTitle, gateways, gatewaySeparator] : []),
-      ...(!document.documentElement.classList.contains("openclaw-native-macos")
-        ? [renderSidebarMenuAction("command:apps", t("agentChip.getApps"), "layoutGrid")]
+      ...(!isRouteHidden("apps") && // POLYMIND: shell
+      !document.documentElement.classList.contains("openclaw-native-macos")
+        ? [renderSidebarMenuAction("command:apps", titleForRoute("apps"), "layoutGrid")]
         : []),
       appSeparator,
       renderSidebarMenuAction("command:settings", t("nav.settings"), "settings", {
         details: (
-          <KeyboardShortcut
-            class="session-menu__shortcut"
-            ariaHidden
-            combo={KEYBOARD_SHORTCUT_COMBOS.appearanceSettings}
-          />
+          <>
+            <Show when={showUpdateDot(updateState())}>
+              {/* POLYMIND: update (a newer desktop release is waiting) */}
+              <span class="pm-upd-dot" role="img" title={tu("settingsDot")} aria-label={tu("settingsDot")} />
+            </Show>
+            <KeyboardShortcut
+              class="session-menu__shortcut"
+              ariaHidden
+              combo={KEYBOARD_SHORTCUT_COMBOS.appearanceSettings}
+            />
+          </>
         ),
       }),
+      ...(isRouteHidden("updates") // POLYMIND: shell (Polymind's update card lives on Accounts & models)
+        ? []
+        : [
       {
         ...renderSidebarMenuAction("command:updates", titleForRoute("updates"), "download", {
-          details: params.updateAvailable ? (
+          details: params.updateAvailable || showUpdateDot(updateState()) ? ( // POLYMIND: update (desktop release waiting)
             <span
               class="agent-select__badge sidebar-identity-menu__update-badge"
               aria-hidden="true"
@@ -358,20 +373,27 @@ export function renderSidebarIdentityMenu(params: SidebarIdentityMenuParams): So
             </span>
           ) : undefined,
         }),
-        label: params.updateAvailable
+        label: params.updateAvailable || showUpdateDot(updateState())
           ? `${titleForRoute("updates")}. ${t("updates.sidebar.availableTitle")}`
           : titleForRoute("updates"),
       },
-      renderSidebarMenuAction("command:usage", titleForRoute("usage"), "coins"),
-      renderSidebarMenuAction("command:debug-overlay", t("debug.overlay.title"), "activity", {
-        details: (
-          <KeyboardShortcut
-            class="session-menu__shortcut"
-            ariaHidden
-            combo={KEYBOARD_SHORTCUT_COMBOS.debugOverlay}
-          />
-        ),
-      }),
+        ]),
+      ...(isRouteHidden("usage")
+        ? []
+        : [renderSidebarMenuAction("command:usage", titleForRoute("usage"), "usage")]),
+      ...(isRouteHidden("debug")
+        ? []
+        : [
+            renderSidebarMenuAction("command:debug-overlay", t("debug.overlay.title"), "activity", {
+              details: (
+                <KeyboardShortcut
+                  class="session-menu__shortcut"
+                  ariaHidden
+                  combo={KEYBOARD_SHORTCUT_COMBOS.debugOverlay}
+                />
+              ),
+            }),
+          ]),
       ...(help ? [help] : []),
       ...(params.canRetryConnection
         ? [

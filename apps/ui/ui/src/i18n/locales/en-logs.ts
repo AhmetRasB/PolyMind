@@ -4,7 +4,7 @@ import { en } from "./en.ts";
 const enLogs = {
   gatewayLogs: {
     title: "Logs",
-    subtitle: "Gateway file logs (JSONL).",
+    subtitle: "What Polymind reported since it started. Keys and tokens are removed from every line.",
     exportButton: "Export {label}",
     exportLabels: {
       filtered: "filtered",
@@ -13,7 +13,7 @@ const enLogs = {
     filter: "Filter",
     searchPlaceholder: "Search logs",
     autoFollow: "Auto-follow",
-    file: "File: {file}",
+    file: "Source: {file}",
     truncated: "Log output truncated; showing latest chunk.",
     empty: "No log entries yet.",
     filteredEmpty: "No log entries match these filters.",

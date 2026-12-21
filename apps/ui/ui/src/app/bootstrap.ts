@@ -28,6 +28,7 @@ import {
   isDefaultChatLanding,
   startModelSetupFirstRunRedirectAfterLocation,
 } from "../pages/model-setup/first-run.ts";
+import { redirectHiddenRoute } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { ControlUiPluginRuntime } from "../plugins/control-ui-runtime.ts";
 import { createAgentSelectionCapability } from "./agent-selection.ts";
 import { selectShellRouteState } from "./app-host-route-state.ts";
@@ -475,6 +476,12 @@ export function bootstrapApplication(
     options: ApplicationNavigationOptions | undefined,
     requested: "push" | "replace",
   ) => {
+    // POLYMIND: shell. Links inside pages that point at a page Polymind does not have land on its replacement.
+    const redirected = redirectHiddenRoute(routeId);
+    if (redirected !== routeId) {
+      routeId = redirected as RouteId;
+      options = undefined;
+    }
     pluginLanding?.cancel();
     const location = applicationRouteLocation(router, basePath, routeId, options);
     if (!routerStarted) {

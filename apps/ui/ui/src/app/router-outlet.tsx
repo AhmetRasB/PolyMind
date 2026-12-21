@@ -13,6 +13,8 @@ import { LoadingState } from "../components/solid/loading-state.tsx";
 import { isAgentDatabaseInspectionPendingError } from "../lib/gateway-availability.ts";
 import { t } from "../lib/reactive/i18n.ts";
 import { ContentPresentation } from "../lib/solid/presentation.ts";
+import { pshell } from "../polymind/shell/i18n.ts"; // POLYMIND: shell
+import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { finishBootFrame } from "./boot-composer.ts";
 import { subscribeBrowserAuthRestored } from "./browser-http.ts";
 import type { ApplicationContext } from "./context.ts";
@@ -44,15 +46,16 @@ type RouteRenderBoundary = Pick<RouteErrorProps, "router" | "retryContext" | "ro
   key: string;
 };
 
-function RouteNotFound(props: { href: string }) {
+function RouteNotFound(props: { href: string; hidden?: boolean }) {
   onSettled(() => finishBootFrame());
+  // POLYMIND: shell (one friendly state for pages Polymind does not have)
   return (
     <PanelErrorState
-      title={t("routeNotFound.title")}
-      subtitle={t("routeNotFound.description")}
+      title={props.hidden ? pshell("hidden.title") : t("routeNotFound.title")}
+      subtitle={props.hidden ? pshell("hidden.description") : t("routeNotFound.description")}
       actions={
         <a class="btn" href={props.href}>
-          {t("routeNotFound.goToChat")}
+          {props.hidden ? pshell("hidden.goToChat") : t("routeNotFound.goToChat")}
         </a>
       }
     />
@@ -169,6 +172,14 @@ function renderRouterOutlet(
   }
 
   const routeId = renderedMatch.routeId;
+  if (isRouteHidden(routeId)) {
+    // POLYMIND: shell (hidden page opened by URL)
+    return {
+      state: "not-found",
+      href: pathForRoute("chat", retryContext?.basePath ?? ""),
+      hidden: true,
+    };
+  }
   const error = renderedMatch.error
     ? { router, retryContext, error: renderedMatch.error, routeId }
     : undefined;
@@ -224,7 +235,7 @@ type RouteContent =
       error?: RouteErrorProps;
     }
   | { state: "empty" | "startup"; error?: RouteErrorProps }
-  | { state: "not-found"; href: string }
+  | { state: "not-found"; href: string; hidden?: boolean }
   | { state: "loading"; composer?: boolean };
 
 type Presentation = { key: string; render: (presented: boolean) => RouteContent };
@@ -285,7 +296,7 @@ function RoutePresentation(props: {
         )}
       </Show>
       <Show when={error()}>{(current) => <RouteError {...current()} />}</Show>
-      <Show when={notFound()}>{(current) => <RouteNotFound href={current().href} />}</Show>
+      <Show when={notFound()}>{(current) => <RouteNotFound href={current().href} hidden={current().hidden} />}</Show>
       <Show when={state() === "startup"}>
         <AgentStartupState />
       </Show>
@@ -466,6 +477,14 @@ export function RouterOutlet(props: RouterOutletProps): SolidJSX.Element {
     const renderTransient = (): RouteContent => {
       if (snapshot.startupPending) {
         return { state: "startup" };
+      }
+      if (isRouteHidden(renderedMatch?.routeId)) {
+        // POLYMIND: shell
+        return {
+          state: "not-found",
+          href: pathForRoute("chat", retryContext?.basePath ?? ""),
+          hidden: true,
+        };
       }
       if (snapshot.status === "notFound") {
         if (

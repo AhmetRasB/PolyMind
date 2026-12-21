@@ -83,9 +83,12 @@ import {
 } from "./initial-turn-handoff-admission.ts";
 import { subscribeInitialTurnHandoff } from "./initial-turn-handoff.ts";
 import { applyChatCacheSnapshot, readChatSessionSnapshot } from "./session-message-cache.ts";
-import { closeSlot } from "./sidebar-layout.ts";
+import { closeSlot, setSidebarOpen } from "./sidebar-layout.ts";
 
 const adoptedWorkContextAttachments = new WeakSet<object>();
+
+// POLYMIND: a pane narrower than this keeps its conversation and folds its side panel away.
+const POLYMIND_MIN_CHAT_WIDTH_PX = 700;
 
 export abstract class ChatPaneLifecycle extends ChatPaneSessionObservation {
   protected abstract forkConversation(title?: string): Promise<ChatCommandDispatchResult>;
@@ -330,7 +333,20 @@ export abstract class ChatPaneLifecycle extends ChatPaneSessionObservation {
       const width = entries.at(-1)?.contentRect.width;
       if (typeof width === "number" && width > 0 && width !== this.paneWidth) {
         this.transcript.syncViewportGeometry();
+        const previousWidth = this.paneWidth;
         this.paneWidth = width;
+        // POLYMIND: when the pane shrinks below a usable chat width (for example a side chat opens next to it),
+        // the right-hand panel folds away instead of squeezing the conversation to a sliver.
+        const layout = this.state?.sidebarLayout;
+        if (
+          previousWidth >= POLYMIND_MIN_CHAT_WIDTH_PX &&
+          width < POLYMIND_MIN_CHAT_WIDTH_PX &&
+          layout?.open === true &&
+          !layout.expanded &&
+          layout.dock !== "bottom"
+        ) {
+          this.state?.updateSidebarLayout(setSidebarOpen(layout, false));
+        }
       }
     });
     this.paneResizeObserver.observe(this.element);

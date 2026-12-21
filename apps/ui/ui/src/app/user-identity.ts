@@ -4,6 +4,7 @@ import { normalizeOptionalString } from "@openclaw/normalization-core/string-coe
 import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import { isRenderableControlUiAvatarUrl, resolveChatAvatarRenderUrl } from "../lib/avatar.ts";
 import { getSafeLocalStorage } from "../local-storage.ts";
+import { getLocale } from "../lib/reactive/i18n.ts"; // POLYMIND: localized default name
 
 const LOCAL_USER_IDENTITY_KEY = "openclaw.control.user.v1";
 const MAX_LOCAL_USER_NAME = 50;
@@ -47,7 +48,7 @@ export function loadLocalUserIdentity(): LocalUserIdentity {
 }
 
 export function resolveLocalUserName(input?: Partial<LocalUserIdentity> | null): string {
-  return normalizeLocalUserIdentity(input).name ?? "You";
+  return normalizeLocalUserIdentity(input).name ?? (getLocale() === "tr" ? "Sen" : "You"); // POLYMIND: localized default name
 }
 
 export function resolveLocalUserAvatarUrl(

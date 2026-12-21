@@ -47,6 +47,8 @@ import {
   type McpServerPreview,
   type PluginView,
 } from "./store.ts";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { installFacts, looksLikeGitSource } from "./logic.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
@@ -120,9 +122,18 @@ function ImportSection() {
     if (!v) {
       return;
     }
+    const ok = await showConfirmDialog({
+      title: tl("cfImportTitle"),
+      message: tl("cfImportLead"),
+      details: () => <code>{v}</code>,
+      confirmLabel: tl("impButton"),
+    });
+    if (!ok) {
+      return;
+    }
     setBusy(true);
     try {
-      const looksLikeUrl = /^https:\/\//i.test(v) || /^[\w.-]+\/[\w.-]+$/.test(v);
+      const looksLikeUrl = looksLikeGitSource(v);
       const res = await importFrom(looksLikeUrl ? { url: v } : { path: v });
       if (res.kind === "marketplace") {
         say("success", tl("impMarket", { name: res.name, n: res.plugins }));
@@ -347,6 +358,33 @@ function CatalogSection() {
     return q === "" || e.name.toLowerCase().includes(q) || e.displayName.toLowerCase().includes(q) || e.description.toLowerCase().includes(q) || (e.category ?? "").toLowerCase().includes(q);
   };
   const install = async (e: CatalogEntry) => {
+    const f = installFacts(e);
+    const ok = await showConfirmDialog({
+      title: tl("cfTitle", { name: f.name }),
+      message: tl("cfLead"),
+      details: () => (
+        <ul class="pm-skills-confirm">
+          <li>
+            {tl("cfName")}: <strong>{f.name}</strong>
+            {f.version ? ` ${f.version}` : ""}
+          </li>
+          <li>
+            {tl("cfSource")}: {f.remote ? tl("cfSourceGit", { url: f.source }) : tl("cfSourceBundled", { name: f.source })}
+          </li>
+          <li>
+            {tl("cfAdds")}: {f.skills === null ? tl("cfAddsUnknown") : tl("counts", { s: f.skills, c: f.commands ?? 0 })}
+          </li>
+          <Show when={f.mcpServers.length > 0}>
+            <li>{tl("cfMcp", { list: f.mcpServers.join(", ") })}</li>
+          </Show>
+          <Show when={f.license}>{(l) => <li>{tl("cfLicense", { l: l() })}</li>}</Show>
+        </ul>
+      ),
+      confirmLabel: tl("catInstall"),
+    });
+    if (!ok) {
+      return;
+    }
     setBusyRef(e.ref);
     try {
       const res = await installRef(e.ref);

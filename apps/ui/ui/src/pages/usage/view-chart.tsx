@@ -1,16 +1,10 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { createEmptyCostUsageTotals } from "../../../../src/infra/session-cost-usage-totals.js";
-import { formatUsd } from "../../lib/reactive/format.ts";
 import { getLocale, t } from "../../lib/reactive/i18n.ts";
 import { createMediaQuery } from "../../lib/reactive/platform.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import "../../components/tooltip.ts";
-import {
-  formatAnalysisCost,
-  formatUsageTokens,
-  formatDayLabel,
-  formatFullDate,
-} from "./metrics.ts";
+import { formatUsageTokens, formatDayLabel, formatFullDate } from "./metrics.ts";
 import { type ProviderSeries, UNASSIGNED_SERIES_COLOR } from "./provider-series.ts";
 import type { CostDailyEntry, UsageProps, UsageTotals } from "./types.ts";
 
@@ -46,12 +40,6 @@ const TOKEN_TYPE_COLORS = {
   cacheRead: "var(--info)",
 } as const;
 
-function formatAxisCost(value: number, scale: number): string {
-  const digits =
-    scale >= 10 ? 0 : scale > 0 ? Math.min(8, Math.max(2, Math.ceil(-Math.log10(scale / 2)))) : 2;
-  return formatUsd(value, digits);
-}
-
 function niceCeiling(value: number): number {
   if (value <= 0) {
     return 0;
@@ -63,7 +51,7 @@ function niceCeiling(value: number): number {
 export function DailyChartCompact(props: {
   dailyEntries: CostDailyEntry[];
   selectedDays: string[];
-  chartMode: "tokens" | "cost";
+  chartMode: "tokens";
   dailyChartMode: UsageProps["display"]["dailyChartMode"];
   providerSeries: ProviderSeries[];
   onSelectDay: UsageProps["callbacks"]["filters"]["onSelectDay"];
@@ -93,23 +81,20 @@ export function DailyChartCompact(props: {
   });
   const days = () => calendar().days;
   const dates = createMemo(() => days().map((day) => day.date));
-  const isTokens = () => props.chartMode === "tokens";
-  const dayTotal = (day: CostDailyEntry | undefined) =>
-    (isTokens() ? day?.totalTokens : day?.totalCost) ?? 0;
-  const measure = (value: number) =>
-    isTokens() ? formatUsageTokens(value) : formatAnalysisCost(value);
-  const axisLabel = (value: number) =>
-    isTokens() ? formatUsageTokens(value) : formatAxisCost(value, scale());
+  const dayTotal = (day: CostDailyEntry | undefined) => day?.totalTokens ?? 0;
+  const measure = (value: number) => formatUsageTokens(value);
+  const axisLabel = (value: number) => formatUsageTokens(value);
   const series = createMemo((): ChartSeries[] => {
     const daily = days();
-    const tokens = isTokens();
     if (props.dailyChartMode === "by-type") {
       return USAGE_TOKEN_CATEGORIES.map(({ key, labelKey }) => ({
         id: key,
         label: t(labelKey),
         color: TOKEN_TYPE_COLORS[key],
-        values: daily.map((day) => (tokens ? day[key] : (day[`${key}Cost`] ?? 0))),
-      }));
+        values: daily.map((day) => day[key] ?? 0),
+      })).filter(
+        (entry) => entry.id === "output" || entry.id === "input" || entry.values.some((v) => v > 0),
+      );
     }
     if (props.dailyChartMode === "by-provider") {
       const providers = props.providerSeries
@@ -117,10 +102,7 @@ export function DailyChartCompact(props: {
           id: provider.id,
           label: providerDisplayLabel(provider.id),
           color: provider.color,
-          values: daily.map((day) => {
-            const value = provider.byDate.get(day.date);
-            return (tokens ? value?.tokens : value?.cost) ?? 0;
-          }),
+          values: daily.map((day) => provider.byDate.get(day.date)?.tokens ?? 0),
         }))
         .filter((entry) => entry.values.some((value) => value > 0));
       const other = daily.map((day, index) => {
@@ -141,7 +123,7 @@ export function DailyChartCompact(props: {
     return [
       {
         id: "total",
-        label: t(tokens ? "usage.metrics.tokens" : "usage.metrics.cost"),
+        label: t("usage.metrics.tokens"),
         color: "var(--accent)",
         values: daily.map(dayTotal),
       },
@@ -177,7 +159,8 @@ export function DailyChartCompact(props: {
       return `${dateLabel}: ${t("usage.daily.pending")}`;
     }
     const tokens = `${formatUsageTokens(day?.totalTokens ?? 0)} ${t("usage.metrics.tokens").toLowerCase()}`;
-    return `${dateLabel}: ${tokens}, ${formatAnalysisCost(day?.totalCost ?? 0)}`;
+    const requests = `${(day?.requests ?? 0).toLocaleString()} ${t("usage.overview.requestsAbbrev")}`;
+    return `${dateLabel}: ${tokens}, ${requests}`;
   };
   const tipPosition = (index: number) => {
     const share = (index + 0.5) / Math.max(1, dates().length);
@@ -190,7 +173,7 @@ export function DailyChartCompact(props: {
     <div class="daily-chart-compact">
       <div class="daily-chart-header">
         <div class="card-title">
-          {isTokens() ? t("usage.daily.tokensTitle") : t("usage.daily.costTitle")}
+          {t("usage.daily.tokensTitle")}
           <div class="card-sub daily-chart-range">
             {formatFullDate(props.range.startDate)} – {formatFullDate(props.range.endDate)}
           </div>
@@ -319,28 +302,28 @@ export function DailyChartCompact(props: {
   );
 }
 
-export function CostBreakdownCompact(props: { totals: UsageTotals; mode: "tokens" | "cost" }) {
+export function CostBreakdownCompact(props: { totals: UsageTotals; mode: "tokens" }) {
   const state = createMemo(() => {
     const totals = props.totals;
-    const mode = props.mode;
-    const isTokenMode = mode === "tokens";
-    const total = isTokenMode ? totals.totalTokens || 1 : totals.totalCost || 0;
-    const categories = USAGE_TOKEN_CATEGORIES.map(({ key, className, labelKey }) => {
-      const value = isTokenMode ? totals[key] : totals[`${key}Cost`] || 0;
+    const total = totals.totalTokens || 1;
+    const categories = USAGE_TOKEN_CATEGORIES.filter(
+      ({ key }) => key === "output" || key === "input" || (totals[key] ?? 0) > 0,
+    ).map(({ key, className, labelKey }) => {
+      const value = totals[key] ?? 0;
       return {
         className,
         labelKey,
-        percentage: total === 0 ? 0 : (value / total) * 100,
-        formatted: isTokenMode ? formatUsageTokens(value) : formatAnalysisCost(value),
+        percentage: (value / total) * 100,
+        formatted: formatUsageTokens(value),
       };
     });
 
-    return { isTokenMode, categories, totals };
+    return { categories, totals };
   });
   return (
     <div class="cost-breakdown cost-breakdown-compact">
       <div class="cost-breakdown-header">
-        {state().isTokenMode ? t("usage.breakdown.tokensByType") : t("usage.breakdown.costByType")}
+        {t("usage.breakdown.tokensByType")}
       </div>
       <div class="cost-breakdown-bar">
         <For each={state().categories}>
@@ -365,9 +348,7 @@ export function CostBreakdownCompact(props: { totals: UsageTotals; mode: "tokens
       </div>
       <div class="cost-breakdown-total">
         {t("usage.breakdown.total")}:{" "}
-        {state().isTokenMode
-          ? formatUsageTokens(state().totals.totalTokens)
-          : formatAnalysisCost(state().totals.totalCost)}
+        {formatUsageTokens(state().totals.totalTokens)}
       </div>
     </div>
   );

@@ -29,7 +29,9 @@ type Payload = {
   session: AutoApprove | null;
   effective: AutoApprove;
   safeDefaults: AutoApprove;
+  sessionGrants?: Grant[];
 };
+type Grant = { key: string; tool: string; label: string };
 
 type Row = { key: Setting; requires?: Setting; group: "read" | "edit" | "run" | "other" };
 
@@ -77,6 +79,19 @@ export function AutoApprovePanel(props: {
   onSettled(() => {
     void load();
   });
+
+  const grants = (): Grant[] => (props.sessionKey ? (data()?.sessionGrants ?? []) : []);
+  async function revokeGrant(grant: Grant) {
+    setBusy(true);
+    try {
+      await props.gateway.call("polymind.autoApprove.revokeGrant", { sessionKey: props.sessionKey, key: grant.key });
+      await load();
+    } catch (e) {
+      setError(pt("approve.grants.revokeFailed", { error: errorText(e) }));
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const values = (): AutoApprove | null => {
     const d = data();
@@ -179,6 +194,24 @@ export function AutoApprovePanel(props: {
                 </SettingsSection>
               )}
             </For>
+            <Show when={grants().length > 0}>
+              <SettingsSection title={pt("approve.grants.title")}>
+                <p class="polymind-approve__note">{pt("approve.grants.hint")}</p>
+                <For each={grants()}>
+                  {(grant) => (
+                    <SettingsRow
+                      title={grant.label}
+                      description={grant.tool}
+                      control={
+                        <button type="button" class="btn btn--sm" disabled={busy()} data-polymind-revoke={grant.key} onClick={() => void revokeGrant(grant)}>
+                          {pt("approve.grants.revoke")}
+                        </button>
+                      }
+                    />
+                  )}
+                </For>
+              </SettingsSection>
+            </Show>
             <Show when={current().network}>
               <InlineAlert tone="warning" compact>
                 {pt("approve.networkNote")}

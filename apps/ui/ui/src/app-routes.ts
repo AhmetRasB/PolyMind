@@ -31,15 +31,12 @@ import { retryControlUiImport } from "./app/stale-chunk-reload.ts";
 import { i18n } from "./i18n/lib/translate.ts";
 import { page as aboutPage } from "./pages/about/route.ts";
 import { retiredAccessPluginLocation } from "./pages/access/access-location.ts";
-import { page as accessPage } from "./pages/access/route.tsx";
 import { page as activityPage } from "./pages/activity/route.ts";
 import { page as agentsPage } from "./pages/agents/route.ts";
 import { page as approvalsPage } from "./pages/approvals/route.ts";
-import { page as appsPage } from "./pages/apps/route.tsx";
-import { page as channelsPage } from "./pages/channels/route.ts";
+import { page as channelsPage } from "./polymind/channels/route.ts"; // POLYMIND: channels (Polymind page instead of the upstream plugin-driven one)
 import { pages as chatPages } from "./pages/chat/route.ts";
 import type { ChatRouteData } from "./pages/chat/session-route-data.ts";
-import { page as cloudWorkersPage } from "./pages/cloud-workers/route.tsx";
 import { canonicalSettingsLocation, pages as configPages } from "./pages/config/route.ts";
 import { page as connectionPage } from "./pages/connection/route.ts";
 import { page as cronPage } from "./pages/cron/route.tsx";
@@ -51,30 +48,22 @@ import {
   permissionsPage as devicePermissionsPage,
 } from "./pages/device/route.ts";
 import { page as devicesPage } from "./pages/devices/route.ts";
-import { page as labsPage } from "./pages/labs/route.ts";
 import { page as lobsterdexPage } from "./pages/lobsterdex/route.ts";
 import { page as logsPage } from "./pages/logs/route.ts";
-import { page as meetingsPage } from "./pages/meetings/route.tsx";
-import { page as memoryImportPage } from "./pages/memory-import/route.ts";
-import { page as modelProvidersPage } from "./pages/model-providers/route.ts";
+import { page as meetingsPage } from "./polymind/meetings/route.tsx"; // POLYMIND: meetings (the Polymind page replaces the upstream read-only archive)
+import { memoryImportPage, memoryPage, searchPage } from "./polymind/memory/route.tsx"; // POLYMIND: memory (own Memory, Search and Import pages)
+import { accessPage, aliasPages, appsPage, cloudWorkersPage, infrastructurePage, labsPage, portalsPage, rolesPage } from "./polymind/access/route.tsx"; // POLYMIND: access (Access, Roles, Apps, Labs, Infrastructure, Exports, Background runs, and the routes that open an existing Polymind page)
 import { page as accountsPage } from "./polymind/accounts/route.ts"; // POLYMIND: accounts
 import { page as localModelsPage } from "./polymind/local/route.ts"; // POLYMIND: local
 import { page as skillPacksPage } from "./polymind/skills/route.ts"; // POLYMIND: skills
-import { canonicalModelSetupLocation, page as modelSetupPage } from "./pages/model-setup/route.ts";
+import { canonicalModelSetupLocation } from "./pages/model-setup/route.ts";
 import { page as newSessionPage } from "./pages/new-session/route.ts";
-import { page as pluginPage } from "./pages/plugin/route.tsx";
 import { canonicalPluginsRouteLocation } from "./pages/plugins/route-data.ts";
-import { pages as pluginsPages } from "./pages/plugins/route.tsx";
-import { page as portalsPage } from "./pages/portals/route.ts";
 import { page as profilePage } from "./pages/profile/route.ts";
 import { page as projectsPage } from "./pages/projects/route.tsx";
-import { page as rolesPage } from "./pages/roles/route.tsx";
-import { page as searchPage } from "./pages/search/route.ts";
 import { page as secretsPage } from "./pages/secrets/route.ts";
 import { page as sessionsPage } from "./pages/sessions/route.ts";
-import { page as skillWorkshopPage } from "./pages/skill-workshop/route.ts";
 import { canonicalSkillsRouteLocation } from "./pages/skills/route-location.ts";
-import { pages as skillsPages } from "./pages/skills/route.ts";
 import { page as systemsPage } from "./pages/systems/route.ts";
 import { page as clawsPage } from "./pages/templates/route.ts";
 import { page as terminalPage } from "./pages/terminal/route.tsx";
@@ -85,6 +74,8 @@ import { page as worktreesPage } from "./pages/worktrees/route.tsx";
 import { page as councilPage } from "./polymind/council/route.tsx"; // POLYMIND: council
 import { page as setupPage } from "./polymind/setup/route.tsx"; // POLYMIND: setup
 import { page as studioPage } from "./polymind/studio/route.tsx"; // POLYMIND: studio
+import { page as idePage } from "./polymind/ide/route.tsx"; // POLYMIND: ide
+import { page as talkPage } from "./polymind/talk/route.ts"; // POLYMIND: talk
 
 type AppRouteModule = {
   renderSolid: (props: SolidRouteProps) => JSX.Element;
@@ -120,9 +111,11 @@ const APP_ROUTE_TREE = [
   labsPage,
   aboutPage,
   lobsterdexPage,
-  ...configPages,
-  modelSetupPage,
-  modelProvidersPage,
+  ...configPages.filter((page) => page.id !== "talk" && page.id !== "memory" && page.id !== "mcp" && page.id !== "updates" && page.id !== "infrastructure"), // POLYMIND: talk (own page below), memory (own page below)
+  memoryPage, // POLYMIND: memory
+  infrastructurePage, // POLYMIND: access
+  ...aliasPages, // POLYMIND: access
+  talkPage, // POLYMIND: talk
   accountsPage, // POLYMIND: accounts
   localModelsPage, // POLYMIND: local
   skillPacksPage, // POLYMIND: skills
@@ -133,6 +126,7 @@ const APP_ROUTE_TREE = [
   councilPage, // POLYMIND: council
   setupPage, // POLYMIND: setup
   studioPage, // POLYMIND: studio
+  idePage, // POLYMIND: ide
   projectsPage,
   sessionsPage,
   systemsPage,
@@ -141,14 +135,10 @@ const APP_ROUTE_TREE = [
   usagePage,
   debugPage,
   logsPage,
-  skillWorkshopPage,
-  ...skillsPages,
-  ...pluginsPages,
   cronPage,
   devicePage,
   devicePermissionsPage,
   devicesPage,
-  pluginPage,
 ] as const;
 
 const appRoutes: AppRoute[] = [];

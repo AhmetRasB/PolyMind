@@ -61,6 +61,10 @@ export const DEFAULT_CRON_FORM: CronFormState = {
   failureAlertAccountId: "",
   failureAlertThreadId: undefined,
   timeoutSeconds: "",
+  projectDir: "",
+  permEditProject: false,
+  permExecuteSafe: false,
+  permNetwork: false,
 };
 
 export function createInitialCronState<Row = CronJob>(

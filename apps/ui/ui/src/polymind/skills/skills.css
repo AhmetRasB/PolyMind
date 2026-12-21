@@ -103,3 +103,11 @@
   display: block;
   margin-top: var(--space-1);
 }
+
+.pm-skills-confirm {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: grid;
+  gap: 4px;
+  font-size: 13px;
+}

@@ -304,7 +304,8 @@ function MobileHostContent(
         pullRequests: props.bindings?.pullRequests
           ? { ...requests("root"), summary: { label: t("sessionHovercard.pullRequests") } }
           : undefined,
-        versions: props.bindings?.versions
+        // POLYMIND: the server has no session versions, so the entry stays hidden.
+        versions: props.bindings?.versions && false
           ? {
               label: t("chat.sessionHeader.branches"),
               metadata:

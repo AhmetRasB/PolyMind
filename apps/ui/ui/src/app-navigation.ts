@@ -12,7 +12,9 @@ import type { IconName } from "./components/icon-data.ts";
 import { t } from "./i18n/index.ts";
 // POLYMIND: brand constant
 import { POLYMIND_BRAND_NAME } from "./lib/polymind-brand.ts";
+import { isRouteAlias, isRouteHidden } from "./polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { ps } from "./polymind/studio/i18n.ts"; // POLYMIND: studio
+import { ideNavText } from "./polymind/ide/nav-text.ts"; // POLYMIND: ide
 
 export type NavigationRouteId = RouteId;
 export type ShellNavigationIntent = "sidebar-section";
@@ -32,9 +34,8 @@ export function isPluginsHubRoute(routeId: NavigationRouteId): boolean {
   return (
     routeId === "plugins" ||
     routeId === "skills" ||
-    routeId === "skill-workshop" ||
-    routeId === "templates"
-  );
+    routeId === "skill-workshop"
+  ); // POLYMIND: templates moved to the Sessions hub
 }
 
 export const SIDEBAR_NAVIGATION_VIEWS = [
@@ -51,14 +52,15 @@ export type SidebarNavigationView = (typeof SIDEBAR_NAVIGATION_VIEWS)[number];
 export function sidebarSectionForRoute(
   route: NavigationRouteId,
 ): "automations" | "portals" | "customize" | "online" | undefined {
-  if (route === "portals") {
-    return "portals";
+  if (isRouteHidden(route)) {
+    return undefined; // POLYMIND: shell (a page Polymind does not have has no sidebar context of its own)
   }
+  // POLYMIND: access (Access and Exports are single pages: no "online" / "portals" side list, which would read upstream data Polymind does not have)
   return route === "cron"
     ? "automations"
     : isPluginsHubRoute(route)
       ? "customize"
-      : route === "activity" || route === "access"
+      : route === "activity"
         ? "online"
         : undefined;
 }
@@ -77,14 +79,13 @@ export function sidebarViewForPage(
   return isSessionRouteId(route) ||
     route === "new-session" ||
     route === "terminal" ||
-    route === "systems" ||
     isSessionsHubRoute(route)
     ? "sessions"
     : undefined;
 }
 
 export function isSessionsHubRoute(routeId: NavigationRouteId): boolean {
-  return routeId === "sessions" || routeId === "projects" || routeId === "worktrees";
+  return routeId === "sessions" || routeId === "projects" || routeId === "worktrees" || routeId === "templates"; // POLYMIND: templates live next to sessions
 }
 
 export function isRailSectionPin(entry: string): boolean {
@@ -172,6 +173,9 @@ export function isSettingsNavigationRouteVisible(
   canAdmin: boolean,
   nativeDeviceSettings: NativeDeviceSettingsCapability | null = null,
 ): boolean {
+  if (isRouteHidden(routeId) || isRouteAlias(routeId)) {
+    return false; // POLYMIND: shell (pages Polymind does not have, and routes that only open a page listed elsewhere)
+  }
   if (routeId === "device") {
     return nativeDeviceSettings !== null;
   }
@@ -259,6 +263,7 @@ const NAVIGATION_PRESENTATION: Record<NavigationRouteId, NavigationPresentation>
   worktrees: navigationPresentation("folder", "worktrees"),
   council: navigationPresentation("users", "council"), // POLYMIND: council
   studio: ["shapes", "tabs.studio", "subtitles.studio"], // POLYMIND: studio (labels come from studio/i18n.ts)
+  code: ["fileCode", "tabs.code", "subtitles.code"], // POLYMIND: ide (labels come from ide/i18n.ts)
   projects: navigationPresentation("folders", "projects"),
   channels: navigationPresentation("link", "channels"),
   connection: navigationPresentation("radio", "connection"),
@@ -337,6 +342,9 @@ export function titleForRoute(routeId: NavigationRouteId, translate = t): string
   if (routeId === "studio") {
     return ps("title"); // POLYMIND: studio
   }
+  if (routeId === "code") {
+    return ideNavText("title"); // POLYMIND: ide
+  }
   const [, titleKey] = NAVIGATION_PRESENTATION[routeId];
   return translate(titleKey);
 }
@@ -370,6 +378,9 @@ export function formatDocumentTitle(options: {
 export function subtitleForRoute(routeId: NavigationRouteId, translate = t): string {
   if (routeId === "studio") {
     return ps("subtitle"); // POLYMIND: studio
+  }
+  if (routeId === "code") {
+    return ideNavText("subtitle"); // POLYMIND: ide
   }
   const subtitleKey = NAVIGATION_PRESENTATION[routeId][2];
   return subtitleKey ? translate(subtitleKey) : "";

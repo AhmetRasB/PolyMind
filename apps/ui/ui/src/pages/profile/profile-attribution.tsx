@@ -3,6 +3,7 @@ import { GATEWAY_OWNER_PROFILE_ID } from "../../../../packages/gateway-protocol/
 import { SettingsSectionHelp } from "../../components/solid/settings-section-help.tsx";
 import { SettingsSection, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
 import { buildExternalLinkRel, EXTERNAL_LINK_TARGET } from "../../lib/external-link.ts";
+import { POLYMIND_REPO_URL } from "../../lib/polymind-brand.ts"; // POLYMIND: link
 import { t } from "../../lib/reactive/i18n.ts";
 import { PROFILE_SETTINGS_TARGET_IDS } from "../config/settings-targets.ts";
 import type { IdentityChange, ProfileState } from "./profile-state.ts";
@@ -86,7 +87,7 @@ export function ProfileAttribution(props: {
                 {t("profilePage.identity.prAttributionShort")}{" "}
                 <a
                   class="identity-attribution-link"
-                  href="https://openclaw.ai"
+                  href={POLYMIND_REPO_URL}
                   target={EXTERNAL_LINK_TARGET}
                   rel={buildExternalLinkRel()}
                 >

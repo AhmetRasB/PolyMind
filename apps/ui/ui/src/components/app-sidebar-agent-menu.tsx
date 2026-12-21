@@ -52,6 +52,10 @@ function renderAgentAvatar(
         get id() {
           return readAgent().id;
         },
+        // POLYMIND: the letter comes from the agent's name.
+        get name() {
+          return readAgent().identity?.name ?? readAgent().name ?? readAgent().id;
+        },
         get avatar() {
           const url = avatarUrl();
           return url ? params.resolveAvatarUrl(url) : null;

@@ -3,7 +3,12 @@ import { Icon } from "../../../components/solid/icon.tsx";
 import { registerChatToolLabelsEnglish } from "../../../i18n/locales/en-chat-tool-labels.ts";
 import type { ToolCard } from "../../../lib/chat/chat-types.ts";
 import type { resolveToolApprovalReviewOutcome } from "../../../lib/chat/tool-approval-reviews.ts";
-import { isToolCardError, isToolCardSkipped } from "../../../lib/chat/tool-cards.ts";
+import {
+  isToolCardError,
+  isToolCardSkipped,
+  readPolymindToolOutcome,
+} from "../../../lib/chat/tool-cards.ts";
+import { ct } from "../../../polymind/chat/i18n.ts";
 import { t, registerEnglishCatalog } from "../../../lib/reactive/i18n.ts";
 
 registerEnglishCatalog(registerChatToolLabelsEnglish);
@@ -14,9 +19,13 @@ export function ToolOutcomeSummary(props: { card: ToolCard }) {
     <>
       <Show when={isToolCardError(props.card)}>
         <span class="chat-tool-failure">
-          {exitCode() === undefined || exitCode() === 0
-            ? t("chat.toolCards.failed")
-            : t("chat.toolCards.exitCode", { code: String(exitCode()) })}
+          {readPolymindToolOutcome(props.card) === "denied"
+            ? ct("tool.denied")
+            : readPolymindToolOutcome(props.card) === "plan-blocked"
+              ? ct("tool.planBlocked")
+              : exitCode() === undefined || exitCode() === 0
+                ? t("chat.toolCards.failed")
+                : t("chat.toolCards.exitCode", { code: String(exitCode()) })}
         </span>
       </Show>
       <Show when={isToolCardSkipped(props.card)}>

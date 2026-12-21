@@ -26,6 +26,8 @@ import {
   type ProviderView,
   type Tier,
 } from "./store.ts";
+import { cleanFreeTierNote, coolingUntil, needsKey, providerStatus, sanitizeDescription, testFailureText, type StatusKey } from "./logic.ts";
+import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
 import { ta } from "./strings.ts";
 
 const GROUPS: { tier: Tier; title: "groupFree" | "groupLocal" | "groupSubscription" | "groupPaid"; desc: "groupFreeDesc" | "groupLocalDesc" | "groupSubscriptionDesc" | "groupPaidDesc" }[] = [
@@ -39,43 +41,27 @@ function timeLabel(ms: number): string {
   return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
 }
 
-function coolingUntil(p: ProviderView): number | null {
-  const now = Date.now();
-  const active = p.keys.filter((k) => k.cooldownUntil && k.cooldownUntil > now);
-  return p.keys.length > 0 && active.length === p.keys.filter((k) => k.enabled).length && active.length > 0 ? Math.min(...active.map((k) => k.cooldownUntil as number)) : null;
-}
+const STATUS: Record<StatusKey, { kind: "ok" | "warn" | "danger" | "muted" | "accent"; label: Parameters<typeof ta>[0] }> = {
+  off: { kind: "muted", label: "statusOff" },
+  cooling: { kind: "warn", label: "statusCooling" },
+  working: { kind: "ok", label: "statusWorking" },
+  rejected: { kind: "danger", label: "statusRejected" },
+  rate_limited: { kind: "warn", label: "statusRateLimited" },
+  down: { kind: "danger", label: "statusDown" },
+  no_key: { kind: "muted", label: "statusNoKey" },
+  not_installed: { kind: "muted", label: "statusNotInstalled" },
+  key_saved: { kind: "accent", label: "statusKeySaved" },
+  needs_sign_in: { kind: "warn", label: "statusNeedsSignIn" },
+  signed_in: { kind: "ok", label: "statusSignedIn" },
+  sign_in_unknown: { kind: "muted", label: "statusSignInUnknown" },
+  ready: { kind: "accent", label: "statusReady" },
+};
 
 function statusOf(p: ProviderView, cli: CliView | undefined): { kind: "ok" | "warn" | "danger" | "muted" | "accent"; label: string } {
-  if (!p.enabled && p.health !== "no_key" && p.health !== "not_installed") {
-    return { kind: "muted", label: ta("statusOff") };
-  }
-  const cool = coolingUntil(p);
-  if (cool) {
-    return { kind: "warn", label: ta("statusCooling", { time: timeLabel(cool) }) };
-  }
-  switch (p.health) {
-    case "ok":
-      return { kind: "ok", label: ta("statusWorking") };
-    case "auth_error":
-      return { kind: "danger", label: ta("statusRejected") };
-    case "rate_limited":
-      return { kind: "warn", label: ta("statusRateLimited") };
-    case "down":
-      return { kind: "danger", label: ta("statusDown") };
-    case "no_key":
-      return { kind: "muted", label: ta("statusNoKey") };
-    case "not_installed":
-      return { kind: "muted", label: ta("statusNotInstalled") };
-    default:
-      break;
-  }
-  if (p.auth === "api_key") {
-    return p.keys.length > 0 ? { kind: "accent", label: ta("statusKeySaved") } : { kind: "muted", label: ta("statusNoKey") };
-  }
-  if (p.auth === "cli_login" && cli && !cli.installed) {
-    return { kind: "muted", label: ta("statusNotInstalled") };
-  }
-  return { kind: "accent", label: ta("statusReady") };
+  const key = providerStatus(p, cli);
+  const s = STATUS[key];
+  const cool = key === "cooling" ? coolingUntil(p) : null;
+  return { kind: s.kind, label: cool ? ta("statusCooling", { time: timeLabel(cool) }) : ta(s.label) };
 }
 
 function limitsText(p: ProviderView): string[] {
@@ -317,16 +303,18 @@ function ProviderRow(props: { p: ProviderView }) {
   const status = createMemo(() => statusOf(props.p, cli()));
   const limits = createMemo(() => limitsText(props.p));
   const isCli = () => props.p.auth === "cli_login";
-  const usesKeys = () => props.p.auth === "api_key";
+  const usesKeys = () => needsKey(props.p);
+  const description = createMemo(() => providerDescription(props.p.id, props.p.description, sanitizeDescription));
+  const freeNote = createMemo(() => providerFreeNote(props.p.id, props.p.freeTier?.notes, cleanFreeTierNote));
 
   const test = async () => {
     setTesting(true);
     setResult(null);
     try {
       const r = await testProvider(props.p.id);
-      setResult(r.ok ? { ok: true, text: ta("testOk", { ms: r.latencyMs }) } : { ok: false, text: ta("testFail", { error: r.error ?? "?" }) });
+      setResult(r.ok ? { ok: true, text: ta("testOk", { ms: r.latencyMs }) } : { ok: false, text: ta("testFail", { error: testFailureText(r.error, ta("testFailGeneric")) }) });
     } catch (e) {
-      setResult({ ok: false, text: ta("testFail", { error: formatUiError(e) }) });
+      setResult({ ok: false, text: ta("testFail", { error: testFailureText(formatUiError(e), ta("testFailGeneric")) }) });
     } finally {
       setTesting(false);
     }
@@ -347,19 +335,19 @@ function ProviderRow(props: { p: ProviderView }) {
       <div class="settings-row">
         <div class="settings-row__text">
           <span class="settings-row__title pm-acc-title">
-            {props.p.displayName}
+            {localizeName(props.p.displayName)}
             <SettingsStatus kind={status().kind} label={status().label} />
             <Show when={!props.p.builtin}>
               <span class="pm-acc-badge">{ta("customBadge")}</span>
             </Show>
           </span>
-          <Show when={props.p.description}>{(d) => <span class="settings-row__desc">{d()}</span>}</Show>
+          <Show when={description()}>{(d) => <span class="settings-row__desc">{d()}</span>}</Show>
           <span class="settings-row__desc pm-acc-meta">
             <Show when={usesKeys()}>
               <span>{props.p.keys.length === 0 ? ta("keysNone") : props.p.keys.length === 1 ? ta("keyOne") : ta("keysCount", { n: props.p.keys.length })}</span>
             </Show>
             <Show when={props.p.modelCount > 0}>
-              <span>{ta("models", { n: props.p.modelCount })}</span>
+              <span>{props.p.modelCount === 1 ? ta("modelOne") : ta("models", { n: props.p.modelCount })}</span>
             </Show>
             <Show when={limits().length > 0}>
               <span>
@@ -374,24 +362,22 @@ function ProviderRow(props: { p: ProviderView }) {
           </Show>
         </div>
         <div class="settings-row__control">
-          <Show when={props.p.signupUrl}>
-            {(url) => (
-              <ExternalLink class="btn btn--sm" href={url()}>
-                {isCli() ? ta("getKeyCli") : props.p.tier === "local" ? ta("getLocal") : ta("getKey")}
-              </ExternalLink>
-            )}
+          <Show when={props.p.signupUrl && (usesKeys() || isCli() || props.p.tier === "local")} fallback={<Show when={props.p.auth === "none" && props.p.tier !== "local"}><span class="pm-acc-hint">{ta("noKeyNeeded")}</span></Show>}>
+            <ExternalLink class="btn btn--sm" href={props.p.signupUrl as string}>
+              {isCli() ? ta("getKeyCli") : props.p.tier === "local" ? ta("getLocal") : ta("getKey")}
+            </ExternalLink>
           </Show>
           <button
             type="button"
             class="btn btn--sm btn--ghost"
             aria-expanded={open() ? "true" : "false"}
             title={open() ? ta("hide") : ta("manage")}
-            aria-label={`${props.p.displayName}: ${open() ? ta("hide") : ta("manage")}`}
+            aria-label={`${localizeName(props.p.displayName)}: ${open() ? ta("hide") : ta("manage")}`}
             onClick={() => setOpen(!open())}
           >
             <Icon name={open() ? "chevronUp" : "chevronsUpDown"} />
           </button>
-          <Switch size="sm" ariaLabel={ta("enabledAria", { name: props.p.displayName })} checked={props.p.enabled} onChange={(v) => void setEnabled(props.p.id, v)} />
+          <Switch size="sm" ariaLabel={ta("enabledAria", { name: localizeName(props.p.displayName) })} checked={props.p.enabled} onChange={(v) => void setEnabled(props.p.id, v)} />
         </div>
       </div>
       <Show when={open()}>
@@ -426,7 +412,7 @@ function ProviderRow(props: { p: ProviderView }) {
               )}
             </Show>
           </div>
-          <Show when={props.p.freeTier?.notes}>{(n) => <p class="pm-acc-hint">{ta("freeLimits")}: {n()}</p>}</Show>
+          <Show when={freeNote()}>{(n) => <p class="pm-acc-hint">{ta("freeLimits")}: {n()}</p>}</Show>
           <Show when={props.p.baseUrl}>{(u) => <p class="pm-acc-hint">{ta("baseUrl")}: <code>{u()}</code></p>}</Show>
           <Show when={props.p.apiKeyEnv}>{(e) => <p class="pm-acc-hint">{ta("envKey", { env: e() })}</p>}</Show>
           <Show when={props.p.requestsToday > 0}>
@@ -523,7 +509,7 @@ export function ProvidersTab() {
   const filtered = createMemo(() => {
     const q = query().trim().toLowerCase();
     const all = providers() ?? [];
-    return q ? all.filter((p) => `${p.displayName} ${p.id} ${p.description ?? ""}`.toLowerCase().includes(q)) : all;
+    return q ? all.filter((p) => `${p.displayName} ${p.id} ${sanitizeDescription(p.description) ?? ""}`.toLowerCase().includes(q)) : all;
   });
   const grouped = createMemo(() => GROUPS.map((g) => ({ ...g, items: filtered().filter((p) => p.tier === g.tier) })).filter((g) => g.items.length > 0));
   return (

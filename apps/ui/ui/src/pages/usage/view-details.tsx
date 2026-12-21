@@ -11,7 +11,7 @@ import {
   usageSessionKeyLabel,
   usageSessionName,
 } from "./helpers.ts";
-import { charsToTokens, formatUsageCost, formatUsageTokens } from "./metrics.ts";
+import { charsToTokens, formatUsageTokens } from "./metrics.ts";
 import { renderUsageRefreshStatus } from "./page-shell.tsx";
 import { createUsageRead, UsagePending, UsageReadStatus } from "./read-status.tsx";
 import type { UsageContextDetail, UsageProps, UsageSessionEntry } from "./types.ts";
@@ -102,8 +102,8 @@ export function SessionDetailPanel(props: {
     const hasRange = timeSeriesCursorStart !== null && timeSeriesCursorEnd !== null;
     const filteredUsage = series().filteredUsage;
     const headerStats = filteredUsage
-      ? { totalTokens: filteredUsage.totalTokens, totalCost: filteredUsage.totalCost }
-      : { totalTokens: usage?.totalTokens ?? 0, totalCost: usage?.totalCost ?? 0 };
+      ? { totalTokens: filteredUsage.totalTokens }
+      : { totalTokens: usage?.totalTokens ?? 0 };
     const cursorIndicator = filteredUsage ? t("usage.details.filtered") : "";
 
     const filteredLogs = hasRange
@@ -143,10 +143,6 @@ export function SessionDetailPanel(props: {
               <span>
                 <strong>{formatUsageTokens(state().headerStats.totalTokens)}</strong>{" "}
                 {normalizeLowercaseStringOrEmpty(t("usage.metrics.tokens"))}
-                {state().cursorIndicator}
-              </span>
-              <span>
-                <strong>{formatUsageCost(state().headerStats.totalCost)}</strong>
                 {state().cursorIndicator}
               </span>
             </>

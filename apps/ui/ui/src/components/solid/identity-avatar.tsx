@@ -92,7 +92,7 @@ export function AgentIdentityAvatar(props: {
             when={props.agent.textAvatar}
             fallback={
               // POLYMIND: no generated mascot faces; an agent without a picture gets its initial.
-              <span class="identity-avatar__text" data-avatar={(props.agent.name?.trim()[0] ?? "P").toUpperCase()} />
+              <span class="identity-avatar__text" data-avatar={((props.agent.name?.trim() || (props.agent.id === "main" ? "" : props.agent.id?.trim()))?.[0] ?? "P").toUpperCase()} />
             }
           >
             <span class="identity-avatar__text" data-avatar={props.agent.textAvatar} />
@@ -121,6 +121,7 @@ export function AgentOptionAvatar(props: {
         <AgentIdentityAvatar
           agent={{
             id: props.option.agent?.id ?? props.option.value,
+            name: props.option.label,
             avatar: props.avatar?.image ?? null,
             textAvatar: props.avatar?.textAvatar ?? null,
           }}

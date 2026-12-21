@@ -23,6 +23,7 @@ import * as catalog from "./catalog-target.ts";
 import { requestPlaceCatalog } from "./cloud-target.ts";
 import type { NewSessionComposerOptions } from "./composer-options.ts";
 import { ConnectMachineSetupState } from "./connect-machine-dialog.ts";
+import { codingPrompts, generalPrompts } from "../../polymind/coding/prompts.ts";
 import { selectedDraftProjectId } from "./draft-create-params.ts";
 import type { DraftGatewayState } from "./draft-gateway-state.ts";
 import {
@@ -522,7 +523,13 @@ export class NewSessionPageOwner {
     return {
       currentAgentId: this.place.agentId,
       description: welcomeAgent?.description,
-      recommendedPrompts: welcomeAgent?.recommendedPrompts,
+      // POLYMIND: the upstream defaults talk about channels and gateway health; offer prompts that fit a local
+      // coding assistant, and code-specific ones once a project is chosen.
+      recommendedPrompts: welcomeAgent?.recommendedPrompts?.length
+        ? welcomeAgent.recommendedPrompts
+        : selectedDraftProjectId(this.place) || this.place.folder.trim()
+          ? codingPrompts()
+          : generalPrompts(),
       assistantName: agent ? normalizeAgentTargetLabel(agent, identity) : "",
       assistantAvatar: resolveAgentTextAvatar(agent ?? {}, identity),
       assistantAvatarUrl: resolveAgentAvatarUrl(agent ?? {}, identity),

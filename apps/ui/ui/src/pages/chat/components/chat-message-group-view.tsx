@@ -27,6 +27,7 @@ import { ActivityGroupContent } from "./chat-message-activity-view.tsx";
 import type { GroupedMessageOptions } from "./chat-message-bubble-options.ts";
 import { GroupedMessage } from "./chat-message-bubble-view.tsx";
 import { RewindButton } from "./chat-message-confirmation-view.tsx";
+import { ResendButtons } from "../../../polymind/chat/resend-buttons.tsx"; // POLYMIND
 import {
   type GroupMessage,
   type MessageGroupFrame,
@@ -366,6 +367,12 @@ function UserFooterActions(props: { frame: MessageGroupFrame }) {
         <Show when={options().onRewind && !options().rewindDisabled}>
           <RewindButton onRewind={options().onRewind!} />
         </Show>
+        {/* POLYMIND: try again / edit and resend */}
+        <ResendButtons
+          sessionKey={options().sessionKey}
+          text={frame().footerActionDetails?.markdown}
+          disabled={options().runActive}
+        />
         <MessageActions
           details={frame().footerActionDetails}
           options={messageReactionOptions(frame().group, options())}

@@ -20,6 +20,17 @@ import { copyToClipboard } from "../../lib/clipboard.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { classifyError } from "./errors.ts";
+import {
+  formatHistoryTimestamp,
+  memberDisplayName,
+  memberIssue,
+  parseAgentWriteDetail,
+  sameFolder,
+  stripVendorPrefix,
+  synthesisExists,
+  versionIsError,
+} from "./logic.ts";
 import {
   ROLE_KEYS,
   phaseState,
@@ -51,6 +62,8 @@ function uiLang(): CouncilLang {
 function effectiveLang(): CouncilLang {
   return S.lang() ?? uiLang();
 }
+/** Friendly member name (picker label for models, no vendor prefix); ids stay untouched everywhere else. */
+const dn = (agentId: string, name: string) => memberDisplayName(S.members(), agentId, name);
 const secs = (n: number) => tc("seconds", { n: n < 10 ? n.toFixed(1) : Math.round(n) });
 const roleTitle = (role: string) => {
   const key = `roleTitle_${role}` as CouncilStringKey;
@@ -74,6 +87,8 @@ function stageChip(status: StageView["status"]) {
       return <Chip kind="warn" label={tc("limited")} />;
     case "cancelled":
       return <Chip kind="muted" label={tc("cancelled")} />;
+    case "denied":
+      return <Chip kind="warn" label={tc("denied")} />;
     default:
       return <Chip kind="danger" label={tc("failed")} />;
   }
@@ -92,6 +107,42 @@ function Working(props: { label: string }) {
   );
 }
 
+/** A member that did not answer: one short line (the raw text, stack traces included, is folded away). */
+function FailureNote(props: { response: AgentResponse }) {
+  const raw = () => (props.response.error || (!props.response.success ? props.response.content : "") || "").trim();
+  const info = () => classifyError(raw());
+  const text = () => {
+    const i = info();
+    switch (i.kind) {
+      case "notFound":
+        return tc("errNotFound");
+      case "auth":
+        return tc("errAuth");
+      case "timeout":
+        return tc("errTimeout");
+      case "cancelled":
+        return tc("errCancelled");
+      default:
+        return i.short || (raw() ? tc("errUnknown") : tc("noOutput"));
+    }
+  };
+  const showRaw = () => raw() !== "" && raw() !== text();
+  return (
+    <div
+      class={["council-fail", { "council-fail--limited": props.response.isLimited }]}
+      role="note"
+    >
+      <span>{text()}</span>
+      <Show when={showRaw() && (info().kind !== "other" || raw().length > text().length)}>
+        <details class="council-fail__more">
+          <summary>{tc("techDetails")}</summary>
+          <pre class="council-pre">{raw().slice(0, 1500)}</pre>
+        </details>
+      </Show>
+    </div>
+  );
+}
+
 function ResponseBody(props: { response?: AgentResponse; running?: boolean }) {
   return (
     <Show
@@ -105,11 +156,7 @@ function ResponseBody(props: { response?: AgentResponse; running?: boolean }) {
       {(r) => (
         <Show
           when={r().success && r().content}
-          fallback={
-            <div class={["council-fail", { "council-fail--limited": r().isLimited }]} role="note">
-              {r().error || tc("noOutput")}
-            </div>
-          }
+          fallback={<FailureNote response={r()} />}
         >
           <MarkdownHtml class="chat-text council-md" markdown={r().content} />
         </Show>
@@ -124,7 +171,7 @@ function StageCard(props: { stage: StageView; collapsedDefault?: boolean }) {
   return (
     <article
       class={["council-card", `council-card--${props.stage.status}`]}
-      aria-label={`${props.stage.roleTitle} · ${props.stage.agentName}`}
+      aria-label={`${props.stage.roleTitle} · ${dn(props.stage.agentId, props.stage.agentName)}`}
     >
       <header class="council-card__head">
         <span class="council-card__icon" aria-hidden="true">
@@ -133,7 +180,7 @@ function StageCard(props: { stage: StageView; collapsedDefault?: boolean }) {
         <div class="council-card__title">
           <span class="council-card__role">{ROLE_KEYS.includes(props.stage.role as RoleKey) ? roleTitle(props.stage.role) : props.stage.roleTitle || props.stage.role}</span>
           <span class="council-card__agent">
-            {props.stage.agentName}
+            {dn(props.stage.agentId, props.stage.agentName)}
             <Show when={props.stage.total > 0 && props.stage.stage > 0}>
               <span class="council-card__step">
                 {" "}
@@ -168,6 +215,23 @@ function StageCard(props: { stage: StageView; collapsedDefault?: boolean }) {
 }
 
 function SummaryCard(props: { run: RunView }) {
+  // a stopped stage is "stopped", not "failed": the server counts it with the failures
+  const rows = () =>
+    (props.run.summary?.rows ?? []).map((row) => {
+      const stage = props.run.stages.find((s) => s.agentId === row.agentId && (s.role === row.role || s.roleTitle === row.role));
+      const status: StageView["status"] =
+        stage?.status === "cancelled" || row.status === "cancelled" ? "cancelled" : row.isLimited ? "limited" : row.success ? "done" : "failed";
+      return { row, status };
+    });
+  const counts = () => {
+    const rs = rows();
+    return {
+      ok: rs.filter((r) => r.status === "done").length,
+      bad: rs.filter((r) => r.status === "failed").length,
+      lim: rs.filter((r) => r.status === "limited").length,
+      stopped: rs.filter((r) => r.status === "cancelled").length,
+    };
+  };
   return (
     <Show when={props.run.summary}>
       {(s) => (
@@ -183,34 +247,46 @@ function SummaryCard(props: { run: RunView }) {
               </tr>
             </thead>
             <tbody>
-              <For each={s().rows} keyed={(row) => `${row.agentId}:${row.role}`}>
-                {(row) => (
+              <For each={rows()} keyed={(x) => `${x.row.agentId}:${x.row.role}`}>
+                {(x) => (
                   <tr>
-                    <td>{row().name}</td>
-                    <td class="council-table__muted">{row().role}</td>
-                    <td>
-                      <Chip
-                        kind={row().isLimited ? "warn" : row().success ? "ok" : "danger"}
-                        label={row().isLimited ? tc("limited") : row().success ? tc("done") : tc("failed")}
-                      />
-                    </td>
-                    <td class="council-table__num">{secs(row().seconds)}</td>
+                    <td>{dn(x().row.agentId, x().row.name)}</td>
+                    <td class="council-table__muted">{x().row.role}</td>
+                    <td>{stageChip(x().status)}</td>
+                    <td class="council-table__num">{secs(x().row.seconds)}</td>
                   </tr>
                 )}
               </For>
             </tbody>
           </table>
           <p class="council-summary__total">
-            {tc("totalTime", {
-              n: Math.round(s().totalSeconds),
-              ok: s().succeeded,
-              bad: s().failed,
-              lim: s().limited,
-            })}
+            {tc("totalTimeBase", { n: Math.round(s().totalSeconds), ok: counts().ok, bad: counts().bad })}
+            {counts().lim > 0 ? tc("limitedPart", { n: counts().lim }) : ""}
+            {counts().stopped > 0 ? ` · ${tc("stoppedSummary", { n: counts().stopped })}` : ""}
           </p>
         </section>
       )}
     </Show>
+  );
+}
+
+function approvalText(a: PendingApproval): { title: string; lead: string; detail: string } {
+  const title = tc(`act_${a.action}` as CouncilStringKey);
+  if (a.action === "agent_write") {
+    const w = parseAgentWriteDetail(a.detail);
+    if (w) {
+      return { title, lead: tc("approvalWrite", { name: memberDisplayName(S.members(), w.id, w.name) }), detail: w.folder };
+    }
+  }
+  return { title, lead: "", detail: a.detail };
+}
+
+function StopButton(props: { compact?: boolean }) {
+  return (
+    <button class={["btn danger", { "btn--sm": props.compact }]} type="button" onClick={() => void S.abortRun()}>
+      <Icon name="square" />
+      {tc("stop")}
+    </button>
   );
 }
 
@@ -219,14 +295,29 @@ function ApprovalNotice(props: { approvals: PendingApproval[] }) {
     <Show when={props.approvals.length > 0}>
       <InlineAlert tone="warning" role="status" title={tc("awaitingApproval")}>
         <For each={props.approvals} keyed={(a) => a.id}>
-          {(a) => (
-            <div class="council-approval">
-              <strong>{tc(`act_${a().action}` as CouncilStringKey)}</strong>
-              <code class="council-approval__detail">{a().detail}</code>
-            </div>
-          )}
+          {(a) => {
+            const text = () => approvalText(a());
+            return (
+              <div class="council-approval">
+                <strong>{text().title}</strong>
+                <Show when={text().lead}>
+                  <span class="council-approval__lead">{text().lead}</span>
+                </Show>
+                <code class="council-approval__detail">{text().detail}</code>
+                <div class="council-approval__actions">
+                  <button class="btn btn--sm primary" type="button" onClick={() => void S.resolveApproval(a().id, "allow-once")}>
+                    {tc("approveAction")}
+                  </button>
+                  <button class="btn btn--sm" type="button" onClick={() => void S.resolveApproval(a().id, "deny")}>
+                    {tc("denyAction")}
+                  </button>
+                  <StopButton compact />
+                </div>
+              </div>
+            );
+          }}
         </For>
-        <div class="council-approval__hint">{tc("approvalHint")}</div>
+        <div class="council-approval__hint">{tc("approvalSafe")}</div>
       </InlineAlert>
     </Show>
   );
@@ -242,8 +333,11 @@ function phaseChip(state: PhaseState, phase: number, run: RunView) {
       return <Chip kind="running" label={tc("running")} />;
     case "passed":
       return <Chip kind="ok" label={phase === 2 ? tc("approved") : tc("passed")} />;
-    case "skipped":
-      return <Chip kind="muted" label={tc("skipped")} />;
+    case "skipped": {
+      const attempts = run.phases.find((p) => p.phase === phase)?.attempts ?? [];
+      const unavailable = phase === 2 && attempts[attempts.length - 1]?.review?.unavailable;
+      return <Chip kind={unavailable ? "warn" : "muted"} label={unavailable ? tc("reviewerUnavailable") : tc("skipped")} />;
+    }
     case "failed":
       return <Chip kind="danger" label={phase === 2 ? tc("changesRequested") : tc("failed")} />;
     default:
@@ -258,14 +352,14 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
       <div class="council-attempt__head">
         <span class="council-attempt__label">{tc("attempt", { n: a().attempt, max: a().maxAttempts })}</span>
         <Show when={a().agentName}>
-          <span class="council-attempt__agent">{a().agentName}</span>
+          <span class="council-attempt__agent">{dn(a().agentId, a().agentName)}</span>
         </Show>
       </div>
       <For each={a().swaps}>
         {(swap) => (
           <div class="council-swap" role="note">
             <Icon name="users" />
-            <span>{tc("coderSwapped", { from: swap.from, to: swap.to })}</span>
+            <span>{tc("coderSwapped", { from: memberDisplayName(S.members(), "", swap.from), to: memberDisplayName(S.members(), "", swap.to) })}</span>
             <Show when={swap.reason}>
               <span class="council-swap__reason"> — {swap.reason}</span>
             </Show>
@@ -276,10 +370,14 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
         {(out) => (
           <details class="council-output">
             <summary>
-              <span>{out.name}</span>
+              <span>{dn(out.agentId, out.name)}</span>
               <span class="council-time">{secs(out.executionTimeSecs)}</span>
               {out.success ? (
                 <Chip kind="ok" label={tc("done")} />
+              ) : out.status === "denied" ? (
+                <Chip kind="warn" label={tc("denied")} />
+              ) : out.status === "cancelled" ? (
+                <Chip kind="muted" label={tc("cancelled")} />
               ) : (
                 <Chip kind={out.isLimited ? "warn" : "danger"} label={out.isLimited ? tc("limited") : tc("failed")} />
               )}
@@ -300,17 +398,22 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
       </Show>
       <Show when={a().review}>
         {(r) => (
-          <div class={["council-verdict", r().approved ? "council-verdict--ok" : "council-verdict--no"]}>
+          <div class={["council-verdict", r().approved && !r().unavailable ? "council-verdict--ok" : "council-verdict--no"]}>
             <div class="council-verdict__head">
-              <Icon name={r().approved ? "badgeCheck" : "circleAlert"} />
+              <Icon name={r().approved && !r().unavailable ? "badgeCheck" : "circleAlert"} />
               <strong>
-                {tc("reviewVerdict")}: {r().approved ? tc("approved") : tc("changesRequested")}
+                <Show when={r().unavailable} fallback={<>{tc("reviewVerdict")}: {r().approved ? tc("approved") : tc("changesRequested")}</>}>
+                  {tc("reviewerUnavailable")}
+                </Show>
               </strong>
               <Show when={r().reviewerName}>
-                <span class="council-attempt__agent">{tc("reviewedBy", { name: r().reviewerName })}</span>
+                <span class="council-attempt__agent">{tc("reviewedBy", { name: memberDisplayName(S.members(), "", r().reviewerName) })}</span>
               </Show>
             </div>
-            <Show when={r().feedback}>
+            <Show when={r().unavailable}>
+              <p class="council-approval__hint">{tc("reviewerUnavailableText")}</p>
+            </Show>
+            <Show when={r().feedback && !r().unavailable}>
               <MarkdownHtml class="chat-text council-md" markdown={r().feedback} />
             </Show>
           </div>
@@ -319,6 +422,9 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
       <Show when={a().result}>
         {(res) => (
           <div class="council-result">
+            <Show when={res().notAvailable}>
+              <p class="council-approval__hint">{tc("notAvailable")}</p>
+            </Show>
             <div class="council-result__head">
               <code class="council-result__cmd">{res().command || tc("noCommand")}</code>
               <Show when={res().exitCode !== null && res().exitCode !== undefined && !res().skipped}>
@@ -349,6 +455,11 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
 function ExecutionView(props: { run: RunView }) {
   return (
     <section class="council-exec" aria-label={tc("executeTitle")}>
+      <Show when={!props.run.finished && props.run.approvals.length === 0}>
+        <div class="council-plan council-plan--again">
+          <StopButton compact />
+        </div>
+      </Show>
       <ApprovalNotice approvals={props.run.approvals} />
       <ol class="council-phases">
         <For each={PHASES}>
@@ -392,14 +503,37 @@ function ExecutionView(props: { run: RunView }) {
         </details>
       </Show>
       <Show when={props.run.finished}>
-        {(f) => (
-          <InlineAlert tone={f().success ? "success" : "warning"} role="status">
-            <strong>{f().success ? tc("finishedOk") : tc("finishedFail")}</strong>
-            <Show when={f().message}>
-              <span> {f().message}</span>
-            </Show>
-          </InlineAlert>
-        )}
+        {(f) => {
+          const stateWord = (phase: number) => {
+            const st = phaseState(props.run, phase);
+            return st === "passed" ? tc("stPassed") : st === "failed" ? tc("stFailed") : tc("stNotRun");
+          };
+          // the verdict comes from what really happened, not from the success text of the run
+          const anyFailed = () => PHASES.some((p) => phaseState(props.run, p) === "failed");
+          const outcomeStatus = () => {
+            const o = props.run.outcome as { status?: unknown; outcome?: { status?: unknown } } | undefined;
+            return String(o?.status ?? o?.outcome?.status ?? "");
+          };
+          const ok = () =>
+            f().success &&
+            !f().cancelled &&
+            !anyFailed() &&
+            (!f().status || f().status === "completed") &&
+            (!outcomeStatus() || outcomeStatus() === "completed");
+          return (
+            <InlineAlert tone={ok() ? "success" : "warning"} role="status">
+              <strong>{ok() ? tc("finishedOk") : f().cancelled ? tc("cancelled") : tc("finishedFail")}</strong>
+              <Show when={f().message && (ok() || Boolean(f().status))}>
+                <span> {f().message}</span>
+              </Show>
+              <Show when={!ok()}>
+                <div class="council-approval__hint">
+                  {tc("outcomeLine", { tests: stateWord(3), build: stateWord(4), deploy: stateWord(5) })}
+                </div>
+              </Show>
+            </InlineAlert>
+          );
+        }}
       </Show>
     </section>
   );
@@ -457,7 +591,7 @@ function ProjectSection() {
               <optgroup label={tc("scanned")}>
                 <For each={projects()} keyed={(p) => p.path}>
                   {(p) => (
-                    <option value={p().path} selected={p().path === S.projectPath()}>
+                    <option value={p().path} selected={sameFolder(p().path, S.projectPath())}>
                       {p().name}
                       {p().hasGit ? ` (${tc("gitRepo")})` : ""} · {p().modified}
                     </option>
@@ -469,7 +603,7 @@ function ProjectSection() {
               <optgroup label={tc("registered")}>
                 <For each={registered()} keyed={(p) => p.path}>
                   {(p) => (
-                    <option value={p().path} selected={p().path === S.projectPath()}>
+                    <option value={p().path} selected={sameFolder(p().path, S.projectPath())}>
                       {p().name}
                     </option>
                   )}
@@ -525,28 +659,43 @@ function MemberSelect(props: { role: RoleKey; value: string; onChange: (id: stri
       mm.aliases.some((x) => x.id === props.value)
     );
   };
+  // a member that cannot run here stays visible when it is the current value, but cannot be picked
+  const blocked = (id: string) => memberIssue(m(), S.brokenAgentIds(), id) !== null && props.value !== id;
   return (
     <select class="settings-select council-select" aria-label={roleTitle(props.role)} onChange={(e) => props.onChange(e.currentTarget.value)}>
       <Show when={!known()}>
         <option value={props.value} selected>
-          {props.value}
+          {stripVendorPrefix(props.value)}
         </option>
       </Show>
       <optgroup label={tc("memberCli")}>
         <For each={m()?.cli ?? []} keyed={(c) => c.id}>
-          {(c) => (
-            <option value={c().id} selected={props.value === c().id}>
-              {c().name}
-              {c().installed ? "" : ` (${tc("notInstalled")})`}
-            </option>
-          )}
+          {(c) => {
+            const issue = () => memberIssue(m(), S.brokenAgentIds(), c().id);
+            return (
+              <option
+                value={c().id}
+                selected={props.value === c().id}
+                disabled={blocked(c().id)}
+                title={blocked(c().id) ? tc("unusableOption") : undefined}
+              >
+                {c().name}
+                {issue() === "notInstalled" ? ` (${tc("notInstalled")})` : issue() === "broken" ? ` (${tc("notWorking")})` : ""}
+              </option>
+            );
+          }}
         </For>
       </optgroup>
       <Show when={(m()?.models.length ?? 0) > 0}>
         <optgroup label={tc("memberModels")}>
           <For each={m()?.models ?? []} keyed={(x) => x.id}>
             {(x) => (
-              <option value={x().id} selected={props.value === x().id}>
+              <option
+                value={x().id}
+                selected={props.value === x().id}
+                disabled={blocked(x().id)}
+                title={blocked(x().id) ? tc("unusableOption") : undefined}
+              >
                 {x().providerName ?? x().provider} · {x().name}
                 {x().available ? "" : ` (${tc("unavailableModel")})`}
               </option>
@@ -570,16 +719,30 @@ function MemberSelect(props: { role: RoleKey; value: string; onChange: (id: stri
 }
 
 function memberBadge(id: string) {
-  const m = S.members();
-  const cli = m?.cli.find((c) => c.id === id);
-  if (cli) {
-    return cli.installed ? <Chip kind="ok" label={tc("installed")} /> : <Chip kind="warn" label={tc("notInstalled")} />;
+  switch (memberIssue(S.members(), S.brokenAgentIds(), id)) {
+    case "notInstalled":
+      return <Chip kind="warn" label={tc("notInstalled")} />;
+    case "broken":
+      return <Chip kind="danger" label={tc("notWorking")} />;
+    case "noKey":
+      return <Chip kind="warn" label={tc("unavailableModel")} />;
+    default:
+      return S.members()?.cli.some((c) => c.id === id) ? <Chip kind="ok" label={tc("installed")} /> : null;
   }
-  const model = m?.models.find((x) => x.id === id);
-  if (model && !model.available) {
-    return <Chip kind="warn" label={tc("unavailableModel")} />;
+}
+
+function memberLabel(id: string): string {
+  const cli = S.members()?.cli.find((c) => c.id === id);
+  return cli ? cli.name : memberDisplayName(S.members(), id, id);
+}
+
+/** Active roles whose member cannot run here (the Convene button waits until they are changed). */
+function blockedRoles(): RoleKey[] {
+  const d = S.rolesDraft();
+  if (!d) {
+    return [];
   }
-  return null;
+  return ROLE_KEYS.filter((r) => d.activeSteps.includes(r) && memberIssue(S.members(), S.brokenAgentIds(), d[r]) !== null);
 }
 
 function RolesSection() {
@@ -594,6 +757,7 @@ function RolesSection() {
     const d = draft();
     if (d) {
       S.setRolesDraft({ ...d, [role]: id });
+      S.setRoleSwaps(S.roleSwaps().filter((x) => x.role !== role));
     }
   };
   const toggle = (role: RoleKey, on: boolean) => {
@@ -616,7 +780,12 @@ function RolesSection() {
       actions={
         <>
           <span class="council-scope">{scopeLabel()}</span>
-          <button class="btn btn--sm" type="button" disabled={!dirty()} onClick={() => S.setRolesDraft(S.roles()?.roles ?? null)}>
+          <button class="btn btn--sm" type="button" disabled={!dirty()} onClick={() => {
+              const base = S.roles()?.roles;
+              if (base) {
+                S.applyRoleDraft(base);
+              }
+            }}>
             {tc("resetRoles")}
           </button>
           <button class="btn btn--sm primary" type="button" disabled={!dirty()} onClick={() => void S.saveRoles(uiLang())}>
@@ -626,6 +795,17 @@ function RolesSection() {
       }
     >
       <Show when={draft()} fallback={<SettingsEmpty message={tc("loading")} />}>
+        <For each={S.roleSwaps()}>
+          {(sw) => (
+            <p class="council-note" role="status">
+              {tc("roleSwapped", {
+                role: roleTitle(sw.role),
+                from: memberLabel(sw.from),
+                to: memberLabel(sw.to),
+              })}
+            </p>
+          )}
+        </For>
         <For each={ROLE_KEYS}>
           {(role) => {
             const row = () => table().find((r) => r.role === role);
@@ -645,6 +825,7 @@ function RolesSection() {
                 <div class="council-role__controls">
                   {memberBadge(member())}
                   <MemberSelect role={role} value={member()} onChange={(id) => setMember(role, id)} />
+                  <span class="council-role__state">{active() ? tc("roleActive") : tc("roleSkipped")}</span>
                   <Switch
                     checked={active()}
                     ariaLabel={`${roleTitle(role)}: ${active() ? tc("roleActive") : tc("roleSkipped")}`}
@@ -662,6 +843,7 @@ function RolesSection() {
 }
 
 function AgentRow(props: { agent: AgentAvailability }) {
+  const broken = () => props.agent.installed && versionIsError(props.agent.version);
   const [pin, setPin] = createSignal(props.agent.modelPin ?? "");
   createEffect(
     () => props.agent.modelPin,
@@ -677,22 +859,30 @@ function AgentRow(props: { agent: AgentAvailability }) {
           <span class="council-agent__provider"> · {props.agent.provider}</span>
         </span>
         <span class="settings-row__desc">
-          {props.agent.installed
-            ? props.agent.version
-              ? `${tc("version")}: ${props.agent.version}`
-              : tc("installed")
-            : tc("missing")}
+          {!props.agent.installed
+            ? tc("missing")
+            : broken()
+              ? tc("versionUnreadable")
+              : props.agent.version
+                ? `${tc("version")}: ${props.agent.version}`
+                : tc("installed")}
         </span>
       </div>
       <div class="settings-row__control council-agent__controls">
-        {props.agent.installed ? <Chip kind="ok" label={tc("installed")} /> : <Chip kind="muted" label={tc("missing")} />}
+        {broken() ? (
+          <Chip kind="danger" label={tc("failed")} />
+        ) : props.agent.installed ? (
+          <Chip kind="ok" label={tc("installed")} />
+        ) : (
+          <Chip kind="muted" label={tc("missing")} />
+        )}
         <input
           class="settings-input council-pin"
           type="text"
           aria-label={`${props.agent.name} ${tc("modelPin")}`}
           placeholder={tc("modelPinPlaceholder")}
           value={pin()}
-          disabled={!props.agent.installed}
+          disabled={!props.agent.installed || broken()}
           onInput={(e) => setPin(e.currentTarget.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -703,7 +893,7 @@ function AgentRow(props: { agent: AgentAvailability }) {
         <button
           class="btn btn--sm"
           type="button"
-          disabled={!props.agent.installed || pin() === (props.agent.modelPin ?? "")}
+          disabled={!props.agent.installed || broken() || pin() === (props.agent.modelPin ?? "")}
           onClick={() => void S.savePin(props.agent.id, pin())}
         >
           {tc("pinSave")}
@@ -744,7 +934,7 @@ function AgentsSection() {
 function Composer() {
   const running = () => S.activeRunId() !== null;
   const followUp = () => S.rounds().length > 0;
-  const blocked = () => !S.projectPath().trim() || !S.prompt().trim() || running();
+  const blocked = () => !S.projectPath().trim() || !S.prompt().trim() || running() || blockedRoles().length > 0;
   const submit = () => {
     if (!blocked()) {
       void S.discuss(uiLang());
@@ -770,6 +960,11 @@ function Composer() {
         />
         <div class="council-composer__bar">
           <span class="council-composer__hint">
+            <Show when={blockedRoles().length > 0}>
+              <span class="council-composer__warn">
+                {tc("roleBlocked", { roles: blockedRoles().map((r) => roleTitle(r)).join(", ") })}
+              </span>
+            </Show>
             <Show when={!S.projectPath().trim()} fallback={<code>{S.projectPath()}</code>}>
               {tc("needProject")}
             </Show>
@@ -790,10 +985,7 @@ function Composer() {
                 </button>
               }
             >
-              <button class="btn danger" type="button" onClick={() => void S.abortRun()}>
-                <Icon name="square" />
-                {tc("stop")}
-              </button>
+              <StopButton />
             </Show>
           </div>
         </div>
@@ -834,14 +1026,28 @@ function RoundView(props: { round: S.Round; index: number; total: number }) {
 function PlanBar() {
   const last = () => S.rounds()[S.rounds().length - 1];
   const running = () => S.activeRunId() !== null;
-  const ready = () => Boolean(last()?.run.plan) && Boolean(last()?.run.finished);
+  const done = () => Boolean(last()?.run.finished);
+  const hasSynthesis = () => {
+    const r = last()?.run;
+    // newer servers say whether the plan can run; older ones are judged by the last stage
+    const ready = r?.planReady ?? synthesisExists(r?.stages ?? []);
+    return ready && Boolean(r?.plan);
+  };
+  const cancelled = () => Boolean(last()?.run.finished?.cancelled) || last()?.run.stages.some((s) => s.status === "cancelled") === true;
+  const showBar = () => Boolean(S.exec()) || (done() && (last()?.run.stages.length ?? 0) > 0);
   return (
-    <Show when={ready() || S.exec()}>
+    <Show when={showBar()}>
       <SettingsSection title={tc("plan")}>
         <Show when={!S.exec()}>
           <div class="council-plan">
-            <p class="council-plan__text">{tc("planReady")}</p>
-            <button class="btn primary" type="button" disabled={running()} onClick={() => void S.executePlan(uiLang())}>
+            <p class="council-plan__text">
+              {hasSynthesis()
+                ? tc("planReady")
+                : cancelled()
+                  ? tc("planStopped")
+                  : last()?.run.planMessage || tc("planNoSynthesis")}
+            </p>
+            <button class="btn primary" type="button" disabled={running() || !hasSynthesis()} onClick={() => void S.executePlan(uiLang())}>
               <Icon name="play" />
               {tc("execute")}
             </button>
@@ -875,17 +1081,28 @@ function HistorySection() {
       setOpenFile(file);
     }
   };
-  const fmt = (ts: string) => ts.replace("_", " ").replace(/-(\d\d)-(\d\d)$/u, ":$1:$2").replace(/-(\d\d)(?=:)/u, ":$1");
+  const when = (ts: string) => formatHistoryTimestamp(ts, getLocale() === "tr" ? "tr-TR" : "en-US");
+  const title = (h: { fileName: string; title?: string }) => h.title || S.historyTitles()[h.fileName] || "";
   return (
-    <SettingsDisclosure title={tc("history")} description={tc("historyDesc")}>
+    <SettingsDisclosure
+      title={tc("history")}
+      description={tc("historyDesc")}
+      onToggle={(e) => {
+        if ((e.currentTarget as HTMLDetailsElement).open) {
+          void S.loadHistoryTitles(S.history());
+        }
+      }}
+    >
       <Show when={S.history().length > 0} fallback={<SettingsEmpty message={tc("historyEmpty")} />}>
         <For each={S.history()} keyed={(h) => h.fileName}>
           {(h) => (
             <div class="council-history">
               <div class="settings-row">
                 <div class="settings-row__text">
-                  <span class="settings-row__title">{h().project}</span>
-                  <span class="settings-row__desc">{fmt(h().timestamp)}</span>
+                  <span class="settings-row__title">{title(h()) || tc("historyUntitled")}</span>
+                  <span class="settings-row__desc">
+                    {h().project} · {when(h().timestamp)}
+                  </span>
                 </div>
                 <div class="settings-row__control">
                   <button class="btn btn--sm" type="button" onClick={() => void S.resumeHistory(h().fileName, uiLang())}>
@@ -897,7 +1114,7 @@ function HistorySection() {
                     aria-expanded={openFile() === h().fileName ? "true" : "false"}
                     onClick={() => void toggle(h().fileName)}
                   >
-                    {openFile() === h().fileName ? tc("close") : tc("open")}
+                    {openFile() === h().fileName ? tc("hideReport") : tc("showReport")}
                   </button>
                 </div>
               </div>
@@ -929,6 +1146,18 @@ export function CouncilPage() {
     return S.isSupported(app);
   };
   S.attach(app);
+  // after a new question or a loaded session the result is below the composer: bring it into view
+  createEffect(
+    () => S.scrollTick(),
+    (tick) => {
+      if (tick > 0) {
+        requestAnimationFrame(() => {
+          const rounds = document.querySelectorAll(".council-round");
+          rounds[rounds.length - 1]?.scrollIntoView({ block: "start", behavior: "smooth" });
+        });
+      }
+    },
+  );
   createEffect(
     () => `${connected()}:${supported()}`,
     () => {
@@ -951,6 +1180,35 @@ export function CouncilPage() {
                 {(err) => (
                   <InlineAlert tone="danger" role="alert" onDismiss={() => S.setError(null)}>
                     {err()}
+                  </InlineAlert>
+                )}
+              </Show>
+              <Show when={S.startProblem()}>
+                {(p) => (
+                  <InlineAlert tone="warning" role="alert" onDismiss={() => S.setStartProblem(null)}>
+                    <span>{p().text}</span>
+                    <div class="council-approval__actions">
+                      <Show when={p().kind === "busy"}>
+                        <button class="btn btn--sm" type="button" onClick={() => void S.stopBusyRun()}>
+                          {tc("stopIt")}
+                        </button>
+                        <button class="btn btn--sm primary" type="button" onClick={() => void S.retryWithTakeover(uiLang())}>
+                          {tc("replaceIt")}
+                        </button>
+                      </Show>
+                      <Show when={p().kind === "roles" && p().suggested}>
+                        <button class="btn btn--sm primary" type="button" onClick={() => S.useSuggestedRoles()}>
+                          {tc("useSuggested")}
+                        </button>
+                      </Show>
+                    </div>
+                  </InlineAlert>
+                )}
+              </Show>
+              <Show when={S.notice()}>
+                {(msg) => (
+                  <InlineAlert tone="info" role="status" onDismiss={() => S.setNotice(null)}>
+                    {msg()}
                   </InlineAlert>
                 )}
               </Show>

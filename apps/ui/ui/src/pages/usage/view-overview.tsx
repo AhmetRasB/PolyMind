@@ -5,25 +5,20 @@ import {
   addCostUsageTotals,
   createEmptyCostUsageTotals,
 } from "../../../../src/infra/session-cost-usage-totals.js";
-import { measuredPromptTokens } from "../../../../src/shared/prompt-cache-hit-rate.js";
 import { AgentRowChip } from "../../components/agent-row-chip.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { ProviderUsagePanel } from "../../components/solid/provider-usage.tsx";
 import { SettingsSection } from "../../components/solid/settings-ui.tsx";
 import { formatDurationCompact } from "../../lib/format-duration.ts";
+import type { CompactionReport } from "./types.ts";
 import { canonicalModelAuthProviderId } from "../../lib/model-auth.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import "../../components/tooltip.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import type { ProviderUsageSummary } from "./data-types.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
-import {
-  formatAnalysisCost,
-  formatDayLabel,
-  formatUsageTokens,
-  unpricedCostLabel,
-} from "./metrics.ts";
+import { formatDayLabel, formatUsageTokens } from "./metrics.ts";
 import type { UsageInsightStats } from "./metrics.ts";
 import type { UsageAggregates, UsageProps, UsageSessionEntry, UsageTotals } from "./types.ts";
 
@@ -195,6 +190,7 @@ export function UsageInsights(props: {
   aggregates: UsageAggregates;
   stats: UsageInsightStats;
   errorHours: InsightItem[];
+  compaction?: CompactionReport | null;
 }) {
   const providerDisplayLabel = useProviderDisplayLabel();
   const state = createMemo(() => {
@@ -209,18 +205,30 @@ export function UsageInsights(props: {
     const avgTokens = aggregates.messages.total
       ? Math.round(totals.totalTokens / aggregates.messages.total)
       : 0;
-    const cacheBase = measuredPromptTokens(totals);
-    const cacheHitRate = cacheBase > 0 ? totals.cacheRead / cacheBase : 0;
-    const cacheHitLabel = cacheBase > 0 ? `${(cacheHitRate * 100).toFixed(1)}%` : empty;
+    const compaction = props.compaction ?? null;
+    const savedLabel = compaction ? formatUsageTokens(compaction.netTokensSaved) : empty;
+    const savedSub = compaction
+      ? t("usage.overview.savedDetail", {
+          percent: compaction.percentSaved.toFixed(1),
+          outputs: compaction.outputsCompacted.toLocaleString(),
+        })
+      : t("usage.overview.savedOff");
+    const latency = aggregates.latency;
+    const latencyLabel = latency ? formatDurationCompact(latency.avgMs) : empty;
+    const latencySub = latency
+      ? [
+          `p95 ${formatDurationCompact(latency.p95Ms ?? latency.maxMs)}`,
+          latency.avgTtftMs !== undefined
+            ? `${t("usage.overview.firstToken")} ${formatDurationCompact(latency.avgTtftMs)}`
+            : null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(" · ")
+      : empty;
     const errorRatePct = stats.errorRate * 100;
     const throughputLabel =
       stats.throughputTokensPerMin !== undefined
         ? `${formatUsageTokens(Math.round(stats.throughputTokensPerMin))} ${t("usage.overview.tokensPerMinute")}`
-        : t("usage.common.emptyValue");
-    const throughputCostLabel =
-      stats.throughputCostPerMin !== undefined
-        ? (unpricedCostLabel(stats.throughputCostPerMin, totals.missingCostEntries) ??
-          `${formatAnalysisCost(stats.throughputCostPerMin)} ${t("usage.overview.perMinute")}`)
         : t("usage.common.emptyValue");
     const avgDurationLabel =
       stats.durationCount > 0
@@ -241,26 +249,28 @@ export function UsageInsights(props: {
       label: string,
       { totals: entryTotals, count }: { totals: UsageTotals; count?: number },
       { agent = false, source }: { agent?: boolean; source?: string } = {},
-    ) => ({
-      label,
-      ...(agent ? { agentId: label } : {}),
-      value:
-        unpricedCostLabel(entryTotals.totalCost, entryTotals.missingCostEntries) ??
-        formatAnalysisCost(entryTotals.totalCost),
-      weight: entryTotals.totalCost || entryTotals.totalTokens / 1e9,
-      sub: [
-        source ?? null,
-        formatUsageTokens(entryTotals.totalTokens),
-        count === undefined
-          ? null
-          : `${count.toLocaleString()} ${t("usage.overview.messagesAbbrev")}`,
-      ]
-        .filter((part): part is string => part !== null)
-        .join(" · "),
-    });
+    ) => {
+      const requests = count ?? entryTotals.requests;
+      const failed = entryTotals.errors ?? 0;
+      return {
+        label,
+        ...(agent ? { agentId: label } : {}),
+        value: formatUsageTokens(entryTotals.totalTokens),
+        weight: entryTotals.totalTokens,
+        sub: [
+          source ?? null,
+          requests === undefined
+            ? null
+            : `${requests.toLocaleString()} ${t("usage.overview.requestsAbbrev")}`,
+          failed > 0 ? `${failed.toLocaleString()} ${t("usage.overview.failedAbbrev")}` : null,
+        ]
+          .filter((part): part is string => part !== null)
+          .join(" · "),
+      };
+    };
 
     const used = (entry: { totals: UsageTotals }) =>
-      entry.totals.totalTokens > 0 || entry.totals.totalCost > 0;
+      entry.totals.totalTokens > 0 || (entry.totals.requests ?? 0) > 0;
     const topModels = aggregates.byModel
       .filter(used)
       .slice(0, 5)
@@ -288,10 +298,7 @@ export function UsageInsights(props: {
         };
       })
       .filter(used)
-      .toSorted(
-        (a, b) =>
-          b.totals.totalCost - a.totals.totalCost || b.totals.totalTokens - a.totals.totalTokens,
-      )
+      .toSorted((a, b) => b.totals.totalTokens - a.totals.totalTokens)
       .slice(0, 5)
       .map((entry) =>
         costAttribution(
@@ -299,11 +306,6 @@ export function UsageInsights(props: {
           entry,
         ),
       );
-    const topTools = aggregates.tools.tools.slice(0, 6).map((tool) => ({
-      label: tool.name,
-      value: `${tool.count.toLocaleString()} ${t("usage.overview.calls")}`,
-      weight: tool.count,
-    }));
     const topAgents = aggregates.byAgent
       .filter(used)
       .slice(0, 5)
@@ -315,7 +317,6 @@ export function UsageInsights(props: {
     const insightLists = [
       ["usage.overview.topModels", topModels, "usage.overview.noModelData"],
       ["usage.overview.topProviders", topProviders, "usage.overview.noProviderData"],
-      ["usage.overview.topTools", topTools, "usage.overview.noToolCalls"],
       ["usage.overview.topAgents", topAgents, "usage.overview.noAgentData"],
       ["usage.overview.topChannels", topChannels, "usage.overview.noChannelData"],
     ] as const;
@@ -323,12 +324,13 @@ export function UsageInsights(props: {
     return {
       aggregates,
       throughputLabel,
-      throughputCostLabel,
+      latencyLabel,
+      latencySub,
+      savedLabel,
+      savedSub,
+      compaction,
       avgTokensLabel: formatUsageTokens(avgTokens),
-      cacheHitLabel,
       totals,
-      cacheBase,
-      cacheHitRate,
       errorRatePct,
       avgDurationLabel,
       insightLists,
@@ -343,50 +345,46 @@ export function UsageInsights(props: {
             <div class="usage-overview-layout">
               <div class="usage-summary-grid">
                 <SummaryStat
-                  hintId="messages"
+                  hintId="requests"
                   hint={false}
-                  metric="messages"
+                  metric="requests"
                   value={insights().aggregates.messages.total}
-                  sub={`${insights().aggregates.messages.user.toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.user"))} · ${insights().aggregates.messages.assistant.toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.assistant"))}`}
+                  sub={t("usage.overview.requestCounts", {
+                    ok: insights().aggregates.messages.assistant.toLocaleString(),
+                    failed: insights().aggregates.messages.errors.toLocaleString(),
+                  })}
                 />
                 <SummaryStat
                   hintId="throughput"
                   metric="throughput"
                   value={insights().throughputLabel}
-                  sub={insights().throughputCostLabel}
+                  sub={t("usage.overview.perRequestSub")}
                   compactValue
                 />
                 <SummaryStat
-                  hintId="tool-calls"
+                  hintId="latency"
                   hint={false}
-                  metric="toolCalls"
-                  value={insights().aggregates.tools.totalCalls}
-                  sub={`${insights().aggregates.tools.uniqueTools} ${t("usage.overview.toolsUsed")}`}
+                  metric="avgLatency"
+                  value={insights().latencyLabel}
+                  sub={insights().latencySub}
+                  compactValue
                 />
                 <SummaryStat
                   hintId="average-tokens"
                   hint={false}
                   metric="avgTokens"
                   value={insights().avgTokensLabel}
-                  sub={t("usage.overview.acrossMessages", {
+                  sub={t("usage.overview.acrossRequests", {
                     count: (insights().aggregates.messages.total || 0).toLocaleString(),
                   })}
                 />
                 <SummaryStat
-                  hintId="cache-hit-rate"
-                  metric="cacheHitRate"
-                  hint={t("usage.overview.cacheHint")}
-                  value={insights().cacheHitLabel}
-                  sub={`${formatUsageTokens(insights().totals.cacheRead)} ${t("usage.overview.cached")} · ${formatUsageTokens(insights().cacheBase)} ${t("usage.overview.prompt")}`}
-                  tone={
-                    insights().cacheBase > 0
-                      ? insights().cacheHitRate > 0.6
-                        ? "good"
-                        : insights().cacheHitRate > 0.3
-                          ? "warn"
-                          : "bad"
-                      : undefined
-                  }
+                  hintId="tokens-saved"
+                  metric="tokensSaved"
+                  hint={t("usage.overview.tokensSavedHint")}
+                  value={insights().savedLabel}
+                  sub={insights().savedSub}
+                  tone={(insights().compaction?.netTokensSaved ?? 0) > 0 ? "good" : undefined}
                 />
                 <SummaryStat
                   hintId="error-rate"
@@ -486,14 +484,11 @@ export function usageOverview(data: UsageOverviewData, complete: boolean) {
   const awaitingUsage =
     !complete &&
     !data.totals?.totalTokens &&
-    !data.totals?.totalCost &&
+    !data.totals?.requests &&
     !data.sessions.some(
-      (session) =>
-        session.usage?.computedAt !== undefined ||
-        session.usage?.totalTokens ||
-        session.usage?.totalCost,
+      (session) => session.usage?.computedAt !== undefined || session.usage?.totalTokens,
     ) &&
-    !data.costDaily.some((day) => day.totalTokens || day.totalCost);
+    !data.costDaily.some((day) => day.totalTokens || day.requests);
   return {
     awaitingUsage,
     hasOverviewData:

@@ -27,6 +27,69 @@
   }
 }
 
+/* The composer footer holds the coding chips on the left and the model / mic / send group on the right.
+   Upstream lays them out as a two-column grid, which clips the right group on narrow panes. With the coding
+   chips present, let the footer wrap instead (at every pane width): chips first, the model group drops to its own
+   row when needed and keeps its natural width (the model chip never collapses to one letter or runs into the mic
+   button). */
+@container chat-composer (min-width: 0px) {
+  .agent-chat__input .agent-chat__composer-footer.agent-chat__composer-footer:has(.polymind-composer-controls) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    row-gap: 4px;
+  }
+  .agent-chat__input .agent-chat__composer-footer.agent-chat__composer-footer:has(.polymind-composer-controls) > .agent-chat__composer-lead {
+    flex: 1 1 auto;
+    flex-wrap: wrap;
+    min-width: 0;
+    row-gap: 2px;
+  }
+  .agent-chat__input .agent-chat__composer-footer.agent-chat__composer-footer:has(.polymind-composer-controls) > .agent-chat__composer-trail {
+    flex: 0 0 auto;
+    margin-inline-start: auto;
+    max-width: 100%;
+  }
+  .agent-chat__composer-footer:has(.polymind-composer-controls) .agent-chat__composer-controls {
+    flex: 0 0 auto;
+    min-width: max-content;
+  }
+}
+/* Below a medium pane the chip labels collapse to icons; the title attribute keeps the name. */
+@container chat-composer (max-width: 680px) {
+  .agent-chat__composer-footer .polymind-chip__text {
+    display: none;
+  }
+}
+
+.polymind-project {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 180px;
+  height: var(--chat-composer-chip-height, 30px);
+  padding: 0 8px;
+  color: var(--text);
+  font-size: var(--chat-composer-chip-text, 13px);
+  cursor: default;
+}
+.polymind-project svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.polymind-project__text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.polymind-project--none {
+  color: var(--muted);
+}
+
 .polymind-mode {
   display: inline-flex;
   align-items: center;
@@ -540,3 +603,16 @@
   background: var(--warn-subtle);
   color: var(--warn);
 }
+
+/* A run the user stopped: a quiet visible marker above the composer controls. */
+.polymind-run-stopped {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  margin: 2px 0 0 4px;
+  border-radius: 999px;
+  background: var(--surface-selected);
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs);
+}
+

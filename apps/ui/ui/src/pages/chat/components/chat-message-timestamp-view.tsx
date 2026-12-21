@@ -6,7 +6,7 @@ import { registerChatMessageMetadataEnglish } from "../../../i18n/locales/en-cha
 import type { MessageGroup } from "../../../lib/chat/chat-types.ts";
 import { formatDurationCompact } from "../../../lib/format-duration.ts";
 import { formatCompactTokenCount, formatTimeAgo } from "../../../lib/format.ts";
-import { formatCost, formatNumber } from "../../../lib/reactive/format.ts";
+import { formatNumber } from "../../../lib/reactive/format.ts";
 import { getLocale, registerEnglishCatalog, t } from "../../../lib/reactive/i18n.ts";
 import { readVisibleTime } from "../../../lib/reactive/visible-clock.ts";
 import { ContentPresentation } from "../../../lib/solid/presentation.ts";
@@ -286,9 +286,7 @@ function MessageMetadata(props: { meta: GroupMeta | null; duration: string | und
           </Show>
         )}
       </For>
-      <Show when={props.meta && props.meta.cost > 0}>
-        <span class="msg-meta__cost">{formatCost(props.meta?.cost ?? 0)}</span>
-      </Show>
+      {/* POLYMIND: no cost display; Polymind shows token counts only. */}
       <Show when={props.meta && props.meta.contextPercent !== null}>
         <span
           class={[
@@ -327,7 +325,6 @@ export function MessageMeta(props: {
         props.meta.output ||
         props.meta.cacheRead ||
         props.meta.cacheWrite ||
-        props.meta.cost > 0 ||
         props.meta.contextPercent !== null ||
         props.meta.model,
       ));

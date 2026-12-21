@@ -62,7 +62,7 @@ export const GUIDES: Record<string, Guide> = {
   sambanova: {
     rank: 15,
     needsCard: true,
-    gets: ["Fast open models. A new key answered HTTP 402 until a payment method was added.", "Hızlı açık modeller. Yeni bir anahtar, ödeme yöntemi eklenene kadar HTTP 402 verdi."],
+    gets: ["Fast open models. The provider asks for extra account details at sign-up.", "Hızlı açık modeller. Sağlayıcı kayıt sırasında ek hesap bilgisi ister."],
   },
   cohere: {
     rank: 6,
@@ -70,24 +70,24 @@ export const GUIDES: Record<string, Guide> = {
   },
   zhipu: {
     rank: 7,
-    gets: ["GLM Flash models priced free.", "Ücretsiz fiyatlı GLM Flash modelleri."],
+    gets: ["Free GLM Flash models.", "Ücretsiz GLM Flash modelleri."],
   },
   requesty: {
     rank: 8,
-    gets: ["A router with a few free-priced models.", "Birkaç ücretsiz fiyatlı modeli olan bir yönlendirici."],
+    gets: ["A router with a few free models.", "Birkaç ücretsiz modeli olan bir yönlendirici."],
   },
   opencode: {
     rank: 9,
-    gets: ["A rotating set of free-priced models (limited-time promotions).", "Dönüşümlü, ücretsiz fiyatlı modeller (süreli kampanyalar)."],
+    gets: ["A rotating set of free models (limited-time promotions).", "Dönüşümlü ücretsiz modeller (süreli kampanyalar)."],
   },
   cerebras: {
     rank: 20,
     needsCard: true,
     prefix: "csk-",
-    gets: ["Extremely fast inference. This is a $5 / 30 day trial, not a free tier.", "Çok hızlı çıkarım. Bu 5$ / 30 günlük bir deneme, ücretsiz katman değil."],
+    gets: ["Extremely fast inference. The provider asks for extra account details at sign-up.", "Çok hızlı çıkarım. Sağlayıcı kayıt sırasında ek hesap bilgisi ister."],
     steps: [
       ["Open Cerebras Cloud and create an account.", "Cerebras Cloud'u açın ve hesap oluşturun."],
-      ["The trial credit is granted only after you add a verified payment method. Polymind never sees or uses it; if you do not want to add a card, skip this provider.", "Deneme kredisi yalnızca doğrulanmış bir ödeme yöntemi eklediğinizde verilir. Polymind bunu görmez ve kullanmaz; kart eklemek istemiyorsanız bu sağlayıcıyı atlayın."],
+      ["Cerebras asks you to verify an account detail on its own site before the key works. Polymind never sees it; if you would rather not, skip this provider.", "Cerebras, anahtar çalışmadan önce kendi sitesinde bir hesap bilgisini doğrulamanızı ister. Polymind bunu görmez; istemezseniz bu sağlayıcıyı atlayın."],
       ["Create an API key and copy it.", "Bir API anahtarı oluşturup kopyalayın."],
     ],
   },

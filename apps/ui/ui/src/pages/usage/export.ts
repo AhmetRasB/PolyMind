@@ -192,14 +192,14 @@ export function createUsageExportRequest(
       const stamp = formatIsoDate(new Date());
       if (format === "json") {
         downloadTextFile(
-          `openclaw-usage-${stamp}.json`,
-          JSON.stringify(data, null, 2),
+          `polymind-usage-${stamp}.json`,
+          JSON.stringify(data, (key, value) => (/cost/i.test(key) ? undefined : value), 2),
           "application/json;charset=utf-8",
         );
       } else {
         const kind = format === "sessions-csv" ? "sessions" : "daily";
         downloadTextFile(
-          `openclaw-usage-${kind}-${stamp}.csv`,
+          `polymind-usage-${kind}-${stamp}.csv`,
           kind === "sessions" ? buildSessionsCsv(data.sessions) : buildDailyCsv(data.daily),
           "text/csv;charset=utf-8",
         );

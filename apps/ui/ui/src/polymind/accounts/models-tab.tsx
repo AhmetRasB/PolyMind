@@ -6,6 +6,7 @@ import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { formatUiError } from "../../lib/format-error.ts";
 import {
   aliases,
+  clis,
   defaults,
   fail,
   formatCount,
@@ -19,16 +20,18 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
+import { modelPickable } from "./logic.ts";
+import { localizeName } from "./provider-text.ts";
 import { ta } from "./strings.ts";
 
 const AUTO_REF = "polymind/auto";
 
 function modelLabel(m: ModelView): string {
-  return `${m.providerName} / ${m.name}`;
+  return `${localizeName(m.providerName)} / ${localizeName(m.name)}`;
 }
 
 function DefaultsSection() {
-  const usable = createMemo(() => (models() ?? []).filter((m) => m.usable));
+  const usable = createMemo(() => (models() ?? []).filter((m) => modelPickable(m, clis())));
   const options = (includeSame: boolean) => {
     const cur = defaults();
     const list = usable().map((m) => ({ value: m.ref, label: modelLabel(m) }));
@@ -238,7 +241,7 @@ const PAGE = 60;
 function matches(m: ModelView, f: Filter): boolean {
   switch (f) {
     case "usable":
-      return m.usable;
+      return modelPickable(m, clis());
     case "tools":
       return m.tools;
     case "vision":
@@ -267,7 +270,7 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
       <div class="settings-row">
         <div class="settings-row__text">
           <span class="settings-row__title pm-acc-title">
-            {props.m.name}
+            {localizeName(props.m.name)}
             <span class="pm-acc-badges">
               <span class={`pm-acc-badge pm-acc-badge--${props.m.kind}`}>{ta(BADGE_LABEL[props.m.kind])}</span>
               <Show when={props.m.tools}>
@@ -284,7 +287,7 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
           <span class="settings-row__desc pm-acc-meta">
             <span>{props.m.ref}</span>
             <Show when={props.m.contextWindow}>{(c) => <span>{ta("context", { n: formatCount(c()) })}</span>}</Show>
-            <Show when={!props.m.usable}>
+            <Show when={!modelPickable(props.m, clis())}>
               <span>{ta("needsSetup")}</span>
             </Show>
           </span>
@@ -343,7 +346,8 @@ function CatalogSection() {
   const refresh = async () => {
     setRefreshing(true);
     try {
-      await refreshModels();
+      const n = await refreshModels();
+      say("success", n === 0 ? ta("refreshedNone") : n === 1 ? ta("refreshedOne") : ta("refreshedN", { n }));
     } catch (e) {
       fail(e);
     } finally {
@@ -356,7 +360,10 @@ function CatalogSection() {
       description={ta("catalogDesc")}
       actions={
         <button type="button" class="btn btn--sm" disabled={refreshing()} onClick={() => void refresh()}>
-          {refreshing() ? ta("loading") : ta("refreshModels")}
+          <Show when={refreshing()}>
+            <span class="pm-acc-spinner" aria-hidden="true" />
+          </Show>
+          {refreshing() ? ta("refreshing") : ta("refreshModels")}
         </button>
       }
     >

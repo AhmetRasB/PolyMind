@@ -24,6 +24,7 @@ import {
   storedSecretState,
 } from "./config-form.secret-field.tsx";
 import { configFieldId, type JsonSchema } from "./config-form.shared.ts";
+import "../polymind/shell/shell.css"; // POLYMIND: shell
 import { Icon } from "./solid/icon.tsx";
 import { Popover } from "./solid/popover.tsx";
 import { SettingsSegmented } from "./solid/settings-ui.tsx";
@@ -154,6 +155,11 @@ function ConfigUnsupportedNote(props: { message: string; onOpenRaw?: () => void 
   );
 }
 
+// POLYMIND: the value of a "handle -> model" row has no label of its own; a lone "Required" next to it only confuses.
+function isUnlabeledMapValue(path: Array<string | number> | undefined): boolean {
+  return path?.[0] === "polymind" && path[1] === "aliases" && path.length > 2;
+}
+
 export function FieldRow(props: {
   label: string;
   path?: Array<string | number>;
@@ -200,6 +206,7 @@ export function FieldRow(props: {
         {
           "settings-row--stacked": props.stacked || !hasText(),
           "settings-row--field": props.placement === "column",
+          "settings-row--map-value": isUnlabeledMapValue(props.path), // POLYMIND: shell
         },
       ]}
     >
@@ -242,7 +249,7 @@ export function FieldRow(props: {
       )}
       {props.control != null && (
         <div class={["settings-row__control", { "cfg-default-control": props.usingDefault }]}>
-          {!props.showLabel && props.required && (
+          {!props.showLabel && props.required && !isUnlabeledMapValue(props.path) && (
             <span class="settings-row__desc" aria-hidden="true">
               {t("configForm.required")}
             </span>

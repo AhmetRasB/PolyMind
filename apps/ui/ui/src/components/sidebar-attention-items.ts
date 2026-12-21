@@ -10,6 +10,7 @@ import {
   needsAccountReconnect,
   listEffectiveModelAuthProviders,
 } from "../lib/model-auth.ts";
+import { pshell } from "../polymind/shell/i18n.ts"; // POLYMIND: shell
 import { accountScope } from "./sidebar-attention-dismissals.ts";
 import type { SidebarAttentionItem } from "./sidebar-attention-entries.ts";
 
@@ -96,7 +97,13 @@ export function buildSidebarAttentionEntries(params: {
   if (params.canManageProviders === false) {
     return entries;
   }
-  for (const provider of listEffectiveModelAuthProviders(params.modelAuthStatus?.providers ?? [])) {
+  const effectiveProviders = listEffectiveModelAuthProviders(params.modelAuthStatus?.providers ?? []);
+  for (const provider of effectiveProviders) {
+    // POLYMIND: shell. A provider the user never configured is not an alert (it used to produce ~30 "Account needs
+    // attention" items on a fresh start). Only accounts that had a credential and lost it are reported below.
+    if (provider.status === "missing") {
+      continue;
+    }
     const signature = params.modelAuthAgentId
       ? `agent:${params.modelAuthAgentId}\n${provider.provider}`
       : provider.provider;
@@ -200,6 +207,29 @@ export function buildSidebarAttentionEntries(params: {
           },
         },
       },
+    });
+  }
+  // POLYMIND: shell. One gentle hint, only while no key is configured at all; no badge count.
+  if (
+    params.modelAuthStatus &&
+    effectiveProviders.length > 0 &&
+    effectiveProviders.every((provider) => provider.profiles.length === 0)
+  ) {
+    const detail = pshell("attention.addKey.detail");
+    entries.push({
+      type: "attention",
+      category: "system",
+      kind: "modelAuthExpired",
+      dismissal: { kind: "modelAuthExpired", signature: "polymind:add-key" },
+      signature: "polymind:add-key",
+      requiresAction: false,
+      severity: "warning",
+      icon: "plug",
+      label: pshell("attention.addKey.title"),
+      detail,
+      meta: { status: pshell("attention.addKey.action") },
+      arrivedAtMs: params.modelAuthStatus.ts,
+      action: { kind: "navigate", routeId: "accounts" },
     });
   }
   return entries;

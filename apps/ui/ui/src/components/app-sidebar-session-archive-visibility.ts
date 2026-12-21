@@ -53,9 +53,12 @@ export function sidebarSessionFilter(
     isSessionSnoozed(row, host.gatewayTimeForSavedPin(row) ?? now);
   const isSessionHidden = (
     row: Parameters<typeof isSystemCreatedSessionRow>[0] &
-      Pick<GatewaySessionRow, "archived" | "snoozedUntil">,
+      Pick<GatewaySessionRow, "archived" | "snoozedUntil"> &
+      Partial<Pick<GatewaySessionRow, "parentSessionKey" | "hasMessages" | "hasActiveRun">>,
   ) =>
     isLifecycleHidden(row.key) ||
+    // POLYMIND: an empty side chat (opened and never used) is not worth a sidebar row.
+    (Boolean(row.parentSessionKey) && row.hasMessages === false && row.hasActiveRun !== true) ||
     (!host.sessionsShowSystem && isSystemCreatedSessionRow(row)) ||
     (statusFilter === "archived" && row.archived !== true) ||
     (statusFilter === "active" && snoozed(row)) ||

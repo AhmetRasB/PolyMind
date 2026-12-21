@@ -259,6 +259,15 @@ export function isReadOnlyCronPayload(payload: CronPayload | null): boolean {
   return payload?.kind === "command" || payload?.kind === "script";
 }
 
+type PolymindJobExtras = {
+  projectDir?: string;
+  permissions?: { editProject?: boolean; executeSafe?: boolean; network?: boolean };
+};
+
+function polymindExtras(job: CronJob): PolymindJobExtras {
+  return job as unknown as PolymindJobExtras;
+}
+
 export function jobToForm(job: CronJob, prev: CronFormState): CronFormState {
   const failureAlert = typeof job.failureAlert === "object" ? job.failureAlert : undefined;
   const payload = job.payload;
@@ -345,6 +354,11 @@ export function jobToForm(job: CronJob, prev: CronFormState): CronFormState {
     failureAlertThreadId: failureAlert?.threadId,
     timeoutSeconds:
       typeof agentTurn?.timeoutSeconds === "number" ? String(agentTurn.timeoutSeconds) : "",
+    // POLYMIND: project folder + permissions (answered by the Polymind scheduler)
+    projectDir: polymindExtras(job).projectDir ?? "",
+    permEditProject: polymindExtras(job).permissions?.editProject === true,
+    permExecuteSafe: polymindExtras(job).permissions?.executeSafe === true,
+    permNetwork: polymindExtras(job).permissions?.network === true,
   };
 
   if (job.schedule.kind === "event") {

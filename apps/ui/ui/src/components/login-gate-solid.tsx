@@ -36,6 +36,8 @@ import {
   type LoginFailureStep,
   resolveLoginFailureFeedback,
 } from "./login-gate-feedback.ts";
+import { POLYMIND_REPO_URL } from "../lib/polymind-brand.ts"; // POLYMIND: shell
+import { pshell } from "../polymind/shell/i18n.ts"; // POLYMIND: shell
 import { ConnectCommand } from "./solid/connect-command.tsx";
 import { Icon, type IconName } from "./solid/icon.tsx";
 import { LazyViewError } from "./solid/lazy-view-error.tsx";
@@ -48,7 +50,13 @@ const LoginGateBrowserPairCard = lazy(() => import("./login-gate-browser-pair.ts
   export: "LoginGateBrowserPairCard",
 });
 
+// POLYMIND: shell. Polymind has no browser pairing; the link the app prints is the way in.
+const POLYMIND_BROWSER_PAIRING = false as boolean;
+
 export function canPairBrowserWithGateway(gatewayUrl: string, basePath: string): boolean {
+  if (!POLYMIND_BROWSER_PAIRING) {
+    return false;
+  }
   if (isRemoteControlUiIngress() || hasEmbedderTransport()) {
     return false;
   }
@@ -399,21 +407,16 @@ function FormBody(props: ViewProps & { feedback: LoginFailureFeedback | null }) 
         </>
       ) : (
         <details class="login-gate__help">
-          <summary class="login-gate__help-title">{t("connection.help.title")}</summary>
+          <summary class="login-gate__help-title">{pshell("link.help.title")}</summary>
           <ol class="login-gate__steps">
-            <li>
-              {t("connection.help.step1")}
-              <ConnectCommand command="openclaw gateway run" />
-            </li>
-            <li>
-              {t("connection.help.step2")} <ConnectCommand command="openclaw dashboard" />
-            </li>
-            <li>{t("connection.help.step3")}</li>
+            <li>{pshell("link.step.desktop")}</li>
+            <li>{pshell("link.step.browser")}</li>
+            <li>{pshell("link.step.then")}</li>
           </ol>
           <div class="login-gate__docs">
             <a
               class="session-link"
-              href="https://docs.openclaw.ai/web/dashboard"
+              href={POLYMIND_REPO_URL}
               target={EXTERNAL_LINK_TARGET}
               rel={buildExternalLinkRel()}
             >

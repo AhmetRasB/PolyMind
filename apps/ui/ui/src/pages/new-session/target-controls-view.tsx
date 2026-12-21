@@ -18,6 +18,8 @@ import { NewSessionTerminalHost } from "./terminal-start-view.tsx";
 import { draftWhereChipParams, resolveWhereChip } from "./where-chip.ts";
 import { WhereChip } from "./where-chip.tsx";
 
+const POLYMIND_WORKTREES = false as boolean;
+
 registerNewSessionSetupEnglish();
 
 function CheckoutLoadingRow() {
@@ -249,7 +251,9 @@ export function NewSessionPlaceControls(props: {
                 focus={view().browser.projectFocus}
               />
             )}
-            {(view().checkoutPending || props.params.place.checkoutVisible) &&
+            {/* POLYMIND: Polymind has no worktrees; the checkout chip would only offer a dead option. */}
+            {POLYMIND_WORKTREES &&
+            (view().checkoutPending || props.params.place.checkoutVisible) &&
             !(view().nativeTerminal && props.params.place.terminalOnNode) ? (
               view().checkoutPending || props.params.place.repositoryState.checkoutPending ? (
                 <CheckoutLoadingRow />

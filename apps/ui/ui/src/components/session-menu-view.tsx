@@ -88,7 +88,6 @@ export function useSessionMenuEntries(
   });
   const separator = (id: string) =>
     content(id, <div class="session-menu__separator" role="separator" />);
-  const communicationDivider = separator("communication-divider");
   const involvementDivider = separator("involvement-divider");
   const deleteDivider = separator("delete-divider");
   const groupActionsDivider = separator("group-actions-divider");
@@ -304,9 +303,7 @@ export function useSessionMenuEntries(
               : undefined,
           }),
           submenu({ view: "copy", label: t("sessionsView.copyDetails"), icon: "copy" }),
-          communicationDivider,
-          ...details.communication(),
-          details.readStatus,
+          // POLYMIND: cross-session messaging is not supported by the Polymind server.
           ...(involvementEntries.length ? [involvementDivider, ...involvementEntries] : []),
           deleteDivider,
           deleteAction(),

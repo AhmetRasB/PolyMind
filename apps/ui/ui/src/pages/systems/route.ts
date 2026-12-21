@@ -1,16 +1,6 @@
-import { definePage } from "@openclaw/uirouter";
-import { routePageSpec } from "../../app-route-paths.ts";
-import type { ApplicationContext } from "../../app/context.ts";
-import { gatewayPresentationScope } from "../../app/gateway-presentation-scope.ts";
+// POLYMIND: the Systems route shows this computer and the Polymind server (the upstream fleet of paired machines does not exist here).
+import { defineSolidPage } from "../../app-route-types.tsx";
 
-const loadModule = () => import("./systems-route-view.tsx");
-
-export const page = definePage({
-  ...routePageSpec("systems"),
-  loaderDeps: (context: ApplicationContext) =>
-    String(gatewayPresentationScope(context.gateway).key),
-  staleTime: Infinity,
-  loader: async (context: ApplicationContext) => (await loadModule()).load(context),
-  component: () =>
-    loadModule().then(({ renderSolid, renderSidebar }) => ({ renderSolid, renderSidebar })),
-});
+export const page = defineSolidPage("systems", () =>
+  import("../../polymind/systems/systems-page.tsx").then((module) => module.SystemsPage),
+);

@@ -22,7 +22,6 @@ import { normalizeAgentId } from "../lib/sessions/session-key.ts";
 import { settingsParentTarget } from "../lib/settings-navigation.ts";
 import { isTerminalAvailable } from "../lib/terminal-availability.ts";
 import { pluginPageLabel } from "../pages/plugin/route.tsx";
-import { isTemplatesAvailable } from "../pages/templates/availability.ts";
 import { navigationSectionForPage, pluginPageKeyForRoute } from "../plugins/navigation-sections.ts";
 import type { ShellRouteState } from "./app-host-route-state.ts";
 import type { OutboxStoreRuntime } from "./app-shell-gateway.ts";
@@ -285,7 +284,7 @@ export function readShellView(host: ShellViewHost) {
     activeRoute !== "plugin-settings" &&
     !isFirstUseRoute(host.routeState);
   const uiSettings = context.theme.settings;
-  const chatLikeRoute = sessionRoute || activeRoute === "new-session" || activeRoute === "systems";
+  const chatLikeRoute = sessionRoute || activeRoute === "new-session";
   const sidebarProperties = {
     newSessionInRail: usesBrowserDrawer(mobileNavLayout),
     connectionPending: initialGatewayConnection,
@@ -294,9 +293,7 @@ export function readShellView(host: ShellViewHost) {
     router: runtime.router,
     activePluginTabId: activePluginKey ?? "",
     enabledRouteIds: (
-      isTemplatesAvailable(context.runtimeConfig.state) === true
-        ? APP_ROUTE_IDS
-        : APP_ROUTE_IDS.filter((routeId) => routeId !== "templates")
+      APP_ROUTE_IDS // POLYMIND: templates are always available (they are stored on the gateway)
     )
       .filter((routeId) => councilRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: council
       .filter((routeId) => localRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: local

@@ -3,7 +3,7 @@ import { formatDurationCompact } from "../../lib/format-duration.ts";
 import { formatDateTimeRangeMs, formatMs } from "../../lib/reactive/format.ts";
 import { getLocale, t } from "../../lib/reactive/i18n.ts";
 import type { ParsedSessionLog } from "./helpers.ts";
-import { formatUsageCost, formatUsageTokens } from "./metrics.ts";
+import { formatUsageTokens } from "./metrics.ts";
 import type { UsageSessionEntry } from "./types.ts";
 import { renderInsightList } from "./view-overview.tsx";
 
@@ -48,53 +48,25 @@ export function renderSessionSummary(
     session.model && `model:${session.model}`,
   ].filter(Boolean);
 
-  const baseTools = usage.toolUsage?.tools.slice(0, 6) ?? [];
-  let toolCounts: Map<string, number> | undefined;
-  if (datedLogs?.length) {
-    toolCounts = new Map();
-    for (const { toolInfo } of datedLogs.filter(({ log }) => log.role === "assistant")) {
-      for (const [name, count] of toolInfo.tools) {
-        toolCounts.set(name, (toolCounts.get(name) ?? 0) + count);
-      }
-    }
-  }
-  const toolItems = baseTools.map((tool) => {
-    const count = toolCounts ? (toolCounts.get(tool.name) ?? 0) : tool.count;
-    return {
-      label: tool.name,
-      value: `${!toolCounts && hasInterval ? t("usage.common.emptyValue") : count}`,
-      weight: !toolCounts && hasInterval ? 0 : count,
-    };
-  });
-  const toolCallCount = toolCounts
-    ? [...toolCounts.values()].reduce((sum, count) => sum + count, 0)
-    : hasInterval
-      ? t("usage.common.emptyValue")
-      : (usage.toolUsage?.totalCalls ?? 0);
-  const uniqueToolCount = toolCounts
-    ? toolCounts.size
-    : hasInterval
-      ? t("usage.common.emptyValue")
-      : (usage.toolUsage?.uniqueTools ?? 0);
   const modelItems =
     usage.modelUsage?.slice(0, 6).map((entry) => ({
       label: entry.model ?? t("usage.common.unknown"),
-      value: formatUsageCost(entry.totals.totalCost),
-      weight: entry.totals.totalCost || entry.totals.totalTokens / 1e9,
-      sub: formatUsageTokens(entry.totals.totalTokens),
+      value: formatUsageTokens(entry.totals.totalTokens),
+      weight: entry.totals.totalTokens,
+      sub: `${entry.count.toLocaleString(getLocale())} ${t("usage.overview.requestsAbbrev")}`,
     })) ?? [];
   const cards = [
     {
-      labelKey: "usage.overview.messages",
+      labelKey: "usage.overview.requests",
       value: messageCounts?.total ?? (hasInterval ? t("usage.common.emptyValue") : 0),
       meta: (
         <>
           {" "}
           {hasInterval && !messageCounts
             ? t("usage.common.emptyValue")
-            : t("usage.overview.messageCounts", {
-                user: (messageCounts?.user ?? 0).toLocaleString(getLocale()),
-                assistant: (messageCounts?.assistant ?? 0).toLocaleString(getLocale()),
+            : t("usage.overview.requestCounts", {
+                ok: (messageCounts?.assistant ?? 0).toLocaleString(getLocale()),
+                failed: (usage.messageCounts?.errors ?? 0).toLocaleString(getLocale()),
               })}
           {hasInterval ? (
             <>
@@ -107,9 +79,14 @@ export function renderSessionSummary(
       ),
     },
     {
-      labelKey: "usage.overview.toolCalls",
-      value: toolCallCount,
-      meta: <> {t("usage.overview.uniqueToolsCount", { count: String(uniqueToolCount) })} </>,
+      labelKey: "usage.overview.avgLatency",
+      value: usage.latency ? formatDurationCompact(usage.latency.avgMs) : t("usage.common.emptyValue"),
+      meta: (
+        <>
+          {" "}
+          {usage.latency ? `p95 ${formatDurationCompact(usage.latency.p95Ms ?? usage.latency.maxMs)}` : ""}{" "}
+        </>
+      ),
     },
     {
       labelKey: "usage.overview.errors",
@@ -117,10 +94,10 @@ export function renderSessionSummary(
       meta: (
         <>
           {" "}
-          {hasInterval
+          {hasInterval || !usage.messageCounts?.total
             ? t("usage.common.emptyValue")
-            : (usage.messageCounts?.toolResults ?? 0)}{" "}
-          {t("usage.overview.toolResults")}{" "}
+            : `${((usage.messageCounts.errors / usage.messageCounts.total) * 100).toFixed(1)}%`}{" "}
+          {t("usage.overview.failedShare")}{" "}
         </>
       ),
     },
@@ -159,11 +136,6 @@ export function renderSessionSummary(
         </For>
       </div>
       <div class="usage-insights-grid usage-insights-grid--tight">
-        {renderInsightList(
-          t("usage.overview.topTools"),
-          toolItems,
-          t("usage.overview.noToolCalls"),
-        )}
         {renderInsightList(
           t("usage.details.modelMix"),
           modelItems,

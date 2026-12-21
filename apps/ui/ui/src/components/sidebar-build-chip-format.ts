@@ -12,7 +12,7 @@ function formatNonReleaseGitIdentity(info: ControlUiBuildInfo): string | null {
     branch.length > BRANCH_DISPLAY_LENGTH
       ? `${truncateUtf16Safe(branch, BRANCH_DISPLAY_LENGTH)}…`
       : branch;
-  const commit = `${info.commit.slice(0, 7)}${info.dirty === true ? "*" : ""}`;
+  const commit = info.commit.slice(0, 7); // POLYMIND: no dirty-tree marker ("*") for users
   return `${displayBranch}@${commit}`;
 }
 

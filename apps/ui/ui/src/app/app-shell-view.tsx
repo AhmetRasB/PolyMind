@@ -42,6 +42,7 @@ import {
   beginNativeWindowDragFromTitlebar,
 } from "./native-window-drag.ts";
 import { FloatingUpdateCard } from "./navigation-surface-view.tsx";
+import { UpdateToast } from "../polymind/update/update-toast.tsx"; // POLYMIND: update
 import { floatingSidebarAttentionVisible } from "./navigation-surface.ts";
 import { RouterOutlet } from "./router-outlet.tsx";
 import { NAV_WIDTH_MAX, NAV_WIDTH_MIN, patchSettings } from "./settings.ts";
@@ -482,7 +483,6 @@ export function ApplicationShell(props: {
               "content--workbench": view().workbenchRoute,
               "content--new-session": view().activeRoute === "new-session",
               "content--connecting": view().initialGatewayConnection,
-              "content--systems": view().activeRoute === "systems",
               "content--custodian": view().activeRoute === "custodian",
               "content--workboard": view().workboardLayout,
               "content--refresh-notice": view().floatingUpdateCard.refreshRequired,
@@ -505,6 +505,7 @@ export function ApplicationShell(props: {
           >
             <FloatingUpdateCard {...view().floatingUpdateCard} />
           </Show>
+          <UpdateToast /> {/* POLYMIND: update (corner popup for a new desktop release) */}
           <Show when={view().embedNavigation}>
             <LazySettingsSidebar host={props.host} sidebarProps={view().settingsSidebarProps} />
           </Show>

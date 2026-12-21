@@ -484,7 +484,7 @@ export const SETTINGS_SEARCH_TARGETS = {
       "usage.heatmap.subtitle",
       "usage.overview.title",
     ],
-    aliases: "stats statistics analytics tokens costs activity streaks",
+    aliases: "stats statistics analytics tokens requests latency activity streaks",
   },
   sessions: {
     routeId: "sessions",

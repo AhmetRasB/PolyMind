@@ -83,6 +83,11 @@ export type CronFormState = {
   failureAlertAccountId: string;
   failureAlertThreadId: CronDelivery["threadId"] | undefined;
   timeoutSeconds: string;
+  // POLYMIND: project folder and what an unattended run may do
+  projectDir: string;
+  permEditProject: boolean;
+  permExecuteSafe: boolean;
+  permNetwork: boolean;
 };
 
 export type CronFieldKey =

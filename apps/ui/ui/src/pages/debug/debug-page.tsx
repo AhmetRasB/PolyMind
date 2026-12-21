@@ -43,6 +43,8 @@ import { useVisiblePoll } from "../../lib/reactive/visible-poll.ts";
 import { requestDebugOverlayToggle } from "./debug-overlay-contract.ts";
 import { bindDebugPaneHistory } from "./debug-pane-history.ts";
 import { CommandLaneRows } from "./lane-table.tsx";
+import { PolymindDebugSections } from "../../polymind/debug/debug-polymind-sections.tsx";
+import { parseDebugSnapshot, type PolymindDebugSnapshot } from "../../polymind/debug/debug-snapshot.ts";
 import "../../styles/debug-data.css";
 
 const formatJson = (value: unknown) => JSON.stringify(value ?? {}, null, 2);
@@ -70,13 +72,25 @@ const emptyDiagnostics = (): DebugData => ({
   heartbeat: null,
   lanes: [],
   dynamic: null,
+  debug: null,
 });
 
 type Diagnostics = Awaited<ReturnType<typeof loadGatewayDiagnostics>>;
 type DebugData = Omit<Diagnostics, "status" | "health"> & {
   status: Diagnostics["status"] | null;
   health: Diagnostics["health"] | null;
+  /** POLYMIND: recent request errors, log counters and the read-only method list. */
+  debug: PolymindDebugSnapshot | null;
 };
+
+async function loadPolymindDebug(
+  client: Parameters<typeof loadGatewayDiagnostics>[0],
+  signal?: AbortSignal,
+) {
+  return parseDebugSnapshot(
+    await client.request("polymind.debug.snapshot", {}, { signal }).catch(() => null),
+  );
+}
 
 export function DebugPage() {
   const context: ApplicationContext = useApplication();
@@ -117,8 +131,13 @@ export function DebugPage() {
   let paneHistory: ReturnType<typeof bindDebugPaneHistory>;
   const polling = useVisiblePoll(3000, () => void loadLiveDiagnostics());
   const diagnostics = createPageRequest(publish, {
-    task: ([source, selectedAgent]: Parameters<typeof loadGatewayDiagnostics>, { signal }) =>
-      loadGatewayDiagnostics(source, selectedAgent, signal),
+    task: async ([source, selectedAgent]: Parameters<typeof loadGatewayDiagnostics>, { signal }) => {
+      const [data, debug] = await Promise.all([
+        loadGatewayDiagnostics(source, selectedAgent, signal),
+        loadPolymindDebug(source, signal),
+      ]);
+      return { ...data, debug };
+    },
     onComplete: (data) => {
       state.data = data;
       state.diagnosticsError = state.liveError = null;
@@ -132,11 +151,12 @@ export function DebugPage() {
   });
   const live = createPageRequest(() => {}, {
     task: async (source: Parameters<typeof loadCommandLaneDiagnostics>[0], { signal }) => {
-      const [heartbeat, lanes] = await Promise.all([
+      const [heartbeat, lanes, debug] = await Promise.all([
         source.request("last-heartbeat", {}, { signal }),
         loadCommandLaneDiagnostics(source, signal),
+        loadPolymindDebug(source, signal),
       ]);
-      return { heartbeat, ...lanes };
+      return { heartbeat, ...lanes, debug: debug ?? state.data.debug };
     },
     onComplete: (data) => {
       state.data = { ...state.data, ...data };
@@ -277,7 +297,8 @@ export function DebugPage() {
     publish();
     try {
       const params: unknown = state.callParams.trim() ? JSON.parse(state.callParams) : {};
-      const result = await scope.client.request(method, params);
+      // POLYMIND: the call goes through the server, which only runs read-only methods.
+      const result = await scope.client.request("polymind.debug.call", { method, params });
       if (lifecycle.isCurrent(scope) && epoch === callEpoch) {
         state.callResult = JSON.stringify(result, null, 2);
       }
@@ -430,7 +451,7 @@ export function DebugPage() {
                       {t("debug.selectMethod")}
                     </option>
                   </Show>
-                  <For each={(gateway.read().snapshot.hello?.features?.methods ?? []).toSorted()}>
+                  <For each={read("data").debug?.readOnlyMethods ?? []}>
                     {(method) => <option value={method}>{method}</option>}
                   </For>
                 </select>
@@ -509,6 +530,7 @@ export function DebugPage() {
             </div>
           </Show>
         </Section>
+        <PolymindDebugSections snapshot={read("data").debug} />
         <Section title={t("debug.modelsTitle")} description={t("debug.modelsSubtitle")}>
           <div
             ref={(element) => {

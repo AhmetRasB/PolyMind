@@ -48,15 +48,23 @@ function filterBrowserEntries(entries: readonly FsDirEntry[], prefix: string): F
   return [...spelled, ...exact, ...starts, ...contains];
 }
 
+/** POLYMIND: normal folders first, hidden (dot) folders last and only when asked for. */
+export function orderBrowserEntries(entries: readonly FsDirEntry[], showHidden: boolean): FsDirEntry[] {
+  const visible = entries.filter((entry) => !entry.hidden);
+  return showHidden ? [...visible, ...entries.filter((entry) => entry.hidden)] : visible;
+}
+
 export function resolvePlaceBrowserView(params: {
   listing: FsListDirResult | null;
   draft: string;
   loading: boolean;
+  showHidden?: boolean;
 }): { entries: FsDirEntry[]; empty: "none" | "no-subfolders" | "no-matches" } {
   const { listing, draft, loading } = params;
+  const showHidden = params.showHidden ?? false;
   const split = splitBrowserDraft(draft);
   if ((listing && sameAbsolutePath(draft, listing.path)) || !split) {
-    const entries = listing?.entries ?? [];
+    const entries = orderBrowserEntries(listing?.entries ?? [], showHidden);
     return {
       entries,
       empty: listing && entries.length === 0 && !loading ? "no-subfolders" : "none",
@@ -64,6 +72,9 @@ export function resolvePlaceBrowserView(params: {
   }
   if (listing && sameAbsolutePath(split.directory, listing.path)) {
     const entries = filterBrowserEntries(listing.entries, split.prefix);
+    if (!split.prefix) {
+      entries.splice(0, entries.length, ...orderBrowserEntries(entries, showHidden));
+    }
     return {
       entries,
       empty:

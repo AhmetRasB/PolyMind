@@ -55,6 +55,7 @@ import { ComposerWidthEdge, prepareComposerWidthEdge } from "./chat-composer-wid
 import { ChatLazyBoundary } from "./chat-lazy-boundary.tsx";
 import { ChatPermissionPicker } from "./chat-permission-picker.tsx";
 // POLYMIND: coding controls (Plan/Act, approvals, checkpoints, compare)
+import { ct } from "../../../polymind/chat/i18n.ts";
 import { PolymindComposerControls } from "../../../polymind/coding/composer-controls.tsx";
 import { ChatVoiceStatus, ComposerDictationStatus } from "./chat-voice-activity.tsx";
 
@@ -673,12 +674,20 @@ export function renderChatComposerView(
                   {context().menus.activeMenuOptionLabel}
                 </span>
                 <span
-                  class="agent-chat__run-status-announcement sr-only"
+                  class={[
+                    "agent-chat__run-status-announcement",
+                    // POLYMIND: a run the user stopped gets a visible "Stopped" marker (the others stay screen-reader only).
+                    context().runStatusAnnouncement === t("chat.composer.runInterrupted")
+                      ? "polymind-run-stopped"
+                      : "sr-only",
+                  ]}
                   role="status"
                   aria-live="polite"
                   aria-atomic="true"
                 >
-                  {context().runStatusAnnouncement}
+                  {context().runStatusAnnouncement === t("chat.composer.runInterrupted")
+                    ? ct("tool.stopped")
+                    : context().runStatusAnnouncement}
                 </span>
               </div>
             </div>
@@ -720,6 +729,7 @@ export function renderChatComposerView(
                 <PolymindComposerControls
                   sessionKey={props.sessionKey}
                   permissionMode={props.selectedSession?.permissionMode}
+                  workspaceDir={props.selectedSession?.workspaceDir}
                 />
               </div>
               <div class="agent-chat__composer-trail">

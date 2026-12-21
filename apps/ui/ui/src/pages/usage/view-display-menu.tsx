@@ -1,4 +1,4 @@
-import { For, createMemo } from "solid-js";
+import { createMemo } from "solid-js";
 import { iconButtonClass } from "../../components/solid/icon-button.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import {
@@ -16,32 +16,6 @@ type Choice = { value: string; label: string; title?: string };
 export function UsageDisplayMenu(props: { usage: UsageProps; phone: boolean }) {
   const controls = createMenuControls();
   const usage = () => props.usage;
-  const metrics = [
-    { value: "tokens", label: () => t("usage.metrics.tokens"), icon: "hash" },
-    { value: "cost", label: () => t("usage.metrics.cost"), icon: "coins" },
-  ] as const;
-  const metricEntry: MenuEntry = {
-    kind: "content",
-    id: "metric",
-    content: (
-      <div class="usage-display-menu__metric" role="group" aria-label={t("usage.display.metric")}>
-        <For each={metrics}>
-          {(metric) => (
-            <button
-              ref={controls.ref()}
-              type="button"
-              data-form-control=""
-              aria-pressed={usage().display.chartMode === metric.value ? "true" : "false"}
-              onClick={() => usage().callbacks.display.onChange({ chartMode: metric.value })}
-            >
-              <Icon name={metric.icon} />
-              {metric.label()}
-            </button>
-          )}
-        </For>
-      </div>
-    ),
-  };
   const choiceMenu = (
     id: string,
     label: string,
@@ -70,8 +44,6 @@ export function UsageDisplayMenu(props: { usage: UsageProps; phone: boolean }) {
     content: <div role="separator" />,
   });
   const items = createMemo((): MenuEntry[] => [
-    metricEntry,
-    separator("metric-end"),
     choiceMenu("breakdown", t("usage.display.breakdown"), usage().display.dailyChartMode, [
       { value: "total", label: t("usage.daily.total") },
       { value: "by-type", label: t("usage.daily.byType") },
@@ -80,14 +52,6 @@ export function UsageDisplayMenu(props: { usage: UsageProps; phone: boolean }) {
     choiceMenu("timeZone", t("usage.filters.timeZone"), usage().filters.timeZone, [
       { value: "local", label: t("usage.filters.timeZoneLocal") },
       { value: "utc", label: t("usage.filters.timeZoneUtc") },
-    ]),
-    choiceMenu("scope", t("usage.display.sessions"), usage().filters.scope, [
-      {
-        value: "instance",
-        label: t("usage.scope.instance"),
-        title: t("usage.scope.instanceHint"),
-      },
-      { value: "family", label: t("usage.scope.family"), title: t("usage.scope.familyHint") },
     ]),
     ...(props.phone
       ? []

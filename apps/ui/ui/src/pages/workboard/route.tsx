@@ -3,7 +3,6 @@ import { definePage } from "@openclaw/uirouter";
 import { routePageSpec } from "../../app-route-paths.ts";
 import type { SolidRouteProps } from "../../app-route-types.tsx";
 import type { ApplicationContext } from "../../app/context.ts";
-import { pluginPageParams } from "../plugin/route.tsx";
 import {
   resolveWorkboardRouteLocation,
   workboardRouteLocation,
@@ -22,19 +21,11 @@ export const page = definePage({
   },
   loader: (context: ApplicationContext, { location }) =>
     resolveWorkboardRouteLocation(location, context.basePath),
+  // POLYMIND: the upstream Workboard is a plugin page; Polymind renders its own board of automations and runs.
   component: () =>
-    import("../plugin/plugin-page.tsx").then((module) => ({
+    import("../../polymind/automation/workboard-page.tsx").then((module) => ({
       renderOwnerKey: ({ location }: { location: RouteLocation }) =>
         workboardRouteLocation(location).pathname,
-      renderSolid: (props: SolidRouteProps<WorkboardRouteData>) => (
-        <module.PluginPage
-          pluginId="workboard"
-          tabId="workboard"
-          params={{
-            ...pluginPageParams(props.data?.search ?? ""),
-            boardId: props.data?.boardFilter ?? "__all__",
-          }}
-        />
-      ),
+      renderSolid: (_props: SolidRouteProps<WorkboardRouteData>) => <module.WorkboardPage />,
     })),
 });

@@ -23,6 +23,7 @@ import { readCronInventory } from "../lib/cron/inventory.ts";
 import type { PluginListResult } from "../lib/plugins/index.ts";
 import { settingsNavigationLabelForRoute } from "../lib/settings-navigation.ts";
 import { SETTINGS_SEARCH_TARGETS } from "../pages/config/settings-targets.ts";
+import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import type { IconName } from "./icon-data.ts";
 import { askBrandLabel } from "./theme-brand-label.ts";
 
@@ -104,7 +105,21 @@ function navigationItem(
   };
 }
 
+// POLYMIND: shell. Entries that open a page Polymind does not have are never offered.
+function paletteItemVisible(item: Pick<CommandPaletteItem, "action">): boolean {
+  return !(item.action.startsWith("nav:") && isRouteHidden(item.action.slice("nav:".length)));
+}
+
 function getCommandPaletteBaseItems(
+  desktopAvailable: boolean,
+  custodianAvailable: boolean,
+): CommandPaletteItem[] {
+  return getCommandPaletteBaseItemsRaw(desktopAvailable, custodianAvailable).filter(
+    (item) => paletteItemVisible(item) && item.action !== "panel:custodian",
+  );
+}
+
+function getCommandPaletteBaseItemsRaw(
   desktopAvailable: boolean,
   custodianAvailable: boolean,
 ): CommandPaletteItem[] {
@@ -115,7 +130,7 @@ function getCommandPaletteBaseItems(
       description: t("subtitles.meetings"),
     }),
     navigationItem("cron", t("palette.items.scheduled"), "scrollText"),
-    navigationItem("skills", t("palette.items.skills"), "zap"),
+    navigationItem("skill-packs", t("palette.items.skills"), "zap"), // POLYMIND: shell (one Skills & plugins page)
     navigationItem("plugins", t("palette.items.plugins"), "plug"),
     navigationItem("apps", t("palette.items.apps"), "layoutGrid"),
     navigationItem(DEFAULT_SETTINGS_ROUTE, t("palette.items.settings"), "settings", {
@@ -190,7 +205,7 @@ export function filterCommandPaletteItems(params: {
       );
   const commandMatches = [
     ...ranked(baseItems),
-    ...ranked(params.catalogItems).slice(0, CATALOG_SEARCH_LIMIT),
+    ...ranked(params.catalogItems.filter(paletteItemVisible)).slice(0, CATALOG_SEARCH_LIMIT),
   ].toSorted((left, right) => right.rank - left.rank);
   return {
     named: commandMatches.filter(({ rank }) => rank > metadataRank).map(({ item }) => item),
@@ -245,7 +260,8 @@ export function getStaticCommandPaletteCatalogItems(
       description: subtitleForRoute(routeId),
       searchText: routeId,
     }));
-  const apps = APP_CARDS.map((card) => ({
+  const apps = APP_CARDS.filter(() => false) // POLYMIND: access (these cards advertise companion apps Polymind does not have; the Apps page lists what is connected)
+   .map((card) => ({
     id: `app-${card}`,
     label: t(`appsPage.cards.${card}.title`),
     icon: "layoutGrid" as const,
@@ -257,7 +273,7 @@ export function getStaticCommandPaletteCatalogItems(
   const capture = SETTINGS_SEARCH_TARGETS.meetingCapture;
   return [
     ...settings,
-    ...(canAdmin
+    ...(canAdmin && !isRouteHidden(capture.routeId)
       ? [
           {
             id: "settings-meeting-capture",
@@ -338,7 +354,7 @@ export function commandPaletteCatalogReads(params: {
         label: skill.name,
         icon: "zap" as const,
         category: "skills" as const,
-        action: "nav:skills",
+        action: "nav:skill-packs", // POLYMIND: shell
         skillKey: skill.skillKey,
         search: `?agent=${encodeURIComponent(params.agentId)}`,
         description: skill.description,
@@ -373,7 +389,7 @@ export function getCommandPaletteModelItems(
     label: model.name || model.id,
     icon: "brain" as const,
     category: "models" as const,
-    action: "nav:model-providers",
+    action: "nav:accounts", // POLYMIND: shell (one provider page)
     description: model.provider,
     searchText: [model.id, model.provider, model.alias, model.tags?.join(" ")]
       .filter(Boolean)

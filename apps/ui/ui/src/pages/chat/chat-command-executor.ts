@@ -17,6 +17,7 @@ import type {
 } from "../../api/types.ts";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { t } from "../../i18n/index.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND
 import { registerChatCommandResultsEnglish } from "../../i18n/locales/en-chat-command-results.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
 import {
@@ -133,6 +134,9 @@ export async function executeSlashCommand(
   switch (commandName) {
     case "help":
       return executeHelp();
+    case "plan":
+    case "act":
+      return executePolymindMode(client, sessionKey, commandName);
     case "compact":
       return executeCompact(sessionKey, context);
     case "model":
@@ -157,11 +161,32 @@ export async function executeSlashCommand(
   }
 }
 
+// POLYMIND: /plan and /act drive the same RPC as the Plan | Act switch of the composer.
+async function executePolymindMode(
+  client: GatewayBrowserClient,
+  sessionKey: string,
+  mode: "plan" | "act",
+): Promise<SlashCommandResult> {
+  try {
+    await client.request("polymind.mode.set", { sessionKey, mode });
+    return { content: ct(mode === "plan" ? "cmd.modeSet.plan" : "cmd.modeSet.act") };
+  } catch (err) {
+    return { content: ct("cmd.modeFailed", { error: formatUiError(err) }), failed: true };
+  }
+}
+
 function executeHelp(): SlashCommandResult {
   const lines = [`**${t("chat.commandResults.help.availableCommands")}**\n`];
   let currentCategory = "";
 
-  for (const cmd of SLASH_COMMANDS) {
+  // POLYMIND: group by category (the registry order interleaves them, which repeated the headings).
+  const categoryOrder = ["session", "model", "tools", "agents"];
+  const ordered = [...SLASH_COMMANDS].sort(
+    (a, b) =>
+      categoryOrder.indexOf(a.category ?? "session") -
+      categoryOrder.indexOf(b.category ?? "session"),
+  );
+  for (const cmd of ordered) {
     const cat = cmd.category ?? "session";
     if (cat !== currentCategory) {
       currentCategory = cat;

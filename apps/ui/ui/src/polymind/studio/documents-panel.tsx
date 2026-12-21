@@ -64,6 +64,9 @@ export function DocumentsPanel(props: { gateway: StudioGateway }) {
           </button>
         }
       >
+        <Show when={(files()?.length ?? 0) > 0}>
+          <p class="studio-note studio-docs-hint">{ps("docs.openHint")}</p>
+        </Show>
         <Show when={files()} fallback={<SettingsLoadingSkeleton rows={3} />}>
           {(list) => (
             <Show when={list().length > 0} fallback={<SettingsEmpty message={ps("docs.empty")} />}>

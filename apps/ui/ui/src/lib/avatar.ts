@@ -49,5 +49,15 @@ export function resolveAssistantTextAvatar(value: string | null | undefined): st
   ) {
     return null;
   }
+  // POLYMIND: the server stores an icon NAME ("code", "map", "globe") where upstream expects an emoji.
+  // A real emoji or a short monogram renders as is; a longer word is an icon id, which says nothing about the
+  // agent, so there is no text avatar and the avatar falls back to the initial of the agent's NAME.
+  if (isIconName(trimmed)) {
+    return null;
+  }
   return trimmed;
+}
+
+export function isIconName(value: string): boolean {
+  return /^[A-Za-z][A-Za-z0-9_-]{2,}$/.test(value);
 }

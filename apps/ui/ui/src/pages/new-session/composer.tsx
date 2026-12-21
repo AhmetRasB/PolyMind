@@ -449,8 +449,9 @@ export function NewSessionComposer(props: {
 }) {
   const textarea = useContext(NewSessionComposerTextareaContext);
   const petLoader = createSidebarRendererLoader(async () => {
-    admitPet(true);
-    await LobsterPet.preload();
+    // POLYMIND: the red lobster mascot is OpenClaw branding; never admit it.
+    void admitPet;
+    void LobsterPet;
   });
   const PetBoundary = petLoader.Boundary;
   onSettled(() => {

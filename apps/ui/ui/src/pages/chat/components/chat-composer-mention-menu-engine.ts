@@ -59,6 +59,11 @@ export function createHumanMentionEngine(owner: MentionEngineOwner) {
     );
     draft.selectedProfileId = result.users[draft.index]?.profileId;
     draft.search = { kind: "ready", result };
+    // POLYMIND: nobody matches what is typed after the @: close the popup instead of showing "no one found"
+    // while the user keeps typing a normal message.
+    if (result.users.length === 0 && draft.target && draft.target.query.length > 0) {
+      owner.close(draft);
+    }
   }
 
   function cachedResult(query: string) {

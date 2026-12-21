@@ -12,8 +12,8 @@ const S = {
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
   intro: [
-    "Run models on this computer: nothing leaves it, nothing is billed. Polymind checks your hardware and suggests models that fit, then downloads them through Ollama or LM Studio.",
-    "Modelleri bu bilgisayarda çalıştırın: hiçbir veri dışarı çıkmaz, ücret yoktur. Polymind donanımınızı denetler, uygun modelleri önerir ve Ollama veya LM Studio üzerinden indirir.",
+    "Run models on this computer: nothing leaves it. Polymind checks your hardware and suggests models that fit, then downloads them through Ollama or LM Studio.",
+    "Modelleri bu bilgisayarda çalıştırın: hiçbir veri dışarı çıkmaz. Polymind donanımınızı denetler, uygun modelleri önerir ve Ollama veya LM Studio üzerinden indirir.",
   ],
   // hardware
   hwTitle: ["This computer", "Bu bilgisayar"],
@@ -106,6 +106,9 @@ const S = {
   download: ["Download", "İndir"],
   downloadWith: ["Download with", "İndirme aracı"],
   needRuntime: ["Install Ollama or LM Studio first.", "Önce Ollama veya LM Studio kurun."],
+  blockTooBig: ["Too big for this computer's memory.", "Bu bilgisayarın belleği için fazla büyük."],
+  blockNoDisk: ["Not enough free disk space.", "Yeterli boş disk alanı yok."],
+  blockInstalled: ["Already installed.", "Zaten kurulu."],
   details: ["Details", "Ayrıntılar"],
   quantAlt: ["Other quantizations", "Diğer nicelemeler"],
   license: ["License", "Lisans"],

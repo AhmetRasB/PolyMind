@@ -4,6 +4,7 @@ import {
   parseSidebarSessionReference,
 } from "../../packages/gateway-protocol/src/schema/ui-navigation-preferences.ts";
 import type { RouteId } from "./app-route-paths.ts";
+import { isRouteHidden } from "./polymind/shell/route-gates.ts"; // POLYMIND: shell
 
 export const SIDEBAR_NAV_ROUTES = [
   "dashboards",
@@ -16,6 +17,7 @@ export const SIDEBAR_NAV_ROUTES = [
   "portals",
   "council", // POLYMIND: council
   "studio", // POLYMIND: studio
+  "code", // POLYMIND: ide
 ] as const satisfies readonly RouteId[];
 
 type PersistedSidebarRoute = (typeof SIDEBAR_NAV_ROUTES)[number];
@@ -40,9 +42,10 @@ export function parseSidebarEntry(value: unknown): SidebarZoneEntry | null {
   if (value.startsWith("route:")) {
     const route = value.slice("route:".length);
     if (route === "workboard") {
-      return { type: "plugin", key: "workboard/workboard" };
+      return null; // POLYMIND: shell (hidden page)
     }
-    return isPersistedSidebarRoute(route) ? { type: "route", route } : null;
+    // POLYMIND: shell (pinned pages Polymind does not have are dropped, also from old saved layouts)
+    return isPersistedSidebarRoute(route) && !isRouteHidden(route) ? { type: "route", route } : null;
   }
   if (value.startsWith("person:")) {
     const profileId = value.slice("person:".length).trim();

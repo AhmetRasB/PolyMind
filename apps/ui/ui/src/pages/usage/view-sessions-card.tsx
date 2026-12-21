@@ -10,13 +10,12 @@ import { i18nRevision, t } from "../../lib/reactive/i18n.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import "../../components/tooltip.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
-import { formatAnalysisCost, formatUsageTokens } from "./metrics.ts";
+import { formatUsageTokens } from "./metrics.ts";
 import type { UsageProps, UsageSessionEntry } from "./types.ts";
 
 const SESSION_SORT_OPTIONS = [
-  { value: "cost", labelKey: "usage.metrics.cost" },
   { value: "errors", labelKey: "usage.overview.errors" },
-  { value: "messages", labelKey: "usage.overview.messages" },
+  { value: "messages", labelKey: "usage.overview.requests" },
   { value: "recent", labelKey: "usage.sessions.recentShort" },
   { value: "tokens", labelKey: "usage.metrics.tokens" },
 ] as const;
@@ -27,16 +26,14 @@ const buildSessionMeta = (
 ): string[] => {
   const provider = session.modelProvider ?? session.providerOverride;
   const counts = session.usage?.messageCounts;
-  const tools = session.usage?.toolUsage?.totalCalls;
   return [
     session.channel,
     provider && providerDisplayLabel(provider),
     session.model,
-    counts && `${counts.total.toLocaleString()} ${t("usage.overview.messagesAbbrev")}`,
-    tools && `${tools.toLocaleString()} ${t("usage.overview.calls")}`,
+    counts && `${counts.total.toLocaleString()} ${t("usage.overview.requestsAbbrev")}`,
     counts?.errors &&
-      `${counts.errors.toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.errors"))}`,
-    session.usage?.durationMs && formatDurationCompact(session.usage.durationMs),
+      `${counts.errors.toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.failedAbbrev"))}`,
+    session.usage?.latency && `${formatDurationCompact(session.usage.latency.avgMs)} ${t("usage.sessions.avgShort")}`,
   ].filter((part): part is string => typeof part === "string" && part.length > 0);
 };
 
@@ -213,9 +210,7 @@ function SessionRows(props: {
           if (!usage) {
             return t("usage.common.emptyValue");
           }
-          return props.isTokenMode
-            ? formatUsageTokens(usage.totalTokens)
-            : formatAnalysisCost(usage.totalCost);
+          return formatUsageTokens(usage.totalTokens);
         });
         const copyIdentity = createMemo(() => ({ label: label() }), {
           equals: (previous, next) => previous.label === next.label,

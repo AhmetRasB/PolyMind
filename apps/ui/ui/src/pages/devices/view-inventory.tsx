@@ -325,6 +325,11 @@ function InventoryEntry(props: {
   );
   const rowConnected = () => props.entry.node?.connected ?? props.entry.connected;
   const managedByOpenClawId = () => props.entry.device?.managedBy === "openclaw-id";
+  // POLYMIND: this computer is listed but is not a pairing: only connected screens can be disconnected.
+  const removable = () => {
+    const removal = resolveInventoryRemoval(props.entry);
+    return removal.removeNode || removal.removeDevice;
+  };
   const warnings = createMemo(() => entryWarnings(props.entry, props.devices.gatewayVersion));
   const tokens = createMemo(() => props.entry.device?.tokens ?? []);
   const tokenRoles = createMemo(() => new Set(tokens().map((token) => token.role)));
@@ -379,7 +384,7 @@ function InventoryEntry(props: {
             : undefined
         }
         onRemove={
-          managedByOpenClawId()
+          managedByOpenClawId() || !removable()
             ? undefined
             : () => props.devices.onInventoryRemove(toRemovalRequest(props.entry))
         }

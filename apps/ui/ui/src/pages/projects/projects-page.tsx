@@ -19,7 +19,6 @@ import {
   SettingsValue,
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
-import { Switch } from "../../components/solid/switch.tsx";
 import { normalizeAgentLabel, resolveAgentTextAvatar } from "../../lib/agents/display.ts";
 import { resolveAgentAvatarUrl } from "../../lib/avatar.ts";
 import { resolveEditableSnapshotConfig } from "../../lib/config/config-state-model.ts";
@@ -76,23 +75,6 @@ function projectType(project: ProjectRecord) {
     : project.source === "cloned"
       ? t("projectsPage.typeClone")
       : t("projectsPage.typeCheckout");
-}
-
-function accessReason(access: RoleProjectAccess) {
-  switch (access.reason) {
-    case "admin":
-      return t("projectsPage.accessAdmin");
-    case "write":
-      return t("projectsPage.accessWrite");
-    case "all":
-      return t("projectsPage.accessAll");
-    case "no-sessions":
-      return t("projectsPage.accessNoSessions");
-    case "agents":
-      return t("projectsPage.accessAgents");
-    default:
-      return undefined;
-  }
 }
 
 export function renderProjectsView(model: ProjectsModel, view: () => ProjectsModel) {
@@ -208,15 +190,6 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
         props.project.source === "cloned" ? t("projectsPage.cloned") : undefined,
       ].filter((fact): fact is string => Boolean(fact)),
     );
-    const shared = createMemo(() => {
-      const access = accessFor(props.project);
-      return access === null
-        ? t("projectsPage.accessEveryone")
-        : (access
-            ?.filter((entry) => entry.enabled)
-            .map((entry) => entry.role)
-            .join(", ") ?? "");
-    });
     const factsId = () => "project-facts-" + encodeURIComponent(props.project.id);
     return (
       <div class="session-row-item" role="listitem">
@@ -256,17 +229,7 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
             </span>
           </button>
           <span class="session-row__end">
-            <Show when={shared()}>
-              <span
-                class={[
-                  "session-row__fact projects-row__shared",
-                  { "session-row__state": hasMenu() },
-                ]}
-              >
-                <Icon name="users" aria-label={t("projectsPage.sharedWith")} />
-                {shared()}
-              </span>
-            </Show>
+            {/* POLYMIND: local single-user app: no sharing / roles column. */}
             <Show when={hasMenu()}>
               <span class="session-row__actions">
                 <Menu
@@ -488,8 +451,6 @@ function ProjectDetails(props: {
       [t("projectsPage.sourceRepository"), props.project.repositoryIdentity],
       [t("projectsPage.sourceOrigin"), props.project.originUrl],
       [t("projectsPage.sourceLocation"), props.project.repoRoot],
-      [t("projectsPage.sourceAgent"), props.project.agentId],
-      [t("projectsPage.sourceId"), props.project.id],
     ].filter((fact): fact is [string, string] => Boolean(fact[1])),
   );
   return (
@@ -518,63 +479,6 @@ function ProjectDetails(props: {
               )}
             </For>
           </SettingsSection>
-          <SettingsSection
-            title={t("projectsPage.accessHeading")}
-            notice={
-              <>
-                <Show when={readOnly()}>
-                  {(notice) => (
-                    <InlineAlert tone="info" role="note">
-                      <strong>{t("nav.gateway.configReadOnly")}</strong>{" "}
-                      {notice().message || t("nav.gateway.configReadOnlyHint")}
-                    </InlineAlert>
-                  )}
-                </Show>
-                <Show when={!canAdmin()}>
-                  <span class="muted">{t("projectsPage.accessAdminRequired")}</span>
-                </Show>
-                <Show when={workspace()}>
-                  <span class="muted">{t("projectsPage.accessAgentsNote")}</span>
-                </Show>
-              </>
-            }
-          >
-            <Show
-              when={props.access !== undefined}
-              fallback={<SettingsEmpty message={t("projectsPage.accessUnavailable")} />}
-            >
-              <Show
-                when={props.access}
-                fallback={<SettingsEmpty message={t("projectsPage.accessNoRoles")} />}
-              >
-                {(entries) => (
-                  <>
-                    <For each={entries()} keyed={(entry) => entry.role}>
-                      {(entry) => (
-                        <SettingsRow
-                          title={entry().role}
-                          description={accessReason(entry())}
-                          control={
-                            <Switch
-                              ariaLabel={entry().role}
-                              checked={entry().enabled}
-                              disabled={entry().reason !== null || !props.view().canEditAccess}
-                              saving={props.view().operation !== null}
-                              onChange={(enabled) =>
-                                void props.model.setRoleAccess(entry().role, props.project, enabled)
-                              }
-                            />
-                          }
-                        />
-                      )}
-                    </For>
-                  </>
-                )}
-              </Show>
-            </Show>
-          </SettingsSection>
-          <span class="muted">{t("projectsPage.accessPublicNote")}</span>
-          <span class="muted">{t("projectsPage.accessWorktreeNote")}</span>
         </div>
         <Show when={canAdmin() && !workspace()}>
           <openclaw-modal-actions class="oc-dialog__footer">

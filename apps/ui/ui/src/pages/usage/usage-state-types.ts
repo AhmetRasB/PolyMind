@@ -13,6 +13,20 @@ export type UsageTotals = SessionsUsageTotals;
 export type CostDailyEntry = CostUsageDailyEntry;
 export type UsageAggregates = SessionsUsageResult["aggregates"];
 
+/** Token saver report (`pm-compact` SavingsReport) the server attaches to the usage result. */
+export type CompactionReport = {
+  outputsCompacted: number;
+  tokensBefore: number;
+  tokensAfter: number;
+  tokensSaved: number;
+  percentSaved: number;
+  requests: number;
+  recoveries: number;
+  recoveredTokens: number;
+  tersePromptTokens: number;
+  netTokensSaved: number;
+};
+
 export type UsageContextDetail = {
   weight: UsageSessionEntry["contextWeight"];
   read: Promise<PageReadResult> | null;
@@ -55,9 +69,9 @@ export type UsageFilterState = {
 };
 
 export type UsageDisplayState = {
-  chartMode: "tokens" | "cost";
+  chartMode: "tokens";
   dailyChartMode: "total" | "by-type" | "by-provider";
-  sessionSort: "tokens" | "cost" | "recent" | "messages" | "errors";
+  sessionSort: "tokens" | "recent" | "messages" | "errors";
   sessionSortDir: "asc" | "desc";
   contextExpanded: boolean;
   headerPinned: boolean;

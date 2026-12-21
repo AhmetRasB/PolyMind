@@ -2,6 +2,7 @@ import type { AgentActivityItem } from "../../../../../packages/gateway-protocol
 import { unwrapToolCallForDisplay } from "../../../../../src/agents/tool-display-call.js";
 import type { GatewaySessionRow } from "../../../api/types.ts";
 import type { ToolCard } from "../../../lib/chat/chat-types.ts";
+import { readPolymindToolOutcome, type PolymindToolOutcome } from "../../../lib/chat/tool-cards.ts";
 import { resolveToolDisplayIdentity } from "../../../lib/chat/tool-display-identity.ts";
 import { addressedSession } from "../chat-spawned-subagent.ts";
 import type { resolveToolOperationLabel } from "./chat-tool-operation-copy.ts";
@@ -11,6 +12,8 @@ export type ActivityHeadline = Pick<AgentActivityItem, "name" | "commandBearing"
   key: string;
   title: string;
   status: AgentActivityItem["status"];
+  /** POLYMIND: set when the server declined to run the tool (denied by the user / blocked in Plan mode). */
+  polymindOutcome?: PolymindToolOutcome;
 };
 
 export function selectActivityHeadline(
@@ -35,12 +38,14 @@ export function selectActivityHeadline(
   const callId = operation.toolCallId;
   let operationLabel: string | undefined;
   let hasRawCard = false;
+  let polymindOutcome: PolymindToolOutcome | undefined;
   if (callId && raw) {
     for (const [card, recorded] of raw.preparedByCard) {
       if (recorded !== operation) {
         continue;
       }
       hasRawCard = true;
+      polymindOutcome = readPolymindToolOutcome(card);
       const addressed = addressedSession(card, subagentSessions, recordedStopNames);
       const toolName = unwrapToolCallForDisplay(card).name.trim().toLowerCase();
       const outcome =
@@ -72,6 +77,7 @@ export function selectActivityHeadline(
         commandBearing: operation.commandBearing,
         status: urgent ? status : operation.status,
         compaction: operation.kind === "compaction",
+        ...(polymindOutcome ? { polymindOutcome } : {}),
       }
     : undefined;
 }

@@ -11,7 +11,7 @@ const enDebug = {
     health: "Health",
     lastHeartbeat: "Last heartbeat",
     manualRpcTitle: "Manual RPC",
-    manualRpcSubtitle: "Send a raw Gateway method with JSON params.",
+    manualRpcSubtitle: "Call a read-only method with JSON params and see the raw answer. Methods that change data are not listed.",
     callFailed: "Call error. Review the details below before retrying.",
     method: "Method",
     selectMethod: "Select a method…",
@@ -19,7 +19,7 @@ const enDebug = {
     modelsTitle: "Models",
     modelsSubtitle: "Model catalog captured by the latest diagnostic refresh.",
     eventLogTitle: "Event log",
-    eventLogSubtitle: "Latest Gateway events.",
+    eventLogSubtitle: "Latest events from Polymind.",
     noEvents: "No events yet.",
     lanes: {
       title: "Lanes",

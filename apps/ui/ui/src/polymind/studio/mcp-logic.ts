@@ -1,0 +1,179 @@
+// POLYMIND: Studio > Tools pure helpers: JSON import validation (per entry, plain reasons) and the list of tool names
+// that change things and therefore never get a one-click auto-approve switch.
+
+// ------------------------------------------------------------------ JSON import
+
+export type ImportIssueReason =
+  | "emptyName"
+  | "notObject"
+  | "noCommandOrUrl"
+  | "needsAddress"
+  | "badAddress"
+  | "badArgs";
+
+export type ImportIssue = { name: string; reason: ImportIssueReason };
+
+export type ParsedImport = {
+  /** Why the whole paste could not be read at all (nothing to preview). */
+  fatal?: "empty" | "notJson" | "notObject" | "noServers";
+  /** Entries that can be imported, with the command each one runs (`null` for hosted servers). */
+  valid: { name: string; command: string | null; address: string | null }[];
+  invalid: ImportIssue[];
+  /** `{"mcpServers": {...}}` holding only the valid entries: this is what goes to the server. */
+  json: string;
+};
+
+const ROOT_KEYS = ["mcpServers", "servers", "mcp_servers", "mcp"] as const;
+const HTTP_TYPES = new Set(["streamablehttp", "http", "streamable", "remote"]);
+
+function isRecord(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
+}
+
+function firstString(obj: Record<string, unknown>, keys: string[]): string | null {
+  for (const k of keys) {
+    const v = obj[k];
+    if (typeof v === "string" && v.trim()) {
+      return v.trim();
+    }
+  }
+  return null;
+}
+
+function tryParse(text: string): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(text) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/** Mirrors how the server reads one entry (command / url / type), so what we accept is what it accepts. */
+function checkEntry(
+  name: string,
+  v: unknown,
+): { ok: true; command: string | null; address: string | null } | { ok: false; reason: ImportIssueReason } {
+  if (!name.trim()) {
+    return { ok: false, reason: "emptyName" };
+  }
+  if (!isRecord(v)) {
+    return { ok: false, reason: "notObject" };
+  }
+  const rawType = firstString(v, ["type", "transport", "transportType"]);
+  const type = rawType ? rawType.toLowerCase().replace(/[-_]/gu, "") : null;
+  let command: string | null = null;
+  const c = v.command;
+  if (typeof c === "string" && c.trim()) {
+    command = c.trim();
+  } else if (Array.isArray(c) && c.length > 0) {
+    command = String(c[0]).trim() || null;
+  }
+  if (v.args !== undefined && !Array.isArray(v.args)) {
+    return { ok: false, reason: "badArgs" };
+  }
+  const address = firstString(v, ["url", "serverUrl", "httpUrl"]);
+  let kind: "stdio" | "remote" | null;
+  if (type === null || type === "stdio") {
+    kind = command ? "stdio" : address ? "remote" : null;
+  } else if (type === "sse") {
+    kind = address ? "remote" : null;
+    if (!address) {
+      return { ok: false, reason: command ? "needsAddress" : "noCommandOrUrl" };
+    }
+  } else if (HTTP_TYPES.has(type)) {
+    kind = address ? "remote" : command ? "stdio" : null;
+  } else {
+    kind = command ? "stdio" : address ? "remote" : null;
+  }
+  if (kind === null) {
+    return { ok: false, reason: "noCommandOrUrl" };
+  }
+  if (kind === "remote") {
+    if (!/^https?:\/\/\S+$/iu.test(address ?? "")) {
+      return { ok: false, reason: "badAddress" };
+    }
+    return { ok: true, command: null, address };
+  }
+  return { ok: true, command, address: null };
+}
+
+/** Reads pasted MCP JSON (Claude Desktop, Cursor, Cline, VS Code, bare name map) entry by entry. */
+export function parseMcpImport(input: string): ParsedImport {
+  const empty: ParsedImport = { valid: [], invalid: [], json: "" };
+  const text = input.replace(/^\uFEFF/u, "").trim();
+  if (!text) {
+    return { ...empty, fatal: "empty" };
+  }
+  let parsed = tryParse(text);
+  if (!parsed.ok && text.startsWith('"')) {
+    // a copied fragment: "mcpServers": { ... }
+    parsed = tryParse(`{${text.replace(/,\s*$/u, "")}}`);
+  }
+  if (!parsed.ok) {
+    return { ...empty, fatal: "notJson" };
+  }
+  const root = parsed.value;
+  if (!isRecord(root)) {
+    return { ...empty, fatal: "notObject" };
+  }
+  let servers: Record<string, unknown> | null = null;
+  for (const key of ROOT_KEYS) {
+    const v = root[key];
+    if (isRecord(v)) {
+      servers = v;
+      break;
+    }
+  }
+  if (!servers) {
+    const values = Object.values(root);
+    if (values.length > 0 && values.every(isRecord)) {
+      servers = root;
+    }
+  }
+  if (!servers || Object.keys(servers).length === 0) {
+    return { ...empty, fatal: "noServers" };
+  }
+  const valid: ParsedImport["valid"] = [];
+  const invalid: ImportIssue[] = [];
+  const kept: Record<string, unknown> = {};
+  for (const [name, entry] of Object.entries(servers)) {
+    const res = checkEntry(name, entry);
+    if (res.ok) {
+      valid.push({ name, command: res.command, address: res.address });
+      kept[name] = entry;
+    } else {
+      invalid.push({ name, reason: res.reason });
+    }
+  }
+  return { valid, invalid, json: valid.length ? JSON.stringify({ mcpServers: kept }) : "" };
+}
+
+// -------------------------------------------------------------- tool danger
+
+const DESTRUCTIVE_WORDS = new Set([
+  "delete",
+  "remove",
+  "drop",
+  "write",
+  "exec",
+  "execute",
+  "shell",
+  "kill",
+  "destroy",
+  "wipe",
+  "truncate",
+]);
+
+/** Splits `write_file`, `deleteDirectory` and `kill-process` into lower-case words. */
+export function toolWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/gu, "$1 $2")
+    .split(/[^A-Za-z0-9]+/u)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+}
+
+/** Tools that delete, overwrite or run things: auto-approve needs an explicit confirmation first. */
+export function isDestructiveTool(name: string): boolean {
+  return toolWords(name).some((w) => DESTRUCTIVE_WORDS.has(w));
+}

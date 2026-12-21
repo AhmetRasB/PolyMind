@@ -61,6 +61,111 @@
       "subtitles.council",
       "Several models deliberate on a task, then build it with review, tests and deploy.",
       "Birkaç model bir görev üzerinde görüşür; ardından inceleme, test ve yayınlama ile hayata geçirir."
+    ],
+    [
+      "subtitles.usage",
+      "Tokens, requests and latency across your models.",
+      "Modelleriniz genelinde token, istek ve gecikme."
+    ],
+    [
+      "profilePage.usageStatisticsDescription",
+      "View tokens, requests, and latency trends.",
+      "Token, istek ve gecikme eğilimlerini görüntüleyin."
+    ],
+    [
+      "usage.export.changed",
+      "Polymind couldn’t confirm that the export matches the Usage report. Select Refresh, then export again.",
+      "Polymind, dışa aktarılan verilerin Kullanım raporuyla eşleştiğini doğrulayamadı. Yenile'yi seçin, ardından tekrar dışa aktarın."
+    ],
+    [
+      "usage.export.incomplete",
+      "Polymind didn’t export the report because the usage data is incomplete. Select Refresh, narrow the date range, or select a single session. Then export again.",
+      "Kullanım verileri eksik olduğu için Polymind raporu dışa aktarmadı. Yenile'yi seçin, tarih aralığını daraltın veya tek bir oturum seçin. Ardından tekrar dışa aktarın."
+    ],
+    [
+      "usage.query.placeholder",
+      "Filter sessions (e.g. provider:groq model:llama has:errors minTokens:2000)",
+      "Oturumları filtrele (ör. provider:groq model:llama has:errors minTokens:2000)"
+    ],
+    [
+      "usage.overview.errorHint",
+      "Failed requests ÷ all requests.",
+      "Başarısız istekler ÷ tüm istekler."
+    ],
+    [
+      "usage.overview.throughputHint",
+      "Output tokens per minute of time models spent answering.",
+      "Modellerin yanıt verirken geçirdiği dakika başına çıktı token sayısı."
+    ],
+    [
+      "usage.overview.requests",
+      "Requests",
+      "İstekler"
+    ],
+    [
+      "usage.overview.requestsAbbrev",
+      "req",
+      "istek"
+    ],
+    [
+      "usage.overview.failedAbbrev",
+      "failed",
+      "başarısız"
+    ],
+    [
+      "usage.overview.requestCounts",
+      "{ok} succeeded · {failed} failed",
+      "{ok} başarılı · {failed} başarısız"
+    ],
+    [
+      "usage.overview.acrossRequests",
+      "Across {count} requests",
+      "{count} istek genelinde"
+    ],
+    [
+      "usage.overview.avgLatency",
+      "Avg latency",
+      "Ort. gecikme"
+    ],
+    [
+      "usage.overview.firstToken",
+      "first token",
+      "ilk token"
+    ],
+    [
+      "usage.overview.failedShare",
+      "of requests failed",
+      "isteğin başarısız oldu"
+    ],
+    [
+      "usage.overview.perRequestSub",
+      "Output tokens per minute of answering time",
+      "Yanıt süresinin dakikası başına çıktı token sayısı"
+    ],
+    [
+      "usage.overview.tokensSaved",
+      "Tokens saved",
+      "Tasarruf edilen token"
+    ],
+    [
+      "usage.overview.tokensSavedHint",
+      "Tokens the token saver kept out of model requests by shortening tool output, minus tokens spent on recovering originals and on terse-mode instructions.",
+      "Token tasarrufunun araç çıktılarını kısaltarak model isteklerinin dışında tuttuğu token sayısı; orijinalleri geri almak ve kısa yanıt modu yönergeleri için harcanan tokenlar düşülmüştür."
+    ],
+    [
+      "usage.overview.savedDetail",
+      "{percent}% of tool output · {outputs} outputs shortened",
+      "Araç çıktısının %{percent}'i · {outputs} çıktı kısaltıldı"
+    ],
+    [
+      "usage.overview.savedOff",
+      "Token saver is off",
+      "Token tasarrufu kapalı"
+    ],
+    [
+      "usage.overview.avgTokens",
+      "Avg tokens / request",
+      "Ort. token / istek"
     ]
   ],
   "replacements": [

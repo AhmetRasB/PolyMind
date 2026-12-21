@@ -9,7 +9,7 @@ import { SessionOwnerChip } from "../../components/solid/session-owner-chip.tsx"
 import { SettingsSection } from "../../components/solid/settings-ui.tsx";
 import { presenceViewerLabel } from "../../lib/presence-users.ts";
 import { t } from "../../lib/reactive/i18n.ts";
-import { formatUsageCost, formatUsageTokens } from "./metrics.ts";
+import { formatUsageTokens } from "./metrics.ts";
 import { UsageValuePicker, type UsageValueOption } from "./view-value-picker.tsx";
 
 type UsageCreatorGroup = NonNullable<SessionsUsageAggregates["byCreator"]>[number];
@@ -17,7 +17,7 @@ type UsageCreatorGroup = NonNullable<SessionsUsageAggregates["byCreator"]>[numbe
 type UsageCreatorsProps = {
   groups: readonly UsageCreatorGroup[];
   selectedKey: string | null;
-  mode: "tokens" | "cost";
+  mode: "tokens";
   onSelect: (key: string | null) => void;
 };
 
@@ -133,8 +133,8 @@ export function UsageCreatorFilter(props: {
 }
 
 export function UsageCreators(props: UsageCreatorsProps) {
-  const value = (group: UsageCreatorGroup, mode: UsageCreatorsProps["mode"]) =>
-    mode === "tokens" ? group.totals.totalTokens : group.totals.totalCost;
+  const value = (group: UsageCreatorGroup, _mode: UsageCreatorsProps["mode"]) =>
+    group.totals.totalTokens;
   const groups = createMemo(() => {
     const mode = props.mode;
     return props.groups.toSorted(
@@ -154,7 +154,6 @@ export function UsageCreators(props: UsageCreatorsProps) {
         <tr>
           <th scope="col">{t("usage.creators.identity")}</th>
           <th scope="col">{t("usage.metrics.tokens")}</th>
-          <th scope="col">{t("usage.metrics.cost")}</th>
           <th scope="col">{t("usage.overview.sessions")}</th>
         </tr>
       </thead>
@@ -194,9 +193,6 @@ export function UsageCreators(props: UsageCreatorsProps) {
               </th>
               <td class={{ "usage-creator-primary": props.mode === "tokens" }}>
                 {formatUsageTokens(group().totals.totalTokens)}
-              </td>
-              <td class={{ "usage-creator-primary": props.mode === "cost" }}>
-                {formatUsageCost(group().totals.totalCost)}
               </td>
               <td>{group().sessionCount}</td>
             </tr>

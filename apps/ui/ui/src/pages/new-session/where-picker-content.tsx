@@ -120,10 +120,9 @@ export function WherePickerContent(props: Omit<WhereChipProps, "ref">) {
         ),
       )
       .toSorted((a, b) => Number(b.selectable) - Number(a.selectable));
-    const hosted = props.params.place.modelControl
-      .hostedEnvironments()
-      .filter((entry) => matches(entry.label, entry.id, t("newSession.hosted")));
-    const showHostedSetup = matches("OpenAI Agents API", t("newSession.hosted"));
+    // POLYMIND: Polymind is a local app; provider-hosted workspaces and their setup link do not exist.
+    const hosted: ReturnType<typeof props.params.place.modelControl.hostedEnvironments> = [];
+    const showHostedSetup = false;
     const cloudProfiles = props.state.cloudProfiles.filter((profile) =>
       matches(
         t("newSession.cloud"),

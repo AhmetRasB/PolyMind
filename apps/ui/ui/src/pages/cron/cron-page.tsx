@@ -80,7 +80,6 @@ export function CronPageContent(props: { page: ReturnType<typeof createCronPage>
       <Show when={listsJobs}>
         <HubPageHeader
           active="cron"
-          docsUrl="https://docs.openclaw.ai/automation/cron-jobs"
           actions={
             <>
               <AgentScopeControl

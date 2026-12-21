@@ -1,6 +1,7 @@
 import { Show, createMemo, lazy, merge, onSettled, type Element } from "solid-js";
 // POLYMIND: mode badge
 import { ModeBadge } from "../../../polymind/coding/mode-badge.tsx";
+import { TokenBadge } from "../../../polymind/chat/token-badge.tsx";
 import { isIncognitoSessionKey } from "../../../../../src/shared/incognito-session-key.js";
 import { beginNativeWindowDrag } from "../../../app/native-window-drag.ts";
 import { canRetryGatewayStatus } from "../../../components/gateway-status.ts";
@@ -277,6 +278,7 @@ function ChatPaneHeaderChrome(
         {/* POLYMIND: Plan/Act mode badge */}
         <Show when={!mobile() && props.session}>
           <ModeBadge permissionMode={props.session?.permissionMode} />
+          <TokenBadge totalTokens={props.session?.totalTokens} />
         </Show>
         <Show when={!mobile() && props.publicAccessIndicator}>
           {(indicator) => <ChatSessionPublicIndicator {...indicator()} />}

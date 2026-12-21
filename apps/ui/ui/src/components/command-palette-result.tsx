@@ -138,6 +138,7 @@ export function CommandPaletteResult(props: {
               <AgentIdentityAvatar
                 agent={{
                   id: agent().id,
+                  name: agent().identity?.name ?? agent().name ?? agent().id,
                   avatar: resolveAgentAvatarUrl(agent(), props.identity),
                   textAvatar: resolveAgentTextAvatar(agent(), props.identity),
                 }}

@@ -1,0 +1,68 @@
+// POLYMIND: shell strings (English + Turkish) for the pages Polymind does not have, the token screen and notifications.
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+const en = {
+  "hidden.title": "This page isn't part of Polymind.",
+  "hidden.description": "Polymind does not have this page. Go back to chat to keep working.",
+  "hidden.goToChat": "Back to chat",
+  "attention.addKey.title": "Add a key to get more models",
+  "attention.addKey.detail": "Free models work without a key. Add one to unlock more.",
+  "attention.addKey.action": "Open Accounts & models",
+  "link.missing.title": "Polymind needs its access link",
+  "link.missing.summary":
+    "This window was opened without a valid link, so Polymind cannot tell that it belongs to you.",
+  "link.wrong.title": "This link does not match the running Polymind",
+  "link.wrong.summary":
+    "The access token is wrong or from an earlier run. Polymind creates a new one every time it starts.",
+  "link.step.desktop":
+    "Desktop app: quit Polymind and start it again. It opens with the right link by itself.",
+  "link.step.browser":
+    "In a browser: open the exact address Polymind printed when it started, the whole link including the part after #token=.",
+  "link.step.then": "Then reload this page. You can also paste the token into the field above and press Connect.",
+  "link.network.title": "Polymind cannot be reached",
+  "link.network.summary": "Nothing answered at {host}. Polymind may have been closed.",
+  "link.network.step.desktop": "Desktop app: start Polymind again.",
+  "link.network.step.browser":
+    "In a browser: make sure Polymind is running, then open the address it printed when it started.",
+  "link.help.title": "How do I get in?",
+};
+
+const tr: Record<keyof typeof en, string> = {
+  "hidden.title": "Bu sayfa Polymind'da yok.",
+  "hidden.description": "Polymind'da böyle bir sayfa bulunmuyor. Çalışmaya devam etmek için sohbete dönün.",
+  "hidden.goToChat": "Sohbete dön",
+  "attention.addKey.title": "Daha fazla model için bir anahtar ekleyin",
+  "attention.addKey.detail": "Ücretsiz modeller anahtarsız çalışır. Daha fazlası için bir anahtar ekleyin.",
+  "attention.addKey.action": "Hesaplar ve modeller'i aç",
+  "link.missing.title": "Polymind'in erişim bağlantısı gerekiyor",
+  "link.missing.summary":
+    "Bu pencere geçerli bir bağlantı olmadan açıldı; Polymind de bunun size ait olduğunu doğrulayamıyor.",
+  "link.wrong.title": "Bu bağlantı çalışan Polymind ile eşleşmiyor",
+  "link.wrong.summary":
+    "Erişim anahtarı yanlış ya da önceki bir çalıştırmaya ait. Polymind her başladığında yenisini oluşturur.",
+  "link.step.desktop":
+    "Masaüstü uygulaması: Polymind'i kapatıp yeniden açın. Doğru bağlantıyla kendiliğinden açılır.",
+  "link.step.browser":
+    "Tarayıcıda: Polymind başlarken yazdırdığı adresi, #token= sonrasındaki kısım dahil olduğu gibi açın.",
+  "link.step.then":
+    "Sonra bu sayfayı yenileyin. Anahtarı yukarıdaki alana yapıştırıp Bağlan'a da basabilirsiniz.",
+  "link.network.title": "Polymind'e ulaşılamıyor",
+  "link.network.summary": "{host} adresinden yanıt gelmedi. Polymind kapatılmış olabilir.",
+  "link.network.step.desktop": "Masaüstü uygulaması: Polymind'i yeniden başlatın.",
+  "link.network.step.browser":
+    "Tarayıcıda: Polymind'in çalıştığından emin olun, sonra başlarken yazdırdığı adresi açın.",
+  "link.help.title": "Nasıl giriş yaparım?",
+};
+
+export type ShellKey = keyof typeof en;
+
+export function pshell(key: ShellKey, params?: Record<string, string | number>): string {
+  const dict: Record<ShellKey, string> = getLocale() === "tr" ? tr : en;
+  let s = dict[key] ?? en[key] ?? key;
+  if (params) {
+    for (const [k, v] of Object.entries(params)) {
+      s = s.split(`{${k}}`).join(String(v));
+    }
+  }
+  return s;
+}

@@ -19,6 +19,7 @@ import { registerChatGoalsEnglish } from "../../i18n/locales/en-chat-goals.ts";
 import { registerModelControlsEnglish } from "../../i18n/locales/en-model-controls.ts";
 import { registerSessionOrganizationSharedEnglish } from "../../i18n/locales/en-session-organization-shared.ts";
 import { registerEnglishCatalog } from "../reactive/i18n.ts";
+import { ct, type ChatKey } from "../../polymind/chat/i18n.ts"; // POLYMIND
 
 registerChatCommandsEnglish();
 registerEnglishCatalog(registerChatComposerEnglish);
@@ -36,6 +37,8 @@ export type SlashCommandDef = {
   aliases?: string[];
   description: string;
   descriptionKey?: string;
+  /** POLYMIND: translated description from the Polymind chat dictionary (wins over `description`). */
+  descriptionCt?: ChatKey;
   args?: string;
   icon?: IconName;
   category?: SlashCommandCategory;
@@ -148,19 +151,51 @@ const LOCAL_COMMANDS = new Set([
   "help",
   "new",
   "fork",
-  "reset",
   "stop",
-  "compact",
   "model",
-  "think",
-  "fast",
-  "verbose",
   "export-session",
-  "usage",
-  "agents",
-  "steer",
-  "redirect",
+  "plan",
+  "act",
 ]);
+
+// POLYMIND: the only upstream (OpenClaw) built-ins Polymind can run. Everything else of that registry
+// (/status, /whoami, /models, /openclaw, /restart, /tts, /elevated, /usage ...) is hidden: Polymind cannot
+// execute it, so it would only reach the model as plain text. Commands the engine itself understands
+// (/compact, /review, /init, /council, /team, ...) come from the server's `commands.list`.
+const POLYMIND_BUILTIN_KEYS: ReadonlySet<string> = new Set([
+  "btw",
+  "help",
+  "new",
+  "fork",
+  "stop",
+  "model",
+  "export-session",
+]);
+
+// Aliases of a command that is already listed under its main name.
+const POLYMIND_HIDDEN_REMOTE: ReadonlySet<string> = new Set(["smol"]);
+
+/** Translated descriptions for the commands Polymind advertises (local ones and the engine's own). */
+const POLYMIND_DESCRIPTION_KEYS: Readonly<Record<string, ChatKey>> = {
+  plan: "cmd.plan",
+  act: "cmd.act",
+  compact: "cmd.compact",
+  smol: "cmd.compact",
+  "deep-planning": "cmd.deepPlanning",
+  newtask: "cmd.newtask",
+  review: "cmd.review",
+  init: "cmd.init",
+  council: "cmd.council",
+  team: "cmd.team",
+  model: "cmd.model",
+  help: "cmd.help",
+  new: "cmd.new",
+  clear: "cmd.clear",
+  stop: "cmd.stop",
+  btw: "cmd.btw",
+  "export-session": "cmd.exportSession",
+  fork: "cmd.fork",
+};
 
 const UI_ONLY_COMMANDS: SlashCommandDef[] = [
   {
@@ -168,6 +203,7 @@ const UI_ONLY_COMMANDS: SlashCommandDef[] = [
     name: "clear",
     description: "Clear conversation",
     descriptionKey: "chat.commands.clearDescription",
+    descriptionCt: "cmd.clear",
     icon: "trash",
     category: "session",
     executeLocal: true,
@@ -175,38 +211,36 @@ const UI_ONLY_COMMANDS: SlashCommandDef[] = [
     tier: "standard",
   },
   {
-    key: "redirect",
-    name: "redirect",
-    description: "Abort and restart with a new message",
-    descriptionKey: "chat.commands.redirectDescription",
-    args: "<message>",
-    icon: "refresh",
-    category: "agents",
+    key: "plan",
+    name: "plan",
+    description: "Switch to Plan mode",
+    descriptionCt: "cmd.plan",
+    icon: "listTodo",
+    category: "session",
     executeLocal: true,
-    modelIndependent: "no-args",
-    tier: "power",
+    modelIndependent: "always",
+    tier: "essential",
+  },
+  {
+    key: "act",
+    name: "act",
+    description: "Switch to Act mode",
+    descriptionCt: "cmd.act",
+    icon: "zap",
+    category: "session",
+    executeLocal: true,
+    modelIndependent: "always",
+    tier: "essential",
   },
 ];
 
 const COMMAND_OVERRIDES: Partial<
   Record<string, Pick<SlashCommandDef, "description" | "descriptionKey" | "args">>
 > = {
-  agents: {
-    description: registerChatCommandsEnglish.catalog.chat.commands.agentsDescription,
-    descriptionKey: "chat.commands.agentsDescription",
-  },
-  usage: {
-    description: registerChatCommandsEnglish.catalog.chat.commands.usageDescription,
-    descriptionKey: "chat.commands.usageDescription",
-  },
-  steer: {
-    description: registerChatCommandsEnglish.catalog.chat.commands.steerDescription,
-    descriptionKey: "chat.commands.steerDescription",
-    args: "<message>",
-  },
   "export-session": {
     description: registerChatCommandsEnglish.catalog.chat.commands.exportDescription,
     descriptionKey: "chat.commands.exportDescription",
+    descriptionCt: "cmd.exportSession",
     args: undefined,
   },
 };
@@ -255,6 +289,12 @@ function toSlashCommand(command: CommandLike, source: "local" | "remote"): Slash
       ? command.args.map((arg) => (arg.required ? `<${arg.name}>` : `[${arg.name}]`)).join(" ")
       : undefined,
     ...COMMAND_OVERRIDES[command.key],
+    ...(POLYMIND_DESCRIPTION_KEYS[command.key] &&
+    !COMMAND_OVERRIDES[command.key] &&
+    resolvedSource !== "skill" &&
+    resolvedSource !== "plugin"
+      ? { descriptionCt: POLYMIND_DESCRIPTION_KEYS[command.key] }
+      : {}),
     icon: presentation?.icon ?? "terminal",
     category:
       presentation?.category ??
@@ -297,7 +337,13 @@ export function buildFallbackSlashCommands(): SlashCommandDef[] {
         "local",
       ),
     )
-    .filter((command): command is SlashCommandDef => command !== null);
+    .filter((command): command is SlashCommandDef => command !== null)
+    .filter((command) => POLYMIND_BUILTIN_KEYS.has(command.key))
+    .map((command) =>
+      POLYMIND_DESCRIPTION_KEYS[command.key]
+        ? { ...command, descriptionCt: POLYMIND_DESCRIPTION_KEYS[command.key] }
+        : command,
+    );
   return [...builtins, ...UI_ONLY_COMMANDS];
 }
 
@@ -336,7 +382,7 @@ export function buildSlashCommandsFromEntries(entries: CommandEntry[]): SlashCom
         .filter((alias): alias is string => Boolean(alias))
         .filter((alias) => !reservedLocalNames.has(alias));
       const primaryName = aliases[0] ?? normalizeSlashIdentifier(entry.name);
-      if (!primaryName || reservedLocalNames.has(primaryName)) {
+      if (!primaryName || reservedLocalNames.has(primaryName) || POLYMIND_HIDDEN_REMOTE.has(primaryName)) {
         return null;
       }
       const args = entry.args?.map((arg) => ({
@@ -380,6 +426,9 @@ export function getSlashCommandCategoryLabel(category: SlashCommandCategory): st
 }
 
 export function getSlashCommandDescription(command: SlashCommandDef): string {
+  if (command.descriptionCt) {
+    return ct(command.descriptionCt);
+  }
   return command.descriptionKey ? t(command.descriptionKey) : command.description;
 }
 

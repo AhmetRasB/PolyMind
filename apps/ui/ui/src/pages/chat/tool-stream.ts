@@ -601,6 +601,10 @@ export function handleAgentEvent(
           )
         : resultDetails;
   }
+  // POLYMIND: the server says why it did not run the tool ("denied" / "plan-blocked").
+  if (isResult && (data.outcome === "denied" || data.outcome === "plan-blocked")) {
+    entry.details = { ...(readRecord(entry.details) ?? {}), polymindOutcome: data.outcome };
+  }
   if (phase === "widget_preview") {
     if (!entry.widgetInputPreview || !widgetInputPreview) {
       entry.widgetLeadingTextSeq =

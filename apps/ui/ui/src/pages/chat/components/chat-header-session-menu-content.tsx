@@ -69,6 +69,9 @@ const VIEW_SETTINGS = [
   ["inline-commands", "chatInlineCommands", "chat.view.inlineCommands", false, false],
 ] as const;
 
+// POLYMIND: the Polymind server has no session versions (sessions.branches.*).
+const SHOW_VERSIONS = false;
+
 export function ChatHeaderSessionMenuContent(inputs: HeaderMenuContentProps) {
   const [versionsOpen, setVersionsOpen] = createSignal(false);
   let versionsObserver: HeaderMenuVersions["onOpenChange"];
@@ -518,10 +521,8 @@ export function ChatHeaderSessionMenuContent(inputs: HeaderMenuContentProps) {
         ...(props.bubbleModeEnabled || viewActions().length
           ? [group("view", t("chat.view.menu"), "eye")]
           : []),
-        ...(props.versions &&
-        (!props.versions.hidden || versionsOpen() || inputs.compactView === "versions")
-          ? [versionsGroup(props.versions)]
-          : []),
+        // POLYMIND: no session versions on the Polymind server; the entry is not offered.
+        ...(SHOW_VERSIONS && props.versions ? [versionsGroup(props.versions)] : []),
       ];
     }
     const board = props.boardWidgetMenu;
@@ -578,10 +579,7 @@ export function ChatHeaderSessionMenuContent(inputs: HeaderMenuContentProps) {
         : []),
       ...quickActions().filter((entry) => entry.id === "quick:open-split-view"),
       group("view", t("chat.view.menu"), "eye"),
-      ...(props.versions &&
-      (!props.versions.hidden || versionsOpen() || inputs.compactView === "versions")
-        ? [versionsGroup(props.versions)]
-        : []),
+      ...(SHOW_VERSIONS && props.versions ? [versionsGroup(props.versions)] : []),
       viewDivider,
       ...view.primary(),
       primaryDivider,

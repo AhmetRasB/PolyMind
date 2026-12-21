@@ -90,6 +90,7 @@ const APP_ROUTE_DEFINITIONS = {
   worktrees: { path: "/worktrees", aliases: ["/settings/worktrees"] },
   council: { path: "/council" }, // POLYMIND: council
   studio: { path: "/studio" }, // POLYMIND: studio
+  code: { path: "/code" }, // POLYMIND: ide
   setup: { path: "/setup" }, // POLYMIND: setup
   projects: { path: "/projects" },
   sessions: { path: "/sessions", aliases: ["/settings/sessions"] },

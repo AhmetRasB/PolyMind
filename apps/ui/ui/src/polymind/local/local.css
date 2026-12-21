@@ -201,3 +201,9 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+.pm-local-why {
+  display: block;
+  max-width: 14rem;
+  text-align: right;
+}

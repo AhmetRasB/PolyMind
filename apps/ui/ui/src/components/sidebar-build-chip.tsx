@@ -29,7 +29,6 @@ export function SidebarBuildChip(props: {
   );
   function renderSidebarServerDetails() {
     const info = CONTROL_UI_BUILD_INFO;
-    const gatewayVersion = props.gatewayVersion;
     const copyButtonRef = props.copyButtonRef;
     const commit = info.commit?.slice(0, 12) ?? null;
     const builtAtMs = info.builtAt ? Date.parse(info.builtAt) : Number.NaN;
@@ -58,22 +57,13 @@ export function SidebarBuildChip(props: {
               {commit ? <BuildCommitCopy commit={commit} buttonRef={copyButtonRef} /> : null}
             </dd>
           </div>
-          <div class="sidebar-hover-card__metadata-row">
-            <dt>{t("aboutPage.built")}</dt>
-            <dd>{builtAt ?? unavailable}</dd>
-          </div>
-          <div class="sidebar-hover-card__metadata-row">
-            <dt>{t("aboutPage.gateway")}</dt>
-            <dd>
-              {gatewayVersion ? (
-                <>
-                  <span class="sidebar-build-hover-card__gateway-state" aria-hidden="true" />
-                  <span class="sr-only">{t("common.connected")}</span>
-                </>
-              ) : null}
-              {gatewayVersion ?? unavailable}
-            </dd>
-          </div>
+          {/* POLYMIND: no "Built: Unavailable" row, and no server row (Polymind has one version). */}
+          {builtAt ? (
+            <div class="sidebar-hover-card__metadata-row">
+              <dt>{t("aboutPage.built")}</dt>
+              <dd>{builtAt}</dd>
+            </div>
+          ) : null}
         </dl>
       </div>
     );

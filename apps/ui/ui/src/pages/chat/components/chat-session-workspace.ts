@@ -37,6 +37,7 @@ import type {
   TranscriptAttachments,
   WorkspaceFileLinkTarget,
 } from "./chat-sidebar-content-types.ts";
+import { ideAdvertised, openCodeView } from "../../../polymind/ide/open.ts"; // POLYMIND: ide
 
 registerChatSessionEnglish();
 
@@ -470,7 +471,7 @@ export function resolveSessionDiffSidebarContent(
 
 export function sessionWorkspaceFileLinkProps(
   state: SessionWorkspaceHost,
-  session: { permissionMode?: string | null } | null | undefined,
+  session: { permissionMode?: string | null; workspaceDir?: string | null } | null | undefined,
   picker: { defaultMode?: string | null } | undefined,
 ) {
   const scope = JSON.stringify([
@@ -482,8 +483,14 @@ export function sessionWorkspaceFileLinkProps(
     workspaceFileLinkScope: scope,
     onWorkspaceFileLinks: (links: HTMLElement[]) =>
       checkSessionWorkspaceFileLinks(state, links, scope),
-    onOpenWorkspaceFile: (target: WorkspaceFileLinkTarget) =>
-      void openSessionWorkspaceFile(state, target),
+    onOpenWorkspaceFile: (target: WorkspaceFileLinkTarget) => {
+      // POLYMIND: ide. A file link of a coding chat (a chat with a project folder) opens in the Code view.
+      if (!target.relativeTo && session?.workspaceDir && ideAdvertised(state)) {
+        openCodeView({ sessionKey: state.sessionKey, file: target.path, line: target.line });
+        return;
+      }
+      void openSessionWorkspaceFile(state, target);
+    },
     onOpenManagedArtifact: (href: string) => openSessionWorkspaceManagedArtifact(state, href),
   };
 }

@@ -2,10 +2,8 @@ import { For, Show } from "solid-js";
 import { sessionIconMask } from "../../../components/solid/icon.tsx";
 import {
   getSlashCommandDescription,
-  getSlashCommandTitle,
   type SlashCommandDef,
 } from "../../../lib/chat/commands.ts";
-import { t } from "../../../lib/reactive/i18n.ts";
 import { renderComposerMenuOption as ComposerMenuOption } from "./chat-composer-menu.tsx";
 import { renderSlashMatchedName, SlashCommandTrail } from "./chat-composer-slash-menu-dom.tsx";
 import {
@@ -46,9 +44,8 @@ export function SlashMenuOptions(props: {
         }
         name={
           <>
-            {getSlashCommandTitle(childProps.command, t) ?? (
-              <>/{renderSlashMatchedName(childProps.command.name, props.query)}</>
-            )}
+            {/* POLYMIND: always the command itself; the translated text is the description beside it. */}
+            /{renderSlashMatchedName(childProps.command.name, props.query)}
             {childProps.command.args ? (
               <span class="slash-menu-args"> {childProps.command.args}</span>
             ) : null}

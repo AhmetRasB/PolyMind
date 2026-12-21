@@ -5,6 +5,7 @@ import type {
 } from "../../../../packages/gateway-protocol/src/index.js";
 import { t } from "../../i18n/index.ts";
 import { registerNewSessionSetupEnglish } from "../../i18n/locales/en-new-session-setup.ts";
+import { friendlyFolderError } from "../../polymind/coding/folder-errors.ts";
 import { isMissingFolderError } from "./folder-validation.ts";
 import { isAbsolutePath, sameAbsolutePath } from "./path.ts";
 import { resolvePlaceBrowserView, splitBrowserDraft } from "./place-browser-view.ts";
@@ -20,6 +21,7 @@ export class PlaceBrowserState {
   readCompletion: Promise<string | null> | null = null;
   error: string | null = null;
   activeIndex = -1;
+  showHidden = false;
   private token = 0;
   private timer: ReturnType<typeof globalThis.setTimeout> | undefined;
 
@@ -113,6 +115,27 @@ export class PlaceBrowserState {
     return !draft || isAbsolutePath(draft) ? draft : null;
   }
 
+  /** POLYMIND: "Use this folder" is only offered for a folder the server actually listed. */
+  folderExists(): boolean {
+    const draft = this.draft.trim();
+    if (!this.listing || this.loading) {
+      return false;
+    }
+    if (!draft) {
+      return true;
+    }
+    return (
+      sameAbsolutePath(draft, this.listing.path) ||
+      this.listing.entries.some((entry) => sameAbsolutePath(draft, entry.path))
+    );
+  }
+
+  setShowHidden(value: boolean) {
+    this.showHidden = value;
+    this.activeIndex = -1;
+    this.changed();
+  }
+
   reset() {
     this.cancelPending();
     this.listing = null;
@@ -124,7 +147,12 @@ export class PlaceBrowserState {
 
   view() {
     const draft = this.draft.trim();
-    return resolvePlaceBrowserView({ listing: this.listing, draft, loading: this.loading });
+    return resolvePlaceBrowserView({
+      listing: this.listing,
+      draft,
+      loading: this.loading,
+      showHidden: this.showHidden,
+    });
   }
 
   private cancelPending() {
@@ -159,6 +187,9 @@ export class PlaceBrowserState {
         this.draft = "";
         return await this.load(undefined, "navigation", requestId);
       } else if (mode !== "typing") {
+        if (error instanceof Error && /no such file|os error|enoent|enotdir/i.test(error.message)) {
+          return friendlyFolderError(error.message);
+        }
         const missingScope = readMissingScopeError(error)?.missingScope;
         return missingScope === "operator.admin"
           ? t("newSession.browseRequiresAdmin")

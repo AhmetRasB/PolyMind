@@ -14,8 +14,10 @@ import type { CronPanelMode, CronProps } from "./view-types.ts";
 export function ConversationFields(props: CronProps & { mode: CronPanelMode }) {
   const form = () => props.form;
   const canContinue = createMemo(() => form().payloadKind === "agentTurn");
+  // POLYMIND: "report to another chat" would run the task inside that chat; Polymind offers "Runs in" instead
   const canChooseReport = createMemo(
     () =>
+      false &&
       props.mode === "create" &&
       props.canLinkReport &&
       form().sessionTarget !== "main" &&

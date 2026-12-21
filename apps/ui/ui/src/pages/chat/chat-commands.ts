@@ -121,7 +121,7 @@ export function readChatResetTargetAccess(
 }
 
 export function shouldQueueLocalSlashCommand(name: string): boolean {
-  return !["stop", "export-session", "steer", "redirect", "new", "fork"].includes(name);
+  return !["stop", "export-session", "steer", "redirect", "new", "fork", "plan", "act"].includes(name);
 }
 
 export async function confirmConversationResetForCurrentSession(

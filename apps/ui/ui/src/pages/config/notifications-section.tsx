@@ -31,6 +31,8 @@ import {
   UserNotificationPreferences,
 } from "./web-push-preferences.tsx";
 
+const SHOW_CHAT_APP_NOTIFICATIONS = false as boolean; // POLYMIND: shell
+
 registerEnglishCatalog(registerSettingsEnglish);
 
 type NotificationsSectionProps = Pick<
@@ -457,7 +459,8 @@ export function NotificationsSection(props: NotificationsSectionProps) {
       >
         {(native) => <NativeNotificationSection native={native()} actions={props} />}
       </Show>
-      <ChatAppNotifications />
+      {/* POLYMIND: shell. No chat apps (channels) in Polymind, so there is nothing to link. */}
+      {SHOW_CHAT_APP_NOTIFICATIONS ? <ChatAppNotifications /> : null}
     </SettingsPage>
   );
 }

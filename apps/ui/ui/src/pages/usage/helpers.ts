@@ -1,6 +1,6 @@
 import type { SessionLogEntry, UsageFilterState, UsageSessionEntry } from "./usage-state-types.ts";
 
-export const DEFAULT_USAGE_SESSION_SORT = { sort: "cost", sortDirection: "desc" } as const;
+export const DEFAULT_USAGE_SESSION_SORT = { sort: "recent", sortDirection: "desc" } as const;
 
 export function usageSessionName(session: UsageSessionEntry | undefined): string | undefined {
   const name = session?.label?.trim();

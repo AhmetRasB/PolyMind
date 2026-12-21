@@ -46,6 +46,7 @@ type MentionSearch =
       reason: "unavailable" | "accessDenied" | "profileUnavailable" | "rejected";
     };
 
+// POLYMIND: handles (agents, model aliases) never contain spaces, so a space ends the mention and closes the menu.
 export function findMentionTarget(value: string, caret: number): MentionTarget | null {
   if (value.trimStart().startsWith("/")) {
     return null;
@@ -56,7 +57,7 @@ export function findMentionTarget(value: string, caret: number): MentionTarget |
     return null;
   }
   const match =
-    /(?:^|[\s([{])@(?! )([\p{L}\p{N}\p{M}_. -]{0,128}|[\p{L}\p{N}\p{M}_.-]+@[\p{L}\p{N}\p{M}_.-]*)$/u.exec(
+    /(?:^|[\s([{])@(?! )([\p{L}\p{N}\p{M}_.-]{0,128}|[\p{L}\p{N}\p{M}_.-]+@[\p{L}\p{N}\p{M}_.-]*)$/u.exec(
       beforeCaret,
     );
   const query = match?.[1] ?? "";

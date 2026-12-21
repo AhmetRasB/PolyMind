@@ -2,6 +2,7 @@ import {
   normalizeLowercaseStringOrEmpty,
   normalizeNullableString,
 } from "@openclaw/normalization-core/string-coerce";
+import { friendlyRunError } from "../../polymind/chat/run-errors.ts"; // POLYMIND
 import { plainTextProviderRejection } from "../../../../src/shared/provider-rejection-text.js";
 import type { GatewayBrowserClient } from "../../api/gateway.ts";
 import type { GatewaySessionRow, SessionRunStatus, SessionsListResult } from "../../api/types.ts";
@@ -238,7 +239,7 @@ export function setChatRunError(
     state.chatRunError = {
       ...(kind ? { kind } : {}),
       ...(provider ? { provider } : {}),
-      summary: redactToolDetail(plainTextProviderRejection(summary.trim())),
+      summary: friendlyRunError(redactToolDetail(plainTextProviderRejection(summary.trim()))), // POLYMIND
       ...(runId ? { runId } : {}),
     };
   });

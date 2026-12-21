@@ -72,6 +72,7 @@ import {
   hasAbortableSessionRun,
   hasDirectSessionRun,
 } from "./run-lifecycle.ts";
+import { registerResendHandler } from "../../polymind/chat/resend.ts"; // POLYMIND
 import { lockChatScroll, scheduleChatScroll } from "./scroll.ts";
 import { resolveChatProjectionRunId } from "./tool-stream-snapshot.ts";
 import { workspaceResultConflictFromPlacement } from "./workspace-conflict.ts";
@@ -220,6 +221,15 @@ export class ChatPaneRuntime extends ChatPaneLayoutRender {
       onDenied: (reason) => this.publishHeaderError(reason, undefined, true),
       onRewind: (entryId) => this.rewindToMessage(entryId),
       onFork: (entryId) => this.forkFromMessage(entryId),
+    });
+    // POLYMIND: "try again" / "edit and resend" buttons of the transcript land here.
+    registerResendHandler(state.sessionKey, (text, mode) => {
+      if (mode === "send") {
+        void state.handleSendChat(text);
+        return;
+      }
+      state.handleChatDraftChange(text, []);
+      this.focusComposerInput();
     });
     const setReply = (target: ChatProps["replyTarget"]) => {
       state.chatReplyTarget = target;

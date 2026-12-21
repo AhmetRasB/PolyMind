@@ -1,0 +1,59 @@
+// POLYMIND: Council failure text helpers (pure): classify raw agent errors and shorten them for display.
+
+export type ErrorKind = "notFound" | "auth" | "timeout" | "cancelled" | "other";
+
+const CANCEL_RE = /\b(cancell?ed|aborted)\b|[iİ]ptal edildi|durduruldu/iu;
+const NOT_FOUND_RE = /\bENOENT\b|no such file or directory|command not found|program not found/iu;
+const AUTH_RE =
+  /not logged in|please run \/?login|\/login\b|failed to authenticate|authentication[_ ]error|invalid api key|invalid x-api-key|unauthori[sz]ed|\b401\b/iu;
+const TIMEOUT_RE = /timed? ?out\b|deadline exceeded/iu;
+
+/** Short, readable version of a raw failure text (first meaningful line, no stack trace, no prompt dump). */
+export function classifyError(raw: string | null | undefined, max = 200): { kind: ErrorKind; short: string } {
+  const text = (raw ?? "").trim();
+  if (!text) {
+    return { kind: "other", short: "" };
+  }
+  let kind: ErrorKind = "other";
+  if (CANCEL_RE.test(text.slice(0, 400))) {
+    kind = "cancelled";
+  } else if (NOT_FOUND_RE.test(text)) {
+    kind = "notFound";
+  } else if (AUTH_RE.test(text)) {
+    kind = "auth";
+  } else if (TIMEOUT_RE.test(text)) {
+    kind = "timeout";
+  }
+  const lines = text
+    .split(/\r?\n/u)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^at\s/u.test(l) && !/^\{?\s*(errno|code|syscall|path|spawnargs|cmd)\b/u.test(l) && !/^[}\]]/u.test(l));
+  let first = (lines[0] ?? text).replace(/^(?:[A-Za-z]*Error:\s*)+/u, "");
+  if (first.length > max) {
+    first = `${first.slice(0, max - 1).trimEnd()}…`;
+  }
+  return { kind, short: first };
+}
+
+const FAILURE_IN_CONTENT = [
+  /^\s*(?:API )?Error:/iu,
+  /failed to authenticate/iu,
+  /not logged in/iu,
+  /please run \/?login/iu,
+  /invalid (?:x-)?api[- ]key/iu,
+  /\bspawn \S+ ENOENT\b/u,
+  /No such file or directory \(os error/iu,
+];
+
+/** Older servers report a CLI that printed its login/spawn error as a "successful" answer. */
+export function looksLikeFailure(content: string): boolean {
+  const text = content.trim();
+  if (!text || text.length > 500) {
+    return false;
+  }
+  return FAILURE_IN_CONTENT.some((re) => re.test(text));
+}
+
+export function isCancelledText(raw: string | null | undefined): boolean {
+  return CANCEL_RE.test((raw ?? "").slice(0, 400));
+}

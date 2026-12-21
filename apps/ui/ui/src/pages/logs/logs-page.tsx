@@ -378,7 +378,7 @@ function LogsPage() {
         }}
         onExport={(lines, label) => {
           const stamp = new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
-          downloadTextFile(`openclaw-logs-${label}-${stamp}.log`, `${lines.join("\n")}\n`);
+          downloadTextFile(`polymind-logs-${label}-${stamp}.log`, `${lines.join("\n")}\n`);
         }}
       />
     </openclaw-logs-page>

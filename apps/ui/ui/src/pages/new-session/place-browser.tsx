@@ -4,6 +4,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { isComposingKeyboardEvent, recordCompositionEnd } from "../../lib/ime.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { nativeListener } from "../../lib/solid-native-listener.ts";
+import { pt } from "../../polymind/coding/i18n.ts";
 import { PickerSkeleton } from "./picker.tsx";
 import type { PlaceBrowserState } from "./place-browser-state.ts";
 export function PlaceBrowser(props: {
@@ -34,6 +35,7 @@ export function PlaceBrowser(props: {
   });
   const view = createMemo(() => ({
     ...props.params.browser.view(),
+    exists: props.params.browser.folderExists(),
     highlighted: props.params.browser.highlightedEntry(),
     usablePath: props.params.browser.usablePath(),
   }));
@@ -67,6 +69,8 @@ export function PlaceBrowser(props: {
         <input
           class="new-session-page__browser-path"
           type="text"
+          spellcheck={false}
+          autocomplete="off"
           role="combobox"
           aria-expanded="true"
           aria-autocomplete="list"
@@ -135,6 +139,14 @@ export function PlaceBrowser(props: {
           ) : undefined}
         </Loading>
       </Errored>
+      <label class="new-session-page__browser-hidden-toggle">
+        <input
+          type="checkbox"
+          checked={props.params.browser.showHidden}
+          onChange={(event) => props.params.browser.setShowHidden(event.currentTarget.checked)}
+        />
+        <span>{pt("folder.showHidden")}</span>
+      </label>
       <div
         class="new-session-page__browser-list"
         role="listbox"
@@ -209,7 +221,7 @@ export function PlaceBrowser(props: {
         <button
           type="button"
           class="new-session-page__browser-use"
-          disabled={props.registeringProject || view().usablePath === null}
+          disabled={props.registeringProject || view().usablePath === null || !view().exists}
           ref={nativeListener("click", () => {
             const path = props.params.browser.usablePath();
             if (path !== null) {

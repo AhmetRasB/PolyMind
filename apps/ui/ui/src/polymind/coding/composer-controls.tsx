@@ -5,6 +5,7 @@ import { Icon } from "../../components/solid/icon.tsx";
 import { AutoApproveDialog } from "./auto-approve-panel.tsx";
 import { CheckpointsDialog } from "./checkpoints-dialog.tsx";
 import { CompareDialog } from "./compare-dialog.tsx";
+import { folderName } from "./folder-name.ts";
 import { pt } from "./i18n.ts";
 import { PlanActToggle, PlanModelDialog } from "./plan-act-control.tsx";
 import { usePolymindGateway } from "./rpc.ts";
@@ -17,6 +18,8 @@ export function PolymindComposerControls(props: {
   sessionKey?: string;
   /** The session row's permissionMode: "read-only" means Plan. */
   permissionMode?: string | null;
+  /** The session row's working folder (the project folder the agent edits). Empty: no project. */
+  workspaceDir?: string | null;
   disabled?: boolean;
 }) {
   const gateway = usePolymindGateway();
@@ -41,18 +44,32 @@ export function PolymindComposerControls(props: {
     </button>
   );
 
+  const folder = () => props.workspaceDir?.trim() || "";
+  // A plain chat (no project, Act mode) has nothing to plan or restore: the project chip, Plan | Act and
+  // checkpoints only appear once a project is bound or the chat is already in Plan mode.
+  const coding = () => Boolean(folder()) || mode() === "plan";
   return (
     <Show when={has("polymind.mode.set") || has("polymind.compare.start")}>
       <div class="polymind-composer-controls">
         <Show when={key()}>
-          <Show when={has("polymind.mode.set")}>
+          <Show when={coding()}>
+          <span
+            class={["polymind-project", { "polymind-project--none": !folder() }]}
+            data-polymind-project={folder() ? "set" : "none"}
+            title={folder() ? pt("project.chipTitle", { path: folder() }) : pt("project.noneTitle")}
+          >
+            <Icon name="folder" />
+            <span class="polymind-project__text">{folder() ? folderName(folder()) : pt("project.none")}</span>
+          </span>
+          </Show>
+          <Show when={coding() && has("polymind.mode.set")}>
             <PlanActToggle gateway={gateway} sessionKey={key()} mode={mode()} disabled={props.disabled} onError={setError} />
             <Show when={mode() === "plan"}>
               {chip("planModel", "target", pt("mode.planModelHint"), pt("mode.planModel"))}
             </Show>
           </Show>
           <Show when={has("polymind.autoApprove.set")}>{chip("approve", "shieldCheck", pt("approve.buttonTitle"), pt("approve.button"))}</Show>
-          <Show when={has("polymind.checkpoints.list")}>{chip("checkpoints", "history", pt("cp.buttonTitle"), pt("cp.button"))}</Show>
+          <Show when={coding() && has("polymind.checkpoints.list")}>{chip("checkpoints", "history", pt("cp.buttonTitle"), pt("cp.button"))}</Show>
         </Show>
         <Show when={has("polymind.compare.start")}>{chip("compare", "layers", pt("cmp.buttonTitle"), pt("cmp.button"))}</Show>
         <Show when={error()}>

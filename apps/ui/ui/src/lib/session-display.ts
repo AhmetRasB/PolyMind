@@ -8,6 +8,7 @@ import type { GatewaySessionRow } from "../api/types.ts";
 import { t } from "../i18n/index.ts";
 import { pathDisplayName } from "./path-display.ts";
 import { isDashboardSessionKey } from "./sessions/session-key.ts";
+import { plainTitle } from "../polymind/chat/titles.ts"; // POLYMIND
 
 const CHANNEL_LABELS = new Map<string, string>([
   ["imessage", "iMessage"],
@@ -142,7 +143,8 @@ type SessionDisplayRow = {
 } & SessionWorktreeDisplayRow;
 
 function usableTitle(value: string | undefined, key: string): string | undefined {
-  const title = normalizeOptionalString(value);
+  // POLYMIND: auto titles come from the model's first sentence and can hold raw markdown (backticks, **).
+  const title = normalizeOptionalString(value ? plainTitle(value) : value);
   return title === key ? undefined : title;
 }
 

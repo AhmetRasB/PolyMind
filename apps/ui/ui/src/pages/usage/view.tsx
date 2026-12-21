@@ -7,12 +7,7 @@ import { registerUsageEnglish } from "../../i18n/locales/en-usage.ts";
 import "../../styles/usage.css";
 import { t, registerEnglishCatalog } from "../../lib/reactive/i18n.ts";
 import { isUsageCacheIncomplete } from "./cache-status.ts";
-import {
-  buildPeakErrorHours,
-  formatHeadlineCost,
-  formatUsageTokens,
-  usageThroughputStats,
-} from "./metrics.ts";
+import { buildPeakErrorHours, formatUsageTokens, usageThroughputStats } from "./metrics.ts";
 import { UsageEmptyState } from "./page-shell.tsx";
 import { createUsagePhoneLayout } from "./phone-layout.ts";
 import { buildProviderSeries } from "./provider-series.ts";
@@ -120,11 +115,7 @@ function UsageView(props: UsageControlsProps & { loading: boolean; read: UsageRe
     const sessions = displaySessionCount();
     return [
       [totals ? formatUsageTokens(totals.totalTokens) : empty, t("usage.metrics.tokens")],
-      [
-        totals ? formatHeadlineCost(totals) : empty,
-        t("usage.metrics.cost"),
-        (totals?.missingCostEntries ?? 0) > 0,
-      ],
+      [totals ? (totals.requests ?? 0).toLocaleString() : empty, t("usage.overview.requests")],
       [totals ? sessions.toLocaleString() : empty, t("usage.overview.sessions")],
     ] as const;
   });
@@ -165,24 +156,7 @@ function UsageView(props: UsageControlsProps & { loading: boolean; read: UsageRe
               <For each={metricBadges()} keyed={false}>
                 {(badge) => (
                   <div class="usage-metric-badge">
-                    <strong>{badge()[0]}</strong>{" "}
-                    <small>
-                      {badge()[1]}
-                      <Show when={badge()[2]}>
-                        <openclaw-tooltip open-on-click>
-                          <button
-                            id="usage-summary-hint-cost"
-                            type="button"
-                            class="usage-summary-hint"
-                            aria-label={badge()[1]}
-                            onClick={(event) => event.currentTarget.focus()}
-                          >
-                            ?
-                          </button>
-                          <span slot="content">{t("usage.overview.missingCostHint")}</span>
-                        </openclaw-tooltip>
-                      </Show>
-                    </small>
+                    <strong>{badge()[0]}</strong> <small>{badge()[1]}</small>
                   </div>
                 )}
               </For>
@@ -299,6 +273,7 @@ function UsageView(props: UsageControlsProps & { loading: boolean; read: UsageRe
               totals={analyticsTotals()}
               aggregates={activeAggregates()}
               stats={insightStats()}
+              compaction={analyticsData().compaction ?? null}
               errorHours={buildPeakErrorHours(
                 analyticsData().overview?.hourlyMessages ?? [],
                 analyticsData().overview?.hourlyErrors ?? [],

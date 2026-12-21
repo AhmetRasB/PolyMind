@@ -1,5 +1,6 @@
 // Model compare: one prompt to 2-4 models (engine Compare session), answers side by side.
 // The engine persists each answer when that model finishes, so the dialog polls `polymind.compare.get`.
+import { displayModelRef } from "../chat/titles.ts"; // POLYMIND
 import { createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { MarkdownHtml } from "../../components/solid/markdown-html.tsx";
@@ -190,7 +191,7 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
                     <header class="polymind-compare__column-head">
                       <div>
                         <div class="polymind-compare__model">{label(column.model)}</div>
-                        <div class="polymind-compare__provider mono">{column.model}</div>
+                        <div class="polymind-compare__provider mono">{displayModelRef(column.model)}</div>
                       </div>
                       <Show when={column.status === "done" && column.text}>
                         <button type="button" class="btn btn--xs" onClick={() => void copy(column)}>

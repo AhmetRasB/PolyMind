@@ -458,6 +458,10 @@ export function createMobileHeaderSessionMenu(options: {
                   />
                 </div>
               </section>
+              {/* POLYMIND: cross-session messaging is not supported by the Polymind server. */}
+              <Show
+                when={body("advanced").some((entry) => entry.id === "communication-controls")}
+              >
               <section>
                 <h3>{t("sessionsView.communication.title")}</h3>
                 <div class="session-actions-page__group session-actions-page__communication">
@@ -470,6 +474,7 @@ export function createMobileHeaderSessionMenu(options: {
                   />
                 </div>
               </section>
+              </Show>
             </>
           ) : kind === "icon" ? (
             options.view.appearance.render(true, () => setFocusReady(true))

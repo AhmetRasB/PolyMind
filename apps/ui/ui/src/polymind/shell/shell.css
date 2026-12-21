@@ -1,0 +1,13 @@
+/* POLYMIND: the value of an "@mention alias" row has no label, so it takes the full row width. */
+.settings-row--map-value {
+  align-items: stretch;
+}
+.settings-row--map-value .settings-row__control {
+  width: 100%;
+  justify-content: stretch;
+}
+.settings-row--map-value .settings-row__control input {
+  width: 100%;
+  max-width: none;
+  min-width: 0;
+}

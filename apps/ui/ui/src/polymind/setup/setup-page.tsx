@@ -3,10 +3,12 @@
 // `polymind.keys.add` call as the Accounts page (stored by the host, never shown again, never logged).
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { SettingsSecretInput } from "../../components/solid/settings-ui.tsx";
+import { openDefaultAgentMainChat } from "../../app/agent-main-chat.ts";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { addKey, advertised, bindApp, loadProviders, METHOD, providers, removeKey, testProvider, type ProviderView } from "../accounts/store.ts";
+import { sanitizeDescription } from "../accounts/logic.ts";
 import { GENERIC_STEPS, GUIDES } from "./guides.ts";
 import { markSetupDone } from "./first-run.ts";
 import { L, SS } from "./strings.ts";
@@ -119,11 +121,11 @@ export function SetupPage() {
   const outcome = () => (current() ? outcomes()[current()!.id] : undefined);
   const finish = () => {
     markSetupDone("done");
-    app.navigate("chat");
+    openDefaultAgentMainChat(app); // POLYMIND: a bare /chat has no session and logs a not-found navigation error
   };
   const later = () => {
     markSetupDone("skipped");
-    app.navigate("chat");
+    openDefaultAgentMainChat(app); // POLYMIND: a bare /chat has no session and logs a not-found navigation error
   };
 
   return (
@@ -169,7 +171,7 @@ export function SetupPage() {
                         <input type="checkbox" checked={picked().includes(p.id)} disabled={hasKey(p)} onChange={() => toggle(p.id)} />
                         <span class="pm-setup__name">{p.displayName}</span>
                       </label>
-                      <span class="pm-setup__gets">{g() ? L(g()!.gets) : (p.description ?? "")}</span>
+                      <span class="pm-setup__gets">{g() ? L(g()!.gets) : (sanitizeDescription(p.description) ?? "")}</span>
                       <span class="pm-setup__badges">
                         <Show when={hasKey(p)}>
                           <span class="pm-setup__badge pm-setup__badge--ok">{L(SS.hasKey)}</span>
@@ -216,7 +218,7 @@ export function SetupPage() {
                   {L(SS.stepOf)} {index() + 1} / {picked().length}
                 </p>
                 <h2>{p().displayName}</h2>
-                <p class="pm-setup__muted">{g() ? L(g()!.gets) : (p().description ?? "")}</p>
+                <p class="pm-setup__muted">{g() ? L(g()!.gets) : (sanitizeDescription(p().description) ?? "")}</p>
                 <Show when={g()?.needsCard}>
                   <p class="pm-setup__warn">{L(SS.cardWarning)}</p>
                 </Show>
@@ -233,7 +235,7 @@ export function SetupPage() {
                   <div class="pm-setup__field">
                     <label>{L(SS.pasteKey)}</label>
                     <SettingsSecretInput
-                      ariaLabel={`${p().displayName} API key`}
+                      ariaLabel={L(SS.keyAria).replace("{name}", p().displayName)}
                       value={secret()}
                       placeholder={g()?.prefix ? `${g()!.prefix}…` : "…"}
                       visible={visible()}

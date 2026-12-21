@@ -1,5 +1,5 @@
 // POLYMIND: Studio page. Tools (MCP), Media, Library (knowledge + memory), Documents.
-import { createSignal, Match, Show, Switch } from "solid-js";
+import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import { ShellLayoutBoundary } from "../../app/shell-layout-traits-solid.tsx";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
@@ -31,7 +31,20 @@ function initialTab(): Tab {
 export function StudioPage() {
   const gateway = useStudioGateway();
   const [tab, setTab] = createSignal<Tab>(initialTab());
+  // In-app links to /studio?tab=library change the address without remounting this page: follow the ?tab= value.
+  let lastQuery = initialTab();
+  onSettled(() => {
+    const timer = setInterval(() => {
+      const q = initialTab();
+      if (q !== lastQuery) {
+        lastQuery = q;
+        setTab(q);
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  });
   const select = (next: Tab) => {
+    lastQuery = next;
     setTab(next);
     try {
       const url = new URL(window.location.href);

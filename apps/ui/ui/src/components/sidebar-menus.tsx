@@ -642,7 +642,6 @@ export function createSidebarMenus(deps: {
       const opensSection =
         routeId === "cron" ||
         routeId === "plugins" ||
-        routeId === "systems" ||
         routeId === "workboard";
       const link = (
         <SidebarNavLink

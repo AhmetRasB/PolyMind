@@ -9,6 +9,8 @@ import type { AppSidebarElement } from "../components/app-sidebar.tsx";
 import "../components/resizable-divider.ts";
 import type { CommandPaletteTargetDetail } from "../components/command-palette-contract.ts";
 import { askBrandLabel } from "../components/theme-brand-label.ts";
+import { POLYMIND_BRAND_NAME } from "../lib/polymind-brand.ts"; // POLYMIND: shell
+import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { normalizeAgentLabel } from "../lib/agents/display.ts";
 import { createIdleImport } from "../lib/idle-import.ts";
 import { subscribeI18n } from "../lib/reactive/i18n.ts";
@@ -454,6 +456,13 @@ export class ShellOwner
   private syncDocumentTitle() {
     const routeId = this.routeState.routeId;
     const context = this.context;
+    if (context && (!routeId || isRouteHidden(routeId))) {
+      // POLYMIND: shell. "Not found" and pages Polymind does not have show the plain product title.
+      if (document.title !== POLYMIND_BRAND_NAME) {
+        document.title = POLYMIND_BRAND_NAME;
+      }
+      return;
+    }
     if (!routeId || !context) {
       return;
     }

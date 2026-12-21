@@ -3,11 +3,24 @@
 import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
+import { tc } from "./strings.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
+import {
+  dedupeByFolder,
+  canonicalFolder,
+  folderKey,
+  historyTitleFromTurns,
+  hideInternalFolders,
+  replaceUnusableMembers,
+  roleKeyFromTitle,
+  sameFolder,
+  versionIsError,
+} from "./logic.ts";
 import {
   emptyRun,
   parseApprovalEvent,
   reduceCouncilEvent,
+  stageStatusOf,
   type AgentAvailability,
   type CouncilLang,
   type CouncilTurn,
@@ -35,6 +48,7 @@ export const METHOD = {
   sessionGet: "polymind.council.session.get",
   historyList: "polymind.council.history.list",
   historyGet: "polymind.council.history.get",
+  historyResume: "polymind.council.history.resume",
 } as const;
 export const EVENT = "polymind.council.event";
 
@@ -80,6 +94,12 @@ export const [activeRunId, setActiveRunId] = createSignal<string | null>(null);
 export const [history, setHistory] = createSignal<HistoryEntry[]>([]);
 export const [error, setError] = createSignal<string | null>(null);
 export const [notice, setNotice] = createSignal<string | null>(null);
+/** Roles that were swapped for a usable member when the draft was loaded (shown as a note under the roles). */
+export const [roleSwaps, setRoleSwaps] = createSignal<{ role: string; from: string; to: string }[]>([]);
+/** Titles of saved sessions that older servers did not send (read from the saved report, newest first). */
+export const [historyTitles, setHistoryTitles] = createSignal<Record<string, string>>({});
+/** Bumped whenever the page should scroll to the rounds (new question, loaded session). */
+export const [scrollTick, setScrollTick] = createSignal(0);
 export const [loaded, setLoaded] = createSignal(false);
 
 let appRef: ApplicationContext | null = null;
@@ -169,12 +189,12 @@ function viewFromTurn(runId: string, turn: CouncilTurn, projectName_: string, pr
   const stages: StageView[] = turn.responses.map((r, i) => ({
     stage: i + 1,
     total: turn.responses.length,
-    role: r.role,
+    role: roleKeyFromTitle(r.role) ?? r.role,
     roleTitle: r.role,
     agentId: r.agentId,
     agentName: r.name,
     message: "",
-    status: r.isLimited ? "limited" : r.success ? "done" : "failed",
+    status: stageStatusOf(r),
     response: r,
   }));
   const run = emptyRun(runId, "discuss");
@@ -182,13 +202,37 @@ function viewFromTurn(runId: string, turn: CouncilTurn, projectName_: string, pr
   run.projectPath = projectPath_;
   run.stages = stages;
   run.finished = { success: stages.some((s) => s.status === "done"), message: "" };
+  run.summary = undefined;
   return { runId, prompt: turn.userPrompt, run };
 }
 
-async function loadRoles(uiLang: CouncilLang) {
-  const res = await rpc<RolesPayload>(METHOD.rolesGet, { projectPath: projectPath() || undefined, lang: uiLang });
+export function brokenAgentIds(): Set<string> {
+  return new Set(
+    (agents() ?? [])
+      .filter((a) => a.installed && (a.broken === true || a.usable === false || versionIsError(a.version)))
+      .map((a) => a.id),
+  );
+}
+
+let rolesGeneration = 0;
+
+async function loadRoles(uiLang: CouncilLang, path?: string) {
+  const generation = (rolesGeneration += 1);
+  // `path` is passed by chooseProject: a signal just written still reads the old value until the batch flushes
+  const asked = path ?? projectPath();
+  const res = await rpc<RolesPayload>(METHOD.rolesGet, { projectPath: asked || undefined, lang: uiLang });
+  if (generation !== rolesGeneration || (path === undefined && asked !== projectPath())) {
+    return; // a newer project choice is already loading: never show the roles of the previous one
+  }
   setRoles(res);
-  setRolesDraft(res.roles);
+  applyRoleDraft(res.roles);
+}
+
+/** Show the roles as the draft, with members that cannot run (not installed, broken, no key) swapped for usable ones. */
+export function applyRoleDraft(roles: RoleConfig) {
+  const fixed = replaceUnusableMembers(roles, members(), brokenAgentIds());
+  setRolesDraft(fixed.draft);
+  setRoleSwaps(fixed.replaced);
 }
 
 export async function refreshHistory() {
@@ -205,7 +249,10 @@ export async function runScan(dir?: string) {
   try {
     const target = (dir ?? sourceDir()).trim();
     const res = await rpc<ScanPayload>(METHOD.scan, target ? { sourceDir: target } : {});
-    setScan(res);
+    // the same folder can come back twice (/var and /private/var on macOS): list it once
+    const seen = new Set<string>();
+    const projects = hideInternalFolders(dedupeByFolder(res.projects, seen));
+    setScan({ ...res, projects, registered: dedupeByFolder(res.registered, seen) });
     setSourceDir(res.sourceDir);
     writePrefs({ sourceDir: res.sourceDir });
     setError(null);
@@ -228,6 +275,15 @@ export async function loadAgents() {
   }
 }
 
+async function loadAgentsQuiet() {
+  try {
+    const res = await rpc<{ agents: AgentAvailability[] }>(METHOD.agents, {});
+    setAgents(res.agents);
+  } catch {
+    // the agents list is a refinement (it finds broken installs); the page works without it
+  }
+}
+
 export async function savePin(agentId: string, model: string) {
   try {
     await rpc(METHOD.pin, { agentId, model });
@@ -237,13 +293,52 @@ export async function savePin(agentId: string, model: string) {
   }
 }
 
+type RunSummary = { runId: string; mode: "discuss" | "execute"; running: boolean; projectPath: string; sessionId: string };
+
+async function loadRunView(r: RunSummary): Promise<RunView> {
+  const got = await rpc<{ events: Record<string, unknown>[] }>(METHOD.runGet, { runId: r.runId });
+  let view = emptyRun(r.runId, r.mode);
+  for (const ev of got.events) {
+    view = reduceCouncilEvent(view, ev);
+  }
+  return view;
+}
+
+function showRun(r: RunSummary, view: RunView) {
+  if (r.mode === "execute") {
+    setExec(view);
+  } else if (r.running) {
+    setSessionId(r.sessionId);
+    const rs = rounds().filter((x) => x.runId !== r.runId);
+    setRounds([...rs, { runId: r.runId, prompt: "", run: view }]);
+  }
+  if (r.running) {
+    setActiveRunId(r.runId);
+  }
+}
+
+/** A run of this project is still going on the server (page reloaded, or started elsewhere): show it so it can be stopped. */
+async function adoptRunningRun(): Promise<boolean> {
+  try {
+    const list = await rpc<{ runs: RunSummary[] }>(METHOD.runs, { projectPath: projectPath() || undefined });
+    const live = list.runs.find((r) => r.running && sameFolder(r.projectPath, projectPath()));
+    if (!live) {
+      return false;
+    }
+    showRun(live, await loadRunView(live));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function restoreRuns() {
   const prefs = readPrefs();
   const sid = prefs.sessionId;
   if (sid && rounds().length === 0) {
     try {
       const s = await rpc<{ sessionId: string; projectName: string; projectPath: string; turns: CouncilTurn[] }>(METHOD.sessionGet, { sessionId: sid });
-      if (s.projectPath === projectPath() || !projectPath()) {
+      if (sameFolder(s.projectPath, projectPath()) || !projectPath()) {
         setSessionId(s.sessionId);
         setRounds(s.turns.map((t, i) => viewFromTurn(`restored-${i}`, t, s.projectName, s.projectPath)));
       }
@@ -252,34 +347,83 @@ async function restoreRuns() {
     }
   }
   try {
-    const list = await rpc<{ runs: { runId: string; mode: "discuss" | "execute"; running: boolean; projectPath: string; sessionId: string }[] }>(METHOD.runs, {});
-    const mine = list.runs.filter((r) => r.projectPath === projectPath());
+    const list = await rpc<{ runs: RunSummary[] }>(METHOD.runs, { projectPath: projectPath() || undefined });
+    const mine = list.runs.filter((r) => sameFolder(r.projectPath, projectPath()));
     const live = mine.find((r) => r.running);
     const latestExec = mine.find((r) => r.mode === "execute");
     for (const r of [live, latestExec && latestExec !== live ? latestExec : undefined]) {
       if (!r) {
         continue;
       }
-      const got = await rpc<{ events: Record<string, unknown>[] }>(METHOD.runGet, { runId: r.runId });
-      let view = emptyRun(r.runId, r.mode);
-      for (const ev of got.events) {
-        view = reduceCouncilEvent(view, ev);
-      }
-      if (r.mode === "execute") {
-        setExec(view);
-      } else if (r.running) {
-        setSessionId(r.sessionId);
-        const prompt_ = "";
-        const rs = rounds().filter((x) => x.runId !== r.runId);
-        setRounds([...rs, { runId: r.runId, prompt: prompt_, run: view }]);
-      }
-      if (r.running) {
-        setActiveRunId(r.runId);
-      }
+      showRun(r, await loadRunView(r));
     }
   } catch {
     // nothing to restore
   }
+}
+
+export type StartProblem = {
+  kind: "busy" | "roles";
+  text: string;
+  runId?: string;
+  action?: "discuss" | "execute";
+  suggested?: RoleConfig;
+};
+/** A start that the server refused in a way the user can resolve with a button (stop/replace, use suggested roles). */
+export const [startProblem, setStartProblem] = createSignal<StartProblem | null>(null);
+
+type ErrDetails = { code?: string; runId?: string; roles?: { roleTitle?: string; memberName?: string; reason?: string }[]; suggestedRoles?: RoleConfig };
+
+async function handleStartError(e: unknown, action: "discuss" | "execute"): Promise<void> {
+  const d = ((e as { details?: ErrDetails } | null)?.details ?? {}) as ErrDetails;
+  const msg = formatUiError(e);
+  if (d.code === "COUNCIL_BUSY" || /already active/iu.test(msg)) {
+    const adopted = await adoptRunningRun();
+    setError(null);
+    setNotice(adopted ? tc("noticeAdopted") : null);
+    setStartProblem({ kind: "busy", text: tc("errBusy"), runId: d.runId, action });
+    return;
+  }
+  if (d.code === "COUNCIL_ROLES_UNAVAILABLE") {
+    const lines = (d.roles ?? []).map((r) => `${r.roleTitle ?? ""}: ${r.memberName ?? ""}${r.reason ? ` (${r.reason})` : ""}`).join("; ");
+    setError(null);
+    setStartProblem({ kind: "roles", text: `${tc("errRolesUnavailable")} ${lines}`, suggested: d.suggestedRoles, action });
+    return;
+  }
+  setError(msg);
+}
+
+/** "Replace": stop the other run and start this one again. */
+export async function retryWithTakeover(uiLang: CouncilLang) {
+  const p = startProblem();
+  setStartProblem(null);
+  setActiveRunId(null);
+  setNotice(null);
+  if (p?.action === "execute") {
+    await executePlan(uiLang, { takeover: true });
+  } else {
+    await discuss(uiLang, { takeover: true });
+  }
+}
+
+/** "Stop it": abort the run that holds the project. */
+export async function stopBusyRun() {
+  const p = startProblem();
+  try {
+    await rpc(METHOD.abort, { runId: p?.runId ?? activeRunId() ?? "", projectPath: projectPath() || undefined });
+    setStartProblem(null);
+    setActiveRunId(null);
+  } catch (e) {
+    setError(formatUiError(e));
+  }
+}
+
+export function useSuggestedRoles() {
+  const p = startProblem();
+  if (p?.suggested) {
+    applyRoleDraft(p.suggested);
+  }
+  setStartProblem(null);
 }
 
 export function bootstrap(app: ApplicationContext, uiLang: CouncilLang): Promise<void> {
@@ -290,8 +434,9 @@ export function bootstrap(app: ApplicationContext, uiLang: CouncilLang): Promise
   }
   bootstrapping = (async () => {
     try {
-      const [m] = await Promise.all([rpc<MembersPayload>(METHOD.members, {}), loadRoles(uiLang), refreshHistory()]);
+      const [m] = await Promise.all([rpc<MembersPayload>(METHOD.members, {}), loadAgentsQuiet(), refreshHistory()]);
       setMembers(m);
+      await loadRoles(uiLang);
       await runScan();
       await restoreRuns();
       setError(null);
@@ -312,8 +457,10 @@ export function attach(app: ApplicationContext) {
 
 // ----------------------------------------------------------------- actions
 
-export async function chooseProject(path: string, name: string, uiLang: CouncilLang) {
-  if (path === projectPath()) {
+export async function chooseProject(rawPath: string, name: string, uiLang: CouncilLang) {
+  // one spelling per folder, so roles saved for it are found again whichever list entry is picked
+  const path = canonicalFolder(rawPath);
+  if (folderKey(path) === folderKey(projectPath())) {
     return;
   }
   setProjectPathSignal(path);
@@ -322,7 +469,7 @@ export async function chooseProject(path: string, name: string, uiLang: CouncilL
   newSession();
   if (path) {
     try {
-      await loadRoles(uiLang);
+      await loadRoles(uiLang, path);
     } catch (e) {
       setError(formatUiError(e));
     }
@@ -351,6 +498,7 @@ export async function saveRoles(uiLang: CouncilLang) {
     const res = await rpc<RolesPayload>(METHOD.rolesSet, { projectPath: projectPath() || undefined, roles: draft, lang: uiLang });
     setRoles(res);
     setRolesDraft(res.roles);
+    setRoleSwaps([]);
     setError(null);
   } catch (e) {
     setError(formatUiError(e));
@@ -362,7 +510,7 @@ export function newRunId(): string {
   return (typeof c?.randomUUID === "function" ? c.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9_-]/gu, "");
 }
 
-export async function discuss(uiLang: CouncilLang) {
+export async function discuss(uiLang: CouncilLang, opts: { takeover?: boolean } = {}) {
   const text = prompt().trim();
   const path = projectPath().trim();
   if (!text || !path || activeRunId()) {
@@ -383,6 +531,9 @@ export async function discuss(uiLang: CouncilLang) {
   setExec(null);
   setPrompt("");
   setError(null);
+  setNotice(null);
+  setStartProblem(null);
+  setScrollTick(scrollTick() + 1);
   try {
     const res = await rpc<{ sessionId: string }>(METHOD.discuss, {
       runId,
@@ -393,6 +544,7 @@ export async function discuss(uiLang: CouncilLang) {
       sessionId: sessionId() ?? undefined,
       turns: seed,
       roles: rolesDraft() ?? undefined,
+      ...(opts.takeover ? { takeover: true } : {}),
     });
     setSessionId(res.sessionId);
     writePrefs({ sessionId: res.sessionId });
@@ -400,11 +552,11 @@ export async function discuss(uiLang: CouncilLang) {
     setActiveRunId(null);
     setRounds(rounds().filter((r) => r.runId !== runId));
     setPrompt(text);
-    setError(formatUiError(e));
+    await handleStartError(e, "discuss");
   }
 }
 
-export async function executePlan(uiLang: CouncilLang) {
+export async function executePlan(uiLang: CouncilLang, opts: { takeover?: boolean } = {}) {
   const path = projectPath().trim();
   const last = rounds()[rounds().length - 1];
   if (!path || activeRunId() || !last?.run.plan) {
@@ -417,6 +569,8 @@ export async function executePlan(uiLang: CouncilLang) {
   setExec(run);
   setActiveRunId(runId);
   setError(null);
+  setNotice(null);
+  setScrollTick(scrollTick() + 1);
   try {
     await rpc(METHOD.execute, {
       runId,
@@ -427,11 +581,28 @@ export async function executePlan(uiLang: CouncilLang) {
       prompt: last.prompt,
       lang: pickLang(uiLang),
       roles: rolesDraft() ?? undefined,
+      ...(opts.takeover ? { takeover: true } : {}),
     });
   } catch (e) {
     setActiveRunId(null);
     setExec(null);
-    setError(formatUiError(e));
+    await handleStartError(e, "execute");
+  }
+}
+
+/** Allow once / Deny for an approval card of the run (same method the approvals inbox uses). */
+export async function resolveApproval(id: string, decision: "allow-once" | "deny") {
+  try {
+    await rpc("approval.resolve", { id, kind: "exec", decision });
+    for (const r of rounds()) {
+      updateRun(r.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
+    }
+    const e = exec();
+    if (e) {
+      updateRun(e.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
+    }
+  } catch (err) {
+    setError(formatUiError(err));
   }
 }
 
@@ -457,17 +628,65 @@ export async function openHistory(fileName: string): Promise<{ markdown: string;
   }
 }
 
-/** Continue a saved session: its rounds become the previous rounds of a new server-side session. */
+/** Older servers list sessions without a title: read the first task of the newest few reports once. */
+export async function loadHistoryTitles(entries: HistoryEntry[], limit = 12) {
+  const todo = entries.filter((h) => !h.title && historyTitles()[h.fileName] === undefined).slice(0, limit);
+  for (const h of todo) {
+    try {
+      const res = await rpc<{ data?: { turns?: CouncilTurn[] } | null }>(METHOD.historyGet, { fileName: h.fileName });
+      setHistoryTitles({ ...historyTitles(), [h.fileName]: historyTitleFromTurns(res.data?.turns) });
+    } catch {
+      setHistoryTitles({ ...historyTitles(), [h.fileName]: "" });
+    }
+  }
+}
+
+/** Continue a saved session: the server rebuilds the session (rounds, plan, roles) and returns its id. */
 export async function resumeHistory(fileName: string, uiLang: CouncilLang) {
-  const h = await openHistory(fileName);
-  if (!h || h.turns.length === 0 || !h.projectPath) {
+  if (activeRunId()) {
+    setError(tc("historyBusy"));
     return;
   }
-  await chooseProject(h.projectPath, h.project, uiLang);
+  type Resumed = {
+    sessionId: string;
+    project: string;
+    projectPath: string;
+    projectExists?: boolean;
+    turns: CouncilTurn[];
+    plan?: string;
+    ready?: boolean;
+    roles?: RolesPayload;
+  };
+  let res: Resumed;
+  try {
+    res = await rpc<Resumed>(METHOD.historyResume, { fileName });
+  } catch (e) {
+    const d = (e as { details?: { code?: string } } | null)?.details;
+    setError(d?.code === "COUNCIL_HISTORY_EMPTY" ? tc("historyNoData") : formatUiError(e));
+    return;
+  }
+  await chooseProject(res.projectPath, res.project, uiLang);
   newSession();
-  setRounds(h.turns.map((t, i) => viewFromTurn(`restored-${i}`, t, h.project, h.projectPath)));
-  const last = h.turns[h.turns.length - 1]!;
-  const plan = last.responses.filter((r) => r.success && r.content).map((r) => `### ${r.name} (${r.role}):\n${r.content}`).join("\n\n");
-  setRounds(rounds().map((r, i, a) => (i === a.length - 1 ? { ...r, run: { ...r.run, plan } } : r)));
-  setNotice(h.project);
+  setSessionId(res.sessionId);
+  writePrefs({ sessionId: res.sessionId });
+  // one write: reads right after a write still see the old value (writes are batched)
+  setRounds(
+    res.turns.map((t, i) => {
+      const round = viewFromTurn(`restored-${i}`, t, res.project, res.projectPath);
+      return i === res.turns.length - 1
+        ? { ...round, run: { ...round.run, plan: res.ready ? (res.plan ?? "") : "", planReady: Boolean(res.ready) } }
+        : round;
+    }),
+  );
+  if (res.roles?.roles) {
+    setRoles(res.roles);
+    applyRoleDraft(res.roles.roles);
+  }
+  setError(null);
+  setNotice(
+    res.projectExists === false
+      ? `${tc("noticeResumed", { n: res.turns.length, project: res.project })} ${tc("noticeNoFolder")}`
+      : tc("noticeResumed", { n: res.turns.length, project: res.project }),
+  );
+  setScrollTick(scrollTick() + 1);
 }

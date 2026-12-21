@@ -4,6 +4,7 @@ import { registerChatComposerEnglish } from "../../i18n/locales/en-chat-composer
 import { registerChatMessageMetadataEnglish } from "../../i18n/locales/en-chat-message-metadata.ts";
 import type { ChatGuardianNotice, ChatItem, ChatQueueItem } from "../../lib/chat/chat-types.ts";
 import { getSessionCacheValue, setSessionCacheValue } from "./session-cache.ts";
+import { friendlyRunError } from "../../polymind/chat/run-errors.ts"; // POLYMIND
 import { readNoticeContent } from "./system-notice-kinds.ts";
 import type { CompactionStatus, RunOutputUsage } from "./tool-stream-contract.ts";
 
@@ -73,7 +74,7 @@ export function buildGuardianNoticeItem(
       kind: "notice",
       key: notice.key,
       timestamp: notice.timestamp,
-      ...readNoticeContent().liveNotice(notice.message ?? ""),
+      ...readNoticeContent().liveNotice(friendlyRunError(notice.message ?? "")),
     };
   }
   if (notice.kind === "approved") {
@@ -87,7 +88,9 @@ export function buildGuardianNoticeItem(
     return {
       ...item,
       label: t("chat.systemNotice.guardian.warningLabel"),
-      text: notice.message ?? t("chat.systemNotice.guardian.warningFallback"),
+      text: notice.message
+        ? friendlyRunError(notice.message)
+        : t("chat.systemNotice.guardian.warningFallback"),
       tone: "danger",
     };
   }

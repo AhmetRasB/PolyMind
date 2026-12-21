@@ -12,6 +12,8 @@ import {
 } from "solid-js";
 import { SESSION_FILES_DISPLAY_DEFAULTS } from "../../../app/settings-contract.ts";
 import { Icon } from "../../../components/solid/icon.tsx";
+import { ideNavText } from "../../../polymind/ide/nav-text.ts"; // POLYMIND: ide
+import { openCodeView } from "../../../polymind/ide/open.ts"; // POLYMIND: ide
 import { PanelLoadingSkeleton } from "../../../components/solid/panel-loading-skeleton.tsx";
 import { createTextOverflow } from "../../../components/solid/text-overflow.ts";
 import { registerChatSessionOptionalEnglish } from "../../../i18n/locales/en-chat-session-optional.ts";
@@ -591,6 +593,20 @@ export function DesktopWorkspaceContents(props: { workspace: SessionWorkspacePro
           </button>
         </label>
         <ActivityMenu workspace={props.workspace} filters={filters()} filter={filter()} />
+        {/* POLYMIND: ide. A coding chat with a project folder can be reviewed and edited in the Code view. */}
+        <Show when={props.workspace.list?.root && props.workspace.list?.sessionKey}>
+          <div class="session-panel-rail__group">
+            <button
+              type="button"
+              class="session-panel-rail__button"
+              aria-label={ideNavText("open")}
+              title={ideNavText("open")}
+              onClick={() => openCodeView({ sessionKey: props.workspace.list!.sessionKey })}
+            >
+              <Icon name="fileCode" />
+            </button>
+          </div>
+        </Show>
         <Show
           when={
             !defaultCatalog() &&

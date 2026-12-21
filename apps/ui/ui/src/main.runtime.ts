@@ -2,6 +2,7 @@ import { mountOpenClawApp } from "./app/app-root.tsx";
 import type { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
 import { bootstrapApplication } from "./app/bootstrap.ts";
 import { installFirstRun } from "./polymind/setup/first-run.ts"; // POLYMIND: setup
+import { installMeetingDetect } from "./polymind/meetings/record-detect.ts"; // POLYMIND: meetings
 import { installExternalLinks } from "./polymind/shell/external-links.ts"; // POLYMIND: desktop links
 import type { EarlyApplicationGateway } from "./app/early-gateway.ts";
 import { reportPendingForegroundActivity } from "./app/foreground-activity.ts";
@@ -47,6 +48,7 @@ export async function startControlUi(
     const runtime = bootstrapApplication(initial, earlyGateway);
     installFirstRun(runtime.context); // POLYMIND: setup
     installExternalLinks(runtime.context); // POLYMIND: desktop links
+    installMeetingDetect(runtime.context); // POLYMIND: meetings (call detected toast)
     mountOpenClawApp(root, runtime);
   }
   const isProd = import.meta.env.PROD;

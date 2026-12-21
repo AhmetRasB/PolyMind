@@ -47,16 +47,12 @@ const buildSessionsCsv = (sessions: UsageSessionEntry[]): string =>
     model: (session) => session.model ?? session.modelOverride,
     updatedAt: (session) => timestampMsToIsoString(session.updatedAt),
     durationMs: (session) => session.usage?.durationMs,
-    messages: (session) => session.usage?.messageCounts?.total,
+    requests: (session) => session.usage?.messageCounts?.total,
     errors: (session) => session.usage?.messageCounts?.errors,
-    toolCalls: (session) => session.usage?.messageCounts?.toolCalls,
     inputTokens: (session) => session.usage?.input,
     outputTokens: (session) => session.usage?.output,
-    cacheReadTokens: (session) => session.usage?.cacheRead,
-    cacheWriteTokens: (session) => session.usage?.cacheWrite,
     totalTokens: (session) => session.usage?.totalTokens,
-    totalCost: (session) => session.usage?.totalCost,
-    cacheUnmeasuredInput: (session) => session.usage?.cacheUnmeasuredInput,
+    avgLatencyMs: (session) => session.usage?.latency?.avgMs,
   });
 
 const buildDailyCsv = (daily: CostDailyEntry[]): string =>
@@ -64,15 +60,9 @@ const buildDailyCsv = (daily: CostDailyEntry[]): string =>
     date: (day) => day.date,
     inputTokens: (day) => day.input,
     outputTokens: (day) => day.output,
-    cacheReadTokens: (day) => day.cacheRead,
-    cacheWriteTokens: (day) => day.cacheWrite,
     totalTokens: (day) => day.totalTokens,
-    inputCost: (day) => day.inputCost,
-    outputCost: (day) => day.outputCost,
-    cacheReadCost: (day) => day.cacheReadCost,
-    cacheWriteCost: (day) => day.cacheWriteCost,
-    totalCost: (day) => day.totalCost,
-    cacheUnmeasuredInput: (day) => day.cacheUnmeasuredInput,
+    requests: (day) => day.requests,
+    failedRequests: (day) => day.errors,
   });
 
 const buildQuerySuggestions = (
@@ -96,11 +86,9 @@ const buildQuerySuggestions = (
       "channel:",
       "provider:",
       "model:",
-      "tool:",
       "has:errors",
-      "has:tools",
       "minTokens:",
-      "maxCost:",
+      "maxTokens:",
     ].map((suggestion) => ({ label: suggestion, value: suggestion }));
   }
 
@@ -114,7 +102,7 @@ const buildQuerySuggestions = (
       candidates = options[key];
       break;
     case "has":
-      candidates = ["errors", "tools", "context", "usage", "model", "provider"];
+      candidates = ["errors", "usage", "model", "provider"];
       break;
     default:
       return [];

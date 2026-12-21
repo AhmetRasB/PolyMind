@@ -119,11 +119,6 @@ function GatewayAccessSection(props: SecurityViewProps) {
         }
         onClick={() => props.onOpenGatewaySettings?.()}
       />
-      <SettingsNavRow
-        setting="securityPage.devices"
-        title={t("tabs.devices")}
-        onClick={() => props.onOpenDevices?.()}
-      />
     </SettingsSection>
   );
 }
@@ -150,7 +145,7 @@ function AgentCapabilitiesSection(props: SecurityViewProps) {
         title={defaults().title}
         description={defaults().description}
         control={<SettingsValue value={defaults().value} />}
-        onClick={() => props.onOpenDevices?.()}
+        onClick={() => props.onOpenApprovals?.()} // POLYMIND: shell (the Devices page is not part of Polymind)
       />
       <SettingsRow
         setting="tools.profile"

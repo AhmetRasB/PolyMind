@@ -3,6 +3,7 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { Icon, type IconName } from "../../components/solid/icon.tsx";
 import { SettingsEmpty, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
   errorMessage,
@@ -36,6 +37,8 @@ type MediaModel = {
   voices: string[];
   sizes: string[];
   priceHint: string | null;
+  languages?: string[] | null;
+  turkishReason?: string | null;
   signupUrl: string | null;
   rateLimit: { count: number; perSeconds: number } | null;
 };
@@ -62,6 +65,9 @@ type Job = {
 };
 
 const kindLabel = (k: Kind) => ps(`media.${k}` as StudioKey);
+
+/** "Sana (no key)" already has a "No key needed" badge next to it: keep the name itself clean. */
+const cleanName = (name: string) => name.replace(/\s*\((?:no key|keyless)\)\s*$/iu, "");
 
 export function MediaPanel(props: { gateway: StudioGateway }) {
   const gw = props.gateway;
@@ -138,8 +144,20 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const byKind = (k: Kind) => (models() ?? []).filter((m) => m.kind === k);
   const modelById = (id: string) => (models() ?? []).find((m) => m.id === id);
   const selectedModels = (k: Kind) => picked()[k].map(modelById).filter((m): m is MediaModel => Boolean(m));
-  const toggleType = (k: Kind) =>
+  const usable = (k: Kind) => byKind(k).filter((m) => !m.needsKey);
+  /** Providers whose key would unlock a model of this kind, for the empty state. */
+  const keyProviders = (k: Kind) => [...new Set(byKind(k).filter((m) => m.needsKey).map((m) => m.providerLabel))];
+  const toggleType = (k: Kind) => {
+    const turningOn = !types().includes(k);
     setTypes((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
+    // a model that can run right now is picked for you (nothing to pick when only key-only models exist)
+    const first = usable(k)[0];
+    if (turningOn && first && picked()[k].length === 0) {
+      setPicked((prev) => ({ ...prev, [k]: [first.id] }));
+    }
+  };
+  /** Selected types that have no model which can run: Generate waits for a key. */
+  const blockedKinds = () => (models() ? types().filter((k) => usable(k).length === 0) : []);
   const toggleModel = (k: Kind, id: string) =>
     setPicked((prev) => ({
       ...prev,
@@ -173,6 +191,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       return;
     }
     for (const k of ks) {
+      if (usable(k).length === 0) {
+        setFormError(ps("media.generateBlocked", { type: kindLabel(k) }));
+        return;
+      }
       if (picked()[k].length === 0) {
         setFormError(ps("media.pickModel", { type: kindLabel(k) }));
         return;
@@ -250,7 +272,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
             void generate();
           }}
         >
-          <Field label={ps("media.types")}>
+          <Field label={ps("media.types")} hint={ps("media.typesHint")}>
             <div class="studio-types" role="group" aria-label={ps("media.types")}>
               <For each={KINDS}>
                 {(entry) => (
@@ -260,7 +282,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                     aria-pressed={types().includes(entry.kind) ? "true" : "false"}
                     onClick={() => toggleType(entry.kind)}
                   >
-                    <Icon name={entry.icon} />
+                    <Icon name={types().includes(entry.kind) ? "check" : entry.icon} />
                     {kindLabel(entry.kind)}
                   </button>
                 )}
@@ -280,7 +302,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
             </Field>
           </Show>
           <Show when={needsFile()}>
-            <Field label={ps("media.inputFile")}>
+            <Field label={ps("media.inputFile")} hint={ps("media.fileHelp")}>
               <input
                 class="settings-input"
                 type="text"
@@ -303,6 +325,18 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                       <span class="studio-note">{ps("media.modelsFrom", { n: byKind(k).length })}</span>
                     </Show>
                   </div>
+                  <Show when={models() && byKind(k).length > 0 && usable(k).length === 0}>
+                    <div class="studio-nokey" role="note">
+                      <span>
+                        {keyProviders(k).length > 0
+                          ? ps("media.noUsable", { type: kindLabel(k), providers: keyProviders(k).join(", ") })
+                          : ps("media.noUsableGeneric", { type: kindLabel(k) })}
+                      </span>
+                      <button type="button" class="btn btn--sm" onClick={() => gw.app.navigate("accounts")}>
+                        {ps("media.openAccounts")}
+                      </button>
+                    </div>
+                  </Show>
                   <Show
                     when={byKind(k).length > 0}
                     fallback={
@@ -400,9 +434,12 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
 
           <ErrorNote message={formError()} />
           <div>
-            <button type="submit" class="btn primary" disabled={starting() || !gw.connected()}>
+            <button type="submit" class="btn primary" disabled={starting() || !gw.connected() || blockedKinds().length > 0}>
               {starting() ? ps("media.generating") : ps("media.generate")}
             </button>
+            <Show when={blockedKinds().length > 0}>
+              <p class="studio-note">{ps("media.generateBlocked", { type: blockedKinds().map(kindLabel).join(", ") })}</p>
+            </Show>
           </div>
         </form>
 
@@ -453,7 +490,7 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
       />
       <span>
         <span class="studio-model__name">
-          {m().displayName}
+          {cleanName(m().displayName)}
           <Show when={m().free}>
             <Badge kind="free">{ps("media.freeBadge")}</Badge>
           </Show>
@@ -466,9 +503,13 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
           <Show when={m().needsKey}>
             <Badge kind="key">{ps("media.needsKey")}</Badge>
           </Show>
+          <Show when={getLocale() === "tr" && m().turkishReason}>
+            <Badge kind="ok">{ps("media.recommendedTr")}</Badge>
+          </Show>
         </span>
         <span class="studio-model__sub">
           {m().providerLabel}
+          <Show when={getLocale() === "tr" && m().turkishReason}> · {ps("media.reasonTr")}</Show>
           <Show when={m().rateLimit}> · {ps("media.rate.sana")}</Show>
           <Show when={m().needsKey && m().signupUrl}>
             {(url) => (
@@ -487,7 +528,8 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
 }
 
 function modelName(models: MediaModel[], id: string) {
-  return models.find((m) => m.id === id)?.displayName ?? id;
+  const hit = models.find((m) => m.id === id);
+  return hit ? cleanName(hit.displayName) : id;
 }
 
 function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void }) {

@@ -6,6 +6,7 @@ import { createInterval } from "../../../lib/reactive/timers.ts";
 import { ContentPresentation } from "../../../lib/solid/presentation.ts";
 import type { PluginToolIcons } from "../chat-tool-icon-controller.ts";
 import type { ActivityHeadline } from "./chat-activity-headline-selection.ts";
+import { ct } from "../../../polymind/chat/i18n.ts";
 import { ChatToolIcon } from "./chat-tool-card-chrome.tsx";
 
 type ChatActivityHeadlineProps = {
@@ -154,9 +155,21 @@ export function ChatActivityHeadline(props: ChatActivityHeadlineProps) {
         </Show>
       </span>
       <Show when={shown()?.title}>
-        <Show when={shown()?.status === "failed" || shown()?.status === "skipped"}>
+        <Show
+          when={
+            shown()?.status === "failed" ||
+            shown()?.status === "skipped" ||
+            shown()?.polymindOutcome !== undefined
+          }
+        >
           <span class="chat-activity-group__outcome muted">
-            {t(shown()?.status === "failed" ? "chat.toolCards.failed" : "chat.toolCards.skipped")}
+            {shown()?.polymindOutcome === "denied"
+              ? ct("tool.denied")
+              : shown()?.polymindOutcome === "plan-blocked"
+                ? ct("tool.planBlocked")
+                : t(
+                    shown()?.status === "failed" ? "chat.toolCards.failed" : "chat.toolCards.skipped",
+                  )}
           </span>
         </Show>
         <For each={props.outcomes}>

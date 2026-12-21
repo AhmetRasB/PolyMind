@@ -439,6 +439,13 @@ export async function addCronJob(state: CronState): Promise<CronSaveResult> {
       idleOnly: form.idleOnly || editingJob?.idleOnly !== undefined ? form.idleOnly : undefined,
       delivery,
       failureAlert,
+      // POLYMIND: where the run works and what it may do
+      projectDir: form.projectDir.trim(),
+      permissions: {
+        editProject: form.permEditProject,
+        executeSafe: form.permExecuteSafe,
+        network: form.permNetwork,
+      },
     };
     if (schedule) {
       job.schedule = schedule;

@@ -178,6 +178,10 @@ function parseStreamProposal(value: unknown): ExecApprovalRequestPayload["stream
     : undefined;
 }
 
+export function isPolymindEditTool(toolName: unknown): boolean {
+  return toolName === "edit_file" || toolName === "write_file";
+}
+
 function parseApprovalRequested(
   kind: ExecApprovalRequest["kind"],
   payload: unknown,
@@ -207,6 +211,26 @@ function parseApprovalRequested(
   };
   if (kind === "exec") {
     const command = readNonBlankString(request.command);
+    // POLYMIND: a file edit whose preview could not be computed arrives as an exec request ("$ Edit x").
+    // Show it with the same card as a diff-carrying edit (title + tool, no shell prompt, no "run a command").
+    if (command && isPolymindEditTool(request.toolName)) {
+      return {
+        ...base,
+        kind: "plugin",
+        request: {
+          ...source,
+          command,
+          allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
+          scope: parseApprovalScope(request.scope),
+        },
+        pluginTitle: command,
+        pluginDescription: readStringValue(request.toolName) ?? null,
+        pluginDetail: null,
+        pluginHasReviewEvidence: false,
+        pluginSeverity: request.risk === "dangerous" ? "critical" : "warning",
+        pluginId: "polymind",
+      };
+    }
     return command
       ? {
           ...base,

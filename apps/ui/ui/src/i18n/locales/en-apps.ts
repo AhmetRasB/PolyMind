@@ -33,7 +33,7 @@ const enApps = {
       },
       android: {
         title: "Android",
-        desc: "Your Android phone as a full OpenClaw device — chat, camera, and Canvas.",
+        desc: "Your Android phone as a full device — chat, camera, and Canvas.",
       },
       appleWatch: {
         title: "Apple Watch",
@@ -49,7 +49,7 @@ const enApps = {
       },
       windows: {
         title: "Windows",
-        desc: "The Windows companion connects your PC as an OpenClaw device.",
+        desc: "The Windows companion connects your PC as a device.",
       },
       linux: {
         title: "Linux",

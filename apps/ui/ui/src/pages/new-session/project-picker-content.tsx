@@ -33,6 +33,7 @@ import { PickerNavigation, pickerOptionRef } from "./picker-navigation.ts";
 import { createPickerScrollRef, PickerSkeleton } from "./picker.tsx";
 import { PlaceBrowser } from "./place-browser.tsx";
 import { disambiguate } from "./place-labels.ts";
+import { pt } from "../../polymind/coding/i18n.ts";
 import { projectCloneInput } from "./project-chip.ts";
 import type { ProjectChipProps } from "./project-chip.tsx";
 import { ProjectFolderIcon } from "./project-folder-icon.tsx";
@@ -129,6 +130,15 @@ export function ProjectPickerContent(props: ProjectChipProps) {
   const deviceFolderIcon = <Icon name="folder" />;
   const workspaceIcon = <Icon name="folder" />;
   const cloneIcon = <Icon name="book" />;
+  const noProjectIcon = <Icon name="x" />;
+  const clearProject = () => {
+    const place = props.params.place;
+    if (place.browser.projectId || place.browser.remoteProject) {
+      place.clearProjectSelection();
+    } else {
+      applyFolder("");
+    }
+  };
   const view = createMemo(() => {
     const folder = props.params.place.folder.trim();
     const workspace = props.params.place.workspacePath();
@@ -449,6 +459,23 @@ export function ProjectPickerContent(props: ProjectChipProps) {
                           props.params.place.deviceFolder?.path.trim() || undefined,
                         )
                       : props.params.place.browser.enterDevicePath(props.params.place.deviceId),
+                }}
+                submitting={props.params.submitting || props.params.pendingPlacement}
+              />
+            ) : undefined}
+            {/* POLYMIND: a chosen project or folder can be taken back. */}
+            {!view().query &&
+            (props.params.place.browser.projectId ||
+              props.params.place.browser.remoteProject ||
+              view().folder) ? (
+              <SessionMenuItem
+                item={{
+                  value: "no-project",
+                  label: pt("project.noneOption"),
+                  icon: noProjectIcon,
+                  title: pt("project.noneOptionTitle"),
+                  checked: false,
+                  onSelect: clearProject,
                 }}
                 submitting={props.params.submitting || props.params.pendingPlacement}
               />

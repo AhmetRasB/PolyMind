@@ -1,0 +1,213 @@
+/* POLYMIND: shared layout glue for the dashboard / systems / secrets / worktrees / templates pages.
+   Colours, radii and controls come from the shared tokens. */
+.pm-hub {
+  display: grid;
+  gap: var(--space-6);
+  min-width: 0;
+}
+
+.pm-hub-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: var(--space-3);
+}
+
+.pm-hub-grid--wide {
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  align-items: start;
+}
+
+.pm-hub-tile {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg, 12px);
+  background: var(--card);
+}
+
+.pm-hub-tile__label {
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-hub-tile__value {
+  color: var(--text-strong, var(--text));
+  font-size: 26px;
+  font-weight: 650;
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+}
+
+.pm-hub-tile__hint {
+  color: var(--muted);
+  font-size: var(--control-ui-text-xs, 12px);
+  overflow-wrap: anywhere;
+}
+
+.pm-hub-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.pm-hub-item {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4));
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+button.pm-hub-item {
+  cursor: pointer;
+}
+
+button.pm-hub-item:hover {
+  background: var(--surface-hover, color-mix(in srgb, var(--text) 5%, transparent));
+}
+
+.pm-hub-item + .pm-hub-item,
+.pm-hub-item + .pm-hub-sub {
+  border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+}
+
+.pm-hub-item__main {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 2px;
+  min-width: 0;
+}
+
+.pm-hub-item__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pm-hub-item__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.pm-hub-item__side {
+  display: inline-flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-2);
+}
+
+.pm-hub-sub {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--list-row-padding-inline, var(--space-4));
+  background: color-mix(in srgb, var(--text) 2.5%, transparent);
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-hub-mono {
+  font-family: var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
+}
+
+.pm-hub-muted {
+  color: var(--muted);
+  font-size: var(--control-ui-text-sm);
+  margin: 0;
+}
+
+.pm-hub-badge {
+  padding: 1px 7px;
+  font-size: 11px;
+  line-height: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-full);
+  color: var(--muted);
+  background: var(--secondary);
+  white-space: nowrap;
+}
+
+.pm-hub-badge--ok {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  background: var(--ok-subtle);
+}
+
+.pm-hub-badge--warn {
+  color: var(--warn);
+  border-color: color-mix(in srgb, var(--warn) 35%, transparent);
+}
+
+.pm-hub-badge--danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 35%, transparent);
+}
+
+.pm-hub-form {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.pm-hub-field {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--control-ui-text-sm);
+}
+
+.pm-hub-field > span:first-child {
+  color: var(--muted);
+}
+
+.pm-hub-field textarea.settings-input {
+  min-height: 140px;
+  resize: vertical;
+  font-family: inherit;
+}
+
+.pm-hub-field select.settings-input,
+.pm-hub-field input.settings-input {
+  width: 100%;
+}
+
+.pm-hub-two {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: var(--space-3);
+}
+
+@media (max-width: 720px) {
+  .pm-hub-two {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .pm-hub-item {
+    flex-wrap: wrap;
+  }
+
+  .pm-hub-item__side {
+    justify-content: flex-start;
+  }
+}
+
+.pm-tpl-excerpt {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: pre-line;
+}

@@ -4,6 +4,7 @@ import { SettingsEmpty, SettingsRow, SettingsSection, SettingsToggleRow } from "
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { formatUiError } from "../../lib/format-error.ts";
 import { deletePreset, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
+import { sameRouting } from "./logic.ts";
 import { ta } from "./strings.ts";
 
 const split = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -47,6 +48,7 @@ function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs
       />
       <SettingsRow
         title={ta("maxPriceIn")}
+        description={ta("maxRateDesc")}
         control={<input class="settings-input" inputmode="decimal" aria-label={ta("maxPriceIn")} disabled={props.disabled} value={props.value.maxPriceInput ?? ""} onChange={(e) => set({ maxPriceInput: num(e.currentTarget.value) })} />}
       />
       <SettingsRow
@@ -62,6 +64,11 @@ function GlobalRouting() {
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const value = () => draft() ?? prefs();
+  // Save / Cancel only matter while the form differs from what is stored.
+  const dirty = () => {
+    const d = draft();
+    return d !== null && !sameRouting(d, prefs());
+  };
   const save = async () => {
     const d = draft();
     if (!d) {
@@ -82,9 +89,10 @@ function GlobalRouting() {
   return (
     <SettingsSection title={ta("routingTitle")} description={ta("routingDesc")}>
       <Show when={value()}>{(v) => <PrefsEditor value={v()} disabled={busy()} onChange={setDraft} />}</Show>
-      <Show when={draft()}>
+      <Show when={dirty()}>
         <div class="pm-acc-panel">
           <div class="pm-acc-actions">
+            <span class="pm-acc-hint">{ta("routingUnsaved")}</span>
             <button type="button" class="btn primary" disabled={busy()} onClick={() => void save()}>
               {busy() ? ta("saving") : ta("save")}
             </button>

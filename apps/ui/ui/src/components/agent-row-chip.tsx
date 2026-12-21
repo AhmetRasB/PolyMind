@@ -37,7 +37,7 @@ export function AgentRowChip(props: { agentId?: string }) {
         title={view().label}
       >
         <AgentIdentityAvatar
-          agent={{ id: view().id, avatar: view().avatar, textAvatar: view().textAvatar }}
+          agent={{ id: view().id, name: view().name, avatar: view().avatar, textAvatar: view().textAvatar }}
           class="agent-row-chip__avatar"
         />
         <span class="agent-row-chip__name">{view().name}</span>

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
-use pm_claw::{ClawConfig, ClawDeps, ClawEventHub, ClawExtras, ClawPermissionGate, ClawServer};
+use pm_claw::{ClawConfig, ClawDeps, ClawEventHub, ClawExtras, ClawPermissionGate, ClawServer, FolderPicker};
 use pm_engine::{Engine, EngineConfig, EngineDeps};
 use pm_router::{MemorySecrets, Router};
 use pm_store::SqliteStore;
@@ -84,6 +84,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(None).await
+}
+
+async fn harness_with(folder_picker: Option<Arc<dyn FolderPicker>>) -> Harness {
     let store = SqliteStore::open_in_memory().unwrap();
     let hub = ClawEventHub::new();
     let gate = Arc::new(ClawPermissionGate::new());
@@ -108,7 +112,7 @@ async fn harness() -> Harness {
         cfg,
     );
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let extras = ClawExtras { checkpointer: Some(cps.clone() as Arc<dyn Checkpointer>), ..Default::default() };
+    let extras = ClawExtras { checkpointer: Some(cps.clone() as Arc<dyn Checkpointer>), folder_picker, ..Default::default() };
     let deps = ClawDeps { engine: engine.clone(), router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = ClawServer::new(deps, ClawConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
@@ -227,6 +231,28 @@ async fn methods_are_advertised() {
     ] {
         assert!(methods.contains(&m), "{m} not advertised");
     }
+    h.server.stop().await;
+}
+
+struct FakePicker(std::sync::Mutex<Vec<Result<Option<std::path::PathBuf>, String>>>);
+
+#[async_trait::async_trait]
+impl FolderPicker for FakePicker {
+    async fn pick_folder(&self) -> Result<Option<std::path::PathBuf>, String> {
+        self.0.lock().unwrap().remove(0)
+    }
+}
+
+#[tokio::test]
+async fn pick_folder_uses_the_host_dialog() {
+    let picker = Arc::new(FakePicker(std::sync::Mutex::new(vec![Ok(Some("/tmp/proj".into())), Ok(None), Err("boom".into())])));
+    let h = harness_with(Some(picker)).await;
+    let mut c = Client::open(&h).await;
+    assert_eq!(c.request("polymind.projects.pickFolder", json!({})).await, json!({ "path": "/tmp/proj" }));
+    assert_eq!(c.request("polymind.projects.pickFolder", json!({})).await, json!({ "cancelled": true }));
+    // A dialog failure is an error, not a silent "unsupported".
+    let err = c.error_of("polymind.projects.pickFolder", json!({})).await;
+    assert!(err.contains("boom"), "{err}");
     h.server.stop().await;
 }
 

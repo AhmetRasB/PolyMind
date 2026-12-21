@@ -48,9 +48,20 @@ pub fn handles(method: &str) -> bool {
     METHODS.contains(&method)
 }
 
+async fn projects_pick_folder(ctx: &Arc<ClawCtx>) -> RpcResult {
+    let Some(picker) = ctx.deps.extras.folder_picker.clone() else {
+        return Ok(json!({ "unsupported": true }));
+    };
+    match picker.pick_folder().await {
+        Ok(Some(path)) => Ok(json!({ "path": path.to_string_lossy() })),
+        Ok(None) => Ok(json!({ "cancelled": true })),
+        Err(e) => Err(RpcError::unavailable(format!("folder dialog failed: {e}"))),
+    }
+}
+
 pub async fn dispatch(ctx: &Arc<ClawCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     Some(match method {
-        "polymind.projects.pickFolder" => Ok(json!({ "unsupported": true })),
+        "polymind.projects.pickFolder" => projects_pick_folder(ctx).await,
         "polymind.projects.recent" => projects_recent(ctx).await,
         "polymind.mode.get" => mode_get(ctx, p).await,
         "polymind.mode.set" => mode_set(ctx, p).await,

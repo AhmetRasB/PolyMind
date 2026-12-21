@@ -61,6 +61,15 @@ pub struct ClawExtras {
     pub artifacts_dir: Option<PathBuf>,
     /// Shadow-git checkpoints (`polymind.checkpoints.*`).
     pub checkpointer: Option<Arc<dyn Checkpointer>>,
+    /// Native folder dialog supplied by the desktop shell (`polymind.projects.pickFolder`). // POLYMIND: coding
+    pub folder_picker: Option<Arc<dyn FolderPicker>>,
+}
+
+/// Native "choose a folder" dialog, implemented by the host (the Tauri shell).
+#[async_trait::async_trait]
+pub trait FolderPicker: Send + Sync {
+    /// `Ok(Some(path))` = chosen, `Ok(None)` = the user cancelled.
+    async fn pick_folder(&self) -> Result<Option<PathBuf>, String>;
 }
 
 #[derive(Debug, Clone)]

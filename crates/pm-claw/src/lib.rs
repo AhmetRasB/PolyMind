@@ -15,7 +15,7 @@ mod server;
 mod translate;
 mod wire;
 
-pub use ctx::{ClawConfig, ClawCtx, ClawDeps, ClawExtras};
+pub use ctx::{ClawConfig, ClawCtx, ClawDeps, ClawExtras, FolderPicker}; // POLYMIND: coding (FolderPicker)
 pub use gate::ClawPermissionGate;
 pub use hub::{ClawEventHub, OutFrame};
 pub use methods::{advertised_methods, EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};

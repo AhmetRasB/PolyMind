@@ -256,6 +256,8 @@ pub(crate) fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
     for c in PathBuf::from(decoded.replace('\\', "/")).components() {
         match c {
+            // A ':' marks a Windows drive letter or alternate data stream; reject it on every platform.
+            Component::Normal(p) if p.to_string_lossy().contains(':') => return None,
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
             _ => return None,

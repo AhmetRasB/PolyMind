@@ -567,7 +567,9 @@ pub struct CliBridgeProvider {
 }
 
 fn kind_of(command: &str) -> String {
-    let stem = Path::new(command).file_stem().and_then(|s| s.to_str()).unwrap_or(command);
+    // Split on both separators so Windows-style paths resolve the same on every platform.
+    let file = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let stem = Path::new(file).file_stem().and_then(|s| s.to_str()).unwrap_or(file);
     stem.to_ascii_lowercase()
 }
 

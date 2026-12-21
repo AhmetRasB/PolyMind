@@ -4862,6 +4862,7 @@ dependencies = [
  "pm-mcp",
  "pm-media",
  "pm-providers",
+ "pm-remote-proto",
  "pm-router",
  "pm-store",
  "pm-tools",

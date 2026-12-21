@@ -16,6 +16,7 @@ use serde_json::{json, Value};
 use crate::convert::*;
 use crate::gate::UiPermissionGate;
 use crate::hub::{UiEventHub, OutFrame};
+use crate::remote::{Confirmation, NullRemote, RemoteControl};
 use crate::translate::{ApprovalInfo, RunState, SeqCache, SessionStatus};
 use crate::wire::{now, RpcError};
 
@@ -181,6 +182,14 @@ pub struct UiCtx {
     /// Resolved approvals, newest first (the `approval.history` answer), and the "Always allow" grants they minted.
     pub(crate) approval_log: Mutex<VecDeque<Value>>,
     pub(crate) approval_grants: Mutex<Vec<Value>>,
+    /// Remote access service (`NullRemote` until `UiServer::attach_remote`).
+    pub(crate) remote: RwLock<Arc<dyn RemoteControl>>,
+    /// Dangerous approvals a phone wants to allow, waiting for the user at the computer (approval id -> confirmation).
+    pub(crate) confirmations: Mutex<HashMap<String, Confirmation>>,
+    /// How long a desktop confirmation waits before it is denied (default 2 minutes).
+    pub(crate) confirm_timeout_ms: std::sync::atomic::AtomicU64,
+    /// Open sessions of paired phones (separate from `conns`, which counts local windows).
+    pub(crate) remote_conns: std::sync::atomic::AtomicUsize,
 }
 
 pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -214,6 +223,10 @@ impl UiCtx {
             conns: std::sync::atomic::AtomicUsize::new(0),
             approval_log: Mutex::new(VecDeque::new()),
             approval_grants: Mutex::new(Vec::new()),
+            remote: RwLock::new(Arc::new(NullRemote)),
+            confirmations: Mutex::new(HashMap::new()),
+            confirm_timeout_ms: std::sync::atomic::AtomicU64::new(crate::remote::CONFIRM_TIMEOUT_MS),
+            remote_conns: std::sync::atomic::AtomicUsize::new(0),
         })
     }
 
@@ -248,6 +261,11 @@ impl UiCtx {
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         *lk(&self.addr)
+    }
+
+    /// The attached remote-access service (a `NullRemote` that answers "not available" until one is attached).
+    pub fn remote(&self) -> Arc<dyn RemoteControl> {
+        self.remote.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     // ------------------------------------------------------------ emission

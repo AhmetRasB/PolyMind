@@ -20,6 +20,7 @@ pm-artifacts = { path = "../pm-artifacts" }
 pm-calendar = { path = "../pm-calendar" } # POLYMIND: calendar
 pm-local = { path = "../pm-local" } # POLYMIND: local
 pm-compact = { path = "../pm-compact" } # POLYMIND: access (token saver modes in Labs)
+pm-remote-proto = { path = "../pm-remote-proto" } # remote access (Scope, DeviceGrant)
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

@@ -2,10 +2,13 @@
 
 use std::sync::Arc;
 
+use pm_types::PermissionDecision;
 use serde_json::{json, Value};
 
 use crate::ctx::{lk, UiCtx};
 use crate::gate::decision_from_wire;
+use crate::policy::Principal;
+use crate::remote::{codes, AuditRecord, ConfirmEnd, Confirmation};
 use crate::translate::ApprovalKind;
 use crate::wire::*;
 
@@ -26,10 +29,56 @@ fn stale(id: &str) -> RpcError {
     RpcError::invalid(format!("unknown or expired approval id: {id}")).with_details(json!({ "reason": "APPROVAL_NOT_FOUND", "code": "APPROVAL_NOT_FOUND" }))
 }
 
+/// Who answered an approval (`resolver` of the history row).
+enum Resolver<'a> {
+    /// A window of this computer (the loopback principal).
+    Local,
+    /// A phone that may decide this approval by itself.
+    Remote { device_id: &'a str, device_name: &'a str },
+    /// A phone's decision that the user confirmed at the computer.
+    RemoteConfirmed { device_id: &'a str, device_name: &'a str },
+}
+
+impl Resolver<'_> {
+    fn to_value(&self) -> Value {
+        match self {
+            Resolver::Local => json!({ "kind": "device" }),
+            Resolver::Remote { device_id, device_name } => json!({ "kind": "remote", "deviceId": device_id, "deviceName": device_name }),
+            Resolver::RemoteConfirmed { device_id, device_name } => json!({ "kind": "remote", "deviceId": device_id, "deviceName": device_name, "confirmedAtComputer": true }),
+        }
+    }
+}
+
 pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    resolve_as(ctx, &Principal::Local, p).await
+}
+
+/// `approval.resolve` for any caller. A device needs scope `approve` (checked by the policy before this runs); a
+/// dangerous allow from a device without `approveDangerous` waits for the user at the computer instead of reaching the engine.
+pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     let wire = p_str(p, "decision").ok_or_else(|| RpcError::invalid("decision required"))?;
-    let decision = decision_from_wire(wire, p_str(p, "note")).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
+    decision_from_wire(wire, p_str(p, "note")).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
+    let note = p_str(p, "note");
+    let Principal::Device { id: device_id, name: device_name, approve_dangerous, .. } = principal else {
+        // the user answers at the computer: a phone confirmation waiting for this approval is moot
+        close_confirmation(ctx, id, ConfirmEnd::Closed);
+        return apply(ctx, id, wire, note, Resolver::Local).await;
+    };
+    let dangerous = lk(&ctx.approvals).get(id).is_some_and(|i| i.dangerous);
+    if wire == "deny" || !dangerous || *approve_dangerous {
+        let out = apply(ctx, id, wire, note, Resolver::Remote { device_id, device_name }).await;
+        if out.is_ok() {
+            audit(ctx, Some((device_id, device_name)), "approval_resolved_remote", None, Some(id));
+        }
+        return out;
+    }
+    request_confirmation(ctx, device_id, device_name, id, wire, note)
+}
+
+/// Answer the engine's gate and write the history row (the former body of `resolve`).
+async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resolver: Resolver<'_>) -> RpcResult {
+    let decision = decision_from_wire(wire, note).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
     let info = lk(&ctx.approvals).get(id).cloned();
     if ctx.deps.gate.is_pending(id) {
         ctx.deps.gate.respond(id, decision);
@@ -70,7 +119,7 @@ pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if !info.session_key.is_empty() {
             item["source"] = src;
         }
-        item["resolver"] = json!({ "kind": "device" });
+        item["resolver"] = resolver.to_value();
         let mut log = lk(&ctx.approval_log);
         log.push_front(item);
         log.truncate(HISTORY_MAX);
@@ -85,6 +134,126 @@ pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     Ok(json!({ "applied": true, "approval": approval }))
+}
+
+// ------------------------------------------------------------------ desktop confirmation of phone decisions
+
+fn audit(ctx: &UiCtx, device: Option<(&str, &str)>, event: &'static str, method: Option<&str>, approval_id: Option<&str>) {
+    ctx.remote().record_audit(AuditRecord {
+        device_id: device.map(|d| d.0.to_string()),
+        device_name: device.map(|d| d.1.to_string()),
+        event,
+        method: method.map(str::to_string),
+        approval_id: approval_id.map(str::to_string),
+    });
+}
+
+fn emit_confirmation(ctx: &UiCtx, approval_id: &str, state: &str, confirmation: Option<Value>) {
+    let mut p = json!({ "approvalId": approval_id, "state": state, "ts": now() });
+    if let Some(c) = confirmation {
+        p["confirmation"] = c;
+    }
+    ctx.emit_event("polymind.remote.confirmation", p);
+}
+
+fn needs_confirm(approval_id: &str, expires_ms: i64) -> RpcError {
+    RpcError::new(codes::NEEDS_DESKTOP_CONFIRM, "waiting for confirmation on your computer")
+        .with_details(json!({ "code": codes::NEEDS_DESKTOP_CONFIRM, "reason": codes::NEEDS_DESKTOP_CONFIRM, "approvalId": approval_id, "expiresAtMs": expires_ms }))
+}
+
+/// A phone wants to allow a dangerous approval it may not decide alone: park it, tell the desktop, answer the phone.
+fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id: &str, wire: &str, note: Option<&str>) -> RpcResult {
+    let info = lk(&ctx.approvals).get(id).cloned().ok_or_else(|| stale(id))?;
+    if let Some(existing) = lk(&ctx.confirmations).get(id) {
+        // a retry (or another phone) does not create a second dialog
+        return Err(needs_confirm(id, existing.expires_ms));
+    }
+    let req = &info.payload["request"];
+    let (summary, detail) = match info.kind {
+        ApprovalKind::Exec => (req["command"].as_str().unwrap_or(""), req["detail"].as_str()),
+        ApprovalKind::Plugin => (req["title"].as_str().unwrap_or(""), req["detail"].as_str()),
+    };
+    let timeout = ctx.confirm_timeout_ms.load(std::sync::atomic::Ordering::SeqCst) as i64;
+    let t = now();
+    let c = Confirmation {
+        approval_id: id.to_string(),
+        kind: info.kind.prefix(),
+        device_id: device_id.to_string(),
+        device_name: device_name.to_string(),
+        decision: wire.to_string(),
+        note: note.map(str::to_string),
+        summary: clip(summary, 500),
+        detail: detail.map(|d| d.chars().take(2000).collect()),
+        cwd: req["cwd"].as_str().map(str::to_string),
+        tool: req["toolName"].as_str().unwrap_or("").to_string(),
+        agent_id: req["agentId"].as_str().unwrap_or("").to_string(),
+        session_key: info.session_key.clone(),
+        requested_ms: t,
+        expires_ms: t + timeout,
+    };
+    let expires = c.expires_ms;
+    let value = c.to_value();
+    {
+        let mut m = lk(&ctx.confirmations);
+        if let Some(existing) = m.get(id) {
+            return Err(needs_confirm(id, existing.expires_ms));
+        }
+        m.insert(id.to_string(), c);
+    }
+    audit(ctx, Some((device_id, device_name)), "approval_needs_confirm", None, Some(id));
+    emit_confirmation(ctx, id, "pending", Some(value));
+    let weak = Arc::downgrade(ctx);
+    let approval_id = id.to_string();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(timeout.max(0) as u64)).await;
+        let Some(ctx) = weak.upgrade() else { return };
+        let Some(c) = lk(&ctx.confirmations).remove(&approval_id) else { return };
+        // no answer at the computer: deny
+        ctx.deps.gate.respond(&approval_id, PermissionDecision::Deny { reason: Some("no confirmation at the computer".into()) });
+        audit(&ctx, Some((&c.device_id, &c.device_name)), "approval_confirm_expired", None, Some(&approval_id));
+        emit_confirmation(&ctx, &approval_id, ConfirmEnd::Expired.as_str(), None);
+    });
+    Err(needs_confirm(id, expires))
+}
+
+/// Drop the confirmation of `id` (if any) and tell the desktop UI. No audit row: the caller says why.
+pub(crate) fn close_confirmation(ctx: &UiCtx, id: &str, end: ConfirmEnd) -> Option<Confirmation> {
+    let c = lk(&ctx.confirmations).remove(id)?;
+    emit_confirmation(ctx, id, end.as_str(), None);
+    Some(c)
+}
+
+pub(crate) fn pending_confirmation_count(ctx: &UiCtx) -> usize {
+    lk(&ctx.confirmations).len()
+}
+
+pub(crate) fn pending_confirmations(ctx: &UiCtx) -> Vec<Value> {
+    let mut v: Vec<Confirmation> = lk(&ctx.confirmations).values().cloned().collect();
+    v.sort_by_key(|c| c.requested_ms);
+    v.iter().map(Confirmation::to_value).collect()
+}
+
+/// `polymind.remote.confirmApproval` (local principal only): the user at the computer answers a phone's dangerous allow.
+pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcResult {
+    let Some(c) = lk(&ctx.confirmations).remove(id) else {
+        return Err(RpcError::invalid("no phone confirmation is waiting for this approval").with_detail_code("REMOTE_CONFIRMATION_NOT_FOUND"));
+    };
+    let who = Some((c.device_id.as_str(), c.device_name.as_str()));
+    if !confirm {
+        let r = apply(ctx, id, "deny", Some("declined on the computer"), Resolver::Local).await;
+        audit(ctx, who, "approval_declined", None, Some(id));
+        emit_confirmation(ctx, id, ConfirmEnd::Declined.as_str(), None);
+        return r.map(|_| json!({ "declined": true }));
+    }
+    let r = apply(ctx, id, &c.decision, c.note.as_deref(), Resolver::RemoteConfirmed { device_id: &c.device_id, device_name: &c.device_name }).await;
+    if r.is_ok() {
+        audit(ctx, who, "approval_confirmed", None, Some(id));
+        emit_confirmation(ctx, id, ConfirmEnd::Confirmed.as_str(), None);
+    } else {
+        // the approval is gone (answered or expired meanwhile)
+        emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
+    }
+    r
 }
 
 pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {

@@ -33,7 +33,22 @@ pub(super) async fn get(ctx: &Arc<UiCtx>) -> RpcResult {
         },
         "origins": { "builtin": builtin, "extra": ctx.cfg.allowed_origins },
         "api": api_value(ctx).await,
+        "remote": remote_summary(ctx).await,
     }))
+}
+
+/// Short remote-access summary beside `ui`, `origins` and `api` (details: `polymind.remote.status`).
+async fn remote_summary(ctx: &UiCtx) -> Value {
+    let st = ctx.remote().status().await;
+    json!({
+        "available": st.available,
+        "signedIn": st.signed_in,
+        "enabled": st.enabled,
+        "link": st.link,
+        "phonesTotal": st.phones_total,
+        "phonesOnline": st.phones_online,
+        "pendingConfirmations": crate::methods::pending_confirmation_count(ctx),
+    })
 }
 
 /// The UI already holds the token (it connected with it); this lets the user copy it on purpose. Asking for it is

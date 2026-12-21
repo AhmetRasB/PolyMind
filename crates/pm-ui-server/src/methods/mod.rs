@@ -5,6 +5,8 @@ use std::sync::Arc;
 use serde_json::{json, Value};
 
 use crate::ctx::UiCtx;
+use crate::policy::{self, Principal};
+use crate::remote::AuditRecord;
 use crate::wire::{now, RpcError, RpcResult};
 
 mod agents;
@@ -42,6 +44,7 @@ pub(crate) use polymind_studio::KV_LIBRARY_SESSION; // POLYMIND: studio
 
 #[allow(unused_imports)]
 pub(crate) use config::{config_schema, ConfigDoc};
+pub(crate) use approvals::{close_confirmation, pending_confirmation_count};
 
 /// Core OpenClaw methods this server implements. See [`advertised_methods`] for the full list.
 pub const METHODS: &[&str] = &[
@@ -140,6 +143,7 @@ pub fn advertised_methods() -> Vec<&'static str> {
         feat_calendar::METHODS,
         feat_ide::METHODS,
         approvals::METHODS,
+        feat_access::remote::METHODS, // remote access (local principal only, see policy.rs)
         empties::METHODS,
     ] {
         v.extend_from_slice(extra);
@@ -150,11 +154,17 @@ pub fn advertised_methods() -> Vec<&'static str> {
 /// The advertised methods for this server: the update methods only exist where the host app can update itself
 /// (the desktop shell); in a plain browser the Updates card must not appear.
 pub(crate) fn advertised_methods_for(ctx: &UiCtx) -> Vec<&'static str> {
+    advertised_methods_for_principal(ctx, &Principal::Local)
+}
+
+/// Same, limited to what `principal` may call (a phone sees only what its scope allows).
+pub(crate) fn advertised_methods_for_principal(ctx: &UiCtx, principal: &Principal) -> Vec<&'static str> {
     let mut v = advertised_methods();
     if ctx.deps.extras.updater.is_none() {
         v.retain(|m| !m.starts_with("polymind.update."));
     }
-    v
+    // a phone only sees what its scope may call
+    policy::advertised_for(principal, v)
 }
 
 /// Events the server may emit (advertised in `hello-ok.features.events`).
@@ -184,6 +194,8 @@ pub const EVENTS: &[&str] = &[
     "polymind.mcp.status", // POLYMIND: studio
     "skills.changed", // POLYMIND: skills
     "polymind.knowledge.ingest", // POLYMIND: studio
+    "polymind.remote.changed", // remote access (local principal only)
+    "polymind.remote.confirmation",
 ];
 
 /// Successful reply plus an optional hold key to release once the `res` frame was written.
@@ -202,7 +214,27 @@ pub(crate) fn health_snapshot(ctx: &UiCtx) -> Value {
     json!({ "ok": true, "ts": now(), "defaultAgentId": ctx.default_agent_id() })
 }
 
+/// Dispatch for the loopback principal (unrestricted).
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply, RpcError> {
+    dispatch_inner(ctx, method, p).await
+}
+
+/// Dispatch for any principal. A device is checked against the method policy first (an unclassified method is denied),
+/// every denial is written to the audit log, and `approval.resolve` takes the dangerous-approval path.
+pub async fn dispatch_as(ctx: &Arc<UiCtx>, principal: &Principal, method: &str, p: Value) -> Result<Reply, RpcError> {
+    if let Principal::Device { id, name, .. } = principal {
+        if let Err(e) = policy::authorize(principal, method, &p) {
+            ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event: "method_denied", method: Some(method.to_string()), approval_id: None });
+            return Err(e);
+        }
+        if method == "approval.resolve" {
+            return approvals::resolve_as(ctx, principal, &p).await.map(Reply::from);
+        }
+    }
+    dispatch_inner(ctx, method, p).await
+}
+
+async fn dispatch_inner(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply, RpcError> {
     if method.starts_with("polymind.") || polymind_coding::handles(method) || polymind_skills::handles(method) { // POLYMIND: coding also serves fs.listDir, sessions.fork, users.mentionable
         let hit = match polymind_accounts::dispatch(ctx, method, &p).await {
             Some(r) => Some(r),
@@ -246,6 +278,9 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         return r.map(Reply::from);
     }
     if let Some(r) = feat_meetings::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_access::remote::dispatch(ctx, method, &p).await {
         return r.map(Reply::from);
     }
     if let Some(r) = feat_access::dispatch(ctx, method, &p).await {

@@ -134,6 +134,9 @@ async fn main() -> anyhow::Result<()> {
         deps,
         UiConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },
     );
+    if demo {
+        server.attach_remote(Arc::new(pm_ui_server::FakeRemote::new())); // remote access: scripted account, two phones, a pairing flow
+    }
     server.start().await?;
     println!("Polymind UI dev server: {}", server.url_with_token());
     tokio::signal::ctrl_c().await?;

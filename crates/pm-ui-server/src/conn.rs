@@ -1,15 +1,21 @@
-//! One WebSocket connection: challenge -> connect -> hello-ok -> request/event loop.
+//! One connection: challenge -> connect -> hello-ok -> request/event loop.
+//!
+//! The transport is a [`FrameIo`] (the loopback WebSocket, or a channel pair for a phone session that arrives through the
+//! relay tunnel) and the caller is a [`Principal`]. `Principal::Local` behaves exactly as before.
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use axum::extract::ws::{CloseFrame, Message, WebSocket};
+use axum::extract::ws::WebSocket;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc};
 
 use crate::ctx::UiCtx;
+use crate::frameio::{FrameIo, Inbound, WsIo};
 use crate::methods;
+use crate::policy::{self, Principal, TokenBucket};
+use crate::remote::{codes, AuditRecord};
 use crate::wire::*;
 
 const PROTOCOL: u64 = 4;
@@ -21,6 +27,8 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 pub(crate) const MAX_CONNECTIONS: usize = 16;
 /// Failed `approval.resolve` calls tolerated per connection before it is closed.
 const MAX_APPROVAL_FAILURES: u32 = 10;
+/// Simultaneous phone sessions (`MAX_PHONE_SESSIONS_PER_DESKTOP`); they do not count against [`MAX_CONNECTIONS`].
+pub(crate) const MAX_REMOTE_SESSIONS: usize = 8;
 const SCOPES: [&str; 6] = ["operator.admin", "operator.read", "operator.write", "operator.approvals", "operator.pairing", "operator.talk.secrets"];
 
 /// Constant-time byte comparison.
@@ -47,11 +55,11 @@ fn check_auth(ctx: &UiCtx, params: &Value) -> Result<(), RpcError> {
     }
 }
 
-fn hello_ok(ctx: &UiCtx, conn_id: &str) -> Value {
+fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
     let default_agent = ctx.default_agent_id();
     let addr = ctx.local_addr();
     let state_dir = ctx.cfg.data_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
-    json!({
+    let mut v = json!({
         "type": "hello-ok",
         "protocol": PROTOCOL,
         "server": {
@@ -60,7 +68,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str) -> Value {
             "connId": conn_id,
             "controlUiBuildSource": "configured",
         },
-        "features": { "methods": methods::advertised_methods_for(ctx), "events": methods::EVENTS, "capabilities": [] },
+        "features": { "methods": methods::advertised_methods_for_principal(ctx, principal), "events": methods::EVENTS, "capabilities": [] },
         "snapshot": {
             "presence": [],
             "health": methods::health_snapshot(ctx),
@@ -85,15 +93,24 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str) -> Value {
             "tickIntervalMs": ctx.cfg.tick_interval_ms,
             "attachments": { "maxCount": 8, "maxBytes": 20_971_520 },
         },
-    })
+    });
+    if let Principal::Device { scope, .. } = principal {
+        // a phone learns nothing about local paths, is told its real scopes and only the events it receives
+        v["snapshot"]["bindHost"] = json!("");
+        v["snapshot"]["configPath"] = json!("");
+        v["snapshot"]["stateDir"] = json!("");
+        v["auth"] = json!({ "method": "device", "role": "operator", "scopes": policy::gateway_scopes(*scope), "roleAllowsAdmin": false, "recoveryScope": "polymind-remote" });
+        v["features"]["events"] = json!(policy::DEVICE_EVENTS);
+    }
+    v
 }
 
-async fn close(socket: &mut WebSocket, code: u16, reason: &str) {
-    let _ = socket.send(Message::Close(Some(CloseFrame { code, reason: reason.to_string().into() }))).await;
+async fn close(io: &mut dyn FrameIo, code: u16, reason: &str) {
+    io.close(code, reason).await;
 }
 
-async fn send_text(socket: &mut WebSocket, s: String) -> bool {
-    socket.send(Message::Text(s.into())).await.is_ok()
+async fn send_text(io: &mut dyn FrameIo, s: String) -> bool {
+    io.send_text(s).await
 }
 
 fn parse_req(text: &str) -> Option<(String, String, Value)> {
@@ -106,10 +123,29 @@ fn parse_req(text: &str) -> Option<(String, String, Value)> {
     Some((id, method, v.get("params").cloned().unwrap_or(Value::Null)))
 }
 
-struct ConnGuard(Arc<UiCtx>);
+struct ConnGuard(Arc<UiCtx>, bool);
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.conns.fetch_sub(1, Ordering::SeqCst);
+        let counter = if self.1 { &self.0.remote_conns } else { &self.0.conns };
+        counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// The grant the remote-access service holds for this device right now (a scope change applies at once); the one the
+/// session started with when it has no opinion.
+fn effective_principal(ctx: &UiCtx, principal: &Principal) -> Principal {
+    match principal {
+        Principal::Device { id, name, .. } => match ctx.remote().live_grant(id) {
+            Some(g) => Principal::device(id.clone(), name.clone(), g),
+            None => principal.clone(),
+        },
+        Principal::Local => Principal::Local,
+    }
+}
+
+fn audit(ctx: &UiCtx, principal: &Principal, event: &'static str) {
+    if let Principal::Device { id, name, .. } = principal {
+        ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event, method: None, approval_id: None });
     }
 }
 
@@ -119,97 +155,137 @@ struct Done {
     bad_approval: bool,
 }
 
-/// Run one connection to completion. Returns immediately (closing the socket) when the connection cap is reached.
-pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
-    if ctx.conns.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
-        ctx.conns.fetch_sub(1, Ordering::SeqCst);
-        close(&mut socket, 1013, "too many connections").await;
+/// Run one loopback WebSocket connection to completion.
+pub(crate) async fn serve(ctx: Arc<UiCtx>, socket: WebSocket) {
+    serve_io(ctx, Box::new(WsIo(socket)), Principal::Local).await;
+}
+
+/// Run one connection over any [`FrameIo`] for `principal`. Returns immediately (closing the transport) when the
+/// connection cap is reached.
+pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principal: Principal) {
+    let io: &mut dyn FrameIo = &mut *io;
+    let is_device = principal.is_device();
+    let (counter, cap) = if is_device { (&ctx.remote_conns, MAX_REMOTE_SESSIONS) } else { (&ctx.conns, MAX_CONNECTIONS) };
+    if counter.fetch_add(1, Ordering::SeqCst) >= cap {
+        counter.fetch_sub(1, Ordering::SeqCst);
+        close(io, 1013, "too many connections").await;
         return;
     }
-    let _guard = ConnGuard(ctx.clone());
+    let _guard = ConnGuard(ctx.clone(), is_device);
     let conn_id = uuid::Uuid::new_v4().to_string();
     // Subscribe before hello so no event is missed between hello-ok and the first loop iteration.
     let mut events = ctx.deps.hub.subscribe();
 
     let challenge = json!({ "nonce": uuid::Uuid::new_v4().to_string(), "ts": now(), "capabilities": [] });
-    if !send_text(&mut socket, event_frame("connect.challenge", &challenge)).await {
+    if !send_text(io, event_frame("connect.challenge", &challenge)).await {
         return;
     }
 
     // ---- handshake
     let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
         loop {
-            match socket.recv().await {
-                Some(Ok(Message::Text(t))) => return Some(t.to_string()),
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                _ => return None,
+            match io.recv().await {
+                Inbound::Text(t) => return Some(t),
+                Inbound::Ping(_) | Inbound::Pong => continue,
+                Inbound::Other | Inbound::Closed => return None,
             }
         }
     })
     .await;
     let Ok(Some(text)) = first else {
-        close(&mut socket, 1008, "handshake timeout").await;
+        close(io, 1008, "handshake timeout").await;
         return;
     };
     let Some((id, method, params)) = parse_req(&text) else {
-        close(&mut socket, 1008, "invalid handshake").await;
+        close(io, 1008, "invalid handshake").await;
         return;
     };
     if method != "connect" {
-        let _ = send_text(&mut socket, res_err(&id, &RpcError::invalid("invalid handshake: first request must be connect"))).await;
-        close(&mut socket, 1008, "invalid handshake").await;
+        let _ = send_text(io, res_err(&id, &RpcError::invalid("invalid handshake: first request must be connect"))).await;
+        close(io, 1008, "invalid handshake").await;
         return;
     }
-    if let Err(e) = check_auth(&ctx, &params) {
+    // A device authenticated in the Noise handshake; its `auth.token` is ignored.
+    if is_device {
+        // (nothing to check)
+    } else if let Err(e) = check_auth(&ctx, &params) {
         // Slow down guessing; the token has 256 bits, this only keeps a local process from hammering the socket.
         tokio::time::sleep(Duration::from_millis(250)).await;
-        let _ = send_text(&mut socket, res_err(&id, &e)).await;
-        close(&mut socket, 1008, "unauthorized").await;
+        let _ = send_text(io, res_err(&id, &e)).await;
+        close(io, 1008, "unauthorized").await;
         return;
     }
     let min = params.get("minProtocol").and_then(Value::as_u64).unwrap_or(PROTOCOL);
     let max = params.get("maxProtocol").and_then(Value::as_u64).unwrap_or(PROTOCOL);
     if min > PROTOCOL || max < PROTOCOL {
-        let _ = send_text(&mut socket, res_err(&id, &RpcError::invalid(format!("protocol mismatch: server speaks {PROTOCOL}")))).await;
-        close(&mut socket, 1002, "protocol mismatch").await;
+        let _ = send_text(io, res_err(&id, &RpcError::invalid(format!("protocol mismatch: server speaks {PROTOCOL}")))).await;
+        close(io, 1002, "protocol mismatch").await;
         return;
     }
     ctx.load_agents().await;
     // POLYMIND: devices (list of connected UI clients; the Devices page can ask one to leave)
-    let client = crate::clients::register(&ctx.boot_id, crate::clients::info_from_connect(&conn_id, &params, None, now()));
-    if !send_text(&mut socket, res_ok(&id, hello_ok(&ctx, &conn_id))).await {
+    let mut info = crate::clients::info_from_connect(&conn_id, &params, None, now());
+    if let Principal::Device { id: device_id, name, .. } = &principal {
+        info.label = format!("{name} (via relay)");
+        info.mode = "remote".into();
+        info.device_id = device_id.clone();
+    }
+    let client = crate::clients::register(&ctx.boot_id, info);
+    if !send_text(io, res_ok(&id, hello_ok(&ctx, &conn_id, &principal))).await {
         return;
     }
     crate::clients::broadcast_presence(&ctx); // POLYMIND: devices
+    audit(&ctx, &principal, "connected");
 
     // ---- main loop
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
     let mut tick = tokio::time::interval(Duration::from_millis(ctx.cfg.tick_interval_ms.max(50)));
     tick.tick().await;
     let mut approval_failures = 0u32;
+    let mut bucket = is_device.then(|| TokenBucket::new(policy::RATE_PER_SEC, policy::RATE_BURST, Instant::now()));
+    let mut last_rate_audit: Option<Instant> = None;
     let idle = tokio::time::sleep(IDLE_TIMEOUT);
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            incoming = socket.recv() => {
+            incoming = io.recv() => {
                 idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                 match incoming {
-                    Some(Ok(Message::Text(t))) => {
+                    Inbound::Text(t) => {
+                        if is_device && t.len() > policy::REMOTE_MAX_MESSAGE {
+                            close(io, 1009, "message too big").await;
+                            break;
+                        }
                         let Some((id, method, params)) = parse_req(&t) else {
                             continue;
                         };
+                        if let Some(b) = bucket.as_mut() {
+                            if let Err(wait) = b.take(Instant::now()) {
+                                let mut e = RpcError::new(codes::RATE_LIMITED, "too many requests, slow down").with_detail_code(codes::RATE_LIMITED);
+                                e.retryable = Some(true);
+                                e.retry_after_ms = Some(wait.as_millis() as u64 + 1);
+                                if last_rate_audit.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                                    last_rate_audit = Some(Instant::now());
+                                    audit(&ctx, &principal, "rate_limited");
+                                }
+                                let _ = done_tx.send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
+                                continue;
+                            }
+                        }
                         let ctx2 = ctx.clone();
                         let tx = done_tx.clone();
+                        let who = effective_principal(&ctx, &principal);
                         tokio::spawn(async move {
                             let is_approval = method == "approval.resolve";
-                            let d = match methods::dispatch(&ctx2, &method, params).await {
+                            let d = match methods::dispatch_as(&ctx2, &who, &method, params).await {
                                 Ok(r) => {
                                     crate::logcap::note_rpc_ok(&ctx2.boot_id); // POLYMIND: logs (Debug page)
                                     Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false }
                                 }
                                 Err(e) => {
                                     crate::logcap::note_rpc_error(&ctx2.boot_id, &method, &e.code, &e.message); // POLYMIND: logs (Debug page)
-                                    Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval }
+                                    // waiting for the desktop is not a failed attempt
+                                    Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval && e.code != codes::NEEDS_DESKTOP_CONFIRM }
                                 }
                             };
                             if let Err(mpsc::error::SendError(d)) = tx.send(d) {
@@ -220,20 +296,20 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
                             }
                         });
                     }
-                    Some(Ok(Message::Ping(p))) => { let _ = socket.send(Message::Pong(p)).await; }
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                    Some(Ok(_)) => {}
+                    Inbound::Ping(p) => { io.send_pong(p).await; }
+                    Inbound::Closed => break,
+                    Inbound::Pong | Inbound::Other => {}
                 }
             }
             Some(d) = done_rx.recv() => {
-                let ok = send_text(&mut socket, d.frame).await;
+                let ok = send_text(io, d.frame).await;
                 if let Some(k) = d.release {
                     ctx.release_hold(&k);
                 }
                 if d.bad_approval {
                     approval_failures += 1;
                     if approval_failures >= MAX_APPROVAL_FAILURES {
-                        close(&mut socket, 1008, "too many failed approvals").await;
+                        close(io, 1008, "too many failed approvals").await;
                         break;
                     }
                 }
@@ -242,11 +318,12 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
             ev = events.recv() => {
                 match ev {
                     Ok(f) => {
-                        if !send_text(&mut socket, event_frame(&f.event, &f.payload)).await { break; }
+                        if !policy::event_allowed(&principal, &f.event) { continue; }
+                        if !send_text(io, event_frame(&f.event, &f.payload)).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("UI connection lagged by {n} events; closing so the UI resyncs");
-                        close(&mut socket, 1013, "slow consumer").await;
+                        close(io, 1013, "slow consumer").await;
                         break;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -254,14 +331,14 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
             }
             _ = client.kicked() => {
                 // POLYMIND: devices (removed on the Devices page)
-                close(&mut socket, 1000, "removed on the Devices page").await;
+                close(io, 1000, "removed on the Devices page").await;
                 break;
             }
             _ = tick.tick() => {
-                if !send_text(&mut socket, event_frame("tick", &json!({ "ts": now() }))).await { break; }
+                if !send_text(io, event_frame("tick", &json!({ "ts": now() }))).await { break; }
             }
             _ = &mut idle => {
-                close(&mut socket, 1001, "idle timeout").await;
+                close(io, 1001, "idle timeout").await;
                 break;
             }
         }
@@ -269,6 +346,7 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
     // POLYMIND: devices (the screen is gone: tell the other pages)
     drop(client);
     crate::clients::broadcast_presence(&ctx);
+    audit(&ctx, &principal, "disconnected");
 }
 
 #[cfg(test)]

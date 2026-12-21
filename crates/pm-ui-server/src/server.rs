@@ -22,6 +22,9 @@ use serde_json::json;
 use tokio::sync::oneshot;
 
 use crate::ctx::{UiConfig, UiCtx, UiDeps};
+use crate::frameio::FrameIo;
+use crate::policy::Principal;
+use crate::remote::{RemoteControl, RemoteEvents};
 
 /// Content-Security-Policy for the served UI: same-origin scripts, no remote images.
 pub(crate) const CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
@@ -102,6 +105,31 @@ impl UiServer {
 
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.ctx.local_addr()
+    }
+
+    /// Attach the remote-access service (`pm-remote`, or `FakeRemote` in tests). Until then `polymind.remote.*` answers
+    /// "not available" ([`crate::NullRemote`]). May be called before or after [`UiServer::start`]; a second call replaces the first.
+    pub fn attach_remote(&self, remote: Arc<dyn RemoteControl>) {
+        remote.bind(RemoteEvents::new(&self.ctx));
+        *self.ctx.remote.write().unwrap_or_else(|e| e.into_inner()) = remote;
+        crate::remote::emit_changed(&self.ctx, "status", serde_json::Value::Null);
+    }
+
+    /// Serve one phone session that arrives through the relay tunnel, over `io` (see [`crate::ChannelIo`]) as `principal`.
+    /// Runs the same `connect.challenge` / `connect` / `hello-ok` flow as a loopback window; the loopback listener, its
+    /// Host / Origin checks and the token are not involved. Resolves when the session ends. Call after [`UiServer::start`].
+    pub fn serve_session(&self, io: Box<dyn FrameIo>, principal: Principal) -> impl std::future::Future<Output = ()> + Send + 'static {
+        crate::conn::serve_io(self.ctx.clone(), io, principal)
+    }
+
+    /// The shared context (the attached remote service is `ctx().remote()`).
+    pub fn ctx(&self) -> Arc<UiCtx> {
+        self.ctx.clone()
+    }
+
+    /// How long a phone's dangerous allow waits for the user at the computer before it is denied (default 2 minutes).
+    pub fn set_remote_confirm_timeout(&self, d: std::time::Duration) {
+        self.ctx.confirm_timeout_ms.store(d.as_millis() as u64, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Stop serving and drop all connections.

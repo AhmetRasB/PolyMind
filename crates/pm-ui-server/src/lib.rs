@@ -7,11 +7,15 @@ mod clients; // POLYMIND: devices
 mod conn;
 mod convert;
 mod ctx;
+mod frameio; // remote access
 mod gate;
 mod github;
 mod hub;
 mod logcap; // POLYMIND: logs
 mod methods;
+mod policy; // remote access
+mod remote; // remote access
+mod remote_fake; // remote access
 mod send;
 mod studio_tools; // POLYMIND: studio
 mod server;
@@ -28,3 +32,7 @@ pub use studio_tools::{document_tools, library_tools}; // POLYMIND: studio
 pub use wire::RpcError;
 pub use clients::{info_from_connect, register as register_client, ClientGuard, ClientInfo}; // POLYMIND: devices
 pub use logcap::{log_buffer, log_layer, note_rpc_error, note_rpc_ok, scrub as scrub_log_text, LogBuffer, LogLayer}; // POLYMIND: logs
+pub use frameio::{ChannelIo, ChannelPeer, FrameIo, Inbound}; // remote access
+pub use policy::{advertised_for as advertised_for_principal, authorize as authorize_method, classify as classify_method, Class as MethodClass, Principal, TokenBucket}; // remote access
+pub use remote::*; // remote access (RemoteControl trait, its data types, NullRemote, RemoteEvents, `codes`)
+pub use remote_fake::FakeRemote; // remote access

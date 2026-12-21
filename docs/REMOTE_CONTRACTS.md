@@ -268,8 +268,206 @@ Subcommands: `relay serve`, `relay healthcheck`, `relay send-test-mail <address>
 
 ## 3. `polymind.remote.*` methods, `RemoteControl` trait, `UiServer::attach_remote`
 
-(owner: piece C, placeholder)
+Owner: piece C (`crates/pm-ui-server`: `src/remote.rs` types and trait, `src/remote_fake.rs`, `src/methods/feat_access/remote.rs`). Consumers: D
+(`pm-remote` implements the trait and feeds sessions in), F (Access page calls the methods). JSON is camelCase, enum values are lowercase
+snake_case, times are Unix milliseconds unless the name says `Secs`. Everything in this section is reachable by the **local principal only**
+(a phone gets `REMOTE_METHOD_DENIED`, `reason: "never_remote"`, and the methods are not advertised to it).
+
+### 3.1 Wiring (for D)
+
+```rust
+use pm_ui_server::{UiServer, RemoteControl, FrameIo, ChannelIo, ChannelPeer, Principal, RemoteEvents};
+use pm_remote_proto::{DeviceGrant, Scope};
+
+server.attach_remote(Arc::new(my_remote));            // once, any time after UiServer::new (before or after start)
+
+// one phone session, after the Noise handshake and the device-store lookup:
+let (io, peer) = ChannelIo::pair(256);                // bounded text-frame queues, 256 frames each way
+let principal = Principal::device(device_id_hex, device_name, DeviceGrant::new(scope, approve_dangerous));
+let done = server.serve_session(Box::new(io), principal);   // Future<Output=()>; spawn it. Needs `start()` to have run.
+// phone -> desktop: peer.inbound.send(json_text).await     (one reassembled gateway message per call)
+// desktop -> phone: while let Some(json_text) = peer.outbound.recv().await { seal + send }
+// when `outbound` yields None the session is over: peer.close_reason() = Some((code, reason)); send CLOSE (1013 -> OVERLOADED)
+```
+
+* The server speaks the unchanged flow inside the tunnel: it sends the `connect.challenge` event first; the phone answers with a `connect`
+  request; the server answers `hello-ok`. For a device principal `connect.params.auth.token` is **ignored** (authentication happened in Noise);
+  `minProtocol` / `maxProtocol` are still checked.
+* `hello-ok` for a device: `snapshot.stateDir`, `snapshot.configPath`, `snapshot.bindHost` are `""`; `auth.method = "device"`,
+  `auth.role = "operator"`, `auth.roleAllowsAdmin = false`, `auth.scopes` = `["operator.read"]` (read), `+ "operator.write"` (chat), `+ "operator.approvals"`
+  (approve, full); `features.methods` = only the methods this device may call (section 4), `features.events` = only the events it receives.
+* Device sessions do not count against the 16 local connections; they have their own cap of 8 (`MAX_PHONE_SESSIONS_PER_DESKTOP`); a ninth is closed with 1013.
+* A frame over 8 MiB from the phone closes the session (1009). The session shows up in the Devices page list with label `"<name> (via relay)"`, `mode: "remote"`,
+  `deviceId` = the device id.
+* `serve_session` ends when: the phone sends nothing for 30 minutes (D's own idle rules are shorter), the outbound queue is full (1013), more than 10 failed
+  `approval.resolve` calls (1008), the Devices page removes it, or `outbound`/`inbound` is dropped. To end it from D (revoke, sign-out): drop `peer.inbound`.
+* `RemoteEvents` (given to `RemoteControl::bind`) has `changed(what)` and `changed_with(what, extra_json_object)`; both emit `polymind.remote.changed`.
+* The server keeps the live grant check: before every request of a session it asks `RemoteControl::live_grant(device_id)`; `Some(grant)` replaces the
+  scope the session started with, so `devices.setScope` applies at once without reconnecting.
+* `UiServer::set_remote_confirm_timeout(Duration)` changes the 2-minute desktop-confirmation timeout (tests). `UiServer::ctx()` returns the shared `Arc<UiCtx>`;
+  `UiCtx::remote()` returns the attached `Arc<dyn RemoteControl>` (the `NullRemote` until one is attached).
+
+### 3.2 `RemoteControl` trait (crate `pm-ui-server`, async, object safe)
+
+```rust
+#[async_trait] pub trait RemoteControl: Send + Sync {
+    fn bind(&self, events: RemoteEvents) {}                                  // called by attach_remote
+    async fn status(&self) -> RemoteStatus;
+    async fn sign_in_start(&self, req: SignInStart) -> RemoteResult<SignInPrompt>;
+    async fn sign_in_verify(&self, request_id: &str, code: &str) -> RemoteResult<()>;   // email code
+    async fn sign_in_poll(&self, request_id: &str) -> RemoteResult<SignInPoll>;
+    async fn sign_in_cancel(&self, request_id: &str) -> RemoteResult<()>;
+    async fn sign_out(&self) -> RemoteResult<()>;
+    async fn accept_terms(&self) -> RemoteResult<()>;
+    async fn account_export(&self) -> RemoteResult<serde_json::Value>        { Err(unavailable) }   // default
+    async fn account_delete(&self) -> RemoteResult<()>                       { Err(unavailable) }   // default
+    async fn settings(&self) -> RemoteResult<RemoteSettings>;
+    async fn update_settings(&self, patch: RemoteSettingsPatch) -> RemoteResult<RemoteSettings>;
+    async fn list_devices(&self) -> RemoteResult<Vec<RemoteDevice>>;
+    async fn revoke_device(&self, id: &str) -> RemoteResult<()>;
+    async fn set_device_grant(&self, id: &str, grant: DeviceGrant) -> RemoteResult<RemoteDevice>;
+    async fn rename_device(&self, id: &str, name: &str) -> RemoteResult<RemoteDevice>;
+    async fn pairing_start(&self, mode: PairMode) -> RemoteResult<PairingOffer>;
+    async fn pairing_status(&self, pair_id: &str) -> RemoteResult<PairingStatus>;
+    async fn pairing_approve(&self, pair_id: &str, grant: DeviceGrant, name: Option<String>) -> RemoteResult<RemoteDevice>;
+    async fn pairing_deny(&self, pair_id: &str) -> RemoteResult<()>;
+    async fn pairing_cancel(&self, pair_id: &str) -> RemoteResult<()>;
+    async fn audit_list(&self, limit: usize, before: Option<i64>) -> RemoteResult<Vec<RemoteAuditEntry>>;
+    // hooks called by the gateway; synchronous, must not block:
+    fn record_audit(&self, rec: AuditRecord) {}          // store one row; events listed under 3.4
+    fn notify(&self, kind: &str) {}                      // push hint, kind = "approval" (never content)
+    fn live_grant(&self, device_id: &str) -> Option<DeviceGrant> { None }
+}
+pub struct RemoteError { pub code: String, pub message: String }   // code from `pm_ui_server::remote::codes`
+```
+
+`NullRemote` (the default): `status` = `RemoteStatus::default()` (`available:false`), `settings` = defaults, `list_devices` / `audit_list` = empty,
+every mutation = `REMOTE_UNAVAILABLE`. `FakeRemote` (`pm_ui_server::FakeRemote`, scripted): see 3.6.
+
+`RemoteError` codes (RPC: `error.code` is `UNAVAILABLE` for `REMOTE_UNAVAILABLE` / `REMOTE_RELAY_ERROR`, else `INVALID_REQUEST`; **`error.details.code` is always
+the stable string**; match on it): `REMOTE_UNAVAILABLE`, `REMOTE_NOT_SIGNED_IN`, `REMOTE_TERMS_REQUIRED`, `REMOTE_DEVICE_NOT_FOUND`, `REMOTE_PAIRING_NOT_FOUND`,
+`REMOTE_LIMIT_REACHED`, `REMOTE_BAD_REQUEST`, `REMOTE_RELAY_ERROR` (relay code in the message).
+
+### 3.3 RPC methods (local principal only)
+
+Request params -> result. A mutation that succeeds also emits `polymind.remote.changed`.
+
+| Method | Params | Result |
+|--------|--------|--------|
+| `polymind.remote.status` | none | `RemoteStatus` + `pendingConfirmations: n` |
+| `polymind.remote.signIn.start` | `{method:"github"\|"email", email?, acceptTerms?: bool}` | `SignInPrompt` |
+| `polymind.remote.signIn.verify` | `{requestId, code}` (email) | `{ok:true}` |
+| `polymind.remote.signIn.poll` | `{requestId}` | `SignInPoll` |
+| `polymind.remote.signIn.cancel` | `{requestId}` | `{ok:true}` |
+| `polymind.remote.signOut` | none | `{ok:true}` |
+| `polymind.remote.terms.accept` | none | `{ok:true}` |
+| `polymind.remote.account.export` | none | `{export: <relay export JSON>}` |
+| `polymind.remote.account.delete` | `{confirm:true}` (required) | `{ok:true}` |
+| `polymind.remote.settings.get` | none | `{settings: RemoteSettings}` |
+| `polymind.remote.settings.set` | any of `{enabled, deviceName, relayUrl, closeToTray, keepAwake}` (unknown keys rejected) | `{settings}` |
+| `polymind.remote.devices.list` | none | `{devices: RemoteDevice[]}` |
+| `polymind.remote.devices.revoke` | `{id}` | `{ok:true}` |
+| `polymind.remote.devices.setScope` | `{id, scope:"read"\|"chat"\|"approve"\|"full", approveDangerous?: bool}` (flag omitted = unchanged) | `{device}` |
+| `polymind.remote.devices.rename` | `{id, name}` (1 to 64 chars) | `{device}` |
+| `polymind.remote.pairing.start` | `{mode?: "qr"\|"short_code"}` (default `qr`) | `{offer: PairingOffer}` |
+| `polymind.remote.pairing.status` | `{pairId}` | `{pairing: PairingStatus}` |
+| `polymind.remote.pairing.approve` | `{pairId, scope?: default "chat", approveDangerous?: default false, name?}` | `{device}` |
+| `polymind.remote.pairing.deny` | `{pairId}` | `{ok:true}` |
+| `polymind.remote.pairing.cancel` | `{pairId}` | `{ok:true}` |
+| `polymind.remote.audit.list` | `{limit?: 1..200 default 50, before?: id}` | `{entries: RemoteAuditEntry[]}` newest first |
+| `polymind.remote.pendingConfirmations` | none | `{confirmations: Confirmation[]}` oldest first |
+| `polymind.remote.confirmApproval` | `{approvalId, confirm: bool}` | `{applied:true, approval}` (same shape as `approval.resolve`) when `confirm:true`, `{declined:true}` otherwise |
+
+Types (all fields always present; `null` = none):
+
+* `RemoteStatus {available, signedIn, account:{label,provider:"github"|"email"}|null, enabled, link:"off"|"connecting"|"connected"|"error", linkError, lastConnectedMs,
+  relayUrl, deviceName, desktopDeviceId, termsRequired, termsVersion, phonesOnline, phonesTotal}`
+* `SignInPrompt {requestId, method, userCode, verificationUri, expiresInSecs, intervalSecs, message}`;
+  `SignInPoll {status:"pending"|"slow_down"|"approved"|"denied"|"expired"|"terms_required"|"failed", intervalSecs, error}`
+* `RemoteDevice {id, name, scope, approveDangerous, createdMs, lastSeenMs, online}`
+* `PairingOffer {pairId, url, shortCode, expiresAtMs, ttlSecs}` (`url` is the QR payload, a secret: do not log it);
+  `PairingStatus {pairId, state:"waiting"|"connecting"|"needs_approval"|"approved"|"denied"|"expired"|"cancelled"|"failed", expiresAtMs, candidate:{name,comparisonNumber}|null, device|null}`
+* `RemoteSettings {enabled, deviceName, relayUrl, closeToTray, keepAwake}`
+* `RemoteAuditEntry {id, tsMs, deviceId, deviceName, event, method, approvalId}`; `event` in: `connected`, `disconnected`, `method_denied`, `rate_limited`,
+  `approval_resolved_remote`, `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`, `scope_changed`, `paired`, `revoked`.
+  The gateway records the first eight (through `record_audit`); D records `scope_changed`, `paired`, `revoked`.
+* `Confirmation {approvalId, kind:"exec"|"plugin", deviceId, deviceName, decision:"allow-once"|"allow-always", summary, detail, cwd, toolName, agentId, sessionKey,
+  risk:"dangerous", requestedAtMs, expiresAtMs}`
+
+### 3.4 Events (local principal only; never sent to a phone)
+
+* `polymind.remote.changed` `{what:"status"|"devices"|"pairing"|"audit"|"settings", ts, pairId?}`: content free, the page re-reads. Emitted by the RPC layer after
+  each successful mutation and by D through `RemoteEvents` for anything that happens on its own (phone connects, link state, pairing offer scanned: `what:"pairing", pairId`).
+* `polymind.remote.confirmation` `{approvalId, state:"pending"|"confirmed"|"declined"|"expired"|"closed", ts, confirmation?: Confirmation}`: `pending` carries the
+  full `confirmation` so the desktop can open the dialog at once; the other states close it (`closed` = the approval was answered or cancelled another way).
+  Both events are in `hello-ok.features.events` for the local principal only.
+
+### 3.5 Dangerous approvals from a phone (what C implements, what D and E may rely on)
+
+1. `approval.resolve` needs scope `approve` or `full`; below that: `REMOTE_METHOD_DENIED` (`reason:"scope"`, `requiredScope:"approve"`).
+2. A **deny** decision always applies at once. An **allow** (`allow-once` / `allow-always`) of an approval whose risk is Dangerous (event severity `critical`, exec `risk: "dangerous"`)
+   from a device **without** `approveDangerous` does not touch the engine: it creates a desktop confirmation and the call fails with `error.code = "REMOTE_NEEDS_DESKTOP_CONFIRM"`
+   (`details.code` the same, `details.expiresAtMs`). Retrying the call does not create a second confirmation. The approval stays pending in `exec/plugin.approval.list`.
+3. The desktop gets `polymind.remote.confirmation` (`pending`), lists it with `polymind.remote.pendingConfirmations`, and answers with `polymind.remote.confirmApproval`.
+   Confirm applies the phone's decision to the engine; decline answers the engine with deny. **No answer within 2 minutes = deny** (`expired`). Whatever the outcome, the phone
+   sees the normal `exec/plugin.approval.resolved` event. If the desktop answers the approval itself with `approval.resolve`, the confirmation closes (`closed`).
+4. With `approveDangerous` on the device the phone's allow applies at once; the audit row is `approval_resolved_remote` either way (the flag can only be set by `devices.setScope`
+   / `pairing.approve`, which are local only).
+5. `REMOTE_NEEDS_DESKTOP_CONFIRM` is not counted as a failed approval (the 10-failure session close does not apply to it).
+
+### 3.6 `FakeRemote` (tests and `ui_dev --demo`)
+
+`FakeRemote::new()`: signed in as `demo@example.com` (GitHub), link `connected`, two phones (`Pixel 8` read-only-ish `chat`, `iPhone 15` `approve`; one online), seeded audit entries.
+`FakeRemote::signed_out()`: starts signed out; `signIn.start` (github) returns code `WDJB-MJHT`, `poll` answers `pending`, `pending`, then `approved` and the status becomes signed in.
+`pairing.start` returns an offer with a fake QR link (`https://polymind-app.agotasoft.com/p#...`, not a real secret) and, in `short_code` mode, `ABCDE-FGHJK`; each `pairing.status`
+call advances `waiting` -> `connecting` -> `needs_approval` (candidate `New phone`, comparison number `482915`); `approve` adds the device. Audit rows reported through `record_audit` are
+appended and readable with `audit.list`, and `FakeRemote::audit_events()` returns them for tests. Mutations emit `polymind.remote.changed` through the bound `RemoteEvents`.
+Ui_dev: `cargo run -p pm-ui-server --example ui_dev -- --demo` attaches `FakeRemote::new()`.
 
 ## 4. Scope names and method classification
 
-(owner: piece C as `policy.rs`, reviewed by A, placeholder; scope names and `approveDangerous` are already fixed in section 1.6)
+Owner: piece C (`crates/pm-ui-server/src/policy.rs`, the table `TABLE` and `classify`); reviewed by A. Scope names and the `approveDangerous` flag are fixed in section 1.6
+(`pm_remote_proto::{Scope, DeviceGrant}`, `read < chat < approve < full`).
+
+### 4.1 Principals
+
+`Principal::Local` (the loopback token; unrestricted, behaviour unchanged) and `Principal::Device { id, name, scope, approve_dangerous }`. A device principal is checked on **every**
+request: first the connection loop's rate limit (30 requests per second sustained, burst 200 per session; over it the request fails with `REMOTE_RATE_LIMITED`,
+`retryable: true` and `retryAfterMs`, the session stays open and one `rate_limited` audit row is written per 10 s), then `methods::dispatch_as` calls `policy::authorize` before any handler runs.
+
+### 4.2 Rule
+
+Allow-list. `policy::classify(method)` returns a class, or `None`; **`None` is denied for every scope**. The unit test `every_advertised_method_is_classified` fails when a method
+in `advertised_methods()` has no entry, and `no_scope_can_call_the_never_remote_list` pins the never list. Denials are `error.code = "REMOTE_METHOD_DENIED"` with
+`details {code, reason: "unclassified" | "never_remote" | "scope" | "param_permission_mode", method, class?, requiredScope?}` and one `method_denied` audit row.
+
+| Class (`details.class`) | Minimum scope | Examples |
+|-------------------------|---------------|----------|
+| `read.chat` | read | `chat.history`, `sessions.list`, `models.list`, `users.self`, `projects.list`, `tools.catalog`, `channels.status` |
+| `read.automation` | read | `cron.list/get/status/runs/history/listSuspended`, `polymind.council.runs/run.get/...`, `polymind.workers.list` |
+| `read.files` | read | `polymind.ide.tree/file.read/search/git.*`, `polymind.portals.list/read`, `sessions.files.*` |
+| `approvals.list` | read | `exec.approval.list`, `plugin.approval.list`, `openclaw.approval.list`, `exec.approvals.get`, `exec.approval.grants.list`, `approval.history`, `approval.get` |
+| `chat` | chat | `chat.send`, `chat.abort`, `sessions.abort/create/patch/reset/fork`, `users.prefs.set`, `users.setDisplayName` |
+| `approve` | approve | `approval.resolve` (dangerous allows: see 3.5) |
+| `stop` | approve | `polymind.council.abort`, `polymind.workers.stop` |
+| `write.runs` | full | `sessions.delete`, `sessions.groups.create/rename/delete/put`, `projects.remove/rename`, `polymind.council.discuss/execute/history.resume`, `cron.run`, `cron.acknowledgeFailure`, `polymind.ide.reviewed.set`, `polymind.ide.checkpoint.take` |
+| `write.files` | full | `polymind.ide.file.write/create/rename/delete`, `polymind.ide.trash.restore`, `polymind.ide.git.discard`, `polymind.portals.export/delete` (content over 2 MiB: `REMOTE_WRITE_TOO_LARGE`) |
+| `never` | nobody | everything below |
+
+Never remote, any scope, any flag: `polymind.secrets.*`, `polymind.keys.*`, `models.auth*`, `models.probe`, `polymind.access.*`, `polymind.providers.*`, `polymind.ide.terminal.*`,
+`polymind.ide.openIn*`, `polymind.system.*`, `polymind.files.*`, `polymind.projects.*`, `fs.listDir`, `cron.add/update/remove`, `polymind.channels.*`, `channels.*` (except the read-only
+`channels.status`), `polymind.mcp.*`, `mcp.*`, `polymind.roles.*`, `polymind.labs.*`, `polymind.templates.*`, `polymind.models.*`, `polymind.routing.*`, `polymind.aliases.*`,
+`polymind.autoApprove.*`, `polymind.mode.*`, `exec.approval.grants.revoke`, `projects.register`, `config.*`, `polymind.update.*`, `polymind.infra.*`, `polymind.debug.*`, `logs.*`,
+`diagnostics.*`, `users.github.*`, `tools.github.*`, `polymind.github.*`, **`polymind.remote.*`**, and the v1 not-exposed areas (calendar, meetings, memory, knowledge, media, local models,
+skills, studio, talk, tts, transcripts, checkpoints, worktrees, usage, themes, ...). Full list: `TABLE` in `policy.rs` (first match wins; trailing `*` = prefix).
+Deviation from the design table: `projects.register` is never remote (a phone must not widen the "registered projects only" file boundary).
+
+Parameter rules (allowed methods): `sessions.patch` / `sessions.create` with a `permissionMode` key are refused for devices (`reason:"param_permission_mode"`): the approval policy of a
+session is changed on the computer only.
+
+### 4.3 What a device sees
+
+`hello-ok.features.methods` = `policy::advertised_for(principal, advertised_methods())` (only methods the scope may call; the `polymind.remote.*` methods are never in it).
+Events delivered to a device: `connect.challenge`, `tick`, `chat`, `agent`, `session.message`, `sessions.changed`, `exec.approval.requested|resolved`, `plugin.approval.requested|resolved`,
+`polymind.council.event`, `chat.metadata.changed`, `agent.identity.changed`, `users.prefs.changed`, `health`, `shutdown`. Everything else (`config.changed`, `presence`,
+`polymind.accounts.changed`, `polymind.mcp.status`, `polymind.remote.*`, ...) is dropped for devices.

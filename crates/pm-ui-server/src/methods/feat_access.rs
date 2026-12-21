@@ -26,6 +26,7 @@ mod apps;
 mod infra;
 mod labs;
 mod portals;
+pub(crate) mod remote;
 mod roles;
 mod workers;
 

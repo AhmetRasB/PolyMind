@@ -169,6 +169,8 @@ pub(crate) struct ApprovalInfo {
     pub created_at: i64,
     pub expires_at: i64,
     pub full_diff: Option<String>,
+    /// Risk is Dangerous (event severity `critical`): a phone without `approveDangerous` needs the desktop to confirm.
+    pub dangerous: bool,
 }
 
 pub(crate) struct RunState {
@@ -544,6 +546,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
         AgentEvent::PermissionRequested { request } => on_permission_requested(ctx, request).await,
         AgentEvent::PermissionResolved { request_id, allowed } => {
             let info = lk(&ctx.approvals).remove(&request_id);
+            // answered some other way (desktop window, run cancelled, expiry): a waiting phone confirmation is moot
+            crate::methods::close_confirmation(ctx, &request_id, crate::remote::ConfirmEnd::Closed);
             if let Some(info) = info {
                 ctx.emit_event(
                     &format!("{}.approval.resolved", info.kind.prefix()),
@@ -772,6 +776,7 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
             created_at: created,
             expires_at: expires,
             full_diff: req.diff.clone(),
+            dangerous: req.risk == RiskLevel::Dangerous,
         },
     );
     let wait = {
@@ -782,6 +787,8 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
         ctx.emit(f);
     }
     ctx.emit(OutFrame::new(&format!("{}.approval.requested", kind.prefix()), payload));
+    // push hint for paired phones (no content, see docs/REMOTE_ACCESS.md section 6)
+    ctx.remote().notify("approval");
 }
 
 async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Message) {

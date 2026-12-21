@@ -1,6 +1,8 @@
 import type { ChatSubmissionOrder } from "../../app/chat-submissions.ts";
 import { retryControlUiImport } from "../../app/stale-chunk-reload.ts";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { t } from "../../i18n/index.ts";
+import { ct } from "../../polymind/chat/i18n.ts";
 import { registerChatCommandResultsEnglish } from "../../i18n/locales/en-chat-command-results.ts";
 import type { ChatAttachment, ChatQueueItem } from "../../lib/chat/chat-types.ts";
 import { resolveCurrentUserIdentity } from "../../lib/chat/current-user-identity.ts";
@@ -101,6 +103,18 @@ export async function dispatchCapturedChatSlashCommand(
       }
       if (!target) {
         return "failed";
+      }
+      // POLYMIND: /clear wipes the whole conversation: ask first (an empty chat has nothing to lose)
+      if (host.chatMessages.length > 0) {
+        const sure = await showConfirmDialog({
+          title: ct("clear.title"),
+          message: ct("clear.body"),
+          confirmLabel: ct("clear.confirm"),
+          danger: true,
+        });
+        if (!sure) {
+          return "cancelled";
+        }
       }
       const confirmation = await confirmConversationResetForCurrentSession(host);
       if (confirmation !== "confirmed") {

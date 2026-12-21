@@ -19,6 +19,8 @@ export function createSessionsArchive(host: {
   publishError: (scope: SessionsPageRequestScope, error: unknown) => SessionsPageMutationResult;
   refresh: (scope: SessionsPageRequestScope) => Promise<unknown>;
   agentId: (key: string, context: ApplicationContext) => string | undefined;
+  /** POLYMIND: rows whose archive waits in the undo window, so the Archived tab can show them at once. */
+  rememberPending?: (rows: readonly GatewaySessionRow[]) => void;
 }) {
   const loadOperations = () =>
     retryControlUiImport(() => import("../../components/session-organizer-archive.runtime.ts"));
@@ -98,9 +100,11 @@ export function createSessionsArchive(host: {
       if (!choice) {
         return;
       }
+      const archiving = choice.kind === "tree" ? choice.rows : [session];
+      host.rememberPending?.(archiving);
       return operations.archiveConfirmedSessionsWithUndo(
         actionHost(scope),
-        choice.kind === "tree" ? choice.rows : [session],
+        archiving,
         mutationScope,
       );
     } catch (error) {
@@ -121,9 +125,11 @@ export function createSessionsArchive(host: {
       if (!host.isCurrent(scope)) {
         return "stale";
       }
+      const archiving = rows.map((row) => actionRow(row));
+      host.rememberPending?.(archiving);
       return operations.archiveSessionsWithUndo(
         actionHost(scope),
-        rows.map((row) => actionRow(row)),
+        archiving,
         mutationScopeFor(scope),
       );
     } catch (error) {

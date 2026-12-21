@@ -224,7 +224,14 @@ export function createSessionsPage(
     state.refreshing = false;
   }
 
+  // POLYMIND: rows being archived (undo window) stay visible in the Archived tab
+  const pendingArchiveRows = new Map<string, GatewaySessionRow>();
   const archiveActions = createSessionsArchive({
+    rememberPending: (rows) => {
+      for (const row of rows) {
+        pendingArchiveRows.set(row.key, row);
+      }
+    },
     captureScope: captureRequestScope,
     clearError: () => {
       state.error = null;
@@ -391,13 +398,36 @@ export function createSessionsPage(
       return;
     }
     const isLifecyclePending = (row: Pick<GatewaySessionRow, "key" | "sessionId">) =>
-      binding.sessions.archiveVisibility(row.key) === "pending" ||
+      (state.statusFilter !== "archived" && binding.sessions.archiveVisibility(row.key) === "pending") ||
       (state.statusFilter === "archived" && mutations.isRestoring(row));
-    const archiving = String(result.sessions.filter(isLifecyclePending).map(({ key }) => key));
+    for (const key of [...pendingArchiveRows.keys()]) {
+      if (binding.sessions.archiveVisibility(key) === undefined) {
+        pendingArchiveRows.delete(key);
+      }
+    }
+    const waiting =
+      state.statusFilter === "archived"
+        ? [...pendingArchiveRows.values()].filter(
+            (row) => !result.sessions.some((candidate) => candidate.key === row.key),
+          )
+        : [];
+    const archiving = String(
+      [...result.sessions.filter(isLifecyclePending), ...waiting].map(({ key }) => key),
+    );
     if (result !== appliedListResult || archiving !== appliedArchiving) {
       appliedListResult = result;
       appliedArchiving = archiving;
-      state.result = filterSessionRows(result, {
+      const shown =
+        waiting.length > 0
+          ? {
+              ...result,
+              sessions: [
+                ...waiting.map((row) => ({ ...row, archived: true }) as GatewaySessionRow),
+                ...result.sessions,
+              ],
+            }
+          : result;
+      state.result = filterSessionRows(shown, {
         archivedFilter: state.statusFilter,
         isHidden: isLifecyclePending,
       });

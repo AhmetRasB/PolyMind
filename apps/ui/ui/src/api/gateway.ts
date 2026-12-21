@@ -10,7 +10,7 @@ import {
   resolveGatewayStartupRetryAfterMs,
   readPairingConnectErrorDetails,
 } from "@openclaw/gateway-client/browser";
-import { localizeGatewayResult } from "../polymind/server-text.ts"; // POLYMIND: localized server strings
+import { localizeGatewayEvent, localizeGatewayResult } from "../polymind/server-text.ts"; // POLYMIND: localized server strings
 import type {
   GatewayScopeUpgrade,
   ScopeUpgradeBinding,
@@ -268,7 +268,7 @@ export class GatewayBrowserClient {
           this.#handlePairingResolution(event);
           return;
         }
-        this.#chatEvents.dispatch(event, this.#opts.onEvent);
+        this.#chatEvents.dispatch(localizeGatewayEvent(event), this.#opts.onEvent); // POLYMIND: localized server strings
       },
       onGap: (info) => this.#opts.onGap?.(info),
       onActivity: (responseId) => {

@@ -1,5 +1,6 @@
 //! Pure conversions between Polymind types and OpenClaw wire shapes.
 
+use base64::Engine as _;
 use pm_types::*;
 use serde_json::{json, Value};
 
@@ -180,6 +181,34 @@ fn basename(p: &str) -> &str {
     p.rsplit(['/', '\\']).next().unwrap_or(p)
 }
 
+/// `/init`, `/review` and `/deep-planning` expand into long prompts for the model. The user's bubble shows
+/// the command they typed instead of text they did not write.
+pub fn command_display(text: &str) -> Option<String> {
+    let args = |rest: Option<&str>| rest.map(str::trim).filter(|a| !a.is_empty()).map(|a| format!(" {a}")).unwrap_or_default();
+    if text.starts_with("Explore this codebase and create an `AGENTS.md` file") {
+        return Some(format!("/init{}", args(text.split("\n\nExtra instructions:").nth(1))));
+    }
+    if text.starts_with("Review the uncommitted changes in this repository.") {
+        return Some(format!("/review{}", args(text.split("\n\nFocus:").nth(1))));
+    }
+    if text.starts_with("Do deep planning for the following task.") {
+        return Some(format!("/deep-planning{}", args(text.split("\nTask:").nth(1))));
+    }
+    None
+}
+
+fn mime_for_name(name: &str) -> &'static str {
+    match name.rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+        Some("md" | "markdown") => "text/markdown",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("html" | "htm") => "text/html",
+        Some("xml") => "application/xml",
+        Some("yaml" | "yml") => "application/yaml",
+        _ => "text/plain",
+    }
+}
+
 fn text_block(t: &str) -> Value {
     json!({ "type": "text", "text": t })
 }
@@ -219,7 +248,7 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
             let mut blocks = Vec::new();
             for p in &m.parts {
                 match p {
-                    ContentPart::Text { text } => blocks.push(text_block(text)),
+                    ContentPart::Text { text } => blocks.push(text_block(&command_display(text).unwrap_or_else(|| text.clone()))),
                     ContentPart::Image { media_type, data_base64 } => {
                         if data_base64.len() > MAX_INLINE_IMAGE_B64 {
                             blocks.push(text_block(&format!("[image omitted: {media_type}, too large for history]")));
@@ -228,7 +257,15 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                         }
                     }
                     ContentPart::File { path, text } => {
-                        blocks.push(text_block(&format!("[file: {}]\n{}", basename(path), clip(text, MAX_FILE_TEXT))));
+                        // a file chip (name, type, readable preview) instead of the text pasted into the bubble
+                        let name = basename(path);
+                        let mime = mime_for_name(name);
+                        let preview = clip(text, MAX_FILE_TEXT);
+                        let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(preview.as_bytes()));
+                        blocks.push(json!({
+                            "type": "attachment",
+                            "attachment": { "url": url, "kind": "document", "label": name, "mimeType": mime, "origin": "file", "sizeBytes": text.len() },
+                        }));
                     }
                     _ => {}
                 }
@@ -449,6 +486,27 @@ mod tests {
         let v = &convert_message(&m, &ConvertOpts { seq_start: 1, run_id: Some("R".into()), idempotency_key: Some("R".into()), ..Default::default() })[0];
         assert_eq!(v["__openclaw"]["idempotencyKey"], "R:user");
         assert_eq!(v["content"][0]["text"], "yo");
+    }
+
+    #[test]
+    fn expanded_commands_show_what_the_user_typed() {
+        assert_eq!(command_display("Explore this codebase and create an `AGENTS.md` file at the project root that ...").as_deref(), Some("/init"));
+        assert_eq!(command_display("Explore this codebase and create an `AGENTS.md` file at the root.\n\nExtra instructions: keep it short").as_deref(), Some("/init keep it short"));
+        assert_eq!(command_display("Review the uncommitted changes in this repository. Run `git status`...\n\nFocus: auth").as_deref(), Some("/review auth"));
+        assert_eq!(command_display("Do deep planning for the following task. Work in these steps ...\n\nTask:\nadd caching").as_deref(), Some("/deep-planning add caching"));
+        assert!(command_display("hello").is_none());
+    }
+
+    #[test]
+    fn text_files_become_a_chip() {
+        let m = Message::new(Role::User, vec![ContentPart::File { path: "/tmp/x/note.txt".into(), text: "hello".into() }]);
+        let v = convert_message(&m, &ConvertOpts::default());
+        let b = &v[0]["content"][0];
+        assert_eq!(b["type"], "attachment");
+        assert_eq!(b["attachment"]["label"], "note.txt");
+        assert_eq!(b["attachment"]["kind"], "document");
+        assert!(b["attachment"]["url"].as_str().unwrap().starts_with("data:text/plain;base64,"));
+        assert!(!v[0].to_string().contains("[file:"));
     }
 
     #[test]

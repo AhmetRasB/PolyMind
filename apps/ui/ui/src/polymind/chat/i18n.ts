@@ -27,6 +27,9 @@ const en = {
   "err.noKeyNamed": "No key is added for {model} yet. Add one under Accounts & models.",
   "err.rateLimited": "The provider is rate limiting this model right now. Try again in a moment or pick another model.",
   "err.auth": "The provider rejected the key. Check it under Accounts & models.",
+  "err.routing": "The model you picked cannot handle this chat: it may not read images, may lack tool support, or is unavailable right now. In a chat with images pick a model that supports them, or switch back to Auto.",
+  "err.noLocal": "No local model is available. Start a local runtime in Settings and download a model, then try again.",
+  "err.noModel": "No usable model matches your request. Enable a provider and add a key in Settings, or start a local runtime.",
   "msg.retry": "Try again",
   "msg.retryTitle": "Send the last message again",
   "msg.edit": "Edit and resend",
@@ -35,6 +38,9 @@ const en = {
   "tool.denied": "Denied",
   "tool.planBlocked": "Blocked in Plan mode",
   "tool.stopped": "Stopped",
+  "clear.title": "Clear this conversation?",
+  "clear.body": "Every message in this chat is removed and cannot be brought back.",
+  "clear.confirm": "Clear",
 } as const;
 
 const tr: Record<keyof typeof en, string> = {
@@ -62,6 +68,9 @@ const tr: Record<keyof typeof en, string> = {
   "err.noKeyNamed": "{model} için anahtar eklenmemiş: Hesaplar ve modeller'den ekleyin.",
   "err.rateLimited": "Sağlayıcı bu modeli şu an sınırlıyor. Biraz sonra yeniden deneyin ya da başka bir model seçin.",
   "err.auth": "Sağlayıcı anahtarı kabul etmedi. Hesaplar ve modeller'den kontrol edin.",
+  "err.routing": "Seçtiğiniz model bu sohbeti işleyemiyor: görselleri okuyamıyor, araç desteği yok ya da şu an kullanılamıyor. Görselli bir sohbette görsel destekli bir model seçin ya da modeli Otomatik'e alın.",
+  "err.noLocal": "Yerel model bulunamadı. Ayarlar'dan bir yerel çalışma zamanı başlatın ve bir model indirin, sonra tekrar deneyin.",
+  "err.noModel": "İsteğinize uyan kullanılabilir bir model yok. Ayarlar'dan bir sağlayıcıyı etkinleştirip anahtar ekleyin ya da yerel bir çalışma zamanı başlatın.",
   "msg.retry": "Yeniden dene",
   "msg.retryTitle": "Son mesajı yeniden gönder",
   "msg.edit": "Düzenle ve yeniden gönder",
@@ -70,6 +79,9 @@ const tr: Record<keyof typeof en, string> = {
   "tool.denied": "Reddedildi",
   "tool.planBlocked": "Plan modunda engellendi",
   "tool.stopped": "Durduruldu",
+  "clear.title": "Bu konuşma temizlensin mi?",
+  "clear.body": "Bu sohbetteki tüm mesajlar silinir ve geri getirilemez.",
+  "clear.confirm": "Temizle",
 };
 
 export type ChatKey = keyof typeof en;

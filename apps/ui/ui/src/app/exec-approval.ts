@@ -9,6 +9,7 @@ import type {
   StreamApprovalProposal,
 } from "../../../packages/gateway-protocol/src/schema/approvals.js";
 import type { ExecApprovalCommandSpan } from "../../../src/infra/exec-approvals-core.ts";
+import { friendlySummary, friendlyToolName } from "../polymind/coding/friendly.ts"; // POLYMIND
 import { beginControlUiInteraction, classifyControlUiErrorOutcome } from "./interaction-timing.ts";
 
 export type ExecApprovalRequestPayload = {
@@ -223,9 +224,9 @@ function parseApprovalRequested(
           allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
           scope: parseApprovalScope(request.scope),
         },
-        pluginTitle: command,
-        pluginDescription: readStringValue(request.toolName) ?? null,
-        pluginDetail: null,
+        pluginTitle: friendlySummary(command),
+        pluginDescription: friendlyToolName(readStringValue(request.toolName)) || null,
+        pluginDetail: readStringValue(request.detail) ?? null,
         pluginHasReviewEvidence: false,
         pluginSeverity: request.risk === "dangerous" ? "critical" : "warning",
         pluginId: "polymind",
@@ -268,8 +269,11 @@ function parseApprovalRequested(
         allowedDecisions: parseAllowedDecisions(request.allowedDecisions),
         scope: parseApprovalScope(request.scope),
       },
-      pluginTitle: title,
-      pluginDescription: readStringValue(request.description) ?? null,
+      pluginTitle: readStringValue(request.pluginId) === "polymind" ? friendlySummary(title) : title,
+      pluginDescription:
+        (readStringValue(request.pluginId) === "polymind"
+          ? friendlyToolName(readStringValue(request.description))
+          : readStringValue(request.description)) || null,
       pluginDetail: readStringValue(request.detail) ?? null,
       pluginHasReviewEvidence: request.hasReviewEvidence === true,
       pluginSeverity: readStringValue(request.severity) ?? null,

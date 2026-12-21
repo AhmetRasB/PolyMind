@@ -16,7 +16,6 @@ import {
   type ExecApprovalRequest,
 } from "../app/exec-approval.ts";
 import { registerApprovalsEnglish } from "../i18n/locales/en-approvals.ts";
-import { formatCountdown } from "../lib/format.ts";
 import { KEYBOARD_SHORTCUT_COMBOS } from "../lib/keyboard-shortcut-contract.ts";
 import { useOptionalApplication } from "../lib/reactive/context.ts";
 import { registerEnglishCatalog, t } from "../lib/reactive/i18n.ts";
@@ -245,11 +244,14 @@ export function SidebarApprovalRow(props: SidebarApprovalRowProps) {
               aria-label={expiryLabel()}
               title={expiryLabel()}
             >
-              {formatCountdown(approval().expiresAtMs, nowMs())}
+              {/* POLYMIND: say what the time is ("... içinde süresi dolar"), not a bare clock that reads like a timestamp */}
+              {expiryLabel()}
             </openclaw-approval-countdown>
           </div>
           <div class="sidebar-approval-row__command mono" title={approval().request.command}>
-            <span aria-hidden="true">$ </span>
+            <Show when={approval().kind === "exec"}>
+              <span aria-hidden="true">$ </span>
+            </Show>
             {command()}
           </div>
           <Show when={approval().request.scope}>

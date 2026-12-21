@@ -234,7 +234,34 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         (Some(_), _) => Some(SessionKind::SubChat),
         _ => None,
     };
-    let meta = ctx
+    // "Fork" (session menu, /fork): a child chat that starts with a copy of the parent's history.
+    let forked = if p_bool(p, "fork").unwrap_or(false) {
+        match &parent {
+            Some(par) => {
+                let msgs = store.list_messages(&par.id).await?;
+                // while a run is active, fork from the last completed message (not a half written answer)
+                let cut = if p_str(p, "forkFrom") == Some("last-completed") { msgs.iter().rev().find(|m| m.role == Role::Assistant || m.role == Role::User) } else { msgs.last() };
+                match cut {
+                    Some(m) => {
+                        let mut child = ctx.deps.engine.fork(&par.id, &m.id).await?;
+                        child.title = title.clone().unwrap_or_else(|| {
+                            let base = par.title.trim_end_matches(" (fork)").trim_end_matches(" (çatal)");
+                            format!("{} ({})", base, if crate::translate::prefers_turkish(ctx) { "çatal" } else { "fork" })
+                        });
+                        store.upsert_session(&child).await?;
+                        Some(child)
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+    let meta = match forked {
+        Some(child) => child,
+        None => ctx
         .deps
         .engine
         .create_session(CreateSessionArgs {
@@ -247,7 +274,8 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             cwd: p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::to_string),
             ..Default::default()
         })
-        .await?;
+        .await?,
+    };
     if let Some(mode) = p_str(p, "permissionMode") {
         apply_permission_mode(ctx, &meta.id, mode).await?;
     }

@@ -101,7 +101,8 @@ export function createComposerDictationOptions(
         failure.kind === "interrupted" && failure.preservesText
           ? t("chat.composer.dictationInterruptedRecovery")
           : t("chat.composer.dictationStartRecovery");
-      setError(`${message} ${recovery}`);
+      // POLYMIND: a permission message already ends with "...try again": do not add a second "try again" sentence
+      setError(/(try again|tekrar dene)[^.!?]*[.!?]?\s*$/i.test(message) ? message : `${message} ${recovery}`);
     },
     onOpenDictationSettings: devicePicker.canConfigure ? props.onOpenDictationSettings : undefined,
   };

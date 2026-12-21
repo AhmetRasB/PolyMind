@@ -16,6 +16,12 @@ export function friendlyRunError(raw: string, model?: string): string {
   if (missingKey) {
     return model ? ct("err.noKeyNamed", { model }) : ct("err.noKey");
   }
+  if (lower.includes("passed the routing filters")) {
+    return ct("err.routing");
+  }
+  if (lower.includes("no usable model matches")) {
+    return lower.includes('"local"') ? ct("err.noLocal") : ct("err.noModel");
+  }
   if (lower.startsWith("model error") || lower.includes("attempt(s) failed")) {
     if (lower.includes("unauthorized") || lower.includes("invalid api key") || lower.includes("401")) {
       return ct("err.auth");

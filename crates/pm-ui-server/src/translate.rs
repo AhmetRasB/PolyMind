@@ -20,6 +20,115 @@ const COALESCE: Duration = Duration::from_millis(40);
 const MAX_TOOL_BUF: usize = 20_000;
 const MAX_DIFF_DETAIL: usize = 16 * 1024;
 
+// ---- notices of slash commands and friendly errors (POLYMIND)
+
+use std::collections::HashSet;
+use std::sync::Mutex;
+
+/// Engine run ids of runs that only carry a slash command's answer (no model call of their own).
+fn slash_runs() -> &'static Mutex<HashSet<String>> {
+    static S: std::sync::OnceLock<Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// Notices the engine raised before its run existed (`/team` usage, `/model` hints ...), with their time.
+fn pending_notices() -> &'static Mutex<Vec<(i64, String)>> {
+    static S: std::sync::OnceLock<Mutex<Vec<(i64, String)>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// True when the most recently connected screen runs in Turkish.
+pub(crate) fn prefers_turkish(ctx: &UiCtx) -> bool {
+    crate::clients::list(&ctx.boot_id).iter().rev().find_map(|c| c.locale.as_deref()).is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"))
+}
+
+/// A slash command's English notice, in the user's language.
+pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
+    if !tr {
+        return msg.to_string();
+    }
+    let exact = [
+        ("Nothing to compact yet.", "Henüz özetlenecek bir şey yok."),
+        ("Conversation compacted: older turns were summarized.", "Sohbet özetlendi: eski konuşmalar kısaltıldı, bağlamda yer açıldı."),
+        ("Nothing to carry over yet.", "Taşınacak bir şey yok. Önce biraz konuşun, sonra /newtask ile devam edin."),
+        ("Usage: /council <question>", "Kullanım: /council <soru>"),
+        ("Usage: /deep-planning <what you want to build or change>", "Kullanım: /deep-planning <yapmak veya değiştirmek istediğiniz şey>"),
+        (
+            "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task",
+            "Kullanım: /team [parallel|council|pipeline|coordinator] @ajan1 @ajan2 ... : görev\nÖrnek: /team @claude @gemini : bu hatayı birlikte incele\nEn az bir ajan veya model (@ ile) ve bir görev yazmalısınız.",
+        ),
+    ];
+    for (en, trm) in exact {
+        if msg == en {
+            return trm.to_string();
+        }
+    }
+    if let Some(rest) = msg.strip_prefix("Compaction failed: ") {
+        return format!("Özetleme başarısız oldu: {rest}");
+    }
+    if let Some(rest) = msg.strip_prefix("Model switched to ") {
+        return format!("Model değiştirildi: {rest}");
+    }
+    if let Some(rest) = msg.strip_prefix("Switched to ") {
+        if let Some(mode) = rest.strip_suffix(" mode") {
+            return format!("{mode} moduna geçildi");
+        }
+    }
+    if msg.starts_with("New task created: ") {
+        if let Some(title) = msg.split('"').nth(1) {
+            return format!("Yeni görev oluşturuldu: \"{title}\". Kenar çubuğundan açıp bir mesaj göndererek devam edebilirsiniz.");
+        }
+    }
+    msg.to_string()
+}
+
+fn tags_of(msg: &str) -> Vec<String> {
+    let Some(start) = msg.find('[') else { return vec![] };
+    let Some(end) = msg[start..].find(']') else { return vec![] };
+    msg[start + 1..start + end].split(',').map(|t| t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()).collect()
+}
+
+/// Engine / router error text without internal jargon, with a hint on what to do.
+pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
+    let l = msg.to_lowercase();
+    if l.contains("passed the routing filters") {
+        return if tr {
+            "Seçtiğiniz model bu sohbeti işleyemiyor: görselleri okuyamıyor, araç desteği yok ya da şu an kullanılamıyor. Görselli bir sohbette görsel destekli bir model seçin ya da modeli Otomatik'e alın.".into()
+        } else {
+            "The model you picked cannot handle this chat: it may not read images, may lack tool support, or is unavailable right now. In a chat with images pick a model that supports them, or switch back to Auto.".into()
+        };
+    }
+    if l.contains("no usable model matches") {
+        let tags = tags_of(msg);
+        let tools = l.contains("tool support");
+        let vision = l.contains("vision");
+        let local = tags.iter().any(|t| t == "local");
+        let mut extra_tr = String::new();
+        let mut extra_en = String::new();
+        if tools {
+            extra_tr.push_str(" Araç desteği olan bir model gerekiyor.");
+            extra_en.push_str(" A model with tool support is required.");
+        }
+        if vision {
+            extra_tr.push_str(" Görselleri okuyabilen bir model gerekiyor.");
+            extra_en.push_str(" A model that can read images is required.");
+        }
+        return match (local, tr) {
+            (true, true) => format!("Yerel model bulunamadı. Ayarlar'dan bir yerel çalışma zamanı başlatın ve bir model indirin, sonra tekrar deneyin.{extra_tr}"),
+            (true, false) => format!("No local model is available. Start a local runtime in Settings and download a model, then try again.{extra_en}"),
+            (false, true) => {
+                let what = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+                format!("İsteğinize uyan kullanılabilir bir model yok{what}. Ayarlar'dan bir sağlayıcıyı etkinleştirip anahtar ekleyin ya da yerel bir çalışma zamanı başlatın.{extra_tr}")
+            }
+            (false, false) => {
+                let what = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+                format!("No usable model matches your request{what}. Enable a provider and add a key in Settings, or start a local runtime.{extra_en}")
+            }
+        };
+    }
+    msg.to_string()
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct SessionStatus {
     pub status: &'static str,
@@ -286,10 +395,24 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
     match ev {
         AgentEvent::RunStarted { run_id, session_id, model, parent_run_id, agent: _, mode: _ } => {
             ensure_run(ctx, &run_id, &session_id, parent_run_id.as_ref()).await;
+            // A run without a model is a slash command: its notices become the answer text of the run.
+            let slash = model.is_none() && parent_run_id.is_none();
+            let tr = prefers_turkish(ctx);
+            let early: Vec<String> = if slash {
+                lk(slash_runs()).insert(run_id.clone());
+                let fresh = now();
+                std::mem::take(&mut *lk(pending_notices())).into_iter().filter(|(t, _)| fresh - t < 5_000).map(|(_, m)| m).collect()
+            } else {
+                lk(pending_notices()).clear();
+                Vec::new()
+            };
             let mut frames = Vec::new();
             {
                 let mut runs = lk(&ctx.runs);
                 if let Some(r) = runs.get_mut(&run_id) {
+                    for m in &early {
+                        append_note(r, &slash_notice_text(m, tr));
+                    }
                     r.model = model.clone();
                     frames.push(r.lifecycle("start", json!({})));
                     if let Some(m) = &model {
@@ -495,18 +618,32 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
         }
         AgentEvent::Notice { level, message } => {
             let lower = message.to_lowercase();
+            let tr = prefers_turkish(ctx);
             let mut out = None;
+            let mut stash = false;
             {
                 let mut runs = lk(&ctx.runs);
-                let target = runs.values_mut().filter(|r| !r.terminal_sent).max_by_key(|r| r.started_at);
-                if let Some(r) = target {
-                    out = Some(if lower.contains("compact") {
-                        r.agent("compaction", json!({ "phase": "end", "message": message }))
-                    } else if level == NoticeLevel::Info {
-                        r.agent("notice", json!({ "phase": "info", "message": message }))
-                    } else {
-                        r.agent("notice", json!({ "phase": "warning", "message": message }))
-                    });
+                let slash = lk(slash_runs()).clone();
+                let target = runs.iter_mut().filter(|(_, r)| !r.terminal_sent).max_by_key(|(_, r)| r.started_at);
+                match target {
+                    Some((k, r)) if slash.contains(k) => append_note(r, &slash_notice_text(&message, tr)),
+                    Some((_, r)) => {
+                        out = Some(if lower.contains("compact") {
+                            r.agent("compaction", json!({ "phase": "end", "message": message }))
+                        } else if level == NoticeLevel::Info {
+                            r.agent("notice", json!({ "phase": "info", "message": message }))
+                        } else {
+                            r.agent("notice", json!({ "phase": "warning", "message": message }))
+                        });
+                    }
+                    None => stash = true,
+                }
+            }
+            if stash {
+                let mut p = lk(pending_notices());
+                p.push((now(), message));
+                if p.len() > 8 {
+                    p.remove(0);
                 }
             }
             if let Some(f) = out {
@@ -514,6 +651,65 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             }
         }
     }
+}
+
+/// Add a slash command's notice to the text of its run (shown as the assistant answer).
+fn append_note(r: &mut RunState, note: &str) {
+    if !r.text.is_empty() {
+        r.text.push_str("\n\n");
+        r.pending_text.push_str("\n\n");
+    }
+    r.text.push_str(note);
+    r.pending_text.push_str(note);
+}
+
+/// What an edit will change, as a small diff, built from the tool input when the engine could not preview the file.
+fn input_preview(tool: &str, input: &Value) -> Option<String> {
+    fn lines(prefix: char, text: &str, out: &mut String) {
+        for l in text.lines().take(40) {
+            out.push(prefix);
+            out.push_str(l);
+            out.push('\n');
+        }
+        if text.lines().count() > 40 {
+            out.push_str(&format!("{prefix}... ({} more lines)\n", text.lines().count() - 40));
+        }
+    }
+    let path = input.get("path").and_then(Value::as_str)?;
+    let mut out = String::new();
+    let mut body = String::new();
+    let (mut removed, mut added) = (0usize, 0usize);
+    match tool {
+        "write_file" => {
+            let content = input.get("content").and_then(Value::as_str)?;
+            added = content.lines().count().min(41);
+            lines('+', content, &mut body);
+        }
+        "edit_file" => {
+            let mut ops: Vec<(String, String)> = Vec::new();
+            if let Some(old) = input.get("old_string").and_then(Value::as_str) {
+                ops.push((old.to_string(), input.get("new_string").and_then(Value::as_str).unwrap_or_default().to_string()));
+            }
+            for e in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+                if let Some(old) = e.get("old_string").and_then(Value::as_str) {
+                    ops.push((old.to_string(), e.get("new_string").and_then(Value::as_str).unwrap_or_default().to_string()));
+                }
+            }
+            if ops.is_empty() {
+                return None;
+            }
+            for (old, new) in ops {
+                removed += old.lines().count().min(41);
+                added += new.lines().count().min(41);
+                lines('-', &old, &mut body);
+                lines('+', &new, &mut body);
+            }
+        }
+        _ => return None,
+    }
+    out.push_str(&format!("--- {path}\n+++ {path}\n@@ -1,{removed} +1,{added} @@\n"));
+    out.push_str(&body);
+    Some(out)
 }
 
 async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
@@ -552,6 +748,9 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
                 "host": "gateway", "allowedDecisions": allowed, "acceptsNote": true, "toolName": req.tool,
                 "risk": serde_json::to_value(req.risk).unwrap_or(Value::Null),
             });
+            if let Some(d) = input_preview(&req.tool, &req.input) {
+                r["detail"] = json!(clip_detail(&d));
+            }
             if let Some(c) = meta.as_ref().and_then(|m| m.cwd.as_ref()) {
                 r["cwd"] = json!(c.display().to_string());
             }
@@ -669,6 +868,8 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
 
 async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, stop: StopReason, error: Option<String>, usage: Option<Usage>) {
     ensure_run(ctx, &run_id, &session_id, None).await;
+    lk(slash_runs()).remove(&run_id);
+    let error = error.map(|e| friendly_error(&e, prefers_turkish(ctx)));
     let mut frames = Vec::new();
     let oc_run;
     let parent;
@@ -775,6 +976,40 @@ mod tests {
         assert_eq!(a1.payload["seq"], 1);
         assert_eq!(c0.payload["seq"], 0);
         assert_eq!(a0.payload["data"]["phase"], "start");
+    }
+
+    #[test]
+    fn slash_notices_follow_the_language() {
+        assert_eq!(slash_notice_text("Nothing to compact yet.", false), "Nothing to compact yet.");
+        assert_eq!(slash_notice_text("Nothing to compact yet.", true), "Henüz özetlenecek bir şey yok.");
+        assert!(slash_notice_text("Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task", true).contains("Örnek: /team"));
+        assert_eq!(slash_notice_text("Switched to PLAN mode", true), "PLAN moduna geçildi");
+        assert_eq!(slash_notice_text("something else", true), "something else");
+    }
+
+    #[test]
+    fn routing_errors_lose_their_jargon() {
+        let raw = "Model error: model not found: none of the requested models passed the routing filters (only/ignore/free-only/capabilities)";
+        for tr in [false, true] {
+            let t = friendly_error(raw, tr);
+            assert!(!t.contains("routing filters") && !t.contains("only/ignore"), "{t}");
+        }
+        assert!(friendly_error(raw, false).contains("images"));
+        let local = "model not found: no usable model matches tags [\"local\"] + tool support. Enable a provider and add a key (or start a local runtime) in Settings.";
+        let t = friendly_error(local, true);
+        assert!(t.starts_with("Yerel model bulunamadı") && !t.contains("[\""), "{t}");
+        assert!(friendly_error(local, false).starts_with("No local model"));
+        assert_eq!(friendly_error("boom", true), "boom");
+    }
+
+    #[test]
+    fn edit_input_becomes_a_small_diff() {
+        let d = input_preview("edit_file", &json!({ "path": "src/a.rs", "old_string": "port: 8080", "new_string": "port: 3000" })).unwrap();
+        assert!(d.starts_with("--- src/a.rs\n+++ src/a.rs\n@@ -1,1 +1,1 @@\n"));
+        assert!(d.contains("-port: 8080\n+port: 3000\n"));
+        let w = input_preview("write_file", &json!({ "path": "n.txt", "content": "a\nb" })).unwrap();
+        assert!(w.contains("@@ -1,0 +1,2 @@") && w.ends_with("+a\n+b\n"));
+        assert!(input_preview("bash", &json!({ "command": "ls" })).is_none());
     }
 
     #[test]

@@ -81,3 +81,11 @@ export function localizeGatewayResult<T>(method: string, result: T): T {
   }
   return fn ? (walk(result, 0, fn) as T) : result;
 }
+
+/** Session events carry the same server strings (default title "New chat"): localize them like the list results. */
+export function localizeGatewayEvent<T extends { event?: string }>(event: T): T {
+  if (getLocale() !== "tr" || !/^sessions\.changed$/.test(event.event ?? "")) {
+    return event;
+  }
+  return walk(event, 0, (v) => TR[v] ?? v) as T;
+}

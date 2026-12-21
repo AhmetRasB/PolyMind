@@ -1,0 +1,726 @@
+//! Polymind "channels" screens: RPC adapter between the OpenClaw-protocol UI and the Polymind backend.
+//!
+//! `polymind.channels.*` drive the Polymind Channels page (Telegram, Discord, Slack, webhook accounts);
+//! `channels.status`, `channels.pairing.*` and `channels.logout` answer the upstream names that other parts of the
+//! app still call. Everything goes through the `pm-gateway` channel runtime (`UiDeps::gateway`) when the host
+//! attached one: saving, enabling and disabling a channel starts and stops its runtime task, tokens live in the
+//! secret store under `channel:<id>`.
+//!
+//! Without a gateway (demo server, tests) channels are only stored (same kv rows the gateway reads when it
+//! starts), tokens stay in process memory and the connection test is a clearly marked simulation that never
+//! touches the network.
+//!
+//! Secrets: a token travels once in `token` / `appToken`; responses carry only "set" and the last four characters.
+//! The one exception is a freshly generated webhook secret, returned once by the save that created it.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+use pm_gateway::PairingInfo;
+use pm_types::*;
+use serde_json::{json, Map, Value};
+
+use crate::convert::{parse_target, target_to_string};
+use crate::ctx::UiCtx;
+use crate::wire::*;
+
+pub const METHODS: &[&str] = &[
+    "polymind.channels.list",
+    "polymind.channels.save",
+    "polymind.channels.setEnabled",
+    "polymind.channels.delete",
+    "polymind.channels.test",
+    "polymind.channels.pairing.list",
+    "polymind.channels.pairing.approve",
+    "polymind.channels.pairing.reject",
+    // "channels.status" is advertised by the core list; this module answers it first.
+    "channels.pairing.list",
+    "channels.pairing.approve",
+    "channels.pairing.dismiss",
+    "channels.logout",
+];
+
+const EV_CHANGED: &str = "polymind.channels.changed";
+const CH_PREFIX: &str = "gateway/channels/";
+const MAX_ALLOW: usize = 200;
+const PAIRING_PER_CHANNEL: u64 = 20;
+const PAIRING_TTL_MS: u64 = 600_000;
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(match method {
+        "polymind.channels.list" => list(ctx).await,
+        "polymind.channels.save" => save(ctx, p).await,
+        "polymind.channels.setEnabled" => set_enabled(ctx, p).await,
+        "polymind.channels.delete" => delete(ctx, p).await,
+        "polymind.channels.test" => test(ctx, p).await,
+        "polymind.channels.pairing.list" => pairing_list(ctx).await,
+        "polymind.channels.pairing.approve" => pairing_resolve(ctx, p, true).await,
+        "polymind.channels.pairing.reject" => pairing_resolve(ctx, p, false).await,
+        "channels.status" => upstream_status(ctx).await,
+        "channels.pairing.list" => upstream_pairing_list(ctx).await,
+        "channels.pairing.approve" => upstream_pairing_resolve(ctx, p, true).await,
+        "channels.pairing.dismiss" => upstream_pairing_resolve(ctx, p, false).await,
+        "channels.logout" => upstream_logout(ctx, p).await,
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ kinds
+
+struct KindInfo {
+    id: &'static str,
+    label: &'static str,
+    kind: Option<ChannelKind>,
+    /// Why a kind Polymind does not ship is unavailable.
+    reason: &'static str,
+}
+
+const KINDS: &[KindInfo] = &[
+    KindInfo { id: "telegram", label: "Telegram", kind: Some(ChannelKind::Telegram), reason: "" },
+    KindInfo { id: "discord", label: "Discord", kind: Some(ChannelKind::Discord), reason: "" },
+    KindInfo { id: "slack", label: "Slack", kind: Some(ChannelKind::Slack), reason: "" },
+    KindInfo { id: "webhook", label: "Webhook", kind: Some(ChannelKind::Webhook), reason: "" },
+    KindInfo { id: "whatsapp", label: "WhatsApp", kind: None, reason: "WhatsApp needs a linked phone session; Polymind has no WhatsApp connector." },
+    KindInfo { id: "signal", label: "Signal", kind: None, reason: "Polymind has no Signal connector (it needs the signal-cli daemon)." },
+    KindInfo { id: "imessage", label: "iMessage", kind: None, reason: "Polymind has no iMessage connector." },
+    KindInfo { id: "matrix", label: "Matrix", kind: None, reason: "Polymind has no Matrix connector yet." },
+    KindInfo { id: "msteams", label: "Microsoft Teams", kind: None, reason: "Polymind has no Microsoft Teams connector yet." },
+];
+
+fn kind_id(k: ChannelKind) -> &'static str {
+    match k {
+        ChannelKind::Telegram => "telegram",
+        ChannelKind::Discord => "discord",
+        ChannelKind::Slack => "slack",
+        ChannelKind::Webhook => "webhook",
+    }
+}
+
+fn kind_label(k: ChannelKind) -> &'static str {
+    KINDS.iter().find(|i| i.kind == Some(k)).map(|i| i.label).unwrap_or("Channel")
+}
+
+fn parse_kind(s: &str) -> Result<ChannelKind, RpcError> {
+    match KINDS.iter().find(|i| i.id == s) {
+        Some(KindInfo { kind: Some(k), .. }) => Ok(*k),
+        Some(i) => Err(RpcError::invalid(format!("{} is not available: {}", i.label, i.reason))),
+        None => Err(RpcError::invalid(format!("unknown channel type: {s}"))),
+    }
+}
+
+/// The text form `parse_target` reads back ("polymind/free" keeps its tag).
+fn model_string(t: &RouteTarget) -> String {
+    match t {
+        RouteTarget::Auto { tags } if tags.iter().any(|x| x == "free") => "polymind/free".into(),
+        other => target_to_string(other),
+    }
+}
+
+fn catalog() -> Value {
+    Value::Array(
+        KINDS
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "label": i.label,
+                    "available": i.kind.is_some(),
+                    "reason": if i.kind.is_some() { Value::Null } else { json!(i.reason) },
+                })
+            })
+            .collect(),
+    )
+}
+
+// ------------------------------------------------------- demo / no-gateway
+
+/// Set by demo hosts: channels are then only stored and tested by simulation, even when a gateway is attached,
+/// so a demo never opens a connection to a chat platform.
+pub const SIMULATE_ENV: &str = "POLYMIND_CHANNELS_SIMULATE";
+
+/// The channel runtime, or `None` when the host did not attach one or asked for simulation.
+fn runtime(ctx: &Arc<UiCtx>) -> Option<&Arc<pm_gateway::Gateway>> {
+    if std::env::var_os(SIMULATE_ENV).is_some_and(|v| !v.is_empty() && v != "0") {
+        return None;
+    }
+    ctx.deps.gateway.as_ref()
+}
+
+#[derive(Default)]
+struct Detached {
+    /// (channel id, label) -> secret. In memory only: the real secret store belongs to the channel runtime.
+    secrets: HashMap<(String, String), String>,
+}
+
+fn detached() -> &'static Mutex<Detached> {
+    static D: OnceLock<Mutex<Detached>> = OnceLock::new();
+    D.get_or_init(Default::default)
+}
+
+fn dget(id: &str, label: &str) -> Option<String> {
+    detached().lock().unwrap_or_else(|e| e.into_inner()).secrets.get(&(id.to_string(), label.to_string())).cloned().filter(|s| !s.trim().is_empty())
+}
+
+fn dset(id: &str, label: &str, v: &str) {
+    detached().lock().unwrap_or_else(|e| e.into_inner()).secrets.insert((id.to_string(), label.to_string()), v.to_string());
+}
+
+fn ddel(id: &str) {
+    detached().lock().unwrap_or_else(|e| e.into_inner()).secrets.retain(|(i, _), _| i != id);
+}
+
+fn last4(s: &str) -> String {
+    let t = s.trim();
+    let n = t.chars().count();
+    t.chars().skip(n.saturating_sub(4)).collect()
+}
+
+// ------------------------------------------------------------------ rows
+
+struct Row {
+    cfg: ChannelConfig,
+    connected: bool,
+    error: Option<String>,
+    handled: u64,
+    last_at: Option<i64>,
+    pairings: Vec<PairingInfo>,
+    token_hint: Option<String>,
+    app_hint: Option<String>,
+}
+
+async fn rows(ctx: &Arc<UiCtx>) -> Vec<Row> {
+    if let Some(gw) = runtime(ctx) {
+        let mut out = vec![];
+        for st in gw.list_channels().await {
+            let (token_hint, app_hint) = gw.channel_secret_hints(&st.config.id).await;
+            let pairings = gw.pairing_details(&st.config.id);
+            out.push(Row { cfg: st.config, connected: st.connected, error: st.error, handled: st.messages_handled, last_at: st.last_activity_at, pairings, token_hint, app_hint });
+        }
+        return out;
+    }
+    let mut out = vec![];
+    for (_, v) in ctx.deps.store.kv_list(CH_PREFIX).await.unwrap_or_default() {
+        if let Ok(cfg) = serde_json::from_value::<ChannelConfig>(v) {
+            let token_hint = dget(&cfg.id, "token").map(|s| last4(&s));
+            let app_hint = dget(&cfg.id, "app_token").map(|s| last4(&s));
+            out.push(Row { cfg, connected: false, error: None, handled: 0, last_at: None, pairings: vec![], token_hint, app_hint });
+        }
+    }
+    out.sort_by(|a, b| a.cfg.name.cmp(&b.cfg.name).then(a.cfg.id.cmp(&b.cfg.id)));
+    out
+}
+
+async fn find_row(ctx: &Arc<UiCtx>, id: &str) -> Option<Row> {
+    rows(ctx).await.into_iter().find(|r| r.cfg.id == id)
+}
+
+fn state_of(r: &Row, attached: bool) -> &'static str {
+    if !r.cfg.enabled {
+        "disabled"
+    } else if !attached {
+        "detached"
+    } else if r.error.is_some() && !r.connected {
+        "error"
+    } else if r.connected {
+        "running"
+    } else {
+        "connecting"
+    }
+}
+
+fn row_json(ctx: &Arc<UiCtx>, r: &Row, base: Option<&str>) -> Value {
+    let attached = runtime(ctx).is_some();
+    let mut settings = Map::new();
+    for k in ["default_to", "url"] {
+        if let Some(v) = r.cfg.settings.get(k).filter(|v| !v.trim().is_empty()) {
+            settings.insert(k.into(), json!(v));
+        }
+    }
+    let webhook_path = (r.cfg.kind == ChannelKind::Webhook).then(|| format!("/channels/webhook/{}", r.cfg.id));
+    json!({
+        "id": r.cfg.id,
+        "kind": kind_id(r.cfg.kind),
+        "kindLabel": kind_label(r.cfg.kind),
+        "name": r.cfg.name,
+        "enabled": r.cfg.enabled,
+        "state": state_of(r, attached),
+        "connected": r.connected,
+        "error": r.error,
+        "agentProfileId": r.cfg.agent_profile_id,
+        "model": r.cfg.target.as_ref().map(model_string),
+        "allowFrom": r.cfg.allow_from,
+        "requireMention": r.cfg.require_mention,
+        "settings": settings,
+        "tokenSet": r.token_hint.is_some(),
+        "tokenHint": r.token_hint,
+        "appTokenSet": r.app_hint.is_some(),
+        "appTokenHint": r.app_hint,
+        "messagesHandled": r.handled,
+        "lastActivityAt": r.last_at,
+        "pendingPairings": r.pairings.len(),
+        "webhookPath": webhook_path,
+        "webhookUrl": webhook_path.as_ref().zip(base).map(|(p, b)| format!("{b}{p}")),
+    })
+}
+
+async fn gateway_base(ctx: &Arc<UiCtx>) -> (Option<String>, bool) {
+    match runtime(ctx) {
+        Some(gw) => {
+            let st = gw.status().await;
+            (st.url.filter(|_| st.running), st.running)
+        }
+        None => (None, false),
+    }
+}
+
+fn changed(ctx: &Arc<UiCtx>, id: &str) {
+    ctx.emit_event(EV_CHANGED, json!({ "id": id, "ts": now() }));
+}
+
+// ------------------------------------------------------------------ list
+
+async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let rows = rows(ctx).await;
+    let (base, api_running) = gateway_base(ctx).await;
+    let agents: Vec<Value> = ctx
+        .load_agents()
+        .await
+        .into_iter()
+        .map(|a| json!({ "id": a.id, "handle": a.handle, "name": a.name, "model": target_to_string(&a.target) }))
+        .collect();
+    let channels: Vec<Value> = rows.iter().map(|r| row_json(ctx, r, base.as_deref())).collect();
+    let pending: usize = rows.iter().map(|r| r.pairings.len()).sum();
+    Ok(json!({
+        "runtime": if runtime(ctx).is_some() { "attached" } else { "detached" },
+        "apiServerRunning": api_running,
+        "kinds": catalog(),
+        "channels": channels,
+        "agents": agents,
+        "pendingPairings": pending,
+        "limits": { "pendingPerChannel": PAIRING_PER_CHANNEL, "ttlMs": PAIRING_TTL_MS },
+        "ts": now(),
+    }))
+}
+
+// ------------------------------------------------------------------ save
+
+struct SaveArgs {
+    cfg: ChannelConfig,
+    token: Option<String>,
+    app_token: Option<String>,
+    rotate: bool,
+}
+
+fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else if t.len() > 4096 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                Err(RpcError::invalid(format!("{k} is not a valid token")))
+            } else {
+                Ok(Some(t.to_string()))
+            }
+        }
+        Some(_) => Err(RpcError::invalid(format!("{k} must be text"))),
+    }
+}
+
+fn http_url(s: &str) -> bool {
+    let l = s.to_ascii_lowercase();
+    (l.starts_with("http://") || l.starts_with("https://")) && !l.contains(char::is_whitespace) && s.len() <= 2048
+}
+
+async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Result<SaveArgs, RpcError> {
+    let mut cfg = match existing {
+        Some(r) => r.cfg.clone(),
+        None => {
+            let kind = parse_kind(p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required"))?)?;
+            ChannelConfig { id: String::new(), kind, name: String::new(), enabled: true, agent_profile_id: None, target: None, allow_from: vec![], require_mention: true, settings: Default::default() }
+        }
+    };
+    if let (Some(r), Some(k)) = (existing, p_str(p, "kind")) {
+        if parse_kind(k)? != r.cfg.kind {
+            return Err(RpcError::invalid("the type of an existing channel cannot be changed"));
+        }
+    }
+    if let Some(n) = p_str(p, "name") {
+        let n = n.trim();
+        if n.is_empty() || n.chars().count() > 80 {
+            return Err(RpcError::invalid("name must be 1-80 characters"));
+        }
+        cfg.name = n.to_string();
+    }
+    if cfg.name.trim().is_empty() {
+        return Err(RpcError::invalid("name required"));
+    }
+    if let Some(b) = p_bool(p, "enabled") {
+        cfg.enabled = b;
+    }
+    if let Some(b) = p_bool(p, "requireMention") {
+        cfg.require_mention = b;
+    }
+    if p_has(p, "agentProfileId") {
+        let a = p_str(p, "agentProfileId").unwrap_or("").trim();
+        if a.is_empty() {
+            cfg.agent_profile_id = None;
+        } else {
+            if !ctx.load_agents().await.iter().any(|x| x.id == a) {
+                return Err(RpcError::invalid("that agent does not exist"));
+            }
+            cfg.agent_profile_id = Some(a.to_string());
+        }
+    }
+    if p_has(p, "model") {
+        let m = p_str(p, "model").unwrap_or("").trim();
+        cfg.target = if m.is_empty() { None } else { Some(parse_target(m).ok_or_else(|| RpcError::invalid("model must look like provider/model, polymind/auto or polymind/free"))?) };
+    }
+    if p_has(p, "allowFrom") {
+        let mut list: Vec<String> = vec![];
+        for s in p_str_list(p, "allowFrom") {
+            let s = s.trim().to_string();
+            let norm = |x: &str| x.trim().trim_start_matches('@').to_lowercase();
+            if s.is_empty() || list.iter().any(|x| norm(x) == norm(&s)) {
+                continue;
+            }
+            if s.chars().count() > 128 || s.chars().any(char::is_control) {
+                return Err(RpcError::invalid("an allowed sender is not valid"));
+            }
+            list.push(s);
+        }
+        if list.len() > MAX_ALLOW {
+            return Err(RpcError::invalid(format!("at most {MAX_ALLOW} allowed senders")));
+        }
+        cfg.allow_from = list;
+    }
+    if let Some(Value::Object(s)) = p.get("settings") {
+        for k in ["default_to", "url"] {
+            if let Some(v) = s.get(k) {
+                let v = v.as_str().unwrap_or("").trim();
+                if v.is_empty() {
+                    cfg.settings.remove(k);
+                } else {
+                    if k == "url" && !http_url(v) {
+                        return Err(RpcError::invalid("the outgoing URL must start with http:// or https://"));
+                    }
+                    if k == "default_to" && (v.chars().count() > 128 || v.chars().any(char::is_control)) {
+                        return Err(RpcError::invalid("the default destination is not valid"));
+                    }
+                    cfg.settings.insert(k.into(), v.to_string());
+                }
+            }
+        }
+    }
+    // Test hooks and one-shot flags are never taken from the UI.
+    cfg.settings.remove("generated_secret");
+    cfg.settings.remove("rotate_secret");
+    cfg.settings.remove("app_token");
+    let token = clean_secret(p, "token")?;
+    let app_token = clean_secret(p, "appToken")?;
+    let rotate = p_bool(p, "rotateSecret").unwrap_or(false);
+    if cfg.enabled && cfg.kind != ChannelKind::Webhook {
+        let has_token = token.is_some() || existing.is_some_and(|r| r.token_hint.is_some());
+        if !has_token {
+            return Err(RpcError::invalid("a token is required before this channel can be turned on"));
+        }
+        if cfg.kind == ChannelKind::Slack && !(app_token.is_some() || existing.is_some_and(|r| r.app_hint.is_some())) {
+            return Err(RpcError::invalid("Slack also needs the app-level token (xapp-...) for Socket Mode"));
+        }
+    }
+    Ok(SaveArgs { cfg, token, app_token, rotate })
+}
+
+/// Persist the channel (starting or stopping its runtime). Returns the stored row and a webhook secret that was
+/// generated by this call.
+async fn persist(ctx: &Arc<UiCtx>, mut a: SaveArgs) -> Result<(Row, Option<String>), RpcError> {
+    if a.cfg.id.trim().is_empty() {
+        a.cfg.id = new_id();
+    }
+    let id = a.cfg.id.clone();
+    let mut generated: Option<String> = None;
+    if let Some(gw) = runtime(ctx) {
+        let mut cfg = a.cfg.clone();
+        if let Some(app) = &a.app_token {
+            cfg.settings.insert("app_token".into(), app.clone());
+        }
+        if a.rotate {
+            cfg.settings.insert("rotate_secret".into(), "true".into());
+        }
+        let mut st = gw.save_channel(cfg, a.token.clone()).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+        generated = st.config.settings.remove("generated_secret");
+    } else {
+        if let Some(t) = &a.token {
+            dset(&id, "token", t);
+        }
+        if let Some(t) = &a.app_token {
+            dset(&id, "app_token", t);
+        }
+        if a.cfg.kind == ChannelKind::Webhook && a.token.is_none() && (a.rotate || dget(&id, "token").is_none()) {
+            let s = format!("pmh_{}{}", new_id().replace('-', ""), new_id().replace('-', ""));
+            dset(&id, "token", &s);
+            generated = Some(s);
+        }
+        let v = serde_json::to_value(&a.cfg).map_err(|e| RpcError::invalid(e.to_string()))?;
+        ctx.deps.store.kv_set(&format!("{CH_PREFIX}{id}"), &v).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+    }
+    changed(ctx, &id);
+    let row = find_row(ctx, &id).await.ok_or_else(|| RpcError::invalid("the channel was not saved"))?;
+    Ok((row, generated))
+}
+
+async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let existing = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
+        Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?),
+        None => None,
+    };
+    let args = build_cfg(ctx, p, existing.as_ref()).await?;
+    let (row, generated) = persist(ctx, args).await?;
+    let (base, _) = gateway_base(ctx).await;
+    Ok(json!({ "channel": row_json(ctx, &row, base.as_deref()), "generatedSecret": generated, "created": existing.is_none() }))
+}
+
+async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
+    let existing = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?;
+    let args = build_cfg(ctx, &json!({ "enabled": enabled }), Some(&existing)).await?;
+    let (row, _) = persist(ctx, args).await?;
+    let (base, _) = gateway_base(ctx).await;
+    Ok(json!({ "channel": row_json(ctx, &row, base.as_deref()) }))
+}
+
+async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    if find_row(ctx, id).await.is_none() {
+        return Err(RpcError::invalid("that channel no longer exists"));
+    }
+    if let Some(gw) = runtime(ctx) {
+        gw.delete_channel(id).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+    } else {
+        ctx.deps.store.kv_delete(&format!("{CH_PREFIX}{id}")).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+        ddel(id);
+    }
+    changed(ctx, id);
+    Ok(json!({ "ok": true, "id": id }))
+}
+
+// ------------------------------------------------------------------ test
+
+async fn test(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    let row = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?;
+    let t0 = std::time::Instant::now();
+    if let Some(gw) = runtime(ctx) {
+        let r = gw.test_channel(id).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+        return Ok(json!({ "ok": r.ok, "detail": r.detail, "identity": r.identity, "simulated": false, "ms": t0.elapsed().as_millis() as u64, "testedAt": now() }));
+    }
+    // No channel runtime: a simulation that never touches the network.
+    let ok = row.token_hint.is_some() || row.cfg.kind == ChannelKind::Webhook;
+    let detail = if ok {
+        "Simulated check (demo server): the token is stored, nothing was sent to the platform."
+    } else {
+        "No token is stored for this channel."
+    };
+    Ok(json!({ "ok": ok, "detail": detail, "identity": Value::Null, "simulated": true, "ms": 0, "testedAt": now() }))
+}
+
+// --------------------------------------------------------------- pairing
+
+fn iso(ms: i64) -> String {
+    let secs = ms.div_euclid(1000);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z", rem / 3600, rem % 3600 / 60, rem % 60, ms.rem_euclid(1000))
+}
+
+fn pairing_rows(rows: &[Row]) -> Vec<Value> {
+    let mut v = vec![];
+    for r in rows {
+        for q in &r.pairings {
+            v.push(json!({
+                "channelId": r.cfg.id,
+                "channelName": r.cfg.name,
+                "kind": kind_id(r.cfg.kind),
+                "kindLabel": kind_label(r.cfg.kind),
+                "sender": q.sender,
+                "code": q.code,
+                "createdAt": q.created_at,
+                "expiresAt": q.expires_at,
+            }));
+        }
+    }
+    v.sort_by_key(|x| std::cmp::Reverse(x["createdAt"].as_i64().unwrap_or(0)));
+    v
+}
+
+async fn pairing_list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let rows = rows(ctx).await;
+    Ok(json!({
+        "runtime": if runtime(ctx).is_some() { "attached" } else { "detached" },
+        "requests": pairing_rows(&rows),
+        "limits": { "pendingPerChannel": PAIRING_PER_CHANNEL, "ttlMs": PAIRING_TTL_MS },
+    }))
+}
+
+async fn resolve_pairing(ctx: &Arc<UiCtx>, channel_id: &str, code: &str, approve: bool) -> Result<(), RpcError> {
+    let gw = runtime(ctx).ok_or_else(|| RpcError::unavailable("The channel runtime is not attached to this server, so there are no pairing requests."))?;
+    let r = if approve { gw.approve_pairing(channel_id, code).await } else { gw.reject_pairing(channel_id, code).await };
+    r.map_err(|e| match e {
+        PmError::NotFound(_) => RpcError::invalid("This pairing request expired or was already handled."),
+        e => RpcError::invalid(e.to_string()),
+    })?;
+    changed(ctx, channel_id);
+    Ok(())
+}
+
+async fn pairing_resolve(ctx: &Arc<UiCtx>, p: &Value, approve: bool) -> RpcResult {
+    let channel = p_str(p, "channelId").ok_or_else(|| RpcError::invalid("channelId required"))?;
+    let code = p_str(p, "code").ok_or_else(|| RpcError::invalid("code required"))?;
+    let sender = find_row(ctx, channel).await.and_then(|r| r.pairings.iter().find(|q| q.code == code.trim()).map(|q| q.sender.clone()));
+    resolve_pairing(ctx, channel, code, approve).await?;
+    Ok(json!({ "ok": true, "sender": sender, "approved": approve }))
+}
+
+// ------------------------------------------------- upstream-shaped methods
+
+async fn upstream_status(ctx: &Arc<UiCtx>) -> RpcResult {
+    let rows = rows(ctx).await;
+    let attached = runtime(ctx).is_some();
+    let mut order: Vec<String> = vec![];
+    let mut labels = Map::new();
+    let mut channels = Map::new();
+    let mut accounts = Map::new();
+    let mut defaults = Map::new();
+    for k in KINDS.iter().filter(|k| k.kind.is_some()) {
+        let mine: Vec<&Row> = rows.iter().filter(|r| kind_id(r.cfg.kind) == k.id).collect();
+        if mine.is_empty() {
+            continue;
+        }
+        order.push(k.id.into());
+        labels.insert(k.id.into(), json!(k.label));
+        let running = attached && mine.iter().any(|r| r.cfg.enabled && r.connected);
+        channels.insert(k.id.into(), json!({ "configured": true, "running": running, "connected": running }));
+        defaults.insert(k.id.into(), json!(mine[0].cfg.id));
+        let list: Vec<Value> = mine
+            .iter()
+            .map(|r| {
+                json!({
+                    "accountId": r.cfg.id,
+                    "name": r.cfg.name,
+                    "enabled": r.cfg.enabled,
+                    "configured": true,
+                    "running": attached && r.cfg.enabled && r.connected,
+                    "connected": attached && r.cfg.enabled && r.connected,
+                    "lastError": r.error,
+                    "lastInboundAt": r.last_at,
+                    "allowFrom": r.cfg.allow_from,
+                })
+            })
+            .collect();
+        accounts.insert(k.id.into(), Value::Array(list));
+    }
+    Ok(json!({
+        "ts": now(),
+        "channelOrder": order,
+        "channelLabels": labels,
+        "channels": channels,
+        "channelAccounts": accounts,
+        "channelDefaultAccountId": defaults,
+    }))
+}
+
+async fn upstream_pairing_list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let rows = rows(ctx).await;
+    let accounts: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({ "channel": kind_id(r.cfg.kind), "channelLabel": kind_label(r.cfg.kind), "accountId": r.cfg.id, "accountLabel": r.cfg.name, "notifySupported": false }))
+        .collect();
+    let mut requests = vec![];
+    for r in &rows {
+        for q in &r.pairings {
+            requests.push(json!({
+                "requestId": q.code,
+                "channel": kind_id(r.cfg.kind),
+                "channelLabel": kind_label(r.cfg.kind),
+                "accountId": r.cfg.id,
+                "accountLabel": r.cfg.name,
+                "senderId": q.sender,
+                "senderLabel": q.sender,
+                "createdAt": iso(q.created_at),
+                "lastSeenAt": iso(q.created_at),
+                "expiresAt": iso(q.expires_at),
+                "notifySupported": false,
+            }));
+        }
+    }
+    Ok(json!({
+        "accounts": accounts,
+        "requests": requests,
+        "commandOwnerConfigured": true,
+        "limits": { "pendingPerAccount": PAIRING_PER_CHANNEL, "ttlMs": PAIRING_TTL_MS },
+    }))
+}
+
+async fn upstream_pairing_resolve(ctx: &Arc<UiCtx>, p: &Value, approve: bool) -> RpcResult {
+    let account = p_str(p, "accountId").ok_or_else(|| RpcError::invalid("accountId required"))?;
+    let code = p_str(p, "requestId").ok_or_else(|| RpcError::invalid("requestId required"))?;
+    let sender = find_row(ctx, account).await.and_then(|r| r.pairings.iter().find(|q| q.code == code.trim()).map(|q| q.sender.clone())).unwrap_or_default();
+    resolve_pairing(ctx, account, code, approve).await?;
+    if approve {
+        Ok(json!({ "requestId": code, "senderId": sender, "notification": "not-requested", "commandOwnerBootstrap": "not-requested", "identityLink": "not-requested" }))
+    } else {
+        Ok(json!({ "requestId": code, "senderId": sender }))
+    }
+}
+
+/// "Log out" of a channel = turn it off (its token stays in the secret store so it can be turned on again).
+async fn upstream_logout(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "accountId").filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("accountId required"))?;
+    let r = set_enabled(ctx, &json!({ "id": id, "enabled": false })).await?;
+    Ok(json!({ "channel": p_str(p, "channel").unwrap_or(""), "accountId": id, "cleared": true, "loggedOut": true, "channelRow": r["channel"] }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn iso_is_utc_rfc3339() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(1_766_275_200_123), "2025-12-21T00:00:00.123Z");
+    }
+
+    #[test]
+    fn unsupported_kinds_say_why() {
+        assert!(parse_kind("telegram").is_ok());
+        let e = parse_kind("whatsapp").unwrap_err();
+        assert!(e.message.contains("not available"), "{}", e.message);
+        assert!(parse_kind("nope").is_err());
+    }
+
+    #[test]
+    fn token_hint_never_shows_more_than_four() {
+        assert_eq!(last4("123456:ABCDEFGH"), "EFGH");
+        assert_eq!(last4("ab"), "ab");
+    }
+
+    #[test]
+    fn urls_must_be_http() {
+        assert!(http_url("https://example.com/hook"));
+        assert!(!http_url("file:///etc/passwd"));
+        assert!(!http_url("javascript:alert(1)"));
+    }
+}

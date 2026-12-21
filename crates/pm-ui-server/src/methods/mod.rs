@@ -12,6 +12,19 @@ mod approvals;
 mod auth;
 mod chat;
 mod config;
+mod empties;
+mod feat_usage;
+mod feat_automation;
+mod feat_channels;
+mod feat_memory;
+mod feat_logs;
+mod feat_meetings;
+mod feat_talk;
+mod feat_access;
+mod feat_system;
+mod feat_calendar;
+mod feat_ide;
+mod files;
 mod sessions;
 mod users;
 
@@ -42,6 +55,7 @@ pub const METHODS: &[&str] = &[
     "sessions.messages.subscribe",
     "sessions.messages.unsubscribe",
     "sessions.list",
+    "sessions.search",
     "sessions.describe",
     "sessions.create",
     "sessions.patch",
@@ -91,6 +105,7 @@ pub const METHODS: &[&str] = &[
     "progressCard.get",
     "update.status",
     "cron.list",
+    "users.setDisplayName",
     "users.listModelAccounts",
     "users.channelIdentity",
     "channels.status",
@@ -112,8 +127,31 @@ pub fn advertised_methods() -> Vec<&'static str> {
         polymind_local::METHODS, // POLYMIND: local
         polymind_studio::METHODS,
         polymind_skills::METHODS, // POLYMIND: skills
+        files::METHODS,
+        feat_usage::METHODS,
+        feat_automation::METHODS,
+        feat_channels::METHODS,
+        feat_memory::METHODS,
+        feat_logs::METHODS,
+        feat_meetings::METHODS,
+        feat_talk::METHODS,
+        feat_access::METHODS,
+        feat_system::METHODS,
+        feat_calendar::METHODS,
+        feat_ide::METHODS,
+        empties::METHODS,
     ] {
         v.extend_from_slice(extra);
+    }
+    v
+}
+
+/// The advertised methods for this server: the update methods only exist where the host app can update itself
+/// (the desktop shell); in a plain browser the Updates card must not appear.
+pub(crate) fn advertised_methods_for(ctx: &UiCtx) -> Vec<&'static str> {
+    let mut v = advertised_methods();
+    if ctx.deps.extras.updater.is_none() {
+        v.retain(|m| !m.starts_with("polymind.update."));
     }
     v
 }
@@ -191,6 +229,45 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
             return r.map(Reply::from);
         }
     }
+    if let Some(r) = feat_usage::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_automation::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_channels::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_memory::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_logs::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_meetings::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_access::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_talk::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_system::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_calendar::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = feat_ide::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = empties::answer(method, &p) {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = files::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
     let v: RpcResult = match method {
         "health" => Ok(health_snapshot(ctx)),
         "status" => Ok(json!({
@@ -208,6 +285,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         "sessions.messages.subscribe" => chat::messages_subscribe(ctx, &p).await,
         "sessions.messages.unsubscribe" => chat::messages_unsubscribe(ctx, &p).await,
         "sessions.list" => sessions::list(ctx, &p).await,
+        "sessions.search" => sessions::search(ctx, &p).await,
         "sessions.describe" => sessions::describe(ctx, &p).await,
         "sessions.create" => return sessions::create(ctx, &p).await,
         "sessions.patch" => sessions::patch(ctx, &p).await,
@@ -229,8 +307,9 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         "models.authLogout" => auth::logout(ctx, &p).await,
         "models.authOrderSet" => auth::order_set(ctx, &p).await,
         "models.probe" => auth::probe(ctx, &p).await,
-        "users.self" => users::self_profile(),
-        "users.list" => users::list(),
+        "users.self" => users::self_profile(ctx).await,
+        "users.list" => users::list(ctx).await,
+        "users.setDisplayName" => users::set_display_name(ctx, &p).await,
         "users.prefs.get" => users::prefs_get(ctx, &p).await,
         "users.prefs.set" => users::prefs_set(ctx, &p).await,
         "projects.list" => users::projects_list(ctx).await,

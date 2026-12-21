@@ -113,7 +113,8 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
     let mut seq = 1u64;
     let mut last_id: Option<String> = None;
     for m in &msgs {
-        let conv = convert_message(m, &ConvertOpts { seq_start: seq, tool_result_max_chars: tr_max, ..Default::default() });
+        let idem = if m.role == pm_types::Role::User { lk(&ctx.user_idem).get(&m.id).cloned() } else { None };
+        let conv = convert_message(m, &ConvertOpts { seq_start: seq, tool_result_max_chars: tr_max, run_id: idem.clone(), idempotency_key: idem, ..Default::default() });
         seq += conv.len() as u64;
         if !conv.is_empty() {
             last_id = Some(m.id.clone());

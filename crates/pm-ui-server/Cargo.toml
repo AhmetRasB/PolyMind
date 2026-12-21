@@ -13,10 +13,13 @@ pm-providers.workspace = true # POLYMIND: accounts (detect_cli, ollama_pull)
 pm-mcp.workspace = true
 pm-gateway.workspace = true
 pm-media.workspace = true
+pm-audio-capture = { path = "../pm-audio-capture" } # POLYMIND: meetings (live recording)
 pm-council = { path = "../pm-council" }
 pm-knowledge = { path = "../pm-knowledge" }
 pm-artifacts = { path = "../pm-artifacts" }
+pm-calendar = { path = "../pm-calendar" } # POLYMIND: calendar
 pm-local = { path = "../pm-local" } # POLYMIND: local
+pm-compact = { path = "../pm-compact" } # POLYMIND: access (token saver modes in Labs)
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
@@ -33,6 +36,11 @@ base64 = "0.23.1"
 mime_guess = "2.0.5"
 json5 = "1.3.8"
 reqwest = { workspace = true, features = ["form"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "registry"] } # POLYMIND: logs (capture layer)
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] } # POLYMIND: logs (timestamps)
+sysinfo = { version = "0.40.5", default-features = false, features = ["system", "disk"] } # POLYMIND: devices (this computer)
+portable-pty = "=0.9.0" # POLYMIND: ide (terminal PTY, MIT)
+regex.workspace = true # POLYMIND: ide (search without ripgrep)
 
 [dev-dependencies]
 pm-store.workspace = true

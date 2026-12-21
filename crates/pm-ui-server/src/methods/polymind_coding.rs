@@ -32,6 +32,7 @@ pub const METHODS: &[&str] = &[
     "polymind.mode.set",
     "polymind.autoApprove.get",
     "polymind.autoApprove.set",
+    "polymind.autoApprove.revokeGrant",
     "polymind.checkpoints.list",
     "polymind.checkpoints.diff",
     "polymind.checkpoints.restore",
@@ -67,6 +68,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.mode.set" => mode_set(ctx, p).await,
         "polymind.autoApprove.get" => auto_approve_get(ctx, p).await,
         "polymind.autoApprove.set" => auto_approve_set(ctx, p).await,
+        "polymind.autoApprove.revokeGrant" => auto_approve_revoke(ctx, p).await,
         "polymind.checkpoints.list" => checkpoints_list(ctx, p).await,
         "polymind.checkpoints.diff" => checkpoints_diff(ctx, p).await,
         "polymind.checkpoints.restore" => checkpoints_restore(ctx, p).await,
@@ -284,11 +286,31 @@ fn aa_payload(scope: &str, global: &AutoApprove, session: Option<&AutoApprove>) 
     })
 }
 
+/// "tool|Risk|scope" -> display parts.
+fn grant_json(key: &str) -> Value {
+    let mut parts = key.splitn(3, '|');
+    let tool = parts.next().unwrap_or("");
+    let _risk = parts.next();
+    let scope = parts.next().unwrap_or("");
+    let label = if scope.is_empty() { tool.to_string() } else { format!("{tool}: {scope}") };
+    json!({ "key": key, "tool": tool, "label": label })
+}
+
+async fn auto_approve_revoke(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
+    let removed = ctx.deps.engine.revoke_session_grant(&meta.id, key);
+    let grants: Vec<Value> = ctx.deps.engine.session_grants(&meta.id).iter().map(|k| grant_json(k)).collect();
+    Ok(json!({ "ok": true, "removed": removed, "sessionGrants": grants }))
+}
+
 async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let global = ctx.deps.engine.config().auto_approve;
     if p_str(p, "sessionKey").is_some() {
         let meta = session_of(ctx, p).await?;
-        return Ok(aa_payload("session", &global, meta.auto_approve.as_ref()));
+        let mut v = aa_payload("session", &global, meta.auto_approve.as_ref());
+        v["sessionGrants"] = json!(ctx.deps.engine.session_grants(&meta.id).iter().map(|k| grant_json(k)).collect::<Vec<_>>());
+        return Ok(v);
     }
     Ok(aa_payload("global", &global, None))
 }

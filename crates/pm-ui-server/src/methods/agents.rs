@@ -59,7 +59,7 @@ pub(crate) async fn agents_list(ctx: &Arc<UiCtx>) -> RpcResult {
             "polymindBuiltin": a.builtin,
         }));
     }
-    Ok(json!({ "defaultId": MAIN_AGENT, "mainKey": "main", "scope": "per-sender", "ownership": "sole", "agents": agents }))
+    Ok(json!({ "defaultId": MAIN_AGENT, "mainKey": "main", "scope": "per-sender", "ownership": "sole", "agents": agents, "sessionPlacement": {} }))
 }
 
 pub(crate) async fn identity_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {

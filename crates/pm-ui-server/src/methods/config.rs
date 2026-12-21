@@ -18,6 +18,9 @@ use crate::wire::*;
 
 pub const REDACTED: &str = "__OPENCLAW_REDACTED__";
 
+/// Interface preferences the UI keeps in the config document under `ui.prefs` (language, theme, layout, ...).
+const KV_UI_PREFS: &str = "polymind/ui-prefs";
+
 /// The virtual document (unredacted) with its hash.
 pub struct ConfigDoc {
     pub doc: Value,
@@ -146,7 +149,12 @@ pub async fn build_doc(ctx: &UiCtx) -> ConfigDoc {
             )
         })
         .collect();
+    let ui_prefs = match ctx.deps.store.kv_get(KV_UI_PREFS).await {
+        Ok(Some(v @ Value::Object(_))) => v,
+        _ => json!({}),
+    };
     let doc = json!({
+        "ui": { "prefs": ui_prefs },
         "agents": { "defaults": defaults, "entries": entries },
         "mcp": { "servers": servers },
         "polymind": {
@@ -352,6 +360,13 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     }
     let removed: Vec<String> = old_servers.keys().filter(|k| !new_servers.contains_key(*k)).cloned().collect();
 
+    if old.pointer("/ui/prefs") != new.pointer("/ui/prefs") {
+        let prefs = match new.pointer("/ui/prefs") {
+            Some(v @ Value::Object(_)) => v.clone(),
+            _ => json!({}),
+        };
+        ctx.deps.store.kv_set(KV_UI_PREFS, &prefs).await?;
+    }
     // commit: engine config + persisted settings
     ctx.deps.engine.update_config(cfg.clone());
     let mut settings = match ctx.deps.store.kv_get(KV_SETTINGS).await? {

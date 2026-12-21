@@ -19,7 +19,13 @@ use pm_types::*;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))).try_init();
+    {
+        // POLYMIND: logs (the Logs page reads what the capture layer collects)
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        let _ = tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer()).with(pm_ui_server::log_layer()).try_init();
+    }
     let mut static_dir = PathBuf::from("apps/ui/dist/control-ui");
     let mut port = 0u16;
     let mut seed_from: Option<PathBuf> = None;
@@ -52,6 +58,15 @@ async fn main() -> anyhow::Result<()> {
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
 
+    if demo {
+        // Demo never touches a real chat platform: channels are stored only, "Test" is simulated.
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("POLYMIND_CHANNELS_SIMULATE", "1");
+            // Meetings: generated tones + scripted speech-to-text instead of the real microphone and system audio.
+            std::env::set_var("POLYMIND_FAKE_AUDIO", "1");
+        }
+    }
     let secrets: Arc<dyn SecretStore> = if demo { Arc::new(pm_router::MemorySecrets::new()) } else { Arc::new(KeyringSecrets::new()) };
     let factory: Arc<dyn ProviderFactory> = if demo { Arc::new(DemoFactory) } else { Arc::new(pm_providers::DefaultProviderFactory) };
     let router = Router::new(store.clone(), secrets.clone(), factory, Router::builtin_catalog()).await?;
@@ -70,6 +85,9 @@ async fn main() -> anyhow::Result<()> {
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
     // POLYMIND: studio (media hub, knowledge library, documents folder)
     let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), tmp.path().join("media"), hub.event_sink());
+    if demo {
+        media.register(Arc::new(DemoVoice)); // POLYMIND: talk (scripted transcription and speech, no network)
+    }
     let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(tmp.path().join("knowledge.db"))?);
     let artifacts_dir = tmp.path().join("documents");
     let studio_tools: Vec<Arc<dyn ToolRegistry>> = vec![pm_ui_server::library_tools(knowledge.clone(), store.clone()), pm_ui_server::document_tools(artifacts_dir.clone())];
@@ -97,9 +115,18 @@ async fn main() -> anyhow::Result<()> {
     extras.knowledge = Some(knowledge); // POLYMIND: studio
     extras.artifacts_dir = Some(artifacts_dir); // POLYMIND: studio
     extras.checkpointer = Some(checkpointer); // POLYMIND: coding
-    extras.council = Some(Arc::new(pm_council::CouncilEnv::default())); // POLYMIND: council (runner is completed by the adapter)
+    // POLYMIND: council (runner is completed by the adapter). Demo: never spawn a real CLI agent; every role is a model
+    // that runs through the router, i.e. the scripted DemoProvider.
+    extras.council = Some(Arc::new(if demo { pm_council::CouncilEnv::default().without_cli() } else { pm_council::CouncilEnv::default() }));
     extras.council_history_dir = Some(tmp.path().join("council-history")); // POLYMIND: council
-    let deps = UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras };
+    if demo {
+        extras.updater = Some(Arc::new(DemoUpdater::default())); // POLYMIND: update (scripted fake: 9.9.9 is "available")
+    }
+    // POLYMIND: automation (the scheduler lives in the gateway; headless runs go through the engine like in the desktop app)
+    let runner: Arc<dyn pm_gateway::HeadlessRunner> = Arc::new(DevRunner { engine: engine.clone() });
+    let gateway = pm_gateway::Gateway::new(router.clone(), store.clone(), secrets.clone(), hub.event_sink(), runner);
+    gateway.init().await?;
+    let deps = UiDeps { engine, router, store, mcp, gateway: Some(gateway), tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(
         deps,
         UiConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },
@@ -109,6 +136,22 @@ async fn main() -> anyhow::Result<()> {
     tokio::signal::ctrl_c().await?;
     server.stop().await;
     Ok(())
+}
+
+/// POLYMIND: automation. Same adapter as the desktop app: the gateway runs agent turns through the engine.
+struct DevRunner {
+    engine: Arc<Engine>,
+}
+
+#[async_trait::async_trait]
+impl pm_gateway::HeadlessRunner for DevRunner {
+    async fn run(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>) -> PmResult<(String, String)> {
+        self.engine.run_headless(prompt, target, agent_profile_id, cwd, session_id).await
+    }
+
+    async fn run_with_policy(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>) -> PmResult<(String, String)> {
+        self.engine.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, policy).await
+    }
 }
 
 // ------------------------------------------------------------------ --demo
@@ -129,6 +172,30 @@ fn last_user_text(req: &ChatRequest) -> String {
 }
 
 fn demo_answer(prompt: &str, after_tool: bool) -> String {
+    // POLYMIND: meetings (scripted summary of the transcript lines it is given)
+    if prompt.starts_with("Meeting transcript notes") {
+        let body = prompt.split("Transcript:\n").nth(1).unwrap_or("").split("\n\nReply with").next().unwrap_or("").split("\n\nWrite short").next().unwrap_or("");
+        let lines: Vec<&str> = body.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("Reply with") && !l.starts_with("Write short")).collect();
+        if prompt.contains("Plain text, no JSON") {
+            return lines.iter().take(6).map(|l| format!("- {l}")).collect::<Vec<_>>().join("\n");
+        }
+        let pick = |keys: &[&str]| -> Vec<String> { lines.iter().filter(|l| keys.iter().any(|k| l.to_lowercase().contains(k))).take(4).map(|l| l.chars().take(160).collect::<String>()).collect() };
+        let first: String = lines.first().map(|l| l.chars().take(160).collect()).unwrap_or_default();
+        return serde_json::json!({
+            "overview": format!("Scripted demo summary. The meeting opens with: {first}"),
+            "decisions": pick(&["decid", "agreed", "karar"]),
+            "actionItems": pick(&["action item", "will ", "todo", "yapılacak", "görev"]).into_iter().map(|t| serde_json::json!({ "text": t, "owner": null, "due": null })).collect::<Vec<_>>(),
+            "risks": pick(&["risk", "late", "blocked", "riski"]),
+        })
+        .to_string();
+    }
+    // Council members (discussion and Execute Plan) run through this provider in demo mode
+    if prompt.contains("STATUS: APPROVED") {
+        return "STATUS: APPROVED\nThe change matches the plan.".into();
+    }
+    if prompt.starts_with("Read-only task") || prompt.starts_with("You may edit") {
+        return "My view as a council member:\n\n- Keep the change small and focused.\n- Add a test for the new behaviour.\n- Check the error handling and the defaults.".into();
+    }
     let en = prompt.starts_with("Explain") || prompt.starts_with("Change");
     match (after_tool, en, prompt.contains("port")) {
         (true, true, _) => "Done: the default port in `src/config.rs` is now **3000** instead of 8080. Nothing else changed; run `cargo test` to confirm the config tests still pass.".into(),
@@ -149,7 +216,7 @@ impl Provider for DemoProvider {
     async fn chat_stream(&self, req: ChatRequest, _c: tokio_util::sync::CancellationToken) -> Result<ChatStream, ProviderError> {
         let prompt = last_user_text(&req);
         let after_tool = req.messages.last().is_some_and(|m| m.role == Role::Tool);
-        let wants_edit = !after_tool && !req.tools.is_empty() && prompt.contains("port") && (prompt.contains("config") || prompt.contains("yapılandır"));
+        let wants_edit = !after_tool && !prompt.starts_with("Read-only task") && !prompt.starts_with("You may edit") && !req.tools.is_empty() && prompt.contains("port") && (prompt.contains("config") || prompt.contains("yapılandır"));
         let mut events: Vec<Result<StreamEvent, ProviderError>> = vec![];
         if wants_edit {
             let lead = if prompt.starts_with("Change") { "Changing the default port in `src/config.rs`." } else { "Varsayılan portu `src/config.rs` içinde değiştiriyorum." };
@@ -181,5 +248,87 @@ struct DemoFactory;
 impl ProviderFactory for DemoFactory {
     fn build(&self, cfg: &ProviderConfig, _key: Option<String>) -> Arc<dyn Provider> {
         Arc::new(DemoProvider { cfg: cfg.clone() })
+    }
+}
+
+// POLYMIND: talk. Demo voice backend: the scripted counterpart of a transcription and a speech model, so the whole
+// voice conversation can be exercised without a microphone, a key or the network. Transcription answers a fixed
+// question (English or Turkish, by the requested language); speech returns a short generated tone as a WAV file.
+struct DemoVoice;
+
+#[async_trait::async_trait]
+impl MediaProvider for DemoVoice {
+    fn id(&self) -> &str {
+        "demo"
+    }
+    async fn models(&self) -> Vec<MediaModelInfo> {
+        use pm_media::util::model_info;
+        vec![
+            model_info("demo", "scripted-stt", MediaKind::Transcription, "Demo transcription (scripted)", true).desc("Demo only: always hears the same question").done(),
+            model_info("demo", "scripted-tts", MediaKind::Speech, "Demo speech (tone)", true).voices(&["tone-low", "tone-high"]).desc("Demo only: plays a short tone").done(),
+        ]
+    }
+    async fn generate(&self, _model: &str, req: &MediaRequest, out_dir: &std::path::Path, _cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+        match req.kind {
+            Some(MediaKind::Transcription) => {
+                let text = if req.language.as_deref() == Some("tr") { "Rust'ta hata yönetimi nasıl çalışır?" } else { "Explain how errors work in Rust." };
+                Ok(vec![pm_media::util::save_transcript(out_dir, text.to_string()).await?])
+            }
+            Some(MediaKind::Speech) => {
+                let hz = if req.voice.as_deref() == Some("tone-high") { 660.0f32 } else { 330.0 };
+                let rate = 16_000u32;
+                let mut pcm = Vec::new();
+                for i in 0..(rate as usize * 7 / 10) {
+                    let env = (1.0 - i as f32 / (rate as f32 * 0.7)).max(0.0);
+                    let v = ((i as f32 / rate as f32) * hz * std::f32::consts::TAU).sin() * 0.25 * env;
+                    pcm.extend_from_slice(&((v * 32767.0) as i16).to_le_bytes());
+                }
+                Ok(vec![pm_media::util::save_bytes(out_dir, pm_media::util::pcm_to_wav(&pcm, rate), "wav").await?])
+            }
+            _ => Err(ProviderError::unsupported("demo voice: speech and transcription only")),
+        }
+    }
+}
+
+/// POLYMIND: update. Demo-only fake updater so the popup, progress bar, running-tasks warning and "Updated to" notice can be
+/// driven without a published release. Reports 0.1.0 as running and 9.9.9 as available; install simulates a download;
+/// restart flips the "running" version to 9.9.9 (the page reload stands in for the relaunch).
+/// `PM_DEMO_UPDATE_FAIL=1` makes the first install fail (to see the failure text and the retry).
+#[derive(Default)]
+struct DemoUpdater {
+    restarted: std::sync::atomic::AtomicBool,
+    failed_once: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl pm_ui_server::AppUpdater for DemoUpdater {
+    fn current_version(&self) -> String {
+        if self.restarted.load(std::sync::atomic::Ordering::SeqCst) { "9.9.9".into() } else { "0.1.0".into() }
+    }
+
+    async fn check(&self) -> Result<pm_ui_server::UpdateInfo, String> {
+        let done = self.restarted.load(std::sync::atomic::Ordering::SeqCst);
+        Ok(pm_ui_server::UpdateInfo {
+            current: self.current_version(),
+            available: if done { None } else { Some("9.9.9".into()) },
+            notes: Some("## What is new\n- Faster model switching in the composer\n- Meetings can now be exported as Markdown\n- Fixed the sidebar flicker on reconnect\n- Smaller download for Apple silicon".into()),
+        })
+    }
+
+    async fn install(&self, progress: pm_ui_server::UpdateProgressFn) -> Result<(), String> {
+        let total: u64 = 48 * 1024 * 1024;
+        let fail = std::env::var("PM_DEMO_UPDATE_FAIL").is_ok_and(|v| v == "1") && !self.failed_once.swap(true, std::sync::atomic::Ordering::SeqCst);
+        for step in 0..=40u64 {
+            progress(total * step / 40, Some(total));
+            if fail && step == 17 {
+                return Err("error sending request for url (https://github.com/example/releases/latest/download/latest.json)".into());
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(110)).await;
+        }
+        Ok(())
+    }
+
+    fn restart(&self) {
+        self.restarted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 }

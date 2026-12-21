@@ -26,6 +26,8 @@ struct FakeRunner {
     prompts: Mutex<Vec<String>>,
     reject_reviews: bool,
     block: bool,
+    /// Members whose model id contains one of these fail like a CLI that cannot start.
+    fail: Vec<String>,
 }
 
 #[async_trait]
@@ -40,6 +42,9 @@ impl ModelMemberRunner for FakeRunner {
             RouteTarget::Model { model, .. } => model.to_string(),
             _ => "auto".into(),
         };
+        if self.fail.iter().any(|f| who.contains(f.as_str())) {
+            return Err("Error: spawn /opt/homebrew/bin/tool ENOENT\n    at ChildProcess._handle.onexit (node:internal/child_process:285:19)\n  spawnargs: ['-p', 'SECRET PROMPT']".into());
+        }
         if prompt.contains("STATUS: APPROVED") {
             return Ok(if self.reject_reviews { "STATUS: CHANGES\nPlease add error handling.".into() } else { "STATUS: APPROVED\nLooks good.".into() });
         }
@@ -68,10 +73,15 @@ struct Harness {
     runner: Arc<FakeRunner>,
     shell: Arc<FakeShell>,
     history: tempfile::TempDir,
+    engine: Arc<Engine>,
     _store: Arc<SqliteStore>,
 }
 
 async fn harness_with(reject_reviews: bool, block: bool) -> Harness {
+    harness_full(reject_reviews, block, &[], false).await
+}
+
+async fn harness_full(reject_reviews: bool, block: bool, fail: &[&str], cli_off: bool) -> Harness {
     let store = SqliteStore::open_in_memory().unwrap();
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
@@ -83,17 +93,23 @@ async fn harness_with(reject_reviews: bool, block: bool) -> Harness {
         cfg,
     );
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let runner = Arc::new(FakeRunner { prompts: Mutex::new(vec![]), reject_reviews, block });
+    let runner = Arc::new(FakeRunner { prompts: Mutex::new(vec![]), reject_reviews, block, fail: fail.iter().map(|s| s.to_string()).collect() });
     let shell = Arc::new(FakeShell::default());
     let history = tempfile::tempdir().unwrap();
     let mut env = CouncilEnv::default();
     env.runner = Some(runner.clone());
     env.shell = shell.clone();
+    // no real CLI agent may ever start from these tests, whatever is installed on this machine
+    for m in pm_council::agent_metas() {
+        env.bin_overrides.insert(m.id.to_string(), std::env::temp_dir().join("polymind-test-no-such-cli").join(m.id));
+    }
+    env.cli_enabled = !cli_off;
     let extras = UiExtras { council: Some(Arc::new(env)), council_history_dir: Some(history.path().to_path_buf()), ..Default::default() };
+    let engine_h = engine.clone();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
-    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), server, runner, shell, history, _store: store }
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), server, runner, shell, history, engine: engine_h, _store: store }
 }
 
 async fn harness() -> Harness {
@@ -247,7 +263,14 @@ async fn agents_roles_and_members() {
     let list = agents["agents"].as_array().unwrap();
     assert_eq!(list.len(), 8);
     assert!(list.iter().any(|a| a["id"] == "claude" && a["installed"].is_boolean()));
-    assert_eq!(agents["defaultRoles"]["coder"], "codex");
+    // no CLI agent is installed here (every binary points nowhere): the defaults are available models, never an
+    // uninstalled Cursor / Grok / Antigravity
+    assert!(list.iter().all(|a| a["installed"] == false && a["usable"] == false && a["reason"].is_string()), "{agents}");
+    for role in ["analyst", "coder", "reviewer", "security", "tester"] {
+        let m = agents["defaultRoles"][role].as_str().unwrap();
+        assert!(m.starts_with("model:"), "{role} default {m} is not an available model");
+    }
+    let default_coder = agents["defaultRoles"]["coder"].as_str().unwrap().to_string();
 
     // pin a model
     let pin = c.request("polymind.council.agents.pin", json!({ "agentId": "claude", "model": "opus" })).await;
@@ -268,7 +291,7 @@ async fn agents_roles_and_members() {
     let set = c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": { "reviewer": "model:fake/reviewer", "activeSteps": ["analyst", "coder", "reviewer"] } })).await;
     assert_eq!(set["scope"], "project");
     assert_eq!(set["roles"]["reviewer"], "model:fake/reviewer");
-    assert_eq!(set["roles"]["coder"], "codex");
+    assert_eq!(set["roles"]["coder"], default_coder.as_str());
     let again = c.request("polymind.council.roles.get", json!({ "projectPath": proj_s })).await;
     assert_eq!(again["scope"], "project");
     assert_eq!(again["roles"]["activeSteps"], json!(["analyst", "coder", "reviewer"]));
@@ -449,12 +472,15 @@ async fn unanswered_approval_is_denied_on_timeout() {
     // nobody answers: every approval times out
     let evs = c.council_until_finished("run-timeout-1").await;
     std::env::remove_var("POLYMIND_COUNCIL_APPROVAL_TIMEOUT_MS");
-    // every unanswered card timed out as "deny": no command ran, nothing was deployed
+    // the unanswered write card timed out as "deny": the run ends there, nothing ran, nothing was deployed
     let outcome = evs.iter().find(|e| e["kind"] == "outcome").expect("outcome event");
     assert!(outcome["outcome"]["testsPassed"].is_null() && outcome["outcome"]["uiBuildPassed"].is_null(), "{outcome}");
     assert_eq!(outcome["outcome"]["deployed"], false);
-    assert_eq!(outcome["outcome"]["deploySkipped"], true);
+    assert_eq!(outcome["outcome"]["writeDenied"], true);
+    assert_eq!(outcome["outcome"]["status"], "failed");
+    assert_eq!(evs.last().unwrap()["status"], "failed");
     assert!(h.shell.ran.lock().unwrap().is_empty());
+    assert!(h.runner.prompts.lock().unwrap().is_empty(), "no member was started without write access");
     // the card was closed again
     let resolved = c.next_where(|f| f["event"] == "exec.approval.resolved").await;
     assert_eq!(resolved["payload"]["decision"], "deny");
@@ -517,8 +543,372 @@ async fn rejected_reviews_swap_the_developer_and_show_up_as_events() {
     assert!(reviews.len() >= 3, "three attempts expected, got {}", reviews.len());
     assert!(reviews.iter().all(|r| r["approved"] == false));
     assert_eq!(reviews[0]["attempt"], 1);
-    assert!(evs.iter().any(|e| e["kind"] == "coderSwapped"), "{:?}", kinds(&evs));
+    // nobody else is installed to hand over to, so there is no swap; the run just ends unsuccessfully
+    assert!(!evs.iter().any(|e| e["kind"] == "coderSwapped"), "{:?}", kinds(&evs));
     assert_eq!(evs.last().unwrap()["success"], false);
+    assert_eq!(evs.last().unwrap()["status"], "failed");
     assert!(h.shell.ran.lock().unwrap().is_empty(), "no tests after a failed review loop");
     let _ = &h.server;
+}
+
+
+// ------------------------------------------------------------ failures, preflight, locks, history
+
+/// Plays an Execute Plan run to its end: every approval is allowed except `deny_tool`.
+async fn drive_execute(c: &mut Client, run: &str, deny_tool: &str) -> Vec<Value> {
+    let mut evs = vec![];
+    loop {
+        let f = c
+            .next_where(|f| {
+                (f["event"] == "polymind.council.event" && f["payload"]["runId"] == run) || ["agent_write", "run_tests", "ui_build", "deploy"].iter().any(|t| is_approval(f, t))
+            })
+            .await;
+        if f["event"] == "exec.approval.requested" {
+            let tool = f["payload"]["request"]["toolName"].as_str().unwrap_or("");
+            let decision = if tool == deny_tool { "deny" } else { "allow-once" };
+            c.request("approval.resolve", json!({ "id": f["payload"]["id"], "decision": decision })).await;
+            continue;
+        }
+        let done = f["payload"]["kind"] == "finished";
+        evs.push(f["payload"].clone());
+        if done {
+            return evs;
+        }
+    }
+}
+
+async fn run_status(c: &mut Client, run: &str) -> Value {
+    c.request("polymind.council.run.get", json!({ "runId": run })).await["run"].clone()
+}
+
+async fn wait_run_ended(c: &mut Client, run: &str) -> Value {
+    for _ in 0..100 {
+        let r = run_status(c, run).await;
+        if r["running"] == false {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("run {run} did not end");
+}
+
+#[tokio::test]
+async fn failed_members_are_failed_and_the_plan_is_not_ready() {
+    let h = harness_full(false, false, &["architect", "coder", "reviewer", "security"], false).await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    let started = c.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "Add a login page\nwith a remember-me box", "runId": "run-fail-1" })).await;
+    let session = started["sessionId"].as_str().unwrap().to_string();
+    let evs = c.council_until_finished("run-fail-1").await;
+    let fin: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "stageFinished").collect();
+    assert_eq!(fin.len(), 5);
+    for f in &fin[..4] {
+        assert_eq!(f["status"], "failed");
+        let e = f["error"].as_str().unwrap();
+        assert!(!e.contains("ENOENT") && !e.contains("SECRET") && !e.contains("node:internal") && !e.contains('\n') && !e.contains(&proj_s), "{e}");
+        assert_eq!(f["response"]["success"], false);
+    }
+    assert_eq!(fin[4]["status"], "completed");
+    let summary = evs.iter().find(|e| e["kind"] == "summary").unwrap();
+    assert_eq!((summary["summary"]["ready"].as_bool(), summary["summary"]["succeeded"].as_u64()), (Some(false), Some(1)));
+    let plan = evs.iter().find(|e| e["kind"] == "planReady").unwrap();
+    assert_eq!((plan["ready"].as_bool(), plan["plan"].as_str()), (Some(false), Some("")));
+    assert_eq!(plan["status"], "failed");
+    assert!(plan["message"].as_str().unwrap().contains("Not enough members"));
+    let last = evs.last().unwrap();
+    assert_eq!((last["success"].as_bool(), last["status"].as_str()), (Some(false), Some("failed")));
+    // no failure text was handed to a later stage
+    assert!(h.runner.prompts.lock().unwrap().iter().all(|p| !p.contains("ENOENT") && !p.contains("SECRET")));
+    // the run, the session and Execute Plan agree
+    assert_eq!(wait_run_ended(&mut c, "run-fail-1").await["status"], "failed");
+    let sess = c.request("polymind.council.session.get", json!({ "sessionId": session })).await;
+    assert_eq!((sess["ready"].as_bool(), sess["plan"].as_str()), (Some(false), Some("")));
+    let exec = c.request_raw("polymind.council.execute", json!({ "projectPath": proj_s, "sessionId": session })).await;
+    assert_eq!(exec["ok"], false);
+    assert_eq!(exec["error"]["details"]["code"], "COUNCIL_NOT_READY");
+    // history: task title + status, neutral heading
+    let list = c.request("polymind.council.history.list", json!({})).await;
+    let e = &list["entries"][0];
+    assert_eq!((e["title"].as_str(), e["status"].as_str(), e["rounds"].as_u64()), (Some("Add a login page"), Some("failed"), Some(1)));
+    let got = c.request("polymind.council.history.get", json!({ "fileName": e["fileName"] })).await;
+    let md = got["markdown"].as_str().unwrap();
+    assert!(md.starts_with("# Council Session Report") && !md.contains("AgentCouncil") && md.contains("- **Task:** Add a login page"), "{md}");
+    assert!(!md.contains("ENOENT") && !md.contains("SECRET"));
+}
+
+#[tokio::test]
+async fn a_stopped_discussion_is_stored_and_listed_as_cancelled() {
+    let h = harness_with(false, true).await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    c.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "Refactor the parser\nplease", "runId": "run-stop-1" })).await;
+    c.next_where(|f| f["event"] == "polymind.council.event" && f["payload"]["kind"] == "stageStarted").await;
+    c.request("polymind.council.abort", json!({ "runId": "run-stop-1" })).await;
+    let evs = c.council_until_finished("run-stop-1").await;
+    let stage = evs.iter().find(|e| e["kind"] == "stageFinished").unwrap();
+    assert_eq!(stage["status"], "cancelled");
+    let summary = evs.iter().find(|e| e["kind"] == "summary").unwrap();
+    assert_eq!((summary["summary"]["cancelled"].as_u64(), summary["summary"]["failed"].as_u64()), (Some(1), Some(0)));
+    let plan = evs.iter().find(|e| e["kind"] == "planReady").unwrap();
+    assert_eq!((plan["ready"].as_bool(), plan["status"].as_str()), (Some(false), Some("cancelled")));
+    assert_eq!(evs.last().unwrap()["status"], "cancelled");
+    let r = wait_run_ended(&mut c, "run-stop-1").await;
+    assert_eq!((r["status"].as_str(), r["cancelled"].as_bool()), (Some("cancelled"), Some(true)));
+    let list = c.request("polymind.council.history.list", json!({})).await;
+    let e = &list["entries"][0];
+    assert_eq!((e["title"].as_str(), e["status"].as_str()), (Some("Refactor the parser"), Some("cancelled")));
+    let md = c.request("polymind.council.history.get", json!({ "fileName": e["fileName"] })).await["markdown"].as_str().unwrap().to_string();
+    assert!(md.contains("Stopped before it finished") && !md.contains("**Error:**"), "{md}");
+}
+
+#[tokio::test]
+async fn preflight_lists_roles_that_cannot_run_instead_of_starting() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    // CLI agents that are not installed (every binary points nowhere)
+    let roles = json!({ "analyst": "claude", "coder": "model:fake/coder", "reviewer": "cursor", "security": "grok", "tester": "model:fake/tester" });
+    let r = c.request_raw("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": roles, "runId": "run-pre-1" })).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"]["details"]["code"], "COUNCIL_ROLES_UNAVAILABLE");
+    let listed: Vec<&str> = r["error"]["details"]["roles"].as_array().unwrap().iter().map(|x| x["role"].as_str().unwrap()).collect();
+    assert_eq!(listed, ["analyst", "reviewer", "security"]);
+    assert_eq!(r["error"]["details"]["roles"][0]["reason"], "Not installed.");
+    assert!(r["error"]["message"].as_str().unwrap().contains("Cursor Agent"), "{r}");
+    assert!(r["error"]["details"]["suggestedRoles"]["analyst"].as_str().unwrap().starts_with("model:"));
+    assert!(h.runner.prompts.lock().unwrap().is_empty());
+    let runs = c.request("polymind.council.runs", json!({ "projectPath": proj_s })).await;
+    assert!(runs["runs"].as_array().unwrap().is_empty(), "nothing was started");
+    // roles.get marks the same members
+    c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": roles })).await;
+    let got = c.request("polymind.council.roles.get", json!({ "projectPath": proj_s })).await;
+    assert_eq!(got["unavailable"].as_array().unwrap().len(), 3);
+    // Execute Plan needs the developer
+    let r = c.request_raw("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "### P", "roles": { "coder": "codex" } })).await;
+    assert_eq!(r["error"]["details"]["code"], "COUNCIL_ROLES_UNAVAILABLE");
+}
+
+#[tokio::test]
+async fn demo_mode_never_offers_or_spawns_a_cli_agent() {
+    let h = harness_full(false, false, &[], true).await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let agents = c.request("polymind.council.agents", json!({})).await;
+    assert_eq!(agents["agents"].as_array().unwrap().len(), 8);
+    assert!(agents["agents"].as_array().unwrap().iter().all(|a| a["installed"] == false && a["usable"] == false));
+    for role in ["analyst", "coder", "reviewer", "security", "tester"] {
+        assert!(agents["defaultRoles"][role].as_str().unwrap().starts_with("model:"));
+    }
+    let r = c.request_raw("polymind.council.discuss", json!({ "projectPath": proj.display().to_string(), "prompt": "x", "roles": { "analyst": "claude" } })).await;
+    assert_eq!(r["error"]["details"]["code"], "COUNCIL_ROLES_UNAVAILABLE");
+    assert!(r["error"]["details"]["roles"][0]["reason"].as_str().unwrap().contains("turned off"));
+}
+
+#[tokio::test]
+async fn an_unavailable_reviewer_does_not_cause_developer_retries_end_to_end() {
+    let _g = EXEC_LOCK.lock().await;
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    // the reviewer is a CLI that is not installed: it cannot review
+    let roles = json!({ "analyst": "model:fake/architect", "coder": "model:fake/coder", "reviewer": "cursor", "security": "model:fake/security", "tester": "model:fake/tester" });
+    let started = c.request("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "### Plan", "roles": roles, "runId": "run-rev-1", "lang": "en" })).await;
+    let warn: Vec<&str> = started["warnings"].as_array().unwrap().iter().map(|w| w["role"].as_str().unwrap()).collect();
+    assert_eq!(warn, ["reviewer"]);
+    let evs = drive_execute(&mut c, "run-rev-1", "deploy").await;
+    let reviews: Vec<&Value> = evs.iter().filter(|e| e["kind"] == "reviewResult").collect();
+    assert_eq!(reviews.len(), 1, "{:?}", kinds(&evs));
+    assert_eq!((reviews[0]["unavailable"].as_bool(), reviews[0]["approved"].as_bool()), (Some(true), Some(false)));
+    assert!(reviews[0]["error"].as_str().unwrap().contains("could not be started"), "{}", reviews[0]["error"]);
+    assert!(!evs.iter().any(|e| e["kind"] == "coderSwapped"));
+    let developer_calls = h.runner.prompts.lock().unwrap().iter().filter(|p| p.contains("You are the Lead Developer")).count();
+    assert_eq!(developer_calls, 1, "the developer must not be asked to fix an unavailable review");
+    assert!(h.runner.prompts.lock().unwrap().iter().all(|p| !p.contains("REVIEW FEEDBACK")));
+    let outcome = evs.iter().find(|e| e["kind"] == "outcome").unwrap();
+    assert_eq!((outcome["outcome"]["reviewSkipped"].as_bool(), outcome["outcome"]["codeApproved"].as_bool()), (Some(true), Some(false)));
+}
+
+#[tokio::test]
+async fn one_denied_write_is_one_card() {
+    let _g = EXEC_LOCK.lock().await;
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    c.request("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "### Plan", "runId": "run-deny-1" })).await;
+    let mut cards = 0;
+    let mut evs = vec![];
+    loop {
+        let f = c.next_where(|f| (f["event"] == "polymind.council.event" && f["payload"]["runId"] == "run-deny-1") || is_approval(f, "agent_write")).await;
+        if f["event"] == "exec.approval.requested" {
+            cards += 1;
+            c.request("approval.resolve", json!({ "id": f["payload"]["id"], "decision": "deny" })).await;
+            continue;
+        }
+        let done = f["payload"]["kind"] == "finished";
+        evs.push(f["payload"].clone());
+        if done {
+            break;
+        }
+    }
+    assert_eq!(cards, 1);
+    assert_eq!(evs.last().unwrap()["success"], false);
+    assert!(evs.last().unwrap()["message"].as_str().unwrap().contains("Write access was not allowed"));
+    assert!(h.runner.prompts.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn any_client_can_stop_a_run_of_the_project_and_a_dead_runs_lock_is_taken_over() {
+    let h = harness_with(false, true).await;
+    let (mut c1, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c1.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    c1.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "first", "runId": "run-lock-1" })).await;
+    c1.next_where(|f| f["event"] == "polymind.council.event" && f["payload"]["kind"] == "stageStarted").await;
+
+    // a second page sees the run (with the data needed to offer "Stop") and is told it is busy
+    let (mut c2, _) = Client::open(&h).await;
+    let runs = c2.request("polymind.council.runs", json!({ "projectPath": proj_s })).await;
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    assert_eq!((runs["runs"][0]["status"].as_str(), runs["runs"][0]["waitingApproval"].as_bool()), (Some("running"), Some(false)));
+    let busy = c2.request_raw("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "second", "runId": "run-lock-2" })).await;
+    assert_eq!(busy["error"]["details"]["code"], "COUNCIL_BUSY");
+    assert_eq!(busy["error"]["details"]["runId"], "run-lock-1");
+
+    // the page is reloaded (every connection drops, a new one opens): the run is orphaned and a new run takes it over
+    drop(c1);
+    drop(c2);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let (mut c2, _) = Client::open(&h).await;
+    let r = c2.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "second", "runId": "run-lock-2" })).await;
+    assert_eq!(r["runId"], "run-lock-2");
+    let old = wait_run_ended(&mut c2, "run-lock-1").await;
+    assert_eq!((old["status"].as_str(), old["cancelled"].as_bool()), (Some("cancelled"), Some(true)));
+
+    // explicit takeover works while a client is connected, and abort by project stops whatever runs
+    let r = c2.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "third", "runId": "run-lock-3", "takeover": true })).await;
+    assert_eq!(r["runId"], "run-lock-3");
+    assert_eq!(wait_run_ended(&mut c2, "run-lock-2").await["status"], "cancelled");
+    let ab = c2.request("polymind.council.abort", json!({ "projectPath": proj_s })).await;
+    assert_eq!((ab["aborted"].as_bool(), ab["runIds"].as_array().map(Vec::len)), (Some(true), Some(1)));
+    assert_eq!(wait_run_ended(&mut c2, "run-lock-3").await["status"], "cancelled");
+    let again = c2.request("polymind.council.abort", json!({ "projectPath": proj_s })).await;
+    assert_eq!(again["aborted"], false);
+}
+
+#[tokio::test]
+async fn an_approval_nobody_can_answer_is_denied_and_the_run_ends() {
+    let _g = EXEC_LOCK.lock().await;
+    std::env::set_var("POLYMIND_COUNCIL_ORPHAN_MS", "300");
+    let h = harness().await;
+    let (mut c1, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c1.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    c1.request("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "### Plan", "runId": "run-orphan-1" })).await;
+    c1.next_where(|f| is_approval(f, "agent_write")).await;
+    let (mut c2, _) = Client::open(&h).await;
+    assert_eq!(run_status(&mut c2, "run-orphan-1").await["waitingApproval"], true);
+    drop(c1);
+    drop(c2);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (mut c3, _) = Client::open(&h).await;
+    let r = wait_run_ended(&mut c3, "run-orphan-1").await;
+    std::env::remove_var("POLYMIND_COUNCIL_ORPHAN_MS");
+    assert_eq!(r["waitingApproval"], false);
+    assert_eq!(r["status"], "failed");
+    let run = c3.request("polymind.council.run.get", json!({ "runId": "run-orphan-1" })).await;
+    assert_eq!(run["outcome"]["writeDenied"], true);
+    assert!(h.runner.prompts.lock().unwrap().is_empty(), "nothing was started without the approval");
+    // the project is free again
+    let ok = c3.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "again", "runId": "run-orphan-2" })).await;
+    assert_eq!(ok["runId"], "run-orphan-2");
+    c3.council_until_finished("run-orphan-2").await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn aliases_of_one_folder_share_roles_and_the_run_lock() {
+    let h = harness_with(false, true).await;
+    let (mut c, _) = Client::open(&h).await;
+    let (root, proj) = project();
+    let alias = root.path().join("alias-to-demo");
+    std::os::unix::fs::symlink(&proj, &alias).unwrap();
+    let (real_s, alias_s, slash_s) = (proj.display().to_string(), alias.display().to_string(), format!("{}/", proj.display()));
+    c.request("polymind.council.roles.set", json!({ "projectPath": real_s, "roles": model_roles() })).await;
+    for spelling in [&alias_s, &slash_s] {
+        let got = c.request("polymind.council.roles.get", json!({ "projectPath": spelling })).await;
+        assert_eq!((got["scope"].as_str(), got["roles"]["coder"].as_str()), (Some("project"), Some("model:fake/coder")), "{spelling}");
+    }
+    c.request("polymind.council.discuss", json!({ "projectPath": real_s, "prompt": "x", "runId": "run-alias-1" })).await;
+    let busy = c.request_raw("polymind.council.discuss", json!({ "projectPath": alias_s, "prompt": "y" })).await;
+    assert_eq!(busy["error"]["details"]["code"], "COUNCIL_BUSY");
+    let runs = c.request("polymind.council.runs", json!({ "projectPath": alias_s })).await;
+    assert_eq!(runs["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(runs["runs"][0]["canonicalPath"], std::fs::canonicalize(&proj).unwrap().display().to_string());
+    c.request("polymind.council.abort", json!({ "projectPath": slash_s })).await;
+    wait_run_ended(&mut c, "run-alias-1").await;
+}
+
+#[tokio::test]
+async fn resuming_a_saved_session_returns_rounds_plan_and_roles_and_continues_it() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    c.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "Add a login page", "lang": "en", "runId": "run-res-1" })).await;
+    c.council_until_finished("run-res-1").await;
+    let list = c.request("polymind.council.history.list", json!({})).await;
+    let file = list["entries"][0]["fileName"].as_str().unwrap().to_string();
+    let data = c.request("polymind.council.history.get", json!({ "fileName": file })).await["data"].clone();
+    assert_eq!(data["roles"]["coder"], "model:fake/coder");
+    assert_eq!(data["status"], "completed");
+
+    let r = c.request("polymind.council.history.resume", json!({ "fileName": file })).await;
+    assert_eq!((r["rounds"].as_u64(), r["ready"].as_bool(), r["status"].as_str(), r["projectExists"].as_bool()), (Some(1), Some(true), Some("completed"), Some(true)));
+    assert_eq!((r["title"].as_str(), r["project"].as_str(), r["projectPath"].as_str()), (Some("Add a login page"), Some("demo-app"), Some(proj_s.as_str())));
+    assert_eq!(r["turns"][0]["userPrompt"], "Add a login page");
+    assert_eq!(r["turns"][0]["responses"].as_array().unwrap().len(), 5);
+    assert!(r["plan"].as_str().unwrap().contains("## Answer from fake/coder"));
+    assert_eq!((r["roles"]["scope"].as_str(), r["roles"]["roles"]["reviewer"].as_str()), (Some("saved"), Some("model:fake/reviewer")));
+    assert_eq!(r["roles"]["table"].as_array().unwrap().len(), 5);
+
+    // the new session continues the saved rounds and rewrites the same report
+    let session = r["sessionId"].as_str().unwrap().to_string();
+    let second = c.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "Now add logout", "sessionId": session, "runId": "run-res-2" })).await;
+    assert_eq!(second["turn"], 2);
+    c.council_until_finished("run-res-2").await;
+    assert!(h.runner.prompts.lock().unwrap().iter().any(|p| p.contains("Add a login page") && p.contains("Now add logout")));
+    assert_eq!(c.request("polymind.council.history.list", json!({})).await["entries"].as_array().unwrap().len(), 1, "one report per session");
+    // Execute Plan works from the resumed session
+    let exec = c.request("polymind.council.execute", json!({ "projectPath": proj_s, "sessionId": session, "runId": "run-res-3" })).await;
+    assert_eq!(exec["runId"], "run-res-3");
+    c.request("polymind.council.abort", json!({ "runId": "run-res-3" })).await;
+
+    for bad in [json!({ "fileName": "../x.md" }), json!({ "fileName": "nope.md" }), json!({})] {
+        assert_eq!(c.request_raw("polymind.council.history.resume", bad).await["ok"], false);
+    }
+}
+
+
+#[tokio::test]
+async fn council_member_sessions_are_hidden_from_the_chat_list() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let args = |title: &str, kind: Option<SessionKind>| pm_engine::CreateSessionArgs { title: Some(title.into()), kind, ..Default::default() };
+    h.engine.create_session(args(pm_council::INTERNAL_SESSION_TITLE, Some(SessionKind::SubAgent))).await.unwrap();
+    h.engine.create_session(args("My real chat", None)).await.unwrap();
+    let list = c.request("sessions.list", json!({})).await;
+    let titles: Vec<String> = list["sessions"].as_array().unwrap().iter().map(|s| s.to_string()).collect();
+    assert!(titles.iter().any(|t| t.contains("My real chat")), "{titles:?}");
+    assert!(!titles.iter().any(|t| t.contains("Council member")), "{titles:?}");
 }

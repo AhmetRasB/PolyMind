@@ -70,6 +70,11 @@ impl UiEventHub {
         self.shared.frames.subscribe()
     }
 
+    /// How many UI connections are open right now (every connection holds one receiver).
+    pub fn client_count(&self) -> usize {
+        self.shared.frames.receiver_count()
+    }
+
     /// Broadcast an already built frame to every connection.
     pub fn broadcast(&self, frame: OutFrame) {
         let _ = self.shared.frames.send(Arc::new(frame));

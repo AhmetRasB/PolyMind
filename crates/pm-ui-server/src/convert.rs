@@ -289,7 +289,7 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                         None => content.clone(),
                     };
                     let id = if n == 1 { m.id.clone() } else { format!("{}:{}", m.id, i) };
-                    json!({
+                    let mut v = json!({
                         "role": "toolResult",
                         "toolCallId": call_id,
                         "toolName": name,
@@ -297,7 +297,21 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                         "isError": is_error,
                         "timestamp": m.created_at,
                         "__openclaw": openclaw_meta(&id, o.seq_start.max(1) + i as u64, o, false),
-                    })
+                    });
+                    // Why the tool did not run, same field the live `tool` result event carries.
+                    if *is_error {
+                        let outcome = if content.starts_with("The user denied permission") {
+                            Some("denied")
+                        } else if content.starts_with("Plan mode is active") {
+                            Some("plan-blocked")
+                        } else {
+                            None
+                        };
+                        if let Some(oc) = outcome {
+                            v["details"] = json!({ "polymindOutcome": oc });
+                        }
+                    }
+                    v
                 })
                 .collect()
         }

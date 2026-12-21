@@ -6,21 +6,22 @@
 //! * `polymind.council.discuss` / `.execute` / `.abort`: runs; progress streams as the
 //!   `polymind.council.event` event (the `CouncilEnvelope` payloads of `pm-council`, plus `planReady` / `outcome`).
 //! * `polymind.council.run.get` / `.runs` / `.session.get`: state recovery for a UI that reloaded.
-//! * `polymind.council.history.list` / `.history.get`: saved session reports.
+//! * `polymind.council.history.list` / `.history.get` / `.history.resume`: saved session reports.
 //!
 //! Every shell command of the Execute Plan pipeline (and the agents' write access) is confirmed through the
 //! regular approval flow (`exec.approval.requested`), see [`UiGate`].
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pm_council::{
-    agent_meta, agent_metas, detect_agents, discover_bin, find_project, list_history, plan_from_responses, role_info, roles_table, save_session_history,
-    scan_projects, AgentResponse, Council, CouncilEnv, CouncilEnvelope, CouncilEvents, CouncilTurn, ExecutionGate, Lang, ModelMemberRunner,
-    PlanExecutor, RoleConfig, ROLE_ORDER,
+    agent_meta, agent_metas, canonical_project_path, detect_agents, discover_bin, find_project, is_ready, list_history, plan_from_responses, probe_version,
+    project_key, role_info, roles_table, save_session, scan_projects, session_status, task_title, AgentResponse, Council, CouncilEnv, CouncilEnvelope,
+    CouncilEvents, CouncilTurn, ExecutionGate, Lang, ModelMemberRunner, PlanExecutor, RoleConfig, ROLE_ORDER,
 };
 use pm_council::member::MemberRef;
 use pm_types::*;
@@ -46,6 +47,7 @@ pub const METHODS: &[&str] = &[
     "polymind.council.session.get",
     "polymind.council.history.list",
     "polymind.council.history.get",
+    "polymind.council.history.resume",
 ];
 
 /// Event carrying every `CouncilEnvelope` (and the adapter's `planReady` / `outcome` kinds).
@@ -59,6 +61,8 @@ const MAX_EVENTS: usize = 4000;
 const MAX_PROMPT_CHARS: usize = 60_000;
 /// How long an approval card may stay open before the action is denied.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(900);
+/// An approval card nobody can answer (no UI connected for this long) is denied.
+pub const DEFAULT_ORPHAN_GRACE: Duration = Duration::from_secs(60);
 
 // ------------------------------------------------------------------ state
 
@@ -77,6 +81,14 @@ struct RunRec {
     /// The council's own `finished` event, held back until the adapter's closing events (`planReady`,
     /// `outcome`) went out so that `finished` is always the last event of a run.
     held_finished: Option<Value>,
+    /// `completed` | `failed` | `cancelled` once finished.
+    status: Option<String>,
+    /// The user (or a takeover / orphan rule) stopped it.
+    cancelled: bool,
+    /// No UI was connected at some point during the run (the page was closed or reloaded).
+    orphaned: bool,
+    /// Approval cards currently open for this run.
+    open_approvals: u32,
 }
 
 struct SessionRec {
@@ -85,6 +97,10 @@ struct SessionRec {
     project_path: String,
     lang: Lang,
     turns: Vec<CouncilTurn>,
+    /// Members that must answer for a round to count as ready.
+    min_stages: usize,
+    /// Roles of the last round (kept in the saved report).
+    roles: Option<RoleConfig>,
     /// Report files written by the last save (replaced on the next one).
     saved: Vec<PathBuf>,
 }
@@ -104,6 +120,47 @@ fn st() -> std::sync::MutexGuard<'static, State> {
 /// How long an approval card may stay open (`POLYMIND_COUNCIL_APPROVAL_TIMEOUT_MS` overrides the default).
 fn approval_timeout() -> Duration {
     std::env::var("POLYMIND_COUNCIL_APPROVAL_TIMEOUT_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_millis).unwrap_or(DEFAULT_APPROVAL_TIMEOUT)
+}
+
+/// How long no UI may be connected before a pending approval is denied (`POLYMIND_COUNCIL_ORPHAN_MS` overrides it).
+fn orphan_grace() -> Duration {
+    std::env::var("POLYMIND_COUNCIL_ORPHAN_MS").ok().and_then(|v| v.trim().parse::<u64>().ok()).map(Duration::from_millis).unwrap_or(DEFAULT_ORPHAN_GRACE)
+}
+
+/// Resolves once no UI connection has been open for `grace` in a row.
+async fn clients_gone_for(ctx: &UiCtx, grace: Duration) {
+    let mut since: Option<Instant> = None;
+    loop {
+        if ctx.deps.hub.client_count() == 0 {
+            if since.get_or_insert_with(Instant::now).elapsed() >= grace {
+                return;
+            }
+        } else {
+            since = None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Marks the run as orphaned as soon as no UI is connected (checked until the run ends).
+fn spawn_watchdog(ctx: &Arc<UiCtx>, run_id: &str) {
+    let ctx = ctx.clone();
+    let run_id = run_id.to_string();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let gone = ctx.deps.hub.client_count() == 0;
+            let mut s = st();
+            match s.runs.get_mut(&run_id) {
+                Some(r) if r.finished_at.is_none() => {
+                    if gone {
+                        r.orphaned = true;
+                    }
+                }
+                _ => return,
+            }
+        }
+    });
 }
 
 /// Record the event in the run log and broadcast it.
@@ -136,12 +193,43 @@ fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
             let message = if crashed { "internal error" } else { "ended without result" };
             serde_json::to_value(CouncilEnvelope {
                 run_id: run_id.to_string(),
-                event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message: message.into() },
+                event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message: message.into(), status: if r.cancelled { "cancelled" } else { "failed" }.into() },
             })
             .unwrap_or(Value::Null)
         });
         r.finished_at = Some(now());
         r.success = payload.get("success").and_then(Value::as_bool);
+        let status = payload.get("status").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| if r.success == Some(true) { "completed".into() } else { "failed".into() });
+        if status == "cancelled" {
+            r.cancelled = true;
+        }
+        r.status = Some(status);
+        if r.events.len() < MAX_EVENTS {
+            r.events.push(payload.clone());
+        }
+        payload
+    };
+    ctx.emit(OutFrame::new(EVENT, payload));
+}
+
+/// End a run whose task did not stop in time: the project lock is released and the UI gets a `finished` event.
+fn force_finish(ctx: &Arc<UiCtx>, run_id: &str, message: &str) {
+    let payload = {
+        let mut s = st();
+        let Some(r) = s.runs.get_mut(run_id) else { return };
+        if r.finished_at.is_some() {
+            return;
+        }
+        let payload = serde_json::to_value(CouncilEnvelope {
+            run_id: run_id.to_string(),
+            event: pm_council::CouncilEvent::Finished { mode: r.mode.into(), success: false, message: message.into(), status: "cancelled".into() },
+        })
+        .unwrap_or(Value::Null);
+        r.finished_at = Some(now());
+        r.success = Some(false);
+        r.cancelled = true;
+        r.status = Some("cancelled".into());
+        r.held_finished = None;
         if r.events.len() < MAX_EVENTS {
             r.events.push(payload.clone());
         }
@@ -176,9 +264,17 @@ fn register_run(rec: RunRec) {
 }
 
 fn run_summary(r: &RunRec) -> Value {
+    let status = match (&r.status, r.finished_at) {
+        (_, None) => "running".to_string(),
+        (Some(s), _) => s.clone(),
+        (None, Some(_)) => if r.success == Some(true) { "completed".into() } else { "failed".into() },
+    };
     json!({
         "runId": r.run_id, "mode": r.mode, "projectName": r.project_name, "projectPath": r.project_path, "sessionId": r.session_id,
+        "canonicalPath": canonical_project_path(&r.project_path),
         "startedAt": r.started_at, "finishedAt": r.finished_at, "success": r.success, "running": r.finished_at.is_none(),
+        "status": status, "cancelled": r.cancelled || status == "cancelled", "waitingApproval": r.finished_at.is_none() && r.open_approvals > 0,
+        "orphaned": r.orphaned,
     })
 }
 
@@ -186,11 +282,6 @@ fn run_summary(r: &RunRec) -> Value {
 
 fn lang_of(p: &Value) -> Lang {
     p_str(p, "lang").and_then(Lang::parse).unwrap_or_default()
-}
-
-fn project_key(path: &str) -> String {
-    let n = path.trim().replace('\\', "/");
-    n.trim_end_matches('/').to_lowercase()
 }
 
 fn valid_id(s: &str) -> bool {
@@ -221,6 +312,19 @@ async fn build_env(ctx: &Arc<UiCtx>) -> Arc<CouncilEnv> {
     }
     for (k, v) in load_pins(ctx).await {
         env.agent_models.entry(k).or_insert(v);
+    }
+    // picker labels ("Groq · gpt-oss 120B") instead of raw ids in every text the council builds
+    let (choices, _) = super::agents::model_choices(ctx).await;
+    for m in &choices {
+        let (Some(prov), Some(id), Some(name)) = (m["provider"].as_str(), m["id"].as_str(), m["name"].as_str()) else { continue };
+        if prov == "polymind" || prov == "preset" {
+            continue;
+        }
+        let label = match m["providerName"].as_str() {
+            Some(pn) if !pn.is_empty() => format!("{pn} · {name}"),
+            _ => name.to_string(),
+        };
+        env.member_names.insert(format!("model:{prov}/{id}"), label);
     }
     Arc::new(env)
 }
@@ -279,11 +383,24 @@ fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, String> 
     Ok(cfg)
 }
 
-async fn load_roles(ctx: &UiCtx, project_path: Option<&str>) -> (RoleConfig, &'static str) {
+/// Storage key of a project's roles: the canonical project path (`/var/..` and `/private/var/..`, symlinks and a
+/// trailing slash are one project).
+fn roles_key(path: &str) -> String {
+    format!("{KV_ROLES}/{}", project_key(path))
+}
+
+/// The key older versions used (the raw path, lower-cased): still read, so saved roles are not lost.
+fn legacy_roles_key(path: &str) -> String {
+    format!("{KV_ROLES}/{}", path.trim().replace('\\', "/").trim_end_matches('/').to_lowercase())
+}
+
+async fn load_roles(ctx: &Arc<UiCtx>, project_path: Option<&str>) -> (RoleConfig, &'static str) {
     if let Some(p) = project_path {
-        if let Some(v) = kv_get(ctx, &format!("{KV_ROLES}/{}", project_key(p))).await {
-            if let Ok(c) = serde_json::from_value::<RoleConfig>(v) {
-                return (c, "project");
+        for key in [roles_key(p), legacy_roles_key(p)] {
+            if let Some(v) = kv_get(ctx, &key).await {
+                if let Ok(c) = serde_json::from_value::<RoleConfig>(v) {
+                    return (c, "project");
+                }
             }
         }
     }
@@ -292,7 +409,142 @@ async fn load_roles(ctx: &UiCtx, project_path: Option<&str>) -> (RoleConfig, &'s
             return (c, "default");
         }
     }
-    (RoleConfig::default(), "builtin")
+    let env = env_snapshot(ctx).await;
+    let av = availability(ctx, &env).await;
+    (default_roles(&av), "builtin")
+}
+
+// ------------------------------------------------------------ availability
+
+static CLI_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Result<(), String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+const CLI_CACHE_TTL: Duration = Duration::from_secs(20);
+
+/// Can this CLI agent run right now? `Err` is a short plain reason.
+async fn cli_usable(env: &CouncilEnv, id: &str) -> Result<(), String> {
+    if !env.cli_enabled {
+        return Err("Command-line agents are turned off here.".into());
+    }
+    let Some(loc) = discover_bin(id, &env.bin_overrides) else { return Err("Unknown agent.".into()) };
+    if !loc.found {
+        return Err("Not installed.".into());
+    }
+    let key = format!("{id}|{}", loc.path.display());
+    if let Some((at, r)) = CLI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        if at.elapsed() < CLI_CACHE_TTL {
+            return r.clone();
+        }
+    }
+    let path_s = loc.path.display().to_string();
+    let res = if matches!(id, "claude" | "codex") {
+        match tokio::time::timeout(Duration::from_secs(12), pm_providers::detect_cli(id, &path_s)).await {
+            Ok(info) if !info.installed => Err("Installed, but it does not start. Reinstall it.".to_string()),
+            Ok(info) if info.logged_in == Some(false) => Err("Not signed in.".to_string()),
+            Ok(_) => Ok(()),
+            Err(_) => Err("It did not answer when checked.".to_string()),
+        }
+    } else if probe_version(&loc.path).await.is_some() {
+        Ok(())
+    } else {
+        Err("Installed, but it does not start. Reinstall it.".to_string())
+    };
+    CLI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(key, (Instant::now(), res.clone()));
+    res
+}
+
+struct ModelAvail {
+    /// Providers with at least one usable model (enabled, key / sign-in present).
+    providers: std::collections::HashSet<String>,
+    /// `(member id, free, local)` of every usable model.
+    models: Vec<(String, bool, bool)>,
+}
+
+struct Availability {
+    /// `false` when the host supplies its own member runner: models are then not checked against the router.
+    check_models: bool,
+    models: ModelAvail,
+    cli: Vec<(String, Result<(), String>)>,
+}
+
+async fn availability(ctx: &Arc<UiCtx>, env: &CouncilEnv) -> Availability {
+    let check_models = ctx.deps.extras.council.as_ref().is_none_or(|e| e.runner.is_none());
+    let (choices, _) = super::agents::model_choices(ctx).await;
+    let mut models = ModelAvail { providers: Default::default(), models: vec![] };
+    for m in &choices {
+        let (Some(prov), Some(id)) = (m["provider"].as_str(), m["id"].as_str()) else { continue };
+        if prov == "polymind" || prov == "preset" || m["available"] != true {
+            continue;
+        }
+        models.providers.insert(prov.to_string());
+        let free = m["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "free"));
+        models.models.push((format!("model:{prov}/{id}"), free, m["local"] == true));
+    }
+    let cli = futures::future::join_all(agent_metas().iter().map(|m| async move { (m.id.to_string(), cli_usable(env, m.id).await) })).await;
+    Availability { check_models, models, cli }
+}
+
+impl Availability {
+    /// `Ok` or the short reason a member cannot run.
+    fn check(&self, env: &CouncilEnv, id: &str) -> Result<(), String> {
+        let provider_ok = |prov: &str| {
+            if !self.check_models || self.models.providers.contains(prov) {
+                Ok(())
+            } else {
+                Err("Not set up. Add its key or sign in under Settings.".to_string())
+            }
+        };
+        match MemberRef::parse(id) {
+            MemberRef::Cli(c) => self.cli.iter().find(|(i, _)| *i == c).map(|(_, r)| r.clone()).unwrap_or_else(|| Err("Unknown agent.".into())),
+            MemberRef::Model(m) => match m.split_once('/') {
+                Some((prov, _)) => provider_ok(prov),
+                None => Err("Not a valid model.".into()),
+            },
+            MemberRef::Alias(h) => match env.aliases.get(&h) {
+                Some(RouteTarget::Model { model, .. }) => provider_ok(&model.provider),
+                Some(_) => Ok(()),
+                None => Err("Unknown alias.".into()),
+            },
+        }
+    }
+}
+
+/// Defaults that only name members that can run: installed + signed-in CLI agents first, else free API models.
+fn default_roles(av: &Availability) -> RoleConfig {
+    let usable_cli: Vec<String> = av.cli.iter().filter(|(_, r)| r.is_ok()).map(|(i, _)| i.clone()).collect();
+    let mut models: Vec<&(String, bool, bool)> = av.models.models.iter().collect();
+    models.sort_by_key(|(_, free, local)| (!*free, !*local));
+    let ids: Vec<String> = models.into_iter().take(20).map(|(id, _, _)| id.clone()).collect();
+    RoleConfig::defaults_for(&usable_cli, &ids)
+}
+
+/// The active `roles` of `cfg` whose member cannot run, as `{ role, roleTitle, member, memberName, reason }`.
+fn unusable_roles(av: &Availability, env: &CouncilEnv, cfg: &RoleConfig, roles: &[&str], lang: Lang) -> Vec<Value> {
+    let table = roles_table(cfg, lang);
+    roles
+        .iter()
+        .filter(|r| cfg.is_active(r))
+        .filter_map(|role| {
+            let id = cfg.member_for(role)?;
+            let reason = av.check(env, id).err()?;
+            let row = table.iter().find(|t| t.role == *role);
+            Some(json!({
+                "role": role,
+                "roleTitle": role_info(role, lang).title,
+                "member": id,
+                "memberName": row.map(|r| r.member_name.clone()).unwrap_or_else(|| id.to_string()),
+                "reason": reason,
+            }))
+        })
+        .collect()
+}
+
+fn roles_unavailable_error(problems: &[Value], suggested: &RoleConfig) -> RpcError {
+    let list = problems
+        .iter()
+        .map(|p| format!("{} ({}): {}", p["roleTitle"].as_str().unwrap_or(""), p["memberName"].as_str().unwrap_or(""), p["reason"].as_str().unwrap_or("").trim_end_matches('.')))
+        .collect::<Vec<_>>()
+        .join("; ");
+    RpcError::invalid(format!("Some roles cannot run: {list}. Pick another member for them and try again."))
+        .with_details(json!({ "code": "COUNCIL_ROLES_UNAVAILABLE", "reason": "COUNCIL_ROLES_UNAVAILABLE", "roles": problems, "suggestedRoles": suggested }))
 }
 
 fn roles_payload(cfg: &RoleConfig, lang: Lang, scope: &str) -> Value {
@@ -322,10 +574,11 @@ impl ModelMemberRunner for EngineRunner {
         };
         let full = format!("{guard}\n\n{prompt}");
         let engine = self.ctx.deps.engine.clone();
-        let title: String = format!("Council: {}", prompt.lines().next().unwrap_or("").chars().take(48).collect::<String>());
+        // Internal throw-away session: a sub-agent kind with a neutral title, so no chat list shows it or its prompt.
         let session = engine
             .create_session(pm_engine::CreateSessionArgs {
-                title: Some(title),
+                title: Some(pm_council::INTERNAL_SESSION_TITLE.to_string()),
+                kind: Some(SessionKind::SubAgent),
                 target: Some(target.clone()),
                 cwd: Some(project_dir.display().to_string()),
                 ..Default::default()
@@ -362,14 +615,25 @@ pub struct UiGate {
     run_id: String,
     cancel: CancellationToken,
     timeout: Duration,
+    /// Set when a card was denied because no UI was connected: every later card is denied at once (no pile of cards).
+    auto_deny: AtomicBool,
 }
 
 impl UiGate {
     pub fn new(ctx: Arc<UiCtx>, run_id: &str, cancel: CancellationToken) -> Arc<Self> {
-        Arc::new(Self { ctx, run_id: run_id.to_string(), cancel, timeout: approval_timeout() })
+        Arc::new(Self { ctx, run_id: run_id.to_string(), cancel, timeout: approval_timeout(), auto_deny: AtomicBool::new(false) })
+    }
+
+    fn open_cards(&self, delta: i32) {
+        if let Some(r) = st().runs.get_mut(&self.run_id) {
+            r.open_approvals = (r.open_approvals as i32 + delta).max(0) as u32;
+        }
     }
 
     async fn ask(&self, action: &str, detail: &str) -> bool {
+        if self.auto_deny.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
+            return false;
+        }
         let id = new_id();
         let risk = if action == "deploy" { RiskLevel::Dangerous } else { RiskLevel::Execute };
         let req = PermissionRequest {
@@ -384,6 +648,7 @@ impl UiGate {
         };
         let gate = self.ctx.deps.gate.clone();
         self.ctx.deps.hub.emit(AgentEvent::PermissionRequested { request: req.clone() });
+        self.open_cards(1);
         let mut fut = Box::pin({
             let gate = gate.clone();
             async move { gate.request(req).await }
@@ -398,7 +663,14 @@ impl UiGate {
                 gate.respond(&id, PermissionDecision::Deny { reason: Some("approval timed out".into()) });
                 fut.await
             }
+            // the page that would answer is gone (closed / reloaded and not back): deny instead of holding the project
+            _ = clients_gone_for(&self.ctx, orphan_grace()) => {
+                self.auto_deny.store(true, Ordering::SeqCst);
+                gate.respond(&id, PermissionDecision::Deny { reason: Some("no client connected".into()) });
+                fut.await
+            }
         };
+        self.open_cards(-1);
         let allowed = !matches!(decision, PermissionDecision::Deny { .. });
         self.ctx.deps.hub.emit(AgentEvent::PermissionResolved { request_id: id, allowed });
         allowed
@@ -425,11 +697,12 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.council.discuss" => discuss(ctx, p).await,
         "polymind.council.execute" => execute(ctx, p).await,
         "polymind.council.abort" => abort(ctx, p).await,
-        "polymind.council.runs" => runs(),
+        "polymind.council.runs" => runs(p),
         "polymind.council.run.get" => run_get(p),
         "polymind.council.session.get" => session_get(p),
         "polymind.council.history.list" => history_list(ctx, p).await,
         "polymind.council.history.get" => history_get(ctx, p).await,
+        "polymind.council.history.resume" => history_resume(ctx, p).await,
         _ => return None,
     };
     Some(r)
@@ -441,9 +714,10 @@ async fn env_snapshot(ctx: &Arc<UiCtx>) -> Arc<CouncilEnv> {
 
 async fn agents(ctx: &Arc<UiCtx>, _p: &Value) -> RpcResult {
     let env = env_snapshot(ctx).await;
-    let list = detect_agents(&env.bin_overrides).await;
+    let list = if env.cli_enabled { detect_agents(&env.bin_overrides).await } else { vec![] };
+    let av = availability(ctx, &env).await;
     let pins = load_pins(ctx).await;
-    let out: Vec<Value> = list
+    let mut out: Vec<Value> = list
         .into_iter()
         .map(|a| {
             let pin = pins.get(&a.id).cloned().or_else(|| env.agent_models.get(&a.id).cloned());
@@ -452,7 +726,26 @@ async fn agents(ctx: &Arc<UiCtx>, _p: &Value) -> RpcResult {
             v
         })
         .collect();
-    Ok(json!({ "agents": out, "defaultRoles": RoleConfig::default() }))
+    if !env.cli_enabled {
+        // command-line agents are switched off (demo / test mode): still list them, as not installed
+        out = agent_metas()
+            .iter()
+            .map(|m| {
+                json!({
+                    "id": m.id, "name": m.name, "provider": m.provider, "icon": m.icon, "color": m.color, "roleEn": m.role_en, "roleTr": m.role_tr,
+                    "defaultActive": m.default_active, "installed": false, "binPath": "", "version": null, "broken": false, "modelPin": null,
+                })
+            })
+            .collect();
+    }
+    for v in out.iter_mut() {
+        let id = v["id"].as_str().unwrap_or("").to_string();
+        let r = av.cli.iter().find(|(i, _)| *i == id).map(|(_, r)| r.clone()).unwrap_or_else(|| Err("Unknown agent.".into()));
+        v["usable"] = json!(r.is_ok());
+        v["reason"] = r.err().map(Value::String).unwrap_or(Value::Null);
+    }
+    // defaults only name members that can run (installed + signed-in CLIs first, else free API models)
+    Ok(json!({ "agents": out, "defaultRoles": default_roles(&av) }))
 }
 
 async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -475,13 +768,16 @@ async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn members(ctx: &Arc<UiCtx>) -> RpcResult {
     let env = env_snapshot(ctx).await;
     let pins = load_pins(ctx).await;
+    let av = availability(ctx, &env).await;
     let cli: Vec<Value> = agent_metas()
         .iter()
         .map(|m| {
             let loc = discover_bin(m.id, &env.bin_overrides);
+            let r = av.cli.iter().find(|(i, _)| i == m.id).map(|(_, r)| r.clone()).unwrap_or_else(|| Err("Unknown agent.".into()));
             json!({
                 "id": m.id, "name": m.name, "provider": m.provider, "icon": m.icon, "color": m.color, "roleEn": m.role_en, "roleTr": m.role_tr,
-                "installed": loc.as_ref().is_some_and(|l| l.found), "modelPin": pins.get(m.id),
+                "installed": env.cli_enabled && loc.as_ref().is_some_and(|l| l.found), "modelPin": pins.get(m.id),
+                "usable": r.is_ok(), "reason": r.err(),
             })
         })
         .collect();
@@ -504,7 +800,12 @@ async fn members(ctx: &Arc<UiCtx>) -> RpcResult {
 
 async fn roles_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (cfg, scope) = load_roles(ctx, p_str(p, "projectPath")).await;
-    Ok(roles_payload(&cfg, lang_of(p), scope))
+    let env = env_snapshot(ctx).await;
+    let av = availability(ctx, &env).await;
+    let mut out = roles_payload(&cfg, lang_of(p), scope);
+    // members of the saved / default roles that cannot run right now (the UI marks them instead of silently starting)
+    out["unavailable"] = json!(unusable_roles(&av, &env, &cfg, &ROLE_ORDER, lang_of(p)));
+    Ok(out)
 }
 
 async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -519,7 +820,7 @@ async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     let key = match path {
-        Some(pp) => format!("{KV_ROLES}/{}", project_key(pp)),
+        Some(pp) => roles_key(pp),
         None => KV_ROLES.to_string(),
     };
     ctx.deps.store.kv_set(&key, &serde_json::to_value(&cfg).unwrap_or(Value::Null)).await?;
@@ -539,6 +840,9 @@ async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let projects = scan_projects(&dir).await;
     let _ = ctx.deps.store.kv_set(KV_SOURCE_DIR, &json!(dir.display().to_string())).await;
+    // The same folder reached through an alias (`/var` vs `/private/var`) or a symlink is one project: registered
+    // projects that the scan already lists (or that repeat) are left out.
+    let mut seen: std::collections::HashSet<String> = projects.iter().map(|pr| project_key(&pr.path.to_string_lossy())).collect();
     let registered: Vec<Value> = ctx
         .deps
         .store
@@ -546,18 +850,86 @@ async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .await
         .unwrap_or_default()
         .into_iter()
-        .map(|pr| json!({ "name": pr.name, "path": pr.path.display().to_string() }))
+        .filter(|pr| seen.insert(project_key(&pr.path.to_string_lossy())))
+        .map(|pr| json!({ "name": pr.name, "path": pr.path.display().to_string(), "canonicalPath": canonical_project_path(&pr.path.to_string_lossy()) }))
         .collect();
     let _ = find_project; // selection by number/name is a UI concern; the full list is returned
     Ok(json!({ "sourceDir": dir.display().to_string(), "projects": projects, "registered": registered }))
 }
 
-fn check_busy(project_path: &str) -> Result<(), RpcError> {
+struct Blocker {
+    run_id: String,
+    mode: &'static str,
+    started_at: i64,
+    waiting: bool,
+    orphaned: bool,
+    token: CancellationToken,
+}
+
+fn blockers(project_path: &str) -> Vec<Blocker> {
     let key = project_key(project_path);
-    if st().runs.values().any(|r| r.finished_at.is_none() && project_key(&r.project_path) == key) {
-        return Err(RpcError::invalid("a council run is already active for this project").with_detail_code("COUNCIL_BUSY"));
+    st()
+        .runs
+        .values()
+        .filter(|r| r.finished_at.is_none() && project_key(&r.project_path) == key)
+        .map(|r| Blocker { run_id: r.run_id.clone(), mode: r.mode, started_at: r.started_at, waiting: r.open_approvals > 0, orphaned: r.orphaned, token: r.cancel.clone() })
+        .collect()
+}
+
+fn busy_error(b: &Blocker) -> RpcError {
+    RpcError::invalid("A council run is already active for this project. Stop it, or start again with takeover to replace it.").with_details(json!({
+        "code": "COUNCIL_BUSY", "reason": "COUNCIL_BUSY",
+        "runId": b.run_id, "mode": b.mode, "startedAt": b.started_at, "waitingApproval": b.waiting, "orphaned": b.orphaned,
+    }))
+}
+
+/// Fast, non-destructive check. A run whose UI is gone (`orphaned`) or an explicit `takeover` may be replaced.
+fn check_busy(project_path: &str, takeover: bool) -> Result<(), RpcError> {
+    let bl = blockers(project_path);
+    match bl.first() {
+        Some(b) if !(takeover || bl.iter().all(|x| x.orphaned)) => Err(busy_error(b)),
+        _ => Ok(()),
     }
-    Ok(())
+}
+
+fn cancel_run_rec(ctx: &Arc<UiCtx>, run_id: &str, token: &CancellationToken) {
+    if let Some(r) = st().runs.get_mut(run_id) {
+        r.cancelled = true;
+    }
+    token.cancel();
+    ctx.deps.gate.cancel_run(run_id);
+    // A task that does not wind down must not keep the project locked.
+    let (ctx, id) = (ctx.clone(), run_id.to_string());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        force_finish(&ctx, &id, "Stopped.");
+    });
+}
+
+/// Take the project for a new run: stops the runs that still hold it (only allowed for `takeover` or when their UI
+/// is gone) and waits for them to end.
+async fn claim_project(ctx: &Arc<UiCtx>, project_path: &str, takeover: bool) -> Result<(), RpcError> {
+    let bl = blockers(project_path);
+    let Some(first) = bl.first() else { return Ok(()) };
+    if !(takeover || bl.iter().all(|x| x.orphaned)) {
+        return Err(busy_error(first));
+    }
+    for b in &bl {
+        cancel_run_rec(ctx, &b.run_id, &b.token);
+    }
+    for _ in 0..100 {
+        if blockers(project_path).is_empty() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for b in blockers(project_path) {
+        force_finish(ctx, &b.run_id, "Stopped: a newer run took over this project.");
+    }
+    match blockers(project_path).first() {
+        Some(b) => Err(busy_error(b)),
+        None => Ok(()),
+    }
 }
 
 fn pick_run_id(p: &Value) -> Result<String, RpcError> {
@@ -573,6 +945,18 @@ fn pick_run_id(p: &Value) -> Result<String, RpcError> {
     }
 }
 
+/// `minStages` (optional): members that must answer for a discussion to count as ready.
+fn env_with_min(env: Arc<CouncilEnv>, p: &Value) -> Arc<CouncilEnv> {
+    match p_u64(p, "minStages") {
+        Some(n) if n >= 1 && (n as usize) != env.min_stages => {
+            let mut e = (*env).clone();
+            e.min_stages = (n as usize).min(5);
+            Arc::new(e)
+        }
+        _ => env,
+    }
+}
+
 async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required"))?;
     let path = check_project_dir(path_s)?;
@@ -583,16 +967,25 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let lang = lang_of(p);
     let name = project_name_of(&path, p_str(p, "projectName"));
     let run_id = pick_run_id(p)?;
-    check_busy(path_s)?;
+    let takeover = p_bool(p, "takeover").unwrap_or(false);
+    check_busy(path_s, takeover)?;
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
         cfg = roles_from_value(r, &cfg).map_err(RpcError::invalid)?;
     }
-    let env = build_env(ctx).await;
+    let env = env_with_min(build_env(ctx).await, p);
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
             validate_member(&env, id).map_err(RpcError::invalid)?;
+        }
+    }
+    // Preflight: every active role must be able to run, otherwise nothing starts.
+    if !p_bool(p, "allowUnavailable").unwrap_or(false) {
+        let av = availability(ctx, &env).await;
+        let problems = unusable_roles(&av, &env, &cfg, &ROLE_ORDER, lang);
+        if !problems.is_empty() {
+            return Err(roles_unavailable_error(&problems, &default_roles(&av)));
         }
     }
 
@@ -609,12 +1002,16 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             let id = new_id();
             // a saved report can seed the new session with its earlier rounds
             let seed: Vec<CouncilTurn> = p.get("turns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            st().sessions.insert(id.clone(), SessionRec { id: id.clone(), project_name: name.clone(), project_path: path_s.to_string(), lang, turns: seed, saved: vec![] });
+            st().sessions.insert(
+                id.clone(),
+                SessionRec { id: id.clone(), project_name: name.clone(), project_path: path_s.to_string(), lang, turns: seed, roles: None, min_stages: env.min_stages, saved: vec![] },
+            );
             id
         }
     };
     let previous: Vec<CouncilTurn> = st().sessions.get(&session_id).map(|s| s.turns.clone()).unwrap_or_default();
 
+    claim_project(ctx, path_s, takeover).await?;
     let cancel = CancellationToken::new();
     register_run(RunRec {
         run_id: run_id.clone(),
@@ -629,15 +1026,22 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         events: vec![],
         outcome: None,
         held_finished: None,
+        status: None,
+        cancelled: false,
+        orphaned: false,
+        open_approvals: 0,
     });
+    spawn_watchdog(ctx, &run_id);
 
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
     let work = {
         let (ctx, run_id, session_id, name, path_s, prompt, cancel) = (ctx.clone(), run_id.clone(), session_id.clone(), name.clone(), path_s.to_string(), prompt.clone(), cancel.clone());
+        let cfg = cfg.clone();
         async move {
+            let min_stages = env.min_stages;
             let council = Council::new(env);
             let responses = council.discuss(&name, &path_s, &prompt, &cfg, &previous, lang, &events, &cancel).await;
-            finish_discussion(&ctx, &run_id, &session_id, &prompt, responses, lang).await;
+            finish_discussion(&ctx, &run_id, &session_id, &prompt, responses, lang, &cfg, min_stages).await;
         }
     };
     let ctx2 = ctx.clone();
@@ -649,14 +1053,20 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "runId": run_id, "sessionId": session_id, "projectName": name, "turn": st().sessions.get(&session_id).map(|s| s.turns.len() + 1).unwrap_or(1) }))
 }
 
-async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, prompt: &str, responses: Vec<AgentResponse>, lang: Lang) {
-    let plan = plan_from_responses(&responses);
+#[allow(clippy::too_many_arguments)]
+async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, prompt: &str, responses: Vec<AgentResponse>, lang: Lang, cfg: &RoleConfig, min_stages: usize) {
+    let ready = is_ready(&responses, min_stages);
+    let succeeded = responses.iter().filter(|r| r.usable()).count();
+    let required = pm_council::required_successes(min_stages, responses.len());
+    // A failed or stopped discussion is not a plan: the UI must not offer "Execute Plan" for it.
+    let plan = if ready { plan_from_responses(&responses) } else { String::new() };
     let (turns, name, path, old_files) = {
         let mut s = st();
         let Some(sess) = s.sessions.get_mut(session_id) else { return };
         if !responses.is_empty() {
             sess.turns.push(CouncilTurn { user_prompt: prompt.to_string(), responses });
         }
+        sess.roles = Some(cfg.clone());
         (sess.turns.clone(), sess.project_name.clone(), sess.project_path.clone(), std::mem::take(&mut sess.saved))
     };
     let mut file = Value::Null;
@@ -666,7 +1076,7 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
             let _ = tokio::fs::remove_file(&f).await;
         }
         let dir = history_dir(ctx);
-        match save_session_history(&dir, &name, &path, &turns, lang).await {
+        match save_session(&dir, &name, &path, &turns, lang, Some(cfg)).await {
             Ok(saved) => {
                 file = json!(saved.markdown_path.file_name().map(|n| n.to_string_lossy().into_owned()));
                 if let Some(sess) = st().sessions.get_mut(session_id) {
@@ -676,7 +1086,19 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
             Err(e) => tracing::warn!("council history not saved: {e}"),
         }
     }
-    publish(ctx, run_id, json!({ "runId": run_id, "kind": "planReady", "sessionId": session_id, "plan": plan, "historyFile": file, "turns": turns.len() }));
+    let message = if ready {
+        "The council result is ready.".to_string()
+    } else {
+        format!("Not enough members answered ({succeeded} of {required} needed), so there is no plan to execute. Fix the members that failed and run it again.")
+    };
+    publish(
+        ctx,
+        run_id,
+        json!({
+            "runId": run_id, "kind": "planReady", "sessionId": session_id, "plan": plan, "historyFile": file, "turns": turns.len(),
+            "ready": ready, "succeeded": succeeded, "required": required, "status": session_status(&turns), "message": message,
+        }),
+    );
 }
 
 async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -685,12 +1107,16 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let lang = lang_of(p);
     let name = project_name_of(&path, p_str(p, "projectName"));
     let session_id = p_str(p, "sessionId").map(str::to_string);
+    let env = env_with_min(build_env(ctx).await, p);
     let (mut plan, mut prompt) = (p_str(p, "plan").map(str::to_string), p_str(p, "prompt").map(str::to_string));
     if plan.is_none() {
         if let Some(id) = &session_id {
             let s = st();
             let sess = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session"))?;
             if let Some(last) = sess.turns.last() {
+                if !is_ready(&last.responses, env.min_stages) {
+                    return Err(RpcError::invalid("The last discussion did not get enough answers to build a plan from. Run it again first.").with_detail_code("COUNCIL_NOT_READY"));
+                }
                 plan = Some(plan_from_responses(&last.responses));
                 prompt = prompt.or_else(|| Some(last.user_prompt.clone()));
             }
@@ -699,20 +1125,35 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let plan = plan.filter(|s| !s.trim().is_empty()).ok_or_else(|| RpcError::invalid("no plan: run a discussion first").with_detail_code("COUNCIL_NO_PLAN"))?;
     let prompt = prompt.unwrap_or_default();
     let run_id = pick_run_id(p)?;
-    check_busy(path_s)?;
+    let takeover = p_bool(p, "takeover").unwrap_or(false);
+    check_busy(path_s, takeover)?;
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
         cfg = roles_from_value(r, &cfg).map_err(RpcError::invalid)?;
     }
-    let cancel = CancellationToken::new();
-    let gate = UiGate::new(ctx.clone(), &run_id, cancel.clone());
-    let env = build_env(ctx).await;
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
             validate_member(&env, id).map_err(RpcError::invalid)?;
         }
     }
+    // Preflight: the developer must be able to run. A reviewer or tester that cannot is reported as a warning (the
+    // pipeline skips an unavailable reviewer instead of treating it as a rejection).
+    let mut warnings: Vec<Value> = vec![];
+    {
+        let av = availability(ctx, &env).await;
+        if !p_bool(p, "allowUnavailable").unwrap_or(false) {
+            let mut all = unusable_roles(&av, &env, &cfg, &["coder", "reviewer", "tester"], lang);
+            let (blocking, soft): (Vec<Value>, Vec<Value>) = all.drain(..).partition(|v| v["role"] == "coder");
+            if !blocking.is_empty() {
+                return Err(roles_unavailable_error(&blocking, &default_roles(&av)));
+            }
+            warnings = soft;
+        }
+    }
+    claim_project(ctx, path_s, takeover).await?;
+    let cancel = CancellationToken::new();
+    let gate = UiGate::new(ctx.clone(), &run_id, cancel.clone());
     register_run(RunRec {
         run_id: run_id.clone(),
         mode: "execute",
@@ -726,7 +1167,12 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         events: vec![],
         outcome: None,
         held_finished: None,
+        status: None,
+        cancelled: false,
+        orphaned: false,
+        open_approvals: 0,
     });
+    spawn_watchdog(ctx, &run_id);
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
     let work = {
         let (ctx, run_id, path_s, name) = (ctx.clone(), run_id.clone(), path_s.to_string(), name.clone());
@@ -747,26 +1193,34 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let crashed = tokio::spawn(work).await.is_err();
         release_finished(&ctx2, &rid, "execute", crashed);
     });
-    Ok(json!({ "runId": run_id, "sessionId": session_id, "projectName": name }))
+    Ok(json!({ "runId": run_id, "sessionId": session_id, "projectName": name, "warnings": warnings }))
 }
 
+/// Stop a run by `runId`, or every active run of a project by `projectPath` (works for runs whose UI is gone).
 async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let id = p_str(p, "runId").ok_or_else(|| RpcError::invalid("runId required"))?;
-    let (token, running) = {
-        let s = st();
-        let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run"))?;
-        (r.cancel.clone(), r.finished_at.is_none())
-    };
-    if running {
-        token.cancel();
-        ctx.deps.gate.cancel_run(id);
+    if let Some(id) = p_str(p, "runId") {
+        let (token, running) = {
+            let s = st();
+            let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run"))?;
+            (r.cancel.clone(), r.finished_at.is_none())
+        };
+        if running {
+            cancel_run_rec(ctx, id, &token);
+        }
+        return Ok(json!({ "runId": id, "aborted": running, "runIds": if running { vec![id.to_string()] } else { vec![] } }));
     }
-    Ok(json!({ "runId": id, "aborted": running }))
+    let path = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("runId or projectPath required"))?;
+    let bl = blockers(path);
+    for b in &bl {
+        cancel_run_rec(ctx, &b.run_id, &b.token);
+    }
+    Ok(json!({ "aborted": !bl.is_empty(), "runIds": bl.iter().map(|b| b.run_id.clone()).collect::<Vec<_>>() }))
 }
 
-fn runs() -> RpcResult {
+fn runs(p: &Value) -> RpcResult {
+    let key = p_str(p, "projectPath").map(project_key);
     let s = st();
-    let mut list: Vec<&RunRec> = s.runs.values().collect();
+    let mut list: Vec<&RunRec> = s.runs.values().filter(|r| key.as_ref().is_none_or(|k| project_key(&r.project_path) == *k)).collect();
     list.sort_by_key(|r| std::cmp::Reverse(r.started_at));
     Ok(json!({ "runs": list.into_iter().map(run_summary).collect::<Vec<_>>() }))
 }
@@ -783,8 +1237,9 @@ fn session_get(p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("sessionId required"))?;
     let s = st();
     let r = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session"))?;
-    let plan = r.turns.last().map(|t| plan_from_responses(&t.responses));
-    Ok(json!({ "sessionId": r.id, "projectName": r.project_name, "projectPath": r.project_path, "lang": r.lang, "turns": r.turns, "plan": plan }))
+    let ready = r.turns.last().is_some_and(|t| is_ready(&t.responses, r.min_stages));
+    let plan = r.turns.last().map(|t| if ready { plan_from_responses(&t.responses) } else { String::new() });
+    Ok(json!({ "sessionId": r.id, "projectName": r.project_name, "projectPath": r.project_path, "lang": r.lang, "turns": r.turns, "plan": plan, "ready": ready, "roles": r.roles }))
 }
 
 async fn history_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -792,7 +1247,8 @@ async fn history_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "entries": entries }))
 }
 
-async fn history_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+/// Reads a saved report: `(file name, markdown, json twin)`.
+async fn read_history(ctx: &Arc<UiCtx>, p: &Value) -> Result<(String, String, Value, PathBuf), RpcError> {
     let name = p_str(p, "fileName").ok_or_else(|| RpcError::invalid("fileName required"))?;
     if name.contains(['/', '\\']) || name.contains("..") || !name.ends_with(".md") {
         return Err(RpcError::invalid("invalid fileName"));
@@ -804,9 +1260,49 @@ async fn history_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Ok(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),
         Err(_) => Value::Null,
     };
+    Ok((name.to_string(), md, data, dir))
+}
+
+async fn history_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let (name, md, data, _) = read_history(ctx, p).await?;
     let mut out = Map::new();
     out.insert("fileName".into(), json!(name));
     out.insert("markdown".into(), json!(md));
     out.insert("data".into(), data);
     Ok(Value::Object(out))
+}
+
+/// Continue a saved session: a new server-side session seeded with its rounds, plus everything the UI needs to show
+/// it again (rounds, plan, roles, project). `discuss` with the returned `sessionId` adds the next round.
+async fn history_resume(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let (file_name, _md, data, dir) = read_history(ctx, p).await?;
+    let turns: Vec<CouncilTurn> = data.get("turns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    if turns.is_empty() {
+        return Err(RpcError::invalid("This report has no rounds to continue.").with_detail_code("COUNCIL_HISTORY_EMPTY"));
+    }
+    let project_path = data["projectPath"].as_str().unwrap_or("").to_string();
+    let project = data["project"].as_str().map(str::to_string).unwrap_or_else(|| project_name_of(Path::new(&project_path), None));
+    let lang = data.get("lang").and_then(|v| serde_json::from_value::<Lang>(v.clone()).ok()).unwrap_or_else(|| lang_of(p));
+    let project_exists = !project_path.is_empty() && Path::new(&project_path).is_dir();
+    let (cfg, scope) = match data.get("roles").and_then(|v| serde_json::from_value::<RoleConfig>(v.clone()).ok()) {
+        Some(c) => (c, "saved"),
+        None => load_roles(ctx, Some(&project_path)).await,
+    };
+    let env = build_env(ctx).await;
+    let min_stages = env.min_stages;
+    let ready = turns.last().is_some_and(|t| is_ready(&t.responses, min_stages));
+    let plan = if ready { turns.last().map(|t| plan_from_responses(&t.responses)).unwrap_or_default() } else { String::new() };
+    let saved: Vec<PathBuf> = [dir.join(&file_name), dir.join(file_name.trim_end_matches(".md")).with_extension("json")].into_iter().filter(|f| f.is_file()).collect();
+    let id = new_id();
+    st().sessions.insert(
+        id.clone(),
+        SessionRec { id: id.clone(), project_name: project.clone(), project_path: project_path.clone(), lang, turns: turns.clone(), roles: Some(cfg.clone()), min_stages, saved },
+    );
+    let title = data["title"].as_str().map(str::to_string).unwrap_or_else(|| task_title(&turns[0].user_prompt));
+    Ok(json!({
+        "sessionId": id, "fileName": file_name, "project": project, "projectName": project, "projectPath": project_path, "canonicalPath": canonical_project_path(&project_path),
+        "projectExists": project_exists, "lang": lang, "title": title, "status": session_status(&turns), "savedAt": data["savedAt"],
+        "turns": turns, "rounds": turns.len(), "plan": plan, "ready": ready,
+        "roles": roles_payload(&cfg, lang, scope),
+    }))
 }

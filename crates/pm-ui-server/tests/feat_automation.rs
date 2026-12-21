@@ -1,0 +1,322 @@
+//! Automations (`cron.*`, `polymind.automation.*`) over the real WebSocket protocol: real gateway scheduler and run
+//! history, fake headless runner (no network, no model).
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use pm_ui_server::{UiConfig, UiDeps, UiEventHub, UiPermissionGate, UiServer};
+use pm_engine::{Engine, EngineConfig, EngineDeps};
+use pm_router::{MemorySecrets, Router};
+use pm_store::SqliteStore;
+use pm_types::*;
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+struct FakeProvider {
+    cfg: ProviderConfig,
+    key: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl Provider for FakeProvider {
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        if self.key.as_deref().is_some_and(|k| k.starts_with("bad")) {
+            return Err(ProviderError::Auth { message: "invalid api key".into() });
+        }
+        Ok(self.cfg.default_models.clone())
+    }
+    async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
+    }
+}
+
+struct FakeFactory;
+impl ProviderFactory for FakeFactory {
+    fn build(&self, cfg: &ProviderConfig, key: Option<String>) -> Arc<dyn Provider> {
+        Arc::new(FakeProvider { cfg: cfg.clone(), key })
+    }
+}
+
+/// Stands in for the engine: makes a session with one answer, like a real headless run, or fails on request.
+struct FakeRunner {
+    store: Arc<SqliteStore>,
+}
+
+#[async_trait::async_trait]
+impl pm_gateway::HeadlessRunner for FakeRunner {
+    async fn run(&self, prompt: &str, target: Option<RouteTarget>, _agent: Option<&str>, cwd: Option<std::path::PathBuf>, session_id: Option<String>) -> PmResult<(String, String)> {
+        if prompt.contains("FAIL") {
+            return Err(PmError::Other("model unavailable".into()));
+        }
+        let id = session_id.unwrap_or_else(new_id);
+        let now = now_ms();
+        let mut meta = match self.store.get_session(&id).await? {
+            Some(m) => m,
+            None => SessionMeta {
+                id: id.clone(), project_id: None, parent_id: None, parent_message_id: None, title: prompt.chars().take(40).collect(), kind: SessionKind::Chat, cwd,
+                target: target.unwrap_or(RouteTarget::Auto { tags: vec!["free".into()] }), plan_target: None, compare_models: vec![], agent_profile_id: None, mode: Default::default(),
+                routing: Default::default(), auto_approve: None, created_at: now, updated_at: now, archived: false, pinned: false, cost_usd: 0.0, total_tokens: 0,
+            },
+        };
+        meta.total_tokens += 120;
+        self.store.upsert_session(&meta).await?;
+        self.store.append_message(&id, &Message::user_text(prompt)).await?;
+        Ok((id, format!("report for: {prompt}")))
+    }
+}
+
+struct Harness {
+    _server: UiServer,
+    url: String,
+    token: String,
+    port: u16,
+    _store: Arc<SqliteStore>,
+    project: tempfile::TempDir,
+}
+
+async fn harness() -> Harness {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let hub = UiEventHub::new();
+    let gate = Arc::new(UiPermissionGate::new());
+    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), Router::builtin_catalog()).await.unwrap();
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+    let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
+    let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
+    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+    let runner: Arc<dyn pm_gateway::HeadlessRunner> = Arc::new(FakeRunner { store: store.clone() });
+    let gateway = pm_gateway::Gateway::new(router.clone(), store.clone(), Arc::new(MemorySecrets::new()), hub.event_sink(), runner);
+    gateway.init().await.unwrap();
+    let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: Some(gateway), tools: Some(tools), gate, hub, extras: Default::default() };
+    let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
+    let addr = server.start().await.unwrap();
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, _store: store, project: tempfile::tempdir().unwrap() }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Client {
+    ws: Ws,
+    events: VecDeque<Value>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn open(h: &Harness) -> (Client, Value) {
+        let mut req = h.url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
+        let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
+        let challenge = c.read().await;
+        assert_eq!(challenge["event"], "connect.challenge");
+        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        (c, hello)
+    }
+
+    async fn read(&mut self) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), self.ws.next()).await.expect("timeout waiting for frame") {
+                Some(Ok(WsMsg::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                Some(Ok(_)) => continue,
+                other => panic!("socket ended: {other:?}"),
+            }
+        }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let r = self.request_raw(method, params).await;
+        assert_eq!(r["ok"], true, "{method} failed: {r}");
+        r["payload"].clone()
+    }
+
+    async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = format!("r{}", self.next_id);
+        self.ws.send(WsMsg::Text(json!({ "type": "req", "id": id, "method": method, "params": params }).to_string().into())).await.unwrap();
+        loop {
+            let f = self.read().await;
+            if f["type"] == "res" && f["id"] == id.as_str() {
+                return f;
+            }
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+
+    async fn event(&mut self, name: &str) -> Value {
+        loop {
+            if let Some(pos) = self.events.iter().position(|e| e["event"] == name) {
+                return self.events.remove(pos).unwrap();
+            }
+            let f = self.read().await;
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+}
+
+
+async fn wait_runs(c: &mut Client, id: &str, n: usize) -> Value {
+    for _ in 0..100 {
+        let r = c.request("cron.runs", json!({ "scope": "job", "id": id, "limit": 20 })).await;
+        if r["entries"].as_array().map(|e| e.len()).unwrap_or(0) >= n {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("run did not finish");
+}
+
+#[tokio::test]
+async fn job_lifecycle_run_history_and_board() {
+    let h = harness().await;
+    let (mut c, hello) = Client::open(&h).await;
+    let methods: Vec<&str> = hello["features"]["methods"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for m in ["cron.list", "cron.get", "cron.status", "cron.add", "cron.update", "cron.remove", "cron.run", "cron.runs", "cron.history", "polymind.automation.board", "polymind.automation.preview"] {
+        assert!(methods.contains(&m), "{m} not advertised");
+    }
+    // the seeded (disabled) heartbeat is the only job at first
+    let first = c.request("cron.list", json!({ "limit": 50 })).await;
+    assert_eq!(first["total"], 1, "{first}");
+    assert_eq!(first["jobs"][0]["enabled"], false);
+
+    // schedule preview: valid and invalid
+    let pv = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "*/5 * * * *" } })).await;
+    assert_eq!(pv["ok"], true);
+    assert_eq!(pv["nextRuns"].as_array().unwrap().len(), 5);
+    let bad = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "61 * * * *" } })).await;
+    assert_eq!(bad["ok"], false);
+    assert!(bad["error"].as_str().unwrap().contains("invalid cron expression"));
+
+    // refused: unsupported kinds, bad folder, missing prompt
+    let r = c.request_raw("cron.add", json!({ "name": "x", "schedule": { "kind": "stream", "command": ["tail"] }, "sessionTarget": "isolated", "wakeMode": "now", "payload": { "kind": "agentTurn", "message": "m" } })).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]["message"].as_str().unwrap().contains("not supported"));
+    let r = c.request_raw("cron.add", json!({ "name": "x", "schedule": { "kind": "cron", "expr": "0 9 * * *" }, "sessionTarget": "isolated", "wakeMode": "now", "projectDir": "/definitely/not/here", "payload": { "kind": "agentTurn", "message": "m" } })).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]["message"].as_str().unwrap().contains("does not exist"));
+
+    // add
+    let dir = h.project.path().display().to_string();
+    let job = c
+        .request("cron.add", json!({
+            "name": "Morning report", "description": "daily", "enabled": true,
+            "schedule": { "kind": "cron", "expr": "0 9 * * *" },
+            "sessionTarget": "isolated", "wakeMode": "now",
+            "projectDir": dir, "permissions": { "editProject": false },
+            "activeHours": { "start": "08:00", "end": "22:00" },
+            "payload": { "kind": "agentTurn", "message": "summarise the repo", "model": "groq/llama-3.3-70b-versatile" },
+            "delivery": { "mode": "none" },
+        }))
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    assert_eq!(job["name"], "Morning report");
+    assert_eq!(job["schedule"], json!({ "kind": "cron", "expr": "0 9 * * *" }));
+    assert_eq!(job["payload"]["model"], "groq/llama-3.3-70b-versatile");
+    assert_eq!(job["projectDir"], dir);
+    assert_eq!(job["activeHours"]["start"], "08:00");
+    assert!(job["state"]["nextRunAtMs"].as_i64().unwrap() > now_ms());
+    assert_eq!(job["permissions"]["editProject"], false);
+
+    // list: filters, sort, compact rows
+    let all = c.request("cron.list", json!({})).await;
+    assert_eq!(all["total"], 2);
+    let q = c.request("cron.list", json!({ "query": "morning" })).await;
+    assert_eq!(q["total"], 1);
+    let none = c.request("cron.list", json!({ "enabled": "disabled", "query": "morning" })).await;
+    assert_eq!(none["total"], 0);
+    let compact = c.request("cron.list", json!({ "compact": true, "query": "morning" })).await;
+    assert_eq!(compact["jobs"][0]["scheduleKind"], "cron");
+    assert!(compact["jobs"][0]["nextRunAt"].is_string());
+    let status = c.request("cron.status", json!({})).await;
+    assert_eq!((status["enabled"].clone(), status["jobs"].clone()), (json!(true), json!(2)));
+    assert!(status["nextWakeAtMs"].is_i64());
+
+    // run now: a real session and a history row
+    let started = c.request("cron.run", json!({ "id": id, "mode": "force" })).await;
+    assert_eq!(started["ok"], true);
+    let runs = wait_runs(&mut c, &id, 1).await;
+    let e = &runs["entries"][0];
+    assert_eq!((e["status"].clone(), e["jobName"].clone(), e["trigger"].clone()), (json!("ok"), json!("Morning report"), json!("manual")));
+    assert_eq!(e["usage"]["total_tokens"], 120);
+    assert!(e["summary"].as_str().unwrap().contains("report for: summarise the repo"));
+    assert!(e["durationMs"].is_u64());
+    let session_key = e["sessionKey"].as_str().unwrap().to_string();
+    let history = c.request("cron.history", json!({ "id": id, "runId": e["runId"] })).await;
+    assert!(!history["messages"].as_array().unwrap().is_empty());
+    let sess = c.request("sessions.list", json!({})).await;
+    assert!(sess["sessions"].as_array().unwrap().iter().any(|s| s["key"] == session_key.as_str()), "the run's session is in the sidebar");
+    let got = c.request("cron.get", json!({ "id": id })).await;
+    assert_eq!(got["state"]["lastRunStatus"], "ok");
+    assert_eq!(got["state"]["consecutiveErrors"], Value::Null);
+
+    // a failing run records the error text
+    c.request("cron.update", json!({ "id": id, "patch": { "payload": { "kind": "agentTurn", "message": "FAIL please" } } })).await;
+    c.request("cron.run", json!({ "id": id })).await;
+    let runs = wait_runs(&mut c, &id, 2).await;
+    assert_eq!(runs["entries"][0]["status"], "error");
+    assert!(runs["entries"][0]["error"].as_str().unwrap().contains("model unavailable"));
+    let failed = c.request("cron.runs", json!({ "scope": "all", "statuses": ["error"] })).await;
+    assert_eq!(failed["total"], 1);
+    let got = c.request("cron.get", json!({ "id": id })).await;
+    assert_eq!((got["state"]["lastRunStatus"].clone(), got["state"]["consecutiveErrors"].clone()), (json!("error"), json!(1)));
+
+    // board columns
+    let b = c.request("polymind.automation.board", json!({})).await;
+    assert_eq!(b["available"], true);
+    assert_eq!(b["columns"]["done"].as_array().unwrap().len(), 1);
+    assert_eq!(b["columns"]["failed"].as_array().unwrap().len(), 1);
+    assert!(b["columns"]["scheduled"].as_array().unwrap().iter().any(|c| c["jobId"] == id.as_str()));
+    assert_eq!(b["columns"]["running"], json!([]));
+
+    // update: pause + new schedule; persistence across a reload of the list
+    let upd = c.request("cron.update", json!({ "id": id, "patch": { "enabled": false, "schedule": { "kind": "every", "everyMs": 1_800_000 }, "name": "Renamed" } })).await;
+    assert_eq!((upd["enabled"].clone(), upd["name"].clone()), (json!(false), json!("Renamed")));
+    assert_eq!(upd["schedule"], json!({ "kind": "every", "everyMs": 1_800_000 }));
+    assert!(upd["state"]["nextRunAtMs"].is_null());
+    let stale = c.request_raw("cron.update", json!({ "id": id, "expectedConfigRevision": "1", "patch": { "enabled": true } })).await;
+    assert_eq!(stale["ok"], false);
+
+    // one-shot in the past runs once by itself and ends
+    let at = c
+        .request("cron.add", json!({ "name": "Once", "schedule": { "kind": "at", "at": "2020-01-01T00:00:00.000Z" }, "sessionTarget": "isolated", "wakeMode": "now", "payload": { "kind": "agentTurn", "message": "once" } }))
+        .await;
+    wait_runs(&mut c, at["id"].as_str().unwrap(), 1).await;
+    let ended = c.request("cron.get", json!({ "id": at["id"] })).await;
+    assert_eq!(ended["enabled"], false);
+    assert_eq!(ended["state"]["oneShotEnded"], true);
+
+    // remove: job, its history and unknown ids
+    c.request("cron.remove", json!({ "id": id })).await;
+    let r = c.request_raw("cron.get", json!({ "id": id })).await;
+    assert_eq!(r["ok"], false);
+    let r = c.request_raw("cron.runs", json!({ "scope": "job", "id": id })).await;
+    assert_eq!(r["ok"], false);
+    let all = c.request("cron.runs", json!({ "scope": "all" })).await;
+    assert!(all["entries"].as_array().unwrap().iter().all(|e| e["jobId"] != id.as_str()));
+}
+
+#[tokio::test]
+async fn jobs_survive_a_restart_of_the_scheduler() {
+    // the store is the source of truth: a second gateway over the same store sees the job and its history
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let job = c
+        .request("cron.add", json!({ "name": "Keep", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "sessionTarget": "isolated", "wakeMode": "now", "payload": { "kind": "agentTurn", "message": "keep me" } }))
+        .await;
+    c.request("cron.run", json!({ "id": job["id"] })).await;
+    wait_runs(&mut c, job["id"].as_str().unwrap(), 1).await;
+    let runner: Arc<dyn pm_gateway::HeadlessRunner> = Arc::new(FakeRunner { store: h._store.clone() });
+    let router = Router::new(h._store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), Router::builtin_catalog()).await.unwrap();
+    let gw2 = pm_gateway::Gateway::new(router, h._store.clone(), Arc::new(MemorySecrets::new()), UiEventHub::new().event_sink(), runner);
+    gw2.init().await.unwrap();
+    assert!(gw2.list_automations().await.iter().any(|a| a.name == "Keep"));
+    assert_eq!(gw2.list_automation_runs(None).await.len(), 1);
+}

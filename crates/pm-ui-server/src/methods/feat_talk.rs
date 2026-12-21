@@ -1,0 +1,893 @@
+//! Polymind "talk" screens: voice conversation (speech to text, the chat session answers, text to speech).
+//!
+//! Real parts: transcription and speech go through the user's usable media models (`pm_media::MediaHub::run_once`,
+//! no Studio job is created, the temporary audio files are removed right away); the settings are stored in the
+//! app key-value store; the streaming dictation protocol of the composer microphone (`talk.session.*`) buffers the
+//! audio the browser sends and transcribes it when the session closes (batch, no live partial text).
+//!
+//! Not supported, said honestly: wake word (`voicewake.get` answers `supported:false`), realtime duplex voice
+//! providers (the catalog lists none), playback speed on the server side (the page applies it in the browser).
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use pm_types::*;
+use serde_json::{json, Map, Value};
+
+use crate::ctx::UiCtx;
+use crate::wire::{p_bool, p_str, RpcError, RpcResult};
+
+/// Methods this module answers on top of the ones the core list already advertises (`talk.catalog`, `talk.config`).
+pub const METHODS: &[&str] = &[
+    "polymind.talk.state",
+    "polymind.talk.settings.set",
+    "polymind.talk.transcribe",
+    "talk.speak",
+    "tts.speak",
+    "talk.session.create",
+    "talk.session.appendAudio",
+    "talk.session.close",
+    "talk.dictation.recovery",
+    "voicewake.get",
+];
+
+const KV_SETTINGS: &str = "polymind/talk/settings";
+const MODEL_CACHE_TTL: Duration = Duration::from_secs(20);
+const MAX_SPEECH_CHARS: usize = 4000;
+const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+const DICTATION_RATE_HZ: u32 = 8000;
+const DICTATION_MAX_BYTES: usize = DICTATION_RATE_HZ as usize * 60 * 10; // ten minutes of g711 audio
+const DICTATION_TTL: Duration = Duration::from_secs(20 * 60);
+const WAKE_REASON: &str = "Wake word needs a microphone that is always listening, which a browser tab cannot do safely. It is not supported in Polymind yet.";
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(match method {
+        "voicewake.get" => Ok(json!({ "triggers": [], "enabled": false, "supported": false, "reason": WAKE_REASON })),
+        "talk.catalog" => catalog(ctx).await,
+        "talk.config" => config(ctx).await,
+        "polymind.talk.state" => state(ctx, p).await,
+        "polymind.talk.settings.set" => settings_set(ctx, p).await,
+        "polymind.talk.transcribe" => transcribe_upload(ctx, p).await,
+        "talk.speak" | "tts.speak" => speak(ctx, p).await,
+        "talk.session.create" => session_create(p),
+        "talk.session.appendAudio" => session_append(p),
+        "talk.session.close" => session_close(ctx, p).await,
+        "talk.dictation.recovery" => Ok(json!({ "status": "unavailable" })),
+        _ => return None,
+    })
+}
+
+// ================================================================== settings
+
+#[derive(Debug, Clone, PartialEq)]
+struct Settings {
+    /// `auto` or a two letter language code.
+    language: String,
+    voice: String,
+    speed: f64,
+    /// `provider/model`, empty = automatic.
+    stt_model: String,
+    /// `provider/model`, empty = automatic, `browser` = the browser's own voice.
+    tts_model: String,
+    auto_speak: bool,
+    /// `continuous` (listen again after each answer) or `push` (one turn per press).
+    mode: String,
+    silence_ms: u64,
+    /// Session the conversation is written to; empty = the main session.
+    session_key: String,
+    /// Delivery style for Gemini voices ("cheerful", "calm and slow"); empty = none.
+    style: String,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { language: "auto".into(), voice: String::new(), speed: 1.0, stt_model: String::new(), tts_model: String::new(), auto_speak: true, mode: "continuous".into(), silence_ms: 1000, session_key: String::new(), style: String::new() }
+    }
+}
+
+impl Settings {
+    fn from_value(v: &Value) -> Self {
+        let d = Self::default();
+        let s = |k: &str, def: &str| v.get(k).and_then(Value::as_str).map(str::trim).unwrap_or(def).to_string();
+        let mut out = Self {
+            language: s("language", &d.language),
+            voice: s("voice", ""),
+            speed: v.get("speed").and_then(Value::as_f64).unwrap_or(d.speed),
+            stt_model: s("sttModel", ""),
+            tts_model: s("ttsModel", ""),
+            auto_speak: v.get("autoSpeak").and_then(Value::as_bool).unwrap_or(d.auto_speak),
+            mode: s("mode", &d.mode),
+            silence_ms: v.get("silenceMs").and_then(Value::as_u64).unwrap_or(d.silence_ms),
+            session_key: s("sessionKey", ""),
+            style: s("speechStyle", ""),
+        };
+        out.clamp();
+        out
+    }
+
+    fn clamp(&mut self) {
+        if self.language != "auto" && !(self.language.len() == 2 && self.language.chars().all(|c| c.is_ascii_lowercase())) {
+            self.language = "auto".into();
+        }
+        self.speed = if self.speed.is_finite() { self.speed.clamp(0.5, 2.0) } else { 1.0 };
+        self.speed = (self.speed * 20.0).round() / 20.0;
+        if self.mode != "push" {
+            self.mode = "continuous".into();
+        }
+        self.silence_ms = self.silence_ms.clamp(400, 4000);
+        self.voice.truncate(120);
+        self.session_key.truncate(200);
+        self.style = self.style.chars().filter(|c| !matches!(c, '[' | ']' | '\n' | '\r')).take(200).collect();
+    }
+
+    fn to_value(&self) -> Value {
+        json!({
+            "language": self.language, "voice": self.voice, "speed": self.speed, "sttModel": self.stt_model,
+            "ttsModel": self.tts_model, "autoSpeak": self.auto_speak, "mode": self.mode, "silenceMs": self.silence_ms,
+            "sessionKey": self.session_key, "speechStyle": self.style,
+        })
+    }
+
+    fn language_code(&self) -> Option<String> {
+        (self.language != "auto").then(|| self.language.clone())
+    }
+}
+
+async fn load_settings(ctx: &UiCtx) -> Settings {
+    match ctx.deps.store.kv_get(KV_SETTINGS).await {
+        Ok(Some(v)) => Settings::from_value(&v),
+        _ => Settings::default(),
+    }
+}
+
+async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let patch = p.get("settings").unwrap_or(p);
+    let mut cur = load_settings(ctx).await.to_value();
+    if let (Some(obj), Some(upd)) = (cur.as_object_mut(), patch.as_object()) {
+        for k in ["language", "voice", "speed", "sttModel", "ttsModel", "autoSpeak", "mode", "silenceMs", "sessionKey", "speechStyle"] {
+            if let Some(v) = upd.get(k) {
+                obj.insert(k.to_string(), v.clone());
+            }
+        }
+    }
+    let next = Settings::from_value(&cur);
+    // Only models that can be used right now may be chosen.
+    if !next.stt_model.is_empty() {
+        let m = usable_model(ctx, MediaKind::Transcription, &next.stt_model).await?;
+        if m.is_none() {
+            return Err(RpcError::invalid(format!("{} cannot be used for transcription right now (add its key in Accounts & models, or pick another model)", next.stt_model)));
+        }
+    }
+    if !next.tts_model.is_empty() && next.tts_model != "browser" {
+        let m = usable_model(ctx, MediaKind::Speech, &next.tts_model).await?;
+        if m.is_none() {
+            return Err(RpcError::invalid(format!("{} cannot be used for speech right now (add its key in Accounts & models, or pick another model)", next.tts_model)));
+        }
+    }
+    ctx.deps.store.kv_set(KV_SETTINGS, &next.to_value()).await.map_err(|e| RpcError::new("INTERNAL", e.to_string()))?;
+    Ok(json!({ "settings": next.to_value() }))
+}
+
+// ================================================================== models
+
+fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
+    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("voice needs the media service, which is not configured here"))
+}
+
+static MODEL_CACHE: OnceLock<Mutex<Option<(Instant, Vec<MediaModelInfo>)>>> = OnceLock::new();
+
+/// All speech and transcription models (cached for a few seconds: listing probes local servers).
+async fn voice_models(ctx: &UiCtx, fresh: bool) -> Result<Vec<MediaModelInfo>, RpcError> {
+    let cache = MODEL_CACHE.get_or_init(|| Mutex::new(None));
+    if !fresh {
+        if let Some((at, list)) = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if at.elapsed() < MODEL_CACHE_TTL {
+                return Ok(list.clone());
+            }
+        }
+    }
+    let list: Vec<MediaModelInfo> = media(ctx)?.list_models().await.into_iter().filter(|m| matches!(m.kind, MediaKind::Speech | MediaKind::Transcription)).collect();
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), list.clone()));
+    Ok(list)
+}
+
+fn provider_rank(kind: MediaKind, provider: &str) -> u8 {
+    match (kind, provider) {
+        (_, "local") => 0,
+        (MediaKind::Transcription, "groq") => 1,
+        (MediaKind::Speech, "pollinations") => 1,
+        (_, "cloudflare") => 2,
+        (_, "gemini") => 3,
+        (_, "huggingface") => 4,
+        (_, "elevenlabs") => 5,
+        (_, "edge") => 9,
+        _ => 6,
+    }
+}
+
+/// Two letter language the ranking should favour: the one chosen in the settings, else the page language.
+fn rank_language(settings: &Settings, p: &Value) -> Option<String> {
+    settings.language_code().or_else(|| {
+        p_str(p, "uiLanguage").map(pm_media::lang::base_code).filter(|l| l.len() == 2 && l.chars().all(|c| c.is_ascii_lowercase()))
+    })
+}
+
+/// Turkish letters that other Latin languages in the list do not use.
+fn looks_turkish(text: &str) -> bool {
+    text.chars().filter(|c| matches!(c, 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ş' | 'Ş')).count() >= 2
+}
+
+/// `(rank, model)` of the usable models of one kind, best first. Rank `None` = the model is known not to support
+/// the language (English only voices for Turkish text): it stays listed but is never chosen automatically.
+/// Without a language: free before paid, then by provider preference. With one: by language fit first.
+fn ranked(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Vec<(Option<u8>, MediaModelInfo)> {
+    let mut v: Vec<(Option<u8>, MediaModelInfo)> = list
+        .iter()
+        .filter(|m| m.kind == kind && !m.needs_key)
+        .map(|m| (lang.map_or(Some(0), |l| pm_media::lang::rank(kind, &m.model.to_string(), l)), m.clone()))
+        .collect();
+    v.sort_by_key(|(r, m)| (r.unwrap_or(u8::MAX), !m.free, provider_rank(kind, &m.model.provider)));
+    v
+}
+
+/// Usable models of one kind, best first (those unfit for `lang` last).
+fn usable_sorted(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Vec<MediaModelInfo> {
+    ranked(list, kind, lang).into_iter().map(|(_, m)| m).collect()
+}
+
+/// The model automatic mode picks, with its rank.
+fn auto_pick(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Option<(u8, MediaModelInfo)> {
+    ranked(list, kind, lang).into_iter().find_map(|(r, m)| r.map(|r| (r, m)))
+}
+
+async fn usable_model(ctx: &UiCtx, kind: MediaKind, id: &str) -> Result<Option<MediaModelInfo>, RpcError> {
+    let list = voice_models(ctx, true).await?;
+    Ok(list.into_iter().find(|m| m.kind == kind && !m.needs_key && m.model.to_string() == id))
+}
+
+/// The models to try, in order: the chosen one (if set and usable), else the best fitting ones when automatic.
+async fn candidates(ctx: &UiCtx, kind: MediaKind, chosen: &str, lang: Option<&str>) -> Result<Vec<MediaModelInfo>, RpcError> {
+    let list = voice_models(ctx, false).await?;
+    if !chosen.is_empty() && chosen != "browser" {
+        return Ok(usable_sorted(&list, kind, lang).into_iter().filter(|m| m.model.to_string() == chosen).collect());
+    }
+    Ok(ranked(&list, kind, lang).into_iter().filter_map(|(r, m)| r.map(|_| m)).take(3).collect())
+}
+
+fn model_json(m: &MediaModelInfo, lang: Option<&str>) -> Value {
+    let id = m.model.to_string();
+    let supports = |l: &str| pm_media::lang::supports(&id, l);
+    let unfit = lang.map_or(false, |l| supports(l) == pm_media::lang::Support::No);
+    json!({
+        "id": id, "provider": m.model.provider, "model": m.model.model, "displayName": m.display_name,
+        "free": m.free, "local": m.local, "voices": m.voices, "description": m.description,
+        "languages": pm_media::lang::languages(&id),
+        "turkish": supports("tr") == pm_media::lang::Support::Yes,
+        "turkishReason": pm_media::lang::turkish_reason(m.kind, &id),
+        "unfitForLanguage": unfit,
+    })
+}
+
+fn locked_json(list: &[MediaModelInfo], kind: MediaKind) -> Vec<Value> {
+    let mut seen: Vec<String> = vec![];
+    for m in list.iter().filter(|m| m.kind == kind && m.needs_key) {
+        if !seen.contains(&m.model.provider) {
+            seen.push(m.model.provider.clone());
+        }
+    }
+    seen.into_iter()
+        .map(|p| {
+            let turkish = list.iter().any(|m| m.kind == kind && m.needs_key && m.model.provider == p && pm_media::lang::turkish_reason(kind, &m.model.to_string()).is_some());
+            json!({ "provider": p, "label": provider_label(&p), "signupUrl": pm_media::util::key_info(&p).map(|k| k.url), "turkishRecommended": turkish })
+        })
+        .collect()
+}
+
+fn provider_label(provider: &str) -> String {
+    match pm_media::util::key_info(provider) {
+        Some(k) => k.name.to_string(),
+        None => match provider {
+            "pollinations" => "Pollinations".into(),
+            "local" => "Local".into(),
+            "edge" => "Edge TTS".into(),
+            other => other.to_string(),
+        },
+    }
+}
+
+async fn state(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let settings = load_settings(ctx).await;
+    let list = match voice_models(ctx, p_bool(p, "refresh").unwrap_or(false)).await {
+        Ok(l) => l,
+        Err(e) => {
+            return Ok(json!({ "available": false, "reason": e.message, "settings": settings.to_value(), "stt": { "models": [] }, "tts": { "models": [] }, "wake": wake_json() }));
+        }
+    };
+    let lang = rank_language(&settings, p);
+    let lang = lang.as_deref();
+    let stt = usable_sorted(&list, MediaKind::Transcription, lang);
+    let tts = usable_sorted(&list, MediaKind::Speech, lang);
+    let stt_auto = auto_pick(&list, MediaKind::Transcription, lang);
+    let tts_auto = auto_pick(&list, MediaKind::Speech, lang);
+    let auto_stt = stt_auto.as_ref().map(|(_, m)| m.model.to_string());
+    let auto_tts = tts_auto.as_ref().map(|(_, m)| m.model.to_string());
+    let auto_reason = |a: &Option<(u8, MediaModelInfo)>| -> Option<&'static str> {
+        let (_, m) = a.as_ref()?;
+        (lang == Some("tr")).then(|| pm_media::lang::turkish_reason(m.kind, &m.model.to_string())).flatten()
+    };
+    let stt_active = if settings.stt_model.is_empty() { auto_stt.clone() } else { stt.iter().any(|m| m.model.to_string() == settings.stt_model).then(|| settings.stt_model.clone()) };
+    let tts_active = match settings.tts_model.as_str() {
+        "" => auto_tts.clone(),
+        "browser" => Some("browser".into()),
+        chosen => tts.iter().any(|m| m.model.to_string() == chosen).then(|| chosen.to_string()),
+    };
+    Ok(json!({
+        "available": true,
+        "settings": settings.to_value(),
+        "language": lang,
+        "stt": { "models": stt.iter().map(|m| model_json(m, lang)).collect::<Vec<_>>(), "auto": auto_stt, "autoReason": auto_reason(&stt_auto), "active": stt_active, "locked": locked_json(&list, MediaKind::Transcription) },
+        "tts": { "models": tts.iter().map(|m| model_json(m, lang)).collect::<Vec<_>>(), "auto": auto_tts, "autoReason": auto_reason(&tts_auto), "autoTier": tts_auto.as_ref().map(|(r, _)| *r), "active": tts_active, "locked": locked_json(&list, MediaKind::Speech) },
+        "local": local_json().await,
+        "wake": wake_json(),
+    }))
+}
+
+static HARDWARE: OnceLock<pm_local::HardwareInfo> = OnceLock::new();
+
+/// Local speech servers: is whisper.cpp answering, and (if not) the model that fits this machine plus the exact
+/// install commands. The commands are only shown; Polymind never runs them.
+async fn local_json() -> Value {
+    let url = format!("http://127.0.0.1:{}", pm_local::whisper::PORT);
+    let running = pm_media::providers::local::whisper_running(&url).await;
+    if HARDWARE.get().is_none() {
+        let _ = HARDWARE.set(pm_local::detect_hardware(None).await);
+    }
+    let hw = HARDWARE.get().expect("hardware detected");
+    let pick = pm_local::whisper::pick(hw);
+    let has_brew = pm_local::proc::find_in_path("brew").is_some();
+    json!({
+        "whisper": {
+            "running": running, "url": url, "os": hw.os, "ramMb": hw.ram.total_mb,
+            "pick": pick, "guide": pm_local::whisper::guide(&hw.os, has_brew, &pick.model),
+            "licence": "whisper.cpp and the Whisper weights are MIT licensed",
+        },
+        "tts": {
+            "note": "No local Turkish voice server is offered: Kokoro has no Turkish, and the Turkish Piper voice is non-commercial (CC BY-NC-SA) while the current Piper engine is GPL-3. Use Gemini TTS or your system's Turkish voice.",
+        },
+    })
+}
+
+fn wake_json() -> Value {
+    json!({ "enabled": false, "supported": false, "reason": WAKE_REASON })
+}
+
+// ================================================================== catalog / config
+
+fn provider_group(list: &[MediaModelInfo], kind: MediaKind) -> Vec<Value> {
+    let mut order: Vec<String> = vec![];
+    for m in list.iter().filter(|m| m.kind == kind) {
+        if !order.contains(&m.model.provider) {
+            order.push(m.model.provider.clone());
+        }
+    }
+    let mut out: Vec<(bool, Value)> = vec![];
+    for prov in order {
+        let models: Vec<&MediaModelInfo> = list.iter().filter(|m| m.kind == kind && m.model.provider == prov).collect();
+        let configured = models.iter().any(|m| !m.needs_key);
+        let mut voices: Vec<String> = vec![];
+        let mut by_model = Map::new();
+        for m in &models {
+            if !m.voices.is_empty() {
+                by_model.insert(m.model.model.clone(), json!(m.voices));
+                for v in &m.voices {
+                    if !voices.contains(v) {
+                        voices.push(v.clone());
+                    }
+                }
+            }
+        }
+        let mut entry = Map::new();
+        entry.insert("id".into(), json!(prov));
+        entry.insert("label".into(), json!(provider_label(&prov)));
+        entry.insert("configured".into(), json!(configured));
+        if models.iter().all(|m| m.local) {
+            entry.insert("local".into(), json!(true));
+        }
+        if !configured && pm_media::util::key_info(&prov).is_some() {
+            entry.insert("apiKeyRequired".into(), json!(true));
+            entry.insert("authRoute".into(), json!("api-key"));
+        }
+        entry.insert("models".into(), json!(models.iter().map(|m| m.model.model.clone()).collect::<Vec<_>>()));
+        if !voices.is_empty() {
+            entry.insert("voices".into(), json!(voices));
+            entry.insert("voicesByModel".into(), Value::Object(by_model));
+        }
+        if let Some(first) = models.iter().find(|m| !m.needs_key).or(models.first()) {
+            entry.insert("defaultModel".into(), json!(first.model.model));
+        }
+        out.push((configured, Value::Object(entry)));
+    }
+    out.sort_by_key(|(c, _)| !*c);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+async fn catalog(ctx: &Arc<UiCtx>) -> RpcResult {
+    let list = voice_models(ctx, false).await.unwrap_or_default();
+    let settings = load_settings(ctx).await;
+    let stt = provider_group(&list, MediaKind::Transcription);
+    let tts = provider_group(&list, MediaKind::Speech);
+    let lang = settings.language_code();
+    let stt_active = auto_pick(&list, MediaKind::Transcription, lang.as_deref()).map(|(_, m)| m.model.provider);
+    let tts_active = auto_pick(&list, MediaKind::Speech, lang.as_deref()).map(|(_, m)| m.model.provider);
+    let mut speech = Map::new();
+    speech.insert("ready".into(), json!(tts_active.is_some()));
+    if let Some(a) = tts_active {
+        speech.insert("activeProvider".into(), json!(a));
+    }
+    speech.insert("providers".into(), json!(tts));
+    let mut transcription = Map::new();
+    transcription.insert("ready".into(), json!(stt_active.is_some()));
+    if let Some(a) = stt_active {
+        transcription.insert("activeProvider".into(), json!(a));
+    }
+    transcription.insert("providers".into(), json!(stt));
+    Ok(json!({
+        "modes": ["stt-tts", "transcription"],
+        "transports": ["gateway-relay"],
+        "brains": ["agent-consult", "none"],
+        "speech": Value::Object(speech),
+        "transcription": Value::Object(transcription),
+        "realtime": { "ready": false, "providers": [] },
+    }))
+}
+
+async fn config(ctx: &Arc<UiCtx>) -> RpcResult {
+    let settings = load_settings(ctx).await;
+    let list = voice_models(ctx, false).await.unwrap_or_default();
+    let lang = settings.language_code();
+    let stt = usable_sorted(&list, MediaKind::Transcription, lang.as_deref());
+    let tts = usable_sorted(&list, MediaKind::Speech, lang.as_deref());
+    let browser_voice = settings.tts_model == "browser";
+    let tts_provider = match settings.tts_model.as_str() {
+        "" => tts.first().map(|m| m.model.provider.clone()),
+        "browser" => None,
+        chosen => chosen.split_once('/').map(|(p, _)| p.to_string()),
+    };
+    let mut talk = Map::new();
+    talk.insert("silenceTimeoutMs".into(), json!(settings.silence_ms));
+    talk.insert("interruptOnSpeech".into(), json!(true));
+    if let Some(code) = settings.language_code() {
+        talk.insert("speechLocale".into(), json!(code));
+    }
+    if let Some(p) = &tts_provider {
+        talk.insert("provider".into(), json!(p));
+        talk.insert("resolved".into(), json!({ "provider": p, "config": {} }));
+    }
+    // The composer's voice conversation needs a transcription model and a server side speech model.
+    if !stt.is_empty() && tts_provider.is_some() && !browser_voice {
+        talk.insert("realtime".into(), json!({ "mode": "stt-tts", "transport": "gateway-relay", "brain": "agent-consult" }));
+    }
+    Ok(json!({ "config": {
+        "talk": Value::Object(talk),
+        "session": { "mainKey": "main" },
+        "clientHints": { "realtime": { "gatewayRelaySupported": false } },
+    } }))
+}
+
+// ================================================================== speech
+
+/// Text to say out loud: no code blocks, no markdown marks, no link targets.
+fn clean_for_speech(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut l = t.trim_start_matches(['#', '>']).trim_start();
+        for bullet in ["- ", "* ", "+ "] {
+            if let Some(rest) = l.strip_prefix(bullet) {
+                l = rest;
+                break;
+            }
+        }
+        // [label](target) -> label
+        let mut s = String::with_capacity(l.len());
+        let chars: Vec<char> = l.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if chars[i] == '[' {
+                if let Some(close) = chars[i..].iter().position(|c| *c == ']') {
+                    let after = i + close + 1;
+                    if chars.get(after) == Some(&'(') {
+                        if let Some(end) = chars[after..].iter().position(|c| *c == ')') {
+                            s.extend(&chars[i + 1..i + close]);
+                            i = after + end + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !matches!(chars[i], '*' | '`' | '_' | '~') {
+                s.push(chars[i]);
+            }
+            i += 1;
+        }
+        let s = s.trim();
+        if !s.is_empty() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let raw = p.get("text").and_then(Value::as_str).unwrap_or("");
+    let text: String = clean_for_speech(raw).chars().take(MAX_SPEECH_CHARS).collect();
+    if text.trim().is_empty() {
+        return Err(RpcError::invalid("there is nothing to say once code and formatting are removed"));
+    }
+    let settings = load_settings(ctx).await;
+    let hub = media(ctx)?;
+    let mut chosen = settings.tts_model.clone();
+    if let Some(m) = p_str(p, "modelId").filter(|m| m.contains('/')) {
+        chosen = m.to_string();
+    }
+    if chosen == "browser" {
+        return Err(RpcError::unavailable("the browser voice is selected: the page speaks with the browser, not the server"));
+    }
+    // Language of the text: the setting, else Turkish letters in the text itself, else the page language.
+    let lang = settings.language_code().or_else(|| looks_turkish(&text).then(|| "tr".to_string())).or_else(|| rank_language(&settings, p));
+    let cands = candidates(ctx, MediaKind::Speech, &chosen, lang.as_deref()).await?;
+    if cands.is_empty() {
+        let lang_name = lang.as_deref().map(|l| pm_media::providers::gemini::language_name(l));
+        return Err(RpcError::unavailable(if chosen.is_empty() { match lang_name { Some(n) => format!("no usable speech model speaks {n}: add a free Google AI Studio (Gemini) key in Accounts & models, or use the browser voice"), None => "no speech model is usable: add a key in Accounts & models, start a local speech server, or use the browser voice".to_string() } } else { format!("{chosen} cannot be used for speech right now") }));
+    }
+    let wanted_voice = p_str(p, "voiceId").map(str::to_string).or_else(|| (!settings.voice.is_empty()).then(|| settings.voice.clone()));
+    let mut last_err = String::new();
+    for m in cands {
+        let voice = wanted_voice.clone().filter(|v| m.voices.is_empty() || m.voices.contains(v));
+        let style = p_str(p, "style").map(str::to_string).filter(|s| !s.trim().is_empty()).unwrap_or_else(|| settings.style.clone());
+        // Only Gemini voices read a style; others would speak the directive aloud.
+        let prompt = if m.model.provider == "gemini" && !style.trim().is_empty() { format!("[[style: {}]]\n{text}", style.trim()) } else { text.clone() };
+        let req = MediaRequest { kind: Some(MediaKind::Speech), prompt, models: vec![m.model.clone()], voice, language: p_str(p, "language").map(str::to_string).or_else(|| settings.language_code()), ..Default::default() };
+        match hub.run_once(req).await {
+            Ok(assets) => {
+                let Some(a) = assets.first().filter(|a| !a.path.is_empty()) else {
+                    pm_media::oneshot::remove_assets(&assets).await;
+                    last_err = format!("{} returned no audio", m.model);
+                    continue;
+                };
+                let bytes = tokio::fs::read(&a.path).await;
+                let ext = std::path::Path::new(&a.path).extension().and_then(|e| e.to_str()).unwrap_or("mp3").to_string();
+                let mime = a.mime.clone();
+                pm_media::oneshot::remove_assets(&assets).await;
+                let bytes = bytes.map_err(|e| RpcError::new("INTERNAL", format!("cannot read the generated audio: {e}")))?;
+                return Ok(json!({
+                    "audioBase64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                    "provider": m.model.provider, "outputFormat": ext, "mimeType": mime, "fileExtension": ext, "model": m.model.to_string(),
+                }));
+            }
+            Err(e) => last_err = format!("{}: {e}", m.model),
+        }
+    }
+    Err(RpcError::new("UNAVAILABLE", format!("speech failed ({last_err})")))
+}
+
+// ================================================================== transcription
+
+fn ext_for_mime(mime: &str) -> &'static str {
+    let m = mime.to_ascii_lowercase();
+    if m.contains("webm") {
+        "webm"
+    } else if m.contains("ogg") || m.contains("opus") {
+        "ogg"
+    } else if m.contains("mp4") || m.contains("m4a") || m.contains("aac") {
+        "m4a"
+    } else if m.contains("mpeg") || m.contains("mp3") {
+        "mp3"
+    } else if m.contains("flac") {
+        "flac"
+    } else {
+        "wav"
+    }
+}
+
+/// Transcribes an audio file with the chosen (or the first usable) model. `Ok(String::new())` = nothing was said.
+async fn transcribe_file(ctx: &UiCtx, path: &std::path::Path, language: Option<String>, ui_language: Option<String>, model_override: Option<String>) -> Result<(String, String), RpcError> {
+    let hub = media(ctx)?;
+    let settings = load_settings(ctx).await;
+    let chosen = model_override.unwrap_or(settings.stt_model);
+    let cands = candidates(ctx, MediaKind::Transcription, &chosen, ui_language.as_deref().or(language.as_deref())).await?;
+    if cands.is_empty() {
+        return Err(RpcError::unavailable(if chosen.is_empty() { "no transcription model is usable: add a free Gemini (Google AI Studio) or Groq key in Accounts & models, or start a local whisper server".to_string() } else { format!("{chosen} cannot be used for transcription right now") }));
+    }
+    let mut last_err = String::new();
+    for m in cands {
+        let req = MediaRequest { kind: Some(MediaKind::Transcription), models: vec![m.model.clone()], input_path: Some(path.to_string_lossy().into_owned()), language: language.clone(), ..Default::default() };
+        match hub.run_once(req).await {
+            Ok(assets) => {
+                let text = assets.iter().find_map(|a| a.text.clone()).unwrap_or_default().trim().to_string();
+                pm_media::oneshot::remove_assets(&assets).await;
+                return Ok((text, m.model.to_string()));
+            }
+            Err(e) => last_err = format!("{}: {e}", m.model),
+        }
+    }
+    Err(RpcError::new("UNAVAILABLE", format!("transcription failed ({last_err})")))
+}
+
+fn voice_tmp_path(ext: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join("polymind-voice").join(format!("{}.{ext}", new_id()))
+}
+
+async fn write_tmp(ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, RpcError> {
+    let path = voice_tmp_path(ext);
+    if let Some(dir) = path.parent() {
+        tokio::fs::create_dir_all(dir).await.map_err(|e| RpcError::new("INTERNAL", format!("cannot create the temporary folder: {e}")))?;
+    }
+    tokio::fs::write(&path, bytes).await.map_err(|e| RpcError::new("INTERNAL", format!("cannot write the temporary audio file: {e}")))?;
+    Ok(path)
+}
+
+async fn transcribe_upload(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
+    if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
+        return Err(RpcError::invalid("the recording is too long (limit 25 MB)"));
+    }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| RpcError::invalid("`audioBase64` is not valid base64"))?;
+    if bytes.len() < 200 {
+        return Ok(json!({ "text": "", "empty": true }));
+    }
+    let ext = ext_for_mime(p_str(p, "mimeType").unwrap_or(""));
+    let settings = load_settings(ctx).await;
+    let language = p_str(p, "language").map(str::to_string).filter(|l| l != "auto").or_else(|| settings.language_code());
+    let path = write_tmp(ext, &bytes).await?;
+    let started = Instant::now();
+    let ui_language = rank_language(&settings, p);
+    let result = transcribe_file(ctx, &path, language, ui_language, p_str(p, "model").map(str::to_string)).await;
+    let _ = tokio::fs::remove_file(&path).await;
+    let (text, model) = result?;
+    Ok(json!({ "text": text, "model": model, "empty": text.is_empty(), "elapsedMs": started.elapsed().as_millis() as u64 }))
+}
+
+// ================================================================== dictation sessions (composer microphone)
+
+struct Dictation {
+    audio: Vec<u8>,
+    language: Option<String>,
+    ui_language: Option<String>,
+    created: Instant,
+}
+
+static SESSIONS: OnceLock<Mutex<HashMap<String, Dictation>>> = OnceLock::new();
+
+fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Dictation>> {
+    SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn session_create(p: &Value) -> RpcResult {
+    let mode = p_str(p, "mode").unwrap_or("transcription");
+    if mode != "transcription" {
+        return Err(RpcError::unavailable("only microphone dictation and the speech conversation are available; realtime voice providers are not supported"));
+    }
+    let id = new_id();
+    let mut s = sessions();
+    s.retain(|_, d| d.created.elapsed() < DICTATION_TTL);
+    if s.len() >= 8 {
+        return Err(RpcError::unavailable("too many open dictation sessions"));
+    }
+    s.insert(id.clone(), Dictation { audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: Instant::now() });
+    Ok(json!({
+        "sessionId": id, "mode": "transcription", "transport": "gateway-relay", "brain": "none", "transcriptionSessionId": id,
+        "audio": { "inputEncoding": "g711_ulaw", "inputSampleRateHz": DICTATION_RATE_HZ, "outputEncoding": "g711_ulaw", "outputSampleRateHz": DICTATION_RATE_HZ },
+    }))
+}
+
+fn session_append(p: &Value) -> RpcResult {
+    let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?;
+    let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
+    let chunk = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| RpcError::invalid("`audioBase64` is not valid base64"))?;
+    let mut s = sessions();
+    let d = s.get_mut(id).ok_or_else(|| RpcError::invalid("unknown dictation session"))?;
+    if d.audio.len() + chunk.len() > DICTATION_MAX_BYTES {
+        return Err(RpcError::invalid("the recording is too long (limit 10 minutes)"));
+    }
+    d.audio.extend_from_slice(&chunk);
+    Ok(json!({ "ok": true }))
+}
+
+fn ulaw_to_linear(b: u8) -> i16 {
+    let b = !b;
+    let sign = b & 0x80;
+    let exp = (b >> 4) & 0x07;
+    let man = (b & 0x0f) as i32;
+    let s = (((man << 3) + 0x84) << exp) - 0x84;
+    (if sign != 0 { -s } else { s }) as i16
+}
+
+/// (pcm16 little endian bytes, peak amplitude)
+fn decode_ulaw(audio: &[u8]) -> (Vec<u8>, i32) {
+    let mut pcm = Vec::with_capacity(audio.len() * 2);
+    let mut peak = 0i32;
+    for b in audio {
+        let s = ulaw_to_linear(*b);
+        peak = peak.max((s as i32).abs());
+        pcm.extend_from_slice(&s.to_le_bytes());
+    }
+    (pcm, peak)
+}
+
+async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?.to_string();
+    let discard = p_bool(p, "discard").unwrap_or(false);
+    let session = sessions().remove(&id);
+    let emit = |payload: Value| ctx.emit_event("talk.event", payload);
+    let Some(d) = session else {
+        return Ok(json!({ "ok": true }));
+    };
+    if discard {
+        emit(json!({ "type": "close", "reason": "discarded", "transcriptionSessionId": id }));
+        return Ok(json!({ "ok": true }));
+    }
+    let (pcm, peak) = decode_ulaw(&d.audio);
+    // Under a third of a second, or silence: nothing was said (and a speech model would invent words for silence).
+    if d.audio.len() < (DICTATION_RATE_HZ as usize) / 3 || peak < 80 {
+        emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
+        return Ok(json!({ "ok": true }));
+    }
+    let wav = pm_media::util::pcm_to_wav(&pcm, DICTATION_RATE_HZ);
+    let settings = load_settings(ctx).await;
+    let language = d.language.filter(|l| l != "auto").or_else(|| settings.language_code());
+    let path = match write_tmp("wav", &wav).await {
+        Ok(p) => p,
+        Err(e) => {
+            emit(json!({ "type": "error", "message": e.message, "transcriptionSessionId": id }));
+            emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
+            return Ok(json!({ "ok": true }));
+        }
+    };
+    let ui_language = rank_language(&settings, &json!({ "uiLanguage": d.ui_language }));
+    let result = transcribe_file(ctx, &path, language, ui_language, None).await;
+    let _ = tokio::fs::remove_file(&path).await;
+    match result {
+        Ok((text, _model)) => {
+            if !text.is_empty() {
+                emit(json!({ "type": "transcript", "final": true, "text": text, "transcriptionSessionId": id }));
+            }
+            emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
+        }
+        Err(e) => {
+            emit(json!({ "type": "error", "message": e.message, "transcriptionSessionId": id }));
+            emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
+        }
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speech_text_drops_code_and_marks() {
+        let t = "# Title\nSome **bold** and `code` text with a [link](http://x.y).\n```rust\nfn main() {}\n```\n- item one\nDone.";
+        assert_eq!(clean_for_speech(t), "Title Some bold and code text with a link. item one Done.");
+        assert_eq!(clean_for_speech("```\nonly code\n```"), "");
+    }
+
+    #[test]
+    fn settings_are_clamped() {
+        let s = Settings::from_value(&json!({ "language": "TR!", "speed": 9.0, "silenceMs": 5, "mode": "x", "voice": " alloy " }));
+        assert_eq!(s.language, "auto");
+        assert_eq!(s.speed, 2.0);
+        assert_eq!(s.silence_ms, 400);
+        assert_eq!(s.mode, "continuous");
+        assert_eq!(s.voice, "alloy");
+        let s = Settings::from_value(&json!({ "language": "tr", "speed": 1.23 }));
+        assert_eq!(s.language, "tr");
+        assert_eq!(s.speed, 1.25);
+    }
+
+    #[test]
+    fn ulaw_decodes_silence_and_extremes() {
+        assert_eq!(ulaw_to_linear(0xFF), 0);
+        assert_eq!(ulaw_to_linear(0x7F), 0);
+        assert_eq!(ulaw_to_linear(0x00), -32124);
+        assert_eq!(ulaw_to_linear(0x80), 32124);
+        let (pcm, peak) = decode_ulaw(&[0xFF, 0xFF]);
+        assert_eq!(pcm.len(), 4);
+        assert_eq!(peak, 0);
+    }
+
+    fn info(model: &str, kind: MediaKind, free: bool) -> MediaModelInfo {
+        MediaModelInfo { model: model.parse().unwrap(), kind, display_name: model.into(), description: None, free, needs_key: false, local: model.starts_with("local/"), voices: vec![], sizes: vec![], price_hint: None }
+    }
+
+    fn first(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Option<String> {
+        auto_pick(list, kind, lang).map(|(_, m)| m.model.to_string())
+    }
+
+    #[test]
+    fn turkish_speech_to_text_prefers_local_whisper_then_gemini_then_groq() {
+        let all = vec![
+            info("openai/whisper-1", MediaKind::Transcription, false),
+            info("groq/whisper-large-v3-turbo", MediaKind::Transcription, true),
+            info("groq/whisper-large-v3", MediaKind::Transcription, true),
+            info("gemini/gemini-transcribe-1", MediaKind::Transcription, true),
+            info("local/whisper.cpp", MediaKind::Transcription, true),
+        ];
+        assert_eq!(first(&all, MediaKind::Transcription, Some("tr")).as_deref(), Some("local/whisper.cpp"));
+        assert_eq!(first(&all[..4], MediaKind::Transcription, Some("tr")).as_deref(), Some("gemini/gemini-transcribe-1"));
+        assert_eq!(first(&all[..3], MediaKind::Transcription, Some("tr")).as_deref(), Some("groq/whisper-large-v3"));
+        assert_eq!(first(&all[..1], MediaKind::Transcription, Some("tr")).as_deref(), Some("openai/whisper-1"));
+        // The order of the full list for Turkish.
+        let order: Vec<String> = usable_sorted(&all, MediaKind::Transcription, Some("tr")).iter().map(|m| m.model.to_string()).collect();
+        assert_eq!(order, ["local/whisper.cpp", "gemini/gemini-transcribe-1", "groq/whisper-large-v3", "groq/whisper-large-v3-turbo", "openai/whisper-1"]);
+    }
+
+    #[test]
+    fn turkish_speech_never_picks_english_only_models() {
+        let english_only = vec![
+            info("cloudflare/@cf/deepgram/aura-1", MediaKind::Speech, true),
+            info("groq/canopylabs/orpheus-v1-english", MediaKind::Speech, true),
+            info("local/kokoro", MediaKind::Speech, true),
+        ];
+        assert_eq!(first(&english_only, MediaKind::Speech, Some("tr")), None, "no automatic pick, the page falls back to the browser voice");
+        assert_eq!(first(&english_only, MediaKind::Speech, Some("en")).as_deref(), Some("local/kokoro"));
+        // They stay listed (last), flagged for the page.
+        assert_eq!(usable_sorted(&english_only, MediaKind::Speech, Some("tr")).len(), 3);
+        assert_eq!(model_json(&english_only[2], Some("tr"))["unfitForLanguage"], true);
+        let mut all = english_only;
+        all.push(info("gemini/gemini-3.8-flash-tts", MediaKind::Speech, true));
+        all.push(info("edge/neural", MediaKind::Speech, true));
+        assert_eq!(first(&all, MediaKind::Speech, Some("tr")).as_deref(), Some("gemini/gemini-3.8-flash-tts"));
+        let (rank, _) = auto_pick(&all, MediaKind::Speech, Some("tr")).unwrap();
+        assert_eq!(rank, 0);
+        let j = model_json(&all[3], Some("tr"));
+        assert_eq!(j["turkish"], true);
+        assert!(j["turkishReason"].as_str().unwrap().contains("Turkish"));
+    }
+
+    #[test]
+    fn no_language_keeps_the_free_first_order() {
+        let all = vec![info("openai/gpt-4o-mini-tts", MediaKind::Speech, false), info("pollinations/tts-1", MediaKind::Speech, true)];
+        assert_eq!(first(&all, MediaKind::Speech, None).as_deref(), Some("pollinations/tts-1"));
+    }
+
+    #[test]
+    fn language_comes_from_settings_then_the_page() {
+        let auto = Settings::default();
+        assert_eq!(rank_language(&auto, &json!({ "uiLanguage": "tr" })).as_deref(), Some("tr"));
+        assert_eq!(rank_language(&auto, &json!({ "uiLanguage": "tr-TR" })).as_deref(), Some("tr"));
+        assert_eq!(rank_language(&auto, &json!({})), None);
+        let en = Settings::from_value(&json!({ "language": "en" }));
+        assert_eq!(rank_language(&en, &json!({ "uiLanguage": "tr" })).as_deref(), Some("en"));
+        assert!(looks_turkish("Bugün hava çok güzel, ışık parlıyor"));
+        assert!(!looks_turkish("Straße über Köln"));
+    }
+
+    #[test]
+    fn style_is_cleaned() {
+        let s = Settings::from_value(&json!({ "speechStyle": " [[cheerful]]\nslow " }));
+        assert_eq!(s.style, "cheerfulslow");
+    }
+
+    #[test]
+    fn mime_maps_to_extension() {
+        assert_eq!(ext_for_mime("audio/webm;codecs=opus"), "webm");
+        assert_eq!(ext_for_mime("audio/mp4"), "m4a");
+        assert_eq!(ext_for_mime("audio/ogg"), "ogg");
+        assert_eq!(ext_for_mime(""), "wav");
+    }
+}

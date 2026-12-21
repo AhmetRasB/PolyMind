@@ -36,6 +36,8 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let include_archived = !matches!(archived, None | Some(Value::Bool(false)) | Some(Value::Null));
     let only_archived = matches!(archived, Some(Value::Bool(true)));
     let mut sessions = store.list_sessions(p_str(p, "projectId"), include_archived).await?;
+    // Council member runs are internal throw-away sessions: never part of the user's chat list.
+    sessions.retain(|s| !(s.kind == SessionKind::SubAgent && s.title.starts_with(pm_council::INTERNAL_SESSION_TITLE)));
     let agents = ctx.load_agents().await;
 
     let by_id: std::collections::HashMap<String, SessionMeta> = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
@@ -103,6 +105,58 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         "defaults": defaults_value(ctx),
         "sessions": rows,
     }))
+}
+
+/// Real transcript search for the command palette: matches message text, newest first.
+pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let query = p_str(p, "query").map(str::trim).unwrap_or("");
+    if query.is_empty() {
+        return Ok(json!({ "results": [], "sessions": [] }));
+    }
+    let limit = p_u64(p, "limit").unwrap_or(25).clamp(1, 25) as usize;
+    let hits = ctx.deps.store.search_messages(query, 200).await?;
+    let agents = ctx.load_agents().await;
+    let q = query.to_lowercase();
+    let mut results = Vec::new();
+    let mut rows: Vec<Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (meta, msg) in hits {
+        if meta.archived || results.len() >= limit {
+            continue;
+        }
+        let role = match msg.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            _ => continue,
+        };
+        let text = msg.text();
+        let lower = text.to_lowercase();
+        let Some(at) = lower.find(&q) else { continue };
+        // snippet: ~60 chars either side of the first match, on char boundaries
+        let start = text.char_indices().map(|(i, _)| i).filter(|&i| i + 60 >= at).next().unwrap_or(0);
+        let end = text.char_indices().map(|(i, _)| i).find(|&i| i >= at + q.len() + 60).unwrap_or(text.len());
+        let mut snippet = text[start..end].replace('\n', " ");
+        if start > 0 {
+            snippet.insert(0, '…');
+        }
+        if end < text.len() {
+            snippet.push('…');
+        }
+        let key = ctx.key_of(&meta, &agents);
+        results.push(json!({
+            "sessionKey": key,
+            "sessionId": meta.id,
+            "messageId": msg.id,
+            "role": role,
+            "timestamp": msg.created_at.max(0),
+            "snippet": snippet,
+            "score": 1.0,
+        }));
+        if seen.insert(meta.id.clone()) && rows.len() < 25 {
+            rows.push(row_with_category(ctx, &meta, &agents, None).await);
+        }
+    }
+    Ok(json!({ "results": results, "sessions": rows }))
 }
 
 pub(crate) async fn describe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {

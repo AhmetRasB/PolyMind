@@ -168,6 +168,57 @@ async fn unsupported_features_answer_with_empty_results() {
     assert_eq!(r["ok"], false);
 }
 
+/// The coding session's files panel, the new-session placement policy, display name and interface preferences
+/// (language) must work, and the update methods must not be offered where the host cannot update itself.
+#[tokio::test]
+async fn files_panel_prefs_and_profile_work() {
+    let h = harness().await;
+    let (mut c, hello) = Client::open(&h).await;
+    let methods: Vec<&str> = hello["features"]["methods"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(!methods.iter().any(|m| m.starts_with("polymind.update.")), "no updater in a plain host");
+    for m in ["sessions.files.list", "sessions.files.get", "environments.list", "node.list", "worktrees.list", "users.setDisplayName"] {
+        assert!(methods.contains(&m), "{m} not advertised");
+    }
+    assert!(c.request("agents.list", json!({ "includeSessionPlacement": true })).await["sessionPlacement"].is_object());
+    assert_eq!(c.request("environments.list", json!({})).await["environments"], json!([]));
+
+    // files panel over a registered folder
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src").join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir(dir.path().join("target")).unwrap();
+    let project = c.request("projects.register", json!({ "path": dir.path().display().to_string() })).await;
+    let created = c.request("sessions.create", json!({ "label": "files", "projectId": project["id"] })).await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let root = c.request("sessions.files.list", json!({ "sessionKey": key })).await;
+    let names: Vec<&str> = root["browser"]["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert_eq!(names, vec!["src"], "target/ and .git are hidden: {root}");
+    let src = c.request("sessions.files.list", json!({ "sessionKey": key, "path": "src" })).await;
+    assert_eq!(src["browser"]["entries"][0]["path"], "src/main.rs");
+    assert_eq!(src["browser"]["parentPath"], "");
+    let file = c.request("sessions.files.get", json!({ "sessionKey": key, "path": "src/main.rs" })).await;
+    assert_eq!((file["file"]["previewKind"].as_str(), file["file"]["content"].as_str()), (Some("text"), Some("fn main() {}\n")));
+    let found = c.request("sessions.files.list", json!({ "sessionKey": key, "search": "MAIN" })).await;
+    assert_eq!(found["browser"]["entries"][0]["name"], "main.rs");
+    let st = c.request("sessions.files.stat", json!({ "sessionKey": key, "files": [{ "path": "src/main.rs" }, { "path": "nope.rs" }] })).await;
+    assert_eq!((st["files"][0]["status"].as_str(), st["files"][1]["status"].as_str()), (Some("file"), Some("missing")));
+    // nothing outside the folder is readable
+    for bad in ["../x", "/etc/passwd", "src/../../x"] {
+        let r = c.request_raw("sessions.files.get", json!({ "sessionKey": key, "path": bad })).await;
+        assert_eq!(r["ok"], false, "{bad}");
+    }
+
+    // display name and language survive
+    assert!(c.request("users.self", json!({})).await["profile"]["displayName"].is_null());
+    let named = c.request("users.setDisplayName", json!({ "profileId": "local", "displayName": "Ayşe" })).await;
+    assert_eq!(named["profile"]["displayName"], "Ayşe");
+    assert_eq!(c.request("users.self", json!({})).await["profile"]["displayName"], "Ayşe");
+    let cfg = c.request("config.get", json!({})).await;
+    let hash = cfg["hash"].as_str().unwrap().to_string();
+    c.request("config.patch", json!({ "raw": "{\"ui\":{\"prefs\":{\"locale\":\"tr\"}}}", "baseHash": hash })).await;
+    assert_eq!(c.request("config.get", json!({})).await["config"]["ui"]["prefs"]["locale"], "tr");
+}
+
 #[tokio::test]
 async fn open_url_is_restricted_and_reports_when_the_host_cannot_open_it() {
     let h = harness().await;

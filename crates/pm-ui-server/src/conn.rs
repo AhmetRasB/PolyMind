@@ -60,7 +60,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str) -> Value {
             "connId": conn_id,
             "controlUiBuildSource": "configured",
         },
-        "features": { "methods": methods::advertised_methods(), "events": methods::EVENTS, "capabilities": [] },
+        "features": { "methods": methods::advertised_methods_for(ctx), "events": methods::EVENTS, "capabilities": [] },
         "snapshot": {
             "presence": [],
             "health": methods::health_snapshot(ctx),
@@ -78,7 +78,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str) -> Value {
             "configPath": ctx.cfg.data_dir.as_ref().map(|d| d.join("config.json").display().to_string()).unwrap_or_default(),
             "stateDir": state_dir,
         },
-        "auth": { "method": "token", "role": "operator", "scopes": SCOPES, "roleAllowsAdmin": true },
+        "auth": { "method": "token", "role": "operator", "scopes": SCOPES, "roleAllowsAdmin": true, "recoveryScope": "polymind-local" },
         "policy": {
             "maxPayload": MAX_PAYLOAD,
             "maxBufferedBytes": 52_428_800,
@@ -175,9 +175,12 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
         return;
     }
     ctx.load_agents().await;
+    // POLYMIND: devices (list of connected UI clients; the Devices page can ask one to leave)
+    let client = crate::clients::register(&ctx.boot_id, crate::clients::info_from_connect(&conn_id, &params, None, now()));
     if !send_text(&mut socket, res_ok(&id, hello_ok(&ctx, &conn_id))).await {
         return;
     }
+    crate::clients::broadcast_presence(&ctx); // POLYMIND: devices
 
     // ---- main loop
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
@@ -200,8 +203,14 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
                         tokio::spawn(async move {
                             let is_approval = method == "approval.resolve";
                             let d = match methods::dispatch(&ctx2, &method, params).await {
-                                Ok(r) => Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false },
-                                Err(e) => Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval },
+                                Ok(r) => {
+                                    crate::logcap::note_rpc_ok(&ctx2.boot_id); // POLYMIND: logs (Debug page)
+                                    Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false }
+                                }
+                                Err(e) => {
+                                    crate::logcap::note_rpc_error(&ctx2.boot_id, &method, &e.code, &e.message); // POLYMIND: logs (Debug page)
+                                    Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval }
+                                }
                             };
                             if let Err(mpsc::error::SendError(d)) = tx.send(d) {
                                 // connection is gone: still release held run frames
@@ -243,6 +252,11 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
+            _ = client.kicked() => {
+                // POLYMIND: devices (removed on the Devices page)
+                close(&mut socket, 1000, "removed on the Devices page").await;
+                break;
+            }
             _ = tick.tick() => {
                 if !send_text(&mut socket, event_frame("tick", &json!({ "ts": now() }))).await { break; }
             }
@@ -252,6 +266,9 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
             }
         }
     }
+    // POLYMIND: devices (the screen is gone: tell the other pages)
+    drop(client);
+    crate::clients::broadcast_presence(&ctx);
 }
 
 #[cfg(test)]

@@ -83,10 +83,18 @@ pub struct UpdateInfo {
 /// Checks for and installs new versions of the app, implemented by the host (the Tauri shell).
 #[async_trait::async_trait]
 pub trait AppUpdater: Send + Sync {
+    /// Version of the running app.
+    fn current_version(&self) -> String;
     async fn check(&self) -> Result<UpdateInfo, String>;
-    /// Downloads, verifies the signature, installs and restarts the app.
-    async fn install(&self) -> Result<(), String>;
+    /// Downloads, verifies the signature and installs the new version, reporting `(downloaded bytes, total bytes)` as the
+    /// download goes. Does not restart: see [`AppUpdater::restart`].
+    async fn install(&self, progress: UpdateProgressFn) -> Result<(), String>;
+    /// Restarts the app into the version that [`AppUpdater::install`] put in place.
+    fn restart(&self);
 }
+
+/// Download progress callback: `(downloaded bytes, total bytes when known)`.
+pub type UpdateProgressFn = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 
 /// Opens a web address in the system browser, implemented by the host (the Tauri shell).
 pub trait UrlOpener: Send + Sync {
@@ -159,6 +167,8 @@ pub struct UiCtx {
     pub(crate) runs: Mutex<HashMap<String, RunState>>,
     pub(crate) status: Mutex<HashMap<String, SessionStatus>>,
     pub(crate) pending: Mutex<HashMap<String, VecDeque<String>>>,
+    /// user message id -> `chat.send` idempotency key, so history rows match the optimistic bubble after a reload
+    pub(crate) user_idem: Mutex<HashMap<String, String>>,
     pub(crate) queue: Mutex<HashMap<String, VecDeque<QueuedSend>>>,
     pub(crate) holds: Mutex<HashMap<String, Vec<OutFrame>>>,
     pub(crate) done_keys: Mutex<VecDeque<String>>,
@@ -189,6 +199,7 @@ impl UiCtx {
             runs: Mutex::new(HashMap::new()),
             status: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
+            user_idem: Mutex::new(HashMap::new()),
             queue: Mutex::new(HashMap::new()),
             holds: Mutex::new(HashMap::new()),
             done_keys: Mutex::new(VecDeque::new()),

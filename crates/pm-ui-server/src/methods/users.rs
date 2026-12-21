@@ -12,14 +12,20 @@ use crate::wire::*;
 const PROFILE_ID: &str = "local";
 const PREFS_LIMIT: usize = 256;
 
-fn profile() -> Value {
+const KV_DISPLAY_NAME: &str = "polymind/display-name";
+
+async fn profile(ctx: &Arc<UiCtx>) -> Value {
+    let name = match ctx.deps.store.kv_get(KV_DISPLAY_NAME).await {
+        Ok(Some(Value::String(s))) if !s.trim().is_empty() => Value::String(s),
+        _ => Value::Null,
+    };
     json!({
         "id": PROFILE_ID,
-        "displayName": "You",
+        "displayName": name,
         "avatarMime": Value::Null,
         "mergedInto": Value::Null,
         "createdAt": 1_766_000_000_000i64,
-        "updatedAt": 1_766_000_000_000i64,
+        "updatedAt": now() as i64,
         "emails": [],
         "githubIdentity": Value::Null,
         "hasAvatar": false,
@@ -29,12 +35,26 @@ fn profile() -> Value {
     })
 }
 
-pub(crate) fn self_profile() -> RpcResult {
-    Ok(json!({ "profile": profile() }))
+pub(crate) async fn self_profile(ctx: &Arc<UiCtx>) -> RpcResult {
+    Ok(json!({ "profile": profile(ctx).await }))
 }
 
-pub(crate) fn list() -> RpcResult {
-    Ok(json!({ "profiles": [profile()] }))
+pub(crate) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
+    Ok(json!({ "profiles": [profile(ctx).await] }))
+}
+
+/// Single local user: the name is kept in the settings store and shown in the sidebar and profile page.
+pub(crate) async fn set_display_name(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = p.get("displayName").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    if let Some(n) = name {
+        if n.chars().count() > 80 {
+            return Err(RpcError::invalid("display name is too long (80 characters at most)"));
+        }
+        ctx.deps.store.kv_set(KV_DISPLAY_NAME, &json!(n)).await?;
+    } else {
+        ctx.deps.store.kv_set(KV_DISPLAY_NAME, &Value::Null).await?;
+    }
+    Ok(json!({ "profile": profile(ctx).await }))
 }
 
 pub(crate) async fn prefs_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {

@@ -395,7 +395,23 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     if let Some(m) = metadata {
                         result["details"] = m;
                     }
-                    out = Some(r.agent("tool", json!({ "phase": "result", "toolCallId": call_id, "name": name, "isError": is_error, "result": result })));
+                    // Why the tool did not run, so the UI can say "Denied" / "Blocked in Plan mode" instead of "failed".
+                    let outcome = if !is_error {
+                        None
+                    } else if output.starts_with("The user denied permission") {
+                        Some("denied")
+                    } else if output.starts_with("Plan mode is active") {
+                        Some("plan-blocked")
+                    } else {
+                        None
+                    };
+                    if let Some(o) = outcome {
+                        if !result["details"].is_object() {
+                            result["details"] = json!({});
+                        }
+                        result["details"]["polymindOutcome"] = json!(o);
+                    }
+                    out = Some(r.agent("tool", json!({ "phase": "result", "toolCallId": call_id, "name": name, "isError": is_error, "outcome": outcome, "result": result })));
                 }
             }
             if let Some(f) = out {
@@ -590,6 +606,15 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
         }
     };
     let oc_run = if message.role == Role::User { pending_idem.clone() } else { run_oc };
+    if message.role == Role::User {
+        if let Some(k) = &pending_idem {
+            let mut m = lk(&ctx.user_idem);
+            if m.len() > 5000 {
+                m.clear();
+            }
+            m.insert(message.id.clone(), k.clone());
+        }
+    }
     let converted = convert_message(
         &message,
         &ConvertOpts {

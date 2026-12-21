@@ -19,6 +19,7 @@ mod users;
 // `pub async fn dispatch(ctx, method, params) -> Option<RpcResult>` (None = not mine).
 mod polymind_accounts;
 mod polymind_github;
+mod polymind_system;
 mod polymind_coding;
 mod polymind_council;
 mod polymind_local; // POLYMIND: local
@@ -99,6 +100,7 @@ pub fn advertised_methods() -> Vec<&'static str> {
     for extra in [
         polymind_accounts::METHODS,
         polymind_github::METHODS,
+        polymind_system::METHODS,
         polymind_coding::METHODS,
         polymind_council::METHODS,
         polymind_local::METHODS, // POLYMIND: local
@@ -169,7 +171,10 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
                             Some(r) => Some(r),
                             None => match polymind_github::dispatch(ctx, method, &p).await {
                                 Some(r) => Some(r),
-                                None => polymind_skills::dispatch(ctx, method, &p).await, // POLYMIND: skills
+                                None => match polymind_system::dispatch(ctx, method, &p).await {
+                                    Some(r) => Some(r),
+                                    None => polymind_skills::dispatch(ctx, method, &p).await, // POLYMIND: skills
+                                },
                             },
                         },
                     },

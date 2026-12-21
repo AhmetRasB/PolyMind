@@ -42,6 +42,18 @@ impl FolderPicker for NativeFolderPicker {
     }
 }
 
+/// Opens links in the system browser through `tauri-plugin-opener`.
+struct NativeUrlOpener {
+    app: AppHandle,
+}
+
+impl pm_ui_server::UrlOpener for NativeUrlOpener {
+    fn open_url(&self, url: &str) -> Result<(), String> {
+        use tauri_plugin_opener::OpenerExt;
+        self.app.opener().open_url(url, None::<&str>).map_err(|e| e.to_string())
+    }
+}
+
 /// Adapter so the gateway (channels, automations, HTTP) can run agent turns.
 struct EngineRunner {
     engine: Arc<Engine>,
@@ -129,6 +141,7 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
         checkpointer: Some(checkpointer),
         council: Some(Arc::new(pm_council::CouncilEnv::default())),
         council_history_dir: Some(data_dir.join("council-history")),
+        url_opener: Some(Arc::new(NativeUrlOpener { app: app.clone() })),
         folder_picker: Some(Arc::new(NativeFolderPicker { app })),
         github: Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone())),
     };

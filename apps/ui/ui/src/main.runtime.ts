@@ -2,6 +2,7 @@ import { mountOpenClawApp } from "./app/app-root.tsx";
 import type { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
 import { bootstrapApplication } from "./app/bootstrap.ts";
 import { installFirstRun } from "./polymind/setup/first-run.ts"; // POLYMIND: setup
+import { installExternalLinks } from "./polymind/shell/external-links.ts"; // POLYMIND: desktop links
 import type { EarlyApplicationGateway } from "./app/early-gateway.ts";
 import { reportPendingForegroundActivity } from "./app/foreground-activity.ts";
 import { inferControlUiPublicAssetPath } from "./app/public-assets.ts";
@@ -45,6 +46,7 @@ export async function startControlUi(
   if (root instanceof HTMLElement) {
     const runtime = bootstrapApplication(initial, earlyGateway);
     installFirstRun(runtime.context); // POLYMIND: setup
+    installExternalLinks(runtime.context); // POLYMIND: desktop links
     mountOpenClawApp(root, runtime);
   }
   const isProd = import.meta.env.PROD;

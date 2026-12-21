@@ -65,6 +65,13 @@ pub struct UiExtras {
     pub folder_picker: Option<Arc<dyn FolderPicker>>,
     /// Optional GitHub sign-in (`polymind.github.*`).
     pub github: Option<Arc<crate::github::GithubLogin>>,
+    /// Opens web addresses in the user's browser (`polymind.system.openUrl`), supplied by the desktop shell.
+    pub url_opener: Option<Arc<dyn UrlOpener>>,
+}
+
+/// Opens a web address in the system browser, implemented by the host (the Tauri shell).
+pub trait UrlOpener: Send + Sync {
+    fn open_url(&self, url: &str) -> Result<(), String>;
 }
 
 /// Native "choose a folder" dialog, implemented by the host (the Tauri shell).

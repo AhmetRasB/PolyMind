@@ -16,7 +16,7 @@ mod server;
 mod translate;
 mod wire;
 
-pub use ctx::{UiConfig, UiCtx, UiDeps, UiExtras, FolderPicker}; // POLYMIND: coding (FolderPicker)
+pub use ctx::{UiConfig, UiCtx, UiDeps, UiExtras, FolderPicker, UrlOpener}; // POLYMIND: coding (FolderPicker)
 pub use gate::UiPermissionGate;
 pub use github::{GithubLogin, POLYMIND_CLIENT_ID};
 pub use hub::{UiEventHub, OutFrame};

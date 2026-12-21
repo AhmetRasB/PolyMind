@@ -157,3 +157,14 @@ async fn unsupported_features_answer_with_empty_results() {
     let r = c.request_raw("no.such.method", json!({})).await;
     assert_eq!(r["ok"], false);
 }
+
+#[tokio::test]
+async fn open_url_is_restricted_and_reports_when_the_host_cannot_open_it() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    // no desktop opener in this harness: the UI is told to open the link itself
+    assert_eq!(c.request("polymind.system.openUrl", json!({ "url": "https://github.com/login/device" })).await["unsupported"], true);
+    for bad in ["file:///etc/passwd", "javascript:alert(1)", "https://a b"] {
+        assert_eq!(c.request_raw("polymind.system.openUrl", json!({ "url": bad })).await["ok"], false, "{bad}");
+    }
+}

@@ -3,7 +3,7 @@
 
 export const POLYMIND_BRAND_NAME = "Polymind";
 /** The single place to change the project repository URL. */
-export const POLYMIND_REPO_URL = "https://github.com/polymind-ai/polymind";
+export const POLYMIND_REPO_URL = "https://github.com/AhmetRasB/PolyMind";
 export const POLYMIND_DOCS_URL = `${POLYMIND_REPO_URL}/tree/main/docs`;
 export const POLYMIND_ISSUES_URL = `${POLYMIND_REPO_URL}/issues`;
 export const POLYMIND_FEATURE_REQUEST_URL = `${POLYMIND_REPO_URL}/issues/new?title=%5BFeature%5D%3A%20`;

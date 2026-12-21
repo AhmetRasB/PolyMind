@@ -855,7 +855,7 @@
   {
     "builtin": true,
     "extraHeaders": {
-      "HTTP-Referer": "https://github.com/polymind-ai/polymind",
+      "HTTP-Referer": "https://github.com/AhmetRasB/PolyMind",
       "X-Title": "Polymind",
       "body.provider": "{\"allow_fallbacks\":true}"
     },
@@ -4174,7 +4174,7 @@
   {
     "builtin": true,
     "extraHeaders": {
-      "HTTP-Referer": "https://github.com/polymind-ai/polymind",
+      "HTTP-Referer": "https://github.com/AhmetRasB/PolyMind",
       "X-Title": "Polymind"
     },
     "id": "requesty",

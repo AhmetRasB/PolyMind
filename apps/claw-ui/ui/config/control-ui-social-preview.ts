@@ -48,5 +48,5 @@ export function renderSocialPreviewSvg(seconds = 0): string {
 <path d="M76 511H1124" stroke="#353530"/>
 <circle cx="82" cy="554" r="5" fill="#a8caa0"/>
 <text x="100" y="560" font-family="Lato" font-size="20" fill="#b4b2a9">Open source. On your terms.</text>
-<text x="1124" y="560" text-anchor="end" font-family="Lato" font-size="20" fill="#b4b2a9">github.com/polymind-ai/polymind</text></svg>`;
+<text x="1124" y="560" text-anchor="end" font-family="Lato" font-size="20" fill="#b4b2a9">github.com/AhmetRasB/PolyMind</text></svg>`;
 }

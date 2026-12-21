@@ -1,5 +1,25 @@
 # Roadmap
 
+## Where we are / next steps (2026-12-21)
+Done and tested (446+ workspace tests): Rust core (engine, tools, router, providers, store), the UI protocol
+server `pm-claw`, council, knowledge library, artifacts, media, MCP, local models, skills/plugins, token saver
+(`pm-compact`), and these UI screens on the forked OpenClaw UI: chat/coding, Council, Accounts & models,
+Studio (MCP / media / library / documents), Local models, Skills & plugins. Live-verified with keyless free models.
+
+Not done yet (in order):
+1. **Tauri shell**: host `apps/claw-ui` + `pm-claw` server inside `apps/desktop/src-tauri`, native folder picker
+   for `polymind.projects.pickFolder`, wire `pm-compact` and the library/document tools into the engine there.
+   Today the UI runs via `cargo run -p pm-claw --example claw_dev`.
+2. Integrated click-through of every screen (TR/EN, light/dark) with a real model; fix what it finds.
+3. **Builds**: Windows installer, macOS dmg (signing/notarization) — none produced or published yet.
+4. **iOS app** and **web** build; any hosted service goes on the project's own server
+   (`polymind.agotasoft.com`). The UI already supports a remote gateway URL; needs auth + TLS design first.
+5. M7 gateway/channels/cron screens, M11 debate mode, meetings (`docs/MEETINGS_PLAN.md`), phase-2 CLI.
+
+Open caveats: Codex app-server provider (`pm-providers/src/codex_app.rs`) is untested against a real codex;
+MCP secrets and gateway API keys are still in the SQLite store (not the keychain); security findings 13 and 21
+are deferred (see `docs/reviews/security-2026-12-21.md`).
+
 ## Milestones (agreed 2026-12-21: vertical slice first; OpenClaw UI migration is mandatory)
 
 Rule: each milestone ends with the app actually used end-to-end, not just compiled/unit-tested.

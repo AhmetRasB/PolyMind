@@ -1,0 +1,357 @@
+// POLYMIND: Code view > review of what the agent wrote: side-by-side / unified diff of one file with hunk-level
+// Accept / Reject (rejecting edits the file on disk, after a checkpoint), Revert file, Mark reviewed, ask the agent.
+// The "merge" variant resolves a file the agent changed while the user had unsaved edits.
+import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { Icon } from "../../components/solid/icon.tsx";
+import { errorCode, errorText } from "./api.ts";
+import type { DiffEditor } from "./editor.ts";
+import { askAgent } from "./handoff.ts";
+import { pi } from "./i18n.ts";
+import { editorLabels } from "./labels.ts";
+import { basename, countDiffLines } from "./logic.ts";
+import type { IdeStore, IdeTab } from "./store.ts";
+
+type Loaded = {
+  base: string;
+  current: string | null;
+  hash: string | null;
+  note?: "truncated" | "binary" | "mismatch";
+};
+
+const MODE_KEY = "polymind.ide.diffMode";
+
+export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
+  const s = props.store;
+  const tab = props.tab;
+  const path = tab.path;
+  const isMerge = tab.kind === "merge";
+  const source = tab.kind === "diff" ? tab.source : "session";
+  const [mode, setMode] = createSignal<"split" | "unified">(
+    (typeof localStorage !== "undefined" && (localStorage.getItem(MODE_KEY) as "split" | "unified" | null)) || "split",
+  );
+  const [loaded, setLoaded] = createSignal<Loaded | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  const [pending, setPending] = createSignal(0);
+  const [selection, setSelection] = createSignal<{ startLine: number; endLine: number; text: string } | null>(null);
+  const [saving, setSaving] = createSignal(false);
+  const [conflict, setConflict] = createSignal(false);
+  const [buildTick, setBuildTick] = createSignal(0);
+  const [savedAt, setSavedAt] = createSignal(false);
+  let host: HTMLDivElement | undefined;
+  let editor: DiffEditor | undefined;
+  let hash: string | null = null;
+  let checkpointed = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let building = false;
+
+  const change = () => (source === "session" ? s.changes()?.files.find((f) => f.path === path) : undefined);
+  const gitFile = () => s.git().files.find((f) => f.path === path);
+  const counts = () => {
+    const c = change();
+    return c ? { additions: c.additions, deletions: c.deletions } : { additions: 0, deletions: 0 };
+  };
+  const reviewed = () => s.isReviewed(path, s.hashes()[path] ?? hash ?? undefined);
+
+  async function load() {
+    setError(null);
+    try {
+      if (isMerge) {
+        const disk = await s.diskText(path);
+        const mine = s.editors.get(`file:${path}`)?.getText() ?? s.files()[path]?.saved ?? "";
+        if (!disk) {
+          setError(pi("merge.unreadable"));
+          return;
+        }
+        hash = disk.hash;
+        setLoaded({ base: disk.text, current: mine, hash: disk.hash });
+        setBuildTick((n) => n + 1);
+        return;
+      }
+      const r = await s.baseOf(path, source);
+      hash = r.currentHash;
+      setLoaded({ base: r.base, current: r.current, hash: r.currentHash, note: r.note });
+      setBuildTick((n) => n + 1);
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
+  async function build() {
+    const l = loaded();
+    if (!l || !host || building || l.note || l.current === null) {
+      return;
+    }
+    building = true;
+    try {
+      const mod = await import("./editor.ts");
+      const keep = editor?.getText();
+      editor?.destroy();
+      host.replaceChildren();
+      editor = mod.createDiffEditor({
+        parent: host,
+        original: l.base,
+        doc: keep ?? l.current,
+        path,
+        mode: mode(),
+        readOnly: false,
+        settings: s.settings(),
+        labels: editorLabels(),
+        onChange: () => schedule(),
+        onSave: () => void flush(),
+        onSelection: setSelection,
+        onChunks: setPending,
+      });
+    } finally {
+      building = false;
+    }
+  }
+
+  function schedule() {
+    if (isMerge) {
+      return;
+    }
+    setSavedAt(false);
+    if (timer) {
+      clearTimeout(timer);
+    }
+    timer = setTimeout(() => void flush(), 500);
+  }
+
+  async function flush() {
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    if (!editor || hash === null || saving()) {
+      return;
+    }
+    const text = editor.getText();
+    if (!isMerge && text === (loaded()?.current ?? null)) {
+      return;
+    }
+    setSaving(true);
+    try {
+      if (!isMerge && !checkpointed) {
+        checkpointed = true;
+        await s.checkpointBefore("ide: before review edit");
+      }
+      const r = await s.call<{ hash: string }>("polymind.ide.file.write", { path, content: text, expectedHash: hash });
+      hash = r.hash;
+      setConflict(false);
+      setSavedAt(true);
+      setLoaded((l) => (l ? { ...l, current: text, hash: r.hash } : l));
+      if (isMerge) {
+        const fileEditor = s.editors.get(`file:${path}`);
+        fileEditor?.setText(text);
+        const read = await s.call<import("./api.ts").FileRead>("polymind.ide.file.read", { path });
+        s.patchFile(path, { read, saved: read.content ?? text, dirty: false, conflict: null });
+        await s.closeTab(tab.id, true);
+        s.activate(`file:${path}`);
+      }
+      void s.loadChanges();
+      void s.refreshTree();
+    } catch (e) {
+      if (errorCode(e).code === "CONFLICT") {
+        setConflict(true);
+      } else {
+        s.toast("error", pi("save.failed", { error: errorText(e) }));
+      }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function reload() {
+    setConflict(false);
+    editor?.destroy();
+    editor = undefined;
+    await load();
+    await build();
+  }
+
+  createEffect(
+    () => [buildTick(), mode()] as const,
+    () => {
+      queueMicrotask(() => void build());
+    },
+  );
+  // The agent changed the file again while this review is open: show the new state (never while the user is typing).
+  createEffect(
+    () => s.hashes()[path],
+    (h) => {
+      if (!isMerge && h && hash && h !== hash && !timer && !saving()) {
+        void reload();
+      }
+    },
+  );
+  onSettled(() => {
+    void load();
+    return () => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      editor?.destroy();
+    };
+  });
+
+  const switchMode = (m: "split" | "unified") => {
+    setMode(m);
+    try {
+      localStorage.setItem(MODE_KEY, m);
+    } catch {
+      // best effort
+    }
+  };
+
+  const revert = () => {
+    const l = loaded();
+    void s.revertFile(path, source, change()?.status, l?.base).then(() => void s.closeTab(tab.id, true));
+  };
+
+  const toggleReviewed = async () => {
+    const h = s.hashes()[path] ?? hash;
+    if (reviewed()) {
+      await s.setReviewed(path, null);
+    } else if (h) {
+      await s.setReviewed(path, h);
+    }
+  };
+
+  const ask = () => {
+    const sel = selection();
+    if (sel) {
+      void askAgent(s, { path, ...sel });
+    }
+  };
+
+  return (
+    <div class="ide-diffpane">
+      <div class="ide-diffbar">
+        <span class="ide-diffbar__name" title={path}>
+          <Icon name={isMerge ? "fileDiff" : "diff"} /> {basename(path)}
+        </span>
+        <Show when={!isMerge}>
+          <span class="ide-diffbar__counts">
+            <span class="ide-add">+{counts().additions}</span> <span class="ide-del">-{counts().deletions}</span>
+          </span>
+        </Show>
+        <span class="ide-diffbar__fill" />
+        <Show when={!isMerge && gitFile() && source === "session"}>
+          <span class="ide-tag">git {gitFile()?.status === "?" ? "U" : gitFile()?.status}</span>
+        </Show>
+        <span class="ide-diffbar__state">
+          <Show when={saving()}>{pi("review.saving")}</Show>
+          <Show when={!saving() && savedAt()}>{pi("review.saved")}</Show>
+          <Show when={!saving() && !savedAt() && pending() > 0}>{pi("review.pending", { n: pending() })}</Show>
+          <Show when={!saving() && !savedAt() && pending() === 0 && loaded() && !loaded()?.note}>{pi("review.noneLeft")}</Show>
+        </span>
+        <button type="button" class="ide-iconbtn" title={pi("review.prev")} onClick={() => editor?.prev()}>
+          <Icon name="arrowUp" />
+        </button>
+        <button type="button" class="ide-iconbtn" title={pi("review.next")} onClick={() => editor?.next()}>
+          <Icon name="arrowDown" />
+        </button>
+        <div class="ide-seg" role="group" aria-label={pi("review.view")}>
+          <button type="button" class={[mode() === "split" && "is-on"]} aria-pressed={(mode() === "split") ? "true" : "false"} onClick={() => void switchMode("split")}>
+            {pi("review.split")}
+          </button>
+          <button type="button" class={[mode() === "unified" && "is-on"]} aria-pressed={(mode() === "unified") ? "true" : "false"} onClick={() => void switchMode("unified")}>
+            {pi("review.unified")}
+          </button>
+        </div>
+        <Show when={mode() === "unified" && !isMerge}>
+          <button type="button" class="btn btn--sm" onClick={() => editor?.acceptAll()} disabled={pending() === 0}>
+            {pi("review.acceptAll")}
+          </button>
+        </Show>
+        <Show when={!isMerge}>
+          <button type="button" class="btn btn--sm" onClick={() => void toggleReviewed()}>
+            <Icon name="badgeCheck" /> {reviewed() ? pi("review.unmark") : pi("review.markReviewed")}
+          </button>
+          <button type="button" class="btn btn--sm ide-danger" onClick={revert}>
+            {pi("review.revertFile")}
+          </button>
+        </Show>
+        <Show when={isMerge}>
+          <button type="button" class="btn btn--sm primary" onClick={() => void flush()}>
+            {pi("merge.save")}
+          </button>
+        </Show>
+        <Show when={selection() && s.sessionKey()}>
+          <button type="button" class="btn btn--sm" onMouseDown={(e: MouseEvent) => e.preventDefault()} onClick={ask}>
+            <Icon name="messageSquarePlus" /> {pi("ask.button")}
+          </button>
+        </Show>
+      </div>
+      <Show when={isMerge}>
+        <div class="ide-banner ide-banner--info">{pi("merge.help")}</div>
+      </Show>
+      <Show when={conflict()}>
+        <div class="ide-banner ide-banner--warn" role="alert">
+          <strong>{pi("conflict.title")}</strong>
+          <span class="ide-banner__actions">
+            <button type="button" class="btn btn--sm" onClick={() => void reload()}>
+              {pi("review.reload")}
+            </button>
+          </span>
+        </div>
+      </Show>
+      <Switch>
+        <Match when={error()}>
+          <div class="ide-center ide-center--error">
+            <p>{error()}</p>
+            <button type="button" class="btn btn--sm" onClick={() => void reload()}>
+              {pi("common.retry")}
+            </button>
+          </div>
+        </Match>
+        <Match when={!loaded()}>
+          <div class="ide-center">{pi("common.loading")}</div>
+        </Match>
+        <Match when={loaded()?.note || loaded()?.current === null}>
+          <RawDiff store={s} path={path} note={loaded()?.note ?? null} status={change()?.status} base={loaded()?.base ?? ""} />
+        </Match>
+        <Match when={true}>
+          <div class="ide-cm ide-cm--diff" ref={(el) => (host = el)} />
+        </Match>
+      </Switch>
+    </div>
+  );
+}
+
+/** The diff cannot be shown as two editors (cut by the server, binary, or the file is gone): show the text. */
+function RawDiff(props: { store: IdeStore; path: string; note: "truncated" | "binary" | "mismatch" | null; status?: string; base: string }) {
+  const s = props.store;
+  const diff = () => s.changes()?.files.find((f) => f.path === props.path)?.diff ?? "";
+  const lines = () => diff().split("\n");
+  return (
+    <div class="ide-rawdiff">
+      <div class="ide-banner ide-banner--info">
+        {props.status === "deleted"
+          ? pi("review.deleted")
+          : props.note === "truncated"
+            ? pi("review.truncated")
+            : props.note === "binary"
+              ? pi("review.binary")
+              : pi("review.mismatch")}
+        <Show when={props.status === "deleted"}>
+          <button
+            type="button"
+            class="btn btn--sm"
+            onClick={() => void s.revertFile(props.path, "session", "deleted", props.base)}
+          >
+            {pi("review.restoreFile")}
+          </button>
+        </Show>
+      </div>
+      <pre class="ide-rawdiff__pre">
+        {lines().map((l) => (
+          <div class={l.startsWith("+") && !l.startsWith("+++") ? "ide-add" : l.startsWith("-") && !l.startsWith("---") ? "ide-del" : l.startsWith("@@") ? "ide-hunk" : ""}>{l || " "}</div>
+        ))}
+      </pre>
+      <Show when={diff()}>
+        <p class="ide-hint">{pi("review.rawCounts", { a: countDiffLines(diff()).additions, d: countDiffLines(diff()).deletions })}</p>
+      </Show>
+    </div>
+  );
+}

@@ -1,0 +1,892 @@
+// POLYMIND: state and actions of the Code view. One store per opened project (created inside the page component).
+import { createSignal, onSettled } from "solid-js";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { copyToClipboard } from "../../lib/clipboard.ts";
+import { showToast } from "../../lib/toast.ts";
+import {
+  errorCode,
+  errorText,
+  type ChangesResult,
+  type CheckpointRow,
+  type FileRead,
+  type GitStatus,
+  type IdeGateway,
+  type OpenInApp,
+  type RootInfo,
+  type Target,
+  type TreeEntry,
+} from "./api.ts";
+import { pi } from "./i18n.ts";
+import { ancestors, basename, dirname, joinPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
+import type { TextEditor } from "./editor.ts";
+
+export type SideTab = "files" | "search" | "changes";
+export type ChangeSource = "session" | "git";
+
+export type IdeTab =
+  | { id: string; kind: "file"; path: string }
+  | { id: string; kind: "diff"; path: string; source: ChangeSource }
+  | { id: string; kind: "merge"; path: string };
+
+export type FileState = {
+  path: string;
+  loading: boolean;
+  error: string | null;
+  read: FileRead | null;
+  /** Text as last read from / written to disk (LF line endings, no BOM). */
+  saved: string;
+  dirty: boolean;
+  saving: boolean;
+  /** The file on disk is not the one this tab was read from. */
+  conflict: { currentHash: string; origin: "disk" | "save" } | null;
+  /** Line to scroll to once the editor shows it. */
+  goto: { line: number; nonce: number } | null;
+};
+
+export type IdeSettings = { fontSize: number; wrap: boolean };
+const SETTINGS_KEY = "polymind.ide.settings";
+export const DEFAULT_SETTINGS: IdeSettings = { fontSize: 13, wrap: false };
+
+function loadSettings(): IdeSettings {
+  try {
+    const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) ?? "null") as Partial<IdeSettings> | null;
+    return {
+      fontSize: Math.min(24, Math.max(10, Number(raw?.fontSize) || DEFAULT_SETTINGS.fontSize)),
+      wrap: raw?.wrap === true,
+    };
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+type DirState = { entries: TreeEntry[]; loading: boolean; error: string | null; truncated: boolean };
+
+// Solid 2 batches writes by itself; `batch` only keeps the intent of the grouped updates visible.
+const batch = (fn: () => void) => fn();
+
+const sig = <T>(v: T) =>
+  createSignal(v as never, { ownedWrite: true }) as unknown as [() => T, (next: T | ((prev: T) => T)) => void];
+
+export type IdeStore = ReturnType<typeof createIdeStore>;
+
+export function createIdeStore(gw: IdeGateway, initial: Target) {
+  const [target] = sig<Target>(initial);
+  const [root, setRoot] = sig<RootInfo | null>(null);
+  const [rootError, setRootError] = sig<string | null>(null);
+  const [settings, setSettingsSig] = sig<IdeSettings>(loadSettings());
+  const [dirs, setDirs] = sig<Record<string, DirState>>({});
+  const [expanded, setExpanded] = sig<ReadonlySet<string>>(new Set<string>());
+  const [selectedPath, setSelectedPath] = sig<string | null>(null);
+  const [git, setGit] = sig<GitStatus>({ isGit: false, branch: null, files: [] });
+  const [tabs, setTabs] = sig<IdeTab[]>([]);
+  const [activeId, setActiveId] = sig<string | null>(null);
+  const [files, setFiles] = sig<Record<string, FileState>>({});
+  const [sideTab, setSideTab] = sig<SideTab>("files");
+  const [changes, setChanges] = sig<ChangesResult | null>(null);
+  const [changesError, setChangesError] = sig<string | null>(null);
+  const [changeSource, setChangeSource] = sig<ChangeSource>("session");
+  const [sinceId, setSinceId] = sig<string | null>(null);
+  const [hashes, setHashes] = sig<Record<string, string>>({});
+  const [openIn, setOpenIn] = sig<OpenInApp[]>([]);
+  const [allFiles, setAllFiles] = sig<string[]>([]);
+  const [quickOpen, setQuickOpen] = sig(false);
+  const [terminalOpen, setTerminalOpen] = sig(false);
+  const [revealNonce, setRevealNonce] = sig(0);
+  const [cursor, setCursor] = sig<{ line: number; col: number; selectedChars: number; selectedLines: number } | null>(null);
+
+  /** Live editor instances by tab id (filled by the editor components, not reactive). */
+  const editors = new Map<string, TextEditor>();
+  let nonce = 1;
+
+  const base = () => {
+    const t = target();
+    return t.sessionKey ? { sessionKey: t.sessionKey } : { projectId: t.projectId };
+  };
+  const call = <T,>(method: string, params: Record<string, unknown> = {}) => gw.call<T>(method, { ...base(), ...params });
+  const sessionKey = () => root()?.sessionKey ?? target().sessionKey ?? null;
+
+  const toast = (severity: "success" | "info" | "warning" | "error", message: string) =>
+    void showToast({ severity, message });
+
+  // ------------------------------------------------------------------------------------------ settings
+  function setSettings(next: Partial<IdeSettings>) {
+    const merged = { ...settings(), ...next };
+    merged.fontSize = Math.min(24, Math.max(10, Math.round(merged.fontSize)));
+    setSettingsSig(merged);
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(merged));
+    } catch {
+      // best effort
+    }
+    for (const ed of editors.values()) {
+      ed.setSettings(merged);
+    }
+  }
+
+  // ---------------------------------------------------------------------------------------------- root
+  async function loadRoot() {
+    try {
+      const info = await call<RootInfo>("polymind.ide.root");
+      setRoot(info);
+      setRootError(null);
+      void loadDir("");
+      void loadGit();
+      void loadChanges();
+      void call<{ apps: OpenInApp[] }>("polymind.ide.openIn.list").then((r) => setOpenIn(r.apps)).catch(() => undefined);
+      restoreTabs();
+    } catch (e) {
+      setRoot(null);
+      setRootError(errorText(e));
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------- tree
+  async function loadDir(path: string) {
+    setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: true, error: null, truncated: false } }));
+    try {
+      const r = await call<{ entries: TreeEntry[]; truncated: boolean }>("polymind.ide.tree", { path });
+      setDirs((d) => ({ ...d, [path]: { entries: r.entries, loading: false, error: null, truncated: r.truncated } }));
+    } catch (e) {
+      setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: false, error: errorText(e), truncated: false } }));
+    }
+  }
+
+  function toggleDir(path: string) {
+    const next = new Set(expanded());
+    if (next.has(path)) {
+      next.delete(path);
+    } else {
+      next.add(path);
+      if (!dirs()[path]) {
+        void loadDir(path);
+      }
+    }
+    setExpanded(next);
+  }
+
+  async function revealInTree(path: string) {
+    const next = new Set(expanded());
+    for (const dir of ancestors(path)) {
+      next.add(dir);
+      if (!dirs()[dir]) {
+        await loadDir(dir);
+      }
+    }
+    batch(() => {
+      setExpanded(next);
+      setSelectedPath(path);
+      setSideTab("files");
+      setRevealNonce((n) => n + 1);
+    });
+  }
+
+  async function loadGit() {
+    try {
+      setGit(await call<GitStatus>("polymind.ide.git.status"));
+    } catch {
+      setGit({ isGit: false, branch: null, files: [] });
+    }
+  }
+
+  async function refreshTree() {
+    const open = ["", ...expanded()];
+    await Promise.all(open.map((d) => loadDir(d)));
+    void loadGit();
+  }
+
+  async function ensureFileList(force = false) {
+    if (!force && allFiles().length > 0) {
+      return;
+    }
+    try {
+      const r = await call<{ files: string[] }>("polymind.ide.fileList");
+      setAllFiles(r.files);
+    } catch {
+      // quick open simply shows nothing
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------ tabs
+  const fileTabId = (path: string) => `file:${path}`;
+  const patchFile = (path: string, patch: Partial<FileState>) =>
+    setFiles((f) => ({ ...f, [path]: { ...(f[path] ?? emptyFile(path)), ...patch } }));
+
+  function emptyFile(path: string): FileState {
+    return { path, loading: false, error: null, read: null, saved: "", dirty: false, saving: false, conflict: null, goto: null };
+  }
+
+  async function readFile(path: string): Promise<FileRead | null> {
+    try {
+      return await call<FileRead>("polymind.ide.file.read", { path });
+    } catch (e) {
+      patchFile(path, { loading: false, error: errorText(e) });
+      return null;
+    }
+  }
+
+  async function loadFile(path: string) {
+    patchFile(path, { loading: true, error: null });
+    const read = await readFile(path);
+    if (!read) {
+      return;
+    }
+    patchFile(path, { loading: false, read, saved: read.content ?? "", dirty: false, conflict: null, error: null });
+  }
+
+  function persistTabs() {
+    const r = root();
+    if (!r) {
+      return;
+    }
+    try {
+      localStorage.setItem(
+        `polymind.ide.tabs.${r.root}`,
+        JSON.stringify({ files: tabs().filter((t) => t.kind === "file").map((t) => t.path), active: activeId() }),
+      );
+    } catch {
+      // best effort
+    }
+  }
+
+  function restoreTabs() {
+    const r = root();
+    if (!r || tabs().length > 0) {
+      return;
+    }
+    try {
+      const saved = JSON.parse(localStorage.getItem(`polymind.ide.tabs.${r.root}`) ?? "null") as { files?: string[]; active?: string } | null;
+      for (const path of saved?.files ?? []) {
+        void openFile(path, { activate: path === saved?.active?.replace(/^file:/, "") });
+      }
+    } catch {
+      // ignore a broken saved value
+    }
+  }
+
+  async function openFile(path: string, opts: { line?: number | null; activate?: boolean } = {}) {
+    const id = fileTabId(path);
+    const exists = tabs().some((t) => t.id === id);
+    batch(() => {
+      if (!exists) {
+        setTabs((t) => [...t, { id, kind: "file", path }]);
+      }
+      if (opts.activate !== false) {
+        setActiveId(id);
+        setSelectedPath(path);
+      }
+      if (opts.line) {
+        patchFile(path, { goto: { line: opts.line, nonce: nonce++ } });
+      }
+    });
+    if (!exists || !files()[path]?.read) {
+      await loadFile(path);
+    }
+    if (opts.activate !== false) {
+      void revealInTree(path);
+    }
+    persistTabs();
+  }
+
+  function openDiff(path: string, source: ChangeSource) {
+    const id = `diff:${source}:${path}`;
+    batch(() => {
+      if (!tabs().some((t) => t.id === id)) {
+        setTabs((t) => [...t, { id, kind: "diff", path, source }]);
+      }
+      setActiveId(id);
+    });
+  }
+
+  function openMerge(path: string) {
+    const id = `merge:${path}`;
+    batch(() => {
+      if (!tabs().some((t) => t.id === id)) {
+        setTabs((t) => [...t, { id, kind: "merge", path }]);
+      }
+      setActiveId(id);
+    });
+  }
+
+  async function closeTab(id: string, force = false) {
+    const tab = tabs().find((t) => t.id === id);
+    if (!tab) {
+      return;
+    }
+    if (!force && tab.kind === "file" && files()[tab.path]?.dirty) {
+      const ok = await showConfirmDialog({
+        title: pi("close.unsavedTitle"),
+        message: pi("close.unsavedMessage", { name: basename(tab.path) }),
+        confirmLabel: pi("close.discard"),
+        cancelLabel: pi("common.cancel"),
+        danger: true,
+      });
+      if (!ok) {
+        return;
+      }
+    }
+    const list = tabs();
+    const index = list.findIndex((t) => t.id === id);
+    const next = list.filter((t) => t.id !== id);
+    editors.delete(id);
+    batch(() => {
+      setTabs(next);
+      if (activeId() === id) {
+        setActiveId(next[Math.min(index, next.length - 1)]?.id ?? null);
+      }
+      if (tab.kind === "file") {
+        setFiles((f) => {
+          const copy = { ...f };
+          delete copy[tab.path];
+          return copy;
+        });
+      }
+    });
+    persistTabs();
+  }
+
+  function activate(id: string) {
+    setActiveId(id);
+    const tab = tabs().find((t) => t.id === id);
+    if (tab) {
+      setSelectedPath(tab.path);
+    }
+    persistTabs();
+  }
+
+  // ------------------------------------------------------------------------------------------ editing
+  function markDirty(path: string, doc: { length: number; toString(): string }) {
+    const fs = files()[path];
+    if (!fs) {
+      return;
+    }
+    // Comparing a big document on every key stroke would be slow: only small ones are compared exactly.
+    const dirty = doc.length > 200_000 ? true : doc.toString() !== fs.saved;
+    if (dirty !== fs.dirty) {
+      patchFile(path, { dirty });
+    }
+  }
+
+  function activeEditor(): TextEditor | null {
+    const id = activeId();
+    return id ? (editors.get(id) ?? null) : null;
+  }
+
+  async function save(path: string, getText?: () => string): Promise<boolean> {
+    const fs = files()[path];
+    const ed = editors.get(fileTabId(path));
+    const text = getText ? getText() : ed?.getText();
+    if (!fs?.read || text === undefined || fs.saving) {
+      return false;
+    }
+    if (fs.read.readOnly) {
+      toast("warning", pi("save.readOnly"));
+      return false;
+    }
+    patchFile(path, { saving: true });
+    try {
+      const r = await call<{ hash: string; size: number; mtimeMs: number }>("polymind.ide.file.write", {
+        path,
+        content: text,
+        expectedHash: fs.read.hash,
+      });
+      patchFile(path, {
+        saving: false,
+        saved: text,
+        dirty: (ed?.getText() ?? text) !== text,
+        conflict: null,
+        read: { ...fs.read, hash: r.hash, size: r.size, mtimeMs: r.mtimeMs },
+      });
+      void loadGit();
+      void loadChanges();
+      return true;
+    } catch (e) {
+      const { code, details } = errorCode(e);
+      if (code === "CONFLICT") {
+        patchFile(path, { saving: false, conflict: { currentHash: String(details?.currentHash ?? ""), origin: "save" } });
+        toast("warning", pi("conflict.saveRefused"));
+      } else {
+        patchFile(path, { saving: false });
+        toast("error", pi("save.failed", { error: errorText(e) }));
+      }
+      return false;
+    }
+  }
+
+  async function saveActive() {
+    const tab = tabs().find((t) => t.id === activeId());
+    if (tab?.kind === "file") {
+      await save(tab.path);
+    }
+  }
+
+  async function saveAll() {
+    for (const [path, fs] of Object.entries(files())) {
+      if (fs.dirty) {
+        await save(path);
+      }
+    }
+  }
+
+  // The conflict choices of a file tab whose file changed on disk.
+  async function keepMine(path: string) {
+    const fs = files()[path];
+    if (fs?.read && fs.conflict) {
+      patchFile(path, { read: { ...fs.read, hash: fs.conflict.currentHash }, conflict: null });
+      toast("info", pi("conflict.keptMine"));
+    }
+  }
+
+  async function takeTheirs(path: string) {
+    const read = await readFile(path);
+    if (!read) {
+      return;
+    }
+    patchFile(path, { read, saved: read.content ?? "", dirty: false, conflict: null });
+    editors.get(fileTabId(path))?.setText(read.content ?? "");
+    patchFile(path, { dirty: false });
+  }
+
+  /** The text of the file on disk, for the merge view. */
+  async function diskText(path: string): Promise<{ text: string; hash: string } | null> {
+    const read = await readFile(path);
+    return read && read.kind === "text" ? { text: read.content ?? "", hash: read.hash } : null;
+  }
+
+  // -------------------------------------------------------------- file operations (tree context menu)
+  async function createEntry(parent: string, name: string, kind: "file" | "directory") {
+    const path = joinPath(parent, name);
+    try {
+      await call("polymind.ide.file.create", { path, kind });
+      await loadDir(parent);
+      if (parent && !expanded().has(parent)) {
+        toggleDir(parent);
+      }
+      if (kind === "file") {
+        await openFile(path);
+      }
+      void ensureFileList(true);
+      void loadGit();
+    } catch (e) {
+      toast("error", pi("tree.createFailed", { error: errorText(e) }));
+    }
+  }
+
+  async function renameEntry(path: string, newName: string) {
+    const to = joinPath(dirname(path), newName);
+    try {
+      await call("polymind.ide.file.rename", { from: path, to });
+      // retarget open tabs under the renamed path
+      const moved = (p: string) => (p === path ? to : p.startsWith(`${path}/`) ? to + p.slice(path.length) : p);
+      batch(() => {
+        setTabs((list) =>
+          list.map((t) => {
+            const np = moved(t.path);
+            return np === t.path ? t : ({ ...t, path: np, id: t.kind === "file" ? fileTabId(np) : t.id.replace(t.path, np) } as IdeTab);
+          }),
+        );
+        setFiles((f) => {
+          const out: Record<string, FileState> = {};
+          for (const [k, v] of Object.entries(f)) {
+            const np = moved(k);
+            out[np] = { ...v, path: np };
+          }
+          return out;
+        });
+        const a = activeId();
+        if (a) {
+          setActiveId(a.replace(path, to));
+        }
+      });
+      await loadDir(dirname(path));
+      void ensureFileList(true);
+      void loadGit();
+      persistTabs();
+    } catch (e) {
+      toast("error", pi("tree.renameFailed", { error: errorText(e) }));
+    }
+  }
+
+  async function deleteEntry(path: string) {
+    const ok = await showConfirmDialog({
+      title: pi("tree.deleteTitle"),
+      message: pi("tree.deleteMessage", { name: basename(path) }),
+      confirmLabel: pi("tree.delete"),
+      cancelLabel: pi("common.cancel"),
+      danger: true,
+    });
+    if (!ok) {
+      return;
+    }
+    try {
+      const r = await call<{ trashId: string }>("polymind.ide.file.delete", { path });
+      for (const t of tabs().filter((x) => x.path === path || x.path.startsWith(`${path}/`))) {
+        await closeTab(t.id, true);
+      }
+      await loadDir(dirname(path));
+      void ensureFileList(true);
+      void loadGit();
+      void showToast({
+        severity: "success",
+        message: pi("tree.deleted", { name: basename(path) }),
+        actionLabel: pi("tree.undo"),
+        onAction: () => void undoDelete(r.trashId, path),
+      });
+    } catch (e) {
+      toast("error", pi("tree.deleteFailed", { error: errorText(e) }));
+    }
+  }
+
+  async function undoDelete(trashId: string, path: string) {
+    try {
+      await call("polymind.ide.trash.restore", { trashId });
+      await loadDir(dirname(path));
+      void ensureFileList(true);
+      void loadGit();
+      toast("success", pi("tree.restored", { name: basename(path) }));
+    } catch (e) {
+      toast("error", pi("tree.restoreFailed", { error: errorText(e) }));
+    }
+  }
+
+  async function copyPath(path: string, absolute: boolean) {
+    const r = root();
+    const text = absolute && r ? `${r.root.replace(/[\\/]+$/, "")}/${path}` : path;
+    if (await copyToClipboard(text)) {
+      toast("success", pi("tree.copied"));
+    }
+  }
+
+  async function openExternally(app: string, path = "", line?: number) {
+    try {
+      await call("polymind.ide.openIn", { app, path, ...(line ? { line } : {}) });
+    } catch (e) {
+      toast("error", pi("openIn.failed", { error: errorText(e) }));
+    }
+  }
+
+  // ------------------------------------------------------------------------------------------ changes
+  async function loadChanges(since?: string) {
+    if (since !== undefined) {
+      setSinceId(since);
+    }
+    const key = sessionKey();
+    if (!key) {
+      setChanges(null);
+      return;
+    }
+    try {
+      const r = await call<ChangesResult>("polymind.ide.changes", {
+        sessionKey: key,
+        ...(sinceId() ? { sinceCheckpointId: sinceId() } : {}),
+      });
+      setChanges(r);
+      setChangesError(null);
+      const paths = r.files.map((f) => f.path);
+      if (paths.length) {
+        const st = await call<{ files: { path: string; hash?: string }[] }>("polymind.ide.stat", { paths });
+        setHashes(Object.fromEntries(st.files.filter((f) => f.hash).map((f) => [f.path, f.hash as string])));
+      } else {
+        setHashes({});
+      }
+      if (r.files.length === 0 && r.git.files.length > 0 && changeSource() === "session") {
+        setChangeSource("git");
+      }
+    } catch (e) {
+      setChangesError(errorText(e));
+    }
+  }
+
+  function isReviewed(path: string, hash: string | undefined): boolean {
+    const mark = changes()?.reviewed?.[path];
+    return Boolean(mark && hash && mark === hash);
+  }
+
+  async function setReviewed(path: string, hash: string | null) {
+    const key = sessionKey();
+    if (!key) {
+      return;
+    }
+    try {
+      await call("polymind.ide.reviewed.set", { sessionKey: key, path, hash });
+      setChanges((c) => {
+        if (!c) {
+          return c;
+        }
+        const reviewed = { ...c.reviewed };
+        if (hash) {
+          reviewed[path] = hash;
+        } else {
+          delete reviewed[path];
+        }
+        return { ...c, reviewed };
+      });
+    } catch (e) {
+      toast("error", errorText(e));
+    }
+  }
+
+  /** A checkpoint of the current disk state, taken before anything that overwrites the agent's work. Undo = restore it. */
+  async function checkpointBefore(label: string): Promise<boolean> {
+    const key = sessionKey();
+    if (!key) {
+      return true;
+    }
+    try {
+      await call("polymind.ide.checkpoint.take", { sessionKey: key, label });
+      return true;
+    } catch (e) {
+      toast("error", pi("review.checkpointFailed", { error: errorText(e) }));
+      return false;
+    }
+  }
+
+  async function revertAllToCheckpoint(cp: CheckpointRow) {
+    const key = sessionKey();
+    if (!key) {
+      return;
+    }
+    const ok = await showConfirmDialog({
+      title: pi("review.revertAllTitle", { n: cp.number }),
+      message: pi("review.revertAllMessage", { n: cp.number }),
+      confirmLabel: pi("review.revertAll"),
+      cancelLabel: pi("common.cancel"),
+      danger: true,
+    });
+    if (!ok || !(await checkpointBefore("ide: before revert"))) {
+      return;
+    }
+    try {
+      await gw.call("polymind.checkpoints.restore", { sessionKey: key, checkpointId: cp.id, mode: "files" });
+      toast("success", pi("review.revertedAll", { n: cp.number }));
+      await refreshAll(true);
+    } catch (e) {
+      toast("error", pi("review.revertFailed", { error: errorText(e) }));
+    }
+  }
+
+  async function revertFile(path: string, source: ChangeSource, status?: string, baseText?: string) {
+    const ok = await showConfirmDialog({
+      title: pi("review.revertFileTitle"),
+      message: pi("review.revertFileMessage", { name: basename(path) }),
+      confirmLabel: pi("review.revertFile"),
+      cancelLabel: pi("common.cancel"),
+      danger: true,
+    });
+    if (!ok) {
+      return;
+    }
+    try {
+      if (source === "git") {
+        await call("polymind.ide.git.discard", { path, confirm: true, sessionKey: sessionKey() });
+      } else {
+        await checkpointBefore("ide: before revert");
+        if (status === "added") {
+          await call("polymind.ide.file.delete", { path });
+        } else if (baseText !== undefined) {
+          const cur = await readFile(path);
+          await call("polymind.ide.file.write", {
+            path,
+            content: baseText,
+            create: true,
+            ...(cur ? { expectedHash: cur.hash } : {}),
+          });
+        }
+      }
+      toast("success", pi("review.reverted", { name: basename(path) }));
+      await refreshAll(true);
+    } catch (e) {
+      toast("error", pi("review.revertFailed", { error: errorText(e) }));
+    }
+  }
+
+  /** Base text of a changed file: the file before the agent's edit. */
+  async function baseOf(path: string, source: ChangeSource): Promise<{ base: string; current: string | null; currentHash: string | null; note?: "truncated" | "binary" | "mismatch" }> {
+    if (source === "git") {
+      const d = await call<{ base: string | null }>("polymind.ide.git.diff", { path });
+      const read = await readFile(path).catch(() => null);
+      return { base: d.base ?? "", current: read?.kind === "text" ? (read.content ?? "") : null, currentHash: read?.hash ?? null };
+    }
+    const change = changes()?.files.find((f) => f.path === path);
+    const read = change?.status === "deleted" ? null : await readFile(path);
+    if (read && read.kind !== "text") {
+      return { base: "", current: null, currentHash: read.hash, note: "binary" };
+    }
+    if (!change) {
+      return { base: read?.content ?? "", current: read?.content ?? "", currentHash: read?.hash ?? null };
+    }
+    if (change.status === "added") {
+      return { base: "", current: read?.content ?? "", currentHash: read?.hash ?? null };
+    }
+    if (diffIsTruncated(change.diff)) {
+      return { base: "", current: read?.content ?? "", currentHash: read?.hash ?? null, note: "truncated" };
+    }
+    const r = reverseApplyDiff(read?.content ?? "", change.diff);
+    if (!r.ok) {
+      return { base: "", current: read?.content ?? "", currentHash: read?.hash ?? null, note: "mismatch" };
+    }
+    return { base: r.text, current: read ? (read.content ?? "") : null, currentHash: read?.hash ?? null };
+  }
+
+  // ------------------------------------------------------------------------------------------ refresh
+  let refreshing = false;
+  /** Checks open files against the disk (the agent may have changed them) and reloads tree, git and changes. */
+  async function refreshAll(_full = false) {
+    if (refreshing) {
+      return;
+    }
+    refreshing = true;
+    try {
+      const open = Object.keys(files());
+      if (open.length) {
+        const st = await call<{ files: { path: string; exists: boolean; hash?: string }[] }>("polymind.ide.stat", { paths: open });
+        for (const f of st.files) {
+          const fs = files()[f.path];
+          if (!fs?.read || fs.saving) {
+            continue;
+          }
+          if (!f.exists) {
+            if (!fs.conflict) {
+              patchFile(f.path, { conflict: { currentHash: "", origin: "disk" } });
+            }
+            continue;
+          }
+          if (f.hash && f.hash !== fs.read.hash && f.hash !== fs.conflict?.currentHash) {
+            if (fs.dirty) {
+              patchFile(f.path, { conflict: { currentHash: f.hash, origin: "disk" } });
+            } else {
+              const read = await readFile(f.path);
+              if (read) {
+                patchFile(f.path, { read, saved: read.content ?? "", dirty: false, conflict: null });
+                editors.get(fileTabId(f.path))?.setText(read.content ?? "");
+                patchFile(f.path, { dirty: false });
+              }
+            }
+          }
+        }
+      }
+      await Promise.all([refreshTree(), loadChanges()]);
+      if (allFiles().length) {
+        void ensureFileList(true);
+      }
+    } catch {
+      // the next tick tries again
+    } finally {
+      refreshing = false;
+    }
+  }
+
+  let lastEventRefresh = 0;
+  let pending: ReturnType<typeof setTimeout> | null = null;
+  /** Gateway events that mean "the agent may have touched files". Throttled to one refresh per 2.5 s. */
+  function onGatewayEvent(event: string) {
+    if (event.startsWith("polymind.ide.terminal") || event === "tick" || event === "health" || event === "presence") {
+      return;
+    }
+    const relevant =
+      event === "polymind.ide.file.changed" ||
+      event === "chat" ||
+      event.startsWith("session.") ||
+      event.startsWith("agent") ||
+      event.startsWith("sessions.") ||
+      event.includes("checkpoint") ||
+      event.includes("tool");
+    if (!relevant) {
+      return;
+    }
+    const wait = Math.max(600, 2500 - (Date.now() - lastEventRefresh));
+    if (pending) {
+      return;
+    }
+    pending = setTimeout(() => {
+      pending = null;
+      lastEventRefresh = Date.now();
+      void refreshAll();
+    }, wait);
+  }
+
+  onSettled(() => {
+    const timer = setInterval(() => {
+      if (!document.hidden && gw.connected() && root()) {
+        void refreshAll();
+      }
+    }, 5000);
+    return () => {
+      clearInterval(timer);
+      if (pending) {
+        clearTimeout(pending);
+      }
+    };
+  });
+
+  return {
+    target,
+    root,
+    rootError,
+    settings,
+    setSettings,
+    dirs,
+    expanded,
+    selectedPath,
+    setSelectedPath,
+    git,
+    tabs,
+    activeId,
+    files,
+    sideTab,
+    setSideTab,
+    changes,
+    changesError,
+    changeSource,
+    setChangeSource,
+    sinceId,
+    hashes,
+    openIn,
+    allFiles,
+    quickOpen,
+    setQuickOpen,
+    terminalOpen,
+    setTerminalOpen,
+    revealNonce,
+    cursor,
+    setCursor,
+    editors,
+    sessionKey,
+    call,
+    gw,
+    toast,
+    loadRoot,
+    loadDir,
+    toggleDir,
+    revealInTree,
+    refreshTree,
+    ensureFileList,
+    openFile,
+    openDiff,
+    openMerge,
+    closeTab,
+    activate,
+    markDirty,
+    activeEditor,
+    save,
+    saveActive,
+    saveAll,
+    keepMine,
+    takeTheirs,
+    diskText,
+    patchFile,
+    createEntry,
+    renameEntry,
+    deleteEntry,
+    copyPath,
+    openExternally,
+    loadChanges,
+    isReviewed,
+    setReviewed,
+    checkpointBefore,
+    revertAllToCheckpoint,
+    revertFile,
+    baseOf,
+    refreshAll,
+    onGatewayEvent,
+  };
+}

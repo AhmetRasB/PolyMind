@@ -1,0 +1,444 @@
+// POLYMIND: pure helpers of the Code view (no DOM, no gateway): paths, language labels, fuzzy file search, unified-diff
+// parsing and hunk apply / revert, quoting a selection for the agent. Unit tests live in logic.test.ts.
+
+// ----------------------------------------------------------------------------------------------- paths
+
+export function basename(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? path : path.slice(i + 1);
+}
+
+export function dirname(path: string): string {
+  const i = path.lastIndexOf("/");
+  return i < 0 ? "" : path.slice(0, i);
+}
+
+export function extname(path: string): string {
+  const name = basename(path);
+  const i = name.lastIndexOf(".");
+  return i <= 0 ? "" : name.slice(i + 1).toLowerCase();
+}
+
+export function joinPath(dir: string, name: string): string {
+  return dir ? `${dir}/${name}` : name;
+}
+
+/** "a/b/c.ts" -> [{name:"a",path:"a"},{name:"b",path:"a/b"},{name:"c.ts",path:"a/b/c.ts"}] */
+export function crumbs(path: string): { name: string; path: string }[] {
+  const parts = path.split("/").filter(Boolean);
+  return parts.map((name, i) => ({ name, path: parts.slice(0, i + 1).join("/") }));
+}
+
+/** Every ancestor folder of `path`, outermost first ("a/b/c.ts" -> ["a","a/b"]). */
+export function ancestors(path: string): string[] {
+  const parts = path.split("/").filter(Boolean);
+  return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
+}
+
+/** A name that is safe as a single file or folder name (no separators, not "." / ".."). */
+export function isValidEntryName(name: string): boolean {
+  const n = name.trim();
+  return n.length > 0 && n !== "." && n !== ".." && !/[\\/:\0]/.test(n) && n.length <= 255;
+}
+
+/** Normalises a path typed or linked in chat: strips a leading "./", the project root prefix and a ":line" suffix. */
+export function normalizeLinkedPath(raw: string, root?: string | null): { path: string; line: number | null } {
+  let p = raw.trim().replace(/\\/g, "/");
+  let line: number | null = null;
+  const m = /^(.*?)(?::(\d+)(?::\d+)?)$/.exec(p);
+  if (m && m[1]) {
+    p = m[1];
+    line = Number(m[2]);
+  }
+  if (root) {
+    const r = root.replace(/\\/g, "/").replace(/\/+$/, "");
+    if (p === r) {
+      p = "";
+    } else if (p.startsWith(`${r}/`)) {
+      p = p.slice(r.length + 1);
+    }
+  }
+  while (p.startsWith("./")) {
+    p = p.slice(2);
+  }
+  return { path: p.replace(/^\/+/, ""), line };
+}
+
+// ------------------------------------------------------------------------------------------- languages
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  ts: "TypeScript",
+  tsx: "TypeScript (TSX)",
+  mts: "TypeScript",
+  cts: "TypeScript",
+  js: "JavaScript",
+  jsx: "JavaScript (JSX)",
+  mjs: "JavaScript",
+  cjs: "JavaScript",
+  json: "JSON",
+  jsonc: "JSON",
+  json5: "JSON5",
+  rs: "Rust",
+  py: "Python",
+  go: "Go",
+  java: "Java",
+  kt: "Kotlin",
+  swift: "Swift",
+  c: "C",
+  h: "C",
+  cc: "C++",
+  cpp: "C++",
+  cxx: "C++",
+  hpp: "C++",
+  cs: "C#",
+  html: "HTML",
+  htm: "HTML",
+  css: "CSS",
+  scss: "SCSS",
+  less: "Less",
+  md: "Markdown",
+  mdx: "Markdown",
+  yml: "YAML",
+  yaml: "YAML",
+  toml: "TOML",
+  sql: "SQL",
+  sh: "Shell",
+  bash: "Shell",
+  zsh: "Shell",
+  fish: "Shell",
+  ps1: "PowerShell",
+  rb: "Ruby",
+  php: "PHP",
+  xml: "XML",
+  svg: "SVG",
+  vue: "Vue",
+  svelte: "Svelte",
+  lua: "Lua",
+  dart: "Dart",
+  txt: "Plain text",
+  lock: "Lockfile",
+  env: "Env",
+  ini: "INI",
+  gradle: "Gradle",
+  dockerfile: "Dockerfile",
+};
+
+const NAME_LABELS: Record<string, string> = {
+  dockerfile: "Dockerfile",
+  makefile: "Makefile",
+  "cargo.lock": "TOML",
+  ".gitignore": "Ignore file",
+  ".env": "Env",
+};
+
+/** Human label of the language of `path` for the status bar (the highlighter itself is picked by the editor chunk). */
+export function languageLabel(path: string): string {
+  const name = basename(path).toLowerCase();
+  return NAME_LABELS[name] ?? LANGUAGE_LABELS[extname(path)] ?? "Plain text";
+}
+
+const IMAGE_EXT = new Set(["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]);
+export function isImagePath(path: string): boolean {
+  return IMAGE_EXT.has(extname(path));
+}
+
+// ---------------------------------------------------------------------------------------- git status
+
+export type GitLetter = "M" | "A" | "D" | "?" | "R" | "U";
+
+export function gitLetterClass(letter: string | undefined): string {
+  switch (letter) {
+    case "M":
+    case "R":
+      return "ide-git--m";
+    case "A":
+    case "?":
+      return "ide-git--a";
+    case "D":
+      return "ide-git--d";
+    case "U":
+      return "ide-git--u";
+    default:
+      return "";
+  }
+}
+
+/** Folder status: the strongest status among its changed descendants (paths relative to the root). */
+export function folderStatuses(files: readonly { path: string; status: string }[]): Map<string, string> {
+  const rank: Record<string, number> = { U: 5, D: 4, M: 3, R: 3, A: 2, "?": 1 };
+  const out = new Map<string, string>();
+  for (const f of files) {
+    for (const dir of ancestors(f.path)) {
+      const cur = out.get(dir);
+      if (!cur || (rank[f.status] ?? 0) > (rank[cur] ?? 0)) {
+        out.set(dir, f.status);
+      }
+    }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------------------------------ fuzzy find
+
+/** Subsequence score of `query` in `path` (higher = better, null = no match). Favors file-name hits and runs. */
+export function fuzzyScore(query: string, path: string): number | null {
+  const q = query.toLowerCase().replace(/\s+/g, "");
+  if (!q) {
+    return 0;
+  }
+  const p = path.toLowerCase();
+  const nameStart = p.lastIndexOf("/") + 1;
+  let score = 0;
+  let pi = 0;
+  let prev = -2;
+  for (let qi = 0; qi < q.length; qi++) {
+    const c = q[qi] ?? "";
+    const found = p.indexOf(c, pi);
+    if (found < 0) {
+      return null;
+    }
+    score += 1;
+    if (found === prev + 1) {
+      score += 5;
+    }
+    if (found === 0 || "/._-".includes(p[found - 1] ?? "")) {
+      score += 4;
+    }
+    if (found >= nameStart) {
+      score += 3;
+    }
+    prev = found;
+    pi = found + 1;
+  }
+  if (p.slice(nameStart).includes(q)) {
+    score += 20;
+  }
+  return score - path.length * 0.02;
+}
+
+export function fuzzyFilter(query: string, paths: readonly string[], limit = 50): string[] {
+  const scored: { path: string; score: number }[] = [];
+  for (const path of paths) {
+    const score = fuzzyScore(query, path);
+    if (score !== null) {
+      scored.push({ path, score });
+    }
+  }
+  scored.sort((a, b) => b.score - a.score || a.path.length - b.path.length || a.path.localeCompare(b.path));
+  return scored.slice(0, limit).map((s) => s.path);
+}
+
+// --------------------------------------------------------------------------------------- unified diff
+
+export type DiffLine = { kind: " " | "+" | "-"; text: string };
+export type Hunk = {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  header: string;
+  lines: DiffLine[];
+};
+
+function consumed(h: Hunk): { old: number; new: number } {
+  let o = 0;
+  let n = 0;
+  for (const l of h.lines) {
+    if (l.kind !== "+") {
+      o++;
+    }
+    if (l.kind !== "-") {
+      n++;
+    }
+  }
+  return { old: o, new: n };
+}
+
+const HUNK_RE = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(.*)$/;
+
+/** Parses the hunks of one file's unified diff (git or checkpoint). The file header lines are skipped. */
+export function parseUnifiedDiff(diff: string): Hunk[] {
+  const hunks: Hunk[] = [];
+  let cur: Hunk | null = null;
+  for (const raw of diff.split("\n")) {
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const m = HUNK_RE.exec(line);
+    if (m) {
+      cur = {
+        oldStart: Number(m[1]),
+        oldLines: m[2] === undefined ? 1 : Number(m[2]),
+        newStart: Number(m[3]),
+        newLines: m[4] === undefined ? 1 : Number(m[4]),
+        header: line,
+        lines: [],
+      };
+      hunks.push(cur);
+      continue;
+    }
+    if (!cur) {
+      continue;
+    }
+    const c = line[0];
+    if (c === " " || c === "+" || c === "-") {
+      cur.lines.push({ kind: c, text: line.slice(1) });
+    } else if (line === "" && consumed(cur).old < cur.oldLines && consumed(cur).new < cur.newLines) {
+      // an empty context line whose leading space was trimmed (never the empty string after the last line)
+      cur.lines.push({ kind: " ", text: "" });
+    }
+    // "\ No newline at end of file" and anything else is ignored
+  }
+  return hunks.filter((h) => h.lines.length > 0);
+}
+
+export function countDiffLines(diff: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const h of parseUnifiedDiff(diff)) {
+    for (const l of h.lines) {
+      if (l.kind === "+") {
+        additions++;
+      } else if (l.kind === "-") {
+        deletions++;
+      }
+    }
+  }
+  return { additions, deletions };
+}
+
+const oldSide = (h: Hunk) => h.lines.filter((l) => l.kind !== "+").map((l) => l.text);
+const newSide = (h: Hunk) => h.lines.filter((l) => l.kind !== "-").map((l) => l.text);
+
+function indexOfBlock(lines: readonly string[], block: readonly string[], near: number): number {
+  if (block.length === 0) {
+    return Math.min(Math.max(near, 0), lines.length);
+  }
+  const matches = (at: number) => {
+    if (at < 0 || at + block.length > lines.length) {
+      return false;
+    }
+    for (let i = 0; i < block.length; i++) {
+      if (lines[at + i] !== block[i]) {
+        return false;
+      }
+    }
+    return true;
+  };
+  // search outwards from the expected position
+  const max = Math.max(near, lines.length - near);
+  for (let d = 0; d <= max; d++) {
+    if (matches(near - d)) {
+      return near - d;
+    }
+    if (d > 0 && matches(near + d)) {
+      return near + d;
+    }
+  }
+  return -1;
+}
+
+export type PatchResult = { ok: true; text: string } | { ok: false; reason: "mismatch" };
+
+function splitLines(text: string): { lines: string[]; trailingNewline: boolean } {
+  if (text === "") {
+    return { lines: [], trailingNewline: false };
+  }
+  const trailingNewline = text.endsWith("\n");
+  const lines = (trailingNewline ? text.slice(0, -1) : text).split("\n");
+  return { lines, trailingNewline };
+}
+
+function joinLines(lines: readonly string[], trailingNewline: boolean): string {
+  if (lines.length === 0) {
+    return "";
+  }
+  return lines.join("\n") + (trailingNewline ? "\n" : "");
+}
+
+/**
+ * Undoes one hunk in `current` (the file the diff was taken TO): the lines the hunk added are removed, the lines it
+ * removed are put back. `shift` is how far earlier edits moved the file; the block is searched around the expected line.
+ */
+export function revertHunk(current: string, hunk: Hunk): PatchResult {
+  const { lines, trailingNewline } = splitLines(current);
+  const at = indexOfBlock(lines, newSide(hunk), Math.max(hunk.newStart - 1, 0));
+  if (at < 0) {
+    return { ok: false, reason: "mismatch" };
+  }
+  const next = [...lines.slice(0, at), ...oldSide(hunk), ...lines.slice(at + newSide(hunk).length)];
+  return { ok: true, text: joinLines(next, trailingNewline || (lines.length === 0 && next.length > 0)) };
+}
+
+/** Applies one hunk to `base` (the file the diff was taken FROM). Used to re-apply a rejected hunk. */
+export function applyHunk(base: string, hunk: Hunk): PatchResult {
+  const { lines, trailingNewline } = splitLines(base);
+  const at = indexOfBlock(lines, oldSide(hunk), Math.max(hunk.oldStart - 1, 0));
+  if (at < 0) {
+    return { ok: false, reason: "mismatch" };
+  }
+  const next = [...lines.slice(0, at), ...newSide(hunk), ...lines.slice(at + oldSide(hunk).length)];
+  return { ok: true, text: joinLines(next, trailingNewline || (lines.length === 0 && next.length > 0)) };
+}
+
+/** The file as it was before the diff: every hunk undone, last one first so line numbers stay valid. */
+export function reverseApplyDiff(current: string, diff: string): PatchResult {
+  const hunks = parseUnifiedDiff(diff);
+  let text = current;
+  for (const h of [...hunks].reverse()) {
+    const r = revertHunk(text, h);
+    if (!r.ok) {
+      return r;
+    }
+    text = r.text;
+  }
+  return { ok: true, text };
+}
+
+/** True when the diff text was cut by the server ("... [diff truncated]"), so it cannot be reversed reliably. */
+export function diffIsTruncated(diff: string): boolean {
+  return diff.includes("[diff truncated]");
+}
+
+// ------------------------------------------------------------------------------------ ask the agent
+
+export type QuoteInput = { path: string; startLine: number; endLine: number; text: string; language?: string };
+
+function fenceFor(text: string): string {
+  let ticks = 3;
+  while (text.includes("`".repeat(ticks))) {
+    ticks++;
+  }
+  return "`".repeat(ticks);
+}
+
+/** The text put into the chat composer by "Ask the agent to change this": a quoted snippet with path:line. */
+export function formatAgentQuote(input: QuoteInput, instruction = ""): string {
+  const range = input.startLine === input.endLine ? `${input.startLine}` : `${input.startLine}-${input.endLine}`;
+  const snippet = input.text.replace(/\s+$/u, "");
+  const fence = fenceFor(snippet);
+  const lang = input.language ?? "";
+  const body = `\`${input.path}:${range}\`\n${fence}${lang}\n${snippet}\n${fence}\n`;
+  return instruction ? `${body}${instruction}` : body;
+}
+
+// ----------------------------------------------------------------------------------- misc
+
+export function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    return "";
+  }
+  if (bytes < 1024) {
+    return `${bytes} B`;
+  }
+  const units = ["KB", "MB", "GB"];
+  let v = bytes / 1024;
+  let u = 0;
+  while (v >= 1024 && u < units.length - 1) {
+    v /= 1024;
+    u++;
+  }
+  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[u]}`;
+}
+
+export function clamp(n: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, n));
+}

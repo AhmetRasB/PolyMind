@@ -1,0 +1,1729 @@
+//! Polymind "Code" workspace (light IDE) server side: `polymind.ide.*`.
+//!
+//! Every method takes `sessionKey` or `projectId` and works inside that project folder (the session's `cwd`, else its
+//! project path). All paths in requests and replies are root-relative with `/`. Path safety: everything goes through
+//! `files::resolve_under` (canonicalised, a symlink may not lead out of the folder); targets that do not exist yet
+//! are resolved by their nearest existing ancestor plus validated plain names; `.git/` is never written.
+//!
+//! File methods
+//! * `polymind.ide.root`        -> `{root,name,isGit,branch,sessionKey,projectId,hasCheckpoints}`
+//! * `polymind.ide.tree`        `{path}` -> `{path,entries:[{name,path,kind,size?,mtimeMs?,symlink?}],truncated}` (lazy, one level)
+//! * `polymind.ide.fileList`    -> `{files,truncated}` (flat list for quick open)
+//! * `polymind.ide.stat`        `{paths}` -> `{files:[{path,exists,hash?,size?,mtimeMs?}]}`
+//! * `polymind.ide.file.read`   `{path}` -> text (<= 2 MB, line endings normalised to `\n`, BOM stripped, `eol`, `bom`),
+//!   image (base64, <= 5 MB), binary or large (metadata only). `hash` = sha256 of the raw bytes.
+//! * `polymind.ide.file.write`  `{path,content,expectedHash?,create?}` atomic (temp file + rename), keeps CRLF/BOM and
+//!   permissions; a file that changed on disk (hash differs) answers error code `CONFLICT` with `details.currentHash`.
+//! * `polymind.ide.file.create|rename|delete`, `polymind.ide.trash.list|restore` (delete moves into
+//!   `<data dir>/ide-trash/<id>/` and can be undone)
+//! * `polymind.ide.search`      ripgrep when it is on PATH, otherwise a built-in walker (10 s cap, 1 MB per file)
+//! Every change emits `polymind.ide.file.changed {projectRoot,path,op,hash?,from?}` so open editors refresh.
+//!
+//! Git (read-only `git` CLI in the folder; a non-repo answers `isGit:false`)
+//! * `polymind.ide.git.status|diff|log`, `polymind.ide.git.discard {path,confirm:true,sessionKey?}` (file goes to the
+//!   trash and a checkpoint is taken first, then `git checkout HEAD -- path`).
+//!
+//! Review of the agent's work
+//! * `polymind.ide.checkpoint.take`, `polymind.ide.changes {sessionKey,sinceCheckpointId?}`,
+//!   `polymind.ide.reviewed.get|set` (kv `ide/reviewed/<session id>`).
+//!
+//! Open in another editor: `polymind.ide.openIn.list`, `polymind.ide.openIn {app,path?,line?}`. Fixed allow-list of
+//! apps, `Command` with an argument array (no shell), the path must be inside the project. `POLYMIND_IDE_OPEN_DRY_RUN`
+//! answers what would run without launching.
+//!
+//! Terminal (`portable-pty`): `polymind.ide.terminal.open|write|resize|close|list|replay`, events
+//! `polymind.ide.terminal.data {terminalId,seq,data(base64)}` and `polymind.ide.terminal.exit`. Login shell in the
+//! project folder, environment scrubbed of secrets. At most 4 live terminals. Dispatch has no per-connection
+//! identity, so a reaper task (started with the first terminal) kills every terminal after the server had no client
+//! connection for 30 s, drops exited ones after 60 s and kills idle ones after 12 h.
+//! `POLYMIND_IDE_SHELL` overrides the shell (tests).
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use base64::Engine as _;
+use pm_types::*;
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use super::files::resolve_under;
+use crate::ctx::UiCtx;
+use crate::wire::*;
+
+pub const METHODS: &[&str] = &[
+    "polymind.ide.root",
+    "polymind.ide.tree",
+    "polymind.ide.fileList",
+    "polymind.ide.stat",
+    "polymind.ide.file.read",
+    "polymind.ide.file.write",
+    "polymind.ide.file.create",
+    "polymind.ide.file.rename",
+    "polymind.ide.file.delete",
+    "polymind.ide.trash.list",
+    "polymind.ide.trash.restore",
+    "polymind.ide.search",
+    "polymind.ide.git.status",
+    "polymind.ide.git.diff",
+    "polymind.ide.git.log",
+    "polymind.ide.git.discard",
+    "polymind.ide.checkpoint.take",
+    "polymind.ide.changes",
+    "polymind.ide.reviewed.get",
+    "polymind.ide.reviewed.set",
+    "polymind.ide.openIn.list",
+    "polymind.ide.openIn",
+    "polymind.ide.terminal.open",
+    "polymind.ide.terminal.write",
+    "polymind.ide.terminal.resize",
+    "polymind.ide.terminal.close",
+    "polymind.ide.terminal.list",
+    "polymind.ide.terminal.replay",
+];
+
+const SKIP: &[&str] = &[".git", "node_modules", "target", ".DS_Store"];
+const MAX_TREE: usize = 2000;
+const MAX_FILE_LIST: usize = 30_000;
+const MAX_TEXT: u64 = 2 * 1024 * 1024;
+const MAX_IMAGE: u64 = 5 * 1024 * 1024;
+const MAX_WRITE: usize = 8 * 1024 * 1024;
+const MAX_DIFF: usize = 400_000;
+const SEARCH_TIME: Duration = Duration::from_secs(10);
+const GIT_TIME: Duration = Duration::from_secs(20);
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    if !METHODS.contains(&method) {
+        return None;
+    }
+    Some(run(ctx, method, p).await)
+}
+
+async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
+    // Terminal calls that address an existing terminal need no folder.
+    match method {
+        "polymind.ide.terminal.write" => return term_write(p).await,
+        "polymind.ide.terminal.resize" => return term_resize(p),
+        "polymind.ide.terminal.close" => return term_close(p),
+        "polymind.ide.terminal.list" => return Ok(term_list()),
+        "polymind.ide.terminal.replay" => return term_replay(p),
+        "polymind.ide.openIn.list" => return blocking(open_in_list).await,
+        _ => {}
+    }
+    let sc = scope(ctx, p).await?;
+    match method {
+        "polymind.ide.root" => root_info(ctx, &sc).await,
+        "polymind.ide.tree" => {
+            let rel = p_str(p, "path").unwrap_or("").to_string();
+            blocking(move || tree(&sc.root, &rel)).await
+        }
+        "polymind.ide.fileList" => blocking(move || file_list(&sc.root)).await,
+        "polymind.ide.stat" => {
+            let paths = p_str_list(p, "paths");
+            blocking(move || Ok(stat(&sc.root, &paths))).await
+        }
+        "polymind.ide.file.read" => {
+            let rel = req_str(p, "path")?;
+            blocking(move || file_read(&sc.root, &rel)).await
+        }
+        "polymind.ide.file.write" => file_write_rpc(ctx, &sc, p).await,
+        "polymind.ide.file.create" => file_create_rpc(ctx, &sc, p).await,
+        "polymind.ide.file.rename" => file_rename_rpc(ctx, &sc, p).await,
+        "polymind.ide.file.delete" => file_delete_rpc(ctx, &sc, p).await,
+        "polymind.ide.trash.list" => {
+            let dir = trash_dir(ctx);
+            blocking(move || trash_list(&dir, &sc.root)).await
+        }
+        "polymind.ide.trash.restore" => trash_restore_rpc(ctx, &sc, p).await,
+        "polymind.ide.search" => search(&sc.root, p).await,
+        "polymind.ide.git.status" => git_status_rpc(&sc.root).await,
+        "polymind.ide.git.diff" => git_diff_rpc(&sc.root, p).await,
+        "polymind.ide.git.log" => git_log_rpc(&sc.root, p).await,
+        "polymind.ide.git.discard" => git_discard_rpc(ctx, &sc, p).await,
+        "polymind.ide.checkpoint.take" => checkpoint_take_rpc(ctx, &sc, p).await,
+        "polymind.ide.changes" => changes_rpc(ctx, &sc, p).await,
+        "polymind.ide.reviewed.get" => reviewed_get(ctx, &sc).await,
+        "polymind.ide.reviewed.set" => reviewed_set(ctx, &sc, p).await,
+        "polymind.ide.openIn" => open_in_rpc(&sc, p).await,
+        "polymind.ide.terminal.open" => term_open(ctx, &sc, p).await,
+        _ => Err(RpcError::unknown_method(method)),
+    }
+}
+
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, RpcError> + Send + 'static) -> Result<T, RpcError> {
+    tokio::task::spawn_blocking(f).await.map_err(|e| RpcError::unavailable(e.to_string()))?
+}
+
+fn req_str(p: &Value, k: &str) -> Result<String, RpcError> {
+    p_str(p, k).map(str::to_string).ok_or_else(|| RpcError::invalid(format!("{k} required")))
+}
+
+// ------------------------------------------------------------------ scope
+
+struct Scope {
+    root: PathBuf,
+    session: Option<SessionMeta>,
+    session_key: Option<String>,
+    project_id: Option<String>,
+}
+
+async fn scope(ctx: &Arc<UiCtx>, p: &Value) -> Result<Scope, RpcError> {
+    let no_folder = || RpcError::invalid("this chat has no project folder");
+    let (mut root, session, session_key, project_id) = if let Some(key) = p_str(p, "sessionKey") {
+        let meta = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
+        let pid = meta.project_id.clone();
+        (meta.cwd.clone(), Some(meta), Some(key.to_string()), pid)
+    } else if let Some(pid) = p_str(p, "projectId") {
+        let projects = ctx.deps.store.list_projects().await?;
+        let found = projects.into_iter().find(|x| x.id == pid).ok_or_else(|| RpcError::invalid("project not found"))?;
+        (Some(found.path), None, None, Some(pid.to_string()))
+    } else {
+        return Err(RpcError::invalid("sessionKey or projectId required"));
+    };
+    if root.is_none() {
+        if let Some(pid) = &project_id {
+            if let Ok(projects) = ctx.deps.store.list_projects().await {
+                root = projects.into_iter().find(|x| &x.id == pid).map(|x| x.path);
+            }
+        }
+    }
+    let root = root.and_then(|r| std::fs::canonicalize(r).ok()).filter(|r| r.is_dir()).ok_or_else(no_folder)?;
+    Ok(Scope { root, session, session_key, project_id })
+}
+
+fn clean(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s,
+    }
+}
+
+fn rel_of(root: &Path, p: &Path) -> String {
+    p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default()
+}
+
+fn sha_hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn mtime_ms(md: &std::fs::Metadata) -> Option<u64> {
+    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64)
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn skipped(name: &str) -> bool {
+    SKIP.contains(&name)
+}
+
+// ------------------------------------------------------------ path safety
+
+/// Plain, validated components of a root-relative path ("" -> empty).
+fn components(rel: &str) -> Result<Vec<String>, RpcError> {
+    if rel.starts_with('/') || rel.starts_with('\\') {
+        return Err(RpcError::invalid("path must be relative to the project"));
+    }
+    let mut out = Vec::new();
+    for c in rel.replace('\\', "/").split('/') {
+        if c.is_empty() || c == "." {
+            continue;
+        }
+        if c == ".." || c.contains(':') || c.contains('\0') {
+            return Err(RpcError::invalid("path is not allowed"));
+        }
+        out.push(c.to_string());
+    }
+    Ok(out)
+}
+
+fn refuse_git(comps: &[String]) -> Result<(), RpcError> {
+    if comps.iter().any(|c| c.eq_ignore_ascii_case(".git")) {
+        return Err(RpcError::invalid("the .git folder cannot be changed here"));
+    }
+    Ok(())
+}
+
+fn outside() -> RpcError {
+    RpcError::invalid("path not found in this project")
+}
+
+/// Existing file or folder, symlinks resolved and checked.
+fn resolve_existing(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
+    let comps = components(rel)?;
+    resolve_under(root, &comps.join("/")).ok_or_else(outside)
+}
+
+/// An existing entry itself (a symlink is not followed): parent resolved, last name joined.
+fn resolve_entry(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
+    let comps = components(rel)?;
+    let Some((last, parents)) = comps.split_last() else { return Err(RpcError::invalid("path required")) };
+    let parent = resolve_under(root, &parents.join("/")).filter(|d| d.is_dir()).ok_or_else(outside)?;
+    let full = parent.join(last);
+    std::fs::symlink_metadata(&full).map_err(|_| outside())?;
+    Ok(full)
+}
+
+/// A path that may not exist yet: nearest existing ancestor (resolved) plus plain new names.
+fn resolve_new(root: &Path, rel: &str, create_dirs: bool) -> Result<PathBuf, RpcError> {
+    let comps = components(rel)?;
+    if comps.is_empty() {
+        return Err(RpcError::invalid("path required"));
+    }
+    refuse_git(&comps)?;
+    let mut keep = comps.len();
+    let mut base = loop {
+        if let Some(b) = resolve_under(root, &comps[..keep].join("/")) {
+            break b;
+        }
+        if keep == 0 {
+            return Err(outside());
+        }
+        keep -= 1;
+    };
+    if keep == comps.len() {
+        return Ok(base);
+    }
+    if !base.is_dir() {
+        return Err(RpcError::invalid("parent is not a folder"));
+    }
+    let rest = &comps[keep..];
+    if rest.len() > 1 && !create_dirs {
+        return Err(RpcError::invalid("parent folder does not exist"));
+    }
+    for (i, name) in rest.iter().enumerate() {
+        base.push(name);
+        // a dangling symlink would lead the write elsewhere
+        if let Ok(md) = std::fs::symlink_metadata(&base) {
+            if md.file_type().is_symlink() || i + 1 < rest.len() {
+                return Err(outside());
+            }
+        }
+    }
+    if create_dirs {
+        if let Some(parent) = base.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}")))?;
+        }
+    }
+    Ok(base)
+}
+
+// ------------------------------------------------------------------- tree
+
+fn tree(root: &Path, rel: &str) -> RpcResult {
+    let dir = resolve_existing(root, rel)?;
+    if !dir.is_dir() {
+        return Err(RpcError::invalid("not a folder"));
+    }
+    let mut entries: Vec<Value> = Vec::new();
+    let mut truncated = false;
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if skipped(&name) {
+                continue;
+            }
+            let Ok(lmd) = std::fs::symlink_metadata(e.path()) else { continue };
+            let is_link = lmd.file_type().is_symlink();
+            let md = if is_link {
+                let Ok(real) = std::fs::canonicalize(e.path()) else { continue };
+                if !real.starts_with(root) {
+                    continue;
+                }
+                match std::fs::metadata(&real) {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                }
+            } else {
+                lmd
+            };
+            let mut v = json!({
+                "name": name,
+                "path": rel_of(root, &e.path()),
+                "kind": if md.is_dir() { "directory" } else { "file" },
+            });
+            if md.is_file() {
+                v["size"] = json!(md.len());
+            }
+            if let Some(t) = mtime_ms(&md) {
+                v["mtimeMs"] = json!(t);
+            }
+            if is_link {
+                v["symlink"] = json!(true);
+            }
+            entries.push(v);
+            if entries.len() >= MAX_TREE {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        let d = |v: &Value| v["kind"] == "directory";
+        d(b).cmp(&d(a)).then_with(|| a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase()))
+    });
+    Ok(json!({ "path": rel_of(root, &dir), "entries": entries, "truncated": truncated }))
+}
+
+fn walk_files(root: &Path, mut each: impl FnMut(&Path) -> bool) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if skipped(&name) {
+                continue;
+            }
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                stack.push(e.path());
+            } else if ft.is_file() && !each(&e.path()) {
+                return;
+            }
+        }
+    }
+}
+
+fn file_list(root: &Path) -> RpcResult {
+    let mut files: Vec<String> = Vec::new();
+    let mut truncated = false;
+    walk_files(root, |p| {
+        if files.len() >= MAX_FILE_LIST {
+            truncated = true;
+            return false;
+        }
+        files.push(rel_of(root, p));
+        true
+    });
+    files.sort();
+    Ok(json!({ "files": files, "truncated": truncated }))
+}
+
+fn stat(root: &Path, paths: &[String]) -> Value {
+    let files: Vec<Value> = paths
+        .iter()
+        .map(|rel| match resolve_existing(root, rel) {
+            Ok(real) if real.is_file() => {
+                let md = std::fs::metadata(&real).ok();
+                let mut v = json!({ "path": rel, "exists": true });
+                if let Some(md) = md {
+                    v["size"] = json!(md.len());
+                    if let Some(t) = mtime_ms(&md) {
+                        v["mtimeMs"] = json!(t);
+                    }
+                    if md.len() <= MAX_TEXT {
+                        if let Ok(b) = std::fs::read(&real) {
+                            v["hash"] = json!(sha_hex(&b));
+                        }
+                    }
+                }
+                v
+            }
+            _ => json!({ "path": rel, "exists": false }),
+        })
+        .collect();
+    json!({ "files": files })
+}
+
+// ------------------------------------------------------------------- read
+
+fn detect_eol(text: &str) -> &'static str {
+    let crlf = text.matches("\r\n").count();
+    let lf = text.matches('\n').count().saturating_sub(crlf);
+    if crlf > lf {
+        "crlf"
+    } else {
+        "lf"
+    }
+}
+
+fn file_read(root: &Path, rel: &str) -> RpcResult {
+    let real = resolve_existing(root, rel)?;
+    let md = std::fs::metadata(&real).map_err(|_| outside())?;
+    if !md.is_file() {
+        return Err(RpcError::invalid("not a file"));
+    }
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let mime = mime_guess::from_path(&real).first_or_octet_stream().to_string();
+    let writable = !md.permissions().readonly();
+    let mut v = json!({
+        "path": rel_of(root, &real), "name": name, "size": md.len(), "mime": mime,
+        "eol": "lf", "bom": false, "readOnly": !writable,
+    });
+    if let Some(t) = mtime_ms(&md) {
+        v["mtimeMs"] = json!(t);
+    }
+    let is_image = mime.starts_with("image/") && mime != "image/svg+xml";
+    if (is_image && md.len() > MAX_IMAGE) || (!is_image && md.len() > MAX_TEXT) {
+        v["kind"] = json!("large");
+        v["readOnly"] = json!(true);
+        return Ok(v);
+    }
+    let bytes = std::fs::read(&real).map_err(|e| RpcError::invalid(format!("could not read the file: {e}")))?;
+    v["hash"] = json!(sha_hex(&bytes));
+    if is_image {
+        v["kind"] = json!("image");
+        v["base64"] = json!(b64(&bytes));
+        v["readOnly"] = json!(true);
+        return Ok(v);
+    }
+    let binary = bytes.iter().take(8192).any(|b| *b == 0);
+    let (body, bom) = match bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        Some(rest) => (rest, true),
+        None => (&bytes[..], false),
+    };
+    match (binary, std::str::from_utf8(body)) {
+        (false, Ok(text)) => {
+            v["kind"] = json!("text");
+            v["eol"] = json!(detect_eol(text));
+            v["bom"] = json!(bom);
+            v["content"] = json!(text.replace("\r\n", "\n"));
+        }
+        _ => {
+            v["kind"] = json!("binary");
+            v["readOnly"] = json!(true);
+        }
+    }
+    Ok(v)
+}
+
+// ------------------------------------------------------------------ write
+
+fn event(ctx: &UiCtx, sc: &Scope, path: &str, op: &str, extra: Value) {
+    let mut payload = json!({ "projectRoot": clean(&sc.root), "path": path, "op": op });
+    if let (Some(o), Some(e)) = (payload.as_object_mut(), extra.as_object()) {
+        for (k, val) in e {
+            o.insert(k.clone(), val.clone());
+        }
+    }
+    ctx.emit_event("polymind.ide.file.changed", payload);
+}
+
+fn atomic_write(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = real.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.pm-tmp-{}", uuid::Uuid::new_v4().simple()));
+    let res = (|| {
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        if let Ok(md) = std::fs::metadata(real) {
+            let _ = std::fs::set_permissions(&tmp, md.permissions());
+        }
+        std::fs::rename(&tmp, real)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+struct Written {
+    path: String,
+    hash: String,
+    size: u64,
+    mtime: Option<u64>,
+    op: &'static str,
+}
+
+fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, create: bool) -> Result<Written, RpcError> {
+    if content.len() > MAX_WRITE {
+        return Err(RpcError::invalid("content is larger than 8 MB"));
+    }
+    let comps = components(rel)?;
+    refuse_git(&comps)?;
+    let (real, op, eol, bom) = match resolve_existing(root, rel) {
+        Ok(real) => {
+            if !real.is_file() {
+                return Err(RpcError::invalid("not a file"));
+            }
+            let expected = expected.ok_or_else(|| RpcError::invalid("expectedHash required"))?;
+            let current = std::fs::read(&real).map_err(|e| RpcError::invalid(format!("could not read the file: {e}")))?;
+            let current_hash = sha_hex(&current);
+            if !current_hash.eq_ignore_ascii_case(expected) {
+                return Err(RpcError::new("CONFLICT", "the file changed on disk since it was opened")
+                    .with_details(json!({ "currentHash": current_hash, "path": rel_of(root, &real) })));
+            }
+            let (body, bom) = match current.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+                Some(r) => (r, true),
+                None => (&current[..], false),
+            };
+            let eol = detect_eol(&String::from_utf8_lossy(body));
+            (real, "write", eol, bom)
+        }
+        Err(_) => {
+            if !create {
+                return Err(RpcError::invalid("file not found (pass create:true to create it)"));
+            }
+            (resolve_new(root, rel, true)?, "create", "lf", false)
+        }
+    };
+    let normalized = content.replace("\r\n", "\n");
+    let mut bytes: Vec<u8> = Vec::with_capacity(normalized.len() + 3);
+    if bom {
+        bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    }
+    if eol == "crlf" {
+        bytes.extend_from_slice(normalized.replace('\n', "\r\n").as_bytes());
+    } else {
+        bytes.extend_from_slice(normalized.as_bytes());
+    }
+    atomic_write(&real, &bytes).map_err(|e| RpcError::invalid(format!("could not write the file: {e}")))?;
+    let md = std::fs::metadata(&real).ok();
+    Ok(Written {
+        path: rel_of(root, &real),
+        hash: sha_hex(&bytes),
+        size: bytes.len() as u64,
+        mtime: md.as_ref().and_then(mtime_ms),
+        op,
+    })
+}
+
+async fn file_write_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let rel = req_str(p, "path")?;
+    let content = p.get("content").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("content required"))?.to_string();
+    let expected = p_str(p, "expectedHash").map(str::to_string);
+    let create = p_bool(p, "create").unwrap_or(false);
+    let root = sc.root.clone();
+    let w = blocking(move || do_write(&root, &rel, &content, expected.as_deref(), create)).await?;
+    event(ctx, sc, &w.path, w.op, json!({ "hash": w.hash }));
+    Ok(json!({ "path": w.path, "hash": w.hash, "size": w.size, "mtimeMs": w.mtime }))
+}
+
+async fn file_create_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let rel = req_str(p, "path")?;
+    let kind = p_str(p, "kind").unwrap_or("file").to_string();
+    let content = p.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    let root = sc.root.clone();
+    let path = blocking(move || {
+        let full = resolve_new(&root, &rel, true)?;
+        if std::fs::symlink_metadata(&full).is_ok() {
+            return Err(RpcError::invalid("already exists"));
+        }
+        match kind.as_str() {
+            "directory" => std::fs::create_dir(&full).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}")))?,
+            "file" => atomic_write(&full, content.as_bytes()).map_err(|e| RpcError::invalid(format!("could not create the file: {e}")))?,
+            _ => return Err(RpcError::invalid("kind must be file or directory")),
+        }
+        Ok(rel_of(&root, &full))
+    })
+    .await?;
+    event(ctx, sc, &path, "create", json!({}));
+    Ok(json!({ "path": path }))
+}
+
+async fn file_rename_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let from = req_str(p, "from")?;
+    let to = req_str(p, "to")?;
+    let root = sc.root.clone();
+    let (f, t) = blocking(move || {
+        refuse_git(&components(&from)?)?;
+        let src = resolve_entry(&root, &from)?;
+        if src == root {
+            return Err(RpcError::invalid("the project folder cannot be renamed"));
+        }
+        let dst = resolve_new(&root, &to, true)?;
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            return Err(RpcError::invalid("target exists"));
+        }
+        if dst.starts_with(&src) {
+            return Err(RpcError::invalid("cannot move a folder into itself"));
+        }
+        std::fs::rename(&src, &dst).map_err(|e| RpcError::invalid(format!("could not rename: {e}")))?;
+        Ok((rel_of(&root, &src), rel_of(&root, &dst)))
+    })
+    .await?;
+    event(ctx, sc, &t, "rename", json!({ "from": f }));
+    Ok(json!({ "from": f, "to": t }))
+}
+
+// ------------------------------------------------------------------ trash
+
+fn trash_dir(ctx: &UiCtx) -> PathBuf {
+    ctx.cfg.data_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("polymind-ide-trash-root")).join("ide-trash")
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let md = std::fs::symlink_metadata(src)?;
+    if md.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_recursive(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else if md.file_type().is_symlink() {
+        // never copy what a link points to
+    } else {
+        std::fs::copy(src, dst)?;
+    }
+    Ok(())
+}
+
+fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_recursive(src, dst)?;
+    if std::fs::symlink_metadata(src)?.is_dir() {
+        std::fs::remove_dir_all(src)
+    } else {
+        std::fs::remove_file(src)
+    }
+}
+
+/// Puts `src` (a copy when `keep`) into a new trash entry; returns the trash id.
+fn trash_put(trash: &Path, root: &Path, src: &Path, keep: bool) -> Result<String, RpcError> {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let dir = trash.join(&id);
+    std::fs::create_dir_all(&dir).map_err(|e| RpcError::invalid(format!("trash is not available: {e}")))?;
+    let is_dir = std::fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+    let item = dir.join("item");
+    let res = if keep { copy_recursive(src, &item) } else { move_path(src, &item) };
+    if let Err(e) = res {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(RpcError::invalid(format!("could not move to the trash: {e}")));
+    }
+    let meta = json!({
+        "root": clean(root), "rel": rel_of(root, src), "deletedAtMs": now() as u64,
+        "kind": if is_dir { "directory" } else { "file" },
+    });
+    let _ = std::fs::write(dir.join("meta.json"), meta.to_string());
+    Ok(id)
+}
+
+async fn file_delete_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let rel = req_str(p, "path")?;
+    let root = sc.root.clone();
+    let trash = trash_dir(ctx);
+    let (id, path) = blocking(move || {
+        refuse_git(&components(&rel)?)?;
+        let src = resolve_entry(&root, &rel)?;
+        if src == root {
+            return Err(RpcError::invalid("the project folder cannot be deleted"));
+        }
+        Ok((trash_put(&trash, &root, &src, false)?, rel_of(&root, &src)))
+    })
+    .await?;
+    event(ctx, sc, &path, "delete", json!({}));
+    Ok(json!({ "trashId": id, "path": path }))
+}
+
+fn trash_item(trash: &Path, id: &str) -> Result<(PathBuf, Value), RpcError> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(RpcError::invalid("invalid trashId"));
+    }
+    let dir = trash.join(id);
+    let meta: Value = std::fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or_else(|| RpcError::invalid("trash item not found"))?;
+    Ok((dir, meta))
+}
+
+fn trash_list(trash: &Path, root: &Path) -> RpcResult {
+    let mut items: Vec<Value> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(trash) {
+        for e in rd.flatten() {
+            let id = e.file_name().to_string_lossy().into_owned();
+            let Ok((_, meta)) = trash_item(trash, &id) else { continue };
+            if meta["root"].as_str() != Some(clean(root).as_str()) {
+                continue;
+            }
+            items.push(json!({ "trashId": id, "path": meta["rel"], "deletedAtMs": meta["deletedAtMs"], "kind": meta["kind"] }));
+        }
+    }
+    items.sort_by_key(|v| std::cmp::Reverse(v["deletedAtMs"].as_u64().unwrap_or(0)));
+    Ok(json!({ "items": items }))
+}
+
+async fn trash_restore_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let id = req_str(p, "trashId")?;
+    let root = sc.root.clone();
+    let trash = trash_dir(ctx);
+    let path = blocking(move || {
+        let (dir, meta) = trash_item(&trash, &id)?;
+        if meta["root"].as_str() != Some(clean(&root).as_str()) {
+            return Err(RpcError::invalid("trash item belongs to another project"));
+        }
+        let rel = meta["rel"].as_str().unwrap_or("").to_string();
+        let target = resolve_new(&root, &rel, true)?;
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(RpcError::invalid("target exists"));
+        }
+        move_path(&dir.join("item"), &target).map_err(|e| RpcError::invalid(format!("could not restore: {e}")))?;
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(rel_of(&root, &target))
+    })
+    .await?;
+    event(ctx, sc, &path, "create", json!({}));
+    Ok(json!({ "path": path }))
+}
+
+// ----------------------------------------------------------------- search
+
+fn glob_regex(glob: &str) -> Option<regex::Regex> {
+    let mut re = String::from("^");
+    let chars: Vec<char> = glob.trim_start_matches("./").chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                i += 1;
+                if chars.get(i + 1) == Some(&'/') {
+                    i += 1;
+                    re.push_str("(?:.*/)?");
+                } else {
+                    re.push_str(".*");
+                }
+            }
+            '*' => re.push_str("[^/]*"),
+            '?' => re.push_str("[^/]"),
+            c => re.push_str(&regex::escape(&c.to_string())),
+        }
+        i += 1;
+    }
+    re.push('$');
+    regex::Regex::new(&re).ok()
+}
+
+fn glob_ok(re: &regex::Regex, has_slash: bool, rel: &str) -> bool {
+    if has_slash {
+        re.is_match(rel)
+    } else {
+        re.is_match(rel.rsplit('/').next().unwrap_or(rel))
+    }
+}
+
+fn find_program(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let mut cands = vec![dir.join(name)];
+        if cfg!(windows) {
+            cands.push(dir.join(format!("{name}.exe")));
+            cands.push(dir.join(format!("{name}.cmd")));
+        }
+        for c in cands {
+            if c.is_file() {
+                return Some(c);
+            }
+        }
+    }
+    None
+}
+
+fn trim_line(s: &str) -> String {
+    let t: String = s.trim_end_matches(['\r', '\n']).chars().take(300).collect();
+    t
+}
+
+async fn search(root: &Path, p: &Value) -> RpcResult {
+    let query = p.get("query").and_then(Value::as_str).unwrap_or("").to_string();
+    if query.is_empty() {
+        return Err(RpcError::invalid("query required"));
+    }
+    let glob = p_str(p, "glob").map(str::trim).filter(|g| !g.is_empty()).map(str::to_string);
+    let regex_mode = p_bool(p, "regex").unwrap_or(false);
+    let case_sensitive = p_bool(p, "caseSensitive").unwrap_or(false);
+    let limit = p_u64(p, "limit").unwrap_or(300).clamp(1, 1000) as usize;
+    if let Some(rg) = find_program("rg") {
+        match search_rg(&rg, root, &query, glob.as_deref(), regex_mode, case_sensitive, limit).await {
+            Ok(v) => return Ok(v),
+            Err(e) if e.code == "INVALID_REQUEST" => return Err(e),
+            Err(_) => {} // fall back to the walker
+        }
+    }
+    let root = root.to_path_buf();
+    blocking(move || search_walk(&root, &query, glob.as_deref(), regex_mode, case_sensitive, limit)).await
+}
+
+async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, case_sensitive: bool, limit: usize) -> RpcResult {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut cmd = tokio::process::Command::new(rg);
+    cmd.current_dir(root).args(["--line-number", "--column", "--no-heading", "--with-filename", "--color", "never", "--max-columns", "300", "--max-columns-preview", "--max-filesize", "1M", "--hidden"]);
+    for s in SKIP {
+        cmd.arg("--glob").arg(format!("!{s}"));
+    }
+    if let Some(g) = glob {
+        cmd.arg("--glob").arg(g);
+    }
+    if !regex_mode {
+        cmd.arg("-F");
+    }
+    cmd.arg(if case_sensitive { "-s" } else { "-i" });
+    cmd.arg("-e").arg(query).arg("--").arg(".");
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let mut child = cmd.spawn().map_err(|e| RpcError::unavailable(e.to_string()))?;
+    let stdout = child.stdout.take().ok_or_else(|| RpcError::unavailable("no output"))?;
+    let mut lines = BufReader::new(stdout).lines();
+    let mut matches: Vec<Value> = Vec::new();
+    let mut files: std::collections::HashSet<String> = Default::default();
+    let mut truncated = false;
+    let deadline = Instant::now() + SEARCH_TIME;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let line = match tokio::time::timeout(left, lines.next_line()).await {
+            Ok(Ok(Some(l))) => l,
+            Ok(_) => break,
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        };
+        let mut it = line.splitn(4, ':');
+        let (Some(path), Some(ln), Some(col), Some(text)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
+        let (Ok(ln), Ok(col)) = (ln.parse::<u64>(), col.parse::<usize>()) else { continue };
+        if matches.len() >= limit {
+            truncated = true;
+            break;
+        }
+        let path = path.trim_start_matches("./").to_string();
+        files.insert(path.clone());
+        // rg columns are bytes; the UI counts characters
+        let char_col = text.get(..col.saturating_sub(1)).map(|s| s.chars().count() + 1).unwrap_or(col);
+        matches.push(json!({ "path": path, "line": ln, "col": char_col, "text": trim_line(text) }));
+    }
+    if truncated {
+        let _ = child.kill().await;
+    } else if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+        if st.code() == Some(2) && matches.is_empty() {
+            return Err(RpcError::invalid("invalid search pattern"));
+        }
+    }
+    Ok(json!({ "matches": matches, "truncated": truncated, "engine": "rg", "files": files.len() }))
+}
+
+fn search_walk(root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, case_sensitive: bool, limit: usize) -> RpcResult {
+    let pattern = if regex_mode { query.to_string() } else { regex::escape(query) };
+    let re = regex::RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .size_limit(2 << 20)
+        .build()
+        .map_err(|_| RpcError::invalid("invalid search pattern"))?;
+    let glob_re = glob.map(|g| (glob_regex(g), g.contains('/')));
+    if let Some((None, _)) = glob_re {
+        return Err(RpcError::invalid("invalid glob"));
+    }
+    let deadline = Instant::now() + SEARCH_TIME;
+    let mut matches: Vec<Value> = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    walk_files(root, |path| {
+        if Instant::now() > deadline {
+            truncated = true;
+            return false;
+        }
+        let rel = rel_of(root, path);
+        if let Some((Some(g), slash)) = &glob_re {
+            if !glob_ok(g, *slash, &rel) {
+                return true;
+            }
+        }
+        let Ok(md) = std::fs::metadata(path) else { return true };
+        if md.len() > 1024 * 1024 {
+            return true;
+        }
+        let Ok(bytes) = std::fs::read(path) else { return true };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            return true;
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else { return true };
+        scanned += 1;
+        for (i, line) in text.lines().enumerate() {
+            if let Some(m) = re.find(line) {
+                if matches.len() >= limit {
+                    truncated = true;
+                    return false;
+                }
+                let col = line[..m.start()].chars().count() + 1;
+                matches.push(json!({ "path": rel, "line": i + 1, "col": col, "text": trim_line(line) }));
+            }
+        }
+        true
+    });
+    Ok(json!({ "matches": matches, "truncated": truncated, "engine": "walk", "files": scanned }))
+}
+
+// -------------------------------------------------------------------- git
+
+struct GitOut {
+    ok: bool,
+    stdout: Vec<u8>,
+}
+
+async fn git(root: &Path, args: &[&str]) -> Option<GitOut> {
+    let mut c = tokio::process::Command::new("git");
+    c.arg("-C").arg(root).args(["-c", "core.quotepath=off", "-c", "core.fsmonitor=false"]).args(args);
+    c.env("GIT_OPTIONAL_LOCKS", "0").env("GIT_TERMINAL_PROMPT", "0").env("LC_ALL", "C");
+    c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    let out = tokio::time::timeout(GIT_TIME, c.output()).await.ok()?.ok()?;
+    Some(GitOut { ok: out.status.success(), stdout: out.stdout })
+}
+
+fn text_of(o: &GitOut) -> String {
+    String::from_utf8_lossy(&o.stdout).into_owned()
+}
+
+/// Prefix of `root` below the work-tree top (`""` at the top), None when `root` is not in a work tree.
+async fn git_prefix(root: &Path) -> Option<String> {
+    let o = git(root, &["rev-parse", "--show-prefix"]).await?;
+    if !o.ok {
+        return None;
+    }
+    let inside = git(root, &["rev-parse", "--is-inside-work-tree"]).await?;
+    (inside.ok && text_of(&inside).trim() == "true").then(|| text_of(&o).trim().to_string())
+}
+
+async fn git_branch(root: &Path) -> Option<String> {
+    if let Some(o) = git(root, &["symbolic-ref", "--short", "-q", "HEAD"]).await {
+        let t = text_of(&o).trim().to_string();
+        if o.ok && !t.is_empty() {
+            return Some(t);
+        }
+    }
+    let o = git(root, &["rev-parse", "--short", "HEAD"]).await?;
+    let t = text_of(&o).trim().to_string();
+    (o.ok && !t.is_empty()).then_some(t)
+}
+
+fn dominant(x: char, y: char) -> char {
+    match (x, y) {
+        ('?', _) => '?',
+        ('U', _) | (_, 'U') | ('A', 'A') | ('D', 'D') => 'U',
+        ('A', _) => 'A',
+        ('R', _) | ('C', _) => 'R',
+        ('D', _) | (_, 'D') => 'D',
+        _ => 'M',
+    }
+}
+
+fn space_if(c: char) -> String {
+    match c {
+        'C' => "R".into(),
+        '!' => " ".into(),
+        c => c.to_string(),
+    }
+}
+
+async fn git_status_files(root: &Path) -> Option<(Option<String>, Vec<Value>)> {
+    let prefix = git_prefix(root).await?;
+    let branch = git_branch(root).await;
+    let o = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"]).await?;
+    let raw = text_of(&o);
+    let mut files = Vec::new();
+    let mut parts = raw.split('\0');
+    while let Some(entry) = parts.next() {
+        let chars: Vec<char> = entry.chars().take(3).collect();
+        if chars.len() < 3 {
+            continue;
+        }
+        let (x, y) = (chars[0], chars[1]);
+        let mut path = entry.chars().skip(3).collect::<String>();
+        if x == 'R' || x == 'C' {
+            parts.next(); // original name
+        }
+        let is_dir = path.ends_with('/');
+        if is_dir {
+            path.pop();
+        }
+        let Some(rel) = path.strip_prefix(prefix.as_str()) else { continue };
+        let mut v = json!({
+            "path": rel, "index": space_if(x), "worktree": space_if(y),
+            "status": dominant(x, y).to_string(),
+        });
+        if is_dir {
+            v["dir"] = json!(true);
+        }
+        files.push(v);
+    }
+    Some((branch, files))
+}
+
+async fn git_status_rpc(root: &Path) -> RpcResult {
+    Ok(match git_status_files(root).await {
+        Some((branch, files)) => json!({ "isGit": true, "branch": branch, "files": files }),
+        None => json!({ "isGit": false, "branch": null, "files": [] }),
+    })
+}
+
+fn count_changes(diff: &str) -> (u32, u32) {
+    let (mut add, mut del) = (0u32, 0u32);
+    for l in diff.lines() {
+        if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        }
+        if l.starts_with('+') {
+            add += 1;
+        } else if l.starts_with('-') {
+            del += 1;
+        }
+    }
+    (add, del)
+}
+
+fn cap(mut s: String, max: usize) -> String {
+    if s.len() > max {
+        let mut cut = max;
+        while !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push_str("\n... [diff truncated]\n");
+    }
+    s
+}
+
+fn new_file_diff(rel: &str, text: &str) -> String {
+    let n = text.lines().count();
+    let mut out = format!("diff --git a/{rel} b/{rel}\nnew file mode 100644\n--- /dev/null\n+++ b/{rel}\n");
+    if n > 0 {
+        out.push_str(&format!("@@ -0,0 +1,{n} @@\n"));
+        for l in text.lines() {
+            out.push('+');
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+async fn git_diff_rpc(root: &Path, p: &Value) -> RpcResult {
+    let rel = req_str(p, "path")?;
+    let comps = components(&rel)?;
+    let rel = comps.join("/");
+    if rel.is_empty() {
+        return Err(RpcError::invalid("path required"));
+    }
+    if git_prefix(root).await.is_none() {
+        return Ok(json!({ "isGit": false, "path": rel, "diff": "", "base": null, "additions": 0, "deletions": 0 }));
+    }
+    let tracked = git(root, &["ls-files", "--error-unmatch", "--", &rel]).await.map(|o| o.ok).unwrap_or(false);
+    let head_spec = format!("HEAD:./{rel}");
+    let base = match git(root, &["show", &head_spec]).await {
+        Some(o) if o.ok => String::from_utf8(o.stdout).ok(),
+        _ => None,
+    };
+    let mut diff = String::new();
+    if tracked || base.is_some() {
+        if let Some(o) = git(root, &["diff", "HEAD", "--no-color", "--no-ext-diff", "--", &rel]).await {
+            if o.ok {
+                diff = text_of(&o);
+            }
+        }
+        if diff.is_empty() && base.is_none() {
+            // staged new file in a repository without commits
+            if let Some(o) = git(root, &["diff", "--cached", "--no-color", "--no-ext-diff", "--", &rel]).await {
+                diff = text_of(&o);
+            }
+        }
+    } else if let Ok(real) = resolve_existing(root, &rel) {
+        if std::fs::metadata(&real).map(|m| m.is_file() && m.len() <= MAX_TEXT).unwrap_or(false) {
+            if let Ok(text) = std::fs::read_to_string(&real) {
+                diff = new_file_diff(&rel, &text);
+            }
+        }
+    }
+    let (additions, deletions) = count_changes(&diff);
+    Ok(json!({ "isGit": true, "path": rel, "diff": cap(diff, MAX_DIFF), "base": base, "additions": additions, "deletions": deletions }))
+}
+
+async fn git_log_rpc(root: &Path, p: &Value) -> RpcResult {
+    let limit = p_u64(p, "limit").unwrap_or(30).clamp(1, 100).to_string();
+    if git_prefix(root).await.is_none() {
+        return Ok(json!({ "commits": [] }));
+    }
+    let mut args: Vec<String> = vec!["log".into(), "-n".into(), limit, "--pretty=format:%H%x1f%h%x1f%an%x1f%ct%x1f%s%x1e".into()];
+    if let Some(path) = p_str(p, "path").filter(|s| !s.is_empty()) {
+        args.push("--".into());
+        args.push(components(path)?.join("/"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = git(root, &refs).await;
+    let text = out.filter(|o| o.ok).map(|o| text_of(&o)).unwrap_or_default();
+    let commits: Vec<Value> = text
+        .split('\u{1e}')
+        .filter_map(|rec| {
+            let rec = rec.trim_matches(['\n', '\r']);
+            let f: Vec<&str> = rec.split('\u{1f}').collect();
+            (f.len() == 5).then(|| json!({ "hash": f[0], "short": f[1], "author": f[2], "dateMs": f[3].parse::<u64>().unwrap_or(0) * 1000, "subject": f[4] }))
+        })
+        .collect();
+    Ok(json!({ "commits": commits }))
+}
+
+async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    if p_bool(p, "confirm") != Some(true) {
+        return Err(RpcError::invalid("confirm required"));
+    }
+    let rel = req_str(p, "path")?;
+    let comps = components(&rel)?;
+    refuse_git(&comps)?;
+    let rel = comps.join("/");
+    if rel.is_empty() {
+        return Err(RpcError::invalid("path required"));
+    }
+    if git_prefix(&sc.root).await.is_none() {
+        return Err(RpcError::invalid("this folder is not a git repository"));
+    }
+    let tracked = git(&sc.root, &["ls-files", "--error-unmatch", "--", &rel]).await.map(|o| o.ok).unwrap_or(false);
+    if !tracked {
+        return Err(RpcError::invalid("file is not tracked by git"));
+    }
+    // 1. keep what is on disk (undoable), 2. checkpoint, 3. restore from HEAD
+    let root = sc.root.clone();
+    let trash = trash_dir(ctx);
+    let rel2 = rel.clone();
+    let trash_id = blocking(move || match resolve_entry(&root, &rel2) {
+        Ok(src) => trash_put(&trash, &root, &src, true).map(Some),
+        Err(_) => Ok(None), // already deleted on disk
+    })
+    .await?;
+    let checkpoint_id = take_checkpoint(ctx, sc, Some("before discard".into())).await.ok().flatten().map(|c| c.id);
+    let out = git(&sc.root, &["checkout", "HEAD", "--", &rel]).await;
+    if !out.map(|o| o.ok).unwrap_or(false) {
+        return Err(RpcError::invalid("git could not restore this file from HEAD"));
+    }
+    event(ctx, sc, &rel, "discard", json!({}));
+    Ok(json!({ "path": rel, "checkpointId": checkpoint_id, "trashId": trash_id }))
+}
+
+// ------------------------------------------------------------ checkpoints
+
+async fn take_checkpoint(ctx: &Arc<UiCtx>, sc: &Scope, label: Option<String>) -> Result<Option<Checkpoint>, RpcError> {
+    let (Some(meta), Some(cpr)) = (&sc.session, &ctx.deps.extras.checkpointer) else { return Ok(None) };
+    let Some(cwd) = &meta.cwd else { return Ok(None) };
+    let msgs = ctx.deps.store.list_messages(&meta.id).await?;
+    let message_id = msgs.last().map(|m| m.id.clone()).unwrap_or_default();
+    let cp = cpr.snapshot(cwd, &meta.id, &message_id, Some(label.unwrap_or_else(|| "ide".into()))).await?;
+    if let Some(c) = &cp {
+        ctx.deps.store.add_checkpoint(c).await?;
+    }
+    Ok(cp)
+}
+
+fn cp_json(c: &Checkpoint, number: usize) -> Value {
+    json!({ "id": c.id, "number": number, "label": c.label, "createdAt": c.created_at, "filesChanged": c.files_changed, "messageId": c.message_id })
+}
+
+async fn checkpoint_take_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let available = sc.session.as_ref().map(|m| m.cwd.is_some()).unwrap_or(false) && ctx.deps.extras.checkpointer.is_some();
+    if !available {
+        return Ok(json!({ "available": false, "checkpoint": null }));
+    }
+    let cp = take_checkpoint(ctx, sc, p_str(p, "label").map(str::to_string)).await?;
+    let v = match &cp {
+        Some(c) => {
+            let n = ctx.deps.store.list_checkpoints(&c.session_id).await.map(|l| l.len()).unwrap_or(1);
+            cp_json(c, n)
+        }
+        None => Value::Null,
+    };
+    Ok(json!({ "available": true, "checkpoint": v }))
+}
+
+async fn changes_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let meta = sc.session.as_ref().ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    let git_v = match git_status_files(&sc.root).await {
+        Some((_, files)) => json!({ "isGit": true, "files": files }),
+        None => json!({ "isGit": false, "files": [] }),
+    };
+    let reviewed = reviewed_map(ctx, &meta.id).await;
+    let mut cps = ctx.deps.store.list_checkpoints(&meta.id).await?;
+    cps.sort_by_key(|c| c.created_at);
+    let list: Vec<Value> = cps.iter().enumerate().map(|(i, c)| cp_json(c, i + 1)).collect();
+    let reason = if meta.cwd.is_none() {
+        Some("no_project")
+    } else if ctx.deps.extras.checkpointer.is_none() {
+        Some("no_checkpointer")
+    } else if !ctx.deps.engine.config().checkpoints_enabled {
+        Some("disabled")
+    } else {
+        None
+    };
+    let mut out = json!({
+        "available": reason.is_none() || reason == Some("disabled"), "reason": reason, "checkpoints": list,
+        "sinceId": null, "files": [], "git": git_v, "reviewed": reviewed,
+    });
+    let since = match p_str(p, "sinceCheckpointId") {
+        Some(id) => Some(cps.iter().find(|c| c.id == id).ok_or_else(|| RpcError::invalid("checkpoint not found"))?),
+        None => cps.first(),
+    };
+    if let (Some(cp), Some(cpr), Some(cwd)) = (since, &ctx.deps.extras.checkpointer, &meta.cwd) {
+        let diff = cpr.diff(cwd, cp).await?;
+        let files: Vec<Value> = diff
+            .files
+            .iter()
+            .filter(|f| !(f.path == ".git" || f.path.starts_with(".git/")))
+            .map(|f| {
+                let (a, d) = count_changes(&f.diff);
+                let status = match f.status {
+                    FileChangeStatus::Added => "added",
+                    FileChangeStatus::Modified => "modified",
+                    FileChangeStatus::Deleted => "deleted",
+                };
+                json!({ "path": f.path, "status": status, "diff": f.diff, "additions": a, "deletions": d })
+            })
+            .collect();
+        out["sinceId"] = json!(cp.id);
+        out["files"] = json!(files);
+    }
+    Ok(out)
+}
+
+fn reviewed_key(session_id: &str) -> String {
+    format!("ide/reviewed/{session_id}")
+}
+
+async fn reviewed_map(ctx: &Arc<UiCtx>, session_id: &str) -> Value {
+    match ctx.deps.store.kv_get(&reviewed_key(session_id)).await {
+        Ok(Some(v)) if v.is_object() => v,
+        _ => json!({}),
+    }
+}
+
+async fn reviewed_get(ctx: &Arc<UiCtx>, sc: &Scope) -> RpcResult {
+    let meta = sc.session.as_ref().ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    Ok(json!({ "reviewed": reviewed_map(ctx, &meta.id).await }))
+}
+
+async fn reviewed_set(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let meta = sc.session.as_ref().ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    let path = components(&req_str(p, "path")?)?.join("/");
+    if path.is_empty() {
+        return Err(RpcError::invalid("path required"));
+    }
+    let mut map = reviewed_map(ctx, &meta.id).await;
+    match p_str(p, "hash") {
+        Some(h) => map[&path] = json!(h),
+        None => {
+            if let Some(o) = map.as_object_mut() {
+                o.remove(&path);
+            }
+        }
+    }
+    ctx.deps.store.kv_set(&reviewed_key(&meta.id), &map).await?;
+    Ok(json!({ "reviewed": map }))
+}
+
+// ----------------------------------------------------------------- root
+
+async fn root_info(ctx: &Arc<UiCtx>, sc: &Scope) -> RpcResult {
+    let status = git_prefix(&sc.root).await;
+    let branch = if status.is_some() { git_branch(&sc.root).await } else { None };
+    let name = sc.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| clean(&sc.root));
+    let has_cp = sc.session.as_ref().map(|m| m.cwd.is_some()).unwrap_or(false) && ctx.deps.extras.checkpointer.is_some();
+    Ok(json!({
+        "root": clean(&sc.root), "name": name, "isGit": status.is_some(), "branch": branch,
+        "sessionKey": sc.session_key, "projectId": sc.project_id, "hasCheckpoints": has_cp,
+    }))
+}
+
+// ---------------------------------------------------------------- open in
+
+struct OpenApp {
+    id: &'static str,
+    name: &'static str,
+    cli: &'static str,
+    mac_app: &'static str,
+}
+
+const OPEN_APPS: &[OpenApp] = &[
+    OpenApp { id: "vscode", name: "Visual Studio Code", cli: "code", mac_app: "Visual Studio Code" },
+    OpenApp { id: "cursor", name: "Cursor", cli: "cursor", mac_app: "Cursor" },
+    OpenApp { id: "zed", name: "Zed", cli: "zed", mac_app: "Zed" },
+    OpenApp { id: "windsurf", name: "Windsurf", cli: "windsurf", mac_app: "Windsurf" },
+    OpenApp { id: "xcode", name: "Xcode", cli: "", mac_app: "Xcode" },
+];
+
+fn mac_app_installed(name: &str) -> bool {
+    cfg!(target_os = "macos")
+        && std::process::Command::new("open").args(["-Ra", name]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+}
+
+fn app_available(a: &OpenApp) -> bool {
+    if a.id == "xcode" {
+        return cfg!(target_os = "macos") && mac_app_installed(a.mac_app);
+    }
+    (!a.cli.is_empty() && find_program(a.cli).is_some()) || mac_app_installed(a.mac_app)
+}
+
+fn open_in_list() -> RpcResult {
+    let mut apps: Vec<Value> = OPEN_APPS
+        .iter()
+        .filter(|a| a.id != "xcode" || cfg!(target_os = "macos"))
+        .map(|a| json!({ "id": a.id, "name": a.name, "available": app_available(a) }))
+        .collect();
+    let fm = if cfg!(target_os = "macos") {
+        "Finder"
+    } else if cfg!(windows) {
+        "Explorer"
+    } else {
+        "File manager"
+    };
+    apps.push(json!({ "id": "file-manager", "name": fm, "available": true }));
+    Ok(json!({ "apps": apps }))
+}
+
+fn open_command(app: &str, abs: &Path, is_dir: bool, line: Option<u64>) -> Result<(String, Vec<String>), RpcError> {
+    let abs_s = clean(abs);
+    let with_line = |sep_goto: bool| -> Vec<String> {
+        match (line, is_dir) {
+            (Some(l), false) if sep_goto => vec!["--goto".into(), format!("{abs_s}:{l}")],
+            (Some(l), false) => vec![format!("{abs_s}:{l}")],
+            _ => vec![abs_s.clone()],
+        }
+    };
+    if app == "file-manager" {
+        return Ok(if cfg!(target_os = "macos") {
+            ("open".into(), if is_dir { vec![abs_s] } else { vec!["-R".into(), abs_s] })
+        } else if cfg!(windows) {
+            ("explorer".into(), if is_dir { vec![abs_s] } else { vec![format!("/select,{abs_s}")] })
+        } else {
+            let dir = if is_dir { abs.to_path_buf() } else { abs.parent().unwrap_or(abs).to_path_buf() };
+            ("xdg-open".into(), vec![clean(&dir)])
+        });
+    }
+    let a = OPEN_APPS.iter().find(|a| a.id == app).ok_or_else(|| RpcError::invalid("unknown app"))?;
+    if !a.cli.is_empty() {
+        if let Some(bin) = find_program(a.cli) {
+            let goto = matches!(app, "vscode" | "cursor" | "windsurf");
+            return Ok((bin.display().to_string(), with_line(goto)));
+        }
+    }
+    if cfg!(target_os = "macos") && mac_app_installed(a.mac_app) {
+        return Ok(("open".into(), vec!["-a".into(), a.mac_app.into(), abs_s]));
+    }
+    Err(RpcError::invalid(format!("{} is not installed", a.name)))
+}
+
+async fn open_in_rpc(sc: &Scope, p: &Value) -> RpcResult {
+    let app = req_str(p, "app")?;
+    let rel = p_str(p, "path").unwrap_or("").to_string();
+    let line = p_u64(p, "line").filter(|l| *l > 0 && *l < 10_000_000);
+    let root = sc.root.clone();
+    blocking(move || {
+        let abs = resolve_existing(&root, &rel)?;
+        let (program, args) = open_command(&app, &abs, abs.is_dir(), line)?;
+        if std::env::var_os("POLYMIND_IDE_OPEN_DRY_RUN").is_some() {
+            return Ok(json!({ "ok": true, "dryRun": true, "program": program, "args": args }));
+        }
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().map_err(|e| RpcError::invalid(format!("could not start {app}: {e}")))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(json!({ "ok": true }))
+    })
+    .await
+}
+
+// --------------------------------------------------------------- terminal
+
+const MAX_TERMINALS: usize = 4;
+const RING_MAX: usize = 256 * 1024;
+
+#[derive(Default)]
+struct Ring {
+    buf: VecDeque<u8>,
+    seq: u64,
+}
+
+struct Term {
+    master: Mutex<Box<dyn MasterPty + Send>>,
+    writer: Mutex<Box<dyn Write + Send>>,
+    killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
+    pid: Option<u32>,
+    cwd: String,
+    alive: Arc<AtomicBool>,
+    ring: Arc<Mutex<Ring>>,
+    last_active: Mutex<Instant>,
+    exited_at: Arc<Mutex<Option<Instant>>>,
+    ctx: Weak<UiCtx>,
+    orphan_since: Mutex<Option<Instant>>,
+}
+
+type Registry = Mutex<HashMap<String, Arc<Term>>>;
+
+fn registry() -> &'static Registry {
+    static R: OnceLock<Registry> = OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn term_get(p: &Value) -> Result<Arc<Term>, RpcError> {
+    let id = p_str(p, "terminalId").ok_or_else(|| RpcError::invalid("terminalId required"))?;
+    lock(registry()).get(id).cloned().ok_or_else(|| RpcError::invalid("terminal not found"))
+}
+
+/// Environment for a terminal: the parent's, without anything that looks like a secret.
+pub(crate) fn scrub_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, String)> {
+    const BAD: &[&str] = &["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL"];
+    vars.filter(|(k, _)| {
+        let u = k.to_uppercase();
+        u == "SSH_AUTH_SOCK" || !(BAD.iter().any(|b| u.contains(b)) || u.starts_with("POLYMIND_") || u.starts_with("ANTHROPIC_") || u.starts_with("OPENAI_"))
+    })
+    .filter(|(k, _)| k != "TERM" && k != "COLORTERM")
+    .collect()
+}
+
+fn pick_shell() -> (String, Vec<String>) {
+    if let Some(s) = std::env::var_os("POLYMIND_IDE_SHELL").map(PathBuf::from).filter(|s| s.exists()) {
+        return (s.display().to_string(), vec![]);
+    }
+    if cfg!(windows) {
+        let sh = std::env::var("COMSPEC").unwrap_or_else(|_| "powershell.exe".into());
+        return (sh, vec![]);
+    }
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| Path::new(s).exists())
+        .or_else(|| ["/bin/zsh", "/bin/bash", "/bin/sh"].iter().find(|s| Path::new(s).exists()).map(|s| s.to_string()))
+        .unwrap_or_else(|| "/bin/sh".into());
+    let name = Path::new(&shell).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let args = if matches!(name.as_str(), "zsh" | "bash" | "fish") { vec!["-l".to_string()] } else { vec![] };
+    (shell, args)
+}
+
+fn live_count() -> usize {
+    lock(registry()).values().filter(|t| t.alive.load(Ordering::SeqCst)).count()
+}
+
+fn kill_term(t: &Term) {
+    let _ = lock(&t.killer).kill();
+}
+
+fn ensure_reaper() {
+    static H: Mutex<Option<tokio::task::JoinHandle<()>>> = Mutex::new(None);
+    let mut h = lock(&H);
+    if h.as_ref().map(|j| !j.is_finished()).unwrap_or(false) {
+        return;
+    }
+    *h = Some(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let terms: Vec<(String, Arc<Term>)> = lock(registry()).iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            if terms.is_empty() {
+                continue;
+            }
+            let mut drop_ids: Vec<String> = Vec::new();
+            for (id, t) in &terms {
+                let orphan = t.ctx.upgrade().map(|c| c.conns.load(Ordering::SeqCst) == 0).unwrap_or(true);
+                let mut since = lock(&t.orphan_since);
+                if orphan {
+                    since.get_or_insert_with(Instant::now);
+                } else {
+                    *since = None;
+                }
+                let orphaned = since.map(|s| s.elapsed() > Duration::from_secs(30)).unwrap_or(false);
+                drop(since);
+                if t.alive.load(Ordering::SeqCst) {
+                    if orphaned || lock(&t.last_active).elapsed() > Duration::from_secs(12 * 3600) {
+                        kill_term(t);
+                    }
+                } else if lock(&t.exited_at).map(|e| e.elapsed() > Duration::from_secs(60)).unwrap_or(true) || orphaned {
+                    drop_ids.push(id.clone());
+                }
+            }
+            if !drop_ids.is_empty() {
+                let mut r = lock(registry());
+                for id in drop_ids {
+                    r.remove(&id);
+                }
+            }
+        }
+    }));
+}
+
+async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    let cols = p_u64(p, "cols").unwrap_or(100).clamp(10, 500) as u16;
+    let rows = p_u64(p, "rows").unwrap_or(30).clamp(2, 300) as u16;
+    let rel = p_str(p, "cwd").unwrap_or("").to_string();
+    let root = sc.root.clone();
+    let ctx2 = ctx.clone();
+    let res = blocking(move || {
+        if live_count() >= MAX_TERMINALS {
+            return Err(RpcError::new("TERMINAL_LIMIT", "at most 4 terminals"));
+        }
+        let cwd = resolve_existing(&root, &rel)?;
+        if !cwd.is_dir() {
+            return Err(RpcError::invalid("cwd is not a folder"));
+        }
+        let (shell, args) = pick_shell();
+        let pair = native_pty_system()
+            .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
+            .map_err(|e| RpcError::unavailable(format!("could not open a terminal: {e}")))?;
+        let mut cmd = CommandBuilder::new(&shell);
+        for a in &args {
+            cmd.arg(a);
+        }
+        cmd.cwd(&cwd);
+        cmd.env_clear();
+        for (k, v) in scrub_env(std::env::vars()) {
+            cmd.env(k, v);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let mut child = pair.slave.spawn_command(cmd).map_err(|e| RpcError::unavailable(format!("could not start the shell: {e}")))?;
+        drop(pair.slave);
+        let mut reader = pair.master.try_clone_reader().map_err(|e| RpcError::unavailable(e.to_string()))?;
+        let writer = pair.master.take_writer().map_err(|e| RpcError::unavailable(e.to_string()))?;
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let alive = Arc::new(AtomicBool::new(true));
+        let ring = Arc::new(Mutex::new(Ring::default()));
+        let exited_at = Arc::new(Mutex::new(None));
+        let pid = child.process_id();
+        let term = Arc::new(Term {
+            master: Mutex::new(pair.master),
+            writer: Mutex::new(writer),
+            killer: Mutex::new(child.clone_killer()),
+            pid,
+            cwd: rel_of(&root, &cwd),
+            alive: alive.clone(),
+            ring: ring.clone(),
+            last_active: Mutex::new(Instant::now()),
+            exited_at: exited_at.clone(),
+            ctx: Arc::downgrade(&ctx2),
+            orphan_since: Mutex::new(None),
+        });
+        lock(registry()).insert(id.clone(), term);
+        let tid = id.clone();
+        let ctx3 = ctx2.clone();
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; 16 * 1024];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let seq = {
+                            let mut r = lock(&ring);
+                            r.seq += 1;
+                            r.buf.extend(&buf[..n]);
+                            while r.buf.len() > RING_MAX {
+                                r.buf.pop_front();
+                            }
+                            r.seq
+                        };
+                        ctx3.emit_event("polymind.ide.terminal.data", json!({ "terminalId": tid, "seq": seq, "data": b64(&buf[..n]) }));
+                    }
+                }
+            }
+            let code = child.wait().ok().map(|s| s.exit_code());
+            alive.store(false, Ordering::SeqCst);
+            *lock(&exited_at) = Some(Instant::now());
+            ctx3.emit_event("polymind.ide.terminal.exit", json!({ "terminalId": tid, "code": code }));
+        });
+        Ok(json!({ "terminalId": id, "shell": shell, "cwd": rel_of(&root, &cwd), "pid": pid }))
+    })
+    .await?;
+    ensure_reaper();
+    Ok(res)
+}
+
+async fn term_write(p: &Value) -> RpcResult {
+    let t = term_get(p)?;
+    let bytes: Vec<u8> = if let Some(b) = p_str(p, "dataBase64") {
+        base64::engine::general_purpose::STANDARD.decode(b).map_err(|_| RpcError::invalid("dataBase64 is not valid base64"))?
+    } else {
+        // not p_str: it trims, and a lone "\r" is a valid input
+        p.get("data").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("data required"))?.as_bytes().to_vec()
+    };
+    if bytes.len() > 1024 * 1024 {
+        return Err(RpcError::invalid("input too large"));
+    }
+    if !t.alive.load(Ordering::SeqCst) {
+        return Err(RpcError::invalid("terminal has exited"));
+    }
+    blocking(move || {
+        *lock(&t.last_active) = Instant::now();
+        let mut w = lock(&t.writer);
+        w.write_all(&bytes).and_then(|_| w.flush()).map_err(|e| RpcError::invalid(format!("could not write to the terminal: {e}")))?;
+        Ok(json!({ "ok": true }))
+    })
+    .await
+}
+
+fn term_resize(p: &Value) -> RpcResult {
+    let t = term_get(p)?;
+    let cols = p_u64(p, "cols").unwrap_or(100).clamp(2, 1000) as u16;
+    let rows = p_u64(p, "rows").unwrap_or(30).clamp(2, 1000) as u16;
+    lock(&t.master).resize(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).map_err(|e| RpcError::invalid(format!("could not resize: {e}")))?;
+    Ok(json!({ "ok": true }))
+}
+
+fn term_close(p: &Value) -> RpcResult {
+    let id = p_str(p, "terminalId").ok_or_else(|| RpcError::invalid("terminalId required"))?;
+    let t = lock(registry()).remove(id).ok_or_else(|| RpcError::invalid("terminal not found"))?;
+    kill_term(&t);
+    Ok(json!({ "ok": true }))
+}
+
+fn term_list() -> Value {
+    let r = lock(registry());
+    let mut v: Vec<Value> = r.iter().map(|(id, t)| json!({ "terminalId": id, "cwd": t.cwd, "pid": t.pid, "alive": t.alive.load(Ordering::SeqCst) })).collect();
+    v.sort_by_key(|x| x["terminalId"].as_str().unwrap_or("").to_string());
+    json!({ "terminals": v })
+}
+
+fn term_replay(p: &Value) -> RpcResult {
+    let t = term_get(p)?;
+    let r = lock(&t.ring);
+    let bytes: Vec<u8> = r.buf.iter().copied().collect();
+    Ok(json!({ "data": b64(&bytes), "seq": r.seq, "alive": t.alive.load(Ordering::SeqCst) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_is_scrubbed() {
+        let vars = vec![
+            ("PATH", "/bin"),
+            ("HOME", "/h"),
+            ("OPENAI_API_KEY", "x"),
+            ("GITHUB_TOKEN", "x"),
+            ("POLYMIND_SECRET_FILE", "x"),
+            ("ANTHROPIC_BASE_URL", "x"),
+            ("MY_PASSWORD", "x"),
+            ("SSH_AUTH_SOCK", "/s"),
+            ("XDG_DATA_HOME", "/d"),
+        ];
+        let out: Vec<String> = scrub_env(vars.into_iter().map(|(a, b)| (a.to_string(), b.to_string()))).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(out, ["PATH", "HOME", "SSH_AUTH_SOCK", "XDG_DATA_HOME"]);
+    }
+
+    #[test]
+    fn globs_match() {
+        let g = |p: &str, s: &str| glob_regex(p).unwrap().is_match(s);
+        assert!(g("*.rs", "a.rs") && !g("*.rs", "a/b.rs"));
+        assert!(g("src/**/*.ts", "src/a/b/c.ts") && g("src/**/*.ts", "src/c.ts"));
+        assert!(g("**/*.md", "README.md") && g("a?c", "abc"));
+    }
+
+    #[test]
+    fn new_paths_are_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        assert!(resolve_new(&root, "../x", true).is_err());
+        assert!(resolve_new(&root, "a/b/c.txt", false).is_err());
+        assert!(resolve_new(&root, ".git/config", true).is_err());
+        let p = resolve_new(&root, "a/b/c.txt", true).unwrap();
+        assert_eq!(p, root.join("a/b/c.txt"));
+        assert!(root.join("a/b").is_dir());
+    }
+}

@@ -1,0 +1,271 @@
+// POLYMIND: Code view > Files. Lazy file tree with git colours, context menu, new file / folder, rename, delete.
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { Icon } from "../../components/solid/icon.tsx";
+import { pi } from "./i18n.ts";
+import { basename, dirname, folderStatuses, gitLetterClass, isValidEntryName } from "./logic.ts";
+import type { IdeStore } from "./store.ts";
+import { IdeDialog } from "./ui.tsx";
+
+type MenuState = { x: number; y: number; path: string; kind: "directory" | "file" | "root" };
+type NameRequest = { mode: "file" | "directory" | "rename"; parent: string; path?: string; initial: string };
+
+export function FileTree(props: { store: IdeStore }) {
+  const s = props.store;
+  const [menu, setMenu] = createSignal<MenuState | null>(null);
+  const [nameReq, setNameReq] = createSignal<NameRequest | null>(null);
+  const gitMap = createMemo(() => new Map(s.git().files.map((f) => [f.path, f.status])));
+  const folderMap = createMemo(() => folderStatuses(s.git().files));
+  let host: HTMLDivElement | undefined;
+
+  createEffect(
+    () => s.revealNonce(),
+    () => {
+      const path = s.selectedPath();
+      if (!path || !host) {
+        return;
+      }
+      queueMicrotask(() => {
+        const el = [...host!.querySelectorAll<HTMLElement>("[data-path]")].find((e) => e.dataset.path === path);
+        el?.scrollIntoView({ block: "nearest" });
+      });
+    },
+  );
+
+  onSettled(() => {
+    const close = () => setMenu(null);
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setMenu(null);
+    window.addEventListener("click", close);
+    window.addEventListener("blur", close);
+    window.addEventListener("keydown", esc);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("blur", close);
+      window.removeEventListener("keydown", esc);
+    };
+  });
+
+  const onKeyNav = (e: KeyboardEvent) => {
+    if (e.key !== "ArrowDown" && e.key !== "ArrowUp") {
+      return;
+    }
+    const rows = [...(host?.querySelectorAll<HTMLElement>(".ide-row") ?? [])];
+    const i = rows.indexOf(document.activeElement as HTMLElement);
+    const next = rows[i + (e.key === "ArrowDown" ? 1 : -1)];
+    if (next) {
+      e.preventDefault();
+      next.focus();
+    }
+  };
+
+  const openMenu = (e: MouseEvent, path: string, kind: MenuState["kind"]) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMenu({ x: Math.min(e.clientX, window.innerWidth - 200), y: Math.min(e.clientY, window.innerHeight - 260), path, kind });
+  };
+
+  const submitName = (value: string) => {
+    const req = nameReq();
+    setNameReq(null);
+    if (!req) {
+      return;
+    }
+    if (req.mode === "rename" && req.path) {
+      if (value !== basename(req.path)) {
+        void s.renameEntry(req.path, value);
+      }
+    } else {
+      void s.createEntry(req.parent, value, req.mode === "directory" ? "directory" : "file");
+    }
+  };
+
+  function Rows(p: { dir: string; depth: number }) {
+    const state = () => s.dirs()[p.dir];
+    return (
+      <>
+        <For each={state()?.entries ?? []} keyed={(e) => e.path}>
+          {(entry) => {
+            const e = () => entry();
+            const isDir = () => e().kind === "directory";
+            const open = () => s.expanded().has(e().path);
+            const letter = () => (isDir() ? folderMap().get(e().path) ?? gitMap().get(e().path) : gitMap().get(e().path));
+            return (
+              <>
+                <button
+                  type="button"
+                  class={["ide-row", s.selectedPath() === e().path && "ide-row--selected"]}
+                  style={{ "padding-inline-start": `${8 + p.depth * 14}px` }}
+                  data-path={e().path}
+                  title={e().path}
+                  onClick={() => (isDir() ? s.toggleDir(e().path) : void s.openFile(e().path))}
+                  onContextMenu={(ev: MouseEvent) => openMenu(ev, e().path, e().kind)}
+                >
+                  <span class="ide-row__chev">
+                    <Show when={isDir()}>
+                      <Icon name={open() ? "chevronDown" : "chevronRight"} />
+                    </Show>
+                  </span>
+                  <span class="ide-row__icon">
+                    <Icon name={isDir() ? "folder" : "fileText"} />
+                  </span>
+                  <span class={["ide-row__name", gitLetterClass(letter())]}>{e().name}</span>
+                  <Show when={e().symlink}>
+                    <span class="ide-row__tag">{pi("tree.link")}</span>
+                  </Show>
+                  <Show when={letter()}>
+                    <span class={["ide-row__git", gitLetterClass(letter())]}>{letter() === "?" ? "U" : letter()}</span>
+                  </Show>
+                </button>
+                <Show when={isDir() && open()}>
+                  <Rows dir={e().path} depth={p.depth + 1} />
+                </Show>
+              </>
+            );
+          }}
+        </For>
+        <Show when={state()?.loading && !(state()?.entries.length)}>
+          <div class="ide-hint" style={{ "padding-inline-start": `${8 + p.depth * 14}px` }}>
+            {pi("common.loading")}
+          </div>
+        </Show>
+        <Show when={state()?.error}>
+          {(err) => <div class="ide-hint ide-hint--error">{err()}</div>}
+        </Show>
+        <Show when={state()?.truncated}>
+          <div class="ide-hint" style={{ "padding-inline-start": `${8 + p.depth * 14}px` }}>
+            {pi("tree.truncated")}
+          </div>
+        </Show>
+        <Show when={p.dir === "" && state() && !state()!.loading && !state()!.error && state()!.entries.length === 0}>
+          <div class="ide-hint">{pi("tree.empty")}</div>
+        </Show>
+      </>
+    );
+  }
+
+  const m = () => menu();
+  const parentOf = (path: string, kind: MenuState["kind"]) => (kind === "directory" ? path : kind === "root" ? "" : dirname(path));
+
+  return (
+    <div
+      class="ide-tree"
+      ref={(el) => (host = el)}
+      role="tree"
+      aria-label={pi("side.files")}
+      onKeyDown={onKeyNav}
+      onContextMenu={(ev: MouseEvent) => openMenu(ev, "", "root")}
+    >
+      <div class="ide-tree__tools">
+        <span class="ide-tree__title" title={s.root()?.root}>
+          {s.root()?.name}
+        </span>
+        <button type="button" class="ide-iconbtn" title={pi("tree.newFile")} onClick={() => setNameReq({ mode: "file", parent: parentOf(s.selectedPath() ?? "", "root"), initial: "" })}>
+          <Icon name="plus" />
+        </button>
+        <button type="button" class="ide-iconbtn" title={pi("tree.newFolder")} onClick={() => setNameReq({ mode: "directory", parent: "", initial: "" })}>
+          <Icon name="folder" />
+        </button>
+        <button type="button" class="ide-iconbtn" title={pi("common.refresh")} onClick={() => void s.refreshAll()}>
+          <Icon name="refresh" />
+        </button>
+      </div>
+      <div class="ide-tree__rows">
+        <Rows dir="" depth={0} />
+      </div>
+      <Show when={m()}>
+        {(mm) => (
+          <div class="ide-menu" style={{ left: `${mm().x}px`, top: `${mm().y}px` }} role="menu" onClick={(e) => e.stopPropagation()}>
+            <Show when={mm().kind === "file"}>
+              <button type="button" role="menuitem" onClick={() => (setMenu(null), void s.openFile(mm().path))}>
+                {pi("tree.open")}
+              </button>
+            </Show>
+            <button type="button" role="menuitem" onClick={() => (setMenu(null), setNameReq({ mode: "file", parent: parentOf(mm().path, mm().kind), initial: "" }))}>
+              {pi("tree.newFile")}
+            </button>
+            <button type="button" role="menuitem" onClick={() => (setMenu(null), setNameReq({ mode: "directory", parent: parentOf(mm().path, mm().kind), initial: "" }))}>
+              {pi("tree.newFolder")}
+            </button>
+            <Show when={mm().kind !== "root"}>
+              <hr />
+              <button type="button" role="menuitem" onClick={() => (setMenu(null), setNameReq({ mode: "rename", parent: dirname(mm().path), path: mm().path, initial: basename(mm().path) }))}>
+                {pi("tree.rename")}
+              </button>
+              <button type="button" role="menuitem" onClick={() => (setMenu(null), void s.copyPath(mm().path, false))}>
+                {pi("tree.copyRelative")}
+              </button>
+              <button type="button" role="menuitem" onClick={() => (setMenu(null), void s.copyPath(mm().path, true))}>
+                {pi("tree.copyPath")}
+              </button>
+              <button type="button" role="menuitem" onClick={() => (setMenu(null), void s.openExternally("file-manager", mm().path))}>
+                {pi("tree.reveal")}
+              </button>
+              <hr />
+              <button type="button" role="menuitem" class="ide-menu__danger" onClick={() => (setMenu(null), void s.deleteEntry(mm().path))}>
+                {pi("tree.delete")}
+              </button>
+            </Show>
+          </div>
+        )}
+      </Show>
+      <Show when={nameReq()}>
+        {(req) => (
+          <NameDialog
+            title={req().mode === "rename" ? pi("tree.rename") : req().mode === "file" ? pi("tree.newFile") : pi("tree.newFolder")}
+            initial={req().initial}
+            where={req().mode === "rename" ? undefined : req().parent || s.root()?.name}
+            onCancel={() => setNameReq(null)}
+            onSubmit={submitName}
+          />
+        )}
+      </Show>
+    </div>
+  );
+}
+
+function NameDialog(props: { title: string; initial: string; where?: string; onSubmit: (v: string) => void; onCancel: () => void }) {
+  const [value, setValue] = createSignal(props.initial);
+  const valid = () => isValidEntryName(value());
+  let input: HTMLInputElement | undefined;
+  onSettled(() => {
+    input?.focus();
+    input?.select();
+  });
+  const submit = () => valid() && props.onSubmit(value().trim());
+  return (
+    <IdeDialog
+      label={props.title}
+      width={420}
+      onClose={props.onCancel}
+      footer={
+        <>
+          <button type="button" class="btn btn--sm" onClick={props.onCancel}>
+            {pi("common.cancel")}
+          </button>
+          <button type="button" class="btn btn--sm primary" disabled={!valid()} onClick={submit}>
+            {pi("common.ok")}
+          </button>
+        </>
+      }
+    >
+      <Show when={props.where}>
+        <p class="ide-dialog__where">{props.where}/</p>
+      </Show>
+      <input
+        ref={(el) => (input = el)}
+        class="ide-input"
+        value={value()}
+        aria-label={pi("tree.nameLabel")}
+        onInput={(e) => setValue(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.preventDefault();
+            submit();
+          }
+        }}
+      />
+      <Show when={value().length > 0 && !valid()}>
+        <p class="ide-hint ide-hint--error">{pi("tree.nameInvalid")}</p>
+      </Show>
+    </IdeDialog>
+  );
+}

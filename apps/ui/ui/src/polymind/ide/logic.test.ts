@@ -1,0 +1,185 @@
+import { describe, expect, it } from "vitest";
+import {
+  ancestors,
+  applyHunk,
+  basename,
+  countDiffLines,
+  crumbs,
+  dirname,
+  extname,
+  folderStatuses,
+  formatAgentQuote,
+  fuzzyFilter,
+  fuzzyScore,
+  isImagePath,
+  isValidEntryName,
+  languageLabel,
+  normalizeLinkedPath,
+  parseUnifiedDiff,
+  reverseApplyDiff,
+  revertHunk,
+  type Hunk,
+} from "./logic.ts";
+
+const DIFF = [
+  "diff --git a/a.ts b/a.ts",
+  "--- a/a.ts",
+  "+++ b/a.ts",
+  "@@ -1,4 +1,4 @@",
+  " one",
+  "-two",
+  "+TWO",
+  " three",
+  " four",
+  "@@ -9,3 +9,4 @@ fn",
+  " nine",
+  " ten",
+  "+eleven",
+  " twelve",
+].join("\n");
+
+const BASE = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "twelve", ""].join("\n");
+const CURRENT = ["one", "TWO", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", ""].join("\n");
+
+describe("paths", () => {
+  it("splits names and folders", () => {
+    expect(basename("a/b/c.ts")).toBe("c.ts");
+    expect(dirname("a/b/c.ts")).toBe("a/b");
+    expect(dirname("c.ts")).toBe("");
+    expect(extname("a/b/c.TS")).toBe("ts");
+    expect(extname(".gitignore")).toBe("");
+    expect(crumbs("a/b/c.ts").map((c) => c.path)).toEqual(["a", "a/b", "a/b/c.ts"]);
+    expect(ancestors("a/b/c.ts")).toEqual(["a", "a/b"]);
+    expect(ancestors("c.ts")).toEqual([]);
+  });
+  it("validates entry names", () => {
+    expect(isValidEntryName("ok.txt")).toBe(true);
+    for (const bad of ["", " ", ".", "..", "a/b", "a\\b", "c:d"]) {
+      expect(isValidEntryName(bad)).toBe(false);
+    }
+  });
+  it("normalises linked paths", () => {
+    expect(normalizeLinkedPath("src/a.ts:42")).toEqual({ path: "src/a.ts", line: 42 });
+    expect(normalizeLinkedPath("./src/a.ts")).toEqual({ path: "src/a.ts", line: null });
+    expect(normalizeLinkedPath("/work/proj/src/a.ts:3:9", "/work/proj")).toEqual({ path: "src/a.ts", line: 3 });
+    expect(normalizeLinkedPath("C:\\work\\proj\\a.ts", "C:/work/proj")).toEqual({ path: "a.ts", line: null });
+  });
+});
+
+describe("languages", () => {
+  it("labels by extension and special names", () => {
+    expect(languageLabel("x/main.rs")).toBe("Rust");
+    expect(languageLabel("a.TSX")).toBe("TypeScript (TSX)");
+    expect(languageLabel("Dockerfile")).toBe("Dockerfile");
+    expect(languageLabel("notes")).toBe("Plain text");
+    expect(languageLabel("q.toml")).toBe("TOML");
+    expect(languageLabel("q.sql")).toBe("SQL");
+  });
+  it("detects images", () => {
+    expect(isImagePath("a/logo.PNG")).toBe(true);
+    expect(isImagePath("a/logo.svg")).toBe(false);
+    expect(isImagePath("a/readme.md")).toBe(false);
+  });
+});
+
+describe("git colours", () => {
+  it("gives a folder the strongest status below it", () => {
+    const m = folderStatuses([
+      { path: "src/a/x.ts", status: "?" },
+      { path: "src/b.ts", status: "M" },
+      { path: "docs/d.md", status: "A" },
+    ]);
+    expect(m.get("src")).toBe("M");
+    expect(m.get("src/a")).toBe("?");
+    expect(m.get("docs")).toBe("A");
+    expect(m.has("")).toBe(false);
+  });
+});
+
+describe("fuzzy find", () => {
+  const files = ["src/app/main.ts", "src/lib/mailer.ts", "README.md", "docs/guide/mapping.md", "Cargo.toml"];
+  it("matches subsequences and ranks file-name hits first", () => {
+    expect(fuzzyScore("zzz", "src/a.ts")).toBeNull();
+    expect(fuzzyFilter("main", files)[0]).toBe("src/app/main.ts");
+    expect(fuzzyFilter("rdm", files)).toContain("README.md");
+    expect(fuzzyFilter("ma", files).length).toBeGreaterThan(2);
+    expect(fuzzyFilter("", files, 3)).toHaveLength(3);
+  });
+  it("prefers a name match over a path match", () => {
+    expect(fuzzyFilter("mail", ["mail/zzz.ts", "src/mailer.ts"])[0]).toBe("src/mailer.ts");
+  });
+});
+
+describe("unified diff", () => {
+  it("parses hunks and counts changes", () => {
+    const hunks = parseUnifiedDiff(DIFF);
+    expect(hunks).toHaveLength(2);
+    expect(hunks[0]).toMatchObject({ oldStart: 1, oldLines: 4, newStart: 1, newLines: 4 });
+    expect(hunks[1]!.lines.filter((l) => l.kind === "+").map((l) => l.text)).toEqual(["eleven"]);
+    expect(countDiffLines(DIFF)).toEqual({ additions: 2, deletions: 1 });
+  });
+  it("reverses a whole diff back to the base", () => {
+    const r = reverseApplyDiff(CURRENT, DIFF);
+    expect(r).toEqual({ ok: true, text: BASE });
+  });
+  it("reverts one hunk and keeps the other", () => {
+    const [first, second] = parseUnifiedDiff(DIFF) as [Hunk, Hunk];
+    const a = revertHunk(CURRENT, second);
+    expect(a.ok && a.text.includes("eleven")).toBe(false);
+    expect(a.ok && a.text.includes("TWO")).toBe(true);
+    const b = revertHunk(CURRENT, first);
+    expect(b.ok && b.text.includes("two")).toBe(true);
+    expect(b.ok && b.text.includes("eleven")).toBe(true);
+  });
+  it("finds the hunk when earlier edits moved the file", () => {
+    const [, second] = parseUnifiedDiff(DIFF) as [Hunk, Hunk];
+    const shifted = `extra 1\nextra 2\nextra 3\n${CURRENT}`;
+    const r = revertHunk(shifted, second);
+    expect(r.ok && r.text.includes("eleven")).toBe(false);
+    expect(r.ok && r.text.startsWith("extra 1")).toBe(true);
+  });
+  it("refuses when the text under the hunk changed", () => {
+    const [first] = parseUnifiedDiff(DIFF) as [Hunk];
+    const edited = CURRENT.replace("TWO", "something else");
+    expect(revertHunk(edited, first)).toEqual({ ok: false, reason: "mismatch" });
+  });
+  it("re-applies a hunk to the base", () => {
+    const [first] = parseUnifiedDiff(DIFF) as [Hunk];
+    const r = applyHunk(BASE, first);
+    expect(r.ok && r.text.includes("TWO")).toBe(true);
+  });
+  it("reverses an added file to an empty file and a deleted file's lines back", () => {
+    const added = "--- /dev/null\n+++ b/n.txt\n@@ -0,0 +1,2 @@\n+a\n+b";
+    expect(reverseApplyDiff("a\nb\n", added)).toEqual({ ok: true, text: "" });
+    const removed = "--- a/o.txt\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-a\n-b";
+    expect(reverseApplyDiff("", removed)).toEqual({ ok: true, text: "a\nb\n" });
+  });
+});
+
+describe("unified diff edge cases", () => {
+  it("ignores the empty string after the last line and keeps blank context lines", () => {
+    const diff = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -2,4 +2,4 @@ x\n \n impl\n-old\n+new\n }\n";
+    const hunks = parseUnifiedDiff(diff);
+    expect(hunks).toHaveLength(1);
+    expect(hunks[0]!.lines).toHaveLength(5);
+    expect(hunks[0]!.lines[0]).toEqual({ kind: " ", text: "" });
+    const current = "top\n\nimpl\nnew\n}\n";
+    expect(reverseApplyDiff(current, diff)).toEqual({ ok: true, text: "top\n\nimpl\nold\n}\n" });
+  });
+  it("accepts a blank context line whose space was trimmed", () => {
+    const diff = "@@ -1,3 +1,3 @@\n a\n\n-b\n+c\n";
+    const h = parseUnifiedDiff(diff)[0]!;
+    expect(h.lines.map((l) => l.kind)).toEqual([" ", " ", "-", "+"]);
+  });
+});
+
+describe("ask the agent", () => {
+  it("quotes a selection with path:line", () => {
+    const q = formatAgentQuote({ path: "src/a.ts", startLine: 3, endLine: 5, text: "x\ny\nz\n", language: "ts" }, "Please rename x.");
+    expect(q).toBe("`src/a.ts:3-5`\n```ts\nx\ny\nz\n```\nPlease rename x.");
+  });
+  it("uses one line number for one line and a longer fence when the text has fences", () => {
+    const q = formatAgentQuote({ path: "a.md", startLine: 7, endLine: 7, text: "```js\nx\n```" });
+    expect(q.startsWith("`a.md:7`\n````\n")).toBe(true);
+  });
+});

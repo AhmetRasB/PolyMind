@@ -1,4 +1,4 @@
-// POLYMIND: Studio > Tools. Installed MCP servers, the 52-entry marketplace, JSON import.
+// POLYMIND: Studio > Tools. Installed MCP servers, the marketplace, JSON import.
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { CopyButton } from "../../components/solid/copy-button.tsx";
@@ -17,6 +17,7 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
 import { categoryLabel, entryDescription, paramHint, paramLabel, type Lang } from "./catalog-text.ts";
+import { newToolNames } from "./mcp-logic.ts";
 import { ps, type StudioKey } from "./i18n.ts";
 import { isDestructiveTool, parseMcpImport, type ParsedImport } from "./mcp-logic.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
@@ -241,7 +242,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
           onChange={(v) => setView(v)}
         />
         <Show when={view() === "market"}>
-          <SearchField label={ps("mcp.searchPlaceholder")} value={query()} onInput={setQuery} />
+          <SearchField label={ps("mcp.searchPlaceholder", { n: catalog().length })} value={query()} onInput={setQuery} />
           <select
             class="settings-select settings-input"
             aria-label={ps("mcp.category.all")}
@@ -338,7 +339,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
             setImporting(false);
             setView("installed");
             showToast({
-              message: failed > 0 ? ps("mcp.importFailed", { n: failed }) : ps("mcp.importDone", { n }),
+              message: failed > 0 ? ps("mcp.importFailed", { n: failed }) : (n === 1 ? ps("mcp.importDoneOne") : ps("mcp.importDone", { n })),
               severity: failed > 0 ? "warning" : "success",
             });
             void reload();
@@ -351,6 +352,23 @@ export function McpPanel(props: { gateway: StudioGateway }) {
 
 function stateLabel(state: McpServer["state"]) {
   return ps(`mcp.state.${state}` as StudioKey);
+}
+
+const SEEN_TOOLS_KEY = "polymind.studio.mcp.seenTools";
+function readSeenTools(): Record<string, string[]> {
+  try {
+    const v = JSON.parse(globalThis.localStorage?.getItem(SEEN_TOOLS_KEY) ?? "{}") as unknown;
+    return v && typeof v === "object" ? (v as Record<string, string[]>) : {};
+  } catch {
+    return {};
+  }
+}
+function writeSeenTools(value: Record<string, string[]>): void {
+  try {
+    globalThis.localStorage?.setItem(SEEN_TOOLS_KEY, JSON.stringify(value));
+  } catch {
+    // storage unavailable: the notice simply shows again next time
+  }
 }
 
 function ServerRow(props: {
@@ -381,6 +399,26 @@ function ServerRow(props: {
       .filter(Boolean)
       .join(" · ");
   const changed = () => new Set(s().changedTools ?? []);
+  // Tools that appeared after the user last looked at this server (the server only reports changed approved tools).
+  const [seenRev, setSeenRev] = createSignal(0);
+  const toolNames = () => s().tools.map((t) => t.name);
+  const freshTools = () => {
+    seenRev();
+    const names = toolNames();
+    if (names.length === 0) {
+      return [];
+    }
+    const all = readSeenTools();
+    if (!all[s().name]) {
+      writeSeenTools({ ...all, [s().name]: names });
+      return [];
+    }
+    return newToolNames(all[s().name], names);
+  };
+  const acknowledgeFresh = () => {
+    writeSeenTools({ ...readSeenTools(), [s().name]: toolNames() });
+    setSeenRev(seenRev() + 1);
+  };
   const detailId = () => `studio-mcp-${s().name.replace(/[^a-z0-9-]/giu, "-")}`;
   return (
     <div
@@ -452,6 +490,14 @@ function ServerRow(props: {
               </span>
               <button type="button" class="btn btn--sm" disabled={props.busy} onClick={props.onApproveChanged}>
                 {ps("mcp.approveChanged")}
+              </button>
+            </div>
+          </Show>
+          <Show when={freshTools().length > 0}>
+            <div class="mcp-server-changed" role="status">
+              <span class="settings-row__desc">{ps("mcp.newTools", { tools: freshTools().join(", ") })}</span>
+              <button type="button" class="btn btn--sm" onClick={acknowledgeFresh}>
+                {ps("mcp.newToolsOk")}
               </button>
             </div>
           </Show>
@@ -796,6 +842,8 @@ function ImportDialog(props: {
   const [selected, setSelected] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal<string | null>(null);
   const [working, setWorking] = createSignal(false);
+  // Second, explicit confirm: the exact commands that will run, before anything is imported.
+  const [reviewing, setReviewing] = createSignal(false);
 
   async function preview() {
     setError(null);
@@ -831,6 +879,7 @@ function ImportDialog(props: {
         json: parsed()?.json ?? text(),
         confirmed: true,
         names: chosen().map((s) => s.name),
+        confirmedCommands: chosenCommands().map((s) => s.commandLine),
       });
       props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0));
     } catch (err) {
@@ -859,7 +908,7 @@ function ImportDialog(props: {
       footer={
         <>
           <Show when={entries()}>
-            <button type="button" class="btn" disabled={working()} onClick={() => setEntries(null)}>
+            <button type="button" class="btn" disabled={working()} onClick={() => (reviewing() ? setReviewing(false) : setEntries(null))}>
               {ps("mcp.back")}
             </button>
           </Show>
@@ -883,9 +932,13 @@ function ImportDialog(props: {
               type="button"
               class="btn primary"
               disabled={working() || chosen().length === 0}
-              onClick={() => void confirm()}
+              onClick={() => (chosenCommands().length > 0 && !reviewing() ? setReviewing(true) : void confirm())}
             >
-              {ps("mcp.importConfirm", { n: chosen().length })}
+              {chosenCommands().length > 0
+                ? reviewing()
+                  ? ps("mcp.importRun", { n: chosen().length })
+                  : ps("mcp.importReview")
+                : ps("mcp.importConfirm", { n: chosen().length })}
             </button>
           </Show>
         </>
@@ -916,6 +969,24 @@ function ImportDialog(props: {
         }
       >
         {(list) => (
+          <Show
+            when={!reviewing()}
+            fallback={
+              <div class="studio-import-warn" role="alert" data-testid="mcp-import-review">
+                <strong>{ps("mcp.importRunTitle")}</strong>
+                <span>{ps("mcp.importRunText")}</span>
+                <ul class="studio-env">
+                  <For each={chosenCommands()}>
+                    {(s) => (
+                      <li>
+                        <strong>{s.name}</strong>: <code>{s.commandLine}</code>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            }
+          >
           <>
             <Show when={chosenCommands().length > 0}>
               <div class="studio-import-warn" role="alert">
@@ -990,6 +1061,7 @@ function ImportDialog(props: {
               </For>
             </div>
           </>
+          </Show>
         )}
       </Show>
     </StudioDialog>

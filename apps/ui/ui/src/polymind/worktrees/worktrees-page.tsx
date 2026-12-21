@@ -42,7 +42,19 @@ type Worktree = {
   projectName: string | null;
   sessions: Session[];
 };
-type ProjectRow = { id: string; name: string; path: string; repoRoot?: string; status: "git" | "not_git" | "unavailable"; message?: string; worktreeCount?: number; sharedWith?: boolean };
+type ProjectRow = { id: string; name: string; path: string; repoRoot?: string; status: "git" | "not_git" | "unavailable"; code?: string; message?: string; worktreeCount?: number; sharedWith?: boolean };
+
+/** The explanation under a folder that cannot be listed: worded here from the server's code, in the UI language. */
+function projectHint(p: ProjectRow): string | undefined {
+  switch (p.code) {
+    case "not_git":
+      return tw("notGitHint");
+    case "git_missing":
+      return tw("gitMissingHint");
+    default:
+      return p.message;
+  }
+}
 type Listing = { worktrees: Worktree[]; projects: ProjectRow[]; gitAvailable: boolean };
 type Branches = { branches: BranchRow[]; defaultBranch?: string; headBranch?: string; repositoryStatus: string };
 
@@ -305,7 +317,7 @@ export function WorktreesPage() {
                                       <span>{w.headSubject}</span>
                                     </Show>
                                     <Show when={w.dirtyCount != null}>
-                                      <span>{w.dirtyCount && w.dirtyCount > 0 ? tw("dirtyN", { n: w.dirtyCount }) : tw("clean")}</span>
+                                      <span>{w.dirtyCount && w.dirtyCount > 0 ? (w.dirtyCount === 1 ? tw("dirtyOne") : tw("dirtyN", { n: w.dirtyCount })) : tw("clean")}</span>
                                     </Show>
                                     <Show when={w.sessions.length > 0}>
                                       <span>{w.sessions.length === 1 ? tw("sessionOne") : tw("sessionsN", { n: w.sessions.length })}</span>
@@ -368,8 +380,8 @@ export function WorktreesPage() {
                                 <span class="pm-hub-item__meta">
                                   <span class="pm-hub-mono">{p.path}</span>
                                 </span>
-                                <Show when={p.message}>
-                                  <span class="pm-hub-item__meta">{p.message}</span>
+                                <Show when={projectHint(p)}>
+                                  <span class="pm-hub-item__meta">{projectHint(p)}</span>
                                 </Show>
                               </span>
                               <span class="pm-hub-item__side">
@@ -496,7 +508,7 @@ export function WorktreesPage() {
               </Show>
               <p>{tw("rmText", { path: d().w.path, branch: d().w.branch })}</p>
               <Show when={(d().w.dirtyCount ?? 0) > 0}>
-                <InlineAlert tone="warning">{tw("rmDirty", { n: d().w.dirtyCount ?? 0 })}</InlineAlert>
+                <InlineAlert tone="warning">{(d().w.dirtyCount ?? 0) === 1 ? tw("rmDirtyOne") : tw("rmDirty", { n: d().w.dirtyCount ?? 0 })}</InlineAlert>
               </Show>
               <Show when={d().w.sessions.length > 0}>
                 <InlineAlert tone="info">{d().w.sessions.length === 1 ? tw("rmSessionOne") : tw("rmSessions", { n: d().w.sessions.length })}</InlineAlert>

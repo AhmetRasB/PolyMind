@@ -233,7 +233,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         started += res.jobs.length;
         setJobs((prev) => [...res.jobs, ...prev.filter((j) => !res.jobs.some((n) => n.id === j.id))]);
       }
-      showToast({ message: ps("media.started", { n: started }), severity: "success" });
+      showToast({ message: (started === 1 ? ps("media.startedOne") : ps("media.started", { n: started })), severity: "success" });
     } catch (e) {
       setFormError(errorMessage(e));
     } finally {
@@ -491,7 +491,7 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
       <span>
         <span class="studio-model__name">
           {cleanName(m().displayName)}
-          <Show when={m().free}>
+          <Show when={m().free && !m().needsKey}>
             <Badge kind="free">{ps("media.freeBadge")}</Badge>
           </Show>
           <Show when={m().keyless && !m().local}>
@@ -501,7 +501,7 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
             <Badge>{ps("media.local")}</Badge>
           </Show>
           <Show when={m().needsKey}>
-            <Badge kind="key">{ps("media.needsKey")}</Badge>
+            <Badge kind="key">{m().free ? ps("media.freeNeedsKey") : ps("media.needsKey")}</Badge>
           </Show>
           <Show when={getLocale() === "tr" && m().turkishReason}>
             <Badge kind="ok">{ps("media.recommendedTr")}</Badge>

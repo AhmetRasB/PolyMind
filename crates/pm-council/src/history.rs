@@ -66,7 +66,7 @@ pub fn render_report(project_name: &str, project_path: &str, turns: &[CouncilTur
         lines.push(String::new());
         for resp in &turn.responses {
             let role = match agent_role(&resp.agent_id, lang) {
-                s if s.is_empty() => resp.role.clone(),
+                s if s.is_empty() => crate::roles::localized_role(&resp.role, lang),
                 s => s,
             };
             lines.push(format!("### 🤖 {} ({})", resp.name, role));

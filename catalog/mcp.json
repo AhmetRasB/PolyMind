@@ -464,7 +464,7 @@
   {
     "id": "playwright",
     "name": "Playwright",
-    "description": "Browser automation through accessibility snapshots (Microsoft). Free local alternative to hosted browsers.",
+    "description": "Browser automation through accessibility snapshots (Microsoft).",
     "category": "browser",
     "replaces": "Browserbase",
     "free": true,

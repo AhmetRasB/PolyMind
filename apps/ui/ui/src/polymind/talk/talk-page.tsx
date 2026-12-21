@@ -3,6 +3,7 @@
 // speed. The wake word is shown as unsupported with the reason (no toggle).
 import { createEffect, createMemo, For, onCleanup, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
+import { MarkdownHtml } from "../../components/solid/markdown-html.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import {
@@ -252,7 +253,11 @@ function ConversationSection() {
             {(turn) => (
               <div class="pm-talk-turn" data-role={turn().role} data-pending={turn().pending ? "true" : "false"}>
                 <span class="pm-talk-who">{turn().role === "user" ? tt("you") : tt("assistant")}</span>
-                <p class="pm-talk-text">{turn().text}</p>
+                {turn().role === "user" ? (
+                  <p class="pm-talk-text">{turn().text}</p>
+                ) : (
+                  <MarkdownHtml class="chat-text pm-talk-text pm-talk-md" markdown={turn().text} />
+                )}
               </div>
             )}
           </For>

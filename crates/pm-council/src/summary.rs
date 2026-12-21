@@ -97,7 +97,7 @@ impl CouncilSummary {
                     SummaryStatus::Failed
                 };
                 let role = match crate::agents::agent_role(&r.agent_id, lang) {
-                    s if s.is_empty() => r.role.clone(),
+                    s if s.is_empty() => crate::roles::localized_role(&r.role, lang),
                     s => s,
                 };
                 SummaryRow {

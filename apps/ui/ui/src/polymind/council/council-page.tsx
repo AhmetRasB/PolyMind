@@ -26,6 +26,7 @@ import {
   memberDisplayName,
   memberIssue,
   parseAgentWriteDetail,
+  roleKeyFromTitle,
   sameFolder,
   stripVendorPrefix,
   synthesisExists,
@@ -62,6 +63,11 @@ function uiLang(): CouncilLang {
 function effectiveLang(): CouncilLang {
   return S.lang() ?? uiLang();
 }
+/** A saved role (key, or a title in either language) in the language of the UI. */
+const rowRole = (role: string) => {
+  const key = roleKeyFromTitle(role);
+  return key ? roleTitle(key) : role;
+};
 /** Friendly member name (picker label for models, no vendor prefix); ids stay untouched everywhere else. */
 const dn = (agentId: string, name: string) => memberDisplayName(S.members(), agentId, name);
 const secs = (n: number) => tc("seconds", { n: n < 10 ? n.toFixed(1) : Math.round(n) });
@@ -112,6 +118,10 @@ function FailureNote(props: { response: AgentResponse }) {
   const raw = () => (props.response.error || (!props.response.success ? props.response.content : "") || "").trim();
   const info = () => classifyError(raw());
   const text = () => {
+    // The server words this in its own run language: a refused write permission is worded here, in the UI language.
+    if (props.response.status === "denied") {
+      return tc("errDenied");
+    }
     const i = info();
     switch (i.kind) {
       case "notFound":
@@ -251,7 +261,7 @@ function SummaryCard(props: { run: RunView }) {
                 {(x) => (
                   <tr>
                     <td>{dn(x().row.agentId, x().row.name)}</td>
-                    <td class="council-table__muted">{x().row.role}</td>
+                    <td class="council-table__muted">{rowRole(x().row.role)}</td>
                     <td>{stageChip(x().status)}</td>
                     <td class="council-table__num">{secs(x().row.seconds)}</td>
                   </tr>
@@ -338,6 +348,8 @@ function phaseChip(state: PhaseState, phase: number, run: RunView) {
       const unavailable = phase === 2 && attempts[attempts.length - 1]?.review?.unavailable;
       return <Chip kind={unavailable ? "warn" : "muted"} label={unavailable ? tc("reviewerUnavailable") : tc("skipped")} />;
     }
+    case "denied":
+      return <Chip kind="warn" label={tc("denied")} />;
     case "failed":
       return <Chip kind="danger" label={phase === 2 ? tc("changesRequested") : tc("failed")} />;
     default:

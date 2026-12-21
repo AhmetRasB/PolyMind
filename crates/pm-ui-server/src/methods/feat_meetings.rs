@@ -93,6 +93,32 @@ pub struct ActionItem {
     pub owner: Option<String>,
     pub due: Option<String>,
     pub done: bool,
+    /// "ai" for items the summary model wrote, "user" for items added by hand. Old data has none (read as "ai").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+impl ActionItem {
+    pub fn is_user(&self) -> bool {
+        self.source.as_deref() == Some("user")
+    }
+}
+
+/// A regenerated summary replaces the AI action items only: items the user added by hand are kept (unless the new
+/// summary has the same text, then the new one wins) and the done state of an item that comes back is carried over.
+pub fn merge_regenerated_items(old: &[ActionItem], mut new: Vec<ActionItem>) -> Vec<ActionItem> {
+    let same = |a: &str, b: &str| a.trim().eq_ignore_ascii_case(b.trim());
+    for a in new.iter_mut() {
+        if let Some(o) = old.iter().find(|o| same(&o.text, &a.text)) {
+            a.done = o.done;
+        }
+    }
+    for o in old.iter().filter(|o| o.is_user()) {
+        if !new.iter().any(|a| same(&a.text, &o.text)) {
+            new.push(o.clone());
+        }
+    }
+    new
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -459,7 +485,7 @@ pub fn summary_from_json(v: &Value) -> Option<Summary> {
                     if text.is_empty() {
                         return None;
                     }
-                    Some(ActionItem { id: new_id(), text, owner, due, done: false })
+                    Some(ActionItem { id: new_id(), text, owner, due, done: false, source: Some("ai".into()) })
                 })
                 .take(50)
                 .collect()
@@ -490,7 +516,7 @@ pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
         if decision_marks.iter().any(|k| low.contains(k)) && decisions.len() < 12 {
             decisions.push(line.clone());
         } else if action_marks.iter().any(|k| low.contains(k)) && actions.len() < 20 {
-            actions.push(ActionItem { id: new_id(), text: line, owner: seg.speaker.clone(), due: None, done: false });
+            actions.push(ActionItem { id: new_id(), text: line, owner: seg.speaker.clone(), due: None, done: false, source: Some("ai".into()) });
         }
     }
     let overview = {
@@ -1002,11 +1028,18 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
             s.risks = str_list(r);
         }
         if let Some(a) = sv.get("actionItems").and_then(Value::as_array) {
+            let old_items = s.action_items.clone();
             s.action_items = a
                 .iter()
                 .filter_map(|x| {
                     let text = opt_str(x, "text")?;
-                    Some(ActionItem { id: opt_str(x, "id").unwrap_or_else(new_id), text, owner: opt_str(x, "owner"), due: opt_str(x, "due"), done: p_bool(x, "done").unwrap_or(false) })
+                    // An item that is new here (no known id) was typed by the user.
+                    let known = opt_str(x, "id").and_then(|id| old_items.iter().find(|o| o.id == id));
+                    let source = match known {
+                        Some(o) => o.source.clone(),
+                        None => opt_str(x, "source").or_else(|| Some("user".into())),
+                    };
+                    Some(ActionItem { id: opt_str(x, "id").unwrap_or_else(new_id), text, owner: opt_str(x, "owner"), due: opt_str(x, "due"), done: p_bool(x, "done").unwrap_or(false), source })
                 })
                 .take(100)
                 .collect();
@@ -1038,13 +1071,9 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     let mut m = load(ctx, need(p, "id")?).await?;
     let language = p_str(p, "language").unwrap_or("en").to_string();
     let mut s = run_summary(ctx, &m, p_str(p, "model"), &language).await?;
-    // Keep the user's progress on action items that survive a regenerate (matched by text).
+    // Only the AI items are replaced: hand-added ones stay and done states carry over (matched by text).
     if let Some(old) = &m.summary {
-        for a in s.action_items.iter_mut() {
-            if let Some(o) = old.action_items.iter().find(|o| o.text.trim().eq_ignore_ascii_case(a.text.trim())) {
-                a.done = o.done;
-            }
-        }
+        s.action_items = merge_regenerated_items(&old.action_items, std::mem::take(&mut s.action_items));
     }
     m.summary = Some(s);
     m.updated_at = now();
@@ -1437,7 +1466,7 @@ mod tests {
         m.summary = Some(Summary {
             overview: "A quick sync.".into(),
             decisions: vec!["Ship".into()],
-            action_items: vec![ActionItem { id: "1".into(), text: "Send deck".into(), owner: Some("Can".into()), due: Some("Friday".into()), done: false }],
+            action_items: vec![ActionItem { id: "1".into(), text: "Send deck".into(), owner: Some("Can".into()), due: Some("Friday".into()), done: false, source: None }],
             risks: vec!["Late".into()],
             source: "model".into(),
             ..Default::default()
@@ -1446,6 +1475,18 @@ mod tests {
         for needle in ["# Weekly sync", "2025-12-21", "Ayse, Can", "Project: acme-api", "A quick sync.", "- Ship", "- [ ] Send deck (owner: Can) (due: Friday)", "- Late", "Bring slides", "[00:10] Ayse: Hello"] {
             assert!(md.contains(needle), "missing {needle:?} in\n{md}");
         }
+    }
+
+    #[test]
+    fn regenerate_keeps_user_items_and_done_states() {
+        let item = |id: &str, text: &str, done: bool, source: Option<&str>| ActionItem { id: id.into(), text: text.into(), done, source: source.map(Into::into), ..Default::default() };
+        let old = vec![item("1", "Send deck", true, Some("ai")), item("2", "Call vendor", false, Some("ai")), item("3", "Manual item", false, Some("user")), item("4", "Old legacy", false, None)];
+        let new = vec![item("n1", "send deck", false, Some("ai")), item("n2", "Book room", false, Some("ai"))];
+        let merged = merge_regenerated_items(&old, new);
+        let texts: Vec<&str> = merged.iter().map(|a| a.text.as_str()).collect();
+        assert_eq!(texts, ["send deck", "Book room", "Manual item"]);
+        assert!(merged[0].done, "done state carries over");
+        assert!(!merged.iter().any(|a| a.text == "Call vendor"), "stale AI items are replaced");
     }
 
     #[test]

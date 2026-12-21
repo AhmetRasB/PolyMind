@@ -177,3 +177,14 @@ export function toolWords(name: string): string[] {
 export function isDestructiveTool(name: string): boolean {
   return toolWords(name).some((w) => DESTRUCTIVE_WORDS.has(w));
 }
+
+// ------------------------------------------------------------ new tools
+
+/** Tools a server offers now that it did not offer when the user last looked (none while there is no baseline yet). */
+export function newToolNames(seen: readonly string[] | undefined, current: readonly string[]): string[] {
+  if (!seen) {
+    return [];
+  }
+  const known = new Set(seen);
+  return current.filter((name) => !known.has(name));
+}

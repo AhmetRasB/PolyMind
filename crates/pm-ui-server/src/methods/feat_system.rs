@@ -721,13 +721,15 @@ async fn worktrees_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
             RepoState::NotGit => out_projects.push(json!({
                 "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "not_git",
-                "message": "Not a git repository: worktrees need git. Run `git init` in this folder to use them.",
+                // A code, not a sentence: the page words it in the language of the UI.
+                "code": "not_git",
             })),
             RepoState::Unavailable(m) => {
                 if m == GitErr::Missing.text() {
                     git_ok = false;
                 }
-                out_projects.push(json!({ "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "unavailable", "message": m }));
+                let code = if m == GitErr::Missing.text() { "git_missing" } else { "git_failed" };
+                out_projects.push(json!({ "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "unavailable", "code": code, "message": m }));
             }
         }
     }

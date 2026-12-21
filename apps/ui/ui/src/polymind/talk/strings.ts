@@ -59,7 +59,7 @@ const S = {
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   // settings
   modelsTitle: ["Models", "Modeller"],
-  modelsDesc: ["Only models that work right now are listed. Free ones come first.", "Yalnızca şu anda çalışan modeller listelenir. Ücretsiz olanlar öncede."],
+  modelsDesc: ["Only models that work right now are listed. Free ones come first.", "Yalnızca şu anda çalışan modeller listelenir. Ücretsiz olanlar önce gelir."],
   sttLabel: ["Speech to text", "Sesten yazıya"],
   sttDesc: ["The model that turns your voice into text.", "Sesinizi metne çeviren model."],
   ttsLabel: ["Text to speech", "Yazıdan sese"],
@@ -139,7 +139,7 @@ const S = {
   copied: ["Command copied.", "Komut kopyalandı."],
   copyFailed: ["Could not copy; select the command and copy it by hand.", "Kopyalanamadı; komutu seçip elle kopyalayın."],
   // wake word
-  wakeTitle: ["Wake word", "Uyandırma sözcüğü"],
+  wakeTitle: ["Hands-free", "Eller serbest"],
   wakeLabel: ["Wake word", "Uyandırma sözcüğü"],
   wakeUnsupported: ["Not supported", "Desteklenmiyor"],
   wakeReason: [

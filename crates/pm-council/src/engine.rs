@@ -15,7 +15,7 @@ use crate::events::{CouncilEvent, CouncilEvents};
 use crate::i18n::{t, Lang};
 use crate::member::{CouncilEnv, Member, Roster};
 use crate::process::{run_process, ProcError, ProcOutput};
-use crate::roles::{role_info, RoleConfig};
+use crate::roles::RoleConfig;
 
 /// Asks the user (UI) before a shell command runs or an agent gets write access. `action` is `"run_tests"`,
 /// `"ui_build"`, `"deploy"` or `"agent_write"` (an agent is about to be started with permission checks relaxed so
@@ -202,7 +202,7 @@ pub fn detect_deploy_command(project_path: &Path) -> Option<String> {
 
 /// Plan text handed to the executor (`main.py`): successful responses as `### name (role):\ncontent`.
 pub fn plan_from_responses(responses: &[AgentResponse]) -> String {
-    responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, r.role, r.content)).collect::<Vec<_>>().join("\n\n")
+    responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, crate::roles::localized_role(&r.role, Lang::En), r.content)).collect::<Vec<_>>().join("\n\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -355,21 +355,21 @@ impl PlanExecutor {
             return AgentResponse {
                 agent_id: m.id(),
                 name: m.name(),
-                role: role_info(role, lang).title.to_string(),
+                role: role.to_string(),
                 success: false,
                 content: String::new(),
                 execution_time_secs: 0.0,
                 error: Some(t(
                     lang,
                     format!("Write access for {} in {} was not confirmed; the agent was not started.", m.name(), project_path.display()),
-                    format!("{} icin {} klasorunde yazma izni onaylanmadi; ajan baslatilmadi.", m.name(), project_path.display()),
+                    format!("{} için {} klasöründe yazma izni onaylanmadı; ajan başlatılmadı.", m.name(), project_path.display()),
                 )),
                 is_limited: false,
                 cancelled: false,
                 denied: true,
             };
         }
-        m.execute(&self.env, prompt, project_path, write_mode, lang, &role_info(role, lang).title, cancel).await
+        m.execute(&self.env, prompt, project_path, write_mode, lang, role, cancel).await
     }
 
     /// Ask the gate (once per agent and folder) before an agent is started in write mode: which agent gets write
@@ -389,7 +389,7 @@ impl PlanExecutor {
             }
             Member::Model(_) => "Polymind model with edit/command tools".to_string(),
         };
-        let detail = format!("{} will get WRITE access to folder {}; it can edit files and run commands there ({how})", m.name(), project_path.display());
+        let detail = format!("{} ({}) will get WRITE access to folder {}; it can edit files and run commands there ({how})", m.name(), m.id(), project_path.display());
         if !self.gate.confirm("agent_write", &detail).await {
             self.write_denials.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
             return false;

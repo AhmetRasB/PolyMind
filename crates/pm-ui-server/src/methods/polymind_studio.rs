@@ -466,6 +466,11 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     Ok(json!({ "servers": cfgs.iter().map(|c| import_entry(c, &existing)).collect::<Vec<_>>() }))
 }
 
+/// `PM_UI_DEMO_NO_SPAWN=1` (set by the demo server): imported command servers are stored but not started.
+fn demo_no_spawn() -> bool {
+    std::env::var("PM_UI_DEMO_NO_SPAWN").is_ok_and(|v| v == "1")
+}
+
 async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     let json_text = p.get("json").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("`json` is required"))?;
     if p_bool(p, "confirmed") != Some(true) {
@@ -478,6 +483,22 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     if cfgs.is_empty() {
         return Err(RpcError::invalid("nothing selected to import"));
+    }
+    // Second explicit confirm: the caller must echo back exactly the command lines that will run.
+    let mut will_run: Vec<String> = cfgs.iter().filter(|c| matches!(c.transport, McpTransport::Stdio { .. })).map(|c| transport_view(&c.transport).1).collect();
+    will_run.sort();
+    let mut confirmed_cmds = p_str_list(p, "confirmedCommands");
+    confirmed_cmds.sort();
+    if will_run != confirmed_cmds {
+        return Err(RpcError::invalid("the confirmed commands do not match the ones that will run; review them again"));
+    }
+    // Demo servers never start real programs: they are saved switched off.
+    if demo_no_spawn() {
+        for c in cfgs.iter_mut() {
+            if matches!(c.transport, McpTransport::Stdio { .. }) {
+                c.enabled = false;
+            }
+        }
     }
     let mcp = ctx.deps.mcp.clone();
     let results = futures::future::join_all(cfgs.into_iter().map(|c| {
@@ -723,7 +744,7 @@ async fn k_add_path(ctx: &UiCtx, p: &Value, reindex: bool) -> RpcResult {
         let raw = need(p, "path")?;
         let pb = PathBuf::from(raw);
         if !pb.exists() {
-            return Err(RpcError::invalid(format!("path not found: {raw}")));
+            return Err(RpcError::invalid(format!("path not found: {raw}")).with_detail_code("KNOWLEDGE_PATH_NOT_FOUND"));
         }
         Some(pb)
     };

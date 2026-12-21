@@ -139,6 +139,17 @@
   overflow-wrap: anywhere;
 }
 
+.pm-talk-md {
+  white-space: normal;
+  text-align: left;
+}
+.pm-talk-md > :first-child {
+  margin-top: 0;
+}
+.pm-talk-md > :last-child {
+  margin-bottom: 0;
+}
+
 .pm-talk-turn[data-pending="true"] .pm-talk-text:empty::after {
   content: "…";
   color: var(--muted);

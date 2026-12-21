@@ -202,8 +202,12 @@ export function synthesisExists(stages: readonly { stage: number; status: string
 
 /** The write-access detail is built in English on the server; pull its parts out so the card can say it in the UI language. */
 export function parseAgentWriteDetail(detail: string): { name: string; id: string; folder: string } | null {
-  const m = /^(.+?) \(([^)]*)\) will get WRITE access to folder (.+?); it can edit files/su.exec(detail.trim());
-  return m ? { name: m[1]!.trim(), id: m[2]!.trim(), folder: m[3]!.trim() } : null;
+  const withId = /^(.+?) \(([^)]*)\) will get WRITE access to folder (.+?); it can edit files/su.exec(detail.trim());
+  if (withId) {
+    return { name: withId[1]!.trim(), id: withId[2]!.trim(), folder: withId[3]!.trim() };
+  }
+  const plain = /^(.+?) will get WRITE access to folder (.+?); it can edit files/su.exec(detail.trim());
+  return plain ? { name: plain[1]!.trim(), id: "", folder: plain[2]!.trim() } : null;
 }
 
 // ------------------------------------------------------------------- history

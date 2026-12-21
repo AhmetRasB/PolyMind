@@ -307,7 +307,7 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       const stage = num(ev.stage);
       const raw = ev.response as AgentResponse;
       const status = stageStatusOf(raw, str(ev.status));
-      const response = normalizeResponse(raw, status, str(ev.error));
+      const response = { ...normalizeResponse(raw, status, str(ev.error)), status };
       const existing = run.stages.find((s) => s.stage === stage);
       if (existing) {
         existing.response = response;
@@ -449,7 +449,7 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
 
 // -------------------------------------------------- derived execution info
 
-export type PhaseState = "pending" | "running" | "passed" | "failed" | "skipped";
+export type PhaseState = "pending" | "running" | "passed" | "failed" | "skipped" | "denied";
 
 export function phaseState(run: RunView, phase: number): PhaseState {
   const p = run.phases.find((x) => x.phase === phase);
@@ -466,8 +466,8 @@ export function phaseState(run: RunView, phase: number): PhaseState {
       return last.result.skipped || last.result.notAvailable ? "skipped" : last.result.passed ? "passed" : "failed";
     }
   } else if (last.outputs.length > 0) {
-    const ok = last.outputs[last.outputs.length - 1]!.success;
-    return ok ? "passed" : "failed";
+    const lastOut = last.outputs[last.outputs.length - 1]!;
+    return lastOut.success ? "passed" : lastOut.status === "denied" ? "denied" : "failed";
   }
   return run.finished ? "failed" : "running";
 }

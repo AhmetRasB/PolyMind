@@ -140,6 +140,18 @@ pub struct RoleInfo {
 }
 
 /// `get_role_info(role_key)`
+/// A saved role (the stage key, or the title a round wrote in either language) in the language of the report, so one
+/// report never mixes "Mimar & Sistem Analisti" and "Architect & System Analyst". Unknown text is returned as it is.
+pub fn localized_role(raw: &str, lang: Lang) -> String {
+    let want = raw.trim();
+    for key in ["analyst", "coder", "reviewer", "security", "tester"] {
+        if want.eq_ignore_ascii_case(key) || [Lang::En, Lang::Tr].iter().any(|l| role_info(key, *l).title == want) {
+            return role_info(key, lang).title;
+        }
+    }
+    raw.to_string()
+}
+
 pub fn role_info(key: &str, lang: Lang) -> RoleInfo {
     let (title, icon, desc) = match key {
         "analyst" => (
@@ -283,5 +295,18 @@ mod tests {
         assert_eq!(role_info("x", Lang::En).icon, "🤖");
         let j = serde_json::to_value(&c).unwrap();
         assert!(j.get("activeSteps").is_some());
+    }
+}
+
+#[cfg(test)]
+mod localized_role_tests {
+    use super::*;
+
+    #[test]
+    fn a_role_is_worded_in_the_language_of_the_report() {
+        assert_eq!(localized_role("analyst", Lang::Tr), "Mimar & Sistem Analisti");
+        assert_eq!(localized_role("Mimar & Sistem Analisti", Lang::En), "Architect & System Analyst");
+        assert_eq!(localized_role("Architect & System Analyst", Lang::Tr), "Mimar & Sistem Analisti");
+        assert_eq!(localized_role("Custom Role", Lang::Tr), "Custom Role");
     }
 }

@@ -221,6 +221,7 @@ describe("approval text", () => {
   it("pulls the agent and folder out of the English write detail", () => {
     const d = "OpenAI Codex (codex) will get WRITE access to folder /Users/me/acme; it can edit files and run commands there (flags: exec --full-auto)";
     expect(parseAgentWriteDetail(d)).toEqual({ name: "OpenAI Codex", id: "codex", folder: "/Users/me/acme" });
+    expect(parseAgentWriteDetail("Groq · gpt-oss 20B will get WRITE access to folder /var/x; it can edit files and run commands there (Polymind model)")).toEqual({ name: "Groq · gpt-oss 20B", id: "", folder: "/var/x" });
     expect(parseAgentWriteDetail("pnpm test")).toBeNull();
   });
 });

@@ -108,6 +108,7 @@ const S = {
   errAuth: ["Sign-in needed. Open the agent once and log in, then try again.", "Giriş gerekli. Ajanı bir kez açıp oturum açın, sonra yeniden deneyin."],
   errTimeout: ["The agent took too long and was stopped.", "Ajan çok uzun sürdü ve durduruldu."],
   errCancelled: ["Stopped before it finished.", "Bitmeden durduruldu."],
+  errDenied: ["Write permission was not given, so this agent was not started.", "Yazma izni verilmedi, bu yüzden ajan başlatılmadı."],
   errUnknown: ["This member could not answer.", "Bu üye yanıt veremedi."],
   techDetails: ["Technical details", "Teknik ayrıntılar"],
   stoppedSummary: ["{n} stopped", "{n} durduruldu"],

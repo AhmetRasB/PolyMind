@@ -141,7 +141,11 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
       await gw.call(method, params);
       return true;
     } catch (e) {
-      showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
+      const code = (e as { details?: { code?: string } } | null)?.details?.code;
+      showToast({
+        message: code === "KNOWLEDGE_PATH_NOT_FOUND" ? ps("lib.pathNotFound") : ps("common.failed", { message: errorMessage(e) }),
+        severity: "error",
+      });
       return false;
     }
   };

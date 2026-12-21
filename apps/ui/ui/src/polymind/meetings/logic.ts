@@ -1,7 +1,7 @@
 // POLYMIND: pure helpers of the Meetings page (no gateway) so they can be unit tested.
 
 export type Segment = { seq: number; startMs?: number | null; speaker?: string | null; text: string };
-export type ActionItem = { id: string; text: string; owner?: string | null; due?: string | null; done: boolean };
+export type ActionItem = { id: string; text: string; owner?: string | null; due?: string | null; done: boolean; source?: "ai" | "user" | null };
 export type Summary = {
   overview: string;
   decisions: string[];

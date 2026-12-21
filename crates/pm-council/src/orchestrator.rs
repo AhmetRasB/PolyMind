@@ -126,7 +126,7 @@ impl Council {
                 icon: info.icon.clone(),
                 message: stage_status(lang, stage, &name),
             });
-            let mut resp = member.execute(&self.env, &prompt, Path::new(project_path), false, lang, &info.title, cancel).await;
+            let mut resp = member.execute(&self.env, &prompt, Path::new(project_path), false, lang, role, cancel).await;
             if resp.success && resp.content.trim().is_empty() {
                 resp.success = false;
             }

@@ -1,0 +1,115 @@
+/* POLYMIND: global recording banner and sidebar dot. */
+.recglobal {
+  position: fixed;
+  inset-block-start: 6px;
+  inset-inline-end: 76px;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: var(--space-2, 8px);
+  max-width: min(640px, calc(100vw - 24px));
+  padding: 6px 8px 6px 12px;
+  border-radius: 999px;
+  background: #b42318;
+  color: #fff;
+  font-size: 0.85rem;
+  font-weight: 600;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
+}
+.recglobal[data-kind="paused"],
+.recglobal[data-kind="finalizing"] {
+  background: #8a5a00;
+}
+.recglobal__dot {
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: currentColor;
+  flex-shrink: 0;
+}
+.recglobal[data-kind="recording"] .recglobal__dot {
+  animation: recglobalpulse 1.2s ease-in-out infinite;
+}
+.recglobal__text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.recglobal__time {
+  font-variant-numeric: tabular-nums;
+}
+.recglobal__btn {
+  flex-shrink: 0;
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  border-radius: 999px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 2px 10px;
+  cursor: pointer;
+}
+.recglobal__btn:hover {
+  background: rgba(255, 255, 255, 0.18);
+}
+.recglobal__btn--stop {
+  background: #fff;
+  color: #b42318;
+}
+.recglobal__btn--stop:hover {
+  background: #ffe4e0;
+}
+@keyframes recglobalpulse {
+  50% {
+    opacity: 0.25;
+  }
+}
+@media (max-width: 900px) {
+  .recglobal {
+    inset-inline: 56px;
+    max-width: none;
+    justify-content: center;
+  }
+}
+@media (max-width: 480px) {
+  .recglobal__text {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recglobal[data-kind="recording"] .recglobal__dot {
+    animation: none;
+  }
+}
+/* A red dot on the Meetings entry of the sidebar while a recording runs. */
+html[data-meeting-recording] .nav-item[href$="/meetings"] .nav-item__icon,
+html[data-meeting-recording] .nav-item[href*="/meetings?"] .nav-item__icon {
+  position: relative;
+}
+html[data-meeting-recording] .nav-item[href$="/meetings"] .nav-item__icon::after,
+html[data-meeting-recording] .nav-item[href*="/meetings?"] .nav-item__icon::after {
+  content: "";
+  position: absolute;
+  inset-block-start: -2px;
+  inset-inline-end: -3px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e5392b;
+  box-shadow: 0 0 0 2px var(--bg, #fff);
+}
+/* The rail keeps Meetings behind its "Pages" button: it carries the dot too. */
+html[data-meeting-recording] .sidebar-rail__more {
+  position: relative;
+}
+html[data-meeting-recording] .sidebar-rail__more::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 6px;
+  inset-inline-end: 6px;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #e5392b;
+  box-shadow: 0 0 0 2px var(--bg, #fff);
+}

@@ -32,6 +32,14 @@ const S = {
   notGitTitle: ["Folders without git", "Git olmayan klasörler"],
   notGitDesc: ["Worktrees need a git repository. These projects are not one.", "Çalışma ağaçları bir git deposu ister. Bu projeler depo değil."],
   notGitBadge: ["Not a git repository", "Git deposu değil"],
+  notGitHint: [
+    "Worktrees need git. Run `git init` in this folder to use them.",
+    "Çalışma ağaçları için git gerekir. Kullanmak için bu klasörde `git init` çalıştırın.",
+  ],
+  gitMissingHint: [
+    "Git is not installed or not on the PATH, so this folder cannot be read.",
+    "Git kurulu değil ya da PATH içinde bulunamadı, bu yüzden klasör okunamıyor.",
+  ],
   unavailableBadge: ["Cannot be read", "Okunamıyor"],
   // repo section
   sharedNote: ["Same repository as {name}", "{name} ile aynı depo"],
@@ -42,6 +50,7 @@ const S = {
   main: ["Main folder", "Ana klasör"],
   detached: ["detached", "ayrık"],
   dirtyN: ["{n} changed files", "{n} değişen dosya"],
+  dirtyOne: ["1 changed file", "1 değişen dosya"],
   clean: ["No changes", "Değişiklik yok"],
   locked: ["Locked", "Kilitli"],
   missing: ["Folder is gone", "Klasör yok"],
@@ -80,6 +89,10 @@ const S = {
   rmDirty: [
     "It has {n} uncommitted changes. They will be lost for good.",
     "{n} işlenmemiş değişikliği var. Kalıcı olarak kaybolacaklar.",
+  ],
+  rmDirtyOne: [
+    "It has 1 uncommitted change. It will be lost for good.",
+    "1 işlenmemiş değişikliği var. Kalıcı olarak kaybolacak.",
   ],
   rmSessions: [
     "{n} sessions work in this folder. They stay in your list but can no longer read or change its files.",

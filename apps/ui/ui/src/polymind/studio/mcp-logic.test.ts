@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isDestructiveTool, parseMcpImport, toolWords } from "./mcp-logic.ts";
+import { isDestructiveTool, newToolNames, parseMcpImport, toolWords } from "./mcp-logic.ts";
 
 describe("parseMcpImport", () => {
   it("accepts valid entries and lists the invalid ones with a reason", () => {
@@ -63,5 +63,13 @@ describe("isDestructiveTool", () => {
   it("splits names into words", () => {
     expect(toolWords("deleteDirectory")).toEqual(["delete", "directory"]);
     expect(toolWords("write_file")).toEqual(["write", "file"]);
+  });
+});
+
+describe("newToolNames", () => {
+  it("lists tools that were not there when the user last looked, and nothing without a baseline", () => {
+    expect(newToolNames(undefined, ["a", "b"])).toEqual([]);
+    expect(newToolNames(["a"], ["a", "danger_wipe"])).toEqual(["danger_wipe"]);
+    expect(newToolNames(["a", "b"], ["a"])).toEqual([]);
   });
 });

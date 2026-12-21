@@ -1,0 +1,183 @@
+//! users.* (single local profile + server-side preferences) and projects.*.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pm_types::*;
+use serde_json::{json, Map, Value};
+
+use crate::ctx::{UiCtx, KV_PREFS};
+use crate::wire::*;
+
+const PROFILE_ID: &str = "local";
+const PREFS_LIMIT: usize = 256;
+
+fn profile() -> Value {
+    json!({
+        "id": PROFILE_ID,
+        "displayName": "You",
+        "avatarMime": Value::Null,
+        "mergedInto": Value::Null,
+        "createdAt": 1_766_000_000_000i64,
+        "updatedAt": 1_766_000_000_000i64,
+        "emails": [],
+        "githubIdentity": Value::Null,
+        "hasAvatar": false,
+        "role": "owner",
+        "effectiveRole": "owner",
+        "roleSource": "default",
+    })
+}
+
+pub(crate) fn self_profile() -> RpcResult {
+    Ok(json!({ "profile": profile() }))
+}
+
+pub(crate) fn list() -> RpcResult {
+    Ok(json!({ "profiles": [profile()] }))
+}
+
+pub(crate) async fn prefs_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let wanted = p_str_list(p, "keys");
+    let mut entries = Map::new();
+    if wanted.is_empty() {
+        for (k, v) in ctx.deps.store.kv_list(KV_PREFS).await? {
+            if let Some(name) = k.strip_prefix(KV_PREFS) {
+                entries.insert(name.to_string(), v);
+            }
+        }
+    } else {
+        for k in wanted {
+            if let Some(v) = ctx.deps.store.kv_get(&format!("{KV_PREFS}{k}")).await? {
+                entries.insert(k, v);
+            }
+        }
+    }
+    Ok(json!({ "status": "ok", "entries": entries }))
+}
+
+pub(crate) async fn prefs_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let _g = ctx.pref_lock.lock().await;
+    let store = &ctx.deps.store;
+    let entries = p.get("entries").and_then(Value::as_object).cloned().unwrap_or_default();
+    if let Some(expected) = p.get("expectedEntries").and_then(Value::as_object) {
+        for (k, want) in expected {
+            let cur = store.kv_get(&format!("{KV_PREFS}{k}")).await?.unwrap_or(Value::Null);
+            if &cur != want {
+                return Ok(json!({ "status": "conflict" }));
+            }
+        }
+    }
+    let existing = store.kv_list(KV_PREFS).await?.len();
+    let new_keys = {
+        let mut n = 0;
+        for (k, v) in &entries {
+            if !v.is_null() && store.kv_get(&format!("{KV_PREFS}{k}")).await?.is_none() {
+                n += 1;
+            }
+        }
+        n
+    };
+    if existing + new_keys > PREFS_LIMIT {
+        return Err(RpcError::invalid("too many preferences").with_details(json!({ "code": "USER_PREFS_LIMIT_EXCEEDED", "limit": PREFS_LIMIT, "currentCount": existing })));
+    }
+    let mut keys = Vec::new();
+    for (k, v) in entries {
+        let kv = format!("{KV_PREFS}{k}");
+        if v.is_null() {
+            store.kv_delete(&kv).await?;
+        } else {
+            store.kv_set(&kv, &v).await?;
+        }
+        keys.push(k);
+    }
+    ctx.emit_event("users.prefs.changed", json!({ "profileId": PROFILE_ID, "keys": keys }));
+    Ok(json!({ "status": "ok" }))
+}
+
+// ---------------------------------------------------------------- projects
+
+fn project_record(pr: &Project) -> Value {
+    json!({
+        "id": pr.id,
+        "displayName": pr.name,
+        "repoRoot": pr.path.display().to_string(),
+        "source": "registered",
+    })
+}
+
+/// Windows `\\?\C:\x` -> `C:\x`.
+fn clean_path(p: PathBuf) -> PathBuf {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => PathBuf::from(rest),
+        _ => p,
+    }
+}
+
+pub(crate) async fn projects_list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let mut projects = ctx.deps.store.list_projects().await?;
+    projects.sort_by(|a, b| b.last_opened_at.unwrap_or(b.created_at).cmp(&a.last_opened_at.unwrap_or(a.created_at)));
+    let recents: Vec<Value> = projects.iter().take(8).map(|p| json!({ "kind": "project", "projectId": p.id, "displayName": p.name })).collect();
+    Ok(json!({ "projects": projects.iter().map(project_record).collect::<Vec<_>>(), "recents": recents }))
+}
+
+pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let path = p_str(p, "path").ok_or_else(|| RpcError::invalid("path required"))?.to_string();
+    let canon = tokio::task::spawn_blocking(move || std::fs::canonicalize(&path).map(clean_path))
+        .await
+        .map_err(|e| RpcError::invalid(e.to_string()))?
+        .map_err(|e| RpcError::invalid(format!("cannot open folder: {e}")))?;
+    if !canon.is_dir() {
+        return Err(RpcError::invalid("path is not a directory"));
+    }
+    let existing = ctx.deps.store.list_projects().await?;
+    if let Some(mut e) = existing.into_iter().find(|x| x.path == canon) {
+        e.last_opened_at = Some(now());
+        if let Some(n) = p_str(p, "name") {
+            e.name = n.to_string();
+        }
+        ctx.deps.store.upsert_project(&e).await?;
+        return Ok(project_record(&e));
+    }
+    let name = p_str(p, "name").map(str::to_string).or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "project".into());
+    let pr = Project { id: new_id(), name, path: canon, created_at: now(), last_opened_at: Some(now()) };
+    ctx.deps.store.upsert_project(&pr).await?;
+    Ok(project_record(&pr))
+}
+
+pub(crate) async fn projects_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").or_else(|| p_str(p, "projectId")).ok_or_else(|| RpcError::invalid("id required"))?;
+    let exists = ctx.deps.store.list_projects().await?.iter().any(|x| x.id == id);
+    if exists {
+        ctx.deps.store.delete_project(id).await?;
+    }
+    Ok(json!({ "removed": exists }))
+}
+
+pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "projectId").or_else(|| p_str(p, "id")).ok_or_else(|| RpcError::invalid("projectId required"))?;
+    let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?;
+    let mut pr = ctx
+        .deps
+        .store
+        .list_projects()
+        .await?
+        .into_iter()
+        .find(|x| x.id == id)
+        .ok_or_else(|| RpcError::invalid(format!("project not found: {id}")))?;
+    pr.name = name.to_string();
+    ctx.deps.store.upsert_project(&pr).await?;
+    Ok(project_record(&pr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verbatim_prefix_is_stripped() {
+        assert_eq!(clean_path(PathBuf::from(r"\\?\C:\work")), PathBuf::from(r"C:\work"));
+        assert_eq!(clean_path(PathBuf::from("/tmp/x")), PathBuf::from("/tmp/x"));
+    }
+}

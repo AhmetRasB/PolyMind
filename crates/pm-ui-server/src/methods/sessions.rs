@@ -1,0 +1,506 @@
+//! sessions.* methods (list/describe/create/patch/delete/reset/resolve/subscribe/groups).
+
+use std::sync::Arc;
+
+use pm_engine::CreateSessionArgs;
+use pm_types::*;
+use serde_json::{json, Value};
+
+use super::Reply;
+use crate::convert::*;
+use crate::ctx::{UiCtx, KV_GROUPS};
+use crate::send::{abort_session, send_message, SendRequest};
+use crate::wire::*;
+
+const KV_CAT: &str = "oc/cat/";
+const KV_CREATE_IDEM: &str = "oc/create-idem/";
+
+fn defaults_value(ctx: &UiCtx) -> Value {
+    let (provider, model) = target_to_ref(&ctx.deps.engine.config().default_target);
+    json!({ "modelProvider": provider, "model": model, "contextTokens": Value::Null })
+}
+
+async fn row_with_category(ctx: &UiCtx, meta: &SessionMeta, agents: &[AgentProfile], parent_key: Option<String>) -> Value {
+    let mut r = ctx.row(meta, agents, parent_key);
+    if let Ok(Some(c)) = ctx.deps.store.kv_get(&format!("{KV_CAT}{}", meta.id)).await {
+        if let Some(c) = c.as_str() {
+            r["category"] = json!(c);
+        }
+    }
+    r
+}
+
+pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let store = &ctx.deps.store;
+    let archived = p.get("archived");
+    let include_archived = !matches!(archived, None | Some(Value::Bool(false)) | Some(Value::Null));
+    let only_archived = matches!(archived, Some(Value::Bool(true)));
+    let mut sessions = store.list_sessions(p_str(p, "projectId"), include_archived).await?;
+    let agents = ctx.load_agents().await;
+
+    let by_id: std::collections::HashMap<String, SessionMeta> = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
+    if only_archived {
+        sessions.retain(|s| s.archived);
+    }
+    if let Some(a) = p_str(p, "agentId") {
+        let a = sanitize_agent_id(a);
+        sessions.retain(|s| ctx.agent_id_of(s, &agents) == a);
+    }
+    if let Some(sb) = p_str(p, "spawnedBy") {
+        if let Ok(parent) = ctx.resolve_session(sb, None, false).await {
+            sessions.retain(|s| s.parent_id.as_deref() == Some(parent.id.as_str()));
+        } else {
+            sessions.clear();
+        }
+    }
+    if p_bool(p, "excludeSubagents").unwrap_or(false) {
+        sessions.retain(|s| s.kind != SessionKind::SubAgent);
+    }
+    if let Some(q) = p_str(p, "search") {
+        let q = q.to_lowercase();
+        sessions.retain(|s| s.title.to_lowercase().contains(&q));
+    }
+    if let Some(pin) = p_bool(p, "pinned") {
+        sessions.retain(|s| s.pinned == pin);
+    }
+    if let Some(w) = p_str(p, "workspaceDir") {
+        sessions.retain(|s| s.cwd.as_ref().is_some_and(|c| c.display().to_string() == w));
+    }
+    if let Some(l) = p_str(p, "label") {
+        sessions.retain(|s| s.title == l);
+    }
+    if let Some(g) = p_str(p, "group") {
+        let mut keep = Vec::new();
+        for s in sessions {
+            let c = store.kv_get(&format!("{KV_CAT}{}", s.id)).await.ok().flatten();
+            if c.as_ref().and_then(Value::as_str) == Some(g) {
+                keep.push(s);
+            }
+        }
+        sessions = keep;
+    }
+    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    let total = sessions.len();
+    let offset = p_u64(p, "offset").unwrap_or(0) as usize;
+    let limit = p_u64(p, "limit").unwrap_or(500).clamp(1, 2000) as usize;
+    let page: Vec<SessionMeta> = sessions.into_iter().skip(offset).take(limit).collect();
+    let mut rows = Vec::with_capacity(page.len());
+    for s in &page {
+        let pk = s.parent_id.as_ref().and_then(|pid| by_id.get(pid)).map(|pm| ctx.key_of(pm, &agents));
+        rows.push(row_with_category(ctx, s, &agents, pk).await);
+    }
+    let end = offset + rows.len();
+    let has_more = end < total;
+    Ok(json!({
+        "ts": now(),
+        "path": "polymind.db",
+        "count": rows.len(),
+        "totalCount": total,
+        "limitApplied": limit,
+        "offset": offset,
+        "nextOffset": if has_more { json!(end) } else { Value::Null },
+        "hasMore": has_more,
+        "defaults": defaults_value(ctx),
+        "sessions": rows,
+    }))
+}
+
+pub(crate) async fn describe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "key").or_else(|| p_str(p, "sessionKey")).ok_or_else(|| RpcError::invalid("key required"))?;
+    match ctx.resolve_session(key, p_str(p, "agentId"), true).await {
+        Ok(meta) => {
+            let agents = ctx.load_agents().await;
+            let pk = match &meta.parent_id {
+                Some(pid) => ctx.deps.store.get_session(pid).await?.map(|pm| ctx.key_of(&pm, &agents)),
+                None => None,
+            };
+            let mut out = json!({ "session": row_with_category(ctx, &meta, &agents, pk).await });
+            if p_bool(p, "includeNativeSubagents").unwrap_or(false) {
+                let kids = ctx.deps.store.child_sessions(&meta.id).await.unwrap_or_default();
+                let children: Vec<Value> = kids
+                    .iter()
+                    .filter(|k| k.kind == SessionKind::SubAgent)
+                    .map(|k| {
+                        let st = ctx.session_status_of(&k.id).0.unwrap_or("done");
+                        json!({ "id": ctx.key_of(k, &agents), "label": k.title, "status": st })
+                    })
+                    .collect();
+                out["nativeSubagents"] = json!({ "coverage": "live", "children": children, "truncated": false });
+            }
+            Ok(out)
+        }
+        Err(_) => Ok(json!({ "session": Value::Null })),
+    }
+}
+
+pub(crate) async fn subscribe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let has_list_params = p.as_object().is_some_and(|o| o.keys().any(|k| !matches!(k.as_str(), "includeMessageBodies")));
+    if has_list_params {
+        let list = list(ctx, p).await?;
+        return Ok(json!({ "subscribed": true, "list": list }));
+    }
+    Ok(json!({ "subscribed": true }))
+}
+
+async fn apply_permission_mode(ctx: &UiCtx, id: &str, mode: &str) -> Result<(), RpcError> {
+    let (agent_mode, aa) = parse_permission_mode(mode).ok_or_else(|| RpcError::invalid(format!("invalid permissionMode: {mode}")))?;
+    ctx.deps.engine.set_mode(id, agent_mode).await?;
+    if let Some(mut m) = ctx.deps.store.get_session(id).await? {
+        m.auto_approve = aa;
+        ctx.deps.store.upsert_session(&m).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
+    let store = &ctx.deps.store;
+    // idempotent creation
+    if let Some(k) = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key")) {
+        if let Some(Value::String(id)) = store.kv_get(&format!("{KV_CREATE_IDEM}{k}")).await? {
+            if let Some(meta) = store.get_session(&id).await? {
+                let row = ctx.row_for(&meta).await;
+                return Ok(json!({ "ok": true, "key": row["key"], "sessionId": row["sessionId"], "entry": row, "runStarted": false, "adopted": true }).into());
+            }
+        }
+    }
+    let agents = ctx.load_agents().await;
+    let agent = sanitize_agent_id(p_str(p, "agentId").unwrap_or(MAIN_AGENT));
+    let profile = if agent == MAIN_AGENT { None } else { ctx.find_profile(&agents, &agent) };
+    if agent != MAIN_AGENT && profile.is_none() {
+        return Err(RpcError::invalid(format!("unknown agent: {agent}")));
+    }
+    let target = p_str(p, "model").and_then(parse_target);
+    let parent = match p_str(p, "parentSessionKey") {
+        Some(k) => Some(ctx.resolve_session(k, None, false).await?),
+        None => None,
+    };
+    let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(str::to_string);
+    let kind = match (&parent, p_u64(p, "spawnDepth")) {
+        (Some(_), Some(d)) if d > 0 => Some(SessionKind::SubAgent),
+        (Some(_), _) => Some(SessionKind::SubChat),
+        _ => None,
+    };
+    let meta = ctx
+        .deps
+        .engine
+        .create_session(CreateSessionArgs {
+            project_id: p_str(p, "projectId").map(str::to_string),
+            parent_id: parent.as_ref().map(|m| m.id.clone()),
+            title,
+            kind,
+            target: target.or_else(|| profile.map(|a| a.target.clone())),
+            agent_profile_id: profile.map(|a| a.id.clone()),
+            cwd: p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::to_string),
+            ..Default::default()
+        })
+        .await?;
+    if let Some(mode) = p_str(p, "permissionMode") {
+        apply_permission_mode(ctx, &meta.id, mode).await?;
+    }
+    if let Some(c) = p_str(p, "category") {
+        store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
+    }
+    if let Some(k) = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key")) {
+        store.kv_set(&format!("{KV_CREATE_IDEM}{k}"), &json!(meta.id)).await?;
+    }
+    let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
+    ctx.emit_session_changed(&meta, "created").await;
+    let row = row_with_category(ctx, &meta, &agents, None).await;
+    let mut out = json!({ "ok": true, "key": row["key"], "sessionId": row["sessionId"], "entry": row, "runStarted": false });
+    let message = p.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
+    let attachments = p.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+    if !message.trim().is_empty() || !attachments.is_empty() {
+        let run_id = new_id();
+        let req = SendRequest {
+            run_id: run_id.clone(),
+            message,
+            attachments,
+            queue_mode: None,
+            require_idle: false,
+            mentions: p
+                .get("mentions")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|m| m.as_str().map(str::to_string).or_else(|| p_str(m, "handle").map(str::to_string))).collect())
+                .unwrap_or_default(),
+        };
+        match send_message(ctx, &meta, req, true).await {
+            Ok(_) => {
+                out["runStarted"] = json!(true);
+                out["runId"] = json!(run_id);
+                return Ok(Reply { payload: out, release: Some(run_id) });
+            }
+            Err(e) => {
+                out["runError"] = json!({ "code": e.code, "message": e.message });
+            }
+        }
+    }
+    Ok(out.into())
+}
+
+pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
+    let store = &ctx.deps.store;
+    let mut meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
+    let mut touch = false;
+    let mut mutated = false;
+
+    if p_has(p, "label") {
+        let t = p.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        if !t.is_empty() && t != meta.title {
+            meta.title = t.to_string();
+            touch = true;
+            mutated = true;
+        }
+    }
+    if let Some(a) = p_bool(p, "archived") {
+        if a != meta.archived {
+            meta.archived = a;
+            mutated = true;
+        }
+    }
+    if let Some(pin) = p_bool(p, "pinned") {
+        if pin != meta.pinned {
+            meta.pinned = pin;
+            mutated = true;
+        }
+    }
+    if p_has(p, "model") {
+        meta.target = match p.get("model").and_then(Value::as_str).and_then(parse_target) {
+            Some(t) => t,
+            None => ctx.deps.engine.config().default_target,
+        };
+        mutated = true;
+    }
+    if mutated {
+        if touch {
+            meta.updated_at = now();
+        }
+        store.upsert_session(&meta).await?;
+    }
+    if let Some(mode) = p_str(p, "permissionMode") {
+        apply_permission_mode(ctx, &meta.id, mode).await?;
+        meta = store.get_session(&meta.id).await?.unwrap_or(meta);
+    }
+    if let Some(u) = p_bool(p, "unread") {
+        ctx.set_unread(&meta.id, u).await;
+    }
+    if p_has(p, "category") {
+        let kv = format!("{KV_CAT}{}", meta.id);
+        match p.get("category").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            Some(c) => store.kv_set(&kv, &json!(c)).await?,
+            None => store.kv_delete(&kv).await?,
+        }
+    }
+    let agents = ctx.load_agents().await;
+    let row = row_with_category(ctx, &meta, &agents, None).await;
+    ctx.emit_event(
+        "sessions.changed",
+        json!({ "sessionKey": row["key"], "sessionId": row["sessionId"], "agentId": row["agentId"], "reason": "patch", "session": row, "ts": now() }),
+    );
+    Ok(json!({
+        "ok": true,
+        "path": "polymind.db",
+        "key": row["key"],
+        "entry": row,
+        "resolved": {
+            "modelProvider": row["modelProvider"],
+            "model": row["model"],
+            "thinkingLevel": "off",
+            "thinkingLevels": [{ "id": "off", "label": "Off" }],
+        },
+    }))
+}
+
+pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
+    let meta = match ctx.resolve_session(key, p_str(p, "agentId"), false).await {
+        Ok(m) => m,
+        Err(_) => return Ok(json!({ "ok": true, "key": key, "deleted": false, "archived": [] })),
+    };
+    let agents = ctx.load_agents().await;
+    let canonical = ctx.key_of(&meta, &agents);
+    let agent = ctx.agent_id_of(&meta, &agents);
+    abort_session(ctx, &meta.id, None, true);
+    ctx.deps.engine.cancel_session(&meta.id);
+    ctx.deps.store.delete_session(&meta.id).await?;
+    for kv in [format!("{KV_CAT}{}", meta.id), format!("{}{}", crate::ctx::KV_UNREAD, meta.id), format!("{}{}", crate::ctx::KV_EPOCH, meta.id)] {
+        let _ = ctx.deps.store.kv_delete(&kv).await;
+    }
+    ctx.set_unread(&meta.id, false).await;
+    if ctx.is_main(&meta.id) {
+        ctx.mains.write().unwrap_or_else(|e| e.into_inner()).retain(|_, id| *id != meta.id);
+        let _ = ctx.deps.store.kv_delete(&format!("{}{agent}", crate::ctx::KV_MAIN)).await;
+    }
+    crate::ctx::lk(&ctx.status).remove(&meta.id);
+    crate::ctx::lk(&ctx.seq).remove(&meta.id);
+    ctx.emit_event("sessions.changed", json!({ "sessionKey": canonical, "agentId": agent, "reason": "delete", "ts": now() }));
+    Ok(json!({ "ok": true, "key": canonical, "deleted": true, "archived": [] }))
+}
+
+/// Clear the transcript and rotate the wire `sessionId`.
+/// (Workaround for the missing `Store::clear_messages`: delete + re-insert the session row; child sessions are dropped.)
+pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
+    let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
+    abort_session(ctx, &meta.id, None, true);
+    let store = &ctx.deps.store;
+    store.delete_session(&meta.id).await?;
+    let mut fresh = meta.clone();
+    fresh.updated_at = now();
+    fresh.total_tokens = 0;
+    fresh.cost_usd = 0.0;
+    store.upsert_session(&fresh).await?;
+    let _ = store.kv_delete(&format!("engine:summary:{}", meta.id)).await;
+    ctx.bump_epoch(&meta.id).await;
+    crate::ctx::lk(&ctx.status).remove(&meta.id);
+    crate::ctx::lk(&ctx.seq).remove(&meta.id);
+    let agents = ctx.load_agents().await;
+    let row = row_with_category(ctx, &fresh, &agents, None).await;
+    let reason = p_str(p, "reason").unwrap_or("reset");
+    ctx.emit_event(
+        "sessions.changed",
+        json!({ "sessionKey": row["key"], "sessionId": row["sessionId"], "agentId": row["agentId"], "reason": reason, "session": row, "ts": now() }),
+    );
+    Ok(json!({
+        "ok": true,
+        "key": row["key"],
+        "entry": row,
+        "resolved": { "modelProvider": row["modelProvider"], "model": row["model"], "thinkingLevel": "off" },
+    }))
+}
+
+pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let agents = ctx.load_agents().await;
+    let found = |m: &SessionMeta| {
+        let key = ctx.key_of(m, &agents);
+        json!({ "ok": true, "key": key, "agentId": ctx.agent_id_of(m, &agents), "displayName": m.title })
+    };
+    let key = p_str(p, "key").or_else(|| p.get("reference").and_then(|r| p_str(r, "key")));
+    if let Some(k) = key {
+        if let Ok(m) = ctx.resolve_session(k, p_str(p, "agentId"), true).await {
+            return Ok(found(&m));
+        }
+    }
+    let all = ctx.deps.store.list_sessions(None, true).await?;
+    if let Some(sid) = p_str(p, "sessionId") {
+        let base = from_dashed(sid);
+        if let Some(m) = all.iter().find(|m| m.id == base || ctx.wire_session_id(&m.id) == sid) {
+            return Ok(found(m));
+        }
+    }
+    if let Some(short) = p_str(p, "shortId") {
+        let short = short.to_lowercase().replace('-', "");
+        let hits: Vec<&SessionMeta> = all.iter().filter(|m| m.id.starts_with(&short)).collect();
+        match hits.len() {
+            1 => return Ok(found(hits[0])),
+            n if n > 1 => {
+                let c: Vec<Value> = hits.iter().map(|m| json!({ "key": ctx.key_of(m, &agents), "agentId": ctx.agent_id_of(m, &agents), "displayName": m.title })).collect();
+                return Ok(json!({ "ok": false, "candidates": c }));
+            }
+            _ => {}
+        }
+    }
+    if let Some(label) = p_str(p, "label") {
+        let hits: Vec<&SessionMeta> = all.iter().filter(|m| m.title == label).collect();
+        if hits.len() == 1 {
+            return Ok(found(hits[0]));
+        }
+    }
+    Ok(json!({ "ok": false }))
+}
+
+// ------------------------------------------------------------------ groups
+
+#[derive(Default)]
+struct Groups {
+    names: Vec<String>,
+    section_order: Vec<String>,
+}
+
+async fn load_groups(ctx: &UiCtx) -> Groups {
+    let v = ctx.deps.store.kv_get(KV_GROUPS).await.ok().flatten().unwrap_or(Value::Null);
+    let strs = |k: &str| -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
+    Groups { names: strs("names"), section_order: strs("sectionOrder") }
+}
+
+async fn save_groups(ctx: &UiCtx, g: &Groups) -> Result<(), RpcError> {
+    ctx.deps.store.kv_set(KV_GROUPS, &json!({ "names": g.names, "sectionOrder": g.section_order })).await?;
+    Ok(())
+}
+
+fn groups_value(g: &Groups) -> Value {
+    let groups: Vec<Value> = g.names.iter().enumerate().map(|(i, n)| json!({ "name": n, "position": i })).collect();
+    let mut v = json!({ "ok": true, "groups": groups });
+    if !g.section_order.is_empty() {
+        v["sectionOrder"] = json!(g.section_order);
+    }
+    v
+}
+
+pub(crate) async fn groups_list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let g = load_groups(ctx).await;
+    let mut v = groups_value(&g);
+    v.as_object_mut().map(|o| o.remove("ok"));
+    Ok(v)
+}
+
+fn group_name(p: &Value) -> Result<String, RpcError> {
+    p_str(p, "name").map(str::to_string).ok_or_else(|| RpcError::invalid("name required"))
+}
+
+pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = group_name(p)?;
+    let mut g = load_groups(ctx).await;
+    if !g.names.contains(&name) {
+        g.names.push(name);
+    }
+    save_groups(ctx, &g).await?;
+    ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
+    Ok(groups_value(&g))
+}
+
+pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = group_name(p)?;
+    let to = p_str(p, "to").ok_or_else(|| RpcError::invalid("to required"))?.to_string();
+    let mut g = load_groups(ctx).await;
+    for n in &mut g.names {
+        if *n == name {
+            *n = to.clone();
+        }
+    }
+    for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
+        if v.as_str() == Some(name.as_str()) {
+            ctx.deps.store.kv_set(&k, &json!(to)).await?;
+        }
+    }
+    save_groups(ctx, &g).await?;
+    ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
+    Ok(groups_value(&g))
+}
+
+pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = group_name(p)?;
+    let mut g = load_groups(ctx).await;
+    g.names.retain(|n| *n != name);
+    for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
+        if v.as_str() == Some(name.as_str()) {
+            ctx.deps.store.kv_delete(&k).await?;
+        }
+    }
+    save_groups(ctx, &g).await?;
+    ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
+    Ok(groups_value(&g))
+}
+
+pub(crate) async fn groups_put(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let mut g = load_groups(ctx).await;
+    if p_has(p, "names") {
+        g.names = p_str_list(p, "names");
+    }
+    if p_has(p, "sectionOrder") {
+        g.section_order = p_str_list(p, "sectionOrder");
+    }
+    save_groups(ctx, &g).await?;
+    ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
+    Ok(groups_value(&g))
+}

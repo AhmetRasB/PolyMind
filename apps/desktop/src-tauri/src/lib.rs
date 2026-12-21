@@ -1,9 +1,9 @@
-//! Polymind desktop: Tauri shell around the loopback `pm-claw` server and the OpenClaw-based UI.
+//! Polymind desktop: Tauri shell around the loopback `pm-ui-server` server and the OpenClaw-based UI.
 //!
 //! The webview loads the UI from `http://127.0.0.1:<port>/#token=...`; there is no Tauri IPC surface for it
 //! (the native folder dialog is reached through the `polymind.projects.pickFolder` gateway method).
 
-mod claw;
+mod runtime;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -24,7 +24,7 @@ fn ui_dir(app: &tauri::AppHandle) -> PathBuf {
             return p;
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claw-ui/dist/control-ui")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../ui/dist/control-ui")
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -36,7 +36,7 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             let data_dir = app.path().app_data_dir()?;
-            let core = tauri::async_runtime::block_on(claw::start(handle.clone(), &data_dir, ui_dir(&handle)))
+            let core = tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle)))
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             let url = core.server.url_with_token();
             tracing::info!("Polymind UI server on {}", core.server.url());
@@ -53,8 +53,8 @@ pub fn run() {
 
     app.run(|handle, event| {
         if let tauri::RunEvent::Exit = event {
-            if let Some(core) = handle.try_state::<Arc<claw::Core>>() {
-                let core: Arc<claw::Core> = core.inner().clone();
+            if let Some(core) = handle.try_state::<Arc<runtime::Core>>() {
+                let core: Arc<runtime::Core> = core.inner().clone();
                 tauri::async_runtime::block_on(async move {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(5), core.shutdown()).await;
                 });

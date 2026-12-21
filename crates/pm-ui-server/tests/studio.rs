@@ -1,0 +1,355 @@
+//! Studio area (`polymind.mcp.*`, `polymind.media.*`, `polymind.knowledge.*`, `polymind.memory.*`,
+//! `polymind.artifacts.*`, `polymind.files.*`): real UiServer over WebSocket with a fake media provider, an in-memory
+//! knowledge store and a temp documents dir. No network.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::{SinkExt, StreamExt};
+use pm_ui_server::{UiConfig, UiDeps, UiEventHub, UiExtras, UiPermissionGate, UiServer};
+use pm_engine::{Engine, EngineConfig, EngineDeps};
+use pm_router::{MemorySecrets, Router};
+use pm_store::SqliteStore;
+use pm_types::*;
+use serde_json::{json, Value};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+// 1x1 transparent PNG
+const PNG: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00,
+    0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
+struct FakeImages;
+
+#[async_trait::async_trait]
+impl MediaProvider for FakeImages {
+    fn id(&self) -> &str {
+        "fakeimg"
+    }
+    async fn models(&self) -> Vec<MediaModelInfo> {
+        vec![MediaModelInfo {
+            model: ModelRef::new("fakeimg", "tiny"),
+            kind: MediaKind::Image,
+            display_name: "Tiny".into(),
+            description: None,
+            free: true,
+            needs_key: false,
+            local: false,
+            voices: vec![],
+            sizes: vec!["512x512".into()],
+            price_hint: None,
+        }]
+    }
+    async fn generate(&self, _model: &str, req: &MediaRequest, out_dir: &std::path::Path, _c: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+        if req.prompt.contains("boom") {
+            return Err(ProviderError::other("provider exploded"));
+        }
+        tokio::fs::create_dir_all(out_dir).await.unwrap();
+        let p = out_dir.join(".pmtmp-fake.png");
+        tokio::fs::write(&p, PNG).await.unwrap();
+        Ok(vec![MediaAsset { path: p.to_string_lossy().into(), mime: "image/png".into(), width: Some(1), height: Some(1), duration_secs: None, text: None }])
+    }
+}
+
+struct Harness {
+    server: UiServer,
+    url: String,
+    token: String,
+    port: u16,
+    docs: PathBuf,
+    tmp: tempfile::TempDir,
+}
+
+async fn harness() -> Harness {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    let hub = UiEventHub::new();
+    let gate = Arc::new(UiPermissionGate::new());
+    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await.unwrap();
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+    let engine = Engine::new(
+        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+        EngineConfig { checkpoints_enabled: false, ..Default::default() },
+    );
+    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+    let media = pm_media::MediaHub::new(store.clone(), Arc::new(MemorySecrets::new()), tmp.path().join("media"), hub.event_sink());
+    media.register(Arc::new(FakeImages));
+    let docs = tmp.path().join("documents");
+    std::fs::create_dir_all(&docs).unwrap();
+    let extras = UiExtras {
+        media: Some(media),
+        knowledge: Some(Arc::new(pm_knowledge::KnowledgeStore::open_in_memory().unwrap())),
+        artifacts_dir: Some(docs.clone()),
+        ..Default::default()
+    };
+    let deps = UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras };
+    let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
+    let addr = server.start().await.unwrap();
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), docs, server, tmp }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Client {
+    ws: Ws,
+    events: VecDeque<Value>,
+    next_id: u64,
+}
+
+impl Client {
+    async fn open(h: &Harness) -> (Client, Value) {
+        let mut req = h.url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
+        let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
+        let challenge = c.read().await;
+        assert_eq!(challenge["event"], "connect.challenge");
+        let hello = c
+            .request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } }))
+            .await;
+        (c, hello)
+    }
+
+    async fn read(&mut self) -> Value {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(20), self.ws.next()).await.expect("timeout waiting for frame") {
+                Some(Ok(WsMsg::Text(t))) => return serde_json::from_str(&t).unwrap(),
+                Some(Ok(_)) => continue,
+                other => panic!("socket ended: {other:?}"),
+            }
+        }
+    }
+
+    async fn request(&mut self, method: &str, params: Value) -> Value {
+        let r = self.request_raw(method, params).await;
+        assert_eq!(r["ok"], true, "{method} failed: {r}");
+        r["payload"].clone()
+    }
+
+    async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        self.next_id += 1;
+        let id = format!("r{}", self.next_id);
+        self.ws.send(WsMsg::Text(json!({ "type": "req", "id": id, "method": method, "params": params }).to_string().into())).await.unwrap();
+        loop {
+            let f = self.read().await;
+            if f["type"] == "res" && f["id"] == id.as_str() {
+                return f;
+            }
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+
+    async fn event(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
+        loop {
+            if let Some(pos) = self.events.iter().position(|e| pred(e)) {
+                return self.events.remove(pos).unwrap();
+            }
+            let f = self.read().await;
+            if f["type"] == "event" {
+                if pred(&f) {
+                    return f;
+                }
+                self.events.push_back(f);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn methods_and_events_are_advertised_and_capabilities_reported() {
+    let h = harness().await;
+    let (mut c, hello) = Client::open(&h).await;
+    let methods: Vec<&str> = hello["features"]["methods"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    for m in ["polymind.studio.capabilities", "polymind.mcp.catalog", "polymind.media.generate", "polymind.knowledge.search", "polymind.memory.add", "polymind.artifacts.list", "polymind.files.open"] {
+        assert!(methods.contains(&m), "{m} not advertised");
+    }
+    let events: Vec<&str> = hello["features"]["events"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(events.contains(&"polymind.media.job") && events.contains(&"polymind.knowledge.ingest"));
+    let caps = c.request("polymind.studio.capabilities", json!({})).await;
+    assert_eq!(caps, json!({ "mcp": true, "media": true, "knowledge": true, "artifacts": true }));
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn mcp_catalog_preview_confirm_and_import() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+
+    let cat = c.request("polymind.mcp.catalog", json!({})).await;
+    let entries = cat["entries"].as_array().unwrap();
+    assert!(entries.len() >= 50, "52-entry marketplace expected, got {}", entries.len());
+    let gh = entries.iter().find(|e| e["id"] == "github").unwrap();
+    assert_eq!(gh["params"][0]["secret"], true);
+    assert_eq!(gh["installed"], false);
+    assert!(cat["categories"].as_array().unwrap().iter().any(|v| v == "search"));
+
+    // install preview shows the exact command, secrets masked, and validates required params
+    let missing = c.request_raw("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": {} })).await;
+    assert_eq!(missing["ok"], false);
+    let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "C:\\Work Space" } })).await;
+    assert_eq!(pv["commandLine"], "npx -y @modelcontextprotocol/server-filesystem \"C:\\Work Space\"");
+    let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "brave-search", "params": { "BRAVE_API_KEY": "sk-very-secret" } })).await;
+    let text = pv.to_string();
+    assert!(!text.contains("sk-very-secret"), "secret leaked: {text}");
+    assert_eq!(pv["env"][0]["masked"], true);
+
+    // install is refused without confirmation and with a stale command line (nothing is spawned)
+    let r = c.request_raw("polymind.mcp.install", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" } })).await;
+    assert_eq!(r["ok"], false);
+    let r = c.request_raw("polymind.mcp.install", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" }, "confirmed": true, "confirmedCommand": "npx evil" })).await;
+    assert_eq!(r["ok"], false);
+
+    // import: preview, then confirm (disabled servers are stored without starting anything)
+    let doc = r#"{"mcpServers":{"alpha":{"command":"definitely-not-installed","args":["--x"],"env":{"API_KEY":"top-secret"},"disabled":true,"autoApprove":["t1"]},"beta":{"url":"https://example.invalid/mcp?token=abc","disabled":true}}}"#;
+    let prev = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
+    assert_eq!(prev["servers"].as_array().unwrap().len(), 2);
+    assert!(!prev.to_string().contains("top-secret"));
+    assert!(!prev.to_string().contains("token=abc"));
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc })).await;
+    assert_eq!(r["ok"], false, "import without confirmation must fail");
+    let done = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"] })).await;
+    assert_eq!(done["servers"].as_array().unwrap().len(), 1);
+
+    let list = c.request("polymind.mcp.list", json!({})).await;
+    let servers = list["servers"].as_array().unwrap();
+    assert_eq!(servers.len(), 1);
+    assert_eq!(servers[0]["name"], "alpha");
+    assert_eq!(servers[0]["state"], "disabled");
+    assert_eq!(servers[0]["envKeys"], json!(["API_KEY"]));
+    assert!(!list.to_string().contains("top-secret"));
+
+    let auto = c.request("polymind.mcp.setAutoApprove", json!({ "name": "alpha", "tools": ["a", "b", "a"] })).await;
+    assert_eq!(auto["server"]["autoApprove"], json!(["a", "b"]));
+    let en = c.request("polymind.mcp.setEnabled", json!({ "name": "alpha", "enabled": false })).await;
+    assert_eq!(en["server"]["enabled"], false);
+    assert_eq!(c.request("polymind.mcp.delete", json!({ "name": "alpha" })).await["ok"], true);
+    assert_eq!(c.request_raw("polymind.mcp.restart", json!({ "name": "alpha" })).await["ok"], false);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn media_models_generate_read_and_files_policy() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+
+    let models = c.request("polymind.media.models", json!({})).await;
+    let list = models["models"].as_array().unwrap();
+    let sana = list.iter().find(|m| m["id"] == "pollinations/sana").expect("keyless sana model");
+    assert_eq!(sana["keyless"], true);
+    assert_eq!(sana["rateLimit"], json!({ "count": 1, "perSeconds": 45 }));
+    assert_eq!(models["defaultImageModel"], "pollinations/sana");
+    let flux = list.iter().find(|m| m["id"] == "pollinations/flux").unwrap();
+    assert_eq!(flux["needsKey"], true);
+    assert_eq!(flux["signupUrl"], "https://enter.pollinations.ai");
+
+    // validation errors come back as errors, not panics
+    assert_eq!(c.request_raw("polymind.media.generate", json!({ "kind": "image", "prompt": "", "models": ["fakeimg/tiny"] })).await["ok"], false);
+    assert_eq!(c.request_raw("polymind.media.generate", json!({ "kind": "bogus", "prompt": "x", "models": ["fakeimg/tiny"] })).await["ok"], false);
+
+    let out = c.request("polymind.media.generate", json!({ "kind": "image", "prompt": "a cat", "models": ["fakeimg/tiny"], "size": "512x512" })).await;
+    let job = out["jobs"][0].clone();
+    let id = job["id"].as_str().unwrap().to_string();
+    let ev = c.event(|e| e["event"] == "polymind.media.job" && e["payload"]["id"] == id.as_str() && e["payload"]["status"] == "succeeded").await;
+    let path = ev["payload"]["assets"][0]["path"].as_str().unwrap().to_string();
+    let jobs = c.request("polymind.media.jobs", json!({})).await;
+    assert_eq!(jobs["jobs"][0]["status"], "succeeded");
+
+    let read = c.request("polymind.media.read", json!({ "path": path })).await;
+    assert_eq!(read["mime"], "image/png");
+    use base64::Engine as _;
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(read["base64"].as_str().unwrap()).unwrap(), PNG);
+
+    // a failing provider yields a failed job with the message
+    let out = c.request("polymind.media.generate", json!({ "kind": "image", "prompt": "boom", "models": ["fakeimg/tiny"] })).await;
+    let id2 = out["jobs"][0]["id"].as_str().unwrap().to_string();
+    let ev = c.event(|e| e["event"] == "polymind.media.job" && e["payload"]["id"] == id2.as_str() && e["payload"]["status"] == "failed").await;
+    assert!(ev["payload"]["error"].as_str().unwrap().contains("exploded"));
+    c.request("polymind.media.cancel", json!({ "jobId": id2 })).await;
+
+    // files outside the studio are not readable (media.read) and programs are never launched (files.open)
+    let secret = h.tmp.path().join("secret.txt");
+    std::fs::write(&secret, "x").unwrap();
+    assert_eq!(c.request_raw("polymind.media.read", json!({ "path": secret.to_string_lossy() })).await["ok"], false);
+    let exe = h.tmp.path().join("run.exe");
+    std::fs::write(&exe, "MZ").unwrap();
+    assert_eq!(c.request_raw("polymind.files.open", json!({ "path": exe.to_string_lossy() })).await["ok"], false);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn knowledge_memory_and_session_switch() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+
+    let col = c.request("polymind.knowledge.createCollection", json!({ "name": "Notes", "description": "test" })).await["collection"].clone();
+    let cid = col["id"].as_str().unwrap().to_string();
+    let dir = h.tmp.path().join("lib");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.md"), "# Plan\nThe quarterly zeppelin budget is approved for Ankara.\n").unwrap();
+    assert_eq!(c.request_raw("polymind.knowledge.addPath", json!({ "collection": cid, "path": "Z:/nope/not-there" })).await["ok"], false);
+    c.request("polymind.knowledge.addPath", json!({ "collection": cid, "path": dir.to_string_lossy() })).await;
+    let done = c.event(|e| e["event"] == "polymind.knowledge.ingest" && e["payload"]["state"] == "done").await;
+    assert_eq!(done["payload"]["report"]["added"], 1);
+
+    let cols = c.request("polymind.knowledge.collections", json!({})).await;
+    assert_eq!(cols["collections"][0]["documentCount"], 1);
+    assert_eq!(cols["collections"][0]["ingesting"], false);
+    let docs = c.request("polymind.knowledge.documents", json!({ "collection": cid })).await;
+    assert_eq!(docs["documents"][0]["title"], "a.md");
+    let hits = c.request("polymind.knowledge.search", json!({ "query": "zeppelin budget" })).await;
+    assert_eq!(hits["hits"][0]["label"], "K1");
+    assert!(hits["hits"][0]["text"].as_str().unwrap().contains("Ankara"));
+
+    // re-index (nothing changed) works and reports through the same event
+    c.request("polymind.knowledge.reindex", json!({ "collection": cid })).await;
+    let done = c.event(|e| e["event"] == "polymind.knowledge.ingest" && e["payload"]["state"] == "done").await;
+    assert_eq!(done["payload"]["report"]["added"], 0);
+
+    // memory: personal + project scopes
+    let m = c.request("polymind.memory.add", json!({ "content": "Prefers Turkish answers" })).await["memory"].clone();
+    c.request("polymind.memory.add", json!({ "content": "Uses pnpm", "projectId": "proj-1" })).await;
+    let personal = c.request("polymind.memory.list", json!({})).await;
+    assert_eq!(personal["memories"].as_array().unwrap().len(), 1);
+    let project = c.request("polymind.memory.list", json!({ "projectId": "proj-1" })).await;
+    assert_eq!(project["memories"].as_array().unwrap().len(), 1);
+    let upd = c.request("polymind.memory.update", json!({ "id": m["id"], "content": "Prefers Turkish replies" })).await;
+    assert_eq!(upd["memory"]["content"], "Prefers Turkish replies");
+    assert_eq!(c.request("polymind.memory.forget", json!({ "id": m["id"] })).await["forgotten"], true);
+
+    // "use library in chat" per session
+    let s = c.request("sessions.create", json!({ "label": "Chat A" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let list = c.request("polymind.knowledge.sessions", json!({})).await;
+    let row = list["sessions"].as_array().unwrap().iter().find(|r| r["key"] == key.as_str()).expect("session listed");
+    assert_eq!(row["enabled"], false);
+    c.request("polymind.knowledge.sessionSet", json!({ "key": key, "enabled": true })).await;
+    let list = c.request("polymind.knowledge.sessions", json!({})).await;
+    assert_eq!(list["sessions"].as_array().unwrap().iter().find(|r| r["key"] == key.as_str()).unwrap()["enabled"], true);
+
+    c.request("polymind.knowledge.deleteCollection", json!({ "collection": cid })).await;
+    assert_eq!(c.request("polymind.knowledge.collections", json!({})).await["collections"].as_array().unwrap().len(), 0);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn documents_listing_and_open_policy() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    std::fs::write(h.docs.join("report.pdf"), b"%PDF-1.4").unwrap();
+    std::fs::write(h.docs.join("tool.exe"), b"MZ").unwrap();
+    let l = c.request("polymind.artifacts.list", json!({})).await;
+    let files = l["files"].as_array().unwrap();
+    assert_eq!(files.len(), 2);
+    let exe = files.iter().find(|f| f["name"] == "tool.exe").unwrap();
+    assert_eq!(exe["openable"], false);
+    // executables are never launched; missing files are rejected
+    assert_eq!(c.request_raw("polymind.files.open", json!({ "path": exe["path"] })).await["ok"], false);
+    assert_eq!(c.request_raw("polymind.files.reveal", json!({ "path": h.docs.join("missing.pdf").to_string_lossy() })).await["ok"], false);
+    h.server.stop().await;
+}

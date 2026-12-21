@@ -1,0 +1,640 @@
+//! Coding-agent features: folder projects, Plan/Act, auto-approve, checkpoints, sub-chats, model compare, mentions.
+//!
+//! Polymind-only methods (`polymind.*`):
+//! * `polymind.projects.pickFolder`  native folder dialog hook (always `{unsupported:true}` in the browser; the
+//!   Tauri shell can later answer `{path}` here without any UI change)
+//! * `polymind.projects.recent`      recently opened folders
+//! * `polymind.mode.get|set`         Plan/Act + the separate plan model
+//! * `polymind.autoApprove.get|set`  Cline-style auto-approve matrix, global or per session
+//! * `polymind.checkpoints.list|diff|restore`
+//! * `polymind.compare.start|get`    one prompt to 2..4 models, rendered as columns
+//!
+//! OpenClaw methods the stock UI already has a surface for, served from here because they have no other home:
+//! * `fs.listDir`        folder browser of the Projects page / new-chat folder picker
+//! * `sessions.fork`     "branch from this message" (becomes a Polymind sub-chat)
+//! * `users.mentionable` the composer `@` menu, fed with agents and model aliases
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pm_types::*;
+use serde_json::{json, Map, Value};
+
+use crate::convert::{parse_target, target_to_string};
+use crate::ctx::{UiCtx, KV_SETTINGS};
+use crate::send::{send_message, SendRequest};
+use crate::wire::*;
+
+pub const METHODS: &[&str] = &[
+    "polymind.projects.pickFolder",
+    "polymind.projects.recent",
+    "polymind.mode.get",
+    "polymind.mode.set",
+    "polymind.autoApprove.get",
+    "polymind.autoApprove.set",
+    "polymind.checkpoints.list",
+    "polymind.checkpoints.diff",
+    "polymind.checkpoints.restore",
+    "polymind.compare.start",
+    "polymind.compare.get",
+    // OpenClaw names handled here (see module docs).
+    "fs.listDir",
+    "sessions.fork",
+    "users.mentionable",
+];
+
+/// Does this module serve `method`? Used by the core router for the non-`polymind.` names above.
+pub fn handles(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+async fn projects_pick_folder(ctx: &Arc<UiCtx>) -> RpcResult {
+    let Some(picker) = ctx.deps.extras.folder_picker.clone() else {
+        return Ok(json!({ "unsupported": true }));
+    };
+    match picker.pick_folder().await {
+        Ok(Some(path)) => Ok(json!({ "path": path.to_string_lossy() })),
+        Ok(None) => Ok(json!({ "cancelled": true })),
+        Err(e) => Err(RpcError::unavailable(format!("folder dialog failed: {e}"))),
+    }
+}
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(match method {
+        "polymind.projects.pickFolder" => projects_pick_folder(ctx).await,
+        "polymind.projects.recent" => projects_recent(ctx).await,
+        "polymind.mode.get" => mode_get(ctx, p).await,
+        "polymind.mode.set" => mode_set(ctx, p).await,
+        "polymind.autoApprove.get" => auto_approve_get(ctx, p).await,
+        "polymind.autoApprove.set" => auto_approve_set(ctx, p).await,
+        "polymind.checkpoints.list" => checkpoints_list(ctx, p).await,
+        "polymind.checkpoints.diff" => checkpoints_diff(ctx, p).await,
+        "polymind.checkpoints.restore" => checkpoints_restore(ctx, p).await,
+        "polymind.compare.start" => compare_start(ctx, p).await,
+        "polymind.compare.get" => compare_get(ctx, p).await,
+        "fs.listDir" => fs_list_dir(p).await,
+        "sessions.fork" => sessions_fork(ctx, p).await,
+        "users.mentionable" => users_mentionable(ctx, p).await,
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ helpers
+
+async fn session_of(ctx: &Arc<UiCtx>, p: &Value) -> Result<SessionMeta, RpcError> {
+    let key = p_str(p, "sessionKey").or_else(|| p_str(p, "key")).ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    ctx.resolve_session(key, p_str(p, "agentId"), false).await
+}
+
+fn mode_wire(m: AgentMode) -> &'static str {
+    match m {
+        AgentMode::Plan => "plan",
+        AgentMode::Act => "act",
+    }
+}
+
+fn is_busy(ctx: &UiCtx, session_id: &str) -> bool {
+    ctx.deps.engine.active_runs().iter().any(|(_, s)| s == session_id) || !ctx.active_runs_of(session_id).is_empty()
+}
+
+/// Windows `\\?\C:\x` -> `C:\x`.
+fn clean_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
+        _ => s,
+    }
+}
+
+fn excerpt(s: &str, max: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        one
+    } else {
+        let t: String = one.chars().take(max).collect();
+        format!("{t}…")
+    }
+}
+
+// ----------------------------------------------------------------- projects
+
+async fn projects_recent(ctx: &Arc<UiCtx>) -> RpcResult {
+    let mut projects = ctx.deps.store.list_projects().await?;
+    projects.sort_by(|a, b| b.last_opened_at.unwrap_or(b.created_at).cmp(&a.last_opened_at.unwrap_or(a.created_at)));
+    let folders: Vec<Value> = projects
+        .iter()
+        .take(12)
+        .map(|p| {
+            json!({
+                "projectId": p.id,
+                "name": p.name,
+                "path": clean_path(&p.path),
+                "exists": p.path.is_dir(),
+                "lastOpenedAt": p.last_opened_at.unwrap_or(p.created_at),
+            })
+        })
+        .collect();
+    Ok(json!({ "folders": folders }))
+}
+
+#[cfg(windows)]
+fn is_hidden(meta: &std::fs::Metadata, name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    name.starts_with('.') || meta.file_attributes() & 0x2 != 0
+}
+
+#[cfg(not(windows))]
+fn is_hidden(_meta: &std::fs::Metadata, name: &str) -> bool {
+    name.starts_with('.')
+}
+
+fn home_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Directory-only listing for the folder picker. Local loopback + token only; no file contents are exposed.
+async fn fs_list_dir(p: &Value) -> RpcResult {
+    let requested = p_str(p, "path").map(PathBuf::from);
+    let out = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+        let home = home_dir();
+        let target = requested.unwrap_or_else(|| home.clone());
+        let canon = std::fs::canonicalize(&target).map_err(|e| format!("cannot open folder: {e}"))?;
+        if !canon.is_dir() {
+            return Err("ENOTDIR: not a directory".into());
+        }
+        let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
+        let rd = std::fs::read_dir(&canon).map_err(|e| format!("cannot read folder: {e}"))?;
+        for ent in rd.flatten().take(5000) {
+            let Ok(meta) = ent.metadata() else { continue };
+            let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && ent.path().is_dir());
+            if !is_dir {
+                continue;
+            }
+            let name = ent.file_name().to_string_lossy().into_owned();
+            let hidden = is_hidden(&meta, &name);
+            entries.push((name, ent.path(), hidden));
+        }
+        entries.sort_by_key(|(n, _, _)| n.to_lowercase());
+        let list: Vec<Value> = entries
+            .into_iter()
+            .take(2000)
+            .map(|(name, path, hidden)| {
+                let mut v = json!({ "name": name, "path": clean_path(&path) });
+                if hidden {
+                    v["hidden"] = json!(true);
+                }
+                v
+            })
+            .collect();
+        let mut v = json!({ "path": clean_path(&canon), "home": clean_path(&home), "entries": list });
+        if let Some(parent) = canon.parent() {
+            v["parent"] = json!(clean_path(parent));
+        }
+        Ok(v)
+    })
+    .await
+    .map_err(|e| RpcError::invalid(e.to_string()))?;
+    out.map_err(RpcError::invalid)
+}
+
+// -------------------------------------------------------------------- mode
+
+fn mode_payload(meta: &SessionMeta, default_plan: Option<&RouteTarget>) -> Value {
+    json!({
+        "mode": mode_wire(meta.mode),
+        "model": target_to_string(&meta.target),
+        "planModel": meta.plan_target.as_ref().map(target_to_string),
+        "defaultPlanModel": default_plan.map(target_to_string),
+        "projectId": meta.project_id,
+        "cwd": meta.cwd.as_deref().map(clean_path),
+    })
+}
+
+async fn mode_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    Ok(mode_payload(&meta, ctx.deps.engine.config().default_plan_target.as_ref()))
+}
+
+async fn mode_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let mut meta = session_of(ctx, p).await?;
+    if let Some(m) = p_str(p, "mode") {
+        let mode = match m {
+            "plan" => AgentMode::Plan,
+            "act" => AgentMode::Act,
+            other => return Err(RpcError::invalid(format!("invalid mode: {other} (plan | act)"))),
+        };
+        ctx.deps.engine.set_mode(&meta.id, mode).await?;
+        meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
+    }
+    if p_has(p, "planModel") {
+        let target = match p.get("planModel") {
+            Some(Value::String(s)) if !s.trim().is_empty() => {
+                Some(resolve_model_target(ctx, s).ok_or_else(|| RpcError::invalid(format!("unknown model: {s} (use provider/model or an @alias)")))?)
+            }
+            _ => None,
+        };
+        meta.plan_target = target;
+        meta.updated_at = now();
+        ctx.deps.store.upsert_session(&meta).await?;
+    }
+    ctx.emit_session_changed(&meta, "patch").await;
+    Ok(mode_payload(&meta, ctx.deps.engine.config().default_plan_target.as_ref()))
+}
+
+/// `provider/model`, `@alias`, `auto`, `preset/<slug>`.
+fn resolve_model_target(ctx: &UiCtx, raw: &str) -> Option<RouteTarget> {
+    let raw = raw.trim();
+    if let Some(h) = raw.strip_prefix('@') {
+        return ctx.deps.engine.config().aliases.iter().find(|a| a.handle.trim_start_matches('@').eq_ignore_ascii_case(h)).map(|a| a.target.clone());
+    }
+    parse_target(raw).or_else(|| {
+        ctx.deps.engine.config().aliases.iter().find(|a| a.handle.trim_start_matches('@').eq_ignore_ascii_case(raw)).map(|a| a.target.clone())
+    })
+}
+
+// ------------------------------------------------------------ auto-approve
+
+const AA_BOOL_KEYS: &[&str] = &[
+    "readProject", "readAll", "editProject", "editAll", "executeSafe", "executeAll", "browser", "network", "mcp", "notify", "yolo",
+];
+
+/// What the panel offers as "safe defaults": reads inside the project only; edits, commands, browser, network
+/// and MCP all ask. (The pm-types default additionally auto-approves `network`.)
+fn safe_defaults() -> AutoApprove {
+    AutoApprove { read_project: true, network: false, ..AutoApprove::default() }
+}
+
+fn aa_value(a: &AutoApprove) -> Value {
+    serde_json::to_value(a).unwrap_or(Value::Null)
+}
+
+fn aa_payload(scope: &str, global: &AutoApprove, session: Option<&AutoApprove>) -> Value {
+    let effective = session.unwrap_or(global);
+    json!({
+        "scope": scope,
+        "global": aa_value(global),
+        "session": session.map(aa_value),
+        "effective": aa_value(effective),
+        "safeDefaults": aa_value(&safe_defaults()),
+        "builtinDefaults": aa_value(&AutoApprove::default()),
+    })
+}
+
+async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let global = ctx.deps.engine.config().auto_approve;
+    if p_str(p, "sessionKey").is_some() {
+        let meta = session_of(ctx, p).await?;
+        return Ok(aa_payload("session", &global, meta.auto_approve.as_ref()));
+    }
+    Ok(aa_payload("global", &global, None))
+}
+
+/// Overlay the recognised keys of `patch` on `base`. Booleans only (plus the MCP allowlist).
+fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcError> {
+    let obj = patch.as_object().ok_or_else(|| RpcError::invalid("patch must be an object"))?;
+    let mut cur = match aa_value(base) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    for (k, v) in obj {
+        if AA_BOOL_KEYS.contains(&k.as_str()) {
+            if !v.is_boolean() {
+                return Err(RpcError::invalid(format!("{k} must be a boolean")));
+            }
+            cur.insert(k.clone(), v.clone());
+        } else if k == "mcpToolAllowlist" {
+            let ok = v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
+            if !ok {
+                return Err(RpcError::invalid("mcpToolAllowlist must be a list of strings"));
+            }
+            cur.insert(k.clone(), v.clone());
+        } else {
+            return Err(RpcError::invalid(format!("unknown auto-approve setting: {k}")));
+        }
+    }
+    serde_json::from_value(Value::Object(cur)).map_err(RpcError::from)
+}
+
+async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let reset = p_bool(p, "reset").unwrap_or(false);
+    let patch = p.get("patch").cloned().unwrap_or(Value::Object(Map::new()));
+    let enabling_yolo = patch.get("yolo").and_then(Value::as_bool) == Some(true);
+    if enabling_yolo && p_bool(p, "acknowledgeYolo") != Some(true) {
+        return Err(RpcError::invalid("YOLO approves every action including dangerous ones; set acknowledgeYolo:true to confirm").with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
+    }
+    let scope = p_str(p, "scope").unwrap_or(if p_str(p, "sessionKey").is_some() { "session" } else { "global" });
+    match scope {
+        "session" => {
+            let mut meta = session_of(ctx, p).await?;
+            let global = ctx.deps.engine.config().auto_approve;
+            meta.auto_approve = if reset { None } else { Some(apply_aa_patch(meta.auto_approve.as_ref().unwrap_or(&global), &patch)?) };
+            meta.updated_at = now();
+            ctx.deps.store.upsert_session(&meta).await?;
+            ctx.emit_session_changed(&meta, "patch").await;
+            Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
+        }
+        "global" => {
+            let _g = ctx.config_lock.lock().await;
+            let mut cfg = ctx.deps.engine.config();
+            cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch)? };
+            ctx.deps.engine.update_config(cfg.clone());
+            let mut settings = match ctx.deps.store.kv_get(KV_SETTINGS).await? {
+                Some(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            settings.insert("autoApprove".into(), aa_value(&cfg.auto_approve));
+            ctx.deps.store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
+            ctx.emit_event("config.changed", json!({ "reason": "autoApprove" }));
+            Ok(aa_payload("global", &cfg.auto_approve, None))
+        }
+        other => Err(RpcError::invalid(format!("invalid scope: {other} (session | global)"))),
+    }
+}
+
+// -------------------------------------------------------------- checkpoints
+
+fn count_changes(diff: &str) -> (u32, u32) {
+    let (mut add, mut del) = (0u32, 0u32);
+    for l in diff.lines() {
+        if l.starts_with("+++") || l.starts_with("---") {
+            continue;
+        }
+        if l.starts_with('+') {
+            add += 1;
+        } else if l.starts_with('-') {
+            del += 1;
+        }
+    }
+    (add, del)
+}
+
+fn status_wire(s: FileChangeStatus) -> &'static str {
+    match s {
+        FileChangeStatus::Added => "added",
+        FileChangeStatus::Modified => "modified",
+        FileChangeStatus::Deleted => "deleted",
+    }
+}
+
+async fn find_checkpoint(ctx: &Arc<UiCtx>, session_id: &str, id: &str) -> Result<Checkpoint, RpcError> {
+    ctx.deps
+        .store
+        .list_checkpoints(session_id)
+        .await?
+        .into_iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| RpcError::invalid(format!("checkpoint not found: {id}")))
+}
+
+async fn checkpoints_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    let enabled = ctx.deps.engine.config().checkpoints_enabled;
+    let available = ctx.deps.extras.checkpointer.is_some() && meta.cwd.is_some();
+    let mut cps = ctx.deps.store.list_checkpoints(&meta.id).await?;
+    cps.sort_by_key(|c| c.created_at);
+    let msgs = ctx.deps.store.list_messages(&meta.id).await?;
+    let items: Vec<Value> = cps
+        .iter()
+        .enumerate()
+        .map(|(n, c)| {
+            let idx = msgs.iter().position(|m| m.id == c.message_id);
+            let prompt = idx.and_then(|i| msgs[..=i].iter().rev().find(|m| m.role == Role::User)).map(|m| excerpt(&m.text(), 140));
+            let assistant = idx.map(|i| excerpt(&msgs[i].text(), 140)).filter(|s| !s.is_empty());
+            json!({
+                "id": c.id,
+                "number": n + 1,
+                "commit": c.commit,
+                "messageId": c.message_id,
+                "messageIndex": idx,
+                "messageExcerpt": assistant,
+                "promptExcerpt": prompt,
+                "createdAt": c.created_at,
+                "filesChanged": c.files_changed,
+                "label": c.label,
+            })
+        })
+        .collect();
+    let reason = if !available {
+        Some(if meta.cwd.is_none() { "no_project" } else { "no_checkpointer" })
+    } else if !enabled {
+        Some("disabled")
+    } else {
+        None
+    };
+    Ok(json!({
+        "sessionKey": ctx.key_for_id(&meta.id).await,
+        "available": available,
+        "enabled": enabled,
+        "unavailableReason": reason,
+        "cwd": meta.cwd.as_deref().map(clean_path),
+        "busy": is_busy(ctx, &meta.id),
+        "checkpoints": items,
+    }))
+}
+
+async fn checkpoints_diff(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    let id = p_str(p, "checkpointId").ok_or_else(|| RpcError::invalid("checkpointId required"))?;
+    let cp = find_checkpoint(ctx, &meta.id, id).await?;
+    let (Some(cpr), Some(cwd)) = (&ctx.deps.extras.checkpointer, &meta.cwd) else {
+        return Err(RpcError::invalid("checkpoints are not available for this session"));
+    };
+    let diff = cpr.diff(cwd, &cp).await?;
+    let (mut add_total, mut del_total) = (0u32, 0u32);
+    let files: Vec<Value> = diff
+        .files
+        .iter()
+        .map(|f| {
+            let (a, d) = count_changes(&f.diff);
+            add_total += a;
+            del_total += d;
+            json!({ "path": f.path, "status": status_wire(f.status), "diff": f.diff, "additions": a, "deletions": d })
+        })
+        .collect();
+    Ok(json!({ "checkpointId": cp.id, "files": files, "additions": add_total, "deletions": del_total }))
+}
+
+async fn checkpoints_restore(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    let id = p_str(p, "checkpointId").ok_or_else(|| RpcError::invalid("checkpointId required"))?;
+    let mode = match p_str(p, "mode").unwrap_or("files_and_task") {
+        "files" => RestoreMode::Files,
+        "task" => RestoreMode::Task,
+        "files_and_task" => RestoreMode::FilesAndTask,
+        other => return Err(RpcError::invalid(format!("invalid restore mode: {other} (files | task | files_and_task)"))),
+    };
+    if is_busy(ctx, &meta.id) {
+        return Err(RpcError::invalid("a run is active in this session; stop it before restoring a checkpoint").with_detail_code("SESSION_BUSY"));
+    }
+    ctx.deps.engine.restore_checkpoint(id, &meta.id, mode).await?;
+    let meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
+    if matches!(mode, RestoreMode::Task | RestoreMode::FilesAndTask) {
+        // The transcript changed under the UI: rotate the wire session id so it reloads the history.
+        ctx.bump_epoch(&meta.id).await;
+        crate::ctx::lk(&ctx.seq).remove(&meta.id);
+        crate::ctx::lk(&ctx.status).remove(&meta.id);
+        ctx.emit_session_changed(&meta, "rewind").await;
+    }
+    Ok(json!({ "ok": true, "mode": p_str(p, "mode").unwrap_or("files_and_task"), "checkpointId": id }))
+}
+
+// ---------------------------------------------------------------- sub-chat
+
+pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    let meta = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
+    let entry = p_str(p, "entryId").ok_or_else(|| RpcError::invalid("entryId required"))?;
+    // tool results of one message are exposed as "<id>:<n>"
+    let entry = entry.split(':').next().unwrap_or(entry);
+    let msgs = ctx.deps.store.list_messages(&meta.id).await?;
+    let idx = msgs.iter().position(|m| m.id == entry).ok_or_else(|| RpcError::invalid(format!("message not found: {entry}")))?;
+    let (child, editor_text) = if msgs[idx].role == Role::User {
+        // Like OpenClaw: fork *before* the user message and hand its text back for editing.
+        let child = if idx == 0 {
+            ctx.deps
+                .engine
+                .create_session(pm_engine::CreateSessionArgs {
+                    parent_id: Some(meta.id.clone()),
+                    parent_message_id: Some(entry.to_string()),
+                    title: Some(format!("{} (fork)", meta.title)),
+                    kind: Some(SessionKind::SubChat),
+                    ..Default::default()
+                })
+                .await?
+        } else {
+            ctx.deps.engine.fork(&meta.id, &msgs[idx - 1].id).await?
+        };
+        (child, Some(msgs[idx].text()))
+    } else {
+        (ctx.deps.engine.fork(&meta.id, &msgs[idx].id).await?, None)
+    };
+    let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
+    ctx.emit_session_changed(&child, "created").await;
+    let agents = ctx.load_agents().await;
+    let mut out = json!({ "sessionKey": ctx.key_of(&child, &agents) });
+    if let Some(t) = editor_text.filter(|t| !t.is_empty()) {
+        out["editorText"] = json!(t);
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------- compare
+
+const MAX_COMPARE_MODELS: usize = 4;
+
+async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let prompt = p_str(p, "prompt").ok_or_else(|| RpcError::invalid("prompt required"))?.to_string();
+    let raw = p_str_list(p, "models");
+    if raw.len() < 2 || raw.len() > MAX_COMPARE_MODELS {
+        return Err(RpcError::invalid(format!("pick 2 to {MAX_COMPARE_MODELS} models to compare")));
+    }
+    let mut models: Vec<ModelRef> = Vec::new();
+    for r in &raw {
+        match resolve_model_target(ctx, r) {
+            Some(RouteTarget::Model { model, .. }) => {
+                if !models.contains(&model) {
+                    models.push(model);
+                }
+            }
+            _ => return Err(RpcError::invalid(format!("'{r}' is not a concrete model (use provider/model or a model @alias)"))),
+        }
+    }
+    if models.len() < 2 {
+        return Err(RpcError::invalid("pick at least 2 different models"));
+    }
+    let meta = ctx
+        .deps
+        .engine
+        .create_session(pm_engine::CreateSessionArgs {
+            project_id: p_str(p, "projectId").map(str::to_string),
+            cwd: p_str(p, "cwd").map(str::to_string),
+            title: Some(p_str(p, "title").map(str::to_string).unwrap_or_else(|| excerpt(&prompt, 48))),
+            kind: Some(SessionKind::Compare),
+            compare_models: models,
+            ..Default::default()
+        })
+        .await?;
+    let run_id = new_id();
+    let req = SendRequest { run_id: run_id.clone(), message: prompt, attachments: vec![], queue_mode: None, require_idle: false, mentions: vec![] };
+    send_message(ctx, &meta, req, false).await?;
+    ctx.emit_session_changed(&meta, "created").await;
+    let agents = ctx.load_agents().await;
+    Ok(json!({ "sessionKey": ctx.key_of(&meta, &agents), "sessionId": meta.id, "runId": run_id }))
+}
+
+async fn compare_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let meta = session_of(ctx, p).await?;
+    if meta.kind != SessionKind::Compare {
+        return Err(RpcError::invalid("not a compare session"));
+    }
+    let msgs = ctx.deps.store.list_messages(&meta.id).await?;
+    let last_user = msgs.iter().rposition(|m| m.role == Role::User);
+    let prompt = last_user.map(|i| msgs[i].text()).unwrap_or_default();
+    let answers: &[Message] = last_user.map(|i| &msgs[i + 1..]).unwrap_or(&[]);
+    let running = is_busy(ctx, &meta.id);
+    let (_, _, last_err) = ctx.session_status_of(&meta.id);
+    let columns: Vec<Value> = meta
+        .compare_models
+        .iter()
+        .map(|m| {
+            let label = m.to_string();
+            let mine: Vec<&Message> =
+                answers.iter().filter(|a| a.role == Role::Assistant && (a.agent.as_deref() == Some(label.as_str()) || a.model.as_ref() == Some(m))).collect();
+            let used = mine.last().and_then(|a| a.model.as_ref()).filter(|u| *u != m).map(|u| u.to_string());
+            let text = mine.iter().map(|a| a.text()).collect::<Vec<_>>().join("\n\n");
+            let status = if !mine.is_empty() {
+                "done"
+            } else if running {
+                "running"
+            } else {
+                "failed"
+            };
+            json!({ "model": m.to_string(), "provider": m.provider, "modelId": m.model, "status": status, "text": text, "usedModel": used, "createdAt": mine.last().map(|a| a.created_at) })
+        })
+        .collect();
+    let agents = ctx.load_agents().await;
+    Ok(json!({
+        "sessionKey": ctx.key_of(&meta, &agents),
+        "title": meta.title,
+        "prompt": prompt,
+        "running": running,
+        "error": if running { None } else { last_err },
+        "columns": columns,
+    }))
+}
+
+// ---------------------------------------------------------------- mentions
+
+/// `@` menu entries: agent profiles and model aliases (the engine parses `@handle` from the text itself).
+async fn users_mentionable(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    const MAX: usize = 50;
+    let query = p_str(p, "query").unwrap_or("").to_lowercase();
+    let only = p_str(p, "profileId");
+    let agents = ctx.deps.store.list_agents().await?;
+    let mut entries: Vec<(String, String)> = Vec::new(); // (profileId, handle)
+    for a in &agents {
+        let h = a.handle.trim_start_matches('@').to_string();
+        if !h.is_empty() {
+            entries.push((format!("agent:{h}"), h));
+        }
+    }
+    for a in ctx.deps.engine.config().aliases {
+        let h = a.handle.trim_start_matches('@').to_string();
+        if !h.is_empty() && !entries.iter().any(|(_, e)| e.eq_ignore_ascii_case(&h)) {
+            entries.push((format!("model:{h}"), h));
+        }
+    }
+    if let Some(id) = only {
+        entries.retain(|(pid, _)| pid == id);
+    } else if !query.is_empty() {
+        entries.retain(|(_, h)| h.to_lowercase().contains(&query));
+        entries.sort_by_key(|(_, h)| !h.to_lowercase().starts_with(&query));
+    }
+    let truncated = entries.len() > MAX;
+    let users: Vec<Value> = entries.into_iter().take(MAX).map(|(pid, h)| json!({ "profileId": pid, "displayName": h, "online": false })).collect();
+    Ok(json!({ "users": users, "truncated": truncated }))
+}

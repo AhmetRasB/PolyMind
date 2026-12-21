@@ -1,0 +1,981 @@
+//! `polymind.studio.*`, `polymind.mcp.*`, `polymind.media.*`, `polymind.knowledge.*`, `polymind.memory.*`,
+//! `polymind.artifacts.*`, `polymind.files.*`: MCP marketplace, media studio, knowledge library, documents.
+//!
+//! Services come from `ctx.deps.mcp` (always) and `ctx.deps.extras.{media, knowledge, artifacts_dir}` (optional:
+//! a missing service answers `UNAVAILABLE` for its methods, and `polymind.studio.capabilities` reports it so the
+//! UI can hide the section).
+//!
+//! Security notes:
+//! * Secrets (MCP env values / headers) never leave the server: lists return key names only.
+//! * Installing from the catalog and importing JSON need an explicit confirmation; install must echo back the exact
+//!   command line the preview showed, otherwise it is refused.
+//! * File access (`media.read`, `files.reveal`, `files.open`) is limited to files the studio produced: assets of
+//!   known media jobs and files inside the artifacts dir. `files.open` additionally allows document types only.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use base64::Engine as _;
+use pm_types::*;
+use serde_json::{json, Value};
+
+use crate::ctx::UiCtx;
+use crate::wire::{now, p_bool, p_str, p_str_list, p_u64, RpcError, RpcResult};
+
+pub const METHODS: &[&str] = &[
+    "polymind.studio.capabilities",
+    // MCP
+    "polymind.mcp.list",
+    "polymind.mcp.setEnabled",
+    "polymind.mcp.restart",
+    "polymind.mcp.delete",
+    "polymind.mcp.setAutoApprove",
+    "polymind.mcp.catalog",
+    "polymind.mcp.installPreview",
+    "polymind.mcp.install",
+    "polymind.mcp.importPreview",
+    "polymind.mcp.import",
+    // media
+    "polymind.media.models",
+    "polymind.media.generate",
+    "polymind.media.jobs",
+    "polymind.media.cancel",
+    "polymind.media.read",
+    // knowledge
+    "polymind.knowledge.collections",
+    "polymind.knowledge.createCollection",
+    "polymind.knowledge.deleteCollection",
+    "polymind.knowledge.documents",
+    "polymind.knowledge.removeDocument",
+    "polymind.knowledge.addPath",
+    "polymind.knowledge.reindex",
+    "polymind.knowledge.cancelIngest",
+    "polymind.knowledge.search",
+    "polymind.knowledge.sessions",
+    "polymind.knowledge.sessionSet",
+    // memory
+    "polymind.memory.list",
+    "polymind.memory.add",
+    "polymind.memory.update",
+    "polymind.memory.forget",
+    // documents
+    "polymind.artifacts.list",
+    "polymind.files.reveal",
+    "polymind.files.open",
+];
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(match method {
+        "polymind.studio.capabilities" => Ok(capabilities(ctx)),
+        "polymind.mcp.list" => mcp_list(ctx).await,
+        "polymind.mcp.setEnabled" => mcp_set_enabled(ctx, p).await,
+        "polymind.mcp.restart" => mcp_restart(ctx, p).await,
+        "polymind.mcp.delete" => mcp_delete(ctx, p).await,
+        "polymind.mcp.setAutoApprove" => mcp_set_auto_approve(ctx, p).await,
+        "polymind.mcp.catalog" => mcp_catalog(ctx).await,
+        "polymind.mcp.installPreview" => mcp_install_preview(p),
+        "polymind.mcp.install" => mcp_install(ctx, p).await,
+        "polymind.mcp.importPreview" => mcp_import_preview(ctx, p).await,
+        "polymind.mcp.import" => mcp_import(ctx, p).await,
+        "polymind.media.models" => media_models(ctx).await,
+        "polymind.media.generate" => media_generate(ctx, p).await,
+        "polymind.media.jobs" => media_jobs(ctx, p).await,
+        "polymind.media.cancel" => media_cancel(ctx, p),
+        "polymind.media.read" => media_read(ctx, p).await,
+        "polymind.knowledge.collections" => k_collections(ctx).await,
+        "polymind.knowledge.createCollection" => k_create_collection(ctx, p).await,
+        "polymind.knowledge.deleteCollection" => k_delete_collection(ctx, p).await,
+        "polymind.knowledge.documents" => k_documents(ctx, p).await,
+        "polymind.knowledge.removeDocument" => k_remove_document(ctx, p).await,
+        "polymind.knowledge.addPath" => k_add_path(ctx, p, false).await,
+        "polymind.knowledge.reindex" => k_add_path(ctx, p, true).await,
+        "polymind.knowledge.cancelIngest" => k_cancel_ingest(p),
+        "polymind.knowledge.search" => k_search(ctx, p).await,
+        "polymind.knowledge.sessions" => k_sessions(ctx).await,
+        "polymind.knowledge.sessionSet" => k_session_set(ctx, p).await,
+        "polymind.memory.list" => memory_list(ctx, p).await,
+        "polymind.memory.add" => memory_add(ctx, p).await,
+        "polymind.memory.update" => memory_update(ctx, p).await,
+        "polymind.memory.forget" => memory_forget(ctx, p).await,
+        "polymind.artifacts.list" => artifacts_list(ctx).await,
+        "polymind.files.reveal" => files_reveal(ctx, p).await,
+        "polymind.files.open" => files_open(ctx, p).await,
+        _ => return None,
+    })
+}
+
+/// kv prefix of the per-session "use library in chat" flag (also read by `studio_tools`).
+pub(crate) const KV_LIBRARY_SESSION: &str = "polymind/library/session/";
+
+fn need<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
+    p_str(p, k).ok_or_else(|| RpcError::invalid(format!("`{k}` is required")))
+}
+
+fn capabilities(ctx: &UiCtx) -> Value {
+    let x = &ctx.deps.extras;
+    json!({
+        "mcp": true,
+        "media": x.media.is_some(),
+        "knowledge": x.knowledge.is_some(),
+        "artifacts": x.artifacts_dir.is_some(),
+    })
+}
+
+// ================================================================== MCP
+
+fn is_secret_name(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "PAT", "AUTH", "CREDENTIAL", "URI"].iter().any(|w| {
+        if *w == "PAT" {
+            u == "PAT" || u.ends_with("_PAT") || u.starts_with("PAT_")
+        } else {
+            u.contains(w)
+        }
+    })
+}
+
+const MASK: &str = "••••••";
+
+fn quote_arg(a: &str) -> String {
+    if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%\\~".contains(c)) {
+        a.to_string()
+    } else {
+        format!("\"{}\"", a.replace('"', "\\\""))
+    }
+}
+
+fn mask_url(url: &str) -> String {
+    let Some((base, query)) = url.split_once('?') else { return url.to_string() };
+    let q: Vec<String> = query
+        .split('&')
+        .map(|kv| match kv.split_once('=') {
+            Some((k, _)) if is_secret_name(k) => format!("{k}={MASK}"),
+            _ => kv.to_string(),
+        })
+        .collect();
+    format!("{base}?{}", q.join("&"))
+}
+
+/// Display form of a transport (secrets masked). `(kind, command line, url, env/header names)`.
+fn transport_view(t: &McpTransport) -> (&'static str, String, Option<String>, Vec<String>, Vec<String>) {
+    match t {
+        McpTransport::Stdio { command, args, env } => {
+            let mut parts = vec![quote_arg(command)];
+            parts.extend(args.iter().map(|a| quote_arg(a)));
+            ("stdio", parts.join(" "), None, env.keys().cloned().collect(), vec![])
+        }
+        McpTransport::StreamableHttp { url, headers } => ("http", mask_url(url), Some(mask_url(url)), vec![], headers.keys().cloned().collect()),
+        McpTransport::Sse { url, headers } => ("sse", mask_url(url), Some(mask_url(url)), vec![], headers.keys().cloned().collect()),
+    }
+}
+
+fn server_json(st: &McpServerStatus) -> Value {
+    let c = &st.config;
+    let (kind, line, url, env_keys, header_keys) = transport_view(&c.transport);
+    json!({
+        "name": c.name,
+        "enabled": c.enabled,
+        "state": serde_json::to_value(st.state).unwrap_or(Value::Null),
+        "transport": kind,
+        "commandLine": line,
+        "url": url,
+        "envKeys": env_keys,
+        "headerKeys": header_keys,
+        "toolCount": st.tools.len(),
+        "tools": st.tools.iter().map(|t| json!({
+            "name": t.name,
+            "description": t.description,
+            "autoApprove": c.auto_approve.iter().any(|a| a == &t.name),
+        })).collect::<Vec<_>>(),
+        "resources": st.resources,
+        "prompts": st.prompts,
+        "error": st.error,
+        "stderrTail": st.stderr_tail,
+        "catalogId": c.catalog_id,
+        "autoApprove": c.auto_approve,
+        "timeoutSecs": c.timeout_secs,
+    })
+}
+
+async fn mcp_list(ctx: &UiCtx) -> RpcResult {
+    let list = ctx.deps.mcp.list().await;
+    Ok(json!({ "servers": list.iter().map(server_json).collect::<Vec<_>>() }))
+}
+
+async fn status_of(ctx: &UiCtx, name: &str) -> Result<McpServerStatus, RpcError> {
+    ctx.deps
+        .mcp
+        .list()
+        .await
+        .into_iter()
+        .find(|s| s.config.name == name)
+        .ok_or_else(|| RpcError::invalid(format!("unknown MCP server: {name}")))
+}
+
+async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let name = need(p, "name")?;
+    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("`enabled` is required"))?;
+    let mcp = ctx.deps.mcp.clone();
+    mcp.set_enabled(name, enabled).await?;
+    Ok(json!({ "server": server_json(&status_of(ctx, name).await?) }))
+}
+
+async fn mcp_restart(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let name = need(p, "name")?;
+    let st = ctx.deps.mcp.clone().restart(name).await?;
+    Ok(json!({ "server": server_json(&st) }))
+}
+
+async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let name = need(p, "name")?;
+    ctx.deps.mcp.delete(name).await?;
+    Ok(json!({ "ok": true }))
+}
+
+async fn mcp_set_auto_approve(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let name = need(p, "name")?;
+    let st = status_of(ctx, name).await?;
+    let mut cfg = st.config.clone();
+    let mut tools = p_str_list(p, "tools");
+    tools.sort();
+    tools.dedup();
+    if cfg.auto_approve == tools {
+        return Ok(json!({ "server": server_json(&st) }));
+    }
+    cfg.auto_approve = tools;
+    let st = ctx.deps.mcp.clone().save(cfg).await?;
+    Ok(json!({ "server": server_json(&st) }))
+}
+
+fn catalog_entries() -> Vec<McpCatalogEntry> {
+    pm_mcp::McpManager::catalog()
+}
+
+fn param_json(name: &str, desc: &str) -> Value {
+    let optional = desc.trim_start().to_ascii_lowercase().starts_with("(optional)");
+    let desc_clean = if optional { desc.trim_start()[10..].trim().to_string() } else { desc.to_string() };
+    let up = name.to_ascii_uppercase();
+    let secret = is_secret_name(name);
+    let kind = if secret {
+        "secret"
+    } else if up.ends_with("_DIR") || up.ends_with("_PATH") || desc.to_ascii_lowercase().contains("folder") {
+        "path"
+    } else if up.ends_with("_URL") {
+        "url"
+    } else {
+        "text"
+    };
+    json!({ "name": name, "description": desc_clean, "optional": optional, "secret": secret, "kind": kind })
+}
+
+async fn mcp_catalog(ctx: &UiCtx) -> RpcResult {
+    let installed = ctx.deps.mcp.list().await;
+    let entries: Vec<Value> = catalog_entries()
+        .iter()
+        .map(|e| {
+            let (kind, line, url, _, _) = transport_view(&e.transport);
+            let is_installed = installed.iter().any(|s| s.config.catalog_id.as_deref() == Some(&e.id) || s.config.name == e.id);
+            json!({
+                "id": e.id,
+                "name": e.name,
+                "description": e.description,
+                "category": e.category,
+                "replaces": e.replaces,
+                "free": e.free,
+                "requiresKey": e.requires_key,
+                "license": e.license,
+                "homepage": e.homepage,
+                "requires": e.requires,
+                "tags": e.tags,
+                "transport": kind,
+                "template": line,
+                "url": url,
+                "params": e.params.iter().map(|(k, v)| param_json(k, v)).collect::<Vec<_>>(),
+                "installed": is_installed,
+            })
+        })
+        .collect();
+    let mut cats: Vec<String> = entries.iter().filter_map(|e| e["category"].as_str().map(str::to_string)).collect();
+    cats.sort();
+    cats.dedup();
+    Ok(json!({ "entries": entries, "categories": cats }))
+}
+
+fn on_path(cmd: &str) -> bool {
+    let p = Path::new(cmd);
+    if p.is_absolute() || cmd.contains('/') || cmd.contains('\\') {
+        return p.is_file();
+    }
+    let Some(path) = std::env::var_os("PATH") else { return false };
+    let exts: &[&str] = if cfg!(windows) { &["", ".exe", ".cmd", ".bat", ".com"] } else { &[""] };
+    std::env::split_paths(&path).any(|d| exts.iter().any(|e| d.join(format!("{cmd}{e}")).is_file()))
+}
+
+fn subst(s: &str, params: &BTreeMap<String, String>) -> String {
+    let mut out = s.to_string();
+    for (k, v) in params {
+        out = out.replace(&format!("{{{k}}}"), v);
+    }
+    out
+}
+
+struct InstallPlan {
+    entry: McpCatalogEntry,
+    /// Real values (used to run).
+    params: BTreeMap<String, String>,
+    /// Same with secret params masked (used to display and to compare).
+    shown: BTreeMap<String, String>,
+}
+
+fn plan_install(p: &Value) -> Result<InstallPlan, RpcError> {
+    let id = need(p, "catalogId")?;
+    let entry = catalog_entries().into_iter().find(|e| e.id == id).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {id}")))?;
+    let given: BTreeMap<String, String> = p
+        .get("params")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.trim().to_string()))).collect())
+        .unwrap_or_default();
+    let mut params = BTreeMap::new();
+    let mut shown = BTreeMap::new();
+    for (k, desc) in &entry.params {
+        let pj = param_json(k, desc);
+        let v = given.get(k).cloned().unwrap_or_default();
+        if v.is_empty() && !pj["optional"].as_bool().unwrap_or(false) {
+            return Err(RpcError::invalid(format!("missing parameter {k} ({desc})")));
+        }
+        shown.insert(k.clone(), if pj["secret"].as_bool().unwrap_or(false) && !v.is_empty() { MASK.to_string() } else { v.clone() });
+        params.insert(k.clone(), v);
+    }
+    Ok(InstallPlan { entry, params, shown })
+}
+
+/// Transport with placeholders replaced (drops empty optional args/env/headers exactly like `pm-mcp`).
+fn resolve_transport(t: &McpTransport, params: &BTreeMap<String, String>) -> McpTransport {
+    match t {
+        McpTransport::Stdio { command, args, env } => McpTransport::Stdio {
+            command: subst(command, params),
+            args: args
+                .iter()
+                .filter_map(|a| {
+                    let s = subst(a, params);
+                    (!(s.is_empty() && !a.is_empty())).then_some(s)
+                })
+                .collect(),
+            env: env.iter().map(|(k, v)| (k.clone(), subst(v, params))).filter(|(_, v)| !v.is_empty()).collect(),
+        },
+        McpTransport::StreamableHttp { url, headers } => McpTransport::StreamableHttp {
+            url: subst(url, params),
+            headers: headers.iter().map(|(k, v)| (k.clone(), subst(v, params))).filter(|(_, v)| !v.is_empty()).collect(),
+        },
+        McpTransport::Sse { url, headers } => McpTransport::Sse {
+            url: subst(url, params),
+            headers: headers.iter().map(|(k, v)| (k.clone(), subst(v, params))).filter(|(_, v)| !v.is_empty()).collect(),
+        },
+    }
+}
+
+/// Environment / header lines for display: secrets masked (a value is masked if its key looks secret or it
+/// came from a secret parameter).
+fn env_view(t: &McpTransport, secret_values: &[String]) -> Vec<Value> {
+    let (map, label) = match t {
+        McpTransport::Stdio { env, .. } => (env, "env"),
+        McpTransport::StreamableHttp { headers, .. } | McpTransport::Sse { headers, .. } => (headers, "header"),
+    };
+    map.iter()
+        .map(|(k, v)| {
+            let masked = is_secret_name(k) || secret_values.iter().any(|s| !s.is_empty() && v.contains(s.as_str()));
+            json!({ "kind": label, "key": k, "value": if masked { MASK.to_string() } else { v.clone() }, "masked": masked })
+        })
+        .collect()
+}
+
+fn install_preview_value(plan: &InstallPlan) -> Value {
+    let real = resolve_transport(&plan.entry.transport, &plan.params);
+    let shown_t = resolve_transport(&plan.entry.transport, &plan.shown);
+    let secrets: Vec<String> = plan
+        .entry
+        .params
+        .iter()
+        .filter(|(k, d)| param_json(k, d)["secret"].as_bool().unwrap_or(false))
+        .filter_map(|(k, _)| plan.params.get(k).cloned())
+        .collect();
+    let (kind, line, url, _, _) = transport_view(&shown_t);
+    let command_available = match &real {
+        McpTransport::Stdio { command, .. } => Some(on_path(command)),
+        _ => None,
+    };
+    json!({
+        "name": plan.entry.id,
+        "transport": kind,
+        "commandLine": line,
+        "url": url,
+        "env": env_view(&real, &secrets),
+        "requires": plan.entry.requires,
+        "commandAvailable": command_available,
+        "license": plan.entry.license,
+        "homepage": plan.entry.homepage,
+    })
+}
+
+fn mcp_install_preview(p: &Value) -> RpcResult {
+    Ok(install_preview_value(&plan_install(p)?))
+}
+
+async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let plan = plan_install(p)?;
+    if p_bool(p, "confirmed") != Some(true) {
+        return Err(RpcError::invalid("installation must be confirmed (`confirmed: true`)"));
+    }
+    let preview = install_preview_value(&plan);
+    if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() {
+        return Err(RpcError::invalid("the confirmed command line does not match the one that will run; review it again"));
+    }
+    let st = ctx.deps.mcp.clone().install_from_catalog(&plan.entry.id, plan.params.clone()).await?;
+    Ok(json!({ "server": server_json(&st) }))
+}
+
+fn import_entry(cfg: &McpServerConfig, existing: &HashSet<String>) -> Value {
+    let (kind, line, url, env_keys, header_keys) = transport_view(&cfg.transport);
+    json!({
+        "name": cfg.name,
+        "transport": kind,
+        "commandLine": line,
+        "url": url,
+        "envKeys": env_keys,
+        "headerKeys": header_keys,
+        "enabled": cfg.enabled,
+        "autoApprove": cfg.auto_approve,
+        "replaces": existing.contains(&cfg.name),
+        "commandAvailable": match &cfg.transport { McpTransport::Stdio { command, .. } => Some(on_path(command)), _ => None },
+    })
+}
+
+async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let json_text = p.get("json").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("`json` is required"))?;
+    let cfgs = pm_mcp::parse_import(json_text)?;
+    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
+    Ok(json!({ "servers": cfgs.iter().map(|c| import_entry(c, &existing)).collect::<Vec<_>>() }))
+}
+
+async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let json_text = p.get("json").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("`json` is required"))?;
+    if p_bool(p, "confirmed") != Some(true) {
+        return Err(RpcError::invalid("import must be confirmed (`confirmed: true`)"));
+    }
+    let mut cfgs = pm_mcp::parse_import(json_text)?;
+    if p.get("names").is_some() {
+        let names: HashSet<String> = p_str_list(p, "names").into_iter().collect();
+        cfgs.retain(|c| names.contains(&c.name));
+    }
+    if cfgs.is_empty() {
+        return Err(RpcError::invalid("nothing selected to import"));
+    }
+    let mcp = ctx.deps.mcp.clone();
+    let results = futures::future::join_all(cfgs.into_iter().map(|c| {
+        let mcp = mcp.clone();
+        async move {
+            let name = c.name.clone();
+            (name, mcp.save(c).await)
+        }
+    }))
+    .await;
+    let mut servers = vec![];
+    let mut errors = vec![];
+    for (name, r) in results {
+        match r {
+            Ok(st) => servers.push(server_json(&st)),
+            Err(e) => errors.push(json!({ "name": name, "message": e.to_string() })),
+        }
+    }
+    Ok(json!({ "servers": servers, "errors": errors }))
+}
+
+// ================================================================== media
+
+fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
+    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("the media studio is not configured"))
+}
+
+fn signup_url(provider: &str) -> Option<String> {
+    if let Some(k) = pm_media::util::key_info(provider) {
+        return Some(k.url.to_string());
+    }
+    (provider == "pollinations").then(|| "https://enter.pollinations.ai".to_string())
+}
+
+fn provider_label(provider: &str) -> String {
+    match pm_media::util::key_info(provider) {
+        Some(k) => k.name.to_string(),
+        None => match provider {
+            "pollinations" => "Pollinations".into(),
+            "local" => "Local".into(),
+            "edge" => "Edge TTS".into(),
+            other => other.to_string(),
+        },
+    }
+}
+
+fn model_json(m: &MediaModelInfo) -> Value {
+    let provider = &m.model.provider;
+    let keyless = !m.needs_key && !m.local && (pm_media::util::key_info(provider).is_none() && !(provider == "pollinations" && m.model.model != "sana"));
+    json!({
+        "id": m.model.to_string(),
+        "provider": provider,
+        "providerLabel": provider_label(provider),
+        "model": m.model.model,
+        "kind": serde_json::to_value(m.kind).unwrap_or(Value::Null),
+        "displayName": m.display_name,
+        "description": m.description,
+        "free": m.free,
+        "needsKey": m.needs_key,
+        "keyless": keyless,
+        "local": m.local,
+        "voices": m.voices,
+        "sizes": m.sizes,
+        "priceHint": m.price_hint,
+        "signupUrl": if m.needs_key { signup_url(provider) } else { None },
+        "rateLimit": (m.model.to_string() == "pollinations/sana").then(|| json!({ "count": 1, "perSeconds": 45 })),
+    })
+}
+
+async fn media_models(ctx: &UiCtx) -> RpcResult {
+    let hub = media(ctx)?;
+    let models = hub.list_models().await;
+    Ok(json!({ "models": models.iter().map(model_json).collect::<Vec<_>>(), "defaultImageModel": "pollinations/sana" }))
+}
+
+fn parse_kind(s: &str) -> Result<MediaKind, RpcError> {
+    serde_json::from_value(json!(s)).map_err(|_| RpcError::invalid(format!("unknown media kind: {s}")))
+}
+
+async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let hub = media(ctx)?;
+    let kind = parse_kind(need(p, "kind")?)?;
+    let mut models = vec![];
+    for m in p_str_list(p, "models") {
+        models.push(m.parse::<ModelRef>().map_err(RpcError::invalid)?);
+    }
+    let req = MediaRequest {
+        kind: Some(kind),
+        prompt: p.get("prompt").and_then(Value::as_str).unwrap_or("").to_string(),
+        negative_prompt: p_str(p, "negativePrompt").map(str::to_string),
+        models,
+        size: p_str(p, "size").map(str::to_string),
+        count: p_u64(p, "count").map(|c| c.min(u32::MAX as u64) as u32),
+        voice: p_str(p, "voice").map(str::to_string),
+        duration_secs: p.get("durationSecs").and_then(Value::as_f64).map(|d| d as f32),
+        seed: p_u64(p, "seed"),
+        input_path: p_str(p, "inputPath").map(str::to_string),
+        language: p_str(p, "language").map(str::to_string),
+    };
+    let jobs = hub.generate(req).await?;
+    Ok(json!({ "jobs": serde_json::to_value(jobs)? }))
+}
+
+async fn media_jobs(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let hub = media(ctx)?;
+    let limit = p_u64(p, "limit").unwrap_or(60).clamp(1, 500) as usize;
+    let jobs = hub.list_jobs(limit).await;
+    Ok(json!({ "jobs": serde_json::to_value(jobs)? }))
+}
+
+fn media_cancel(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let hub = media(ctx)?;
+    hub.cancel(need(p, "jobId")?);
+    Ok(json!({ "ok": true }))
+}
+
+/// Canonical form for comparisons (strips the Windows `\\?\` prefix too).
+fn canon(p: &Path) -> Option<PathBuf> {
+    let c = std::fs::canonicalize(p).ok()?;
+    let s = c.to_string_lossy();
+    Some(match s.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest),
+        None => c,
+    })
+}
+
+/// Is `path` a file this studio produced (asset of a known media job, or inside the artifacts dir)?
+async fn is_studio_file(ctx: &UiCtx, path: &Path) -> Option<PathBuf> {
+    let target = canon(path)?;
+    if !target.is_file() {
+        return None;
+    }
+    if let Some(dir) = ctx.deps.extras.artifacts_dir.as_deref().and_then(canon) {
+        if target.starts_with(&dir) {
+            return Some(target);
+        }
+    }
+    if let Some(hub) = &ctx.deps.extras.media {
+        for j in hub.list_jobs(500).await {
+            if j.assets.iter().any(|a| !a.path.is_empty() && canon(Path::new(&a.path)).as_deref() == Some(target.as_path())) {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
+
+fn mime_of(path: &Path) -> String {
+    mime_guess::from_path(path).first_or_octet_stream().to_string()
+}
+
+const MAX_READ_BYTES: u64 = 18 * 1024 * 1024;
+
+async fn media_read(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let path = need(p, "path")?;
+    let target = is_studio_file(ctx, Path::new(path)).await.ok_or_else(|| RpcError::invalid("not a file produced by the studio"))?;
+    let len = tokio::fs::metadata(&target).await.map_err(|e| RpcError::invalid(e.to_string()))?.len();
+    if len > MAX_READ_BYTES {
+        return Err(RpcError::invalid(format!("file is too large to preview ({} MB); open its location instead", len / (1024 * 1024))));
+    }
+    let bytes = tokio::fs::read(&target).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+    Ok(json!({
+        "mime": mime_of(&target),
+        "size": len,
+        "name": target.file_name().map(|n| n.to_string_lossy().to_string()),
+        "base64": base64::engine::general_purpose::STANDARD.encode(bytes),
+    }))
+}
+
+// ================================================================== knowledge + memory
+
+fn knowledge(ctx: &UiCtx) -> Result<Arc<pm_knowledge::KnowledgeStore>, RpcError> {
+    ctx.deps.extras.knowledge.clone().ok_or_else(|| RpcError::unavailable("the knowledge library is not configured"))
+}
+
+type IngestMap = Mutex<HashMap<String, CancellationToken>>;
+
+fn ingests() -> &'static IngestMap {
+    static M: OnceLock<IngestMap> = OnceLock::new();
+    M.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ingest_running() -> HashSet<String> {
+    ingests().lock().unwrap_or_else(|e| e.into_inner()).keys().cloned().collect()
+}
+
+async fn k_collections(ctx: &UiCtx) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let running = ingest_running();
+    let mut v = serde_json::to_value(k.list_collections().await?)?;
+    if let Some(a) = v.as_array_mut() {
+        for c in a {
+            let id = c["id"].as_str().unwrap_or("").to_string();
+            c["ingesting"] = json!(running.contains(&id));
+        }
+    }
+    Ok(json!({ "collections": v, "embedder": k.embedder().map(|e| e.id()) }))
+}
+
+async fn k_create_collection(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let c = k.create_collection(need(p, "name")?, p.get("description").and_then(Value::as_str).unwrap_or("").trim()).await?;
+    Ok(json!({ "collection": c }))
+}
+
+async fn k_delete_collection(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let id = need(p, "collection")?;
+    if let Some(t) = ingests().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        t.cancel();
+    }
+    k.delete_collection(id).await?;
+    Ok(json!({ "ok": true }))
+}
+
+async fn k_documents(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    Ok(json!({ "documents": k.list_documents(need(p, "collection")?).await? }))
+}
+
+async fn k_remove_document(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let removed = k.remove_document(need(p, "collection")?, need(p, "document")?).await?;
+    Ok(json!({ "removed": removed }))
+}
+
+/// Start (or re-start) indexing in the background; progress is reported with `polymind.knowledge.ingest` events.
+async fn k_add_path(ctx: &UiCtx, p: &Value, reindex: bool) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let coll = need(p, "collection")?.to_string();
+    // Resolve to the collection id so running state and events use a stable key.
+    let collection = k
+        .list_collections()
+        .await?
+        .into_iter()
+        .find(|c| c.id == coll || c.name == coll)
+        .ok_or_else(|| RpcError::invalid(format!("unknown collection: {coll}")))?;
+    let path = if reindex {
+        None
+    } else {
+        let raw = need(p, "path")?;
+        let pb = PathBuf::from(raw);
+        if !pb.exists() {
+            return Err(RpcError::invalid(format!("path not found: {raw}")));
+        }
+        Some(pb)
+    };
+    let token = CancellationToken::new();
+    {
+        let mut g = ingests().lock().unwrap_or_else(|e| e.into_inner());
+        if g.contains_key(&collection.id) {
+            return Err(RpcError::invalid("this collection is already being indexed"));
+        }
+        g.insert(collection.id.clone(), token.clone());
+    }
+    let opts = pm_knowledge::IngestOptions { cancel: Some(token), ..Default::default() };
+    let id = collection.id.clone();
+    ctx.emit_event("polymind.knowledge.ingest", json!({ "collection": id, "name": collection.name, "state": "running", "ts": now() }));
+    // Dropping the guard in every path (including panics inside the task) clears the running flag.
+    struct Guard(String);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            ingests().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0);
+        }
+    }
+    let guard = Guard(id.clone());
+    let hub = ctx.deps.hub.clone();
+    let name = collection.name.clone();
+    tokio::spawn(async move {
+        let _guard = guard;
+        let res = match &path {
+            Some(pb) => k.ingest_path(&id, pb, &opts).await,
+            None => k.reindex_collection(&id, &opts).await,
+        };
+        let payload = match res {
+            Ok(r) => json!({ "collection": id, "name": name, "state": if r.cancelled { "cancelled" } else { "done" }, "report": r, "ts": now() }),
+            Err(e) => json!({ "collection": id, "name": name, "state": "error", "error": e.to_string(), "ts": now() }),
+        };
+        hub.broadcast(crate::hub::OutFrame::new("polymind.knowledge.ingest", payload));
+    });
+    Ok(json!({ "started": true, "collection": collection.id }))
+}
+
+fn k_cancel_ingest(p: &Value) -> RpcResult {
+    let id = need(p, "collection")?;
+    if let Some(t) = ingests().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+        t.cancel();
+    }
+    Ok(json!({ "ok": true }))
+}
+
+async fn k_search(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let q = need(p, "query")?;
+    let opts = pm_knowledge::SearchOptions {
+        collections: p_str_list(p, "collections"),
+        limit: p_u64(p, "limit").unwrap_or(6).clamp(1, 20) as usize,
+        ..Default::default()
+    };
+    let hits = k.search(q, &opts).await?;
+    let out: Vec<Value> = hits
+        .iter()
+        .map(|h| {
+            let mut v = serde_json::to_value(h).unwrap_or(Value::Null);
+            v["location"] = json!(h.location());
+            v
+        })
+        .collect();
+    Ok(json!({ "hits": out }))
+}
+
+async fn session_flag(ctx: &UiCtx, session_id: &str) -> bool {
+    matches!(ctx.deps.store.kv_get(&format!("{KV_LIBRARY_SESSION}{session_id}")).await, Ok(Some(Value::Bool(true))))
+}
+
+async fn k_sessions(ctx: &UiCtx) -> RpcResult {
+    knowledge(ctx)?;
+    let mut sessions = ctx.deps.store.list_sessions(None, false).await?;
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
+    let agents = ctx.load_agents().await;
+    let mut out = vec![];
+    for s in sessions.into_iter().filter(|s| matches!(s.kind, SessionKind::Chat | SessionKind::Compare | SessionKind::Team)).take(40) {
+        out.push(json!({
+            "key": ctx.key_of(&s, &agents),
+            "title": s.title,
+            "updatedAt": s.updated_at,
+            "enabled": session_flag(ctx, &s.id).await,
+        }));
+    }
+    Ok(json!({ "sessions": out }))
+}
+
+async fn k_session_set(ctx: &UiCtx, p: &Value) -> RpcResult {
+    knowledge(ctx)?;
+    let key = need(p, "key")?;
+    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("`enabled` is required"))?;
+    let meta = ctx.resolve_session(key, None, false).await?;
+    let k = format!("{KV_LIBRARY_SESSION}{}", meta.id);
+    if enabled {
+        ctx.deps.store.kv_set(&k, &json!(true)).await?;
+    } else {
+        ctx.deps.store.kv_delete(&k).await?;
+    }
+    Ok(json!({ "key": key, "enabled": enabled }))
+}
+
+fn scope_project(p: &Value) -> Option<&str> {
+    p_str(p, "projectId")
+}
+
+async fn memory_list(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    Ok(json!({ "memories": k.list_memories(scope_project(p), false).await?, "projectId": scope_project(p) }))
+}
+
+async fn memory_add(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let tags = p_str_list(p, "tags");
+    let m = k.remember(scope_project(p), need(p, "content")?, &tags).await?;
+    Ok(json!({ "memory": m }))
+}
+
+async fn memory_update(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    Ok(json!({ "memory": k.update_memory(need(p, "id")?, need(p, "content")?).await? }))
+}
+
+async fn memory_forget(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    Ok(json!({ "forgotten": k.forget(need(p, "id")?).await? }))
+}
+
+// ================================================================== documents
+
+async fn artifacts_list(ctx: &UiCtx) -> RpcResult {
+    let dir = ctx.deps.extras.artifacts_dir.clone().ok_or_else(|| RpcError::unavailable("no documents folder is configured"))?;
+    let d2 = dir.clone();
+    let files = tokio::task::spawn_blocking(move || {
+        let mut v: Vec<Value> = vec![];
+        if let Ok(rd) = std::fs::read_dir(&d2) {
+            for e in rd.flatten() {
+                let Ok(md) = e.metadata() else { continue };
+                if !md.is_file() {
+                    continue;
+                }
+                let path = e.path();
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let modified = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64).unwrap_or(0);
+                v.push(json!({
+                    "name": name,
+                    "path": path.to_string_lossy(),
+                    "ext": path.extension().map(|x| x.to_string_lossy().to_lowercase()),
+                    "size": md.len(),
+                    "modifiedAt": modified,
+                    "openable": openable(&path),
+                }));
+            }
+        }
+        v.sort_by_key(|f| std::cmp::Reverse(f["modifiedAt"].as_i64().unwrap_or(0)));
+        v
+    })
+    .await
+    .map_err(|e| RpcError::unavailable(e.to_string()))?;
+    Ok(json!({ "dir": dir.to_string_lossy(), "files": files }))
+}
+
+const OPENABLE_EXT: &[&str] = &[
+    "docx", "xlsx", "pptx", "pdf", "ics", "eml", "md", "txt", "csv", "json", "html", "png", "jpg", "jpeg", "webp", "gif", "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov",
+];
+
+fn openable(p: &Path) -> bool {
+    p.extension().map(|e| OPENABLE_EXT.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false)
+}
+
+/// Files of chat tool results (artifact cards): inside the configured artifacts dir, or any existing document the
+/// tool reported. Reveal never executes anything, so it accepts any existing file; open needs a document type.
+async fn resolve_for_files(ctx: &UiCtx, p: &Value, require_known: bool) -> Result<PathBuf, RpcError> {
+    let raw = need(p, "path")?;
+    if let Some(t) = is_studio_file(ctx, Path::new(raw)).await {
+        return Ok(t);
+    }
+    if require_known {
+        return Err(RpcError::invalid("not a file produced by Polymind"));
+    }
+    canon(Path::new(raw)).filter(|t| t.is_file()).ok_or_else(|| RpcError::invalid(format!("file not found: {raw}")))
+}
+
+fn spawn_detached(mut cmd: std::process::Command) -> Result<(), RpcError> {
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    cmd.spawn().map(|_| ()).map_err(|e| RpcError::unavailable(format!("cannot open: {e}")))
+}
+
+async fn files_reveal(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let target = resolve_for_files(ctx, p, false).await?;
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(format!("/select,{}", target.display()));
+        spawn_detached(c)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = std::process::Command::new("open");
+        c.arg("-R").arg(&target);
+        spawn_detached(c)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(target.parent().unwrap_or(Path::new(".")));
+        spawn_detached(c)?;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+async fn files_open(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let target = resolve_for_files(ctx, p, false).await?;
+    if !openable(&target) {
+        return Err(RpcError::invalid("only documents, images, audio and video can be opened from here; use 'show in folder'"));
+    }
+    #[cfg(windows)]
+    {
+        let mut c = std::process::Command::new("explorer.exe");
+        c.arg(&target);
+        spawn_detached(c)?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut c = std::process::Command::new("open");
+        c.arg(&target);
+        spawn_detached(c)?;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&target);
+        spawn_detached(c)?;
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secrets_are_detected() {
+        assert!(is_secret_name("GITHUB_TOKEN"));
+        assert!(is_secret_name("BRAVE_API_KEY"));
+        assert!(is_secret_name("Authorization"));
+        assert!(!is_secret_name("ROOT_DIR"));
+        assert!(!is_secret_name("SEARXNG_URL"));
+        assert!(!is_secret_name("PROJECT_REF"));
+    }
+
+    #[test]
+    fn url_query_secrets_are_masked() {
+        assert_eq!(mask_url("https://x.io/mcp?project_ref=abc&apiKey=zzz"), format!("https://x.io/mcp?project_ref=abc&apiKey={MASK}"));
+    }
+
+    #[test]
+    fn command_lines_are_quoted() {
+        let t = McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "pkg".into(), "C:\\My Docs".into()], env: Default::default() };
+        assert_eq!(transport_view(&t).1, "npx -y pkg \"C:\\My Docs\"");
+    }
+}

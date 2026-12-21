@@ -1,0 +1,24 @@
+//! OpenClaw gateway-protocol (v4) adapter for Polymind.
+//!
+//! `UiServer` serves the vendored OpenClaw Control UI and speaks its WebSocket protocol on top of
+//! the Polymind engine, router, store and MCP manager. See `README.md` for composition.
+
+mod conn;
+mod convert;
+mod ctx;
+mod gate;
+mod hub;
+mod methods;
+mod send;
+mod studio_tools; // POLYMIND: studio
+mod server;
+mod translate;
+mod wire;
+
+pub use ctx::{UiConfig, UiCtx, UiDeps, UiExtras, FolderPicker}; // POLYMIND: coding (FolderPicker)
+pub use gate::UiPermissionGate;
+pub use hub::{UiEventHub, OutFrame};
+pub use methods::{advertised_methods, EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
+pub use server::UiServer;
+pub use studio_tools::{document_tools, library_tools}; // POLYMIND: studio
+pub use wire::RpcError;

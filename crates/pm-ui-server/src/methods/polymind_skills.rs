@@ -1,0 +1,1122 @@
+//! Skills and plugins (Agent Skills format, Claude-Code / Cowork style plugins).
+//!
+//! OpenClaw methods the stock Skills pages call, answered from the filesystem skills of `pm_engine::skills`:
+//! * `skills.status`          installed skills (project / user / plugin / bundled) as a `SkillStatusReport`
+//! * `skills.update`          `{skillKey, enabled}` switch one skill; `{source:"clawhub", slug?|all}` reinstall plugins
+//! * `skills.skillCard`       the SKILL.md of an installed skill
+//! * `skills.search|categories|detail|install`   the plugin catalog (bundled collections + added marketplaces)
+//!   mapped on the "registry" screens; `installRef` is `<collection>/<plugin>`
+//! * `skills.securityVerdicts`  empty list (nothing is scanned remotely)
+//! * `skills.library.list`    empty (the shared team skill library is an OpenClaw server feature)
+//! * `plugins.list`          installed Polymind plugins, read-only, for the Plugins page / Skill Workshop availability check
+//!
+//! Polymind-only (`polymind.skills.*`):
+//! * `list {cwd?}`            skills + installed plugins + marketplaces
+//! * `read {key, file?}`      SKILL.md body / a bundled file of a skill
+//! * `setEnabled {kind:"skill"|"plugin", key, enabled}`
+//! * `catalog {query?}`       collections with their plugins
+//! * `install {ref}|{path}|{url, subdir?, ref?}`   from the catalog, a local folder or a git URL (git clone, no scripts run)
+//! * `uninstall {name}`
+//! * `marketplaceAdd {url|path}` / `marketplaceRemove {id}`
+//! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true}`  plugin `.mcp.json` servers; nothing starts
+//!   until the user confirmed the exact command lines
+//!
+//! Plugin hooks are never executed (reported in `hooksIgnored`). Scripts bundled with a skill are only ever read.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use pm_engine::skills::{self as sk, MarketPlugin, Marketplace, PluginInfo, PluginSource, Roots, SkillRecord, SkillSource};
+use pm_types::*;
+use serde_json::{json, Value};
+
+use crate::ctx::UiCtx;
+use crate::wire::*;
+
+pub const METHODS: &[&str] = &[
+    "skills.status",
+    "skills.update",
+    "skills.skillCard",
+    "skills.search",
+    "skills.categories",
+    "skills.detail",
+    "skills.install",
+    "skills.securityVerdicts",
+    "skills.library.list",
+    "plugins.list",
+    "polymind.skills.list",
+    "polymind.skills.read",
+    "polymind.skills.setEnabled",
+    "polymind.skills.catalog",
+    "polymind.skills.install",
+    "polymind.skills.uninstall",
+    "polymind.skills.marketplaceAdd",
+    "polymind.skills.marketplaceRemove",
+    "polymind.skills.mcpPreview",
+    "polymind.skills.mcpImport",
+];
+
+const EV_CHANGED: &str = "skills.changed";
+const REGISTRY: &str = "polymind";
+const GIT_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Does this module serve `method` (the OpenClaw `skills.*` names are not `polymind.` prefixed)?
+pub fn handles(method: &str) -> bool {
+    METHODS.contains(&method)
+}
+
+pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(match method {
+        "skills.status" => skills_status(ctx, p).await,
+        "skills.update" => skills_update(ctx, p).await,
+        "skills.skillCard" => skills_skill_card(ctx, p).await,
+        "skills.search" => skills_search(ctx, p).await,
+        "skills.categories" => skills_categories(ctx).await,
+        "skills.detail" => skills_detail(ctx, p).await,
+        "skills.install" => skills_install(ctx, p).await,
+        "skills.library.list" => Ok(json!({ "entries": [], "profileId": null, "multipleProfiles": false, "defaultTarget": "unavailable", "canManageWorkspace": false, "defaultSelectionLimit": 0 })),
+        "plugins.list" => plugins_list(ctx, p).await,
+        "skills.securityVerdicts" => Ok(json!({ "schema": "openclaw.skills.security-verdicts.v1", "items": [] })),
+        "polymind.skills.list" => list(ctx, p).await,
+        "polymind.skills.read" => read(ctx, p).await,
+        "polymind.skills.setEnabled" => set_enabled(ctx, p).await,
+        "polymind.skills.catalog" => catalog_method(ctx, p).await,
+        "polymind.skills.install" => install_method(ctx, p).await,
+        "polymind.skills.uninstall" => uninstall(ctx, p).await,
+        "polymind.skills.marketplaceAdd" => marketplace_add(ctx, p).await,
+        "polymind.skills.marketplaceRemove" => marketplace_remove(ctx, p).await,
+        "polymind.skills.mcpPreview" => mcp_preview(ctx, p).await,
+        "polymind.skills.mcpImport" => mcp_import(ctx, p).await,
+        _ => return None,
+    })
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn roots(ctx: &UiCtx, cwd: Option<&Path>) -> Roots {
+    Roots::new(cwd, ctx.deps.engine.home_dir().as_deref())
+}
+
+fn blocking_err(e: tokio::task::JoinError) -> RpcError {
+    RpcError::unavailable(format!("background task failed: {e}"))
+}
+
+async fn cwd_of(ctx: &Arc<UiCtx>, p: &Value) -> Option<PathBuf> {
+    if let Some(c) = p_str(p, "cwd") {
+        let pb = PathBuf::from(c);
+        if pb.is_dir() {
+            return Some(pb);
+        }
+    }
+    let key = p_str(p, "sessionKey")?;
+    let s = ctx.resolve_session(key, p_str(p, "agentId"), false).await.ok()?;
+    s.cwd.map(PathBuf::from).filter(|p| p.is_dir())
+}
+
+fn changed(ctx: &UiCtx) {
+    ctx.emit_event(EV_CHANGED, json!({ "ts": now() }));
+}
+
+fn source_wire(r: &SkillRecord) -> &'static str {
+    match r.source {
+        SkillSource::Project => "openclaw-workspace",
+        SkillSource::User | SkillSource::Plugin => "openclaw-managed",
+        SkillSource::Compat => "openclaw-extra",
+        SkillSource::Bundled => "openclaw-bundled",
+    }
+}
+
+fn skill_json(r: &SkillRecord) -> Value {
+    json!({
+        "key": r.key,
+        "name": r.name,
+        "description": r.description,
+        "source": r.source.as_str(),
+        "plugin": r.plugin,
+        "enabled": r.enabled,
+        "modelHidden": r.model_hidden,
+        "userInvocable": r.user_invocable,
+        "license": r.license,
+        "compatibility": r.compatibility,
+        "argumentHint": r.argument_hint,
+        "allowedTools": r.allowed_tools,
+        "homepage": r.homepage,
+        "path": r.file.display().to_string(),
+        "dir": r.dir.display().to_string(),
+        "sizeBytes": r.size_bytes,
+    })
+}
+
+fn status_entry(r: &SkillRecord, plugin_meta: Option<&sk::InstallMeta>) -> Value {
+    let mut v = json!({
+        "name": r.key,
+        "description": r.description,
+        "source": source_wire(r),
+        "filePath": r.file.display().to_string(),
+        "baseDir": r.dir.display().to_string(),
+        "skillKey": r.key,
+        "bundled": r.source == SkillSource::Bundled,
+        "always": false,
+        "disabled": !r.enabled,
+        "blockedByAllowlist": false,
+        "blockedByAgentFilter": false,
+        "eligible": r.enabled,
+        "platformIncompatible": false,
+        "modelVisible": !r.model_hidden,
+        "userInvocable": r.user_invocable,
+        "commandVisible": r.user_invocable,
+        "requirements": { "anyBins": [], "bins": [], "env": [], "config": [], "os": [] },
+        "missing": { "anyBins": [], "bins": [], "env": [], "config": [], "os": [] },
+        "configChecks": [],
+        "install": [],
+        "skillCard": { "present": true, "path": r.file.display().to_string(), "sizeBytes": r.size_bytes },
+        "plugin": r.plugin,
+    });
+    if let Some(h) = &r.homepage {
+        v["homepage"] = json!(h);
+    }
+    if let (Some(plugin), Some(meta)) = (&r.plugin, plugin_meta) {
+        if let Some(rf) = meta.source.strip_prefix("catalog:") {
+            v["clawhub"] = json!({
+                "status": "linked",
+                "valid": true,
+                "registry": REGISTRY,
+                "slug": plugin,
+                "ownerHandle": rf.split_once('/').map(|(c, _)| c).unwrap_or(""),
+                "requestedReference": rf,
+                "installedVersion": meta.version.clone().unwrap_or_else(|| "1".into()),
+            });
+        }
+    }
+    v
+}
+
+fn plugin_json(info: &PluginInfo, state: &sk::SkillsState) -> Value {
+    let meta = sk::read_install_meta(&info.dir).unwrap_or_default();
+    json!({
+        "name": info.name,
+        "version": info.version,
+        "description": info.description,
+        "author": info.author,
+        "homepage": info.homepage,
+        "license": info.license,
+        "keywords": info.keywords,
+        "skills": info.skill_dirs.len(),
+        "commands": info.command_files.len(),
+        "mcpServers": info.mcp_server_names,
+        "mcpImported": meta.mcp_imported,
+        "hooksIgnored": info.hooks_ignored,
+        "enabled": !state.disabled_plugins.contains(&info.name),
+        "source": meta.source,
+        "installedAt": meta.installed_at,
+        "dir": info.dir.display().to_string(),
+    })
+}
+
+fn installed_plugins(roots: &Roots) -> Vec<PluginInfo> {
+    sk::installed_plugin_dirs(roots).iter().filter_map(|d| sk::read_plugin(d).ok()).collect()
+}
+
+// ------------------------------------------------------------------ marketplaces (bundled + added)
+
+struct Collection {
+    id: String,
+    name: String,
+    owner: Option<String>,
+    origin: &'static str, // bundled | git | folder
+    dir: PathBuf,
+    url: Option<String>,
+    market: Marketplace,
+}
+
+fn marketplaces_index(roots: &Roots) -> Option<PathBuf> {
+    roots.home.as_ref().map(|h| h.join(".polymind").join("marketplaces.json"))
+}
+
+fn read_index(roots: &Roots) -> Vec<Value> {
+    marketplaces_index(roots)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|t| serde_json::from_str::<Vec<Value>>(&t).ok())
+        .unwrap_or_default()
+}
+
+fn write_index(roots: &Roots, list: &[Value]) -> Result<(), RpcError> {
+    let p = marketplaces_index(roots).ok_or_else(|| RpcError::unavailable("no home directory"))?;
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).map_err(|e| RpcError::unavailable(e.to_string()))?;
+    }
+    std::fs::write(&p, serde_json::to_vec_pretty(list).unwrap_or_default()).map_err(|e| RpcError::unavailable(e.to_string()))
+}
+
+fn load_collections(roots: &Roots) -> Vec<Collection> {
+    let mut out = Vec::new();
+    if let Some(b) = &roots.bundled {
+        for (id, dir, market) in sk::bundled_collections(b) {
+            out.push(Collection { id, name: market.name.clone(), owner: market.owner.clone(), origin: "bundled", dir, url: None, market });
+        }
+    }
+    for e in read_index(roots) {
+        let id = e["id"].as_str().unwrap_or("").to_string();
+        let origin = if e["origin"] == "git" { "git" } else { "folder" };
+        let dir = e["path"].as_str().map(PathBuf::from).unwrap_or_default();
+        let mp_file = dir.join(".claude-plugin").join("marketplace.json");
+        let Ok(text) = std::fs::read_to_string(&mp_file) else { continue };
+        let Ok(market) = sk::parse_marketplace(&text) else { continue };
+        if id.is_empty() || out.iter().any(|c| c.id == id) {
+            continue;
+        }
+        out.push(Collection { id, name: market.name.clone(), owner: market.owner.clone(), origin, dir, url: e["url"].as_str().map(String::from), market });
+    }
+    out
+}
+
+fn find_entry<'a>(cols: &'a [Collection], rf: &str) -> Option<(&'a Collection, &'a MarketPlugin)> {
+    let (cid, name) = rf.rsplit_once('/')?;
+    let cid = cid.trim_start_matches('@');
+    let c = cols.iter().find(|c| c.id == cid)?;
+    let p = c.market.plugins.iter().find(|p| p.name == name)?;
+    Some((c, p))
+}
+
+fn entry_json(c: &Collection, p: &MarketPlugin, installed: &HashSet<String>) -> Value {
+    let local = sk::resolve_local(&c.dir, p);
+    let info = local.as_deref().and_then(sk::plugin_summary);
+    let (kind, url) = match &p.source {
+        PluginSource::Local(_) => ("local", None),
+        PluginSource::Git { url, .. } => ("git", Some(url.clone())),
+        PluginSource::Unsupported(_) => ("unsupported", None),
+    };
+    json!({
+        "ref": format!("{}/{}", c.id, p.name),
+        "collection": c.id,
+        "name": p.name,
+        "displayName": p.display_name,
+        "description": p.description,
+        "category": p.category,
+        "version": p.version.clone().or_else(|| info.as_ref().and_then(|i| i.version.clone())),
+        "homepage": p.homepage,
+        "kind": if kind == "local" && local.is_none() { "missing" } else { kind },
+        "url": url,
+        "skills": info.as_ref().map(|i| i.skill_dirs.len()),
+        "commands": info.as_ref().map(|i| i.command_files.len()),
+        "mcpServers": info.as_ref().map(|i| i.mcp_server_names.clone()),
+        "license": info.as_ref().and_then(|i| i.license.clone()),
+        "installed": installed.contains(&p.name),
+        "installable": matches!(kind, "local" | "git") && !(kind == "local" && local.is_none()),
+    })
+}
+
+fn collections_json(roots: &Roots, cols: &[Collection], query: Option<&str>) -> Vec<Value> {
+    let installed: HashSet<String> = installed_plugins(roots).into_iter().map(|i| i.name).collect();
+    let q = query.map(str::to_lowercase);
+    cols.iter()
+        .map(|c| {
+            let mut ordered: Vec<&MarketPlugin> = c.market.plugins.iter().collect();
+            ordered.sort_by_key(|p| !matches!(p.source, PluginSource::Local(_))); // folders of the collection first, remote git entries after
+            let plugins: Vec<Value> = ordered
+                .into_iter()
+                .filter(|p| match &q {
+                    Some(q) => p.name.to_lowercase().contains(q) || p.display_name.to_lowercase().contains(q) || p.description.to_lowercase().contains(q) || p.category.as_deref().unwrap_or("").to_lowercase().contains(q),
+                    None => true,
+                })
+                .map(|p| entry_json(c, p, &installed))
+                .collect();
+            json!({ "id": c.id, "name": c.name, "owner": c.owner, "origin": c.origin, "url": c.url, "plugins": plugins })
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------ git
+
+fn valid_git_url(raw: &str) -> Result<String, RpcError> {
+    let t = raw.trim();
+    if t.is_empty() || t.len() > 500 || t.starts_with('-') || t.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(RpcError::invalid("invalid git URL"));
+    }
+    if let Some(rest) = t.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or("");
+        if host.is_empty() || host.contains('@') && host.starts_with('@') {
+            return Err(RpcError::invalid("invalid git URL"));
+        }
+        return Ok(t.to_string());
+    }
+    // owner/repo shorthand = GitHub
+    let parts: Vec<&str> = t.trim_end_matches(".git").split('/').collect();
+    let ok = |s: &str| !s.is_empty() && !s.starts_with('.') && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if parts.len() == 2 && parts.iter().all(|s| ok(s)) {
+        return Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]));
+    }
+    Err(RpcError::invalid("only https:// git URLs (or owner/repo for GitHub) can be imported"))
+}
+
+fn valid_ref(r: &str) -> Result<(), RpcError> {
+    if r.is_empty() || r.len() > 200 || r.starts_with('-') || !r.chars().all(|c| c.is_ascii_alphanumeric() || "._/-".contains(c)) {
+        return Err(RpcError::invalid("invalid git ref"));
+    }
+    Ok(())
+}
+
+/// Shallow `git clone` into `dest`. No hooks, submodules, LFS smudge or credential prompts; nothing from the
+/// repository is executed.
+async fn git_clone(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), RpcError> {
+    let url = valid_git_url(url)?;
+    if let Some(r) = git_ref {
+        valid_ref(r)?;
+    }
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-c").arg("core.symlinks=false").arg("-c").arg("core.fsmonitor=false").arg("-c").arg("protocol.allow=never").arg("-c").arg("protocol.https.allow=always").arg("-c").arg("filter.lfs.smudge=").arg("-c").arg("filter.lfs.process=").arg("-c").arg("filter.lfs.required=false");
+    cmd.arg("clone").arg("--depth").arg("1").arg("--single-branch").arg("--no-tags");
+    if let Some(r) = git_ref {
+        cmd.arg("--branch").arg(r);
+    }
+    cmd.arg("--").arg(&url).arg(dest);
+    cmd.env("GIT_TERMINAL_PROMPT", "0").env("GIT_LFS_SKIP_SMUDGE", "1").env("GCM_INTERACTIVE", "never").env("GIT_ASKPASS", "echo");
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    let child = cmd.spawn().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            RpcError::unavailable("git is not installed (needed to import from a URL)")
+        } else {
+            RpcError::unavailable(format!("could not start git: {e}"))
+        }
+    })?;
+    let out = match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
+        Ok(Ok(o)) => o,
+        Ok(Err(e)) => return Err(RpcError::unavailable(format!("git failed: {e}"))),
+        Err(_) => return Err(RpcError::unavailable("git clone timed out")),
+    };
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr);
+        let last = msg.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git clone failed");
+        return Err(RpcError::invalid(format!("git clone failed: {}", last.trim())));
+    }
+    Ok(())
+}
+
+fn temp_clone_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("polymind-clone-{}", new_id()))
+}
+
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn join_subdir(base: &Path, sub: Option<&str>) -> Result<PathBuf, RpcError> {
+    match sub.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(base.to_path_buf()),
+        Some(s) => {
+            let rel = Path::new(s.trim_start_matches("./"));
+            if rel.is_absolute() || rel.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                return Err(RpcError::invalid("the sub-folder must be a relative path"));
+            }
+            let d = base.join(rel);
+            if !d.is_dir() {
+                return Err(RpcError::invalid(format!("sub-folder not found in the repository: {s}")));
+            }
+            Ok(d)
+        }
+    }
+}
+
+// ------------------------------------------------------------------ install core
+
+struct Installed {
+    plugin: PluginInfo,
+}
+
+async fn install_from_dir(roots: &Roots, dir: PathBuf, hint: Option<String>, source: String) -> Result<Installed, RpcError> {
+    let roots = roots.clone();
+    let plugin = tokio::task::spawn_blocking(move || sk::install_plugin_dir(&roots, &dir, hint.as_deref(), &source)).await.map_err(blocking_err)??;
+    Ok(Installed { plugin })
+}
+
+async fn install_catalog_entry(ctx: &UiCtx, roots: &Roots, rf: &str) -> Result<Installed, RpcError> {
+    let r2 = roots.clone();
+    let cols = tokio::task::spawn_blocking(move || load_collections(&r2)).await.map_err(blocking_err)?;
+    let (c, p) = find_entry(&cols, rf).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {rf}")))?;
+    let source = format!("catalog:{}/{}", c.id, p.name);
+    let _ = ctx;
+    match &p.source {
+        PluginSource::Local(_) => {
+            let dir = sk::resolve_local(&c.dir, p).ok_or_else(|| RpcError::invalid("this plugin is not part of the bundled copy"))?;
+            install_from_dir(roots, dir, Some(p.name.clone()), source).await
+        }
+        PluginSource::Git { url, subdir, git_ref } => {
+            let tmp = TempDir(temp_clone_dir());
+            git_clone(url, git_ref.as_deref(), &tmp.0).await?;
+            let dir = join_subdir(&tmp.0, subdir.as_deref())?;
+            install_from_dir(roots, dir, Some(p.name.clone()), source).await
+        }
+        PluginSource::Unsupported(k) => Err(RpcError::invalid(format!("plugin source type '{k}' is not supported (only folders in the collection and git URLs)"))),
+    }
+}
+
+fn warnings_for(info: &PluginInfo) -> Vec<String> {
+    let mut w = vec![];
+    if !info.mcp_server_names.is_empty() {
+        let shown: Vec<&str> = info.mcp_server_names.iter().take(4).map(String::as_str).collect();
+        let more = info.mcp_server_names.len().saturating_sub(shown.len());
+        w.push(format!("Includes {} MCP server(s) ({}{}). They are not started: review and import them first.", info.mcp_server_names.len(), shown.join(", "), if more > 0 { format!(", +{more} more") } else { String::new() }));
+    }
+    if !info.hooks_ignored.is_empty() {
+        w.push("Hooks in this plugin are ignored (Polymind never runs plugin hooks).".into());
+    }
+    w
+}
+
+fn install_result(info: &PluginInfo, state: &sk::SkillsState) -> Value {
+    json!({ "kind": "plugin", "plugin": plugin_json(info, state), "warnings": warnings_for(info) })
+}
+
+// ------------------------------------------------------------------ OpenClaw methods
+
+async fn skills_status(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let cwd = cwd_of(ctx, p).await;
+    let r = roots(ctx, cwd.as_deref());
+    let rr = r.clone();
+    let (all, plugins) = tokio::task::spawn_blocking(move || (sk::discover(&rr), installed_plugins(&rr))).await.map_err(blocking_err)?;
+    if p_str(p, "projection") == Some("names") {
+        return Ok(json!({ "skills": all.iter().filter(|s| s.enabled).map(|s| json!({ "name": s.key })).collect::<Vec<_>>() }));
+    }
+    let metas: BTreeMap<String, sk::InstallMeta> = plugins.iter().map(|i| (i.name.clone(), sk::read_install_meta(&i.dir).unwrap_or_default())).collect();
+    let skills: Vec<Value> = all.iter().map(|s| status_entry(s, s.plugin.as_ref().and_then(|n| metas.get(n)))).collect();
+    Ok(json!({
+        "workspaceDir": cwd.map(|c| c.display().to_string()).unwrap_or_default(),
+        "managedSkillsDir": r.user_skills_dir().map(|d| d.display().to_string()).unwrap_or_default(),
+        "skills": skills,
+    }))
+}
+
+async fn skills_update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    if p_str(p, "source") == Some("clawhub") {
+        return reinstall_plugins(ctx, p).await;
+    }
+    let key = p_str(p, "skillKey").ok_or_else(|| RpcError::invalid("skillKey required"))?.to_string();
+    if p_has(p, "apiKey") || p_has(p, "env") {
+        return Err(RpcError::invalid("skills do not take API keys here: add the key under Accounts"));
+    }
+    let Some(enabled) = p_bool(p, "enabled") else { return Ok(json!({ "ok": true, "skillKey": key })) };
+    set_skill_enabled(ctx, &key, enabled).await?;
+    Ok(json!({ "ok": true, "skillKey": key, "config": { "enabled": enabled } }))
+}
+
+async fn set_skill_enabled(ctx: &Arc<UiCtx>, key: &str, enabled: bool) -> Result<(), RpcError> {
+    let r = roots(ctx, None);
+    let key = key.to_string();
+    tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let mut st = sk::load_state(&r);
+        if enabled {
+            st.disabled_skills.remove(&key);
+        } else {
+            st.disabled_skills.insert(key);
+        }
+        sk::save_state(&r, &st)?;
+        Ok(())
+    })
+    .await
+    .map_err(blocking_err)??;
+    changed(ctx);
+    Ok(())
+}
+
+async fn reinstall_plugins(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    let want = p_str(p, "slug").map(|s| s.rsplit('/').next().unwrap_or(s).to_string());
+    let rr = r.clone();
+    let plugins = tokio::task::spawn_blocking(move || installed_plugins(&rr)).await.map_err(blocking_err)?;
+    let (mut done, mut failed) = (vec![], vec![]);
+    for info in plugins {
+        if let Some(w) = &want {
+            if &info.name != w {
+                continue;
+            }
+        } else if p_bool(p, "all") != Some(true) {
+            continue;
+        }
+        let meta = sk::read_install_meta(&info.dir).unwrap_or_default();
+        let res = match meta.source.strip_prefix("catalog:") {
+            Some(rf) => install_catalog_entry(ctx, &r, rf).await.map(|_| ()),
+            None => Err(RpcError::invalid(format!("{} was imported from {}; import it again to update", info.name, meta.source))),
+        };
+        match res {
+            Ok(()) => done.push(info.name),
+            Err(e) => failed.push(format!("{}: {}", info.name, e.message)),
+        }
+    }
+    changed(ctx);
+    let message = if failed.is_empty() { format!("Updated {} plugin(s).", done.len()) } else { format!("Updated {}; {}", done.len(), failed.join("; ")) };
+    Ok(json!({ "ok": failed.is_empty(), "message": message, "updated": done }))
+}
+
+async fn skills_skill_card(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "skillKey").ok_or_else(|| RpcError::invalid("skillKey required"))?.to_string();
+    let cwd = cwd_of(ctx, p).await;
+    let r = roots(ctx, cwd.as_deref());
+    let k2 = key.clone();
+    let res = tokio::task::spawn_blocking(move || -> Result<(String, u64, String), RpcError> {
+        let all = sk::discover(&r);
+        let rec = all.iter().find(|s| s.key == k2).ok_or_else(|| RpcError::invalid(format!("skill not found: {k2}")))?;
+        let text = std::fs::read_to_string(&rec.file).map_err(|e| RpcError::unavailable(e.to_string()))?;
+        Ok((rec.file.display().to_string(), text.len() as u64, text))
+    })
+    .await
+    .map_err(blocking_err)??;
+    Ok(json!({ "schema": "openclaw.skills.skill-card.v1", "skillKey": key, "path": res.0, "sizeBytes": res.1, "content": res.2 }))
+}
+
+fn split_ref(rf: &str) -> &str {
+    rf.trim().trim_start_matches('@')
+}
+
+async fn skills_search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    let query = p_str(p, "query").map(str::to_lowercase);
+    let category = p_str(p, "category").map(String::from);
+    let offset: usize = p_str(p, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
+    let limit = p_u64(p, "limit").unwrap_or(20).clamp(1, 100) as usize;
+    let rr = r.clone();
+    let cols = tokio::task::spawn_blocking(move || load_collections(&rr)).await.map_err(blocking_err)?;
+    let mut hits: Vec<(f64, &Collection, &MarketPlugin)> = vec![];
+    for c in &cols {
+        if category.as_deref().map(|cat| cat != c.id && Some(cat) != p_cat_slug(c).as_deref()).unwrap_or(false) {
+            continue;
+        }
+        for pl in &c.market.plugins {
+            let name = pl.name.to_lowercase();
+            let score = match &query {
+                None => 1.0,
+                Some(q) => {
+                    if name == *q {
+                        10.0
+                    } else if name.contains(q) || pl.display_name.to_lowercase().contains(q) {
+                        5.0
+                    } else if pl.description.to_lowercase().contains(q) || pl.category.as_deref().unwrap_or("").to_lowercase().contains(q) {
+                        2.0
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            // bundled local entries first, remote last
+            let boost = match (&pl.source, c.origin) {
+                (PluginSource::Local(_), _) => 0.5,
+                _ => 0.0,
+            };
+            hits.push((score + boost, c, pl));
+        }
+    }
+    hits.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.2.name.cmp(&b.2.name)));
+    let total = hits.len();
+    let page: Vec<Value> = hits
+        .into_iter()
+        .skip(offset)
+        .take(limit)
+        .map(|(score, c, pl)| {
+            json!({
+                "official": c.id == "knowledge-work-plugins",
+                "score": score,
+                "slug": pl.name,
+                "categories": [c.id],
+                "registry": REGISTRY,
+                "ownerHandle": c.id,
+                "installRef": format!("{}/{}", c.id, pl.name),
+                "displayName": pl.display_name,
+                "summary": pl.description,
+                "version": pl.version,
+            })
+        })
+        .collect();
+    let mut out = json!({ "results": page });
+    if offset + limit < total {
+        out["nextCursor"] = json!((offset + limit).to_string());
+    }
+    Ok(out)
+}
+
+fn p_cat_slug(c: &Collection) -> Option<String> {
+    Some(c.id.clone())
+}
+
+async fn skills_categories(ctx: &Arc<UiCtx>) -> RpcResult {
+    let r = roots(ctx, None);
+    let cols = tokio::task::spawn_blocking(move || load_collections(&r)).await.map_err(blocking_err)?;
+    let cats: Vec<Value> = cols
+        .iter()
+        .filter(|c| c.id.chars().next().map(|ch| ch.is_ascii_lowercase()).unwrap_or(false))
+        .map(|c| json!({ "slug": c.id, "label": c.name, "description": format!("{} plugin(s){}", c.market.plugins.len(), c.owner.as_ref().map(|o| format!(" by {o}")).unwrap_or_default()) }))
+        .collect();
+    Ok(json!({ "categories": cats }))
+}
+
+async fn skills_detail(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let rf = split_ref(p_str(p, "slug").ok_or_else(|| RpcError::invalid("slug required"))?).to_string();
+    let r = roots(ctx, None);
+    let res = tokio::task::spawn_blocking(move || -> Result<Value, RpcError> {
+        let cols = load_collections(&r);
+        let (c, pl) = find_entry(&cols, &rf).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {rf}")))?;
+        let local = sk::resolve_local(&c.dir, pl);
+        let info = local.as_deref().and_then(sk::plugin_summary);
+        let mut card = String::new();
+        card.push_str(&format!("# {}\n\n{}\n\n", pl.display_name, pl.description));
+        match (&pl.source, &info) {
+            (PluginSource::Git { url, subdir, .. }, _) => {
+                card.push_str(&format!("**Remote plugin.** Installing downloads it with `git clone` from `{url}`{}. Polymind does not review its contents; skills are plain text and nothing in it is run on install.\n\n", subdir.as_ref().map(|s| format!(" (folder `{s}`)")).unwrap_or_default()));
+            }
+            (PluginSource::Unsupported(k), _) => card.push_str(&format!("This entry uses the source type `{k}`, which Polymind cannot install.\n\n")),
+            _ => {}
+        }
+        if let Some(i) = &info {
+            let skills: Vec<SkillRecord> = i.skill_dirs.iter().filter_map(|d| sk::read_skill_dir(d, SkillSource::Plugin, Some(&i.name))).collect();
+            if !skills.is_empty() {
+                card.push_str(&format!("## Skills ({})\n\n", skills.len()));
+                for s in skills.iter().take(60) {
+                    card.push_str(&format!("- **{}** - {}\n", s.name, s.description.chars().take(180).collect::<String>()));
+                }
+                card.push('\n');
+            }
+            let cmds = sk::plugin_commands(i);
+            if !cmds.is_empty() {
+                card.push_str(&format!("## Commands ({})\n\n", cmds.len()));
+                for (n, d, _) in cmds.iter().take(40) {
+                    card.push_str(&format!("- `/{n}` - {d}\n"));
+                }
+                card.push('\n');
+            }
+            if !i.mcp_server_names.is_empty() {
+                card.push_str(&format!("## MCP servers ({})\n\n{}\n\nThey are never started automatically. After install you review each command line before importing.\n\n", i.mcp_server_names.len(), i.mcp_server_names.iter().map(|n| format!("- `{n}`")).collect::<Vec<_>>().join("\n")));
+            }
+            if !i.hooks_ignored.is_empty() {
+                card.push_str("Hooks in this plugin are ignored.\n\n");
+            }
+            if let Some(l) = &i.license {
+                card.push_str(&format!("License: {l}\n\n"));
+            }
+            if let Ok(readme) = std::fs::read_to_string(i.dir.join("README.md")) {
+                card.push_str("---\n\n");
+                card.push_str(&readme.chars().take(12_000).collect::<String>());
+            }
+        }
+        let ts = now();
+        Ok(json!({
+            "registry": REGISTRY,
+            "source": "clawhub",
+            "installRef": format!("{}/{}", c.id, pl.name),
+            "card": { "status": "available", "content": card },
+            "skill": {
+                "slug": pl.name,
+                "displayName": pl.display_name,
+                "summary": pl.description,
+                "description": pl.description,
+                "topics": pl.category.iter().cloned().collect::<Vec<_>>(),
+                "createdAt": ts,
+                "updatedAt": ts,
+                "isOfficial": c.id == "knowledge-work-plugins",
+            },
+            "latestVersion": pl.version.as_ref().map(|v| json!({ "version": v, "createdAt": ts, "license": info.as_ref().and_then(|i| i.license.clone()) })),
+            "owner": { "handle": c.id, "displayName": c.owner.clone().unwrap_or_else(|| c.name.clone()) },
+        }))
+    })
+    .await
+    .map_err(blocking_err)??;
+    Ok(res)
+}
+
+async fn skills_install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    if p_str(p, "source") != Some("clawhub") {
+        return Err(RpcError::invalid("only catalog installs are supported here"));
+    }
+    let rf = split_ref(p_str(p, "slug").ok_or_else(|| RpcError::invalid("slug required"))?).to_string();
+    let r = roots(ctx, None);
+    let inst = install_catalog_entry(ctx, &r, &rf).await?;
+    changed(ctx);
+    let warnings = warnings_for(&inst.plugin);
+    Ok(json!({
+        "ok": true,
+        "message": format!("Installed {} ({} skills, {} commands).", inst.plugin.name, inst.plugin.skill_dirs.len(), inst.plugin.command_files.len()),
+        "warning": if warnings.is_empty() { Value::Null } else { json!(warnings.join("\n")) },
+    }))
+}
+
+async fn plugins_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    let (plugins, st) = tokio::task::spawn_blocking(move || (installed_plugins(&r), sk::load_state(&r))).await.map_err(blocking_err)?;
+    if p_str(p, "projection") == Some("names") {
+        return Ok(json!({ "plugins": plugins.iter().map(|i| json!({ "name": i.name })).collect::<Vec<_>>() }));
+    }
+    let list: Vec<Value> = plugins
+        .iter()
+        .map(|i| {
+            let meta = sk::read_install_meta(&i.dir).unwrap_or_default();
+            let enabled = !st.disabled_plugins.contains(&i.name);
+            let mut v = json!({
+                "id": i.name,
+                "name": i.name,
+                "description": i.description,
+                "origin": "polymind",
+                "installed": true,
+                "enabled": enabled,
+                "state": if enabled { "enabled" } else { "disabled" },
+                "installedAt": meta.installed_at,
+                "removable": false,
+                "kind": ["skills"],
+            });
+            if let Some(ver) = &i.version {
+                v["version"] = json!(ver);
+            }
+            v
+        })
+        .collect();
+    Ok(json!({ "plugins": list, "diagnostics": [], "mutationAllowed": false }))
+}
+
+// ------------------------------------------------------------------ polymind.skills.*
+
+async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let cwd = cwd_of(ctx, p).await;
+    let r = roots(ctx, cwd.as_deref());
+    let rr = r.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let st = sk::load_state(&rr);
+        let skills: Vec<Value> = sk::discover(&rr).iter().map(skill_json).collect();
+        let plugins: Vec<Value> = installed_plugins(&rr).iter().map(|i| plugin_json(i, &st)).collect();
+        let cols = load_collections(&rr);
+        let markets: Vec<Value> = cols.iter().map(|c| json!({ "id": c.id, "name": c.name, "owner": c.owner, "origin": c.origin, "url": c.url, "plugins": c.market.plugins.len() })).collect();
+        json!({
+            "skills": skills,
+            "plugins": plugins,
+            "marketplaces": markets,
+            "userDir": rr.user_skills_dir().map(|d| d.display().to_string()),
+            "pluginsDir": rr.plugins_dir().map(|d| d.display().to_string()),
+            "bundledDir": rr.bundled.as_ref().map(|d| d.display().to_string()),
+            "cwd": rr.cwd.as_ref().map(|d| d.display().to_string()),
+        })
+    })
+    .await
+    .map_err(blocking_err)?;
+    Ok(out)
+}
+
+async fn read(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?.to_string();
+    let file = p_str(p, "file").map(String::from);
+    let cwd = cwd_of(ctx, p).await;
+    let r = roots(ctx, cwd.as_deref());
+    tokio::task::spawn_blocking(move || -> RpcResult {
+        let all = sk::discover(&r);
+        let rec = all.iter().find(|s| s.key == key).ok_or_else(|| RpcError::invalid(format!("skill not found: {key}")))?;
+        let files = sk::list_resources(&rec.dir, 200);
+        let content = match &file {
+            Some(f) => sk::read_resource(&rec.dir, f, 400_000)?,
+            None => std::fs::read_to_string(&rec.file).map_err(|e| RpcError::unavailable(e.to_string()))?,
+        };
+        Ok(json!({ "skill": skill_json(rec), "file": file.unwrap_or_else(|| "SKILL.md".into()), "content": content, "files": files }))
+    })
+    .await
+    .map_err(blocking_err)?
+}
+
+async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let kind = p_str(p, "kind").unwrap_or("skill");
+    let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?.to_string();
+    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
+    match kind {
+        "skill" => set_skill_enabled(ctx, &key, enabled).await?,
+        "plugin" => {
+            let r = roots(ctx, None);
+            let k = key.clone();
+            tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+                if !sk::installed_plugin_dirs(&r).iter().any(|d| sk::read_plugin(d).map(|i| i.name == k).unwrap_or(false)) {
+                    return Err(RpcError::invalid(format!("plugin not installed: {k}")));
+                }
+                let mut st = sk::load_state(&r);
+                if enabled {
+                    st.disabled_plugins.remove(&k);
+                } else {
+                    st.disabled_plugins.insert(k);
+                }
+                sk::save_state(&r, &st)?;
+                Ok(())
+            })
+            .await
+            .map_err(blocking_err)??;
+            changed(ctx);
+        }
+        _ => return Err(RpcError::invalid("kind must be 'skill' or 'plugin'")),
+    }
+    Ok(json!({ "ok": true, "kind": kind, "key": key, "enabled": enabled }))
+}
+
+async fn catalog_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    let q = p_str(p, "query").map(String::from);
+    tokio::task::spawn_blocking(move || {
+        let cols = load_collections(&r);
+        Ok(json!({ "collections": collections_json(&r, &cols, q.as_deref()), "bundledDir": r.bundled.as_ref().map(|d| d.display().to_string()) }))
+    })
+    .await
+    .map_err(blocking_err)?
+}
+
+/// A folder / checkout that is a marketplace (and not itself a plugin): register it instead of installing.
+fn is_marketplace_root(dir: &Path) -> bool {
+    dir.join(".claude-plugin").join("marketplace.json").is_file() && !dir.join(".claude-plugin").join("plugin.json").is_file() && !dir.join("plugin.json").is_file()
+}
+
+async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    let result = if let Some(rf) = p_str(p, "ref") {
+        install_catalog_entry(ctx, &r, split_ref(rf)).await?.plugin
+    } else if let Some(path) = p_str(p, "path") {
+        let dir = PathBuf::from(path);
+        if !dir.is_dir() {
+            return Err(RpcError::invalid(format!("folder not found: {path}")));
+        }
+        let dir = join_subdir(&dir, p_str(p, "subdir"))?;
+        if is_marketplace_root(&dir) {
+            return register_marketplace(ctx, &r, "folder", None, dir).await;
+        }
+        let hint = dir.file_name().and_then(|n| n.to_str()).map(String::from);
+        install_from_dir(&r, dir.clone(), hint, format!("folder:{}", dir.display())).await?.plugin
+    } else if let Some(url) = p_str(p, "url") {
+        let url = valid_git_url(url)?;
+        let tmp = TempDir(temp_clone_dir());
+        git_clone(&url, p_str(p, "ref"), &tmp.0).await?;
+        let dir = join_subdir(&tmp.0, p_str(p, "subdir"))?;
+        if is_marketplace_root(&dir) {
+            // keep the clone: a marketplace is browsed later
+            return marketplace_add(ctx, &json!({ "url": url, "ref": p_str(p, "ref") })).await;
+        }
+        let hint = url.trim_end_matches(".git").rsplit('/').next().map(String::from);
+        install_from_dir(&r, dir, hint, format!("git:{url}")).await?.plugin
+    } else {
+        return Err(RpcError::invalid("one of `ref`, `path` or `url` is required"));
+    };
+    changed(ctx);
+    let st = sk::load_state(&r);
+    Ok(install_result(&result, &st))
+}
+
+async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?.to_string();
+    let r = roots(ctx, None);
+    let n2 = name.clone();
+    tokio::task::spawn_blocking(move || sk::uninstall_plugin(&r, &n2)).await.map_err(blocking_err)??;
+    changed(ctx);
+    Ok(json!({ "ok": true, "name": name }))
+}
+
+async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Option<String>, dir: PathBuf) -> RpcResult {
+    let text = std::fs::read_to_string(dir.join(".claude-plugin").join("marketplace.json")).map_err(|_| RpcError::invalid("no .claude-plugin/marketplace.json found"))?;
+    let market = sk::parse_marketplace(&text)?;
+    let id = sk::sanitize_plugin_name(&market.name);
+    let r2 = r.clone();
+    let (origin, dir2, url2, id2) = (origin.to_string(), dir.clone(), url.clone(), id.clone());
+    tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let mut list = read_index(&r2);
+        list.retain(|e| e["id"].as_str() != Some(&id2));
+        list.push(json!({ "id": id2, "origin": origin, "url": url2, "path": dir2.display().to_string(), "addedAt": now() }));
+        write_index(&r2, &list)
+    })
+    .await
+    .map_err(blocking_err)??;
+    changed(ctx);
+    Ok(json!({ "kind": "marketplace", "id": id, "name": market.name, "plugins": market.plugins.len() }))
+}
+
+async fn marketplace_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let r = roots(ctx, None);
+    if let Some(path) = p_str(p, "path") {
+        let dir = PathBuf::from(path);
+        if !dir.join(".claude-plugin").join("marketplace.json").is_file() {
+            return Err(RpcError::invalid("no .claude-plugin/marketplace.json in that folder"));
+        }
+        return register_marketplace(ctx, &r, "folder", None, dir).await;
+    }
+    let url = valid_git_url(p_str(p, "url").ok_or_else(|| RpcError::invalid("`url` or `path` required"))?)?;
+    let base = r.home.as_ref().ok_or_else(|| RpcError::unavailable("no home directory"))?.join(".polymind").join("marketplaces");
+    std::fs::create_dir_all(&base).map_err(|e| RpcError::unavailable(e.to_string()))?;
+    let tmp = base.join(format!(".clone-{}", new_id()));
+    let guard = TempDir(tmp.clone());
+    git_clone(&url, p_str(p, "ref"), &tmp).await?;
+    if !tmp.join(".claude-plugin").join("marketplace.json").is_file() {
+        return Err(RpcError::invalid("the repository has no .claude-plugin/marketplace.json"));
+    }
+    let market = sk::parse_marketplace(&std::fs::read_to_string(tmp.join(".claude-plugin").join("marketplace.json")).map_err(|e| RpcError::invalid(e.to_string()))?)?;
+    let dest = base.join(sk::sanitize_plugin_name(&market.name));
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::rename(&tmp, &dest).map_err(|e| RpcError::unavailable(e.to_string()))?;
+    std::mem::forget(guard); // moved away: nothing left to delete
+    let _ = std::fs::remove_dir_all(dest.join(".git"));
+    register_marketplace(ctx, &r, "git", Some(url), dest).await
+}
+
+async fn marketplace_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?.to_string();
+    let r = roots(ctx, None);
+    let id2 = id.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let mut list = read_index(&r);
+        let Some(pos) = list.iter().position(|e| e["id"].as_str() == Some(&id2)) else {
+            return Err(RpcError::invalid("marketplace not found (bundled collections cannot be removed)"));
+        };
+        let e = list.remove(pos);
+        write_index(&r, &list)?;
+        // delete only checkouts Polymind made itself
+        if e["origin"] == "git" {
+            if let (Some(path), Some(h)) = (e["path"].as_str(), r.home.as_ref()) {
+                let base = h.join(".polymind").join("marketplaces");
+                let pb = PathBuf::from(path);
+                if pb.starts_with(&base) && pb != base {
+                    let _ = std::fs::remove_dir_all(pb);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(blocking_err)??;
+    changed(ctx);
+    Ok(json!({ "ok": true, "id": id }))
+}
+
+// ------------------------------------------------------------------ plugin MCP servers
+
+fn transport_line(t: &McpTransport) -> (&'static str, String, Vec<String>) {
+    match t {
+        McpTransport::Stdio { command, args, env } => {
+            let mut parts = vec![command.clone()];
+            parts.extend(args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }));
+            ("stdio", parts.join(" "), env.keys().cloned().collect())
+        }
+        McpTransport::StreamableHttp { url, headers } => ("http", url.split('?').next().unwrap_or(url).to_string(), headers.keys().cloned().collect()),
+        McpTransport::Sse { url, headers } => ("sse", url.split('?').next().unwrap_or(url).to_string(), headers.keys().cloned().collect()),
+    }
+}
+
+/// One server of a plugin's `.mcp.json`: parsed config, or why it cannot be used (e.g. an empty URL placeholder).
+type McpEntry = (String, Result<McpServerConfig, String>);
+
+async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, Vec<McpEntry>), RpcError> {
+    let r = roots(ctx, None);
+    let n = name.to_string();
+    let (dir, text) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), RpcError> {
+        let info = sk::installed_plugin_dirs(&r).iter().filter_map(|d| sk::read_plugin(d).ok()).find(|i| i.name == n).ok_or_else(|| RpcError::invalid(format!("plugin not installed: {n}")))?;
+        let text = info.mcp_json.clone().ok_or_else(|| RpcError::invalid("this plugin has no MCP servers"))?;
+        Ok((info.dir, text))
+    })
+    .await
+    .map_err(blocking_err)??;
+    let v: Value = serde_json::from_str(&text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
+    let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
+    // each server on its own so one placeholder entry does not hide the others
+    let entries = servers
+        .iter()
+        .map(|(k, cfg)| {
+            let one = json!({ "mcpServers": { k.clone(): cfg.clone() } }).to_string();
+            let parsed = pm_mcp::parse_import(&one).map_err(|e| e.to_string()).and_then(|mut l| l.pop().ok_or_else(|| "empty".to_string()));
+            let parsed = parsed.map_err(|m| m.trim_start_matches("invalid: ").to_string());
+            (k.clone(), parsed)
+        })
+        .collect();
+    Ok((dir, entries))
+}
+
+async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = p_str(p, "plugin").ok_or_else(|| RpcError::invalid("plugin required"))?;
+    let (dir, entries) = plugin_mcp(ctx, name).await?;
+    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
+    let imported = sk::read_install_meta(&dir).map(|m| m.mcp_imported).unwrap_or_default();
+    Ok(json!({
+        "plugin": name,
+        "servers": entries.iter().map(|(n, c)| match c {
+            Ok(c) => {
+                let (kind, line, keys) = transport_line(&c.transport);
+                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "exists": existing.contains(n), "imported": imported.contains(n), "enabled": c.enabled, "problem": Value::Null })
+            }
+            Err(why) => json!({ "name": n, "transport": "", "commandLine": "", "keys": [], "exists": false, "imported": false, "enabled": false, "problem": why }),
+        }).collect::<Vec<_>>(),
+    }))
+}
+
+async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let name = p_str(p, "plugin").ok_or_else(|| RpcError::invalid("plugin required"))?;
+    if p_bool(p, "confirmed") != Some(true) {
+        return Err(RpcError::invalid("import must be confirmed (`confirmed: true`)"));
+    }
+    let names: HashSet<String> = p_str_list(p, "names").into_iter().collect();
+    if names.is_empty() {
+        return Err(RpcError::invalid("select the servers to import (`names`)"));
+    }
+    let (dir, entries) = plugin_mcp(ctx, name).await?;
+    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
+    let overwrite = p_bool(p, "overwrite") == Some(true);
+    let mut servers = vec![];
+    let mut errors = vec![];
+    let mut imported = vec![];
+    for (n, c) in entries.into_iter().filter(|(n, _)| names.contains(n)) {
+        let mut c = match c {
+            Ok(c) => c,
+            Err(why) => {
+                errors.push(json!({ "name": n, "message": why }));
+                continue;
+            }
+        };
+        if existing.contains(&c.name) && !overwrite {
+            errors.push(json!({ "name": c.name, "message": "a server with this name already exists (pass overwrite to replace it)" }));
+            continue;
+        }
+        c.enabled = true;
+        match ctx.deps.mcp.save(c).await {
+            Ok(st) => {
+                imported.push(n.clone());
+                servers.push(json!({ "name": n, "state": serde_json::to_value(st.state).unwrap_or(Value::Null), "error": st.error, "toolCount": st.tools.len() }));
+            }
+            Err(e) => errors.push(json!({ "name": n, "message": e.to_string() })),
+        }
+    }
+    if !imported.is_empty() {
+        let d = dir.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut m = sk::read_install_meta(&d).unwrap_or_default();
+            for n in imported {
+                if !m.mcp_imported.contains(&n) {
+                    m.mcp_imported.push(n);
+                }
+            }
+            let _ = sk::write_install_meta(&d, &m);
+        })
+        .await;
+        changed(ctx);
+    }
+    Ok(json!({ "servers": servers, "errors": errors }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_urls_are_restricted() {
+        assert!(valid_git_url("https://github.com/a/b.git").is_ok());
+        assert_eq!(valid_git_url("anthropics/knowledge-work-plugins").unwrap(), "https://github.com/anthropics/knowledge-work-plugins.git");
+        for bad in ["file:///etc", "ssh://git@x/y", "git@github.com:a/b.git", "-oProxyCommand=x", "ext::sh -c id", "http://x/y", "https://a b/c", "a/b/c", "", "../x"] {
+            assert!(valid_git_url(bad).is_err(), "{bad}");
+        }
+        assert!(valid_ref("main").is_ok() && valid_ref("v1.2/x").is_ok());
+        assert!(valid_ref("--upload-pack=x").is_err() && valid_ref("a b").is_err());
+    }
+
+    #[test]
+    fn subdir_cannot_escape() {
+        let base = std::env::temp_dir();
+        assert!(join_subdir(&base, Some("../x")).is_err());
+        assert!(join_subdir(&base, Some("/abs")).is_err());
+        assert!(join_subdir(&base, None).is_ok());
+    }
+}

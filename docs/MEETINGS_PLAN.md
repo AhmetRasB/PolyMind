@@ -6,7 +6,7 @@ Reference checkout: `_vendor/anarlog` (shallow clone, read-only, MIT root licenc
 ## 0. TL;DR
 
 - anarlog is a native Rust (GPUI) app, ~110 crates. The reusable core for us is small: **WASAPI/CoreAudio capture + AEC + VAD + whisper-rs streaming + pyannote/wespeaker diarization + the enhance prompt templates + Typst PDF export**. All MIT, but **none are published on crates.io**; they are path crates with internal renames, so "reuse" means vendoring (copy + keep LICENSE + notice), not `cargo add`.
-- The vendored OpenClaw `/meetings` page is a **read-only transcript archive**, not a recorder. It calls exactly five gateway methods: `transcripts.list`, `transcripts.get`, `transcripts.export` (markdown | jsonl only), `transcripts.summarize`, `transcripts.status`. There is no start/stop button and no live event channel (live view = polling). We must (a) implement those five in `pm-claw`, (b) add our own `polymind.meetings.*` methods and a small Polymind-owned record bar in the UI for start/stop/devices/templates. `docs/OPENCLAW_PROTOCOL.md` does not mention transcripts at all today; section 3.3 below is the missing spec.
+- The vendored OpenClaw `/meetings` page is a **read-only transcript archive**, not a recorder. It calls exactly five gateway methods: `transcripts.list`, `transcripts.get`, `transcripts.export` (markdown | jsonl only), `transcripts.summarize`, `transcripts.status`. There is no start/stop button and no live event channel (live view = polling). We must (a) implement those five in `pm-ui-server`, (b) add our own `polymind.meetings.*` methods and a small Polymind-owned record bar in the UI for start/stop/devices/templates. `docs/OPENCLAW_PROTOCOL.md` does not mention transcripts at all today; section 3.3 below is the missing spec.
 - Estimate: **~9-11 weeks one engineer** for Windows + macOS with live transcript, notes, export, search. A Windows-only MVP (mic + loopback, whisper.cpp, enhance, archive page) is ~3 weeks.
 
 ## 1. What anarlog does, crate by crate
@@ -86,7 +86,7 @@ Cloud sync/E2EE, Supabase, billing, hosted STT proxy, browser-meeting bridge (GP
 - `pm-meet` (core, no UI): `MeetingEngine` (session state machine `Idle -> Starting -> Recording -> Finalizing -> Done|Failed`), capture orchestration, VAD chunking, STT router, transcript store, notes pipeline, action items, search indexing, export. Depends on `pm-types`, `pm-store`, `pm-media`, `pm-providers`/`pm-router`, `pm-knowledge`, `pm-artifacts`.
 - `pm-audio-capture` (platform): vendored from anarlog (2.2). Trait `AudioSource { fn start(cfg) -> Stream<Frame{ch: Mic|Loopback, f32, ts}> }`. Windows impl = cpal mic + WASAPI loopback; macOS impl = cpal mic + CoreAudio tap; others = mic only.
 - `pm-meet-probe` (this change): examples only, can be deleted when `pm-audio-capture` lands.
-- `pm-claw/src/methods/meetings.rs`: gateway adapter (3.3).
+- `pm-ui-server/src/methods/meetings.rs`: gateway adapter (3.3).
 
 ### 3.2 Pipeline
 ```
@@ -112,7 +112,7 @@ stop -> finalize: stitch, dedupe overlap, optional diarization/ASR-fix patch
 
 ### 3.3 Mapping onto the OpenClaw meetings page
 
-What the vendored UI actually does (`apps/claw-ui/ui/src/pages/meetings/*`, `pages/config/meeting-capture.tsx`, `packages/gateway-protocol/src/schema/transcripts.ts`):
+What the vendored UI actually does (`apps/ui/ui/src/pages/meetings/*`, `pages/config/meeting-capture.tsx`, `packages/gateway-protocol/src/schema/transcripts.ts`):
 
 | Method | Scope | Params | Result |
 |---|---|---|---|

@@ -1,0 +1,565 @@
+//! Shared server context: dependencies, configuration, derived state and the helpers every method uses.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Instant;
+
+use pm_engine::Engine;
+use pm_gateway::Gateway;
+use pm_mcp::McpManager;
+use pm_router::Router;
+use pm_types::*;
+use serde_json::{json, Value};
+
+use crate::convert::*;
+use crate::gate::UiPermissionGate;
+use crate::hub::{UiEventHub, OutFrame};
+use crate::translate::{ApprovalInfo, RunState, SeqCache, SessionStatus};
+use crate::wire::{now, RpcError};
+
+pub const KV_MAIN: &str = "oc/main-session/";
+pub const KV_EPOCH: &str = "oc/epoch/";
+pub const KV_UNREAD: &str = "oc/unread/";
+pub const KV_PREFS: &str = "oc/prefs/";
+pub const KV_GROUPS: &str = "oc/groups";
+pub const KV_SETTINGS: &str = "app/settings";
+
+/// Everything the adapter needs from the rest of Polymind.
+#[derive(Clone)]
+pub struct UiDeps {
+    pub engine: Arc<Engine>,
+    pub router: Arc<Router>,
+    pub store: Arc<dyn Store>,
+    pub mcp: Arc<McpManager>,
+    /// Optional: only used for channel health.
+    pub gateway: Option<Arc<Gateway>>,
+    /// Optional full tool registry (built-ins + MCP). Defaults to the MCP manager's tools.
+    pub tools: Option<Arc<dyn ToolRegistry>>,
+    /// The permission bridge. Pass `gate.clone() as Arc<dyn PermissionGate>` to the engine as well.
+    pub gate: Arc<UiPermissionGate>,
+    /// Feed it every `AgentEvent` (see [`UiEventHub::event_sink`]).
+    pub hub: UiEventHub,
+    /// Polymind-only services behind the `polymind.*` methods (all optional).
+    pub extras: UiExtras,
+}
+
+/// Polymind features that have no OpenClaw counterpart. Each is optional: a missing service
+/// makes its `polymind.*` methods answer "unavailable" instead of failing the connection.
+#[derive(Clone, Default)]
+pub struct UiExtras {
+    /// AgentCouncil port (`polymind.council.*`).
+    pub council: Option<Arc<pm_council::CouncilEnv>>,
+    /// Where council session reports are written.
+    pub council_history_dir: Option<PathBuf>,
+    /// Media studio (`polymind.media.*`).
+    pub media: Option<Arc<pm_media::MediaHub>>,
+    /// Memory + knowledge library (`polymind.memory.*`, `polymind.knowledge.*`).
+    pub knowledge: Option<Arc<pm_knowledge::KnowledgeStore>>,
+    /// Output folder for generated documents (`polymind.artifacts.*`).
+    pub artifacts_dir: Option<PathBuf>,
+    /// Shadow-git checkpoints (`polymind.checkpoints.*`).
+    pub checkpointer: Option<Arc<dyn Checkpointer>>,
+    /// Native folder dialog supplied by the desktop shell (`polymind.projects.pickFolder`). // POLYMIND: coding
+    pub folder_picker: Option<Arc<dyn FolderPicker>>,
+}
+
+/// Native "choose a folder" dialog, implemented by the host (the Tauri shell).
+#[async_trait::async_trait]
+pub trait FolderPicker: Send + Sync {
+    /// `Ok(Some(path))` = chosen, `Ok(None)` = the user cancelled.
+    async fn pick_folder(&self) -> Result<Option<PathBuf>, String>;
+}
+
+#[derive(Debug, Clone)]
+pub struct UiConfig {
+    /// Loopback address to bind (non-loopback addresses are rejected).
+    pub bind: std::net::IpAddr,
+    /// 0 = pick a free port.
+    pub port: u16,
+    /// Built UI (`index.html` + assets). `None` = serve only the WebSocket and the bootstrap JSON.
+    pub static_dir: Option<PathBuf>,
+    /// Fixed auth token (persist it in the keychain); `None` = random per start.
+    pub token: Option<String>,
+    pub assistant_name: String,
+    pub server_version: String,
+    /// Shown as `stateDir` / used for the `configPath` display.
+    pub data_dir: Option<PathBuf>,
+    /// Extra browser origins allowed to open the WebSocket (e.g. a Vite dev server).
+    pub allowed_origins: Vec<String>,
+    pub tick_interval_ms: u64,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            port: 0,
+            static_dir: None,
+            token: None,
+            assistant_name: "Polymind".into(),
+            server_version: env!("CARGO_PKG_VERSION").into(),
+            data_dir: None,
+            allowed_origins: vec![],
+            tick_interval_ms: 30_000,
+        }
+    }
+}
+
+pub(crate) struct QueuedSend {
+    pub run_id: String,
+    pub args: pm_engine::SendArgs,
+    pub text: String,
+}
+
+/// Shared by the HTTP server, every connection and the event translator.
+pub struct UiCtx {
+    pub deps: UiDeps,
+    pub cfg: UiConfig,
+    pub token: String,
+    pub started: Instant,
+    pub boot_id: String,
+    pub(crate) addr: Mutex<Option<SocketAddr>>,
+    pub(crate) mains: RwLock<HashMap<String, String>>,
+    pub(crate) epochs: RwLock<HashMap<String, u64>>,
+    pub(crate) unread: RwLock<HashSet<String>>,
+    pub(crate) runs: Mutex<HashMap<String, RunState>>,
+    pub(crate) status: Mutex<HashMap<String, SessionStatus>>,
+    pub(crate) pending: Mutex<HashMap<String, VecDeque<String>>>,
+    pub(crate) queue: Mutex<HashMap<String, VecDeque<QueuedSend>>>,
+    pub(crate) holds: Mutex<HashMap<String, Vec<OutFrame>>>,
+    pub(crate) done_keys: Mutex<VecDeque<String>>,
+    pub(crate) seq: Mutex<HashMap<String, SeqCache>>,
+    pub(crate) approvals: Mutex<HashMap<String, ApprovalInfo>>,
+    pub(crate) main_lock: tokio::sync::Mutex<()>,
+    pub(crate) pref_lock: tokio::sync::Mutex<()>,
+    pub(crate) config_lock: tokio::sync::Mutex<()>,
+    pub(crate) conns: std::sync::atomic::AtomicUsize,
+}
+
+pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl UiCtx {
+    pub fn new(deps: UiDeps, cfg: UiConfig, token: String) -> Arc<Self> {
+        Arc::new(Self {
+            deps,
+            cfg,
+            token,
+            started: Instant::now(),
+            boot_id: new_id(),
+            addr: Mutex::new(None),
+            mains: RwLock::new(HashMap::new()),
+            epochs: RwLock::new(HashMap::new()),
+            unread: RwLock::new(HashSet::new()),
+            runs: Mutex::new(HashMap::new()),
+            status: Mutex::new(HashMap::new()),
+            pending: Mutex::new(HashMap::new()),
+            queue: Mutex::new(HashMap::new()),
+            holds: Mutex::new(HashMap::new()),
+            done_keys: Mutex::new(VecDeque::new()),
+            seq: Mutex::new(HashMap::new()),
+            approvals: Mutex::new(HashMap::new()),
+            main_lock: tokio::sync::Mutex::new(()),
+            pref_lock: tokio::sync::Mutex::new(()),
+            config_lock: tokio::sync::Mutex::new(()),
+            conns: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+
+    /// Load persisted adapter state (main sessions, epochs, unread flags).
+    pub async fn load_state(&self) {
+        let store = &self.deps.store;
+        if let Ok(list) = store.kv_list(KV_MAIN).await {
+            let mut m = self.mains.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in list {
+                if let (Some(agent), Some(id)) = (k.strip_prefix(KV_MAIN), v.as_str()) {
+                    m.insert(agent.to_string(), id.to_string());
+                }
+            }
+        }
+        if let Ok(list) = store.kv_list(KV_EPOCH).await {
+            let mut m = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in list {
+                if let (Some(id), Some(n)) = (k.strip_prefix(KV_EPOCH), v.as_u64()) {
+                    m.insert(id.to_string(), n);
+                }
+            }
+        }
+        if let Ok(list) = store.kv_list(KV_UNREAD).await {
+            let mut s = self.unread.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in list {
+                if let (Some(id), Some(true)) = (k.strip_prefix(KV_UNREAD), v.as_bool()) {
+                    s.insert(id.to_string());
+                }
+            }
+        }
+    }
+
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        *lk(&self.addr)
+    }
+
+    // ------------------------------------------------------------ emission
+
+    /// Broadcast a frame; run frames are buffered while the `chat.send` ack for that run is pending.
+    pub fn emit(&self, frame: OutFrame) {
+        if let Some(k) = &frame.run_key {
+            let mut h = lk(&self.holds);
+            if let Some(buf) = h.get_mut(k) {
+                buf.push(frame);
+                return;
+            }
+        }
+        self.deps.hub.broadcast(frame);
+    }
+
+    pub fn emit_event(&self, event: &str, payload: Value) {
+        self.emit(OutFrame::new(event, payload));
+    }
+
+    /// Start holding back frames of run `key`; they are released by [`release_hold`].
+    pub(crate) fn hold(self: &Arc<Self>, key: &str) {
+        lk(&self.holds).insert(key.to_string(), Vec::new());
+        // Safety net: never hold frames forever if the connection dies before the ack is written.
+        let me = Arc::downgrade(self);
+        let k = key.to_string();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+            if let Some(c) = me.upgrade() {
+                c.release_hold(&k);
+            }
+        });
+    }
+
+    pub(crate) fn release_hold(&self, key: &str) {
+        let buf = lk(&self.holds).remove(key);
+        for f in buf.unwrap_or_default() {
+            self.deps.hub.broadcast(f);
+        }
+    }
+
+    // --------------------------------------------------------------- agents
+
+    pub async fn load_agents(&self) -> Vec<AgentProfile> {
+        self.deps.store.list_agents().await.unwrap_or_default()
+    }
+
+    pub fn agent_id_of(&self, meta: &SessionMeta, agents: &[AgentProfile]) -> String {
+        if let Some(pid) = &meta.agent_profile_id {
+            if let Some(a) = agents.iter().find(|a| &a.id == pid) {
+                return sanitize_agent_id(&a.handle);
+            }
+        }
+        // Main sessions of non-default agents.
+        if let Some((agent, _)) = self.mains.read().unwrap_or_else(|e| e.into_inner()).iter().find(|(_, id)| **id == meta.id) {
+            return agent.clone();
+        }
+        MAIN_AGENT.to_string()
+    }
+
+    pub fn is_main(&self, session_id: &str) -> bool {
+        self.mains.read().unwrap_or_else(|e| e.into_inner()).values().any(|id| id == session_id)
+    }
+
+    pub fn key_of(&self, meta: &SessionMeta, agents: &[AgentProfile]) -> String {
+        let agent = self.agent_id_of(meta, agents);
+        session_key_for(meta, &agent, self.is_main(&meta.id))
+    }
+
+    pub async fn key_for_id(&self, session_id: &str) -> String {
+        match self.deps.store.get_session(session_id).await {
+            Ok(Some(m)) => {
+                let agents = self.load_agents().await;
+                self.key_of(&m, &agents)
+            }
+            _ => format!("agent:{MAIN_AGENT}:dashboard:{}", to_dashed(session_id)),
+        }
+    }
+
+    /// Wire `sessionId` (physical transcript id, rotates on reset).
+    pub fn wire_session_id(&self, id: &str) -> String {
+        let e = self.epochs.read().unwrap_or_else(|e| e.into_inner()).get(id).copied().unwrap_or(0);
+        if e == 0 {
+            id.to_string()
+        } else {
+            format!("{id}-{e}")
+        }
+    }
+
+    pub async fn bump_epoch(&self, id: &str) {
+        let n = {
+            let mut m = self.epochs.write().unwrap_or_else(|e| e.into_inner());
+            let n = m.get(id).copied().unwrap_or(0) + 1;
+            m.insert(id.to_string(), n);
+            n
+        };
+        let _ = self.deps.store.kv_set(&format!("{KV_EPOCH}{id}"), &json!(n)).await;
+    }
+
+    pub async fn set_unread(&self, id: &str, unread: bool) {
+        let changed = {
+            let mut s = self.unread.write().unwrap_or_else(|e| e.into_inner());
+            if unread {
+                s.insert(id.to_string())
+            } else {
+                s.remove(id)
+            }
+        };
+        if changed {
+            let st = &self.deps.store;
+            if unread {
+                let _ = st.kv_set(&format!("{KV_UNREAD}{id}"), &json!(true)).await;
+            } else {
+                let _ = st.kv_delete(&format!("{KV_UNREAD}{id}")).await;
+            }
+        }
+    }
+
+    pub fn is_unread(&self, id: &str) -> bool {
+        self.unread.read().unwrap_or_else(|e| e.into_inner()).contains(id)
+    }
+
+    pub fn default_agent_id(&self) -> &'static str {
+        MAIN_AGENT
+    }
+
+    /// `agent:<handle>` -> profile.
+    pub fn find_profile<'a>(&self, agents: &'a [AgentProfile], agent_id: &str) -> Option<&'a AgentProfile> {
+        agents.iter().find(|a| sanitize_agent_id(&a.handle) == agent_id)
+    }
+
+    // ------------------------------------------------------------- sessions
+
+    pub async fn create_main_session(&self, agent: &str) -> Result<SessionMeta, RpcError> {
+        let _g = self.main_lock.lock().await;
+        let known = self.mains.read().unwrap_or_else(|e| e.into_inner()).get(agent).cloned();
+        if let Some(id) = known {
+            if let Some(m) = self.deps.store.get_session(&id).await? {
+                return Ok(m);
+            }
+        }
+        let agents = self.load_agents().await;
+        let profile_id = if agent == MAIN_AGENT { None } else { self.find_profile(&agents, agent).map(|a| a.id.clone()) };
+        if agent != MAIN_AGENT && profile_id.is_none() {
+            return Err(RpcError::invalid(format!("unknown agent: {agent}")));
+        }
+        let meta = self
+            .deps
+            .engine
+            .create_session(pm_engine::CreateSessionArgs { title: Some("Main".into()), agent_profile_id: profile_id, ..Default::default() })
+            .await?;
+        self.mains.write().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), meta.id.clone());
+        self.deps.store.kv_set(&format!("{KV_MAIN}{agent}"), &json!(meta.id)).await?;
+        Ok(meta)
+    }
+
+    /// Canonical key / bare key / `main` / `global` -> session. `main` creates the pinned Main session lazily.
+    pub async fn resolve_session(&self, key: &str, agent_hint: Option<&str>, create_main: bool) -> Result<SessionMeta, RpcError> {
+        let parsed = parse_key(key);
+        let agent = parsed
+            .agent
+            .clone()
+            .or_else(|| agent_hint.map(sanitize_agent_id))
+            .unwrap_or_else(|| MAIN_AGENT.to_string());
+        match id_from_rest(&parsed.rest) {
+            None => {
+                let existing = self.mains.read().unwrap_or_else(|e| e.into_inner()).get(&agent).cloned();
+                if let Some(id) = existing {
+                    if let Some(m) = self.deps.store.get_session(&id).await? {
+                        return Ok(m);
+                    }
+                }
+                if create_main {
+                    self.create_main_session(&agent).await
+                } else {
+                    Err(RpcError::invalid(format!("session not found: {key}")))
+                }
+            }
+            Some(id) => {
+                // tolerate "<id>-<epoch>" wire session ids
+                if let Some(m) = self.deps.store.get_session(&id).await? {
+                    return Ok(m);
+                }
+                if let Some((base, e)) = id.rsplit_once('-') {
+                    if e.chars().all(|c| c.is_ascii_digit()) {
+                        if let Some(m) = self.deps.store.get_session(base).await? {
+                            return Ok(m);
+                        }
+                    }
+                }
+                Err(RpcError::invalid(format!("session not found: {key}")))
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ rows
+
+    pub fn active_runs_of(&self, session_id: &str) -> Vec<String> {
+        let runs = lk(&self.runs);
+        let mut v: Vec<&RunState> = runs.values().filter(|r| r.session_id == session_id && !r.terminal_sent).collect();
+        v.sort_by_key(|r| r.started_at);
+        v.into_iter().map(|r| r.oc_run_id.clone()).collect()
+    }
+
+    pub fn session_status_of(&self, session_id: &str) -> (Option<&'static str>, Option<String>, Option<String>) {
+        if !self.active_runs_of(session_id).is_empty() {
+            return (Some("running"), None, None);
+        }
+        match lk(&self.status).get(session_id) {
+            Some(s) => (Some(s.status), Some(s.run_id.clone()), s.error.clone()),
+            None => (None, None, None),
+        }
+    }
+
+    pub fn global_auto_approve(&self) -> AutoApprove {
+        self.deps.engine.config().auto_approve
+    }
+
+    /// Full session row (`SessionRowSchema`, additionalProperties:true).
+    pub fn row(&self, meta: &SessionMeta, agents: &[AgentProfile], parent_key: Option<String>) -> Value {
+        let agent = self.agent_id_of(meta, agents);
+        let is_main = self.is_main(&meta.id);
+        let key = session_key_for(meta, &agent, is_main);
+        let (provider, model) = target_to_ref(&meta.target);
+        let active = self.active_runs_of(&meta.id);
+        let (status, last_run, last_err) = self.session_status_of(&meta.id);
+        let aa = self.global_auto_approve();
+        let mut r = json!({
+            "key": key,
+            "kind": "direct",
+            "agentId": agent,
+            "sessionId": self.wire_session_id(&meta.id),
+            "hasMessages": meta.updated_at > meta.created_at || meta.total_tokens > 0,
+            "displayName": meta.title,
+            "derivedTitle": meta.title,
+            "label": if is_main { Value::Null } else { json!(meta.title) },
+            "updatedAt": meta.updated_at,
+            "createdAt": meta.created_at,
+            "hasActiveRun": !active.is_empty(),
+            "activeRunIds": active,
+            "model": model,
+            "modelProvider": provider,
+            "modelOverrideSource": "user",
+            "isMain": is_main,
+            "archived": meta.archived,
+            "pinned": meta.pinned,
+            "unread": self.is_unread(&meta.id),
+            "totalTokens": meta.total_tokens,
+            "permissionMode": permission_mode(meta, &aa),
+            "titlePending": false,
+            "polymindKind": serde_json::to_value(meta.kind).unwrap_or(Value::Null),
+        });
+        if is_main {
+            r["label"] = Value::Null;
+        }
+        if let Some(s) = status {
+            r["status"] = json!(s);
+        }
+        if let Some(l) = last_run {
+            r["lastRunId"] = json!(l);
+        }
+        if let Some(e) = last_err {
+            r["lastRunError"] = json!(e);
+        }
+        if let Some(p) = &meta.project_id {
+            r["projectId"] = json!(p);
+        }
+        if let Some(c) = &meta.cwd {
+            r["workspaceDir"] = json!(c.display().to_string());
+        }
+        if meta.parent_id.is_some() {
+            let pk = parent_key.unwrap_or_else(|| format!("agent:{MAIN_AGENT}:dashboard:{}", to_dashed(meta.parent_id.as_deref().unwrap_or(""))));
+            r["spawnedBy"] = json!(pk);
+            r["parentSessionKey"] = json!(pk);
+            if meta.kind == SessionKind::SubAgent {
+                r["subagentRole"] = json!(agent);
+            }
+        }
+        r
+    }
+
+    /// Row for one session (loads agents and the parent's key).
+    pub async fn row_for(&self, meta: &SessionMeta) -> Value {
+        let agents = self.load_agents().await;
+        let pk = match &meta.parent_id {
+            Some(p) => match self.deps.store.get_session(p).await {
+                Ok(Some(pm)) => Some(self.key_of(&pm, &agents)),
+                _ => None,
+            },
+            None => None,
+        };
+        self.row(meta, &agents, pk)
+    }
+
+    /// Minimal row used inside run/message events.
+    pub fn row_snapshot(&self, session_id: &str, key: &str, agent: &str) -> Value {
+        let active = self.active_runs_of(session_id);
+        let (status, last_run, last_err) = self.session_status_of(session_id);
+        let mut r = json!({
+            "key": key,
+            "kind": "direct",
+            "agentId": agent,
+            "sessionId": self.wire_session_id(session_id),
+            "updatedAt": now(),
+            "hasActiveRun": !active.is_empty(),
+            "activeRunIds": active,
+        });
+        if let Some(s) = status {
+            r["status"] = json!(s);
+        }
+        if let Some(l) = last_run {
+            r["lastRunId"] = json!(l);
+        }
+        if let Some(e) = last_err {
+            r["lastRunError"] = json!(e);
+        }
+        r
+    }
+
+    /// `sessions.changed` for a session whose row exists.
+    pub async fn emit_session_changed(&self, meta: &SessionMeta, reason: &str) {
+        let row = self.row_for(meta).await;
+        self.emit(OutFrame::new(
+            "sessions.changed",
+            json!({
+                "sessionKey": row["key"],
+                "sessionId": row["sessionId"],
+                "agentId": row["agentId"],
+                "reason": reason,
+                "session": row,
+                "ts": now(),
+            }),
+        ));
+    }
+
+    pub fn is_default_gateway(&self) -> bool {
+        self.deps.gateway.is_some()
+    }
+
+    // ---------------------------------------------------- idempotency helpers
+
+    /// Is a run with this OpenClaw run id (idempotency key) currently active?
+    pub fn run_active(&self, oc_run_id: &str) -> bool {
+        lk(&self.runs).values().any(|r| r.oc_run_id == oc_run_id && !r.terminal_sent)
+    }
+
+    pub fn run_known_done(&self, oc_run_id: &str) -> bool {
+        lk(&self.done_keys).iter().any(|k| k == oc_run_id)
+    }
+
+    pub(crate) fn remember_done(&self, oc_run_id: &str) {
+        let mut d = lk(&self.done_keys);
+        d.push_back(oc_run_id.to_string());
+        while d.len() > 512 {
+            d.pop_front();
+        }
+    }
+
+    /// Engine run id of an active run with this OpenClaw id.
+    pub fn engine_run_of(&self, oc_run_id: &str) -> Option<String> {
+        lk(&self.runs).iter().find(|(_, r)| r.oc_run_id == oc_run_id).map(|(k, _)| k.clone())
+    }
+}

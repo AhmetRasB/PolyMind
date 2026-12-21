@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "identifier": "dev.polymind.desktop",
   "build": {
-    "beforeBuildCommand": "pnpm --dir ../claw-ui install --frozen-lockfile && pnpm --dir ../claw-ui build"
+    "beforeBuildCommand": "pnpm --dir ../ui install --frozen-lockfile && pnpm --dir ../ui build"
   },
   "app": {
     "windows": [],
@@ -23,7 +23,7 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../claw-ui/dist/control-ui": "ui"
+      "../../ui/dist/control-ui": "ui"
     }
   }
 }

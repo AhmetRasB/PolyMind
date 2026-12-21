@@ -28,10 +28,10 @@ free API tiers, your own keys, subscription CLIs (Claude Code, Codex, Gemini) an
 |---|---|
 | `crates/pm-types` | The shared contract (types, traits, events). |
 | `crates/pm-engine`, `pm-tools`, `pm-router`, `pm-providers` | Agent loop, tools, routing, provider clients. |
-| `crates/pm-claw` | WebSocket/HTTP server that drives the UI. |
+| `crates/pm-ui-server` | WebSocket/HTTP server that drives the UI. |
 | `crates/pm-council`, `pm-knowledge`, `pm-artifacts`, `pm-media`, `pm-mcp`, `pm-local`, `pm-compact` | Feature crates. |
 | `crates/pm-cli` | `polymind` command-line tool (chat, run, models, keys). |
-| `apps/claw-ui` | The UI: a rebranded fork of the MIT-licensed OpenClaw Control UI (SolidJS). |
+| `apps/ui` | The UI: a rebranded fork of the MIT-licensed OpenClaw Control UI (SolidJS). |
 | `apps/desktop` | Tauri desktop shell. |
 | `catalog/` | Provider, MCP and media catalogs (JSON). |
 | `docs/` | Architecture, roadmap, protocol spec, reviews. |
@@ -42,8 +42,8 @@ Requires Rust 1.85+, Node 24 and pnpm.
 
 ```sh
 cargo test --workspace
-cd apps/claw-ui && pnpm install && pnpm build
-cargo run -p pm-claw --example claw_dev -- --port 18999   # prints a local URL with a token
+cd apps/ui && pnpm install && pnpm build
+cargo run -p pm-ui-server --example ui_dev -- --port 18999   # prints a local URL with a token
 ```
 
 CLI: `cargo run -p pm-cli -- models --free`, `... chat "hello"`, `... keys add groq` (hidden input).

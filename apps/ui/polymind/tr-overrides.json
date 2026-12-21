@@ -39,8 +39,8 @@
     ],
     [
       "subtitles.accounts",
-      "Free, local and paid providers, API keys, models, aliases and routing.",
-      "Ücretsiz, yerel ve ücretli sağlayıcılar, API anahtarları, modeller, takma adlar ve yönlendirme."
+      "Providers, API keys, models, aliases and routing.",
+      "Sağlayıcılar, API anahtarları, modeller, takma adlar ve yönlendirme."
     ],
     [
       "tabs.localModels",
@@ -166,6 +166,16 @@
       "usage.overview.avgTokens",
       "Avg tokens / request",
       "Ort. token / istek"
+    ],
+    [
+      "chat.imageLightbox.open",
+      "Open image {title}",
+      "Görseli aç: {title}"
+    ],
+    [
+      "execApproval.expiresIn",
+      "expires in {time}",
+      "{time} içinde süresi dolar"
     ]
   ],
   "replacements": [

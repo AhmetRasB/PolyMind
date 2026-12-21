@@ -178,6 +178,9 @@ pub struct UiCtx {
     pub(crate) pref_lock: tokio::sync::Mutex<()>,
     pub(crate) config_lock: tokio::sync::Mutex<()>,
     pub(crate) conns: std::sync::atomic::AtomicUsize,
+    /// Resolved approvals, newest first (the `approval.history` answer), and the "Always allow" grants they minted.
+    pub(crate) approval_log: Mutex<VecDeque<Value>>,
+    pub(crate) approval_grants: Mutex<Vec<Value>>,
 }
 
 pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -209,6 +212,8 @@ impl UiCtx {
             pref_lock: tokio::sync::Mutex::new(()),
             config_lock: tokio::sync::Mutex::new(()),
             conns: std::sync::atomic::AtomicUsize::new(0),
+            approval_log: Mutex::new(VecDeque::new()),
+            approval_grants: Mutex::new(Vec::new()),
         })
     }
 

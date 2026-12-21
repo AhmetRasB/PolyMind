@@ -63,6 +63,8 @@ async fn main() -> anyhow::Result<()> {
         #[allow(unused_unsafe)]
         unsafe {
             std::env::set_var("POLYMIND_CHANNELS_SIMULATE", "1");
+            // MCP import: command servers are saved switched off, never started (no npx / network in the demo).
+            std::env::set_var("PM_UI_DEMO_NO_SPAWN", "1");
             // Meetings: generated tones + scripted speech-to-text instead of the real microphone and system audio.
             std::env::set_var("POLYMIND_FAKE_AUDIO", "1");
         }
@@ -87,6 +89,7 @@ async fn main() -> anyhow::Result<()> {
     let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), tmp.path().join("media"), hub.event_sink());
     if demo {
         media.register(Arc::new(DemoVoice)); // POLYMIND: talk (scripted transcription and speech, no network)
+        media.register(Arc::new(DemoPollinations { inner: pm_media::providers::pollinations::Pollinations::new(secrets.clone()) })); // POLYMIND: studio (no calls to pollinations.ai in the demo)
     }
     let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(tmp.path().join("knowledge.db"))?);
     let artifacts_dir = tmp.path().join("documents");
@@ -228,7 +231,18 @@ impl Provider for DemoProvider {
             }));
             events.push(Ok(StreamEvent::Done { stop_reason: StopReason::ToolUse }));
         } else {
-            let text = demo_answer(&prompt, after_tool);
+            let tool_failed = after_tool
+                && req.messages.last().is_some_and(|m| m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { is_error: true, .. })));
+            let text = if tool_failed {
+                // the scripted edit targets src/config.rs, which only the sample project has: say so instead of claiming success
+                if prompt.starts_with("Change") {
+                    "I could not change the port: `src/config.rs` does not exist in this chat's working folder (it has no project). Open the sample project and ask again.".to_string()
+                } else {
+                    "Portu değiştiremedim: bu sohbetin çalışma klasöründe `src/config.rs` yok (sohbetin bir projesi yok). Örnek projeyi açıp tekrar isteyin.".to_string()
+                }
+            } else {
+                demo_answer(&prompt, after_tool)
+            };
             let words: Vec<&str> = text.split_inclusive(' ').collect();
             for chunk in words.chunks(4) {
                 events.push(Ok(StreamEvent::TextDelta { text: chunk.concat() }));
@@ -286,6 +300,85 @@ impl MediaProvider for DemoVoice {
                 Ok(vec![pm_media::util::save_bytes(out_dir, pm_media::util::pcm_to_wav(&pcm, rate), "wav").await?])
             }
             _ => Err(ProviderError::unsupported("demo voice: speech and transcription only")),
+        }
+    }
+}
+
+// POLYMIND: studio. Demo stand-in for Pollinations: the same model list (so the Free / key badges look real) but
+// generation never touches the network: images are a generated gradient PNG, speech a tone, transcription a fixed line.
+struct DemoPollinations {
+    inner: pm_media::providers::pollinations::Pollinations,
+}
+
+fn demo_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut c = 0xFFFF_FFFFu32;
+        for &b in data {
+            c ^= b as u32;
+            for _ in 0..8 {
+                c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+            }
+        }
+        !c
+    }
+    fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        let mut body = kind.to_vec();
+        body.extend_from_slice(data);
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&crc32(&body).to_be_bytes());
+    }
+    let mut raw = Vec::with_capacity((h * (1 + w * 3)) as usize);
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.push(((x * 255 / w.max(1)) as u8).wrapping_add(seed as u8));
+            raw.push((y * 255 / h.max(1)) as u8);
+            raw.push(170u8.wrapping_sub((seed >> 8) as u8));
+        }
+    }
+    // zlib stream of stored (uncompressed) deflate blocks
+    let mut z = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(c) = chunks.next() {
+        z.push(if chunks.peek().is_none() { 1 } else { 0 });
+        z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+        z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+        z.extend_from_slice(c);
+    }
+    let (mut a, mut b) = (1u32, 0u32);
+    for &v in &raw {
+        a = (a + v as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    z.extend_from_slice(&((b << 16) | a).to_be_bytes());
+    let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    chunk(&mut out, b"IHDR", &ihdr);
+    chunk(&mut out, b"IDAT", &z);
+    chunk(&mut out, b"IEND", &[]);
+    out
+}
+
+#[async_trait::async_trait]
+impl MediaProvider for DemoPollinations {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    async fn models(&self) -> Vec<MediaModelInfo> {
+        self.inner.models().await
+    }
+    async fn generate(&self, model: &str, req: &MediaRequest, out_dir: &std::path::Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+        match req.kind {
+            Some(MediaKind::Image) => {
+                let seed = req.prompt.bytes().fold(7u32, |a, b| a.wrapping_mul(31).wrapping_add(b as u32));
+                Ok(vec![pm_media::util::save_bytes(out_dir, demo_png(256, 256, seed), "png").await?])
+            }
+            Some(MediaKind::Speech) | Some(MediaKind::Transcription) => DemoVoice.generate(model, req, out_dir, cancel).await,
+            _ => Err(ProviderError::unsupported("demo: this model needs the network")),
         }
     }
 }

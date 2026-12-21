@@ -139,6 +139,7 @@ pub fn advertised_methods() -> Vec<&'static str> {
         feat_system::METHODS,
         feat_calendar::METHODS,
         feat_ide::METHODS,
+        approvals::METHODS,
         empties::METHODS,
     ] {
         v.extend_from_slice(extra);
@@ -260,6 +261,9 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         return r.map(Reply::from);
     }
     if let Some(r) = feat_ide::dispatch(ctx, method, &p).await {
+        return r.map(Reply::from);
+    }
+    if let Some(r) = approvals::dispatch(ctx, method, &p).await {
         return r.map(Reply::from);
     }
     if let Some(r) = empties::answer(method, &p) {

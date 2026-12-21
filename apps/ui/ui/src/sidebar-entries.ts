@@ -10,6 +10,7 @@ export const SIDEBAR_NAV_ROUTES = [
   "dashboards",
   "usage",
   "cron",
+  "workboard", // POLYMIND: automation (reachable from the Pages menu)
   "sessions",
   "systems",
   "meetings",
@@ -41,9 +42,6 @@ export function parseSidebarEntry(value: unknown): SidebarZoneEntry | null {
   }
   if (value.startsWith("route:")) {
     const route = value.slice("route:".length);
-    if (route === "workboard") {
-      return null; // POLYMIND: shell (hidden page)
-    }
     // POLYMIND: shell (pinned pages Polymind does not have are dropped, also from old saved layouts)
     return isPersistedSidebarRoute(route) && !isRouteHidden(route) ? { type: "route", route } : null;
   }

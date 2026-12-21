@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use crate::wire::{now, p_u64, RpcError};
+use crate::wire::RpcError;
 
 pub const METHODS: &[&str] = &[
     "mcp.authStatus",
@@ -17,8 +17,6 @@ pub const METHODS: &[&str] = &[
     "themes.list",
     "themes.set",
     "sessions.branches.list",
-    "exec.approval.grants.list",
-    "approval.history",
     "approval.get",
 ];
 
@@ -35,7 +33,7 @@ fn default_theme() -> Value {
 }
 
 /// Some(payload) for a method this module answers, None otherwise. Never panics on any params.
-pub fn answer(method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
+pub fn answer(method: &str, _p: &Value) -> Option<Result<Value, RpcError>> {
     let v = match method {
         "mcp.authStatus" => Ok(json!({ "servers": [] })),
         "users.background.get" => Ok(json!({ "status": "ok", "asset": null, "preference": null })),
@@ -48,8 +46,6 @@ pub fn answer(method: &str, p: &Value) -> Option<Result<Value, RpcError>> {
             "Theme changes are not saved by this gateway yet.",
         )),
         "sessions.branches.list" => Ok(json!({ "branches": [] })),
-        "exec.approval.grants.list" => Ok(json!({ "grants": [] })),
-        "approval.history" => Ok(json!({ "items": [] })),
         // Pending approvals are looked up elsewhere; the UI treats APPROVAL_NOT_FOUND as
         // "this approval is no longer available".
         "approval.get" => Err(RpcError::invalid("approval not found").with_detail_code("APPROVAL_NOT_FOUND")),
@@ -89,8 +85,6 @@ mod tests {
         assert!(ok("themes.list")["themes"].is_array());
         assert_eq!(ok("themes.list")["theme"]["source"], "builtin");
         assert!(ok("sessions.branches.list")["branches"].is_array());
-        assert!(ok("exec.approval.grants.list")["grants"].is_array());
-        assert!(ok("approval.history")["items"].is_array());
     }
 
     #[test]

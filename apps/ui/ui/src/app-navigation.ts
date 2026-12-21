@@ -298,6 +298,7 @@ const NAVIGATION_PRESENTATION: Record<NavigationRouteId, NavigationPresentation>
   "model-setup": navigationPresentation("spark", "modelSetup"),
   "model-providers": ["box", "routeTitles.modelProviders", "subtitles.modelProviders"],
   accounts: ["keyRound", "tabs.accounts", "subtitles.accounts"], // POLYMIND: accounts
+  setup: ["keyRound", "tabs.accounts", "subtitles.accounts"], // POLYMIND: setup (wizard; own header)
   "local-models": ["cpu", "tabs.localModels", "subtitles.localModels"], // POLYMIND: local
   "skill-packs": ["puzzle", "tabs.skillPacks", "subtitles.skillPacks"], // POLYMIND: skills
   "memory-import": navigationPresentation("download", "memoryImport"),

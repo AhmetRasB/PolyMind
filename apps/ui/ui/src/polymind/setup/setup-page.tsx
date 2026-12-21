@@ -1,0 +1,322 @@
+// POLYMIND: first-run setup wizard. Walks the user through getting free API keys, one provider at a time:
+// pick providers, open each provider's own sign-up page, paste the key, test it. Keys go through the same
+// `polymind.keys.add` call as the Accounts page (stored by the host, never shown again, never logged).
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { SettingsSecretInput } from "../../components/solid/settings-ui.tsx";
+import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { addKey, advertised, bindApp, loadProviders, METHOD, providers, removeKey, testProvider, type ProviderView } from "../accounts/store.ts";
+import { GENERIC_STEPS, GUIDES } from "./guides.ts";
+import { markSetupDone } from "./first-run.ts";
+import { L, SS } from "./strings.ts";
+import "./setup.css";
+
+type Step = "welcome" | "pick" | "key" | "done";
+type Outcome = { state: "ok"; latencyMs: number } | { state: "failed"; error: string } | { state: "skipped" };
+
+const rankOf = (p: ProviderView) => GUIDES[p.id]?.rank ?? 50;
+
+export function SetupPage() {
+  const app = useApplication();
+  bindApp(app);
+  const [step, setStep] = createSignal<Step>("welcome");
+  const [picked, setPicked] = createSignal<string[]>([]);
+  const [index, setIndex] = createSignal(0);
+  const [outcomes, setOutcomes] = createSignal<Record<string, Outcome>>({});
+  const [secret, setSecret] = createSignal("");
+  const [visible, setVisible] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
+  const [message, setMessage] = createSignal<string | null>(null);
+  let seeded = false;
+
+  createEffect(
+    () => advertised(METHOD.providers),
+    (ok) => {
+      if (ok) {
+        void loadProviders().catch((e) => setMessage(formatUiError(e)));
+      }
+    },
+  );
+
+  const keyless = createMemo(() => (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "none"));
+  const keyed = createMemo(() =>
+    (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "api_key").sort((a, b) => rankOf(a) - rankOf(b)),
+  );
+  const current = createMemo(() => (providers() ?? []).find((p) => p.id === picked()[index()]));
+  const hasKey = (p: ProviderView) => p.keys.length > 0;
+
+  // Preselect the simple ones (no card, no extra account data, no key yet) once, when the list first arrives.
+  createEffect(
+    () => keyed().length,
+    (n) => {
+      if (n > 0 && !seeded) {
+        seeded = true;
+        setPicked(keyed().filter((p) => !hasKey(p) && !GUIDES[p.id]?.needsCard && !GUIDES[p.id]?.advanced && rankOf(p) <= 5).map((p) => p.id));
+      }
+    },
+  );
+
+  const toggle = (id: string) => setPicked((cur) => (cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id]));
+
+  function begin() {
+    // keep the order of the list, not the order of clicking
+    const order = keyed().map((p) => p.id);
+    setPicked((cur) => order.filter((id) => cur.includes(id)));
+    setIndex(0);
+    setSecret("");
+    setMessage(null);
+    setStep(picked().length ? "key" : "done");
+  }
+
+  function advance() {
+    setSecret("");
+    setVisible(false);
+    setMessage(null);
+    if (index() + 1 >= picked().length) {
+      setStep("done");
+    } else {
+      setIndex((i) => i + 1);
+    }
+  }
+
+  function skip() {
+    const p = current();
+    if (p) {
+      setOutcomes((o) => ({ ...o, [p.id]: { state: "skipped" } }));
+    }
+    advance();
+  }
+
+  async function saveAndTest() {
+    const p = current();
+    const key = secret().trim();
+    if (!p || !key || busy()) {
+      return;
+    }
+    setBusy(true);
+    setMessage(null);
+    try {
+      const before = new Set(p.keys.map((k) => k.label));
+      await addKey(p.id, key, "");
+      setSecret("");
+      const r = await testProvider(p.id);
+      if (!r.ok) {
+        // a key that failed its test must not linger next to the corrected one
+        const added = (providers() ?? []).find((x) => x.id === p.id)?.keys.find((k) => !before.has(k.label));
+        if (added) {
+          await removeKey(p.id, added.label).catch(() => undefined);
+        }
+      }
+      setOutcomes((o) => ({ ...o, [p.id]: r.ok ? { state: "ok", latencyMs: r.latencyMs } : { state: "failed", error: r.error ?? "" } }));
+    } catch (e) {
+      setOutcomes((o) => ({ ...o, [p.id]: { state: "failed", error: formatUiError(e) } }));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const outcome = () => (current() ? outcomes()[current()!.id] : undefined);
+  const finish = () => {
+    markSetupDone("done");
+    app.navigate("chat");
+  };
+  const later = () => {
+    markSetupDone("skipped");
+    app.navigate("chat");
+  };
+
+  return (
+    <div class="pm-setup">
+      <header class="pm-setup__head">
+        <h1>{L(SS.title)}</h1>
+        <p>{L(SS.subtitle)}</p>
+      </header>
+
+      <Show when={advertised(METHOD.providers)} fallback={<p class="pm-setup__muted">{L(SS.unavailable)}</p>}>
+        <Show when={step() === "welcome"}>
+          <section class="pm-setup__card">
+            <h2>{L(SS.welcomeTitle)}</h2>
+            <p>{L(SS.welcomeBody)}</p>
+            <Show when={keyless().length > 0}>
+              <p class="pm-setup__muted">
+                {L(SS.keylessNow)} <strong>{keyless().map((p) => p.displayName).join(", ")}</strong>
+              </p>
+            </Show>
+            <p class="pm-setup__muted">{L(SS.privacy)}</p>
+            <div class="pm-setup__actions">
+              <button class="btn primary" type="button" onClick={() => setStep("pick")}>
+                {L(SS.start)}
+              </button>
+              <button class="btn btn--ghost" type="button" onClick={later}>
+                {L(SS.later)}
+              </button>
+            </div>
+          </section>
+        </Show>
+
+        <Show when={step() === "pick"}>
+          <section class="pm-setup__card">
+            <h2>{L(SS.pickTitle)}</h2>
+            <p class="pm-setup__muted">{L(SS.pickBody)}</p>
+            <ul class="pm-setup__list">
+              <For each={keyed()}>
+                {(p) => {
+                  const g = () => GUIDES[p.id];
+                  return (
+                    <li class="pm-setup__row">
+                      <label>
+                        <input type="checkbox" checked={picked().includes(p.id)} disabled={hasKey(p)} onChange={() => toggle(p.id)} />
+                        <span class="pm-setup__name">{p.displayName}</span>
+                      </label>
+                      <span class="pm-setup__gets">{g() ? L(g()!.gets) : (p.description ?? "")}</span>
+                      <span class="pm-setup__badges">
+                        <Show when={hasKey(p)}>
+                          <span class="pm-setup__badge pm-setup__badge--ok">{L(SS.hasKey)}</span>
+                        </Show>
+                        <Show when={g()?.needsCard}>
+                          <span class="pm-setup__badge pm-setup__badge--warn">{L(SS.needsCard)}</span>
+                        </Show>
+                        <Show when={g()?.advanced}>
+                          <span class="pm-setup__badge">{L(SS.advanced)}</span>
+                        </Show>
+                      </span>
+                      <Show when={g()?.advanced}>
+                        <span class="pm-setup__note">{L(g()!.advanced!)}</span>
+                      </Show>
+                    </li>
+                  );
+                }}
+              </For>
+            </ul>
+            <div class="pm-setup__actions">
+              <button class="btn primary" type="button" onClick={begin}>
+                {picked().length ? L(SS.continue) : L(SS.noneSelected)}
+              </button>
+              <button class="btn btn--ghost" type="button" onClick={() => setStep("welcome")}>
+                {L(SS.back)}
+              </button>
+            </div>
+          </section>
+        </Show>
+
+        <Show when={step() === "key" && current()}>
+          {(_) => {
+            const p = () => current()!;
+            const g = () => GUIDES[p().id];
+            const steps = () => g()?.steps ?? GENERIC_STEPS;
+            const prefixWarn = () => {
+              const pre = g()?.prefix;
+              const v = secret().trim();
+              return Boolean(pre && v.length > 6 && !v.startsWith(pre));
+            };
+            return (
+              <section class="pm-setup__card">
+                <p class="pm-setup__progress">
+                  {L(SS.stepOf)} {index() + 1} / {picked().length}
+                </p>
+                <h2>{p().displayName}</h2>
+                <p class="pm-setup__muted">{g() ? L(g()!.gets) : (p().description ?? "")}</p>
+                <Show when={g()?.needsCard}>
+                  <p class="pm-setup__warn">{L(SS.cardWarning)}</p>
+                </Show>
+                <ol class="pm-setup__steps">
+                  <For each={steps()}>{(s) => <li>{L(s)}</li>}</For>
+                </ol>
+                <Show when={p().signupUrl}>
+                  <a class="btn" href={p().signupUrl!} target={EXTERNAL_LINK_TARGET} rel={buildExternalLinkRel()}>
+                    {L(SS.openSite)} ↗
+                  </a>
+                </Show>
+
+                <Show when={outcome()?.state !== "ok"}>
+                  <div class="pm-setup__field">
+                    <label>{L(SS.pasteKey)}</label>
+                    <SettingsSecretInput
+                      ariaLabel={`${p().displayName} API key`}
+                      value={secret()}
+                      placeholder={g()?.prefix ? `${g()!.prefix}…` : "…"}
+                      visible={visible()}
+                      disabled={busy()}
+                      toggleLabel={L(SS.show)}
+                      onInput={setSecret}
+                      onToggle={() => setVisible((v) => !v)}
+                    />
+                    <Show when={prefixWarn()}>
+                      <span class="pm-setup__note">{L(SS.prefixHint)} {g()!.prefix}</span>
+                    </Show>
+                  </div>
+                </Show>
+
+                <Show when={outcome()?.state === "ok"}>
+                  <p class="pm-setup__ok">
+                    {L(SS.works)} <Show when={outcome()?.state === "ok"}>({(outcome() as { latencyMs: number }).latencyMs} ms)</Show>
+                  </p>
+                </Show>
+                <Show when={outcome()?.state === "failed"}>
+                  <p class="pm-setup__warn">
+                    {L(SS.failed)} {(outcome() as { error: string }).error || L(SS.failedGeneric)}
+                  </p>
+                </Show>
+                <Show when={message()}>
+                  <p class="pm-setup__warn">{message()}</p>
+                </Show>
+
+                <div class="pm-setup__actions">
+                  <Show
+                    when={outcome()?.state === "ok"}
+                    fallback={
+                      <>
+                        <button class="btn primary" type="button" disabled={busy() || !secret().trim()} onClick={() => void saveAndTest()}>
+                          {busy() ? L(SS.testing) : L(SS.saveTest)}
+                        </button>
+                        <button class="btn btn--ghost" type="button" disabled={busy()} onClick={skip}>
+                          {L(SS.skip)}
+                        </button>
+                      </>
+                    }
+                  >
+                    <button class="btn primary" type="button" onClick={advance}>
+                      {index() + 1 >= picked().length ? L(SS.finish) : L(SS.next)}
+                    </button>
+                  </Show>
+                </div>
+              </section>
+            );
+          }}
+        </Show>
+
+        <Show when={step() === "done"}>
+          <section class="pm-setup__card">
+            <h2>{L(SS.doneTitle)}</h2>
+            <ul class="pm-setup__list">
+              <For each={picked()}>
+                {(id) => {
+                  const o = () => outcomes()[id];
+                  const name = () => (providers() ?? []).find((p) => p.id === id)?.displayName ?? id;
+                  return (
+                    <li class="pm-setup__row">
+                      <span class="pm-setup__name">{name()}</span>
+                      <span class={`pm-setup__badge ${o()?.state === "ok" ? "pm-setup__badge--ok" : o()?.state === "failed" ? "pm-setup__badge--warn" : ""}`}>
+                        {o()?.state === "ok" ? L(SS.works) : o()?.state === "failed" ? L(SS.failedShort) : L(SS.skipped)}
+                      </span>
+                    </li>
+                  );
+                }}
+              </For>
+            </ul>
+            <p class="pm-setup__muted">{L(SS.doneBody)}</p>
+            <div class="pm-setup__actions">
+              <button class="btn primary" type="button" onClick={finish}>
+                {L(SS.startChat)}
+              </button>
+              <button class="btn btn--ghost" type="button" onClick={() => { setStep("pick"); }}>
+                {L(SS.addMore)}
+              </button>
+            </div>
+          </section>
+        </Show>
+      </Show>
+    </div>
+  );
+}

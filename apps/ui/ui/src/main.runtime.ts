@@ -1,6 +1,7 @@
 import { mountOpenClawApp } from "./app/app-root.tsx";
 import type { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
 import { bootstrapApplication } from "./app/bootstrap.ts";
+import { installFirstRun } from "./polymind/setup/first-run.ts"; // POLYMIND: setup
 import type { EarlyApplicationGateway } from "./app/early-gateway.ts";
 import { reportPendingForegroundActivity } from "./app/foreground-activity.ts";
 import { inferControlUiPublicAssetPath } from "./app/public-assets.ts";
@@ -42,7 +43,9 @@ export async function startControlUi(
   installKeyboardHints();
   const root = document.getElementsByTagName("openclaw-app").item(0);
   if (root instanceof HTMLElement) {
-    mountOpenClawApp(root, bootstrapApplication(initial, earlyGateway));
+    const runtime = bootstrapApplication(initial, earlyGateway);
+    installFirstRun(runtime.context); // POLYMIND: setup
+    mountOpenClawApp(root, runtime);
   }
   const isProd = import.meta.env.PROD;
   const currentControlUiBuildId = CONTROL_UI_BUILD_INFO.buildId;

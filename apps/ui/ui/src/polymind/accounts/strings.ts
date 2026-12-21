@@ -21,6 +21,7 @@ const S = {
   yes: ["Yes", "Evet"],
   no: ["No", "Hayır"],
   // tabs
+  setupGuide: ["Step-by-step key setup", "Adım adım anahtar kurulumu"],
   tablist: ["Accounts and models sections", "Hesaplar ve modeller bölümleri"],
   tabProviders: ["Providers", "Sağlayıcılar"],
   tabModels: ["Models", "Modeller"],

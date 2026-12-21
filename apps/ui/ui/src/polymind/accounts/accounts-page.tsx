@@ -41,6 +41,11 @@ export function AccountsPage() {
       <SettingsPageHeader title={t("tabs.accounts")} subtitle={t("subtitles.accounts")} />
       <SettingsWorkspace>
         <Show when={advertised(METHOD.providers)} fallback={<SettingsUnavailable message={ta("unavailable")} />}>
+          <p class="pm-acc-setup-link">
+            <button class="btn btn--sm" type="button" onClick={() => app.navigate("setup")}>
+              {ta("setupGuide")}
+            </button>
+          </p>
           <div class="pm-acc-tabs">
             <HubTabs<Tab>
               id="pm-accounts"

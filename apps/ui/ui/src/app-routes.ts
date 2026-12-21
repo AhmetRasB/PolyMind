@@ -83,6 +83,7 @@ import { resolveWorkboardRouteLocation } from "./pages/workboard/route-location.
 import { page as workboardPage } from "./pages/workboard/route.tsx";
 import { page as worktreesPage } from "./pages/worktrees/route.tsx";
 import { page as councilPage } from "./polymind/council/route.tsx"; // POLYMIND: council
+import { page as setupPage } from "./polymind/setup/route.tsx"; // POLYMIND: setup
 import { page as studioPage } from "./polymind/studio/route.tsx"; // POLYMIND: studio
 
 type AppRouteModule = {
@@ -130,6 +131,7 @@ const APP_ROUTE_TREE = [
   workboardPage,
   worktreesPage,
   councilPage, // POLYMIND: council
+  setupPage, // POLYMIND: setup
   studioPage, // POLYMIND: studio
   projectsPage,
   sessionsPage,

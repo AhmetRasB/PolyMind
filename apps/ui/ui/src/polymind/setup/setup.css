@@ -1,0 +1,24 @@
+/* POLYMIND: setup wizard. Layout glue only; colours, radii and buttons come from the shared tokens. */
+.pm-setup { max-width: 720px; margin: 0 auto; padding: var(--space-6) var(--space-4); display: grid; gap: var(--space-5); }
+.pm-setup__head h1 { margin: 0 0 var(--space-1); font-size: 1.6rem; }
+.pm-setup__head p, .pm-setup__muted { color: var(--muted, var(--text-muted, inherit)); opacity: 0.8; margin: 0; }
+.pm-setup__card { display: grid; gap: var(--space-4); padding: var(--space-5); border: 1px solid var(--border); border-radius: var(--radius-lg, 12px); background: var(--card, transparent); }
+.pm-setup__card h2 { margin: 0; font-size: 1.15rem; }
+.pm-setup__progress { margin: 0; font-size: 0.8rem; opacity: 0.7; text-transform: uppercase; letter-spacing: 0.04em; }
+.pm-setup__list { list-style: none; margin: 0; padding: 0; display: grid; }
+.pm-setup__row { display: grid; grid-template-columns: 1fr auto; gap: var(--space-1) var(--space-3); padding: var(--space-3) 0; align-items: center; }
+.pm-setup__row + .pm-setup__row { border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent); }
+.pm-setup__row label { display: flex; gap: var(--space-2); align-items: center; }
+.pm-setup__name { font-weight: 600; }
+.pm-setup__gets { grid-column: 1; font-size: 0.85rem; opacity: 0.75; }
+.pm-setup__badges { grid-column: 2; grid-row: 1; display: flex; gap: var(--space-1); }
+.pm-setup__badge { font-size: 0.72rem; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); white-space: nowrap; }
+.pm-setup__badge--ok { border-color: var(--ok, #2f9e6a); color: var(--ok, #2f9e6a); }
+.pm-setup__badge--warn { border-color: var(--warn, #c77a1a); color: var(--warn, #c77a1a); }
+.pm-setup__note { grid-column: 1 / -1; font-size: 0.8rem; opacity: 0.75; }
+.pm-setup__steps { margin: 0; padding-left: 1.2em; display: grid; gap: var(--space-2); }
+.pm-setup__field { display: grid; gap: var(--space-1); }
+.pm-setup__field label { font-size: 0.85rem; font-weight: 600; }
+.pm-setup__ok { margin: 0; color: var(--ok, #2f9e6a); font-weight: 600; }
+.pm-setup__warn { margin: 0; color: var(--warn, #c77a1a); }
+.pm-setup__actions { display: flex; flex-wrap: wrap; gap: var(--space-2); }

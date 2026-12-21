@@ -541,7 +541,7 @@ impl Tool for AskModel {
             },"required":["model","prompt"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
@@ -591,7 +591,7 @@ impl Tool for SpawnAgent {
             },"required":["task"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
@@ -619,7 +619,7 @@ impl Tool for RunParallel {
                 "task":{"type":"string"},"agent":{"type":"string"},"model":{"type":"string"}},"required":["task"]}}},"required":["tasks"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
@@ -677,7 +677,7 @@ impl Tool for CouncilTool {
             },"required":["question"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
@@ -723,7 +723,7 @@ impl Tool for LoadSkill {
             input_schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, i: &Value) -> String {
@@ -758,7 +758,7 @@ impl Tool for SwitchMode {
             input_schema: json!({"type":"object","properties":{"mode":{"type":"string","enum":["plan","act"]}},"required":["mode"]}),
         }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         RiskLevel::Dangerous
     }
     fn summarize(&self, i: &Value) -> String {

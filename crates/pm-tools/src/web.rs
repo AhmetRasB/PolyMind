@@ -54,7 +54,7 @@ impl Tool for WebFetch {
             }),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::Network
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
@@ -292,7 +292,7 @@ impl Tool for WebSearch {
             }),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::Network
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
@@ -394,7 +394,7 @@ impl Tool for OpenUrl {
             }),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::Browser
     }
     fn summarize(&self, input: &serde_json::Value) -> String {

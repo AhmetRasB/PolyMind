@@ -80,10 +80,9 @@ async fn chat_completions_non_stream_and_stream() {
     assert_eq!(fin["choices"][0]["finish_reason"], "stop");
     assert_eq!(fin["usage"]["prompt_tokens"], 4);
 
-    // usage recorded for both calls, status counts requests
+    // usage records are written by the router (not the gateway); status counts requests
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    assert_eq!(store.usage.lock().unwrap().len(), 2);
-    assert!(store.usage.lock().unwrap().iter().all(|u| u.source == "gateway" && u.ok));
+    assert!(store.usage.lock().unwrap().is_empty());
     assert_eq!(gw.status().await.requests_served, 2);
 
     let models: Value = c.get(format!("{base}/v1/models")).send().await.unwrap().json().await.unwrap();

@@ -1,7 +1,6 @@
 //! Shared helpers: path resolution, input parsing, output truncation.
 
 use std::path::{Component, Path, PathBuf};
-use std::sync::Mutex;
 
 use pm_types::{RiskLevel, ToolContext, ToolOutput};
 use serde::de::DeserializeOwned;
@@ -111,45 +110,15 @@ pub fn path_risk(cwd: &Path, target: &Path, write: bool) -> RiskLevel {
     }
 }
 
-/// Last working directory seen by any tool call. `Tool::risk` has no access to the
-/// context, so absolute paths are compared against this hint.
-static CWD_HINT: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-pub fn set_cwd_hint(cwd: &Path) {
-    if let Ok(mut g) = CWD_HINT.lock() {
-        *g = Some(cwd.to_path_buf());
-    }
-}
-
-/// Risk from the raw `path` input only (no ctx available).
-pub fn input_path_risk(path: Option<&str>, write: bool) -> RiskLevel {
+/// Risk from the raw `path` input judged against the session `cwd`.
+pub fn input_path_risk(cwd: &Path, path: Option<&str>, write: bool) -> RiskLevel {
     let internal = if write { RiskLevel::Write } else { RiskLevel::ReadOnly };
     let external = if write { RiskLevel::WriteExternal } else { RiskLevel::ReadExternal };
     let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) else { return internal };
-    let hint = CWD_HINT.lock().ok().and_then(|g| g.clone());
     if p.starts_with('~') {
         return external;
     }
-    let pb = PathBuf::from(p);
-    if pb.is_absolute() {
-        return match hint {
-            Some(h) if is_inside(&h, &pb) => internal,
-            _ => external,
-        };
-    }
-    // relative: external only if it climbs out of cwd
-    let mut depth: i32 = 0;
-    for c in pb.components() {
-        match c {
-            Component::ParentDir => depth -= 1,
-            Component::Normal(_) => depth += 1,
-            _ => {}
-        }
-        if depth < 0 {
-            return external;
-        }
-    }
-    internal
+    path_risk(cwd, Path::new(p), write)
 }
 
 pub fn parse_input<T: DeserializeOwned>(input: &serde_json::Value) -> Result<T, ToolOutput> {
@@ -160,9 +129,8 @@ pub fn str_field<'a>(input: &'a serde_json::Value, key: &str) -> Option<&'a str>
     input.get(key).and_then(|v| v.as_str())
 }
 
-/// Common pre-flight: remember cwd, refuse non-read tools in plan mode, honour cancellation.
+/// Common pre-flight: refuse non-read tools in plan mode, honour cancellation.
 pub fn preflight(ctx: &ToolContext, name: &str) -> Option<ToolOutput> {
-    set_cwd_hint(&ctx.cwd);
     if ctx.read_only && !crate::read_only_tool_names().contains(&name) {
         return Some(ToolOutput::err(format!(
             "The `{name}` tool is not available in Plan (read-only) mode. Explore with read_file, list_dir, glob and grep, \

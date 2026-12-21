@@ -64,7 +64,7 @@ impl Tool for TodoWrite {
             }),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
@@ -105,7 +105,7 @@ impl Tool for Screenshot {
             input_schema: json!({"type": "object", "properties": {}}),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::ReadExternal
     }
     fn summarize(&self, _input: &serde_json::Value) -> String {

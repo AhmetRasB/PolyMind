@@ -249,10 +249,10 @@ impl Tool for Bash {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         let mut r = crate::risk::classify_command(str_field(input, "command").unwrap_or(""));
-        if let Some(cwd) = str_field(input, "cwd") {
-            if input_path_risk(Some(cwd), false) == RiskLevel::ReadExternal {
+        if let Some(dir) = str_field(input, "cwd") {
+            if input_path_risk(cwd, Some(dir), false) == RiskLevel::ReadExternal {
                 r = r.max(RiskLevel::Execute);
             }
         }
@@ -398,7 +398,7 @@ impl Tool for BashOutput {
             input_schema: json!({"type":"object","properties":{"job_id":{"type":"string","description":"Job id returned by bash."}},"required":["job_id"]}),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &Path) -> RiskLevel {
         RiskLevel::ReadOnly
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
@@ -449,7 +449,7 @@ impl Tool for KillJob {
             input_schema: json!({"type":"object","properties":{"job_id":{"type":"string","description":"Job id returned by bash."}},"required":["job_id"]}),
         }
     }
-    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+    fn risk(&self, _input: &serde_json::Value, _cwd: &Path) -> RiskLevel {
         RiskLevel::Execute
     }
     fn summarize(&self, input: &serde_json::Value) -> String {

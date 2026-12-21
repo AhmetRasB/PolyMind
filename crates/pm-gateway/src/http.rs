@@ -156,14 +156,6 @@ fn status_of(e: &ProviderError) -> StatusCode {
     StatusCode::from_u16(error_status(e).0).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
 }
 
-fn fallback_model(target: &RouteTarget) -> ModelRef {
-    match target {
-        RouteTarget::Model { model, .. } => model.clone(),
-        RouteTarget::Preset { slug } => ModelRef::new("preset", slug.clone()),
-        RouteTarget::Auto { .. } => ModelRef::new("polymind", "auto"),
-    }
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Flavor {
     OpenAi,
@@ -219,8 +211,6 @@ async fn serve(gw: Arc<Gateway>, flavor: Flavor, p: Prepared) -> Response {
     let (used, stream) = match gw.router.chat_stream(&p.target, &p.prefs, p.req, cancel.clone()).await {
         Ok(x) => x,
         Err(e) => {
-            gw.record_usage(&fallback_model(&p.target), &Usage::default(), None, started.elapsed().as_millis() as u64, Some(e.to_string()), "gateway")
-                .await;
             return error_response(flavor, &e);
         }
     };
@@ -231,7 +221,7 @@ async fn serve(gw: Arc<Gateway>, flavor: Flavor, p: Prepared) -> Response {
             Flavor::Anthropic => Box::new(anthropic::EventEncoder::new(&model_str)),
         };
         let (tx, rx) = mpsc::channel::<SseItem>(128);
-        tokio::spawn(pump(gw, used, stream, cancel, enc, tx, started));
+        tokio::spawn(pump(stream, cancel, enc, tx));
         let body = futures::stream::unfold(rx, |mut rx| async move {
             rx.recv().await.map(|item| {
                 let mut ev = Event::default().data(item.data);
@@ -264,7 +254,6 @@ async fn serve(gw: Arc<Gateway>, flavor: Flavor, p: Prepared) -> Response {
             }
         }
     }
-    gw.record_usage(&used, &agg.usage, ttft, started.elapsed().as_millis() as u64, err.as_ref().map(|e| e.to_string()), "gateway").await;
     if let Some(e) = err {
         return error_response(flavor, &e);
     }
@@ -274,17 +263,7 @@ async fn serve(gw: Arc<Gateway>, flavor: Flavor, p: Prepared) -> Response {
     }
 }
 
-async fn pump(
-    gw: Arc<Gateway>,
-    used: ModelRef,
-    mut stream: ChatStream,
-    cancel: CancellationToken,
-    mut enc: Box<dyn Encoder>,
-    tx: mpsc::Sender<SseItem>,
-    started: Instant,
-) {
-    let mut usage = Usage::default();
-    let mut ttft = None;
+async fn pump(mut stream: ChatStream, cancel: CancellationToken, mut enc: Box<dyn Encoder>, tx: mpsc::Sender<SseItem>) {
     let mut error: Option<String> = None;
     'outer: loop {
         let next = tokio::select! {
@@ -294,12 +273,6 @@ async fn pump(
         match next {
             None => break,
             Some(Ok(ev)) => {
-                if ttft.is_none() && matches!(ev, StreamEvent::TextDelta { .. } | StreamEvent::ThinkingDelta { .. } | StreamEvent::ToolCallStart { .. }) {
-                    ttft = Some(started.elapsed().as_millis() as u64);
-                }
-                if let StreamEvent::Usage { usage: u } = &ev {
-                    usage = *u;
-                }
                 for item in enc.push(&ev) {
                     if tx.send(item).await.is_err() {
                         cancel.cancel();
@@ -322,8 +295,6 @@ async fn pump(
             let _ = tx.send(item).await;
         }
     }
-    gw.record_usage(&used, &usage, ttft, started.elapsed().as_millis() as u64, error.filter(|e| e != "client disconnected"), "gateway")
-        .await;
 }
 
 // --------------------------------------------------------- webhooks ----

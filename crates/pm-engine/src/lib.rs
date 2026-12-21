@@ -48,6 +48,8 @@ pub struct EngineConfig {
     pub checkpoints_enabled: bool,
     pub max_turns: u32,
     pub title_model: Option<RouteTarget>,
+    /// Extra tool names (e.g. `McpManager::auto_approved_tool_names()`) that never need approval.
+    pub extra_auto_approved: Vec<String>,
 }
 
 impl Default for EngineConfig {
@@ -62,6 +64,7 @@ impl Default for EngineConfig {
             checkpoints_enabled: true,
             max_turns: 60,
             title_model: None,
+            extra_auto_approved: vec![],
         }
     }
 }

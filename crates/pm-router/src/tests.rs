@@ -352,7 +352,9 @@ async fn auto_free_first_and_filters() {
 
     // tag filter + free-only
     let coding = r.auto_candidates(&["coding".into(), "free".into()], &prefs(), &crate::routing::Needs::default());
-    assert!(coding.iter().all(|m| m.provider == "groq"));
+    assert!(coding.iter().all(|m| m.provider == "groq" || m.provider == "pollinations" || m.provider == "ovh"));
+    // keyless hosted providers are on by default, keyed ones only with a key
+    assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
     assert!(!coding.is_empty());
 
     // only / ignore
@@ -524,7 +526,9 @@ async fn test_provider_and_refresh_cache_models() {
     assert_eq!(s.health, ProviderHealth::Ok);
     assert!(s.model_count > 0);
     assert!(r.get_model(&ModelRef::new("groq", "llama-3.3-70b-versatile")).await.is_some());
-    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| m.provider == "groq"));
+    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| m.provider == "groq" || m.provider == "pollinations" || m.provider == "ovh"));
+    // keyless hosted providers are on by default, keyed ones only with a key
+    assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
 }
 
 /// NOTE: `RoutingPrefs::default()` (derive) has `allow_fallbacks == false`; the serde default is `true`.

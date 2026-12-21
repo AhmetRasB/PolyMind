@@ -70,6 +70,8 @@ impl AppState {
         let checkpointer = Arc::new(GitCheckpointer::new(data_dir.clone()));
         let permission = Arc::new(UiPermissionGate::new());
 
+        let mut engine_cfg = settings.apply_to(EngineConfig::default());
+        engine_cfg.extra_auto_approved = mcp.auto_approved_tool_names();
         let engine = Engine::new(
             EngineDeps {
                 router: router_dyn.clone(),
@@ -79,7 +81,7 @@ impl AppState {
                 permission: permission.clone() as Arc<dyn PermissionGate>,
                 events: events.clone(),
             },
-            settings.apply_to(EngineConfig::default()),
+            engine_cfg,
         );
 
         let media_dir = settings
@@ -126,6 +128,13 @@ impl AppState {
                 }
             }
         });
+    }
+
+    /// Push the MCP servers' `autoApprove` tool names into the engine (call after MCP config changes).
+    pub fn sync_mcp_approvals(&self) {
+        let mut cfg = self.engine.config();
+        cfg.extra_auto_approved = self.mcp.auto_approved_tool_names();
+        self.engine.update_config(cfg);
     }
 
     pub fn mcp_service(&self) -> axum::Router {

@@ -58,7 +58,8 @@ pub struct ToolContext {
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
     /// Risk of this particular invocation (e.g. `bash ls` vs `bash rm -rf`).
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel;
+    /// `cwd` is the session working directory (paths are judged against it).
+    fn risk(&self, input: &serde_json::Value, cwd: &std::path::Path) -> RiskLevel;
     /// One-line human summary for permission prompts / tool cards.
     fn summarize(&self, input: &serde_json::Value) -> String {
         let _ = input;

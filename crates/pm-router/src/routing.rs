@@ -515,7 +515,8 @@ impl Router {
                 None => {
                     // keyless provider or env key: provider-level cooldown
                     if let Some(u) = until {
-                        st.provider_cooldown.insert(mref.provider.clone(), u);
+                        // anonymous endpoints limit per model: do not lock out the whole provider
+                        st.model_cooldown.insert(mref.to_string(), u);
                     } else if is_auth {
                         st.provider_cooldown.insert(mref.provider.clone(), now + AUTH_PROVIDER_COOLDOWN_MS);
                     }
@@ -565,6 +566,7 @@ impl Router {
                 }
             }
             st.provider_cooldown.remove(&mref.provider);
+            st.model_cooldown.remove(&mref.to_string());
             let h = st.health.entry(mref.provider.clone()).or_insert((ProviderHealth::Unknown, None));
             if h.0 != ProviderHealth::Ok {
                 *h = (ProviderHealth::Ok, None);
@@ -666,6 +668,10 @@ impl Router {
                 continue;
             };
             let now = now_ms();
+            if self.st.read().unwrap().model_cooldown.get(&mref.to_string()).is_some_and(|&t| t > now) {
+                tried.push(format!("{mref}: cooling down after a rate limit"));
+                continue;
+            }
             let plan = self.key_plan_rot(&cfg, now, true, rot);
             if plan.is_empty() {
                 tried.push(format!("{mref}: no usable key (missing, disabled or cooling down)"));

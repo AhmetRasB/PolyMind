@@ -297,6 +297,11 @@ impl Decoder for ClaudeDecoder {
                 }
             }
             "assistant" => {
+                // the CLI fabricates a `<synthetic>` assistant message for its own errors (auth, rate limit);
+                // the following `result` (is_error) carries the same text and becomes the error.
+                if v.pointer("/message/model").and_then(|m| m.as_str()) == Some("<synthetic>") {
+                    return Ok(out);
+                }
                 if let Some(blocks) = v.pointer("/message/content").and_then(|c| c.as_array()) {
                     for b in blocks {
                         match b.get("type").and_then(|t| t.as_str()).unwrap_or("") {

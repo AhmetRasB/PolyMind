@@ -43,7 +43,7 @@ prefer doing the work with tools over describing it. Never invent file contents 
     s.push_str("\n# Environment\n");
     s.push_str(&format!("- OS: {} ({})\n", std::env::consts::OS, std::env::consts::ARCH));
     match i.cwd {
-        Some(c) => s.push_str(&format!("- Working directory: {}\n", c.display())),
+        Some(c) => s.push_str(&format!("- Working directory: {}\ncwd: {}\n", c.display(), c.display())),
         None => s.push_str("- Working directory: none (no project folder is open; file tools are unavailable or limited)\n"),
     }
     s.push_str(&format!("- Date: {y:04}-{m:02}-{d:02}\n"));

@@ -304,6 +304,8 @@ impl Engine {
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
             }
             if let Some(e) = &res.error {
+                // mid-stream (or open) failure: partial text is already persisted; surface it and end the run
+                self.notice(NoticeLevel::Error, format!("Model error: {e}"));
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Error, error: Some(e.to_string()), usage: total });
             }
             if res.calls.is_empty() {
@@ -528,8 +530,8 @@ impl Engine {
         session: &SessionMeta,
         model: &ModelRef,
         usage: &Usage,
-        res: &TurnResult,
-        agentic: bool,
+        _res: &TurnResult,
+        _agentic: bool,
     ) {
         self.emit(AgentEvent::UsageUpdated {
             run_id: rp.run_id.clone(),
@@ -538,42 +540,11 @@ impl Engine {
             usage: *usage,
             cost_usd: Some(0.0),
         });
-        let source = if agentic || rp.depth > 0 { "agent" } else { "chat" };
-        self.store_usage(Some(&session.id), model, usage, res.ttft_ms, res.duration_ms, res.error.as_ref().map(|e| e.to_string()), source).await;
+        // UsageRecords are written by the router (one per attempt, with TTFT): never here.
         if let Ok(Some(mut s)) = self.deps.store.get_session(&session.id).await {
             s.total_tokens += usage.input_tokens + usage.output_tokens;
             s.updated_at = now_ms();
             let _ = self.deps.store.upsert_session(&s).await;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn store_usage(
-        &self,
-        session_id: Option<&str>,
-        model: &ModelRef,
-        usage: &Usage,
-        ttft_ms: Option<u64>,
-        duration_ms: u64,
-        error: Option<String>,
-        source: &str,
-    ) {
-        let rec = UsageRecord {
-            id: new_id(),
-            session_id: session_id.map(String::from),
-            model: model.clone(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cost_usd: 0.0,
-            ttft_ms,
-            duration_ms,
-            ok: error.is_none(),
-            error,
-            source: source.to_string(),
-            created_at: now_ms(),
-        };
-        if let Err(e) = self.deps.store.record_usage(&rec).await {
-            tracing::warn!("record_usage failed: {e}");
         }
     }
 
@@ -584,8 +555,8 @@ impl Engine {
         system: Option<String>,
         messages: Vec<Message>,
         cancel: &CancellationToken,
-        source: &str,
-        session_id: Option<&str>,
+        _source: &str,
+        _session_id: Option<&str>,
     ) -> PmResult<OneShot> {
         let req = ChatRequest {
             model: match target {
@@ -604,12 +575,7 @@ impl Engine {
         if res.cancelled {
             return Err(PmError::Provider(ProviderError::Cancelled));
         }
-        let model = res.model.clone().unwrap_or_else(|| match target {
-            RouteTarget::Model { model, .. } => model.clone(),
-            _ => auto_model_ref(),
-        });
         let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
-        self.store_usage(session_id, &model, &usage, res.ttft_ms, res.duration_ms, res.error.as_ref().map(|e| e.to_string()), source).await;
         if let Some(e) = res.error {
             return Err(PmError::Provider(e));
         }
@@ -636,7 +602,9 @@ impl Engine {
         let auto = if rp.headless && risk == RiskLevel::Dangerous {
             false
         } else {
-            aa.allows(risk) || (name.starts_with("mcp__") && aa.mcp_tool_allowlist.iter().any(|t| t == name)) || remembered
+            aa.allows(risk)
+                || (name.starts_with("mcp__") && (aa.mcp_tool_allowlist.iter().any(|t| t == name) || cfg.extra_auto_approved.iter().any(|t| t == name)))
+                || remembered
         };
         if auto {
             return Ok(());
@@ -725,7 +693,7 @@ impl Engine {
                 });
                 continue;
             };
-            let risk = tool.risk(input);
+            let risk = tool.risk(input, &cwd);
             let mut immediate = None;
             if rp.cancel.is_cancelled() {
                 immediate = Some(ToolOutput::err("Cancelled by user"));

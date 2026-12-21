@@ -1,8 +1,29 @@
 # Roadmap
 
-## Phase 1 (in progress) — core desktop app
-See ARCHITECTURE.md. Ten parallel workstreams: providers, router, tools, MCP, engine, store + Tauri, media,
-gateway, UI shell/chat, UI hubs/settings.
+## Milestones (agreed 2026-12-21: vertical slice first; OpenClaw UI migration is mandatory)
+
+Rule: each milestone ends with the app actually used end-to-end, not just compiled/unit-tested.
+
+- **M0 — foundations (in progress)**: vendor OpenClaw Control UI into `apps/claw-ui`; OpenClaw protocol spec
+  (`docs/OPENCLAW_PROTOCOL.md`); AgentCouncil port (`crates/pm-council`).
+- **M1 — backend vertical slice, verified live**: fix integration notes below; zero-setup free model
+  (Pollinations keyless, OpenAI-compatible, tools) as the default; headless smoke runner (`pm-cli` minimal:
+  chat / agent-in-folder / council) run against real models (Pollinations, claude-cli).
+- **M2 — OpenClaw UI on Rust (phase A)**: Rust adapter for the OpenClaw gateway protocol (connect, chat stream,
+  sessions, agents, models, config); Tauri hosts claw-ui; Windows (WebView2) app opens and chats with a free
+  model. Checkpoint: macOS WKWebView compatibility check.
+- **M3 — coding agent in the new UI**: folder projects, tool cards, approvals with diff, checkpoints
+  compare/restore, Plan/Act, sub-agents/sub-chats, @mentions, model compare.
+- **M4 — Council**: council view (roles, stage cards, summary) + Execute Plan pipeline UI with confirmations.
+- **M5 — accounts & models**: providers/keys/CLI accounts/local models UI; live-verify the provider catalog;
+  presets & routing; usage analytics (single source of usage records).
+- **M6 — MCP**: installed servers, marketplace (verify every package/command), import, Polymind-as-MCP server.
+- **M7 — gateway & automation**: local OpenAI/Anthropic API (Claude Code → free models), channels, cron
+  (OpenClaw UI already has cron/channel screens → mostly adapter work).
+- **M8 — media studio** (image/video/speech/transcription, multi-model).
+- **M9 — workplace extras** (see below): memory, artifacts, library/RAG, company mode, app channel.
+- **M10 — ship**: Windows installer, macOS dmg + signing, no telemetry; then phase 2 CLI (Codex CLI Rust TUI
+  as base, Apache-2.0).
 
 ## Phase 1.5 — workplace backlog
 Features an in-house AI workspace typically needs, to add after the first integration pass:
@@ -32,21 +53,31 @@ Features an in-house AI workspace typically needs, to add after the first integr
 `crates/pm-cli` reusing pm-engine/pm-router/pm-tools/pm-mcp with a TUI and headless/JSON modes.
 
 ## Integration notes (from workstream reports)
-- Contract: `Tool::risk(&self, input)` lacks cwd → pm-tools keeps a last-write-wins static cwd. Change to
-  `risk(&self, input, cwd: &Path)` in pm-types and update pm-tools/pm-mcp/pm-engine.
+- DONE (M1): `Tool::risk(&self, input, cwd: &Path)`; pm-tools static cwd hint removed.
 - Engine emits PermissionRequested/Resolved itself; desktop gate must not.
 - Engine compare / multi-mention fan-out is text-only (no tools) — add per-member tool loops when cwd set.
 - Engine: `/mcp` prompts as slash commands need an MCP prompts API on the registry.
 - UI: shell must handle `polymind:navigate`, `polymind:open-session`, `polymind:settings-changed`.
-- Providers: CLI bridges read `cwd: <path>` and `web_search: on` lines from the system prompt → engine should
-  emit a `cwd:` line when the session has a folder (or add `cwd`/`web_search` to ChatRequest in pm-types).
-- Providers: a mid-stream error ends the stream with Err and no Done — engine/router must treat that as end.
+- DONE (M1): engine emits a `cwd: <path>` line for CLI bridges (`web_search:` still not emitted).
+- DONE (M1): mid-stream error ends the run with RunFinished{error} + Error notice; router never falls back after the first event.
 - MCP: `polymind_mcp_service` uses fallback_service → mount as `Router::new().nest_service("/mcp", ..)` before
-  passing as gateway `extra`. Engine must merge `McpManager::auto_approved_tool_names()` into the MCP allowlist.
+  passing as gateway `extra`. DONE (M1): `EngineConfig::extra_auto_approved`, synced from src-tauri (`AppState::sync_mcp_approvals`).
   SSE servers are bridged through `npx mcp-remote` (rmcp 3.16 has no SSE client). Most catalog entries besides
   Freefall/DeskDive/Open Skydive/DDG/SearXNG/Serena are unverified package names.
 - Fixed: `RoutingPrefs::default()` now matches serde defaults (allow_fallbacks/require_capabilities true).
-- Usage double-counting: router records a UsageRecord per attempt (source "chat"); engine and gateway ALSO
-  record. Pick one: router records (has TTFT), engine/gateway pass session/source via a request context.
+- DONE (M1): usage double-counting removed: ONLY the router writes UsageRecords (per attempt, source "chat",
+  session_id None). Open: attribute session/source (needs a request context field in ChatRequest).
 - Router catalog (33 providers) is mostly from memory: verify base URLs / model ids / free-tier limits.
   CLI provider ids: claude-cli, codex-cli, gemini-cli.
+
+## M1 live findings (2026-12-21)
+- `polymind` CLI (crates/pm-cli): `models [--free]`, `chat`, `run --cwd`, `ask`. Agent loop verified live
+  (read/edit/bash) against OVH anonymous models.
+- Keyless providers (auth none, non-local) are now enabled by default; keyless 429 cools down per MODEL, not
+  per provider (OVH limits per model).
+- Zero-setup reality: Pollinations anonymous endpoint returned HTTP 400 "Invalid model or alias" for every
+  request after the first successful call; OVH anonymous quota is tiny (a few requests per model, then
+  429 with multi-day retry-after); LLM7 anonymous quota exhausted. Keyless free models are best-effort only.
+- claude-cli bridge: `<synthetic>` assistant error messages are now ignored so the auth error becomes a real
+  error (router falls back). The local `claude` login was expired (OAuth) so the bridge could not be verified.
+- Embedding models (e.g. ovh/bge-m3) are listed as chat models: filter by id/modality in the catalog parser.

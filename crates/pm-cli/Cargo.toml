@@ -3,6 +3,22 @@ name = "pm-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Polymind headless smoke runner / CLI"
+
+[[bin]]
+name = "polymind"
+path = "src/main.rs"
 
 [dependencies]
 pm-types.workspace = true
+pm-providers.workspace = true
+pm-router.workspace = true
+pm-tools.workspace = true
+pm-store.workspace = true
+pm-engine = { workspace = true }
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }

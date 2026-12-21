@@ -251,32 +251,4 @@ impl Gateway {
     pub(crate) fn has_sched(&self) -> bool {
         self.sched.lock().unwrap().is_some()
     }
-
-    pub(crate) async fn record_usage(
-        &self,
-        model: &ModelRef,
-        usage: &Usage,
-        ttft_ms: Option<u64>,
-        duration_ms: u64,
-        err: Option<String>,
-        source: &str,
-    ) {
-        let rec = UsageRecord {
-            id: new_id(),
-            session_id: None,
-            model: model.clone(),
-            input_tokens: usage.input_tokens,
-            output_tokens: usage.output_tokens,
-            cost_usd: 0.0,
-            ttft_ms,
-            duration_ms,
-            ok: err.is_none(),
-            error: err,
-            source: source.to_string(),
-            created_at: now_ms(),
-        };
-        if let Err(e) = self.store.record_usage(&rec).await {
-            tracing::warn!("record_usage failed: {e}");
-        }
-    }
 }

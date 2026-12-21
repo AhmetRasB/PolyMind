@@ -2532,6 +2532,203 @@
   {
     "builtin": true,
     "extraHeaders": {},
+    "id": "ovh",
+    "displayName": "OVHcloud AI Endpoints (no key)",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "auth": "none",
+    "signupUrl": "https://www.ovhcloud.com/en/public-cloud/ai-endpoints/",
+    "docsUrl": "https://docs.ovhcloud.com/en/guides/public-cloud/ai-machine-learning/ai-endpoints-getting-started",
+    "description": "EU-hosted open models, usable WITHOUT a key (anonymous: about 2 requests/min per IP per model, tool calling works). Verified live 2026-12-21.",
+    "defaultModels": [
+      {
+        "id": "gpt-oss-120b",
+        "provider": "ovh",
+        "displayName": "gpt-oss 120B",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ],
+        "contextWindow": 131072
+      },
+      {
+        "id": "gpt-oss-20b",
+        "provider": "ovh",
+        "displayName": "gpt-oss 20B",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "small"
+        ],
+        "contextWindow": 131072
+      },
+      {
+        "id": "Qwen3.6-27B",
+        "provider": "ovh",
+        "displayName": "Qwen3.6 27B",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 262144
+      },
+      {
+        "id": "Meta-Llama-3_3-70B-Instruct",
+        "provider": "ovh",
+        "displayName": "Llama 3.3 70B",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ],
+        "contextWindow": 131072
+      },
+      {
+        "id": "DeepSeek-V4.1-Flash-1017",
+        "provider": "ovh",
+        "displayName": "DeepSeek V4.1 Flash",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "large-context"
+        ],
+        "contextWindow": 1048576
+      }
+    ],
+    "baseUrl": "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1",
+    "apiKeyEnv": "OVH_AI_ENDPOINTS_ACCESS_TOKEN",
+    "freeTier": {
+      "rpm": 2,
+      "notes": "Anonymous: 2 rpm per IP per model. With API key: 400 rpm per project per model, billed (models have prices in /v1/models)."
+    }
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "pollinations",
+    "displayName": "Pollinations (no key)",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://text.pollinations.ai/openai",
+    "auth": "none",
+    "signupUrl": "https://pollinations.ai",
+    "docsUrl": "https://github.com/pollinations/pollinations/blob/master/APIDOCS.md",
+    "description": "Anonymous keyless text endpoint (legacy, OpenAI-compatible). Single model; was returning HTTP 400 \"Invalid model or alias\" on 2026-12-21 afternoon, so it is only a fallback.",
+    "freeTier": {
+      "rpm": 2,
+      "notes": "Anonymous: roughly one reply every 45 seconds per network; no key needed. Tool calling is not reliable on the anonymous tier."
+    },
+    "defaultModels": [
+      {
+        "id": "openai-fast",
+        "provider": "pollinations",
+        "displayName": "Pollinations GPT (fast, no key)",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "fast",
+          "free"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
     "id": "openai",
     "displayName": "OpenAI",
     "kind": "openai_compatible",

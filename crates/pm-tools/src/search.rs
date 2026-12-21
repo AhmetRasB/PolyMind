@@ -50,8 +50,8 @@ impl Tool for ListDir {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), false)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), false)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("List {}", str_field(input, "path").unwrap_or("."))
@@ -165,8 +165,8 @@ impl Tool for Glob {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), false)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), false)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Glob {}", str_field(input, "pattern").unwrap_or("?"))
@@ -301,8 +301,8 @@ impl Tool for Grep {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), false)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), false)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Grep `{}`", str_field(input, "pattern").unwrap_or("?"))

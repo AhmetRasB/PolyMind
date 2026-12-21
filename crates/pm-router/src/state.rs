@@ -23,6 +23,8 @@ pub(crate) struct State {
     pub local_running: HashSet<String>,
     /// Provider-level cooldown (keyless providers: local / CLI).
     pub provider_cooldown: HashMap<String, i64>,
+    /// Cooldown per `provider/model` for keyless providers that rate limit per model (OVH anonymous).
+    pub model_cooldown: HashMap<String, i64>,
     /// provider -> (day number, requests, tokens)
     pub usage_today: HashMap<String, (i64, u64, u64)>,
 }
@@ -91,7 +93,8 @@ impl State {
                 if cfg.tier == ProviderTier::Local {
                     self.local_running.contains(&cfg.id)
                 } else {
-                    false
+                    // keyless hosted providers (Pollinations) work out of the box
+                    true
                 }
             }
             AuthMethod::CliLogin => cli_installed(cfg),

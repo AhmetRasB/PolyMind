@@ -56,8 +56,8 @@ impl Tool for ReadFile {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), false)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), false)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Read {}", str_field(input, "path").unwrap_or("?"))
@@ -213,14 +213,13 @@ impl Tool for WriteFile {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), true)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), true)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Write {}", str_field(input, "path").unwrap_or("?"))
     }
     async fn preview(&self, input: &serde_json::Value, cwd: &Path) -> Option<String> {
-        set_cwd_hint(cwd);
         let inp: WriteInput = serde_json::from_value(input.clone()).ok()?;
         let path = resolve(cwd, &inp.path);
         let old = read_text_if_exists(&path).await.unwrap_or_default();
@@ -364,14 +363,13 @@ impl Tool for EditFile {
             }),
         }
     }
-    fn risk(&self, input: &serde_json::Value) -> RiskLevel {
-        input_path_risk(str_field(input, "path"), true)
+    fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
+        input_path_risk(cwd, str_field(input, "path"), true)
     }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Edit {}", str_field(input, "path").unwrap_or("?"))
     }
     async fn preview(&self, input: &serde_json::Value, cwd: &Path) -> Option<String> {
-        set_cwd_hint(cwd);
         let inp: EditInput = serde_json::from_value(input.clone()).ok()?;
         let ops = collect_ops(&inp).ok()?;
         let path = resolve(cwd, &inp.path);

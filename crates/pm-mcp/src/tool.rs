@@ -76,7 +76,7 @@ impl Tool for McpTool {
         }
     }
 
-    fn risk(&self, _input: &Value) -> RiskLevel {
+    fn risk(&self, _input: &Value, _cwd: &std::path::Path) -> RiskLevel {
         if self.meta.read_only {
             RiskLevel::ReadOnly
         } else {

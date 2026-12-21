@@ -185,7 +185,7 @@ impl Tool for FakeTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec { name: self.name.into(), description: "fake".into(), input_schema: json!({"type":"object"}) }
     }
-    fn risk(&self, _: &Value) -> RiskLevel {
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
         self.risk
     }
     async fn call(&self, input: Value, _ctx: &ToolContext) -> ToolOutput {
@@ -361,8 +361,9 @@ async fn simple_text_run() {
     assert_eq!(m[1].model, Some(mref("anthropic/claude")));
     let sess = h.store.get_session(&s.id).await.unwrap().unwrap();
     assert!(sess.total_tokens >= 15);
+    // UsageRecords are the router's job (single owner): the engine must not add duplicates
     let usage = h.store.recent_usage(10).await.unwrap();
-    assert!(usage.iter().any(|u| u.source == "agent" || u.source == "chat"));
+    assert!(usage.is_empty());
     assert!(h.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::TextDelta { text, .. } if text == "hello there")));
     // system prompt carries identity, mode and environment
     let sys = h.router.recorded()[0].1.system.clone().unwrap();

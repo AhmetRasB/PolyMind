@@ -443,11 +443,11 @@
     "id": "cerebras",
     "displayName": "Cerebras",
     "kind": "openai_compatible",
-    "tier": "paid",
+    "tier": "free",
     "auth": "api_key",
     "signupUrl": "https://cloud.cerebras.ai",
     "docsUrl": "https://inference-docs.cerebras.ai",
-    "description": "Wafer-scale fast inference. Not a standing free tier: $5 trial credit for 30 days, granted after adding a verified payment method (re-checked 2026-12-21). Public models: gpt-oss-120b, qwen-3.8-27b, inkling-2-small.",
+    "description": "Wafer-scale fast inference. TRIAL, not a standing free tier: $5 credit for 30 days, granted only after adding a verified payment method; when the credit is gone requests stop or are billed by Cerebras depending on your account. Polymind never bills you, so only add a key if you accept that. Public models: gpt-oss-120b, qwen-3.8-27b, inkling-2-small.",
     "defaultModels": [
       {
         "id": "gpt-oss-120b",
@@ -467,9 +467,9 @@
           "text"
         ],
         "pricing": {
-          "type": "unknown"
+          "type": "free"
         },
-        "free": false,
+        "free": true,
         "tags": [
           "fast",
           "reasoning"
@@ -495,9 +495,9 @@
           "text"
         ],
         "pricing": {
-          "type": "unknown"
+          "type": "free"
         },
-        "free": false,
+        "free": true,
         "tags": [
           "fast"
         ],
@@ -522,9 +522,9 @@
           "text"
         ],
         "pricing": {
-          "type": "unknown"
+          "type": "free"
         },
-        "free": false,
+        "free": true,
         "tags": [
           "fast"
         ],

@@ -277,8 +277,36 @@ pub(crate) fn is_chat_model(m: &ModelInfo) -> bool {
     if !m.output_modalities.is_empty() && !m.output_modalities.contains(&Modality::Text) {
         return false;
     }
+    // A model whose answer is audio/image/video (music, image or video generators) is not a chat model even if it also
+    // accepts text, and gateways such as Kilo often list them without any modality metadata.
+    if m.output_modalities.iter().any(|o| matches!(o, Modality::Audio | Modality::Image | Modality::Video)) {
+        return false;
+    }
     let l = m.id.to_ascii_lowercase();
-    !["embed", "bge-", "bge_", "-e5-", "gte-", "rerank", "moderation", "whisper", "tts", "guard", "stable-diffusion", "dall-e", "transcribe"]
+    !["embed", "bge-", "bge_", "-e5-", "gte-", "rerank", "moderation", "whisper", "tts", "guard", "stable-diffusion", "dall-e", "transcribe", "lyria", "imagen", "veo-", "sora-", "musicgen"]
         .iter()
         .any(|k| l.contains(k))
+}
+
+#[cfg(test)]
+mod chat_filter_tests {
+    use super::*;
+
+    fn model(id: &str, outputs: serde_json::Value) -> ModelInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "provider": "p", "displayName": id, "outputModalities": outputs, "pricing": {"type": "free"}, "free": true
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn media_generators_are_not_chat_models() {
+        assert!(is_chat_model(&model("llama-3.3-70b", serde_json::json!(["text"]))));
+        // gateways often list generators without metadata: the id decides
+        assert!(!is_chat_model(&model("google/lyria-4", serde_json::json!(["text"]))));
+        assert!(!is_chat_model(&model("google/imagen-4", serde_json::json!(["text"]))));
+        // or with metadata that says the answer is audio/image/video
+        assert!(!is_chat_model(&model("x/some-model", serde_json::json!(["text", "audio"]))));
+        assert!(!is_chat_model(&model("x/other", serde_json::json!(["image"]))));
+    }
 }

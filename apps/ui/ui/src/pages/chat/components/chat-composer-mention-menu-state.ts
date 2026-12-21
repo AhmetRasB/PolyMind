@@ -309,7 +309,8 @@ export function createHumanMentionMenu(onOpenChange?: (nextOpen: boolean) => voi
       handled = handleComposerMenuKeydown(event, {
         count: users.length + (invites ? 1 : 0),
         index: draft.index,
-        consumeEmpty: true,
+        // POLYMIND: with no matching person, Enter sends the text as typed so `@groq ...` reaches the model alias.
+        consumeEmpty: draft.search?.kind !== "ready",
         close: () => close(draft),
         move: (index) => {
           draft.index = index;

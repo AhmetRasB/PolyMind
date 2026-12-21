@@ -30,6 +30,10 @@ pm-store.workspace = true
 pm-engine.workspace = true
 pm-media.workspace = true
 pm-gateway.workspace = true
+pm-compact = { path = "../../../crates/pm-compact" }
+pm-claw = { path = "../../../crates/pm-claw" }
+pm-council = { path = "../../../crates/pm-council" }
+pm-knowledge = { path = "../../../crates/pm-knowledge" }
 async-trait.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

@@ -1,0 +1,170 @@
+//! Composition root of the desktop shell: builds the Polymind core (same wiring as
+//! `pm-claw/examples/claw_dev.rs`, but with a persistent data dir) and serves the OpenClaw-based UI
+//! through the loopback `pm-claw` server.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use pm_claw::{ClawConfig, ClawDeps, ClawEventHub, ClawExtras, ClawPermissionGate, ClawServer, FolderPicker};
+use pm_engine::{Engine, EngineConfig, EngineDeps};
+use pm_gateway::{Gateway, HeadlessRunner};
+use pm_router::{KeyringSecrets, Router};
+use pm_types::*;
+use tauri::AppHandle;
+use tauri_plugin_dialog::DialogExt;
+
+/// Port tried first so the webview origin (and with it the UI's localStorage) stays stable between runs.
+const PREFERRED_PORT: u16 = 17890;
+
+pub struct Core {
+    pub server: ClawServer,
+    pub gateway: Arc<Gateway>,
+    pub mcp: Arc<pm_mcp::McpManager>,
+    pub gate: Arc<ClawPermissionGate>,
+}
+
+/// Native folder dialog through `tauri-plugin-dialog`.
+struct NativeFolderPicker {
+    app: AppHandle,
+}
+
+#[async_trait::async_trait]
+impl FolderPicker for NativeFolderPicker {
+    async fn pick_folder(&self) -> Result<Option<PathBuf>, String> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.app.dialog().file().set_title("Polymind").pick_folder(move |p| {
+            let _ = tx.send(p);
+        });
+        match rx.await.map_err(|_| "dialog closed unexpectedly".to_string())? {
+            None => Ok(None),
+            Some(p) => p.into_path().map(Some).map_err(|e| e.to_string()),
+        }
+    }
+}
+
+/// Adapter so the gateway (channels, automations, HTTP) can run agent turns.
+struct EngineRunner {
+    engine: Arc<Engine>,
+}
+
+#[async_trait::async_trait]
+impl HeadlessRunner for EngineRunner {
+    async fn run(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+    ) -> PmResult<(String, String)> {
+        self.engine.run_headless(prompt, target, agent_profile_id, cwd, session_id).await
+    }
+
+    async fn run_with_policy(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<(String, String)> {
+        self.engine.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, policy).await
+    }
+}
+
+/// Build the core and start the loopback server. `static_dir` must contain the built UI (`index.html`).
+pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyhow::Result<Core> {
+    if !static_dir.join("index.html").is_file() {
+        anyhow::bail!("UI bundle not found: no index.html in {}", static_dir.display());
+    }
+    std::fs::create_dir_all(data_dir)?;
+
+    let store: Arc<dyn Store> = pm_store::SqliteStore::open(&data_dir.join("polymind.db"))?;
+    let hub = ClawEventHub::new();
+    let gate = Arc::new(ClawPermissionGate::new());
+    let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets::new());
+
+    let router = Router::new(store.clone(), secrets.clone(), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await?;
+    router.set_event_sink(hub.event_sink());
+    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+
+    // Studio: media hub, knowledge library, generated documents.
+    let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), data_dir.join("media"), hub.event_sink());
+    let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(data_dir.join("knowledge.db"))?);
+    let artifacts_dir = data_dir.join("documents");
+    let mut tool_sets: Vec<Arc<dyn ToolRegistry>> = vec![
+        Arc::new(pm_tools::builtin_tools(pm_tools::ToolsConfig::default())),
+        mcp.clone(),
+        pm_claw::library_tools(knowledge.clone(), store.clone()),
+        pm_claw::document_tools(artifacts_dir.clone()),
+    ];
+    let tools: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(std::mem::take(&mut tool_sets)));
+
+    let checkpointer: Arc<dyn Checkpointer> = Arc::new(pm_tools::GitCheckpointer::new(data_dir.join("checkpoints")));
+    let cfg = EngineConfig {
+        default_target: RouteTarget::Auto { tags: vec!["free".into()] },
+        checkpoints_enabled: true,
+        aliases: Router::default_aliases(),
+        extra_auto_approved: mcp.auto_approved_tool_names(),
+        ..Default::default()
+    };
+    let engine = Engine::new(
+        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: Some(checkpointer.clone()), permission: gate.clone(), events: hub.event_sink() },
+        cfg,
+    );
+    engine.set_home_dir(Some(data_dir.join("home")));
+    // Token saver: originals of compacted tool output are mirrored to disk so `recover_output` still works after a restart.
+    let mut compact_cfg = pm_compact::CompactConfig::free_tier();
+    compact_cfg.persist_dir = Some(data_dir.join("compact").to_string_lossy().into_owned());
+    engine.set_compaction(Some((pm_compact::Compactor::from_config(&compact_cfg), pm_compact::CompactSettings::default())));
+
+    let runner: Arc<dyn HeadlessRunner> = Arc::new(EngineRunner { engine: engine.clone() });
+    let gateway = Gateway::new(router.clone(), store.clone(), secrets, hub.event_sink(), runner);
+
+    let extras = ClawExtras {
+        media: Some(media),
+        knowledge: Some(knowledge),
+        artifacts_dir: Some(artifacts_dir),
+        checkpointer: Some(checkpointer),
+        council: Some(Arc::new(pm_council::CouncilEnv::default())),
+        council_history_dir: Some(data_dir.join("council-history")),
+        folder_picker: Some(Arc::new(NativeFolderPicker { app })),
+    };
+    let deps = ClawDeps { engine, router: router.clone(), store, mcp: mcp.clone(), gateway: Some(gateway.clone()), tools: Some(tools), gate: gate.clone(), hub, extras };
+
+    let base = ClawConfig { static_dir: Some(static_dir), data_dir: Some(data_dir.to_path_buf()), ..Default::default() };
+    let mut server = ClawServer::new(deps.clone(), ClawConfig { port: PREFERRED_PORT, ..base.clone() });
+    if server.start().await.is_err() {
+        // Port taken (second instance, other program): fall back to any free port.
+        server = ClawServer::new(deps, ClawConfig { port: 0, ..base });
+        server.start().await?;
+    }
+
+    // Background startup: MCP servers and the local gateway.
+    let m = mcp.clone();
+    tauri::async_runtime::spawn(async move { m.start_all().await });
+    let (gw, r) = (gateway.clone(), router);
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = gw.init().await {
+            tracing::warn!("gateway init failed: {e}");
+        }
+        let cfg = gw.config().await;
+        if cfg.enabled {
+            if let Err(e) = gw.start(cfg, Some(pm_mcp::polymind_mcp_service(r))).await {
+                tracing::warn!("gateway start failed: {e}");
+            }
+        }
+    });
+
+    Ok(Core { server, gateway, mcp, gate })
+}
+
+impl Core {
+    pub async fn shutdown(&self) {
+        self.gate.cancel_all();
+        self.gateway.shutdown().await;
+        self.mcp.shutdown().await;
+        self.server.stop().await;
+    }
+}

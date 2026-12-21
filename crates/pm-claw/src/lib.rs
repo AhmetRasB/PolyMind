@@ -1,0 +1,22 @@
+//! OpenClaw gateway-protocol (v4) adapter for Polymind.
+//!
+//! `ClawServer` serves the vendored OpenClaw Control UI and speaks its WebSocket protocol on top of
+//! the Polymind engine, router, store and MCP manager. See `README.md` for composition.
+
+mod conn;
+mod convert;
+mod ctx;
+mod gate;
+mod hub;
+mod methods;
+mod send;
+mod server;
+mod translate;
+mod wire;
+
+pub use ctx::{ClawConfig, ClawCtx, ClawDeps};
+pub use gate::ClawPermissionGate;
+pub use hub::{ClawEventHub, OutFrame};
+pub use methods::{EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
+pub use server::ClawServer;
+pub use wire::RpcError;

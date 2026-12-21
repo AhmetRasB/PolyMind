@@ -1,0 +1,175 @@
+//! Method dispatch. [`METHODS`] is exactly the set advertised in `hello-ok.features.methods`.
+
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+
+use crate::ctx::ClawCtx;
+use crate::wire::{now, RpcError, RpcResult};
+
+mod agents;
+mod approvals;
+mod auth;
+mod chat;
+mod config;
+mod sessions;
+mod users;
+
+#[allow(unused_imports)]
+pub(crate) use config::{config_schema, ConfigDoc};
+
+/// Every method this server implements (advertised verbatim to the UI).
+pub const METHODS: &[&str] = &[
+    "health",
+    "status",
+    "chat.send",
+    "chat.history",
+    "chat.startup",
+    "chat.abort",
+    "chat.metadata",
+    "sessions.messages.subscribe",
+    "sessions.messages.unsubscribe",
+    "sessions.list",
+    "sessions.describe",
+    "sessions.create",
+    "sessions.patch",
+    "sessions.delete",
+    "sessions.reset",
+    "sessions.resolve",
+    "sessions.abort",
+    "sessions.subscribe",
+    "sessions.groups.list",
+    "sessions.groups.create",
+    "sessions.groups.rename",
+    "sessions.groups.delete",
+    "sessions.groups.put",
+    "agents.list",
+    "agent.identity.get",
+    "models.list",
+    "models.authStatus",
+    "models.authSetApiKey",
+    "models.authLogout",
+    "models.authOrderSet",
+    "models.probe",
+    "users.self",
+    "users.list",
+    "users.prefs.get",
+    "users.prefs.set",
+    "projects.list",
+    "projects.register",
+    "projects.remove",
+    "projects.rename",
+    "config.get",
+    "config.set",
+    "config.patch",
+    "config.schema",
+    "tools.effective",
+    "tools.catalog",
+    "commands.list",
+    "approval.resolve",
+    "exec.approval.list",
+    "plugin.approval.list",
+    "openclaw.approval.list",
+    "exec.approvals.get",
+];
+
+/// Events the server may emit (advertised in `hello-ok.features.events`).
+pub const EVENTS: &[&str] = &[
+    "connect.challenge",
+    "tick",
+    "chat",
+    "agent",
+    "session.message",
+    "sessions.changed",
+    "exec.approval.requested",
+    "exec.approval.resolved",
+    "plugin.approval.requested",
+    "plugin.approval.resolved",
+    "config.changed",
+    "chat.metadata.changed",
+    "agent.identity.changed",
+    "users.prefs.changed",
+    "health",
+    "shutdown",
+    "presence",
+];
+
+/// Successful reply plus an optional hold key to release once the `res` frame was written.
+pub struct Reply {
+    pub payload: Value,
+    pub release: Option<String>,
+}
+
+impl From<Value> for Reply {
+    fn from(payload: Value) -> Self {
+        Self { payload, release: None }
+    }
+}
+
+pub(crate) fn health_snapshot(ctx: &ClawCtx) -> Value {
+    json!({ "ok": true, "ts": now(), "defaultAgentId": ctx.default_agent_id() })
+}
+
+pub async fn dispatch(ctx: &Arc<ClawCtx>, method: &str, p: Value) -> Result<Reply, RpcError> {
+    let v: RpcResult = match method {
+        "health" => Ok(health_snapshot(ctx)),
+        "status" => Ok(json!({
+            "ok": true,
+            "ts": now(),
+            "uptimeMs": ctx.started.elapsed().as_millis() as u64,
+            "version": ctx.cfg.server_version,
+            "activeRuns": ctx.deps.engine.active_runs().len(),
+        })),
+        "chat.send" => return chat::send(ctx, &p).await,
+        "chat.history" => chat::history(ctx, &p).await,
+        "chat.startup" => chat::startup(ctx, &p).await,
+        "chat.abort" => chat::abort(ctx, &p).await,
+        "chat.metadata" => chat::metadata(ctx, &p).await,
+        "sessions.messages.subscribe" => chat::messages_subscribe(ctx, &p).await,
+        "sessions.messages.unsubscribe" => chat::messages_unsubscribe(ctx, &p).await,
+        "sessions.list" => sessions::list(ctx, &p).await,
+        "sessions.describe" => sessions::describe(ctx, &p).await,
+        "sessions.create" => return sessions::create(ctx, &p).await,
+        "sessions.patch" => sessions::patch(ctx, &p).await,
+        "sessions.delete" => sessions::delete(ctx, &p).await,
+        "sessions.reset" => sessions::reset(ctx, &p).await,
+        "sessions.resolve" => sessions::resolve(ctx, &p).await,
+        "sessions.abort" => chat::sessions_abort(ctx, &p).await,
+        "sessions.subscribe" => sessions::subscribe(ctx, &p).await,
+        "sessions.groups.list" => sessions::groups_list(ctx).await,
+        "sessions.groups.create" => sessions::groups_create(ctx, &p).await,
+        "sessions.groups.rename" => sessions::groups_rename(ctx, &p).await,
+        "sessions.groups.delete" => sessions::groups_delete(ctx, &p).await,
+        "sessions.groups.put" => sessions::groups_put(ctx, &p).await,
+        "agents.list" => agents::agents_list(ctx).await,
+        "agent.identity.get" => agents::identity_get(ctx, &p).await,
+        "models.list" => agents::models_list(ctx).await,
+        "models.authStatus" => auth::auth_status(ctx).await,
+        "models.authSetApiKey" => auth::set_api_key(ctx, &p).await,
+        "models.authLogout" => auth::logout(ctx, &p).await,
+        "models.authOrderSet" => auth::order_set(ctx, &p).await,
+        "models.probe" => auth::probe(ctx, &p).await,
+        "users.self" => users::self_profile(),
+        "users.list" => users::list(),
+        "users.prefs.get" => users::prefs_get(ctx, &p).await,
+        "users.prefs.set" => users::prefs_set(ctx, &p).await,
+        "projects.list" => users::projects_list(ctx).await,
+        "projects.register" => users::projects_register(ctx, &p).await,
+        "projects.remove" => users::projects_remove(ctx, &p).await,
+        "projects.rename" => users::projects_rename(ctx, &p).await,
+        "config.get" => config::get(ctx).await,
+        "config.set" => config::set(ctx, &p).await,
+        "config.patch" => config::patch(ctx, &p).await,
+        "config.schema" => config::schema(),
+        "tools.effective" => agents::tools_effective(ctx).await,
+        "tools.catalog" => agents::tools_catalog(ctx).await,
+        "commands.list" => agents::commands_list(ctx).await,
+        "approval.resolve" => approvals::resolve(ctx, &p).await,
+        "exec.approval.list" => approvals::list(ctx, "exec"),
+        "plugin.approval.list" => approvals::list(ctx, "plugin"),
+        "openclaw.approval.list" => Ok(json!([])),
+        "exec.approvals.get" => approvals::exec_approvals_get(ctx),
+        other => Err(RpcError::unknown_method(other)),
+    };
+    v.map(Reply::from)
+}

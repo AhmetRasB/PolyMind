@@ -1,0 +1,611 @@
+//! `config.py` (AGENTS_META, binary discovery) + `agents/*.py` (build_command / parse_output / execute).
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use crate::i18n::{t, Lang};
+use crate::process::{run_process, ProcError};
+
+/// `TIMEOUT_SECONDS`
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentMeta {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub provider: &'static str,
+    pub role: &'static str,
+    pub role_en: &'static str,
+    pub role_tr: &'static str,
+    pub icon: &'static str,
+    /// Rich style of the original (e.g. "bold magenta").
+    pub style: &'static str,
+    pub border_style: &'static str,
+    /// Hex colour for the UI.
+    pub color: &'static str,
+    /// Binary names tried on PATH, in order.
+    pub bin_names: &'static [&'static str],
+    /// Fallback location relative to the home directory.
+    pub fallback_bin: &'static str,
+    pub model_flag: &'static str,
+    pub default_active: bool,
+}
+
+static METAS: [AgentMeta; 8] = [
+    AgentMeta {
+        id: "claude", name: "Claude Code", provider: "Anthropic",
+        role: "Architect & System Analyst", role_en: "Architect & System Analyst", role_tr: "Mimar & Sistem Analisti",
+        icon: "🟣", style: "bold magenta", border_style: "magenta", color: "#c026d3",
+        bin_names: &["claude"], fallback_bin: ".local/bin/claude", model_flag: "--model", default_active: true,
+    },
+    AgentMeta {
+        id: "codex", name: "OpenAI Codex", provider: "OpenAI",
+        role: "Lead Developer & Coding Specialist", role_en: "Lead Developer & Coding Specialist", role_tr: "Geliştirici & Kodlama Uzmanı",
+        icon: "🟢", style: "bold green", border_style: "green", color: "#16a34a",
+        bin_names: &["codex"], fallback_bin: ".local/bin/codex", model_flag: "-m", default_active: true,
+    },
+    AgentMeta {
+        id: "cursor", name: "Cursor Agent", provider: "Cursor",
+        role: "Senior Code Reviewer & Optimizer", role_en: "Senior Code Reviewer & Optimizer", role_tr: "Kıdemli Kod İnceleyici & Optimizasyon",
+        icon: "🔵", style: "bold cyan", border_style: "cyan", color: "#06b6d4",
+        bin_names: &["cursor-agent", "cursor"], fallback_bin: ".local/bin/cursor-agent", model_flag: "--model", default_active: true,
+    },
+    AgentMeta {
+        id: "agy", name: "Google Antigravity (Agy)", provider: "Google DeepMind",
+        role: "Principal Engineer, QA & Synthesis Lead", role_en: "Principal Engineer, QA & Synthesis Lead", role_tr: "Baş Mühendis, Test & Sentez Lideri",
+        icon: "🟡", style: "bold yellow", border_style: "yellow", color: "#eab308",
+        bin_names: &["agy"], fallback_bin: ".local/bin/agy", model_flag: "--model", default_active: true,
+    },
+    AgentMeta {
+        id: "grok", name: "xAI Grok", provider: "xAI",
+        role: "Security & Edge-Case Analyst", role_en: "Security & Edge-Case Analyst", role_tr: "Güvenlik & Uç Durum Analisti",
+        icon: "🔴", style: "bold red", border_style: "red", color: "#ef4444",
+        bin_names: &["grok"], fallback_bin: ".grok/bin/grok", model_flag: "--model", default_active: true,
+    },
+    AgentMeta {
+        id: "qwen", name: "Alibaba Qwen", provider: "Alibaba Cloud",
+        role: "Performance & Algorithm Specialist", role_en: "Performance & Algorithm Specialist", role_tr: "Performans & Algoritma Uzmanı",
+        icon: "🟠", style: "bold bright_yellow", border_style: "bright_yellow", color: "#f59e0b",
+        bin_names: &["qwen"], fallback_bin: ".local/bin/qwen", model_flag: "-m", default_active: false,
+    },
+    AgentMeta {
+        id: "muse", name: "Meta AI Muse", provider: "Meta AI",
+        role: "Infrastructure & Framework Specialist", role_en: "Infrastructure & Framework Specialist", role_tr: "Altyapı & Framework Uzmanı",
+        icon: "🔷", style: "bold blue", border_style: "blue", color: "#3b82f6",
+        bin_names: &["muse"], fallback_bin: ".local/bin/muse", model_flag: "--model", default_active: false,
+    },
+    AgentMeta {
+        id: "hermes", name: "Hermes Agent", provider: "Hermes / Nous",
+        role: "Autonomous Integration & Tooling Specialist", role_en: "Autonomous Integration & Tooling Specialist", role_tr: "Otonom Entegrasyon & Araç Uzmanı",
+        icon: "⚪", style: "bold white", border_style: "white", color: "#e5e7eb",
+        bin_names: &["hermes"], fallback_bin: ".local/bin/hermes", model_flag: "-m", default_active: false,
+    },
+];
+
+/// `AGENTS_META`, in declaration order.
+pub fn agent_metas() -> &'static [AgentMeta] {
+    &METAS
+}
+
+pub fn agent_meta(id: &str) -> Option<&'static AgentMeta> {
+    METAS.iter().find(|m| m.id == id)
+}
+
+/// `get_agent_role(agent_id)`: localised role of a CLI agent ("" for unknown ids).
+pub fn agent_role(id: &str, lang: Lang) -> String {
+    agent_meta(id).map(|m| lang.pick(m.role_en, m.role_tr).to_string()).unwrap_or_default()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentResponse {
+    pub agent_id: String,
+    pub name: String,
+    pub role: String,
+    pub success: bool,
+    pub content: String,
+    pub execution_time_secs: f64,
+    pub error: Option<String>,
+    pub is_limited: bool,
+}
+
+/// Result of `parse_output`: `(success, content, error, is_limited)`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOutput {
+    pub success: bool,
+    pub content: String,
+    pub error: Option<String>,
+    pub is_limited: bool,
+}
+
+impl ParsedOutput {
+    fn ok(content: String) -> Self {
+        Self { success: true, content, error: None, is_limited: false }
+    }
+    fn fail(error: impl Into<String>) -> Self {
+        Self { success: false, content: String::new(), error: Some(error.into()), is_limited: false }
+    }
+    fn limited(error: impl Into<String>) -> Self {
+        Self { success: false, content: String::new(), error: Some(error.into()), is_limited: true }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BinLocation {
+    pub path: PathBuf,
+    /// True when found on PATH or at the fallback location.
+    pub found: bool,
+}
+
+fn fallback_candidates(p: &Path) -> Vec<PathBuf> {
+    let mut v = vec![p.to_path_buf()];
+    if cfg!(windows) {
+        for ext in ["exe", "cmd", "bat"] {
+            let mut s = p.as_os_str().to_os_string();
+            s.push(".");
+            s.push(ext);
+            v.push(PathBuf::from(s));
+        }
+    }
+    v
+}
+
+/// Binary discovery exactly like `config.py`: `shutil.which(...)` for each name, else
+/// `~/<fallback>`. `overrides` (agent id -> path) takes precedence.
+pub fn discover_bin(id: &str, overrides: &HashMap<String, PathBuf>) -> Option<BinLocation> {
+    let meta = agent_meta(id)?;
+    if let Some(p) = overrides.get(id) {
+        return Some(BinLocation { found: p.exists(), path: p.clone() });
+    }
+    for name in meta.bin_names {
+        if let Ok(p) = which::which(name) {
+            return Some(BinLocation { path: p, found: true });
+        }
+    }
+    let home = dirs::home_dir().unwrap_or_default();
+    let fb = home.join(meta.fallback_bin);
+    for c in fallback_candidates(&fb) {
+        if c.is_file() {
+            return Some(BinLocation { path: c, found: true });
+        }
+    }
+    Some(BinLocation { path: fb, found: false })
+}
+
+/// Model pinning: configured model first, then `AGENT_COUNCIL_MODEL_<ID>`; empty = none.
+pub fn resolve_model(id: &str, configured: &HashMap<String, String>, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    configured
+        .get(id)
+        .cloned()
+        .filter(|s| !s.is_empty())
+        .or_else(|| lookup(&format!("AGENT_COUNCIL_MODEL_{}", id.to_uppercase())).filter(|s| !s.is_empty()))
+}
+
+/// One of the 8 AgentCouncil CLI agents.
+#[derive(Debug, Clone)]
+pub struct CliAgent {
+    pub meta: &'static AgentMeta,
+    pub bin_path: PathBuf,
+    pub model: Option<String>,
+}
+
+impl CliAgent {
+    pub fn new(meta: &'static AgentMeta, bin_path: PathBuf, model: Option<String>) -> Self {
+        Self { meta, bin_path, model }
+    }
+
+    pub fn id(&self) -> &'static str {
+        self.meta.id
+    }
+
+    pub fn name(&self) -> &'static str {
+        self.meta.name
+    }
+
+    pub fn installed(&self) -> bool {
+        self.bin_path.exists() || which::which(&self.bin_path).is_ok()
+    }
+
+    /// `model_args()`: `[flag, slug]` when a model is pinned.
+    pub fn model_args(&self) -> Vec<String> {
+        match &self.model {
+            Some(m) => vec![self.meta.model_flag.to_string(), m.clone()],
+            None => vec![],
+        }
+    }
+
+    /// `build_command(prompt, write_mode)`; element 0 is the binary path.
+    pub fn build_command(&self, prompt: &str, write_mode: bool) -> Vec<String> {
+        let mut c: Vec<String> = vec![self.bin_path.to_string_lossy().into_owned()];
+        let s = |x: &str| x.to_string();
+        match self.meta.id {
+            "claude" => {
+                c.push(s("--dangerously-skip-permissions"));
+                c.extend(self.model_args());
+                c.extend([s("-p"), s(prompt)]);
+            }
+            "codex" => {
+                c.push(s("exec"));
+                c.extend(self.model_args());
+                c.push(s("--skip-git-repo-check"));
+                if write_mode {
+                    c.extend([s("--sandbox"), s("workspace-write")]);
+                }
+                c.push(s(prompt));
+            }
+            "cursor" => {
+                c.push(s("--trust"));
+                c.extend(self.model_args());
+                if write_mode {
+                    c.push(s("--force"));
+                }
+                c.extend([s("-p"), s(prompt)]);
+            }
+            "agy" => {
+                c.extend(self.model_args());
+                if write_mode {
+                    c.extend([s("--dangerously-skip-permissions"), s("--mode"), s("accept-edits")]);
+                }
+                c.extend([s("-p"), s(prompt)]);
+            }
+            "grok" => {
+                c.extend(self.model_args());
+                c.extend([s("-p"), s(prompt), s("--permission-mode"), s(if write_mode { "bypassPermissions" } else { "dontAsk" })]);
+            }
+            "qwen" => {
+                c.extend(self.model_args());
+                c.extend([s("-p"), s(prompt)]);
+            }
+            "muse" => {
+                c.push(s("exec"));
+                c.extend(self.model_args());
+                c.push(s(prompt));
+            }
+            "hermes" => {
+                c.extend(self.model_args());
+                c.extend([s("-z"), s(prompt), s("--yolo")]);
+            }
+            _ => {
+                c.push(s(prompt));
+            }
+        }
+        c
+    }
+
+    /// `parse_output(stdout, stderr, returncode)`.
+    pub fn parse_output(&self, stdout: &str, stderr: &str, returncode: i32, lang: Lang) -> ParsedOutput {
+        let combined_lower = format!("{stdout}\n{stderr}").to_lowercase();
+        let rc_fail = returncode != 0 && stdout.trim().is_empty();
+        let err_trim = stderr.trim();
+        match self.meta.id {
+            "claude" => {
+                if combined_lower.contains("session limit") || combined_lower.contains("rate limit") {
+                    let combined = format!("{stdout}\n{stderr}");
+                    let mut msg = String::new();
+                    for line in combined.lines() {
+                        let l = line.to_lowercase();
+                        if l.contains("session limit") || l.contains("resets") {
+                            msg = line.trim().to_string();
+                            break;
+                        }
+                    }
+                    if msg.is_empty() {
+                        msg = t(lang, "Claude session limit reached.", "Claude oturum limitine ulaşıldı.");
+                    }
+                    return ParsedOutput::limited(msg);
+                }
+                if rc_fail {
+                    return ParsedOutput::fail(if err_trim.is_empty() {
+                        t(lang, format!("Claude exited with unexpected code: {returncode}"), format!("Claude beklenmedik hata koduyla çıktı: {returncode}"))
+                    } else {
+                        err_trim.to_string()
+                    });
+                }
+                let content = stdout.trim().to_string();
+                if content.is_empty() && !err_trim.is_empty() {
+                    return ParsedOutput::fail(err_trim);
+                }
+                ParsedOutput::ok(content)
+            }
+            "codex" => {
+                if rc_fail {
+                    return ParsedOutput::fail(if err_trim.is_empty() {
+                        t(lang, format!("Codex exited with error code: {returncode}"), format!("Codex hata kodu ile sonlandı: {returncode}"))
+                    } else {
+                        err_trim.to_string()
+                    });
+                }
+                let raw = stdout;
+                let mut clean: String = if let Some(idx) = raw.find("\ncodex\n") {
+                    raw[idx + "\ncodex\n".len()..].to_string()
+                } else {
+                    const PREFIXES: [&str; 10] =
+                        ["202", "OpenAI Codex", "--------", "workdir:", "model:", "provider:", "approval:", "sandbox:", "reasoning ", "session id:"];
+                    raw.lines().filter(|l| !PREFIXES.iter().any(|p| l.starts_with(p))).collect::<Vec<_>>().join("\n")
+                };
+                if let Some(i) = clean.rfind("\ntokens used") {
+                    clean.truncate(i);
+                }
+                let clean = clean.trim().to_string();
+                if clean.is_empty() {
+                    return ParsedOutput::fail(if err_trim.is_empty() { t(lang, "Codex returned an empty response.", "Codex boş yanıt döndürdü.") } else { err_trim.to_string() });
+                }
+                ParsedOutput::ok(clean)
+            }
+            id => {
+                // cursor, agy, grok, qwen, muse, hermes share one shape.
+                let (label, exit_en, exit_tr, empty_en, empty_tr) = match id {
+                    "cursor" => (
+                        "Cursor Agent",
+                        format!("Cursor Agent exited with error code: {returncode}"),
+                        format!("Cursor Agent hata kodu ile sonlandı: {returncode}"),
+                        "Cursor Agent returned an empty response.",
+                        "Cursor Agent boş yanıt döndürdü.",
+                    ),
+                    "agy" => ("Agy", format!("Agy exited with error code: {returncode}"), format!("Agy hata kodu ile sonlandı: {returncode}"), "Agy returned an empty response.", "Agy boş yanıt döndürdü."),
+                    "grok" => ("Grok", format!("Grok error code: {returncode}"), format!("Grok hata kodu: {returncode}"), "Grok returned an empty response.", "Grok boş yanıt döndürdü."),
+                    "qwen" => ("Qwen", format!("Qwen error code: {returncode}"), format!("Qwen hata kodu: {returncode}"), "Qwen returned an empty response.", "Qwen boş yanıt döndürdü."),
+                    "muse" => ("Muse", format!("Muse error code: {returncode}"), format!("Muse hata kodu: {returncode}"), "Muse returned an empty response.", "Muse boş yanıt döndürdü."),
+                    _ => ("Hermes", format!("Hermes error code: {returncode}"), format!("Hermes hata kodu: {returncode}"), "Hermes returned an empty response.", "Hermes boş yanıt döndürdü."),
+                };
+                let _ = label;
+                if let Some(msg) = self.limit_message(&combined_lower, lang) {
+                    return ParsedOutput::limited(msg);
+                }
+                if rc_fail {
+                    return ParsedOutput::fail(if err_trim.is_empty() { t(lang, exit_en, exit_tr) } else { err_trim.to_string() });
+                }
+                let content = stdout.trim().to_string();
+                if content.is_empty() {
+                    return ParsedOutput::fail(if err_trim.is_empty() { t(lang, empty_en, empty_tr) } else { err_trim.to_string() });
+                }
+                ParsedOutput::ok(content)
+            }
+        }
+    }
+
+    /// Auth / session / quota detection of the agents that have one (besides claude).
+    fn limit_message(&self, combined_lower: &str, lang: Lang) -> Option<String> {
+        let has = |needles: &[&str]| needles.iter().any(|n| combined_lower.contains(n));
+        match self.meta.id {
+            "cursor" if has(&["authentication required", "run 'agent login'"]) => Some(t(
+                lang,
+                "Cursor Agent session expired or authentication is required.\nFix: run 'cursor-agent login' (or 'agent login') in a terminal to renew the session, or set the CURSOR_API_KEY environment variable.",
+                "Cursor Agent oturum süresi dolmuş veya kimlik doğrulaması gerekiyor.\nÇözüm: Terminalde 'cursor-agent login' (veya 'agent login') çalıştırarak oturumu yenileyin, ya da CURSOR_API_KEY ortam değişkenini tanımlayın.",
+            )),
+            "grok" if has(&["not signed in"]) => Some(t(
+                lang,
+                "Not signed in to xAI Grok yet. You can sign in with the 'grok login' command.",
+                "xAI Grok'a henüz giriş yapılmamış. 'grok login' komutuyla giriş yapabilirsiniz.",
+            )),
+            "hermes" if has(&["not logged in", "not configured", "select provider"]) => Some(t(
+                lang,
+                "No valid provider/model selected for Hermes Agent ('hermes setup' or 'hermes model').",
+                "Hermes Agent için geçerli sağlayıcı/model seçilmemiş ('hermes setup' veya 'hermes model').",
+            )),
+            "muse" if has(&["missing meta credentials"]) => Some(t(
+                lang,
+                "Meta Muse is not authenticated ('muse login' or META_API_KEY required).",
+                "Meta Muse kimlik doğrulama yapılmamış ('muse login' veya META_API_KEY gerekiyor).",
+            )),
+            "qwen" if has(&["no auth type", "not configured"]) => Some(t(
+                lang,
+                "Authentication is not configured for Alibaba Qwen-Code ('qwen auth' or an API key is required).",
+                "Alibaba Qwen-Code için kimlik doğrulama ayarlanmamış ('qwen auth' veya API anahtarı gerekiyor).",
+            )),
+            _ => None,
+        }
+    }
+
+    /// `execute(prompt, project_dir, timeout, write_mode)`.
+    pub async fn execute(&self, prompt: &str, project_dir: &Path, timeout: Duration, write_mode: bool, lang: Lang, cancel: &CancellationToken) -> AgentResponse {
+        let cmd = self.build_command(prompt, write_mode);
+        let start = Instant::now();
+        let mk = |success: bool, content: String, error: Option<String>, is_limited: bool| AgentResponse {
+            agent_id: self.meta.id.to_string(),
+            name: self.meta.name.to_string(),
+            role: self.meta.role.to_string(),
+            success,
+            content,
+            execution_time_secs: start.elapsed().as_secs_f64(),
+            error,
+            is_limited,
+        };
+        match run_process(Path::new(&cmd[0]), &cmd[1..], project_dir, timeout, cancel).await {
+            Ok(o) => {
+                let p = self.parse_output(&o.stdout, &o.stderr, o.code, lang);
+                mk(p.success, p.content, p.error, p.is_limited)
+            }
+            Err(ProcError::Timeout) => mk(
+                false,
+                String::new(),
+                Some(t(lang, format!("Timed out ({}s). The agent did not respond.", timeout.as_secs()), format!("Zaman aşımı ({}s). Ajan yanıt vermedi.", timeout.as_secs()))),
+                false,
+            ),
+            Err(ProcError::Cancelled) => mk(false, String::new(), Some(t(lang, "Cancelled.", "İptal edildi.")), false),
+            Err(ProcError::Spawn(e)) => mk(false, String::new(), Some(e), false),
+        }
+    }
+}
+
+/// Install status of one CLI agent (for the settings / council setup UI).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAvailability {
+    pub id: String,
+    pub name: String,
+    pub provider: String,
+    pub icon: String,
+    pub color: String,
+    pub role_en: String,
+    pub role_tr: String,
+    pub default_active: bool,
+    pub installed: bool,
+    pub bin_path: String,
+    pub version: Option<String>,
+}
+
+async fn probe_version(path: &Path) -> Option<String> {
+    let cancel = CancellationToken::new();
+    let out = run_process(path, &["--version".to_string()], &std::env::temp_dir(), Duration::from_secs(8), &cancel).await.ok()?;
+    let text = if out.stdout.trim().is_empty() { out.stderr } else { out.stdout };
+    text.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(120).collect())
+}
+
+/// Which of the 8 agents are installed (and their `--version`).
+pub async fn detect_agents(overrides: &HashMap<String, PathBuf>) -> Vec<AgentAvailability> {
+    let futs = METAS.iter().map(|m| async move {
+        let loc = discover_bin(m.id, overrides).unwrap_or(BinLocation { path: PathBuf::new(), found: false });
+        let version = if loc.found { probe_version(&loc.path).await } else { None };
+        AgentAvailability {
+            id: m.id.into(),
+            name: m.name.into(),
+            provider: m.provider.into(),
+            icon: m.icon.into(),
+            color: m.color.into(),
+            role_en: m.role_en.into(),
+            role_tr: m.role_tr.into(),
+            default_active: m.default_active,
+            installed: loc.found,
+            bin_path: loc.path.to_string_lossy().into_owned(),
+            version,
+        }
+    });
+    futures::future::join_all(futs).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn agent(id: &str, model: Option<&str>) -> CliAgent {
+        CliAgent::new(agent_meta(id).unwrap(), PathBuf::from(format!("/bin/{id}")), model.map(String::from))
+    }
+
+    #[test]
+    fn registry_has_eight_agents_in_order() {
+        let ids: Vec<_> = agent_metas().iter().map(|m| m.id).collect();
+        assert_eq!(ids, ["claude", "codex", "cursor", "agy", "grok", "qwen", "muse", "hermes"]);
+        assert_eq!(agent_metas().iter().filter(|m| m.default_active).count(), 5);
+        assert_eq!(agent_role("claude", Lang::Tr), "Mimar & Sistem Analisti");
+        assert_eq!(agent_role("nope", Lang::En), "");
+    }
+
+    #[test]
+    fn no_model_leaves_command_unchanged() {
+        let cmd = agent("claude", None).build_command("merhaba", false);
+        assert!(!cmd.contains(&"--model".to_string()));
+        assert_eq!(cmd[1..], ["--dangerously-skip-permissions", "-p", "merhaba"]);
+    }
+
+    #[test]
+    fn env_model_inserts_flag_and_slug() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("AGENT_COUNCIL_MODEL_CLAUDE", "fable");
+        let m = resolve_model("claude", &HashMap::new(), |k| std::env::var(k).ok());
+        std::env::remove_var("AGENT_COUNCIL_MODEL_CLAUDE");
+        let cmd = agent("claude", m.as_deref()).build_command("merhaba", false);
+        let i = cmd.iter().position(|x| x == "--model").unwrap();
+        assert_eq!(cmd[i + 1], "fable");
+    }
+
+    #[test]
+    fn configured_model_wins_over_env_and_empty_is_none() {
+        let mut cfg = HashMap::new();
+        cfg.insert("codex".to_string(), "cfg-model".to_string());
+        assert_eq!(resolve_model("codex", &cfg, |_| Some("env-model".into())).as_deref(), Some("cfg-model"));
+        assert_eq!(resolve_model("qwen", &cfg, |_| Some("env-model".into())).as_deref(), Some("env-model"));
+        assert_eq!(resolve_model("qwen", &cfg, |_| Some(String::new())), None);
+    }
+
+    #[test]
+    fn codex_uses_dash_m_after_exec() {
+        let cmd = agent("codex", Some("gpt-6-astra")).build_command("merhaba", false);
+        assert_eq!(cmd[1], "exec");
+        assert_eq!(cmd[2..4], ["-m", "gpt-6-astra"]);
+        assert_eq!(cmd[4..], ["--skip-git-repo-check", "merhaba"]);
+    }
+
+    #[test]
+    fn build_command_write_mode_flags() {
+        let p = "P";
+        assert_eq!(agent("codex", None).build_command(p, true)[1..], ["exec", "--skip-git-repo-check", "--sandbox", "workspace-write", "P"]);
+        assert_eq!(agent("cursor", None).build_command(p, false)[1..], ["--trust", "-p", "P"]);
+        assert_eq!(agent("cursor", Some("m")).build_command(p, true)[1..], ["--trust", "--model", "m", "--force", "-p", "P"]);
+        assert_eq!(agent("agy", None).build_command(p, false)[1..], ["-p", "P"]);
+        assert_eq!(agent("agy", None).build_command(p, true)[1..], ["--dangerously-skip-permissions", "--mode", "accept-edits", "-p", "P"]);
+        assert_eq!(agent("grok", None).build_command(p, false)[1..], ["-p", "P", "--permission-mode", "dontAsk"]);
+        assert_eq!(agent("grok", None).build_command(p, true)[1..], ["-p", "P", "--permission-mode", "bypassPermissions"]);
+        assert_eq!(agent("qwen", Some("q")).build_command(p, true)[1..], ["-m", "q", "-p", "P"]);
+        assert_eq!(agent("muse", Some("x")).build_command(p, false)[1..], ["exec", "--model", "x", "P"]);
+        assert_eq!(agent("hermes", None).build_command(p, true)[1..], ["-z", "P", "--yolo"]);
+        // claude ignores write_mode (always skips permissions)
+        assert_eq!(agent("claude", None).build_command(p, true), agent("claude", None).build_command(p, false));
+    }
+
+    #[test]
+    fn claude_limit_detection() {
+        let a = agent("claude", None);
+        let o = a.parse_output("5-hour session limit reached\nresets at 3pm", "", 1, Lang::En);
+        assert!(o.is_limited && !o.success);
+        assert_eq!(o.error.as_deref(), Some("5-hour session limit reached"));
+        let o = a.parse_output("", "Rate limit exceeded", 1, Lang::Tr);
+        assert!(o.is_limited);
+        assert_eq!(a.parse_output("hello", "", 0, Lang::En), ParsedOutput::ok("hello".into()));
+        let f = a.parse_output("", "boom", 2, Lang::En);
+        assert!(!f.success && !f.is_limited && f.error.as_deref() == Some("boom"));
+        assert_eq!(a.parse_output("", "", 3, Lang::Tr).error.as_deref(), Some("Claude beklenmedik hata koduyla çıktı: 3"));
+    }
+
+    #[test]
+    fn other_agents_auth_limits() {
+        assert!(agent("cursor", None).parse_output("", "Authentication required", 1, Lang::En).is_limited);
+        assert!(agent("grok", None).parse_output("Not signed in", "", 0, Lang::En).is_limited);
+        assert!(agent("hermes", None).parse_output("", "select provider", 1, Lang::En).is_limited);
+        assert!(agent("muse", None).parse_output("", "missing meta credentials", 1, Lang::En).is_limited);
+        assert!(agent("qwen", None).parse_output("No auth type", "", 1, Lang::En).is_limited);
+        assert!(!agent("codex", None).parse_output("rate limit", "", 0, Lang::En).is_limited);
+    }
+
+    #[test]
+    fn empty_and_exit_errors() {
+        let o = agent("agy", None).parse_output("", "", 0, Lang::Tr);
+        assert_eq!(o.error.as_deref(), Some("Agy boş yanıt döndürdü."));
+        let o = agent("grok", None).parse_output("", "", 7, Lang::En);
+        assert_eq!(o.error.as_deref(), Some("Grok error code: 7"));
+        let o = agent("qwen", None).parse_output("", "bad", 7, Lang::En);
+        assert_eq!(o.error.as_deref(), Some("bad"));
+    }
+
+    #[test]
+    fn codex_output_extraction() {
+        let a = agent("codex", None);
+        let raw = "OpenAI Codex v1\n--------\nuser\nhi\n\ncodex\nThe answer\nline2\ntokens used\n1,234\n";
+        assert_eq!(a.parse_output(raw, "", 0, Lang::En).content, "The answer\nline2");
+        let raw2 = "2026-01-01 log\nworkdir: x\nmodel: y\nreal answer\n";
+        assert_eq!(a.parse_output(raw2, "", 0, Lang::En).content, "real answer");
+        assert!(!a.parse_output("workdir: x\n", "", 0, Lang::En).success);
+    }
+
+    #[test]
+    fn discovery_uses_override_and_fallback() {
+        let mut ov = HashMap::new();
+        ov.insert("claude".to_string(), PathBuf::from("/definitely/not/here/claude"));
+        let l = discover_bin("claude", &ov).unwrap();
+        assert!(!l.found);
+        let l = discover_bin("grok", &HashMap::new()).unwrap();
+        if !l.found {
+            assert!(l.path.ends_with(".grok/bin/grok") || l.path.ends_with(".grok\\bin\\grok"));
+        }
+        assert!(discover_bin("unknown", &ov).is_none());
+    }
+}

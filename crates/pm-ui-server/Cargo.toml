@@ -40,3 +40,4 @@ pm-tools.workspace = true
 pm-compact = { path = "../pm-compact" } # POLYMIND: compact (ui_dev example)
 tokio-tungstenite.workspace = true
 tempfile = "3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

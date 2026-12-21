@@ -9,7 +9,23 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tauri::path::BaseDirectory;
+use tauri::webview::NewWindowResponse;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri_plugin_opener::OpenerExt;
+
+/// Pages of the UI itself (our loopback server). Everything else belongs in the system browser.
+fn is_internal(url: &tauri::Url) -> bool {
+    matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")) && matches!(url.scheme(), "http" | "https")
+}
+
+/// Hand a link to the system browser. Only web and mail links: never file:, javascript: or custom schemes.
+fn open_external(app: &tauri::AppHandle, url: &tauri::Url) {
+    if matches!(url.scheme(), "http" | "https" | "mailto") {
+        if let Err(e) = app.opener().open_url(url.as_str(), None::<&str>) {
+            tracing::warn!("could not open {} in the system browser: {e}", url.host_str().unwrap_or("link"));
+        }
+    }
+}
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
@@ -40,7 +56,27 @@ pub fn run() {
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             let url = core.server.url_with_token();
             tracing::info!("Polymind UI server on {}", core.server.url());
+            let nav_handle = handle.clone();
+            let window_handle = handle.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
+                // The webview shows an external (loopback) URL, so `target="_blank"` and off-site links would
+                // otherwise do nothing: send them to the system browser instead.
+                .on_navigation(move |u| {
+                    if is_internal(u) {
+                        true
+                    } else {
+                        open_external(&nav_handle, u);
+                        false
+                    }
+                })
+                .on_new_window(move |u, _features| {
+                    if is_internal(&u) {
+                        NewWindowResponse::Allow
+                    } else {
+                        open_external(&window_handle, &u);
+                        NewWindowResponse::Deny
+                    }
+                })
                 .title("Polymind")
                 .inner_size(1360.0, 880.0)
                 .min_inner_size(900.0, 600.0)
@@ -61,4 +97,19 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_internal;
+
+    #[test]
+    fn only_loopback_pages_stay_in_the_window() {
+        for ok in ["http://127.0.0.1:17890/#token=x", "http://localhost:5173/chat", "http://[::1]:1/"] {
+            assert!(is_internal(&ok.parse().unwrap()), "{ok}");
+        }
+        for out in ["https://console.groq.com/keys", "http://127.0.0.1.evil.example/", "file:///etc/passwd", "https://localhost.evil.example/"] {
+            assert!(!is_internal(&out.parse().unwrap()), "{out}");
+        }
+    }
 }

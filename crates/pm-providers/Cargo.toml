@@ -17,3 +17,6 @@ tracing.workspace = true
 reqwest.workspace = true
 async-stream = "0.3.6"
 which = "8.0.7"
+
+[dev-dependencies]
+tempfile = "3"

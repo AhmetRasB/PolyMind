@@ -15,11 +15,15 @@ use pm_types::*;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    let _ = tracing_subscriber::fmt().with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn"))).try_init();
     let mut static_dir = PathBuf::from("apps/ui/dist/control-ui");
     let mut port = 0u16;
+    let mut seed_from: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            // copy of an existing data dir (providers, key metadata, sessions): the original is never touched
+            "--seed-from" => seed_from = args.next().map(PathBuf::from),
             "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or(0),
             other => static_dir = PathBuf::from(other),
         }
@@ -29,6 +33,14 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let tmp = tempfile::tempdir()?;
+    if let Some(src) = &seed_from {
+        for name in ["polymind.db", "polymind.db-wal", "polymind.db-shm"] {
+            let from = src.join(name);
+            if from.is_file() {
+                std::fs::copy(&from, tmp.path().join(name))?;
+            }
+        }
+    }
     let store: Arc<dyn Store> = pm_store::SqliteStore::open(&tmp.path().join("polymind.db"))?;
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());

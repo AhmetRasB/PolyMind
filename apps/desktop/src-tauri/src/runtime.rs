@@ -87,7 +87,7 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
 
     let router = Router::new(store.clone(), secrets.clone(), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await?;
     router.set_event_sink(hub.event_sink());
-    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+    let mcp = pm_mcp::McpManager::with_secrets(store.clone(), hub.event_sink(), secrets.clone()).await;
 
     // Studio: media hub, knowledge library, generated documents.
     let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), data_dir.join("media"), hub.event_sink());

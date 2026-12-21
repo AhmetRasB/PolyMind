@@ -486,3 +486,36 @@ async fn automation_permissions_are_forwarded_to_runner() {
     assert_eq!(pol[1], Some(opted));
     gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn api_keys_live_in_the_secret_store_not_in_the_saved_config() {
+    let router = FakeRouter::new(script());
+    let store = Arc::new(MemStore::default());
+    let secrets = Arc::new(MemSecrets::default());
+    let runner = Arc::new(EchoRunner::default());
+    let gw = Gateway::new(router.clone(), store.clone(), secrets.clone(), EventSink::noop(), runner.clone());
+    let cfg = GatewayConfig { enabled: false, host: "127.0.0.1".into(), port: 0, api_keys: vec!["pm-fake-key-1".into(), "pm-fake-key-2".into()], mcp_server: false };
+    gw.start(cfg, None).await.unwrap();
+    let row = store.kv_get("gateway/config").await.unwrap().unwrap().to_string();
+    assert!(!row.contains("pm-fake-key"), "{row}");
+    assert!(secrets.get("gateway", "api-keys").await.unwrap().contains("pm-fake-key-1"));
+
+    // a restart sees the same keys
+    let gw2 = Gateway::new(router.clone(), store.clone(), secrets.clone(), EventSink::noop(), runner.clone());
+    gw2.init().await.unwrap();
+    assert_eq!(gw2.cfg.read().await.api_keys, vec!["pm-fake-key-1".to_string(), "pm-fake-key-2".to_string()]);
+
+    // an older config row with plaintext keys is migrated on load
+    let store3 = Arc::new(MemStore::default());
+    store3.kv_set("gateway/config", &json!({"enabled": false, "host": "127.0.0.1", "port": 4141, "apiKeys": ["pm-old-key"], "mcpServer": false})).await.unwrap();
+    let secrets3 = Arc::new(MemSecrets::default());
+    let gw3 = Gateway::new(router.clone(), store3.clone(), secrets3.clone(), EventSink::noop(), runner.clone());
+    gw3.init().await.unwrap();
+    assert_eq!(gw3.cfg.read().await.api_keys, vec!["pm-old-key".to_string()]);
+    assert!(!store3.kv_get("gateway/config").await.unwrap().unwrap().to_string().contains("pm-old-key"));
+    assert!(secrets3.get("gateway", "api-keys").await.unwrap().contains("pm-old-key"));
+
+    // clearing the keys removes the secret
+    gw3.start(GatewayConfig { enabled: false, host: "127.0.0.1".into(), port: 0, api_keys: vec![], mcp_server: false }, None).await.unwrap();
+    assert!(secrets3.get("gateway", "api-keys").await.is_none());
+}

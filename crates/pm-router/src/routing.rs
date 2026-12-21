@@ -812,10 +812,29 @@ impl Router {
         let summary = summarize_attempts(attempts, &tried);
         Err(match last_err {
             Some(e) => rewrap(&e, summary),
-            None if tried.iter().any(|t| t.contains("cooling down")) => ProviderError::RateLimited {
-                retry_after_ms: None,
-                message: format!("{summary}. Keys are cooling down after earlier rate limits; retry shortly."),
-            },
+            None if tried.iter().any(|t| t.contains("cooling down")) => {
+                // tell the user WHEN something frees up instead of "retry shortly"
+                let now = now_ms();
+                let wake = {
+                    let st = self.st.read().unwrap();
+                    st.keys
+                        .values()
+                        .flatten()
+                        .filter(|k| k.enabled)
+                        .filter_map(|k| k.cooldown_until)
+                        .chain(st.model_cooldown.values().copied())
+                        .filter(|&t| t > now)
+                        .min()
+                };
+                let (retry_after_ms, when) = match wake {
+                    Some(t) => (Some((t - now) as u64), format!("the first one is usable again in about {}", human_wait((t - now) as u64))),
+                    None => (None, "retry shortly".to_string()),
+                };
+                ProviderError::RateLimited {
+                    retry_after_ms,
+                    message: format!("{summary}. Keys are cooling down after earlier rate limits; {when}."),
+                }
+            }
             None => ProviderError::Auth {
                 message: format!("{summary}. Add an API key for one of these providers in Settings."),
             },
@@ -862,4 +881,16 @@ fn summarize_attempts(attempts: usize, tried: &[String]) -> String {
         out.push_str(&format!(". Skipped {total} model(s) ({})", parts.join(", ")));
     }
     out
+}
+
+/// "45 seconds", "12 minutes", "3 hours": rough, for messages.
+fn human_wait(ms: u64) -> String {
+    let secs = ms.div_ceil(1000);
+    if secs < 90 {
+        format!("{secs} seconds")
+    } else if secs < 90 * 60 {
+        format!("{} minutes", secs.div_ceil(60))
+    } else {
+        format!("{} hours", secs.div_ceil(3600))
+    }
 }

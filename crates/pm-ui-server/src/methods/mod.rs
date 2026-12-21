@@ -81,6 +81,15 @@ pub const METHODS: &[&str] = &[
     "plugin.approval.list",
     "openclaw.approval.list",
     "exec.approvals.get",
+    // Polymind has no such feature (yet): honest "nothing here" answers so the pages do not show raw errors.
+    "artifacts.list",
+    "question.list",
+    "sessions.processes.list",
+    "presence.activity",
+    "progressCard.get",
+    "update.status",
+    "talk.catalog",
+    "talk.config",
 ];
 
 /// Every method advertised in `hello-ok.features.methods`: the core set plus each Polymind area.
@@ -223,7 +232,39 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
         "plugin.approval.list" => approvals::list(ctx, "plugin"),
         "openclaw.approval.list" => Ok(json!([])),
         "exec.approvals.get" => approvals::exec_approvals_get(ctx),
-        other => Err(RpcError::unknown_method(other)),
+        "artifacts.list" => Ok(json!({ "artifacts": [] })),
+        "question.list" => Ok(json!({ "questions": [] })),
+        "sessions.processes.list" => {
+            let key = p.get("key").and_then(|v| v.as_str()).filter(|k| !k.is_empty()).unwrap_or("main");
+            Ok(json!({ "sessionId": key, "processes": [], "truncated": false }))
+        }
+        "presence.activity" => Ok(json!({ "ok": true })),
+        "progressCard.get" => Ok(json!({ "card": null })),
+        // Updates ship with the desktop app (Tauri updater), not through the gateway.
+        "update.status" => Ok(json!({})),
+        "talk.catalog" => Ok(json!({
+            "modes": [], "transports": [], "brains": [],
+            "speech": { "providers": [] },
+            "transcription": { "providers": [] },
+            "realtime": { "providers": [] },
+        })),
+        "talk.config" => Ok(json!({ "config": {} })),
+        other => {
+            note_unknown_method(other);
+            Err(RpcError::unknown_method(other))
+        }
     };
     v.map(Reply::from)
+}
+
+/// Log each method the UI asked for that Polymind does not implement, once per process, so gaps show up in the log
+/// instead of only as an error toast.
+fn note_unknown_method(method: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    if seen.lock().map(|mut s| s.insert(method.to_string())).unwrap_or(false) {
+        tracing::warn!(target: "pm_ui_server::unknown_method", "UI called unimplemented method {method}");
+    }
 }

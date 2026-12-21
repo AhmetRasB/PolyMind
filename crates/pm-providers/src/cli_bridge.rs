@@ -739,8 +739,15 @@ pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
     let cmd = command.to_string();
     let Ok(Ok(program)) = tokio::task::spawn_blocking(move || resolve(&cmd)).await else { return info };
     info.installed = true;
-    if let Some((_, text)) = run_quick(&program, &["--version"]).await {
-        info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
+    // A command that is on PATH but cannot report its version is broken (e.g. an npm install whose platform binary is
+    // missing prints "spawn ... ENOENT"): offer it as not installed, so the user is pointed at reinstalling instead of
+    // seeing a login prompt for a tool that cannot start.
+    match run_quick(&program, &["--version"]).await {
+        Some((true, text)) => info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()),
+        _ => {
+            info.installed = false;
+            return info;
+        }
     }
     let home = home_dir();
     let exists = |p: PathBuf| async move { tokio::fs::metadata(p).await.is_ok() };
@@ -783,6 +790,23 @@ pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_that_cannot_report_its_version_is_not_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bad = dir.path().join("codex-broken");
+        std::fs::write(&bad, "#!/bin/sh\necho 'Error: spawn ENOENT' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let info = super::detect_cli("codex-cli", bad.to_str().unwrap()).await;
+        assert!(!info.installed && info.version.is_none(), "{info:?}");
+        let good = dir.path().join("codex-good");
+        std::fs::write(&good, "#!/bin/sh\necho 'codex 1.2.3'\n").unwrap();
+        std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let info = super::detect_cli("codex-cli", good.to_str().unwrap()).await;
+        assert!(info.installed && info.version.as_deref() == Some("codex 1.2.3"), "{info:?}");
+    }
+
     #[test]
     fn cli_env_is_allowlisted() {
         for ok in ["PATH", "HOME", "USERPROFILE", "ANTHROPIC_API_KEY", "LC_CTYPE", "SystemRoot"] {

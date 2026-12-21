@@ -82,6 +82,9 @@ pub struct Gateway {
 }
 
 const CFG_KEY: &str = "gateway/config";
+/// The API keys of the local server live in the secret store (OS keychain), not in the SQLite config row.
+const KEYS_PROVIDER: &str = "gateway";
+const KEYS_LABEL: &str = "api-keys";
 
 impl Gateway {
     pub fn new(
@@ -119,7 +122,16 @@ impl Gateway {
     /// Load channels + automations from the store, start enabled channels and the scheduler.
     pub async fn init(self: &Arc<Self>) -> PmResult<()> {
         if let Some(v) = self.store.kv_get(CFG_KEY).await? {
-            if let Ok(c) = serde_json::from_value::<GatewayConfig>(v) {
+            if let Ok(mut c) = serde_json::from_value::<GatewayConfig>(v) {
+                if c.api_keys.is_empty() {
+                    // the normal case: keys are in the keychain
+                    if let Some(j) = self.secrets.get(KEYS_PROVIDER, KEYS_LABEL).await {
+                        c.api_keys = serde_json::from_str(&j).unwrap_or_default();
+                    }
+                } else {
+                    // older config (or a keychain that refused the write): move the keys now, keep them if that fails
+                    let _ = self.persist_cfg(&c).await;
+                }
                 *self.cfg.write().await = c;
             }
         }
@@ -129,9 +141,24 @@ impl Gateway {
         Ok(())
     }
 
+    /// Write the config row; the API keys go to the secret store. If that fails the keys stay in the row, so they are never lost.
+    async fn persist_cfg(&self, cfg: &GatewayConfig) -> PmResult<()> {
+        let mut row = cfg.clone();
+        if cfg.api_keys.is_empty() {
+            let _ = self.secrets.delete(KEYS_PROVIDER, KEYS_LABEL).await;
+        } else {
+            let json = serde_json::to_string(&cfg.api_keys)?;
+            match self.secrets.set(KEYS_PROVIDER, KEYS_LABEL, &json).await {
+                Ok(()) => row.api_keys.clear(),
+                Err(e) => tracing::warn!("gateway: keychain refused the API keys, keeping them in the saved config: {e}"),
+            }
+        }
+        self.store.kv_set(CFG_KEY, &serde_json::to_value(&row)?).await
+    }
+
     /// (Re)bind the HTTP server and persist the config.
     pub async fn start(self: &Arc<Self>, cfg: GatewayConfig, extra: Option<axum::Router>) -> PmResult<GatewayStatus> {
-        self.store.kv_set(CFG_KEY, &serde_json::to_value(&cfg)?).await?;
+        self.persist_cfg(&cfg).await?;
         *self.cfg.write().await = cfg.clone();
         if let Some(e) = extra {
             *self.extra.lock().unwrap() = Some(e);

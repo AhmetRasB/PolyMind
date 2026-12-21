@@ -6,6 +6,7 @@ mod conn;
 mod naming;
 mod server;
 mod tool;
+mod vault;
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex, RwLock};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use pm_types::{
     AgentEvent, EventSink, McpCatalogEntry, McpServerConfig, McpServerState, McpServerStatus, McpToolInfo, McpTransport, PmError,
-    PmResult, Store, Tool, ToolRegistry,
+    PmResult, SecretStore, Store, Tool, ToolRegistry,
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
@@ -94,6 +95,7 @@ struct Fetched {
 
 pub struct McpManager {
     store: Arc<dyn Store>,
+    secrets: Option<Arc<dyn SecretStore>>,
     events: EventSink,
     entries: Mutex<Vec<Entry>>,
     tools: RwLock<Vec<(String, Arc<dyn Tool>)>>,
@@ -108,7 +110,17 @@ impl ToolRegistry for McpManager {
 impl McpManager {
     /// Load saved server configs from kv `mcp/servers`. Nothing is started yet.
     pub async fn new(store: Arc<dyn Store>, events: EventSink) -> Arc<Self> {
-        let cfgs: Vec<McpServerConfig> = match store.kv_get(KV_KEY).await {
+        Self::build(store, events, None).await
+    }
+
+    /// Like [`McpManager::new`], but credentials (secret-looking env values, HTTP headers) live in `secrets` (the OS
+    /// keychain) instead of the saved list. Existing plaintext values are moved over on first load.
+    pub async fn with_secrets(store: Arc<dyn Store>, events: EventSink, secrets: Arc<dyn SecretStore>) -> Arc<Self> {
+        Self::build(store, events, Some(secrets)).await
+    }
+
+    async fn build(store: Arc<dyn Store>, events: EventSink, secrets: Option<Arc<dyn SecretStore>>) -> Arc<Self> {
+        let mut cfgs: Vec<McpServerConfig> = match store.kv_get(KV_KEY).await {
             Ok(Some(v)) => serde_json::from_value(v).unwrap_or_else(|e| {
                 tracing::warn!("mcp: invalid saved server list: {e}");
                 vec![]
@@ -119,12 +131,28 @@ impl McpManager {
                 vec![]
             }
         };
-        Arc::new(Self {
+        // Migration: plaintext secrets in an older saved list move to the keychain; sentinels are resolved.
+        let mut migrate = false;
+        if let Some(sec) = &secrets {
+            for c in cfgs.iter_mut() {
+                let (_, moved) = vault::seal(sec, c).await;
+                migrate |= moved;
+                vault::unseal(sec, c).await;
+            }
+        }
+        let m = Arc::new(Self {
             store,
+            secrets,
             events,
             entries: Mutex::new(cfgs.into_iter().map(Entry::new).collect()),
             tools: RwLock::new(vec![]),
-        })
+        });
+        if migrate {
+            if let Err(e) = m.persist().await {
+                tracing::warn!("mcp: cannot rewrite the saved list after moving secrets to the keychain: {e}");
+            }
+        }
+        m
     }
 
     /// Start all enabled servers concurrently. Individual failures are recorded in the
@@ -155,14 +183,17 @@ impl McpManager {
                     let mut e = g.remove(i);
                     e.stop();
                     e.state = McpServerState::Stopped;
-                    Some(e.status())
+                    Some((e.status(), e.cfg.clone()))
                 }
                 None => None,
             }
         };
-        let Some(status) = removed else {
+        let Some((status, old_cfg)) = removed else {
             return Err(PmError::NotFound(format!("MCP server '{name}'")));
         };
+        if let Some(sec) = &self.secrets {
+            vault::purge(sec, &old_cfg, None).await;
+        }
         self.rebuild_tools();
         self.emit_status(status);
         self.persist().await
@@ -283,7 +314,12 @@ impl McpManager {
     }
 
     async fn persist(&self) -> PmResult<()> {
-        let cfgs: Vec<McpServerConfig> = self.lock().iter().map(|e| e.cfg.clone()).collect();
+        let mut cfgs: Vec<McpServerConfig> = self.lock().iter().map(|e| e.cfg.clone()).collect();
+        if let Some(sec) = &self.secrets {
+            for c in cfgs.iter_mut() {
+                *c = vault::seal(sec, c).await.0;
+            }
+        }
         self.store.kv_set(KV_KEY, &serde_json::to_value(cfgs)?).await
     }
 
@@ -294,17 +330,21 @@ impl McpManager {
             return Err(PmError::Invalid("server name must not be empty".into()));
         }
         let name = cfg.name.clone();
+        let mut replaced: Option<McpServerConfig> = None;
         {
             let mut g = self.lock();
             match g.iter_mut().find(|e| e.cfg.name == name) {
                 Some(e) => {
                     e.stop();
-                    e.cfg = cfg;
+                    replaced = Some(std::mem::replace(&mut e.cfg, cfg.clone()));
                 }
-                None => g.push(Entry::new(cfg)),
+                None => g.push(Entry::new(cfg.clone())),
             }
         }
         self.persist().await?;
+        if let (Some(sec), Some(old)) = (&self.secrets, &replaced) {
+            vault::purge(sec, old, Some(&cfg)).await;
+        }
         self.begin(&name);
         Ok(name)
     }
@@ -653,6 +693,58 @@ mod tests {
         m2.delete("off").await.unwrap();
         assert!(m2.list().await.is_empty());
         assert!(m2.delete("off").await.is_err());
+    }
+
+    #[derive(Default)]
+    struct Vault(Mutex<std::collections::HashMap<(String, String), String>>);
+
+    #[async_trait::async_trait]
+    impl SecretStore for Vault {
+        async fn get(&self, p: &str, l: &str) -> Option<String> {
+            self.0.lock().unwrap().get(&(p.to_string(), l.to_string())).cloned()
+        }
+        async fn set(&self, p: &str, l: &str, s: &str) -> Result<(), String> {
+            self.0.lock().unwrap().insert((p.to_string(), l.to_string()), s.to_string());
+            Ok(())
+        }
+        async fn delete(&self, p: &str, l: &str) -> Result<(), String> {
+            self.0.lock().unwrap().remove(&(p.to_string(), l.to_string()));
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn credentials_move_to_the_secret_store_and_come_back() {
+        let store = Arc::new(MemStore::default());
+        // an older saved list with plaintext credentials
+        let old = r#"{"mcpServers":{"gh":{"command":"nonexistent-cmd","disabled":true,"env":{"GITHUB_TOKEN":"ghp_fake_value","LOG":"debug"}},
+                       "web":{"url":"http://localhost:1/mcp","disabled":true,"headers":{"Authorization":"Bearer fake"}}}}"#;
+        McpManager::new(store.clone(), EventSink::noop()).await.import_json(old).await.unwrap();
+        let raw = store.kv_get("mcp/servers").await.unwrap().unwrap().to_string();
+        assert!(raw.contains("ghp_fake_value") && raw.contains("Bearer fake"));
+
+        let vault = Arc::new(Vault::default());
+        let m = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        // the saved list no longer holds the credentials, ordinary env values stay readable
+        let raw = store.kv_get("mcp/servers").await.unwrap().unwrap().to_string();
+        assert!(!raw.contains("ghp_fake_value") && !raw.contains("Bearer fake"), "{raw}");
+        assert!(raw.contains("@keychain") && raw.contains("debug"), "{raw}");
+        assert_eq!(vault.get("mcp:gh", "env:GITHUB_TOKEN").await.as_deref(), Some("ghp_fake_value"));
+        assert_eq!(vault.get("mcp:web", "header:Authorization").await.as_deref(), Some("Bearer fake"));
+        // in memory (what the server is started with) the real values are back
+        let cfg = m.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.clone();
+        match cfg.transport {
+            McpTransport::Stdio { env, .. } => assert_eq!(env["GITHUB_TOKEN"], "ghp_fake_value"),
+            _ => panic!(),
+        }
+        // a second start reads the same values from the vault
+        let m2 = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        assert!(matches!(&m2.lock().iter().find(|e| e.cfg.name == "web").unwrap().cfg.transport,
+            McpTransport::StreamableHttp { headers, .. } if headers["Authorization"] == "Bearer fake"));
+        // deleting a server removes its credentials
+        m2.delete("gh").await.unwrap();
+        assert!(vault.get("mcp:gh", "env:GITHUB_TOKEN").await.is_none());
+        assert!(vault.get("mcp:web", "header:Authorization").await.is_some());
     }
 
     #[tokio::test]

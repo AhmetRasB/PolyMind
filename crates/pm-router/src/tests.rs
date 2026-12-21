@@ -341,6 +341,21 @@ async fn non_fallbackable_error_returns_immediately() {
 }
 
 #[tokio::test]
+async fn auto_skips_a_candidate_that_answers_400_but_an_explicit_model_does_not() {
+    let (r, calls) = setup(|p, _, _| if p == "groq" { Behavior::Err(ProviderError::bad_request("Provider returned error")) } else { Behavior::Ok("served") }).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    // auto: a bad candidate is parked and the next one answers
+    let (m, s) = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "served");
+    assert_ne!(m.provider, "groq", "{:?}", calls_of(&calls));
+    // an explicit model keeps surfacing the 400 immediately (see non_fallbackable_error_returns_immediately)
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let e = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::BadRequest { .. }), "{e:?}");
+}
+
+#[tokio::test]
 async fn auto_free_first_and_filters() {
     let (r, _calls) = setup(|_, _, _| Behavior::Ok("x")).await;
     r.add_key("openai", "a", "o").await.unwrap();

@@ -60,8 +60,9 @@ export const GUIDES: Record<string, Guide> = {
     ],
   },
   sambanova: {
-    rank: 5,
-    gets: ["Fast open models; the free tier covers two models, no card.", "Hızlı açık modeller; ücretsiz katman iki modeli kapsar, kart gerekmez."],
+    rank: 15,
+    needsCard: true,
+    gets: ["Fast open models. A new key answered HTTP 402 until a payment method was added.", "Hızlı açık modeller. Yeni bir anahtar, ödeme yöntemi eklenene kadar HTTP 402 verdi."],
   },
   cohere: {
     rank: 6,

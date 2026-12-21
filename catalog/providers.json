@@ -549,7 +549,7 @@
     "auth": "api_key",
     "signupUrl": "https://cloud.sambanova.ai/apis",
     "docsUrl": "https://docs.sambanova.ai",
-    "description": "Fast open-model inference; free tier (no payment method) covers two models. Public /v1/models list.",
+    "description": "Fast open-model inference. OBSERVED 2026-12-21: a fresh key got HTTP 402 \"A payment method is required\" on first use, so the free tier needs a payment method on file now (docs said it did not). Public /v1/models list.",
     "defaultModels": [
       {
         "id": "gpt-oss-120b",

@@ -14,6 +14,8 @@ use crate::Router;
 pub(crate) const MAX_ATTEMPTS: usize = 6;
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(120);
 const QUOTA_COOLDOWN_MS: i64 = 3_600_000;
+/// How long `auto` routing avoids a candidate that answered 400 (it will not serve this kind of request).
+const AUTO_BAD_REQUEST_COOLDOWN_MS: i64 = 10 * 60 * 1000;
 const DEFAULT_RATE_COOLDOWN_MS: u64 = 60_000;
 const MAX_COOLDOWN_MS: u64 = 86_400_000;
 const AUTH_PROVIDER_COOLDOWN_MS: i64 = 300_000;
@@ -165,6 +167,8 @@ fn quality(m: &ModelInfo, tier: ProviderTier) -> f64 {
 struct Scored {
     mref: ModelRef,
     free_rank: u8,
+    /// Keyless hosted gateway (tiny per-IP limits, may log prompts): after providers the user added a key for.
+    anonymous: bool,
     small: bool,
     price: f64,
     err_bucket: u32,
@@ -190,6 +194,7 @@ fn cmp_scored(sort: RouteSort, a: &Scored, b: &Scored) -> Ordering {
         RouteSort::FreeFirst => a
             .free_rank
             .cmp(&b.free_rank)
+            .then(a.anonymous.cmp(&b.anonymous))
             .then(a.small.cmp(&b.small))
             .then_with(|| by_stats(a, b)),
         RouteSort::Price => cmp_f(a.price, b.price).then_with(|| by_stats(a, b)),
@@ -380,6 +385,7 @@ impl Router {
         };
         Scored {
             free_rank: if m.free { 0 } else { 1 },
+            anonymous: tier == ProviderTier::Free && self.st.read().unwrap().config(&m.provider).is_some_and(|c| c.auth == AuthMethod::None),
             small: m.tags.iter().any(|t| t == "small"),
             price,
             err_bucket: (err_rate * 10.0).floor() as u32,
@@ -780,7 +786,14 @@ impl Router {
                             short(&e)
                         ));
                         self.on_failure(&mref, &cred, &e, started).await;
-                        if !e.should_fallback() {
+                        // With a specific model a 400 is the caller's mistake and surfaces at once. With `auto` it just
+                        // means THIS candidate cannot serve the request (odd model, provider-side "returned error"):
+                        // park it for a while and try the next one.
+                        let auto_bad_request = matches!(target, RouteTarget::Auto { .. }) && matches!(e, ProviderError::BadRequest { .. });
+                        if auto_bad_request {
+                            self.st.write().unwrap().model_cooldown.insert(mref.to_string(), now_ms() + AUTO_BAD_REQUEST_COOLDOWN_MS);
+                            self.persist_cooldowns().await;
+                        } else if !e.should_fallback() {
                             return Err(e);
                         }
                         if matches!(e, ProviderError::ModelNotFound { .. } | ProviderError::Unsupported { .. }) {

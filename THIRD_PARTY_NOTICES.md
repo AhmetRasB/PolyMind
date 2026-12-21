@@ -30,3 +30,15 @@ Anthropic's plugins for knowledge workers (skills, commands, MCP connector lists
 ## mattpocock/skills (MIT, bundled opt-in catalog)
 
 Matt Pocock's engineering skills, bundled unchanged in `skills/mattpocock-skills` with the MIT license, https://github.com/mattpocock/skills. See `docs/notices/mattpocock-skills.md`.
+
+## portable-pty 0.9.0 (MIT)
+
+Pseudo-terminal for the Code workspace terminal (`crates/pm-ui-server`, `polymind.ide.terminal.*`), https://github.com/wezterm/wezterm (crate `portable-pty`). Linked as a normal Cargo dependency; its own transitive crates keep their licences (see `Cargo.lock`).
+
+## CodeMirror 6, @codemirror/merge, @codemirror/search, @codemirror/language-data (MIT)
+
+Editor, diff/merge view and find/replace of the Code workspace (`apps/ui/ui/src/polymind/ide`, loaded as a lazy chunk), https://codemirror.net, Copyright (C) Marijn Haverbeke and others. Installed as normal npm dependencies; the language packs keep their own MIT (or compatible) licences in `node_modules`.
+
+## xterm.js and @xterm/addon-fit (MIT)
+
+Terminal emulator of the Code workspace (lazy chunk, `apps/ui/ui/src/polymind/ide/terminal.ts`), https://xtermjs.org, Copyright (c) The xterm.js authors. Installed as normal npm dependencies.

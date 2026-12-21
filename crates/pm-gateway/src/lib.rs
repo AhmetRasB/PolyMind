@@ -1,14 +1,282 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Polymind gateway: local OpenAI/Anthropic-compatible API server, messaging
+//! channels (Telegram / Discord / Slack / webhook) and automations.
+
+mod anthropic;
+mod channels;
+mod common;
+mod http;
+mod openai;
+mod routing;
+mod sched;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_support;
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use pm_types::*;
+use tokio::sync::{Notify, RwLock};
+use tokio::task::JoinHandle;
+
+pub use routing::{parse_single as parse_model_id, target_from as route_target_from};
+
+/// Runs one agent turn headlessly (implemented by the desktop app on top of the engine).
+#[async_trait]
+pub trait HeadlessRunner: Send + Sync {
+    /// Returns `(session_id, final_text)`.
+    async fn run(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+    ) -> PmResult<(String, String)>;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+struct ServerHandle {
+    cancel: CancellationToken,
+    task: JoinHandle<()>,
+    url: String,
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+pub struct Gateway {
+    pub(crate) router: Arc<dyn ModelRouter>,
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) secrets: Arc<dyn SecretStore>,
+    pub(crate) events: EventSink,
+    pub(crate) runner: Arc<dyn HeadlessRunner>,
+    pub(crate) http: reqwest::Client,
+    pub(crate) cfg: RwLock<GatewayConfig>,
+    extra: Mutex<Option<axum::Router>>,
+    server: tokio::sync::Mutex<Option<ServerHandle>>,
+    last_error: Mutex<Option<String>>,
+    pub(crate) requests: AtomicU64,
+    pub(crate) channels: Mutex<std::collections::HashMap<String, Arc<channels::ChanCtx>>>,
+    pub(crate) automations: Mutex<BTreeMap<String, Automation>>,
+    pub(crate) sched_notify: Notify,
+    sched: Mutex<Option<(CancellationToken, JoinHandle<()>)>>,
+    pub(crate) running_auto: Mutex<HashSet<String>>,
+}
+
+const CFG_KEY: &str = "gateway/config";
+
+impl Gateway {
+    pub fn new(
+        router: Arc<dyn ModelRouter>,
+        store: Arc<dyn Store>,
+        secrets: Arc<dyn SecretStore>,
+        events: EventSink,
+        runner: Arc<dyn HeadlessRunner>,
+    ) -> Arc<Self> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .user_agent("polymind-gateway")
+            .build()
+            .unwrap_or_default();
+        Arc::new(Self {
+            router,
+            store,
+            secrets,
+            events,
+            runner,
+            http,
+            cfg: RwLock::new(GatewayConfig::default()),
+            extra: Mutex::new(None),
+            server: tokio::sync::Mutex::new(None),
+            last_error: Mutex::new(None),
+            requests: AtomicU64::new(0),
+            channels: Mutex::new(Default::default()),
+            automations: Mutex::new(BTreeMap::new()),
+            sched_notify: Notify::new(),
+            sched: Mutex::new(None),
+            running_auto: Mutex::new(HashSet::new()),
+        })
+    }
+
+    /// Load channels + automations from the store, start enabled channels and the scheduler.
+    pub async fn init(self: &Arc<Self>) -> PmResult<()> {
+        if let Some(v) = self.store.kv_get(CFG_KEY).await? {
+            if let Ok(c) = serde_json::from_value::<GatewayConfig>(v) {
+                *self.cfg.write().await = c;
+            }
+        }
+        self.load_channels().await?;
+        self.load_automations().await?;
+        self.start_scheduler();
+        Ok(())
+    }
+
+    /// (Re)bind the HTTP server and persist the config.
+    pub async fn start(self: &Arc<Self>, cfg: GatewayConfig, extra: Option<axum::Router>) -> PmResult<GatewayStatus> {
+        self.store.kv_set(CFG_KEY, &serde_json::to_value(&cfg)?).await?;
+        *self.cfg.write().await = cfg.clone();
+        if let Some(e) = extra {
+            *self.extra.lock().unwrap() = Some(e);
+        }
+        self.stop().await;
+        if !cfg.enabled {
+            return Ok(self.status().await);
+        }
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let listener = match tokio::net::TcpListener::bind(&addr).await {
+            Ok(l) => l,
+            Err(e) => {
+                let msg = format!("cannot bind {addr}: {e}");
+                *self.last_error.lock().unwrap() = Some(msg.clone());
+                return Err(PmError::Other(msg));
+            }
+        };
+        let local = listener.local_addr().map_err(PmError::Io)?;
+        *self.last_error.lock().unwrap() = None;
+        let extra = self.extra.lock().unwrap().clone().filter(|_| cfg.mcp_server);
+        let app = http::build_app(self.clone(), extra);
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let me = Arc::downgrade(self);
+        let task = tokio::spawn(async move {
+            let res = axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move { c2.cancelled().await })
+                .await;
+            if let Err(e) = res {
+                if let Some(gw) = me.upgrade() {
+                    *gw.last_error.lock().unwrap() = Some(format!("server stopped: {e}"));
+                }
+            }
+        });
+        let url = format!("http://{local}");
+        *self.server.lock().await = Some(ServerHandle { cancel, task, url });
+        Ok(self.status().await)
+    }
+
+    pub async fn stop(&self) {
+        let h = self.server.lock().await.take();
+        if let Some(h) = h {
+            h.cancel.cancel();
+            let mut task = h.task;
+            if tokio::time::timeout(Duration::from_secs(3), &mut task).await.is_err() {
+                task.abort();
+            }
+        }
+    }
+
+    pub async fn status(&self) -> GatewayStatus {
+        let guard = self.server.lock().await;
+        GatewayStatus {
+            running: guard.is_some(),
+            url: guard.as_ref().map(|h| h.url.clone()),
+            requests_served: self.requests.load(Ordering::Relaxed),
+            error: self.last_error.lock().unwrap().clone(),
+        }
+    }
+
+    pub async fn config(&self) -> GatewayConfig {
+        self.cfg.read().await.clone()
+    }
+
+    // ------------------------------------------------------ channels ----
+
+    pub async fn list_channels(&self) -> Vec<ChannelStatus> {
+        let ctxs: Vec<_> = self.channels.lock().unwrap().values().cloned().collect();
+        let mut v: Vec<ChannelStatus> = ctxs.iter().map(|c| c.status()).collect();
+        v.sort_by(|a, b| a.config.name.cmp(&b.config.name).then(a.config.id.cmp(&b.config.id)));
+        v
+    }
+
+    pub async fn save_channel(self: &Arc<Self>, cfg: ChannelConfig, secret: Option<String>) -> PmResult<ChannelStatus> {
+        self.save_channel_impl(cfg, secret).await
+    }
+
+    pub async fn delete_channel(&self, id: &str) -> PmResult<()> {
+        self.delete_channel_impl(id).await
+    }
+
+    pub async fn approve_pairing(&self, channel_id: &str, code: &str) -> PmResult<()> {
+        self.approve_pairing_impl(channel_id, code).await
+    }
+
+    // --------------------------------------------------- automations ----
+
+    pub async fn list_automations(&self) -> Vec<Automation> {
+        self.automations.lock().unwrap().values().cloned().collect()
+    }
+
+    pub async fn save_automation(self: &Arc<Self>, a: Automation) -> PmResult<Automation> {
+        self.save_automation_impl(a).await
+    }
+
+    pub async fn delete_automation(&self, id: &str) -> PmResult<()> {
+        self.delete_automation_impl(id).await
+    }
+
+    pub async fn run_automation_now(self: &Arc<Self>, id: &str) -> PmResult<String> {
+        let a = self
+            .automations
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .ok_or_else(|| PmError::NotFound(format!("automation {id}")))?;
+        self.run_automation(a, None, true).await
+    }
+
+    /// Stop everything: HTTP server, scheduler and channel tasks.
+    pub async fn shutdown(&self) {
+        self.stop().await;
+        if let Some((c, t)) = self.sched.lock().unwrap().take() {
+            c.cancel();
+            t.abort();
+        }
+        let ctxs: Vec<_> = self.channels.lock().unwrap().drain().map(|(_, c)| c).collect();
+        for c in ctxs {
+            c.stop();
+        }
+    }
+
+    // -------------------------------------------------------- internal ----
+
+    pub(crate) fn set_sched(&self, v: Option<(CancellationToken, JoinHandle<()>)>) {
+        if let Some((c, t)) = std::mem::replace(&mut *self.sched.lock().unwrap(), v) {
+            c.cancel();
+            t.abort();
+        }
+    }
+
+    pub(crate) fn has_sched(&self) -> bool {
+        self.sched.lock().unwrap().is_some()
+    }
+
+    pub(crate) async fn record_usage(
+        &self,
+        model: &ModelRef,
+        usage: &Usage,
+        ttft_ms: Option<u64>,
+        duration_ms: u64,
+        err: Option<String>,
+        source: &str,
+    ) {
+        let rec = UsageRecord {
+            id: new_id(),
+            session_id: None,
+            model: model.clone(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cost_usd: 0.0,
+            ttft_ms,
+            duration_ms,
+            ok: err.is_none(),
+            error: err,
+            source: source.to_string(),
+            created_at: now_ms(),
+        };
+        if let Err(e) = self.store.record_usage(&rec).await {
+            tracing::warn!("record_usage failed: {e}");
+        }
     }
 }

@@ -1,14 +1,722 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Polymind MCP hub: client manager for any MCP server (stdio / streamable HTTP),
+//! the curated free-server marketplace, and Polymind itself as an MCP server.
+
+mod config;
+mod conn;
+mod naming;
+mod server;
+mod tool;
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use pm_types::{
+    AgentEvent, EventSink, McpCatalogEntry, McpServerConfig, McpServerState, McpServerStatus, McpToolInfo, McpTransport, PmError,
+    PmResult, Store, Tool, ToolRegistry,
+};
+use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
+
+pub use config::{builtin_catalog_json, parse_import};
+pub use naming::{sanitize_segment, tool_name};
+pub use server::polymind_mcp_service;
+pub use tool::{McpTool, ToolMeta};
+
+const KV_KEY: &str = "mcp/servers";
+const MAX_RESTARTS: u32 = 3;
+const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+const SETTLE_TIMEOUT: Duration = Duration::from_secs(160);
+
+struct Entry {
+    cfg: McpServerConfig,
+    state: McpServerState,
+    tools: Vec<ToolMeta>,
+    resources: u32,
+    prompts: u32,
+    error: Option<String>,
+    stderr: conn::StderrBuf,
+    generation: u64,
+    ct: Option<RunningServiceCancellationToken>,
+    peer: Option<Peer<RoleClient>>,
+}
+
+impl Entry {
+    fn new(cfg: McpServerConfig) -> Self {
+        let state = if cfg.enabled { McpServerState::Stopped } else { McpServerState::Disabled };
+        Self {
+            cfg,
+            state,
+            tools: vec![],
+            resources: 0,
+            prompts: 0,
+            error: None,
+            stderr: Arc::new(Mutex::new(VecDeque::new())),
+            generation: 0,
+            ct: None,
+            peer: None,
+        }
+    }
+
+    fn status(&self) -> McpServerStatus {
+        McpServerStatus {
+            config: self.cfg.clone(),
+            state: self.state,
+            tools: self
+                .tools
+                .iter()
+                .map(|t| McpToolInfo { name: t.name.clone(), description: t.description.clone(), input_schema: t.input_schema.clone() })
+                .collect(),
+            resources: self.resources,
+            prompts: self.prompts,
+            error: self.error.clone(),
+            stderr_tail: self.stderr.lock().map(|b| b.iter().cloned().collect()).unwrap_or_default(),
+        }
+    }
+
+    /// Stop whatever is running (invalidates in-flight start/watch tasks).
+    fn stop(&mut self) {
+        self.generation += 1;
+        if let Some(ct) = self.ct.take() {
+            ct.cancel();
+        }
+        self.peer = None;
+        self.tools.clear();
+        self.resources = 0;
+        self.prompts = 0;
+    }
+}
+
+struct Fetched {
+    tools: Vec<ToolMeta>,
+    resources: u32,
+    prompts: u32,
+}
+
+pub struct McpManager {
+    store: Arc<dyn Store>,
+    events: EventSink,
+    entries: Mutex<Vec<Entry>>,
+    tools: RwLock<Vec<(String, Arc<dyn Tool>)>>,
+}
+
+impl ToolRegistry for McpManager {
+    fn list(&self) -> Vec<Arc<dyn Tool>> {
+        self.tools.read().map(|t| t.iter().map(|(_, t)| t.clone()).collect()).unwrap_or_default()
+    }
+}
+
+impl McpManager {
+    /// Load saved server configs from kv `mcp/servers`. Nothing is started yet.
+    pub async fn new(store: Arc<dyn Store>, events: EventSink) -> Arc<Self> {
+        let cfgs: Vec<McpServerConfig> = match store.kv_get(KV_KEY).await {
+            Ok(Some(v)) => serde_json::from_value(v).unwrap_or_else(|e| {
+                tracing::warn!("mcp: invalid saved server list: {e}");
+                vec![]
+            }),
+            Ok(None) => vec![],
+            Err(e) => {
+                tracing::warn!("mcp: cannot load server list: {e}");
+                vec![]
+            }
+        };
+        Arc::new(Self {
+            store,
+            events,
+            entries: Mutex::new(cfgs.into_iter().map(Entry::new).collect()),
+            tools: RwLock::new(vec![]),
+        })
+    }
+
+    /// Start all enabled servers concurrently. Individual failures are recorded in the
+    /// server's status and never abort the others. Returns when every server has settled.
+    pub async fn start_all(self: &Arc<Self>) {
+        let names: Vec<String> = self.lock().iter().map(|e| e.cfg.name.clone()).collect();
+        for n in &names {
+            self.begin(n);
+        }
+        futures::future::join_all(names.iter().map(|n| self.wait_settled(n))).await;
+    }
+
+    pub async fn list(&self) -> Vec<McpServerStatus> {
+        self.lock().iter().map(|e| e.status()).collect()
+    }
+
+    pub async fn save(self: &Arc<Self>, cfg: McpServerConfig) -> PmResult<McpServerStatus> {
+        let name = self.upsert(cfg).await?;
+        self.wait_settled(&name).await;
+        self.status_of(&name).ok_or_else(|| PmError::NotFound(name))
+    }
+
+    pub async fn delete(&self, name: &str) -> PmResult<()> {
+        let removed = {
+            let mut g = self.lock();
+            match g.iter().position(|e| e.cfg.name == name) {
+                Some(i) => {
+                    let mut e = g.remove(i);
+                    e.stop();
+                    e.state = McpServerState::Stopped;
+                    Some(e.status())
+                }
+                None => None,
+            }
+        };
+        let Some(status) = removed else {
+            return Err(PmError::NotFound(format!("MCP server '{name}'")));
+        };
+        self.rebuild_tools();
+        self.emit_status(status);
+        self.persist().await
+    }
+
+    pub async fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> PmResult<()> {
+        {
+            let mut g = self.lock();
+            let e = g
+                .iter_mut()
+                .find(|e| e.cfg.name == name)
+                .ok_or_else(|| PmError::NotFound(format!("MCP server '{name}'")))?;
+            e.cfg.enabled = enabled;
+        }
+        self.persist().await?;
+        self.begin(name);
+        if enabled {
+            self.wait_settled(name).await;
+        }
+        Ok(())
+    }
+
+    pub async fn restart(self: &Arc<Self>, name: &str) -> PmResult<McpServerStatus> {
+        if self.status_of(name).is_none() {
+            return Err(PmError::NotFound(format!("MCP server '{name}'")));
+        }
+        self.begin(name);
+        self.wait_settled(name).await;
+        self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
+    }
+
+    /// The built-in marketplace (`catalog/mcp.json`).
+    pub fn catalog() -> Vec<McpCatalogEntry> {
+        config::builtin_catalog()
+    }
+
+    pub async fn install_from_catalog(self: &Arc<Self>, catalog_id: &str, params: BTreeMap<String, String>) -> PmResult<McpServerStatus> {
+        let entry = Self::catalog()
+            .into_iter()
+            .find(|e| e.id == catalog_id)
+            .ok_or_else(|| PmError::NotFound(format!("catalog entry '{catalog_id}'")))?;
+        let cfg = config::config_from_catalog(&entry, &params)?;
+        self.save(cfg).await
+    }
+
+    /// Import Claude Desktop / Cursor / Cline / VS Code style JSON.
+    pub async fn import_json(self: &Arc<Self>, json: &str) -> PmResult<Vec<McpServerStatus>> {
+        let cfgs = config::parse_import(json)?;
+        let mut names = Vec::new();
+        for c in cfgs {
+            names.push(self.upsert(c).await?);
+        }
+        futures::future::join_all(names.iter().map(|n| self.wait_settled(n))).await;
+        Ok(names.iter().filter_map(|n| self.status_of(n)).collect())
+    }
+
+    /// Tools of the given servers (empty slice = all running servers).
+    pub fn tools_for(&self, servers: &[String]) -> Vec<Arc<dyn Tool>> {
+        self.tools
+            .read()
+            .map(|t| {
+                t.iter()
+                    .filter(|(s, _)| servers.is_empty() || servers.iter().any(|x| x == s))
+                    .map(|(_, t)| t.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Registry names (`mcp__server__tool`) of every tool listed in a server's `autoApprove`;
+    /// the engine can merge these into `AutoApprove::mcp_tool_allowlist`.
+    pub fn auto_approved_tool_names(&self) -> Vec<String> {
+        self.lock()
+            .iter()
+            .flat_map(|e| e.cfg.auto_approve.iter().map(|t| naming::tool_name(&e.cfg.name, t)).collect::<Vec<_>>())
+            .collect()
+    }
+
+    /// Stop every server (kills child processes).
+    pub async fn shutdown(&self) {
+        let statuses: Vec<McpServerStatus> = {
+            let mut g = self.lock();
+            g.iter_mut()
+                .map(|e| {
+                    e.stop();
+                    e.state = if e.cfg.enabled { McpServerState::Stopped } else { McpServerState::Disabled };
+                    e.status()
+                })
+                .collect()
+        };
+        self.rebuild_tools();
+        for s in statuses {
+            self.emit_status(s);
+        }
+        // give the service loops a moment to close transports / kill children
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+
+    // ------------------------------------------------------------ internals
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<Entry>> {
+        self.entries.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn status_of(&self, name: &str) -> Option<McpServerStatus> {
+        self.lock().iter().find(|e| e.cfg.name == name).map(|e| e.status())
+    }
+
+    fn emit_status(&self, status: McpServerStatus) {
+        let payload = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
+        self.events.emit(AgentEvent::Status { topic: "mcp".into(), payload });
+    }
+
+    fn emit(&self, name: &str) {
+        if let Some(s) = self.status_of(name) {
+            self.emit_status(s);
+        }
+    }
+
+    async fn persist(&self) -> PmResult<()> {
+        let cfgs: Vec<McpServerConfig> = self.lock().iter().map(|e| e.cfg.clone()).collect();
+        self.store.kv_set(KV_KEY, &serde_json::to_value(cfgs)?).await
+    }
+
+    /// Insert or replace a config, persist and kick off (re)start without waiting.
+    async fn upsert(self: &Arc<Self>, mut cfg: McpServerConfig) -> PmResult<String> {
+        cfg.name = cfg.name.trim().to_string();
+        if cfg.name.is_empty() {
+            return Err(PmError::Invalid("server name must not be empty".into()));
+        }
+        let name = cfg.name.clone();
+        {
+            let mut g = self.lock();
+            match g.iter_mut().find(|e| e.cfg.name == name) {
+                Some(e) => {
+                    e.stop();
+                    e.cfg = cfg;
+                }
+                None => g.push(Entry::new(cfg)),
+            }
+        }
+        self.persist().await?;
+        self.begin(&name);
+        Ok(name)
+    }
+
+    async fn wait_settled(&self, name: &str) {
+        let deadline = Instant::now() + SETTLE_TIMEOUT;
+        loop {
+            match self.lock().iter().find(|e| e.cfg.name == name).map(|e| e.state) {
+                Some(McpServerState::Starting) if Instant::now() < deadline => {}
+                _ => return,
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    fn rebuild_tools(&self) {
+        let mut out: Vec<(String, Arc<dyn Tool>)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for e in self.lock().iter() {
+            if e.state != McpServerState::Running {
+                continue;
+            }
+            let Some(peer) = &e.peer else { continue };
+            let timeout = Duration::from_secs(e.cfg.timeout_secs.unwrap_or(tool::DEFAULT_TOOL_TIMEOUT_SECS).max(1));
+            for meta in &e.tools {
+                let mut registry_name = naming::tool_name(&e.cfg.name, &meta.name);
+                let mut n = 2;
+                while !seen.insert(registry_name.clone()) {
+                    let suffix = format!("_{n}");
+                    let base = naming::tool_name(&e.cfg.name, &meta.name);
+                    let keep = naming::MAX_TOOL_NAME_LEN - suffix.len();
+                    registry_name = format!("{}{}", &base[..base.len().min(keep)], suffix);
+                    n += 1;
+                }
+                out.push((
+                    e.cfg.name.clone(),
+                    Arc::new(McpTool {
+                        server: e.cfg.name.clone(),
+                        registry_name,
+                        meta: meta.clone(),
+                        peer: peer.clone(),
+                        timeout,
+                    }),
+                ));
+            }
+        }
+        if let Ok(mut w) = self.tools.write() {
+            *w = out;
+        }
+    }
+
+    /// Stop the current instance (if any) and start the server in the background.
+    fn begin(self: &Arc<Self>, name: &str) {
+        let generation = {
+            let mut g = self.lock();
+            let Some(e) = g.iter_mut().find(|e| e.cfg.name == name) else { return };
+            e.stop();
+            e.error = None;
+            if let Ok(mut b) = e.stderr.lock() {
+                b.clear();
+            }
+            if !e.cfg.enabled {
+                e.state = McpServerState::Disabled;
+                None
+            } else {
+                e.state = McpServerState::Starting;
+                Some(e.generation)
+            }
+        };
+        self.rebuild_tools();
+        self.emit(name);
+        if let Some(generation) = generation {
+            let this = self.clone();
+            let name = name.to_string();
+            tokio::spawn(async move { this.run(name, generation).await });
+        }
+    }
+
+    fn is_current(&self, name: &str, generation: u64) -> bool {
+        self.lock().iter().any(|e| e.cfg.name == name && e.generation == generation)
+    }
+
+    fn set_error(&self, name: &str, generation: u64, msg: String) {
+        {
+            let mut g = self.lock();
+            let Some(e) = g.iter_mut().find(|e| e.cfg.name == name && e.generation == generation) else { return };
+            e.state = McpServerState::Error;
+            e.error = Some(msg);
+            e.peer = None;
+            e.ct = None;
+            e.tools.clear();
+        }
+        self.rebuild_tools();
+        self.emit(name);
+    }
+
+    async fn fetch(peer: &Peer<RoleClient>) -> Result<Fetched, String> {
+        let caps = peer.peer_info().map(|i| i.capabilities.clone());
+        let has_tools = caps.as_ref().map(|c| c.tools.is_some()).unwrap_or(true);
+        let tools = if has_tools {
+            match tokio::time::timeout(LIST_TIMEOUT, peer.list_all_tools()).await {
+                Ok(Ok(v)) => v.iter().map(ToolMeta::from_rmcp).collect(),
+                Ok(Err(e)) => return Err(format!("tools/list failed: {e}")),
+                Err(_) => return Err("tools/list timed out".into()),
+            }
+        } else {
+            vec![]
+        };
+        let resources = if caps.as_ref().map(|c| c.resources.is_some()).unwrap_or(false) {
+            match tokio::time::timeout(LIST_TIMEOUT, peer.list_all_resources()).await {
+                Ok(Ok(v)) => v.len() as u32,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        let prompts = if caps.as_ref().map(|c| c.prompts.is_some()).unwrap_or(false) {
+            match tokio::time::timeout(LIST_TIMEOUT, peer.list_all_prompts()).await {
+                Ok(Ok(v)) => v.len() as u32,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        Ok(Fetched { tools, resources, prompts })
+    }
+
+    /// Connect, publish tools, watch for exit and auto-restart stdio servers.
+    async fn run(self: Arc<Self>, name: String, generation: u64) {
+        let mut attempt: u32 = 0;
+        loop {
+            let (cfg, stderr) = {
+                let g = self.lock();
+                match g.iter().find(|e| e.cfg.name == name && e.generation == generation) {
+                    Some(e) => (e.cfg.clone(), e.stderr.clone()),
+                    None => return,
+                }
+            };
+            let is_stdio = matches!(cfg.transport, McpTransport::Stdio { .. });
+            let connection = match conn::connect(&cfg, stderr).await {
+                Ok(c) => c,
+                Err(e) => {
+                    if attempt > 0 && attempt < MAX_RESTARTS && is_stdio {
+                        attempt += 1;
+                        self.set_error(&name, generation, format!("{e} (retrying)"));
+                        tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
+                        if !self.is_current(&name, generation) {
+                            return;
+                        }
+                        self.mark_starting(&name, generation);
+                        continue;
+                    }
+                    self.set_error(&name, generation, e.to_string());
+                    return;
+                }
+            };
+            let conn::Connection { running, mut list_changed } = connection;
+            let ct = running.cancellation_token();
+            let peer = running.peer().clone();
+            if !self.is_current(&name, generation) {
+                ct.cancel();
+                return;
+            }
+            let fetched = match Self::fetch(&peer).await {
+                Ok(f) => f,
+                Err(e) => {
+                    ct.cancel();
+                    self.set_error(&name, generation, e);
+                    return;
+                }
+            };
+            let installed = {
+                let mut g = self.lock();
+                match g.iter_mut().find(|e| e.cfg.name == name && e.generation == generation) {
+                    Some(e) => {
+                        e.tools = fetched.tools;
+                        e.resources = fetched.resources;
+                        e.prompts = fetched.prompts;
+                        e.peer = Some(peer.clone());
+                        e.ct = Some(ct);
+                        e.state = McpServerState::Running;
+                        e.error = None;
+                        true
+                    }
+                    None => {
+                        ct.cancel();
+                        false
+                    }
+                }
+            };
+            if !installed {
+                return;
+            }
+            self.rebuild_tools();
+            self.emit(&name);
+
+            // tools/list_changed watcher
+            {
+                let this = self.clone();
+                let name = name.clone();
+                let peer = peer.clone();
+                tokio::spawn(async move {
+                    while list_changed.recv().await.is_some() {
+                        while list_changed.try_recv().is_ok() {}
+                        if !this.is_current(&name, generation) {
+                            break;
+                        }
+                        match Self::fetch(&peer).await {
+                            Ok(f) => {
+                                {
+                                    let mut g = this.lock();
+                                    if let Some(e) = g.iter_mut().find(|e| e.cfg.name == name && e.generation == generation) {
+                                        e.tools = f.tools;
+                                        e.resources = f.resources;
+                                        e.prompts = f.prompts;
+                                    }
+                                }
+                                this.rebuild_tools();
+                                this.emit(&name);
+                            }
+                            Err(e) => tracing::warn!("mcp {name}: re-list failed: {e}"),
+                        }
+                    }
+                });
+            }
+
+            let started = Instant::now();
+            let reason = running.waiting().await;
+            if !self.is_current(&name, generation) {
+                return; // stopped on purpose
+            }
+            let detail = match reason {
+                Ok(r) => format!("{r:?}"),
+                Err(e) => e.to_string(),
+            };
+            let tail = self.status_of(&name).and_then(|s| s.stderr_tail.last().cloned());
+            let msg = match tail {
+                Some(t) => format!("connection closed ({detail}); last stderr: {t}"),
+                None => format!("connection closed ({detail})"),
+            };
+            self.set_error(&name, generation, msg);
+            if !is_stdio {
+                return;
+            }
+            if started.elapsed() > Duration::from_secs(60) {
+                attempt = 0;
+            }
+            attempt += 1;
+            if attempt > MAX_RESTARTS {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(1 << (attempt - 1))).await;
+            if !self.is_current(&name, generation) {
+                return;
+            }
+            self.mark_starting(&name, generation);
+        }
+    }
+
+    fn mark_starting(&self, name: &str, generation: u64) {
+        {
+            let mut g = self.lock();
+            if let Some(e) = g.iter_mut().find(|e| e.cfg.name == name && e.generation == generation) {
+                e.state = McpServerState::Starting;
+            }
+        }
+        self.emit(name);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use pm_types::*;
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+    /// Minimal in-memory store (only kv is used).
+    #[derive(Default)]
+    struct MemStore {
+        kv: Mutex<BTreeMap<String, serde_json::Value>>,
+    }
+
+    macro_rules! unsupported {
+        () => {
+            Err(PmError::other("unsupported in test store"))
+        };
+    }
+
+    #[async_trait]
+    impl Store for MemStore {
+        async fn list_projects(&self) -> PmResult<Vec<Project>> { unsupported!() }
+        async fn upsert_project(&self, _p: &Project) -> PmResult<()> { unsupported!() }
+        async fn delete_project(&self, _id: &str) -> PmResult<()> { unsupported!() }
+        async fn list_sessions(&self, _p: Option<&str>, _a: bool) -> PmResult<Vec<SessionMeta>> { unsupported!() }
+        async fn get_session(&self, _id: &str) -> PmResult<Option<SessionMeta>> { unsupported!() }
+        async fn upsert_session(&self, _s: &SessionMeta) -> PmResult<()> { unsupported!() }
+        async fn delete_session(&self, _id: &str) -> PmResult<()> { unsupported!() }
+        async fn child_sessions(&self, _p: &str) -> PmResult<Vec<SessionMeta>> { unsupported!() }
+        async fn list_messages(&self, _s: &str) -> PmResult<Vec<Message>> { unsupported!() }
+        async fn append_message(&self, _s: &str, _m: &Message) -> PmResult<()> { unsupported!() }
+        async fn update_message(&self, _s: &str, _m: &Message) -> PmResult<()> { unsupported!() }
+        async fn truncate_after(&self, _s: &str, _m: &str) -> PmResult<()> { unsupported!() }
+        async fn search_messages(&self, _q: &str, _l: usize) -> PmResult<Vec<(SessionMeta, Message)>> { unsupported!() }
+        async fn list_agents(&self) -> PmResult<Vec<AgentProfile>> { unsupported!() }
+        async fn upsert_agent(&self, _a: &AgentProfile) -> PmResult<()> { unsupported!() }
+        async fn delete_agent(&self, _id: &str) -> PmResult<()> { unsupported!() }
+        async fn list_checkpoints(&self, _s: &str) -> PmResult<Vec<Checkpoint>> { unsupported!() }
+        async fn add_checkpoint(&self, _c: &Checkpoint) -> PmResult<()> { unsupported!() }
+        async fn record_usage(&self, _u: &UsageRecord) -> PmResult<()> { unsupported!() }
+        async fn usage_summary(&self, _q: &UsageQuery) -> PmResult<UsageSummary> { unsupported!() }
+        async fn recent_usage(&self, _l: usize) -> PmResult<Vec<UsageRecord>> { unsupported!() }
+        async fn kv_get(&self, key: &str) -> PmResult<Option<serde_json::Value>> {
+            Ok(self.kv.lock().unwrap().get(key).cloned())
+        }
+        async fn kv_set(&self, key: &str, value: &serde_json::Value) -> PmResult<()> {
+            self.kv.lock().unwrap().insert(key.to_string(), value.clone());
+            Ok(())
+        }
+        async fn kv_delete(&self, key: &str) -> PmResult<()> {
+            self.kv.lock().unwrap().remove(key);
+            Ok(())
+        }
+        async fn kv_list(&self, prefix: &str) -> PmResult<Vec<(String, serde_json::Value)>> {
+            Ok(self.kv.lock().unwrap().iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_server_roundtrip() {
+        let store = Arc::new(MemStore::default());
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let ev = events.clone();
+        let sink = EventSink::new(move |e| ev.lock().unwrap().push(e));
+        let m = McpManager::new(store.clone(), sink).await;
+        let st = m
+            .import_json(r#"{"mcpServers":{"off":{"command":"nonexistent-cmd","disabled":true,"autoApprove":["read"]}}}"#)
+            .await
+            .unwrap();
+        assert_eq!(st.len(), 1);
+        assert_eq!(st[0].state, McpServerState::Disabled);
+        assert_eq!(m.auto_approved_tool_names(), vec!["mcp__off__read".to_string()]);
+        assert!(store.kv_get("mcp/servers").await.unwrap().is_some());
+        assert!(!events.lock().unwrap().is_empty());
+        // reload from store
+        let m2 = McpManager::new(store.clone(), EventSink::noop()).await;
+        assert_eq!(m2.list().await.len(), 1);
+        m2.delete("off").await.unwrap();
+        assert!(m2.list().await.is_empty());
+        assert!(m2.delete("off").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_command_goes_to_error() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        let st = m
+            .save(McpServerConfig {
+                name: "bad".into(),
+                transport: McpTransport::Stdio { command: "definitely-not-a-real-binary-xyz".into(), args: vec![], env: Default::default() },
+                enabled: true,
+                auto_approve: vec![],
+                timeout_secs: None,
+                catalog_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(st.state, McpServerState::Error);
+        assert!(st.error.is_some());
+        assert!(m.list_tools_empty());
+    }
+
+    impl McpManager {
+        fn list_tools_empty(&self) -> bool {
+            ToolRegistry::list(self).is_empty()
+        }
+    }
+
+    /// Needs Node + network (spawns the reference "everything" server through npx).
+    #[tokio::test]
+    #[ignore]
+    async fn integration_everything_server() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        let st = m
+            .save(McpServerConfig {
+                name: "everything".into(),
+                transport: McpTransport::Stdio {
+                    command: "npx".into(),
+                    args: vec!["-y".into(), "@modelcontextprotocol/server-everything".into()],
+                    env: Default::default(),
+                },
+                enabled: true,
+                auto_approve: vec![],
+                timeout_secs: Some(60),
+                catalog_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(st.state, McpServerState::Running, "{:?}", st.error);
+        assert!(!st.tools.is_empty());
+        let tools = m.tools_for(&["everything".to_string()]);
+        let echo = tools.iter().find(|t| t.spec().name.ends_with("__echo")).expect("echo tool");
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            call_id: "c".into(),
+            cwd: std::env::temp_dir(),
+            cancel: CancellationToken::new(),
+            events: EventSink::noop(),
+            permission: Arc::new(AllowAll),
+            read_only: false,
+        };
+        let out = echo.call(serde_json::json!({"message": "hi"}), &ctx).await;
+        assert!(!out.is_error, "{}", out.content);
+        assert!(out.content.contains("hi"));
+        m.shutdown().await;
     }
 }

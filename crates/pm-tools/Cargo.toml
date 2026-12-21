@@ -6,3 +6,27 @@ license.workspace = true
 
 [dependencies]
 pm-types.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ignore.workspace = true
+regex.workspace = true
+similar.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+reqwest = { workspace = true, features = ["form", "query"] }
+base64 = "0.23.1"
+html2text = "0.17.4"
+open = "5.4.5"
+scraper = "0.29.0"
+xcap = { version = "0.10.2", optional = true }
+lopdf = "0.48.0"
+
+[features]
+default = ["screenshot"]
+screenshot = ["dep:xcap"]
+
+[dev-dependencies]
+tempfile = "3.27.0"

@@ -1,14 +1,692 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! SQLite implementation of `pm_types::Store`.
+
+mod seed;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use pm_types::*;
+use rusqlite::{params, Connection, OptionalExtension};
+
+type Conn = Arc<Mutex<Connection>>;
+
+pub struct SqliteStore {
+    conn: Conn,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn db<E: std::fmt::Display>(e: E) -> PmError {
+    PmError::Other(format!("database: {e}"))
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+const MIGRATIONS: &[&str] = &[
+    // v1
+    r#"
+    CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        path TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_opened_at INTEGER,
+        json TEXT NOT NULL
+    );
+    CREATE TABLE sessions (
+        id TEXT PRIMARY KEY,
+        project_id TEXT,
+        parent_id TEXT,
+        updated_at INTEGER NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        json TEXT NOT NULL
+    );
+    CREATE INDEX idx_sessions_project ON sessions(project_id);
+    CREATE INDEX idx_sessions_parent ON sessions(parent_id);
+    CREATE INDEX idx_sessions_updated ON sessions(updated_at);
+    CREATE TABLE messages (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        seq INTEGER NOT NULL,
+        id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        PRIMARY KEY (session_id, id)
+    );
+    CREATE UNIQUE INDEX idx_messages_seq ON messages(session_id, seq);
+    CREATE VIRTUAL TABLE messages_fts USING fts5(
+        text,
+        session_id UNINDEXED,
+        message_id UNINDEXED,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    CREATE TABLE agents (
+        id TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+    );
+    CREATE TABLE checkpoints (
+        id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        created_at INTEGER NOT NULL,
+        json TEXT NOT NULL
+    );
+    CREATE INDEX idx_checkpoints_session ON checkpoints(session_id, created_at);
+    CREATE TABLE usage (
+        id TEXT PRIMARY KEY,
+        session_id TEXT,
+        provider TEXT NOT NULL,
+        model TEXT NOT NULL,
+        source TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL,
+        output_tokens INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        ok INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        json TEXT NOT NULL
+    );
+    CREATE INDEX idx_usage_created ON usage(created_at);
+    CREATE INDEX idx_usage_provider ON usage(provider);
+    CREATE INDEX idx_usage_model ON usage(model);
+    CREATE INDEX idx_usage_source ON usage(source);
+    CREATE TABLE kv (
+        key TEXT PRIMARY KEY,
+        json TEXT NOT NULL
+    );
+    "#,
+];
+
+fn migrate(conn: &mut Connection) -> PmResult<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+    )
+    .map_err(db)?;
+    let current: i64 = conn
+        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
+        .map_err(db)?;
+    for (i, sql) in MIGRATIONS.iter().enumerate() {
+        let v = i as i64 + 1;
+        if v <= current {
+            continue;
+        }
+        let tx = conn.transaction().map_err(db)?;
+        tx.execute_batch(sql).map_err(db)?;
+        tx.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)", params![v, now_ms()])
+            .map_err(db)?;
+        tx.commit().map_err(db)?;
+    }
+    Ok(())
+}
+
+impl SqliteStore {
+    pub fn open(path: &Path) -> PmResult<Arc<Self>> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let conn = Connection::open(path).map_err(db)?;
+        Self::init(conn, true)
+    }
+
+    pub fn open_in_memory() -> PmResult<Arc<Self>> {
+        let conn = Connection::open_in_memory().map_err(db)?;
+        Self::init(conn, false)
+    }
+
+    fn init(mut conn: Connection, wal: bool) -> PmResult<Arc<Self>> {
+        conn.busy_timeout(std::time::Duration::from_millis(5000)).map_err(db)?;
+        if wal {
+            conn.pragma_update(None, "journal_mode", "WAL").map_err(db)?;
+            conn.pragma_update(None, "synchronous", "NORMAL").map_err(db)?;
+        }
+        conn.pragma_update(None, "foreign_keys", "ON").map_err(db)?;
+        migrate(&mut conn)?;
+        seed::seed_agents(&conn)?;
+        Ok(Arc::new(Self { conn: Arc::new(Mutex::new(conn)) }))
+    }
+
+    /// Look a checkpoint up by id alone (the UI addresses checkpoints without a session id).
+    pub async fn find_checkpoint(&self, id: &str) -> PmResult<Option<Checkpoint>> {
+        let id = id.to_string();
+        self.run(move |c| {
+            let j: Option<String> =
+                c.query_row("SELECT json FROM checkpoints WHERE id=?1", params![id], |r| r.get(0)).optional().map_err(db)?;
+            j.map(|j| from_json(&j)).transpose()
+        })
+        .await
+    }
+
+    async fn run<T, F>(&self, f: F) -> PmResult<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> PmResult<T> + Send + 'static,
+    {
+        let conn = self.conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = conn.lock().map_err(|_| PmError::other("database lock poisoned"))?;
+            f(&mut guard)
+        })
+        .await
+        .map_err(|e| PmError::other(format!("database task failed: {e}")))?
     }
 }
+
+fn to_json<T: serde::Serialize>(v: &T) -> PmResult<String> {
+    Ok(serde_json::to_string(v)?)
+}
+
+fn from_json<T: serde::de::DeserializeOwned>(s: &str) -> PmResult<T> {
+    Ok(serde_json::from_str(s)?)
+}
+
+fn message_text(m: &Message) -> String {
+    let mut out = String::new();
+    for p in &m.parts {
+        let t = match p {
+            ContentPart::Text { text } => text.as_str(),
+            ContentPart::File { text, .. } => text.as_str(),
+            ContentPart::ToolResult { content, .. } => content.as_str(),
+            _ => continue,
+        };
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(t);
+    }
+    out
+}
+
+/// Turn free user text into a safe FTS5 query: every token quoted, last one prefix-matched.
+fn fts_query(q: &str) -> Option<String> {
+    let tokens: Vec<String> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
+    if tokens.is_empty() {
+        return None;
+    }
+    let n = tokens.len();
+    Some(
+        tokens
+            .iter()
+            .enumerate()
+            .map(|(i, t)| if i + 1 == n { format!("\"{t}\"*") } else { format!("\"{t}\"") })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn sessions_from_rows(rows: Vec<String>) -> PmResult<Vec<SessionMeta>> {
+    rows.iter().map(|j| from_json(j)).collect()
+}
+
+fn collect_strings(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> PmResult<Vec<String>> {
+    let mut stmt = conn.prepare(sql).map_err(db)?;
+    let rows = stmt.query_map(p, |r| r.get::<_, String>(0)).map_err(db)?;
+    rows.collect::<Result<Vec<_>, _>>().map_err(db)
+}
+
+#[async_trait::async_trait]
+impl Store for SqliteStore {
+    // ---- projects
+    async fn list_projects(&self) -> PmResult<Vec<Project>> {
+        self.run(|c| {
+            let rows = collect_strings(
+                c,
+                "SELECT json FROM projects ORDER BY COALESCE(last_opened_at, created_at) DESC, name",
+                [],
+            )?;
+            rows.iter().map(|j| from_json(j)).collect()
+        })
+        .await
+    }
+
+    async fn upsert_project(&self, p: &Project) -> PmResult<()> {
+        let p = p.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO projects(id, path, name, created_at, last_opened_at, json) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET path=excluded.path, name=excluded.name,
+                   created_at=excluded.created_at, last_opened_at=excluded.last_opened_at, json=excluded.json",
+                params![p.id, p.path.to_string_lossy(), p.name, p.created_at, p.last_opened_at, to_json(&p)?],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_project(&self, id: &str) -> PmResult<()> {
+        let id = id.to_string();
+        self.run(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            // Keep chats, detach them from the removed project.
+            tx.execute(
+                "UPDATE sessions SET project_id = NULL, json = json_remove(json, '$.projectId') WHERE project_id = ?1",
+                params![id],
+            )
+            .map_err(db)?;
+            tx.execute("DELETE FROM projects WHERE id = ?1", params![id]).map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- sessions
+    async fn list_sessions(&self, project_id: Option<&str>, include_archived: bool) -> PmResult<Vec<SessionMeta>> {
+        let project_id = project_id.map(str::to_string);
+        self.run(move |c| {
+            let mut sql = String::from("SELECT json FROM sessions WHERE 1=1");
+            let mut args: Vec<String> = Vec::new();
+            if let Some(p) = project_id {
+                sql.push_str(" AND project_id = ?");
+                args.push(p);
+            }
+            if !include_archived {
+                sql.push_str(" AND archived = 0");
+            }
+            sql.push_str(" ORDER BY updated_at DESC");
+            let rows = collect_strings(c, &sql, rusqlite::params_from_iter(args.iter()))?;
+            sessions_from_rows(rows)
+        })
+        .await
+    }
+
+    async fn get_session(&self, id: &str) -> PmResult<Option<SessionMeta>> {
+        let id = id.to_string();
+        self.run(move |c| {
+            let j: Option<String> = c
+                .query_row("SELECT json FROM sessions WHERE id = ?1", params![id], |r| r.get(0))
+                .optional()
+                .map_err(db)?;
+            j.map(|j| from_json(&j)).transpose()
+        })
+        .await
+    }
+
+    async fn upsert_session(&self, s: &SessionMeta) -> PmResult<()> {
+        let s = s.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO sessions(id, project_id, parent_id, updated_at, archived, json) VALUES (?1,?2,?3,?4,?5,?6)
+                 ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id, parent_id=excluded.parent_id,
+                   updated_at=excluded.updated_at, archived=excluded.archived, json=excluded.json",
+                params![s.id, s.project_id, s.parent_id, s.updated_at, s.archived as i64, to_json(&s)?],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_session(&self, id: &str) -> PmResult<()> {
+        let id = id.to_string();
+        self.run(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let ids = collect_strings(
+                &tx,
+                "WITH RECURSIVE tree(id) AS (
+                    SELECT id FROM sessions WHERE id = ?1
+                    UNION
+                    SELECT s.id FROM sessions s JOIN tree t ON s.parent_id = t.id
+                 ) SELECT id FROM tree",
+                params![id],
+            )?;
+            for sid in &ids {
+                tx.execute("DELETE FROM messages_fts WHERE session_id = ?1", params![sid]).map_err(db)?;
+                tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid]).map_err(db)?;
+                tx.execute("DELETE FROM checkpoints WHERE session_id = ?1", params![sid]).map_err(db)?;
+                tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid]).map_err(db)?;
+            }
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn child_sessions(&self, parent_id: &str) -> PmResult<Vec<SessionMeta>> {
+        let parent_id = parent_id.to_string();
+        self.run(move |c| {
+            let rows = collect_strings(
+                c,
+                "SELECT json FROM sessions WHERE parent_id = ?1 ORDER BY json_extract(json, '$.createdAt')",
+                params![parent_id],
+            )?;
+            sessions_from_rows(rows)
+        })
+        .await
+    }
+
+    // ---- messages
+    async fn list_messages(&self, session_id: &str) -> PmResult<Vec<Message>> {
+        let sid = session_id.to_string();
+        self.run(move |c| {
+            let rows = collect_strings(c, "SELECT json FROM messages WHERE session_id = ?1 ORDER BY seq", params![sid])?;
+            rows.iter().map(|j| from_json(j)).collect()
+        })
+        .await
+    }
+
+    async fn append_message(&self, session_id: &str, m: &Message) -> PmResult<()> {
+        let sid = session_id.to_string();
+        let m = m.clone();
+        self.run(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let exists: bool = tx
+                .query_row("SELECT 1 FROM messages WHERE session_id=?1 AND id=?2", params![sid, m.id], |_| Ok(()))
+                .optional()
+                .map_err(db)?
+                .is_some();
+            let json = to_json(&m)?;
+            let text = message_text(&m);
+            if exists {
+                tx.execute("UPDATE messages SET json=?3, created_at=?4 WHERE session_id=?1 AND id=?2", params![sid, m.id, json, m.created_at]).map_err(db)?;
+                tx.execute("DELETE FROM messages_fts WHERE session_id=?1 AND message_id=?2", params![sid, m.id]).map_err(db)?;
+            } else {
+                let seq: i64 = tx
+                    .query_row("SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE session_id=?1", params![sid], |r| r.get(0))
+                    .map_err(db)?;
+                tx.execute(
+                    "INSERT INTO messages(session_id, seq, id, created_at, json) VALUES (?1,?2,?3,?4,?5)",
+                    params![sid, seq, m.id, m.created_at, json],
+                )
+                .map_err(db)?;
+            }
+            if !text.is_empty() {
+                tx.execute("INSERT INTO messages_fts(text, session_id, message_id) VALUES (?1,?2,?3)", params![text, sid, m.id]).map_err(db)?;
+            }
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn update_message(&self, session_id: &str, m: &Message) -> PmResult<()> {
+        let sid = session_id.to_string();
+        let m = m.clone();
+        self.run(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let n = tx
+                .execute(
+                    "UPDATE messages SET json=?3, created_at=?4 WHERE session_id=?1 AND id=?2",
+                    params![sid, m.id, to_json(&m)?, m.created_at],
+                )
+                .map_err(db)?;
+            if n == 0 {
+                return Err(PmError::NotFound(format!("message {}", m.id)));
+            }
+            tx.execute("DELETE FROM messages_fts WHERE session_id=?1 AND message_id=?2", params![sid, m.id]).map_err(db)?;
+            let text = message_text(&m);
+            if !text.is_empty() {
+                tx.execute("INSERT INTO messages_fts(text, session_id, message_id) VALUES (?1,?2,?3)", params![text, sid, m.id]).map_err(db)?;
+            }
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn truncate_after(&self, session_id: &str, message_id: &str) -> PmResult<()> {
+        let sid = session_id.to_string();
+        let mid = message_id.to_string();
+        self.run(move |c| {
+            let tx = c.transaction().map_err(db)?;
+            let seq: Option<i64> = tx
+                .query_row("SELECT seq FROM messages WHERE session_id=?1 AND id=?2", params![sid, mid], |r| r.get(0))
+                .optional()
+                .map_err(db)?;
+            let Some(seq) = seq else {
+                return Err(PmError::NotFound(format!("message {mid}")));
+            };
+            tx.execute(
+                "DELETE FROM messages_fts WHERE session_id=?1 AND message_id IN
+                   (SELECT id FROM messages WHERE session_id=?1 AND seq > ?2)",
+                params![sid, seq],
+            )
+            .map_err(db)?;
+            tx.execute("DELETE FROM messages WHERE session_id=?1 AND seq > ?2", params![sid, seq]).map_err(db)?;
+            tx.commit().map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn search_messages(&self, query: &str, limit: usize) -> PmResult<Vec<(SessionMeta, Message)>> {
+        let Some(q) = fts_query(query) else { return Ok(vec![]) };
+        self.run(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT s.json, m.json FROM messages_fts f
+                     JOIN messages m ON m.session_id = f.session_id AND m.id = f.message_id
+                     JOIN sessions s ON s.id = f.session_id
+                     WHERE messages_fts MATCH ?1
+                     ORDER BY bm25(messages_fts) LIMIT ?2",
+                )
+                .map_err(db)?;
+            let rows = stmt
+                .query_map(params![q, limit as i64], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(db)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (s, m) = r.map_err(db)?;
+                out.push((from_json(&s)?, from_json(&m)?));
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    // ---- agents
+    async fn list_agents(&self) -> PmResult<Vec<AgentProfile>> {
+        self.run(|c| {
+            let rows = collect_strings(c, "SELECT json FROM agents ORDER BY json_extract(json,'$.builtin') DESC, json_extract(json,'$.name')", [])?;
+            rows.iter().map(|j| from_json(j)).collect()
+        })
+        .await
+    }
+
+    async fn upsert_agent(&self, a: &AgentProfile) -> PmResult<()> {
+        let a = a.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO agents(id, json) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET json=excluded.json",
+                params![a.id, to_json(&a)?],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_agent(&self, id: &str) -> PmResult<()> {
+        let id = id.to_string();
+        self.run(move |c| {
+            c.execute("DELETE FROM agents WHERE id = ?1", params![id]).map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- checkpoints
+    async fn list_checkpoints(&self, session_id: &str) -> PmResult<Vec<Checkpoint>> {
+        let sid = session_id.to_string();
+        self.run(move |c| {
+            let rows = collect_strings(c, "SELECT json FROM checkpoints WHERE session_id=?1 ORDER BY created_at, rowid", params![sid])?;
+            rows.iter().map(|j| from_json(j)).collect()
+        })
+        .await
+    }
+
+    async fn add_checkpoint(&self, cp: &Checkpoint) -> PmResult<()> {
+        let cp = cp.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO checkpoints(id, session_id, created_at, json) VALUES (?1,?2,?3,?4)
+                 ON CONFLICT(id) DO UPDATE SET json=excluded.json",
+                params![cp.id, cp.session_id, cp.created_at, to_json(&cp)?],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    // ---- usage
+    async fn record_usage(&self, u: &UsageRecord) -> PmResult<()> {
+        let u = u.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT OR REPLACE INTO usage(id, session_id, provider, model, source, input_tokens, output_tokens, cost_usd, ok, created_at, json)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)",
+                params![
+                    u.id,
+                    u.session_id,
+                    u.model.provider,
+                    u.model.model,
+                    u.source,
+                    u.input_tokens as i64,
+                    u.output_tokens as i64,
+                    u.cost_usd,
+                    u.ok as i64,
+                    u.created_at,
+                    to_json(&u)?
+                ],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn usage_summary(&self, q: &UsageQuery) -> PmResult<UsageSummary> {
+        let q = q.clone();
+        self.run(move |c| {
+            let mut wh = String::from("WHERE 1=1");
+            let mut args: Vec<rusqlite::types::Value> = Vec::new();
+            if let Some(v) = q.since {
+                wh.push_str(" AND created_at >= ?");
+                args.push(v.into());
+            }
+            if let Some(v) = q.until {
+                wh.push_str(" AND created_at <= ?");
+                args.push(v.into());
+            }
+            if let Some(v) = &q.provider {
+                wh.push_str(" AND provider = ?");
+                args.push(v.clone().into());
+            }
+            if let Some(v) = &q.source {
+                wh.push_str(" AND source = ?");
+                args.push(v.clone().into());
+            }
+            let agg = "COUNT(*), COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(cost_usd),0.0)";
+            let bucket = |r: &rusqlite::Row<'_>, key: String| -> rusqlite::Result<UsageBucket> {
+                Ok(UsageBucket {
+                    key,
+                    requests: r.get::<_, i64>(1)? as u64,
+                    errors: r.get::<_, i64>(2)? as u64,
+                    input_tokens: r.get::<_, i64>(3)? as u64,
+                    output_tokens: r.get::<_, i64>(4)? as u64,
+                    cost_usd: r.get::<_, f64>(5)?,
+                })
+            };
+            let grouped = |c: &Connection, key_expr: &str, order: &str| -> PmResult<Vec<UsageBucket>> {
+                let sql = format!("SELECT {key_expr} AS k, {agg} FROM usage {wh} GROUP BY k ORDER BY {order}");
+                let mut stmt = c.prepare(&sql).map_err(db)?;
+                let rows = stmt
+                    .query_map(rusqlite::params_from_iter(args.iter()), |r| {
+                        let k: String = r.get::<_, rusqlite::types::Value>(0).map(|v| match v {
+                            rusqlite::types::Value::Integer(i) => i.to_string(),
+                            rusqlite::types::Value::Text(s) => s,
+                            other => format!("{other:?}"),
+                        })?;
+                        // shift columns by one: bucket() expects count at index 1
+                        bucket(r, k)
+                    })
+                    .map_err(db)?;
+                rows.collect::<Result<Vec<_>, _>>().map_err(db)
+            };
+            let total_sql = format!("SELECT 'total', {agg} FROM usage {wh}");
+            let total = c
+                .query_row(&total_sql, rusqlite::params_from_iter(args.iter()), |r| bucket(r, "total".into()))
+                .map_err(db)?;
+            let by_day = grouped(
+                c,
+                "CAST(strftime('%s', created_at/1000, 'unixepoch', 'localtime', 'start of day', 'utc') AS INTEGER) * 1000",
+                "k",
+            )?;
+            let mut by_model = grouped(c, "provider || '/' || model", "2 DESC")?;
+            let mut by_provider = grouped(c, "provider", "2 DESC")?;
+            by_model.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.key.cmp(&b.key)));
+            by_provider.sort_by(|a, b| b.requests.cmp(&a.requests).then(a.key.cmp(&b.key)));
+            let mut by_day = by_day;
+            by_day.sort_by_key(|b| b.key.parse::<i64>().unwrap_or(0));
+            Ok(UsageSummary { total, by_day, by_model, by_provider, estimated_savings_usd: 0.0 })
+        })
+        .await
+    }
+
+    async fn recent_usage(&self, limit: usize) -> PmResult<Vec<UsageRecord>> {
+        self.run(move |c| {
+            let rows = collect_strings(c, "SELECT json FROM usage ORDER BY created_at DESC, rowid DESC LIMIT ?1", params![limit as i64])?;
+            rows.iter().map(|j| from_json(j)).collect()
+        })
+        .await
+    }
+
+    // ---- kv
+    async fn kv_get(&self, key: &str) -> PmResult<Option<serde_json::Value>> {
+        let key = key.to_string();
+        self.run(move |c| {
+            let j: Option<String> =
+                c.query_row("SELECT json FROM kv WHERE key=?1", params![key], |r| r.get(0)).optional().map_err(db)?;
+            j.map(|j| from_json(&j)).transpose()
+        })
+        .await
+    }
+
+    async fn kv_set(&self, key: &str, value: &serde_json::Value) -> PmResult<()> {
+        let key = key.to_string();
+        let json = to_json(value)?;
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO kv(key, json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",
+                params![key, json],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn kv_delete(&self, key: &str) -> PmResult<()> {
+        let key = key.to_string();
+        self.run(move |c| {
+            c.execute("DELETE FROM kv WHERE key=?1", params![key]).map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn kv_list(&self, prefix: &str) -> PmResult<Vec<(String, serde_json::Value)>> {
+        let prefix = prefix.to_string();
+        self.run(move |c| {
+            // Escape LIKE wildcards in the prefix.
+            let esc = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            let mut stmt = c
+                .prepare("SELECT key, json FROM kv WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")
+                .map_err(db)?;
+            let rows = stmt
+                .query_map(params![format!("{esc}%")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(db)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let (k, j) = r.map_err(db)?;
+                out.push((k, from_json(&j)?));
+            }
+            Ok(out)
+        })
+        .await
+    }
+}
+
+
+#[cfg(test)]
+mod tests;

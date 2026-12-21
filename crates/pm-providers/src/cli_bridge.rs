@@ -1,0 +1,851 @@
+//! Bridge to official CLIs the user is already logged into (`claude`, `codex`,
+//! `gemini`), so their subscription is used legitimately.
+//!
+//! Conventions (there is no cwd / options field in `ChatRequest`), read from
+//! the system prompt, one per line, and removed from the text sent to the CLI:
+//! - `cwd: <path>`       working directory for the CLI (must exist; default: current process dir)
+//! - `web_search: on`    enable live web search (codex app-server only)
+//!
+//! The CLIs execute their own tools, so `Capabilities.tools` is false for these
+//! providers and `req.tools` is ignored; tool activity is rendered as text
+//! lines such as `⚙ Read(src/main.rs)`.
+//!
+//! Codex uses the structured `codex app-server` JSON-RPC mode as the primary path
+//! (see `codex_app`), falling back to `codex exec --json`.
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use pm_types::*;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+
+use crate::codex_app::{classify_message, CodexRuntime, TurnOptions, TurnStartError};
+use crate::models::*;
+use crate::stream::{Decoder, Frame, Framing, Pipeline};
+
+// ------------------------------------------------------------------ helpers
+
+#[derive(Debug, Default, Clone)]
+pub struct PromptOptions {
+    pub system: Option<String>,
+    pub cwd: Option<PathBuf>,
+    pub web_search: bool,
+}
+
+/// Extract `cwd:` / `web_search:` convention lines from the system prompt.
+pub fn parse_system(system: Option<&str>) -> PromptOptions {
+    let mut o = PromptOptions::default();
+    let Some(s) = system else { return o };
+    let mut kept = Vec::new();
+    for line in s.lines() {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("cwd:") {
+            let _ = rest;
+            let p = t[4..].trim().trim_matches('"').trim_matches('\'');
+            if !p.is_empty() && Path::new(p).is_dir() {
+                o.cwd = Some(PathBuf::from(p));
+                continue;
+            }
+        } else if let Some(rest) = lower.strip_prefix("web_search:") {
+            let v = rest.trim();
+            o.web_search = matches!(v, "on" | "true" | "live" | "yes" | "1");
+            continue;
+        }
+        kept.push(line);
+    }
+    let text = kept.join("\n");
+    if !text.trim().is_empty() {
+        o.system = Some(text);
+    }
+    o
+}
+
+fn shorten(s: &str, n: usize) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() > n {
+        let mut o: String = one.chars().take(n).collect();
+        o.push('…');
+        o
+    } else {
+        one
+    }
+}
+
+fn render_part(p: &ContentPart) -> Option<String> {
+    match p {
+        ContentPart::Text { text } if !text.is_empty() => Some(text.clone()),
+        ContentPart::File { path, text } => Some(format!("<file path=\"{path}\">\n{text}\n</file>")),
+        ContentPart::Image { .. } => Some("[image omitted]".into()),
+        ContentPart::ToolCall { name, arguments, .. } => Some(format!("[called tool {name} with {}]", shorten(&arguments.to_string(), 300))),
+        ContentPart::ToolResult { name, content, is_error, .. } => {
+            Some(format!("[tool result{}{}: {}]", if name.is_empty() { "" } else { " " }, name, shorten(content, 2000)) + if *is_error { " (error)" } else { "" })
+        }
+        _ => None,
+    }
+}
+
+/// Render the conversation as a single prompt.
+pub fn render_transcript(system: Option<&str>, messages: &[Message]) -> String {
+    let turns: Vec<(&Message, String)> = messages
+        .iter()
+        .filter(|m| m.role != Role::System)
+        .filter_map(|m| {
+            let t = m.parts.iter().filter_map(render_part).collect::<Vec<_>>().join("\n");
+            if t.trim().is_empty() {
+                None
+            } else {
+                Some((m, t))
+            }
+        })
+        .collect();
+    let mut out = String::new();
+    if let Some(s) = system.filter(|s| !s.trim().is_empty()) {
+        out.push_str("<system>\n");
+        out.push_str(s.trim());
+        out.push_str("\n</system>\n\n");
+    }
+    if turns.len() == 1 && turns[0].0.role == Role::User {
+        out.push_str(&turns[0].1);
+        return out;
+    }
+    out.push_str("Below is the conversation so far. Reply as the assistant to the last user message.\n\n");
+    for (m, t) in turns {
+        let who = match m.role {
+            Role::Assistant => "assistant",
+            Role::Tool => "tool",
+            _ => "user",
+        };
+        out.push_str(&format!("[{who}]\n{t}\n\n"));
+    }
+    out
+}
+
+fn tool_line(name: &str, input: &Value) -> String {
+    let mut summary = String::new();
+    if let Some(o) = input.as_object() {
+        for k in ["file_path", "path", "command", "pattern", "url", "query", "description", "prompt"] {
+            if let Some(s) = o.get(k).and_then(|s| s.as_str()) {
+                summary = s.to_string();
+                break;
+            }
+        }
+        if summary.is_empty() {
+            if let Some(s) = o.values().find_map(|v| v.as_str()) {
+                summary = s.to_string();
+            }
+        }
+    }
+    format!("\n⚙ {}({})\n", name, shorten(&summary, 80))
+}
+
+fn classify_stderr(stderr: &str, code: Option<i32>) -> ProviderError {
+    let t = stderr.trim();
+    if t.is_empty() {
+        return ProviderError::other(format!("CLI exited with status {}", code.map(|c| c.to_string()).unwrap_or_else(|| "unknown".into())));
+    }
+    let tail: String = t.chars().rev().take(600).collect::<Vec<_>>().into_iter().rev().collect();
+    classify_message(&tail)
+}
+
+fn resolve(command: &str) -> Result<PathBuf, ProviderError> {
+    which::which(command).map_err(|_| ProviderError::Unsupported { message: format!("'{command}' CLI not found in PATH (install it and log in)") })
+}
+
+fn make_command(program: &Path, args: &[String], cwd: Option<&Path>) -> Command {
+    let mut c = Command::new(program);
+    c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    if let Some(d) = cwd {
+        c.current_dir(d);
+    }
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// Spawn a CLI, feed `stdin_text`, stream stdout lines through `decoder`.
+fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>, stdin_text: String, decoder: D, cancel: CancellationToken) -> ChatStream {
+    let s = async_stream::stream! {
+        let mut child = match make_command(&program, &args, cwd.as_deref()).spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                yield Err(ProviderError::other(format!("cannot start {}: {e}", program.display())));
+                return;
+            }
+        };
+        let stdin = child.stdin.take();
+        let mut stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        tokio::spawn(async move {
+            if let Some(mut si) = stdin {
+                let _ = si.write_all(stdin_text.as_bytes()).await;
+                let _ = si.shutdown().await;
+            }
+        });
+        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        {
+            let buf = stderr_buf.clone();
+            tokio::spawn(async move {
+                if let Some(mut e) = stderr {
+                    let mut tmp = [0u8; 2048];
+                    while let Ok(n) = e.read(&mut tmp).await {
+                        if n == 0 { break; }
+                        if let Ok(mut b) = buf.lock() {
+                            if b.len() < 16_384 { b.push_str(&String::from_utf8_lossy(&tmp[..n])); }
+                        }
+                    }
+                }
+            });
+        }
+        let Some(mut out) = stdout.take() else {
+            yield Err(ProviderError::other("no stdout from CLI"));
+            return;
+        };
+        let mut pipe = Pipeline::new(Framing::Ndjson, decoder);
+        let mut any_text = false;
+        let mut tmp = vec![0u8; 8192];
+        loop {
+            let n = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let _ = child.start_kill();
+                    yield Ok(StreamEvent::Done { stop_reason: StopReason::Cancelled });
+                    return;
+                }
+                r = out.read(&mut tmp) => match r { Ok(n) => n, Err(_) => 0 },
+            };
+            if n == 0 { break; }
+            match pipe.push(&tmp[..n]) {
+                Ok(evs) => {
+                    for ev in evs {
+                        if matches!(ev, StreamEvent::TextDelta { .. }) { any_text = true; }
+                        yield Ok(ev);
+                    }
+                    if pipe.is_done() {
+                        let _ = child.start_kill();
+                        return;
+                    }
+                }
+                Err(e) => { let _ = child.start_kill(); yield Err(e); return; }
+            }
+        }
+        let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(|r| r.ok());
+        let ok = status.map(|s| s.success()).unwrap_or(true);
+        if !ok && !any_text {
+            let err = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
+            // give the stderr task a moment to flush
+            let err = if err.is_empty() {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                stderr_buf.lock().map(|b| b.clone()).unwrap_or_default()
+            } else { err };
+            yield Err(classify_stderr(&err, status.and_then(|s| s.code())));
+            return;
+        }
+        match pipe.finish() {
+            Ok(evs) => { for ev in evs { yield Ok(ev); } }
+            Err(e) => yield Err(e),
+        }
+    };
+    Box::pin(s)
+}
+
+fn non_json_line(data: &str) -> Vec<StreamEvent> {
+    if data.trim().is_empty() {
+        vec![]
+    } else {
+        vec![StreamEvent::TextDelta { text: format!("{data}\n") }]
+    }
+}
+
+// ------------------------------------------------------------------ claude
+
+#[derive(Default)]
+pub struct ClaudeDecoder {
+    partial_text: bool,
+    emitted: bool,
+    done: bool,
+}
+
+impl Decoder for ClaudeDecoder {
+    fn frame(&mut self, f: Frame) -> Result<Vec<StreamEvent>, ProviderError> {
+        let data = f.data.trim();
+        let Ok(v) = serde_json::from_str::<Value>(data) else { return Ok(non_json_line(&f.data)) };
+        let mut out = Vec::new();
+        match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "stream_event" => {
+                let ev = v.get("event").cloned().unwrap_or(Value::Null);
+                if ev.get("type").and_then(|t| t.as_str()) == Some("content_block_delta") {
+                    match ev.pointer("/delta/type").and_then(|t| t.as_str()) {
+                        Some("text_delta") => {
+                            if let Some(t) = ev.pointer("/delta/text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                                self.partial_text = true;
+                                self.emitted = true;
+                                out.push(StreamEvent::TextDelta { text: t.to_string() });
+                            }
+                        }
+                        Some("thinking_delta") => {
+                            if let Some(t) = ev.pointer("/delta/thinking").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                                out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "assistant" => {
+                if let Some(blocks) = v.pointer("/message/content").and_then(|c| c.as_array()) {
+                    for b in blocks {
+                        match b.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                            "text" if !self.partial_text => {
+                                if let Some(t) = b.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                                    self.emitted = true;
+                                    out.push(StreamEvent::TextDelta { text: t.to_string() });
+                                }
+                            }
+                            "thinking" if !self.partial_text => {
+                                if let Some(t) = b.get("thinking").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                                    out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
+                                }
+                            }
+                            "tool_use" => {
+                                let name = b.get("name").and_then(|n| n.as_str()).unwrap_or("tool");
+                                out.push(StreamEvent::TextDelta { text: tool_line(name, b.get("input").unwrap_or(&Value::Null)) });
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                self.partial_text = false;
+            }
+            "result" => {
+                let is_error = v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false)
+                    || v.get("subtype").and_then(|s| s.as_str()).map(|s| s.starts_with("error") && s != "error_max_turns").unwrap_or(false);
+                let result_text = v.get("result").and_then(|r| r.as_str()).unwrap_or("");
+                if is_error {
+                    let msg = if result_text.is_empty() { "claude CLI reported an error".to_string() } else { result_text.to_string() };
+                    return Err(classify_message(&msg));
+                }
+                if !self.emitted && !result_text.is_empty() {
+                    out.push(StreamEvent::TextDelta { text: result_text.to_string() });
+                }
+                if let Some(u) = v.get("usage") {
+                    let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let cached = g("cache_read_input_tokens");
+                    out.push(StreamEvent::Usage {
+                        usage: Usage {
+                            input_tokens: g("input_tokens") + cached + g("cache_creation_input_tokens"),
+                            output_tokens: g("output_tokens"),
+                            cached_input_tokens: cached,
+                            reasoning_tokens: 0,
+                        },
+                    });
+                }
+                self.done = true;
+                out.push(StreamEvent::Done { stop_reason: StopReason::EndTurn });
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        if self.done {
+            vec![]
+        } else {
+            vec![StreamEvent::Done { stop_reason: StopReason::EndTurn }]
+        }
+    }
+}
+
+// ------------------------------------------------------------------ codex exec (fallback)
+
+#[derive(Default)]
+pub struct CodexExecDecoder {
+    shown: std::collections::HashSet<String>,
+    done: bool,
+}
+
+impl Decoder for CodexExecDecoder {
+    fn frame(&mut self, f: Frame) -> Result<Vec<StreamEvent>, ProviderError> {
+        let Ok(v) = serde_json::from_str::<Value>(f.data.trim()) else { return Ok(non_json_line(&f.data)) };
+        let mut out = Vec::new();
+
+        // legacy format: {"id":"0","msg":{"type":"agent_message","message":"..."}}
+        if let Some(msg) = v.get("msg").filter(|m| m.is_object()) {
+            match msg.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                "agent_message" => {
+                    if let Some(t) = msg.get("message").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                        out.push(StreamEvent::TextDelta { text: t.to_string() });
+                    }
+                }
+                "agent_reasoning" => {
+                    if let Some(t) = msg.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                        out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
+                    }
+                }
+                "task_complete" => {
+                    self.done = true;
+                    out.push(StreamEvent::Done { stop_reason: StopReason::EndTurn });
+                }
+                "error" => return Err(classify_message(msg.get("message").and_then(|m| m.as_str()).unwrap_or("codex error"))),
+                _ => {}
+            }
+            return Ok(out);
+        }
+
+        match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "item.started" | "item.completed" => {
+                let completed = v.get("type").and_then(|t| t.as_str()) == Some("item.completed");
+                let Some(item) = v.get("item") else { return Ok(out) };
+                let id = item.get("id").and_then(|i| i.as_str()).unwrap_or("").to_string();
+                match item.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                    "agent_message" if completed => {
+                        if let Some(t) = item.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                            out.push(StreamEvent::TextDelta { text: t.to_string() });
+                        }
+                    }
+                    "reasoning" if completed => {
+                        if let Some(t) = item.get("text").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                            out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
+                        }
+                    }
+                    kind @ ("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {
+                        if self.shown.insert(id) {
+                            let line = match kind {
+                                "command_execution" => format!("\n⚙ shell({})\n", shorten(item.get("command").and_then(|c| c.as_str()).unwrap_or(""), 120)),
+                                "file_change" => "\n⚙ edit_files\n".to_string(),
+                                "web_search" => format!("\n⚙ web_search({})\n", shorten(item.get("query").and_then(|c| c.as_str()).unwrap_or(""), 120)),
+                                _ => format!("\n⚙ {}\n", item.get("tool").and_then(|c| c.as_str()).unwrap_or("tool")),
+                            };
+                            out.push(StreamEvent::TextDelta { text: line });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "turn.completed" => {
+                if let Some(u) = v.get("usage") {
+                    let g = |k: &str| u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                    out.push(StreamEvent::Usage {
+                        usage: Usage { input_tokens: g("input_tokens"), output_tokens: g("output_tokens"), cached_input_tokens: g("cached_input_tokens"), reasoning_tokens: g("reasoning_output_tokens") },
+                    });
+                }
+                self.done = true;
+                out.push(StreamEvent::Done { stop_reason: StopReason::EndTurn });
+            }
+            "turn.failed" => {
+                let m = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("codex turn failed");
+                return Err(classify_message(m));
+            }
+            "error" => {
+                let m = v.get("message").and_then(|m| m.as_str()).unwrap_or("codex error");
+                if !m.to_ascii_lowercase().starts_with("reconnecting") {
+                    return Err(classify_message(m));
+                }
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        if self.done {
+            vec![]
+        } else {
+            vec![StreamEvent::Done { stop_reason: StopReason::EndTurn }]
+        }
+    }
+}
+
+// ------------------------------------------------------------------ gemini
+
+#[derive(Default)]
+pub struct GeminiCliDecoder {
+    done: bool,
+}
+
+impl Decoder for GeminiCliDecoder {
+    fn frame(&mut self, f: Frame) -> Result<Vec<StreamEvent>, ProviderError> {
+        let trimmed = f.data.trim();
+        let parsed = if trimmed.starts_with('{') { serde_json::from_str::<Value>(trimmed).ok() } else { None };
+        let Some(v) = parsed else { return Ok(non_json_line(&f.data)) };
+        let mut out = Vec::new();
+        match v.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+            "message" => {
+                if v.get("role").and_then(|r| r.as_str()) == Some("assistant") {
+                    if let Some(t) = v.get("content").and_then(|c| c.as_str()).filter(|t| !t.is_empty()) {
+                        out.push(StreamEvent::TextDelta { text: t.to_string() });
+                    }
+                }
+            }
+            "tool_use" => {
+                let name = v.get("tool_name").and_then(|n| n.as_str()).unwrap_or("tool");
+                out.push(StreamEvent::TextDelta { text: tool_line(name, v.get("parameters").unwrap_or(&Value::Null)) });
+            }
+            "error" => {
+                let m = v.get("message").and_then(|m| m.as_str()).unwrap_or("gemini CLI error");
+                if v.get("severity").and_then(|s| s.as_str()) != Some("warning") {
+                    return Err(classify_message(m));
+                }
+            }
+            "result" => {
+                if v.get("status").and_then(|s| s.as_str()) == Some("error") {
+                    let m = v.pointer("/error/message").and_then(|m| m.as_str()).unwrap_or("gemini CLI error");
+                    return Err(classify_message(m));
+                }
+                if let Some(s) = v.get("stats") {
+                    let g = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                    let input = g("input_tokens").max(g("input"));
+                    let output = g("output_tokens").max(g("output"));
+                    if input > 0 || output > 0 {
+                        out.push(StreamEvent::Usage { usage: Usage { input_tokens: input, output_tokens: output, cached_input_tokens: g("cached"), reasoning_tokens: 0 } });
+                    }
+                }
+                self.done = true;
+                out.push(StreamEvent::Done { stop_reason: StopReason::EndTurn });
+            }
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        if self.done {
+            vec![]
+        } else {
+            vec![StreamEvent::Done { stop_reason: StopReason::EndTurn }]
+        }
+    }
+}
+
+// ------------------------------------------------------------------ provider
+
+pub struct CliBridgeProvider {
+    cfg: ProviderConfig,
+    command: String,
+    kind: String,
+    codex: Option<Arc<CodexRuntime>>,
+    gemini_json: tokio::sync::OnceCell<bool>,
+}
+
+fn kind_of(command: &str) -> String {
+    let stem = Path::new(command).file_stem().and_then(|s| s.to_str()).unwrap_or(command);
+    stem.to_ascii_lowercase()
+}
+
+impl CliBridgeProvider {
+    pub fn new(cfg: ProviderConfig) -> Arc<Self> {
+        let command = cfg.cli_command.clone().filter(|c| !c.trim().is_empty()).unwrap_or_else(|| cfg.id.clone());
+        let kind = kind_of(&command);
+        let codex = if kind == "codex" { resolve(&command).ok().map(CodexRuntime::new) } else { None };
+        Arc::new(Self { cfg, command, kind, codex, gemini_json: tokio::sync::OnceCell::new() })
+    }
+
+    fn model_args(&self, flag: &str, model: &str) -> Vec<String> {
+        let m = model.trim();
+        let ok = !m.is_empty() && m != "default" && m != "codex-default" && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '[' | ']'));
+        if ok {
+            vec![flag.to_string(), m.to_string()]
+        } else {
+            vec![]
+        }
+    }
+
+    async fn codex_exec(&self, program: PathBuf, req: &ChatRequest, opts: &PromptOptions, cancel: CancellationToken) -> ChatStream {
+        let mut args: Vec<String> = vec!["exec".into(), "--json".into(), "--skip-git-repo-check".into()];
+        args.extend(self.model_args("-m", &req.model));
+        args.push("-".into());
+        let prompt = render_transcript(opts.system.as_deref(), &req.messages);
+        run_cli(program, args, opts.cwd.clone(), prompt, CodexExecDecoder::default(), cancel)
+    }
+}
+
+#[async_trait::async_trait]
+impl Provider for CliBridgeProvider {
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        let mut models = defaults_only(&self.cfg);
+        for m in models.iter_mut() {
+            m.capabilities.tools = false;
+        }
+        if let Some(rt) = &self.codex {
+            for (id, name) in rt.list_models().await {
+                if models.iter().any(|m| m.id == id) {
+                    continue;
+                }
+                let mut m = base_info(&self.cfg.id, &id);
+                m.capabilities = Capabilities { tools: false, vision: false, reasoning: true, streaming: true, json_mode: false };
+                m.display_name = name.unwrap_or_else(|| id.clone());
+                m.pricing = Pricing::Subscription;
+                m.free = true;
+                derive_tags(&mut m);
+                models.push(m);
+            }
+        }
+        Ok(models)
+    }
+
+    async fn chat_stream(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, ProviderError> {
+        let program = {
+            let c = self.command.clone();
+            tokio::task::spawn_blocking(move || resolve(&c)).await.map_err(|e| ProviderError::other(e.to_string()))??
+        };
+        let opts = parse_system(req.system.as_deref());
+        match self.kind.as_str() {
+            "claude" => {
+                let mut args: Vec<String> =
+                    ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"].iter().map(|s| s.to_string()).collect();
+                args.extend(self.model_args("--model", &req.model));
+                let prompt = render_transcript(opts.system.as_deref(), &req.messages);
+                Ok(run_cli(program, args, opts.cwd.clone(), prompt, ClaudeDecoder::default(), cancel))
+            }
+            "codex" => {
+                if let Some(rt) = &self.codex {
+                    let prompt = render_transcript(None, &req.messages);
+                    let turn = TurnOptions {
+                        model: Some(req.model.clone()),
+                        system: opts.system.clone(),
+                        prompt,
+                        cwd: opts.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                        web_search: opts.web_search,
+                        effort: req.reasoning,
+                    };
+                    match rt.start_turn(turn, cancel.clone()).await {
+                        Ok(s) => return Ok(s),
+                        Err(TurnStartError::Provider(e)) => return Err(e),
+                        Err(TurnStartError::Unavailable(why)) => {
+                            tracing::warn!("codex app-server unavailable ({why}); falling back to `codex exec`");
+                        }
+                    }
+                }
+                Ok(self.codex_exec(program, &req, &opts, cancel).await)
+            }
+            "gemini" => {
+                let json_ok = *self
+                    .gemini_json
+                    .get_or_init(|| async {
+                        let p = program.clone();
+                        let out = tokio::time::timeout(Duration::from_secs(8), make_command(&p, &["--help".to_string()], None).output()).await;
+                        match out {
+                            Ok(Ok(o)) => {
+                                let t = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+                                t.contains("stream-json")
+                            }
+                            _ => false,
+                        }
+                    })
+                    .await;
+                let mut args: Vec<String> = vec!["-p".into(), "Respond to the conversation transcript provided on stdin.".into()];
+                if json_ok {
+                    args.push("--output-format".into());
+                    args.push("stream-json".into());
+                }
+                args.extend(self.model_args("-m", &req.model));
+                let prompt = render_transcript(opts.system.as_deref(), &req.messages);
+                Ok(run_cli(program, args, opts.cwd.clone(), prompt, GeminiCliDecoder::default(), cancel))
+            }
+            other => {
+                Err(ProviderError::unsupported(format!("unknown CLI '{other}' (expected claude, codex or gemini)")))
+            }
+        }
+    }
+
+    async fn health(&self) -> Result<(), ProviderError> {
+        let info = detect_cli(&self.kind, &self.command).await;
+        if !info.installed {
+            return Err(ProviderError::Unsupported { message: format!("'{}' CLI is not installed", self.command) });
+        }
+        if info.logged_in == Some(false) {
+            return Err(ProviderError::Auth { message: format!("'{}' CLI is not logged in", self.command) });
+        }
+        Ok(())
+    }
+}
+
+// ------------------------------------------------------------------ detection
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct CliInfo {
+    pub id: String,
+    pub command: String,
+    pub installed: bool,
+    pub logged_in: Option<bool>,
+    pub version: Option<String>,
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
+}
+
+async fn run_quick(program: &Path, args: &[&str]) -> Option<(bool, String)> {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let mut c = make_command(program, &args, None);
+    c.stdin(Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(5), c.output()).await.ok()?.ok()?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&out.stderr).to_string();
+    }
+    Some((out.status.success(), text))
+}
+
+/// Detect whether a CLI is installed and (where possible) logged in.
+pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
+    let mut info = CliInfo { id: id.to_string(), command: command.to_string(), installed: false, logged_in: None, version: None };
+    let cmd = command.to_string();
+    let Ok(Ok(program)) = tokio::task::spawn_blocking(move || resolve(&cmd)).await else { return info };
+    info.installed = true;
+    if let Some((_, text)) = run_quick(&program, &["--version"]).await {
+        info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string());
+    }
+    let home = home_dir();
+    let exists = |p: PathBuf| async move { tokio::fs::metadata(p).await.is_ok() };
+    info.logged_in = match kind_of(if id.is_empty() { command } else { id }).as_str() {
+        "claude" => {
+            let base = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| home.clone().map(|h| h.join(".claude")));
+            let file = match base {
+                Some(b) => exists(b.join(".credentials.json")).await,
+                None => false,
+            };
+            if file {
+                Some(true)
+            } else {
+                match run_quick(&program, &["auth", "status"]).await {
+                    Some((true, _)) => Some(true),
+                    _ => Some(false),
+                }
+            }
+        }
+        "codex" => {
+            let base = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| home.clone().map(|h| h.join(".codex")));
+            match base {
+                Some(b) => Some(exists(b.join("auth.json")).await),
+                None => None,
+            }
+        }
+        "gemini" => {
+            let file = match home.clone() {
+                Some(h) => exists(h.join(".gemini").join("oauth_creds.json")).await,
+                None => false,
+            };
+            Some(file || std::env::var_os("GEMINI_API_KEY").is_some())
+        }
+        _ => None,
+    };
+    info
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::stream::replay;
+    use serde_json::json;
+
+    #[test]
+    fn system_conventions() {
+        let dir = std::env::temp_dir();
+        let sys = format!("You are helpful.\ncwd: {}\nweb_search: on\nBe brief.", dir.display());
+        let o = parse_system(Some(&sys));
+        assert_eq!(o.cwd.as_deref(), Some(dir.as_path()));
+        assert!(o.web_search);
+        assert_eq!(o.system.as_deref(), Some("You are helpful.\nBe brief."));
+        let o = parse_system(Some("cwd: /definitely/not/here\nhi"));
+        assert!(o.cwd.is_none());
+        assert!(!o.web_search);
+    }
+
+    #[test]
+    fn transcript() {
+        let one = render_transcript(None, &[Message::user_text("hello")]);
+        assert_eq!(one, "hello");
+        let msgs = vec![Message::user_text("a"), Message::assistant_text("b"), Message::user_text("c")];
+        let t = render_transcript(Some("sys"), &msgs);
+        assert!(t.starts_with("<system>\nsys\n</system>"));
+        assert!(t.contains("[user]\na") && t.contains("[assistant]\nb") && t.contains("[user]\nc"));
+    }
+
+    #[test]
+    fn claude_stream_with_partials() {
+        let fx = [
+            json!({"type":"system","subtype":"init"}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Let me "}}}),
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"look."}}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"Let me look."},{"type":"tool_use","name":"Read","input":{"file_path":"a.rs"}}]}}),
+            json!({"type":"user","message":{"content":[{"type":"tool_result"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"text","text":"Done."}]}}),
+            json!({"type":"result","subtype":"success","is_error":false,"result":"Done.","usage":{"input_tokens":5,"output_tokens":9,"cache_read_input_tokens":10}}),
+        ]
+        .iter()
+        .map(|v| v.to_string())
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let evs = replay(Framing::Ndjson, ClaudeDecoder::default(), &fx, 17).unwrap();
+        let text: String = evs.iter().filter_map(|e| if let StreamEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(text, "Let me look.\n⚙ Read(a.rs)\nDone.");
+        assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 15 && usage.output_tokens == 9)));
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::EndTurn }));
+    }
+
+    #[test]
+    fn claude_error_result_and_plain_lines() {
+        let fx = "{\"type\":\"result\",\"is_error\":true,\"result\":\"Invalid API key. Please run /login\"}\n";
+        let e = replay(Framing::Ndjson, ClaudeDecoder::default(), fx, 100).unwrap_err();
+        assert!(matches!(e, ProviderError::Auth { .. }));
+        let evs = replay(Framing::Ndjson, ClaudeDecoder::default(), "just text\n", 100).unwrap();
+        assert_eq!(evs[0], StreamEvent::TextDelta { text: "just text\n".into() });
+        assert!(matches!(evs.last(), Some(StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn codex_exec_events() {
+        let fx = [
+            json!({"type":"thread.started","thread_id":"t"}),
+            json!({"type":"item.completed","item":{"id":"i0","type":"reasoning","text":"thinking"}}),
+            json!({"type":"item.started","item":{"id":"i1","type":"command_execution","command":"ls"}}),
+            json!({"type":"item.completed","item":{"id":"i1","type":"command_execution","command":"ls","exit_code":0}}),
+            json!({"type":"item.completed","item":{"id":"i2","type":"agent_message","text":"Hi there"}}),
+            json!({"type":"turn.completed","usage":{"input_tokens":3,"cached_input_tokens":1,"output_tokens":4}}),
+        ]
+        .iter()
+        .map(|v| v.to_string() + "\n")
+        .collect::<String>();
+        let evs = replay(Framing::Ndjson, CodexExecDecoder::default(), &fx, 1000).unwrap();
+        assert_eq!(evs[0], StreamEvent::ThinkingDelta { text: "thinking".into(), signature: None });
+        assert_eq!(evs[1], StreamEvent::TextDelta { text: "\n⚙ shell(ls)\n".into() });
+        assert_eq!(evs[2], StreamEvent::TextDelta { text: "Hi there".into() });
+        assert!(matches!(evs[3], StreamEvent::Usage { usage } if usage.input_tokens == 3 && usage.cached_input_tokens == 1));
+        assert_eq!(evs.len(), 5);
+        // legacy shape + failure
+        let legacy = "{\"id\":\"0\",\"msg\":{\"type\":\"agent_message\",\"message\":\"yo\"}}\n{\"id\":\"1\",\"msg\":{\"type\":\"task_complete\"}}\n";
+        let evs = replay(Framing::Ndjson, CodexExecDecoder::default(), legacy, 1000).unwrap();
+        assert_eq!(evs[0], StreamEvent::TextDelta { text: "yo".into() });
+        let e = replay(Framing::Ndjson, CodexExecDecoder::default(), "{\"type\":\"turn.failed\",\"error\":{\"message\":\"usage limit reached\"}}\n", 100).unwrap_err();
+        assert!(matches!(e, ProviderError::RateLimited { .. }));
+    }
+
+    #[test]
+    fn gemini_cli_events() {
+        let fx = "{\"type\":\"init\",\"session_id\":\"s\"}\n{\"type\":\"message\",\"role\":\"user\",\"content\":\"q\"}\n{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"Hel\",\"delta\":true}\n{\"type\":\"tool_use\",\"tool_name\":\"read_file\",\"parameters\":{\"path\":\"x\"}}\n{\"type\":\"message\",\"role\":\"assistant\",\"content\":\"lo\",\"delta\":true}\n{\"type\":\"result\",\"status\":\"success\",\"stats\":{\"input_tokens\":4,\"output_tokens\":2}}\n";
+        let evs = replay(Framing::Ndjson, GeminiCliDecoder::default(), fx, 9).unwrap();
+        let text: String = evs.iter().filter_map(|e| if let StreamEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(text, "Hel\n⚙ read_file(x)\nlo");
+        assert!(matches!(evs.last(), Some(StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn kinds() {
+        assert_eq!(kind_of("claude"), "claude");
+        assert_eq!(kind_of("C:\\x\\codex.cmd"), "codex");
+    }
+}

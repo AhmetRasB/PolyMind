@@ -1,0 +1,395 @@
+//! Automations: schedule maths, scheduler task, runs and delivery.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::{DateTime, Local, NaiveTime, TimeZone};
+use pm_types::*;
+use serde_json::{json, Value};
+
+use crate::Gateway;
+
+const AUTO_PREFIX: &str = "gateway/automations/";
+const HEARTBEAT_ID: &str = "heartbeat";
+const HEARTBEAT_PROMPT: &str = "Proactive check ({{now}}). Look at the current workspace, open todos and recent activity. \
+If something needs the user's attention (a failing build, an overdue todo, an unanswered question), reply with a short, \
+actionable note. If nothing needs attention, reply with exactly NO_REPLY and nothing else.";
+
+// ---------------------------------------------------------- pure fns ----
+
+fn parse_cron(expr: &str) -> Result<croner::Cron, String> {
+    expr.trim().parse::<croner::Cron>().map_err(|e| format!("invalid cron expression '{expr}': {e}"))
+}
+
+/// Next cron occurrence strictly after `after`, in the timezone of `after`.
+pub fn next_cron_in<Tz: TimeZone>(expr: &str, after: &DateTime<Tz>) -> Result<DateTime<Tz>, String>
+where
+    Tz::Offset: Send + Sync,
+{
+    let cron = parse_cron(expr)?;
+    cron.find_next_occurrence(after, false).map_err(|e| e.to_string())
+}
+
+pub fn validate_schedule(s: &Schedule) -> Result<(), String> {
+    match s {
+        Schedule::Cron { expr } => parse_cron(expr).map(|_| ()),
+        Schedule::Every { minutes } if *minutes == 0 => Err("interval must be at least 1 minute".into()),
+        _ => Ok(()),
+    }
+}
+
+/// Next run (unix ms) strictly after `after_ms`.
+pub fn compute_next(s: &Schedule, after_ms: i64, last_run: Option<i64>) -> Option<i64> {
+    match s {
+        Schedule::Cron { expr } => {
+            let after = Local.timestamp_millis_opt(after_ms).single()?;
+            next_cron_in(expr, &after).ok().map(|d| d.timestamp_millis())
+        }
+        Schedule::Every { minutes } => Some(after_ms + (*minutes).max(1) as i64 * 60_000),
+        // One-shot: due immediately if it was missed and never ran.
+        Schedule::At { at_ms } => (last_run.is_none() || *at_ms > after_ms).then_some(*at_ms),
+        Schedule::Webhook => None,
+    }
+}
+
+pub fn parse_active_hours(spec: &str) -> Option<(NaiveTime, NaiveTime)> {
+    let (a, b) = spec.split_once('-')?;
+    let p = |s: &str| NaiveTime::parse_from_str(s.trim(), "%H:%M").ok();
+    Some((p(a)?, p(b)?))
+}
+
+/// Is `now` inside the "HH:MM-HH:MM" window (may wrap past midnight)? Invalid spec = always.
+pub fn in_active_hours(spec: &str, now: NaiveTime) -> bool {
+    let Some((s, e)) = parse_active_hours(spec) else { return true };
+    if s == e {
+        true
+    } else if s < e {
+        now >= s && now < e
+    } else {
+        now >= s || now < e
+    }
+}
+
+pub fn render_prompt(prompt: &str, now: &str, payload: Option<&Value>) -> String {
+    let pl = match payload {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(v) => serde_json::to_string_pretty(v).unwrap_or_default(),
+    };
+    prompt.replace("{{now}}", now).replace("{{payload}}", &pl)
+}
+
+fn truncate(s: &str, n: usize) -> String {
+    if s.chars().count() <= n {
+        s.to_string()
+    } else {
+        let t: String = s.chars().take(n).collect();
+        format!("{t}…")
+    }
+}
+
+// ------------------------------------------------------ Gateway impl ----
+
+impl Gateway {
+    pub(crate) async fn load_automations(self: &Arc<Self>) -> PmResult<()> {
+        let rows = self.store.kv_list(AUTO_PREFIX).await?;
+        let now = now_ms();
+        let mut map = std::collections::BTreeMap::new();
+        for (_, v) in rows {
+            if let Ok(mut a) = serde_json::from_value::<Automation>(v) {
+                if a.enabled {
+                    let stale = a.next_run_at.map(|n| n < now - 120_000).unwrap_or(true);
+                    if stale && !matches!(a.schedule, Schedule::At { .. }) {
+                        a.next_run_at = compute_next(&a.schedule, now, a.last_run_at);
+                    } else if a.next_run_at.is_none() {
+                        a.next_run_at = compute_next(&a.schedule, now, a.last_run_at);
+                    }
+                }
+                map.insert(a.id.clone(), a);
+            }
+        }
+        *self.automations.lock().unwrap() = map;
+        // Seed the heartbeat once (disabled), even if the user later deletes it.
+        if self.store.kv_get("gateway/heartbeat_seeded").await?.is_none() {
+            let exists = self.automations.lock().unwrap().contains_key(HEARTBEAT_ID);
+            if !exists {
+                let a = Automation {
+                    id: HEARTBEAT_ID.into(),
+                    name: "Proactive check".into(),
+                    enabled: false,
+                    schedule: Schedule::Every { minutes: 60 },
+                    prompt: HEARTBEAT_PROMPT.into(),
+                    agent_profile_id: None,
+                    target: None,
+                    cwd: None,
+                    delivery: Delivery::Notification,
+                    active_hours: Some("08:00-22:00".into()),
+                    allow_silent: true,
+                    last_run_at: None,
+                    next_run_at: None,
+                    last_result: None,
+                };
+                self.persist_automation(&a).await?;
+                self.automations.lock().unwrap().insert(a.id.clone(), a);
+            }
+            self.store.kv_set("gateway/heartbeat_seeded", &json!(true)).await?;
+        }
+        Ok(())
+    }
+
+    async fn persist_automation(&self, a: &Automation) -> PmResult<()> {
+        self.store.kv_set(&format!("{AUTO_PREFIX}{}", a.id), &serde_json::to_value(a)?).await
+    }
+
+    fn emit_automation(&self, a: &Automation) {
+        self.events.emit(AgentEvent::Status { topic: "automation".into(), payload: serde_json::to_value(a).unwrap_or(Value::Null) });
+    }
+
+    pub(crate) async fn save_automation_impl(self: &Arc<Self>, mut a: Automation) -> PmResult<Automation> {
+        if a.name.trim().is_empty() {
+            return Err(PmError::Invalid("automation name is required".into()));
+        }
+        if a.prompt.trim().is_empty() {
+            return Err(PmError::Invalid("automation prompt is required".into()));
+        }
+        validate_schedule(&a.schedule).map_err(PmError::Invalid)?;
+        if let Some(h) = &a.active_hours {
+            if !h.trim().is_empty() && parse_active_hours(h).is_none() {
+                return Err(PmError::Invalid(format!("active hours '{h}' must look like 09:00-18:00")));
+            }
+        }
+        if a.active_hours.as_deref().map(|h| h.trim().is_empty()).unwrap_or(false) {
+            a.active_hours = None;
+        }
+        if a.id.trim().is_empty() {
+            a.id = new_id();
+        }
+        a.next_run_at = if a.enabled { compute_next(&a.schedule, now_ms(), a.last_run_at) } else { None };
+        self.persist_automation(&a).await?;
+        self.automations.lock().unwrap().insert(a.id.clone(), a.clone());
+        self.sched_notify.notify_one();
+        self.emit_automation(&a);
+        Ok(a)
+    }
+
+    pub(crate) async fn delete_automation_impl(&self, id: &str) -> PmResult<()> {
+        self.automations.lock().unwrap().remove(id);
+        self.store.kv_delete(&format!("{AUTO_PREFIX}{id}")).await?;
+        self.sched_notify.notify_one();
+        self.events.emit(AgentEvent::Status { topic: "automation_deleted".into(), payload: json!({"id": id}) });
+        Ok(())
+    }
+
+    pub(crate) fn start_scheduler(self: &Arc<Self>) {
+        if self.has_sched() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let gw = self.clone();
+        let c2 = cancel.clone();
+        let task = tokio::spawn(async move { gw.scheduler_loop(c2).await });
+        self.set_sched(Some((cancel, task)));
+    }
+
+    async fn scheduler_loop(self: Arc<Self>, cancel: CancellationToken) {
+        loop {
+            let now = now_ms();
+            let local_time = Local::now().time();
+            let mut due: Vec<Automation> = vec![];
+            let mut changed: Vec<Automation> = vec![];
+            let mut earliest: Option<i64> = None;
+            {
+                let mut map = self.automations.lock().unwrap();
+                for a in map.values_mut() {
+                    if !a.enabled {
+                        continue;
+                    }
+                    let Some(n) = a.next_run_at else { continue };
+                    if n <= now {
+                        let in_hours = a.active_hours.as_deref().map(|h| in_active_hours(h, local_time)).unwrap_or(true);
+                        if in_hours {
+                            let snapshot = a.clone();
+                            a.next_run_at = compute_next(&a.schedule, now, Some(now));
+                            due.push(snapshot);
+                        } else {
+                            // outside the window: skip this slot (one-shots wait 15 minutes)
+                            a.next_run_at = match a.schedule {
+                                Schedule::At { .. } => Some(now + 15 * 60_000),
+                                _ => compute_next(&a.schedule, now, a.last_run_at),
+                            };
+                            changed.push(a.clone());
+                        }
+                    }
+                    if let Some(n2) = a.next_run_at {
+                        earliest = Some(earliest.map_or(n2, |e| e.min(n2)));
+                    }
+                }
+            }
+            for a in changed {
+                let _ = self.persist_automation(&a).await;
+            }
+            for a in due {
+                let gw = self.clone();
+                tokio::spawn(async move {
+                    let name = a.name.clone();
+                    if let Err(e) = gw.run_automation(a, None, false).await {
+                        tracing::warn!("automation '{name}' failed: {e}");
+                    }
+                });
+            }
+            // Never sleep more than a minute: re-evaluating against the wall clock
+            // makes us robust to system sleep and clock changes.
+            let wait_ms = earliest.map(|e| (e - now_ms()).clamp(50, 60_000)).unwrap_or(60_000) as u64;
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                _ = self.sched_notify.notified() => {}
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+            }
+        }
+    }
+
+    /// Execute an automation now. `manual` = triggered by the user / a webhook (ignores nothing else).
+    pub(crate) async fn run_automation(self: &Arc<Self>, a: Automation, payload: Option<Value>, manual: bool) -> PmResult<String> {
+        let _ = manual;
+        {
+            let mut r = self.running_auto.lock().unwrap();
+            if !r.insert(a.id.clone()) {
+                return Err(PmError::Invalid("automation is already running".into()));
+            }
+        }
+        let res = self.run_inner(&a, payload).await;
+        self.running_auto.lock().unwrap().remove(&a.id);
+        res
+    }
+
+    async fn run_inner(self: &Arc<Self>, a: &Automation, payload: Option<Value>) -> PmResult<String> {
+        let now_str = Local::now().format("%Y-%m-%d %H:%M %Z").to_string();
+        let prompt = render_prompt(&a.prompt, &now_str, payload.as_ref());
+        let cwd = a.cwd.as_ref().filter(|c| !c.trim().is_empty()).map(PathBuf::from);
+        let sid_in = match &a.delivery {
+            Delivery::Session { session_id } => session_id.clone(),
+            _ => None,
+        };
+        let outcome = self.runner.run(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in).await;
+        let finished = now_ms();
+        let (sid, text, result_str, err) = match &outcome {
+            Ok((sid, text)) => {
+                let silent = a.allow_silent && text.trim() == "NO_REPLY";
+                (sid.clone(), text.clone(), if silent { "NO_REPLY".to_string() } else { truncate(text, 500) }, None)
+            }
+            Err(e) => (String::new(), String::new(), format!("error: {e}"), Some(e.to_string())),
+        };
+        // update stored automation
+        let updated = {
+            let mut map = self.automations.lock().unwrap();
+            map.get_mut(&a.id).map(|cur| {
+                cur.last_run_at = Some(finished);
+                cur.last_result = Some(result_str.clone());
+                if let (Delivery::Session { session_id }, true) = (&mut cur.delivery, !sid.is_empty()) {
+                    if session_id.is_none() {
+                        *session_id = Some(sid.clone());
+                    }
+                }
+                if matches!(cur.schedule, Schedule::At { .. }) {
+                    cur.enabled = false;
+                    cur.next_run_at = None;
+                }
+                cur.clone()
+            })
+        };
+        if let Some(u) = &updated {
+            let _ = self.persist_automation(u).await;
+            self.emit_automation(u);
+        }
+        if let Some(e) = err {
+            self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' failed: {e}", a.name) });
+            return Err(PmError::Other(e));
+        }
+        if !(a.allow_silent && text.trim() == "NO_REPLY") && !text.trim().is_empty() {
+            if let Err(e) = self.deliver(a, &text).await {
+                self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' delivery failed: {e}", a.name) });
+            }
+        }
+        Ok(sid)
+    }
+
+    async fn deliver(&self, a: &Automation, text: &str) -> PmResult<()> {
+        match &a.delivery {
+            Delivery::Session { .. } => Ok(()),
+            Delivery::Notification => {
+                self.events.emit(AgentEvent::Notice { level: NoticeLevel::Info, message: format!("{}: {}", a.name, truncate(text, 600)) });
+                Ok(())
+            }
+            Delivery::Channel { channel_id, to } => self.send_to_channel(channel_id, to.as_deref(), text).await,
+            Delivery::Webhook { url } => {
+                let resp = self
+                    .http
+                    .post(url)
+                    .timeout(Duration::from_secs(20))
+                    .json(&json!({"automation": a.name, "automationId": a.id, "text": text}))
+                    .send()
+                    .await
+                    .map_err(|e| PmError::other(e.without_url()))?;
+                if !resp.status().is_success() {
+                    return Err(PmError::Other(format!("webhook returned {}", resp.status())));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Datelike, Timelike, Utc};
+
+    #[test]
+    fn cron_next_run() {
+        let after = Utc.with_ymd_and_hms(2026, 1, 1, 8, 0, 0).unwrap();
+        let n = next_cron_in("0 9 * * *", &after).unwrap();
+        assert_eq!((n.day(), n.hour(), n.minute()), (1, 9, 0));
+        let n = next_cron_in("*/15 * * * *", &after).unwrap();
+        assert_eq!((n.hour(), n.minute()), (8, 15));
+        let n = next_cron_in("0 9 * * *", &Utc.with_ymd_and_hms(2026, 1, 1, 9, 0, 0).unwrap()).unwrap();
+        assert_eq!(n.day(), 2);
+        assert!(next_cron_in("not a cron", &after).is_err());
+        assert!(validate_schedule(&Schedule::Cron { expr: "99 * * * *".into() }).is_err());
+    }
+
+    #[test]
+    fn interval_and_at() {
+        assert_eq!(compute_next(&Schedule::Every { minutes: 5 }, 1000, None), Some(1000 + 300_000));
+        assert_eq!(compute_next(&Schedule::At { at_ms: 5000 }, 1000, None), Some(5000));
+        // missed one-shot that never ran: due now
+        assert_eq!(compute_next(&Schedule::At { at_ms: 500 }, 1000, None), Some(500));
+        // already ran
+        assert_eq!(compute_next(&Schedule::At { at_ms: 500 }, 1000, Some(600)), None);
+        assert_eq!(compute_next(&Schedule::Webhook, 1000, None), None);
+        assert!(validate_schedule(&Schedule::Every { minutes: 0 }).is_err());
+    }
+
+    #[test]
+    fn active_hours() {
+        let t = |h, m| NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        assert!(in_active_hours("09:00-18:00", t(9, 0)));
+        assert!(in_active_hours("09:00-18:00", t(17, 59)));
+        assert!(!in_active_hours("09:00-18:00", t(18, 0)));
+        assert!(!in_active_hours("09:00-18:00", t(3, 0)));
+        // wraps midnight
+        assert!(in_active_hours("22:00-06:00", t(23, 30)));
+        assert!(in_active_hours("22:00-06:00", t(5, 59)));
+        assert!(!in_active_hours("22:00-06:00", t(12, 0)));
+        // garbage = always on
+        assert!(in_active_hours("whenever", t(12, 0)));
+    }
+
+    #[test]
+    fn prompt_rendering() {
+        let p = render_prompt("at {{now}}: {{payload}}", "NOW", Some(&json!({"a":1})));
+        assert!(p.starts_with("at NOW: {"));
+        assert_eq!(render_prompt("x {{payload}}", "n", None), "x ");
+        assert_eq!(render_prompt("{{payload}}", "n", Some(&json!("raw"))), "raw");
+    }
+}

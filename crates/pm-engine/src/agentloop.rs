@@ -1,0 +1,887 @@
+//! The agent loop: one run = repeated (model turn -> tool calls) until done.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use futures::StreamExt;
+use pm_types::*;
+use serde_json::Value;
+
+use crate::context::{self, clip, DiskContext};
+use crate::prompt::{build_system_prompt, PromptInput};
+use crate::{compact, lock, orchestrate, Engine, MAX_AGENT_DEPTH};
+
+#[derive(Clone)]
+pub(crate) struct RunParams {
+    pub run_id: String,
+    pub session_id: String,
+    pub parent_run_id: Option<String>,
+    pub depth: u32,
+    pub target_override: Option<RouteTarget>,
+    pub profile: Option<AgentProfile>,
+    /// Narrowing allowlist for registry tools (sub-agents).
+    pub tool_allow: Option<Vec<String>>,
+    pub cancel: CancellationToken,
+    pub headless: bool,
+    pub extra_system: Option<String>,
+    pub agent_label: Option<String>,
+}
+
+impl RunParams {
+    pub fn new(run_id: String, session_id: String, cancel: CancellationToken) -> Self {
+        Self {
+            run_id,
+            session_id,
+            parent_run_id: None,
+            depth: 0,
+            target_override: None,
+            profile: None,
+            tool_allow: None,
+            cancel,
+            headless: false,
+            extra_system: None,
+            agent_label: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct LoopOutcome {
+    pub text: String,
+    pub stop: StopReason,
+    pub error: Option<String>,
+    pub usage: Usage,
+}
+
+impl LoopOutcome {
+    pub fn error(e: impl Into<String>) -> Self {
+        Self { text: String::new(), stop: StopReason::Error, error: Some(e.into()), usage: Usage::default() }
+    }
+}
+
+pub(crate) struct EvCtx<'a> {
+    pub run_id: &'a str,
+    pub session_id: &'a str,
+    pub message_id: &'a str,
+}
+
+pub(crate) struct TurnResult {
+    pub text: String,
+    pub thinking: Vec<(String, Option<String>)>,
+    pub calls: Vec<(String, String, Value)>,
+    pub usage: Option<Usage>,
+    pub stop: StopReason,
+    pub error: Option<ProviderError>,
+    pub cancelled: bool,
+    pub model: Option<ModelRef>,
+    pub ttft_ms: Option<u64>,
+    pub duration_ms: u64,
+}
+
+#[allow(dead_code)]
+pub(crate) struct OneShot {
+    pub text: String,
+    pub model: Option<ModelRef>,
+    pub usage: Usage,
+}
+
+struct Prep {
+    id: String,
+    name: String,
+    input: Value,
+    tool: Option<Arc<dyn Tool>>,
+    risk: RiskLevel,
+    immediate: Option<ToolOutput>,
+}
+
+const MAX_TOOL_OUTPUT: usize = 100_000;
+
+pub(crate) fn auto_model_ref() -> ModelRef {
+    ModelRef::new("auto", "auto")
+}
+
+impl Engine {
+    pub(crate) async fn run_agent(self: &Arc<Self>, rp: RunParams) -> LoopOutcome {
+        let out = match self.agent_loop(&rp).await {
+            Ok(o) => o,
+            Err(e) => LoopOutcome::error(e.to_string()),
+        };
+        self.finish_run(&rp, &out);
+        if rp.depth == 0 && out.error.is_none() && out.stop != StopReason::Cancelled {
+            let e = self.clone();
+            let sid = rp.session_id.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(45), e.maybe_title(&sid)).await;
+            });
+        }
+        out
+    }
+
+    pub(crate) fn finish_run(&self, rp: &RunParams, out: &LoopOutcome) {
+        lock(&self.runs).remove(&rp.run_id);
+        self.emit(AgentEvent::RunFinished {
+            run_id: rp.run_id.clone(),
+            session_id: rp.session_id.clone(),
+            stop_reason: out.stop,
+            error: out.error.clone(),
+            usage: Some(out.usage),
+        });
+    }
+
+    pub(crate) fn resolve_target(&self, session: &SessionMeta, rp: &RunParams, profile: Option<&AgentProfile>) -> RouteTarget {
+        let cfg = self.config();
+        if let Some(t) = &rp.target_override {
+            return t.clone();
+        }
+        if session.mode == AgentMode::Plan {
+            if let Some(t) = session.plan_target.clone().or(cfg.default_plan_target.clone()) {
+                return t;
+            }
+        }
+        // session.target is always set; the profile target only matters for profile-driven sessions
+        if let Some(p) = profile {
+            if session.agent_profile_id.as_deref() == Some(p.id.as_str()) && session.target == cfg.default_target {
+                return p.target.clone();
+            }
+        }
+        session.target.clone()
+    }
+
+    pub(crate) fn routing_for(&self, session: &SessionMeta) -> RoutingPrefs {
+        if session.routing == RoutingPrefs::default() {
+            self.config().routing
+        } else {
+            session.routing.clone()
+        }
+    }
+
+    async fn agent_loop(self: &Arc<Self>, rp: &RunParams) -> PmResult<LoopOutcome> {
+        let session0 = self.load_session(&rp.session_id).await?;
+        let profile = match &rp.profile {
+            Some(p) => Some(p.clone()),
+            None => match &session0.agent_profile_id {
+                Some(id) => self.find_profile(id).await,
+                None => None,
+            },
+        };
+        let agents = self.deps.store.list_agents().await.unwrap_or_default();
+        let (cwd_opt, home) = (session0.cwd.clone(), self.home());
+        let disk: DiskContext = tokio::task::spawn_blocking(move || context::load_disk_context(cwd_opt, home)).await.unwrap_or_default();
+
+        let max_turns = self.config().max_turns.max(1);
+        let mut turn = 0u32;
+        let mut started = false;
+        let mut total = Usage::default();
+        let mut last_text = String::new();
+        let mut compactions = 0u32;
+        let mut ctx_retries = 0u32;
+
+        loop {
+            if rp.cancel.is_cancelled() {
+                return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
+            }
+            if turn >= max_turns {
+                let msg = format!("Stopped after {max_turns} turns (limit reached). Send another message to continue.");
+                self.notice(NoticeLevel::Warn, msg.clone());
+                return Ok(LoopOutcome { text: last_text, stop: StopReason::Error, error: Some(msg), usage: total });
+            }
+            turn += 1;
+
+            let session = self.load_session(&rp.session_id).await?;
+            let target = self.resolve_target(&session, rp, profile.as_ref());
+            {
+                let mut runs = lock(&self.runs);
+                if let Some(r) = runs.get_mut(&rp.run_id) {
+                    r.target = target.clone();
+                }
+            }
+            let model_ref = match &target {
+                RouteTarget::Model { model, .. } => Some(model.clone()),
+                _ => None,
+            };
+            let info = match &model_ref {
+                Some(m) => self.deps.router.get_model(m).await,
+                None => None,
+            };
+            let tools_ok = info.as_ref().map(|i| i.capabilities.tools).unwrap_or(true);
+            if !started {
+                started = true;
+                self.emit(AgentEvent::RunStarted {
+                    run_id: rp.run_id.clone(),
+                    session_id: rp.session_id.clone(),
+                    model: model_ref.clone(),
+                    parent_run_id: rp.parent_run_id.clone(),
+                    agent: rp.agent_label.clone().or(profile.as_ref().map(|p| p.name.clone())),
+                    mode: session.mode,
+                });
+            }
+
+            let tools: Vec<Arc<dyn Tool>> = if tools_ok { self.build_tools(rp, profile.as_ref()) } else { vec![] };
+            let specs: Vec<ToolSpec> = tools.iter().map(|t| t.spec()).collect();
+            let window = info.as_ref().and_then(|i| i.context_window).unwrap_or(128_000) as u64;
+
+            // history + summary (+ compaction when close to the window)
+            let mut summary = compact::load_summary(&self.deps.store, &session.id).await;
+            let mut messages = self.deps.store.list_messages(&session.id).await?;
+            let mut system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
+            let mut history = compact::build_history(&messages, summary.as_ref());
+            let mut est = compact::estimate_request(&system, &history, &specs);
+            if est * 4 > window * 3 && compactions < 3 {
+                compactions += 1;
+                match self.compact(&session.id, &target, false, &rp.cancel).await {
+                    Ok(true) => {
+                        summary = compact::load_summary(&self.deps.store, &session.id).await;
+                        messages = self.deps.store.list_messages(&session.id).await?;
+                        system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
+                        history = compact::build_history(&messages, summary.as_ref());
+                        est = compact::estimate_request(&system, &history, &specs);
+                        self.notice(NoticeLevel::Info, "Conversation compacted to fit the context window");
+                    }
+                    Ok(false) => {}
+                    Err(e) => tracing::warn!("compaction failed: {e}"),
+                }
+            }
+
+            let req = ChatRequest {
+                model: model_ref.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
+                system: Some(system),
+                messages: history,
+                tools: specs,
+                ..Default::default()
+            };
+            let message_id = new_id();
+            let prefs = self.routing_for(&session);
+            let res = self
+                .stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel)
+                .await;
+
+            // context overflow: compact hard and retry
+            if let Some(ProviderError::ContextTooLong { .. }) = &res.error {
+                if ctx_retries < 2 && res.text.is_empty() && res.calls.is_empty() {
+                    ctx_retries += 1;
+                    if matches!(self.compact(&session.id, &target, true, &rp.cancel).await, Ok(true)) {
+                        turn -= 1;
+                        continue;
+                    }
+                }
+            }
+
+            let used_model = res.model.clone().or(model_ref.clone()).unwrap_or_else(auto_model_ref);
+            let usage = res.usage.unwrap_or(Usage { input_tokens: est, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+            if res.model.is_some() || res.usage.is_some() {
+                total.add(&usage);
+                self.record_turn_usage(rp, &session, &used_model, &usage, &res, !tools.is_empty()).await;
+            }
+
+            // persist the assistant message
+            let mut parts: Vec<ContentPart> = Vec::new();
+            for (t, sig) in &res.thinking {
+                parts.push(ContentPart::Thinking { text: t.clone(), signature: sig.clone() });
+            }
+            if !res.text.is_empty() {
+                parts.push(ContentPart::text(res.text.clone()));
+            }
+            let drop_calls = res.cancelled || res.error.is_some();
+            if !drop_calls {
+                for (id, name, args) in &res.calls {
+                    parts.push(ContentPart::ToolCall { id: id.clone(), name: name.clone(), arguments: args.clone() });
+                }
+            }
+            if !parts.is_empty() {
+                let mut m = Message::new(Role::Assistant, parts);
+                m.id = message_id.clone();
+                m.model = Some(used_model.clone());
+                m.agent = rp.agent_label.clone().or(profile.as_ref().map(|p| p.name.clone()));
+                self.deps.store.append_message(&session.id, &m).await?;
+                self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
+            }
+            if !res.text.is_empty() {
+                last_text = res.text.clone();
+            }
+
+            if res.cancelled {
+                return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
+            }
+            if let Some(e) = &res.error {
+                return Ok(LoopOutcome { text: last_text, stop: StopReason::Error, error: Some(e.to_string()), usage: total });
+            }
+            if res.calls.is_empty() {
+                let stop = if res.stop == StopReason::ToolUse { StopReason::EndTurn } else { res.stop };
+                return Ok(LoopOutcome { text: last_text, stop, error: None, usage: total });
+            }
+
+            let results = self.execute_calls(rp, &session.id, &message_id, &res.calls, &tools).await;
+            let tm = Message::new(Role::Tool, results);
+            self.deps.store.append_message(&session.id, &tm).await?;
+            self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: tm });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn system_for(
+        &self,
+        session: &SessionMeta,
+        disk: &DiskContext,
+        profile: Option<&AgentProfile>,
+        tools_enabled: bool,
+        summary: Option<&str>,
+        rp: &RunParams,
+        agents: &[AgentProfile],
+        target: &RouteTarget,
+    ) -> String {
+        let cfg = self.config();
+        let label = match target {
+            RouteTarget::Model { model, .. } => model.to_string(),
+            _ => String::new(),
+        };
+        build_system_prompt(&PromptInput {
+            cwd: session.cwd.as_deref(),
+            mode: session.mode,
+            disk,
+            global_instructions: &cfg.global_instructions,
+            profile,
+            tools_enabled,
+            summary,
+            aliases: &cfg.aliases,
+            agents,
+            extra: rp.extra_system.as_deref(),
+            depth: rp.depth,
+            model_label: label,
+        })
+    }
+
+    pub(crate) fn build_tools(self: &Arc<Self>, rp: &RunParams, profile: Option<&AgentProfile>) -> Vec<Arc<dyn Tool>> {
+        let mut allow: Option<Vec<String>> = None;
+        if let Some(p) = profile {
+            if !p.tools.is_empty() {
+                allow = Some(p.tools.clone());
+            }
+        }
+        if let Some(a) = &rp.tool_allow {
+            if !a.is_empty() {
+                allow = Some(match allow {
+                    Some(prev) => a.iter().filter(|x| prev.contains(x)).cloned().collect(),
+                    None => a.clone(),
+                });
+            }
+        }
+        let permitted = |n: &str| allow.as_ref().map(|a| a.iter().any(|x| x == n)).unwrap_or(true);
+        let mut out: Vec<Arc<dyn Tool>> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for t in orchestrate::orchestration_tools(self.me.clone(), rp.depth < MAX_AGENT_DEPTH) {
+            let n = t.spec().name;
+            let always = matches!(n.as_str(), "ask_model" | "load_skill");
+            if (always || permitted(&n)) && seen.insert(n) {
+                out.push(t);
+            }
+        }
+        for t in self.deps.tools.list() {
+            let n = t.spec().name;
+            if permitted(&n) && seen.insert(n) {
+                out.push(t);
+            }
+        }
+        out
+    }
+
+    /// Open the stream and gather one model turn.
+    pub(crate) async fn stream_turn(
+        &self,
+        ev: Option<EvCtx<'_>>,
+        target: &RouteTarget,
+        prefs: &RoutingPrefs,
+        req: ChatRequest,
+        cancel: &CancellationToken,
+    ) -> TurnResult {
+        let start = Instant::now();
+        let mut r = TurnResult {
+            text: String::new(),
+            thinking: vec![],
+            calls: vec![],
+            usage: None,
+            stop: StopReason::EndTurn,
+            error: None,
+            cancelled: false,
+            model: None,
+            ttft_ms: None,
+            duration_ms: 0,
+        };
+        let opened = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            o = self.deps.router.chat_stream(target, prefs, req, cancel.clone()) => Some(o),
+        };
+        let (model, mut stream) = match opened {
+            None | Some(Err(ProviderError::Cancelled)) => {
+                r.cancelled = true;
+                return r;
+            }
+            Some(Err(e)) => {
+                r.error = Some(e);
+                r.duration_ms = start.elapsed().as_millis() as u64;
+                return r;
+            }
+            Some(Ok(x)) => x,
+        };
+        if let (Some(ev), RouteTarget::Model { model: want, .. }) = (&ev, target) {
+            if want != &model {
+                self.emit(AgentEvent::ModelFallback {
+                    run_id: ev.run_id.to_string(),
+                    session_id: ev.session_id.to_string(),
+                    from: want.clone(),
+                    to: model.clone(),
+                    reason: "router fallback".into(),
+                });
+            }
+        }
+        r.model = Some(model);
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => { r.cancelled = true; break; }
+                n = stream.next() => n,
+            };
+            let Some(item) = next else { break };
+            let event = match item {
+                Ok(e) => e,
+                Err(ProviderError::Cancelled) => {
+                    r.cancelled = true;
+                    break;
+                }
+                Err(e) => {
+                    r.error = Some(e);
+                    break;
+                }
+            };
+            match event {
+                StreamEvent::TextDelta { text } => {
+                    if r.ttft_ms.is_none() {
+                        r.ttft_ms = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if let Some(ev) = &ev {
+                        self.emit(AgentEvent::TextDelta {
+                            run_id: ev.run_id.to_string(),
+                            session_id: ev.session_id.to_string(),
+                            message_id: ev.message_id.to_string(),
+                            text: text.clone(),
+                        });
+                    }
+                    r.text.push_str(&text);
+                }
+                StreamEvent::ThinkingDelta { text, signature } => {
+                    if r.ttft_ms.is_none() {
+                        r.ttft_ms = Some(start.elapsed().as_millis() as u64);
+                    }
+                    if let Some(ev) = &ev {
+                        self.emit(AgentEvent::ThinkingDelta {
+                            run_id: ev.run_id.to_string(),
+                            session_id: ev.session_id.to_string(),
+                            message_id: ev.message_id.to_string(),
+                            text: text.clone(),
+                        });
+                    }
+                    match r.thinking.last_mut() {
+                        Some(last) => {
+                            last.0.push_str(&text);
+                            if signature.is_some() {
+                                last.1 = signature;
+                            }
+                        }
+                        None => r.thinking.push((text, signature)),
+                    }
+                }
+                StreamEvent::ToolCallStart { .. } | StreamEvent::ToolCallDelta { .. } => {
+                    if r.ttft_ms.is_none() {
+                        r.ttft_ms = Some(start.elapsed().as_millis() as u64);
+                    }
+                }
+                StreamEvent::ToolCallEnd { id, name, arguments } => {
+                    r.calls.retain(|c| c.0 != id);
+                    r.calls.push((id, name, arguments));
+                }
+                StreamEvent::Usage { usage } => match &mut r.usage {
+                    Some(u) => {
+                        u.input_tokens = u.input_tokens.max(usage.input_tokens);
+                        u.output_tokens = u.output_tokens.max(usage.output_tokens);
+                        u.cached_input_tokens = u.cached_input_tokens.max(usage.cached_input_tokens);
+                        u.reasoning_tokens = u.reasoning_tokens.max(usage.reasoning_tokens);
+                    }
+                    None => r.usage = Some(usage),
+                },
+                StreamEvent::Done { stop_reason } => {
+                    r.stop = stop_reason;
+                    break;
+                }
+            }
+        }
+        if !r.calls.is_empty() && r.stop == StopReason::EndTurn {
+            r.stop = StopReason::ToolUse;
+        }
+        r.duration_ms = start.elapsed().as_millis() as u64;
+        r
+    }
+
+    pub(crate) async fn record_turn_usage(
+        &self,
+        rp: &RunParams,
+        session: &SessionMeta,
+        model: &ModelRef,
+        usage: &Usage,
+        res: &TurnResult,
+        agentic: bool,
+    ) {
+        self.emit(AgentEvent::UsageUpdated {
+            run_id: rp.run_id.clone(),
+            session_id: session.id.clone(),
+            model: model.clone(),
+            usage: *usage,
+            cost_usd: Some(0.0),
+        });
+        let source = if agentic || rp.depth > 0 { "agent" } else { "chat" };
+        self.store_usage(Some(&session.id), model, usage, res.ttft_ms, res.duration_ms, res.error.as_ref().map(|e| e.to_string()), source).await;
+        if let Ok(Some(mut s)) = self.deps.store.get_session(&session.id).await {
+            s.total_tokens += usage.input_tokens + usage.output_tokens;
+            s.updated_at = now_ms();
+            let _ = self.deps.store.upsert_session(&s).await;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn store_usage(
+        &self,
+        session_id: Option<&str>,
+        model: &ModelRef,
+        usage: &Usage,
+        ttft_ms: Option<u64>,
+        duration_ms: u64,
+        error: Option<String>,
+        source: &str,
+    ) {
+        let rec = UsageRecord {
+            id: new_id(),
+            session_id: session_id.map(String::from),
+            model: model.clone(),
+            input_tokens: usage.input_tokens,
+            output_tokens: usage.output_tokens,
+            cost_usd: 0.0,
+            ttft_ms,
+            duration_ms,
+            ok: error.is_none(),
+            error,
+            source: source.to_string(),
+            created_at: now_ms(),
+        };
+        if let Err(e) = self.deps.store.record_usage(&rec).await {
+            tracing::warn!("record_usage failed: {e}");
+        }
+    }
+
+    /// One tool-less model call returning the full text.
+    pub(crate) async fn one_shot(
+        &self,
+        target: &RouteTarget,
+        system: Option<String>,
+        messages: Vec<Message>,
+        cancel: &CancellationToken,
+        source: &str,
+        session_id: Option<&str>,
+    ) -> PmResult<OneShot> {
+        let req = ChatRequest {
+            model: match target {
+                RouteTarget::Model { model, .. } => model.model.clone(),
+                _ => String::new(),
+            },
+            system,
+            messages,
+            ..Default::default()
+        };
+        let prefs = self.config().routing;
+        let res = match tokio::time::timeout(Duration::from_secs(300), self.stream_turn(None, target, &prefs, req, cancel)).await {
+            Ok(r) => r,
+            Err(_) => return Err(PmError::Other("model call timed out".into())),
+        };
+        if res.cancelled {
+            return Err(PmError::Provider(ProviderError::Cancelled));
+        }
+        let model = res.model.clone().unwrap_or_else(|| match target {
+            RouteTarget::Model { model, .. } => model.clone(),
+            _ => auto_model_ref(),
+        });
+        let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+        self.store_usage(session_id, &model, &usage, res.ttft_ms, res.duration_ms, res.error.as_ref().map(|e| e.to_string()), source).await;
+        if let Some(e) = res.error {
+            return Err(PmError::Provider(e));
+        }
+        Ok(OneShot { text: res.text, model: res.model, usage })
+    }
+
+    // ------------------------------------------------------------ tools
+
+    #[allow(clippy::too_many_arguments)]
+    async fn authorize(
+        &self,
+        rp: &RunParams,
+        session: &SessionMeta,
+        tool: &Arc<dyn Tool>,
+        name: &str,
+        input: &Value,
+        risk: RiskLevel,
+        cwd: &std::path::Path,
+    ) -> Result<(), String> {
+        let cfg = self.config();
+        let aa = session.auto_approve.clone().unwrap_or(cfg.auto_approve.clone());
+        let remembered = risk != RiskLevel::Dangerous
+            && lock(&self.session_allow).get(&session.id).map(|s| s.contains(name)).unwrap_or(false);
+        let auto = if rp.headless && risk == RiskLevel::Dangerous {
+            false
+        } else {
+            aa.allows(risk) || (name.starts_with("mcp__") && aa.mcp_tool_allowlist.iter().any(|t| t == name)) || remembered
+        };
+        if auto {
+            return Ok(());
+        }
+        if rp.headless {
+            return Err(format!(
+                "Not permitted: this run is headless and the auto-approve settings do not allow `{name}` (risk {risk:?}). Choose another approach or ask the user to enable it."
+            ));
+        }
+        let diff = tool.preview(input, cwd).await;
+        let req = PermissionRequest {
+            id: new_id(),
+            session_id: session.id.clone(),
+            run_id: rp.run_id.clone(),
+            tool: name.to_string(),
+            input: input.clone(),
+            risk,
+            summary: tool.summarize(input),
+            diff,
+        };
+        let rid = req.id.clone();
+        self.emit(AgentEvent::PermissionRequested { request: req.clone() });
+        let decision = tokio::select! {
+            biased;
+            _ = rp.cancel.cancelled() => PermissionDecision::Deny { reason: Some("cancelled".into()) },
+            d = self.deps.permission.request(req) => d,
+        };
+        let allowed = !matches!(decision, PermissionDecision::Deny { .. });
+        self.emit(AgentEvent::PermissionResolved { request_id: rid, allowed });
+        match decision {
+            PermissionDecision::Allow => Ok(()),
+            PermissionDecision::AllowSession => {
+                lock(&self.session_allow).entry(session.id.clone()).or_default().insert(name.to_string());
+                Ok(())
+            }
+            PermissionDecision::Deny { reason } => Err(format!(
+                "The user denied permission to run `{name}`.{}",
+                reason.map(|r| format!(" Reason: {r}")).unwrap_or_default()
+            )),
+        }
+    }
+
+    pub(crate) async fn execute_calls(
+        self: &Arc<Self>,
+        rp: &RunParams,
+        session_id: &str,
+        message_id: &str,
+        calls: &[(String, String, Value)],
+        tools: &[Arc<dyn Tool>],
+    ) -> Vec<ContentPart> {
+        let session = match self.load_session(session_id).await {
+            Ok(s) => s,
+            Err(e) => {
+                return calls
+                    .iter()
+                    .map(|(id, name, _)| ContentPart::ToolResult { call_id: id.clone(), name: name.clone(), content: e.to_string(), is_error: true })
+                    .collect()
+            }
+        };
+        let cwd: PathBuf = session.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let plan = session.mode == AgentMode::Plan;
+
+        // phase 1: lookup + policy + approval (sequential, prompts in order)
+        let mut preps: Vec<Prep> = Vec::new();
+        for (id, name, input) in calls {
+            let tool = tools.iter().find(|t| &t.spec().name == name).cloned();
+            let summary = tool.as_ref().map(|t| t.summarize(input)).unwrap_or_else(|| name.clone());
+            self.emit(AgentEvent::ToolCallStarted {
+                run_id: rp.run_id.clone(),
+                session_id: session.id.clone(),
+                message_id: message_id.to_string(),
+                call_id: id.clone(),
+                name: name.clone(),
+                input: input.clone(),
+                summary,
+            });
+            let Some(tool) = tool else {
+                let avail = tools.iter().map(|t| t.spec().name).collect::<Vec<_>>().join(", ");
+                preps.push(Prep {
+                    id: id.clone(),
+                    name: name.clone(),
+                    input: input.clone(),
+                    tool: None,
+                    risk: RiskLevel::ReadOnly,
+                    immediate: Some(ToolOutput::err(format!("Unknown tool `{name}`. Available tools: {avail}"))),
+                });
+                continue;
+            };
+            let risk = tool.risk(input);
+            let mut immediate = None;
+            if rp.cancel.is_cancelled() {
+                immediate = Some(ToolOutput::err("Cancelled by user"));
+            } else if plan && risk > RiskLevel::ReadExternal && name != "switch_mode" {
+                immediate = Some(ToolOutput::err(format!(
+                    "Plan mode is active: `{name}` (risk {risk:?}) is not allowed because it could change things. Continue exploring with read-only tools, write the plan, and ask the user to switch to Act mode."
+                )));
+            } else if let Err(msg) = self.authorize(rp, &session, &tool, name, input, risk, &cwd).await {
+                immediate = Some(ToolOutput::err(msg));
+            }
+            preps.push(Prep { id: id.clone(), name: name.clone(), input: input.clone(), tool: Some(tool), risk, immediate });
+        }
+
+        // phase 2: run (consecutive read-only calls concurrently)
+        let mut results: Vec<Option<ToolOutput>> = (0..preps.len()).map(|_| None).collect();
+        let mut i = 0;
+        while i < preps.len() {
+            let is_ro = |p: &Prep| p.immediate.is_none() && p.risk <= RiskLevel::ReadExternal;
+            if is_ro(&preps[i]) {
+                let mut j = i;
+                while j < preps.len() && is_ro(&preps[j]) {
+                    j += 1;
+                }
+                let futs = preps[i..j].iter().map(|p| self.run_one(rp, &session, &cwd, plan, p));
+                let outs = futures::future::join_all(futs).await;
+                for (k, o) in outs.into_iter().enumerate() {
+                    results[i + k] = Some(o);
+                }
+                i = j;
+            } else {
+                let o = self.run_one(rp, &session, &cwd, plan, &preps[i]).await;
+                let risk = preps[i].risk;
+                let ran = preps[i].immediate.is_none();
+                results[i] = Some(o);
+                if ran && matches!(risk, RiskLevel::Write | RiskLevel::WriteExternal | RiskLevel::ExecuteSafe | RiskLevel::Execute | RiskLevel::Dangerous) {
+                    self.maybe_checkpoint(&session, message_id, &preps[i].name).await;
+                }
+                i += 1;
+            }
+        }
+
+        preps
+            .iter()
+            .zip(results)
+            .map(|(p, o)| {
+                let o = o.unwrap_or_else(|| ToolOutput::err("no result"));
+                ContentPart::ToolResult { call_id: p.id.clone(), name: p.name.clone(), content: o.content, is_error: o.is_error }
+            })
+            .collect()
+    }
+
+    async fn run_one(&self, rp: &RunParams, session: &SessionMeta, cwd: &std::path::Path, plan: bool, p: &Prep) -> ToolOutput {
+        let mut out = match (&p.immediate, &p.tool) {
+            (Some(o), _) => o.clone(),
+            (None, Some(tool)) => {
+                let ctx = ToolContext {
+                    session_id: session.id.clone(),
+                    run_id: rp.run_id.clone(),
+                    call_id: p.id.clone(),
+                    cwd: cwd.to_path_buf(),
+                    cancel: rp.cancel.clone(),
+                    events: self.deps.events.clone(),
+                    permission: self.deps.permission.clone(),
+                    read_only: plan,
+                };
+                let tool = tool.clone();
+                let input = p.input.clone();
+                let handle = tokio::spawn(async move { tool.call(input, &ctx).await });
+                let abort = handle.abort_handle();
+                tokio::select! {
+                    biased;
+                    _ = rp.cancel.cancelled() => {
+                        abort.abort();
+                        ToolOutput::err("Cancelled by user")
+                    }
+                    r = handle => match r {
+                        Ok(o) => o,
+                        Err(e) => ToolOutput::err(format!("Tool `{}` crashed: {e}", p.name)),
+                    },
+                }
+            }
+            (None, None) => ToolOutput::err("tool unavailable"),
+        };
+        out.content = clip(&out.content, MAX_TOOL_OUTPUT);
+        self.emit(AgentEvent::ToolCallFinished {
+            run_id: rp.run_id.clone(),
+            session_id: session.id.clone(),
+            call_id: p.id.clone(),
+            output: out.content.clone(),
+            is_error: out.is_error,
+            metadata: out.metadata.clone(),
+        });
+        out
+    }
+
+    async fn maybe_checkpoint(&self, session: &SessionMeta, message_id: &str, tool: &str) {
+        let cfg = self.config();
+        let (true, Some(cp), Some(cwd)) = (cfg.checkpoints_enabled, &self.deps.checkpointer, &session.cwd) else { return };
+        match cp.snapshot(cwd, &session.id, message_id, Some(tool.to_string())).await {
+            Ok(Some(c)) => {
+                if let Err(e) = self.deps.store.add_checkpoint(&c).await {
+                    tracing::warn!("add_checkpoint failed: {e}");
+                }
+                self.emit(AgentEvent::CheckpointCreated { session_id: session.id.clone(), checkpoint: c });
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!("checkpoint failed: {e}"),
+        }
+    }
+
+    // ------------------------------------------------------------ titles
+
+    pub(crate) async fn maybe_title(self: &Arc<Self>, session_id: &str) {
+        let Ok(mut s) = self.load_session(session_id).await else { return };
+        if !matches!(s.kind, SessionKind::Chat | SessionKind::SubChat) {
+            return;
+        }
+        let t = s.title.trim();
+        if !(t.is_empty() || t == "New chat" || t == "New session" || t == "Untitled") {
+            return;
+        }
+        let Ok(msgs) = self.deps.store.list_messages(session_id).await else { return };
+        let first_user = msgs.iter().find(|m| m.role == Role::User).map(|m| m.text());
+        let first_asst = msgs.iter().find(|m| m.role == Role::Assistant && !m.text().is_empty()).map(|m| m.text());
+        let (Some(u), Some(a)) = (first_user, first_asst) else { return };
+        let target = self.config().title_model.unwrap_or(RouteTarget::Auto { tags: vec!["free".into(), "fast".into()] });
+        let prompt = format!(
+            "Write a title of at most 6 words for this conversation. Reply with ONLY the title, no quotes, no punctuation at the end.\n\nUser: {}\n\nAssistant: {}",
+            clip(&u, 500),
+            clip(&a, 500)
+        );
+        let sys = Some("You write very short conversation titles.".to_string());
+        let r = self.one_shot(&target, sys, vec![Message::user_text(prompt)], &CancellationToken::new(), "chat", Some(session_id)).await;
+        let Ok(r) = r else { return };
+        let title: String = r
+            .text
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .trim_matches(|c: char| c == '"' || c == '\'' || c == '*' || c == '`' || c == '.')
+            .split_whitespace()
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(" ");
+        if title.is_empty() {
+            return;
+        }
+        // re-read to avoid clobbering concurrent updates
+        if let Ok(Some(fresh)) = self.deps.store.get_session(session_id).await {
+            s = fresh;
+        }
+        s.title = title.chars().take(80).collect();
+        s.updated_at = now_ms();
+        if self.deps.store.upsert_session(&s).await.is_ok() {
+            self.emit(AgentEvent::SessionUpdated { session: s });
+        }
+    }
+}

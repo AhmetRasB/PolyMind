@@ -1,1 +1,1396 @@
-[]
+[
+  {
+    "id": "filesystem",
+    "name": "Filesystem",
+    "description": "Read, write, search and edit files inside folders you choose.",
+    "category": "files",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "{ROOT_DIR}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "ROOT_DIR": "Folder to expose"
+    },
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "files",
+      "official"
+    ]
+  },
+  {
+    "id": "desktop-commander",
+    "name": "Desktop Commander",
+    "description": "Terminal control, file search and diff-based editing for your whole machine.",
+    "category": "files",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@wonderwhy-er/desktop-commander@latest"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/wonderwhy-er/DesktopCommanderMCP",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "terminal",
+      "files"
+    ]
+  },
+  {
+    "id": "markitdown",
+    "name": "MarkItDown",
+    "description": "Convert PDF, Word, Excel, PowerPoint, images and audio to Markdown (Microsoft).",
+    "category": "media",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "markitdown-mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/microsoft/markitdown",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "documents",
+      "convert"
+    ]
+  },
+  {
+    "id": "pandoc",
+    "name": "Pandoc",
+    "description": "Convert documents between formats (Markdown, HTML, DOCX, PDF, LaTeX...) with Pandoc.",
+    "category": "files",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-pandoc"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/vivekVells/mcp-pandoc",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "documents",
+      "convert"
+    ]
+  },
+  {
+    "id": "git",
+    "name": "Git",
+    "description": "Inspect, diff, commit and branch in a local Git repository.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-git",
+        "--repository",
+        "{REPO_PATH}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "REPO_PATH": "Path of the Git repository"
+    },
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "git",
+      "official"
+    ]
+  },
+  {
+    "id": "github",
+    "name": "GitHub",
+    "description": "Official GitHub MCP server: repos, issues, pull requests, code search and Actions (hosted).",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "GITHUB_TOKEN",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://api.githubcopilot.com/mcp/",
+      "headers": {
+        "Authorization": "Bearer {GITHUB_TOKEN}"
+      }
+    },
+    "params": {
+      "GITHUB_TOKEN": "GitHub personal access token (github.com/settings/tokens)"
+    },
+    "homepage": "https://github.com/github/github-mcp-server",
+    "license": "MIT",
+    "requires": [],
+    "tags": [
+      "git",
+      "github",
+      "official"
+    ]
+  },
+  {
+    "id": "gitlab",
+    "name": "GitLab",
+    "description": "GitLab projects, merge requests, issues and pipelines.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "GITLAB_TOKEN",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@zereight/mcp-gitlab"
+      ],
+      "env": {
+        "GITLAB_PERSONAL_ACCESS_TOKEN": "{GITLAB_TOKEN}",
+        "GITLAB_API_URL": "{GITLAB_API_URL}"
+      }
+    },
+    "params": {
+      "GITLAB_TOKEN": "GitLab personal access token",
+      "GITLAB_API_URL": "(optional) API URL for self-hosted GitLab, e.g. https://gitlab.example.com/api/v4"
+    },
+    "homepage": "https://github.com/zereight/gitlab-mcp",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "git",
+      "gitlab"
+    ]
+  },
+  {
+    "id": "docker",
+    "name": "Docker",
+    "description": "Manage Docker containers, images, volumes and networks from natural language.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-docker"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/ckreiling/mcp-server-docker",
+    "license": "GPL-3.0",
+    "requires": [
+      "uv",
+      "docker"
+    ],
+    "tags": [
+      "containers"
+    ]
+  },
+  {
+    "id": "kubernetes",
+    "name": "Kubernetes",
+    "description": "Inspect and manage Kubernetes clusters using your kubeconfig.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-server-kubernetes"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/Flux159/mcp-server-kubernetes",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "containers",
+      "k8s"
+    ]
+  },
+  {
+    "id": "serena",
+    "name": "Serena",
+    "description": "Semantic code intelligence (symbols, references, safe edits) over language servers.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/oraios/serena",
+        "serena",
+        "start-mcp-server",
+        "--project",
+        "{PROJECT_DIR}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "PROJECT_DIR": "Project folder to analyse"
+    },
+    "homepage": "https://github.com/oraios/serena",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "code",
+      "lsp",
+      "symbols"
+    ]
+  },
+  {
+    "id": "context7",
+    "name": "Context7",
+    "description": "Up-to-date, version-specific library documentation injected into prompts.",
+    "category": "docs",
+    "replaces": "Paid docs-search plugins",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@upstash/context7-mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/upstash/context7",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "docs",
+      "libraries"
+    ]
+  },
+  {
+    "id": "deepwiki",
+    "name": "DeepWiki",
+    "description": "Ask questions about any public GitHub repository using AI-generated wikis (hosted, no key).",
+    "category": "docs",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://mcp.deepwiki.com/mcp",
+      "headers": {}
+    },
+    "params": {},
+    "homepage": "https://deepwiki.com",
+    "license": null,
+    "requires": [],
+    "tags": [
+      "docs",
+      "github"
+    ]
+  },
+  {
+    "id": "figma",
+    "name": "Figma Developer",
+    "description": "Give the agent your Figma file layout and styles to implement designs.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "FIGMA_API_KEY",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "figma-developer-mcp",
+        "--stdio"
+      ],
+      "env": {
+        "FIGMA_API_KEY": "{FIGMA_API_KEY}"
+      }
+    },
+    "params": {
+      "FIGMA_API_KEY": "Figma personal access token (Figma > Settings > Security)"
+    },
+    "homepage": "https://github.com/GLips/Figma-Context-MCP",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "design"
+    ]
+  },
+  {
+    "id": "blender",
+    "name": "Blender",
+    "description": "Control Blender (scenes, objects, materials) from the model. Needs the Blender addon running.",
+    "category": "media",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "blender-mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/ahujasid/blender-mcp",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "3d",
+      "design"
+    ]
+  },
+  {
+    "id": "everything",
+    "name": "Everything (test server)",
+    "description": "Reference server exercising every MCP feature; handy for testing your setup.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-everything"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "test",
+      "official"
+    ]
+  },
+  {
+    "id": "supabase",
+    "name": "Supabase",
+    "description": "Manage Supabase projects, tables, SQL and edge functions (free tier available).",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "SUPABASE_ACCESS_TOKEN",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@supabase/mcp-server-supabase@latest",
+        "--access-token",
+        "{SUPABASE_ACCESS_TOKEN}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "SUPABASE_ACCESS_TOKEN": "Supabase personal access token"
+    },
+    "homepage": "https://github.com/supabase-community/supabase-mcp",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "database"
+    ]
+  },
+  {
+    "id": "playwright",
+    "name": "Playwright",
+    "description": "Browser automation through accessibility snapshots (Microsoft). Free local alternative to hosted browsers.",
+    "category": "browser",
+    "replaces": "Browserbase",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@playwright/mcp@latest"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/microsoft/playwright-mcp",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "browser",
+      "automation"
+    ]
+  },
+  {
+    "id": "chrome-devtools",
+    "name": "Chrome DevTools",
+    "description": "Let the agent debug and profile a live Chrome: network, console, performance traces.",
+    "category": "browser",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@latest"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "browser",
+      "debug"
+    ]
+  },
+  {
+    "id": "browsermcp",
+    "name": "Browser MCP",
+    "description": "Drive your own logged-in Chrome through the Browser MCP extension.",
+    "category": "browser",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@browsermcp/mcp@latest"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/BrowserMCP/mcp",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "browser"
+    ]
+  },
+  {
+    "id": "browser-use",
+    "name": "Browser Use",
+    "description": "Autonomous web agent from the browser-use project exposed as MCP tools.",
+    "category": "browser",
+    "replaces": "Browserbase / OpenAI Operator",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "browser-use[cli]",
+        "browser-use",
+        "--mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/browser-use/browser-use",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "browser",
+      "agent"
+    ]
+  },
+  {
+    "id": "freefall",
+    "name": "Freefall (computer use)",
+    "description": "Free computer-use agent that watches the screen and acts through a safety gate. Install Freefall first.",
+    "category": "computer-use",
+    "replaces": "OpenAI Skydive",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "freefall",
+      "args": [
+        "mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/walidboulanouar/freefall",
+    "license": "MIT",
+    "requires": [
+      "python",
+      "binary"
+    ],
+    "tags": [
+      "desktop",
+      "computer-use"
+    ]
+  },
+  {
+    "id": "deskdive",
+    "name": "DeskDive (computer use)",
+    "description": "Rust desktop-control MCP server: observe, act and annotate the screen. Install the deskdive binary first.",
+    "category": "computer-use",
+    "replaces": "OpenAI Skydive",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "deskdive",
+      "args": [
+        "mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/lymvista/DeskDive",
+    "license": "MIT OR Apache-2.0",
+    "requires": [
+      "binary"
+    ],
+    "tags": [
+      "desktop",
+      "computer-use"
+    ]
+  },
+  {
+    "id": "open-skydive",
+    "name": "Open Skydive (computer use)",
+    "description": "Open-source Skydive-style desktop agent bridge. Needs a checkout with npm ci done.",
+    "category": "computer-use",
+    "replaces": "OpenAI Skydive",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "node",
+      "args": [
+        "{OPEN_SKYDIVE_DIR}/desktop/mcp.mjs"
+      ],
+      "env": {}
+    },
+    "params": {
+      "OPEN_SKYDIVE_DIR": "Path of your open-skydive checkout"
+    },
+    "homepage": "https://github.com/Valen-Team/open-skydive",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "desktop",
+      "computer-use"
+    ]
+  },
+  {
+    "id": "duckduckgo",
+    "name": "DuckDuckGo Search",
+    "description": "Free web search and page fetching, no API key.",
+    "category": "search",
+    "replaces": "Perplexity / paid search APIs",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "duckduckgo-mcp-server"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/nickclyde/duckduckgo-mcp-server",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "search",
+      "no-key"
+    ]
+  },
+  {
+    "id": "searxng",
+    "name": "SearXNG",
+    "description": "Private meta-search through your own SearXNG instance.",
+    "category": "search",
+    "replaces": "Perplexity / Exa",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-searxng"
+      ],
+      "env": {
+        "SEARXNG_URL": "{SEARXNG_URL}"
+      }
+    },
+    "params": {
+      "SEARXNG_URL": "Base URL of your SearXNG instance, e.g. http://localhost:8080"
+    },
+    "homepage": "https://github.com/ihor-sokoliuk/mcp-searxng",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "search",
+      "self-hosted"
+    ]
+  },
+  {
+    "id": "brave-search",
+    "name": "Brave Search",
+    "description": "Web, local and news search (generous free tier).",
+    "category": "search",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "BRAVE_API_KEY",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@brave/brave-search-mcp-server"
+      ],
+      "env": {
+        "BRAVE_API_KEY": "{BRAVE_API_KEY}"
+      }
+    },
+    "params": {
+      "BRAVE_API_KEY": "Brave Search API key (brave.com/search/api)"
+    },
+    "homepage": "https://github.com/brave/brave-search-mcp-server",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "search"
+    ]
+  },
+  {
+    "id": "exa",
+    "name": "Exa Search",
+    "description": "Neural web search and code search (hosted, free tier).",
+    "category": "search",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "EXA_API_KEY",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://mcp.exa.ai/mcp?exaApiKey={EXA_API_KEY}",
+      "headers": {}
+    },
+    "params": {
+      "EXA_API_KEY": "Exa API key (dashboard.exa.ai)"
+    },
+    "homepage": "https://docs.exa.ai/reference/exa-mcp",
+    "license": null,
+    "requires": [],
+    "tags": [
+      "search"
+    ]
+  },
+  {
+    "id": "tavily",
+    "name": "Tavily Search",
+    "description": "Search and extraction built for agents (hosted, free tier).",
+    "category": "search",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "TAVILY_API_KEY",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://mcp.tavily.com/mcp/?tavilyApiKey={TAVILY_API_KEY}",
+      "headers": {}
+    },
+    "params": {
+      "TAVILY_API_KEY": "Tavily API key (app.tavily.com)"
+    },
+    "homepage": "https://github.com/tavily-ai/tavily-mcp",
+    "license": null,
+    "requires": [],
+    "tags": [
+      "search"
+    ]
+  },
+  {
+    "id": "fetch",
+    "name": "Fetch",
+    "description": "Fetch a URL and return clean Markdown for the model.",
+    "category": "search",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-fetch"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "web",
+      "official"
+    ]
+  },
+  {
+    "id": "crawl4ai",
+    "name": "Crawl4AI (self-hosted)",
+    "description": "Crawl and extract web pages with a local Crawl4AI Docker container (run: docker run -p 11235:11235 unclecode/crawl4ai).",
+    "category": "search",
+    "replaces": "Firecrawl Cloud",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "mcp-remote",
+        "http://127.0.0.1:11235/mcp/sse",
+        "--transport",
+        "sse-only"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/unclecode/crawl4ai",
+    "license": "Apache-2.0",
+    "requires": [
+      "node",
+      "docker"
+    ],
+    "tags": [
+      "scraping",
+      "self-hosted"
+    ]
+  },
+  {
+    "id": "firecrawl",
+    "name": "Firecrawl (self-hosted)",
+    "description": "Firecrawl MCP pointed at your own self-hosted Firecrawl API instead of the paid cloud.",
+    "category": "search",
+    "replaces": "Firecrawl Cloud",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "firecrawl-mcp"
+      ],
+      "env": {
+        "FIRECRAWL_API_URL": "{FIRECRAWL_API_URL}",
+        "FIRECRAWL_API_KEY": "{FIRECRAWL_API_KEY}"
+      }
+    },
+    "params": {
+      "FIRECRAWL_API_URL": "Your self-hosted Firecrawl URL, e.g. http://localhost:3002",
+      "FIRECRAWL_API_KEY": "(optional) API key if your instance requires one"
+    },
+    "homepage": "https://github.com/firecrawl/firecrawl-mcp-server",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "scraping",
+      "self-hosted"
+    ]
+  },
+  {
+    "id": "memory",
+    "name": "Memory (knowledge graph)",
+    "description": "Persistent knowledge-graph memory stored in a local file.",
+    "category": "memory",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-memory"
+      ],
+      "env": {
+        "MEMORY_FILE_PATH": "{MEMORY_FILE_PATH}"
+      }
+    },
+    "params": {
+      "MEMORY_FILE_PATH": "(optional) JSON file for the memory graph"
+    },
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "memory",
+      "official"
+    ]
+  },
+  {
+    "id": "basic-memory",
+    "name": "Basic Memory",
+    "description": "Local-first knowledge base: notes as Markdown files you can also open in Obsidian.",
+    "category": "memory",
+    "replaces": "Cloud memory services",
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "basic-memory",
+        "mcp"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/basicmachines-co/basic-memory",
+    "license": "AGPL-3.0",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "memory",
+      "notes"
+    ]
+  },
+  {
+    "id": "sequential-thinking",
+    "name": "Sequential Thinking",
+    "description": "Structured step-by-step reasoning with revision and branching.",
+    "category": "reasoning",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-sequential-thinking"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "reasoning",
+      "official"
+    ]
+  },
+  {
+    "id": "sqlite",
+    "name": "SQLite",
+    "description": "Query and analyse a local SQLite database.",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-sqlite",
+        "--db-path",
+        "{DB_PATH}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "DB_PATH": "Path of the .db file"
+    },
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "database",
+      "official"
+    ]
+  },
+  {
+    "id": "postgres",
+    "name": "Postgres Pro",
+    "description": "Postgres access with index tuning, health checks and safe read-only mode.",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "postgres-mcp",
+        "--access-mode=restricted"
+      ],
+      "env": {
+        "DATABASE_URI": "{DATABASE_URI}"
+      }
+    },
+    "params": {
+      "DATABASE_URI": "postgresql://user:pass@host:5432/db"
+    },
+    "homepage": "https://github.com/crystaldba/postgres-mcp",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "database"
+    ]
+  },
+  {
+    "id": "duckdb",
+    "name": "DuckDB",
+    "description": "Analytical SQL over local files (CSV, Parquet, JSON) with DuckDB.",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-motherduck",
+        "--db-path",
+        ":memory:"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/motherduckdb/mcp-server-motherduck",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "database",
+      "analytics"
+    ]
+  },
+  {
+    "id": "redis",
+    "name": "Redis",
+    "description": "Official Redis MCP server for key-value, JSON and search operations.",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "--from",
+        "redis-mcp-server@latest",
+        "redis-mcp-server",
+        "--url",
+        "{REDIS_URL}"
+      ],
+      "env": {}
+    },
+    "params": {
+      "REDIS_URL": "e.g. redis://127.0.0.1:6379/0"
+    },
+    "homepage": "https://github.com/redis/mcp-redis",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "database",
+      "official"
+    ]
+  },
+  {
+    "id": "mongodb",
+    "name": "MongoDB",
+    "description": "Official MongoDB MCP server for collections and aggregations.",
+    "category": "data",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "mongodb-mcp-server",
+        "--readOnly"
+      ],
+      "env": {
+        "MDB_MCP_CONNECTION_STRING": "{MONGODB_URI}"
+      }
+    },
+    "params": {
+      "MONGODB_URI": "mongodb://localhost:27017"
+    },
+    "homepage": "https://github.com/mongodb-js/mongodb-mcp-server",
+    "license": "Apache-2.0",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "database",
+      "official"
+    ]
+  },
+  {
+    "id": "obsidian",
+    "name": "Obsidian",
+    "description": "Read and search your Obsidian vault through the Local REST API plugin.",
+    "category": "productivity",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "OBSIDIAN_API_KEY",
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-obsidian"
+      ],
+      "env": {
+        "OBSIDIAN_API_KEY": "{OBSIDIAN_API_KEY}",
+        "OBSIDIAN_HOST": "127.0.0.1",
+        "OBSIDIAN_PORT": "27124"
+      }
+    },
+    "params": {
+      "OBSIDIAN_API_KEY": "Key from the Obsidian Local REST API plugin"
+    },
+    "homepage": "https://github.com/MarkusPfundstein/mcp-obsidian",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "notes"
+    ]
+  },
+  {
+    "id": "notion",
+    "name": "Notion",
+    "description": "Official Notion MCP server for pages and databases.",
+    "category": "productivity",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "NOTION_TOKEN",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@notionhq/notion-mcp-server"
+      ],
+      "env": {
+        "NOTION_TOKEN": "{NOTION_TOKEN}"
+      }
+    },
+    "params": {
+      "NOTION_TOKEN": "Notion integration token (notion.so/profile/integrations)"
+    },
+    "homepage": "https://github.com/makenotion/notion-mcp-server",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "notes",
+      "official"
+    ]
+  },
+  {
+    "id": "slack",
+    "name": "Slack",
+    "description": "Read channels and threads, search and post messages in Slack.",
+    "category": "productivity",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "SLACK_USER_TOKEN",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "slack-mcp-server@latest",
+        "--transport",
+        "stdio"
+      ],
+      "env": {
+        "SLACK_MCP_XOXP_TOKEN": "{SLACK_USER_TOKEN}"
+      }
+    },
+    "params": {
+      "SLACK_USER_TOKEN": "Slack user OAuth token (xoxp-...)"
+    },
+    "homepage": "https://github.com/korotovsky/slack-mcp-server",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "chat"
+    ]
+  },
+  {
+    "id": "google-workspace",
+    "name": "Google Workspace",
+    "description": "Gmail, Drive, Docs, Sheets, Calendar and more with your own Google OAuth client.",
+    "category": "productivity",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "GOOGLE_CLIENT_ID",
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "workspace-mcp"
+      ],
+      "env": {
+        "GOOGLE_OAUTH_CLIENT_ID": "{GOOGLE_CLIENT_ID}",
+        "GOOGLE_OAUTH_CLIENT_SECRET": "{GOOGLE_CLIENT_SECRET}"
+      }
+    },
+    "params": {
+      "GOOGLE_CLIENT_ID": "Google Cloud OAuth client id",
+      "GOOGLE_CLIENT_SECRET": "Google Cloud OAuth client secret"
+    },
+    "homepage": "https://github.com/taylorwilsdon/google_workspace_mcp",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "gmail",
+      "drive",
+      "calendar"
+    ]
+  },
+  {
+    "id": "youtube-transcript",
+    "name": "YouTube Transcript",
+    "description": "Fetch transcripts of YouTube videos.",
+    "category": "media",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@kimtaeyoon83/mcp-server-youtube-transcript"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/kimtaeyoon83/mcp-server-youtube-transcript",
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "video",
+      "transcripts"
+    ]
+  },
+  {
+    "id": "time",
+    "name": "Time",
+    "description": "Current time and timezone conversion.",
+    "category": "dev",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "mcp-server-time"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "utility",
+      "official"
+    ]
+  },
+  {
+    "id": "arxiv",
+    "name": "arXiv",
+    "description": "Search and read papers from arXiv.",
+    "category": "search",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "arxiv-mcp-server"
+      ],
+      "env": {}
+    },
+    "params": {},
+    "homepage": "https://github.com/blazickjp/arxiv-mcp-server",
+    "license": "Apache-2.0",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "research"
+    ]
+  },
+  {
+    "id": "huggingface",
+    "name": "Hugging Face",
+    "description": "Search models, datasets and Spaces on the Hugging Face Hub (hosted).",
+    "category": "ai",
+    "replaces": null,
+    "free": true,
+    "requiresKey": "HF_TOKEN",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://huggingface.co/mcp",
+      "headers": {
+        "Authorization": "Bearer {HF_TOKEN}"
+      }
+    },
+    "params": {
+      "HF_TOKEN": "Hugging Face access token (huggingface.co/settings/tokens)"
+    },
+    "homepage": "https://huggingface.co/mcp",
+    "license": null,
+    "requires": [],
+    "tags": [
+      "ai",
+      "models"
+    ]
+  },
+  {
+    "id": "polymind-self",
+    "name": "Polymind (this app)",
+    "description": "Use Polymind's free model pool from other tools: list_models, ask_model, council. Enable the gateway MCP server first.",
+    "category": "ai",
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "transport": {
+      "type": "streamable_http",
+      "url": "http://127.0.0.1:4141/mcp",
+      "headers": {}
+    },
+    "params": {},
+    "homepage": "http://127.0.0.1:4141",
+    "license": "MIT",
+    "requires": [],
+    "tags": [
+      "ai",
+      "polymind"
+    ]
+  }
+]

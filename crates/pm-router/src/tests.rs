@@ -1,0 +1,533 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use futures::StreamExt;
+use pm_types::*;
+
+use crate::{MemorySecrets, Router};
+
+// ---------------------------------------------------------------- fakes
+
+#[derive(Default)]
+struct MemStore {
+    kv: Mutex<HashMap<String, serde_json::Value>>,
+}
+
+fn unsupported<T>() -> PmResult<T> {
+    Err(PmError::other("not supported by MemStore"))
+}
+
+#[async_trait]
+impl Store for MemStore {
+    async fn list_projects(&self) -> PmResult<Vec<Project>> {
+        Ok(vec![])
+    }
+    async fn upsert_project(&self, _: &Project) -> PmResult<()> {
+        unsupported()
+    }
+    async fn delete_project(&self, _: &str) -> PmResult<()> {
+        unsupported()
+    }
+    async fn list_sessions(&self, _: Option<&str>, _: bool) -> PmResult<Vec<SessionMeta>> {
+        Ok(vec![])
+    }
+    async fn get_session(&self, _: &str) -> PmResult<Option<SessionMeta>> {
+        Ok(None)
+    }
+    async fn upsert_session(&self, _: &SessionMeta) -> PmResult<()> {
+        unsupported()
+    }
+    async fn delete_session(&self, _: &str) -> PmResult<()> {
+        unsupported()
+    }
+    async fn child_sessions(&self, _: &str) -> PmResult<Vec<SessionMeta>> {
+        Ok(vec![])
+    }
+    async fn list_messages(&self, _: &str) -> PmResult<Vec<Message>> {
+        Ok(vec![])
+    }
+    async fn append_message(&self, _: &str, _: &Message) -> PmResult<()> {
+        unsupported()
+    }
+    async fn update_message(&self, _: &str, _: &Message) -> PmResult<()> {
+        unsupported()
+    }
+    async fn truncate_after(&self, _: &str, _: &str) -> PmResult<()> {
+        unsupported()
+    }
+    async fn search_messages(&self, _: &str, _: usize) -> PmResult<Vec<(SessionMeta, Message)>> {
+        Ok(vec![])
+    }
+    async fn list_agents(&self) -> PmResult<Vec<AgentProfile>> {
+        Ok(vec![])
+    }
+    async fn upsert_agent(&self, _: &AgentProfile) -> PmResult<()> {
+        unsupported()
+    }
+    async fn delete_agent(&self, _: &str) -> PmResult<()> {
+        unsupported()
+    }
+    async fn list_checkpoints(&self, _: &str) -> PmResult<Vec<Checkpoint>> {
+        Ok(vec![])
+    }
+    async fn add_checkpoint(&self, _: &Checkpoint) -> PmResult<()> {
+        unsupported()
+    }
+    async fn record_usage(&self, _: &UsageRecord) -> PmResult<()> {
+        Ok(())
+    }
+    async fn usage_summary(&self, _: &UsageQuery) -> PmResult<UsageSummary> {
+        Ok(UsageSummary::default())
+    }
+    async fn recent_usage(&self, _: usize) -> PmResult<Vec<UsageRecord>> {
+        Ok(vec![])
+    }
+    async fn kv_get(&self, key: &str) -> PmResult<Option<serde_json::Value>> {
+        Ok(self.kv.lock().unwrap().get(key).cloned())
+    }
+    async fn kv_set(&self, key: &str, value: &serde_json::Value) -> PmResult<()> {
+        self.kv.lock().unwrap().insert(key.to_string(), value.clone());
+        Ok(())
+    }
+    async fn kv_delete(&self, key: &str) -> PmResult<()> {
+        self.kv.lock().unwrap().remove(key);
+        Ok(())
+    }
+    async fn kv_list(&self, prefix: &str) -> PmResult<Vec<(String, serde_json::Value)>> {
+        Ok(self.kv.lock().unwrap().iter().filter(|(k, _)| k.starts_with(prefix)).map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+}
+
+#[derive(Clone)]
+enum Behavior {
+    Ok(&'static str),
+    Err(ProviderError),
+    FirstErr(ProviderError),
+}
+
+type Script = Arc<dyn Fn(&str, Option<&str>, &str) -> Behavior + Send + Sync>;
+
+#[derive(Default)]
+struct Calls {
+    /// "provider|key|model"
+    log: Mutex<Vec<String>>,
+    systems: Mutex<Vec<Option<String>>>,
+}
+
+struct FakeProvider {
+    cfg: ProviderConfig,
+    key: Option<String>,
+    script: Script,
+    calls: Arc<Calls>,
+}
+
+#[async_trait]
+impl Provider for FakeProvider {
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(self.cfg.default_models.clone())
+    }
+    async fn chat_stream(&self, req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        self.calls.log.lock().unwrap().push(format!("{}|{}|{}", self.cfg.id, self.key.clone().unwrap_or_default(), req.model));
+        self.calls.systems.lock().unwrap().push(req.system.clone());
+        match (self.script)(&self.cfg.id, self.key.as_deref(), &req.model) {
+            Behavior::Err(e) => Err(e),
+            Behavior::FirstErr(e) => Ok(Box::pin(futures::stream::iter(vec![Err(e)]))),
+            Behavior::Ok(t) => Ok(Box::pin(futures::stream::iter(vec![
+                Ok(StreamEvent::TextDelta { text: t.to_string() }),
+                Ok(StreamEvent::Usage { usage: Usage { input_tokens: 3, output_tokens: 10, ..Default::default() } }),
+                Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn }),
+            ]))),
+        }
+    }
+}
+
+struct FakeFactory {
+    script: Script,
+    calls: Arc<Calls>,
+}
+
+impl ProviderFactory for FakeFactory {
+    fn build(&self, cfg: &ProviderConfig, api_key: Option<String>) -> Arc<dyn Provider> {
+        Arc::new(FakeProvider { cfg: cfg.clone(), key: api_key, script: self.script.clone(), calls: self.calls.clone() })
+    }
+}
+
+async fn setup(script: impl Fn(&str, Option<&str>, &str) -> Behavior + Send + Sync + 'static) -> (Arc<Router>, Arc<Calls>) {
+    let calls = Arc::new(Calls::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(script), calls: calls.clone() });
+    let r = Router::build(Arc::new(MemStore::default()), Arc::new(MemorySecrets::new()), factory, Router::builtin_catalog(), false)
+        .await
+        .unwrap();
+    // Hermetic: CLI bridges may be installed on the dev machine.
+    for id in ["claude-cli", "codex-cli", "gemini-cli"] {
+        r.set_provider_enabled(id, false).await.unwrap();
+    }
+    (r, calls)
+}
+
+fn req(text: &str) -> ChatRequest {
+    ChatRequest {
+        model: String::new(),
+        messages: vec![Message {
+            id: "m1".into(),
+            role: Role::User,
+            parts: vec![ContentPart::text(text)],
+            model: None,
+            agent: None,
+            created_at: 0,
+        }],
+        ..Default::default()
+    }
+}
+
+fn model_target(m: &str, fb: &[&str]) -> RouteTarget {
+    RouteTarget::Model { model: m.parse().unwrap(), fallbacks: fb.iter().map(|f| f.parse().unwrap()).collect() }
+}
+
+async fn drain(mut s: ChatStream) -> String {
+    let mut out = String::new();
+    while let Some(ev) = s.next().await {
+        if let Ok(StreamEvent::TextDelta { text }) = ev {
+            out.push_str(&text);
+        }
+    }
+    out
+}
+
+fn rate_limited(ms: Option<u64>) -> ProviderError {
+    ProviderError::RateLimited { retry_after_ms: ms, message: "slow down".into() }
+}
+
+fn calls_of(c: &Calls) -> Vec<String> {
+    c.log.lock().unwrap().clone()
+}
+
+// ---------------------------------------------------------------- tests
+
+#[tokio::test]
+async fn catalog_is_valid() {
+    let cfgs: Vec<ProviderConfig> = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    assert!(cfgs.len() >= 30);
+    let mut ids: Vec<&str> = cfgs.iter().map(|c| c.id.as_str()).collect();
+    ids.sort();
+    let n = ids.len();
+    ids.dedup();
+    assert_eq!(n, ids.len(), "duplicate provider ids");
+    for c in &cfgs {
+        assert!(c.builtin, "{} not builtin", c.id);
+        assert!(c.description.is_some() && c.docs_url.is_some(), "{} lacks metadata", c.id);
+        if c.auth == AuthMethod::ApiKey {
+            assert!(c.api_key_env.is_some() && c.signup_url.is_some() && c.base_url.is_some(), "{}", c.id);
+        }
+        if c.tier == ProviderTier::Free {
+            assert!(c.default_models.iter().any(|m| m.free), "{} has no free models", c.id);
+        }
+        for m in &c.default_models {
+            assert_eq!(m.provider, c.id);
+        }
+    }
+    let or = cfgs.iter().find(|c| c.id == "openrouter").unwrap();
+    assert_eq!(or.extra_headers.get("X-Title").map(String::as_str), Some("Polymind"));
+    for a in Router::default_aliases() {
+        if let RouteTarget::Model { model, fallbacks } = a.target {
+            for m in std::iter::once(model).chain(fallbacks) {
+                assert!(cfgs.iter().any(|c| c.id == m.provider), "alias {} references unknown provider {}", a.handle, m.provider);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn key_rotation_and_cooldown() {
+    let (r, calls) = setup(|_, key, _| match key {
+        Some("k1") => Behavior::Err(rate_limited(Some(5000))),
+        _ => Behavior::Ok("hi"),
+    })
+    .await;
+    r.add_key("groq", "a", "k1").await.unwrap();
+    r.add_key("groq", "b", "k2").await.unwrap();
+    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(m.to_string(), "groq/llama-3.3-70b-versatile");
+    assert_eq!(drain(s).await, "hi");
+    assert_eq!(calls_of(&calls), vec!["groq|k1|llama-3.3-70b-versatile", "groq|k2|llama-3.3-70b-versatile"]);
+
+    // Second request skips the cooling key.
+    calls.log.lock().unwrap().clear();
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    assert_eq!(calls_of(&calls), vec!["groq|k2|llama-3.3-70b-versatile"]);
+
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    let a = st.keys.iter().find(|k| k.label == "a").unwrap();
+    assert!(a.cooldown_until.is_some());
+    assert_eq!(a.masked, "••••");
+}
+
+#[tokio::test]
+async fn auth_error_disables_key() {
+    let (r, calls) = setup(|_, key, _| match key {
+        Some("bad") => Behavior::Err(ProviderError::Auth { message: "invalid key".into() }),
+        _ => Behavior::Ok("ok"),
+    })
+    .await;
+    r.add_key("groq", "a", "bad").await.unwrap();
+    r.add_key("groq", "b", "good").await.unwrap();
+    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    assert_eq!(calls_of(&calls).len(), 2);
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    let a = st.keys.iter().find(|k| k.label == "a").unwrap();
+    assert!(!a.enabled);
+    assert!(a.last_error.as_deref().unwrap().contains("invalid key"));
+}
+
+#[tokio::test]
+async fn fallback_before_first_token_emits_event() {
+    let (r, calls) = setup(|p, _, _| match p {
+        "groq" => Behavior::FirstErr(ProviderError::Server { status: 503, message: "down".into() }),
+        _ => Behavior::Ok("from cerebras"),
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    r.set_event_sink(EventSink::new(move |e| ev.lock().unwrap().push(e)));
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/llama-3.3-70b"]);
+    let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(m.to_string(), "cerebras/llama-3.3-70b");
+    assert_eq!(drain(s).await, "from cerebras");
+    assert_eq!(calls_of(&calls).len(), 2);
+    let evs = events.lock().unwrap();
+    assert!(evs.iter().any(|e| matches!(e, AgentEvent::ModelFallback { from, to, .. }
+        if from.provider == "groq" && to.provider == "cerebras")));
+}
+
+#[tokio::test]
+async fn equivalent_models_are_tried_when_allowed() {
+    let (r, calls) = setup(|p, _, _| match p {
+        "openai" => Behavior::Err(ProviderError::QuotaExhausted { message: "no quota".into() }),
+        _ => Behavior::Ok("free alt"),
+    })
+    .await;
+    r.add_key("openai", "a", "o").await.unwrap();
+    r.add_key("groq", "a", "g").await.unwrap();
+    let t = model_target("openai/gpt-5", &[]);
+    let (m, _s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(m.provider, "groq", "{:?}", calls_of(&calls));
+
+    // allow_fallbacks=false -> error surfaces
+    let prefs = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&t, &prefs, req("x"), CancellationToken::new()).await.err().unwrap();
+    // the openai key is cooling down after the quota error above
+    assert!(matches!(e, ProviderError::RateLimited { .. }), "{e:?}");
+    assert!(e.to_string().contains("Tried"));
+}
+
+#[tokio::test]
+async fn non_fallbackable_error_returns_immediately() {
+    let (r, calls) = setup(|_, _, _| Behavior::Err(ProviderError::bad_request("nope"))).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/llama-3.3-70b"]);
+    let e = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::BadRequest { .. }));
+    assert_eq!(calls_of(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn auto_free_first_and_filters() {
+    let (r, _calls) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("openai", "a", "o").await.unwrap();
+    r.add_key("groq", "a", "g").await.unwrap();
+    let cands = r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default());
+    assert!(!cands.is_empty());
+    assert_eq!(cands[0].provider, "groq", "free provider must come first: {cands:?}");
+    assert!(cands.iter().position(|m| m.provider == "openai").unwrap() > cands.iter().rposition(|m| m.provider == "groq").unwrap());
+
+    // tag filter + free-only
+    let coding = r.auto_candidates(&["coding".into(), "free".into()], &prefs(), &crate::routing::Needs::default());
+    assert!(coding.iter().all(|m| m.provider == "groq"));
+    assert!(!coding.is_empty());
+
+    // only / ignore
+    let only = r.auto_candidates(&[], &RoutingPrefs { only: vec!["openai".into()], ..prefs() }, &crate::routing::Needs::default());
+    assert!(only.iter().all(|m| m.provider == "openai"));
+    let ign = r.auto_candidates(&[], &RoutingPrefs { ignore: vec!["groq".into()], ..prefs() }, &crate::routing::Needs::default());
+    assert!(ign.iter().all(|m| m.provider != "groq"));
+
+    // order puts listed providers first
+    let ord = r.auto_candidates(&[], &RoutingPrefs { order: vec!["openai".into()], ..prefs() }, &crate::routing::Needs::default());
+    assert_eq!(ord[0].provider, "openai");
+
+    // free_only drops paid
+    let fo = r.auto_candidates(&[], &RoutingPrefs { free_only: true, ..prefs() }, &crate::routing::Needs::default());
+    assert!(fo.iter().all(|m| m.provider != "openai"));
+}
+
+#[tokio::test]
+async fn auto_prefers_measured_fast_models() {
+    let (r, _calls) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let base = r.auto_candidates(&["coding".into()], &prefs(), &crate::routing::Needs::default());
+    assert!(base.len() >= 2);
+    // Make the currently-last model look very fast and reliable, the first one slow/erroring.
+    let last = base.last().unwrap().clone();
+    {
+        let mut b = r.stats.lock().unwrap();
+        for _ in 0..5 {
+            b.record_ok(&last, 100, Some(500.0), now_ms());
+            b.record_error(&base[0], now_ms());
+        }
+    }
+    let after = r.auto_candidates(&["coding".into()], &prefs(), &crate::routing::Needs::default());
+    assert_eq!(after[0], last);
+    assert_eq!(r.model_stats().await.len(), 2);
+}
+
+#[tokio::test]
+async fn capability_filtering() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let mut rq = req("look");
+    rq.messages[0].parts.push(ContentPart::Image { media_type: "image/png".into(), data_base64: "AAAA".into() });
+    let (m, _s) = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &prefs(), rq, CancellationToken::new()).await.unwrap();
+    let info = r.get_model(&m).await.unwrap();
+    assert!(info.capabilities.vision, "{m}");
+
+    // An explicit non-vision model is skipped in favour of a vision fallback.
+    let mut rq = req("look");
+    rq.messages[0].parts.push(ContentPart::Image { media_type: "image/png".into(), data_base64: "AAAA".into() });
+    let t = model_target("groq/llama-3.3-70b-versatile", &["groq/meta-llama/llama-4-scout-17b-16e-instruct"]);
+    let (m, _s) = r.chat_stream(&t, &prefs(), rq, CancellationToken::new()).await.unwrap();
+    assert_eq!(m.model, "meta-llama/llama-4-scout-17b-16e-instruct");
+
+    // Nothing matches: clear error.
+    let e = r
+        .chat_stream(&RouteTarget::Auto { tags: vec!["local".into()] }, &prefs(), req("x"), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, ProviderError::ModelNotFound { .. }));
+}
+
+#[tokio::test]
+async fn preset_resolution() {
+    let (r, calls) = setup(|p, _, _| match p {
+        "groq" => Behavior::Err(rate_limited(None)),
+        _ => Behavior::Ok("preset"),
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let p = Preset {
+        slug: "my-coder".into(),
+        name: "My coder".into(),
+        description: None,
+        models: vec!["groq/llama-3.3-70b-versatile".parse().unwrap(), "cerebras/llama-3.3-70b".parse().unwrap()],
+        routing: prefs(),
+        system_prompt: Some("You are terse.".into()),
+        temperature: Some(0.1),
+        max_tokens: Some(512),
+        version: 0,
+        updated_at: 0,
+    };
+    let saved = r.save_preset(p.clone()).await.unwrap();
+    assert_eq!(saved.version, 1);
+    assert!(saved.updated_at > 0);
+    assert_eq!(r.save_preset(p).await.unwrap().version, 2);
+    assert_eq!(r.list_presets().await.unwrap().len(), 1);
+
+    let (m, s) = r
+        .chat_stream(&RouteTarget::Preset { slug: "my-coder".into() }, &prefs(), req("x"), CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(m.provider, "cerebras");
+    drain(s).await;
+    assert!(calls.systems.lock().unwrap().iter().all(|s| s.as_deref() == Some("You are terse.")));
+
+    let e = r
+        .chat_stream(&RouteTarget::Preset { slug: "nope".into() }, &prefs(), req("x"), CancellationToken::new())
+        .await
+        .err()
+        .unwrap();
+    assert!(matches!(e, ProviderError::ModelNotFound { .. }));
+
+    r.delete_preset("my-coder").await.unwrap();
+    assert!(r.list_presets().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn alias_resolution() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let aliases = Router::default_aliases();
+    // nothing configured: model aliases do not resolve (CLI bridge not installed in tests)
+    assert!(r.resolve_alias("gpt", &aliases).await.is_none());
+    // auto aliases always resolve
+    assert!(matches!(r.resolve_alias("@free", &aliases).await, Some(RouteTarget::Auto { .. })));
+    // only an OpenRouter key: falls through to the openrouter fallback
+    r.add_key("openrouter", "a", "or").await.unwrap();
+    match r.resolve_alias("claude", &aliases).await.unwrap() {
+        RouteTarget::Model { model, fallbacks } => {
+            assert_eq!(model.provider, "openrouter");
+            assert!(fallbacks.is_empty());
+        }
+        t => panic!("unexpected {t:?}"),
+    }
+    // with an Anthropic key the primary wins and keeps the remaining fallbacks
+    r.add_key("anthropic", "a", "an").await.unwrap();
+    match r.resolve_alias("claude", &aliases).await.unwrap() {
+        RouteTarget::Model { model, fallbacks } => {
+            assert_eq!(model.provider, "anthropic");
+            assert_eq!(fallbacks.len(), 2);
+        }
+        t => panic!("unexpected {t:?}"),
+    }
+    assert!(r.resolve_alias("unknown", &aliases).await.is_none());
+}
+
+#[tokio::test]
+async fn key_management_and_persistence() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let k = r.add_key("groq", "work", "gsk_abcdefghijklmnop1234").await.unwrap();
+    assert_eq!(k.masked, "gsk_…1234");
+    assert!(r.add_key("groq", "", "x").await.is_err());
+    assert!(r.add_key("nope", "a", "x").await.is_err());
+    r.add_key("groq", "home", "k2").await.unwrap();
+    r.set_key_priority("groq", "home", -1).await.unwrap();
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    assert!(st.enabled && st.keys.len() == 2);
+    r.remove_key("groq", "work").await.unwrap();
+    assert!(r.remove_key("groq", "work").await.is_err());
+
+    // custom provider round trip
+    let mut cfg: ProviderConfig = serde_json::from_str(Router::builtin_catalog()).map(|v: Vec<ProviderConfig>| v[0].clone()).unwrap();
+    cfg.id = "mine".into();
+    r.save_custom_provider(cfg).await.unwrap();
+    assert!(r.list_providers().await.iter().any(|p| p.config.id == "mine" && !p.config.builtin));
+    r.delete_custom_provider("mine").await.unwrap();
+    assert!(r.delete_custom_provider("mine").await.is_err());
+}
+
+#[tokio::test]
+async fn test_provider_and_refresh_cache_models() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let s = r.test_provider("groq").await.unwrap();
+    assert_eq!(s.health, ProviderHealth::NoKey);
+    r.add_key("groq", "a", "g").await.unwrap();
+    let s = r.test_provider("groq").await.unwrap();
+    assert_eq!(s.health, ProviderHealth::Ok);
+    assert!(s.model_count > 0);
+    assert!(r.get_model(&ModelRef::new("groq", "llama-3.3-70b-versatile")).await.is_some());
+    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| m.provider == "groq"));
+}
+
+/// NOTE: `RoutingPrefs::default()` (derive) has `allow_fallbacks == false`; the serde default is `true`.
+fn prefs() -> RoutingPrefs {
+    serde_json::from_str("{}").unwrap()
+}

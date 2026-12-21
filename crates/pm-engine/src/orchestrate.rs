@@ -1,0 +1,779 @@
+//! Orchestration: model-facing tools (ask_model, spawn_agent, run_parallel, council, load_skill,
+//! switch_mode), sub-agents, compare fan-out and agent teams.
+
+use std::sync::{Arc, Weak};
+
+use pm_types::*;
+use serde_json::{json, Value};
+
+use crate::agentloop::{EvCtx, LoopOutcome, RunParams};
+use crate::context::clip;
+use crate::{lock, Engine, RunTeamArgs, TeamMode, MAX_AGENT_DEPTH};
+
+pub(crate) type Answer = (String, Option<ModelRef>, Result<String, String>);
+
+pub(crate) fn format_answers(answers: &[Answer]) -> String {
+    answers
+        .iter()
+        .map(|(label, model, r)| {
+            let who = match model {
+                Some(m) => format!("{label} ({m})"),
+                None => label.clone(),
+            };
+            match r {
+                Ok(t) => format!("### {who}\n{}\n", t.trim()),
+                Err(e) => format!("### {who}\n[failed: {e}]\n"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) struct ChildSpec {
+    pub task: String,
+    pub target: RouteTarget,
+    pub profile: Option<AgentProfile>,
+    pub tools: Option<Vec<String>>,
+    pub kind: SessionKind,
+    pub extra_system: Option<String>,
+    pub label: String,
+}
+
+struct Member {
+    label: String,
+    target: RouteTarget,
+    profile: Option<AgentProfile>,
+}
+
+impl Engine {
+    // ------------------------------------------------------------ children
+
+    /// Run `spec` in a new child session (full agent loop) and wait for it.
+    pub(crate) async fn run_child(
+        self: &Arc<Self>,
+        parent: &SessionMeta,
+        parent_run_id: &str,
+        parent_depth: u32,
+        headless: bool,
+        cancel: &CancellationToken,
+        spec: ChildSpec,
+    ) -> PmResult<(String, LoopOutcome)> {
+        if parent_depth >= MAX_AGENT_DEPTH {
+            return Err(PmError::Invalid(format!("maximum sub-agent depth ({MAX_AGENT_DEPTH}) reached")));
+        }
+        let last = self.deps.store.list_messages(&parent.id).await.ok().and_then(|m| m.last().map(|x| x.id.clone()));
+        let title: String = spec.task.lines().next().unwrap_or("").chars().take(60).collect();
+        let child = self
+            .create_session(crate::CreateSessionArgs {
+                project_id: parent.project_id.clone(),
+                parent_id: Some(parent.id.clone()),
+                parent_message_id: last,
+                title: Some(format!("{}: {}", spec.label, title)),
+                kind: Some(spec.kind),
+                target: Some(spec.target.clone()),
+                agent_profile_id: spec.profile.as_ref().map(|p| p.id.clone()),
+                cwd: parent.cwd.as_ref().map(|p| p.display().to_string()),
+                ..Default::default()
+            })
+            .await?;
+        let um = Message::user_text(spec.task.clone());
+        self.deps.store.append_message(&child.id, &um).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: child.id.clone(), message: um });
+
+        let child_run = new_id();
+        let ccancel = cancel.child_token();
+        let mut rp = RunParams::new(child_run.clone(), child.id.clone(), ccancel.clone());
+        rp.parent_run_id = Some(parent_run_id.to_string());
+        rp.depth = parent_depth + 1;
+        rp.target_override = Some(spec.target.clone());
+        rp.profile = spec.profile.clone();
+        rp.tool_allow = spec.tools.clone();
+        rp.headless = headless;
+        rp.extra_system = spec.extra_system.clone();
+        rp.agent_label = Some(spec.label.clone());
+        self.register_run(&child_run, &child, rp.depth, &ccancel, headless);
+        self.emit(AgentEvent::SubAgentSpawned {
+            parent_run_id: parent_run_id.to_string(),
+            parent_session_id: parent.id.clone(),
+            child_session_id: child.id.clone(),
+            child_run_id: child_run,
+            agent: spec.label.clone(),
+            model: match &spec.target {
+                RouteTarget::Model { model, .. } => Some(model.clone()),
+                _ => None,
+            },
+            task: clip(&spec.task, 500),
+        });
+        let out = self.run_agent(rp).await;
+        Ok((child.id, out))
+    }
+
+    pub(crate) async fn spawn_sub_agent(
+        self: &Arc<Self>,
+        ctx: &ToolContext,
+        task: &str,
+        agent: Option<&str>,
+        model: Option<&str>,
+        tools: Option<Vec<String>>,
+    ) -> ToolOutput {
+        let info = lock(&self.runs).get(&ctx.run_id).cloned();
+        let Some(info) = info else { return ToolOutput::err("parent run not found") };
+        if info.depth >= MAX_AGENT_DEPTH {
+            return ToolOutput::err(format!("Maximum sub-agent depth ({MAX_AGENT_DEPTH}) reached; do this task yourself."));
+        }
+        let parent = match self.load_session(&ctx.session_id).await {
+            Ok(p) => p,
+            Err(e) => return ToolOutput::err(e.to_string()),
+        };
+        let profile = match agent.filter(|a| !a.trim().is_empty()) {
+            Some(a) => match self.find_profile(a).await {
+                Some(p) => Some(p),
+                None => return ToolOutput::err(format!("unknown agent '{a}'")),
+            },
+            None => None,
+        };
+        let target = match model.filter(|m| !m.trim().is_empty()) {
+            Some(m) => match self.resolve_target_str(m).await {
+                Ok(t) => t,
+                Err(e) => return ToolOutput::err(e.to_string()),
+            },
+            None => profile.as_ref().map(|p| p.target.clone()).unwrap_or(info.target.clone()),
+        };
+        let label = profile.as_ref().map(|p| p.name.clone()).unwrap_or_else(|| "sub-agent".into());
+        let spec = ChildSpec { task: task.to_string(), target, profile, tools, kind: SessionKind::SubAgent, extra_system: None, label };
+        match self.run_child(&parent, &ctx.run_id, info.depth, info.headless, &ctx.cancel, spec).await {
+            Ok((sid, out)) => {
+                let meta = json!({ "childSessionId": sid });
+                match out.error {
+                    Some(e) if out.text.is_empty() => ToolOutput::err(format!("Sub-agent failed: {e}")).with_meta(meta),
+                    Some(e) => ToolOutput::ok(format!("{}\n\n[sub-agent ended with error: {e}]", out.text)).with_meta(meta),
+                    None if out.text.is_empty() => ToolOutput::ok("(sub-agent finished without a text answer)").with_meta(meta),
+                    None => ToolOutput::ok(out.text).with_meta(meta),
+                }
+            }
+            Err(e) => ToolOutput::err(e.to_string()),
+        }
+    }
+
+    // ------------------------------------------------------------ council
+
+    pub(crate) async fn default_council_members(&self) -> Vec<(String, RouteTarget)> {
+        let cfg = self.config();
+        let mut out: Vec<(String, RouteTarget)> = Vec::new();
+        let take = |only_models: bool, out: &mut Vec<(String, RouteTarget)>| {
+            for a in &cfg.aliases {
+                if out.len() >= 4 {
+                    break;
+                }
+                let h = a.handle.trim_start_matches('@').to_string();
+                if matches!(h.as_str(), "local" | "free" | "auto") {
+                    continue;
+                }
+                if only_models && !matches!(a.target, RouteTarget::Model { .. }) {
+                    continue;
+                }
+                if !out.iter().any(|(_, t)| t == &a.target) {
+                    out.push((h, a.target.clone()));
+                }
+            }
+        };
+        take(true, &mut out);
+        if out.len() < 2 {
+            take(false, &mut out);
+        }
+        if out.len() < 2 {
+            out = vec![
+                ("free-a".into(), RouteTarget::Auto { tags: vec!["free".into()] }),
+                ("free-b".into(), RouteTarget::Auto { tags: vec!["free".into(), "fast".into()] }),
+            ];
+        }
+        out
+    }
+
+    /// Ask each member independently (tool-less, concurrent).
+    pub(crate) async fn council_answers(
+        &self,
+        question: &str,
+        members: Vec<(String, RouteTarget)>,
+        context: Option<String>,
+        cancel: &CancellationToken,
+        session_id: Option<&str>,
+    ) -> Vec<Answer> {
+        let prompt = match context {
+            Some(c) => format!("Conversation context:\n{c}\n\nQuestion:\n{question}"),
+            None => question.to_string(),
+        };
+        let futs = members.into_iter().map(|(label, target)| {
+            let prompt = prompt.clone();
+            async move {
+                let sys = Some("You are one member of a panel of AI models answering independently. Give your best, complete answer. Be direct and concrete.".to_string());
+                match self.one_shot(&target, sys, vec![Message::user_text(prompt)], cancel, "agent", session_id).await {
+                    Ok(r) => (label, r.model, Ok(r.text)),
+                    Err(e) => (label, None, Err(e.to_string())),
+                }
+            }
+        });
+        futures::future::join_all(futs).await
+    }
+
+    async fn context_digest(&self, session_id: &str) -> Option<String> {
+        let msgs = self.deps.store.list_messages(session_id).await.ok()?;
+        let mut lines = Vec::new();
+        for m in msgs.iter().rev().take(20).collect::<Vec<_>>().into_iter().rev() {
+            let t = m.text();
+            if t.trim().is_empty() {
+                continue;
+            }
+            let who = if m.role == Role::User { "User" } else { "Assistant" };
+            lines.push(format!("{who}: {}", clip(&t, 1500)));
+        }
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    // ------------------------------------------------------------ compare fan-out
+
+    pub(crate) async fn run_fanout(self: &Arc<Self>, rp: RunParams, session: SessionMeta, targets: Vec<(RouteTarget, Option<AgentProfile>, String)>) {
+        let first = targets.first().and_then(|t| match &t.0 {
+            RouteTarget::Model { model, .. } => Some(model.clone()),
+            _ => None,
+        });
+        self.emit(AgentEvent::RunStarted {
+            run_id: rp.run_id.clone(),
+            session_id: session.id.clone(),
+            model: first,
+            parent_run_id: None,
+            agent: None,
+            mode: session.mode,
+        });
+        let msgs = self.deps.store.list_messages(&session.id).await.unwrap_or_default();
+        let futs = targets.into_iter().map(|(t, p, label)| self.fanout_one(&rp, &session, &msgs, t, p, label));
+        let outs = futures::future::join_all(futs).await;
+        let ok: Vec<&String> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
+        let outcome = if rp.cancel.is_cancelled() {
+            LoopOutcome { text: String::new(), stop: StopReason::Cancelled, error: None, usage: Usage::default() }
+        } else if ok.is_empty() {
+            let e = outs.iter().filter_map(|o| o.as_ref().err()).cloned().collect::<Vec<_>>().join("; ");
+            LoopOutcome::error(if e.is_empty() { "no model answered".to_string() } else { e })
+        } else {
+            LoopOutcome { text: ok.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n\n"), stop: StopReason::EndTurn, error: None, usage: Usage::default() }
+        };
+        self.finish_run(&rp, &outcome);
+    }
+
+    async fn fanout_one(
+        &self,
+        rp: &RunParams,
+        session: &SessionMeta,
+        msgs: &[Message],
+        target: RouteTarget,
+        profile: Option<AgentProfile>,
+        label: String,
+    ) -> Result<String, String> {
+        let want = match &target {
+            RouteTarget::Model { model, .. } => Some(model.clone()),
+            _ => None,
+        };
+        let mine: Vec<Message> = msgs
+            .iter()
+            .filter(|m| match m.role {
+                Role::User => true,
+                Role::Assistant => m.agent.as_deref() == Some(label.as_str()) || (want.is_some() && m.model == want),
+                _ => false,
+            })
+            .map(|m| {
+                let mut c = m.clone();
+                c.parts.retain(|p| matches!(p, ContentPart::Text { .. } | ContentPart::File { .. } | ContentPart::Image { .. }));
+                c
+            })
+            .filter(|m| !m.parts.is_empty())
+            .collect();
+        let history = crate::compact::sanitize(&mine);
+        let cfg = self.config();
+        let mut system = String::from("You are Polymind. Several AI models are answering the same user prompt side by side; answer on your own, concisely and accurately.");
+        if let Some(p) = &profile {
+            if !p.system_prompt.trim().is_empty() {
+                system.push_str(&format!("\n\n{}", p.system_prompt.trim()));
+            }
+        }
+        if !cfg.global_instructions.trim().is_empty() {
+            system.push_str(&format!("\n\n# User's global instructions\n{}", cfg.global_instructions.trim()));
+        }
+        let req = ChatRequest {
+            model: want.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
+            system: Some(system),
+            messages: history,
+            ..Default::default()
+        };
+        let message_id = new_id();
+        let prefs = self.routing_for(session);
+        let res = self
+            .stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel)
+            .await;
+        let used = res.model.clone().or(want).unwrap_or_else(crate::agentloop::auto_model_ref);
+        if res.model.is_some() || res.usage.is_some() {
+            let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+            self.record_turn_usage(rp, session, &used, &usage, &res, false).await;
+        }
+        if !res.text.is_empty() {
+            let mut m = Message::new(Role::Assistant, vec![ContentPart::text(res.text.clone())]);
+            m.id = message_id;
+            m.model = Some(used);
+            m.agent = Some(label.clone());
+            if self.deps.store.append_message(&session.id, &m).await.is_ok() {
+                self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
+            }
+        }
+        if res.cancelled {
+            return Err("cancelled".into());
+        }
+        match res.error {
+            Some(e) if res.text.is_empty() => {
+                self.notice(NoticeLevel::Warn, format!("{label}: {e}"));
+                Err(format!("{label}: {e}"))
+            }
+            _ => Ok(format!("{label}: {}", res.text)),
+        }
+    }
+
+    // ------------------------------------------------------------ teams
+
+    pub async fn run_team(self: &Arc<Self>, args: RunTeamArgs) -> PmResult<String> {
+        let session = self.load_session(&args.session_id).await?;
+        let run_id = new_id();
+        let cancel = CancellationToken::new();
+        self.register_run(&run_id, &session, 0, &cancel, false);
+        let rp = RunParams::new(run_id.clone(), session.id.clone(), cancel);
+        let e = self.clone();
+        tokio::spawn(async move {
+            e.emit(AgentEvent::RunStarted {
+                run_id: rp.run_id.clone(),
+                session_id: rp.session_id.clone(),
+                model: None,
+                parent_run_id: None,
+                agent: Some("team".into()),
+                mode: session.mode,
+            });
+            let out = match e.run_team_inner(args, rp.clone()).await {
+                Ok(t) => LoopOutcome {
+                    text: t,
+                    stop: if rp.cancel.is_cancelled() { StopReason::Cancelled } else { StopReason::EndTurn },
+                    error: None,
+                    usage: Usage::default(),
+                },
+                Err(err) => LoopOutcome::error(err.to_string()),
+            };
+            e.finish_run(&rp, &out);
+        });
+        Ok(run_id)
+    }
+
+    async fn resolve_member(&self, s: &str) -> PmResult<Member> {
+        let raw = s.trim();
+        if let Some(rest) = raw.strip_prefix("model:") {
+            let t = self.resolve_target_str(rest).await?;
+            return Ok(Member { label: rest.trim().to_string(), target: t, profile: None });
+        }
+        if let Some(p) = self.find_profile(raw).await {
+            return Ok(Member { label: p.handle.trim_start_matches('@').to_string(), target: p.target.clone(), profile: Some(p) });
+        }
+        let t = self.resolve_target_str(raw).await.map_err(|_| PmError::Invalid(format!("unknown team member '{raw}'")))?;
+        Ok(Member { label: raw.trim_start_matches('@').to_string(), target: t, profile: None })
+    }
+
+    pub(crate) async fn run_team_inner(self: &Arc<Self>, args: RunTeamArgs, rp: RunParams) -> PmResult<String> {
+        let parent = self.load_session(&args.session_id).await?;
+        let mut members = Vec::new();
+        for m in &args.members {
+            members.push(self.resolve_member(m).await?);
+        }
+        if members.is_empty() {
+            return Err(PmError::Invalid("a team needs at least one member".into()));
+        }
+        let mode_name = format!("{:?}", args.mode).to_lowercase();
+        let um = Message::user_text(format!("[Team: {mode_name}] {}", args.task));
+        self.deps.store.append_message(&parent.id, &um).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: um });
+
+        let run_member = |m: &Member, task: String, extra: Option<String>| {
+            let spec = ChildSpec {
+                task,
+                target: m.target.clone(),
+                profile: m.profile.clone(),
+                tools: None,
+                kind: SessionKind::Team,
+                extra_system: extra,
+                label: m.label.clone(),
+            };
+            let parent = parent.clone();
+            let rp = rp.clone();
+            let e = self.clone();
+            async move {
+                match e.run_child(&parent, &rp.run_id, rp.depth, rp.headless, &rp.cancel, spec).await {
+                    Ok((sid, out)) => match out.error {
+                        Some(err) if out.text.is_empty() => (sid, Err(err)),
+                        _ => (sid, Ok(out.text)),
+                    },
+                    Err(err) => (String::new(), Err(err.to_string())),
+                }
+            }
+        };
+
+        let mut sections: Vec<Answer> = Vec::new();
+        let final_text: String = match args.mode {
+            TeamMode::Parallel | TeamMode::Council => {
+                let futs = members.iter().map(|m| run_member(m, args.task.clone(), None));
+                let outs = futures::future::join_all(futs).await;
+                for (m, (_sid, r)) in members.iter().zip(outs) {
+                    sections.push((m.label.clone(), None, r));
+                }
+                let body = format_answers(&sections);
+                if args.mode == TeamMode::Council && sections.iter().filter(|s| s.2.is_ok()).count() >= 1 && !rp.cancel.is_cancelled() {
+                    let target = args.synthesizer.clone().unwrap_or(parent.target.clone());
+                    let prompt = format!(
+                        "Task: {}\n\nTeam members answered independently:\n\n{body}\n\nMerge these into one best answer. Note where members disagree and say which view you trust and why.",
+                        args.task
+                    );
+                    match self.one_shot(&target, None, vec![Message::user_text(prompt)], &rp.cancel, "agent", Some(&parent.id)).await {
+                        Ok(r) => format!("## Council synthesis\n\n{}\n\n---\n\n## Member answers\n\n{body}", r.text.trim()),
+                        Err(e) => format!("(synthesis failed: {e})\n\n{body}"),
+                    }
+                } else {
+                    format!("## Team results\n\n{body}")
+                }
+            }
+            TeamMode::Pipeline => {
+                let mut prev: Option<(String, String)> = None;
+                for m in &members {
+                    if rp.cancel.is_cancelled() {
+                        break;
+                    }
+                    let task = match &prev {
+                        None => args.task.clone(),
+                        Some((who, out)) => format!("{}\n\nOutput of the previous step ({who}):\n{out}", args.task),
+                    };
+                    let (_sid, r) = run_member(m, task, None).await;
+                    if let Ok(t) = &r {
+                        prev = Some((m.label.clone(), t.clone()));
+                    }
+                    let failed = r.is_err();
+                    sections.push((m.label.clone(), None, r));
+                    if failed {
+                        break;
+                    }
+                }
+                let last_ok = sections.iter().rev().find_map(|s| s.2.as_ref().ok().cloned()).unwrap_or_default();
+                format!("{}\n\n---\n\n## Pipeline steps\n\n{}", last_ok.trim(), format_answers(&sections))
+            }
+            TeamMode::Coordinator => {
+                let (lead, others) = members.split_first().ok_or_else(|| PmError::Invalid("empty team".into()))?;
+                let mut extra = String::from(
+                    "You are the coordinator of an agent team. Break the task down, delegate parts with the `spawn_agent` tool (several calls in one turn run in parallel), \
+check their results, and deliver the final combined answer. Team members you can delegate to:\n",
+                );
+                for o in others {
+                    match &o.profile {
+                        Some(p) => extra.push_str(&format!("- agent: \"{}\" ({}) {}\n", p.handle.trim_start_matches('@'), p.name, p.description)),
+                        None => extra.push_str(&format!("- model: \"{}\"\n", o.label)),
+                    }
+                }
+                if others.is_empty() {
+                    extra.push_str("(none - work alone)\n");
+                }
+                let (_sid, r) = run_member(lead, args.task.clone(), Some(extra)).await;
+                sections.push((lead.label.clone(), None, r.clone()));
+                match r {
+                    Ok(t) => t,
+                    Err(e) => format!("[coordinator failed: {e}]"),
+                }
+            }
+        };
+
+        let mut am = Message::assistant_text(final_text.clone());
+        am.agent = Some("team".into());
+        self.deps.store.append_message(&parent.id, &am).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: am });
+        Ok(final_text)
+    }
+}
+
+// ---------------------------------------------------------------- tools
+
+pub(crate) fn orchestration_tools(me: Weak<Engine>, can_spawn: bool) -> Vec<Arc<dyn Tool>> {
+    let mut v: Vec<Arc<dyn Tool>> = vec![
+        Arc::new(AskModel { me: me.clone() }),
+        Arc::new(CouncilTool { me: me.clone() }),
+        Arc::new(LoadSkill { me: me.clone() }),
+        Arc::new(SwitchMode { me: me.clone() }),
+    ];
+    if can_spawn {
+        v.push(Arc::new(SpawnAgent { me: me.clone() }));
+        v.push(Arc::new(RunParallel { me }));
+    }
+    v
+}
+
+fn gone() -> ToolOutput {
+    ToolOutput::err("engine is shutting down")
+}
+
+fn str_arg<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
+    v.get(k).and_then(|x| x.as_str()).map(str::trim).filter(|s| !s.is_empty())
+}
+
+struct AskModel {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for AskModel {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ask_model".into(),
+            description: "Ask another AI model a one-shot question and get its answer (no tools). Use it when the user wants a second opinion or says things like 'ask GPT/Gemini/Claude ...'. `model` is an alias (claude, gpt, gemini, free, local...) or provider/model.".into(),
+            input_schema: json!({"type":"object","properties":{
+                "model":{"type":"string","description":"Alias (e.g. gpt) or provider/model"},
+                "prompt":{"type":"string","description":"The complete question; the other model cannot see this chat unless include_context is true"},
+                "include_context":{"type":"boolean","description":"Attach a digest of the recent conversation"}
+            },"required":["model","prompt"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Ask {}", str_arg(i, "model").unwrap_or("model"))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let (Some(model), Some(prompt)) = (str_arg(&input, "model"), str_arg(&input, "prompt")) else {
+            return ToolOutput::err("`model` and `prompt` are required");
+        };
+        let target = match e.resolve_target_str(model).await {
+            Ok(t) => t,
+            Err(err) => return ToolOutput::err(err.to_string()),
+        };
+        let mut content = prompt.to_string();
+        if input.get("include_context").and_then(|b| b.as_bool()).unwrap_or(false) {
+            if let Some(d) = e.context_digest(&ctx.session_id).await {
+                content = format!("Conversation context:\n{d}\n\nQuestion:\n{prompt}");
+            }
+        }
+        let sys = Some("You are answering a question forwarded by another AI agent on behalf of a user. Answer directly and completely.".to_string());
+        match e.one_shot(&target, sys, vec![Message::user_text(content)], &ctx.cancel, "agent", Some(&ctx.session_id)).await {
+            Ok(r) => {
+                let who = r.model.as_ref().map(|m| m.to_string()).unwrap_or_else(|| model.to_string());
+                ToolOutput::ok(format!("[{who} answered]\n{}", r.text.trim())).with_meta(json!({ "model": who }))
+            }
+            Err(err) => ToolOutput::err(format!("ask_model failed: {err}")),
+        }
+    }
+}
+
+struct SpawnAgent {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SpawnAgent {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "spawn_agent".into(),
+            description: "Delegate a task to a sub-agent that runs in its own sub-chat with full tool access and returns its final answer. Give it a complete, self-contained task. Several spawn_agent calls in one turn run in parallel.".into(),
+            input_schema: json!({"type":"object","properties":{
+                "task":{"type":"string","description":"Complete, self-contained task description"},
+                "agent":{"type":"string","description":"Optional agent profile handle"},
+                "model":{"type":"string","description":"Optional model alias or provider/model (default: same as you)"},
+                "tools":{"type":"array","items":{"type":"string"},"description":"Optional tool allowlist"}
+            },"required":["task"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Spawn sub-agent: {}", clip(str_arg(i, "task").unwrap_or(""), 80))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let Some(task) = str_arg(&input, "task") else { return ToolOutput::err("`task` is required") };
+        let tools = input.get("tools").and_then(|t| t.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect::<Vec<_>>());
+        e.spawn_sub_agent(ctx, task, str_arg(&input, "agent"), str_arg(&input, "model"), tools).await
+    }
+}
+
+struct RunParallel {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for RunParallel {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "run_parallel".into(),
+            description: "Run several sub-agents concurrently (max 8) and get all their results.".into(),
+            input_schema: json!({"type":"object","properties":{"tasks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
+                "task":{"type":"string"},"agent":{"type":"string"},"model":{"type":"string"}},"required":["task"]}}},"required":["tasks"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Run {} sub-agents in parallel", i.get("tasks").and_then(|t| t.as_array()).map(|a| a.len()).unwrap_or(0))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let Some(tasks) = input.get("tasks").and_then(|t| t.as_array()) else { return ToolOutput::err("`tasks` array is required") };
+        if tasks.is_empty() {
+            return ToolOutput::err("`tasks` is empty");
+        }
+        if tasks.len() > 8 {
+            return ToolOutput::err("at most 8 tasks can run in parallel");
+        }
+        let futs = tasks.iter().map(|t| {
+            let e = e.clone();
+            async move {
+                match str_arg(t, "task") {
+                    Some(task) => e.spawn_sub_agent(ctx, task, str_arg(t, "agent"), str_arg(t, "model"), None).await,
+                    None => ToolOutput::err("missing `task`"),
+                }
+            }
+        });
+        let outs = futures::future::join_all(futs).await;
+        let mut any_ok = false;
+        let mut s = String::new();
+        for (i, (t, o)) in tasks.iter().zip(outs).enumerate() {
+            any_ok |= !o.is_error;
+            s.push_str(&format!(
+                "### Task {} - {}\n{}{}\n\n",
+                i + 1,
+                clip(str_arg(t, "task").unwrap_or(""), 80),
+                if o.is_error { "[failed] " } else { "" },
+                o.content.trim()
+            ));
+        }
+        ToolOutput { content: s, is_error: !any_ok, metadata: None }
+    }
+}
+
+struct CouncilTool {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for CouncilTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "council".into(),
+            description: "Ask several different models the same question independently and receive all their answers so you can compare and synthesize them.".into(),
+            input_schema: json!({"type":"object","properties":{
+                "question":{"type":"string"},
+                "models":{"type":"array","items":{"type":"string"},"description":"Aliases or provider/model; default: the configured aliases"},
+                "synthesize":{"type":"boolean","description":"If true (default), you should merge the answers into one final answer"}
+            },"required":["question"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Council: {}", clip(str_arg(i, "question").unwrap_or(""), 80))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let Some(q) = str_arg(&input, "question") else { return ToolOutput::err("`question` is required") };
+        let mut members: Vec<(String, RouteTarget)> = Vec::new();
+        if let Some(arr) = input.get("models").and_then(|m| m.as_array()) {
+            for m in arr.iter().filter_map(|x| x.as_str()) {
+                match e.resolve_target_str(m).await {
+                    Ok(t) => members.push((m.trim_start_matches('@').to_string(), t)),
+                    Err(err) => return ToolOutput::err(err.to_string()),
+                }
+            }
+        }
+        if members.is_empty() {
+            members = e.default_council_members().await;
+        }
+        let answers = e.council_answers(q, members, None, &ctx.cancel, Some(&ctx.session_id)).await;
+        if answers.iter().all(|a| a.2.is_err()) {
+            return ToolOutput::err(format!("all council members failed:\n{}", format_answers(&answers)));
+        }
+        let mut s = format_answers(&answers);
+        if input.get("synthesize").and_then(|b| b.as_bool()).unwrap_or(true) {
+            s.push_str("\n---\nNow synthesize these answers into one final answer for the user: note agreements, disagreements, and your recommendation.");
+        }
+        ToolOutput::ok(s)
+    }
+}
+
+struct LoadSkill {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for LoadSkill {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "load_skill".into(),
+            description: "Load the full instructions (SKILL.md) of a skill listed in the system prompt.".into(),
+            input_schema: json!({"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Load skill {}", str_arg(i, "name").unwrap_or(""))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let Some(name) = str_arg(&input, "name") else { return ToolOutput::err("`name` is required") };
+        let skills = e.skills(Some(&ctx.cwd)).await;
+        let Some(s) = skills.iter().find(|s| s.name.eq_ignore_ascii_case(name) || s.id.eq_ignore_ascii_case(name)) else {
+            let names = skills.iter().map(|s| s.name.clone()).collect::<Vec<_>>().join(", ");
+            return ToolOutput::err(format!("skill '{name}' not found. Available: {names}"));
+        };
+        let path = s.path.clone();
+        match tokio::task::spawn_blocking(move || crate::context::read_skill_file(&path)).await {
+            Ok(Some(c)) => ToolOutput::ok(clip(&c, 60_000)),
+            _ => ToolOutput::err("could not read the skill file"),
+        }
+    }
+}
+
+struct SwitchMode {
+    me: Weak<Engine>,
+}
+
+#[async_trait::async_trait]
+impl Tool for SwitchMode {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "switch_mode".into(),
+            description: "Ask to switch the session between Plan (read-only) and Act (execute) mode. Requires the user's approval. Use mode=\"act\" after presenting a plan.".into(),
+            input_schema: json!({"type":"object","properties":{"mode":{"type":"string","enum":["plan","act"]}},"required":["mode"]}),
+        }
+    }
+    fn risk(&self, _: &Value) -> RiskLevel {
+        RiskLevel::Dangerous
+    }
+    fn summarize(&self, i: &Value) -> String {
+        format!("Switch to {} mode", str_arg(i, "mode").unwrap_or("?"))
+    }
+    async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let Some(e) = self.me.upgrade() else { return gone() };
+        let mode = match str_arg(&input, "mode") {
+            Some("plan") => AgentMode::Plan,
+            Some("act") => AgentMode::Act,
+            _ => return ToolOutput::err("`mode` must be \"plan\" or \"act\""),
+        };
+        match e.set_mode(&ctx.session_id, mode).await {
+            Ok(()) => ToolOutput::ok(format!("Mode switched to {}. Continue accordingly.", if mode == AgentMode::Act { "ACT" } else { "PLAN" })),
+            Err(err) => ToolOutput::err(err.to_string()),
+        }
+    }
+}

@@ -23,7 +23,7 @@ pub enum RouteSort {
 }
 
 /// OpenRouter-like `provider` routing preferences.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RoutingPrefs {
     #[serde(default)]
@@ -53,6 +53,22 @@ pub struct RoutingPrefs {
 
 fn yes() -> bool {
     true
+}
+
+impl Default for RoutingPrefs {
+    fn default() -> Self {
+        Self {
+            sort: RouteSort::default(),
+            order: vec![],
+            only: vec![],
+            ignore: vec![],
+            allow_fallbacks: true,
+            require_capabilities: true,
+            max_price_input: None,
+            max_price_output: None,
+            free_only: false,
+        }
+    }
 }
 
 /// What the caller wants to talk to.

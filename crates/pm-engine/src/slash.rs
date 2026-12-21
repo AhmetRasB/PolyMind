@@ -1,0 +1,352 @@
+//! Slash commands: builtins, workflows (`.polymind/workflows`, `.clinerules/workflows`,
+//! `.claude/commands`) and skills.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use pm_types::*;
+
+use crate::agentloop::{LoopOutcome, RunParams};
+use crate::context::{self, clip};
+use crate::{Engine, RunTeamArgs, SlashCommand, TeamMode};
+
+pub(crate) enum Slash {
+    NotCommand,
+    /// Continue the normal send with this text.
+    Replace(String),
+    /// Fully handled (Notice emitted).
+    Done,
+    /// Needs an async run.
+    Action(SlashAction),
+}
+
+pub(crate) enum SlashAction {
+    Compact,
+    NewTask,
+    Council(String),
+    Team(RunTeamArgs),
+}
+
+const BUILTINS: &[(&str, &str)] = &[
+    ("plan", "Switch to Plan mode (read-only exploration)"),
+    ("act", "Switch to Act mode (execute)"),
+    ("compact", "Summarize older turns to free context (alias /smol)"),
+    ("smol", "Alias of /compact"),
+    ("clear", "Start fresh: open a new chat"),
+    ("deep-planning", "Explore the codebase thoroughly and write an implementation plan"),
+    ("newtask", "Summarize this chat into a new sub-chat"),
+    ("review", "Review the uncommitted git changes"),
+    ("init", "Create AGENTS.md from the codebase"),
+    ("model", "Switch this chat's model: /model <alias or provider/model>"),
+    ("council", "Ask several models and compare: /council <question>"),
+    ("team", "Run an agent team: /team [parallel|council|pipeline|coordinator] @a @b : task"),
+    ("help", "List available commands"),
+];
+
+const DEEP_PLANNING: &str = "Do deep planning for the following task. Work in these steps and do not edit anything yet:\n\
+1. Explore: read the relevant code, configs, tests and docs with read-only tools; map how the pieces fit together.\n\
+2. List every file that will be affected and why.\n\
+3. Ask me any clarifying questions that would change the design (ask them now, in one batch, if there are real unknowns).\n\
+4. Write a detailed step-by-step implementation plan with risks, edge cases and how to verify it (tests/commands).\n\
+5. End by asking me to switch to Act mode so you can implement it.\n\nTask:";
+
+const REVIEW: &str = "Review the uncommitted changes in this repository. Run `git status` and `git diff` (and `git diff --staged`), \
+read the surrounding code where needed, then report: bugs and logic errors, security issues, missing tests, risky changes, and style \
+problems. Order findings by severity, reference file:line, and suggest concrete fixes. Do not modify files unless I ask.";
+
+const INIT: &str = "Explore this codebase and create an `AGENTS.md` file at the project root that future AI agents will read first. \
+Include: what the project is, directory layout, how to build/test/lint/run (exact commands you verified or found in config), \
+coding conventions you observe, architecture notes, and gotchas. Keep it concise and factual; do not invent commands. \
+If AGENTS.md already exists, improve it instead of replacing useful content.";
+
+pub(crate) fn builtin_commands() -> Vec<SlashCommand> {
+    BUILTINS
+        .iter()
+        .map(|(n, d)| SlashCommand { name: (*n).into(), description: (*d).into(), source: "builtin".into(), template: None })
+        .collect()
+}
+
+pub(crate) async fn all_commands(e: &Engine, cwd: Option<PathBuf>) -> Vec<SlashCommand> {
+    let mut v = builtin_commands();
+    let home = e.home();
+    let (c2, h2) = (cwd.clone(), home.clone());
+    let wf = tokio::task::spawn_blocking(move || context::discover_workflows(c2.as_deref(), h2.as_deref())).await.unwrap_or_default();
+    let (c3, h3) = (cwd, home);
+    let sk = tokio::task::spawn_blocking(move || context::discover_skills(c3.as_deref(), h3.as_deref())).await.unwrap_or_default();
+    for w in wf {
+        if !v.iter().any(|b| b.name == w.name) {
+            v.push(w);
+        }
+    }
+    for s in sk {
+        if !v.iter().any(|b| b.name.eq_ignore_ascii_case(&s.name)) {
+            v.push(SlashCommand { name: s.name, description: s.description, source: "skill".into(), template: None });
+        }
+    }
+    v
+}
+
+fn with_args(prefix: &str, args: &str) -> String {
+    if args.trim().is_empty() {
+        prefix.trim_end_matches("Task:").trim().to_string()
+    } else {
+        format!("{prefix}\n{}", args.trim())
+    }
+}
+
+impl Engine {
+    pub(crate) async fn interpret_slash(&self, session: &SessionMeta, text: &str) -> Slash {
+        let t = text.trim_start();
+        let body = &t[1..];
+        if !body.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+            return Slash::NotCommand;
+        }
+        let (name, args) = match body.split_once(char::is_whitespace) {
+            Some((n, a)) => (n, a.trim()),
+            None => (body, ""),
+        };
+        let lname = name.to_lowercase();
+        match lname.as_str() {
+            "plan" | "act" => {
+                let mode = if lname == "plan" { AgentMode::Plan } else { AgentMode::Act };
+                if let Err(e) = self.set_mode(&session.id, mode).await {
+                    self.notice(NoticeLevel::Error, e.to_string());
+                    return Slash::Done;
+                }
+                if args.is_empty() {
+                    self.notice(NoticeLevel::Info, format!("Switched to {} mode", lname.to_uppercase()));
+                    Slash::Done
+                } else {
+                    Slash::Replace(args.to_string())
+                }
+            }
+            "compact" | "smol" => Slash::Action(SlashAction::Compact),
+            "clear" => {
+                self.notice(NoticeLevel::Info, "Start a new chat to clear the context (this chat keeps its history).");
+                Slash::Done
+            }
+            "deep-planning" => {
+                if args.is_empty() {
+                    self.notice(NoticeLevel::Info, "Usage: /deep-planning <what you want to build or change>");
+                    Slash::Done
+                } else {
+                    Slash::Replace(with_args(DEEP_PLANNING, args))
+                }
+            }
+            "newtask" => Slash::Action(SlashAction::NewTask),
+            "review" => Slash::Replace(if args.is_empty() { REVIEW.to_string() } else { format!("{REVIEW}\n\nFocus: {args}") }),
+            "init" => Slash::Replace(if args.is_empty() { INIT.to_string() } else { format!("{INIT}\n\nExtra instructions: {args}") }),
+            "model" => {
+                if args.is_empty() {
+                    let al = self.config().aliases.iter().map(|a| format!("@{}", a.handle.trim_start_matches('@'))).collect::<Vec<_>>().join(", ");
+                    self.notice(NoticeLevel::Info, format!("Usage: /model <alias or provider/model>. Aliases: {al}"));
+                    return Slash::Done;
+                }
+                match self.resolve_target_str(args).await {
+                    Ok(target) => {
+                        let mut s = session.clone();
+                        s.target = target;
+                        s.updated_at = now_ms();
+                        if self.deps.store.upsert_session(&s).await.is_ok() {
+                            self.emit(AgentEvent::SessionUpdated { session: s });
+                            self.notice(NoticeLevel::Info, format!("Model switched to {args}"));
+                        }
+                    }
+                    Err(e) => self.notice(NoticeLevel::Error, e.to_string()),
+                }
+                Slash::Done
+            }
+            "council" => {
+                if args.is_empty() {
+                    self.notice(NoticeLevel::Info, "Usage: /council <question>");
+                    Slash::Done
+                } else {
+                    Slash::Action(SlashAction::Council(args.to_string()))
+                }
+            }
+            "team" => match parse_team(&session.id, args) {
+                Ok(a) => Slash::Action(SlashAction::Team(a)),
+                Err(m) => {
+                    self.notice(NoticeLevel::Info, m);
+                    Slash::Done
+                }
+            },
+            "help" => {
+                let cmds = all_commands(self, session.cwd.clone()).await;
+                let list = cmds.iter().map(|c| format!("/{} - {}", c.name, c.description)).collect::<Vec<_>>().join("\n");
+                self.notice(NoticeLevel::Info, format!("Commands:\n{list}"));
+                Slash::Done
+            }
+            _ => {
+                // workflows, then skills
+                let (c, h) = (session.cwd.clone(), self.home());
+                let found = tokio::task::spawn_blocking(move || {
+                    let wf = context::discover_workflows(c.as_deref(), h.as_deref());
+                    let sk = context::discover_skills(c.as_deref(), h.as_deref());
+                    (wf, sk)
+                })
+                .await
+                .unwrap_or_default();
+                if let Some(w) = found.0.iter().find(|w| w.name.eq_ignore_ascii_case(name)) {
+                    let tpl = w.template.clone().unwrap_or_default();
+                    let out = if tpl.contains("$ARGUMENTS") {
+                        tpl.replace("$ARGUMENTS", args)
+                    } else if args.is_empty() {
+                        tpl
+                    } else {
+                        format!("{tpl}\n\n{args}")
+                    };
+                    return Slash::Replace(out);
+                }
+                if let Some(s) = found.1.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                    return Slash::Replace(format!("Use the skill `{}`: call `load_skill` with name \"{}\" first and follow its instructions.\n\n{}", s.name, s.name, args).trim().to_string());
+                }
+                Slash::NotCommand
+            }
+        }
+    }
+
+    pub(crate) async fn run_slash_action(self: &Arc<Self>, rp: RunParams, session: SessionMeta, action: SlashAction) {
+        self.emit(AgentEvent::RunStarted {
+            run_id: rp.run_id.clone(),
+            session_id: session.id.clone(),
+            model: None,
+            parent_run_id: None,
+            agent: None,
+            mode: session.mode,
+        });
+        let result: Result<String, String> = match action {
+            SlashAction::Compact => {
+                let target = self.resolve_target(&session, &rp, None);
+                match self.compact(&session.id, &target, true, &rp.cancel).await {
+                    Ok(true) => Ok("Conversation compacted: older turns were summarized.".into()),
+                    Ok(false) => Ok("Nothing to compact yet.".into()),
+                    Err(e) => Err(format!("Compaction failed: {e}")),
+                }
+            }
+            SlashAction::NewTask => self.new_task_from(&session, &rp).await.map_err(|e| e.to_string()),
+            SlashAction::Council(q) => self.slash_council(&session, &rp, &q).await.map(|_| String::new()).map_err(|e| e.to_string()),
+            SlashAction::Team(args) => match self.run_team_inner(args, rp.clone()).await {
+                Ok(_) => Ok(String::new()),
+                Err(e) => Err(e.to_string()),
+            },
+        };
+        let (stop, error) = match result {
+            Ok(m) => {
+                if !m.is_empty() {
+                    self.notice(NoticeLevel::Info, m);
+                }
+                (if rp.cancel.is_cancelled() { StopReason::Cancelled } else { StopReason::EndTurn }, None)
+            }
+            Err(e) => {
+                self.notice(NoticeLevel::Error, e.clone());
+                (StopReason::Error, Some(e))
+            }
+        };
+        self.finish_run(&rp, &LoopOutcome { text: String::new(), stop, error, usage: Usage::default() });
+    }
+
+    async fn new_task_from(&self, session: &SessionMeta, rp: &RunParams) -> PmResult<String> {
+        let messages = self.deps.store.list_messages(&session.id).await?;
+        if messages.is_empty() {
+            return Ok("Nothing to carry over yet.".into());
+        }
+        let summary = crate::compact::load_summary(&self.deps.store, &session.id).await;
+        let hist = crate::compact::build_history(&messages, summary.as_ref());
+        let mut transcript = String::new();
+        if let Some(s) = &summary {
+            transcript.push_str(&format!("Earlier summary:\n{}\n\n", s.text));
+        }
+        for m in hist.iter().rev().take(30).collect::<Vec<_>>().into_iter().rev() {
+            let who = match m.role {
+                Role::User => "User",
+                Role::Assistant => "Assistant",
+                _ => "Tool",
+            };
+            transcript.push_str(&format!("{who}: {}\n", clip(&m.text(), 1500)));
+        }
+        let prompt = format!(
+            "{transcript}\n\nWrite a handoff brief so a fresh agent can continue this work in a new chat: the goal, what is done, what remains, key decisions, relevant files, and the immediate next step. Be concise and concrete."
+        );
+        let target = self.resolve_target(session, rp, None);
+        let r = self.one_shot(&target, Some("You write precise task handoff briefs.".into()), vec![Message::user_text(prompt)], &rp.cancel, "chat", Some(&session.id)).await?;
+        let last = messages.last().map(|m| m.id.clone());
+        let child = self
+            .create_session(crate::CreateSessionArgs {
+                project_id: session.project_id.clone(),
+                parent_id: Some(session.id.clone()),
+                parent_message_id: last,
+                title: Some(format!("{} (continued)", session.title)),
+                kind: Some(SessionKind::SubChat),
+                target: Some(session.target.clone()),
+                cwd: session.cwd.as_ref().map(|p| p.display().to_string()),
+                ..Default::default()
+            })
+            .await?;
+        let m = Message::user_text(format!("Continue the work below in this new task.\n\n{}", r.text.trim()));
+        self.deps.store.append_message(&child.id, &m).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: child.id.clone(), message: m });
+        Ok(format!("New task created: \"{}\". Open it from the sidebar and send a message to continue.", child.title))
+    }
+
+    async fn slash_council(self: &Arc<Self>, session: &SessionMeta, rp: &RunParams, question: &str) -> PmResult<()> {
+        let um = Message::user_text(format!("/council {question}"));
+        self.deps.store.append_message(&session.id, &um).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: um });
+        let members = self.default_council_members().await;
+        let answers = self.council_answers(question, members, None, &rp.cancel, Some(&session.id)).await;
+        let mut text = format!("## Council answers\n\n{}", crate::orchestrate::format_answers(&answers));
+        let ok: Vec<_> = answers.iter().filter(|a| a.2.is_ok()).collect();
+        let mut model = None;
+        if ok.len() >= 2 && !rp.cancel.is_cancelled() {
+            let target = self.resolve_target(session, rp, None);
+            let prompt = format!(
+                "Question: {question}\n\nSeveral models answered independently:\n\n{}\n\nSynthesize the best final answer: agree where they agree, call out meaningful disagreements, and give your recommended answer.",
+                crate::orchestrate::format_answers(&answers)
+            );
+            if let Ok(r) = self.one_shot(&target, None, vec![Message::user_text(prompt)], &rp.cancel, "chat", Some(&session.id)).await {
+                text.push_str(&format!("\n\n## Synthesis\n\n{}", r.text.trim()));
+                model = r.model;
+            }
+        }
+        let mut am = Message::assistant_text(text);
+        am.model = model;
+        self.deps.store.append_message(&session.id, &am).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: am });
+        Ok(())
+    }
+}
+
+fn parse_team(session_id: &str, args: &str) -> Result<RunTeamArgs, String> {
+    let usage = "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task";
+    let mut rest = args.trim();
+    let mut mode = TeamMode::Parallel;
+    let first = rest.split_whitespace().next().unwrap_or("").to_lowercase();
+    let m = match first.as_str() {
+        "parallel" => Some(TeamMode::Parallel),
+        "council" => Some(TeamMode::Council),
+        "pipeline" => Some(TeamMode::Pipeline),
+        "coordinator" => Some(TeamMode::Coordinator),
+        _ => None,
+    };
+    if let Some(m) = m {
+        mode = m;
+        rest = rest[first.len()..].trim_start();
+    }
+    let mut members = Vec::new();
+    loop {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        if let Some(r) = rest.strip_prefix('@') {
+            let end = r.find(|c: char| c.is_whitespace() || c == ',' || c == ':').unwrap_or(r.len());
+            members.push(format!("@{}", &r[..end]));
+            rest = &r[end..];
+        } else {
+            break;
+        }
+    }
+    let task = rest.trim_start_matches(|c: char| c == ':' || c == '-' || c.is_whitespace()).trim().to_string();
+    if members.is_empty() || task.is_empty() {
+        return Err(usage.into());
+    }
+    Ok(RunTeamArgs { session_id: session_id.into(), task, members, mode, synthesizer: None })
+}

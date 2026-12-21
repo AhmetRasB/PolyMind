@@ -1,0 +1,445 @@
+//! web_fetch / web_search / open_url.
+
+use std::time::Duration;
+
+use pm_types::{RiskLevel, Tool, ToolContext, ToolOutput, ToolSpec};
+use serde::Deserialize;
+use serde_json::json;
+
+use crate::util::*;
+use crate::ToolsConfig;
+
+const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
+const UA: &str = "Polymind";
+
+fn client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(UA)
+        .redirect(reqwest::redirect::Policy::limited(8))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------- web_fetch
+
+pub struct WebFetch;
+
+#[derive(Deserialize)]
+struct FetchInput {
+    url: String,
+    max_chars: Option<usize>,
+}
+
+pub fn html_to_text(bytes: &[u8]) -> String {
+    html2text::from_read(bytes, 100).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
+}
+
+#[async_trait::async_trait]
+impl Tool for WebFetch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_fetch".into(),
+            description: "Fetch a URL (http/https) and return its content as readable text: HTML pages are converted to markdown-like text, \
+                JSON is pretty-printed, other text is returned as is. Content is truncated to `max_chars` (default 20000). \
+                Use it to read documentation or API responses; it cannot run JavaScript."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "Absolute http(s) URL."},
+                    "max_chars": {"type": "integer", "minimum": 500, "maximum": 100000, "description": "Maximum characters returned (default 20000)."}
+                },
+                "required": ["url"]
+            }),
+        }
+    }
+    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+        RiskLevel::Network
+    }
+    fn summarize(&self, input: &serde_json::Value) -> String {
+        format!("Fetch {}", str_field(input, "url").unwrap_or("?"))
+    }
+    async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if let Some(e) = preflight(ctx, "web_fetch") {
+            return e;
+        }
+        let inp: FetchInput = match parse_input(&input) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let url = match reqwest::Url::parse(inp.url.trim()) {
+            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
+            Ok(_) => return ToolOutput::err("Only http and https URLs are supported."),
+            Err(e) => return ToolOutput::err(format!("Invalid URL: {e}")),
+        };
+        let max = inp.max_chars.unwrap_or(20_000).clamp(500, 100_000);
+        let c = match client() {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let work = async {
+            let mut resp = c
+                .get(url.clone())
+                .header("Accept", "text/html,application/json,text/plain,*/*;q=0.8")
+                .send()
+                .await
+                .map_err(|e| format!("Request failed: {e}"))?;
+            let status = resp.status();
+            let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Read failed: {e}"))? {
+                body.extend_from_slice(&chunk);
+                if body.len() > MAX_BODY_BYTES {
+                    break;
+                }
+            }
+            Ok::<_, String>((status, ctype, body))
+        };
+        let result = tokio::select! {
+            r = work => r,
+            _ = ctx.cancel.cancelled() => return ToolOutput::err("Cancelled"),
+        };
+        let (status, ctype, body) = match result {
+            Ok(r) => r,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let looks_html = ctype.contains("html") || (ctype.is_empty() && body.trim_ascii_start().starts_with(b"<"));
+        let text = if ctype.contains("json") {
+            match serde_json::from_slice::<serde_json::Value>(&body) {
+                Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
+                Err(_) => String::from_utf8_lossy(&body).into_owned(),
+            }
+        } else if looks_html {
+            let b = body.clone();
+            tokio::task::spawn_blocking(move || html_to_text(&b)).await.unwrap_or_default()
+        } else if ctype.starts_with("text/") || ctype.contains("xml") || ctype.contains("javascript") || ctype.is_empty() {
+            if looks_binary(&body) {
+                return ToolOutput::err(format!("Binary content ({ctype}, {} bytes) cannot be shown as text.", body.len()));
+            }
+            String::from_utf8_lossy(&body).into_owned()
+        } else {
+            return ToolOutput::err(format!("Unsupported content type `{ctype}` ({} bytes).", body.len()));
+        };
+        let (text, truncated) = truncate_end(text.trim(), max);
+        let mut out = format!("URL: {url}\nStatus: {}\n\n{text}", status.as_u16());
+        if truncated {
+            out.push_str(&format!("\n\n... [truncated to {max} characters]"));
+        }
+        let mut o = if status.is_success() { ToolOutput::ok(out) } else { ToolOutput::err(out) };
+        o.metadata = Some(json!({"url": url.as_str(), "status": status.as_u16()}));
+        o
+    }
+}
+
+// ---------------------------------------------------------------- web_search
+
+pub struct WebSearch {
+    pub cfg: ToolsConfig,
+}
+
+#[derive(Deserialize)]
+struct SearchInput {
+    query: String,
+    max_results: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchHit {
+    pub title: String,
+    pub url: String,
+    pub snippet: String,
+}
+
+/// Parse the DuckDuckGo HTML endpoint response.
+pub fn parse_ddg(html: &str) -> Vec<SearchHit> {
+    use scraper::{Html, Selector};
+    let doc = Html::parse_document(html);
+    let (Ok(res_sel), Ok(a_sel), Ok(sn_sel)) = (Selector::parse(".result"), Selector::parse("a.result__a"), Selector::parse(".result__snippet")) else {
+        return vec![];
+    };
+    let mut hits = Vec::new();
+    for r in doc.select(&res_sel) {
+        let Some(a) = r.select(&a_sel).next() else { continue };
+        let title = a.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ");
+        let href = a.value().attr("href").unwrap_or("");
+        let url = ddg_target(href);
+        if title.is_empty() || url.is_empty() {
+            continue;
+        }
+        let snippet = r
+            .select(&sn_sel)
+            .next()
+            .map(|s| s.text().collect::<String>().split_whitespace().collect::<Vec<_>>().join(" "))
+            .unwrap_or_default();
+        hits.push(SearchHit { title, url, snippet });
+    }
+    hits
+}
+
+fn ddg_target(href: &str) -> String {
+    let full = if href.starts_with("//") {
+        format!("https:{href}")
+    } else if href.starts_with('/') {
+        format!("https://duckduckgo.com{href}")
+    } else {
+        href.to_string()
+    };
+    if let Ok(u) = reqwest::Url::parse(&full) {
+        if u.host_str().map(|h| h.ends_with("duckduckgo.com")).unwrap_or(false) {
+            if let Some((_, v)) = u.query_pairs().find(|(k, _)| k == "uddg") {
+                return v.into_owned();
+            }
+            return String::new(); // ad / internal link
+        }
+    }
+    full
+}
+
+async fn search_ddg(c: &reqwest::Client, q: &str) -> Result<Vec<SearchHit>, String> {
+    let resp = c
+        .post("https://html.duckduckgo.com/html/")
+        .form(&[("q", q)])
+        .header("Accept", "text/html")
+        .send()
+        .await
+        .map_err(|e| format!("DuckDuckGo request failed: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("DuckDuckGo returned HTTP {}", resp.status().as_u16()));
+    }
+    let html = resp.text().await.map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || parse_ddg(&html)).await.map_err(|e| e.to_string())
+}
+
+fn s(v: &serde_json::Value) -> String {
+    v.as_str().unwrap_or("").split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn collect(v: &serde_json::Value, snippet_key: &str) -> Vec<SearchHit> {
+    v.as_array()
+        .map(|a| a.iter().map(|r| SearchHit { title: s(&r["title"]), url: s(&r["url"]), snippet: s(&r[snippet_key]) }).collect())
+        .unwrap_or_default()
+}
+
+async fn search_searxng(c: &reqwest::Client, base: &str, q: &str) -> Result<Vec<SearchHit>, String> {
+    let url = format!("{}/search", base.trim_end_matches('/'));
+    let v: serde_json::Value = c
+        .get(url)
+        .query(&[("q", q), ("format", "json")])
+        .send()
+        .await
+        .map_err(|e| format!("SearXNG request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("SearXNG error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("SearXNG returned invalid JSON (is the json format enabled?): {e}"))?;
+    Ok(collect(&v["results"], "content"))
+}
+
+async fn search_brave(c: &reqwest::Client, key: &str, q: &str, n: usize) -> Result<Vec<SearchHit>, String> {
+    let v: serde_json::Value = c
+        .get("https://api.search.brave.com/res/v1/web/search")
+        .query(&[("q", q), ("count", &n.to_string())])
+        .header("X-Subscription-Token", key)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .map_err(|e| format!("Brave request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Brave error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(collect(&v["web"]["results"], "description"))
+}
+
+async fn search_tavily(c: &reqwest::Client, key: &str, q: &str, n: usize) -> Result<Vec<SearchHit>, String> {
+    let v: serde_json::Value = c
+        .post("https://api.tavily.com/search")
+        .bearer_auth(key)
+        .json(&json!({"api_key": key, "query": q, "max_results": n}))
+        .send()
+        .await
+        .map_err(|e| format!("Tavily request failed: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("Tavily error: {e}"))?
+        .json()
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(collect(&v["results"], "content"))
+}
+
+fn nonempty(o: &Option<String>) -> Option<&str> {
+    o.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
+#[async_trait::async_trait]
+impl Tool for WebSearch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "web_search".into(),
+            description: "Search the web and return a list of results (title, URL, snippet). Use it for current information, documentation \
+                and error messages; follow up with `web_fetch` to read a result page."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 20, "description": "Maximum results (default 8)."}
+                },
+                "required": ["query"]
+            }),
+        }
+    }
+    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+        RiskLevel::Network
+    }
+    fn summarize(&self, input: &serde_json::Value) -> String {
+        format!("Search: {}", str_field(input, "query").unwrap_or("?"))
+    }
+    async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if let Some(e) = preflight(ctx, "web_search") {
+            return e;
+        }
+        let inp: SearchInput = match parse_input(&input) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let q = inp.query.trim().to_string();
+        if q.is_empty() {
+            return ToolOutput::err("query is empty");
+        }
+        let n = inp.max_results.unwrap_or(8).clamp(1, 20);
+        let c = match client() {
+            Ok(c) => c,
+            Err(e) => return ToolOutput::err(e),
+        };
+        let cfg = self.cfg.clone();
+        let work = async {
+            let mut errors: Vec<String> = Vec::new();
+            if let Some(k) = nonempty(&cfg.tavily_api_key) {
+                match search_tavily(&c, k, &q, n).await {
+                    Ok(h) if !h.is_empty() => return Ok(("Tavily", h)),
+                    Ok(_) => {}
+                    Err(e) => errors.push(e),
+                }
+            }
+            if let Some(k) = nonempty(&cfg.brave_api_key) {
+                match search_brave(&c, k, &q, n).await {
+                    Ok(h) if !h.is_empty() => return Ok(("Brave", h)),
+                    Ok(_) => {}
+                    Err(e) => errors.push(e),
+                }
+            }
+            if let Some(u) = nonempty(&cfg.searxng_url) {
+                match search_searxng(&c, u, &q).await {
+                    Ok(h) if !h.is_empty() => return Ok(("SearXNG", h)),
+                    Ok(_) => {}
+                    Err(e) => errors.push(e),
+                }
+            }
+            match search_ddg(&c, &q).await {
+                Ok(h) => Ok(("DuckDuckGo", h)),
+                Err(e) => {
+                    errors.push(e);
+                    Err(errors.join("; "))
+                }
+            }
+        };
+        let res = tokio::select! {
+            r = work => r,
+            _ = ctx.cancel.cancelled() => return ToolOutput::err("Cancelled"),
+        };
+        match res {
+            Ok((engine, hits)) => {
+                if hits.is_empty() {
+                    return ToolOutput::ok(format!("No results found ({engine})."));
+                }
+                let mut out = String::new();
+                for (i, h) in hits.iter().take(n).enumerate() {
+                    out.push_str(&format!("{}. {}\n   {}\n", i + 1, h.title, h.url));
+                    if !h.snippet.is_empty() {
+                        out.push_str(&format!("   {}\n", h.snippet));
+                    }
+                }
+                let results: Vec<_> = hits.iter().take(n).map(|h| json!({"title": h.title, "url": h.url, "snippet": h.snippet})).collect();
+                ToolOutput::ok(out).with_meta(json!({"engine": engine, "results": results}))
+            }
+            Err(e) => ToolOutput::err(format!("Search failed: {e}")),
+        }
+    }
+}
+
+// ---------------------------------------------------------------- open_url
+
+pub struct OpenUrl;
+
+#[derive(Deserialize)]
+struct OpenInput {
+    url: String,
+}
+
+#[async_trait::async_trait]
+impl Tool for OpenUrl {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "open_url".into(),
+            description: "Open a URL (http/https/mailto) in the user's default web browser. Use it to show the user a page, e.g. a local dev server or documentation."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {"url": {"type": "string", "description": "URL to open."}},
+                "required": ["url"]
+            }),
+        }
+    }
+    fn risk(&self, _input: &serde_json::Value) -> RiskLevel {
+        RiskLevel::Browser
+    }
+    fn summarize(&self, input: &serde_json::Value) -> String {
+        format!("Open {} in browser", str_field(input, "url").unwrap_or("?"))
+    }
+    async fn call(&self, input: serde_json::Value, ctx: &ToolContext) -> ToolOutput {
+        if let Some(e) = preflight(ctx, "open_url") {
+            return e;
+        }
+        let inp: OpenInput = match parse_input(&input) {
+            Ok(i) => i,
+            Err(e) => return e,
+        };
+        let url = match reqwest::Url::parse(inp.url.trim()) {
+            Ok(u) if matches!(u.scheme(), "http" | "https" | "mailto") => u,
+            Ok(u) => return ToolOutput::err(format!("Scheme `{}` is not allowed; use http, https or mailto.", u.scheme())),
+            Err(e) => return ToolOutput::err(format!("Invalid URL: {e}")),
+        };
+        let u = url.to_string();
+        match tokio::task::spawn_blocking(move || open::that(u)).await {
+            Ok(Ok(())) => ToolOutput::ok(format!("Opened {url} in the default browser.")),
+            Ok(Err(e)) => ToolOutput::err(format!("Could not open the browser: {e}")),
+            Err(e) => ToolOutput::err(format!("open_url failed: {e}")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddg_parse() {
+        let html = r#"<div class="result"><h2><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fa%3Fx%3D1&rut=abc">Example  Title</a></h2>
+        <a class="result__snippet">Some   snippet text</a></div>
+        <div class="result"><a class="result__a" href="https://duckduckgo.com/y.js?ad=1">Ad</a></div>"#;
+        let h = parse_ddg(html);
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].url, "https://example.com/a?x=1");
+        assert_eq!(h[0].snippet, "Some snippet text");
+    }
+
+    #[test]
+    fn html_text() {
+        let t = html_to_text(b"<html><body><h1>Hi</h1><p>Hello <b>world</b></p></body></html>");
+        assert!(t.contains("Hi") && t.contains("Hello"));
+    }
+}

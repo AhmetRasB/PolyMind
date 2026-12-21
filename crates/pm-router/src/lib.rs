@@ -1,14 +1,658 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Polymind router: provider catalog, BYOK key pools, OpenRouter-style routing,
+//! fallbacks, presets, live stats and local runtime detection.
+//!
+//! Depends only on `pm-types`; concrete providers are built through the
+//! injected [`ProviderFactory`].
+
+mod local;
+mod routing;
+mod secrets;
+mod state;
+mod stats;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{Arc, Mutex, RwLock, Weak};
+use std::time::Duration;
+
+use pm_types::*;
+
+pub use local::LocalRuntime;
+pub use secrets::{KeyringSecrets, MemorySecrets};
+
+use state::*;
+use stats::{StatAcc, StatsBook};
+
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The model router. Implements [`ModelRouter`].
+pub struct Router {
+    pub(crate) store: Arc<dyn Store>,
+    pub(crate) secrets: Arc<dyn SecretStore>,
+    pub(crate) factory: Arc<dyn ProviderFactory>,
+    pub(crate) st: RwLock<State>,
+    pub(crate) sink: RwLock<EventSink>,
+    pub(crate) stats: Mutex<StatsBook>,
+    pub(crate) rr: AtomicUsize,
+    pub(crate) me: Weak<Router>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn invalid(m: impl Into<String>) -> PmError {
+    PmError::Invalid(m.into())
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+pub(crate) fn map_health(e: &ProviderError) -> ProviderHealth {
+    match e {
+        ProviderError::Auth { .. } => ProviderHealth::AuthError,
+        ProviderError::RateLimited { .. } | ProviderError::QuotaExhausted { .. } => ProviderHealth::RateLimited,
+        _ => ProviderHealth::Down,
+    }
+}
+
+impl Router {
+    /// Embedded `catalog/providers.json`.
+    pub fn builtin_catalog() -> &'static str {
+        include_str!("../../../catalog/providers.json")
+    }
+
+    pub async fn new(
+        store: Arc<dyn Store>,
+        secrets: Arc<dyn SecretStore>,
+        factory: Arc<dyn ProviderFactory>,
+        catalog_json: &str,
+    ) -> PmResult<Arc<Self>> {
+        Self::build(store, secrets, factory, catalog_json, true).await
+    }
+
+    pub(crate) async fn build(
+        store: Arc<dyn Store>,
+        secrets: Arc<dyn SecretStore>,
+        factory: Arc<dyn ProviderFactory>,
+        catalog_json: &str,
+        background: bool,
+    ) -> PmResult<Arc<Self>> {
+        let mut builtin: Vec<ProviderConfig> = serde_json::from_str(catalog_json)?;
+        for b in &mut builtin {
+            b.builtin = true;
+        }
+
+        let mut st = State { builtin, ..Default::default() };
+
+        if let Some(v) = store.kv_get(KV_CUSTOM).await? {
+            match serde_json::from_value::<Vec<ProviderConfig>>(v) {
+                Ok(mut c) => {
+                    for p in &mut c {
+                        p.builtin = false;
+                    }
+                    st.custom = c;
+                }
+                Err(e) => tracing::warn!("ignoring corrupt custom providers: {e}"),
+            }
+        }
+        if let Some(v) = store.kv_get(KV_ENABLED).await? {
+            if let Ok(m) = serde_json::from_value::<HashMap<String, bool>>(v) {
+                st.enabled = m;
+            }
+        }
+        for (k, v) in store.kv_list(KEYS_PREFIX).await? {
+            let Some(pid) = k.strip_prefix(KEYS_PREFIX) else { continue };
+            match serde_json::from_value::<Vec<KeyInfo>>(v) {
+                Ok(list) => {
+                    st.keys.insert(pid.to_string(), list);
+                }
+                Err(e) => tracing::warn!("ignoring corrupt key list for {pid}: {e}"),
+            }
+        }
+        if let Some(v) = store.kv_get(KV_MODELS).await? {
+            if let Ok(list) = serde_json::from_value::<Vec<ModelInfo>>(v) {
+                for m in list {
+                    st.models.entry(m.provider.clone()).or_default().push(m);
+                }
+            }
+        }
+        let mut book = StatsBook::default();
+        if let Some(v) = store.kv_get(KV_STATS).await? {
+            if let Ok(m) = serde_json::from_value::<HashMap<String, StatAcc>>(v) {
+                book.map = m;
+            }
+        }
+
+        let router = Arc::new_cyclic(|me| Router {
+            store,
+            secrets,
+            factory,
+            st: RwLock::new(st),
+            sink: RwLock::new(EventSink::noop()),
+            stats: Mutex::new(book),
+            rr: AtomicUsize::new(0),
+            me: me.clone(),
+        });
+
+        if background {
+            let r = router.clone();
+            tokio::spawn(async move {
+                r.detect_local_runtimes().await;
+                let _ = <Router as ModelRouter>::refresh(&r).await;
+            });
+        }
+        Ok(router)
+    }
+
+    pub fn set_event_sink(&self, sink: EventSink) {
+        if let Ok(mut s) = self.sink.write() {
+            *s = sink;
+        }
+    }
+
+    pub(crate) fn emit(&self, e: AgentEvent) {
+        let sink = self.sink.read().map(|s| s.clone()).unwrap_or_else(|_| EventSink::noop());
+        sink.emit(e);
+    }
+
+    // ---------------------------------------------------------------- persistence
+
+    pub(crate) async fn persist_keys(&self, provider_id: &str) {
+        let list = self.st.read().unwrap().keys.get(provider_id).cloned().unwrap_or_default();
+        let key = format!("{KEYS_PREFIX}{provider_id}");
+        let res = match serde_json::to_value(&list) {
+            Ok(v) => self.store.kv_set(&key, &v).await,
+            Err(e) => Err(e.into()),
+        };
+        if let Err(e) = res {
+            tracing::warn!("persisting keys of {provider_id} failed: {e}");
+        }
+    }
+
+    async fn persist_enabled(&self) -> PmResult<()> {
+        let m = self.st.read().unwrap().enabled.clone();
+        self.store.kv_set(KV_ENABLED, &serde_json::to_value(m)?).await
+    }
+
+    async fn persist_custom(&self) -> PmResult<()> {
+        let c = self.st.read().unwrap().custom.clone();
+        self.store.kv_set(KV_CUSTOM, &serde_json::to_value(c)?).await
+    }
+
+    pub(crate) async fn persist_models(&self) {
+        let all: Vec<ModelInfo> = self.st.read().unwrap().models.values().flatten().cloned().collect();
+        if let Ok(v) = serde_json::to_value(all) {
+            if let Err(e) = self.store.kv_set(KV_MODELS, &v).await {
+                tracing::warn!("persisting model cache failed: {e}");
+            }
+        }
+    }
+
+    pub(crate) async fn flush_stats(&self) {
+        let v = {
+            let mut b = self.stats.lock().unwrap();
+            b.dirty = false;
+            b.last_flush = now_ms();
+            serde_json::to_value(&b.map)
+        };
+        if let Ok(v) = v {
+            if let Err(e) = self.store.kv_set(KV_STATS, &v).await {
+                tracing::warn!("persisting stats failed: {e}");
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- providers
+
+    fn status_of(&self, cfg: &ProviderConfig, now: i64) -> ProviderStatus {
+        let st = self.st.read().unwrap();
+        let enabled = st.is_enabled(cfg);
+        let (stored_health, last_error) = st.health.get(&cfg.id).cloned().unwrap_or((ProviderHealth::Unknown, None));
+        let mut keys = st.keys.get(&cfg.id).cloned().unwrap_or_default();
+        if keys.is_empty() {
+            if let (Some(_), Some(env)) = (env_key(cfg), cfg.api_key_env.as_ref()) {
+                keys.push(KeyInfo {
+                    provider_id: cfg.id.clone(),
+                    label: "env".into(),
+                    masked: format!("${env}"),
+                    priority: 1000,
+                    enabled: true,
+                    cooldown_until: None,
+                    last_error: None,
+                });
+            }
+        }
+        for k in &mut keys {
+            if k.cooldown_until.is_some_and(|t| t <= now) {
+                k.cooldown_until = None;
+            }
+        }
+        let health = match cfg.auth {
+            AuthMethod::ApiKey if !st.has_key(cfg) && keys.is_empty() => ProviderHealth::NoKey,
+            AuthMethod::CliLogin if !cli_installed(cfg) => ProviderHealth::NotInstalled,
+            AuthMethod::None if cfg.tier == ProviderTier::Local && !st.local_running.contains(&cfg.id) => {
+                if stored_health == ProviderHealth::Down {
+                    ProviderHealth::Down
+                } else {
+                    ProviderHealth::NotInstalled
+                }
+            }
+            _ => stored_health,
+        };
+        let (requests_today, tokens_today) = st.usage_for(&cfg.id, now);
+        ProviderStatus {
+            config: cfg.clone(),
+            enabled,
+            health,
+            keys,
+            model_count: st.provider_models(cfg).len(),
+            requests_today,
+            tokens_today,
+            last_error,
+        }
+    }
+
+    pub async fn list_providers(&self) -> Vec<ProviderStatus> {
+        let now = now_ms();
+        let cfgs = self.st.read().unwrap().all_configs();
+        cfgs.iter().map(|c| self.status_of(c, now)).collect()
+    }
+
+    fn require_config(&self, provider_id: &str) -> PmResult<ProviderConfig> {
+        self.st
+            .read()
+            .unwrap()
+            .config(provider_id)
+            .ok_or_else(|| PmError::NotFound(format!("provider '{provider_id}'")))
+    }
+
+    pub async fn set_provider_enabled(&self, provider_id: &str, enabled: bool) -> PmResult<()> {
+        self.require_config(provider_id)?;
+        self.st.write().unwrap().enabled.insert(provider_id.to_string(), enabled);
+        self.persist_enabled().await
+    }
+
+    pub async fn add_key(&self, provider_id: &str, label: &str, key: &str) -> PmResult<KeyInfo> {
+        self.require_config(provider_id)?;
+        let label = label.trim();
+        let key = key.trim();
+        if label.is_empty() {
+            return Err(invalid("key label must not be empty"));
+        }
+        if key.is_empty() {
+            return Err(invalid("API key must not be empty"));
+        }
+        self.secrets.set(provider_id, label, key).await.map_err(|e| PmError::Other(format!("storing secret failed: {e}")))?;
+        let info = {
+            let mut st = self.st.write().unwrap();
+            let list = st.keys.entry(provider_id.to_string()).or_default();
+            let masked = mask_key(key);
+            let info = if let Some(k) = list.iter_mut().find(|k| k.label == label) {
+                k.masked = masked;
+                k.enabled = true;
+                k.cooldown_until = None;
+                k.last_error = None;
+                k.clone()
+            } else {
+                let priority = list.iter().map(|k| k.priority).max().map(|p| p + 1).unwrap_or(0);
+                let k = KeyInfo {
+                    provider_id: provider_id.to_string(),
+                    label: label.to_string(),
+                    masked,
+                    priority,
+                    enabled: true,
+                    cooldown_until: None,
+                    last_error: None,
+                };
+                list.push(k.clone());
+                k
+            };
+            st.enabled.insert(provider_id.to_string(), true);
+            st.health.remove(provider_id);
+            info
+        };
+        self.persist_keys(provider_id).await;
+        self.persist_enabled().await?;
+        Ok(info)
+    }
+
+    pub async fn remove_key(&self, provider_id: &str, label: &str) -> PmResult<()> {
+        {
+            let mut st = self.st.write().unwrap();
+            let list = st.keys.get_mut(provider_id).ok_or_else(|| PmError::NotFound(format!("key '{label}' of '{provider_id}'")))?;
+            let before = list.len();
+            list.retain(|k| k.label != label);
+            if list.len() == before {
+                return Err(PmError::NotFound(format!("key '{label}' of '{provider_id}'")));
+            }
+            st.health.remove(provider_id);
+        }
+        self.secrets.delete(provider_id, label).await.map_err(PmError::Other)?;
+        self.persist_keys(provider_id).await;
+        Ok(())
+    }
+
+    pub async fn set_key_priority(&self, provider_id: &str, label: &str, priority: i32) -> PmResult<()> {
+        {
+            let mut st = self.st.write().unwrap();
+            let k = st
+                .keys
+                .get_mut(provider_id)
+                .and_then(|l| l.iter_mut().find(|k| k.label == label))
+                .ok_or_else(|| PmError::NotFound(format!("key '{label}' of '{provider_id}'")))?;
+            k.priority = priority;
+        }
+        self.persist_keys(provider_id).await;
+        Ok(())
+    }
+
+    /// Check credentials/connectivity of one provider and refresh its model list.
+    pub async fn test_provider(&self, provider_id: &str) -> PmResult<ProviderStatus> {
+        let cfg = self.require_config(provider_id)?;
+        if cfg.tier == ProviderTier::Local {
+            self.detect_local_runtimes().await;
+        }
+        let now = now_ms();
+        let plan = self.key_plan(&cfg, now, false);
+        let first = match plan.into_iter().next() {
+            Some(p) => Some(self.resolve_cred(&cfg, p, &mut HashMap::new()).await),
+            None => None,
+        };
+        let need_key = cfg.auth == AuthMethod::ApiKey;
+        match first {
+            None if need_key => {
+                self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::NoKey, None));
+            }
+            None | Some(None) => {
+                self.st.write().unwrap().health.insert(
+                    cfg.id.clone(),
+                    (ProviderHealth::NoKey, Some("stored secret is missing".into())),
+                );
+            }
+            Some(Some(cred)) => {
+                let provider = self.factory.build(&cfg, cred.secret.clone());
+                let res = tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await;
+                match res {
+                    Ok(Ok(models)) => {
+                        let models: Vec<ModelInfo> = models.into_iter().map(|m| enrich_model(&cfg, m)).collect();
+                        {
+                            let mut st = self.st.write().unwrap();
+                            if !models.is_empty() {
+                                st.models.insert(cfg.id.clone(), models);
+                            }
+                            st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                            if let Some(label) = &cred.label {
+                                if let Some(k) = st.keys.get_mut(&cfg.id).and_then(|l| l.iter_mut().find(|k| &k.label == label)) {
+                                    k.last_error = None;
+                                }
+                            }
+                        }
+                        self.persist_models().await;
+                    }
+                    Ok(Err(e)) => self.note_probe_error(&cfg.id, &cred, &e),
+                    Err(_) => {
+                        let e = ProviderError::network("timed out after 10s");
+                        self.note_probe_error(&cfg.id, &cred, &e);
+                    }
+                }
+                self.persist_keys(&cfg.id).await;
+            }
+        }
+        Ok(self.status_of(&cfg, now_ms()))
+    }
+
+    fn note_probe_error(&self, provider_id: &str, cred: &routing::Cred, e: &ProviderError) {
+        let mut st = self.st.write().unwrap();
+        st.health.insert(provider_id.to_string(), (map_health(e), Some(e.to_string())));
+        if let Some(label) = &cred.label {
+            if let Some(k) = st.keys.get_mut(provider_id).and_then(|l| l.iter_mut().find(|k| &k.label == label)) {
+                k.last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    pub async fn save_custom_provider(&self, mut cfg: ProviderConfig) -> PmResult<()> {
+        let id = cfg.id.trim().to_string();
+        if id.is_empty() || id.contains('/') || id.contains(char::is_whitespace) {
+            return Err(invalid("provider id must be non-empty and contain no '/' or whitespace"));
+        }
+        if cfg.kind != ProviderKind::CliBridge && cfg.base_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            return Err(invalid("custom provider needs a base URL"));
+        }
+        cfg.id = id;
+        cfg.builtin = false;
+        for m in &mut cfg.default_models {
+            m.provider = cfg.id.clone();
+        }
+        {
+            let mut st = self.st.write().unwrap();
+            st.custom.retain(|c| c.id != cfg.id);
+            st.custom.push(cfg);
+        }
+        self.persist_custom().await
+    }
+
+    /// Deletes a custom provider (or reverts a built-in override), its keys and cached models.
+    pub async fn delete_custom_provider(&self, provider_id: &str) -> PmResult<()> {
+        let labels: Vec<String> = {
+            let mut st = self.st.write().unwrap();
+            let before = st.custom.len();
+            st.custom.retain(|c| c.id != provider_id);
+            if st.custom.len() == before {
+                return Err(PmError::NotFound(format!("custom provider '{provider_id}'")));
+            }
+            st.models.remove(provider_id);
+            st.health.remove(provider_id);
+            if !st.builtin.iter().any(|b| b.id == provider_id) {
+                st.enabled.remove(provider_id);
+                st.keys.remove(provider_id).map(|l| l.into_iter().map(|k| k.label).collect()).unwrap_or_default()
+            } else {
+                Vec::new()
+            }
+        };
+        for l in labels {
+            let _ = self.secrets.delete(provider_id, &l).await;
+        }
+        let _ = self.store.kv_delete(&format!("{KEYS_PREFIX}{provider_id}")).await;
+        self.persist_custom().await?;
+        self.persist_enabled().await?;
+        self.persist_models().await;
+        Ok(())
+    }
+
+    // ---------------------------------------------------------------- presets
+
+    pub async fn list_presets(&self) -> PmResult<Vec<Preset>> {
+        let mut out = Vec::new();
+        for (k, v) in self.store.kv_list(PRESET_PREFIX).await? {
+            match serde_json::from_value::<Preset>(v) {
+                Ok(p) => out.push(p),
+                Err(e) => tracing::warn!("ignoring corrupt preset {k}: {e}"),
+            }
+        }
+        out.sort_by(|a, b| a.slug.cmp(&b.slug));
+        Ok(out)
+    }
+
+    pub(crate) async fn load_preset(&self, slug: &str) -> PmResult<Option<Preset>> {
+        match self.store.kv_get(&format!("{PRESET_PREFIX}{slug}")).await? {
+            Some(v) => Ok(Some(serde_json::from_value(v)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Saves a preset; bumps `version` and sets `updated_at`.
+    pub async fn save_preset(&self, mut p: Preset) -> PmResult<Preset> {
+        let slug = p.slug.trim().to_string();
+        if slug.is_empty() || !slug.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.') {
+            return Err(invalid("preset slug must be non-empty and use only letters, digits, '-', '_' or '.'"));
+        }
+        if p.models.is_empty() {
+            return Err(invalid("preset needs at least one model"));
+        }
+        let prev = self.load_preset(&slug).await?.map(|x| x.version).unwrap_or(0);
+        p.slug = slug;
+        p.version = prev + 1;
+        p.updated_at = now_ms();
+        self.store.kv_set(&format!("{PRESET_PREFIX}{}", p.slug), &serde_json::to_value(&p)?).await?;
+        Ok(p)
+    }
+
+    pub async fn delete_preset(&self, slug: &str) -> PmResult<()> {
+        self.store.kv_delete(&format!("{PRESET_PREFIX}{slug}")).await
+    }
+
+    // ---------------------------------------------------------------- stats
+
+    pub async fn model_stats(&self) -> Vec<ModelStats> {
+        self.stats.lock().unwrap().to_vec()
+    }
+
+    // ---------------------------------------------------------------- aliases
+
+    pub fn default_aliases() -> Vec<ModelAlias> {
+        fn model(handle: &str, primary: &str, fallbacks: &[&str]) -> ModelAlias {
+            ModelAlias {
+                handle: handle.to_string(),
+                target: RouteTarget::Model {
+                    model: primary.parse().expect("valid builtin model ref"),
+                    fallbacks: fallbacks.iter().map(|f| f.parse().expect("valid builtin model ref")).collect(),
+                },
+            }
+        }
+        fn auto(handle: &str, tags: &[&str]) -> ModelAlias {
+            ModelAlias {
+                handle: handle.to_string(),
+                target: RouteTarget::Auto { tags: tags.iter().map(|t| t.to_string()).collect() },
+            }
+        }
+        vec![
+            model("claude", "anthropic/claude-sonnet-5-5", &["claude-cli/sonnet", "openrouter/anthropic/claude-sonnet-4.5"]),
+            model("gpt", "openai/gpt-5", &["codex-cli/gpt-5", "openrouter/openai/gpt-5"]),
+            model("gemini", "gemini/gemini-2.5-flash", &["gemini-cli/gemini-2.5-flash", "openrouter/google/gemini-2.5-flash"]),
+            model("deepseek", "deepseek/deepseek-chat", &["sambanova/DeepSeek-V3.1", "openrouter/deepseek/deepseek-r1-0528:free"]),
+            model("grok", "xai/grok-4", &["github/xai/grok-3-mini"]),
+            model(
+                "llama",
+                "groq/llama-3.3-70b-versatile",
+                &["cerebras/llama-3.3-70b", "nvidia/meta/llama-3.3-70b-instruct", "sambanova/Meta-Llama-3.3-70B-Instruct"],
+            ),
+            model("groq", "groq/llama-3.3-70b-versatile", &["groq/openai/gpt-oss-120b"]),
+            model("mistral", "mistral/mistral-large-latest", &["mistral/mistral-small-latest"]),
+            model(
+                "kimi",
+                "moonshot/kimi-k2-0905-preview",
+                &["groq/moonshotai/kimi-k2-instruct-0905", "nvidia/moonshotai/kimi-k2-instruct"],
+            ),
+            model("qwen", "qwen/qwen3-max", &["cerebras/qwen-3-32b", "groq/qwen/qwen3-32b", "openrouter/qwen/qwen3-coder:free"]),
+            auto("local", &["local"]),
+            auto("free", &["free"]),
+            auto("fast", &["fast", "free"]),
+            auto("coder", &["coding"]),
+        ]
+    }
+
+    /// Picks the first target whose provider is usable (enabled + credentials/runtime),
+    /// else the next fallback. Returns `None` when nothing is usable.
+    pub async fn resolve_alias(&self, handle: &str, aliases: &[ModelAlias]) -> Option<RouteTarget> {
+        let h = handle.trim().trim_start_matches('@').to_lowercase();
+        let alias = aliases.iter().find(|a| a.handle.trim_start_matches('@').to_lowercase() == h)?;
+        match &alias.target {
+            RouteTarget::Model { model, fallbacks } => {
+                let now = now_ms();
+                let chain: Vec<&ModelRef> = std::iter::once(model).chain(fallbacks.iter()).collect();
+                let st = self.st.read().unwrap();
+                let idx = chain.iter().position(|m| st.config(&m.provider).is_some_and(|c| st.is_usable(&c, now)))?;
+                Some(RouteTarget::Model {
+                    model: chain[idx].clone(),
+                    fallbacks: chain[idx + 1..].iter().map(|m| (*m).clone()).collect(),
+                })
+            }
+            RouteTarget::Auto { .. } => Some(alias.target.clone()),
+            RouteTarget::Preset { slug } => match self.load_preset(slug).await {
+                Ok(Some(_)) => Some(alias.target.clone()),
+                _ => None,
+            },
+        }
+    }
+}
+
+#[async_trait]
+impl ModelRouter for Router {
+    async fn chat_stream(
+        &self,
+        target: &RouteTarget,
+        prefs: &RoutingPrefs,
+        req: ChatRequest,
+        cancel: CancellationToken,
+    ) -> Result<(ModelRef, ChatStream), ProviderError> {
+        self.route_chat(target, prefs, req, cancel).await
+    }
+
+    async fn list_models(&self) -> Vec<ModelInfo> {
+        self.st.read().unwrap().enabled_models()
+    }
+
+    async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo> {
+        self.st.read().unwrap().find_model(m)
+    }
+
+    async fn refresh(&self) -> Result<(), ProviderError> {
+        self.detect_local_runtimes().await;
+        let now = now_ms();
+        let cfgs: Vec<ProviderConfig> = {
+            let st = self.st.read().unwrap();
+            st.all_configs().into_iter().filter(|c| st.is_enabled(c)).collect()
+        };
+        let mut jobs = Vec::new();
+        for cfg in cfgs {
+            let plan = self.key_plan(&cfg, now, false);
+            let cred = match plan.into_iter().next() {
+                Some(p) => self.resolve_cred(&cfg, p, &mut HashMap::new()).await,
+                None => None,
+            };
+            if cfg.auth == AuthMethod::ApiKey && cred.is_none() {
+                continue;
+            }
+            if cfg.tier == ProviderTier::Local && !self.st.read().unwrap().local_running.contains(&cfg.id) {
+                continue;
+            }
+            let provider = self.factory.build(&cfg, cred.as_ref().and_then(|c| c.secret.clone()));
+            jobs.push(async move {
+                let res = tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await;
+                (cfg, cred, res)
+            });
+        }
+        let results = futures::future::join_all(jobs).await;
+        for (cfg, cred, res) in results {
+            match res {
+                Ok(Ok(models)) => {
+                    let models: Vec<ModelInfo> = models.into_iter().map(|m| enrich_model(&cfg, m)).collect();
+                    let mut st = self.st.write().unwrap();
+                    if !models.is_empty() {
+                        st.models.insert(cfg.id.clone(), models);
+                    }
+                    st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                }
+                Ok(Err(e)) => {
+                    if let Some(c) = &cred {
+                        self.note_probe_error(&cfg.id, c, &e);
+                    } else {
+                        self.st.write().unwrap().health.insert(cfg.id.clone(), (map_health(&e), Some(e.to_string())));
+                    }
+                }
+                Err(_) => {
+                    let e = ProviderError::network("timed out after 10s");
+                    if let Some(c) = &cred {
+                        self.note_probe_error(&cfg.id, c, &e);
+                    } else {
+                        self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::Down, Some(e.to_string())));
+                    }
+                }
+            }
+        }
+        self.persist_models().await;
+        let ids: Vec<String> = self.st.read().unwrap().keys.keys().cloned().collect();
+        for id in ids {
+            self.persist_keys(&id).await;
+        }
+        self.emit(AgentEvent::Status { topic: "router.models".into(), payload: serde_json::json!({}) });
+        Ok(())
     }
 }

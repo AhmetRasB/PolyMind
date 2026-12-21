@@ -1,0 +1,348 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use super::*;
+
+#[derive(Default)]
+struct MemStore(Mutex<std::collections::BTreeMap<String, serde_json::Value>>);
+
+macro_rules! unused {
+    () => {
+        Err(PmError::other("unused in tests"))
+    };
+}
+
+#[async_trait::async_trait]
+impl Store for MemStore {
+    async fn list_projects(&self) -> PmResult<Vec<Project>> { unused!() }
+    async fn upsert_project(&self, _: &Project) -> PmResult<()> { unused!() }
+    async fn delete_project(&self, _: &str) -> PmResult<()> { unused!() }
+    async fn list_sessions(&self, _: Option<&str>, _: bool) -> PmResult<Vec<SessionMeta>> { unused!() }
+    async fn get_session(&self, _: &str) -> PmResult<Option<SessionMeta>> { unused!() }
+    async fn upsert_session(&self, _: &SessionMeta) -> PmResult<()> { unused!() }
+    async fn delete_session(&self, _: &str) -> PmResult<()> { unused!() }
+    async fn child_sessions(&self, _: &str) -> PmResult<Vec<SessionMeta>> { unused!() }
+    async fn list_messages(&self, _: &str) -> PmResult<Vec<Message>> { unused!() }
+    async fn append_message(&self, _: &str, _: &Message) -> PmResult<()> { unused!() }
+    async fn update_message(&self, _: &str, _: &Message) -> PmResult<()> { unused!() }
+    async fn truncate_after(&self, _: &str, _: &str) -> PmResult<()> { unused!() }
+    async fn search_messages(&self, _: &str, _: usize) -> PmResult<Vec<(SessionMeta, Message)>> { unused!() }
+    async fn list_agents(&self) -> PmResult<Vec<AgentProfile>> { unused!() }
+    async fn upsert_agent(&self, _: &AgentProfile) -> PmResult<()> { unused!() }
+    async fn delete_agent(&self, _: &str) -> PmResult<()> { unused!() }
+    async fn list_checkpoints(&self, _: &str) -> PmResult<Vec<Checkpoint>> { unused!() }
+    async fn add_checkpoint(&self, _: &Checkpoint) -> PmResult<()> { unused!() }
+    async fn record_usage(&self, _: &UsageRecord) -> PmResult<()> { unused!() }
+    async fn usage_summary(&self, _: &UsageQuery) -> PmResult<UsageSummary> { unused!() }
+    async fn recent_usage(&self, _: usize) -> PmResult<Vec<UsageRecord>> { unused!() }
+    async fn kv_get(&self, k: &str) -> PmResult<Option<serde_json::Value>> {
+        Ok(self.0.lock().unwrap().get(k).cloned())
+    }
+    async fn kv_set(&self, k: &str, v: &serde_json::Value) -> PmResult<()> {
+        self.0.lock().unwrap().insert(k.into(), v.clone());
+        Ok(())
+    }
+    async fn kv_delete(&self, k: &str) -> PmResult<()> {
+        self.0.lock().unwrap().remove(k);
+        Ok(())
+    }
+    async fn kv_list(&self, p: &str) -> PmResult<Vec<(String, serde_json::Value)>> {
+        Ok(self.0.lock().unwrap().iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+}
+
+#[derive(Default)]
+struct Secrets(Mutex<HashMap<String, String>>);
+
+#[async_trait::async_trait]
+impl SecretStore for Secrets {
+    async fn get(&self, p: &str, l: &str) -> Option<String> {
+        self.0.lock().unwrap().get(&format!("{p}/{l}")).cloned()
+    }
+    async fn set(&self, p: &str, l: &str, s: &str) -> Result<(), String> {
+        self.0.lock().unwrap().insert(format!("{p}/{l}"), s.into());
+        Ok(())
+    }
+    async fn delete(&self, p: &str, l: &str) -> Result<(), String> {
+        self.0.lock().unwrap().remove(&format!("{p}/{l}"));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Mode {
+    Ok,
+    Fail,
+    Hang,
+    RateLimitOnce,
+    Slow,
+}
+
+struct Fake {
+    id: &'static str,
+    mode: Mode,
+    calls: AtomicUsize,
+    running: AtomicUsize,
+    peak: AtomicUsize,
+}
+
+impl Fake {
+    fn new(id: &'static str, mode: Mode) -> Arc<Self> {
+        Arc::new(Self { id, mode, calls: 0.into(), running: 0.into(), peak: 0.into() })
+    }
+}
+
+#[async_trait::async_trait]
+impl MediaProvider for Fake {
+    fn id(&self) -> &str {
+        self.id
+    }
+    async fn models(&self) -> Vec<MediaModelInfo> {
+        vec![util::model_info(self.id, "m1", MediaKind::Image, "Fake", true).done(), util::model_info(self.id, "voice", MediaKind::Speech, "FakeTTS", true).done()]
+    }
+    async fn generate(&self, _m: &str, _r: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+        let n = self.calls.fetch_add(1, Ordering::SeqCst);
+        let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+        self.peak.fetch_max(now, Ordering::SeqCst);
+        let res = match self.mode {
+            Mode::Fail => Err(ProviderError::bad_request("nope")),
+            Mode::Hang => {
+                cancel.cancelled().await;
+                Err(ProviderError::Cancelled)
+            }
+            Mode::RateLimitOnce if n == 0 => Err(ProviderError::RateLimited { retry_after_ms: None, message: "slow down".into() }),
+            Mode::Slow => {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await.map(|a| vec![a])
+            }
+            _ => {
+                let a = util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await?;
+                let b = util::save_bytes(out_dir, b"hello".to_vec(), "txt").await?;
+                Ok(vec![a, b])
+            }
+        };
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        res
+    }
+}
+
+fn hub_with(p: Arc<Fake>, dir: &Path, timeout: Option<Duration>) -> (Arc<MediaHub>, Arc<Mutex<Vec<MediaJob>>>) {
+    let seen: Arc<Mutex<Vec<MediaJob>>> = Arc::default();
+    let s2 = seen.clone();
+    let events = EventSink::new(move |e| {
+        if let AgentEvent::Status { topic, payload } = e {
+            if topic == "media_job" {
+                s2.lock().unwrap().push(serde_json::from_value(payload).unwrap());
+            }
+        }
+    });
+    let hub = MediaHub::build(
+        Arc::new(MemStore::default()),
+        Arc::new(Secrets::default()),
+        dir.to_path_buf(),
+        events,
+        Tuning { backoff: vec![Duration::from_millis(10), Duration::from_millis(10)], timeout },
+    );
+    hub.register(p);
+    (hub, seen)
+}
+
+fn req(models: &[&str]) -> MediaRequest {
+    MediaRequest {
+        kind: Some(MediaKind::Image),
+        prompt: "a cat".into(),
+        models: models.iter().map(|m| m.parse().unwrap()).collect(),
+        ..Default::default()
+    }
+}
+
+async fn wait_done(hub: &Arc<MediaHub>, n: usize) -> Vec<MediaJob> {
+    for _ in 0..400 {
+        let js = hub.list_jobs(50).await;
+        if js.len() >= n && js.iter().all(|j| !matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running)) {
+            return js;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("jobs did not finish");
+}
+
+#[test]
+fn validation() {
+    let mut r = req(&["a/m1"]);
+    assert!(validate_request(&r).is_ok());
+    r.prompt = "  ".into();
+    assert!(validate_request(&r).is_err());
+    let mut r = req(&["a/m1"]);
+    r.models.clear();
+    assert!(validate_request(&r).is_err());
+    let mut r = req(&["a/m1", "a/m1"]);
+    assert!(validate_request(&r).is_err());
+    r = req(&["a/m1"]);
+    r.kind = None;
+    assert!(validate_request(&r).is_err());
+    r = req(&["a/m1"]);
+    r.size = Some("big".into());
+    assert!(validate_request(&r).is_err());
+    r = req(&["a/m1"]);
+    r.count = Some(99);
+    assert!(validate_request(&r).is_err());
+    let mut t = req(&["a/m1"]);
+    t.kind = Some(MediaKind::Transcription);
+    t.input_path = Some("/definitely/not/here.wav".into());
+    assert!(validate_request(&t).is_err());
+    t.input_path = None;
+    assert!(validate_request(&t).is_err());
+}
+
+#[tokio::test]
+async fn lifecycle_and_naming() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, seen) = hub_with(Fake::new("fake", Mode::Ok), dir.path(), None);
+    let jobs = hub.generate(req(&["fake/m1"])).await.unwrap();
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].status, MediaJobStatus::Queued);
+    let done = wait_done(&hub, 1).await;
+    let j = &done[0];
+    assert_eq!(j.status, MediaJobStatus::Succeeded);
+    assert_eq!(j.assets.len(), 2);
+    let day = date_dir_name(now_ms());
+    let p0 = PathBuf::from(&j.assets[0].path);
+    assert_eq!(p0.file_name().unwrap().to_string_lossy(), format!("{}-1.png", j.id));
+    assert_eq!(PathBuf::from(&j.assets[1].path).file_name().unwrap().to_string_lossy(), format!("{}-2.txt", j.id));
+    assert!(p0.is_file());
+    assert!(p0.parent().unwrap().ends_with(&day));
+    assert_eq!(j.assets[0].mime, "image/png");
+    let evs = seen.lock().unwrap();
+    assert!(evs.iter().any(|e| e.status == MediaJobStatus::Queued));
+    assert!(evs.iter().any(|e| e.status == MediaJobStatus::Running));
+    assert!(evs.iter().any(|e| e.status == MediaJobStatus::Succeeded));
+}
+
+#[tokio::test]
+async fn fan_out_and_failure_isolated() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Ok), dir.path(), None);
+    hub.register(Fake::new("b", Mode::Fail));
+    let jobs = hub.generate(req(&["a/m1", "b/m1"])).await.unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert_eq!(jobs[0].batch_id, jobs[1].batch_id);
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done.iter().filter(|j| j.status == MediaJobStatus::Succeeded).count(), 1);
+    let f = done.iter().find(|j| j.status == MediaJobStatus::Failed).unwrap();
+    assert!(f.error.as_deref().unwrap().contains("nope"));
+}
+
+#[tokio::test]
+async fn unknown_provider_and_wrong_kind() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Ok), dir.path(), None);
+    assert!(hub.generate(req(&["zzz/m"])).await.is_err());
+    // "voice" is a speech model
+    assert!(hub.generate(req(&["a/voice"])).await.is_err());
+    assert!(hub.list_jobs(10).await.is_empty());
+}
+
+#[tokio::test]
+async fn cancel_running() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Hang), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hub.cancel(&jobs[0].id);
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn timeout_fails_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Hang), dir.path(), Some(Duration::from_millis(100)));
+    hub.generate(req(&["a/m1"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Failed);
+    assert!(done[0].error.as_deref().unwrap().contains("timed out"));
+}
+
+#[tokio::test]
+async fn retries_rate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Fake::new("a", Mode::RateLimitOnce);
+    let (hub, _) = hub_with(p.clone(), dir.path(), None);
+    hub.generate(req(&["a/m1"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Succeeded);
+    assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn provider_concurrency_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Fake::new("a", Mode::Slow);
+    let (hub, _) = hub_with(p.clone(), dir.path(), None);
+    let mut r = req(&["a/m1"]);
+    for _ in 0..5 {
+        hub.generate(r.clone()).await.unwrap();
+    }
+    r.prompt = "x".into();
+    wait_done(&hub, 5).await;
+    assert!(p.peak.load(Ordering::SeqCst) <= 2);
+    assert_eq!(p.calls.load(Ordering::SeqCst), 5);
+}
+
+#[tokio::test]
+async fn needs_key_from_secret_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Secrets::default());
+    let hub = MediaHub::new(Arc::new(MemStore::default()), secrets.clone(), dir.path().into(), EventSink::noop());
+    let find = |ms: &[MediaModelInfo], p: &str| ms.iter().find(|m| m.model.provider == p).map(|m| m.needs_key);
+    let ms = hub.list_models().await;
+    assert_eq!(find(&ms, "pollinations"), Some(false));
+    assert_eq!(find(&ms, "fal"), Some(true));
+    secrets.set("fal", "default", "k").await.unwrap();
+    assert_eq!(find(&hub.list_models().await, "fal"), Some(false));
+    // cloudflare needs the account id as well
+    secrets.set("cloudflare", "default", "tok").await.unwrap();
+    assert_eq!(find(&hub.list_models().await, "cloudflare"), Some(true));
+    secrets.set("cloudflare", "account_id", "acc").await.unwrap();
+    assert_eq!(find(&hub.list_models().await, "cloudflare"), Some(false));
+    // free + usable models are listed first
+    assert!(!hub.list_models().await[0].needs_key);
+}
+
+#[tokio::test]
+async fn missing_key_error_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = MediaHub::new(Arc::new(MemStore::default()), Arc::new(Secrets::default()), dir.path().into(), EventSink::noop());
+    // ensure env does not satisfy it
+    if std::env::var("FAL_KEY").is_ok() {
+        return;
+    }
+    hub.generate(req(&["fal/fal-ai/flux/schnell"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Failed);
+    let e = done[0].error.as_deref().unwrap();
+    assert!(e.contains("needs API key for fal.ai") && e.contains("https://fal.ai"), "{e}");
+}
+
+#[test]
+fn civil_dates() {
+    assert_eq!(date_dir_name(0), "1970-01-01");
+    assert_eq!(date_dir_name(1_798_761_600_000), "2027-01-01");
+    assert_eq!(util::civil(1_798_761_600_000).6, 5);
+}
+
+/// Live smoke test (network). Run with `cargo test -p pm-media -- --ignored --nocapture`.
+#[tokio::test]
+#[ignore]
+async fn live_pollinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let hub = MediaHub::new(Arc::new(MemStore::default()), Arc::new(Secrets::default()), dir.path().into(), EventSink::noop());
+    let mut r = req(&["pollinations/flux"]);
+    r.size = Some("256x256".into());
+    
+    hub.generate(r).await.unwrap();
+    for j in wait_done(&hub, 1).await {
+        println!("{:?} {:?} {:?} {:?}", j.model, j.status, j.error, j.assets);
+        assert_eq!(j.status, MediaJobStatus::Succeeded);
+    }
+}

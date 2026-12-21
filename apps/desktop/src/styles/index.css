@@ -40,20 +40,20 @@ body { @apply bg-bg text-fg font-sans antialiased; font-size: 14px; }
 /* Shared component classes — use these in every feature for a consistent look. */
 @layer components {
   .btn { @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors select-none disabled:opacity-50 disabled:pointer-events-none; }
-  .btn-primary { @apply btn bg-accent text-white hover:brightness-110; }
-  .btn-secondary { @apply btn bg-elev border border-line text-fg hover:bg-elev-2; }
-  .btn-ghost { @apply btn text-muted hover:text-fg hover:bg-elev-2; }
-  .btn-danger { @apply btn bg-err/15 text-err hover:bg-err/25; }
+  .btn-primary { @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors select-none disabled:opacity-50 disabled:pointer-events-none bg-accent text-white hover:brightness-110; }
+  .btn-secondary { @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors select-none disabled:opacity-50 disabled:pointer-events-none bg-elev border border-line text-fg hover:bg-elev-2; }
+  .btn-ghost { @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors select-none disabled:opacity-50 disabled:pointer-events-none text-muted hover:text-fg hover:bg-elev-2; }
+  .btn-danger { @apply inline-flex items-center justify-center gap-1.5 h-8 px-3 rounded-lg text-[13px] font-medium transition-colors select-none disabled:opacity-50 disabled:pointer-events-none bg-err/15 text-err hover:bg-err/25; }
   .btn-icon { @apply inline-flex items-center justify-center size-8 rounded-lg text-muted hover:text-fg hover:bg-elev-2 transition-colors; }
   .input { @apply h-9 w-full rounded-lg bg-elev border border-line px-3 text-[13px] text-fg placeholder:text-faint outline-none focus:border-accent/70 focus:ring-2 focus:ring-accent/20 transition; }
-  .textarea { @apply input h-auto py-2 resize-none; }
+  .textarea { @apply h-9 w-full rounded-lg bg-elev border border-line px-3 text-[13px] text-fg placeholder:text-faint outline-none focus:border-accent/70 focus:ring-2 focus:ring-accent/20 transition h-auto py-2 resize-none; }
   .card { @apply rounded-xl bg-elev border border-line; }
   .panel { @apply bg-panel border-line; }
   .badge { @apply inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-elev-2 text-muted; }
-  .badge-free { @apply badge bg-free/15 text-free; }
-  .badge-accent { @apply badge bg-accent/15 text-accent; }
-  .badge-warn { @apply badge bg-warn/15 text-warn; }
-  .badge-err { @apply badge bg-err/15 text-err; }
+  .badge-free { @apply inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-elev-2 text-muted bg-free/15 text-free; }
+  .badge-accent { @apply inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-elev-2 text-muted bg-accent/15 text-accent; }
+  .badge-warn { @apply inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-elev-2 text-muted bg-warn/15 text-warn; }
+  .badge-err { @apply inline-flex items-center gap-1 h-5 px-1.5 rounded-md text-[11px] font-medium bg-elev-2 text-muted bg-err/15 text-err; }
   .label { @apply text-[12px] font-medium text-muted; }
   .section-title { @apply text-[11px] font-semibold uppercase tracking-wider text-faint; }
   .kbd { @apply inline-flex items-center h-5 px-1.5 rounded border border-line bg-elev text-[11px] font-mono text-muted; }

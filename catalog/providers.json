@@ -1,1 +1,4239 @@
-[]
+[
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "nvidia",
+    "displayName": "NVIDIA NIM",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://integrate.api.nvidia.com/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "NVIDIA_API_KEY",
+    "signupUrl": "https://build.nvidia.com/settings/api-keys",
+    "docsUrl": "https://docs.api.nvidia.com/nim/reference/llm-apis",
+    "description": "Free hosted NIM endpoints for open models (NVIDIA Developer Program, ~40 rpm).",
+    "freeTier": {
+      "rpm": 40,
+      "notes": "Free for prototyping with a developer account; phone verification may apply."
+    },
+    "defaultModels": [
+      {
+        "id": "meta/llama-3.3-70b-instruct",
+        "provider": "nvidia",
+        "displayName": "Llama 3.3 70B Instruct",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "meta/llama-3.1-405b-instruct",
+        "provider": "nvidia",
+        "displayName": "Llama 3.1 405B Instruct",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "nvidia/llama-3.1-nemotron-ultra-253b-v1",
+        "provider": "nvidia",
+        "displayName": "Nemotron Ultra 253B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "general"
+        ]
+      },
+      {
+        "id": "deepseek-ai/deepseek-r1",
+        "provider": "nvidia",
+        "displayName": "DeepSeek R1",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "qwen/qwen3-coder-480b-a35b-instruct",
+        "provider": "nvidia",
+        "displayName": "Qwen3 Coder 480B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "provider": "nvidia",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "general"
+        ]
+      },
+      {
+        "id": "moonshotai/kimi-k2-instruct",
+        "provider": "nvidia",
+        "displayName": "Kimi K2 Instruct",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "general"
+        ]
+      },
+      {
+        "id": "meta/llama-3.2-90b-vision-instruct",
+        "provider": "nvidia",
+        "displayName": "Llama 3.2 90B Vision",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision"
+        ]
+      },
+      {
+        "id": "meta/llama-3.1-8b-instruct",
+        "provider": "nvidia",
+        "displayName": "Llama 3.1 8B Instruct",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "small"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "groq",
+    "displayName": "Groq",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.groq.com/openai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "GROQ_API_KEY",
+    "signupUrl": "https://console.groq.com/keys",
+    "docsUrl": "https://console.groq.com/docs",
+    "description": "Very fast LPU inference with a generous free tier.",
+    "freeTier": {
+      "rpm": 30,
+      "rpd": 1000,
+      "tpm": 12000,
+      "tpd": 100000,
+      "notes": "Limits vary per model (e.g. llama-3.1-8b-instant 14,400 rpd); see console.groq.com/docs/rate-limits."
+    },
+    "defaultModels": [
+      {
+        "id": "llama-3.3-70b-versatile",
+        "provider": "groq",
+        "displayName": "Llama 3.3 70B Versatile",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "llama-3.1-8b-instant",
+        "provider": "groq",
+        "displayName": "Llama 3.1 8B Instant",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "small"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "provider": "groq",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "fast"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-20b",
+        "provider": "groq",
+        "displayName": "gpt-oss 20B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "reasoning",
+          "small"
+        ]
+      },
+      {
+        "id": "meta-llama/llama-4-scout-17b-16e-instruct",
+        "provider": "groq",
+        "displayName": "Llama 4 Scout 17B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "fast"
+        ]
+      },
+      {
+        "id": "meta-llama/llama-4-maverick-17b-128e-instruct",
+        "provider": "groq",
+        "displayName": "Llama 4 Maverick 17B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "general"
+        ]
+      },
+      {
+        "id": "qwen/qwen3-32b",
+        "provider": "groq",
+        "displayName": "Qwen3 32B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "moonshotai/kimi-k2-instruct-0905",
+        "provider": "groq",
+        "displayName": "Kimi K2 0905",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "gemini",
+    "displayName": "Google AI Studio (Gemini)",
+    "kind": "gemini",
+    "tier": "free",
+    "baseUrl": "https://generativelanguage.googleapis.com",
+    "auth": "api_key",
+    "apiKeyEnv": "GEMINI_API_KEY",
+    "signupUrl": "https://aistudio.google.com/apikey",
+    "docsUrl": "https://ai.google.dev/gemini-api/docs",
+    "description": "Gemini models with a free tier through Google AI Studio keys.",
+    "freeTier": {
+      "rpm": 15,
+      "rpd": 1500,
+      "notes": "Limits differ per model and change often (Pro models have far lower caps); check AI Studio. Free-tier data may be used to improve Google products."
+    },
+    "defaultModels": [
+      {
+        "id": "gemini-2.5-pro",
+        "provider": "gemini",
+        "displayName": "Gemini 2.5 Pro",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "gemini-2.5-flash",
+        "provider": "gemini",
+        "displayName": "Gemini 2.5 Flash",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "gemini-2.5-flash-lite",
+        "provider": "gemini",
+        "displayName": "Gemini 2.5 Flash-Lite",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "small",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "gemini-3-pro-preview",
+        "provider": "gemini",
+        "displayName": "Gemini 3 Pro (preview)",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "gemini-3-flash-preview",
+        "provider": "gemini",
+        "displayName": "Gemini 3 Flash (preview)",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "large-context",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {
+      "HTTP-Referer": "https://github.com/polymind",
+      "X-Title": "Polymind"
+    },
+    "id": "openrouter",
+    "displayName": "OpenRouter",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://openrouter.ai/api/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "signupUrl": "https://openrouter.ai/settings/keys",
+    "docsUrl": "https://openrouter.ai/docs",
+    "description": "Hundreds of models behind one key; many `:free` variants cost nothing.",
+    "freeTier": {
+      "rpm": 20,
+      "rpd": 50,
+      "notes": "Free models: 20 rpm, 50 rpd (1000 rpd after a one-time $10 credit purchase). Paid models need credits on OpenRouter."
+    },
+    "defaultModels": [
+      {
+        "id": "meta-llama/llama-3.3-70b-instruct:free",
+        "provider": "openrouter",
+        "displayName": "Llama 3.3 70B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "qwen/qwen3-coder:free",
+        "provider": "openrouter",
+        "displayName": "Qwen3 Coder 480B (free)",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-120b:free",
+        "provider": "openrouter",
+        "displayName": "gpt-oss 120B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-20b:free",
+        "provider": "openrouter",
+        "displayName": "gpt-oss 20B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "small",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "deepseek/deepseek-r1-0528:free",
+        "provider": "openrouter",
+        "displayName": "DeepSeek R1 0528 (free)",
+        "contextWindow": 163840,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "google/gemma-3-27b-it:free",
+        "provider": "openrouter",
+        "displayName": "Gemma 3 27B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": false,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "general"
+        ]
+      },
+      {
+        "id": "moonshotai/kimi-k2:free",
+        "provider": "openrouter",
+        "displayName": "Kimi K2 (free)",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "general"
+        ]
+      },
+      {
+        "id": "z-ai/glm-4.5-air:free",
+        "provider": "openrouter",
+        "displayName": "GLM 4.5 Air (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "fast"
+        ]
+      },
+      {
+        "id": "mistralai/mistral-small-3.2-24b-instruct:free",
+        "provider": "openrouter",
+        "displayName": "Mistral Small 3.2 24B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "general",
+          "small"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "cerebras",
+    "displayName": "Cerebras",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.cerebras.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "CEREBRAS_API_KEY",
+    "signupUrl": "https://cloud.cerebras.ai/platform",
+    "docsUrl": "https://inference-docs.cerebras.ai",
+    "description": "Wafer-scale inference, thousands of tokens/sec, with a free tier.",
+    "freeTier": {
+      "rpm": 30,
+      "tpd": 1000000,
+      "notes": "~1M tokens/day free; context windows are capped (often 64K) on the free tier."
+    },
+    "defaultModels": [
+      {
+        "id": "llama-3.3-70b",
+        "provider": "cerebras",
+        "displayName": "Llama 3.3 70B",
+        "contextWindow": 65536,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general"
+        ]
+      },
+      {
+        "id": "llama3.1-8b",
+        "provider": "cerebras",
+        "displayName": "Llama 3.1 8B",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "small"
+        ]
+      },
+      {
+        "id": "gpt-oss-120b",
+        "provider": "cerebras",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "qwen-3-32b",
+        "provider": "cerebras",
+        "displayName": "Qwen3 32B",
+        "contextWindow": 65536,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "qwen-3-coder-480b",
+        "provider": "cerebras",
+        "displayName": "Qwen3 Coder 480B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "fast"
+        ]
+      },
+      {
+        "id": "zai-glm-4.6",
+        "provider": "cerebras",
+        "displayName": "GLM 4.6",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "reasoning"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "mistral",
+    "displayName": "Mistral (La Plateforme)",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.mistral.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "MISTRAL_API_KEY",
+    "signupUrl": "https://console.mistral.ai/api-keys",
+    "docsUrl": "https://docs.mistral.ai",
+    "description": "Mistral models; the free \"Experiment\" plan gives rate-limited API access.",
+    "freeTier": {
+      "rpm": 60,
+      "tpm": 500000,
+      "notes": "Experiment plan: ~1 rps, ~1B tokens/month; requires phone verification; data may be used for training."
+    },
+    "defaultModels": [
+      {
+        "id": "mistral-large-latest",
+        "provider": "mistral",
+        "displayName": "Mistral Large",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "mistral-medium-latest",
+        "provider": "mistral",
+        "displayName": "Mistral Medium",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "mistral-small-latest",
+        "provider": "mistral",
+        "displayName": "Mistral Small",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "codestral-latest",
+        "provider": "mistral",
+        "displayName": "Codestral",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "fast"
+        ]
+      },
+      {
+        "id": "devstral-medium-latest",
+        "provider": "mistral",
+        "displayName": "Devstral Medium",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      },
+      {
+        "id": "pixtral-large-latest",
+        "provider": "mistral",
+        "displayName": "Pixtral Large",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision"
+        ]
+      },
+      {
+        "id": "ministral-8b-latest",
+        "provider": "mistral",
+        "displayName": "Ministral 8B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "small",
+          "fast"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "github",
+    "displayName": "GitHub Models",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://models.github.ai/inference",
+    "auth": "api_key",
+    "apiKeyEnv": "GITHUB_TOKEN",
+    "signupUrl": "https://github.com/settings/personal-access-tokens/new",
+    "docsUrl": "https://docs.github.com/en/github-models",
+    "description": "Free playground-grade API for many models using a GitHub token (models:read scope).",
+    "freeTier": {
+      "rpm": 15,
+      "rpd": 150,
+      "notes": "Low-tier models ~15 rpm / 150 rpd, high-tier ~10 rpm / 50 rpd; small input/output token caps per request."
+    },
+    "defaultModels": [
+      {
+        "id": "openai/gpt-4.1",
+        "provider": "github",
+        "displayName": "GPT-4.1",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding",
+          "vision"
+        ]
+      },
+      {
+        "id": "openai/gpt-4.1-mini",
+        "provider": "github",
+        "displayName": "GPT-4.1 mini",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "openai/gpt-4o",
+        "provider": "github",
+        "displayName": "GPT-4o",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "deepseek/DeepSeek-R1",
+        "provider": "github",
+        "displayName": "DeepSeek R1",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "meta/Llama-3.3-70B-Instruct",
+        "provider": "github",
+        "displayName": "Llama 3.3 70B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ]
+      },
+      {
+        "id": "mistral-ai/Codestral-2501",
+        "provider": "github",
+        "displayName": "Codestral 25.01",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      },
+      {
+        "id": "xai/grok-3-mini",
+        "provider": "github",
+        "displayName": "Grok 3 Mini",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "fast"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "cloudflare",
+    "displayName": "Cloudflare Workers AI",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "CLOUDFLARE_API_KEY",
+    "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
+    "docsUrl": "https://developers.cloudflare.com/workers-ai/",
+    "description": "Open models on Cloudflare edge GPUs; ~10,000 free neurons/day.",
+    "freeTier": {
+      "notes": "Replace {account_id} in the base URL with your Cloudflare account id (dashboard sidebar). Free allocation: 10,000 neurons/day. Token needs Workers AI permission."
+    },
+    "defaultModels": [
+      {
+        "id": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+        "provider": "cloudflare",
+        "displayName": "Llama 3.3 70B fp8 fast",
+        "contextWindow": 24000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "fast"
+        ]
+      },
+      {
+        "id": "@cf/openai/gpt-oss-120b",
+        "provider": "cloudflare",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "@cf/qwen/qwen2.5-coder-32b-instruct",
+        "provider": "cloudflare",
+        "displayName": "Qwen2.5 Coder 32B",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      },
+      {
+        "id": "@cf/meta/llama-3.1-8b-instruct",
+        "provider": "cloudflare",
+        "displayName": "Llama 3.1 8B",
+        "contextWindow": 7968,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "small",
+          "fast"
+        ]
+      },
+      {
+        "id": "@cf/google/gemma-3-12b-it",
+        "provider": "cloudflare",
+        "displayName": "Gemma 3 12B",
+        "contextWindow": 80000,
+        "capabilities": {
+          "tools": false,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "small"
+        ]
+      },
+      {
+        "id": "@cf/mistralai/mistral-small-3.1-24b-instruct",
+        "provider": "cloudflare",
+        "displayName": "Mistral Small 3.1 24B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "general"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "huggingface",
+    "displayName": "Hugging Face Inference",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://router.huggingface.co/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "HF_TOKEN",
+    "signupUrl": "https://huggingface.co/settings/tokens",
+    "docsUrl": "https://huggingface.co/docs/inference-providers",
+    "description": "Router over many inference providers; free monthly credits for every account.",
+    "freeTier": {
+      "notes": "Free accounts get a small monthly credit allowance; PRO gets more. Token needs \"Make calls to Inference Providers\"."
+    },
+    "defaultModels": [
+      {
+        "id": "meta-llama/Llama-3.3-70B-Instruct",
+        "provider": "huggingface",
+        "displayName": "Llama 3.3 70B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ]
+      },
+      {
+        "id": "Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "provider": "huggingface",
+        "displayName": "Qwen3 235B A22B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "reasoning",
+          "large-context"
+        ]
+      },
+      {
+        "id": "Qwen/Qwen2.5-Coder-32B-Instruct",
+        "provider": "huggingface",
+        "displayName": "Qwen2.5 Coder 32B",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      },
+      {
+        "id": "deepseek-ai/DeepSeek-R1",
+        "provider": "huggingface",
+        "displayName": "DeepSeek R1",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "provider": "huggingface",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "moonshotai/Kimi-K2-Instruct",
+        "provider": "huggingface",
+        "displayName": "Kimi K2",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "sambanova",
+    "displayName": "SambaNova Cloud",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.sambanova.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "SAMBANOVA_API_KEY",
+    "signupUrl": "https://cloud.sambanova.ai/apis",
+    "docsUrl": "https://docs.sambanova.ai",
+    "description": "Fast inference of large open models; free tier with low rate limits.",
+    "freeTier": {
+      "rpm": 20,
+      "notes": "Free tier rate limits are low (10-30 rpm depending on model); promo credits may apply."
+    },
+    "defaultModels": [
+      {
+        "id": "Meta-Llama-3.3-70B-Instruct",
+        "provider": "sambanova",
+        "displayName": "Llama 3.3 70B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "fast"
+        ]
+      },
+      {
+        "id": "DeepSeek-V3.1",
+        "provider": "sambanova",
+        "displayName": "DeepSeek V3.1",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "DeepSeek-R1-0528",
+        "provider": "sambanova",
+        "displayName": "DeepSeek R1 0528",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "gpt-oss-120b",
+        "provider": "sambanova",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "Qwen3-32B",
+        "provider": "sambanova",
+        "displayName": "Qwen3 32B",
+        "contextWindow": 32768,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "Llama-4-Maverick-17B-128E-Instruct",
+        "provider": "sambanova",
+        "displayName": "Llama 4 Maverick",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision",
+          "general"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "together",
+    "displayName": "Together AI",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.together.xyz/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "TOGETHER_API_KEY",
+    "signupUrl": "https://api.together.ai/settings/api-keys",
+    "docsUrl": "https://docs.together.ai",
+    "description": "Open-model inference; a few \"-Free\" models are available at no cost.",
+    "freeTier": {
+      "rpm": 60,
+      "notes": "Free models (suffix -Free) have reduced rate limits; other models need credits."
+    },
+    "defaultModels": [
+      {
+        "id": "meta-llama/Llama-3.3-70B-Instruct-Turbo-Free",
+        "provider": "together",
+        "displayName": "Llama 3.3 70B Turbo (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ]
+      },
+      {
+        "id": "deepseek-ai/DeepSeek-R1-Distill-Llama-70B-free",
+        "provider": "together",
+        "displayName": "DeepSeek R1 Distill Llama 70B (free)",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "Qwen/Qwen3-235B-A22B-Instruct-2507-tput",
+        "provider": "together",
+        "displayName": "Qwen3 235B A22B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general",
+          "large-context"
+        ]
+      },
+      {
+        "id": "moonshotai/Kimi-K2-Instruct",
+        "provider": "together",
+        "displayName": "Kimi K2",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "cohere",
+    "displayName": "Cohere (trial key)",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://api.cohere.ai/compatibility/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "COHERE_API_KEY",
+    "signupUrl": "https://dashboard.cohere.com/api-keys",
+    "docsUrl": "https://docs.cohere.com/docs/compatibility-api",
+    "description": "Command models via an OpenAI-compatible endpoint; free trial key (non-commercial).",
+    "freeTier": {
+      "rpm": 20,
+      "notes": "Trial keys: ~20 rpm, 1,000 calls/month, non-commercial use."
+    },
+    "defaultModels": [
+      {
+        "id": "command-a-03-2025",
+        "provider": "cohere",
+        "displayName": "Command A",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "command-a-reasoning-08-2025",
+        "provider": "cohere",
+        "displayName": "Command A Reasoning",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "command-a-vision-07-2025",
+        "provider": "cohere",
+        "displayName": "Command A Vision",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "vision"
+        ]
+      },
+      {
+        "id": "command-r-plus-08-2024",
+        "provider": "cohere",
+        "displayName": "Command R+",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general"
+        ]
+      },
+      {
+        "id": "command-r7b-12-2024",
+        "provider": "cohere",
+        "displayName": "Command R7B",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "small",
+          "fast"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "chutes",
+    "displayName": "Chutes",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "baseUrl": "https://llm.chutes.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "CHUTES_API_KEY",
+    "signupUrl": "https://chutes.ai/app/api",
+    "docsUrl": "https://docs.chutes.ai",
+    "description": "Decentralized GPU inference for open models; low-cost with a community free allowance.",
+    "freeTier": {
+      "notes": "Free allowance has changed repeatedly; may require a small balance. Check chutes.ai."
+    },
+    "defaultModels": [
+      {
+        "id": "deepseek-ai/DeepSeek-V3-0324",
+        "provider": "chutes",
+        "displayName": "DeepSeek V3 0324",
+        "contextWindow": 163840,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "deepseek-ai/DeepSeek-R1-0528",
+        "provider": "chutes",
+        "displayName": "DeepSeek R1 0528",
+        "contextWindow": 163840,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "Qwen/Qwen3-235B-A22B-Instruct-2507",
+        "provider": "chutes",
+        "displayName": "Qwen3 235B A22B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "general",
+          "large-context"
+        ]
+      },
+      {
+        "id": "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8",
+        "provider": "chutes",
+        "displayName": "Qwen3 Coder 480B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "openai/gpt-oss-120b",
+        "provider": "chutes",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "openai",
+    "displayName": "OpenAI",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.openai.com/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "OPENAI_API_KEY",
+    "signupUrl": "https://platform.openai.com/api-keys",
+    "docsUrl": "https://platform.openai.com/docs",
+    "description": "GPT and o-series models via the OpenAI API.",
+    "defaultModels": [
+      {
+        "id": "gpt-5",
+        "provider": "openai",
+        "displayName": "GPT-5",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "coding",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "gpt-5-mini",
+        "provider": "openai",
+        "displayName": "GPT-5 mini",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "gpt-5-nano",
+        "provider": "openai",
+        "displayName": "GPT-5 nano",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "small"
+        ]
+      },
+      {
+        "id": "gpt-4.1",
+        "provider": "openai",
+        "displayName": "GPT-4.1",
+        "contextWindow": 1047576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "gpt-4.1-mini",
+        "provider": "openai",
+        "displayName": "GPT-4.1 mini",
+        "contextWindow": 1047576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "vision"
+        ]
+      },
+      {
+        "id": "o3",
+        "provider": "openai",
+        "displayName": "o3",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "vision"
+        ]
+      },
+      {
+        "id": "o4-mini",
+        "provider": "openai",
+        "displayName": "o4-mini",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "fast",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "anthropic",
+    "displayName": "Anthropic",
+    "kind": "anthropic",
+    "tier": "paid",
+    "baseUrl": "https://api.anthropic.com",
+    "auth": "api_key",
+    "apiKeyEnv": "ANTHROPIC_API_KEY",
+    "signupUrl": "https://console.anthropic.com/settings/keys",
+    "docsUrl": "https://docs.claude.com",
+    "description": "Claude models via the Anthropic API.",
+    "defaultModels": [
+      {
+        "id": "claude-sonnet-5-5",
+        "provider": "anthropic",
+        "displayName": "Claude Sonnet 5.5",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "reasoning",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "claude-sonnet-4-5",
+        "provider": "anthropic",
+        "displayName": "Claude Sonnet 4.5",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "reasoning",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "claude-opus-4-5",
+        "provider": "anthropic",
+        "displayName": "Claude Opus 4.5",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "coding",
+          "vision"
+        ]
+      },
+      {
+        "id": "claude-haiku-4-5",
+        "provider": "anthropic",
+        "displayName": "Claude Haiku 4.5",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "general",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "deepseek",
+    "displayName": "DeepSeek",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.deepseek.com",
+    "auth": "api_key",
+    "apiKeyEnv": "DEEPSEEK_API_KEY",
+    "signupUrl": "https://platform.deepseek.com/api_keys",
+    "docsUrl": "https://api-docs.deepseek.com",
+    "description": "DeepSeek V3.x chat and R1 reasoning models.",
+    "defaultModels": [
+      {
+        "id": "deepseek-chat",
+        "provider": "deepseek",
+        "displayName": "DeepSeek Chat (V3.x)",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "deepseek-reasoner",
+        "provider": "deepseek",
+        "displayName": "DeepSeek Reasoner",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "xai",
+    "displayName": "xAI Grok",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.x.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "XAI_API_KEY",
+    "signupUrl": "https://console.x.ai",
+    "docsUrl": "https://docs.x.ai",
+    "description": "Grok models from xAI.",
+    "defaultModels": [
+      {
+        "id": "grok-4",
+        "provider": "xai",
+        "displayName": "Grok 4",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "grok-4-fast",
+        "provider": "xai",
+        "displayName": "Grok 4 Fast",
+        "contextWindow": 2000000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "grok-code-fast-1",
+        "provider": "xai",
+        "displayName": "Grok Code Fast 1",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "fast"
+        ]
+      },
+      {
+        "id": "grok-3-mini",
+        "provider": "xai",
+        "displayName": "Grok 3 Mini",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "reasoning"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "moonshot",
+    "displayName": "Moonshot (Kimi)",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.moonshot.ai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "MOONSHOT_API_KEY",
+    "signupUrl": "https://platform.moonshot.ai/console/api-keys",
+    "docsUrl": "https://platform.moonshot.ai/docs",
+    "description": "Kimi K2 family (agentic coding, long context).",
+    "defaultModels": [
+      {
+        "id": "kimi-k2-0905-preview",
+        "provider": "moonshot",
+        "displayName": "Kimi K2 0905",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "kimi-k2-thinking",
+        "provider": "moonshot",
+        "displayName": "Kimi K2 Thinking",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "kimi-latest",
+        "provider": "moonshot",
+        "displayName": "Kimi Latest",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "qwen",
+    "displayName": "Alibaba Qwen (DashScope)",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "DASHSCOPE_API_KEY",
+    "signupUrl": "https://modelstudio.console.alibabacloud.com/?tab=playground#/api-key",
+    "docsUrl": "https://www.alibabacloud.com/help/en/model-studio",
+    "description": "Qwen models on Alibaba Cloud Model Studio (international endpoint).",
+    "freeTier": {
+      "notes": "New Model Studio accounts typically get a free token quota per model for a limited period."
+    },
+    "defaultModels": [
+      {
+        "id": "qwen3-max",
+        "provider": "qwen",
+        "displayName": "Qwen3 Max",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "general"
+        ]
+      },
+      {
+        "id": "qwen-plus",
+        "provider": "qwen",
+        "displayName": "Qwen Plus",
+        "contextWindow": 1000000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general",
+          "large-context"
+        ]
+      },
+      {
+        "id": "qwen-flash",
+        "provider": "qwen",
+        "displayName": "Qwen Flash",
+        "contextWindow": 1000000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "small",
+          "large-context"
+        ]
+      },
+      {
+        "id": "qwen3-coder-plus",
+        "provider": "qwen",
+        "displayName": "Qwen3 Coder Plus",
+        "contextWindow": 1000000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "qwen-vl-max",
+        "provider": "qwen",
+        "displayName": "Qwen VL Max",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": false,
+          "vision": true,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "zhipu",
+    "displayName": "Zhipu GLM (Z.ai)",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.z.ai/api/paas/v4",
+    "auth": "api_key",
+    "apiKeyEnv": "ZAI_API_KEY",
+    "signupUrl": "https://z.ai/manage-apikey/apikey-list",
+    "docsUrl": "https://docs.z.ai",
+    "description": "GLM models; glm-4.5-flash is free to use.",
+    "freeTier": {
+      "notes": "glm-4.5-flash is free with concurrency limits; other models are paid."
+    },
+    "defaultModels": [
+      {
+        "id": "glm-4.5-flash",
+        "provider": "zhipu",
+        "displayName": "GLM 4.5 Flash",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "free"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general"
+        ]
+      },
+      {
+        "id": "glm-4.6",
+        "provider": "zhipu",
+        "displayName": "GLM 4.6",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "glm-4.5-air",
+        "provider": "zhipu",
+        "displayName": "GLM 4.5 Air",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "general"
+        ]
+      },
+      {
+        "id": "glm-4.5v",
+        "provider": "zhipu",
+        "displayName": "GLM 4.5V",
+        "contextWindow": 65536,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "minimax",
+    "displayName": "MiniMax",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.minimax.io/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "MINIMAX_API_KEY",
+    "signupUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
+    "docsUrl": "https://platform.minimax.io/docs",
+    "description": "MiniMax M-series agentic/coding models.",
+    "defaultModels": [
+      {
+        "id": "MiniMax-M2",
+        "provider": "minimax",
+        "displayName": "MiniMax M2",
+        "contextWindow": 204800,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "reasoning",
+          "large-context"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "perplexity",
+    "displayName": "Perplexity",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.perplexity.ai",
+    "auth": "api_key",
+    "apiKeyEnv": "PERPLEXITY_API_KEY",
+    "signupUrl": "https://www.perplexity.ai/settings/api",
+    "docsUrl": "https://docs.perplexity.ai",
+    "description": "Search-grounded Sonar models with citations.",
+    "defaultModels": [
+      {
+        "id": "sonar",
+        "provider": "perplexity",
+        "displayName": "Sonar",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "general"
+        ]
+      },
+      {
+        "id": "sonar-pro",
+        "provider": "perplexity",
+        "displayName": "Sonar Pro",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general"
+        ]
+      },
+      {
+        "id": "sonar-reasoning-pro",
+        "provider": "perplexity",
+        "displayName": "Sonar Reasoning Pro",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning"
+        ]
+      },
+      {
+        "id": "sonar-deep-research",
+        "provider": "perplexity",
+        "displayName": "Sonar Deep Research",
+        "contextWindow": 128000,
+        "capabilities": {
+          "tools": false,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "fireworks",
+    "displayName": "Fireworks AI",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://api.fireworks.ai/inference/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "FIREWORKS_API_KEY",
+    "signupUrl": "https://app.fireworks.ai/settings/users/api-keys",
+    "docsUrl": "https://docs.fireworks.ai",
+    "description": "Fast open-model inference (new accounts get a small starter credit).",
+    "defaultModels": [
+      {
+        "id": "accounts/fireworks/models/deepseek-v3p1",
+        "provider": "fireworks",
+        "displayName": "DeepSeek V3.1",
+        "contextWindow": 163840,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general",
+          "coding"
+        ]
+      },
+      {
+        "id": "accounts/fireworks/models/kimi-k2-instruct",
+        "provider": "fireworks",
+        "displayName": "Kimi K2",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding"
+        ]
+      },
+      {
+        "id": "accounts/fireworks/models/qwen3-coder-480b-a35b-instruct",
+        "provider": "fireworks",
+        "displayName": "Qwen3 Coder 480B",
+        "contextWindow": 262144,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "accounts/fireworks/models/gpt-oss-120b",
+        "provider": "fireworks",
+        "displayName": "gpt-oss 120B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "coding"
+        ]
+      },
+      {
+        "id": "accounts/fireworks/models/llama-v3p3-70b-instruct",
+        "provider": "fireworks",
+        "displayName": "Llama 3.3 70B",
+        "contextWindow": 131072,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "general"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "azure",
+    "displayName": "Azure OpenAI",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://{resource}.openai.azure.com/openai/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "AZURE_OPENAI_API_KEY",
+    "signupUrl": "https://portal.azure.com/#create/Microsoft.CognitiveServicesOpenAI",
+    "docsUrl": "https://learn.microsoft.com/azure/ai-services/openai/",
+    "description": "OpenAI models on your Azure resource (custom base URL).",
+    "freeTier": {
+      "notes": "Replace {resource} in the base URL with your Azure resource name. The model id is your deployment name."
+    },
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "vercel",
+    "displayName": "Vercel AI Gateway",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "baseUrl": "https://ai-gateway.vercel.sh/v1",
+    "auth": "api_key",
+    "apiKeyEnv": "AI_GATEWAY_API_KEY",
+    "signupUrl": "https://vercel.com/~/ai-gateway/api-keys",
+    "docsUrl": "https://vercel.com/docs/ai-gateway",
+    "description": "One key for many providers; includes a small monthly free credit on Vercel accounts.",
+    "defaultModels": [
+      {
+        "id": "anthropic/claude-sonnet-4.5",
+        "provider": "vercel",
+        "displayName": "Claude Sonnet 4.5",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "coding",
+          "reasoning",
+          "vision"
+        ]
+      },
+      {
+        "id": "openai/gpt-5",
+        "provider": "vercel",
+        "displayName": "GPT-5",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning",
+          "coding",
+          "vision"
+        ]
+      },
+      {
+        "id": "google/gemini-2.5-flash",
+        "provider": "vercel",
+        "displayName": "Gemini 2.5 Flash",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "fast",
+          "large-context",
+          "vision"
+        ]
+      },
+      {
+        "id": "xai/grok-4",
+        "provider": "vercel",
+        "displayName": "Grok 4",
+        "contextWindow": 256000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "unknown"
+        },
+        "free": false,
+        "tags": [
+          "reasoning"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "ollama",
+    "displayName": "Ollama",
+    "kind": "ollama",
+    "tier": "local",
+    "baseUrl": "http://localhost:11434",
+    "auth": "none",
+    "signupUrl": "https://ollama.com/download",
+    "docsUrl": "https://ollama.com/download",
+    "description": "Run open models locally with Ollama.",
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "lmstudio",
+    "displayName": "LM Studio",
+    "kind": "openai_compatible",
+    "tier": "local",
+    "baseUrl": "http://localhost:1234/v1",
+    "auth": "none",
+    "signupUrl": "https://lmstudio.ai",
+    "docsUrl": "https://lmstudio.ai",
+    "description": "Local models via the LM Studio server (start the server in the Developer tab).",
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "llamacpp",
+    "displayName": "llama.cpp server",
+    "kind": "openai_compatible",
+    "tier": "local",
+    "baseUrl": "http://localhost:8080/v1",
+    "auth": "none",
+    "signupUrl": "https://github.com/ggml-org/llama.cpp",
+    "docsUrl": "https://github.com/ggml-org/llama.cpp",
+    "description": "OpenAI-compatible llama-server from llama.cpp.",
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "vllm",
+    "displayName": "vLLM",
+    "kind": "openai_compatible",
+    "tier": "local",
+    "baseUrl": "http://localhost:8000/v1",
+    "auth": "none",
+    "signupUrl": "https://docs.vllm.ai",
+    "docsUrl": "https://docs.vllm.ai",
+    "description": "High-throughput local/self-hosted vLLM server.",
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "jan",
+    "displayName": "Jan",
+    "kind": "openai_compatible",
+    "tier": "local",
+    "baseUrl": "http://localhost:1337/v1",
+    "auth": "none",
+    "signupUrl": "https://jan.ai",
+    "docsUrl": "https://jan.ai",
+    "description": "Jan desktop app local API server.",
+    "defaultModels": []
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "claude-cli",
+    "displayName": "Claude Code (Pro/Max)",
+    "kind": "cli_bridge",
+    "tier": "subscription",
+    "auth": "cli_login",
+    "cliCommand": "claude",
+    "signupUrl": "https://claude.com/pricing",
+    "docsUrl": "https://docs.claude.com/en/docs/claude-code",
+    "description": "Use your Claude Pro/Max subscription through the logged-in Claude Code CLI (`claude login`).",
+    "defaultModels": [
+      {
+        "id": "sonnet",
+        "provider": "claude-cli",
+        "displayName": "Claude Sonnet (latest)",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "reasoning",
+          "general",
+          "vision"
+        ]
+      },
+      {
+        "id": "opus",
+        "provider": "claude-cli",
+        "displayName": "Claude Opus (latest)",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "vision"
+        ]
+      },
+      {
+        "id": "haiku",
+        "provider": "claude-cli",
+        "displayName": "Claude Haiku (latest)",
+        "contextWindow": 200000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "codex-cli",
+    "displayName": "Codex CLI (ChatGPT plan)",
+    "kind": "cli_bridge",
+    "tier": "subscription",
+    "auth": "cli_login",
+    "cliCommand": "codex",
+    "signupUrl": "https://chatgpt.com/pricing",
+    "docsUrl": "https://developers.openai.com/codex/cli",
+    "description": "Use your ChatGPT Plus/Pro/Team plan through the logged-in Codex CLI (`codex login`).",
+    "defaultModels": [
+      {
+        "id": "gpt-5-codex",
+        "provider": "codex-cli",
+        "displayName": "GPT-5 Codex",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding",
+          "reasoning"
+        ]
+      },
+      {
+        "id": "gpt-5",
+        "provider": "codex-cli",
+        "displayName": "GPT-5",
+        "contextWindow": 400000,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "general",
+          "vision"
+        ]
+      }
+    ]
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "gemini-cli",
+    "displayName": "Gemini CLI (Google account)",
+    "kind": "cli_bridge",
+    "tier": "subscription",
+    "auth": "cli_login",
+    "cliCommand": "gemini",
+    "signupUrl": "https://github.com/google-gemini/gemini-cli",
+    "docsUrl": "https://github.com/google-gemini/gemini-cli",
+    "description": "Use your Google account (free tier or Gemini plan) through the logged-in Gemini CLI.",
+    "defaultModels": [
+      {
+        "id": "gemini-2.5-pro",
+        "provider": "gemini-cli",
+        "displayName": "Gemini 2.5 Pro",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "reasoning",
+          "coding",
+          "large-context"
+        ]
+      },
+      {
+        "id": "gemini-2.5-flash",
+        "provider": "gemini-cli",
+        "displayName": "Gemini 2.5 Flash",
+        "contextWindow": 1048576,
+        "capabilities": {
+          "tools": true,
+          "vision": true,
+          "reasoning": true,
+          "streaming": true,
+          "jsonMode": true
+        },
+        "inputModalities": [
+          "text",
+          "image"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "fast",
+          "general",
+          "large-context"
+        ]
+      }
+    ]
+  }
+]

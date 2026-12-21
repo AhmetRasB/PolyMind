@@ -1,0 +1,267 @@
+use super::*;
+use std::path::PathBuf;
+
+fn session(id: &str, project: Option<&str>, parent: Option<&str>, updated: i64) -> SessionMeta {
+    SessionMeta {
+        id: id.into(),
+        project_id: project.map(Into::into),
+        parent_id: parent.map(Into::into),
+        parent_message_id: None,
+        title: format!("t-{id}"),
+        kind: SessionKind::Chat,
+        cwd: None,
+        target: RouteTarget::Auto { tags: vec![] },
+        plan_target: None,
+        compare_models: vec![],
+        agent_profile_id: None,
+        mode: AgentMode::Act,
+        routing: RoutingPrefs::default(),
+        auto_approve: None,
+        created_at: updated,
+        updated_at: updated,
+        archived: false,
+        pinned: false,
+        cost_usd: 0.0,
+        total_tokens: 0,
+    }
+}
+
+fn msg(id: &str, text: &str) -> Message {
+    let mut m = Message::user_text(text);
+    m.id = id.into();
+    m
+}
+
+fn usage(id: &str, provider: &str, model: &str, ok: bool, at: i64, source: &str) -> UsageRecord {
+    UsageRecord {
+        id: id.into(),
+        session_id: None,
+        model: ModelRef::new(provider, model),
+        input_tokens: 10,
+        output_tokens: 5,
+        cost_usd: 0.5,
+        ttft_ms: Some(100),
+        duration_ms: 500,
+        ok,
+        error: None,
+        source: source.into(),
+        created_at: at,
+    }
+}
+
+#[tokio::test]
+async fn projects_crud() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    let p = Project { id: "p1".into(), name: "A".into(), path: PathBuf::from("/tmp/a"), created_at: 1, last_opened_at: None };
+    s.upsert_project(&p).await.unwrap();
+    let mut p2 = p.clone();
+    p2.name = "B".into();
+    s.upsert_project(&p2).await.unwrap();
+    let l = s.list_projects().await.unwrap();
+    assert_eq!(l.len(), 1);
+    assert_eq!(l[0].name, "B");
+    s.upsert_session(&session("s1", Some("p1"), None, 5)).await.unwrap();
+    s.delete_project("p1").await.unwrap();
+    assert!(s.list_projects().await.unwrap().is_empty());
+    let s1 = s.get_session("s1").await.unwrap().unwrap();
+    assert_eq!(s1.project_id, None);
+}
+
+#[tokio::test]
+async fn sessions_list_filter_and_children() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("a", Some("p"), None, 1)).await.unwrap();
+    s.upsert_session(&session("b", Some("p"), Some("a"), 3)).await.unwrap();
+    let mut arch = session("c", Some("p"), None, 2);
+    arch.archived = true;
+    s.upsert_session(&arch).await.unwrap();
+    s.upsert_session(&session("d", Some("q"), None, 4)).await.unwrap();
+
+    let all = s.list_sessions(None, false).await.unwrap();
+    assert_eq!(all.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["d", "b", "a"]);
+    let with_arch = s.list_sessions(Some("p"), true).await.unwrap();
+    assert_eq!(with_arch.len(), 3);
+    assert_eq!(s.list_sessions(Some("p"), false).await.unwrap().len(), 2);
+    assert!(s.get_session("zzz").await.unwrap().is_none());
+    let kids = s.child_sessions("a").await.unwrap();
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0].id, "b");
+}
+
+#[tokio::test]
+async fn delete_session_cascades() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("root", None, None, 1)).await.unwrap();
+    s.upsert_session(&session("kid", None, Some("root"), 2)).await.unwrap();
+    s.upsert_session(&session("grandkid", None, Some("kid"), 3)).await.unwrap();
+    s.upsert_session(&session("other", None, None, 4)).await.unwrap();
+    s.append_message("grandkid", &msg("m1", "hello unique")).await.unwrap();
+    s.append_message("other", &msg("m2", "keep me")).await.unwrap();
+    s.add_checkpoint(&Checkpoint { id: "cp".into(), session_id: "kid".into(), message_id: "m".into(), commit: "x".into(), created_at: 1, files_changed: 1, label: None })
+        .await
+        .unwrap();
+    s.delete_session("root").await.unwrap();
+    assert!(s.get_session("kid").await.unwrap().is_none());
+    assert!(s.get_session("grandkid").await.unwrap().is_none());
+    assert!(s.get_session("other").await.unwrap().is_some());
+    assert!(s.list_messages("grandkid").await.unwrap().is_empty());
+    assert!(s.list_checkpoints("kid").await.unwrap().is_empty());
+    assert!(s.search_messages("unique", 10).await.unwrap().is_empty());
+    assert_eq!(s.search_messages("keep", 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn messages_append_update_truncate() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("s", None, None, 1)).await.unwrap();
+    for (i, t) in ["one", "two", "three", "four"].iter().enumerate() {
+        s.append_message("s", &msg(&format!("m{i}"), t)).await.unwrap();
+    }
+    let l = s.list_messages("s").await.unwrap();
+    assert_eq!(l.iter().map(|m| m.text()).collect::<Vec<_>>(), vec!["one", "two", "three", "four"]);
+
+    let mut m1 = msg("m1", "TWO edited");
+    m1.created_at = 99;
+    s.update_message("s", &m1).await.unwrap();
+    assert_eq!(s.list_messages("s").await.unwrap()[1].text(), "TWO edited");
+    assert!(s.update_message("s", &msg("nope", "x")).await.is_err());
+    assert_eq!(s.search_messages("edited", 5).await.unwrap().len(), 1);
+    assert_eq!(s.search_messages("two", 5).await.unwrap().len(), 1); // only the edited row remains indexed
+
+    // appending an existing id replaces it, order preserved
+    s.append_message("s", &msg("m0", "ONE again")).await.unwrap();
+    assert_eq!(s.list_messages("s").await.unwrap()[0].text(), "ONE again");
+
+    s.truncate_after("s", "m1").await.unwrap();
+    let l = s.list_messages("s").await.unwrap();
+    assert_eq!(l.len(), 2);
+    assert!(s.search_messages("four", 5).await.unwrap().is_empty());
+    assert!(s.truncate_after("s", "ghost").await.is_err());
+    // seq continues correctly after truncation
+    s.append_message("s", &msg("m9", "nine")).await.unwrap();
+    assert_eq!(s.list_messages("s").await.unwrap().last().unwrap().id, "m9");
+}
+
+#[tokio::test]
+async fn search_is_safe_and_prefix() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("s", None, None, 1)).await.unwrap();
+    s.append_message("s", &msg("m1", "Implementing the websocket gateway")).await.unwrap();
+    let r = s.search_messages("websock", 10).await.unwrap();
+    assert_eq!(r.len(), 1);
+    assert_eq!(r[0].0.id, "s");
+    // hostile FTS syntax must not error
+    assert!(s.search_messages("\"(*) AND OR NEAR", 10).await.is_ok());
+    assert!(s.search_messages("   ", 10).await.unwrap().is_empty());
+    assert_eq!(s.search_messages("gateway websocket", 10).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn agents_seeded_once_and_crud() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    let l = s.list_agents().await.unwrap();
+    let handles: Vec<_> = l.iter().map(|a| a.handle.as_str()).collect();
+    for h in ["planner", "coder", "reviewer", "researcher", "tester", "docs"] {
+        assert!(handles.contains(&h), "missing {h}");
+    }
+    assert!(l.iter().all(|a| a.builtin));
+    s.delete_agent("builtin:coder").await.unwrap();
+    assert_eq!(s.list_agents().await.unwrap().len(), 5);
+    let mut a = l[0].clone();
+    a.id = "custom".into();
+    a.builtin = false;
+    s.upsert_agent(&a).await.unwrap();
+    assert_eq!(s.list_agents().await.unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn seed_not_repeated_on_reopen() {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    let path = dir.join("nested").join("db.sqlite");
+    {
+        let s = SqliteStore::open(&path).unwrap();
+        s.delete_agent("builtin:coder").await.unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(s.list_agents().await.unwrap().len(), 5);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn checkpoints() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("s", None, None, 1)).await.unwrap();
+    for (i, t) in [30i64, 10, 20].iter().enumerate() {
+        s.add_checkpoint(&Checkpoint { id: format!("c{i}"), session_id: "s".into(), message_id: "m".into(), commit: "h".into(), created_at: *t, files_changed: 2, label: Some("x".into()) })
+            .await
+            .unwrap();
+    }
+    let l = s.list_checkpoints("s").await.unwrap();
+    assert_eq!(l.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), vec!["c1", "c2", "c0"]);
+    assert!(s.list_checkpoints("none").await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn usage_summary_and_recent() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    let day = 86_400_000i64;
+    let base = 1_700_000_000_000i64;
+    s.record_usage(&usage("u1", "groq", "llama", true, base, "chat")).await.unwrap();
+    s.record_usage(&usage("u2", "groq", "llama", false, base + 1000, "chat")).await.unwrap();
+    s.record_usage(&usage("u3", "nim", "qwen", true, base + 3 * day, "agent")).await.unwrap();
+
+    let sum = s.usage_summary(&UsageQuery::default()).await.unwrap();
+    assert_eq!(sum.total.requests, 3);
+    assert_eq!(sum.total.errors, 1);
+    assert_eq!(sum.total.input_tokens, 30);
+    assert_eq!(sum.total.output_tokens, 15);
+    assert!((sum.total.cost_usd - 1.5).abs() < 1e-9);
+    assert_eq!(sum.by_day.len(), 2);
+    assert!(sum.by_day[0].key.parse::<i64>().unwrap() < sum.by_day[1].key.parse::<i64>().unwrap());
+    assert_eq!(sum.by_model[0].key, "groq/llama");
+    assert_eq!(sum.by_model[0].requests, 2);
+    assert_eq!(sum.by_provider.len(), 2);
+    assert_eq!(sum.estimated_savings_usd, 0.0);
+
+    let f = s.usage_summary(&UsageQuery { provider: Some("nim".into()), ..Default::default() }).await.unwrap();
+    assert_eq!(f.total.requests, 1);
+    let f = s.usage_summary(&UsageQuery { source: Some("chat".into()), since: Some(base + 500), until: Some(base + 2000), ..Default::default() }).await.unwrap();
+    assert_eq!(f.total.requests, 1);
+    let empty = s.usage_summary(&UsageQuery { since: Some(base + 10 * day), ..Default::default() }).await.unwrap();
+    assert_eq!(empty.total.requests, 0);
+    assert!(empty.by_day.is_empty());
+
+    let r = s.recent_usage(2).await.unwrap();
+    assert_eq!(r.len(), 2);
+    assert_eq!(r[0].id, "u3");
+}
+
+#[tokio::test]
+async fn kv_roundtrip() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    assert!(s.kv_get("a").await.unwrap().is_none());
+    s.kv_set("mcp/one", &serde_json::json!({"x":1})).await.unwrap();
+    s.kv_set("mcp/two", &serde_json::json!([1,2])).await.unwrap();
+    s.kv_set("mcpx/three", &serde_json::json!(3)).await.unwrap();
+    s.kv_set("a_b", &serde_json::json!(1)).await.unwrap();
+    s.kv_set("aXb", &serde_json::json!(2)).await.unwrap();
+    s.kv_set("mcp/one", &serde_json::json!({"x":2})).await.unwrap();
+    assert_eq!(s.kv_get("mcp/one").await.unwrap().unwrap()["x"], 2);
+    let l = s.kv_list("mcp/").await.unwrap();
+    assert_eq!(l.len(), 2);
+    assert_eq!(s.kv_list("a_").await.unwrap().len(), 1);
+    s.kv_delete("mcp/one").await.unwrap();
+    assert!(s.kv_get("mcp/one").await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn find_checkpoint_by_id() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("s", None, None, 1)).await.unwrap();
+    s.add_checkpoint(&Checkpoint { id: "cx".into(), session_id: "s".into(), message_id: "m".into(), commit: "h".into(), created_at: 1, files_changed: 0, label: None })
+        .await
+        .unwrap();
+    assert_eq!(s.find_checkpoint("cx").await.unwrap().unwrap().session_id, "s");
+    assert!(s.find_checkpoint("nope").await.unwrap().is_none());
+}

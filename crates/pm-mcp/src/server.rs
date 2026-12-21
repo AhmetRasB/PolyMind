@@ -1,0 +1,372 @@
+//! Polymind AS an MCP server (streamable HTTP), mounted by the gateway at `/mcp`.
+//! Tools: `list_models`, `ask_model`, `council`.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::StreamExt;
+use pm_types::{
+    CancellationToken, ChatRequest, Message, ModelInfo, ModelRef, ModelRouter, ProviderError, RouteTarget, RoutingPrefs, StreamEvent,
+};
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+use rmcp::{ErrorData, ServerHandler};
+use serde_json::{json, Value};
+
+const ASK_TIMEOUT: Duration = Duration::from_secs(180);
+
+const INSTRUCTIONS: &str = "Polymind gives you access to a pool of free (and locally configured) language models \
+from many providers (NVIDIA NIM, Groq, Gemini, OpenRouter :free, Cerebras, local Ollama, ...). \
+Use `list_models` to see what is available, `ask_model` to get a second opinion or offload a sub-task to another model \
+(model = \"auto\" or \"free\" lets Polymind pick), and `council` to ask several models in parallel and optionally \
+synthesize one answer.";
+
+#[derive(Clone)]
+struct PolymindServer {
+    router: Arc<dyn ModelRouter>,
+}
+
+fn default_prefs(free_only: bool) -> RoutingPrefs {
+    let mut p: RoutingPrefs = serde_json::from_value(json!({})).unwrap_or_default();
+    p.allow_fallbacks = true;
+    p.require_capabilities = true;
+    p.free_only = free_only;
+    p
+}
+
+fn obj(v: Value) -> Arc<serde_json::Map<String, Value>> {
+    Arc::new(v.as_object().cloned().unwrap_or_default())
+}
+
+fn tool_list() -> Vec<Tool> {
+    vec![
+        Tool::new(
+            "list_models",
+            "List models available through Polymind (provider/model ids, whether they are free, context window, tags).",
+            obj(json!({
+                "type": "object",
+                "properties": {
+                    "free_only": {"type": "boolean", "description": "Only models usable at zero cost"},
+                    "tag": {"type": "string", "description": "Only models carrying this tag (e.g. coding, reasoning, fast, vision)"}
+                }
+            })),
+        ),
+        Tool::new(
+            "ask_model",
+            "Ask another model a question and return its answer. `model` is \"provider/model\", or \"auto\" / \"free\" to let Polymind choose a free model.",
+            obj(json!({
+                "type": "object",
+                "properties": {
+                    "model": {"type": "string", "description": "\"provider/model\", \"auto\" or \"free\" (default)"},
+                    "prompt": {"type": "string", "description": "The question / task"},
+                    "system": {"type": "string", "description": "Optional system prompt"}
+                },
+                "required": ["prompt"]
+            })),
+        ),
+        Tool::new(
+            "council",
+            "Ask several models the same question in parallel and return every answer, optionally with a synthesized final answer.",
+            obj(json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {"type": "string"},
+                    "models": {"type": "array", "items": {"type": "string"}, "description": "provider/model ids (default: 3 diverse free models)"},
+                    "synthesize": {"type": "boolean", "description": "Have the first model merge the answers into one"}
+                },
+                "required": ["prompt"]
+            })),
+        ),
+    ]
+}
+
+/// Resolve the `model` argument into a routing target.
+fn target_for(model: Option<&str>) -> Result<(RouteTarget, bool, String), String> {
+    match model.map(str::trim).filter(|m| !m.is_empty()) {
+        None => Ok((RouteTarget::Auto { tags: vec![] }, true, String::new())),
+        Some(m) if m.eq_ignore_ascii_case("auto") => Ok((RouteTarget::Auto { tags: vec![] }, false, String::new())),
+        Some(m) if m.eq_ignore_ascii_case("free") => Ok((RouteTarget::Auto { tags: vec![] }, true, String::new())),
+        Some(m) => {
+            let r: ModelRef = m.parse()?;
+            let id = r.model.clone();
+            Ok((RouteTarget::Model { model: r, fallbacks: vec![] }, false, id))
+        }
+    }
+}
+
+async fn ask(
+    router: &Arc<dyn ModelRouter>,
+    model: Option<&str>,
+    system: Option<&str>,
+    prompt: &str,
+    cancel: CancellationToken,
+) -> Result<(ModelRef, String), String> {
+    let (target, free_only, model_id) = target_for(model)?;
+    let prefs = default_prefs(free_only);
+    let req = ChatRequest {
+        model: model_id,
+        system: system.map(|s| s.to_string()),
+        messages: vec![Message::user_text(prompt)],
+        ..Default::default()
+    };
+    let fut = async {
+        let (used, mut stream) = router
+            .chat_stream(&target, &prefs, req, cancel.clone())
+            .await
+            .map_err(|e: ProviderError| e.to_string())?;
+        let mut text = String::new();
+        while let Some(ev) = stream.next().await {
+            match ev {
+                Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
+                Ok(StreamEvent::Done { .. }) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    if text.is_empty() {
+                        return Err(e.to_string());
+                    }
+                    break;
+                }
+            }
+        }
+        Ok::<_, String>((used, text))
+    };
+    match tokio::time::timeout(ASK_TIMEOUT, fut).await {
+        Ok(r) => r,
+        Err(_) => {
+            cancel.cancel();
+            Err(format!("timed out after {}s", ASK_TIMEOUT.as_secs()))
+        }
+    }
+}
+
+fn model_json(m: &ModelInfo) -> Value {
+    json!({
+        "id": m.model_ref().to_string(),
+        "name": m.display_name,
+        "free": m.free,
+        "contextWindow": m.context_window,
+        "tags": m.tags,
+        "tools": m.capabilities.tools,
+        "vision": m.capabilities.vision,
+        "reasoning": m.capabilities.reasoning,
+    })
+}
+
+/// Pick up to `n` diverse free text models: one per provider first.
+fn diverse_free(models: &[ModelInfo], n: usize) -> Vec<String> {
+    let mut free: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| m.free && m.output_modalities.contains(&pm_types::Modality::Text) && !m.tags.iter().any(|t| t == "embedding"))
+        .collect();
+    // prefer bigger contexts / quality-tagged models
+    free.sort_by_key(|m| {
+        let q = m.tags.iter().any(|t| t == "quality" || t == "large" || t == "reasoning") as u8;
+        std::cmp::Reverse((q, m.context_window.unwrap_or(0)))
+    });
+    let mut out: Vec<String> = Vec::new();
+    let mut providers = std::collections::HashSet::new();
+    for m in &free {
+        if out.len() >= n {
+            break;
+        }
+        if providers.insert(m.provider.clone()) {
+            out.push(m.model_ref().to_string());
+        }
+    }
+    for m in &free {
+        if out.len() >= n {
+            break;
+        }
+        let r = m.model_ref().to_string();
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+fn text_result(s: impl Into<String>) -> CallToolResult {
+    CallToolResult::success(vec![ContentBlock::text(s)])
+}
+fn error_result(s: impl Into<String>) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(s)])
+}
+
+impl PolymindServer {
+    async fn do_call(&self, name: &str, args: serde_json::Map<String, Value>, cancel: CancellationToken) -> CallToolResult {
+        let s = |k: &str| args.get(k).and_then(|v| v.as_str()).map(|v| v.to_string());
+        match name {
+            "list_models" => {
+                let free_only = args.get("free_only").and_then(|v| v.as_bool()).unwrap_or(false);
+                let tag = s("tag");
+                let models = self.router.list_models().await;
+                let list: Vec<Value> = models
+                    .iter()
+                    .filter(|m| !free_only || m.free)
+                    .filter(|m| tag.as_ref().map(|t| m.tags.iter().any(|x| x.eq_ignore_ascii_case(t))).unwrap_or(true))
+                    .map(model_json)
+                    .collect();
+                text_result(serde_json::to_string_pretty(&list).unwrap_or_else(|_| "[]".into()))
+            }
+            "ask_model" => {
+                let Some(prompt) = s("prompt").filter(|p| !p.trim().is_empty()) else {
+                    return error_result("`prompt` is required");
+                };
+                match ask(&self.router, s("model").as_deref(), s("system").as_deref(), &prompt, cancel).await {
+                    Ok((used, text)) => text_result(format!("[{used}]\n{text}")),
+                    Err(e) => error_result(format!("ask_model failed: {e}")),
+                }
+            }
+            "council" => {
+                let Some(prompt) = s("prompt").filter(|p| !p.trim().is_empty()) else {
+                    return error_result("`prompt` is required");
+                };
+                let synthesize = args.get("synthesize").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut models: Vec<String> = args
+                    .get("models")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+                    .unwrap_or_default();
+                if models.is_empty() {
+                    models = diverse_free(&self.router.list_models().await, 3);
+                }
+                if models.is_empty() {
+                    return error_result("no free models available; pass `models` explicitly");
+                }
+                let answers = futures::future::join_all(models.iter().map(|m| {
+                    let router = self.router.clone();
+                    let prompt = prompt.clone();
+                    let cancel = cancel.child_token();
+                    let m = m.clone();
+                    async move {
+                        let r = ask(&router, Some(&m), None, &prompt, cancel).await;
+                        (m, r)
+                    }
+                }))
+                .await;
+                let mut out = String::new();
+                let mut ok_answers: Vec<(String, String)> = Vec::new();
+                for (m, r) in &answers {
+                    match r {
+                        Ok((used, text)) => {
+                            out.push_str(&format!("## {used}\n{text}\n\n"));
+                            ok_answers.push((used.to_string(), text.clone()));
+                        }
+                        Err(e) => out.push_str(&format!("## {m}\n(failed: {e})\n\n")),
+                    }
+                }
+                if ok_answers.is_empty() {
+                    return error_result(format!("all council members failed:\n{out}"));
+                }
+                if synthesize {
+                    let mut p = format!("Question:\n{prompt}\n\nSeveral models answered. Merge them into one best answer; note disagreements briefly.\n\n");
+                    for (m, a) in &ok_answers {
+                        p.push_str(&format!("### {m}\n{a}\n\n"));
+                    }
+                    let first = models.first().cloned();
+                    match ask(&self.router, first.as_deref(), Some("You synthesize answers from several AI models."), &p, cancel).await {
+                        Ok((used, t)) => out.push_str(&format!("## Synthesis ({used})\n{t}\n")),
+                        Err(e) => out.push_str(&format!("## Synthesis\n(failed: {e})\n")),
+                    }
+                }
+                text_result(out)
+            }
+            other => error_result(format!("unknown tool '{other}'")),
+        }
+    }
+}
+
+impl ServerHandler for PolymindServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("polymind", env!("CARGO_PKG_VERSION")))
+            .with_instructions(INSTRUCTIONS)
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(tool_list()))
+    }
+
+    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
+        let args = request.arguments.unwrap_or_default();
+        let res = self.do_call(request.name.as_ref(), args, context.ct.clone()).await;
+        Ok(res.into())
+    }
+}
+
+/// Polymind as an MCP server over streamable HTTP. Mount it at `/mcp`:
+/// `Router::new().nest_service("/mcp", polymind_mcp_service(router))`
+/// (the returned router already serves the service at both `/` and any sub path).
+pub fn polymind_mcp_service(router: Arc<dyn ModelRouter>) -> axum::Router {
+    let service = StreamableHttpService::new(
+        move || Ok(PolymindServer { router: router.clone() }),
+        Arc::new(LocalSessionManager::default()),
+        StreamableHttpServerConfig::default(),
+    );
+    axum::Router::new().fallback_service(service)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pm_types::{Capabilities, Modality, Pricing};
+
+    fn m(provider: &str, id: &str, free: bool, ctx: u32) -> ModelInfo {
+        ModelInfo {
+            id: id.into(),
+            provider: provider.into(),
+            display_name: id.into(),
+            description: None,
+            context_window: Some(ctx),
+            max_output: None,
+            capabilities: Capabilities::default(),
+            input_modalities: vec![Modality::Text],
+            output_modalities: vec![Modality::Text],
+            pricing: Pricing::Free,
+            free,
+            tags: vec![],
+        }
+    }
+
+    #[test]
+    fn targets() {
+        assert!(matches!(target_for(None).unwrap().0, RouteTarget::Auto { .. }));
+        assert!(target_for(Some("free")).unwrap().1);
+        let (t, _, id) = target_for(Some("groq/llama-3.3-70b")).unwrap();
+        assert!(matches!(t, RouteTarget::Model { .. }));
+        assert_eq!(id, "llama-3.3-70b");
+        assert!(target_for(Some("nonsense")).is_err());
+    }
+
+    #[test]
+    fn diverse_picks_distinct_providers() {
+        let ms = vec![
+            m("groq", "a", true, 8000),
+            m("groq", "b", true, 128000),
+            m("gemini", "c", true, 1000000),
+            m("openai", "d", false, 1000000),
+            m("nim", "e", true, 32000),
+        ];
+        let picked = diverse_free(&ms, 3);
+        assert_eq!(picked.len(), 3);
+        assert!(!picked.iter().any(|p| p.starts_with("openai")));
+        let provs: std::collections::HashSet<_> = picked.iter().map(|p| p.split('/').next().unwrap()).collect();
+        assert_eq!(provs.len(), 3);
+    }
+
+    #[test]
+    fn tools_are_declared() {
+        let t = tool_list();
+        assert_eq!(t.len(), 3);
+        assert!(default_prefs(true).free_only && default_prefs(true).allow_fallbacks);
+    }
+}

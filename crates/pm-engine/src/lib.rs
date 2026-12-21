@@ -1,14 +1,681 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
+//! Polymind engine: agent loop, Plan/Act, sub-agents, teams, mentions, compaction.
+//!
+//! Depends only on `pm-types`; the router, tools, store, checkpointer and permission gate are
+//! injected as trait objects through [`EngineDeps`].
+
+mod agentloop;
+mod compact;
+mod context;
+mod mentions;
+mod orchestrate;
+mod prompt;
+mod slash;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
+
+use pm_types::*;
+use serde::{Deserialize, Serialize};
+
+pub(crate) const MAX_AGENT_DEPTH: u32 = 3;
+
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[derive(Clone)]
+pub struct EngineDeps {
+    pub router: Arc<dyn ModelRouter>,
+    pub tools: Arc<dyn ToolRegistry>,
+    pub store: Arc<dyn Store>,
+    pub checkpointer: Option<Arc<dyn Checkpointer>>,
+    pub permission: Arc<dyn PermissionGate>,
+    pub events: EventSink,
+}
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct EngineConfig {
+    pub default_target: RouteTarget,
+    pub default_plan_target: Option<RouteTarget>,
+    pub routing: RoutingPrefs,
+    pub auto_approve: AutoApprove,
+    pub aliases: Vec<ModelAlias>,
+    pub global_instructions: String,
+    pub checkpoints_enabled: bool,
+    pub max_turns: u32,
+    pub title_model: Option<RouteTarget>,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        Self {
+            default_target: RouteTarget::Auto { tags: vec!["free".into()] },
+            default_plan_target: None,
+            routing: RoutingPrefs::default(),
+            auto_approve: AutoApprove::default(),
+            aliases: vec![],
+            global_instructions: String::new(),
+            checkpoints_enabled: true,
+            max_turns: 60,
+            title_model: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageInput {
+    pub media_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SendArgs {
+    pub session_id: String,
+    pub text: String,
+    #[serde(default)]
+    pub attachments: Vec<String>,
+    #[serde(default)]
+    pub images: Vec<ImageInput>,
+    #[serde(default)]
+    pub target: Option<RouteTarget>,
+    #[serde(default)]
+    pub mode: Option<AgentMode>,
+}
+
+impl SendArgs {
+    pub fn text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self { session_id: session_id.into(), text: text.into(), attachments: vec![], images: vec![], target: None, mode: None }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateSessionArgs {
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub parent_message_id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub kind: Option<SessionKind>,
+    #[serde(default)]
+    pub target: Option<RouteTarget>,
+    #[serde(default)]
+    pub compare_models: Vec<ModelRef>,
+    #[serde(default)]
+    pub agent_profile_id: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TeamMode {
+    Parallel,
+    Council,
+    Pipeline,
+    Coordinator,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunTeamArgs {
+    pub session_id: String,
+    pub task: String,
+    /// Agent profile ids / handles, or `model:<provider/model>` entries.
+    pub members: Vec<String>,
+    pub mode: TeamMode,
+    #[serde(default)]
+    pub synthesizer: Option<RouteTarget>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SlashCommand {
+    pub name: String,
+    pub description: String,
+    /// builtin | workflow | skill | mcp
+    pub source: String,
+    #[serde(default)]
+    pub template: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Skill {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub path: String,
+    pub enabled: bool,
+}
+
+/// Bookkeeping for a live run.
+#[derive(Clone)]
+pub(crate) struct RunInfo {
+    pub session_id: String,
+    pub depth: u32,
+    pub cancel: CancellationToken,
+    pub headless: bool,
+    pub target: RouteTarget,
+}
+
+pub struct Engine {
+    pub(crate) deps: EngineDeps,
+    cfg: RwLock<EngineConfig>,
+    pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
+    pub(crate) session_allow: Mutex<HashMap<String, HashSet<String>>>,
+    pub(crate) me: Weak<Engine>,
+    home: Mutex<Option<PathBuf>>,
+}
+
+impl Engine {
+    pub fn new(deps: EngineDeps, cfg: EngineConfig) -> Arc<Self> {
+        Arc::new_cyclic(|me| Engine {
+            deps,
+            cfg: RwLock::new(cfg),
+            runs: Mutex::new(HashMap::new()),
+            session_allow: Mutex::new(HashMap::new()),
+            me: me.clone(),
+            home: Mutex::new(context::default_home()),
+        })
+    }
+
+    pub fn update_config(&self, cfg: EngineConfig) {
+        *self.cfg.write().unwrap_or_else(|e| e.into_inner()) = cfg;
+    }
+
+    pub fn config(&self) -> EngineConfig {
+        self.cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Override the home directory used for global rules / skills / workflows (default: user home).
+    pub fn set_home_dir(&self, home: Option<PathBuf>) {
+        *lock(&self.home) = home;
+    }
+
+    pub(crate) fn home(&self) -> Option<PathBuf> {
+        lock(&self.home).clone()
+    }
+
+    pub(crate) fn emit(&self, e: AgentEvent) {
+        self.deps.events.emit(e);
+    }
+
+    pub(crate) fn notice(&self, level: NoticeLevel, message: impl Into<String>) {
+        self.emit(AgentEvent::Notice { level, message: message.into() });
+    }
+
+    pub(crate) async fn load_session(&self, id: &str) -> PmResult<SessionMeta> {
+        self.deps.store.get_session(id).await?.ok_or_else(|| PmError::NotFound(format!("session {id}")))
+    }
+
+    pub(crate) async fn find_profile(&self, key: &str) -> Option<AgentProfile> {
+        let k = key.trim().trim_start_matches('@').to_lowercase();
+        if k.is_empty() {
+            return None;
+        }
+        let agents = self.deps.store.list_agents().await.ok()?;
+        agents
+            .into_iter()
+            .find(|a| a.id.to_lowercase() == k || a.handle.trim_start_matches('@').to_lowercase() == k)
+    }
+
+    /// "claude" / "@gpt" / "openai/gpt-4o" / "model:x/y" / "auto" / "preset/slug" / bare model id.
+    pub(crate) async fn resolve_target_str(&self, s: &str) -> PmResult<RouteTarget> {
+        let raw = s.trim();
+        let raw = raw.strip_prefix("model:").unwrap_or(raw).trim();
+        let h = raw.trim_start_matches('@');
+        if h.is_empty() {
+            return Err(PmError::Invalid("empty model".into()));
+        }
+        let cfg = self.config();
+        if let Some(a) = cfg.aliases.iter().find(|a| a.handle.trim_start_matches('@').eq_ignore_ascii_case(h)) {
+            return Ok(a.target.clone());
+        }
+        if let Some(slug) = h.strip_prefix("preset/") {
+            return Ok(RouteTarget::Preset { slug: slug.to_string() });
+        }
+        if let Some((p, m)) = h.split_once('/') {
+            if !p.is_empty() && !m.is_empty() {
+                return Ok(RouteTarget::Model { model: ModelRef::new(p, m), fallbacks: vec![] });
+            }
+        }
+        match h.to_lowercase().as_str() {
+            "auto" => return Ok(RouteTarget::Auto { tags: vec![] }),
+            "free" => return Ok(RouteTarget::Auto { tags: vec!["free".into()] }),
+            "fast" => return Ok(RouteTarget::Auto { tags: vec!["free".into(), "fast".into()] }),
+            _ => {}
+        }
+        let models = self.deps.router.list_models().await;
+        let exact: Vec<_> = models.iter().filter(|m| m.id.eq_ignore_ascii_case(h)).collect();
+        let found = if exact.len() == 1 {
+            Some(exact[0].model_ref())
+        } else {
+            let part: Vec<_> = models.iter().filter(|m| m.id.to_lowercase().contains(&h.to_lowercase())).collect();
+            if part.len() == 1 {
+                Some(part[0].model_ref())
+            } else {
+                None
+            }
+        };
+        match found {
+            Some(m) => Ok(RouteTarget::Model { model: m, fallbacks: vec![] }),
+            None => Err(PmError::Invalid(format!("unknown model or alias '{raw}' (use provider/model or an @alias)"))),
+        }
+    }
+
+    // ---------------------------------------------------------------- sessions
+
+    pub async fn create_session(&self, args: CreateSessionArgs) -> PmResult<SessionMeta> {
+        let cfg = self.config();
+        let parent = match &args.parent_id {
+            Some(p) => Some(self.load_session(p).await?),
+            None => None,
+        };
+        let mut cwd: Option<PathBuf> = args.cwd.as_deref().filter(|s| !s.is_empty()).map(PathBuf::from);
+        let mut project_id = args.project_id.clone();
+        if cwd.is_none() {
+            if let Some(pid) = &project_id {
+                cwd = self.deps.store.list_projects().await?.into_iter().find(|p| &p.id == pid).map(|p| p.path);
+            }
+        }
+        if let Some(p) = &parent {
+            if cwd.is_none() {
+                cwd = p.cwd.clone();
+            }
+            if project_id.is_none() {
+                project_id = p.project_id.clone();
+            }
+        }
+        let kind = args.kind.unwrap_or(if !args.compare_models.is_empty() {
+            SessionKind::Compare
+        } else if parent.is_some() {
+            SessionKind::SubChat
+        } else {
+            SessionKind::Chat
+        });
+        let now = now_ms();
+        let s = SessionMeta {
+            id: new_id(),
+            project_id,
+            parent_id: args.parent_id.clone(),
+            parent_message_id: args.parent_message_id.clone(),
+            title: args.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| "New chat".into()),
+            kind,
+            cwd,
+            target: args
+                .target
+                .clone()
+                .or_else(|| parent.as_ref().map(|p| p.target.clone()))
+                .unwrap_or(cfg.default_target.clone()),
+            plan_target: parent.as_ref().and_then(|p| p.plan_target.clone()),
+            compare_models: args.compare_models.clone(),
+            agent_profile_id: args.agent_profile_id.clone(),
+            mode: parent.as_ref().map(|p| p.mode).unwrap_or_default(),
+            routing: parent.as_ref().map(|p| p.routing.clone()).unwrap_or_default(),
+            auto_approve: parent.as_ref().and_then(|p| p.auto_approve.clone()),
+            created_at: now,
+            updated_at: now,
+            archived: false,
+            pinned: false,
+            cost_usd: 0.0,
+            total_tokens: 0,
+        };
+        self.deps.store.upsert_session(&s).await?;
+        self.emit(AgentEvent::SessionUpdated { session: s.clone() });
+        Ok(s)
+    }
+
+    pub async fn set_mode(&self, session_id: &str, mode: AgentMode) -> PmResult<()> {
+        let mut s = self.load_session(session_id).await?;
+        if s.mode != mode {
+            s.mode = mode;
+            s.updated_at = now_ms();
+            self.deps.store.upsert_session(&s).await?;
+            self.emit(AgentEvent::SessionUpdated { session: s });
+        }
+        self.emit(AgentEvent::ModeChanged { session_id: session_id.to_string(), mode });
+        Ok(())
+    }
+
+    pub async fn fork(&self, session_id: &str, message_id: &str) -> PmResult<SessionMeta> {
+        let parent = self.load_session(session_id).await?;
+        let msgs = self.deps.store.list_messages(session_id).await?;
+        let idx = msgs
+            .iter()
+            .position(|m| m.id == message_id)
+            .ok_or_else(|| PmError::NotFound(format!("message {message_id}")))?;
+        let mut child = self
+            .create_session(CreateSessionArgs {
+                project_id: parent.project_id.clone(),
+                parent_id: Some(parent.id.clone()),
+                parent_message_id: Some(message_id.to_string()),
+                title: Some(format!("{} (fork)", parent.title)),
+                kind: Some(SessionKind::SubChat),
+                target: Some(parent.target.clone()),
+                compare_models: parent.compare_models.clone(),
+                agent_profile_id: parent.agent_profile_id.clone(),
+                cwd: parent.cwd.as_ref().map(|p| p.display().to_string()),
+            })
+            .await?;
+        for m in &msgs[..=idx] {
+            let mut c = m.clone();
+            c.id = new_id();
+            self.deps.store.append_message(&child.id, &c).await?;
+        }
+        child.updated_at = now_ms();
+        self.deps.store.upsert_session(&child).await?;
+        self.emit(AgentEvent::SessionUpdated { session: child.clone() });
+        Ok(child)
+    }
+
+    // ---------------------------------------------------------------- runs
+
+    pub fn cancel(&self, run_id: &str) {
+        if let Some(r) = lock(&self.runs).get(run_id) {
+            r.cancel.cancel();
+        }
+    }
+
+    pub fn cancel_session(&self, session_id: &str) {
+        for r in lock(&self.runs).values().filter(|r| r.session_id == session_id) {
+            r.cancel.cancel();
+        }
+    }
+
+    pub fn active_runs(&self) -> Vec<(String, String)> {
+        lock(&self.runs).iter().map(|(k, v)| (k.clone(), v.session_id.clone())).collect()
+    }
+
+    pub(crate) fn register_run(&self, run_id: &str, session: &SessionMeta, depth: u32, cancel: &CancellationToken, headless: bool) {
+        lock(&self.runs).insert(
+            run_id.to_string(),
+            RunInfo { session_id: session.id.clone(), depth, cancel: cancel.clone(), headless, target: session.target.clone() },
+        );
+    }
+
+    /// Persist a user message built from SendArgs (files read, images inlined).
+    async fn build_user_message(&self, args: &SendArgs, text: &str) -> Message {
+        let mut parts = vec![ContentPart::text(text)];
+        for path in &args.attachments {
+            let p = path.clone();
+            let content = tokio::task::spawn_blocking(move || std::fs::read(&p).map(|b| String::from_utf8_lossy(&b).into_owned()))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+            let body = match content {
+                Some(c) => context::clip(&c, 100_000),
+                None => "[could not read this file]".into(),
+            };
+            parts.push(ContentPart::File { path: path.clone(), text: body });
+        }
+        for im in &args.images {
+            parts.push(ContentPart::Image { media_type: im.media_type.clone(), data_base64: im.data_base64.clone() });
+        }
+        Message::new(Role::User, parts)
+    }
+
+    /// Start a run in the background and return its id.
+    pub(crate) fn launch(self: &Arc<Self>, session: &SessionMeta, mut rp: agentloop::RunParams) -> String {
+        let run_id = rp.run_id.clone();
+        self.register_run(&run_id, session, rp.depth, &rp.cancel, rp.headless);
+        rp.session_id = session.id.clone();
+        let e = self.clone();
+        tokio::spawn(async move {
+            e.run_agent(rp).await;
+        });
+        run_id
+    }
+
+    pub async fn send(self: &Arc<Self>, args: SendArgs) -> PmResult<String> {
+        let mut session = self.load_session(&args.session_id).await?;
+        if let Some(m) = args.mode {
+            if m != session.mode {
+                self.set_mode(&session.id, m).await?;
+                session.mode = m;
+            }
+        }
+        let run_id = new_id();
+        let cancel = CancellationToken::new();
+        let mut text = args.text.clone();
+
+        // slash commands
+        let mut action = None;
+        if text.trim_start().starts_with('/') {
+            match self.interpret_slash(&session, &text).await {
+                slash::Slash::NotCommand => {}
+                slash::Slash::Replace(t) => text = t,
+                slash::Slash::Done => {
+                    self.emit_instant_run(&run_id, &session);
+                    return Ok(run_id);
+                }
+                slash::Slash::Action(a) => action = Some(a),
+            }
+        }
+        if let Some(a) = action {
+            let mut rp = agentloop::RunParams::new(run_id.clone(), session.id.clone(), cancel.clone());
+            rp.depth = 0;
+            self.register_run(&run_id, &session, 0, &cancel, false);
+            let e = self.clone();
+            let s = session.clone();
+            tokio::spawn(async move { e.run_slash_action(rp, s, a).await });
+            return Ok(run_id);
+        }
+
+        // mentions
+        let agents = self.deps.store.list_agents().await.unwrap_or_default();
+        let cfg = self.config();
+        let mp = mentions::parse(&text, &cfg.aliases, &agents);
+        let mut rp = agentloop::RunParams::new(run_id.clone(), session.id.clone(), cancel.clone());
+        rp.target_override = args.target.clone();
+        let mut fan: Vec<(RouteTarget, Option<AgentProfile>, String)> = Vec::new();
+        let mut hints: Vec<String> = Vec::new();
+        if mp.leading.len() >= 2 && !mentions::asks_to_consult(&mp.rest) {
+            for m in &mp.leading {
+                fan.push((m.target(), m.profile(), m.handle().to_string()));
+            }
+        } else if let Some(first) = mp.leading.first() {
+            if rp.target_override.is_none() {
+                rp.target_override = Some(first.target());
+            }
+            rp.profile = first.profile();
+            for m in mp.leading.iter().skip(1) {
+                hints.push(m.handle().to_string());
+            }
+        }
+        if fan.is_empty() && session.kind == SessionKind::Compare && !session.compare_models.is_empty() && mp.leading.is_empty() {
+            for m in &session.compare_models {
+                fan.push((RouteTarget::Model { model: m.clone(), fallbacks: vec![] }, None, m.to_string()));
+            }
+        }
+        for m in &mp.inline {
+            hints.push(m.handle().to_string());
+        }
+        if !hints.is_empty() {
+            let mut lines = vec!["The user mentioned other models/agents in this message. If the request involves them, consult them with `ask_model` (or `spawn_agent` for agents):".to_string()];
+            for h in &hints {
+                if let Some(m) = mentions::lookup(h, &cfg.aliases, &agents) {
+                    lines.push(format!("- @{} -> {:?}", h, m.target()));
+                }
+            }
+            rp.extra_system = Some(lines.join("\n"));
+        }
+
+        let user_msg = self.build_user_message(&args, &text).await;
+        self.deps.store.append_message(&session.id, &user_msg).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: user_msg });
+        session.updated_at = now_ms();
+        let _ = self.deps.store.upsert_session(&session).await;
+
+        if !fan.is_empty() {
+            self.register_run(&run_id, &session, 0, &cancel, false);
+            let e = self.clone();
+            let s = session.clone();
+            tokio::spawn(async move { e.run_fanout(rp, s, fan).await });
+            return Ok(run_id);
+        }
+        Ok(self.launch(&session, rp))
+    }
+
+    fn emit_instant_run(&self, run_id: &str, session: &SessionMeta) {
+        self.emit(AgentEvent::RunStarted {
+            run_id: run_id.to_string(),
+            session_id: session.id.clone(),
+            model: None,
+            parent_run_id: None,
+            agent: None,
+            mode: session.mode,
+        });
+        self.emit(AgentEvent::RunFinished {
+            run_id: run_id.to_string(),
+            session_id: session.id.clone(),
+            stop_reason: StopReason::EndTurn,
+            error: None,
+            usage: None,
+        });
+    }
+
+    pub async fn edit_and_resend(self: &Arc<Self>, session_id: &str, message_id: &str, text: &str) -> PmResult<String> {
+        let session = self.load_session(session_id).await?;
+        self.ensure_idle(session_id)?;
+        let msgs = self.deps.store.list_messages(session_id).await?;
+        let idx = msgs
+            .iter()
+            .position(|m| m.id == message_id)
+            .ok_or_else(|| PmError::NotFound(format!("message {message_id}")))?;
+        if msgs[idx].role != Role::User {
+            return Err(PmError::Invalid("only user messages can be edited".into()));
+        }
+        // restore files to the state before the edited message
+        let cfg = self.config();
+        if let (true, Some(cp), Some(cwd)) = (cfg.checkpoints_enabled, &self.deps.checkpointer, &session.cwd) {
+            let before: HashSet<&str> = msgs[..idx].iter().map(|m| m.id.as_str()).collect();
+            let cps = self.deps.store.list_checkpoints(session_id).await.unwrap_or_default();
+            if cps.iter().any(|c| !before.contains(c.message_id.as_str())) {
+                if let Some(prev) = cps.iter().filter(|c| before.contains(c.message_id.as_str())).max_by_key(|c| c.created_at) {
+                    if let Err(e) = cp.restore(cwd, prev).await {
+                        self.notice(NoticeLevel::Warn, format!("Could not restore files before edit: {e}"));
+                    }
+                }
+            }
+        }
+        self.deps.store.truncate_after(session_id, message_id).await?;
+        let mut m = msgs[idx].clone();
+        let mut parts = vec![ContentPart::text(text)];
+        parts.extend(m.parts.iter().filter(|p| !matches!(p, ContentPart::Text { .. })).cloned());
+        m.parts = parts;
+        self.deps.store.update_message(session_id, &m).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: session_id.to_string(), message: m });
+        let rp = agentloop::RunParams::new(new_id(), session_id.to_string(), CancellationToken::new());
+        Ok(self.launch(&session, rp))
+    }
+
+    pub async fn regenerate(self: &Arc<Self>, session_id: &str, target: Option<RouteTarget>) -> PmResult<String> {
+        let session = self.load_session(session_id).await?;
+        self.ensure_idle(session_id)?;
+        let msgs = self.deps.store.list_messages(session_id).await?;
+        let last_user = msgs
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .ok_or_else(|| PmError::Invalid("nothing to regenerate".into()))?;
+        self.deps.store.truncate_after(session_id, &msgs[last_user].id).await?;
+        let mut rp = agentloop::RunParams::new(new_id(), session_id.to_string(), CancellationToken::new());
+        rp.target_override = target;
+        Ok(self.launch(&session, rp))
+    }
+
+    fn ensure_idle(&self, session_id: &str) -> PmResult<()> {
+        if lock(&self.runs).values().any(|r| r.session_id == session_id) {
+            return Err(PmError::Invalid("a run is still active in this session; cancel it first".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn restore_checkpoint(&self, checkpoint_id: &str, session_id: &str, mode: RestoreMode) -> PmResult<()> {
+        let session = self.load_session(session_id).await?;
+        let cp = self
+            .deps
+            .store
+            .list_checkpoints(session_id)
+            .await?
+            .into_iter()
+            .find(|c| c.id == checkpoint_id)
+            .ok_or_else(|| PmError::NotFound(format!("checkpoint {checkpoint_id}")))?;
+        if matches!(mode, RestoreMode::Files | RestoreMode::FilesAndTask) {
+            let (Some(cpr), Some(cwd)) = (&self.deps.checkpointer, &session.cwd) else {
+                return Err(PmError::Invalid("checkpoints are not available for this session".into()));
+            };
+            cpr.restore(cwd, &cp).await?;
+        }
+        if matches!(mode, RestoreMode::Task | RestoreMode::FilesAndTask) {
+            self.cancel_session(session_id);
+            self.deps.store.truncate_after(session_id, &cp.message_id).await?;
+            let _ = compact::clear_summary(&self.deps.store, session_id).await;
+        }
+        self.notice(NoticeLevel::Info, "Checkpoint restored");
+        Ok(())
+    }
+
+    pub async fn slash_commands(&self, cwd: Option<&Path>) -> Vec<SlashCommand> {
+        slash::all_commands(self, cwd.map(Path::to_path_buf)).await
+    }
+
+    pub async fn skills(&self, cwd: Option<&Path>) -> Vec<Skill> {
+        let (c, h) = (cwd.map(Path::to_path_buf), self.home());
+        tokio::task::spawn_blocking(move || context::discover_skills(c.as_deref(), h.as_deref())).await.unwrap_or_default()
+    }
+
+    /// Run a prompt without a UI (automations, channels, gateway). Permissions: only what the
+    /// configured auto-approve allows; `Dangerous` is always refused.
+    pub async fn run_headless(
+        self: &Arc<Self>,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+    ) -> PmResult<(String, String)> {
+        let profile = match agent_profile_id {
+            Some(k) => self.find_profile(k).await,
+            None => None,
+        };
+        let session = match session_id {
+            Some(id) => self.load_session(&id).await?,
+            None => {
+                let title: String = prompt.chars().take(60).collect();
+                self.create_session(CreateSessionArgs {
+                    title: Some(title),
+                    target: target.clone().or_else(|| profile.as_ref().map(|p| p.target.clone())),
+                    agent_profile_id: profile.as_ref().map(|p| p.id.clone()),
+                    cwd: cwd.map(|p| p.display().to_string()),
+                    ..Default::default()
+                })
+                .await?
+            }
+        };
+        let m = Message::user_text(prompt);
+        self.deps.store.append_message(&session.id, &m).await?;
+        let cancel = CancellationToken::new();
+        let run_id = new_id();
+        let mut rp = agentloop::RunParams::new(run_id.clone(), session.id.clone(), cancel.clone());
+        rp.target_override = target.or_else(|| profile.as_ref().map(|p| p.target.clone()));
+        rp.profile = profile;
+        rp.headless = true;
+        self.register_run(&run_id, &session, 0, &cancel, true);
+        let out = self.run_agent(rp).await;
+        match out.error {
+            Some(e) if out.text.is_empty() => Err(PmError::Other(e)),
+            _ => Ok((session.id, out.text)),
+        }
     }
 }

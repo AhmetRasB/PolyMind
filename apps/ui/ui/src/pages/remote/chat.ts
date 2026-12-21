@@ -1,0 +1,154 @@
+import type { App } from "../../remote/app.ts";
+import { ChatModel, capabilities, linesFromHistory, type ChatLine } from "../../remote/chat-model.ts";
+import { GatewayRequestError } from "../../remote/gateway-lite.ts";
+import { tr } from "../../remote/i18n.ts";
+import { h, replace } from "./dom.ts";
+import { banner, describeClose, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
+
+/** Plain text with ``` fences turned into <pre>; everything is inserted as text nodes. */
+export function renderRich(text: string): Node[] {
+  const out: Node[] = [];
+  const parts = text.split(/```[a-zA-Z0-9_-]*\n?/);
+  parts.forEach((p, i) => {
+    if (i % 2 === 1) out.push(h("pre", null, p.replace(/\n$/, "")));
+    else if (p) out.push(document.createTextNode(p.replace(/^\n+|\n+$/g, "")));
+  });
+  return out;
+}
+
+export function connectionBanner(app: App, nav: Nav, computerId: string): HTMLElement | null {
+  const { gateway, gatewayDetail } = app.state;
+  if (gateway === "ready") return null;
+  if (gateway === "fatal") {
+    const k = gatewayDetail.kind;
+    const actions: Node[] = [];
+    if (k === "revoked" || k === "unauthorized") actions.push(h("button", { class: "r-btn primary block", type: "button", "data-testid": "repair", onclick: async () => (await app.forgetComputer(computerId), nav.go({ name: "pair" })) }, tr("close.repair")));
+    if (k === "terms") actions.push(h("a", { class: "r-btn primary block", href: "#/terms" }, tr("close.terms.action")));
+    return h("div", { class: "r-banner error", "data-testid": "conn-fatal", role: "alert" }, h("div", null, describeClose(k)), ...actions);
+  }
+  const k = gatewayDetail.kind;
+  const msg = gateway === "backoff" ? (k ? describeClose(k) : tr("conn.reconnecting")) : tr("conn.connecting");
+  return h("div", { class: "r-banner warn", "data-testid": "conn-banner", role: "status" }, h("div", { class: "r-row" }, h("span", { class: "r-spin" }), h("span", { class: "grow" }, msg)), gateway === "backoff" && gatewayDetail.delayMs ? h("div", { class: "r-muted" }, tr("conn.retryIn", { s: Math.ceil(gatewayDetail.delayMs / 1000) })) : null);
+}
+
+export function renderChat(app: App, nav: Nav, computerId: string): Page {
+  const model = new ChatModel("agent:main:main");
+  let pendingApprovals = 0;
+  let disposed = false;
+  const status = h("span", { class: "r-pill" }, "");
+  const apprLink = h("a", { class: "r-btn ghost", href: `#/c/${computerId}/approvals`, "data-testid": "approvals-link", "aria-label": tr("computers.approvals") }, "✓");
+  const msgsEl = h("div", { class: "r-msgs", "data-testid": "messages", "aria-live": "polite" });
+  const bannerBox = h("div", { style: "padding:0 12px" });
+  const input = h("textarea", { class: "r-input", rows: 1, placeholder: tr("chat.placeholder"), "data-testid": "composer", "aria-label": tr("chat.placeholder") }) as HTMLTextAreaElement;
+  const sendBtn = h("button", { class: "r-btn primary", type: "button", "data-testid": "send" }, tr("chat.send")) as HTMLButtonElement;
+  const stopBtn = h("button", { class: "r-btn", type: "button", "data-testid": "stop", style: "display:none" }, tr("chat.stop")) as HTMLButtonElement;
+  const note = h("div", { class: "r-muted", style: "padding:0 12px 6px" });
+  const composer = h("div", { class: "r-composer" }, input, stopBtn, sendBtn);
+  const chat = h("div", { class: "r-chat" }, bannerBox, msgsEl, note, composer);
+  const name = app.computerName(computerId);
+  const top = topBar(name, { back: () => nav.go({ name: "computers" }), right: [status, apprLink] });
+  const wrap = h("div", { style: "display:contents" }, top, chat);
+
+  const drawLine = (l: ChatLine) =>
+    h("div", { class: `r-msg ${l.role} ${l.state === "streaming" ? "pending" : ""}`, "data-state": l.state, "data-role": l.role }, ...renderRich(l.text), l.state === "error" ? h("div", { class: "r-muted" }, tr("chat.failed")) : null, l.state === "sending" ? h("div", { class: "r-muted" }, "…") : null);
+
+  const drawMsgs = () => {
+    const el = msgsEl;
+    const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+    if (!model.lines.length) replace(el, h("div", { class: "r-muted", style: "text-align:center;margin-top:24px" }, tr("chat.empty")));
+    else replace(el, ...model.lines.map(drawLine));
+    if (stick) el.scrollTop = el.scrollHeight;
+  };
+
+  const caps = () => capabilities(app.state.hello?.scopes ?? []);
+  const drawState = () => {
+    const ready = app.state.gateway === "ready";
+    status.className = `r-pill ${ready ? "ok" : app.state.gateway === "fatal" ? "danger" : "warn"}`;
+    status.textContent = ready ? tr("conn.online") : app.state.gateway === "fatal" ? tr("conn.offline") : tr("conn.connecting");
+    const b = connectionBanner(app, nav, computerId);
+    replace(bannerBox, b);
+    const c = caps();
+    const canSend = ready && c.canWrite;
+    input.disabled = !canSend;
+    sendBtn.disabled = !canSend;
+    stopBtn.style.display = model.activeRunId && c.canWrite ? "" : "none";
+    note.textContent = ready && !c.canWrite ? tr("chat.readOnly") : "";
+    apprLink.textContent = pendingApprovals ? `✓ ${pendingApprovals}` : "✓";
+    apprLink.classList.toggle("primary", pendingApprovals > 0);
+  };
+
+  const resync = async (g = app.gateway!) => {
+    // Resync after (re)connect: re-read what the screen shows. This is the documented set for any client of this tunnel:
+    // chat.history of the open session, sessions.messages.subscribe (events), exec/plugin approval lists.
+    try {
+      const key = model.sessionKey;
+      await g.request("sessions.messages.subscribe", { key }).catch(() => {});
+      const hist = await g.request<{ messages: Array<Record<string, unknown>> }>("chat.history", { sessionKey: key, limit: 60 });
+      if (disposed) return;
+      model.reset(linesFromHistory(hist.messages as never));
+      const [ex, pl] = await Promise.all([g.request<unknown[]>("exec.approval.list").catch(() => []), g.request<unknown[]>("plugin.approval.list").catch(() => [])]);
+      pendingApprovals = (ex?.length ?? 0) + (pl?.length ?? 0);
+      drawMsgs();
+      drawState();
+    } catch {
+      /* the next reconnect resyncs again */
+    }
+  };
+
+  const send = async () => {
+    const text = input.value.trim();
+    const g = app.gateway;
+    if (!text || !g || app.state.gateway !== "ready") return;
+    const idem = crypto.randomUUID();
+    input.value = "";
+    model.addOptimistic(idem, text);
+    drawMsgs();
+    try {
+      await g.request("chat.send", { sessionKey: model.sessionKey, message: text, idempotencyKey: idem });
+    } catch (e) {
+      model.markSendFailed(idem);
+      if (e instanceof GatewayRequestError && e.code === "NOT_CONNECTED") input.value = text;
+      drawMsgs();
+    }
+  };
+  sendBtn.onclick = () => void send();
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void send();
+    }
+  });
+  input.addEventListener("input", () => {
+    input.style.height = "auto";
+    input.style.height = Math.min(140, input.scrollHeight) + "px";
+  });
+  stopBtn.onclick = () => void app.gateway?.request("chat.abort", { sessionKey: model.sessionKey, ...(model.activeRunId ? { runId: model.activeRunId } : {}) }).catch(() => {});
+
+  const offEvent = app.onGatewayEvent((event, payload) => {
+    if (event === "exec.approval.requested" || event === "plugin.approval.requested") {
+      pendingApprovals++;
+      drawState();
+    } else if (event === "exec.approval.resolved" || event === "plugin.approval.resolved") {
+      pendingApprovals = Math.max(0, pendingApprovals - 1);
+      drawState();
+    }
+    if (model.apply(event, payload)) {
+      drawMsgs();
+      drawState();
+    }
+  });
+  const offReady = app.onGatewayReady(() => void resync());
+  const offChange = app.onChange(drawState);
+  replace(msgsEl, spinnerRow(tr("common.loading")));
+  void app.openComputer(computerId).catch((e) => replace(bannerBox, banner("error", e instanceof Error && /NOT_PAIRED/.test(e.message) ? tr("chat.notPaired") : tr("err.generic"))));
+  drawState();
+  return {
+    el: wrap,
+    dispose: () => {
+      disposed = true;
+      offEvent();
+      offReady();
+      offChange();
+    },
+  };
+}

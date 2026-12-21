@@ -1,0 +1,144 @@
+// Pure view-model helpers for the mobile chat and approval screens (gateway v4 payload shapes as the desktop server sends them).
+
+export type ChatLine = { key: string; role: "user" | "assistant"; text: string; state: "done" | "streaming" | "sending" | "error"; runId?: string };
+
+type Part = { type?: string; text?: string };
+type Msg = { role?: string; content?: Part[] | string; __openclaw?: { id?: string; runId?: string; idempotencyKey?: string } };
+
+export function messageText(m: Msg): string {
+  if (typeof m.content === "string") return m.content;
+  if (!Array.isArray(m.content)) return "";
+  return m.content
+    .filter((p) => p && p.type === "text" && typeof p.text === "string")
+    .map((p) => p.text)
+    .join("\n\n");
+}
+
+export function linesFromHistory(messages: Msg[]): ChatLine[] {
+  const out: ChatLine[] = [];
+  for (const m of messages) {
+    if (m.role !== "user" && m.role !== "assistant") continue;
+    const text = messageText(m).trim();
+    if (!text) continue; // tool calls and tool results have no text part we show
+    out.push({ key: m.__openclaw?.id ?? `h${out.length}`, role: m.role, text, state: "done", ...(m.__openclaw?.runId ? { runId: m.__openclaw.runId } : {}) });
+  }
+  return out;
+}
+
+export class ChatModel {
+  lines: ChatLine[] = [];
+  activeRunId: string | null = null;
+  constructor(readonly sessionKey: string) {}
+
+  reset(lines: ChatLine[]): void {
+    this.lines = lines;
+    this.activeRunId = null;
+  }
+
+  addOptimistic(idem: string, text: string): void {
+    this.lines.push({ key: `idem:${idem}`, role: "user", text, state: "sending", runId: idem });
+  }
+
+  markSendFailed(idem: string): void {
+    const l = this.lines.find((x) => x.key === `idem:${idem}`);
+    if (l) l.state = "error";
+  }
+
+  /** returns true when something changed */
+  apply(event: string, payload: unknown): boolean {
+    const p = payload as Record<string, unknown> | null;
+    if (!p || p.sessionKey !== this.sessionKey) return false;
+    if (event === "session.message") {
+      const m = p.message as Msg | undefined;
+      if (!m || m.role !== "user") return false;
+      const id = m.__openclaw?.id;
+      const idem = (m.__openclaw?.idempotencyKey ?? "").replace(/:user$/, "") || (m.__openclaw?.runId ?? "");
+      const text = messageText(m).trim();
+      if (!text) return false;
+      const opt = idem ? this.lines.find((x) => x.key === `idem:${idem}`) : undefined;
+      if (opt) {
+        opt.state = "done";
+        if (id) opt.key = id;
+        return true;
+      }
+      if (id && this.lines.some((x) => x.key === id)) return false;
+      this.lines.push({ key: id ?? `u${this.lines.length}`, role: "user", text, state: "done" });
+      return true;
+    }
+    if (event !== "chat") return false;
+    const runId = String(p.runId ?? "");
+    const state = String(p.state ?? "");
+    const m = p.message as Msg | undefined;
+    const sKey = `run:${runId}`;
+    if (state === "delta") {
+      this.activeRunId = runId;
+      const text = m ? messageText(m) : "";
+      const l = this.lines.find((x) => x.key === sKey);
+      if (l) l.text = text;
+      else this.lines.push({ key: sKey, role: "assistant", text, state: "streaming", runId });
+      return true;
+    }
+    if (state === "final" || state === "aborted" || state === "error") {
+      if (this.activeRunId === runId) this.activeRunId = null;
+      const text = m ? messageText(m).trim() : "";
+      const l = this.lines.find((x) => x.key === sKey);
+      const id = m?.__openclaw?.id;
+      if (l) {
+        if (text) l.text = text;
+        l.state = state === "error" ? "error" : "done";
+        if (id) l.key = id;
+        if (!l.text) this.lines = this.lines.filter((x) => x !== l);
+      } else if (text && !(id && this.lines.some((x) => x.key === id))) {
+        this.lines.push({ key: id ?? sKey, role: "assistant", text, state: state === "error" ? "error" : "done", runId });
+      }
+      return true;
+    }
+    if (state === "status") {
+      this.activeRunId = runId;
+      return false;
+    }
+    return false;
+  }
+}
+
+export type ApprovalView = {
+  id: string;
+  kind: "exec" | "plugin";
+  title: string;
+  detail: string;
+  tool: string;
+  agentId: string;
+  dangerous: boolean;
+  expiresAtMs: number;
+  canDecide: boolean;
+  allowAlways: boolean;
+};
+
+export function parseApproval(kind: "exec" | "plugin", payload: unknown): ApprovalView | null {
+  const p = payload as { id?: string; expiresAtMs?: number; canDecide?: boolean; request?: Record<string, unknown> } | null;
+  if (!p || typeof p.id !== "string" || !p.request) return null;
+  const r = p.request;
+  const str = (v: unknown) => (typeof v === "string" ? v : "");
+  const dangerous = str(r.risk).toLowerCase() === "dangerous" || str(r.severity).toLowerCase() === "critical";
+  return {
+    id: p.id,
+    kind,
+    title: str(r.command) || str(r.title) || str(r.toolName) || p.id,
+    detail: str(r.detail) || str(r.warningText) || str(r.description),
+    tool: str(r.toolName) || str(r.description),
+    agentId: str(r.agentId),
+    dangerous,
+    expiresAtMs: typeof p.expiresAtMs === "number" ? p.expiresAtMs : 0,
+    canDecide: p.canDecide !== false,
+    allowAlways: false,
+  };
+}
+
+/** Scope facts from hello-ok `auth.scopes` (the desktop reports the device scope truthfully). */
+export function capabilities(scopes: string[]) {
+  return {
+    canRead: scopes.includes("operator.read") || scopes.includes("operator.write") || scopes.includes("operator.admin"),
+    canWrite: scopes.includes("operator.write") || scopes.includes("operator.admin"),
+    canApprove: scopes.includes("operator.approvals") || scopes.includes("operator.admin"),
+  };
+}

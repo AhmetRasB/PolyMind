@@ -5,7 +5,9 @@
   "scripts": {
     "build": "node ../scripts/prepare-protocol-validators.mjs && vite build",
     "dev": "node ../scripts/prepare-protocol-validators.mjs && vite",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "build:remote": "vite build --config vite.remote.config.ts",
+    "test:remote": "vitest run --config src/remote/vitest.config.mjs"
   },
   "dependencies": {
     "@1password/save-button": "1.3.0",

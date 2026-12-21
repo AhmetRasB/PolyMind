@@ -1,0 +1,89 @@
+import type { App } from "../../remote/app.ts";
+import { currentLang, tr } from "../../remote/i18n.ts";
+import type { RelayDevice } from "../../remote/relay-client.ts";
+import { h, relTime, replace } from "./dom.ts";
+import { banner, relayErrorText, topBar, type Nav, type Page } from "./common.ts";
+import { installHint } from "./install.ts";
+
+export function renderComputers(app: App, nav: Nav): Page {
+  const list = h("div", { class: "r-list" });
+  const note = h("div");
+  const root = h(
+    "div",
+    { class: "r-main" },
+    installHint(),
+    note,
+    list,
+    h("button", { class: "r-btn primary block", type: "button", "data-testid": "pair-new", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairNew")),
+  );
+  const wrap = h(
+    "div",
+    { style: "display:contents" },
+    topBar(tr("computers.title"), {
+      right: [
+        h("a", { class: "r-btn ghost", href: "#/activity", "aria-label": tr("activity.title") }, "☰"),
+        h("a", { class: "r-btn ghost", href: "#/settings", "aria-label": tr("settings.title") }, "⚙"),
+      ],
+    }),
+    root,
+  );
+  let disposed = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+
+  const card = (d: RelayDevice) => {
+    const pinned = app.state.computers.find((c) => c.id === d.id);
+    return h(
+      "div",
+      { class: "r-card", "data-testid": "computer-card", "data-online": String(d.online) },
+      h("div", { class: "r-row" }, h("span", { class: `r-dot ${d.online ? "on" : ""}`, "aria-hidden": "true" }), h("strong", { class: "grow" }, d.name), h("span", { class: `r-pill ${d.online ? "ok" : ""}` }, d.online ? tr("computers.online") : tr("computers.offline"))),
+      d.online ? null : h("div", { class: "r-muted" }, d.last_seen ? tr("computers.lastSeen", { when: relTime(d.last_seen * 1000, Date.now(), currentLang()) }) : tr("computers.neverSeen")),
+      !d.online ? h("div", { class: "r-muted" }, tr("computers.offlineHint")) : null,
+      pinned
+        ? h(
+            "div",
+            { class: "r-actions" },
+            h("a", { class: "r-btn primary", href: `#/c/${d.id}`, "data-testid": "open-chat" }, tr("computers.chat")),
+            h("a", { class: "r-btn", href: `#/c/${d.id}/approvals`, "data-testid": "open-approvals" }, tr("computers.approvals")),
+          )
+        : h("button", { class: "r-btn block", type: "button", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairThis")),
+      pinned ? h("button", { class: "r-btn ghost", type: "button", onclick: () => void forget(d.id) }, tr("computers.forget")) : null,
+    );
+  };
+
+  const forget = async (id: string) => {
+    if (!confirm(tr("computers.forgetConfirm"))) return;
+    await app.forgetComputer(id);
+    void load();
+  };
+
+  const draw = () => {
+    const computers = app.state.devices.filter((d) => d.kind === "desktop" && !d.revoked_at);
+    if (!computers.length) {
+      replace(list, h("div", { class: "r-card" }, h("h2", null, tr("computers.none")), h("p", { class: "r-muted" }, tr("computers.noneHint"))));
+      return;
+    }
+    const last = (d: RelayDevice) => app.state.computers.find((c) => c.id === d.id)?.lastConnectedAt ?? 0;
+    replace(list, ...[...computers].sort((a, b) => Number(b.online) - Number(a.online) || last(b) - last(a)).map(card));
+  };
+
+  const load = async () => {
+    try {
+      await app.refreshDevices();
+      replace(note);
+    } catch (e) {
+      replace(note, banner("error", relayErrorText(e)));
+    }
+    if (disposed) return;
+    draw();
+    timer = setTimeout(load, 8000);
+  };
+  replace(list, h("div", { class: "r-muted" }, tr("common.loading")));
+  void load();
+  return {
+    el: wrap,
+    dispose: () => {
+      disposed = true;
+      clearTimeout(timer);
+    },
+  };
+}

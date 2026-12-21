@@ -9,6 +9,8 @@ export function h<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs | 
       if (v === undefined || v === null || v === false) continue;
       if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
       else if (k === "class") el.className = String(v);
+      // A style attribute is blocked by the strict CSP (style-src 'self'); the CSSOM route is allowed.
+      else if (k === "style") el.style.cssText = String(v);
       else if (v === true) el.setAttribute(k, "");
       else el.setAttribute(k, String(v));
     }

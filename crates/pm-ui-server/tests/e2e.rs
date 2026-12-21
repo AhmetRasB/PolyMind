@@ -424,6 +424,70 @@ async fn auth_origin_and_host_are_enforced() {
     h.server.stop().await;
 }
 
+/// Section 6 of the review: connection cap, first frame must be `connect`, repeated bad approvals close the socket,
+/// HTTP answers carry no CORS grant and no token.
+#[tokio::test]
+async fn connection_and_approval_limits() {
+    let h = harness().await;
+    let good_origin = format!("http://127.0.0.1:{}", h.port);
+
+    // the first request must be `connect`
+    let ws = Client::connect_raw(&h, Some(&good_origin)).await.unwrap();
+    let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
+    let _ = c.read().await;
+    let r = c.request_raw("health", json!({})).await;
+    assert_eq!(r["ok"], false);
+    assert!(matches!(c.ws.next().await, Some(Ok(WsMsg::Close(_))) | None | Some(Err(_))), "the socket must be closed after a bad handshake");
+
+    // ten failed approval.resolve calls close the connection
+    let (mut c, _) = Client::open(&h).await;
+    let mut closed = false;
+    for i in 0..12 {
+        let id = c.send_req("approval.resolve", json!({ "id": format!("no-such-{i}"), "decision": "bogus" })).await;
+        let _ = id;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), c.ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(t))))
+                    if serde_json::from_str::<Value>(&t).map(|v| v["type"] == "res").unwrap_or(false) => break,
+                Ok(Some(Ok(WsMsg::Text(_) | WsMsg::Ping(_) | WsMsg::Pong(_)))) => continue,
+                _ => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            break;
+        }
+    }
+    assert!(closed, "a connection that keeps sending bad approvals must be closed");
+
+    // at most 16 simultaneous connections
+    let mut open = vec![];
+    let mut refused = false;
+    for _ in 0..20 {
+        let ws = Client::connect_raw(&h, Some(&good_origin)).await.unwrap();
+        let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
+        match tokio::time::timeout(Duration::from_secs(5), c.ws.next()).await {
+            Ok(Some(Ok(WsMsg::Text(_)))) => open.push(c),
+            _ => {
+                refused = true;
+                break;
+            }
+        }
+    }
+    assert!(refused && open.len() <= 16, "the 17th connection must be refused (opened {})", open.len());
+    drop(open);
+
+    // plain HTTP: no CORS grant, hardened headers, no token anywhere
+    let resp = raw_http_get(h.port, "/control-ui-config.json", &format!("127.0.0.1:{}", h.port)).await.to_ascii_lowercase();
+    assert!(!resp.contains("access-control-allow-origin"), "{resp}");
+    assert!(resp.contains("cache-control: no-store") && resp.contains("content-security-policy") && resp.contains("x-content-type-options: nosniff"), "{resp}");
+    assert!(!resp.contains(&h.token));
+
+    h.server.stop().await;
+}
+
 #[tokio::test]
 async fn refuses_non_loopback_bind() {
     let store = SqliteStore::open_in_memory().unwrap();

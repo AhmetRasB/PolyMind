@@ -161,6 +161,8 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, mut socket: WebSocket) {
         return;
     }
     if let Err(e) = check_auth(&ctx, &params) {
+        // Slow down guessing; the token has 256 bits, this only keeps a local process from hammering the socket.
+        tokio::time::sleep(Duration::from_millis(250)).await;
         let _ = send_text(&mut socket, res_err(&id, &e)).await;
         close(&mut socket, 1008, "unauthorized").await;
         return;

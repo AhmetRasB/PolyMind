@@ -203,6 +203,19 @@ mod tests {
         assert_eq!(gate.request(req("b", "r")).await, PermissionDecision::Allow);
     }
 
+    /// A client cannot pre-answer unlimited unknown ids: the memory of early answers is bounded.
+    #[test]
+    fn early_answers_are_bounded() {
+        let gate = UiPermissionGate::new();
+        for i in 0..(EARLY_MAX * 4) {
+            gate.respond_or_remember(&format!("guess-{i}"), PermissionDecision::Allow);
+        }
+        let early = gate.lock().values().filter(|s| matches!(s, Slot::Early(..))).count();
+        assert!(early <= EARLY_MAX, "{early}");
+        // a decision that was never remembered does not authorise a later request with that id
+        assert!(!gate.is_pending("guess-1000"));
+    }
+
     #[tokio::test]
     async fn expires_and_cancels() {
         let gate = Arc::new(UiPermissionGate::with_ttl(Duration::from_millis(30)));

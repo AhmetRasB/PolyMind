@@ -2,6 +2,7 @@ import { councilRouteEnabled } from "../polymind/council/gating.ts"; // POLYMIND
 import { localRouteEnabled } from "../polymind/local/gating.ts"; // POLYMIND: local
 import { skillPacksRouteEnabled } from "../polymind/skills/gating.ts"; // POLYMIND: skills
 import { studioRouteEnabled } from "../polymind/studio/gating.ts"; // POLYMIND: studio
+import { upstreamRouteSupported } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { isSettingsTakeover, pageTitleForRoute, sidebarViewForPage } from "../app-navigation.ts";
 import {
   isSessionRouteId,
@@ -300,7 +301,8 @@ export function readShellView(host: ShellViewHost) {
       .filter((routeId) => councilRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: council
       .filter((routeId) => localRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: local
       .filter((routeId) => skillPacksRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: skills
-      .filter((routeId) => studioRouteEnabled(gatewaySnapshot, routeId)), // POLYMIND: studio
+      .filter((routeId) => studioRouteEnabled(gatewaySnapshot, routeId)) // POLYMIND: studio
+      .filter((routeId) => upstreamRouteSupported(gatewaySnapshot, routeId)), // POLYMIND: shell
     sessionKey: sessionRoute ? (host.routeState.renderedSessionKey ?? "") : host.activeSessionKey,
     connected: gatewayConnected,
     communityInviteAllowed: host.shellNavigation.communityInviteAllowed,

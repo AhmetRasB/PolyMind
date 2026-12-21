@@ -22,6 +22,10 @@ Rule: each milestone ends with the app actually used end-to-end, not just compil
   (OpenClaw UI already has cron/channel screens → mostly adapter work).
 - **M8 — media studio** (image/video/speech/transcription, multi-model).
 - **M9 — workplace extras** (see below): memory, artifacts, library/RAG, company mode, app channel.
+- **M11 — "Zıt düşünme" / debate before done (requested 2026-12-21)**: before an agent declares a task finished,
+  several models (as many free ones as possible) argue opposing positions about the result (critic / defender /
+  judge rounds), and the agent only finishes after the debate converges or the user decides. Builds on the
+  engine's `council` tool and pm-council's review loop. Breadth of free providers in the catalog is a prerequisite.
 - **M10 — ship**: Windows installer, macOS dmg + signing, no telemetry; then phase 2 CLI (Codex CLI Rust TUI
   as base, Apache-2.0).
 

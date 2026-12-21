@@ -56,15 +56,36 @@ export function ConversationFields(props: CronProps & { mode: CronPanelMode }) {
     { loadingValue: null },
   );
   const directory = () => (isPending(directoryRead) ? null : directoryRead());
-  const conversations = createMemo(() =>
-    (directory()?.result?.sessions ?? []).map((row) => ({
-      value: row.key,
-      label: resolveSessionDisplayName(row.key, row),
-    })),
-  );
   const target = createMemo(() => form().sessionTarget);
   const executionKey = createMemo(() => (target().startsWith("session:") ? target().slice(8) : ""));
   const linkedKey = createMemo(() => form().sessionKey);
+  // POLYMIND: automation (a run of an automation is a session titled with the start of its prompt; those are not
+  // chats the user would pick as a target)
+  const automationRunTitles = createMemo(() => {
+    const titles = new Set<string>();
+    for (const job of props.jobs ?? []) {
+      const payload = job.payload as { message?: unknown; text?: unknown } | undefined;
+      const text = typeof payload?.message === "string" ? payload.message : payload?.text;
+      if (typeof text === "string" && text.trim()) {
+        titles.add(text.trim().slice(0, 60));
+      }
+    }
+    return titles;
+  });
+  const conversations = createMemo(() =>
+    (directory()?.result?.sessions ?? [])
+      .map((row) => ({
+        value: row.key,
+        label: resolveSessionDisplayName(row.key, row),
+      }))
+      .filter(
+        (row) =>
+          row.value === executionKey() ||
+          row.value === linkedKey() ||
+          !automationRunTitles().has(row.label.trim()),
+      )
+      .map(({ value, label }) => ({ value, label })),
+  );
   const sessionTargetLabel = createCronSessionTargetLabel();
   const executionName = createMemo(() => {
     const selected = target();
@@ -116,7 +137,7 @@ export function ConversationFields(props: CronProps & { mode: CronPanelMode }) {
     return options.map(({ value, label }) => ({
       value: `session:${value}`,
       label,
-      description: byName.get(label)!.length > 1 ? value : undefined,
+      description: undefined, // POLYMIND: automation (never show raw session keys)
     }));
   };
   const executionOptions = createMemo(() => [

@@ -267,7 +267,9 @@ async fn gateway_base(ctx: &Arc<UiCtx>) -> (Option<String>, bool) {
     match runtime(ctx) {
         Some(gw) => {
             let st = gw.status().await;
-            (st.url.filter(|_| st.running), st.running)
+            // Not running: still offer the address it will have once started (from the saved host and port).
+            let planned = if st.running { st.url } else { let c = gw.config().await; Some(format!("http://{}:{}", c.host, c.port)) };
+            (planned, st.running)
         }
         None => (None, false),
     }
@@ -319,7 +321,8 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
             if t.is_empty() {
                 Ok(None)
             } else if t.len() > 4096 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                Err(RpcError::invalid(format!("{k} is not a valid token")))
+                let what = if k == "app_token" || k == "appToken" { "app token" } else { "token" };
+                Err(RpcError::invalid(format!("That {what} is not valid: it must not contain spaces or line breaks.")))
             } else {
                 Ok(Some(t.to_string()))
             }

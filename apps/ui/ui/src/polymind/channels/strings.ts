@@ -121,7 +121,15 @@ const S = {
   hookUrl: ["Address", "Adres"],
   hookPath: ["Path (the API server address is added when it runs)", "Yol (API sunucusu çalışınca adresi eklenir)"],
   hookHeader: ["Send the secret in the header X-Polymind-Hook-Secret.", "Gizli anahtarı X-Polymind-Hook-Secret başlığında gönderin."],
-  hookApiOff: ["The local API server is off, so nothing can reach this address yet. Start it under Accounts & models.", "Yerel API sunucusu kapalı, bu yüzden bu adrese henüz ulaşılamıyor. Hesaplar ve modeller bölümünden başlatın."],
+  hookApiOff: [
+    "The local API server is off, so nothing can reach this address yet. Turn on \"Local API server\" on the Access page.",
+    "Yerel API sunucusu kapalı, bu yüzden bu adrese henüz ulaşılamıyor. Erişim sayfasında \"Yerel API sunucusu\"nu açın.",
+  ],
+  hookDetached: [
+    "Only the path is known here: the full address is this path after the address of the local API server (turn it on on the Access page; the desktop app shows its address there).",
+    "Burada yalnızca yol biliniyor: tam adres, yerel API sunucusunun adresinin ardına bu yolun eklenmesiyle oluşur (Erişim sayfasından açın; masaüstü uygulaması adresi orada gösterir).",
+  ],
+  removeTitle: ["Delete channel", "Kanalı sil"],
   secretOnceTitle: ["Copy the webhook secret now", "Webhook gizli anahtarını şimdi kopyalayın"],
   secretOnceBody: ["It is shown only this once. Afterwards Polymind keeps only the last four characters on screen.", "Yalnızca bir kez gösterilir. Sonrasında ekranda yalnızca son dört karakter tutulur."],
   copy: ["Copy", "Kopyala"],
@@ -145,6 +153,19 @@ const S = {
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   needName: ["Give the channel a name.", "Kanala bir ad verin."],
 } as const satisfies Record<string, Entry>;
+
+const REASONS_TR: Record<string, string> = {
+  whatsapp: "WhatsApp için bağlı bir telefon oturumu gerekir; Polymind'da WhatsApp bağlayıcısı yok.",
+  signal: "Polymind'da Signal bağlayıcısı yok (signal-cli hizmeti gerekir).",
+  imessage: "Polymind'da iMessage bağlayıcısı yok.",
+  matrix: "Polymind'da Matrix bağlayıcısı henüz yok.",
+  msteams: "Polymind'da Microsoft Teams bağlayıcısı henüz yok.",
+};
+
+/** The reason a connector is unavailable (the server sends English; Turkish is looked up by connector id). */
+export function kindReason(id: string, serverText: string | null): string {
+  return getLocale() === "tr" ? (REASONS_TR[id] ?? serverText ?? "") : (serverText ?? "");
+}
 
 export type ChannelStringKey = keyof typeof S;
 

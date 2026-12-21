@@ -292,7 +292,7 @@ function SavedPrompt(props: CronProps & { job: CronJob }) {
     [
       describeJobSchedule(props.job),
       saved().payloadKind === "agentTurn"
-        ? saved().payloadModel || t("quickSettings.model.default")
+        ? saved().payloadModel || props.models.agent?.model?.primary || t("quickSettings.model.default") // POLYMIND: automation
         : undefined,
       delivery(),
     ].filter(Boolean);

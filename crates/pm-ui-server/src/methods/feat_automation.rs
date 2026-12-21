@@ -406,9 +406,8 @@ fn job_json(a: &Automation, meta: &Meta, st: &RunState, session_target: &str, se
     if !meta.description.is_empty() {
         o.insert("description".into(), json!(meta.description));
     }
-    if let Some(p) = &a.agent_profile_id {
-        o.insert("agentId".into(), json!(p));
-    }
+    // The main agent is stored as "no profile"; the wire job still names it so Edit shows the agent the user picked.
+    o.insert("agentId".into(), json!(a.agent_profile_id.as_deref().unwrap_or("main")));
     if let Some(k) = session_key {
         o.insert("sessionKey".into(), json!(k));
     }

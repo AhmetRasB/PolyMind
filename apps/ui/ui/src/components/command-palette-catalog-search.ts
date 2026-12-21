@@ -23,6 +23,7 @@ import { readCronInventory } from "../lib/cron/inventory.ts";
 import type { PluginListResult } from "../lib/plugins/index.ts";
 import { settingsNavigationLabelForRoute } from "../lib/settings-navigation.ts";
 import { SETTINGS_SEARCH_TARGETS } from "../pages/config/settings-targets.ts";
+import { ta } from "../polymind/automation/strings.ts"; // POLYMIND: automation
 import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import type { IconName } from "./icon-data.ts";
 import { askBrandLabel } from "./theme-brand-label.ts";
@@ -130,6 +131,7 @@ function getCommandPaletteBaseItemsRaw(
       description: t("subtitles.meetings"),
     }),
     navigationItem("cron", t("palette.items.scheduled"), "scrollText"),
+    navigationItem("workboard", ta("boardTitle"), "workboard"), // POLYMIND: automation
     navigationItem("skill-packs", t("palette.items.skills"), "zap"), // POLYMIND: shell (one Skills & plugins page)
     navigationItem("plugins", t("palette.items.plugins"), "plug"),
     navigationItem("apps", t("palette.items.apps"), "layoutGrid"),

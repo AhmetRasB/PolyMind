@@ -228,10 +228,13 @@ export function LogsView(props: LogsProps) {
   );
   const levelsFiltered = () => LOG_LEVELS.some((level) => !props.levelFilters[level]);
   const exportFileLabel = () => (needle() || levelsFiltered() ? "filtered" : "visible");
-  const exportLabel = () =>
-    t("gatewayLogs.exportButton", {
+  const exportLabel = () => {
+    const text = t("gatewayLogs.exportButton", {
       label: t(`gatewayLogs.exportLabels.${exportFileLabel()}`),
     });
+    // POLYMIND: logs (a button label starts with a capital letter in every language)
+    return text.charAt(0).toLocaleUpperCase(getLocale()) + text.slice(1);
+  };
   const exportRows = () => {
     const visible = rows();
     props.onExport(

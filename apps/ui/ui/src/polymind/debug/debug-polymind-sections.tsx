@@ -44,9 +44,9 @@ export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot |
                 <Row
                   info
                   stacked
-                  title={<span class="mono">{error().method}</span>}
-                  description={`${formatTimeMs(error().ts, undefined, "")} · ${error().code}`}
-                  control={<span class="mono debug-error-message">{error().message}</span>}
+                  title={<span class="mono">{error.method}</span>}
+                  description={`${formatTimeMs(error.ts, undefined, "")} · ${error.code}`}
+                  control={<span class="mono debug-error-message">{error.message}</span>}
                 />
               )}
             </For>
@@ -56,9 +56,9 @@ export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot |
                 {(unknown) => (
                   <Row
                     info
-                    title={<span class="mono">{unknown().method}</span>}
-                    description={formatTimeMs(unknown().lastAt, undefined, "")}
-                    control={<Status kind="muted" label={td("unknownCount", { count: unknown().count })} />}
+                    title={<span class="mono">{unknown.method}</span>}
+                    description={formatTimeMs(unknown.lastAt, undefined, "")}
+                    control={<Status kind="muted" label={td("unknownCount", { count: unknown.count })} />}
                   />
                 )}
               </For>

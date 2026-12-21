@@ -102,6 +102,16 @@ export function MemoryImportPage() {
       return;
     }
     const dest = parseScope(destination());
+    const body = text().trim();
+    if (format() === "json" || (format() === "auto" && /^(\{|\[\s*["{[\d])/.test(body))) {
+      try {
+        JSON.parse(body);
+      } catch {
+        setPreview(null);
+        setError(mt("impBadJson"));
+        return;
+      }
+    }
     setBusy("preview");
     try {
       const res = await gw.call<Preview>(M.importPreview, {
@@ -110,11 +120,11 @@ export function MemoryImportPage() {
         scope: dest.scope === "project" ? "project" : "personal",
         ...(dest.projectKey ? { projectKey: dest.projectKey } : {}),
       });
-      setPreview(res);
+      setPreview(res.items.length === 0 ? null : res);
       setItems(res.items);
       setExcluded(new Set<number>());
       setDone(null);
-      setError(res.items.length === 0 ? mt("impNoEntries") : null);
+      setError(res.items.length === 0 ? mt(/^[[{]/.test(body) ? "impBadJson" : "impNoEntries") : null);
     } catch (e) {
       setPreview(null);
       setError(errText(e));

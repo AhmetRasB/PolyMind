@@ -1,3 +1,4 @@
+import { ta } from "../polymind/automation/strings.ts";
 import { createMemo, createSignal, onSettled } from "solid-js";
 import type { CronCompactJob } from "../api/types.ts";
 import { gatewayPresentationScope } from "../app/gateway-presentation-scope.ts";
@@ -122,7 +123,7 @@ export function AutomationRowMenu(props: {
               severity: "success",
               message:
                 "enqueued" in result && result.enqueued
-                  ? t("cron.runQueued", { runId: result.runId })
+                  ? ta("runStarted") /* POLYMIND: automation */
                   : t("chat.sessionAutomation.runStarted", { name: job.displayName ?? job.name }),
             });
           }

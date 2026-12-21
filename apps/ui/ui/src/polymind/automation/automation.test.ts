@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { CronJob } from "../../lib/cron/types.ts";
 import { DEFAULT_CRON_FORM } from "../../lib/cron/editor-state.ts";
 import { jobToForm } from "../../lib/cron/form.ts";
-import { ta } from "./strings.ts";
+import { seededCardText, ta } from "./strings.ts";
 
 function job(extra: Record<string, unknown> = {}): CronJob {
   return {
@@ -45,5 +45,17 @@ describe("automation editor mapping", () => {
 describe("automation strings", () => {
   it("fills parameters", () => {
     expect(ta("everyHours", { n: 6 })).toContain("6");
+  });
+});
+
+describe("seeded card text", () => {
+  const prompt = "Proactive check ({{now}}). Look at the current workspace, open todos and recent activity. If something needs attention, reply.";
+  it("never shows the {{now}} template", () => {
+    expect(seededCardText(prompt, "prompt")).not.toContain("{{now}}");
+    expect(seededCardText("Check {{now}} again", "prompt")).toBe("Check again");
+  });
+  it("leaves other text and titles alone", () => {
+    expect(seededCardText("Morning summary", "title")).toBe("Morning summary");
+    expect(seededCardText("Proactive check", "title")).toBe("Proactive check");
   });
 });

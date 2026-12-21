@@ -24,6 +24,7 @@ import { createSectionItemsSource, sectionLocation } from "../lib/section-naviga
 import { resolveSessionNavigationAgentId } from "../lib/sessions/route-navigation.ts";
 import { normalizeAgentId } from "../lib/sessions/session-key.ts";
 import type { AppSidebarRenderHost } from "./app-sidebar-render.tsx";
+import { ta } from "../polymind/automation/strings.ts"; // POLYMIND: automation
 import { AutomationRowMenu, type AutomationMenuPoint } from "./automation-row-menu.tsx";
 import { SidebarListGroup } from "./sidebar-list-group.tsx";
 import { Icon } from "./solid/icon.tsx";
@@ -386,6 +387,20 @@ export function SidebarAutomations(props: {
           <Icon name="activity" />
         </span>
         <span class="nav-item__text">{t("cron.list.runHistory")}</span>
+      </a>
+      {/* POLYMIND: automation (the Workboard is reachable from the automations list) */}
+      <a
+        class="nav-item"
+        href={pathForRoute("workboard", props.host.basePath)}
+        data-testid="sidebar-workboard"
+        onClick={(event) =>
+          handleNavigationClick(event, () => props.host.onNavigate?.("workboard"))
+        }
+      >
+        <span class="nav-item__icon" aria-hidden="true">
+          <Icon name="workboard" />
+        </span>
+        <span class="nav-item__text">{ta("boardTitle")}</span>
       </a>
       <For each={sidebarGroups}>
         {(group) => {

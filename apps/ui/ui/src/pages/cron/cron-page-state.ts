@@ -576,7 +576,15 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     if (cron.cronEditingJob) {
       cron.cronFormEdited = true;
     }
-    cron.cronFieldErrors = validateCronForm(cron.cronForm, cron.cronEditingJob);
+    const previousErrors = cron.cronFieldErrors;
+    const nextErrors = validateCronForm(cron.cronForm, cron.cronEditingJob);
+    // POLYMIND: automation (an empty prompt is only flagged once the user touched it or tried to save)
+    if (!("payloadText" in patch) && !previousErrors?.payloadText && nextErrors.payloadText) {
+      const { payloadText: _skipped, ...rest } = nextErrors;
+      cron.cronFieldErrors = rest as typeof nextErrors;
+    } else {
+      cron.cronFieldErrors = nextErrors;
+    }
     if (requiresDirectoryReload(current, next)) {
       void deliveryDirectory.load();
     }
@@ -759,6 +767,18 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
         ) {
           cronRoute.closeJobSettings(context(), cronState);
         }
+        return;
+      }
+      // POLYMIND: automation (a new automation opens right after it is created)
+      if (
+        result.jobId &&
+        cronState === cron &&
+        !cronState.cronEditingJob &&
+        !cronState.cronCreateOpen &&
+        connectionScope &&
+        gateway.isCurrent(connectionScope)
+      ) {
+        context().navigate("cron", { search: `?job=${encodeURIComponent(result.jobId)}` });
         return;
       }
       if (

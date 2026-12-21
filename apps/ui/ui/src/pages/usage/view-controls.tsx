@@ -141,7 +141,7 @@ export function createUsageControls(
   );
   const startDateInput = () => (
     <DateInput
-      value={props.filters.startDate}
+      value={props.filters.startDate === "1970-01-01" ? "" : props.filters.startDate}
       label={t("usage.filters.startDate")}
       onChange={(startDate) => props.callbacks.filters.onDatesChange({ startDate })}
     />

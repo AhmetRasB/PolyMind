@@ -204,6 +204,7 @@ const S = {
   impRunning: ["Importing…", "İçe aktarılıyor…"],
   impNothing: ["Nothing selected to import.", "İçe aktarmak için seçili bir şey yok."],
   impNoEntries: ["No entries found in that text.", "Bu metinde kayıt bulunamadı."],
+  impBadJson: ["That text is not valid JSON. Fix it or switch the format to text.", "Bu metin geçerli bir JSON değil. Düzeltin veya biçimi metin olarak değiştirin."],
   impDone: ["Imported {n} memories.", "{n} anı içe aktarıldı."],
   impDoneDup: ["{d} were already saved.", "{d} tanesi zaten kayıtlıydı."],
   impDoneFailed: ["{f} could not be saved.", "{f} tanesi kaydedilemedi."],

@@ -32,7 +32,7 @@ const S = {
   previewPast: ["This time has passed: the run starts as soon as you save.", "Bu zaman geçti: kaydedince hemen çalışır."],
   previewLocalTime: ["Times are in your computer's time zone (UTC{offset}).", "Saatler bilgisayarınızın saat dilimindedir (UTC{offset})."],
   // workboard
-  boardTitle: ["Workboard", "Çalışma panosu"],
+  boardTitle: ["Workboard", "İş Panosu"],
   boardIntro: [
     "Scheduled agent work at a glance. Cards come from your automations and their runs.",
     "Zamanlanmış ajan işleri tek bakışta. Kartlar otomasyonlarınızdan ve çalışmalarından gelir.",
@@ -71,6 +71,7 @@ const S = {
   once: ["Once", "Bir kez"],
   cron: ["Cron", "Cron"],
   total: ["{n} total", "toplam {n}"],
+  runStarted: ["Run started. It shows up in the history.", "Çalıştırma başladı. Geçmişte görünecek."],
 } as const satisfies Record<string, Entry>;
 
 export type AutomationStringKey = keyof typeof S;
@@ -79,4 +80,20 @@ export function ta(key: AutomationStringKey, params?: Record<string, string | nu
   const entry: Entry = S[key];
   const text = getLocale() === "tr" ? entry[1] : entry[0];
   return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}
+
+const HEARTBEAT_EN = /^Proactive check\b[^.]*\.\s*Look at the current workspace/;
+const HEARTBEAT_TR =
+  "Proaktif kontrol. Çalışma alanına, açık yapılacaklara ve son hareketlere bak. Kullanıcının ilgisini gerektiren bir şey varsa (başarısız bir derleme, gecikmiş bir yapılacak, yanıtsız bir soru) kısa ve uygulanabilir bir not yaz. Dikkat gerektiren bir şey yoksa yalnızca NO_REPLY yaz.";
+
+/** Text of the built-in "Proactive check" automation, shown without its `{{now}}` template and in the UI language. */
+export function seededCardText(text: string, field: "title" | "prompt"): string {
+  const tr = getLocale() === "tr";
+  if (field === "title") {
+    return tr && text === "Proactive check" ? "Proaktif kontrol" : text;
+  }
+  if (HEARTBEAT_EN.test(text)) {
+    return tr ? HEARTBEAT_TR : text.replace(/\s*\(\{\{now\}\}\)/, "");
+  }
+  return text.replace(/\s*\(?\{\{now\}\}\)?/g, "");
 }

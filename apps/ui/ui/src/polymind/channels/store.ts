@@ -155,6 +155,10 @@ export async function setChannelEnabled(id: string, enabled: boolean) {
 
 export async function removeChannel(id: string) {
   await call(METHOD.remove, { id });
+  if (secretOnce()?.channelId === id) {
+    setSecretOnce(null);
+  }
+  setNotice((n) => (n?.tone === "success" ? null : n));
   setTests((t) => {
     const { [id]: _gone, ...rest } = t;
     return rest;

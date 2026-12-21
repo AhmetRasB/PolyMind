@@ -2,6 +2,7 @@
 // turn on/off, test, delete, pairing approvals, allowed senders, which agent/model answers. Tokens never come back from
 // the gateway; only "set" and the last four characters.
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { CopyButton } from "../../components/solid/copy-button.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
@@ -51,7 +52,7 @@ import {
   type KindView,
   type PairingView,
 } from "./store.ts";
-import { tc, type ChannelStringKey } from "./strings.ts";
+import { kindReason, tc, type ChannelStringKey } from "./strings.ts";
 import "./channels.css";
 
 type Editor = { mode: "add"; kind: KindView } | { mode: "edit"; id: string };
@@ -147,7 +148,24 @@ export function ChannelsPage() {
 
 // ------------------------------------------------------------------ one-time secret
 
+function WebhookAddress(props: { channel: ChannelRow }) {
+  const address = () => props.channel.webhookUrl ?? props.channel.webhookPath ?? "";
+  return (
+    <>
+      <span class="pm-ch-hint">{tc("hookUrl")}</span>
+      <span class="pm-ch-code">
+        <code data-testid="channel-webhook-address">{address()}</code>
+        <CopyButton text={address()} idleLabel={tc("copy")} />
+      </span>
+      <Show when={!props.channel.webhookUrl || !data()?.apiServerRunning}>
+        <span class="pm-ch-hint">{data()?.runtime === "detached" ? tc("hookDetached") : tc("hookApiOff")}</span>
+      </Show>
+    </>
+  );
+}
+
 function SecretOnce(props: { channelId: string; name: string; secret: string }) {
+  const channel = () => data()?.channels.find((c) => c.id === props.channelId);
   return (
     <InlineAlert tone="warning" title={`${tc("secretOnceTitle")} (${props.name})`} onDismiss={() => setSecretOnce(null)} dismissLabel={tc("close")}>
       <div class="pm-ch-secret-once">
@@ -156,6 +174,7 @@ function SecretOnce(props: { channelId: string; name: string; secret: string }) 
           <code data-testid="channel-secret-once">{props.secret}</code>
           <CopyButton text={props.secret} idleLabel={tc("copy")} />
         </span>
+        <Show when={channel()}>{(c) => <WebhookAddress channel={c()} />}</Show>
       </div>
     </InlineAlert>
   );
@@ -227,7 +246,13 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
     }
   };
   const remove = async () => {
-    if (!window.confirm(tc("removeConfirm", { name: row().name }))) {
+    const confirmed = await showConfirmDialog({
+      title: tc("removeTitle"),
+      message: tc("removeConfirm", { name: row().name }),
+      confirmLabel: tc("remove"),
+      danger: true,
+    });
+    if (!confirmed) {
       return;
     }
     setBusy(true);
@@ -279,6 +304,11 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
           </span>
         }
       />
+      <Show when={row().kind === "webhook"}>
+        <div class="pm-ch-test pm-ch-hook">
+          <WebhookAddress channel={row()} />
+        </div>
+      </Show>
       <Show when={testResult()}>{(r) => <TestLine r={r} />}</Show>
       <Show when={editing()}>
         <ChannelForm channel={row()} kindId={row().kind} onDone={() => props.setEditor(null)} />
@@ -361,6 +391,7 @@ function AddSection(props: { editor: Editor | null; setEditor: (e: Editor | null
     <SettingsSection title={tc("addTitle")} description={tc("addDesc")}>
       <For each={data()?.kinds ?? []} keyed={(k) => k.id}>
         {(k) => (
+          <div class="pm-ch-item">
           <SettingsRow
             title={
               <span class="pm-ch-title">
@@ -370,7 +401,7 @@ function AddSection(props: { editor: Editor | null; setEditor: (e: Editor | null
                 </Show>
               </span>
             }
-            description={<span class="pm-ch-facts">{k().available ? tc(HELP[k().id] ?? "helpWebhook") : (k().reason ?? "")}</span>}
+            description={<span class="pm-ch-facts">{k().available ? tc(HELP[k().id] ?? "helpWebhook") : kindReason(k().id, k().reason ?? null)}</span>}
             control={
               <Show when={k().available}>
                 <button
@@ -384,9 +415,12 @@ function AddSection(props: { editor: Editor | null; setEditor: (e: Editor | null
               </Show>
             }
           />
+          <Show when={adding()?.id === k().id}>
+            <ChannelForm kindId={k().id} kindLabel={k().label} onDone={() => props.setEditor(null)} />
+          </Show>
+          </div>
         )}
       </For>
-      <Show when={adding()}>{(k) => <ChannelForm kindId={k().id} kindLabel={k().label} onDone={() => props.setEditor(null)} />}</Show>
     </SettingsSection>
   );
 }
@@ -471,7 +505,10 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
     }
   };
   return (
-    <form class="pm-ch-panel pm-ch-form" onSubmit={(e) => void submit(e)} autocomplete="off" data-testid="channel-form">
+    <form
+      class="pm-ch-panel pm-ch-form"
+      ref={(el) => queueMicrotask(() => el.scrollIntoView?.({ block: "nearest", behavior: "smooth" }))}
+      onSubmit={(e) => void submit(e)} autocomplete="off" data-testid="channel-form">
       <h3 class="pm-ch-form-title pm-ch-span">{init ? tc("formEditTitle", { name: init.name }) : tc("formAddTitle", { kind: kindLabel() })}</h3>
       <label class="pm-ch-field">
         <span>{tc("fName")}</span>
@@ -514,14 +551,8 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
           <Show when={init}>
             {(c) => (
               <>
+                <WebhookAddress channel={c()} />
                 <span class="pm-ch-hint">{tc("hookHeader")}</span>
-                <span class="pm-ch-code">
-                  <code>{c().webhookUrl ?? c().webhookPath ?? ""}</code>
-                  <CopyButton text={c().webhookUrl ?? c().webhookPath ?? ""} idleLabel={tc("copy")} />
-                </span>
-                <Show when={!c().webhookUrl}>
-                  <span class="pm-ch-hint">{data()?.apiServerRunning ? tc("hookPath") : tc("hookApiOff")}</span>
-                </Show>
               </>
             )}
           </Show>

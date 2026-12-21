@@ -1,3 +1,4 @@
+import { ta } from "../../polymind/automation/strings.ts";
 import {
   ErrorCodes,
   GatewayProtocolRequestError,
@@ -701,7 +702,7 @@ export async function runCronJob(
     }
     await loadCronRuns(state);
     if ("enqueued" in result && result.enqueued) {
-      reportFeedback(t("cron.runQueued", { runId: result.runId }), "cronNotice");
+      reportFeedback(ta("runStarted") /* POLYMIND: automation (no raw run id) */, "cronNotice");
     }
   });
 }

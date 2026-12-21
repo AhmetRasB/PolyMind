@@ -137,3 +137,15 @@
   font-size: var(--control-ui-text-xs, 12px);
   margin: 0;
 }
+
+.workboard__markdown {
+  display: block;
+  max-height: 14em;
+}
+.workboard__markdown :is(p, ul, ol, pre, h1, h2, h3, h4) {
+  margin: 0 0 var(--space-1, 4px);
+}
+.workboard__markdown pre {
+  overflow: auto;
+  max-height: 9em;
+}

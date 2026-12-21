@@ -80,6 +80,11 @@ export function DailyChartCompact(props: {
     return { days, pending };
   });
   const days = () => calendar().days;
+  // POLYMIND: usage ("All" starts at 1970-01-01: show the first day with data instead)
+  const rangeStart = () =>
+    props.range.startDate === "1970-01-01"
+      ? (props.dailyEntries.map((day) => day.date).toSorted()[0] ?? props.range.endDate)
+      : props.range.startDate;
   const dates = createMemo(() => days().map((day) => day.date));
   const dayTotal = (day: CostDailyEntry | undefined) => day?.totalTokens ?? 0;
   const measure = (value: number) => formatUsageTokens(value);
@@ -175,7 +180,7 @@ export function DailyChartCompact(props: {
         <div class="card-title">
           {t("usage.daily.tokensTitle")}
           <div class="card-sub daily-chart-range">
-            {formatFullDate(props.range.startDate)} – {formatFullDate(props.range.endDate)}
+            {formatFullDate(rangeStart())} – {formatFullDate(props.range.endDate)}
           </div>
         </div>
       </div>

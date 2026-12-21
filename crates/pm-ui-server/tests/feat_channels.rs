@@ -149,6 +149,9 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     let slack_no_app = c.request_raw("polymind.channels.save", json!({ "kind": "slack", "name": "S", "enabled": true, "token": "xoxb-1111-2222" })).await;
     assert_eq!(slack_no_app["ok"], false, "Slack needs the app token");
     assert_eq!(c.request_raw("polymind.channels.save", json!({ "kind": "webhook", "name": "H", "settings": { "url": "file:///etc/passwd" } })).await["ok"], false);
+    let spaced = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "token": "bad token" })).await;
+    let text = spaced.to_string();
+    assert!(text.contains("spaces or line breaks") && !text.contains("token is not a valid token"), "{text}");
 
     // create, secret is masked everywhere
     let secret = "123456:ABCDEF-secret-9Z8Y";

@@ -5,13 +5,15 @@ import { i18n } from "../../i18n/index.ts";
 import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { toSanitizedMarkdownHtml } from "../../components/markdown.ts";
+import { SanitizedHtml } from "../../components/solid/sanitized-html.tsx";
 import { SettingsEmpty, SettingsPage } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { formatUiError } from "../../lib/format-error.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { openChatSession } from "../common/open-session.ts";
-import { ta, type AutomationStringKey } from "./strings.ts";
+import { seededCardText, ta, type AutomationStringKey } from "./strings.ts";
 import "./workboard.css";
 
 export type BoardCard = {
@@ -202,7 +204,7 @@ export function WorkboardPage() {
                             <For each={b().columns[col.id]} keyed={(card) => card.id}>
                               {(card) => (
                                 <article class="workboard__card" data-card-kind={card().kind} data-column={col.id}>
-                                  <h3 class="workboard__title">{card().title}</h3>
+                                  <h3 class="workboard__title">{seededCardText(card().title, "title")}</h3>
                                   <CardBody card={card()} column={col.id} />
                                   <div class="workboard__actions">
                                     <Show when={card().kind === "job" && col.id === "scheduled"}>
@@ -256,7 +258,7 @@ function CardBody(props: { card: BoardCard; column: string }) {
           </Show>
         </div>
         <Show when={c().prompt}>
-          <p class="workboard__text">{c().prompt}</p>
+          <p class="workboard__text">{seededCardText(c().prompt ?? "", "prompt")}</p>
         </Show>
         <Show when={props.column === "running"}>
           <div class="workboard__meta">{ta("startedAgo", { when: formatWhen(c().runningAtMs) })}</div>
@@ -289,7 +291,7 @@ function CardBody(props: { card: BoardCard; column: string }) {
           <p class="workboard__text workboard__text--error">{c().error}</p>
         </Show>
         <Show when={!c().error && c().summary}>
-          <p class="workboard__text">{c().summary}</p>
+          <SanitizedHtml class="workboard__text workboard__markdown sidebar-markdown" html={toSanitizedMarkdownHtml(c().summary ?? "", { codeBlockChrome: "none" })} />
         </Show>
       </Show>
     </>

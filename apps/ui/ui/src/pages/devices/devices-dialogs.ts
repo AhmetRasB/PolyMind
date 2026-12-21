@@ -19,6 +19,7 @@ import {
   revokeDeviceToken,
 } from "../../lib/nodes/page-operations.ts";
 import { showToast } from "../../lib/toast.ts";
+import { removeDevicePromptBody } from "../../polymind/devices/strings.ts";
 
 registerDevicesEnglish();
 
@@ -124,7 +125,7 @@ export function createDevicesDialogs(host: DevicesDialogHost) {
           ...(prompt.kind === "entry"
             ? {
                 title: t("devices.inventory.removePromptTitle", { name: prompt.entry.name }),
-                message: t("devices.inventory.removePromptBody"),
+                message: removeDevicePromptBody(), // POLYMIND: devices (the device may be connected)
                 details: t("devices.inventory.deviceId", { id: prompt.entry.id }),
               }
             : {

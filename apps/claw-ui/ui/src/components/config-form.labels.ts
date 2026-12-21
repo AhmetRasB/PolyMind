@@ -74,6 +74,7 @@ const CANONICAL_WORDS = new Map(
     "Ollama",
     "OpenAI",
     "OpenClaw",
+    "Polymind", // POLYMIND
     "OpenRouter",
     "OpenSSH",
     "Postgres",

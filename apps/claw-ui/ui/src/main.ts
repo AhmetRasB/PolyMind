@@ -7,6 +7,10 @@ import { initializeControlUiDocumentHead } from "./app/control-ui-document-head.
 import { startEarlyApplicationGateway } from "./app/early-gateway.ts";
 import { openClawIdDocumentConfig } from "./app/openclaw-id-document.ts";
 import { OPENCLAW_ID_CALLBACK_PATH } from "./lib/openclaw-id/callback-contract.ts";
+// POLYMIND: rewrite upstream OpenClaw docs/community links on anchors
+import { installPolymindLinkRewriter } from "./lib/polymind-brand.ts";
+
+installPolymindLinkRewriter();
 
 const openclawIdDocument = openClawIdDocumentConfig();
 if (

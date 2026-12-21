@@ -1,4 +1,4 @@
-import type { IconData } from "./icon-data-types.ts";
+import type { IconData, IconNode } from "./icon-data-types.ts";
 import { NEUTRAL_MARK as MARK } from "./neutral-mark-geometry.ts";
 
 export const neutralMarkData: IconData = {
@@ -31,5 +31,18 @@ export const neutralMarkData: IconData = {
         "stroke-linejoin": "round",
       },
     ],
+    // POLYMIND: graph nodes (class hook for the subtle pulse in openclaw-mascot.css)
+    ...MARK.nodes.map(
+      ([cx, cy], index): IconNode => [
+        "circle",
+        {
+          cx,
+          cy,
+          r: MARK.nodeRadius,
+          class: `polymind-mark__node polymind-mark__node--${index}`,
+          style: "fill: var(--primary-foreground); stroke: none",
+        },
+      ],
+    ),
   ],
 };

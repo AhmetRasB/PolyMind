@@ -12,5 +12,6 @@
   Copyright headers in source files are kept. Local modifications are marked `POLYMIND:` and listed in
   `apps/claw-ui/POLYMIND_NOTES.md`.
 - Location: `apps/claw-ui/`
+- Polymind branding (mark, favicons, wordmark outlines) is original Polymind artwork; the wordmark letters are outlines of Instrument Sans (SIL OFL, file `apps/claw-ui/ui/public/fonts/instrument-sans-OFL.txt`). The About page keeps the visible upstream attribution ("Interface based on OpenClaw, MIT").
 
 All npm dependencies of `apps/claw-ui` keep their own licenses (see `apps/claw-ui/node_modules/*/package.json`).

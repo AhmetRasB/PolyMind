@@ -360,8 +360,8 @@
 .settings-theme-card--claw,
 .settings-accent-theme--claw {
   --theme-chip-bg: #111318;
-  --theme-chip-accent: #ff5c5c;
-  --theme-chip-accent-2: #14b8a6;
+  --theme-chip-accent: #2dd4bf; /* POLYMIND */
+  --theme-chip-accent-2: #818cf8;
 }
 
 .settings-theme-card--knot,
@@ -438,8 +438,8 @@
   .settings-theme-card--claw,
   .settings-accent-theme--claw {
     --theme-chip-bg: #f4f4f4;
-    --theme-chip-accent: #bd4531;
-    --theme-chip-accent-2: #0d9488;
+    --theme-chip-accent: #0f766e; /* POLYMIND */
+    --theme-chip-accent-2: #4f46e5;
   }
 
   .settings-theme-card--knot,

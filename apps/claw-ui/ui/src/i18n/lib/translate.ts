@@ -8,6 +8,8 @@ import {
 } from "../../../../src/shared/control-ui-locale.ts";
 import { getOrCreatePromise } from "../../../../src/shared/lazy-promise.ts";
 import { getSafeLocalStorage } from "../../local-storage.ts";
+// POLYMIND: central product-name rebrand applied to every translated string (all locales).
+import { rebrandText } from "../../lib/polymind-brand.ts";
 import { en } from "../locales/en.ts";
 import { getLazyLocaleCatalog } from "./locale-catalog.ts";
 import { loadLazyLocaleTranslation } from "./registry.ts";
@@ -117,9 +119,21 @@ class I18nManager {
   }
 
   public getSystemLocale(): Locale {
-    const language =
-      typeof globalThis.navigator?.language === "string" ? globalThis.navigator.language : null;
-    return resolveNavigatorLocale(language ?? "");
+    // POLYMIND: walk navigator.languages in preference order (e.g. ["tr-TR", "en-US"] -> tr) instead of
+    // only navigator.language; the first language that is English or a supported locale wins.
+    const nav = globalThis.navigator;
+    const preferred = Array.isArray(nav?.languages) && nav.languages.length > 0 ? nav.languages : [];
+    const languages = preferred.length > 0 ? preferred : [typeof nav?.language === "string" ? nav.language : ""];
+    for (const language of languages) {
+      if (/^en(?:[-_]|$)/i.test(language)) {
+        return DEFAULT_LOCALE;
+      }
+      const locale = resolveNavigatorLocale(language);
+      if (locale !== DEFAULT_LOCALE) {
+        return locale;
+      }
+    }
+    return DEFAULT_LOCALE;
   }
 
   public setLocale(locale: Locale) {
@@ -237,7 +251,8 @@ class I18nManager {
 
   public translateActive(key: string): string | undefined {
     const value = this.lookupActive(key.split("."));
-    return typeof value === "string" ? value : undefined;
+    // POLYMIND: rebrand
+    return typeof value === "string" ? rebrandText(value) : undefined;
   }
 
   public t(key: string, params?: Record<string, string>): string {
@@ -250,6 +265,9 @@ class I18nManager {
     if (typeof value !== "string") {
       return key;
     }
+
+    // POLYMIND: rebrand (before param substitution so user-supplied params are never rewritten)
+    value = rebrandText(value);
 
     if (params) {
       return value.replace(/\{(\w+)\}/g, (_, k) => params[k] ?? `{${k}}`);

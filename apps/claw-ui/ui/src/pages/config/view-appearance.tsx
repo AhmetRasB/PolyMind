@@ -47,7 +47,7 @@ const ACCENT_PRESETS = [
   },
   {
     id: "claw",
-    hex: "#ff5c5c",
+    hex: "#2dd4bf", // POLYMIND
   },
   {
     id: "coral",

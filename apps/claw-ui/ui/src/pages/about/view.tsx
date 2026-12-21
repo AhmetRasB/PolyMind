@@ -15,7 +15,14 @@ import { SettingsGroup, SettingsPage } from "../../components/solid/settings-ui.
 import { ThemeBrandIcon } from "../../components/theme-brand-icon.tsx";
 import { registerAboutEnglish } from "../../i18n/locales/en-about.ts";
 import { buildExternalLinkRel, EXTERNAL_LINK_TARGET } from "../../lib/external-link.ts";
-import { COMMUNITY_DISCORD_URL, OFFICIAL_SUPPORT_URL } from "../../lib/product-links.ts";
+// POLYMIND: Polymind links + upstream attribution (see lib/polymind-brand.ts)
+import {
+  POLYMIND_DOCS_URL,
+  POLYMIND_ISSUES_URL,
+  POLYMIND_RELEASES_URL,
+  POLYMIND_REPO_URL,
+  UPSTREAM_ATTRIBUTION,
+} from "../../lib/polymind-brand.ts";
 import { formatDateTimeMs } from "../../lib/reactive/format.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { themeBrandingProjection } from "../../lib/reactive/theme-branding.ts";
@@ -44,34 +51,17 @@ type AboutLink = { href: string; labelKey: string } & (
   | { kind: "icon"; name: IconName }
   | { kind: "brand"; name: BrandIconName }
 );
+// POLYMIND: Polymind links instead of the OpenClaw website/Discord/X/community links.
 const ABOUT_LINKS: readonly AboutLink[] = [
+  { href: POLYMIND_ISSUES_URL, kind: "icon", name: "messageSquare", labelKey: "aboutPage.linkSupport" },
+  { href: POLYMIND_DOCS_URL, kind: "icon", name: "book", labelKey: "aboutPage.linkDocs" },
   {
-    href: OFFICIAL_SUPPORT_URL,
-    kind: "icon",
-    name: "messageSquare",
-    labelKey: "aboutPage.linkSupport",
-  },
-  { href: "https://docs.openclaw.ai", kind: "icon", name: "book", labelKey: "aboutPage.linkDocs" },
-  {
-    href: "https://docs.openclaw.ai/releases",
+    href: POLYMIND_RELEASES_URL,
     kind: "icon",
     name: "scrollText",
     labelKey: "aboutPage.linkChangelog",
   },
-  { href: "https://openclaw.ai", kind: "icon", name: "globe", labelKey: "aboutPage.linkWebsite" },
-  {
-    href: "https://github.com/openclaw/openclaw",
-    kind: "brand",
-    name: "github",
-    labelKey: "aboutPage.linkGitHub",
-  },
-  {
-    href: COMMUNITY_DISCORD_URL,
-    kind: "brand",
-    name: "discord",
-    labelKey: "aboutPage.linkDiscord",
-  },
-  { href: "https://x.com/openclaw", kind: "brand", name: "x", labelKey: "aboutPage.linkX" },
+  { href: POLYMIND_REPO_URL, kind: "brand", name: "github", labelKey: "aboutPage.linkGitHub" },
 ];
 
 const BUILT_AT_FORMAT: Intl.DateTimeFormatOptions = {
@@ -245,6 +235,18 @@ export function AboutView(props: AboutProps) {
         </nav>
       </Show>
       <p class="about-footer">{t("aboutPage.license")}</p>
+      {/* POLYMIND: upstream attribution (MIT) */}
+      <p class="about-footer">
+        {t("aboutPage.basedOn")}{" "}
+        <a
+          href={UPSTREAM_ATTRIBUTION.url}
+          target={EXTERNAL_LINK_TARGET}
+          rel={buildExternalLinkRel()}
+        >
+          {UPSTREAM_ATTRIBUTION.name}
+        </a>{" "}
+        ({UPSTREAM_ATTRIBUTION.license})
+      </p>
     </SettingsPage>
   );
 }

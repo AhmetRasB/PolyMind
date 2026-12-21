@@ -10,6 +10,8 @@ import type {
 } from "./app/native-device-settings.ts";
 import type { IconName } from "./components/icon-data.ts";
 import { t } from "./i18n/index.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "./lib/polymind-brand.ts";
 
 export type NavigationRouteId = RouteId;
 export type ShellNavigationIntent = "sidebar-section";
@@ -339,7 +341,7 @@ export function formatDocumentTitle(options: {
   attentionCount?: number;
   brandName?: string;
 }): string {
-  const brandName = options.brandName ?? "OpenClaw";
+  const brandName = options.brandName ?? POLYMIND_BRAND_NAME /* POLYMIND */;
   const base = options.context.endsWith(brandName)
     ? options.context
     : `${options.context} — ${brandName}`;

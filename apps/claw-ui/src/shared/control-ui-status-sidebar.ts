@@ -31,11 +31,11 @@ const rail = [
 ].join("");
 
 export const controlUiStatusSidebarBrand = openClawWordmarkSvg
-  .replace(/^<svg[^>]*>/u, '<symbol id="status-sidebar-brand" viewBox="15 12 757 142">')
+  .replace(/^<svg[^>]*>/u, '<symbol id="status-sidebar-brand" viewBox="15 12 640 142">')
   .replace("</svg>", "</symbol>")
   .replaceAll("openclaw-wordmark-shell", "status-sidebar-brand-gradient");
 
-export const controlUiStatusSidebarContent = `<div class="status-sidebar__rail">${rail}</div><div class="status-sidebar__panel"><svg class="status-sidebar__brand" viewBox="15 12 757 142" focusable="false"><use href="#status-sidebar-brand"/></svg><div class="status-sidebar__rows">${'<span class="status-sidebar__row"><span></span></span>'.repeat(4)}</div></div>`;
+export const controlUiStatusSidebarContent = `<div class="status-sidebar__rail">${rail}</div><div class="status-sidebar__panel"><svg class="status-sidebar__brand" viewBox="15 12 640 142" focusable="false"><use href="#status-sidebar-brand"/></svg><div class="status-sidebar__rows">${'<span class="status-sidebar__row"><span></span></span>'.repeat(4)}</div></div>`;
 
 export const controlUiStatusSidebarStyles = `
 .status-sidebar {

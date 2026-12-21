@@ -4,6 +4,8 @@ import { registerLoginEnglish } from "../i18n/locales/en-login.ts";
 import { listen } from "../lib/reactive/listener.ts";
 import { postNativeExternalLink } from "./native-link-routing.ts";
 import { webKitHostWindow } from "./native-webkit-bridge.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../lib/polymind-brand.ts";
 
 export function showUnsupportedBrowser(): void {
   registerLoginEnglish();
@@ -15,7 +17,7 @@ export function showUnsupportedBrowser(): void {
   panel.className = "unsupported-browser__panel";
   const brand = document.createElement("p");
   brand.className = "unsupported-browser__brand";
-  brand.textContent = "OpenClaw";
+  brand.textContent = POLYMIND_BRAND_NAME; // POLYMIND
   const copyElements = {
     title: document.createElement("h1"),
     description: document.createElement("p"),

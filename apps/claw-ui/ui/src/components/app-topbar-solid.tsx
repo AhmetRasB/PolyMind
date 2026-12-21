@@ -16,6 +16,8 @@ import { Kbd, ShortcutHint, ShortcutText } from "./solid/kbd.tsx";
 import { MobileHeaderNotice } from "./solid/mobile-header-notice.tsx";
 import { MobileNavToggle } from "./solid/mobile-nav-toggle.tsx";
 import "./tooltip.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../lib/polymind-brand.ts";
 
 type Props = {
   navDrawerOpen: boolean;
@@ -113,7 +115,7 @@ defineSolidBridge<Props>(
                   <GatewayStatus {...props.gatewayStatus!} />
                 </div>
               </Show>
-              <div class="topbar-brand" aria-label="OpenClaw">
+              <div class="topbar-brand" aria-label={POLYMIND_BRAND_NAME /* POLYMIND */}>
                 <img
                   class="topbar-brand__logo"
                   src={controlUiPublicAssetPath("apple-touch-icon.png", props.resourceBasePath)}
@@ -121,7 +123,7 @@ defineSolidBridge<Props>(
                   alt=""
                   aria-hidden="true"
                 />
-                <span class="topbar-brand__title">OpenClaw</span>
+                <span class="topbar-brand__title">{POLYMIND_BRAND_NAME /* POLYMIND */}</span>
                 <Show when={props.environment}>
                   {(environment) => (
                     <span class="control-ui-environment-pill">{environment().label}</span>

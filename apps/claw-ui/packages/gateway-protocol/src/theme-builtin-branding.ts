@@ -20,13 +20,15 @@ export function resolveThemeBranding(
       >
     | undefined,
 ): ThemeBranding {
-  const mascot = source?.mascot ?? "claw";
+  // POLYMIND: no-lobster defaults (neutral Polymind mark) when a theme does not specify branding.
+  const mascot = source?.mascot ?? "none";
   return {
     mascot,
-    brandName: source?.brandName ?? "OpenClaw",
+    // POLYMIND: default brand name
+    brandName: source?.brandName ?? "Polymind",
     brandIcon: source?.brandIcon ?? (mascot === "claw" ? "claw" : "mark"),
     workingIndicator: source?.workingIndicator ?? (mascot === "claw" ? "claw" : "dots"),
-    lobsterdex: source?.lobsterdex ?? true,
+    lobsterdex: source?.lobsterdex ?? false,
     communityLinks: source?.communityLinks ?? true,
     workingPhrases: source?.workingPhrases,
     critters: source?.critters ?? DEFAULT_THEME_CRITTERS,
@@ -36,13 +38,13 @@ export function resolveThemeBranding(
 }
 
 export function builtinThemeBrandingOverrides(theme: ThemeId | "custom") {
-  if (theme === "phosphor" || theme === "crt") {
-    return {
-      mascot: "none",
-      brandIcon: "mark",
-      workingIndicator: "dots",
-      lobsterdex: false,
-    } as const;
-  }
-  return undefined;
+  // POLYMIND: every builtin theme uses the neutral Polymind mark (no lobster mascot, working
+  // indicator or Lobsterdex). Upstream only did this for phosphor/crt.
+  void theme;
+  return {
+    mascot: "none",
+    brandIcon: "mark",
+    workingIndicator: "dots",
+    lobsterdex: false,
+  } as const;
 }

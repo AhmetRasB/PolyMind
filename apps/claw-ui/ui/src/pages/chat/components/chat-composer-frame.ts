@@ -56,6 +56,8 @@ import {
 } from "./chat-composer-state.ts";
 import type { ChatComposerProps } from "./chat-composer-types.ts";
 import type { QuestionPanelProps } from "./chat-question-card.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../../../lib/polymind-brand.ts";
 
 registerChatGoalsEnglish();
 
@@ -140,7 +142,7 @@ export function createChatComposerContext(
   if (state.composerTextarea?.isConnected && state.composerTextarea.value !== visibleDraft) {
     scheduleTextareaHeightAdjustment(state.composerTextarea);
   }
-  const assistantName = props.assistantName || "OpenClaw";
+  const assistantName = props.assistantName || POLYMIND_BRAND_NAME /* POLYMIND */;
   const inProgressLabel = props.waitingApproval
     ? t("chat.waitingForApproval")
     : submittedProgress?.sendState === "waiting-model"

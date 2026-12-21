@@ -1,11 +1,9 @@
 import { currentThemeBranding } from "../app/theme-branding.ts";
 import { buildExternalLinkRel, EXTERNAL_LINK_TARGET } from "../lib/external-link.ts";
 import { openExternalUrlSafe } from "../lib/open-external-url.ts";
-import {
-  COMMUNITY_DISCORD_URL,
-  OFFICIAL_SUPPORT_URL,
-  SUGGEST_FEATURE_URL,
-} from "../lib/product-links.ts";
+// POLYMIND: Polymind help links; Discord entry removed.
+import { OFFICIAL_SUPPORT_URL, SUGGEST_FEATURE_URL } from "../lib/product-links.ts";
+import { POLYMIND_DOCS_URL, POLYMIND_RELEASES_URL } from "../lib/polymind-brand.ts";
 import { t } from "../lib/reactive/i18n.ts";
 import { renderSidebarMenuAction } from "./app-sidebar-dropdown.tsx";
 import type { IconName } from "./icon-data.ts";
@@ -16,16 +14,15 @@ const IDENTITY_MENU_LINKS: ReadonlyArray<{
   icon: IconName;
   labelKey: string;
 }> = [
-  { href: "https://docs.openclaw.ai", icon: "book", labelKey: "common.docs" },
+  { href: POLYMIND_DOCS_URL, icon: "book", labelKey: "common.docs" },
   {
     href: OFFICIAL_SUPPORT_URL,
     icon: "messageSquare",
     labelKey: "agentChip.getHelp",
   },
-  { href: COMMUNITY_DISCORD_URL, icon: "users", labelKey: "agentChip.discord" },
   { href: SUGGEST_FEATURE_URL, icon: "messageSquarePlus", labelKey: "common.suggestFeature" },
   {
-    href: "https://docs.openclaw.ai/releases",
+    href: POLYMIND_RELEASES_URL,
     icon: "scrollText",
     labelKey: "agentChip.viewChangelog",
   },

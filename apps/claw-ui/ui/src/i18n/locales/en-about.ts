@@ -5,7 +5,7 @@ const shared = en.aboutPage;
 
 const enAbout = {
   aboutPage: {
-    tagline: "Your personal AI agent, running on your own devices.",
+    tagline: "Your open-source AI workbench, running on your own devices.",
     waveHello: "Wave hello to Clawd",
     linksLabel: "Community and resources",
     linkWebsite: "Website",
@@ -15,7 +15,9 @@ const enAbout = {
     linkDiscord: "Discord",
     linkX: "X (Twitter)",
     linkChangelog: "Changelog",
+    // POLYMIND: license line keeps the upstream copyright; attribution line added.
     license: "© 2026 OpenClaw Foundation — MIT License.",
+    basedOn: "Polymind's interface is based on the open-source Control UI of",
     artifactTitle: "Web app",
     artifactDetails: shared.artifactDetails,
     version: "Version",

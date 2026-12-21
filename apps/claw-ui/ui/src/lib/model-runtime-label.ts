@@ -3,6 +3,8 @@ import type { GatewayCompletionRouteSchema } from "../../../packages/gateway-pro
 import { resolveModelRuntimeRoute } from "../../../src/shared/model-runtime-route.js";
 import { t } from "../i18n/index.ts";
 import { registerModelControlsEnglish } from "../i18n/locales/en-model-controls.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "./polymind-brand.ts";
 
 registerModelControlsEnglish();
 
@@ -13,7 +15,7 @@ const AGENT_RUNTIME_LABELS = new Map([
   ["codex", "Codex"],
   ["codex-cli", "Codex"],
   ["google-gemini-cli", "Gemini CLI"],
-  ["openclaw", "OpenClaw"],
+  ["openclaw", POLYMIND_BRAND_NAME], // POLYMIND
 ]);
 
 function formatAgentRuntimeLabel(id: string): string {

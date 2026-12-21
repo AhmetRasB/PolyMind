@@ -577,7 +577,7 @@ self.addEventListener("push", (event) => {
   try {
     data = event.data.json();
   } catch {
-    data = { title: "OpenClaw", body: event.data.text() };
+    data = { title: "Polymind", body: event.data.text() }; // POLYMIND
   }
 
   const options = {
@@ -598,7 +598,7 @@ self.addEventListener("push", (event) => {
     },
   };
 
-  event.waitUntil(self.registration.showNotification(data.title || "OpenClaw", options));
+  event.waitUntil(self.registration.showNotification(data.title || "Polymind", options /* POLYMIND */));
 });
 
 self.addEventListener("notificationclick", (event) => {

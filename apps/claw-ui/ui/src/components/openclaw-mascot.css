@@ -21,3 +21,36 @@ openclaw-mascot > .openclaw-mascot--neutral svg {
   width: 100%;
   height: 100%;
 }
+
+/* POLYMIND: the mascot slot shows the Polymind mark; its graph nodes pulse very slowly. */
+@keyframes polymind-mark-node {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+openclaw-mascot > .openclaw-mascot--neutral .polymind-mark__node {
+  animation: polymind-mark-node 3.6s ease-in-out infinite;
+}
+
+openclaw-mascot > .openclaw-mascot--neutral .polymind-mark__node--1 {
+  animation-delay: -1.2s;
+}
+
+openclaw-mascot > .openclaw-mascot--neutral .polymind-mark__node--2 {
+  animation-delay: -2.4s;
+}
+
+openclaw-mascot[mood="thinking"] > .openclaw-mascot--neutral .polymind-mark__node {
+  animation-duration: 1.4s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  openclaw-mascot > .openclaw-mascot--neutral .polymind-mark__node {
+    animation: none;
+  }
+}

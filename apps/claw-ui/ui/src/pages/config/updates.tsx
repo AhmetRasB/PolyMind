@@ -61,6 +61,8 @@ import {
   type UpdatesCommandPresentation,
   type UpdatesViewProps,
 } from "./updates-types.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../../lib/polymind-brand.ts";
 
 registerEnglishCatalog(registerUpdateActionsEnglish);
 registerEnglishCatalog(registerSettingsEnglish);
@@ -937,7 +939,7 @@ function GatewayUpdates(props: UpdatesViewProps & { full: boolean; historyHref: 
               title={t("updates.history.facts.running")}
               control={
                 <span class="updates-facts__version">
-                  {props.gatewayVersion ? `OpenClaw ${props.gatewayVersion}` : t("common.na")}
+                  {props.gatewayVersion ? `${POLYMIND_BRAND_NAME /* POLYMIND */} ${props.gatewayVersion}` : t("common.na")}
                   <Show when={props.controlUiCommit}>
                     {(commit) => <code title={commit()}>{commit().slice(0, 7)}</code>}
                   </Show>

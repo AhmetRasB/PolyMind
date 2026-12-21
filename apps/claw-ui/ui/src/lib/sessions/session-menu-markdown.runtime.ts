@@ -6,6 +6,8 @@ import { readSessionMethodAccess } from "../session-method-access.ts";
 import { resolveSessionNavigationAgentId } from "./route-navigation.ts";
 import { parseAgentSessionKey } from "./session-key.ts";
 import type { SessionNavigationTarget } from "./session-menu-navigation.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../polymind-brand.ts";
 
 export async function copySessionMarkdown<TRouteId extends string>(
   params: SessionNavigationTarget<TRouteId>,
@@ -45,7 +47,7 @@ export async function copySessionMarkdown<TRouteId extends string>(
   );
   const assistantName =
     context.agents.state.agentsList?.agents.find((agent) => agent.id === agentId)?.name ??
-    "OpenClaw";
+    POLYMIND_BRAND_NAME; // POLYMIND
   const markdown = buildChatMarkdown(messages, assistantName);
   if (!markdown) {
     throw new Error(t("chat.commandResults.emptyExport"));

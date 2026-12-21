@@ -20,6 +20,8 @@ export function isImmutableControlUiPublicAsset(
 export const CONTROL_UI_ROOT_PUBLIC_ASSETS = [
   "apple-touch-icon.png",
   "favicon-32.png",
+  "icon-192.png", // POLYMIND
+  "icon-512.png", // POLYMIND
   "favicon.ico",
   "favicon-still.svg",
   "favicon.svg",

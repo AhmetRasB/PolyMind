@@ -23,6 +23,8 @@ import { controlUiIconPreviewsProjection } from "../../lib/reactive/control-ui-i
 import { t } from "../../lib/reactive/i18n.ts";
 import { themeBrandingProjection } from "../../lib/reactive/theme-branding.ts";
 import { APPEARANCE_SETTINGS_TARGET_IDS } from "./route-data.ts";
+// POLYMIND: brand constant
+import { POLYMIND_BRAND_NAME } from "../../lib/polymind-brand.ts";
 
 export type TabIconViewProps = {
   tabIcon: TabIconPreference | undefined;
@@ -255,7 +257,7 @@ function IconPreviews() {
                   src={previews().favicon ?? inferControlUiPublicAssetPath("favicon-32.png")}
                   label={t("configView.appearance.tabIcon.faviconPreview")}
                 />
-                <span class="text-ellipsis">OpenClaw</span>
+                <span class="text-ellipsis">{POLYMIND_BRAND_NAME /* POLYMIND */}</span>
                 <IconButton
                   class="settings-tab-icon__browser-close"
                   label={t("configView.appearance.tabIcon.closePreviewTab")}

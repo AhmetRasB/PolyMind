@@ -5,9 +5,10 @@ export const BUILTIN_THEMES: readonly ThemeDescriptor[] = /* @__PURE__ */ (
   [
     {
       id: "claw",
-      name: "Claw",
+      // POLYMIND: default theme renamed (id stays "claw" - it is a stored setting / protocol value)
+      name: "Polymind",
       description:
-        "Signature coral red and teal on charcoal or pale surfaces, with Instrument Sans throughout. A balanced everyday workspace.",
+        "Signature teal and indigo on charcoal or pale surfaces, with Instrument Sans throughout. A balanced everyday workspace.",
     },
     {
       id: "knot",

@@ -7,7 +7,9 @@ import { BrandIcon, Icon } from "../../components/solid/icon.tsx";
 import { registerAppsEnglish } from "../../i18n/locales/en-apps.ts";
 import { buildExternalLinkRel, EXTERNAL_LINK_TARGET } from "../../lib/external-link.ts";
 import "../../styles/apps.css";
-import { COMMUNITY_DISCORD_URL, OFFICIAL_SUPPORT_URL } from "../../lib/product-links.ts";
+// POLYMIND: Discord link removed, docs point to Polymind.
+import { POLYMIND_DOCS_URL } from "../../lib/polymind-brand.ts";
+import { OFFICIAL_SUPPORT_URL } from "../../lib/product-links.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 
 registerEnglishCatalog(registerAppsEnglish);
@@ -213,12 +215,7 @@ const COMMUNITY_LINKS: ReadonlyArray<{ href: string; icon: () => JSX.Element; la
       labelKey: "appsPage.linkSupport",
     },
     {
-      href: COMMUNITY_DISCORD_URL,
-      icon: () => <BrandIcon name="discord" />,
-      labelKey: "appsPage.linkDiscord",
-    },
-    {
-      href: "https://docs.openclaw.ai",
+      href: POLYMIND_DOCS_URL,
       icon: () => <Icon name="book" />,
       labelKey: "appsPage.linkDocs",
     },

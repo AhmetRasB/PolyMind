@@ -1,4 +1,6 @@
 import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+// POLYMIND: map upstream OpenClaw product URLs to Polymind equivalents
+import { rewriteProductUrl } from "./polymind-brand.ts";
 
 const DATA_URL_PREFIX = "data:";
 const ALLOWED_EXTERNAL_PROTOCOLS = new Set(["http:", "https:", "blob:"]);
@@ -46,7 +48,10 @@ export function resolveSafeExternalUrl(
   }
 
   const parsed = URL.parse(candidate, baseHref);
-  return parsed && ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol) ? parsed.toString() : null;
+  // POLYMIND: rewriteProductUrl
+  return parsed && ALLOWED_EXTERNAL_PROTOCOLS.has(parsed.protocol)
+    ? rewriteProductUrl(parsed.toString())
+    : null;
 }
 
 export function reserveExternalWindowForDeferredNavigation(

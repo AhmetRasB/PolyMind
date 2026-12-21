@@ -17,7 +17,8 @@ use tauri_plugin_dialog::DialogExt;
 const PREFERRED_PORT: u16 = 17890;
 
 pub struct Core {
-    pub server: UiServer,
+    pub server: Arc<UiServer>,
+    pub remote: Arc<pm_remote::RemoteLink>,
     pub gateway: Arc<Gateway>,
     pub mcp: Arc<pm_mcp::McpManager>,
     pub gate: Arc<UiPermissionGate>,
@@ -146,7 +147,8 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
     }
     std::fs::create_dir_all(data_dir)?;
 
-    let store: Arc<dyn Store> = pm_store::SqliteStore::open(&data_dir.join("polymind.db"))?;
+    let sqlite = pm_store::SqliteStore::open(&data_dir.join("polymind.db"))?;
+    let store: Arc<dyn Store> = sqlite.clone();
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
     let secrets: Arc<dyn SecretStore> = Arc::new(KeyringSecrets::new());
@@ -210,6 +212,14 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
         server.start().await?;
     }
 
+    let server = Arc::new(server);
+
+    // Remote access: the desktop's outbound link to the relay. Nothing connects until the user signs in and switches it on.
+    let remote = pm_remote::RemoteLink::start(sqlite, secrets.clone()).await;
+    server.attach_remote(remote.clone());
+    remote.attach_server(&server);
+    remote.resume().await;
+
     // Background startup: MCP servers and the local gateway.
     let m = mcp.clone();
     tauri::async_runtime::spawn(async move { m.start_all().await });
@@ -226,11 +236,12 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
         }
     });
 
-    Ok(Core { server, gateway, mcp, gate })
+    Ok(Core { server, remote, gateway, mcp, gate })
 }
 
 impl Core {
     pub async fn shutdown(&self) {
+        self.remote.shutdown().await;
         self.gate.cancel_all();
         self.gateway.shutdown().await;
         self.mcp.shutdown().await;

@@ -4750,6 +4750,28 @@ dependencies = [
 [[package]]
 name = "pm-remote"
 version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "hex",
+ "pm-engine",
+ "pm-mcp",
+ "pm-relay",
+ "pm-remote-proto",
+ "pm-router",
+ "pm-store",
+ "pm-types",
+ "pm-ui-server",
+ "rand 0.9.5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite 0.30.0",
+ "tokio-util",
+ "tracing",
+]
 
 [[package]]
 name = "pm-remote-proto"
@@ -4953,6 +4975,7 @@ dependencies = [
  "pm-mcp",
  "pm-media",
  "pm-providers",
+ "pm-remote",
  "pm-router",
  "pm-store",
  "pm-tools",

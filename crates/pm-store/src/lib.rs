@@ -1,6 +1,9 @@
 //! SQLite implementation of `pm_types::Store`.
 
+mod remote;
 mod seed;
+
+pub use remote::{RemoteAuditRow, RemoteDeviceRow};
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -86,6 +89,35 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE kv (
         key TEXT PRIMARY KEY,
         json TEXT NOT NULL
+    );
+    "#,
+    // v2: remote access (pm-remote). Public keys and settings only; secrets live in the OS keychain.
+    r#"
+    CREATE TABLE remote_devices (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        ed25519_pub TEXT NOT NULL,
+        x25519_pub TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        approve_dangerous INTEGER NOT NULL DEFAULT 0,
+        created_ms INTEGER NOT NULL,
+        last_seen_ms INTEGER,
+        revoked_ms INTEGER
+    );
+    CREATE UNIQUE INDEX idx_remote_devices_x25519 ON remote_devices(x25519_pub);
+    CREATE TABLE remote_audit (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts_ms INTEGER NOT NULL,
+        device_id TEXT,
+        device_name TEXT,
+        event TEXT NOT NULL,
+        method TEXT,
+        approval_id TEXT
+    );
+    CREATE INDEX idx_remote_audit_ts ON remote_audit(ts_ms);
+    CREATE TABLE remote_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
     );
     "#,
 ];

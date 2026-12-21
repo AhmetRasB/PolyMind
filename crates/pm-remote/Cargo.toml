@@ -5,5 +5,28 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
+description = "Polymind remote access, desktop side: account sign-in, device identity, relay link, pairing and phone sessions (see docs/REMOTE_ACCESS.md)"
 
 [dependencies]
+pm-remote-proto = { path = "../pm-remote-proto" }
+pm-ui-server = { path = "../pm-ui-server" }
+pm-store.workspace = true
+pm-types.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+reqwest.workspace = true
+tokio-tungstenite = { workspace = true, features = ["rustls-tls-webpki-roots"] }
+rand = "0.9"
+hex = "0.4"
+
+[dev-dependencies]
+pm-relay = { path = "../pm-relay" }
+pm-engine.workspace = true
+pm-router.workspace = true
+pm-mcp.workspace = true
+tempfile = "3"

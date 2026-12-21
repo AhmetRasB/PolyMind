@@ -265,3 +265,49 @@ async fn find_checkpoint_by_id() {
     assert_eq!(s.find_checkpoint("cx").await.unwrap().unwrap().session_id, "s");
     assert!(s.find_checkpoint("nope").await.unwrap().is_none());
 }
+
+#[tokio::test]
+async fn remote_tables_roundtrip() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    assert!(s.remote_devices_list().await.unwrap().is_empty());
+    let d = RemoteDeviceRow {
+        id: "d1".into(),
+        name: "Phone".into(),
+        ed25519_pub: "e".into(),
+        x25519_pub: "x".into(),
+        scope: "chat".into(),
+        approve_dangerous: false,
+        created_ms: 5,
+        last_seen_ms: None,
+        revoked_ms: None,
+    };
+    s.remote_device_upsert(&d).await.unwrap();
+    let mut d2 = d.clone();
+    d2.scope = "approve".into();
+    d2.revoked_ms = Some(9);
+    s.remote_device_upsert(&d2).await.unwrap();
+    assert_eq!(s.remote_devices_list().await.unwrap(), vec![d2.clone()]);
+    // the same phone key under a new id replaces the old row
+    let mut d3 = d.clone();
+    d3.id = "d2".into();
+    s.remote_device_upsert(&d3).await.unwrap();
+    assert_eq!(s.remote_devices_list().await.unwrap().len(), 1);
+
+    for i in 0..5 {
+        let id = s.remote_audit_insert(&RemoteAuditRow { id: 0, ts_ms: i * 10, device_id: Some("d1".into()), device_name: None, event: "connected".into(), method: None, approval_id: None }).await.unwrap();
+        assert_eq!(id, i + 1);
+    }
+    let l = s.remote_audit_list(2, None).await.unwrap();
+    assert_eq!(l.iter().map(|r| r.id).collect::<Vec<_>>(), vec![5, 4]);
+    assert_eq!(s.remote_audit_list(10, Some(3)).await.unwrap().len(), 2);
+    assert_eq!(s.remote_audit_prune(25).await.unwrap(), 3);
+    assert_eq!(s.remote_audit_list(10, None).await.unwrap().len(), 2);
+
+    assert_eq!(s.remote_setting_get("k").await.unwrap(), None);
+    s.remote_setting_set("k", "v").await.unwrap();
+    s.remote_setting_set("k", "w").await.unwrap();
+    assert_eq!(s.remote_setting_get("k").await.unwrap().as_deref(), Some("w"));
+    assert_eq!(s.remote_settings_all().await.unwrap().len(), 1);
+    s.remote_setting_delete("k").await.unwrap();
+    assert_eq!(s.remote_setting_get("k").await.unwrap(), None);
+}

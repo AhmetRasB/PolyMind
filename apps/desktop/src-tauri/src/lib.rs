@@ -3,6 +3,7 @@
 //! The webview loads the UI from `http://127.0.0.1:<port>/#token=...`; there is no Tauri IPC surface for it
 //! (the native folder dialog is reached through the `polymind.projects.pickFolder` gateway method).
 
+mod power;
 mod runtime;
 
 use std::path::PathBuf;
@@ -13,7 +14,8 @@ use tauri::webview::NewWindowResponse;
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem, Submenu};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::tray::TrayIconBuilder;
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
 /// Pages of the UI itself (our loopback server). Everything else belongs in the system browser.
@@ -89,6 +91,58 @@ pub(crate) fn apply_zoom(app: &tauri::AppHandle, action: &str) {
     }
 }
 
+/// Bring the main window back (tray "Open", dock click).
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Tray icon with Open / Quit. Created once; it is harmless when close-to-tray is off.
+fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let menu = Menu::with_items(
+        app,
+        &[&MenuItem::with_id(app, "tray-open", "Open Polymind", true, None::<&str>)?, &MenuItem::with_id(app, "tray-quit", "Quit Polymind", true, None::<&str>)?],
+    )?;
+    let mut b = TrayIconBuilder::with_id("main").tooltip("Polymind").menu(&menu).show_menu_on_left_click(true).on_menu_event(|app, event| match event.id().as_ref() {
+        "tray-open" => show_main(app),
+        "tray-quit" => app.exit(0),
+        _ => {}
+    });
+    if let Some(icon) = app.default_window_icon() {
+        b = b.icon(icon.clone());
+    }
+    b.build(app)?;
+    Ok(())
+}
+
+/// Keeps the machine awake while "keep awake" and remote access are both on.
+fn spawn_keep_awake(remote: Arc<pm_remote::RemoteLink>) {
+    tauri::async_runtime::spawn(async move {
+        let mut rx = remote.subscribe_settings();
+        let mut guard: Option<power::AwakeGuard> = None;
+        loop {
+            let want = {
+                let s = rx.borrow_and_update();
+                s.keep_awake && s.enabled
+            };
+            if want && guard.is_none() {
+                guard = power::AwakeGuard::acquire();
+                if guard.is_none() {
+                    tracing::warn!("keep-awake is not available on this system");
+                }
+            } else if !want {
+                guard = None;
+            }
+            if rx.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tracing();
@@ -123,6 +177,9 @@ pub fn run() {
             let core = tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle)))
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             let url = core.server.url_with_token();
+            let remote = core.remote.clone();
+            build_tray(&handle)?;
+            spawn_keep_awake(remote.clone());
             tracing::info!("Polymind UI server on {}", core.server.url());
             let nav_handle = handle.clone();
             let window_handle = handle.clone();
@@ -149,6 +206,20 @@ pub fn run() {
                 .inner_size(1360.0, 880.0)
                 .min_inner_size(900.0, 600.0)
                 .build()?;
+            // Closing the window hides it (the link to the phones stays up) when the user chose "close to tray" and
+            // remote access is on; otherwise closing quits as before.
+            if let Some(w) = app.get_webview_window("main") {
+                let hide_handle = w.clone();
+                w.on_window_event(move |event| {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        let s = remote.settings_snapshot();
+                        if s.close_to_tray && s.enabled {
+                            api.prevent_close();
+                            let _ = hide_handle.hide();
+                        }
+                    }
+                });
+            }
             if let Some(w) = app.get_webview_window("main") {
                 let _ = w.set_zoom(*app.state::<Mutex<f64>>().lock().unwrap());
             }
@@ -159,6 +230,11 @@ pub fn run() {
         .expect("error while building Polymind");
 
     app.run(|handle, event| {
+        #[cfg(target_os = "macos")]
+        if let tauri::RunEvent::Reopen { .. } = event {
+            show_main(handle);
+            return;
+        }
         if let tauri::RunEvent::Exit = event {
             if let Some(core) = handle.try_state::<Arc<runtime::Core>>() {
                 let core: Arc<runtime::Core> = core.inner().clone();

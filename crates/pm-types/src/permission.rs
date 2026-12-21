@@ -57,7 +57,7 @@ impl Default for AutoApprove {
             execute_safe: false,
             execute_all: false,
             browser: false,
-            network: true,
+            network: false,
             mcp: false,
             mcp_tool_allowlist: vec![],
             notify: true,

@@ -47,6 +47,18 @@ impl HeadlessRunner for EngineRunner {
     ) -> PmResult<(String, String)> {
         self.engine.run_headless(prompt, target, agent_profile_id, cwd, session_id).await
     }
+
+    async fn run_with_policy(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<(String, String)> {
+        self.engine.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, policy).await
+    }
 }
 
 impl AppState {

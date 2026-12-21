@@ -2,10 +2,13 @@
 
 mod bash;
 mod checkpoint;
+pub mod env;
 mod fs;
 mod misc;
 pub mod risk;
+pub mod scope;
 mod search;
+pub mod ssrf;
 mod util;
 mod web;
 
@@ -25,6 +28,10 @@ pub struct ToolsConfig {
     /// Override shell path.
     pub shell: Option<String>,
     pub bash_timeout_secs: Option<u64>,
+    /// Extra environment variable names forwarded to child processes (the bash tool otherwise gets an
+    /// allow-listed environment only, see `env.rs`).
+    #[serde(default)]
+    pub env_passthrough: Vec<String>,
 }
 
 /// All built-in tools.
@@ -51,5 +58,6 @@ pub fn builtin_tools(cfg: ToolsConfig) -> StaticTools {
 
 /// Tools allowed in Plan (read-only) mode.
 pub fn read_only_tool_names() -> &'static [&'static str] {
-    &["read_file", "list_dir", "glob", "grep", "web_fetch", "web_search", "todo_write", "bash_output", "screenshot"]
+    // `screenshot` is deliberately absent: it captures the whole screen and sends it to the model provider.
+    &["read_file", "list_dir", "glob", "grep", "web_fetch", "web_search", "todo_write", "bash_output"]
 }

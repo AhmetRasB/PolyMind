@@ -11,7 +11,15 @@ use tokio::process::Command;
 
 use crate::util::best_canonical;
 
-const EXCLUDES: &[&str] = &["node_modules/", "target/", "dist/", ".git/", "build/", ".venv/", "__pycache__/", "*.log"];
+const EXCLUDES: &[&str] = &[
+    "node_modules/", "target/", "dist/", ".git/", "build/", ".venv/", "__pycache__/", "*.log",
+    // Secrets must never be copied into the shadow repository (it is a plain, unencrypted git object store that
+    // could be diffed, exported or committed by mistake).
+    ".env", ".env.*", "*.env", ".envrc", ".npmrc", ".pypirc", ".netrc", ".git-credentials", ".htpasswd", "*.pem", "*.key", "*.p12", "*.pfx",
+    "*.jks", "*.keystore", "id_rsa", "id_rsa.*", "id_dsa", "id_ecdsa", "id_ed25519", "*.kdbx", "credentials.json", "service-account*.json",
+    "secrets.json", "secrets.yml", "secrets.yaml", ".aws/", ".ssh/", ".gnupg/", ".docker/config.json", "terraform.tfstate", "terraform.tfstate.*",
+    "*.tfvars", "kubeconfig", ".kube/config",
+];
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_LONG_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_FILE_DIFF: usize = 100_000;
@@ -102,6 +110,10 @@ impl GitCheckpointer {
 
     async fn ensure_repo(&self, shadow: &Path, work: &Path) -> PmResult<()> {
         if shadow.join("HEAD").exists() {
+            // Refresh the exclude list of repositories created by older versions.
+            let info = shadow.join("info");
+            let _ = tokio::fs::create_dir_all(&info).await;
+            let _ = tokio::fs::write(info.join("exclude"), EXCLUDES.join("\n") + "\n").await;
             return Ok(());
         }
         tokio::fs::create_dir_all(shadow).await?;
@@ -262,6 +274,40 @@ impl Checkpointer for GitCheckpointer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Finding 20: secret files are never copied into the shadow repository.
+    #[tokio::test]
+    async fn secrets_are_not_checkpointed() {
+        if !GitCheckpointer::available().await {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let p = proj.path();
+        std::fs::write(p.join("a.txt"), "code\n").unwrap();
+        for f in [".env", ".env.local", ".npmrc", "id_rsa", "server.pem", "prod.env", "credentials.json"] {
+            std::fs::write(p.join(f), "SECRET=hunter2\n").unwrap();
+        }
+        std::fs::create_dir_all(p.join(".ssh")).unwrap();
+        std::fs::write(p.join(".ssh/config"), "x").unwrap();
+        let cp = GitCheckpointer::new(data.path().to_path_buf());
+        let c = cp.snapshot(p, "s", "m", None).await.unwrap().expect("snapshot");
+        assert_eq!(c.files_changed, 1, "only a.txt may be tracked");
+        // the secret bytes are nowhere in the shadow repository
+        let mut hits = 0;
+        let mut stack = vec![data.path().to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let path = e.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if std::fs::read(&path).map(|b| b.windows(7).any(|w| w == b"hunter2")).unwrap_or(false) {
+                    hits += 1;
+                }
+            }
+        }
+        assert_eq!(hits, 0);
+    }
 
     #[tokio::test]
     async fn snapshot_diff_restore() {

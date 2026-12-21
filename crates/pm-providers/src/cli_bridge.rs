@@ -157,9 +157,38 @@ fn resolve(command: &str) -> Result<PathBuf, ProviderError> {
     which::which(command).map_err(|_| ProviderError::Unsupported { message: format!("'{command}' CLI not found in PATH (install it and log in)") })
 }
 
+/// Environment variables forwarded to coding-agent CLIs (everything else is dropped, so a CLI -- or a prompt-injected
+/// tool it runs -- cannot read e.g. `AWS_SECRET_ACCESS_KEY`, `GITHUB_TOKEN`). Besides the OS basics this lists what
+/// the supported CLIs need to find their login / config and reach their API. Documented in docs/reviews.
+pub const CLI_ENV_ALLOWLIST: &[&str] = &[
+    "PATH", "PATHEXT", "SystemRoot", "SystemDrive", "windir", "ComSpec", "OS", "TEMP", "TMP", "TMPDIR", "USERPROFILE", "HOMEDRIVE",
+    "HOMEPATH", "APPDATA", "LOCALAPPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "CommonProgramFiles",
+    "CommonProgramFiles(x86)", "COMPUTERNAME", "USERNAME", "USERDOMAIN", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "HOME",
+    "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "LC_ALL", "TERM", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+    "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE",
+    "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "REQUESTS_CA_BUNDLE",
+    // CLI-specific config / auth (each CLI only needs its own, but they are all provider keys the user already gave that CLI)
+    "CLAUDE_CONFIG_DIR", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX",
+    "CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID", "OPENAI_PROJECT_ID",
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CLOUD_PROJECT", "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_USE_VERTEXAI",
+    "CURSOR_API_KEY", "XAI_API_KEY", "GROK_API_KEY", "QWEN_API_KEY", "DASHSCOPE_API_KEY", "OPENROUTER_API_KEY",
+];
+
+/// Is `name` forwarded to a CLI child (case-insensitive on Windows)?
+pub fn cli_env_allowed(name: &str) -> bool {
+    CLI_ENV_ALLOWLIST.iter().any(|k| if cfg!(windows) { k.eq_ignore_ascii_case(name) } else { *k == name })
+        || name.starts_with("LC_")
+}
+
 fn make_command(program: &Path, args: &[String], cwd: Option<&Path>) -> Command {
     let mut c = Command::new(program);
     c.args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    c.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(cli_env_allowed) {
+            c.env(k, v);
+        }
+    }
     if let Some(d) = cwd {
         c.current_dir(d);
     }
@@ -752,6 +781,16 @@ pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cli_env_is_allowlisted() {
+        for ok in ["PATH", "HOME", "USERPROFILE", "ANTHROPIC_API_KEY", "LC_CTYPE", "SystemRoot"] {
+            assert!(cli_env_allowed(ok), "{ok}");
+        }
+        for bad in ["AWS_SECRET_ACCESS_KEY", "GITHUB_TOKEN", "GH_TOKEN", "NPM_TOKEN", "DATABASE_URL", "SSH_AUTH_SOCK", "AZURE_CLIENT_SECRET"] {
+            assert!(!cli_env_allowed(bad), "{bad}");
+        }
+    }
+
     use super::*;
     use crate::stream::replay;
     use serde_json::json;

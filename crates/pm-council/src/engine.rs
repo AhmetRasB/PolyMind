@@ -17,8 +17,12 @@ use crate::member::{CouncilEnv, Member, Roster};
 use crate::process::{run_process, ProcError, ProcOutput};
 use crate::roles::{role_info, RoleConfig};
 
-/// Asks the user (UI) before a shell command runs. `action` is `"run_tests"`, `"ui_build"` or `"deploy"`;
-/// `detail` is the command line (and working directory).
+/// Asks the user (UI) before a shell command runs or an agent gets write access. `action` is `"run_tests"`,
+/// `"ui_build"`, `"deploy"` or `"agent_write"` (an agent is about to be started with permission checks relaxed so
+/// it can edit files / run commands in a project folder; `detail` names the agent, the folder and the flag set);
+/// `detail` is the command line (and working directory) otherwise.
+///
+/// NOTE: this is a convenience prompt, not a sandbox. CLI agents run with their own permission model.
 #[async_trait]
 pub trait ExecutionGate: Send + Sync {
     async fn confirm(&self, action: &str, detail: &str) -> bool;
@@ -100,19 +104,26 @@ impl CoderPool {
     }
 }
 
+/// git arguments with repo-config program hooks disabled (a council-edited repo may carry a malicious `.git/config`).
+fn git_args(rest: &[&str]) -> Vec<String> {
+    let mut v: Vec<String> = ["-c", "core.fsmonitor=false", "-c", "core.pager=cat", "-c", "core.hooksPath=", "-c", "diff.external="].iter().map(|s| s.to_string()).collect();
+    v.extend(rest.iter().map(|s| s.to_string()));
+    v
+}
+
 /// `get_git_diff_summary`: `(git status --short, git diff HEAD | git diff)`.
 pub async fn get_git_diff_summary(project_path: &Path, lang: Lang) -> (String, String) {
     let cancel = CancellationToken::new();
     let git = Path::new("git");
-    let status = match run_process(git, &["status".into(), "--short".into()], project_path, Duration::from_secs(10), &cancel).await {
+    let status = match run_process(git, &git_args(&["status", "--short"]), project_path, Duration::from_secs(10), &cancel).await {
         Ok(o) => o.stdout.trim().to_string(),
         Err(_) => t(lang, "Could not read git status.", "Git status alınamadı."),
     };
     let diff = async {
-        let o = run_process(git, &["diff".into(), "HEAD".into()], project_path, Duration::from_secs(15), &cancel).await.ok()?;
+        let o = run_process(git, &git_args(&["diff", "--no-ext-diff", "--no-textconv", "HEAD"]), project_path, Duration::from_secs(15), &cancel).await.ok()?;
         let mut d = o.stdout.trim().to_string();
         if d.is_empty() {
-            let o2 = run_process(git, &["diff".into()], project_path, Duration::from_secs(15), &cancel).await.ok()?;
+            let o2 = run_process(git, &git_args(&["diff", "--no-ext-diff", "--no-textconv"]), project_path, Duration::from_secs(15), &cancel).await.ok()?;
             d = o2.stdout.trim().to_string();
         }
         Some(d)
@@ -212,6 +223,8 @@ pub struct PlanExecutor {
     pub gate: Arc<dyn ExecutionGate>,
     pub role_config: RoleConfig,
     pub coder_pool: CoderPool,
+    /// `agent id|folder` pairs the user already confirmed for write access (asked once per agent and folder).
+    write_grants: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 fn combined(o: &ProcOutput) -> String {
@@ -229,7 +242,7 @@ impl PlanExecutor {
     pub fn new(env: Arc<CouncilEnv>, gate: Arc<dyn ExecutionGate>, role_config: RoleConfig) -> Self {
         let roster = Roster::new(env.clone());
         let coder_pool = CoderPool::new(&role_config.coder, &roster);
-        Self { env, roster, gate, role_config, coder_pool }
+        Self { env, roster, gate, role_config, coder_pool, write_grants: Default::default() }
     }
 
     /// Select an independent reviewer distinct from the active coder.
@@ -261,7 +274,45 @@ impl PlanExecutor {
 
     #[allow(clippy::too_many_arguments)]
     async fn exec(&self, m: &Member, prompt: &str, project_path: &Path, write_mode: bool, role: &str, lang: Lang, cancel: &CancellationToken) -> AgentResponse {
+        if write_mode && !self.confirm_agent_write(m, project_path).await {
+            return AgentResponse {
+                agent_id: m.id(),
+                name: m.name(),
+                role: role_info(role, lang).title.to_string(),
+                success: false,
+                content: String::new(),
+                execution_time_secs: 0.0,
+                error: Some(t(
+                    lang,
+                    format!("Write access for {} in {} was not confirmed; the agent was not started.", m.name(), project_path.display()),
+                    format!("{} icin {} klasorunde yazma izni onaylanmadi; ajan baslatilmadi.", m.name(), project_path.display()),
+                )),
+                is_limited: false,
+            };
+        }
         m.execute(&self.env, prompt, project_path, write_mode, lang, &role_info(role, lang).title, cancel).await
+    }
+
+    /// Ask the gate (once per agent and folder) before an agent is started in write mode: which agent gets write
+    /// access to which folder, and with which flags.
+    async fn confirm_agent_write(&self, m: &Member, project_path: &Path) -> bool {
+        let key = format!("{}|{}", m.id(), project_path.display());
+        if self.write_grants.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
+            return true;
+        }
+        let how = match m {
+            Member::Cli(a) => {
+                let cmd = a.build_command("<prompt>", true);
+                format!("flags: {}", cmd[1..].join(" "))
+            }
+            Member::Model(_) => "Polymind model with edit/command tools".to_string(),
+        };
+        let detail = format!("{} ({}) will get WRITE access to folder {}; it can edit files and run commands there ({how})", m.name(), m.id(), project_path.display());
+        if !self.gate.confirm("agent_write", &detail).await {
+            return false;
+        }
+        self.write_grants.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
+        true
     }
 
     fn finish(&self, events: &CouncilEvents, mut o: ExecutionOutcome, msg: String) -> ExecutionOutcome {
@@ -967,5 +1018,61 @@ mod tests {
         assert_eq!(head("héllo", 2), "hé");
         assert_eq!(tail("héllo", 2), "lo");
         assert_eq!(tail("ab", 5), "ab");
+    }
+}
+
+#[cfg(test)]
+mod write_gate_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Rec {
+        actions: std::sync::Mutex<Vec<(String, String)>>,
+        allow: bool,
+        asked: AtomicUsize,
+    }
+    #[async_trait]
+    impl ExecutionGate for Rec {
+        async fn confirm(&self, action: &str, detail: &str) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            self.actions.lock().unwrap().push((action.into(), detail.into()));
+            self.allow
+        }
+    }
+
+    /// Finding 7: starting an agent in write mode asks the gate first ("agent_write", naming agent + folder),
+    /// once per agent and folder; a denial means the agent is never started.
+    #[tokio::test]
+    async fn write_mode_requires_agent_write_confirmation() {
+        let env = Arc::new(CouncilEnv::default());
+        let gate = Arc::new(Rec { actions: Default::default(), allow: true, asked: AtomicUsize::new(0) });
+        let ex = PlanExecutor::new(env.clone(), gate.clone(), RoleConfig::default());
+        let m = Roster::new(env.clone()).resolve("claude").unwrap();
+        let dir = std::path::Path::new("proj-folder");
+        assert!(ex.confirm_agent_write(&m, dir).await);
+        assert!(ex.confirm_agent_write(&m, dir).await); // cached
+        assert_eq!(gate.asked.load(Ordering::SeqCst), 1);
+        let (action, detail) = gate.actions.lock().unwrap()[0].clone();
+        assert_eq!(action, "agent_write");
+        assert!(detail.contains("proj-folder") && detail.to_lowercase().contains("claude") && detail.contains("--dangerously-skip-permissions"), "{detail}");
+
+        let deny = Arc::new(Rec { actions: Default::default(), allow: false, asked: AtomicUsize::new(0) });
+        let ex = PlanExecutor::new(env.clone(), deny.clone(), RoleConfig::default());
+        let r = ex.exec(&m, "do it", dir, true, "coder", Lang::En, &CancellationToken::new()).await;
+        assert!(!r.success && r.error.unwrap().contains("not confirmed"));
+        assert_eq!(deny.asked.load(Ordering::SeqCst), 1);
+        // read mode never asks
+        let _ = ex.exec(&m, "review", dir, false, "reviewer", Lang::En, &CancellationToken::new()).await;
+        assert_eq!(deny.asked.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[cfg(test)]
+mod git_args_tests {
+    #[test]
+    fn git_args_disable_repo_programs() {
+        let a = super::git_args(&["diff", "--no-ext-diff"]);
+        assert!(a.windows(2).any(|w| w == ["-c", "core.fsmonitor=false"]));
+        assert_eq!(&a[a.len() - 2..], ["diff", "--no-ext-diff"]);
     }
 }

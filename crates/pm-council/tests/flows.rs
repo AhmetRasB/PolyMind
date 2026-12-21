@@ -54,11 +54,22 @@ struct RecordingGate {
     log: Mutex<Vec<(String, String)>>,
 }
 
+impl RecordingGate {
+    /// Logged confirmations of shell commands (tests / ui build / deploy), i.e. without "agent_write".
+    fn commands(&self) -> Vec<(String, String)> {
+        self.log.lock().unwrap().iter().filter(|(a, _)| a != "agent_write").cloned().collect()
+    }
+    fn agent_writes(&self) -> Vec<(String, String)> {
+        self.log.lock().unwrap().iter().filter(|(a, _)| a == "agent_write").cloned().collect()
+    }
+}
+
 #[async_trait]
 impl ExecutionGate for RecordingGate {
     async fn confirm(&self, action: &str, detail: &str) -> bool {
         self.log.lock().unwrap().push((action.to_string(), detail.to_string()));
-        self.allow
+        // Write access for agents is granted in these flows; `allow` governs the shell commands under test.
+        action == "agent_write" || self.allow
     }
 }
 
@@ -239,9 +250,12 @@ async fn execute_plan_happy_path_runs_tests_through_gate() {
     assert_eq!(calls.len(), 3);
     // only tests ran, behind the gate
     assert_eq!(*shell.calls.lock().unwrap(), vec!["cargo test".to_string()]);
-    let g = gate.log.lock().unwrap().clone();
+    let g = gate.commands();
     assert_eq!(g.len(), 1);
     assert_eq!(g[0].0, "run_tests");
+    // Finding 7: the coder and the tester (write mode) were confirmed as "agent_write", naming agent and folder
+    let w = gate.agent_writes();
+    assert!(!w.is_empty() && w.iter().all(|(_, d)| d.contains("WRITE access to folder")), "{w:?}");
     let k = kinds(&got);
     for want in ["started", "phaseStarted", "agentOutput", "reviewResult", "testResult", "finished"] {
         assert!(k.contains(&want.to_string()), "missing {want}: {k:?}");
@@ -266,7 +280,7 @@ async fn execute_plan_review_rejection_swaps_coder_three_times_then_fails() {
     let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
     assert!(!out.success && !out.code_approved);
     assert!(shell.calls.lock().unwrap().is_empty(), "nothing runs when review never approves");
-    assert!(gate.log.lock().unwrap().is_empty());
+    assert!(gate.commands().is_empty());
     let swaps: Vec<_> = got.lock().unwrap().iter().filter(|v| v["kind"] == "coderSwapped").cloned().collect();
     assert_eq!(swaps.len(), 3);
     assert_eq!(swaps[0]["from"], "fake/coder");
@@ -316,7 +330,7 @@ async fn execute_plan_deploy_requires_confirmation() {
         let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
         let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::Tr, &CouncilEvents::noop(), &CancellationToken::new()).await;
         assert!(out.success);
-        let g = gate.log.lock().unwrap().clone();
+        let g = gate.commands();
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].0, "deploy");
         assert!(g[0].1.starts_with("./deploy.sh prod"));

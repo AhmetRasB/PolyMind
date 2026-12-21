@@ -38,6 +38,22 @@ pub trait HeadlessRunner: Send + Sync {
         cwd: Option<PathBuf>,
         session_id: Option<String>,
     ) -> PmResult<(String, String)>;
+
+    /// Like [`HeadlessRunner::run`] with the automation's permission profile (`Automation::permissions`).
+    /// `None` = the restricted headless default (read inside the project only, no network). The default
+    /// implementation ignores the profile and uses `run` (which must itself apply the restricted default).
+    async fn run_with_policy(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<(String, String)> {
+        let _ = policy;
+        self.run(prompt, target, agent_profile_id, cwd, session_id).await
+    }
 }
 
 struct ServerHandle {

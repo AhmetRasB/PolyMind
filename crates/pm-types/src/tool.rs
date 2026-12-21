@@ -57,6 +57,13 @@ pub struct ToolContext {
 #[async_trait::async_trait]
 pub trait Tool: Send + Sync {
     fn spec(&self) -> ToolSpec;
+    /// Scope of an "allow always" grant. A remembered approval is keyed on (tool, risk, scope) so that it is
+    /// never broader than what the user saw: bash = normalised command prefix, file tools = path, web = host.
+    /// Default: empty (tool + risk level only).
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &std::path::Path) -> String {
+        let _ = (input, cwd);
+        String::new()
+    }
     /// Risk of this particular invocation (e.g. `bash ls` vs `bash rm -rf`).
     /// `cwd` is the session working directory (paths are judged against it).
     fn risk(&self, input: &serde_json::Value, cwd: &std::path::Path) -> RiskLevel;

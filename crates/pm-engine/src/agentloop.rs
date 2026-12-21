@@ -360,13 +360,12 @@ impl Engine {
                 allow = Some(p.tools.clone());
             }
         }
+        // An explicit (even empty) sub-agent allow-list is a restriction: `[]` means "no tools", not "all tools".
         if let Some(a) = &rp.tool_allow {
-            if !a.is_empty() {
-                allow = Some(match allow {
-                    Some(prev) => a.iter().filter(|x| prev.contains(x)).cloned().collect(),
-                    None => a.clone(),
-                });
-            }
+            allow = Some(match allow {
+                Some(prev) => a.iter().filter(|x| prev.contains(x)).cloned().collect(),
+                None => a.clone(),
+            });
         }
         let permitted = |n: &str| allow.as_ref().map(|a| a.iter().any(|x| x == n)).unwrap_or(true);
         let mut out: Vec<Arc<dyn Tool>> = Vec::new();
@@ -596,14 +595,25 @@ impl Engine {
         cwd: &std::path::Path,
     ) -> Result<(), String> {
         let cfg = self.config();
-        let aa = session.auto_approve.clone().unwrap_or(cfg.auto_approve.clone());
+        // Headless runs (channels, webhooks, automations) never inherit the interactive auto-approve
+        // settings or YOLO: they use their own restricted policy (read project only unless the automation opted in).
+        let (aa, extra_mcp): (AutoApprove, &[String]) = if rp.headless {
+            let mut p = lock(&self.headless_policy).get(&rp.run_id).cloned().unwrap_or_else(crate::headless_default_policy);
+            p.yolo = false;
+            (p, &[])
+        } else {
+            (session.auto_approve.clone().unwrap_or(cfg.auto_approve.clone()), cfg.extra_auto_approved.as_slice())
+        };
+        // "Allow always" is scoped to (tool, risk level, tool-specific scope such as the command prefix or the path).
+        let grant_key = format!("{name}|{risk:?}|{}", tool.grant_scope(input, cwd));
         let remembered = risk != RiskLevel::Dangerous
-            && lock(&self.session_allow).get(&session.id).map(|s| s.contains(name)).unwrap_or(false);
-        let auto = if rp.headless && risk == RiskLevel::Dangerous {
+            && !rp.headless
+            && lock(&self.session_allow).get(&session.id).map(|s| s.contains(&grant_key)).unwrap_or(false);
+        let auto = if risk == RiskLevel::Dangerous && (rp.headless || !aa.yolo) {
             false
         } else {
             aa.allows(risk)
-                || (name.starts_with("mcp__") && (aa.mcp_tool_allowlist.iter().any(|t| t == name) || cfg.extra_auto_approved.iter().any(|t| t == name)))
+                || (name.starts_with("mcp__") && (aa.mcp_tool_allowlist.iter().any(|t| t == name) || extra_mcp.iter().any(|t| t == name)))
                 || remembered
         };
         if auto {
@@ -637,7 +647,9 @@ impl Engine {
         match decision {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::AllowSession => {
-                lock(&self.session_allow).entry(session.id.clone()).or_default().insert(name.to_string());
+                if risk != RiskLevel::Dangerous {
+                    lock(&self.session_allow).entry(session.id.clone()).or_default().insert(grant_key);
+                }
                 Ok(())
             }
             PermissionDecision::Deny { reason } => Err(format!(
@@ -664,7 +676,15 @@ impl Engine {
                     .collect()
             }
         };
-        let cwd: PathBuf = session.cwd.clone().unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        // Headless runs without a project folder work in a scratch directory, never in the process cwd
+        // (the app's install/working directory must not count as "the project").
+        let cwd: PathBuf = session.cwd.clone().unwrap_or_else(|| {
+            if rp.headless {
+                crate::headless_scratch_dir()
+            } else {
+                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+            }
+        });
         let plan = session.mode == AgentMode::Plan;
 
         // phase 1: lookup + policy + approval (sequential, prompts in order)

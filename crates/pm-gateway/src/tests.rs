@@ -149,13 +149,28 @@ async fn auth_and_origin_rules() {
     assert_eq!(c.get(&url).send().await.unwrap().status(), 200);
     assert_eq!(c.get(&url).header("origin", "https://evil.example").send().await.unwrap().status(), 403);
     assert_eq!(c.get(&url).header("origin", "http://localhost:5173").send().await.unwrap().status(), 200);
-    gw.shutdown().await;
+
+    // Finding 6/17: DNS rebinding (foreign Host) and reverse-proxy headers are refused in no-key mode
+    assert_eq!(c.get(&url).header("host", "attacker.example").send().await.unwrap().status(), 403);
+    assert_eq!(c.get(&url).header("host", "localhost.attacker.example").send().await.unwrap().status(), 403);
+    assert_eq!(c.get(&url).header("x-forwarded-for", "203.0.113.9").send().await.unwrap().status(), 403);
+    assert_eq!(c.get(&url).header("forwarded", "for=203.0.113.9").send().await.unwrap().status(), 403);
+    assert_eq!(c.get(&url).header("cf-connecting-ip", "203.0.113.9").send().await.unwrap().status(), 403);
+    assert_eq!(c.get(&url).header("host", "localhost:4141").send().await.unwrap().status(), 200);
+    assert_eq!(c.get(&url).header("host", "[::1]:4141").send().await.unwrap().status(), 200);
+
+    // with a key the same headers are fine (the key is the authentication)
+    let base = serve(&gw, vec!["sk-test".into()]).await;
+    let url = format!("{base}/v1/models");
+    assert_eq!(c.get(&url).bearer_auth("sk-test").header("x-forwarded-for", "203.0.113.9").send().await.unwrap().status(), 200);
+    assert_eq!(c.get(&url).bearer_auth("sk-tes").send().await.unwrap().status(), 401);
+    assert_eq!(c.get(&url).bearer_auth("sk-test-longer").send().await.unwrap().status(), 401);    gw.shutdown().await;
 }
 
 #[tokio::test]
 async fn webhook_channel_and_automation_hook() {
     let (gw, _, _, runner) = mk(script());
-    gw.save_channel(
+    let ch = gw.save_channel(
         ChannelConfig {
             id: "wh".into(),
             kind: ChannelKind::Webhook,
@@ -171,6 +186,8 @@ async fn webhook_channel_and_automation_hook() {
     )
     .await
     .unwrap();
+    let ch_secret = ch.config.settings.get("generated_secret").cloned().expect("webhook channel secret is generated and shown once");
+    assert!(!gw.list_channels().await[0].config.settings.contains_key("generated_secret"), "secret must not be listed again");
     let a = gw
         .save_automation(Automation {
             id: "a1".into(),
@@ -187,19 +204,35 @@ async fn webhook_channel_and_automation_hook() {
             last_run_at: None,
             next_run_at: None,
             last_result: None,
+            permissions: None,
+            webhook_secret: None,
         })
         .await
         .unwrap();
     assert_eq!(a.next_run_at, None);
+    let hook_secret = a.webhook_secret.clone().expect("webhook automation gets a random secret, shown once");
+    assert!(hook_secret.len() >= 32);
+    assert!(gw.list_automations().await[0].webhook_secret.is_none(), "secret must not be listed");
     let base = serve(&gw, vec![]).await;
     let c = reqwest::Client::new();
-    let v: Value = c.post(format!("{base}/channels/webhook/wh")).json(&json!({"text":"ping"})).send().await.unwrap().json().await.unwrap();
+
+    // Finding 6: webhooks reject callers without (or with a wrong) per-hook secret.
+    assert_eq!(c.post(format!("{base}/channels/webhook/wh")).json(&json!({"text":"ping"})).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(format!("{base}/channels/webhook/wh")).header("x-polymind-hook-secret", "nope").json(&json!({"text":"ping"})).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(format!("{base}/hooks/a1?wait=1")).json(&json!({"x":1})).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(format!("{base}/hooks/a1?wait=1")).header("x-polymind-hook-secret", &ch_secret).json(&json!({"x":1})).send().await.unwrap().status(), 401);
+    assert_eq!(c.post(format!("{base}/hooks/nope")).send().await.unwrap().status(), 401);
+    assert!(runner.calls.lock().unwrap().is_empty(), "unauthenticated webhooks must not run the agent");
+
+    let v: Value = c.post(format!("{base}/channels/webhook/wh")).header("x-polymind-hook-secret", &ch_secret).json(&json!({"text":"ping"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["reply"], "echo: ping");
-    let v: Value = c.post(format!("{base}/hooks/a1?wait=1")).json(&json!({"x":1})).send().await.unwrap().json().await.unwrap();
+    let v: Value = c.post(format!("{base}/hooks/a1?wait=1")).header("x-polymind-hook-secret", &hook_secret).json(&json!({"x":1})).send().await.unwrap().json().await.unwrap();
     assert_eq!(v["ok"], true);
+    // query-parameter form for senders that cannot set headers
+    let st = c.post(format!("{base}/hooks/a1?wait=1&secret={hook_secret}")).json(&json!({"x":2})).send().await.unwrap().status();
+    assert_eq!(st, 200);
     let calls = runner.calls.lock().unwrap().clone();
-    assert!(calls.last().unwrap().0.contains("\"x\": 1"));
-    assert_eq!(c.post(format!("{base}/hooks/nope")).send().await.unwrap().status(), 404);
+    assert!(calls.iter().any(|c| c.0.contains("\"x\": 1") && c.0.contains("<webhook_payload>")));
     // session id persisted into the delivery
     let a = gw.list_automations().await.into_iter().find(|a| a.id == "a1").unwrap();
     assert!(matches!(a.delivery, Delivery::Session { session_id: Some(_) }));
@@ -304,6 +337,8 @@ async fn automations_run_now_silent_and_one_shot() {
             last_run_at: None,
             next_run_at: None,
             last_result: None,
+            permissions: None,
+            webhook_secret: None,
         })
         .await
         .unwrap();
@@ -346,6 +381,8 @@ async fn scheduler_fires_due_automation() {
             last_run_at: None,
             next_run_at: None,
             last_result: None,
+            permissions: None,
+            webhook_secret: None,
         })
         .await
         .unwrap();
@@ -357,5 +394,95 @@ async fn scheduler_fires_due_automation() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    gw.shutdown().await;
+}
+
+fn tg_cfg() -> ChannelConfig {
+    ChannelConfig {
+        id: "tg2".into(),
+        kind: ChannelKind::Telegram,
+        name: "tg2".into(),
+        enabled: false,
+        agent_profile_id: None,
+        target: None,
+        allow_from: vec![],
+        require_mention: true,
+        settings: Default::default(),
+    }
+}
+
+/// Finding 18: pairing codes expire after 10 minutes and cannot be approved afterwards.
+#[tokio::test]
+async fn pairing_codes_expire() {
+    let (gw, _, _, _) = mk(vec![]);
+    gw.save_channel(tg_cfg(), Some("1:a".into())).await.unwrap();
+    let ctx = gw.channels.lock().unwrap().get("tg2").cloned().unwrap();
+    let t0 = std::time::Instant::now();
+    let code = ctx.pairing_for_at("7", t0).expect("code");
+    // still valid just before the TTL
+    assert_eq!(ctx.pairing_for_at("7", t0 + std::time::Duration::from_secs(599)).as_deref(), Some(code.as_str()));
+    // expired after it: a fresh request gets a new request (old one dropped)
+    ctx.prune_pending_at(t0 + std::time::Duration::from_secs(601));
+    assert!(ctx.pending_len() == 0);
+    assert!(gw.approve_pairing("tg2", &code).await.is_err());
+    gw.shutdown().await;
+}
+
+/// Finding 18: a flood of new senders never evicts pending (possibly legitimate) requests, and bursts are rate limited.
+#[tokio::test]
+async fn pairing_flood_does_not_evict_pending_requests() {
+    let (gw, _, _, _) = mk(vec![]);
+    gw.save_channel(tg_cfg(), Some("1:a".into())).await.unwrap();
+    let ctx = gw.channels.lock().unwrap().get("tg2").cloned().unwrap();
+    let t0 = std::time::Instant::now();
+    let legit = ctx.pairing_for_at("legit", t0).expect("code");
+    // burst: more than 5 new senders within one minute are refused
+    let mut accepted = 1;
+    for i in 0..20 {
+        if ctx.pairing_for_at(&format!("spam{i}"), t0).is_some() {
+            accepted += 1;
+        }
+    }
+    assert_eq!(accepted, 5, "at most 5 new pairing requests per minute");
+    // slow flood: one new sender every 13 s until the cap is hit; the first request must survive
+    for i in 0..40 {
+        let _ = ctx.pairing_for_at(&format!("slow{i}"), t0 + std::time::Duration::from_secs(13 * (i + 1)));
+    }
+    assert!(ctx.pending_len() <= 20, "pending requests are capped");
+    assert_eq!(ctx.code_of("legit").as_deref(), Some(legit.as_str()), "pending legit request was evicted");
+    assert!(ctx.pairing_for_at("one-too-many", t0 + std::time::Duration::from_secs(13 * 50)).is_none() || ctx.pending_len() <= 20);
+    gw.shutdown().await;
+}
+
+/// Finding 11: an automation's permission profile reaches the runner; none given = restricted default (None).
+#[tokio::test]
+async fn automation_permissions_are_forwarded_to_runner() {
+    let (gw, _, _, runner) = mk(vec![]);
+    let mk_auto = |id: &str, perms: Option<AutoApprove>| Automation {
+        id: id.into(),
+        name: id.into(),
+        enabled: true,
+        schedule: Schedule::At { at_ms: now_ms() + 3_600_000 },
+        prompt: "go".into(),
+        agent_profile_id: None,
+        target: None,
+        cwd: None,
+        delivery: Delivery::Notification,
+        active_hours: None,
+        allow_silent: true,
+        last_run_at: None,
+        next_run_at: None,
+        last_result: None,
+        permissions: perms,
+        webhook_secret: None,
+    };
+    gw.save_automation(mk_auto("p0", None)).await.unwrap();
+    let opted = AutoApprove { network: true, yolo: true, ..AutoApprove::default() };
+    gw.save_automation(mk_auto("p1", Some(opted.clone()))).await.unwrap();
+    gw.run_automation_now("p0").await.unwrap();
+    gw.run_automation_now("p1").await.unwrap();
+    let pol = runner.policies.lock().unwrap().clone();
+    assert_eq!(pol[0], None);
+    assert_eq!(pol[1], Some(opted));
     gw.shutdown().await;
 }

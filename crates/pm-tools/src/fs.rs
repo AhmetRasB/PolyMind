@@ -59,6 +59,9 @@ impl Tool for ReadFile {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), false)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("read_file", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Read {}", str_field(input, "path").unwrap_or("?"))
     }
@@ -70,6 +73,9 @@ impl Tool for ReadFile {
             Ok(i) => i,
             Err(e) => return e,
         };
+        if let Some(e) = unc_refusal(&inp.path) {
+            return e;
+        }
         let path = resolve(&ctx.cwd, &inp.path);
         let meta = match tokio::fs::metadata(&path).await {
             Ok(m) => m,
@@ -216,11 +222,17 @@ impl Tool for WriteFile {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), true)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("write_file", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Write {}", str_field(input, "path").unwrap_or("?"))
     }
     async fn preview(&self, input: &serde_json::Value, cwd: &Path) -> Option<String> {
         let inp: WriteInput = serde_json::from_value(input.clone()).ok()?;
+        if is_unc(&inp.path) {
+            return None;
+        }
         let path = resolve(cwd, &inp.path);
         let old = read_text_if_exists(&path).await.unwrap_or_default();
         Some(unified_diff(&inp.path, &old, &inp.content).0)
@@ -233,6 +245,9 @@ impl Tool for WriteFile {
             Ok(i) => i,
             Err(e) => return e,
         };
+        if let Some(e) = unc_refusal(&inp.path) {
+            return e;
+        }
         let path = resolve(&ctx.cwd, &inp.path);
         if path.is_dir() {
             return ToolOutput::err(format!("{} is a directory.", path.display()));
@@ -366,12 +381,18 @@ impl Tool for EditFile {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), true)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("edit_file", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Edit {}", str_field(input, "path").unwrap_or("?"))
     }
     async fn preview(&self, input: &serde_json::Value, cwd: &Path) -> Option<String> {
         let inp: EditInput = serde_json::from_value(input.clone()).ok()?;
         let ops = collect_ops(&inp).ok()?;
+        if is_unc(&inp.path) {
+            return None;
+        }
         let path = resolve(cwd, &inp.path);
         let old = read_text_if_exists(&path).await?;
         let new = apply_edits(&old, &ops).ok()?;
@@ -389,6 +410,9 @@ impl Tool for EditFile {
             Ok(o) => o,
             Err(e) => return ToolOutput::err(e),
         };
+        if let Some(e) = unc_refusal(&inp.path) {
+            return e;
+        }
         let path = resolve(&ctx.cwd, &inp.path);
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,

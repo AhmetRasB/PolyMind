@@ -12,6 +12,7 @@ use crate::ToolsConfig;
 const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 const UA: &str = "Polymind";
 
+/// Client for `web_search` (may talk to a user-configured local SearXNG, so no SSRF filter).
 fn client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
@@ -19,6 +20,48 @@ fn client() -> Result<reqwest::Client, String> {
         .redirect(reqwest::redirect::Policy::limited(8))
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// Client for `web_fetch`: public addresses only (see `ssrf.rs`); redirects are followed manually so
+/// every hop is re-validated.
+fn fetch_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(UA)
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::ssrf::PublicOnlyResolver)
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+const MAX_REDIRECTS: usize = 8;
+
+/// GET `start`, validating the URL (and every redirect target) against the SSRF rules.
+/// `first_hop_exempt` exists for tests only (a local test server as the first hop).
+async fn fetch_following(c: &reqwest::Client, start: reqwest::Url, first_hop_exempt: bool) -> Result<reqwest::Response, String> {
+    let mut cur = start;
+    for hop in 0..=MAX_REDIRECTS {
+        if !(hop == 0 && first_hop_exempt) {
+            crate::ssrf::check_url_resolved(&cur).await?;
+        }
+        let resp = c
+            .get(cur.clone())
+            .header("Accept", "text/html,application/json,text/plain,*/*;q=0.8")
+            .send()
+            .await
+            .map_err(|e| format!("Request failed: {e}"))?;
+        if resp.status().is_redirection() {
+            if let Some(loc) = resp.headers().get(reqwest::header::LOCATION).and_then(|v| v.to_str().ok()) {
+                if hop == MAX_REDIRECTS {
+                    return Err("Too many redirects.".into());
+                }
+                cur = cur.join(loc).map_err(|e| format!("Invalid redirect target: {e}"))?;
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err("Too many redirects.".into())
 }
 
 // ---------------------------------------------------------------- web_fetch
@@ -57,6 +100,10 @@ impl Tool for WebFetch {
     fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
         RiskLevel::Network
     }
+    /// Scope of an "allow always" grant (see the Tool trait).
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &std::path::Path) -> String {
+        crate::scope::grant_scope("web_fetch", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Fetch {}", str_field(input, "url").unwrap_or("?"))
     }
@@ -69,22 +116,19 @@ impl Tool for WebFetch {
             Err(e) => return e,
         };
         let url = match reqwest::Url::parse(inp.url.trim()) {
-            Ok(u) if matches!(u.scheme(), "http" | "https") => u,
-            Ok(_) => return ToolOutput::err("Only http and https URLs are supported."),
+            Ok(u) => u,
             Err(e) => return ToolOutput::err(format!("Invalid URL: {e}")),
         };
+        if let Err(e) = crate::ssrf::check_url_literal(&url) {
+            return ToolOutput::err(e);
+        }
         let max = inp.max_chars.unwrap_or(20_000).clamp(500, 100_000);
-        let c = match client() {
+        let c = match fetch_client() {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(e),
         };
         let work = async {
-            let mut resp = c
-                .get(url.clone())
-                .header("Accept", "text/html,application/json,text/plain,*/*;q=0.8")
-                .send()
-                .await
-                .map_err(|e| format!("Request failed: {e}"))?;
+            let mut resp = fetch_following(&c, url.clone(), false).await?;
             let status = resp.status();
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
             let mut body: Vec<u8> = Vec::new();
@@ -435,6 +479,73 @@ mod tests {
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].url, "https://example.com/a?x=1");
         assert_eq!(h[0].snippet, "Some snippet text");
+    }
+
+    fn test_ctx() -> ToolContext {
+        use pm_types::{AllowAll, EventSink};
+        ToolContext {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            call_id: "c".into(),
+            cwd: std::env::temp_dir(),
+            cancel: tokio_util::sync::CancellationToken::new(),
+            events: EventSink::noop(),
+            permission: std::sync::Arc::new(AllowAll),
+            read_only: false,
+        }
+    }
+
+    /// A TCP listener that counts accepted connections and answers with `reply`.
+    async fn counting_server(reply: String) -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let h2 = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = l.accept().await else { break };
+                h2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let reply = reply.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (port, hits)
+    }
+
+    /// Finding 4: the gateway (127.0.0.1:4141) and any local service must be unreachable via web_fetch.
+    #[tokio::test]
+    async fn web_fetch_refuses_loopback_without_connecting() {
+        let (port, hits) = counting_server("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: text/plain\r\n\r\nhi".into()).await;
+        for u in [format!("http://127.0.0.1:{port}/v1/models"), format!("http://localhost:{port}/"), format!("http://[::ffff:127.0.0.1]:{port}/"), format!("http://2130706433:{port}/")] {
+            let r = WebFetch.call(json!({"url": u}), &test_ctx()).await;
+            assert!(r.is_error && r.content.contains("Blocked"), "{u}: {}", r.content);
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "a connection reached the local server");
+    }
+
+    /// Finding 4: a redirect to a private/metadata address is re-validated and refused.
+    #[tokio::test]
+    async fn redirect_to_private_address_is_blocked() {
+        let (target_port, target_hits) = counting_server("HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret".into()).await;
+        for loc in [format!("http://127.0.0.1:{target_port}/secret"), "http://169.254.169.254/latest/meta-data/".to_string(), "http://[fd00:ec2::254]/".to_string(), "//2130706433/".to_string()] {
+            let (first, _) = counting_server(format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\n\r\n")).await;
+            let c = fetch_client().unwrap();
+            let start = reqwest::Url::parse(&format!("http://127.0.0.1:{first}/start")).unwrap();
+            // first hop exempt only so a local server can issue the redirect; the redirect target must be refused
+            let r = fetch_following(&c, start, true).await;
+            match r {
+                Err(e) => assert!(e.contains("Blocked"), "{loc}: {e}"),
+                Ok(resp) => panic!("redirect to {loc} was followed: {}", resp.status()),
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[test]

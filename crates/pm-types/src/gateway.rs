@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::permission::AutoApprove;
 use crate::router::RouteTarget;
 
 // ---------------------------------------------------------------- MCP ----
@@ -237,4 +238,15 @@ pub struct Automation {
     pub next_run_at: Option<i64>,
     #[serde(default)]
     pub last_result: Option<String>,
+    /// Permission profile of this automation's headless runs. `None` = restricted default (read inside the
+    /// project only: no network, no edits, no commands, no MCP). The automation opts in to more by setting it;
+    /// `yolo` is always ignored for headless runs and `Dangerous` is always refused.
+    #[serde(default)]
+    pub permissions: Option<AutoApprove>,
+    /// Webhook automations: the per-hook secret. Only ever present in the value returned by `save_automation`
+    /// when a secret was just generated (shown once, never persisted in the automation record; the gateway keeps
+    /// it in the secret store). Send `"rotate"` to issue a new one. Callers present it as the
+    /// `X-Polymind-Hook-Secret` header (or `?secret=`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
 }

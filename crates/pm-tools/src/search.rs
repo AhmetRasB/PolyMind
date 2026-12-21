@@ -53,6 +53,9 @@ impl Tool for ListDir {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), false)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("list_dir", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("List {}", str_field(input, "path").unwrap_or("."))
     }
@@ -64,6 +67,9 @@ impl Tool for ListDir {
             Ok(i) => i,
             Err(e) => return e,
         };
+        if let Some(e) = unc_refusal(inp.path.as_deref().unwrap_or("")) {
+            return e;
+        }
         let root = resolve(&ctx.cwd, inp.path.as_deref().unwrap_or("."));
         if !root.is_dir() {
             return ToolOutput::err(format!("{} is not a directory.", root.display()));
@@ -168,6 +174,9 @@ impl Tool for Glob {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), false)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("glob", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Glob {}", str_field(input, "pattern").unwrap_or("?"))
     }
@@ -179,6 +188,9 @@ impl Tool for Glob {
             Ok(i) => i,
             Err(e) => return e,
         };
+        if let Some(e) = unc_refusal(inp.path.as_deref().unwrap_or("")) {
+            return e;
+        }
         let root = resolve(&ctx.cwd, inp.path.as_deref().unwrap_or("."));
         if !root.is_dir() {
             return ToolOutput::err(format!("{} is not a directory.", root.display()));
@@ -304,6 +316,9 @@ impl Tool for Grep {
     fn risk(&self, input: &serde_json::Value, cwd: &Path) -> RiskLevel {
         input_path_risk(cwd, str_field(input, "path"), false)
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("grep", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         format!("Grep `{}`", str_field(input, "pattern").unwrap_or("?"))
     }
@@ -319,6 +334,9 @@ impl Tool for Grep {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(format!("Invalid regex: {e}")),
         };
+        if let Some(e) = unc_refusal(inp.path.as_deref().unwrap_or("")) {
+            return e;
+        }
         let root = resolve(&ctx.cwd, inp.path.as_deref().unwrap_or("."));
         if !root.exists() {
             return ToolOutput::err(format!("{} does not exist.", root.display()));

@@ -92,6 +92,11 @@ impl Engine {
         rp.extra_system = spec.extra_system.clone();
         rp.agent_label = Some(spec.label.clone());
         self.register_run(&child_run, &child, rp.depth, &ccancel, headless);
+        if headless {
+            // sub-agents of a headless run keep the parent's restricted policy
+            let p = lock(&self.headless_policy).get(parent_run_id).cloned().unwrap_or_else(crate::headless_default_policy);
+            lock(&self.headless_policy).insert(child_run.clone(), p);
+        }
         self.emit(AgentEvent::SubAgentSpawned {
             parent_run_id: parent_run_id.to_string(),
             parent_session_id: parent.id.clone(),
@@ -104,7 +109,9 @@ impl Engine {
             },
             task: clip(&spec.task, 500),
         });
+        let child_run_key = rp.run_id.clone();
         let out = self.run_agent(rp).await;
+        lock(&self.headless_policy).remove(&child_run_key);
         Ok((child.id, out))
     }
 
@@ -541,10 +548,19 @@ impl Tool for AskModel {
             },"required":["model","prompt"]}),
         }
     }
-    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
-        RiskLevel::ReadOnly
+    fn risk(&self, i: &Value, _: &std::path::Path) -> RiskLevel {
+        // Forwarding conversation context to another provider is data leaving the session: treat it like
+        // a network call (prompt unless the user approved Network). Auto-approved only without context.
+        if i.get("include_context").and_then(|b| b.as_bool()).unwrap_or(false) {
+            RiskLevel::Network
+        } else {
+            RiskLevel::ReadOnly
+        }
     }
     fn summarize(&self, i: &Value) -> String {
+        if i.get("include_context").and_then(|b| b.as_bool()).unwrap_or(false) {
+            return format!("Ask {} (sends a digest of this conversation to that provider)", str_arg(i, "model").unwrap_or("model"));
+        }
         format!("Ask {}", str_arg(i, "model").unwrap_or("model"))
     }
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
@@ -678,7 +694,8 @@ impl Tool for CouncilTool {
         }
     }
     fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
-        RiskLevel::ReadOnly
+        // fans the question out to several providers
+        RiskLevel::Network
     }
     fn summarize(&self, i: &Value) -> String {
         format!("Council: {}", clip(str_arg(i, "question").unwrap_or(""), 80))

@@ -22,6 +22,33 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_AGENT_DEPTH: u32 = 3;
 
+/// Default permission profile of headless runs (channels, webhooks, automations, gateway): read inside the
+/// project only. No network, no edits, no commands, no MCP, never YOLO. An automation may opt in to more
+/// (`Automation::permissions`); `yolo` is always ignored for headless runs.
+pub fn headless_default_policy() -> AutoApprove {
+    AutoApprove {
+        read_project: true,
+        read_all: false,
+        edit_project: false,
+        edit_all: false,
+        execute_safe: false,
+        execute_all: false,
+        browser: false,
+        network: false,
+        mcp: false,
+        mcp_tool_allowlist: vec![],
+        notify: false,
+        yolo: false,
+    }
+}
+
+/// Scratch working directory for headless runs that were not given a project folder (never the process cwd).
+pub fn headless_scratch_dir() -> PathBuf {
+    let d = std::env::temp_dir().join("polymind-headless");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -176,7 +203,11 @@ pub struct Engine {
     pub(crate) deps: EngineDeps,
     cfg: RwLock<EngineConfig>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
+    /// Remembered "allow always" grants per session, keyed `tool|risk|scope` (see `Tool::grant_scope`).
     pub(crate) session_allow: Mutex<HashMap<String, HashSet<String>>>,
+    /// Permission policy of live headless runs (by run id). Headless runs never use the interactive
+    /// auto-approve settings or YOLO.
+    pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
     pub(crate) me: Weak<Engine>,
     home: Mutex<Option<PathBuf>>,
 }
@@ -188,6 +219,7 @@ impl Engine {
             cfg: RwLock::new(cfg),
             runs: Mutex::new(HashMap::new()),
             session_allow: Mutex::new(HashMap::new()),
+            headless_policy: Mutex::new(HashMap::new()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
         })
@@ -638,8 +670,8 @@ impl Engine {
         tokio::task::spawn_blocking(move || context::discover_skills(c.as_deref(), h.as_deref())).await.unwrap_or_default()
     }
 
-    /// Run a prompt without a UI (automations, channels, gateway). Permissions: only what the
-    /// configured auto-approve allows; `Dangerous` is always refused.
+    /// Run a prompt without a UI (automations, channels, gateway) with the restricted
+    /// [`headless_default_policy`] (read project only, no network).
     pub async fn run_headless(
         self: &Arc<Self>,
         prompt: &str,
@@ -648,6 +680,24 @@ impl Engine {
         cwd: Option<PathBuf>,
         session_id: Option<String>,
     ) -> PmResult<(String, String)> {
+        self.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, None).await
+    }
+
+    /// Like [`Engine::run_headless`] with an explicit permission policy (an automation that opted in to
+    /// more). `None` = [`headless_default_policy`]. `yolo` is ignored, `Dangerous` is always refused, and
+    /// without a `cwd` the run works in a scratch directory, never in the process working directory.
+    pub async fn run_headless_with(
+        self: &Arc<Self>,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<(String, String)> {
+        let mut policy = policy.unwrap_or_else(headless_default_policy);
+        policy.yolo = false;
+        let cwd = cwd.filter(|p| !p.as_os_str().is_empty());
         let profile = match agent_profile_id {
             Some(k) => self.find_profile(k).await,
             None => None,
@@ -675,7 +725,9 @@ impl Engine {
         rp.profile = profile;
         rp.headless = true;
         self.register_run(&run_id, &session, 0, &cancel, true);
+        lock(&self.headless_policy).insert(run_id.clone(), policy);
         let out = self.run_agent(rp).await;
+        lock(&self.headless_policy).remove(&run_id);
         match out.error {
             Some(e) if out.text.is_empty() => Err(PmError::Other(e)),
             _ => Ok((session.id, out.text)),

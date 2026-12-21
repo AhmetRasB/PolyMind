@@ -47,7 +47,47 @@ fn is_local_origin(origin: &str) -> bool {
     let host = rest.split('/').next().unwrap_or("");
     let host = host.rsplit_once(':').map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host }).unwrap_or(host);
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "tauri.localhost") || o.starts_with("tauri://") || host.ends_with(".localhost")
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "tauri.localhost") || o.starts_with("tauri://localhost")
+}
+
+/// Constant-time string comparison (no early exit on the first differing byte).
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut diff = (a.len() ^ b.len()) as u64;
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= u64::from(x ^ y);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Is the `Host` header a loopback authority (`localhost`, `127.0.0.1`, `[::1]`, optional port)?
+/// A DNS-rebinding page reaches the gateway with `Host: attacker.example`.
+fn host_is_loopback(headers: &HeaderMap) -> bool {
+    let Some(h) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else { return false };
+    let h = h.trim().to_ascii_lowercase();
+    let name = if let Some(rest) = h.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((ip, tail)) if tail.is_empty() || (tail.starts_with(':') && tail[1..].chars().all(|c| c.is_ascii_digit())) => ip.to_string(),
+            _ => return false,
+        }
+    } else {
+        match h.rsplit_once(':') {
+            Some((n, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => n.to_string(),
+            Some(_) => return false,
+            None => h.clone(),
+        }
+    };
+    matches!(name.as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Headers a reverse proxy / tunnel (cloudflared, ngrok, nginx, tailscale funnel ...) adds. In no-key mode the
+/// gateway trusts loopback peers, which a same-machine proxy would turn into "the whole internet".
+fn has_proxy_headers(headers: &HeaderMap) -> bool {
+    ["forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-forwarded-port", "x-real-ip", "cf-connecting-ip", "true-client-ip", "x-original-forwarded-for", "cf-ray", "x-envoy-external-address"]
+        .iter()
+        .any(|h| headers.contains_key(*h))
 }
 
 fn presented_key(headers: &HeaderMap) -> Option<String> {
@@ -96,6 +136,16 @@ async fn guard(State(gw): State<Arc<Gateway>>, ConnectInfo(peer): ConnectInfo<So
     if !origin_ok {
         return err_response(StatusCode::FORBIDDEN, "cross-origin requests are not allowed without an API key");
     }
+    if keys.is_empty() {
+        // No-key mode = "only this machine, only Polymind-local callers". Enforce it:
+        // loopback Host (DNS rebinding) and no reverse-proxy headers (a same-machine tunnel looks like loopback).
+        if !host_is_loopback(req.headers()) {
+            return err_response(StatusCode::FORBIDDEN, "no API key configured: requests must use a loopback Host (localhost / 127.0.0.1 / [::1])");
+        }
+        if has_proxy_headers(req.headers()) {
+            return err_response(StatusCode::FORBIDDEN, "no API key configured: proxied/forwarded requests are not allowed; configure an API key to expose the gateway");
+        }
+    }
     if req.uri().path() == "/health" {
         return cors(next.run(req).await);
     }
@@ -104,7 +154,8 @@ async fn guard(State(gw): State<Arc<Gateway>>, ConnectInfo(peer): ConnectInfo<So
             return cors(err_response(StatusCode::UNAUTHORIZED, "no API key configured: only loopback clients are accepted"));
         }
     } else {
-        let ok = presented_key(req.headers()).map(|k| keys.iter().any(|x| x == &k)).unwrap_or(false);
+        // compare against every key without early exit (constant time per key)
+        let ok = presented_key(req.headers()).map(|k| keys.iter().fold(false, |acc, x| acc | ct_eq(x, &k))).unwrap_or(false);
         if !ok {
             return cors(err_response(StatusCode::UNAUTHORIZED, "invalid or missing API key"));
         }
@@ -302,14 +353,43 @@ async fn pump(mut stream: ChatStream, cancel: CancellationToken, mut enc: Box<dy
 #[derive(serde::Deserialize, Default)]
 struct HookQuery {
     wait: Option<String>,
+    secret: Option<String>,
+}
+
+/// The per-webhook secret presented by the caller: `X-Polymind-Hook-Secret` header or `?secret=`.
+fn presented_hook_secret(headers: &HeaderMap, query: Option<&str>) -> Option<String> {
+    headers
+        .get("x-polymind-hook-secret")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .or_else(|| query.map(|s| s.trim().to_string()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Constant-time check of a presented webhook secret against the stored one. No stored secret = reject.
+pub(crate) fn hook_secret_ok(stored: Option<&str>, presented: Option<&str>) -> bool {
+    match (stored.filter(|s| !s.is_empty()), presented) {
+        (Some(s), Some(p)) => ct_eq(s, p),
+        (Some(s), None) => {
+            let _ = ct_eq(s, "");
+            false
+        }
+        (None, _) => false,
+    }
 }
 
 async fn automation_hook(
     State(gw): State<Arc<Gateway>>,
     Path(id): Path<String>,
     Query(q): Query<HookQuery>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    // Authenticate before revealing anything (unknown id and wrong secret look the same).
+    let stored = gw.secrets.get(&crate::sched::hook_secret_scope(&id), crate::sched::HOOK_SECRET_LABEL).await;
+    if !hook_secret_ok(stored.as_deref(), presented_hook_secret(&headers, q.secret.as_deref()).as_deref()) {
+        return err_response(StatusCode::UNAUTHORIZED, "invalid or missing webhook secret (X-Polymind-Hook-Secret)");
+    }
     let a = gw.automations.lock().unwrap().get(&id).cloned();
     let Some(a) = a else { return err_response(StatusCode::NOT_FOUND, "unknown automation") };
     if !a.enabled || !matches!(a.schedule, Schedule::Webhook) {
@@ -338,9 +418,19 @@ async fn automation_hook(
     (StatusCode::ACCEPTED, Json(json!({"ok": true}))).into_response()
 }
 
-async fn channel_webhook(State(gw): State<Arc<Gateway>>, Path(id): Path<String>, body: Bytes) -> Response {
+async fn channel_webhook(
+    State(gw): State<Arc<Gateway>>,
+    Path(id): Path<String>,
+    Query(q): Query<HookQuery>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     let ctx = gw.channels.lock().unwrap().get(&id).cloned();
-    let Some(ctx) = ctx else { return err_response(StatusCode::NOT_FOUND, "unknown channel") };
+    let Some(ctx) = ctx else { return err_response(StatusCode::UNAUTHORIZED, "invalid or missing webhook secret (X-Polymind-Hook-Secret)") };
+    let stored = ctx.hook_secret().await;
+    if !hook_secret_ok(stored.as_deref(), presented_hook_secret(&headers, q.secret.as_deref()).as_deref()) {
+        return err_response(StatusCode::UNAUTHORIZED, "invalid or missing webhook secret (X-Polymind-Hook-Secret)");
+    }
     if ctx.kind() != ChannelKind::Webhook || !ctx.enabled() {
         return err_response(StatusCode::CONFLICT, "channel is not an enabled webhook channel");
     }
@@ -375,5 +465,35 @@ mod tests {
         assert!(is_local_origin("http://[::1]:8080"));
         assert!(!is_local_origin("https://evil.example.com"));
         assert!(!is_local_origin("https://localhost.evil.com"));
+    }
+
+    #[test]
+    fn constant_time_compare() {
+        assert!(ct_eq("sk-abc", "sk-abc"));
+        assert!(!ct_eq("sk-abc", "sk-abd"));
+        assert!(!ct_eq("sk-abc", "sk-ab"));
+        assert!(!ct_eq("", "x"));
+        assert!(ct_eq("", ""));
+        assert!(hook_secret_ok(Some("s"), Some("s")));
+        assert!(!hook_secret_ok(Some("s"), None));
+        assert!(!hook_secret_ok(None, Some("s")));
+        assert!(!hook_secret_ok(Some(""), Some("")));
+        assert!(!hook_secret_ok(None, None));
+    }
+
+    #[test]
+    fn host_checks() {
+        let h = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::HOST, HeaderValue::from_str(v).unwrap());
+            m
+        };
+        for ok in ["localhost", "localhost:4141", "127.0.0.1:4141", "127.0.0.1", "[::1]:4141", "[::1]", "LOCALHOST:80"] {
+            assert!(host_is_loopback(&h(ok)), "{ok}");
+        }
+        for bad in ["attacker.example", "localhost.attacker.example", "127.0.0.1.nip.io", "evil.com:4141", "192.168.1.5:4141", "0.0.0.0:4141", "[::2]:1", "localhost:abc"] {
+            assert!(!host_is_loopback(&h(bad)), "{bad}");
+        }
+        assert!(!host_is_loopback(&HeaderMap::new()));
     }
 }

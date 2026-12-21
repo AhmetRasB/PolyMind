@@ -106,7 +106,9 @@ impl Tool for Screenshot {
         }
     }
     fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
-        RiskLevel::ReadExternal
+        // Whole-screen capture sent to the model provider: always its own prompt (never auto-approved by `read_all`),
+        // refused in Plan mode (risk above ReadExternal) and in headless runs.
+        RiskLevel::Browser
     }
     fn summarize(&self, _input: &serde_json::Value) -> String {
         "Take a screenshot of the primary screen".into()
@@ -132,13 +134,15 @@ async fn capture() -> ToolOutput {
         let img = mon.capture_image().map_err(|e| format!("Screen capture failed: {e}"))?;
         let path = std::env::temp_dir().join(format!("polymind-shot-{}.png", uuid::Uuid::new_v4().simple()));
         img.save(&path).map_err(|e| format!("Cannot save screenshot: {e}"))?;
-        let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+        let bytes = std::fs::read(&path).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&path); // do not leave screen captures in %TEMP%
+        let bytes = bytes?;
         Ok((path.to_string_lossy().into_owned(), bytes, img.width(), img.height()))
     })
     .await;
     match r {
-        Ok(Ok((path, bytes, w, h))) => ToolOutput::ok(format!("Screenshot captured ({w}x{h}), saved to {path}."))
-            .with_meta(json!({"image_base64": base64::engine::general_purpose::STANDARD.encode(&bytes), "media_type": "image/png", "path": path})),
+        Ok(Ok((_path, bytes, w, h))) => ToolOutput::ok(format!("Screenshot captured ({w}x{h}), (not kept on disk)."))
+            .with_meta(json!({"image_base64": base64::engine::general_purpose::STANDARD.encode(&bytes), "media_type": "image/png"})),
         Ok(Err(e)) => ToolOutput::err(e),
         Err(e) => ToolOutput::err(format!("screenshot failed: {e}")),
     }

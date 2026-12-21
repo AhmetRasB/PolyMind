@@ -122,6 +122,8 @@ impl ModelRouter for FakeRouter {
 pub struct EchoRunner {
     pub calls: Mutex<Vec<(String, Option<String>)>>,
     pub reply: Mutex<Option<String>>,
+    /// Permission profiles passed by `run_with_policy` (one entry per automation run).
+    pub policies: Mutex<Vec<Option<AutoApprove>>>,
 }
 
 #[async_trait]
@@ -138,5 +140,18 @@ impl HeadlessRunner for EchoRunner {
         let sid = session_id.unwrap_or_else(|| "sess-1".into());
         let reply = self.reply.lock().unwrap().clone().unwrap_or_else(|| format!("echo: {prompt}"));
         Ok((sid, reply))
+    }
+
+    async fn run_with_policy(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent: Option<&str>,
+        cwd: Option<std::path::PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<(String, String)> {
+        self.policies.lock().unwrap().push(policy);
+        self.run(prompt, target, agent, cwd, session_id).await
     }
 }

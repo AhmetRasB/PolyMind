@@ -93,15 +93,47 @@ fn eq_prefix(target: &Path, root: &Path) -> bool {
     }
 }
 
+/// Network / device paths (`\\\\server\\share`, `//server/share`, `\\\\?\\UNC\\...`). Touching one on Windows
+/// makes the OS send NTLM credentials to the server, so they are refused lexically, before any
+/// filesystem access (canonicalize, metadata, read).
+pub fn is_unc(p: &str) -> bool {
+    p.trim().replace('/', "\\").starts_with("\\\\")
+}
+
+/// Tool-level refusal for UNC paths.
+pub fn unc_refusal(p: &str) -> Option<ToolOutput> {
+    if is_unc(p) {
+        Some(ToolOutput::err("Network (UNC) paths such as \\\\server\\share are not accessible to tools."))
+    } else {
+        None
+    }
+}
+
+/// Does the path point into a `.git` directory (hooks, config: code-execution vectors)?
+fn touches_git_dir(p: &Path) -> bool {
+    p.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+}
+
 /// Is `target` inside (or equal to) `cwd`?
 pub fn is_inside(cwd: &Path, target: &Path) -> bool {
+    if is_unc(&target.to_string_lossy()) {
+        return false;
+    }
     let c = best_canonical(cwd);
     let t = best_canonical(&if target.is_absolute() { target.to_path_buf() } else { cwd.join(target) });
     eq_prefix(&t, &c)
 }
 
 pub fn path_risk(cwd: &Path, target: &Path, write: bool) -> RiskLevel {
-    let inside = is_inside(cwd, target);
+    let mut inside = is_inside(cwd, target);
+    // Writing inside `.git` (config/hooks) can plant code that later "safe" git commands execute.
+    if write && inside {
+        let t = normalize(&if target.is_absolute() { target.to_path_buf() } else { cwd.join(target) });
+        let c = normalize(cwd);
+        if touches_git_dir(t.strip_prefix(&c).unwrap_or(&t)) {
+            inside = false;
+        }
+    }
     match (inside, write) {
         (true, false) => RiskLevel::ReadOnly,
         (false, false) => RiskLevel::ReadExternal,
@@ -115,7 +147,7 @@ pub fn input_path_risk(cwd: &Path, path: Option<&str>, write: bool) -> RiskLevel
     let internal = if write { RiskLevel::Write } else { RiskLevel::ReadOnly };
     let external = if write { RiskLevel::WriteExternal } else { RiskLevel::ReadExternal };
     let Some(p) = path.map(str::trim).filter(|p| !p.is_empty()) else { return internal };
-    if p.starts_with('~') {
+    if p.starts_with('~') || is_unc(p) {
         return external;
     }
     path_risk(cwd, Path::new(p), write)

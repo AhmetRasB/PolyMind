@@ -226,7 +226,13 @@ impl CliAgent {
         let s = |x: &str| x.to_string();
         match self.meta.id {
             "claude" => {
-                c.push(s("--dangerously-skip-permissions"));
+                // Discussion (read) mode must not be able to edit files or run commands: plan mode. Permission checks
+                // are only skipped in write mode, which the ExecutionGate ("agent_write") confirmed first.
+                if write_mode {
+                    c.push(s("--dangerously-skip-permissions"));
+                } else {
+                    c.extend([s("--permission-mode"), s("plan")]);
+                }
                 c.extend(self.model_args());
                 c.extend([s("-p"), s(prompt)]);
             }
@@ -234,9 +240,7 @@ impl CliAgent {
                 c.push(s("exec"));
                 c.extend(self.model_args());
                 c.push(s("--skip-git-repo-check"));
-                if write_mode {
-                    c.extend([s("--sandbox"), s("workspace-write")]);
-                }
+                c.extend([s("--sandbox"), s(if write_mode { "workspace-write" } else { "read-only" })]);
                 c.push(s(prompt));
             }
             "cursor" => {
@@ -269,7 +273,10 @@ impl CliAgent {
             }
             "hermes" => {
                 c.extend(self.model_args());
-                c.extend([s("-z"), s(prompt), s("--yolo")]);
+                c.extend([s("-z"), s(prompt)]);
+                if write_mode {
+                    c.push(s("--yolo")); // only after the "agent_write" confirmation
+                }
             }
             _ => {
                 c.push(s(prompt));
@@ -504,7 +511,7 @@ mod tests {
     fn no_model_leaves_command_unchanged() {
         let cmd = agent("claude", None).build_command("merhaba", false);
         assert!(!cmd.contains(&"--model".to_string()));
-        assert_eq!(cmd[1..], ["--dangerously-skip-permissions", "-p", "merhaba"]);
+        assert_eq!(cmd[1..], ["--permission-mode", "plan", "-p", "merhaba"]);
     }
 
     #[test]
@@ -532,7 +539,7 @@ mod tests {
         let cmd = agent("codex", Some("gpt-6-astra")).build_command("merhaba", false);
         assert_eq!(cmd[1], "exec");
         assert_eq!(cmd[2..4], ["-m", "gpt-6-astra"]);
-        assert_eq!(cmd[4..], ["--skip-git-repo-check", "merhaba"]);
+        assert_eq!(cmd[4..], ["--skip-git-repo-check", "--sandbox", "read-only", "merhaba"]);
     }
 
     #[test]
@@ -548,8 +555,22 @@ mod tests {
         assert_eq!(agent("qwen", Some("q")).build_command(p, true)[1..], ["-m", "q", "-p", "P"]);
         assert_eq!(agent("muse", Some("x")).build_command(p, false)[1..], ["exec", "--model", "x", "P"]);
         assert_eq!(agent("hermes", None).build_command(p, true)[1..], ["-z", "P", "--yolo"]);
-        // claude ignores write_mode (always skips permissions)
-        assert_eq!(agent("claude", None).build_command(p, true), agent("claude", None).build_command(p, false));
+        assert_eq!(agent("hermes", None).build_command(p, false)[1..], ["-z", "P"]);
+        assert_eq!(agent("claude", None).build_command(p, true)[1..], ["--dangerously-skip-permissions", "-p", "P"]);
+        assert_eq!(agent("claude", None).build_command(p, false)[1..], ["--permission-mode", "plan", "-p", "P"]);
+        assert_eq!(agent("codex", None).build_command(p, false)[1..], ["exec", "--skip-git-repo-check", "--sandbox", "read-only", "P"]);
+    }
+
+    /// Finding 7: discussion (read) mode never carries a permission-bypass flag, for any agent.
+    #[test]
+    fn read_mode_never_bypasses_permissions() {
+        for meta in agent_metas() {
+            let a = CliAgent::new(meta, PathBuf::from("x"), None);
+            let cmd = a.build_command("P", false);
+            for bad in ["--dangerously-skip-permissions", "--yolo", "bypassPermissions", "--force", "accept-edits", "--dangerously-bypass-approvals-and-sandbox", "workspace-write"] {
+                assert!(!cmd.iter().any(|c| c == bad), "{} read mode must not use {bad}: {cmd:?}", meta.id);
+            }
+        }
     }
 
     #[test]

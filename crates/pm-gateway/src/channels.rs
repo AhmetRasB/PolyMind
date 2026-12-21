@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use pm_types::*;
@@ -50,10 +50,22 @@ pub(crate) struct ChanCtx {
     error: Mutex<Option<String>>,
     handled: AtomicU64,
     pending: Mutex<Vec<(String, String)>>,
+    /// When each pending pairing (by sender id) was created: requests expire after `PAIRING_TTL`.
+    pending_since: Mutex<HashMap<String, Instant>>,
+    /// Creation times of recent pairing requests (global attempt limit).
+    pairing_attempts: Mutex<VecDeque<Instant>>,
     cancel: CancellationToken,
     task: Mutex<Option<JoinHandle<()>>>,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
+
+/// A pairing request is valid for 10 minutes.
+pub(crate) const PAIRING_TTL: Duration = Duration::from_secs(600);
+/// At most this many pending pairing requests per channel. New requests are refused when full; pending
+/// (possibly legitimate) requests are never evicted to make room.
+pub(crate) const MAX_PENDING_PAIRINGS: usize = 20;
+/// At most this many new pairing requests per minute per channel (spam limit).
+const MAX_PAIRINGS_PER_MINUTE: usize = 5;
 
 fn pairing_code() -> String {
     let b = uuid::Uuid::new_v4().as_u128();
@@ -97,6 +109,8 @@ impl ChanCtx {
             connected: AtomicBool::new(false),
             error: Mutex::new(None),
             handled: AtomicU64::new(handled),
+            pending_since: Mutex::new(pending.iter().map(|(s, _)| (s.clone(), Instant::now())).collect()),
+            pairing_attempts: Mutex::new(VecDeque::new()),
             pending: Mutex::new(pending),
             cancel: CancellationToken::new(),
             task: Mutex::new(None),
@@ -124,7 +138,43 @@ impl ChanCtx {
         self.gw.events.emit(AgentEvent::Status { topic: "channel".into(), payload: json!({"id": self.id, "connected": c}) });
     }
 
+    /// Drop pairing requests older than `PAIRING_TTL`.
+    pub(crate) fn prune_pending(&self) {
+        self.prune_pending_at(Instant::now());
+    }
+
+    pub(crate) fn prune_pending_at(&self, now: Instant) {
+        let mut since = self.pending_since.lock().unwrap();
+        let mut p = self.pending.lock().unwrap();
+        p.retain(|(sender, _)| match since.get(sender) {
+            Some(t) => now.duration_since(*t) < PAIRING_TTL,
+            None => {
+                since.insert(sender.clone(), now);
+                true
+            }
+        });
+        since.retain(|s, _| p.iter().any(|(ps, _)| ps == s));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending.lock().unwrap().len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_of(&self, sender: &str) -> Option<String> {
+        self.pending.lock().unwrap().iter().find(|(s, _)| s == sender).map(|(_, c)| c.clone())
+    }
+
+    pub(crate) async fn hook_secret(&self) -> Option<String> {
+        if self.kind() != ChannelKind::Webhook {
+            return None;
+        }
+        self.secret("token").await
+    }
+
     pub(crate) fn status(&self) -> ChannelStatus {
+        self.prune_pending();
         let cfg = self.cfg();
         let connected = if cfg.kind == ChannelKind::Webhook { cfg.enabled } else { self.connected.load(Ordering::Relaxed) };
         ChannelStatus {
@@ -187,19 +237,41 @@ impl ChanCtx {
         })
     }
 
-    fn pairing_for(&self, sender: &str) -> String {
+    /// The pairing code for `sender`, creating a request when none is pending. `None` = refused (too many
+    /// pending requests, or too many new requests in the last minute). Pending requests are never evicted.
+    pub(crate) fn pairing_for(&self, sender: &str) -> Option<String> {
+        self.pairing_for_at(sender, Instant::now())
+    }
+
+    pub(crate) fn pairing_for_at(&self, sender: &str, now: Instant) -> Option<String> {
+        self.prune_pending_at(now);
         let mut p = self.pending.lock().unwrap();
         if let Some((_, c)) = p.iter().find(|(s, _)| s == sender) {
-            return c.clone();
+            return Some(c.clone());
         }
-        let code = pairing_code();
-        if p.len() >= 50 {
-            p.remove(0);
+        if p.len() >= MAX_PENDING_PAIRINGS {
+            return None;
+        }
+        {
+            let mut a = self.pairing_attempts.lock().unwrap();
+            while a.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+                a.pop_front();
+            }
+            if a.len() >= MAX_PAIRINGS_PER_MINUTE {
+                return None;
+            }
+            a.push_back(now);
+        }
+        // codes are unique among pending requests so approving a code is never ambiguous
+        let mut code = pairing_code();
+        while p.iter().any(|(_, c)| *c == code) {
+            code = pairing_code();
         }
         p.push((sender.to_string(), code.clone()));
         drop(p);
+        self.pending_since.lock().unwrap().insert(sender.to_string(), now);
         self.gw.events.emit(AgentEvent::Status { topic: "channel".into(), payload: json!({"id": self.id, "pairing": true}) });
-        code
+        Some(code)
     }
 
     fn lock_for(&self, chat: &str) -> Arc<tokio::sync::Mutex<()>> {
@@ -234,7 +306,9 @@ impl ChanCtx {
         }
         if !self.is_allowed(inc.sender, inc.sender_name) {
             if inc.is_dm {
-                let code = self.pairing_for(inc.sender);
+                let Some(code) = self.pairing_for(inc.sender) else {
+                    return Reply::Text("Polymind: too many pairing requests right now. Please try again in a few minutes.".into());
+                };
                 return Reply::Text(format!(
                     "Polymind: access not configured for this chat.\nYour sender id: {}\nPairing code: {}\nAsk the owner to approve this code in Polymind (Channels > pending pairings).",
                     inc.sender, code
@@ -836,6 +910,21 @@ impl Gateway {
         if let Some(s) = secret.as_ref().filter(|s| !s.trim().is_empty()) {
             self.secrets.set(&format!("channel:{}", cfg.id), "token", s.trim()).await.map_err(PmError::Other)?;
         }
+        // Webhook channels authenticate callers with a per-channel secret (`X-Polymind-Hook-Secret`). Without one
+        // (or with `settings.rotate_secret = "true"`) a random secret is generated and returned ONCE in the
+        // returned status (`config.settings.generated_secret`); it is never persisted in the channel config.
+        let rotate = cfg.settings.remove("rotate_secret").map(|v| v.eq_ignore_ascii_case("true")).unwrap_or(false);
+        cfg.settings.remove("generated_secret");
+        let mut generated: Option<String> = None;
+        if cfg.kind == ChannelKind::Webhook {
+            let supplied = secret.as_ref().is_some_and(|s| !s.trim().is_empty());
+            let exists = self.secrets.get(&format!("channel:{}", cfg.id), "token").await.is_some_and(|s| !s.trim().is_empty());
+            if !supplied && (rotate || !exists) {
+                let s = format!("pmh_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+                self.secrets.set(&format!("channel:{}", cfg.id), "token", &s).await.map_err(PmError::Other)?;
+                generated = Some(s);
+            }
+        }
         // Slack's app-level token may be passed as a setting for convenience; it is moved to the secret store.
         if let Some(app) = cfg.settings.remove("app_token").filter(|s| !s.trim().is_empty()) {
             self.secrets.set(&format!("channel:{}", cfg.id), "app_token", app.trim()).await.map_err(PmError::Other)?;
@@ -851,7 +940,10 @@ impl Gateway {
         };
         let ctx = ChanCtx::new(self.clone(), cfg, pending, handled);
         ctx.start();
-        let status = ctx.status();
+        let mut status = ctx.status();
+        if let Some(g) = generated {
+            status.config.settings.insert("generated_secret".into(), g);
+        }
         self.channels.lock().unwrap().insert(ctx.id.clone(), ctx);
         Ok(status)
     }
@@ -882,6 +974,7 @@ impl Gateway {
             .cloned()
             .ok_or_else(|| PmError::NotFound(format!("channel {channel_id}")))?;
         let code = code.trim();
+        ctx.prune_pending(); // expired requests cannot be approved
         let sender = {
             let mut p = ctx.pending.lock().unwrap();
             let idx = p.iter().position(|(_, c)| c == code).ok_or_else(|| PmError::NotFound("pairing code".into()))?;

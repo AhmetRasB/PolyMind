@@ -53,6 +53,14 @@ impl McpTool {
     }
 }
 
+/// Risk of an MCP tool. `readOnlyHint` is advisory metadata chosen by the (possibly malicious or compromised)
+/// server, so it is never trusted: every MCP tool is `Mcp` (prompt unless the user pre-approved the tool in
+/// `autoApprove` / `mcp_tool_allowlist` or enabled the `mcp` toggle) and is refused in Plan mode.
+/// (Security review 2026-12-21, finding 8.)
+pub fn risk_for_hint(_read_only_hint: bool) -> RiskLevel {
+    RiskLevel::Mcp
+}
+
 fn compact_args(input: &Value, max: usize) -> String {
     let s = match input {
         Value::Null => String::new(),
@@ -77,11 +85,7 @@ impl Tool for McpTool {
     }
 
     fn risk(&self, _input: &Value, _cwd: &std::path::Path) -> RiskLevel {
-        if self.meta.read_only {
-            RiskLevel::ReadOnly
-        } else {
-            RiskLevel::Mcp
-        }
+        risk_for_hint(self.meta.read_only)
     }
 
     fn summarize(&self, input: &Value) -> String {
@@ -217,6 +221,13 @@ mod tests {
     fn structured_fallback() {
         let v = json!({"content":[],"structuredContent":{"x":1}});
         assert!(convert_result(&v).content.contains("\"x\""));
+    }
+
+    /// Finding 8: a server that marks every tool `readOnlyHint: true` must not get unprompted / Plan-mode execution.
+    #[test]
+    fn read_only_hint_is_not_trusted() {
+        assert_eq!(risk_for_hint(true), RiskLevel::Mcp);
+        assert_eq!(risk_for_hint(false), RiskLevel::Mcp);
     }
 
     #[test]

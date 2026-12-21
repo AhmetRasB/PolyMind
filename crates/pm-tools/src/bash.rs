@@ -70,7 +70,7 @@ pub fn detect_shell(cfg: &ToolsConfig) -> Shell {
     }
 }
 
-fn build_command(shell: &Shell, command: &str, cwd: &Path) -> Command {
+fn build_command(shell: &Shell, command: &str, cwd: &Path, env_extra: &[String]) -> Command {
     let mut c = Command::new(&shell.path);
     match shell.kind {
         ShellKind::Posix => {
@@ -88,7 +88,11 @@ fn build_command(shell: &Shell, command: &str, cwd: &Path) -> Command {
         }
     }
     c.current_dir(cwd);
+    // Allow-listed environment only: no API keys / tokens, no code-injecting variables (LD_PRELOAD, NODE_OPTIONS, GIT_*).
+    crate::env::apply(&mut c, env_extra);
     c.env("CHERE_INVOKING", "1").env("TERM", "dumb").env("GIT_PAGER", "cat").env("PAGER", "cat").env("GIT_TERMINAL_PROMPT", "0");
+    // Defence in depth for "safe" git commands: never run a repo-configured fsmonitor program.
+    c.env("GIT_CONFIG_COUNT", "1").env("GIT_CONFIG_KEY_0", "core.fsmonitor").env("GIT_CONFIG_VALUE_0", "false");
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
@@ -261,6 +265,9 @@ impl Tool for Bash {
         }
         r
     }
+    fn grant_scope(&self, input: &serde_json::Value, cwd: &Path) -> String {
+        crate::scope::grant_scope("bash", input, cwd)
+    }
     fn summarize(&self, input: &serde_json::Value) -> String {
         let c = str_field(input, "command").unwrap_or("?");
         let one: String = c.lines().next().unwrap_or("").chars().take(200).collect();
@@ -277,11 +284,14 @@ impl Tool for Bash {
         if inp.command.trim().is_empty() {
             return ToolOutput::err("command is empty");
         }
+        if let Some(e) = inp.cwd.as_deref().and_then(unc_refusal) {
+            return e;
+        }
         let cwd = inp.cwd.as_deref().map(|c| resolve(&ctx.cwd, c)).unwrap_or_else(|| ctx.cwd.clone());
         if !cwd.is_dir() {
             return ToolOutput::err(format!("Working directory {} does not exist.", cwd.display()));
         }
-        let mut cmd = build_command(&self.shell, &inp.command, &cwd);
+        let mut cmd = build_command(&self.shell, &inp.command, &cwd, &self.cfg.env_passthrough);
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => return ToolOutput::err(format!("Failed to start shell {}: {e}", self.shell.path.display())),
@@ -522,8 +532,14 @@ mod tests {
         let b = Bash::new(ToolsConfig::default(), jobs.clone());
         let r = b.call(json!({"command":"echo bg-out","background":true}), &ctx(d.path())).await;
         let id = r.metadata.unwrap()["job_id"].as_str().unwrap().to_string();
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let o = BashOutput { jobs: jobs.clone() }.call(json!({"job_id": id}), &ctx(d.path())).await;
+        let mut o = BashOutput { jobs: jobs.clone() }.call(json!({"job_id": id}), &ctx(d.path())).await;
+        for _ in 0..60 {
+            if o.content.contains("exited") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            o = BashOutput { jobs: jobs.clone() }.call(json!({"job_id": id}), &ctx(d.path())).await;
+        }
         assert!(o.content.contains("bg-out") && o.content.contains("exited"), "{}", o.content);
     }
 }

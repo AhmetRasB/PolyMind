@@ -1,0 +1,240 @@
+//! The compactor: detects what a tool printed, shrinks it, stores the original, reports savings.
+
+use std::sync::Arc;
+
+use pm_types::ToolOutput;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::config::{CompactConfig, TerseLevel, ToolCompaction};
+use crate::html;
+use crate::json as jsonc;
+use crate::lines::{self, Item, Profile};
+use crate::report::{SavingsMeter, SavingsReport};
+use crate::search;
+use crate::store::{handle_for, OriginalStore};
+use crate::terse;
+use crate::tokens::estimate_tokens;
+
+/// Prefix of the one-line footer appended to every compacted output.
+pub const FOOTER_PREFIX: &str = "[compact:";
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentKind {
+    Json,
+    Html,
+    SearchResults,
+    Listing,
+    /// Command / build / test / server output.
+    Log,
+    /// Free text or JSON-lines.
+    Text,
+    /// File contents: lines are kept byte-exact, only the middle of huge files is elided.
+    Verbatim,
+}
+
+impl ContentKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Html => "html",
+            Self::SearchResults => "search_results",
+            Self::Listing => "listing",
+            Self::Log => "log",
+            Self::Text => "text",
+            Self::Verbatim => "verbatim",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Compacted {
+    /// What to send to the model (equals the input when `handle` is `None`).
+    pub text: String,
+    pub kind: ContentKind,
+    /// `compact:<id>` when the text was rewritten; the original is in the store.
+    pub handle: Option<String>,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+}
+
+impl Compacted {
+    pub fn changed(&self) -> bool {
+        self.handle.is_some()
+    }
+    pub fn tokens_saved(&self) -> u64 {
+        self.tokens_before.saturating_sub(self.tokens_after)
+    }
+}
+
+/// Is this tool's output a file's contents (must stay byte-exact where kept)?
+fn is_file_read(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    t == "read_file" || t == "read" || t.ends_with("__read_file") || t.ends_with("__read_text_file") || t == "cat" || t == "view"
+}
+
+fn is_command(tool: &str) -> bool {
+    let t = tool.to_ascii_lowercase();
+    ["bash", "shell", "exec", "run", "test", "build", "terminal", "command"].iter().any(|k| t.contains(k))
+}
+
+fn detect(tool: &str, text: &str) -> ContentKind {
+    if is_file_read(tool) {
+        return ContentKind::Verbatim;
+    }
+    if jsonc::parse(text).is_some() {
+        return ContentKind::Json;
+    }
+    if html::looks_like_html(text) {
+        return ContentKind::Html;
+    }
+    if search::parse_hits(text).is_some() {
+        return ContentKind::SearchResults;
+    }
+    if search::looks_like_listing(text) {
+        return ContentKind::Listing;
+    }
+    if is_command(tool) || text.contains('\u{1b}') {
+        return ContentKind::Log;
+    }
+    let important = text.lines().take(400).filter(|l| lines::is_important(l)).count();
+    if important >= 3 {
+        ContentKind::Log
+    } else {
+        ContentKind::Text
+    }
+}
+
+pub struct Compactor {
+    pub(crate) store: Arc<OriginalStore>,
+    pub(crate) meter: Arc<SavingsMeter>,
+}
+
+impl Compactor {
+    pub fn new(store: Arc<OriginalStore>) -> Arc<Self> {
+        Arc::new(Self { store, meter: Arc::new(SavingsMeter::default()) })
+    }
+
+    /// Memory-only store sized from the config (and mirrored to `persistDir` when set).
+    pub fn from_config(cfg: &CompactConfig) -> Arc<Self> {
+        Self::new(OriginalStore::new(cfg.store_max_bytes, cfg.persist_dir.as_ref().map(std::path::PathBuf::from)))
+    }
+
+    pub fn store(&self) -> &Arc<OriginalStore> {
+        &self.store
+    }
+    pub fn meter(&self) -> &Arc<SavingsMeter> {
+        &self.meter
+    }
+    /// Snapshot for the usage page.
+    pub fn report(&self) -> SavingsReport {
+        self.meter.snapshot()
+    }
+
+    // ---- terse answers -------------------------------------------------------------------------
+
+    /// The terse-mode fragment to append to the system prompt (`None` = off). `user_sample` is the
+    /// user's latest message; it selects Turkish vs English when the language is `auto`.
+    pub fn terse_fragment(&self, cfg: &CompactConfig, user_sample: &str) -> Option<&'static str> {
+        if cfg.terse == TerseLevel::Off {
+            return None;
+        }
+        terse::terse_fragment_for(cfg.terse, cfg.terse_lang, user_sample)
+    }
+
+    /// `system` + the terse fragment (appended last so the static prefix stays cache-friendly).
+    pub fn system_with_terse(&self, cfg: &CompactConfig, system: &str, user_sample: &str) -> String {
+        match self.terse_fragment(cfg, user_sample) {
+            Some(f) => format!("{system}\n\n{f}"),
+            None => system.to_string(),
+        }
+    }
+
+    // ---- tool output ---------------------------------------------------------------------------
+
+    /// Compact one tool output. Fail-closed: if the rewrite is not clearly smaller, or the config
+    /// forbids it, the input comes back unchanged with `handle == None`.
+    pub fn compact_text(&self, cfg: &CompactConfig, tool: &str, text: &str) -> Compacted {
+        self.compact_with(cfg, tool, text, cfg.tool_compaction, cfg.max_output_tokens)
+    }
+
+    pub(crate) fn compact_with(&self, cfg: &CompactConfig, tool: &str, text: &str, mode: ToolCompaction, max_tokens: u64) -> Compacted {
+        let before = estimate_tokens(text);
+        let pass = |kind| Compacted { text: text.to_string(), kind, handle: None, tokens_before: before, tokens_after: before };
+        if mode == ToolCompaction::Off || cfg.skip_tools.iter().any(|t| t == tool) || before < cfg.min_output_tokens {
+            return pass(ContentKind::Text);
+        }
+        if text.starts_with(FOOTER_PREFIX) || text.contains("\n[compact:") {
+            return pass(ContentKind::Text); // already compacted
+        }
+        let kind = detect(tool, text);
+        let full = mode == ToolCompaction::Full;
+        let body = match kind {
+            ContentKind::Verbatim => {
+                if !full {
+                    return pass(kind);
+                }
+                let items: Vec<Item> = text
+                    .split('\n')
+                    .enumerate()
+                    .map(|(i, l)| Item { no: i + 1, to: i + 1, text: l.to_string(), marker: false })
+                    .collect();
+                lines::render(&lines::budget(items, max_tokens.saturating_mul(2), Profile::TEXT))
+            }
+            ContentKind::Json => match jsonc::parse(text) {
+                Some(v) => jsonc::compact(text, &v, full, max_tokens),
+                None => return pass(kind),
+            },
+            ContentKind::Html => lines::compact_lines(&html::to_text(text), full, max_tokens, Profile::TEXT),
+            ContentKind::SearchResults => match search::parse_hits(text) {
+                Some((other, hits)) => search::compact_hits(&other, &hits, full, max_tokens),
+                None => return pass(kind),
+            },
+            ContentKind::Listing => search::compact_listing(text, full),
+            ContentKind::Log => lines::compact_lines(text, full, max_tokens, Profile::LOG),
+            ContentKind::Text => lines::compact_lines(text, full, max_tokens, Profile::TEXT),
+        };
+        // second pass: a search/listing/html rewrite can still exceed the budget
+        let body = if full && estimate_tokens(&body) > max_tokens.saturating_mul(2) && !matches!(kind, ContentKind::Json) {
+            lines::compact_lines(&body, true, max_tokens, if kind == ContentKind::Log { Profile::LOG } else { Profile::TEXT })
+        } else {
+            body
+        };
+        let body_tokens = estimate_tokens(&body);
+        let footer_est = 28;
+        let after = body_tokens + footer_est;
+        let saved = before.saturating_sub(after);
+        if after >= before || saved < cfg.min_savings_tokens || (saved as f32) < cfg.min_savings_ratio * before as f32 || body == text {
+            return pass(kind);
+        }
+        let id = self.store.put(text);
+        let handle = handle_for(&id);
+        let footer = format!("{FOOTER_PREFIX}{id} · ~{before}→~{} tok · full original: recover_output {{\"id\":\"{handle}\",\"start\":N,\"end\":M,\"grep\":\"re\"}}]", body_tokens);
+        let out = format!("{body}\n{footer}");
+        let tokens_after = estimate_tokens(&out);
+        Compacted { text: out, kind, handle: Some(handle), tokens_before: before, tokens_after }
+    }
+
+    /// Compact a [`ToolOutput`] (creation-time wiring). Adds `metadata.compact` for the UI and keeps
+    /// existing metadata. Errors are compacted like any other output.
+    pub fn compact_tool_output(&self, cfg: &CompactConfig, tool: &str, out: ToolOutput) -> ToolOutput {
+        let c = self.compact_text(cfg, tool, &out.content);
+        if !c.changed() {
+            return out;
+        }
+        self.meter.record(c.kind.as_str(), c.tokens_before, c.tokens_after);
+        let info = json!({ "handle": c.handle, "kind": c.kind.as_str(), "tokensBefore": c.tokens_before, "tokensAfter": c.tokens_after });
+        let mut meta = match out.metadata {
+            Some(serde_json::Value::Object(m)) => m,
+            Some(other) => {
+                let mut m = serde_json::Map::new();
+                m.insert("tool".into(), other);
+                m
+            }
+            None => serde_json::Map::new(),
+        };
+        meta.insert("compact".into(), info);
+        ToolOutput { content: c.text, is_error: out.is_error, metadata: Some(serde_json::Value::Object(meta)) }
+    }
+}

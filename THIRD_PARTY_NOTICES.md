@@ -15,3 +15,10 @@
 - Polymind branding (mark, favicons, wordmark outlines) is original Polymind artwork; the wordmark letters are outlines of Instrument Sans (SIL OFL, file `apps/claw-ui/ui/public/fonts/instrument-sans-OFL.txt`). The About page keeps the visible upstream attribution ("Interface based on OpenClaw, MIT").
 
 All npm dependencies of `apps/claw-ui` keep their own licenses (see `apps/claw-ui/node_modules/*/package.json`).
+
+## all-uncensored-ai (MIT)
+- Hardware budget / num_ctx / Modelfile logic and an opt-in community model list ported into `crates/pm-local`; credit and MIT text in `docs/notices/all-uncensored-ai.md` (upstream: https://github.com/51bodila/all-uncensored-ai).
+
+## caveman (design reference for `crates/pm-compact`)
+
+Token-saving ideas (terse-answer rules, recoverable tool-output compaction) after caveman by Julius Brussee, Apache-2.0, https://github.com/JuliusBrussee/caveman. Independent Rust implementation, no code copied; see `docs/notices/caveman.md`.

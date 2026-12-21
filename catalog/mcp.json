@@ -20,7 +20,7 @@
     "params": {
       "ROOT_DIR": "Folder to expose"
     },
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/filesystem",
     "license": "MIT",
     "requires": [
       "node"
@@ -61,7 +61,7 @@
   {
     "id": "markitdown",
     "name": "MarkItDown",
-    "description": "Convert PDF, Word, Excel, PowerPoint, images and audio to Markdown (Microsoft).",
+    "description": "Convert PDF, Word, Excel, PowerPoint, images and audio to Markdown (Microsoft). Package is published as a pre-release.",
     "category": "media",
     "replaces": null,
     "free": true,
@@ -70,6 +70,8 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
+        "--python",
+        "3.12",
         "markitdown-mcp"
       ],
       "env": {}
@@ -88,7 +90,7 @@
   {
     "id": "pandoc",
     "name": "Pandoc",
-    "description": "Convert documents between formats (Markdown, HTML, DOCX, PDF, LaTeX...) with Pandoc.",
+    "description": "Convert documents between formats (Markdown, HTML, DOCX, PDF, LaTeX...). Needs the pandoc binary installed.",
     "category": "files",
     "replaces": null,
     "free": true,
@@ -133,7 +135,7 @@
     "params": {
       "REPO_PATH": "Path of the Git repository"
     },
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/git",
     "license": "MIT",
     "requires": [
       "uv"
@@ -271,8 +273,10 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
+        "--python",
+        "3.13",
         "--from",
-        "git+https://github.com/oraios/serena",
+        "serena-agent",
         "serena",
         "start-mcp-server",
         "--project",
@@ -284,7 +288,7 @@
       "PROJECT_DIR": "Project folder to analyse"
     },
     "homepage": "https://github.com/oraios/serena",
-    "license": "MIT",
+    "license": "GPL-3.0-or-later (SolidLSP: MIT)",
     "requires": [
       "uv"
     ],
@@ -299,7 +303,7 @@
     "name": "Context7",
     "description": "Up-to-date, version-specific library documentation injected into prompts.",
     "category": "docs",
-    "replaces": "Paid docs-search plugins",
+    "replaces": null,
     "free": true,
     "requiresKey": null,
     "transport": {
@@ -378,7 +382,7 @@
   },
   {
     "id": "blender",
-    "name": "Blender",
+    "name": "Blender (mcp-for-blender)",
     "description": "Control Blender (scenes, objects, materials) from the model. Needs the Blender addon running.",
     "category": "media",
     "replaces": null,
@@ -388,13 +392,13 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
-        "blender-mcp"
+        "mcp-for-blender"
       ],
       "env": {}
     },
     "params": {},
-    "homepage": "https://github.com/ahujasid/blender-mcp",
-    "license": "MIT",
+    "homepage": "https://github.com/ahujasid/mcp-for-blender",
+    "license": "GPL-3.0-or-later",
     "requires": [
       "uv"
     ],
@@ -421,7 +425,7 @@
       "env": {}
     },
     "params": {},
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/everything",
     "license": "MIT",
     "requires": [
       "node"
@@ -434,30 +438,25 @@
   {
     "id": "supabase",
     "name": "Supabase",
-    "description": "Manage Supabase projects, tables, SQL and edge functions (free tier available).",
+    "description": "Official Supabase MCP (hosted): projects, tables, SQL, edge functions. Scoped to one project in read-only mode.",
     "category": "data",
     "replaces": null,
     "free": true,
     "requiresKey": "SUPABASE_ACCESS_TOKEN",
     "transport": {
-      "type": "stdio",
-      "command": "npx",
-      "args": [
-        "-y",
-        "@supabase/mcp-server-supabase@latest",
-        "--access-token",
-        "{SUPABASE_ACCESS_TOKEN}"
-      ],
-      "env": {}
+      "type": "streamable_http",
+      "url": "https://mcp.supabase.com/mcp?project_ref={SUPABASE_PROJECT_REF}&read_only=true",
+      "headers": {
+        "Authorization": "Bearer {SUPABASE_ACCESS_TOKEN}"
+      }
     },
     "params": {
-      "SUPABASE_ACCESS_TOKEN": "Supabase personal access token"
+      "SUPABASE_ACCESS_TOKEN": "Supabase personal access token (supabase.com/dashboard/account/tokens)",
+      "SUPABASE_PROJECT_REF": "Project reference id (Project settings > General)"
     },
     "homepage": "https://github.com/supabase-community/supabase-mcp",
     "license": "Apache-2.0",
-    "requires": [
-      "node"
-    ],
+    "requires": [],
     "tags": [
       "database"
     ]
@@ -509,7 +508,7 @@
     },
     "params": {},
     "homepage": "https://github.com/ChromeDevTools/chrome-devtools-mcp",
-    "license": "Apache-2.0",
+    "license": "BSD-3-Clause",
     "requires": [
       "node"
     ],
@@ -548,7 +547,7 @@
   {
     "id": "browser-use",
     "name": "Browser Use",
-    "description": "Autonomous web agent from the browser-use project exposed as MCP tools.",
+    "description": "Browser control through one browser_exec tool that runs Python against Chrome (browser-use project).",
     "category": "browser",
     "replaces": "Browserbase / OpenAI Operator",
     "free": true,
@@ -557,8 +556,6 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
-        "--from",
-        "browser-use[cli]",
         "browser-use",
         "--mcp"
       ],
@@ -578,7 +575,7 @@
   {
     "id": "freefall",
     "name": "Freefall (computer use)",
-    "description": "Free computer-use agent that watches the screen and acts through a safety gate. Install Freefall first.",
+    "description": "Free voice + screen computer-use agent (macOS; Windows/Linux preview) that acts through a safety gate. Install Freefall first, then `freefall mcp`.",
     "category": "computer-use",
     "replaces": "OpenAI Skydive",
     "free": true,
@@ -621,7 +618,7 @@
     },
     "params": {},
     "homepage": "https://github.com/lymvista/DeskDive",
-    "license": "MIT OR Apache-2.0",
+    "license": "Apache-2.0",
     "requires": [
       "binary"
     ],
@@ -721,7 +718,7 @@
   {
     "id": "brave-search",
     "name": "Brave Search",
-    "description": "Web, local and news search (generous free tier).",
+    "description": "Web, local and news search. API key required; plans include free monthly credits.",
     "category": "search",
     "replaces": null,
     "free": true,
@@ -752,21 +749,23 @@
   {
     "id": "exa",
     "name": "Exa Search",
-    "description": "Neural web search and code search (hosted, free tier).",
+    "description": "Neural web search and code search (hosted). Works without a key at a low rate limit; add an API key for more.",
     "category": "search",
     "replaces": null,
     "free": true,
-    "requiresKey": "EXA_API_KEY",
+    "requiresKey": null,
     "transport": {
       "type": "streamable_http",
-      "url": "https://mcp.exa.ai/mcp?exaApiKey={EXA_API_KEY}",
-      "headers": {}
+      "url": "https://mcp.exa.ai/mcp",
+      "headers": {
+        "x-api-key": "{EXA_API_KEY}"
+      }
     },
     "params": {
-      "EXA_API_KEY": "Exa API key (dashboard.exa.ai)"
+      "EXA_API_KEY": "(optional) Exa API key (dashboard.exa.ai/api-keys)"
     },
-    "homepage": "https://docs.exa.ai/reference/exa-mcp",
-    "license": null,
+    "homepage": "https://github.com/exa-labs/exa-mcp-server",
+    "license": "MIT",
     "requires": [],
     "tags": [
       "search"
@@ -789,7 +788,7 @@
       "TAVILY_API_KEY": "Tavily API key (app.tavily.com)"
     },
     "homepage": "https://github.com/tavily-ai/tavily-mcp",
-    "license": null,
+    "license": "MIT",
     "requires": [],
     "tags": [
       "search"
@@ -812,7 +811,7 @@
       "env": {}
     },
     "params": {},
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/fetch",
     "license": "MIT",
     "requires": [
       "uv"
@@ -910,7 +909,7 @@
     "params": {
       "MEMORY_FILE_PATH": "(optional) JSON file for the memory graph"
     },
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/memory",
     "license": "MIT",
     "requires": [
       "node"
@@ -966,44 +965,13 @@
       "env": {}
     },
     "params": {},
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/sequentialthinking",
     "license": "MIT",
     "requires": [
       "node"
     ],
     "tags": [
       "reasoning",
-      "official"
-    ]
-  },
-  {
-    "id": "sqlite",
-    "name": "SQLite",
-    "description": "Query and analyse a local SQLite database.",
-    "category": "data",
-    "replaces": null,
-    "free": true,
-    "requiresKey": null,
-    "transport": {
-      "type": "stdio",
-      "command": "uvx",
-      "args": [
-        "mcp-server-sqlite",
-        "--db-path",
-        "{DB_PATH}"
-      ],
-      "env": {}
-    },
-    "params": {
-      "DB_PATH": "Path of the .db file"
-    },
-    "homepage": "https://github.com/modelcontextprotocol/servers",
-    "license": "MIT",
-    "requires": [
-      "uv"
-    ],
-    "tags": [
-      "database",
       "official"
     ]
   },
@@ -1041,7 +1009,7 @@
   {
     "id": "duckdb",
     "name": "DuckDB",
-    "description": "Analytical SQL over local files (CSV, Parquet, JSON) with DuckDB.",
+    "description": "Analytical SQL over local files (CSV, Parquet, JSON) and DuckDB / SQLite databases (MotherDuck's server).",
     "category": "data",
     "replaces": null,
     "free": true,
@@ -1050,9 +1018,13 @@
       "type": "stdio",
       "command": "uvx",
       "args": [
+        "--python",
+        "3.12",
         "mcp-server-motherduck",
         "--db-path",
-        ":memory:"
+        ":memory:",
+        "--read-write",
+        "--allow-switch-databases"
       ],
       "env": {}
     },
@@ -1200,7 +1172,7 @@
   {
     "id": "slack",
     "name": "Slack",
-    "description": "Read channels and threads, search and post messages in Slack.",
+    "description": "Read channels and threads, search and post messages in Slack (user token, no workspace app approval needed).",
     "category": "productivity",
     "replaces": null,
     "free": true,
@@ -1309,7 +1281,7 @@
       "env": {}
     },
     "params": {},
-    "homepage": "https://github.com/modelcontextprotocol/servers",
+    "homepage": "https://github.com/modelcontextprotocol/servers/tree/main/src/time",
     "license": "MIT",
     "requires": [
       "uv"
@@ -1392,5 +1364,139 @@
       "ai",
       "polymind"
     ]
+  },
+  {
+    "replaces": "OpenAI Skydive",
+    "free": true,
+    "requiresKey": null,
+    "params": {},
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "desktop",
+      "computer-use",
+      "windows"
+    ],
+    "id": "windows-mcp",
+    "name": "Windows-MCP (computer use)",
+    "description": "Control the Windows desktop: snapshot UI state, click, type, run PowerShell, launch apps. Windows only.",
+    "category": "computer-use",
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "windows-mcp",
+        "serve"
+      ],
+      "env": {}
+    },
+    "homepage": "https://github.com/CursorTouch/Windows-MCP"
+  },
+  {
+    "replaces": null,
+    "free": true,
+    "requiresKey": "LINEAR_API_KEY",
+    "params": {
+      "LINEAR_API_KEY": "Linear personal API key (Linear > Settings > Security & access)"
+    },
+    "license": null,
+    "requires": [],
+    "tags": [
+      "issues",
+      "official"
+    ],
+    "id": "linear",
+    "name": "Linear",
+    "description": "Linear issues, projects and comments (hosted, official).",
+    "category": "productivity",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://mcp.linear.app/mcp",
+      "headers": {
+        "Authorization": "Bearer {LINEAR_API_KEY}"
+      }
+    },
+    "homepage": "https://linear.app/docs/mcp"
+  },
+  {
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "params": {},
+    "license": null,
+    "requires": [],
+    "tags": [
+      "docs",
+      "official"
+    ],
+    "id": "microsoft-learn",
+    "name": "Microsoft Learn Docs",
+    "description": "Search and fetch official Microsoft / Azure documentation (hosted, no key).",
+    "category": "docs",
+    "transport": {
+      "type": "streamable_http",
+      "url": "https://learn.microsoft.com/api/mcp",
+      "headers": {}
+    },
+    "homepage": "https://learn.microsoft.com/training/support/mcp"
+  },
+  {
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "params": {},
+    "license": "Apache-2.0",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "docs",
+      "aws",
+      "official"
+    ],
+    "id": "aws-documentation",
+    "name": "AWS Documentation",
+    "description": "Search and read AWS documentation pages (AWS Labs).",
+    "category": "docs",
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "awslabs.aws-documentation-mcp-server@latest"
+      ],
+      "env": {
+        "FASTMCP_LOG_LEVEL": "ERROR"
+      }
+    },
+    "homepage": "https://github.com/awslabs/mcp/tree/main/src/aws-documentation-mcp-server"
+  },
+  {
+    "replaces": null,
+    "free": true,
+    "requiresKey": null,
+    "params": {},
+    "license": "MIT",
+    "requires": [
+      "uv"
+    ],
+    "tags": [
+      "research",
+      "no-key"
+    ],
+    "id": "wikipedia",
+    "name": "Wikipedia",
+    "description": "Search Wikipedia and read articles, summaries and related topics.",
+    "category": "search",
+    "transport": {
+      "type": "stdio",
+      "command": "uvx",
+      "args": [
+        "wikipedia-mcp"
+      ],
+      "env": {}
+    },
+    "homepage": "https://github.com/Rudra-ravi/wikipedia-mcp"
   }
 ]

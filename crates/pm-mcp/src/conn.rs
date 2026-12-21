@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use pm_types::{McpServerConfig, McpTransport, PmError, PmResult};
-use rmcp::model::{ClientCapabilities, ClientConfig, Implementation};
+use rmcp::model::{ClientCapabilities, ClientConfig, Implementation, ProtocolVersion};
 use rmcp::service::{NotificationContext, RoleClient, RunningService};
 use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
@@ -149,7 +149,10 @@ pub fn build_command(command: &str, args: &[String], env: &BTreeMap<String, Stri
 
 fn client_side(tx: mpsc::UnboundedSender<()>) -> ClientSide {
     ClientSide {
-        info: ClientConfig::new(ClientCapabilities::default(), Implementation::new("polymind", env!("CARGO_PKG_VERSION"))),
+        // Offer the newest revision that still has an `initialize` handshake: some hosted servers
+        // (e.g. learn.microsoft.com) reject the SDK's newer default instead of negotiating down.
+        info: ClientConfig::new(ClientCapabilities::default(), Implementation::new("polymind", env!("CARGO_PKG_VERSION")))
+            .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE),
         list_changed: tx,
     }
 }

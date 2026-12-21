@@ -31,7 +31,6 @@ pub const KEY_TABLE: &[KeyInfo] = &[
     KeyInfo { id: "fal", name: "fal.ai", env: &["FAL_KEY"], url: "https://fal.ai/dashboard/keys", extra_labels: &[] },
     KeyInfo { id: "replicate", name: "Replicate", env: &["REPLICATE_API_TOKEN"], url: "https://replicate.com/account/api-tokens", extra_labels: &[] },
     KeyInfo { id: "elevenlabs", name: "ElevenLabs", env: &["ELEVENLABS_API_KEY", "XI_API_KEY"], url: "https://elevenlabs.io/app/settings/api-keys", extra_labels: &[] },
-    KeyInfo { id: "stability", name: "Stability AI", env: &["STABILITY_API_KEY"], url: "https://platform.stability.ai/account/keys", extra_labels: &[] },
     KeyInfo { id: "runway", name: "Runway", env: &["RUNWAYML_API_SECRET", "RUNWAY_API_KEY"], url: "https://dev.runwayml.com", extra_labels: &[] },
 ];
 
@@ -120,6 +119,7 @@ pub fn map_status(status: u16, retry_after_ms: Option<u64>, body: &str) -> Provi
     let message = error_message(body);
     match status {
         401 | 403 => ProviderError::Auth { message },
+        402 if message.starts_with("Free limit") => ProviderError::RateLimited { retry_after_ms, message },
         402 => ProviderError::QuotaExhausted { message },
         429 => ProviderError::RateLimited { retry_after_ms, message },
         400 | 413 | 415 | 422 => ProviderError::BadRequest { message },
@@ -415,7 +415,8 @@ pub async fn assets_from_openai_images(
         let bytes = if let Some(b) = it.get("b64_json").and_then(|x| x.as_str()) {
             b64_decode(b)?
         } else if let Some(u) = it.get("url").and_then(|x| x.as_str()) {
-            let h: Vec<(&str, String)> = if u.contains("openrouter.ai") { auth.to_vec() } else { vec![] };
+            let host = u.strip_prefix("https://").and_then(|r| r.split(['/', '?']).next()).unwrap_or("");
+            let h: Vec<(&str, String)> = if host == "openrouter.ai" || host.ends_with(".openrouter.ai") { auth.to_vec() } else { vec![] };
             download(u, &h, cancel).await?
         } else {
             continue;

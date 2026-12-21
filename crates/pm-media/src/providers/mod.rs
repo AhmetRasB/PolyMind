@@ -9,7 +9,6 @@ pub mod local;
 pub mod oai;
 pub mod pollinations;
 pub mod queue;
-pub mod stability;
 
 use std::sync::Arc;
 
@@ -33,7 +32,6 @@ pub fn builtin(secrets: Arc<dyn SecretStore>) -> Vec<Arc<dyn MediaProvider>> {
         Arc::new(OaiProvider::new(Flavor::Xai, secrets.clone())),
         Arc::new(queue::Fal::new(secrets.clone())),
         Arc::new(queue::Replicate::new(secrets.clone())),
-        Arc::new(stability::Stability::new(secrets.clone())),
         Arc::new(queue::Runway::new(secrets)),
     ]
 }

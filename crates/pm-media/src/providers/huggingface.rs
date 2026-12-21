@@ -1,4 +1,4 @@
-//! Hugging Face Inference (router, hf-inference provider). Free token tier.
+//! Hugging Face Inference Providers (router). Needs an HF token with credits (no free credits since 2026).
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,15 +45,14 @@ impl MediaProvider for HuggingFace {
     }
 
     async fn models(&self) -> Vec<MediaModelInfo> {
-        let sz = &["512x512", "768x768", "1024x1024"];
-        let p = "free token tier";
+        // Hugging Face no longer gives free users inference credits (Dec 2026): everything here
+        // needs purchased credits or PRO. Only models actually served today are listed.
+        let p = "needs HF credits / PRO";
         vec![
-            model_info(ID, "black-forest-labs/FLUX.1-schnell", MediaKind::Image, "FLUX.1 schnell", true).sizes(sz).price(p).done(),
-            model_info(ID, "stabilityai/stable-diffusion-xl-base-1.0", MediaKind::Image, "Stable Diffusion XL", true).sizes(sz).price(p).done(),
-            model_info(ID, "black-forest-labs/FLUX.1-dev", MediaKind::Image, "FLUX.1 dev", true).sizes(sz).price(p).done(),
-            model_info(ID, "facebook/mms-tts-eng", MediaKind::Speech, "MMS TTS (English)", true).price(p).done(),
-            model_info(ID, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).price(p).done(),
-            model_info(ID, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", true).price(p).done(),
+            model_info(ID, "stabilityai/stable-diffusion-3-medium-diffusers", MediaKind::Image, "Stable Diffusion 3 Medium", false).sizes(&["512x512", "768x768", "1024x1024"]).price(p).done(),
+            model_info(ID, "hexgrad/Kokoro-82M", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "am_adam", "bf_emma"]).price(p).done(),
+            model_info(ID, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", false).price(p).done(),
+            model_info(ID, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).price(p).done(),
         ]
     }
 
@@ -75,8 +74,14 @@ impl MediaProvider for HuggingFace {
                 Ok(out)
             }
             Some(MediaKind::Speech) => {
-                let r = post_json(&url, &h, &serde_json::json!({ "inputs": req.prompt }), &cancel).await?;
-                Ok(vec![save_bytes(out_dir, read_bytes(r, &cancel).await?, "flac").await?])
+                // OpenAI-compatible speech endpoint of the router.
+                let body = serde_json::json!({
+                    "model": model, "input": req.prompt,
+                    "voice": req.voice.as_deref().filter(|v| !v.is_empty()).unwrap_or("af_heart"),
+                    "response_format": "mp3"
+                });
+                let r = post_json("https://router.huggingface.co/v1/audio/speech", &h, &body, &cancel).await?;
+                Ok(vec![save_bytes(out_dir, read_bytes(r, &cancel).await?, "mp3").await?])
             }
             Some(MediaKind::Transcription) => {
                 let (bytes, name) = read_input(req).await?;

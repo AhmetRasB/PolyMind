@@ -30,9 +30,13 @@ pub fn interactions_url() -> String {
 pub fn image_body(model: &str, prompt: &str, size: Option<(u32, u32)>) -> serde_json::Value {
     let mut rf = serde_json::json!({ "type": "image", "mime_type": "image/png" });
     if let Some((w, h)) = size {
-        rf["aspect_ratio"] = aspect_ratio(w, h).into();
+        rf["aspect_ratio"] = crate::providers::queue::snap_ratio(w, h, &["1:1", "3:2", "2:3", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"]).unwrap_or("1:1").into();
     }
     serde_json::json!({ "model": model, "input": prompt, "response_format": rf })
+}
+
+pub fn music_body(model: &str, prompt: &str) -> serde_json::Value {
+    serde_json::json!({ "model": model, "input": prompt, "response_format": { "type": "audio" } })
 }
 
 pub fn tts_body(model: &str, text: &str, voice: &str) -> serde_json::Value {
@@ -94,12 +98,17 @@ impl MediaProvider for Gemini {
     async fn models(&self) -> Vec<MediaModelInfo> {
         let sz = &["1024x1024", "1344x768", "768x1344"];
         vec![
-            model_info(ID, "gemini-2.5-flash-image", MediaKind::Image, "Gemini 2.5 Flash Image (Nano Banana)", true).sizes(sz).price("free tier available").done(),
-            model_info(ID, "gemini-3.1-flash-image", MediaKind::Image, "Gemini 3.1 Flash Image (Nano Banana 2)", false).sizes(sz).price("paid / limited free").done(),
+            model_info(ID, "gemini-nano-banana-3", MediaKind::Image, "Nano Banana 3", false).sizes(sz).price("paid").done(),
+            model_info(ID, "gemini-3.1-flash-image", MediaKind::Image, "Gemini 3.1 Flash Image (Nano Banana 2)", false).sizes(sz).price("paid").done(),
+            model_info(ID, "gemini-3.1-flash-lite-image", MediaKind::Image, "Gemini 3.1 Flash-Lite Image", false).sizes(&["1024x1024"]).price("paid (cheapest)").done(),
             model_info(ID, "gemini-3-pro-image", MediaKind::Image, "Gemini 3 Pro Image (Nano Banana Pro)", false).sizes(sz).price("paid").done(),
+            model_info(ID, "gemini-2.5-flash-image", MediaKind::Image, "Gemini 2.5 Flash Image (Nano Banana)", false).sizes(sz).price("paid").done(),
             model_info(ID, "gemini-3.8-flash-tts", MediaKind::Speech, "Gemini 3.8 Flash TTS", true).voices(VOICES).price("free tier available").done(),
             model_info(ID, "gemini-3.8-flash-lite-tts", MediaKind::Speech, "Gemini 3.8 Flash-Lite TTS", true).voices(VOICES).price("free tier available").done(),
+            model_info(ID, "gemini-3.1-flash-tts-preview", MediaKind::Speech, "Gemini 3.1 Flash TTS (preview)", true).voices(VOICES).price("free tier available").done(),
             model_info(ID, "gemini-omni-1.2-flash", MediaKind::Video, "Gemini Omni 1.2 Flash (video + audio)", false).sizes(&["1280x720", "720x1280"]).desc("3-15 s videos with native audio").price("paid").done(),
+            model_info(ID, "lyria-4", MediaKind::Music, "Lyria 4", false).desc("Full songs, 48 kHz stereo").price("paid (~$0.10 per song)").done(),
+            model_info(ID, "lyria-3-clip-preview", MediaKind::Music, "Lyria 3 Clip (preview)", false).desc("30 s clips").price("paid (~$0.04 per clip)").done(),
         ]
     }
 
@@ -148,7 +157,13 @@ impl MediaProvider for Gemini {
                 };
                 Ok(vec![save_bytes(out_dir, bytes, "mp4").await?])
             }
-            _ => Err(ProviderError::unsupported("Gemini: image, speech and video only")),
+            Some(MediaKind::Music) => {
+                let v = self.call(&key, &music_body(model, &req.prompt), &cancel, Duration::from_secs(600)).await?;
+                let a = contents_of(&v, "audio");
+                let d = a.last().and_then(|c| c.get("data")).and_then(|d| d.as_str()).ok_or_else(|| ProviderError::other("Gemini returned no audio"))?;
+                Ok(vec![save_bytes(out_dir, b64_decode(d)?, "mp3").await?])
+            }
+            _ => Err(ProviderError::unsupported("Gemini: image, speech, video and music only")),
         }
     }
 }

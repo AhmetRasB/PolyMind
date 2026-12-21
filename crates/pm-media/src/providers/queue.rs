@@ -25,6 +25,56 @@ pub fn fal_submit_url(model: &str) -> String {
     format!("https://queue.fal.run/{model}")
 }
 
+/// Per-model video parameter spec for fal: (allowed durations, "Ns" format, allowed aspect ratios).
+struct FalVideoSpec {
+    durations: &'static [u32],
+    suffix_s: bool,
+    ratios: &'static [&'static str],
+}
+
+fn fal_video_spec(model: &str) -> FalVideoSpec {
+    if model.contains("veo3") {
+        FalVideoSpec { durations: &[4, 6, 8], suffix_s: true, ratios: &["16:9", "9:16"] }
+    } else if model.contains("kling-video") {
+        FalVideoSpec { durations: &[3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], suffix_s: false, ratios: &["16:9", "9:16", "1:1"] }
+    } else if model.contains("/wan/") {
+        FalVideoSpec { durations: &[2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15], suffix_s: false, ratios: &["16:9", "9:16", "1:1", "4:3", "3:4"] }
+    } else if model.contains("hailuo") {
+        FalVideoSpec { durations: &[6, 10], suffix_s: false, ratios: &[] }
+    } else if model.contains("ltx-2") {
+        FalVideoSpec { durations: &[6, 8, 10, 12, 14, 16, 18, 20], suffix_s: false, ratios: &["16:9", "9:16"] }
+    } else {
+        FalVideoSpec { durations: &[], suffix_s: false, ratios: &[] }
+    }
+}
+
+fn snap_u32(v: f32, allowed: &[u32]) -> Option<u32> {
+    allowed.iter().copied().min_by(|a, b| (*a as f32 - v).abs().partial_cmp(&(*b as f32 - v).abs()).unwrap_or(std::cmp::Ordering::Equal))
+}
+
+/// Nearest of the allowed "W:H" ratios.
+pub fn snap_ratio(w: u32, h: u32, allowed: &[&'static str]) -> Option<&'static str> {
+    let r = w as f64 / h as f64;
+    allowed
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            let f = |s: &str| s.split_once(':').and_then(|(x, y)| Some(x.parse::<f64>().ok()? / y.parse::<f64>().ok()?)).unwrap_or(1.0);
+            ((f(a)).ln() - r.ln()).abs().partial_cmp(&((f(b)).ln() - r.ln()).abs()).unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
+/// Endpoint id for image-to-video given a text-to-video endpoint id.
+pub fn fal_i2v_endpoint(model: &str) -> String {
+    if model.contains("text-to-video") {
+        model.replace("text-to-video", "image-to-video")
+    } else if model.ends_with("/image-to-video") {
+        model.to_string()
+    } else {
+        format!("{model}/image-to-video")
+    }
+}
+
 pub fn fal_input(model: &str, req: &MediaRequest, image: Option<String>) -> Value {
     let mut b = json!({ "prompt": req.prompt });
     match req.kind {
@@ -36,26 +86,33 @@ pub fn fal_input(model: &str, req: &MediaRequest, image: Option<String>) -> Valu
             if let Some(s) = req.seed {
                 b["seed"] = s.into();
             }
-            if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
-                b["negative_prompt"] = n.into();
+            // FLUX endpoints on fal declare no negative_prompt.
+            if !model.contains("flux") {
+                if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
+                    b["negative_prompt"] = n.into();
+                }
             }
             if model.contains("schnell") {
                 b["num_inference_steps"] = 4.into();
             }
         }
         Some(MediaKind::Video) => {
-            if let Some(d) = req.duration_secs {
-                // kling/veo style APIs take strings like "5" / "8s"; most accept the bare number string.
-                b["duration"] = format!("{}", d.round() as u32).into();
+            let spec = fal_video_spec(model);
+            if let Some(n) = req.duration_secs.and_then(|d| snap_u32(d, spec.durations)) {
+                b["duration"] = if spec.suffix_s { format!("{n}s") } else { n.to_string() }.into();
             }
             if let Some((w, h)) = req.size.as_deref().and_then(parse_size) {
-                b["aspect_ratio"] = aspect_ratio(w, h).into();
+                if let Some(r) = snap_ratio(w, h, spec.ratios) {
+                    b["aspect_ratio"] = r.into();
+                }
             }
             if let Some(s) = req.seed {
                 b["seed"] = s.into();
             }
-            if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
-                b["negative_prompt"] = n.into();
+            if !spec.durations.is_empty() {
+                if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
+                    b["negative_prompt"] = n.into();
+                }
             }
             if let Some(i) = image {
                 b["image_url"] = i.into();
@@ -135,11 +192,13 @@ impl MediaProvider for Fal {
             model_info(id, "fal-ai/flux/schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
             model_info(id, "fal-ai/flux/dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
             model_info(id, "fal-ai/flux-pro/v1.1", MediaKind::Image, "FLUX1.1 pro", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
-            model_info(id, "fal-ai/kling-video/v2.1/master/text-to-video", MediaKind::Video, "Kling 2.1 Master", false).sizes(v).desc("Image-to-video is used automatically when an input image is given").price("pay per use").done(),
-            model_info(id, "fal-ai/wan/v2.2-a14b/text-to-video", MediaKind::Video, "Wan 2.2 A14B", false).sizes(v).price("pay per use").done(),
-            model_info(id, "fal-ai/minimax/hailuo-02/standard/text-to-video", MediaKind::Video, "Hailuo 02 Standard", false).sizes(v).price("pay per use").done(),
-            model_info(id, "fal-ai/ltx-video", MediaKind::Video, "LTX Video", false).sizes(v).price("pay per use (cheap)").done(),
-            model_info(id, "fal-ai/veo3", MediaKind::Video, "Veo 3", false).sizes(v).price("pay per use (premium)").done(),
+            model_info(id, "fal-ai/flux-2/klein/4b", MediaKind::Image, "FLUX.2 klein 4B", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
+            model_info(id, "fal-ai/kling-video/v3/standard/text-to-video", MediaKind::Video, "Kling 3 Standard", false).sizes(v).desc("Image-to-video is used automatically when an input image is given").price("pay per use").done(),
+            model_info(id, "fal-ai/wan/v2.7/text-to-video", MediaKind::Video, "Wan 2.7", false).sizes(v).price("pay per use").done(),
+            model_info(id, "fal-ai/minimax/hailuo-2.3/standard/text-to-video", MediaKind::Video, "Hailuo 2.3 Standard", false).sizes(v).price("pay per use").done(),
+            model_info(id, "fal-ai/ltx-2.3/text-to-video/fast", MediaKind::Video, "LTX 2.3 Fast", false).sizes(v).price("pay per use (cheap)").done(),
+            model_info(id, "fal-ai/veo3.1", MediaKind::Video, "Veo 3.1", false).sizes(v).price("pay per use (premium)").done(),
+            model_info(id, "fal-ai/veo3.1/fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(v).price("pay per use").done(),
         ]
     }
 
@@ -150,7 +209,7 @@ impl MediaProvider for Fal {
         if req.kind == Some(MediaKind::Video) && req.input_path.is_some() {
             let (b, n) = read_input(req).await?;
             image = Some(input_data_uri(&b, &n));
-            model = model.replace("text-to-video", "image-to-video");
+            model = fal_i2v_endpoint(&model);
         }
         let body = fal_input(&model, req, image);
         let sub = read_json(post_json(&fal_submit_url(&model), &h, &body, &cancel).await?, &cancel).await?;
@@ -202,6 +261,7 @@ pub fn replicate_url(model: &str) -> String {
 
 pub fn replicate_body(model: &str, req: &MediaRequest, image: Option<String>) -> Value {
     let mut input = json!({ "prompt": req.prompt });
+    let name = model.split(':').next().unwrap_or(model);
     match req.kind {
         Some(MediaKind::Image) => {
             input["num_outputs"] = count(req).min(4).into();
@@ -213,18 +273,47 @@ pub fn replicate_body(model: &str, req: &MediaRequest, image: Option<String>) ->
                 input["seed"] = s.into();
             }
         }
+        Some(MediaKind::Video) if name.starts_with("google/veo-3.1") => {
+            input["duration"] = snap_u32(req.duration_secs.unwrap_or(6.0), &[4, 6, 8]).unwrap_or(6).into();
+            if let Some((w, h)) = req.size.as_deref().and_then(parse_size) {
+                input["aspect_ratio"] = if h > w { "9:16" } else { "16:9" }.into();
+            }
+            if let Some(s) = req.seed {
+                input["seed"] = s.into();
+            }
+            if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
+                input["negative_prompt"] = n.into();
+            }
+            if let Some(i) = image {
+                input["image"] = i.into();
+            }
+        }
+        Some(MediaKind::Video) if name == "minimax/video-01" => {
+            // video-01 takes only prompt (+ first_frame_image); no duration field.
+            if let Some(i) = image {
+                input["first_frame_image"] = i.into();
+            }
+        }
         Some(MediaKind::Video) => {
             if let Some(d) = req.duration_secs {
                 input["duration"] = (d.round() as u32).into();
             }
             if let Some(i) = image {
-                input["first_frame_image"] = i.clone().into();
                 input["image"] = i.into();
+            }
+        }
+        Some(MediaKind::Music) if name == "google/lyria-2" => {
+            // fixed-length clip: prompt, negative_prompt, seed only
+            if let Some(n) = req.negative_prompt.as_deref().filter(|n| !n.is_empty()) {
+                input["negative_prompt"] = n.into();
+            }
+            if let Some(s) = req.seed {
+                input["seed"] = s.into();
             }
         }
         Some(MediaKind::Music) => {
             if let Some(d) = req.duration_secs {
-                input["duration"] = (d.round() as u32).into();
+                input["duration"] = (d.round().clamp(1.0, 190.0) as u32).into();
             }
         }
         _ => {}
@@ -246,10 +335,10 @@ impl MediaProvider for Replicate {
         vec![
             model_info(id, "black-forest-labs/flux-schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
             model_info(id, "black-forest-labs/flux-dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
+            model_info(id, "google/veo-3.1-fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(&["1280x720", "720x1280"]).price("pay per use").done(),
             model_info(id, "minimax/video-01", MediaKind::Video, "MiniMax Video-01 (Hailuo)", false).price("pay per use").done(),
-            model_info(id, "google/veo-3-fast", MediaKind::Video, "Veo 3 Fast", false).price("pay per use").done(),
-            model_info(id, "google/lyria-2", MediaKind::Music, "Lyria 2 (music)", false).price("pay per use").done(),
-            model_info(id, "minimax/music-01", MediaKind::Music, "MiniMax Music-01", false).price("pay per use").done(),
+            model_info(id, "google/lyria-2", MediaKind::Music, "Lyria 2 (music)", false).desc("Fixed-length clip").price("pay per use").done(),
+            model_info(id, "stability-ai/stable-audio-2.5", MediaKind::Music, "Stable Audio 2.5", false).desc("Up to ~3 minutes").price("pay per use").done(),
         ]
     }
 
@@ -321,6 +410,11 @@ impl MediaProvider for Runway {
                 .sizes(&["1280x720", "720x1280"])
                 .price("pay per use")
                 .done(),
+            model_info("runway", "gen4.5", MediaKind::Video, "Runway Gen-4.5 (image to video)", false)
+                .desc("Needs an input image")
+                .sizes(&["1280x720", "720x1280"])
+                .price("pay per use")
+                .done(),
         ]
     }
 
@@ -372,6 +466,24 @@ mod tests {
         let req = MediaRequest { kind: Some(MediaKind::Image), prompt: "p".into(), ..Default::default() };
         assert_eq!(replicate_body("a/b:abc", &req, None)["version"], "abc");
         assert_eq!(find_urls(&json!({"output":["https://x/1.webp"]})), vec!["https://x/1.webp"]);
+    }
+    #[test]
+    fn fal_video_shapes() {
+        let req = MediaRequest { kind: Some(MediaKind::Video), prompt: "p".into(), duration_secs: Some(5.0), size: Some("1024x1024".into()), ..Default::default() };
+        let b = fal_input("fal-ai/veo3.1", &req, None);
+        assert_eq!(b["duration"], "4s");
+        assert_eq!(b["aspect_ratio"], "16:9");
+        let b = fal_input("fal-ai/minimax/hailuo-2.3/standard/text-to-video", &req, None);
+        assert_eq!(b["duration"], "6");
+        assert!(b.get("aspect_ratio").is_none());
+        assert_eq!(fal_i2v_endpoint("fal-ai/veo3.1/fast"), "fal-ai/veo3.1/fast/image-to-video");
+        assert_eq!(fal_i2v_endpoint("fal-ai/kling-video/v3/standard/text-to-video"), "fal-ai/kling-video/v3/standard/image-to-video");
+        let r = replicate_body("google/veo-3.1-fast", &req, Some("data:x".into()));
+        assert_eq!(r["input"]["duration"], 4);
+        assert_eq!(r["input"]["image"], "data:x");
+        let r = replicate_body("minimax/video-01", &req, Some("data:x".into()));
+        assert!(r["input"].get("duration").is_none());
+        assert_eq!(r["input"]["first_frame_image"], "data:x");
     }
     #[test]
     fn runway() {

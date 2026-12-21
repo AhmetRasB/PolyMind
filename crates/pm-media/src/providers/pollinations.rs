@@ -1,6 +1,9 @@
-//! Pollinations (https://pollinations.ai): free image / TTS / STT, no key needed.
-//! Images work without a key (rate limited); speech and transcription now need a free
-//! key from https://enter.pollinations.ai (secret id "pollinations", label "default").
+//! Pollinations (https://pollinations.ai).
+//!
+//! Since 2026 `gen.pollinations.ai` needs a (free) key for every generation; get one at
+//! https://enter.pollinations.ai (secret id "pollinations", label "default").
+//! The only keyless path is the legacy host `image.pollinations.ai` (model `sana`, limited to
+//! 1 image / 45 s per network); it is exposed as model `sana`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -10,6 +13,9 @@ use pm_types::*;
 use crate::util::*;
 
 pub const BASE: &str = "https://gen.pollinations.ai";
+/// Legacy keyless image host (model `sana` only, 1 image per 45 s per network).
+pub const LEGACY_IMAGE_BASE: &str = "https://image.pollinations.ai";
+pub const KEYLESS_MODEL: &str = "sana";
 
 pub struct Pollinations {
     secrets: Arc<dyn SecretStore>,
@@ -37,6 +43,15 @@ pub fn image_url(prompt: &str, model: &str, w: u32, h: u32, seed: Option<u64>, n
     u
 }
 
+/// GET URL for the legacy keyless image endpoint.
+pub fn legacy_image_url(prompt: &str, w: u32, h: u32, seed: Option<u64>) -> String {
+    let mut u = format!("{LEGACY_IMAGE_BASE}/prompt/{}?model={KEYLESS_MODEL}&width={w}&height={h}&nologo=true", urlencoding::encode(prompt));
+    if let Some(s) = seed {
+        u.push_str(&format!("&seed={s}"));
+    }
+    u
+}
+
 pub fn speech_url(text: &str, model: &str, voice: Option<&str>) -> String {
     let mut u = format!("{BASE}/audio/{}?model={}", urlencoding::encode(text), urlencoding::encode(model));
     if let Some(v) = voice.filter(|v| !v.is_empty()) {
@@ -54,25 +69,30 @@ impl MediaProvider for Pollinations {
     async fn models(&self) -> Vec<MediaModelInfo> {
         let sq = &["512x512", "768x768", "1024x1024", "1280x720", "720x1280", "1536x1024"];
         let voices = &["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
-        let p = "free, no key";
         let has_key = api_key_opt(&self.secrets).await.is_some();
+        let free_key = "free key from enter.pollinations.ai";
         let mut v = vec![
-            model_info("pollinations", "flux", MediaKind::Image, "FLUX.1 schnell", true).desc("Fast open FLUX model").sizes(sq).price(p).done(),
-            model_info("pollinations", "z-image-turbo", MediaKind::Image, "Z-Image Turbo", true).desc("Sharp, fast image model (Alibaba)").sizes(sq).price(p).done(),
-            model_info("pollinations", "flux-klein", MediaKind::Image, "FLUX.2 klein 4B", true).sizes(sq).price(p).done(),
-            model_info("pollinations", "kontext", MediaKind::Image, "FLUX.1 Kontext pro", true).sizes(sq).price(p).done(),
-            model_info("pollinations", "black-forest-labs/flux.2-flex", MediaKind::Image, "FLUX.2 flex", true).sizes(sq).price(p).done(),
-            model_info("pollinations", "microsoft/mai-image-2.7-flash", MediaKind::Image, "MAI-Image 2.7 flash", true).sizes(sq).price(p).done(),
-            model_info("pollinations", "tts-1", MediaKind::Speech, "OpenAI TTS-1 (via Pollinations)", true).voices(voices).price(p).done(),
-            model_info("pollinations", "tts-1-hd", MediaKind::Speech, "OpenAI TTS-1 HD (via Pollinations)", true).voices(voices).price(p).done(),
-            model_info("pollinations", "microsoft/mai-voice-2.1", MediaKind::Speech, "MAI-Voice 2.1 (via Pollinations)", true).voices(&["en-US-Harper", "en-US-Grant", "de-DE-Harper", "de-DE-Grant"]).price(p).done(),
-            model_info("pollinations", "whisper-1", MediaKind::Transcription, "Whisper large v3 (via Pollinations)", true).price(p).done(),
-            model_info("pollinations", "microsoft/mai-transcribe-2", MediaKind::Transcription, "MAI-Transcribe 2 (via Pollinations)", true).price(p).done(),
+            model_info("pollinations", KEYLESS_MODEL, MediaKind::Image, "Sana (no key)", true)
+                .desc("Keyless: 1 image every 45 s per network, 1024px max")
+                .sizes(&["512x512", "768x768", "1024x1024"])
+                .price("free, no key (rate limited)")
+                .done(),
+            model_info("pollinations", "flux", MediaKind::Image, "FLUX.1 schnell", true).desc("Fast open FLUX model").sizes(sq).price(free_key).done(),
+            model_info("pollinations", "z-image-turbo", MediaKind::Image, "Z-Image Turbo", true).desc("Sharp, fast image model (Alibaba)").sizes(sq).price(free_key).done(),
+            model_info("pollinations", "flux-klein", MediaKind::Image, "FLUX.2 klein 4B", true).sizes(sq).price(free_key).done(),
+            model_info("pollinations", "openmoss/moss-image", MediaKind::Image, "MOSS Image", true).sizes(sq).price(free_key).done(),
+            model_info("pollinations", "kontext", MediaKind::Image, "FLUX.1 Kontext pro", true).sizes(sq).price(free_key).done(),
+            model_info("pollinations", "black-forest-labs/flux.2-flex", MediaKind::Image, "FLUX.2 flex", true).sizes(sq).price(free_key).done(),
+            model_info("pollinations", "microsoft/mai-image-2.7-flash", MediaKind::Image, "MAI-Image 2.7 flash", true).sizes(sq).price(free_key).done(),
+            model_info("pollinations", "tts-1", MediaKind::Speech, "OpenAI TTS-1 (via Pollinations)", true).voices(voices).price(free_key).done(),
+            model_info("pollinations", "tts-1-hd", MediaKind::Speech, "OpenAI TTS-1 HD (via Pollinations)", true).voices(voices).price(free_key).done(),
+            model_info("pollinations", "microsoft/mai-voice-2.1", MediaKind::Speech, "MAI-Voice 2.1 (via Pollinations)", true).voices(&["en-US-Harper", "en-US-Grant", "de-DE-Harper", "de-DE-Grant"]).price(free_key).done(),
+            model_info("pollinations", "whisper-1", MediaKind::Transcription, "Whisper large v3 (via Pollinations)", true).price(free_key).done(),
+            model_info("pollinations", "microsoft/mai-transcribe-2.5", MediaKind::Transcription, "MAI-Transcribe 2.5 (via Pollinations)", true).price(free_key).done(),
         ];
         for m in &mut v {
-            if m.kind != MediaKind::Image || m.model.model != "flux" {
+            if m.model.model != KEYLESS_MODEL {
                 m.needs_key = !has_key;
-                m.price_hint = Some("free key from enter.pollinations.ai".into());
             }
         }
         v
@@ -85,6 +105,34 @@ impl MediaProvider for Pollinations {
             headers.push(bearer(&k));
         }
         match req.kind {
+            Some(MediaKind::Image) if model == KEYLESS_MODEL => {
+                let (w, h) = size_or(req, (1024, 1024));
+                let (w, h) = (w.min(1024), h.min(1024));
+                let mut out = vec![];
+                // Without a seed the service answers every identical prompt with the same (cached) image.
+                let base_seed = req.seed.unwrap_or_else(|| now_ms() as u64 % 1_000_000);
+                for i in 0..count(req) {
+                    let seed = Some(base_seed + i as u64);
+                    let url = legacy_image_url(&req.prompt, w, h, seed);
+                    // The anonymous tier allows one image per 45 s per network: wait and retry.
+                    let mut tries = 0;
+                    let bytes = loop {
+                        match download(&url, &[], &cancel).await {
+                            Err(ProviderError::RateLimited { retry_after_ms, .. }) if tries < 2 => {
+                                tries += 1;
+                                let ms = retry_after_ms.unwrap_or(45_000).clamp(1_000, 60_000) + 1_000;
+                                sleep_cancel(std::time::Duration::from_millis(ms), &cancel).await?;
+                            }
+                            r => break r?,
+                        }
+                    };
+                    out.push(save_bytes(out_dir, bytes, "jpg").await?);
+                }
+                Ok(out)
+            }
+            Some(MediaKind::Image) if headers.is_empty() => Err(ProviderError::Auth {
+                message: "this Pollinations model needs a free API key from https://enter.pollinations.ai - or pick the keyless Sana model".into(),
+            }),
             Some(MediaKind::Image) => {
                 let (w, h) = size_or(req, (1024, 1024));
                 let n = count(req);
@@ -137,6 +185,8 @@ mod tests {
     fn urls() {
         let u = image_url("a red cat", "flux", 512, 768, Some(7), None);
         assert_eq!(u, "https://gen.pollinations.ai/image/a%20red%20cat?width=512&height=768&model=flux&nologo=true&seed=7");
+        let l = legacy_image_url("a cat", 512, 512, None);
+        assert_eq!(l, "https://image.pollinations.ai/prompt/a%20cat?model=sana&width=512&height=512&nologo=true");
         let s = speech_url("hi there", "tts-1", Some("nova"));
         assert!(s.ends_with("/audio/hi%20there?model=tts-1&voice=nova"));
     }

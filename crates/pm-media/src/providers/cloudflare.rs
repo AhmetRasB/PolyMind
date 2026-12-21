@@ -57,9 +57,7 @@ impl MediaProvider for Cloudflare {
         let p = "free daily allowance";
         vec![
             model_info(ID, "@cf/black-forest-labs/flux-1-schnell", MediaKind::Image, "FLUX.1 schnell", true).sizes(&["1024x1024"]).price(p).done(),
-            model_info(ID, "@cf/stabilityai/stable-diffusion-xl-base-1.0", MediaKind::Image, "Stable Diffusion XL", true).sizes(&["512x512", "768x768", "1024x1024"]).price(p).done(),
-            model_info(ID, "@cf/bytedance/stable-diffusion-xl-lightning", MediaKind::Image, "SDXL Lightning", true).sizes(&["1024x1024"]).price(p).done(),
-            model_info(ID, "@cf/myshell-ai/melotts", MediaKind::Speech, "MeloTTS", true).price(p).done(),
+            model_info(ID, "@cf/deepgram/aura-1", MediaKind::Speech, "Deepgram Aura 1", true).voices(&["angus", "asteria", "arcas", "orion", "orpheus", "athena", "luna", "zeus", "perseus", "helios", "hera", "stella"]).desc("English").price(p).done(),
             model_info(ID, "@cf/openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).price(p).done(),
             model_info(ID, "@cf/openai/whisper", MediaKind::Transcription, "Whisper", true).price(p).done(),
         ]
@@ -92,10 +90,22 @@ impl MediaProvider for Cloudflare {
                 Ok(out)
             }
             Some(MediaKind::Speech) => {
-                let body = serde_json::json!({ "prompt": req.prompt, "lang": lang_code(req.language.as_deref()) });
-                let v = read_json(post_json(&url, &h, &body, &cancel).await?, &cancel).await?;
-                let b64 = first_str(&v, &["/result/audio", "/audio"]).ok_or_else(|| ProviderError::other("Cloudflare returned no audio"))?;
-                Ok(vec![save_bytes(out_dir, b64_decode(b64)?, "mp3").await?])
+                let body = serde_json::json!({
+                    "text": req.prompt,
+                    "speaker": req.voice.as_deref().filter(|v| !v.is_empty()).unwrap_or("angus"),
+                    "encoding": "mp3",
+                });
+                let r = post_json(&url, &h, &body, &cancel).await?;
+                let is_json = r.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|c| c.contains("json")).unwrap_or(false);
+                let bytes = read_bytes(r, &cancel).await?;
+                if is_json {
+                    // Older audio models answer {"result":{"audio":"<base64>"}}.
+                    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| ProviderError::other(e.to_string()))?;
+                    let b64 = first_str(&v, &["/result/audio", "/audio"]).ok_or_else(|| ProviderError::other("Cloudflare returned no audio"))?;
+                    Ok(vec![save_bytes(out_dir, b64_decode(b64)?, "mp3").await?])
+                } else {
+                    Ok(vec![save_bytes(out_dir, bytes, "mp3").await?])
+                }
             }
             Some(MediaKind::Transcription) => {
                 let (bytes, _) = read_input(req).await?;
@@ -125,7 +135,7 @@ mod tests {
         assert_eq!(run_url("acc", "@cf/x/y"), "https://api.cloudflare.com/client/v4/accounts/acc/ai/run/@cf/x/y");
         let b = image_body("@cf/black-forest-labs/flux-1-schnell", "p", None, None, None);
         assert_eq!(b["steps"], 6);
-        let b = image_body("@cf/stabilityai/stable-diffusion-xl-base-1.0", "p", Some("n"), Some((512, 512)), Some(3));
+        let b = image_body("@cf/some/sd-model", "p", Some("n"), Some((512, 512)), Some(3));
         assert_eq!(b["width"], 512);
         assert_eq!(b["seed"], 3);
     }

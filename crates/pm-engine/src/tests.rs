@@ -1110,3 +1110,95 @@ fn ask_model_with_context_is_network_risk() {
         assert_eq!(c.risk(&json!({}), p), RiskLevel::Network);
     }
 }
+
+// ------------------------------------------------------------------ token saver (pm-compact)
+
+struct BigLogTool;
+
+#[async_trait::async_trait]
+impl Tool for BigLogTool {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec { name: "big_log".into(), description: "fake build log".into(), input_schema: json!({"type":"object"}) }
+    }
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
+        RiskLevel::ReadOnly
+    }
+    async fn call(&self, _input: Value, _ctx: &ToolContext) -> ToolOutput {
+        let mut s = String::new();
+        for i in 0..400 {
+            s.push_str(&format!("   Compiling crate-{i} v1.{i}.0 (/work/crates/crate-{i})\n"));
+        }
+        s.push_str("error[E0432]: unresolved import `foo::bar`\n");
+        ToolOutput::ok(s)
+    }
+}
+
+fn big_log_h(saver: bool) -> H {
+    let router = Arc::new(FakeRouter {
+        script: Box::new(|_, req, _| {
+            if is_title(req) {
+                text_events("t")
+            } else if last_is_tool(req) {
+                text_events("done")
+            } else {
+                call_events("c1", "big_log", json!({}))
+            }
+        }),
+        calls: Mutex::new(vec![]),
+        models: vec![info("anthropic/claude", 128_000, true)],
+        hang: false,
+    });
+    let store = Arc::new(MemStore::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev2 = events.clone();
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![Arc::new(BigLogTool)]));
+    let gate = Arc::new(ScriptGate { decision: PermissionDecision::Allow, asked: AtomicUsize::new(0) });
+    let mut cfg = EngineConfig::default();
+    cfg.default_target = model_target("anthropic/claude");
+    cfg.checkpoints_enabled = false;
+    let engine = Engine::new(
+        EngineDeps { router: router.clone(), tools, store: store.clone(), checkpointer: None, permission: gate.clone(), events: EventSink::new(move |e| ev2.lock().unwrap().push(e)) },
+        cfg,
+    );
+    engine.set_home_dir(Some(tmpdir()));
+    if saver {
+        let c = pm_compact::Compactor::from_config(&pm_compact::CompactConfig::free_tier());
+        engine.set_compaction(Some((c, pm_compact::CompactSettings::default())));
+    }
+    H { engine, router, store, events, gate, tool_calls: Arc::new(Mutex::new(vec![])) }
+}
+
+async fn run_big_log(h: &H) -> (ChatRequest, String) {
+    let s = new_session(h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "build it")).await.unwrap();
+    assert!(matches!(wait_finished(h, &run).await, AgentEvent::RunFinished { error: None, .. }));
+    let req = h.router.recorded().into_iter().map(|(_, r)| r).find(|r| last_is_tool(r)).expect("follow-up request");
+    let result = match &req.messages.last().unwrap().parts[0] {
+        ContentPart::ToolResult { content, .. } => content.clone(),
+        other => panic!("{other:?}"),
+    };
+    (req, result)
+}
+
+#[tokio::test]
+async fn token_saver_compacts_tool_output_and_offers_recovery() {
+    let h = big_log_h(true);
+    let (req, result) = run_big_log(&h).await;
+    assert!(result.contains("[compact:"), "no footer: {result}");
+    assert!(result.contains("error[E0432]"), "the error line must survive");
+    assert!(result.len() < 8_000, "not compacted: {} bytes", result.len());
+    assert!(req.tools.iter().any(|t| t.name == "recover_output"), "recover tool missing");
+    assert!(req.system.as_deref().unwrap_or("").len() > 0);
+    let report = h.engine.compaction_report().unwrap();
+    assert!(report.outputs_compacted >= 1 && report.tokens_after < report.tokens_before);
+}
+
+#[tokio::test]
+async fn token_saver_is_off_by_default() {
+    let h = big_log_h(false);
+    let (req, result) = run_big_log(&h).await;
+    assert!(!result.contains("[compact:"));
+    assert!(result.lines().count() > 300);
+    assert!(!req.tools.iter().any(|t| t.name == "recover_output"));
+    assert!(h.engine.compaction_report().is_none());
+}

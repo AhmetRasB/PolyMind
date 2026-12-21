@@ -211,6 +211,8 @@ pub struct Engine {
     pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
     pub(crate) me: Weak<Engine>,
     home: Mutex<Option<PathBuf>>,
+    /// Token saver (terse replies, tool-output compaction); `None` = off. POLYMIND: compact
+    compaction: Mutex<Option<(Arc<pm_compact::Compactor>, pm_compact::CompactSettings)>>,
 }
 
 impl Engine {
@@ -223,6 +225,7 @@ impl Engine {
             headless_policy: Mutex::new(HashMap::new()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
+            compaction: Mutex::new(None),
         })
     }
 
@@ -237,6 +240,37 @@ impl Engine {
     /// Override the home directory used for global rules / skills / workflows (default: user home).
     pub fn set_home_dir(&self, home: Option<PathBuf>) {
         *lock(&self.home) = home;
+    }
+
+    /// Turn the token saver on (or off with `None`). See `crates/pm-compact/README.md`. POLYMIND: compact
+    pub fn set_compaction(&self, c: Option<(Arc<pm_compact::Compactor>, pm_compact::CompactSettings)>) {
+        *lock(&self.compaction) = c;
+    }
+
+    /// Savings so far, for the usage page.
+    pub fn compaction_report(&self) -> Option<pm_compact::SavingsReport> {
+        lock(&self.compaction).as_ref().map(|(c, _)| c.report())
+    }
+
+    /// Compactor + effective config for a request routed to `target`. Provider tier is derived from the
+    /// model info: CLI bridges are subscriptions, free/local models are the free tier (smallest quotas), the rest paid.
+    pub(crate) async fn compaction_for(&self, target: &RouteTarget) -> Option<(Arc<pm_compact::Compactor>, pm_compact::CompactConfig)> {
+        let (compactor, settings) = lock(&self.compaction).clone()?;
+        let info = match target {
+            RouteTarget::Model { model, .. } => self.deps.router.get_model(model).await,
+            _ => None,
+        };
+        let (provider, tier) = match &info {
+            Some(i) if i.provider.ends_with("-cli") => (i.provider.as_str(), ProviderTier::Subscription),
+            Some(i) if i.free => (i.provider.as_str(), ProviderTier::Free),
+            Some(i) => (i.provider.as_str(), ProviderTier::Paid),
+            None => ("", ProviderTier::Free), // `Auto` routes to free models first
+        };
+        let cfg = settings.resolve(provider, tier);
+        if cfg.is_noop() {
+            return None;
+        }
+        Some((compactor, cfg))
     }
 
     pub(crate) fn home(&self) -> Option<PathBuf> {

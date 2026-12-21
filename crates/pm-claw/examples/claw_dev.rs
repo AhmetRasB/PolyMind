@@ -58,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
     );
 
     engine.set_home_dir(Some(tmp.path().join("home"))); // POLYMIND: skills (throw-away ~/.polymind: plugins, skills, state)
+    engine.set_compaction(Some((pm_compact::Compactor::from_config(&pm_compact::CompactConfig::free_tier()), pm_compact::CompactSettings::default()))); // POLYMIND: compact
     let mut extras = pm_claw::ClawExtras::default();
     extras.media = Some(media); // POLYMIND: studio
     extras.knowledge = Some(knowledge); // POLYMIND: studio

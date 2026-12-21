@@ -226,6 +226,10 @@ impl Engine {
             let mut messages = self.deps.store.list_messages(&session.id).await?;
             let mut system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
             let mut history = compact::build_history(&messages, summary.as_ref());
+            let token_saver = self.compaction_for(&target).await; // POLYMIND: compact
+            if let Some((c, ccfg)) = &token_saver {
+                (system, history) = apply_token_saver(c, ccfg, system, history);
+            }
             let mut est = compact::estimate_request(&system, &history, &specs);
             if est * 4 > window * 3 && compactions < 3 {
                 compactions += 1;
@@ -235,6 +239,9 @@ impl Engine {
                         messages = self.deps.store.list_messages(&session.id).await?;
                         system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
                         history = compact::build_history(&messages, summary.as_ref());
+                        if let Some((c, ccfg)) = &token_saver {
+                            (system, history) = apply_token_saver(c, ccfg, system, history);
+                        }
                         est = compact::estimate_request(&system, &history, &specs);
                         self.notice(NoticeLevel::Info, "Conversation compacted to fit the context window");
                     }
@@ -380,6 +387,13 @@ impl Engine {
         for t in self.deps.tools.list() {
             let n = t.spec().name;
             if permitted(&n) && seen.insert(n) {
+                out.push(t);
+            }
+        }
+        // POLYMIND: compact (lets the model fetch the original of a compacted tool output)
+        if let Some((c, _)) = lock(&self.compaction).as_ref() {
+            let t = c.recover_tool();
+            if seen.insert(t.spec().name) {
                 out.push(t);
             }
         }
@@ -797,6 +811,16 @@ impl Engine {
             }
             (None, None) => ToolOutput::err("tool unavailable"),
         };
+        // POLYMIND: compact (the original stays recoverable through `recover_output`)
+        if p.immediate.is_none() {
+            let target = lock(&self.runs).get(&rp.run_id).map(|r| r.target.clone());
+            if let Some((c, ccfg)) = match target {
+                Some(t) => self.compaction_for(&t).await,
+                None => None,
+            } {
+                out = c.compact_tool_output(&ccfg, &p.name, out);
+            }
+        }
         out.content = clip(&out.content, MAX_TOOL_OUTPUT);
         self.emit(AgentEvent::ToolCallFinished {
             run_id: rp.run_id.clone(),
@@ -872,4 +896,10 @@ impl Engine {
             self.emit(AgentEvent::SessionUpdated { session: s });
         }
     }
+}
+
+/// Terse-reply prompt fragment and old-tool-output trimming for one request. Never touches user messages.
+fn apply_token_saver(c: &pm_compact::Compactor, cfg: &pm_compact::CompactConfig, system: String, history: Vec<Message>) -> (String, Vec<Message>) {
+    let sample = history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default();
+    (c.system_with_terse(cfg, &system, &sample), c.prepare_history(cfg, history))
 }

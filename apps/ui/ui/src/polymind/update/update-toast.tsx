@@ -1,0 +1,173 @@
+// POLYMIND: update. Non-blocking corner popup ("Polymind X is available"), the "stop running tasks?" dialog and the
+// "Updated to X" notice. Mounted once in the app shell. Starts the update watcher (silent checks).
+import { createMemo, For, onSettled, Show } from "solid-js";
+import { useOptionalApplication } from "../../lib/reactive/context.ts";
+import {
+  acknowledgeUpdated, cancelWarning, closePopup, installAndRestart, popupClosed, restartNow, retryInstall, skipVersion,
+  snoozeVersion, startUpdateWatcher, updateBusy, updateCallError, updateState, updateWarning,
+} from "./store.ts";
+import { clampPercent, formatBytes, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
+import { errorWords, kindLabel, tu } from "./strings.ts";
+import "./update.css";
+
+export function UpdateProgressBar(props: { percent: number | null; label: string }) {
+  return (
+    <div
+      class={["pm-upd-bar", { "pm-upd-bar--indeterminate": props.percent === null }]}
+      role="progressbar"
+      aria-label={props.label}
+      aria-valuemin="0"
+      aria-valuemax="100"
+      aria-valuenow={props.percent ?? undefined}
+    >
+      <div class="pm-upd-bar__fill" style={{ width: props.percent === null ? "40%" : `${clampPercent(props.percent)}%` }} />
+    </div>
+  );
+}
+
+export function UpdateToast() {
+  const app = useOptionalApplication();
+  onSettled(() => {
+    if (app) {
+      startUpdateWatcher(app);
+    }
+  });
+  const s = updateState;
+  const mode = createMemo(() => popupMode(s(), popupClosed()));
+  const version = () => s()?.installVersion ?? s()?.version ?? "";
+  const lines = createMemo(() => notesPreview(s()?.notes, 4));
+  const percent = () => s()?.progress?.percent ?? null;
+
+  return (
+    <>
+      <div class="pm-upd-stack" aria-live="polite">
+        <Show when={s()?.updated}>
+          {(u) => (
+            <section class="pm-upd" role="status" data-testid="update-updated">
+              <h3 class="pm-upd__title">{tu("updatedTitle", { version: u().version })}</h3>
+              <Show when={notesPreview(u().notes, 4).length > 0}>
+                <p class="pm-upd__sub">{tu("updatedHint")}</p>
+                <ul class="pm-upd__notes">
+                  <For each={notesPreview(u().notes, 4)}>{(l) => <li>{l}</li>}</For>
+                </ul>
+              </Show>
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm primary" onClick={() => void acknowledgeUpdated()}>
+                  {tu("ok")}
+                </button>
+              </div>
+            </section>
+          )}
+        </Show>
+
+        <Show when={mode() !== "hidden"}>
+          <section class="pm-upd" role="status" data-testid="update-popup" data-mode={mode()}>
+            <Show when={mode() === "available"}>
+              <h3 class="pm-upd__title">{tu("availableTitle", { version: version() })}</h3>
+              <p class="pm-upd__sub">{tu("availableSub", { current: s()?.current ?? "" })}</p>
+              <Show when={lines().length > 0}>
+                <ul class="pm-upd__notes">
+                  <For each={lines()}>{(l) => <li>{l}</li>}</For>
+                </ul>
+              </Show>
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void installAndRestart()}>
+                  {tu("updateNow")}
+                </button>
+                <button type="button" class="btn btn--sm" onClick={() => void snoozeVersion(version())}>
+                  {tu("later")}
+                </button>
+                <button type="button" class="btn btn--sm pm-upd__link" onClick={() => void skipVersion(version())}>
+                  {tu("skip")}
+                </button>
+              </div>
+            </Show>
+
+            <Show when={mode() === "downloading"}>
+              <h3 class="pm-upd__title">{tu("downloadingTitle", { version: version() })}</h3>
+              <UpdateProgressBar percent={percent()} label={tu("progressLabel")} />
+              <p class="pm-upd__sub">
+                <Show when={percent() !== null} fallback={formatBytes(s()?.progress?.downloaded ?? 0)}>
+                  {percent()}%
+                  <Show when={s()?.progress?.total}>{(t) => <> · {formatBytes(s()?.progress?.downloaded ?? 0)} / {formatBytes(t())}</>}</Show>
+                </Show>
+              </p>
+              <p class="pm-upd__sub">{tu("downloadingHint")}</p>
+            </Show>
+
+            <Show when={mode() === "ready"}>
+              <h3 class="pm-upd__title">{tu("readyTitle", { version: version() })}</h3>
+              <p class="pm-upd__sub">{tu("readyHint")}</p>
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void restartNow(false)}>
+                  {tu("restart")}
+                </button>
+                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                  {tu("later")}
+                </button>
+              </div>
+            </Show>
+
+            <Show when={mode() === "restarting"}>
+              <h3 class="pm-upd__title">{tu("restarting")}</h3>
+              <UpdateProgressBar percent={null} label={tu("restarting")} />
+            </Show>
+
+            <Show when={mode() === "failed"}>
+              <h3 class="pm-upd__title">{tu("failedTitle")}</h3>
+              <p class="pm-upd__error" role="alert">{errorWords(s()?.error?.code)}</p>
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void retryInstall()}>
+                  {tu("retry")}
+                </button>
+                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                  {tu("close")}
+                </button>
+              </div>
+            </Show>
+            <Show when={updateCallError() && mode() !== "failed"}>
+              <p class="pm-upd__error" role="alert">{updateCallError()}</p>
+            </Show>
+          </section>
+        </Show>
+      </div>
+
+      <Show when={updateWarning()}>
+        {(w) => {
+          const running = () => w().running;
+          let cancel: HTMLButtonElement | undefined;
+          onSettled(() => cancel?.focus());
+          return (
+            <div class="pm-upd-backdrop" onClick={cancelWarning} onKeyDown={(e) => e.key === "Escape" && cancelWarning()}>
+              <div
+                class="pm-upd-dialog"
+                role="alertdialog"
+                aria-modal="true"
+                aria-labelledby="pm-upd-warn-title"
+                data-testid="update-warning"
+                onClick={(e) => e.stopPropagation()}
+              >
+                <h3 id="pm-upd-warn-title" class="pm-upd__title">
+                  {running().total === 1 ? tu("warnTitleOne") : tu("warnTitle", { count: running().total })}
+                </h3>
+                <p class="pm-upd__sub">{tu("warnBody")}</p>
+                <ul class="pm-upd__notes">
+                  <For each={runningBreakdown(running())}>{(k) => <li>{kindLabel(k.key, k.count)}</li>}</For>
+                </ul>
+                <p class="pm-upd__sub">{tu("warnDrafts")}</p>
+                <div class="pm-upd__actions">
+                  <button type="button" class="btn btn--sm primary" ref={cancel} onClick={cancelWarning}>
+                    {tu("cancel")}
+                  </button>
+                  <button type="button" class="btn btn--sm danger" onClick={() => void restartNow(true)}>
+                    {tu("updateAnyway")}
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }}
+      </Show>
+    </>
+  );
+}

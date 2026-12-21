@@ -1,86 +1,126 @@
-// POLYMIND: in-app updates. The desktop shell checks the signed releases on GitHub; a plain browser has no updater and the
-// card stays hidden ({unsupported:true}).
-import { createSignal, Show } from "solid-js";
+// POLYMIND: Settings > Accounts & models > Updates. Current version, last check, "Check now", release notes, download progress,
+// "Install and restart", failures in plain words with a retry, the automatic-check switch. Shares its state with the corner popup
+// (polymind/update). Hidden in a plain browser: only the desktop app has an updater behind the gateway.
+import { createSignal, For, onSettled, Show } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
-import { formatUiError } from "../../lib/format-error.ts";
-import { getLocale } from "../../lib/reactive/i18n.ts";
-import { advertised } from "./store.ts";
-
-type Check = { unsupported?: boolean; current?: string; available?: boolean; version?: string | null; notes?: string | null };
-
-const S = {
-  title: ["Updates", "Güncellemeler"],
-  check: ["Check for updates", "Güncellemeleri denetle"],
-  checking: ["Checking…", "Denetleniyor…"],
-  upToDate: ["You are on the latest version", "En son sürümdesiniz"],
-  available: ["New version available:", "Yeni sürüm var:"],
-  install: ["Update and restart", "Güncelle ve yeniden başlat"],
-  installing: ["Downloading and installing…", "İndiriliyor ve kuruluyor…"],
-  current: ["Current version", "Geçerli sürüm"],
-} as const;
-const g = (k: keyof typeof S) => (getLocale().toLowerCase().startsWith("tr") ? S[k][1] : S[k][0]);
+import { notesPreview } from "../update/logic.ts";
+import {
+  checkNow, installAndRestart, restartNow, retryInstall, setAutoCheck, skipVersion, startUpdateWatcher, updateBusy,
+  updateCallError, updatesAvailable, updateState,
+} from "../update/store.ts";
+import { errorWords, tu, whenText } from "../update/strings.ts";
+import { UpdateProgressBar } from "../update/update-toast.tsx";
 
 export function UpdateCard(props: { app: ApplicationContext }) {
-  const [res, setRes] = createSignal<Check | null>(null);
-  const [busy, setBusy] = createSignal<"check" | "install" | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
-  const [supported, setSupported] = createSignal(true);
-  const call = <T,>(method: string) => {
-    const client = props.app.gateway.snapshot.client;
-    return client ? client.request<T>(method, {}) : Promise.reject(new Error("not connected"));
-  };
-  const check = async () => {
-    setBusy("check");
-    setError(null);
-    try {
-      const r = await call<Check>("polymind.update.check");
-      if (r.unsupported) {
-        setSupported(false);
-      }
-      setRes(r);
-    } catch (e) {
-      setError(formatUiError(e));
-    } finally {
-      setBusy(null);
-    }
-  };
-  const install = async () => {
-    setBusy("install");
-    setError(null);
-    try {
-      await call("polymind.update.install");
-    } catch (e) {
-      setError(formatUiError(e));
-      setBusy(null);
-    }
-  };
+  onSettled(() => startUpdateWatcher(props.app));
+  const s = updateState;
+  const [showAllNotes, setShowAllNotes] = createSignal(false);
+  const working = () => s()?.phase === "downloading" || s()?.phase === "restarting" || updateBusy() === "install" || updateBusy() === "restart";
+  const noteLines = () => (showAllNotes() ? (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()) : notesPreview(s()?.notes, 6, 200));
+  const allLines = () => (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()).length;
 
   return (
-    <Show when={advertised("polymind.update.check") && supported()}>
-      <section class="pm-acc-github">
-        <h3>{g("title")}</h3>
-        <div class="pm-acc-github-row">
-          <button class="btn btn--sm" type="button" disabled={busy() !== null} onClick={() => void check()}>
-            {busy() === "check" ? g("checking") : g("check")}
-          </button>
-          <Show when={res()}>
-            {(r) => (
-              <>
-                <Show when={r().current}><span class="muted">{g("current")}: {r().current}</span></Show>
-                <Show when={!r().available}><span>{g("upToDate")}</span></Show>
-                <Show when={r().available}>
-                  <span>{g("available")} <strong>{r().version}</strong></span>
-                  <button class="btn btn--sm" type="button" disabled={busy() !== null} onClick={() => void install()}>
-                    {busy() === "install" ? g("installing") : g("install")}
-                  </button>
+    <Show when={updatesAvailable() && s()}>
+      {(st) => (
+        <section class="pm-acc-github pm-upd-card" data-testid="update-card">
+          <h3>
+            {tu("cardTitle")}
+            <Show when={(st().available && st().notify) || st().phase === "ready"}>
+              <span class="pm-upd-dot" title={tu("settingsDot")} aria-label={tu("settingsDot")} />
+            </Show>
+          </h3>
+          <div class="pm-acc-github-row">
+            <button class="btn btn--sm" type="button" disabled={updateBusy() !== null || working()} onClick={() => void checkNow(false)}>
+              {updateBusy() === "check" ? tu("checking") : st().checkError ? tu("retry") : tu("checkNow")}
+            </button>
+            <span class="muted">{tu("currentVersion")}: {st().current}</span>
+            <span class="muted">
+              {tu("lastChecked")}: {st().lastChecked ? whenText(st().lastChecked as number) : tu("neverChecked")}
+            </span>
+          </div>
+
+          <Show when={st().checkError}>
+            {(e) => (
+              <p class="pm-acc-github-error" role="alert">
+                {errorWords(e().code)}
+                <Show when={e().code === "other" && e().detail}>
+                  <span class="muted"> {tu("details", { detail: e().detail })}</span>
                 </Show>
-              </>
+              </p>
             )}
           </Show>
-        </div>
-        <Show when={res()?.available && res()?.notes}>{(n) => <p class="muted">{n()}</p>}</Show>
-        <Show when={error()}>{(m) => <p class="pm-acc-github-error">{m()}</p>}</Show>
-      </section>
+
+          <Show when={!st().available && !st().checkError && st().phase === "idle"}>
+            <p class="muted">{tu("upToDate")}</p>
+          </Show>
+
+          <Show when={st().available || st().phase === "ready"}>
+            <p>
+              <strong>{tu("availableLine", { version: st().installVersion ?? st().version ?? "" })}</strong>
+              <Show when={st().skippedVersion && st().skippedVersion === st().version}>
+                {" "}
+                <span class="muted">{tu("skippedNote")}</span>{" "}
+                <button class="btn btn--sm pm-upd__link" type="button" onClick={() => void skipVersion(st().version ?? "", false)}>
+                  {tu("stopSkipping")}
+                </button>
+              </Show>
+              <Show when={st().snoozedUntil}>
+                {(u) => <span class="muted"> {tu("snoozedNote", { when: whenText(u()) })}</span>}
+              </Show>
+            </p>
+            <Show when={noteLines().length > 0}>
+              <div class="pm-upd-card__notes">
+                <div class="muted">{tu("notes")}</div>
+                <ul class="pm-upd__notes">
+                  <For each={noteLines()}>{(l) => <li>{l}</li>}</For>
+                </ul>
+                <Show when={!showAllNotes() && allLines() > 6}>
+                  <button class="btn btn--sm pm-upd__link" type="button" onClick={() => setShowAllNotes(true)}>
+                    …
+                  </button>
+                </Show>
+              </div>
+            </Show>
+            <Show when={st().phase === "downloading"}>
+              <UpdateProgressBar percent={st().progress?.percent ?? null} label={tu("progressLabel")} />
+              <p class="muted">{st().progress?.percent ?? 0}%</p>
+            </Show>
+            <Show when={st().phase === "restarting"}>
+              <p class="muted">{tu("restarting")}</p>
+            </Show>
+            <Show when={st().phase !== "downloading" && st().phase !== "restarting"}>
+              <div class="pm-acc-github-row">
+                <button
+                  class="btn btn--sm primary"
+                  type="button"
+                  disabled={updateBusy() !== null}
+                  onClick={() => void (st().phase === "ready" ? restartNow(false) : st().phase === "failed" ? retryInstall() : installAndRestart())}
+                >
+                  {st().phase === "failed" ? tu("retry") : tu("installRestart")}
+                </button>
+              </div>
+            </Show>
+          </Show>
+
+          <Show when={st().phase === "failed"}>
+            <p class="pm-acc-github-error" role="alert">
+              {tu("failedTitle")}. {errorWords(st().error?.code)}
+              <Show when={st().error?.code === "other" && st().error?.detail}>
+                <span class="muted"> {tu("details", { detail: st().error?.detail ?? "" })}</span>
+              </Show>
+            </p>
+          </Show>
+          <Show when={updateCallError()}>
+            <p class="pm-acc-github-error" role="alert">{updateCallError()}</p>
+          </Show>
+
+          <label class="pm-upd-card__auto">
+            <input type="checkbox" checked={st().autoCheck} onChange={(e) => void setAutoCheck(e.currentTarget.checked)} />
+            <span>{tu("autoLabel")}</span>
+          </label>
+          <p class="muted pm-upd-card__hint">{tu("autoHint")}</p>
+        </section>
+      )}
     </Show>
   );
 }

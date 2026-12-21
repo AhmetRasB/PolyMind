@@ -18,6 +18,7 @@ mod users;
 // Polymind-only feature areas. Each module owns its methods: `pub const METHODS` plus
 // `pub async fn dispatch(ctx, method, params) -> Option<RpcResult>` (None = not mine).
 mod polymind_accounts;
+mod polymind_github;
 mod polymind_coding;
 mod polymind_council;
 mod polymind_local; // POLYMIND: local
@@ -97,6 +98,7 @@ pub fn advertised_methods() -> Vec<&'static str> {
     let mut v: Vec<&'static str> = METHODS.to_vec();
     for extra in [
         polymind_accounts::METHODS,
+        polymind_github::METHODS,
         polymind_coding::METHODS,
         polymind_council::METHODS,
         polymind_local::METHODS, // POLYMIND: local
@@ -128,6 +130,7 @@ pub const EVENTS: &[&str] = &[
     "shutdown",
     "presence",
     "polymind.accounts.changed", // POLYMIND: accounts
+    "polymind.github.changed",
     "polymind.local.progress", // POLYMIND: local
     "polymind.council.event", // POLYMIND: council
     "polymind.media.job", // POLYMIND: studio
@@ -164,7 +167,10 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
                         Some(r) => Some(r),
                         None => match polymind_studio::dispatch(ctx, method, &p).await {
                             Some(r) => Some(r),
-                            None => polymind_skills::dispatch(ctx, method, &p).await, // POLYMIND: skills
+                            None => match polymind_github::dispatch(ctx, method, &p).await {
+                                Some(r) => Some(r),
+                                None => polymind_skills::dispatch(ctx, method, &p).await, // POLYMIND: skills
+                            },
                         },
                     },
                 },

@@ -8,6 +8,7 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { GithubCard } from "./github-card.tsx";
 import { ModelsTab } from "./models-tab.tsx";
 import { ProvidersTab } from "./providers-tab.tsx";
 import { RoutingTab } from "./routing-tab.tsx";
@@ -46,6 +47,7 @@ export function AccountsPage() {
               {ta("setupGuide")}
             </button>
           </p>
+          <GithubCard app={app} />
           <div class="pm-acc-tabs">
             <HubTabs<Tab>
               id="pm-accounts"

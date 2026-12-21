@@ -63,6 +63,8 @@ pub struct UiExtras {
     pub checkpointer: Option<Arc<dyn Checkpointer>>,
     /// Native folder dialog supplied by the desktop shell (`polymind.projects.pickFolder`). // POLYMIND: coding
     pub folder_picker: Option<Arc<dyn FolderPicker>>,
+    /// Optional GitHub sign-in (`polymind.github.*`).
+    pub github: Option<Arc<crate::github::GithubLogin>>,
 }
 
 /// Native "choose a folder" dialog, implemented by the host (the Tauri shell).

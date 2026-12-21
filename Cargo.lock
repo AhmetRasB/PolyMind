@@ -4411,6 +4411,7 @@ dependencies = [
  "pm-store",
  "pm-tools",
  "pm-types",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",

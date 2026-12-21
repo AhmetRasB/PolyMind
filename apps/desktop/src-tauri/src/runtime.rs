@@ -120,7 +120,7 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
     engine.set_compaction(Some((pm_compact::Compactor::from_config(&compact_cfg), pm_compact::CompactSettings::default())));
 
     let runner: Arc<dyn HeadlessRunner> = Arc::new(EngineRunner { engine: engine.clone() });
-    let gateway = Gateway::new(router.clone(), store.clone(), secrets, hub.event_sink(), runner);
+    let gateway = Gateway::new(router.clone(), store.clone(), secrets.clone(), hub.event_sink(), runner);
 
     let extras = UiExtras {
         media: Some(media),
@@ -130,6 +130,7 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
         council: Some(Arc::new(pm_council::CouncilEnv::default())),
         council_history_dir: Some(data_dir.join("council-history")),
         folder_picker: Some(Arc::new(NativeFolderPicker { app })),
+        github: Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone())),
     };
     let deps = UiDeps { engine, router: router.clone(), store, mcp: mcp.clone(), gateway: Some(gateway.clone()), tools: Some(tools), gate: gate.clone(), hub, extras };
 

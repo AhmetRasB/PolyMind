@@ -7,6 +7,7 @@ mod conn;
 mod convert;
 mod ctx;
 mod gate;
+mod github;
 mod hub;
 mod methods;
 mod send;
@@ -17,6 +18,7 @@ mod wire;
 
 pub use ctx::{UiConfig, UiCtx, UiDeps, UiExtras, FolderPicker}; // POLYMIND: coding (FolderPicker)
 pub use gate::UiPermissionGate;
+pub use github::{GithubLogin, POLYMIND_CLIENT_ID};
 pub use hub::{UiEventHub, OutFrame};
 pub use methods::{advertised_methods, EVENTS as ADVERTISED_EVENTS, METHODS as ADVERTISED_METHODS};
 pub use server::UiServer;

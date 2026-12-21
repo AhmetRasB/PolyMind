@@ -240,3 +240,12 @@
     grid-template-columns: minmax(0, 1fr);
   }
 }
+
+/* GitHub sign-in card */
+.pm-acc-github { margin: 0 0 16px; padding: 12px 14px; border: 1px solid var(--border, rgba(127,127,127,.25)); border-radius: 10px; }
+.pm-acc-github h3 { margin: 0 0 4px; font-size: 14px; }
+.pm-acc-github p { margin: 0 0 8px; }
+.pm-acc-github-row { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.pm-acc-github-avatar { border-radius: 50%; }
+.pm-acc-github-code { font-size: 18px; letter-spacing: .12em; padding: 2px 8px; border-radius: 6px; background: rgba(127,127,127,.14); }
+.pm-acc-github-error { color: var(--danger, #b42318); font-size: 13px; }

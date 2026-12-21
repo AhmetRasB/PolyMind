@@ -1,0 +1,94 @@
+// POLYMIND: optional GitHub sign-in (Device Flow) card. The token never reaches the UI: the server keeps it in the OS
+// keychain and only sends the profile (login, name, avatar).
+import { createSignal, onCleanup, Show } from "solid-js";
+import type { ApplicationContext } from "../../app/context-types.ts";
+import { formatUiError } from "../../lib/format-error.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+import { advertised } from "./store.ts";
+
+type Status = {
+  signedIn: boolean;
+  profile: { login: string; name?: string | null; avatarUrl?: string | null; profileUrl?: string | null } | null;
+  pending: { userCode: string; verificationUri: string; expiresAt: number } | null;
+  error: string | null;
+};
+
+const S = {
+  title: ["GitHub account", "GitHub hesabı"],
+  hint: ["Optional. Polymind works fully without it; it only gives you an identity (name and avatar).", "İsteğe bağlı. Polymind bunsuz da tam çalışır; yalnızca bir kimlik (ad ve avatar) verir."],
+  signIn: ["Sign in with GitHub", "GitHub ile giriş yap"],
+  signOut: ["Sign out", "Çıkış yap"],
+  cancel: ["Cancel", "Vazgeç"],
+  open: ["Open GitHub", "GitHub'ı aç"],
+  code: ["Enter this code on GitHub:", "GitHub'da şu kodu girin:"],
+  waiting: ["Waiting for approval…", "Onay bekleniyor…"],
+  signedAs: ["Signed in as", "Giriş yapıldı:"],
+} as const;
+const g = (k: keyof typeof S) => (getLocale().toLowerCase().startsWith("tr") ? S[k][1] : S[k][0]);
+
+export function GithubCard(props: { app: ApplicationContext }) {
+  const [status, setStatus] = createSignal<Status | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  const call = <T,>(method: string) => {
+    const client = props.app.gateway.snapshot.client;
+    return client ? client.request<T>(method, {}) : Promise.reject(new Error("not connected"));
+  };
+  const load = () => call<Status>("polymind.github.status").then(setStatus, () => undefined);
+  void load();
+  const off = props.app.gateway.subscribeEvents((e) => {
+    if ((e as { event?: string }).event === "polymind.github.changed") {
+      void load();
+    }
+  });
+  onCleanup(off);
+
+  const start = async () => {
+    setError(null);
+    try {
+      await call("polymind.github.login.start");
+      await load();
+    } catch (e) {
+      setError(formatUiError(e));
+    }
+  };
+  const run = (method: string) => () => call(method).then(load, (e) => setError(formatUiError(e)));
+
+  return (
+    <Show when={advertised("polymind.github.status") && status()}>
+      {(s) => (
+        <section class="pm-acc-github">
+          <h3>{g("title")}</h3>
+          <p class="muted">{g("hint")}</p>
+          <Show when={s().signedIn && s().profile}>
+            {(p) => (
+              <div class="pm-acc-github-row">
+                <Show when={p().avatarUrl}>{(u) => <img class="pm-acc-github-avatar" src={u()} alt="" width="28" height="28" referrerpolicy="no-referrer" />}</Show>
+                <span>
+                  {g("signedAs")} <a href={p().profileUrl ?? `https://github.com/${p().login}`} target="_blank" rel="noopener noreferrer">{p().name || p().login}</a>
+                </span>
+                <button class="btn btn--sm" type="button" onClick={run("polymind.github.logout")}>{g("signOut")}</button>
+              </div>
+            )}
+          </Show>
+          <Show when={!s().signedIn && s().pending}>
+            {(p) => (
+              <div class="pm-acc-github-row">
+                <span>{g("code")}</span>
+                <code class="pm-acc-github-code">{p().userCode}</code>
+                <a class="btn btn--sm" href={p().verificationUri} target="_blank" rel="noopener noreferrer">{g("open")}</a>
+                <span class="muted">{g("waiting")}</span>
+                <button class="btn btn--sm" type="button" onClick={run("polymind.github.login.cancel")}>{g("cancel")}</button>
+              </div>
+            )}
+          </Show>
+          <Show when={!s().signedIn && !s().pending}>
+            <div class="pm-acc-github-row">
+              <button class="btn btn--sm" type="button" onClick={() => void start()}>{g("signIn")}</button>
+            </div>
+          </Show>
+          <Show when={error() ?? s().error}>{(m) => <p class="pm-acc-github-error">{m()}</p>}</Show>
+        </section>
+      )}
+    </Show>
+  );
+}

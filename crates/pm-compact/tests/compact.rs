@@ -214,9 +214,11 @@ fn terse_wiring() {
     let cfg = free();
     let c = Compactor::from_config(&cfg);
     let s = c.system_with_terse(&cfg, "You are Polymind.", "bu hatayı nasıl düzeltirim?");
-    assert!(s.starts_with("You are Polymind.") && s.contains("Yanıt biçimi"));
+    let tr = pm_compact::terse_fragment(cfg.terse, pm_compact::Lang::Tr).unwrap();
+    let en = pm_compact::terse_fragment(cfg.terse, pm_compact::Lang::En).unwrap();
+    assert!(s.starts_with("You are Polymind.") && s.ends_with(tr));
     let s = c.system_with_terse(&cfg, "You are Polymind.", "fix the bug");
-    assert!(s.contains("Response style: terse"));
+    assert!(s.ends_with(en) && !s.contains(tr));
     assert_eq!(c.system_with_terse(&CompactConfig::off(), "x", "y"), "x");
 }
 

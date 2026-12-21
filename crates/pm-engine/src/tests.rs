@@ -1202,3 +1202,69 @@ async fn token_saver_is_off_by_default() {
     assert!(!req.tools.iter().any(|t| t.name == "recover_output"));
     assert!(h.engine.compaction_report().is_none());
 }
+
+// ------------------------------------------------------------------ tool spec budget
+
+async fn first_request_tools(h: &H, plan: bool) -> Vec<String> {
+    let s = new_session(h).await;
+    if plan {
+        h.engine.set_mode(&s.id, AgentMode::Plan).await.unwrap();
+    }
+    let run = h.engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
+    wait_finished(h, &run).await;
+    let req = h.router.recorded().into_iter().map(|(_, r)| r).find(|r| !is_title(r)).expect("a request");
+    req.tools.iter().map(|t| t.name.clone()).collect()
+}
+
+#[tokio::test]
+async fn plan_mode_does_not_send_tools_it_would_refuse() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    let act = first_request_tools(&h, false).await;
+    for n in ["write_file", "read_file", "danger", "screenshot", "spawn_agent"] {
+        assert!(act.iter().any(|x| x == n), "{n} missing in Act mode: {act:?}");
+    }
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    let plan = first_request_tools(&h, true).await;
+    assert!(plan.iter().any(|x| x == "read_file"), "read tools must stay: {plan:?}");
+    assert!(plan.iter().any(|x| x == "switch_mode" && true), "switch_mode must stay: {plan:?}");
+    for n in ["write_file", "danger", "scoped_exec"] {
+        assert!(!plan.iter().any(|x| x == n), "{n} must not be sent in Plan mode: {plan:?}");
+    }
+}
+
+#[tokio::test]
+async fn load_skill_is_only_offered_when_skills_exist() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    let home = tmpdir();
+    h.engine.set_home_dir(Some(home.clone()));
+    let without = first_request_tools(&h, false).await;
+    assert!(!without.iter().any(|x| x == "load_skill"), "no skills installed: {without:?}");
+
+    let skill = home.join(".polymind").join("skills").join("demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(skill.join("SKILL.md"), "---\nname: demo\ndescription: A demo skill used by the test.\n---\nBody.\n").unwrap();
+    let h2 = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    h2.engine.set_home_dir(Some(home));
+    let with = first_request_tools(&h2, false).await;
+    assert!(with.iter().any(|x| x == "load_skill"), "a skill exists: {with:?}");
+}
+
+#[tokio::test]
+async fn token_saver_overhead_on_a_plain_turn_stays_small() {
+    // Measured because the first version added ~700 tokens to EVERY request (full terse fragment + recover tool).
+    let mut sizes = vec![];
+    for saver in [false, true] {
+        let h = big_log_h(saver);
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, "merhaba, kısaca bir şey sor")).await.unwrap();
+        // the scripted model calls the tool, so wait for the whole run and look at the FIRST request
+        wait_finished(&h, &run).await;
+        let req = h.router.recorded().into_iter().map(|(_, r)| r).find(|r| !is_title(r)).unwrap();
+        assert!(!req.tools.iter().any(|t| t.name == "recover_output"), "nothing compacted yet, so no recover tool");
+        let sys = req.system.as_deref().unwrap_or("").len();
+        let tools: usize = req.tools.iter().map(|t| serde_json::to_string(t).unwrap().len()).sum();
+        sizes.push(sys + tools);
+    }
+    let overhead = sizes[1].saturating_sub(sizes[0]);
+    assert!(overhead <= 1_000, "token saver adds {overhead} chars (~{} tokens) to a plain request", overhead / 4);
+}

@@ -4129,6 +4129,7 @@ dependencies = [
  "async-trait",
  "clap",
  "futures",
+ "pm-compact",
  "pm-engine",
  "pm-providers",
  "pm-router",

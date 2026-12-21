@@ -150,6 +150,8 @@ async fn build(data_dir: Option<PathBuf>) -> PmResult<App> {
         },
         cfg,
     );
+    // Token saver (terse replies, compacted tool output): the CLI is mostly used on small free quotas.
+    engine.set_compaction(Some((pm_compact::Compactor::from_config(&pm_compact::CompactConfig::free_tier()), pm_compact::CompactSettings::default())));
     Ok(App { router, engine, rx })
 }
 

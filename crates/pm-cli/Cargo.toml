@@ -16,6 +16,7 @@ pm-router.workspace = true
 pm-tools.workspace = true
 pm-store.workspace = true
 pm-engine = { workspace = true }
+pm-compact = { path = "../pm-compact" }
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

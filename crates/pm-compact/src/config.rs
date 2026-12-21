@@ -98,7 +98,9 @@ impl CompactConfig {
 
     /// Free and keyless providers (tiny daily quotas): compact as much as is safe.
     pub fn free_tier() -> Self {
-        Self { terse: TerseLevel::Full, tool_compaction: ToolCompaction::Full, min_output_tokens: 400, max_output_tokens: 1200, ..Self::default() }
+        // Terse is `lite`: the `full` fragment costs ~375 input tokens on EVERY request, which loses against its output savings
+        // on short turns (measured); `lite` costs ~150-180. Tool-output compaction stays `full` (that is where the big wins are).
+        Self { terse: TerseLevel::Lite, tool_compaction: ToolCompaction::Full, min_output_tokens: 400, max_output_tokens: 1200, ..Self::default() }
     }
 
     /// Paid APIs, subscriptions and local models: gentle defaults.
@@ -172,7 +174,7 @@ mod tests {
     fn tier_defaults() {
         let s = CompactSettings::default();
         assert_eq!(s.resolve("groq", ProviderTier::Free).tool_compaction, ToolCompaction::Full);
-        assert_eq!(s.resolve("groq", ProviderTier::Free).terse, TerseLevel::Full);
+        assert_eq!(s.resolve("groq", ProviderTier::Free).terse, TerseLevel::Lite); // `full` costs ~375 tokens per request
         assert_eq!(s.resolve("openai", ProviderTier::Paid).tool_compaction, ToolCompaction::Lite);
         assert_eq!(s.resolve("ollama", ProviderTier::Local).terse, TerseLevel::Lite);
     }

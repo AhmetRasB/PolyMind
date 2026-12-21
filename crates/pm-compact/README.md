@@ -11,7 +11,7 @@ A Rust port of the ideas of [caveman](https://github.com/JuliusBrussee/caveman) 
 | Recovery | every rewritten output is stored; footer `[compact:<id> ...]`; tool `recover_output` returns all / a line range / grep matches of the original, byte-exact | `Compactor::recover_tool` |
 | History | old tool outputs get a smaller budget, identical old outputs fold into a back-reference; input is never mutated (persist originals) | `Compactor::prepare_history` |
 | Report | tokens before/after, per kind, recoveries, terse-prompt overhead, net saved | `Compactor::report() -> SavingsReport` |
-| Config | per tier defaults: Free -> full, Paid/Local/Subscription -> lite; per-provider overrides | `CompactConfig`, `CompactSettings::resolve(provider_id, tier)` |
+| Config | per tier defaults: Free -> full tool compaction + `lite` terse replies, Paid/Local/Subscription -> lite; per-provider overrides | `CompactConfig`, `CompactSettings::resolve(provider_id, tier)` |
 
 Safety rules (same spirit as caveman): the user's messages are never rewritten; file reads are never
 reformatted (lite leaves them alone; full only elides the middle of huge files and keeps the rest byte-exact);
@@ -26,7 +26,7 @@ terse mode may cut are carried by suffixes and particles (`-ma/-me`, `-dı/-miş
 The Turkish fragments therefore compress ceremony, hedging, recap and tool-call narration only, forbid dropping
 suffixes and particles, never drop `değil/yok/asla/hiç/yalnız/hariç`, keep code/paths/errors/numbers verbatim, and
 require plain full sentences for security warnings and irreversible actions. `TerseLang::Auto` picks Turkish from the
-user's last message (Turkish letters / common words), otherwise English. Each fragment costs 250-480 input tokens.
+user's last message (Turkish letters / common words), otherwise English. Each fragment costs 250-480 input tokens (`lite` ~150-180, `full` ~375) **on every request**, which is why the free tier defaults to `lite` terse: `full` lost against its own output savings on short turns (measured in `pm-engine` tests). The `recover_output` tool is only offered once something in the conversation was compacted.
 
 ## Benchmarks (estimated tokens, synthetic but realistic fixtures in `tests/fixtures.rs`)
 

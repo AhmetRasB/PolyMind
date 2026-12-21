@@ -217,8 +217,11 @@ impl Engine {
                 });
             }
 
-            let tools: Vec<Arc<dyn Tool>> = if tools_ok { self.build_tools(rp, profile.as_ref()) } else { vec![] };
-            let specs: Vec<ToolSpec> = tools.iter().map(|t| t.spec()).collect();
+            let tools: Vec<Arc<dyn Tool>> = if tools_ok { self.build_tools(rp, profile.as_ref(), !disk.skills.is_empty()) } else { vec![] };
+            // Plan mode: the specs of tools the engine would refuse are not sent (tokens), but the tools stay callable so a
+            // model that still asks for one (history from Act mode) gets the explicit "Plan mode is active" refusal.
+            let plan_mode = session.mode == AgentMode::Plan;
+            let mut specs: Vec<ToolSpec> = tools.iter().filter(|t| !(plan_mode && Self::refused_in_plan(t))).map(|t| t.spec()).collect();
             let window = info.as_ref().and_then(|i| i.context_window).unwrap_or(128_000) as u64;
 
             // history + summary (+ compaction when close to the window)
@@ -230,6 +233,7 @@ impl Engine {
             if let Some((c, ccfg)) = &token_saver {
                 (system, history) = apply_token_saver(c, ccfg, system, history);
             }
+            drop_unneeded_recover_tool(&mut specs, &history);
             let mut est = compact::estimate_request(&system, &history, &specs);
             if est * 4 > window * 3 && compactions < 3 {
                 compactions += 1;
@@ -242,6 +246,7 @@ impl Engine {
                         if let Some((c, ccfg)) = &token_saver {
                             (system, history) = apply_token_saver(c, ccfg, system, history);
                         }
+                        drop_unneeded_recover_tool(&mut specs, &history);
                         est = compact::estimate_request(&system, &history, &specs);
                         self.notice(NoticeLevel::Info, "Conversation compacted to fit the context window");
                     }
@@ -360,7 +365,18 @@ impl Engine {
         })
     }
 
-    pub(crate) fn build_tools(self: &Arc<Self>, rp: &RunParams, profile: Option<&AgentProfile>) -> Vec<Arc<dyn Tool>> {
+    /// Tools the engine would refuse in Plan mode anyway; sending their specs only costs tokens (every MCP tool
+    /// counts: a server with 40 tools is thousands of tokens per request).
+    fn refused_in_plan(t: &Arc<dyn Tool>) -> bool {
+        let name = t.spec().name;
+        if matches!(name.as_str(), "switch_mode" | "ask_model" | "load_skill" | "recover_output") {
+            return false;
+        }
+        matches!(name.as_str(), "write_file" | "edit_file" | "bash" | "bash_output" | "kill_job")
+            || t.risk(&serde_json::Value::Null, std::path::Path::new(".")) > RiskLevel::ReadExternal
+    }
+
+    pub(crate) fn build_tools(self: &Arc<Self>, rp: &RunParams, profile: Option<&AgentProfile>, has_skills: bool) -> Vec<Arc<dyn Tool>> {
         let mut allow: Option<Vec<String>> = None;
         if let Some(p) = profile {
             if !p.tools.is_empty() {
@@ -380,6 +396,9 @@ impl Engine {
         for t in orchestrate::orchestration_tools(self.me.clone(), rp.depth < MAX_AGENT_DEPTH) {
             let n = t.spec().name;
             let always = matches!(n.as_str(), "ask_model" | "load_skill");
+            if n == "load_skill" && !has_skills {
+                continue; // nothing to load: saves ~120 tokens per request
+            }
             if (always || permitted(&n)) && seen.insert(n) {
                 out.push(t);
             }
@@ -902,4 +921,15 @@ impl Engine {
 fn apply_token_saver(c: &pm_compact::Compactor, cfg: &pm_compact::CompactConfig, system: String, history: Vec<Message>) -> (String, Vec<Message>) {
     let sample = history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default();
     (c.system_with_terse(cfg, &system, &sample), c.prepare_history(cfg, history))
+}
+
+/// `recover_output` is only useful once something in the conversation was compacted (its footer is in the history);
+/// before that its spec is ~275 tokens of pure overhead on every request.
+fn drop_unneeded_recover_tool(specs: &mut Vec<ToolSpec>, history: &[Message]) {
+    let has_footer = history.iter().any(|m| {
+        m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { content, .. } if content.contains(pm_compact::FOOTER_PREFIX)))
+    });
+    if !has_footer {
+        specs.retain(|s| s.name != "recover_output");
+    }
 }

@@ -12,6 +12,7 @@ pub mod pull;
 pub mod recommend;
 pub mod runtime;
 pub mod tune;
+pub mod whisper;
 
 pub use catalog::{catalog, ModelEntry, UseCase, Variant};
 pub use hardware::{detect as detect_hardware, GpuInfo, GpuVendor, HardwareInfo};

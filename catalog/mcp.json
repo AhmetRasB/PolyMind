@@ -1498,5 +1498,43 @@
       "env": {}
     },
     "homepage": "https://github.com/Rudra-ravi/wikipedia-mcp"
+  },
+  {
+    "replaces": null,
+    "free": true,
+    "requiresKey": "MS365_CLIENT_ID",
+    "params": {
+      "MS365_CLIENT_ID": "Azure app registration (client) ID",
+      "MS365_TENANT_ID": "Directory (tenant) ID, or common / consumers"
+    },
+    "license": "MIT",
+    "requires": [
+      "node"
+    ],
+    "tags": [
+      "outlook",
+      "calendar",
+      "teams"
+    ],
+    "id": "microsoft-365",
+    "name": "Microsoft 365 (Outlook, Calendar, Teams)",
+    "description": "Outlook mail, Calendar (Teams meetings), OneDrive and more through the Microsoft Graph API with your own Azure app registration. Read-only, calendar tools only. Sign in once with the device code (run: npx @softeria/ms-365-mcp-server@0.207.1 --login).",
+    "category": "productivity",
+    "transport": {
+      "type": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "@softeria/ms-365-mcp-server@0.207.1",
+        "--preset",
+        "calendar",
+        "--read-only"
+      ],
+      "env": {
+        "MS365_MCP_CLIENT_ID": "{MS365_CLIENT_ID}",
+        "MS365_MCP_TENANT_ID": "{MS365_TENANT_ID}"
+      }
+    },
+    "homepage": "https://github.com/Softeria/ms-365-mcp-server"
   }
 ]

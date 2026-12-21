@@ -3,6 +3,8 @@
 //!
 //! Depends only on `pm-types`. Providers implement `pm_types::MediaProvider`.
 
+pub mod lang;
+pub mod oneshot;
 pub mod providers;
 pub mod util;
 
@@ -389,5 +391,7 @@ pub async fn finalize_assets(assets: Vec<MediaAsset>, day_dir: &Path, job_id: &s
     Ok(out)
 }
 
+#[cfg(test)]
+pub(crate) mod mockhttp;
 #[cfg(test)]
 mod tests;

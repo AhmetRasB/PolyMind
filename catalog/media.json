@@ -44,7 +44,10 @@
   "priceHint": "free daily allowance",
   "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
   "keyNote": "API token + account id (secret label account_id)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "groq/whisper-large-v3-turbo",
@@ -59,7 +62,10 @@
   "priceHint": "free tier",
   "signupUrl": "https://console.groq.com/keys",
   "keyNote": "Free API key",
-  "default": true
+  "default": true,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "groq/whisper-large-v3",
@@ -74,7 +80,10 @@
   "priceHint": "free tier",
   "signupUrl": "https://console.groq.com/keys",
   "keyNote": "Free API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "fal/fal-ai/flux/schnell",
@@ -362,7 +371,10 @@
   "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
   "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "pollinations/tts-1-hd",
@@ -384,7 +396,10 @@
   "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
   "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "pollinations/microsoft/mai-voice-2.1",
@@ -419,7 +434,10 @@
   "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
   "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "pollinations/microsoft/mai-transcribe-2.5",
@@ -440,7 +458,7 @@
   "model": "local/whisper.cpp",
   "kind": "transcription",
   "displayName": "whisper.cpp server (local)",
-  "description": "Needs whisper.cpp server on 127.0.0.1:8080",
+  "description": "Needs whisper.cpp server on 127.0.0.1:8080. Use a multilingual model (large-v3-turbo-q5_0, medium or small), not the .en ones: Turkish needs multilingual.",
   "free": true,
   "needsKey": false,
   "local": true,
@@ -449,13 +467,16 @@
   "priceHint": "local",
   "signupUrl": null,
   "keyNote": "No key (local servers)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "local/kokoro",
   "kind": "speech",
   "displayName": "Kokoro-FastAPI (local)",
-  "description": "Needs Kokoro-FastAPI on 127.0.0.1:8880",
+  "description": "Needs Kokoro-FastAPI on 127.0.0.1:8880 No Turkish (English, Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese).",
   "free": true,
   "needsKey": false,
   "local": true,
@@ -469,7 +490,17 @@
   "priceHint": "local",
   "signupUrl": null,
   "keyNote": "No key (local servers)",
-  "default": false
+  "default": false,
+  "languages": [
+   "en",
+   "es",
+   "fr",
+   "hi",
+   "it",
+   "ja",
+   "pt",
+   "zh"
+  ]
  },
  {
   "model": "huggingface/stabilityai/stable-diffusion-3-medium-diffusers",
@@ -494,7 +525,7 @@
   "model": "huggingface/hexgrad/Kokoro-82M",
   "kind": "speech",
   "displayName": "Kokoro 82M",
-  "description": null,
+  "description": "No Turkish (English, Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese).",
   "free": false,
   "needsKey": true,
   "local": false,
@@ -508,7 +539,17 @@
   "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
   "keyNote": "Access token with purchased credits or PRO",
-  "default": false
+  "default": false,
+  "languages": [
+   "en",
+   "es",
+   "fr",
+   "hi",
+   "it",
+   "ja",
+   "pt",
+   "zh"
+  ]
  },
  {
   "model": "huggingface/openai/whisper-large-v3-turbo",
@@ -523,7 +564,10 @@
   "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
   "keyNote": "Access token with purchased credits or PRO",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "huggingface/openai/whisper-large-v3",
@@ -538,7 +582,10 @@
   "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
   "keyNote": "Access token with purchased credits or PRO",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "cloudflare/@cf/deepgram/aura-1",
@@ -566,7 +613,10 @@
   "priceHint": "free daily allowance",
   "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
   "keyNote": "API token + account id (secret label account_id)",
-  "default": false
+  "default": false,
+  "languages": [
+   "en"
+  ]
  },
  {
   "model": "groq/canopylabs/orpheus-v1-english",
@@ -588,7 +638,10 @@
   "priceHint": "free tier (limited)",
   "signupUrl": "https://console.groq.com/keys",
   "keyNote": "Free API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "en"
+  ]
  },
  {
   "model": "groq/canopylabs/orpheus-arabic-saudi",
@@ -610,7 +663,10 @@
   "priceHint": "free tier (limited)",
   "signupUrl": "https://console.groq.com/keys",
   "keyNote": "Free API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "ar"
+  ]
  },
  {
   "model": "gemini/gemini-nano-banana-3",
@@ -709,73 +765,202 @@
   "model": "gemini/gemini-3.8-flash-tts",
   "kind": "speech",
   "displayName": "Gemini 3.8 Flash TTS",
-  "description": null,
+  "description": "30 prebuilt voices, 70+ languages incl. Turkish (language detected from the text), style prompts",
   "free": true,
   "needsKey": true,
   "local": false,
   "voices": [
-   "Kore",
-   "Puck",
    "Zephyr",
+   "Puck",
    "Charon",
+   "Kore",
    "Fenrir",
    "Leda",
+   "Orus",
    "Aoede",
+   "Callirrhoe",
+   "Autonoe",
+   "Enceladus",
+   "Iapetus",
+   "Umbriel",
+   "Algieba",
+   "Despina",
+   "Erinome",
+   "Algenib",
+   "Rasalgethi",
+   "Laomedeia",
+   "Achernar",
+   "Alnilam",
+   "Schedar",
+   "Gacrux",
+   "Pulcherrima",
+   "Achird",
+   "Zubenelgenubi",
+   "Vindemiatrix",
+   "Sadachbia",
+   "Sadaltager",
    "Sulafat"
   ],
   "sizes": [],
   "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
-  "default": true
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": true,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "gemini/gemini-3.8-flash-lite-tts",
   "kind": "speech",
   "displayName": "Gemini 3.8 Flash-Lite TTS",
-  "description": null,
+  "description": "30 prebuilt voices, 70+ languages incl. Turkish (language detected from the text), style prompts",
   "free": true,
   "needsKey": true,
   "local": false,
   "voices": [
-   "Kore",
-   "Puck",
    "Zephyr",
+   "Puck",
    "Charon",
+   "Kore",
    "Fenrir",
    "Leda",
+   "Orus",
    "Aoede",
+   "Callirrhoe",
+   "Autonoe",
+   "Enceladus",
+   "Iapetus",
+   "Umbriel",
+   "Algieba",
+   "Despina",
+   "Erinome",
+   "Algenib",
+   "Rasalgethi",
+   "Laomedeia",
+   "Achernar",
+   "Alnilam",
+   "Schedar",
+   "Gacrux",
+   "Pulcherrima",
+   "Achird",
+   "Zubenelgenubi",
+   "Vindemiatrix",
+   "Sadachbia",
+   "Sadaltager",
    "Sulafat"
   ],
   "sizes": [],
   "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
-  "default": false
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "gemini/gemini-3.1-flash-tts-preview",
   "kind": "speech",
   "displayName": "Gemini 3.1 Flash TTS (preview)",
-  "description": null,
+  "description": "30 prebuilt voices, 70+ languages incl. Turkish (language detected from the text), style prompts",
   "free": true,
   "needsKey": true,
   "local": false,
   "voices": [
-   "Kore",
-   "Puck",
    "Zephyr",
+   "Puck",
    "Charon",
+   "Kore",
    "Fenrir",
    "Leda",
+   "Orus",
    "Aoede",
+   "Callirrhoe",
+   "Autonoe",
+   "Enceladus",
+   "Iapetus",
+   "Umbriel",
+   "Algieba",
+   "Despina",
+   "Erinome",
+   "Algenib",
+   "Rasalgethi",
+   "Laomedeia",
+   "Achernar",
+   "Alnilam",
+   "Schedar",
+   "Gacrux",
+   "Pulcherrima",
+   "Achird",
+   "Zubenelgenubi",
+   "Vindemiatrix",
+   "Sadachbia",
+   "Sadaltager",
    "Sulafat"
   ],
   "sizes": [],
   "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
-  "default": false
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": false,
+  "languages": [
+   "*"
+  ]
+ },
+ {
+  "model": "gemini/gemini-transcribe-1",
+  "kind": "transcription",
+  "displayName": "Gemini Transcribe 1",
+  "description": "Dedicated speech-to-text model: verbatim text, automatic language detection or a language hint (tr-TR), up to 8 hours",
+  "free": true,
+  "needsKey": true,
+  "local": false,
+  "voices": [],
+  "sizes": [],
+  "priceHint": "free tier available",
+  "signupUrl": "https://aistudio.google.com/apikey",
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": false,
+  "languages": [
+   "*"
+  ]
+ },
+ {
+  "model": "gemini/gemini-3.8-flash",
+  "kind": "transcription",
+  "displayName": "Gemini 3.8 Flash (audio in)",
+  "description": "General Gemini model asked to transcribe; good Turkish, inline audio up to ~20 MB, larger files through the Files API",
+  "free": true,
+  "needsKey": true,
+  "local": false,
+  "voices": [],
+  "sizes": [],
+  "priceHint": "free tier available",
+  "signupUrl": "https://aistudio.google.com/apikey",
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": false,
+  "languages": [
+   "*"
+  ]
+ },
+ {
+  "model": "gemini/gemini-3.5-flash-lite",
+  "kind": "transcription",
+  "displayName": "Gemini 3.5 Flash-Lite (audio in)",
+  "description": "Fast and light; transcribes with a verbatim prompt",
+  "free": true,
+  "needsKey": true,
+  "local": false,
+  "voices": [],
+  "sizes": [],
+  "priceHint": "free tier available",
+  "signupUrl": "https://aistudio.google.com/apikey",
+  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "gemini/gemini-omni-1.2-flash",
@@ -865,7 +1050,10 @@
   "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
   "keyNote": "API key (free tier)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "elevenlabs/eleven_multilingual_v2",
@@ -886,7 +1074,10 @@
   "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
   "keyNote": "API key (free tier)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "elevenlabs/eleven_v3",
@@ -907,7 +1098,10 @@
   "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
   "keyNote": "API key (free tier)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "elevenlabs/scribe_v3",
@@ -922,7 +1116,10 @@
   "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
   "keyNote": "API key (free tier)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "elevenlabs/scribe_v2",
@@ -937,7 +1134,10 @@
   "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
   "keyNote": "API key (free tier)",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "elevenlabs/music_v2_5",
@@ -1036,7 +1236,7 @@
   "model": "openrouter/hexgrad/kokoro-82m",
   "kind": "speech",
   "displayName": "Kokoro 82M",
-  "description": null,
+  "description": "No Turkish (English, Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese).",
   "free": false,
   "needsKey": true,
   "local": false,
@@ -1052,7 +1252,17 @@
   "priceHint": "pay per use (very cheap)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "en",
+   "es",
+   "fr",
+   "hi",
+   "it",
+   "ja",
+   "pt",
+   "zh"
+  ]
  },
  {
   "model": "openrouter/openai/whisper-large-v3-turbo",
@@ -1067,7 +1277,10 @@
   "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openrouter/openai/whisper-large-v3",
@@ -1082,7 +1295,10 @@
   "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openrouter/google/veo-3.1",
@@ -1142,7 +1358,7 @@
   "model": "together/hexgrad/Kokoro-82M",
   "kind": "speech",
   "displayName": "Kokoro 82M",
-  "description": null,
+  "description": "No Turkish (English, Spanish, French, Hindi, Italian, Japanese, Portuguese, Chinese).",
   "free": false,
   "needsKey": true,
   "local": false,
@@ -1156,7 +1372,17 @@
   "priceHint": "pay per use (cheap)",
   "signupUrl": "https://api.together.ai/settings/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "en",
+   "es",
+   "fr",
+   "hi",
+   "it",
+   "ja",
+   "pt",
+   "zh"
+  ]
  },
  {
   "model": "together/openai/whisper-large-v3",
@@ -1171,7 +1397,10 @@
   "priceHint": "pay per use (cheap)",
   "signupUrl": "https://api.together.ai/settings/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openai/gpt-image-2.6-flare",
@@ -1238,7 +1467,10 @@
   "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openai/gpt-transcribe",
@@ -1253,7 +1485,10 @@
   "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openai/gpt-4o-mini-transcribe",
@@ -1268,7 +1503,10 @@
   "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "openai/whisper-1",
@@ -1283,7 +1521,10 @@
   "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
-  "default": false
+  "default": false,
+  "languages": [
+   "*"
+  ]
  },
  {
   "model": "xai/grok-imagine-image",

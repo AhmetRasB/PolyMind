@@ -1,7 +1,6 @@
 //! Built-in media providers.
 
 pub mod cloudflare;
-pub mod edge;
 pub mod elevenlabs;
 pub mod gemini;
 pub mod huggingface;
@@ -19,7 +18,6 @@ pub fn builtin(secrets: Arc<dyn SecretStore>) -> Vec<Arc<dyn MediaProvider>> {
     use oai::{Flavor, OaiProvider};
     vec![
         Arc::new(pollinations::Pollinations::new(secrets.clone())),
-        Arc::new(edge::EdgeTts),
         Arc::new(local::Local::new()),
         Arc::new(huggingface::HuggingFace::new(secrets.clone())),
         Arc::new(cloudflare::Cloudflare::new(secrets.clone())),

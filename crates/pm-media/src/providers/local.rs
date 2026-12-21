@@ -29,6 +29,16 @@ impl Local {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// Other server addresses (tests, or servers on another port). No trailing slash.
+    pub fn with_urls(whisper: &str, kokoro: &str, comfy: &str) -> Self {
+        Self { whisper: whisper.trim_end_matches('/').into(), kokoro: kokoro.trim_end_matches('/').into(), comfy: comfy.trim_end_matches('/').into() }
+    }
+}
+
+/// Is something (whisper.cpp `whisper-server`, or a compatible server) answering at `base`?
+pub async fn whisper_running(base: &str) -> bool {
+    probe(base.trim_end_matches('/')).await
 }
 
 pub fn comfy_workflow(ckpt: &str, prompt: &str, negative: &str, w: u32, h: u32, seed: u64, batch: u32) -> Value {
@@ -72,7 +82,7 @@ impl MediaProvider for Local {
         let (w, k, c) = tokio::join!(probe(&self.whisper), probe(&kurl), comfy_checkpoints(&self.comfy));
         let mut v = vec![];
         if w {
-            v.push(model_info("local", "whisper.cpp", MediaKind::Transcription, "whisper.cpp server (local)", true).local().price("local").done());
+            v.push(model_info("local", "whisper.cpp", MediaKind::Transcription, "whisper.cpp server (local)", true).desc("Runs on this computer. Use a multilingual model (large-v3-turbo, medium or small) for Turkish.").local().price("local").done());
         }
         if k {
             v.push(
@@ -98,9 +108,9 @@ impl MediaProvider for Local {
                     .text("response_format", "json")
                     .text("temperature", "0.0")
                     .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-                if let Some(l) = &req.language {
-                    form = form.text("language", l.split(['-', '_']).next().unwrap_or("auto").to_string());
-                }
+                // whisper-server defaults to English when no language is sent, so ask for detection explicitly.
+                let lang = req.language.as_deref().map(|l| l.split(['-', '_']).next().unwrap_or("auto").to_string()).filter(|l| !l.is_empty()).unwrap_or_else(|| "auto".into());
+                form = form.text("language", lang);
                 let rb = client().post(format!("{}/inference", self.whisper)).multipart(form);
                 let r = send(rb, &cancel).await.map_err(|e| if matches!(e, ProviderError::Network { .. }) { down("whisper.cpp server", &self.whisper) } else { e })?;
                 let v = read_json(r, &cancel).await?;
@@ -150,6 +160,32 @@ impl MediaProvider for Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn whisper_request_carries_the_language_and_returns_text() {
+        let (base, seen) = crate::mockhttp::serve(vec![crate::mockhttp::Canned::json(serde_json::json!({ "text": " Günaydın " }))]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("a.wav");
+        std::fs::write(&input, pcm_to_wav(&[0u8; 100], 16000)).unwrap();
+        let p = Local::with_urls(&base, "http://127.0.0.1:1", "http://127.0.0.1:1");
+        let req = MediaRequest { kind: Some(MediaKind::Transcription), input_path: Some(input.to_string_lossy().into()), language: Some("tr-TR".into()), ..Default::default() };
+        let out = p.generate("whisper.cpp", &req, dir.path(), CancellationToken::new()).await.unwrap();
+        assert_eq!(out[0].text.as_deref(), Some("Günaydın"));
+        let seen = seen.lock().unwrap();
+        assert!(seen[0].request_line.starts_with("POST /inference"));
+        let body = String::from_utf8_lossy(&seen[0].body).to_string();
+        assert!(body.contains("name=\"language\"\r\n\r\ntr\r\n"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn models_are_listed_only_when_the_server_answers() {
+        let (base, _) = crate::mockhttp::serve(vec![crate::mockhttp::Canned { status: 200, headers: vec![], body: b"ok".to_vec() }]).await;
+        let up = Local::with_urls(&base, "http://127.0.0.1:1", "http://127.0.0.1:1").models().await;
+        assert!(up.iter().any(|m| m.model.model == "whisper.cpp"));
+        let down = Local::with_urls("http://127.0.0.1:1", "http://127.0.0.1:1", "http://127.0.0.1:1").models().await;
+        assert!(down.is_empty());
+    }
+
     #[test]
     fn workflow() {
         let w = comfy_workflow("sd.safetensors", "cat", "bad", 512, 768, 5, 2);

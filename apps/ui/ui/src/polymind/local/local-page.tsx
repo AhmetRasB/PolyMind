@@ -1,6 +1,6 @@
 // POLYMIND: Settings > Local models. Hardware, runtimes (Ollama / LM Studio), recommendations that fit this machine,
 // downloads with progress, installed models, a custom OpenAI-compatible server, and the opt-in "uncensored" category.
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { CapacityMeter } from "../../components/solid/capacity-meter.tsx";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
@@ -85,12 +85,15 @@ export function LocalModelsPage() {
   const app = useApplication();
   bindApp(app);
   const connected = () => app.gateway.snapshot.phase === "connected";
-  onSettled(() => {
-    if (advertised(METHOD.recommend)) {
-      void load();
-    }
-    return undefined;
-  });
+// Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
+  createEffect(
+    () => advertised(METHOD.recommend),
+    (ok) => {
+      if (ok) {
+        void load();
+      }
+    },
+  );
   return (
     <div class="pm-local-page">
       <SettingsPageHeader title={t("tabs.localModels")} subtitle={t("subtitles.localModels")} />

@@ -1,6 +1,6 @@
 // POLYMIND: Settings > Accounts & models. Providers (free / local / subscription / paid, BYOK key pools),
 // models (defaults, @aliases, catalog with live stats) and routing (preferences, presets).
-import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createSignal, Match, Show, Switch } from "solid-js";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsEmpty, SettingsLoadingSkeleton, SettingsPageHeader, RetryAction, SettingsUnavailable } from "../../components/solid/settings-ui.tsx";
@@ -24,15 +24,18 @@ export function AccountsPage() {
   bindApp(app);
   const [tab, setTab] = createSignal<Tab>("providers");
   const connected = () => app.gateway.snapshot.phase === "connected";
-  onSettled(() => {
-    if (advertised(METHOD.providers)) {
-      void reloadAll();
-      if (!clis()) {
-        void loadClis().catch(() => undefined);
+// Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
+  createEffect(
+    () => advertised(METHOD.providers),
+    (ok) => {
+      if (ok) {
+        void reloadAll();
+        if (!clis()) {
+          void loadClis().catch(() => undefined);
+        }
       }
-    }
-    return undefined;
-  });
+    },
+  );
   return (
     <div class="pm-acc-page">
       <SettingsPageHeader title={t("tabs.accounts")} subtitle={t("subtitles.accounts")} />

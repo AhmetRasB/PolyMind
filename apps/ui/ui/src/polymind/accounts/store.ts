@@ -4,6 +4,7 @@ import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
+import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 
 export type Tier = "free" | "local" | "subscription" | "paid";
 export type Health = "unknown" | "ok" | "no_key" | "auth_error" | "rate_limited" | "down" | "not_installed";
@@ -149,6 +150,7 @@ export const [notice, setNotice] = createSignal<{ tone: "success" | "danger"; te
 
 export function bindApp(app: ApplicationContext) {
   appRef = app;
+  trackGateway(app);
   if (!eventsBound) {
     eventsBound = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -163,6 +165,7 @@ export function bindApp(app: ApplicationContext) {
 }
 
 export function advertised(method: string): boolean {
+  gatewayRevision(); // re-evaluate when the gateway `hello` arrives
   return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
 }
 

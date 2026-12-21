@@ -1,6 +1,6 @@
 // POLYMIND: Settings > Skills & plugins. Import a plugin / skill / marketplace from a folder or git URL, installed plugins
 // (switch, remove, review their MCP servers), the catalog of bundled collections, and added marketplaces.
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { Checkbox } from "../../components/solid/checkbox.tsx";
 import {
@@ -58,12 +58,15 @@ export function SkillPacksPage() {
   const app = useApplication();
   bindApp(app);
   const connected = () => app.gateway.snapshot.phase === "connected";
-  onSettled(() => {
-    if (advertised(METHOD.list)) {
-      void load();
-    }
-    return undefined;
-  });
+// Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
+  createEffect(
+    () => advertised(METHOD.list),
+    (ok) => {
+      if (ok) {
+        void load();
+      }
+    },
+  );
   return (
     <div class="pm-skills-page">
       <SettingsPageHeader title={t("tabs.skillPacks")} subtitle={t("subtitles.skillPacks")} />

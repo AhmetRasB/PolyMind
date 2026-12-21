@@ -266,6 +266,19 @@ pub(crate) fn safe_join(root: &Path, url_path: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// The UI is built with relative asset URLs (`./assets/..`). On a deep link or a reload at `/chat/main` they would
+/// resolve to `/chat/assets/..` (404, blank page), so the served HTML pins the base to the site root.
+fn pin_base_href(html: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(html);
+    if text.contains("<base ") {
+        return html.to_vec();
+    }
+    match text.find("<head").and_then(|i| text[i..].find('>').map(|j| i + j + 1)) {
+        Some(at) => format!("{}<base href=\"/\">{}", &text[..at], &text[at..]).into_bytes(),
+        None => html.to_vec(),
+    }
+}
+
 async fn serve_static(root: PathBuf, url_path: String, head: bool) -> Response {
     let res = tokio::task::spawn_blocking(move || {
         let root = std::fs::canonicalize(&root).ok()?;
@@ -285,8 +298,11 @@ async fn serve_static(root: PathBuf, url_path: String, head: bool) -> Response {
         if !file.starts_with(&root) {
             return None;
         }
-        let bytes = std::fs::read(&file).ok()?;
+        let mut bytes = std::fs::read(&file).ok()?;
         let mime = mime_guess::from_path(&file).first_or_octet_stream().to_string();
+        if mime.starts_with("text/html") {
+            bytes = pin_base_href(&bytes);
+        }
         let csp = mime.starts_with("text/html").then(|| csp_for_html(&String::from_utf8_lossy(&bytes)));
         Some((bytes, mime, csp))
     })
@@ -363,6 +379,10 @@ mod tests {
         assert_eq!(serve_static(root.clone(), "/assets/missing.js".into(), false).await.status(), StatusCode::NOT_FOUND);
         assert_eq!(serve_static(root.clone(), "/../Cargo.toml".into(), false).await.status(), StatusCode::NOT_FOUND);
         assert_eq!(serve_static(root.clone(), "/assets".into(), false).await.status(), StatusCode::OK); // falls back to index, never a listing
+        std::fs::write(dir.path().join("index.html"), "<!doctype html><html><head><meta charset=\"utf-8\"><link href=\"./assets/a.css\"></head></html>").unwrap();
+        let body = axum::body::to_bytes(serve_static(root.clone(), "/chat/main".into(), false).await.into_body(), 1 << 20).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        assert!(body.contains("<head><base href=\"/\"><meta"), "deep links must keep resolving ./assets from the root: {body}");
         let r = serve_static(root, "/".into(), false).await;
         assert!(r.headers().get(header::CONTENT_SECURITY_POLICY).is_some());
         assert_eq!(r.headers().get(header::CACHE_CONTROL).unwrap(), "no-store");

@@ -430,18 +430,9 @@ export class ShellChromeOwner {
     if (host.navDrawerOpen && isMobileNavLayout() && !this.shouldIgnoreSettingsEscape(event)) {
       event.preventDefault();
       host.closeNavDrawer({ restoreFocus: true });
-    } else if (
-      isSettingsTakeover(
-        host.routeState.routeId,
-        host.context?.gateway.snapshot.hello?.controlUiTabs,
-        host.routeState.location,
-        host.context?.basePath,
-      ) &&
-      !this.shouldIgnoreSettingsEscape(event)
-    ) {
-      event.preventDefault();
-      host.shellNavigation.leaveSettingsLevel();
     }
+    // POLYMIND: Esc on a settings page no longer leaves Settings (dialogs and panels close themselves; a Routing draft
+    // would be lost). Leaving is the Back control in the sidebar.
   };
 
   readonly handleDocumentKeydown = (event: KeyboardEvent): void => {

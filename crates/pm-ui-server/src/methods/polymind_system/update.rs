@@ -315,6 +315,10 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
             if st.installed.as_ref().is_some_and(|i| i.version == current) {
                 st.installed = None;
                 save(ctx, &st).await;
+                // The restart is over: a leftover "restarting" phase must not outlive the notice.
+                if matches!(rt_get(ctx).phase, Phase::Restarting | Phase::Ready | Phase::Downloading) {
+                    rt_set(ctx, |r| *r = Runtime::default());
+                }
             }
             Ok(snapshot(ctx, u).await)
         }
@@ -392,6 +396,8 @@ async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
     Ok(snapshot(ctx, u).await)
 }
 
+const RESTART_GRACE_SECS: u64 = 45;
+
 async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcResult {
     let st = load(ctx).await;
     let current = u.current_version();
@@ -411,9 +417,21 @@ async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcR
     emit_progress(ctx, &rt);
     let u2 = u.clone();
     // Let this reply and the event reach the window before the process goes away.
+    let ctx2 = ctx.clone();
+    let before = current.clone();
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(900)).await;
         u2.restart();
+        // A real relaunch ends this process. If we are still here and still on the old version, the relaunch failed:
+        // say so instead of showing "restarting" forever.
+        tokio::time::sleep(std::time::Duration::from_secs(RESTART_GRACE_SECS)).await;
+        if u2.current_version() == before && rt_get(&ctx2).phase == Phase::Restarting {
+            let rt = rt_set(&ctx2, |r| {
+                r.phase = Phase::Failed;
+                r.error = Some(("other".to_string(), "Polymind did not restart.".to_string()));
+            });
+            emit_progress(&ctx2, &rt);
+        }
     });
     Ok(snapshot(ctx, u).await)
 }

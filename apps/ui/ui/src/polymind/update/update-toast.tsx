@@ -111,6 +111,11 @@ export function UpdateToast() {
             <Show when={mode() === "restarting"}>
               <h3 class="pm-upd__title">{tu("restarting")}</h3>
               <UpdateProgressBar percent={null} label={tu("restarting")} />
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                  {tu("close")}
+                </button>
+              </div>
             </Show>
 
             <Show when={mode() === "failed"}>

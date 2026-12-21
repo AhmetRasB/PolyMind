@@ -17,6 +17,8 @@ export function UpdateCard(props: { app: ApplicationContext }) {
   const [showAllNotes, setShowAllNotes] = createSignal(false);
   const working = () => s()?.phase === "downloading" || s()?.phase === "restarting" || updateBusy() === "install" || updateBusy() === "restart";
   const noteLines = () => (showAllNotes() ? (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()) : notesPreview(s()?.notes, 6, 200));
+  // Until the first check has ended we do not know yet: say so instead of "latest version".
+  const firstCheckPending = () => !s()?.lastChecked && !s()?.checkError && s()?.autoCheck !== false;
   const allLines = () => (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()).length;
 
   return (
@@ -35,7 +37,7 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             </button>
             <span class="muted">{tu("currentVersion")}: {st().current}</span>
             <span class="muted">
-              {tu("lastChecked")}: {st().lastChecked ? whenText(st().lastChecked as number) : tu("neverChecked")}
+              {tu("lastChecked")}: {st().lastChecked ? whenText(st().lastChecked as number) : firstCheckPending() ? tu("checking") : tu("neverChecked")}
             </span>
           </div>
 
@@ -50,7 +52,7 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             )}
           </Show>
 
-          <Show when={!st().available && !st().checkError && st().phase === "idle"}>
+          <Show when={!st().available && !st().checkError && st().phase === "idle" && st().lastChecked}>
             <p class="muted">{tu("upToDate")}</p>
           </Show>
 

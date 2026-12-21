@@ -28,6 +28,7 @@ import {
 } from "./store.ts";
 import { cleanFreeTierNote, coolingUntil, needsKey, providerStatus, sanitizeDescription, testFailureText, type StatusKey } from "./logic.ts";
 import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
+import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
 const GROUPS: { tier: Tier; title: "groupFree" | "groupLocal" | "groupSubscription" | "groupPaid"; desc: "groupFreeDesc" | "groupLocalDesc" | "groupSubscriptionDesc" | "groupPaidDesc" }[] = [
@@ -234,7 +235,7 @@ function KeyPanel(props: { p: ProviderView }) {
     }
   };
   const remove = async (k: KeyView) => {
-    if (!window.confirm(ta("removeKeyConfirm", { name: k.label }))) {
+    if (!(await askConfirm(ta("removeKeyConfirm", { name: k.label }), ta("removeKey")))) {
       return;
     }
     setBusy(true);
@@ -320,7 +321,7 @@ function ProviderRow(props: { p: ProviderView }) {
     }
   };
   const del = async () => {
-    if (!window.confirm(ta("customDeleteConfirm", { name: props.p.displayName }))) {
+    if (!(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
       return;
     }
     try {

@@ -266,6 +266,7 @@ async fn install_streams_progress_then_restart_shows_the_notice() {
     assert!(s["updated"].is_null());
     let s = c.request("polymind.update.status", json!({})).await;
     assert!(s["updated"].is_null(), "shown once");
+    assert_eq!(s["phase"], "idle", "an acknowledged restart must not leave a 'restarting' phase behind");
 }
 
 #[tokio::test]

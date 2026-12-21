@@ -253,8 +253,9 @@ function RemoveButton(props: { name: string }) {
       type="button"
       class="btn btn--sm btn--ghost"
       disabled={busy()}
-      onClick={() => {
-        if (!window.confirm(tl("uninstallConfirm", { name: props.name }))) {
+      onClick={async () => {
+        const ok = await showConfirmDialog({ title: tl("uninstall"), message: tl("uninstallConfirm", { name: props.name }), confirmLabel: tl("uninstall"), danger: true });
+        if (!ok) {
           return;
         }
         setBusy(true);

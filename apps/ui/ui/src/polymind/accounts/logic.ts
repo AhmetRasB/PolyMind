@@ -161,6 +161,19 @@ export function needsKey(p: { auth: "api_key" | "none" | "cli_login" }): boolean
  * A model is offered as a default only when it can actually run now: its provider is set up and, for a command line
  * tool, the tool is installed and not known to be signed out.
  */
+/** The ref an alias resolves to, or null when that model cannot run now (its provider is not set up): "no usable target". */
+export function usableResolved(
+  ref: string | null,
+  models: { ref: string; usable: boolean; provider: string; kind: string }[] | null | undefined,
+  clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined,
+): string | null {
+  if (!ref) {
+    return null;
+  }
+  const m = models?.find((x) => x.ref === ref);
+  return m && !modelPickable(m, clis) ? null : ref;
+}
+
 export function modelPickable(m: { usable: boolean; provider: string; kind: string }, clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined): boolean {
   if (!m.usable) {
     return false;

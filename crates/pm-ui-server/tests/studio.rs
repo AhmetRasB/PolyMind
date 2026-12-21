@@ -213,7 +213,11 @@ async fn mcp_catalog_preview_confirm_and_import() {
     assert!(!prev.to_string().contains("token=abc"));
     let r = c.request_raw("polymind.mcp.import", json!({ "json": doc })).await;
     assert_eq!(r["ok"], false, "import without confirmation must fail");
-    let done = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"] })).await;
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"] })).await;
+    assert_eq!(r["ok"], false, "a command server needs the second confirm with its exact command line");
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"], "confirmedCommands": ["other --x"] })).await;
+    assert_eq!(r["ok"], false, "a stale command line is refused");
+    let done = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"], "confirmedCommands": ["definitely-not-installed --x"] })).await;
     assert_eq!(done["servers"].as_array().unwrap().len(), 1);
 
     let list = c.request("polymind.mcp.list", json!({})).await;

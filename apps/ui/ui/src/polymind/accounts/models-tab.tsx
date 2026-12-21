@@ -20,8 +20,9 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { modelPickable } from "./logic.ts";
+import { modelPickable, usableResolved } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
+import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
 const AUTO_REF = "polymind/auto";
@@ -37,8 +38,10 @@ function DefaultsSection() {
     const list = usable().map((m) => ({ value: m.ref, label: modelLabel(m) }));
     const extra: { value: string; label: string }[] = [];
     for (const ref of [cur?.model.ref, cur?.planModel?.ref]) {
-      if (ref && ref !== AUTO_REF && !list.some((o) => o.value === ref)) {
-        extra.push({ value: ref, label: ref });
+      if (ref && ref !== AUTO_REF && !list.some((o) => o.value === ref) && !extra.some((o) => o.value === ref)) {
+        // A saved default whose provider is not ready any more: show its name and why, never the raw id.
+        const known = (models() ?? []).find((m) => m.ref === ref);
+        extra.push({ value: ref, label: known ? `${modelLabel(known)} (${ta("needsSetup")})` : localizeName(ref.split("/").slice(1).join("/") || ref) });
       }
     }
     return [includeSame ? { value: "", label: ta("samePlan") } : { value: AUTO_REF, label: ta("autoModel") }, ...extra, ...list];
@@ -130,7 +133,7 @@ function AliasesSection() {
     }
   };
   const reset = async () => {
-    if (!window.confirm(ta("aliasResetConfirm"))) {
+    if (!(await askConfirm(ta("aliasResetConfirm"), ta("aliasReset")))) {
       return;
     }
     try {
@@ -197,7 +200,7 @@ function AliasesSection() {
                   <input class="settings-input" aria-label={ta("aliasTargetPreset")} placeholder={ta("aliasTargetPreset")} value={d().target} onInput={(e) => patch(d().key, { target: e.currentTarget.value })} />
                 </Show>
                 <Show when={!dirty()}>
-                  <span class="pm-acc-hint">{d().resolved ? ta("aliasResolves", { ref: d().resolved! }) : ta("aliasUnresolved")}</span>
+                  <span class="pm-acc-hint">{usableResolved(d().resolved, models(), clis()) ? ta("aliasResolves", { ref: d().resolved! }) : ta("aliasUnresolved")}</span>
                 </Show>
               </div>
               <button type="button" class="btn btn--xs btn--ghost danger" aria-label={ta("aliasRemove")} title={ta("aliasRemove")} onClick={() => remove(d().key)}>
@@ -265,6 +268,7 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
     }
   };
   const s = () => props.m.stats;
+  const pickable = () => modelPickable(props.m, clis());
   return (
     <div class="pm-acc-item pm-acc-model-row" role="listitem">
       <div class="settings-row">
@@ -307,10 +311,10 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
           </span>
         </div>
         <div class="settings-row__control">
-          <button type="button" class={props.isDefault ? "btn btn--sm active" : "btn btn--sm"} disabled={busy() || props.isDefault} onClick={() => void set({ model: props.m.ref })}>
+          <button type="button" class={props.isDefault ? "btn btn--sm active" : "btn btn--sm"} disabled={busy() || props.isDefault || !pickable()} title={pickable() ? undefined : ta("needsSetup")} onClick={() => void set({ model: props.m.ref })}>
             {props.isDefault ? ta("isDefault") : ta("setDefault")}
           </button>
-          <button type="button" class={props.isPlan ? "btn btn--sm active" : "btn btn--sm btn--ghost"} disabled={busy()} onClick={() => void set({ planModel: props.isPlan ? null : props.m.ref })}>
+          <button type="button" class={props.isPlan ? "btn btn--sm active" : "btn btn--sm btn--ghost"} disabled={busy() || (!props.isPlan && !pickable())} title={!props.isPlan && !pickable() ? ta("needsSetup") : undefined} onClick={() => void set({ planModel: props.isPlan ? null : props.m.ref })}>
             {props.isPlan ? ta("isPlan") : ta("setPlan")}
           </button>
         </div>

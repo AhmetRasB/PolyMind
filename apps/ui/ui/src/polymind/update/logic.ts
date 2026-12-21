@@ -52,7 +52,10 @@ export function popupMode(s: UpdateState | null, closed: boolean): PopupMode {
   if (!s || s.supported === false) {
     return "hidden";
   }
-  if (s.phase === "downloading" || s.phase === "restarting") {
+  if (s.phase === "restarting") {
+    return closed ? "hidden" : "restarting";
+  }
+  if (s.phase === "downloading") {
     return s.phase;
   }
   if (s.phase === "failed" || s.phase === "ready") {

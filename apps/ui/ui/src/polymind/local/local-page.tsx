@@ -306,7 +306,7 @@ function RuntimeRow(props: { r: RuntimeView }) {
       </Show>
       <Show when={open() && props.r.install.command}>
         {(cmd) => (
-          <div class="pm-local-panel">
+          <div class="pm-local-panel" onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } }}>
             <p class="pm-local-hint">{tl("rtCommand")}</p>
             <div class="pm-local-code">
               <code>{cmd()}</code>

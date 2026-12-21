@@ -41,7 +41,8 @@ describe("popupMode / showUpdateDot", () => {
   });
   it("follows the install phases; failed/ready can be closed, downloading cannot", () => {
     expect(popupMode({ ...base, phase: "downloading" }, true)).toBe("downloading");
-    expect(popupMode({ ...base, phase: "restarting" }, true)).toBe("restarting");
+    expect(popupMode({ ...base, phase: "restarting" }, false)).toBe("restarting");
+    expect(popupMode({ ...base, phase: "restarting" }, true)).toBe("hidden");
     expect(popupMode({ ...base, phase: "failed" }, false)).toBe("failed");
     expect(popupMode({ ...base, phase: "failed" }, true)).toBe("hidden");
     expect(popupMode({ ...base, phase: "ready" }, true)).toBe("hidden");

@@ -396,7 +396,8 @@ export function renderSettingsSidebar(props: SettingsSidebarProps) {
               event.currentTarget.value = "";
               void props.onSearchQueryChange("");
             } else {
-              (props.onEscape ?? props.onExit)();
+              // POLYMIND: Esc in the empty search box only leaves the box; it no longer exits Settings.
+              event.currentTarget.blur();
             }
           }}
         />

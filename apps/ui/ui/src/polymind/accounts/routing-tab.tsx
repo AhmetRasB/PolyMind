@@ -5,6 +5,7 @@ import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { formatUiError } from "../../lib/format-error.ts";
 import { deletePreset, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
 import { sameRouting } from "./logic.ts";
+import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
 const split = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
@@ -200,7 +201,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
 function PresetsSection() {
   const [editing, setEditing] = createSignal<PresetDraft | null>(null);
   const del = async (p: PresetView) => {
-    if (!window.confirm(ta("presetDeleteConfirm", { name: p.name }))) {
+    if (!(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
       return;
     }
     try {

@@ -1,0 +1,8 @@
+[package]
+name = "pm-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+pm-types.workspace = true

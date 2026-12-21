@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "apps/desktop/src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+pm-types = { path = "crates/pm-types" }
+pm-providers = { path = "crates/pm-providers" }
+pm-router = { path = "crates/pm-router" }
+pm-tools = { path = "crates/pm-tools" }
+pm-mcp = { path = "crates/pm-mcp" }
+pm-store = { path = "crates/pm-store" }
+pm-engine = { path = "crates/pm-engine" }
+pm-media = { path = "crates/pm-media" }
+pm-gateway = { path = "crates/pm-gateway" }
+
+# Shared third-party versions: crates use `foo.workspace = true` (+ `features = [...]`).
+tokio = { version = "1.55", features = ["full"] }
+tokio-util = "0.7"
+futures = "0.3"
+async-trait = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+anyhow = "1"
+tracing = "0.1"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"] }
+axum = "0.8"
+rmcp = "3.16"
+rusqlite = { version = "0.44", features = ["bundled"] }
+keyring = "4"
+tokio-tungstenite = "0.30"
+ignore = "0.4"
+regex = "1"
+similar = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.dev]
+debug = 1
+[profile.dev.package."*"]
+opt-level = 1
+debug = 0

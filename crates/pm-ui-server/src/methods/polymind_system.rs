@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use crate::ctx::UiCtx;
 use crate::wire::*;
 
-pub const METHODS: &[&str] = &["polymind.system.openUrl", "polymind.system.zoom"];
+pub const METHODS: &[&str] = &["polymind.system.openUrl", "polymind.system.zoom", "polymind.update.check", "polymind.update.install"];
 
 /// Only these schemes ever leave the app.
 pub(crate) fn openable(url: &str) -> bool {
@@ -25,6 +25,17 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         return Some(match &ctx.deps.extras.url_opener {
             None => Ok(json!({ "unsupported": true })),
             Some(o) => o.zoom(action).map(|_| json!({ "ok": true })).map_err(RpcError::unavailable),
+        });
+    }
+    if method == "polymind.update.check" || method == "polymind.update.install" {
+        let Some(u) = &ctx.deps.extras.updater else { return Some(Ok(json!({ "unsupported": true }))) };
+        return Some(if method == "polymind.update.check" {
+            match u.check().await {
+                Ok(i) => Ok(json!({ "current": i.current, "available": i.available.is_some(), "version": i.available, "notes": i.notes })),
+                Err(e) => Err(RpcError::unavailable(e)),
+            }
+        } else {
+            u.install().await.map(|_| json!({ "ok": true })).map_err(RpcError::unavailable)
         });
     }
     if method != "polymind.system.openUrl" {

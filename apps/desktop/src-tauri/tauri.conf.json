@@ -24,6 +24,15 @@
     ],
     "resources": {
       "../../ui/dist/control-ui": "ui"
+    },
+    "createUpdaterArtifacts": true
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDQ5NTQ4NzU4MENGRTMxNjIKUldSaU1mNE1XSWRVU1dzWlIwMkg1RU91UWNTdXkza0JNbU5UelJFQ1BNUmpHbVBJMTI3dzBubjAK",
+      "endpoints": [
+        "https://github.com/AhmetRasB/PolyMind/releases/latest/download/latest.json"
+      ]
     }
   }
 }

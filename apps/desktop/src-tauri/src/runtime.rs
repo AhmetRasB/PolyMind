@@ -59,6 +59,36 @@ impl pm_ui_server::UrlOpener for NativeUrlOpener {
     }
 }
 
+/// In-app updates through `tauri-plugin-updater` (signed releases on GitHub).
+struct NativeUpdater {
+    app: AppHandle,
+}
+
+impl NativeUpdater {
+    async fn find(&self) -> Result<Option<tauri_plugin_updater::Update>, String> {
+        use tauri_plugin_updater::UpdaterExt;
+        self.app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())
+    }
+}
+
+#[async_trait::async_trait]
+impl pm_ui_server::AppUpdater for NativeUpdater {
+    async fn check(&self) -> Result<pm_ui_server::UpdateInfo, String> {
+        let found = self.find().await?;
+        Ok(pm_ui_server::UpdateInfo {
+            current: self.app.package_info().version.to_string(),
+            available: found.as_ref().map(|u| u.version.clone()),
+            notes: found.and_then(|u| u.body),
+        })
+    }
+
+    async fn install(&self) -> Result<(), String> {
+        let Some(update) = self.find().await? else { return Err("already up to date".into()) };
+        update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+        self.app.restart()
+    }
+}
+
 /// Adapter so the gateway (channels, automations, HTTP) can run agent turns.
 struct EngineRunner {
     engine: Arc<Engine>,
@@ -147,6 +177,7 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
         council: Some(Arc::new(pm_council::CouncilEnv::default())),
         council_history_dir: Some(data_dir.join("council-history")),
         url_opener: Some(Arc::new(NativeUrlOpener { app: app.clone() })),
+        updater: Some(Arc::new(NativeUpdater { app: app.clone() })),
         folder_picker: Some(Arc::new(NativeFolderPicker { app })),
         github: Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone())),
     };

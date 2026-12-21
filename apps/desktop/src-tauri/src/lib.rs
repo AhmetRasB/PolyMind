@@ -92,6 +92,7 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .on_menu_event(|app, event| match event.id().as_ref() {
             "zoom-in" => apply_zoom(app, "in"),
             "zoom-out" => apply_zoom(app, "out"),

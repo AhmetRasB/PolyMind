@@ -67,6 +67,25 @@ pub struct UiExtras {
     pub github: Option<Arc<crate::github::GithubLogin>>,
     /// Opens web addresses in the user's browser (`polymind.system.openUrl`), supplied by the desktop shell.
     pub url_opener: Option<Arc<dyn UrlOpener>>,
+    /// In-app updates (`polymind.update.*`), supplied by the desktop shell.
+    pub updater: Option<Arc<dyn AppUpdater>>,
+}
+
+/// What an update check found.
+#[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub current: String,
+    /// `None` = already up to date.
+    pub available: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// Checks for and installs new versions of the app, implemented by the host (the Tauri shell).
+#[async_trait::async_trait]
+pub trait AppUpdater: Send + Sync {
+    async fn check(&self) -> Result<UpdateInfo, String>;
+    /// Downloads, verifies the signature, installs and restarts the app.
+    async fn install(&self) -> Result<(), String>;
 }
 
 /// Opens a web address in the system browser, implemented by the host (the Tauri shell).

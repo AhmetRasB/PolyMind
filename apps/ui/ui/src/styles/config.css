@@ -1022,3 +1022,13 @@
 .config-accordion-nav .config-accordion-group__item--active .settings-row__title {
   color: var(--text-strong);
 }
+
+/* POLYMIND: MCP tools whose description/schema changed after the user approved them */
+.mcp-server-changed {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--warn);
+  border-radius: 8px;
+}

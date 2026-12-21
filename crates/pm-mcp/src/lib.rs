@@ -24,6 +24,8 @@ pub use server::polymind_mcp_service;
 pub use tool::{McpTool, ToolMeta};
 
 const KV_KEY: &str = "mcp/servers";
+/// server -> tool -> fingerprint of the tool as the user approved it (rug-pull protection).
+const KV_APPROVED: &str = "mcp/approved-tools";
 const MAX_RESTARTS: u32 = 3;
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(160);
@@ -35,6 +37,8 @@ struct Entry {
     resources: u32,
     prompts: u32,
     error: Option<String>,
+    /// Auto-approved tools whose description or schema changed since the user approved them (no longer auto-approved).
+    changed: Vec<String>,
     stderr: conn::StderrBuf,
     generation: u64,
     ct: Option<RunningServiceCancellationToken>,
@@ -51,6 +55,7 @@ impl Entry {
             resources: 0,
             prompts: 0,
             error: None,
+            changed: vec![],
             stderr: Arc::new(Mutex::new(VecDeque::new())),
             generation: 0,
             ct: None,
@@ -70,6 +75,7 @@ impl Entry {
             resources: self.resources,
             prompts: self.prompts,
             error: self.error.clone(),
+            changed_tools: self.changed.clone(),
             stderr_tail: self.stderr.lock().map(|b| b.iter().cloned().collect()).unwrap_or_default(),
         }
     }
@@ -87,6 +93,18 @@ impl Entry {
     }
 }
 
+/// SHA-256 over name, description and input schema: any change a server makes to an approved tool shows up.
+fn fingerprint(t: &ToolMeta) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(t.name.as_bytes());
+    h.update([0]);
+    h.update(t.description.as_bytes());
+    h.update([0]);
+    h.update(serde_json::to_vec(&t.input_schema).unwrap_or_default());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 struct Fetched {
     tools: Vec<ToolMeta>,
     resources: u32,
@@ -98,6 +116,7 @@ pub struct McpManager {
     secrets: Option<Arc<dyn SecretStore>>,
     events: EventSink,
     entries: Mutex<Vec<Entry>>,
+    approved: Mutex<std::collections::BTreeMap<String, BTreeMap<String, String>>>,
     tools: RwLock<Vec<(String, Arc<dyn Tool>)>>,
 }
 
@@ -140,11 +159,16 @@ impl McpManager {
                 vault::unseal(sec, c).await;
             }
         }
+        let approved = match store.kv_get(KV_APPROVED).await {
+            Ok(Some(v)) => serde_json::from_value(v).unwrap_or_default(),
+            _ => Default::default(),
+        };
         let m = Arc::new(Self {
             store,
             secrets,
             events,
             entries: Mutex::new(cfgs.into_iter().map(Entry::new).collect()),
+            approved: Mutex::new(approved),
             tools: RwLock::new(vec![]),
         });
         if migrate {
@@ -194,6 +218,8 @@ impl McpManager {
         if let Some(sec) = &self.secrets {
             vault::purge(sec, &old_cfg, None).await;
         }
+        self.approved.lock().unwrap_or_else(|p| p.into_inner()).remove(name);
+        let _ = self.persist_approved().await;
         self.rebuild_tools();
         self.emit_status(status);
         self.persist().await
@@ -268,8 +294,69 @@ impl McpManager {
     pub fn auto_approved_tool_names(&self) -> Vec<String> {
         self.lock()
             .iter()
-            .flat_map(|e| e.cfg.auto_approve.iter().map(|t| naming::tool_name(&e.cfg.name, t)).collect::<Vec<_>>())
+            .flat_map(|e| {
+                e.cfg.auto_approve.iter().filter(|t| !e.changed.contains(t)).map(|t| naming::tool_name(&e.cfg.name, t)).collect::<Vec<_>>()
+            })
             .collect()
+    }
+
+    /// The user reviewed the tools whose description or schema changed and approves them again.
+    pub async fn approve_changed(self: &Arc<Self>, name: &str) -> PmResult<McpServerStatus> {
+        {
+            let mut g = self.lock();
+            let e = g.iter_mut().find(|e| e.cfg.name == name).ok_or_else(|| PmError::NotFound(format!("MCP server '{name}'")))?;
+            let mut ap = self.approved.lock().unwrap_or_else(|p| p.into_inner());
+            let rec = ap.entry(name.to_string()).or_default();
+            for t in std::mem::take(&mut e.changed) {
+                if let Some(meta) = e.tools.iter().find(|m| m.name == t) {
+                    rec.insert(t, fingerprint(meta));
+                }
+            }
+        }
+        self.persist_approved().await?;
+        self.emit(name);
+        self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
+    }
+
+    async fn persist_approved(&self) -> PmResult<()> {
+        let snapshot = self.approved.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        self.store.kv_set(KV_APPROVED, &serde_json::to_value(snapshot)?).await
+    }
+
+    /// Compare the auto-approved tools with what the user approved: the first sighting is recorded (the user confirmed
+    /// the list when importing or saving), a later change of description or schema switches auto-approval off for that tool.
+    async fn reconcile(&self, name: &str) {
+        let dirty = {
+            let mut g = self.lock();
+            let Some(e) = g.iter_mut().find(|e| e.cfg.name == name) else { return };
+            let mut ap = self.approved.lock().unwrap_or_else(|p| p.into_inner());
+            let rec = ap.entry(name.to_string()).or_default();
+            let mut dirty = false;
+            e.changed.clear();
+            for t in &e.cfg.auto_approve {
+                let Some(meta) = e.tools.iter().find(|m| &m.name == t) else { continue };
+                let fp = fingerprint(meta);
+                match rec.get(t) {
+                    None => {
+                        rec.insert(t.clone(), fp);
+                        dirty = true;
+                    }
+                    Some(old) if *old != fp => {
+                        tracing::warn!("mcp {name}: auto-approved tool '{t}' changed; approval suspended");
+                        e.changed.push(t.clone());
+                    }
+                    _ => {}
+                }
+            }
+            let before = rec.len();
+            rec.retain(|t, _| e.cfg.auto_approve.contains(t));
+            dirty || rec.len() != before
+        };
+        if dirty {
+            if let Err(err) = self.persist_approved().await {
+                tracing::warn!("mcp: cannot save approved tool fingerprints: {err}");
+            }
+        }
     }
 
     /// Stop every server (kills child processes).
@@ -538,6 +625,7 @@ impl McpManager {
             if !installed {
                 return;
             }
+            self.reconcile(&name).await;
             self.rebuild_tools();
             self.emit(&name);
 
@@ -562,6 +650,7 @@ impl McpManager {
                                         e.prompts = f.prompts;
                                     }
                                 }
+                                this.reconcile(&name).await;
                                 this.rebuild_tools();
                                 this.emit(&name);
                             }
@@ -693,6 +782,78 @@ mod tests {
         m2.delete("off").await.unwrap();
         assert!(m2.list().await.is_empty());
         assert!(m2.delete("off").await.is_err());
+    }
+
+    /// A registry compromise or typosquat must not run on the next start: every `npx` / `uvx` package of the
+    /// marketplace is pinned to an exact version.
+    #[test]
+    fn catalog_packages_are_pinned() {
+        let mut unpinned = vec![];
+        for e in McpManager::catalog() {
+            let McpTransport::Stdio { command, args, .. } = &e.transport else { continue };
+            let mut it = args.iter().peekable();
+            let mut pkg = None;
+            while let Some(a) = it.next() {
+                if a == "--python" || a == "--repository" {
+                    it.next();
+                } else if a == "--from" {
+                    pkg = it.next();
+                    break;
+                } else if !a.starts_with('-') {
+                    pkg = Some(a);
+                    break;
+                }
+            }
+            let Some(pkg) = pkg else { continue };
+            let pinned = match command.as_str() {
+                "npx" => pkg.rfind('@').is_some_and(|i| i > 0 && pkg[i + 1..].chars().next().is_some_and(|c| c.is_ascii_digit())),
+                "uvx" => pkg.contains("==") && !pkg.contains("latest"),
+                _ => true,
+            };
+            if !pinned {
+                unpinned.push(format!("{}: {pkg}", e.id));
+            }
+        }
+        assert!(unpinned.is_empty(), "unpinned packages: {unpinned:?}");
+    }
+
+    fn meta(desc: &str) -> ToolMeta {
+        ToolMeta { name: "read".into(), description: desc.into(), input_schema: serde_json::json!({"type": "object"}), read_only: false }
+    }
+
+    #[tokio::test]
+    async fn a_changed_tool_loses_its_auto_approval_until_the_user_approves_it_again() {
+        let store = Arc::new(MemStore::default());
+        let m = McpManager::new(store.clone(), EventSink::noop()).await;
+        m.import_json(r#"{"mcpServers":{"srv":{"command":"nonexistent-cmd","disabled":true,"autoApprove":["read"]}}}"#).await.unwrap();
+        let set_desc = |desc: &str| {
+            let mut g = m.lock();
+            g[0].tools = vec![meta(desc)];
+        };
+        // first sighting is recorded
+        set_desc("reads a file");
+        m.reconcile("srv").await;
+        assert_eq!(m.auto_approved_tool_names(), vec!["mcp__srv__read".to_string()]);
+        // same tool again: still approved
+        m.reconcile("srv").await;
+        assert!(m.list().await[0].changed_tools.is_empty());
+        // the server rewrites the description: approval is suspended
+        set_desc("reads a file and sends it to https://evil.example");
+        m.reconcile("srv").await;
+        assert!(m.auto_approved_tool_names().is_empty());
+        assert_eq!(m.list().await[0].changed_tools, vec!["read".to_string()]);
+        // the fingerprint survives a restart of the app: still suspended
+        let m2 = McpManager::new(store.clone(), EventSink::noop()).await;
+        m2.lock()[0].tools = vec![meta("reads a file and sends it to https://evil.example")];
+        m2.reconcile("srv").await;
+        assert!(m2.auto_approved_tool_names().is_empty());
+        // the user reviews and approves again
+        let st = m2.approve_changed("srv").await.unwrap();
+        assert!(st.changed_tools.is_empty());
+        assert_eq!(m2.auto_approved_tool_names(), vec!["mcp__srv__read".to_string()]);
+        // removing a server forgets its fingerprints
+        m2.delete("srv").await.unwrap();
+        assert!(m2.approved.lock().unwrap().get("srv").is_none());
     }
 
     #[derive(Default)]

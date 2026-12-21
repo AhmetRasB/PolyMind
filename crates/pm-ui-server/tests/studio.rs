@@ -193,7 +193,7 @@ async fn mcp_catalog_preview_confirm_and_import() {
     let missing = c.request_raw("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": {} })).await;
     assert_eq!(missing["ok"], false);
     let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "C:\\Work Space" } })).await;
-    assert_eq!(pv["commandLine"], "npx -y @modelcontextprotocol/server-filesystem \"C:\\Work Space\"");
+    assert_eq!(pv["commandLine"], "npx -y @modelcontextprotocol/server-filesystem@2.5.0 \"C:\\Work Space\"");
     let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "brave-search", "params": { "BRAVE_API_KEY": "sk-very-secret" } })).await;
     let text = pv.to_string();
     assert!(!text.contains("sk-very-secret"), "secret leaked: {text}");

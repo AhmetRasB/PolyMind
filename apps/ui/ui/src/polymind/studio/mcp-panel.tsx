@@ -29,6 +29,7 @@ type McpServer = {
   envKeys: string[];
   headerKeys: string[];
   toolCount: number;
+  changedTools?: string[];
   tools: McpTool[];
   resources: number;
   prompts: number;
@@ -156,6 +157,8 @@ export function McpPanel(props: { gateway: StudioGateway }) {
     run(s.name, "toggle", () => gw.call("polymind.mcp.setEnabled", { name: s.name, enabled }));
   const restart = (s: McpServer) =>
     run(s.name, "restart", () => gw.call("polymind.mcp.restart", { name: s.name }));
+  const approveChanged = (s: McpServer) =>
+    run(s.name, "approve", () => gw.call("polymind.mcp.approveChanged", { name: s.name }));
   const setAuto = (s: McpServer, tool: string, on: boolean) => {
     const set = new Set(s.tools.filter((t) => t.autoApprove).map((t) => t.name));
     if (on) {
@@ -255,6 +258,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
                       onRestart={() => void restart(server())}
                       onRemove={() => void remove(server())}
                       onAuto={(tool, on) => void setAuto(server(), tool, on)}
+                      onApproveChanged={() => void approveChanged(server())}
                     />
                   )}
                 </For>
@@ -326,6 +330,7 @@ function ServerRow(props: {
   onRestart: () => void;
   onRemove: () => void;
   onAuto: (tool: string, on: boolean) => void;
+  onApproveChanged: () => void;
 }) {
   const s = () => props.server;
   const facts = () =>
@@ -403,6 +408,16 @@ function ServerRow(props: {
               <div class="studio-logs">
                 <Code>{s().stderrTail.join("\n")}</Code>
               </div>
+            </div>
+          </Show>
+          <Show when={(s().changedTools ?? []).length > 0}>
+            <div class="mcp-server-changed" role="alert">
+              <span class="settings-row__desc">
+                {ps("mcp.changedTools", { tools: (s().changedTools ?? []).join(", ") })}
+              </span>
+              <button type="button" class="btn btn--sm" disabled={props.busy} onClick={props.onApproveChanged}>
+                {ps("mcp.approveChanged")}
+              </button>
             </div>
           </Show>
           <div>

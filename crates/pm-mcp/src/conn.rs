@@ -109,6 +109,23 @@ pub fn resolve_command(command: &str, path_var: &OsString) -> Option<PathBuf> {
     None
 }
 
+const CHILD_ENV: &[&str] = &[
+    "PATH", "PATHEXT", "HOME", "USER", "USERNAME", "LOGNAME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "TEMP", "TMP", "TMPDIR", "LANG",
+    "LANGUAGE", "TZ", "SHELL", "TERM", "COLORTERM", "NO_COLOR", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "APPDATA", "LOCALAPPDATA",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "COMMONPROGRAMFILES", "COMMONPROGRAMFILES(X86)",
+    "COMMONPROGRAMW6432", "ALLUSERSPROFILE", "PUBLIC", "COMPUTERNAME", "USERDOMAIN", "OS", "PROCESSOR_ARCHITECTURE",
+    "NUMBER_OF_PROCESSORS", "PSMODULEPATH", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "DBUS_SESSION_BUS_ADDRESS", "CARGO_HOME",
+    "RUSTUP_HOME", "JAVA_HOME", "GOPATH", "GOROOT", "GOBIN", "NVM_DIR", "NVM_BIN", "VOLTA_HOME", "PNPM_HOME", "DOTNET_ROOT",
+    "CONDA_PREFIX", "VIRTUAL_ENV", "PYENV_ROOT", "HOMEBREW_PREFIX", "SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS", "HTTP_PROXY",
+    "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "NPM_CONFIG_CACHE", "NPM_CONFIG_PREFIX", "NPM_CONFIG_REGISTRY", "PYTHONUTF8", "PYTHONIOENCODING",
+];
+
+/// Variables an MCP child inherits from Polymind's own environment (names match case-insensitively).
+pub(crate) fn child_env_allowed(name: &str) -> bool {
+    let up = name.to_ascii_uppercase();
+    up.starts_with("LC_") || up.starts_with("XDG_") || up.starts_with("UV_") || CHILD_ENV.contains(&up.as_str())
+}
+
 /// Build the command to spawn. Windows `.cmd` / `.bat` shims are spawned directly via their resolved
 /// path (Rust escapes batch arguments safely); if nothing resolves we fall back to `cmd /c`.
 pub fn build_command(command: &str, args: &[String], env: &BTreeMap<String, String>) -> CommandWrap {
@@ -122,14 +139,18 @@ pub fn build_command(command: &str, args: &[String], env: &BTreeMap<String, Stri
     let resolved = resolve_command(command, &path_var);
     let mut cmd = match &resolved {
         Some(p) => tokio::process::Command::new(p),
-        None if cfg!(windows) => {
-            let mut c = tokio::process::Command::new("cmd");
-            c.arg("/c").arg(command);
-            c
-        }
+        // Never hand an unresolved command to `cmd /c`: imported JSON could smuggle `& other-command` in there.
         None => tokio::process::Command::new(command),
     };
     cmd.args(args);
+    // MCP servers are third-party programs: they get a scrubbed environment (no cloud keys, tokens, `NODE_OPTIONS`, ...)
+    // plus whatever the user configured for this server.
+    cmd.env_clear();
+    for (k, v) in std::env::vars_os() {
+        if k.to_str().is_some_and(child_env_allowed) {
+            cmd.env(k, v);
+        }
+    }
     cmd.env("PATH", &path_var);
     for (k, v) in env {
         if !k.eq_ignore_ascii_case("PATH") {
@@ -282,5 +303,20 @@ mod tests {
         let name = if cfg!(windows) { "cmd" } else { "sh" };
         assert!(resolve_command(name, &p).is_some());
         assert!(resolve_command("definitely-not-a-real-binary-xyz", &p).is_none());
+    }
+}
+
+#[cfg(test)]
+mod env_tests {
+    use super::child_env_allowed;
+
+    #[test]
+    fn mcp_children_do_not_inherit_secrets() {
+        for ok in ["PATH", "Path", "HOME", "SystemRoot", "LC_ALL", "XDG_CONFIG_HOME", "UV_CACHE_DIR", "HTTPS_PROXY", "NPM_CONFIG_CACHE"] {
+            assert!(child_env_allowed(ok), "{ok}");
+        }
+        for bad in ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "GITHUB_TOKEN", "AWS_SECRET_ACCESS_KEY", "NODE_OPTIONS", "LD_PRELOAD", "NPM_TOKEN", "SSH_AUTH_SOCK"] {
+            assert!(!child_env_allowed(bad), "{bad}");
+        }
     }
 }

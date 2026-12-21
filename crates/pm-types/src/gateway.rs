@@ -73,6 +73,9 @@ pub struct McpServerStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub stderr_tail: Vec<String>,
+    /// Auto-approved tools whose description/schema changed since approval; they ask again until re-approved.
+    #[serde(default)]
+    pub changed_tools: Vec<String>,
 }
 
 /// Marketplace entry (`catalog/mcp.json`).

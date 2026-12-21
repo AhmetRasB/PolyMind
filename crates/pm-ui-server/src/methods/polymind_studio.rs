@@ -31,6 +31,7 @@ pub const METHODS: &[&str] = &[
     "polymind.mcp.restart",
     "polymind.mcp.delete",
     "polymind.mcp.setAutoApprove",
+    "polymind.mcp.approveChanged",
     "polymind.mcp.catalog",
     "polymind.mcp.installPreview",
     "polymind.mcp.install",
@@ -70,6 +71,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.studio.capabilities" => Ok(capabilities(ctx)),
         "polymind.mcp.list" => mcp_list(ctx).await,
         "polymind.mcp.setEnabled" => mcp_set_enabled(ctx, p).await,
+        "polymind.mcp.approveChanged" => mcp_approve_changed(ctx, p).await,
         "polymind.mcp.restart" => mcp_restart(ctx, p).await,
         "polymind.mcp.delete" => mcp_delete(ctx, p).await,
         "polymind.mcp.setAutoApprove" => mcp_set_auto_approve(ctx, p).await,
@@ -183,6 +185,7 @@ fn server_json(st: &McpServerStatus) -> Value {
         "envKeys": env_keys,
         "headerKeys": header_keys,
         "toolCount": st.tools.len(),
+        "changedTools": st.changed_tools,
         "tools": st.tools.iter().map(|t| json!({
             "name": t.name,
             "description": t.description,
@@ -231,6 +234,11 @@ async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     ctx.deps.mcp.delete(name).await?;
     Ok(json!({ "ok": true }))
+}
+
+async fn mcp_approve_changed(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let st = ctx.deps.mcp.clone().approve_changed(need(p, "name")?).await?;
+    Ok(json!({ "server": server_json(&st) }))
 }
 
 async fn mcp_set_auto_approve(ctx: &UiCtx, p: &Value) -> RpcResult {

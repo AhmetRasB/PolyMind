@@ -31,9 +31,12 @@ fn open_external(app: &tauri::AppHandle, url: &tauri::Url) {
 }
 
 fn init_tracing() {
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::EnvFilter;
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,polymind_desktop_lib=debug"));
-    let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    // The log layer feeds the in-app Logs and Debug pages (secrets are scrubbed before storage).
+    let _ = tracing_subscriber::registry().with(filter).with(tracing_subscriber::fmt::layer()).with(pm_ui_server::log_layer()).try_init();
 }
 
 /// Bundled UI (`resources/ui`), or the workspace build output when running from a checkout.

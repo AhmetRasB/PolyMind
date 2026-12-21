@@ -73,18 +73,37 @@ impl NativeUpdater {
 
 #[async_trait::async_trait]
 impl pm_ui_server::AppUpdater for NativeUpdater {
+    fn current_version(&self) -> String {
+        self.app.package_info().version.to_string()
+    }
+
     async fn check(&self) -> Result<pm_ui_server::UpdateInfo, String> {
         let found = self.find().await?;
         Ok(pm_ui_server::UpdateInfo {
-            current: self.app.package_info().version.to_string(),
+            current: self.current_version(),
             available: found.as_ref().map(|u| u.version.clone()),
             notes: found.and_then(|u| u.body),
         })
     }
 
-    async fn install(&self) -> Result<(), String> {
+    /// Downloads, verifies the minisign signature (the plugin refuses a bad one) and installs. Restarts only on `restart`.
+    async fn install(&self, progress: pm_ui_server::UpdateProgressFn) -> Result<(), String> {
         let Some(update) = self.find().await? else { return Err("already up to date".into()) };
-        update.download_and_install(|_, _| {}, || {}).await.map_err(|e| e.to_string())?;
+        let mut downloaded: u64 = 0;
+        let on_chunk = progress.clone();
+        update
+            .download_and_install(
+                move |chunk, total| {
+                    downloaded += chunk as u64;
+                    on_chunk(downloaded, total);
+                },
+                || {},
+            )
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    fn restart(&self) {
         self.app.restart()
     }
 }

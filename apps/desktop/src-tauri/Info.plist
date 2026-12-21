@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Polymind uses the microphone for dictation, voice conversations and meeting recordings. Audio stays on this computer unless you pick a cloud speech model.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Polymind can record the sound of your meeting apps (Meet, Teams, Zoom) so it can transcribe and summarise them.</string>
+  <key>NSCalendarsUsageDescription</key>
+  <string>Polymind can read your calendar to suggest recording your meetings.</string>
+</dict>
+</plist>

@@ -44,6 +44,7 @@ import {
 import { FloatingUpdateCard } from "./navigation-surface-view.tsx";
 import { UpdateToast } from "../polymind/update/update-toast.tsx"; // POLYMIND: update
 import { RecordingIndicator } from "../polymind/meetings/record-global.tsx"; // POLYMIND: meetings (global recording banner)
+import { RemoteConfirmHost } from "../polymind/access/remote-confirm.tsx"; // POLYMIND: remote access (desktop confirmation of a phone's dangerous approval)
 import { floatingSidebarAttentionVisible } from "./navigation-surface.ts";
 import { RouterOutlet } from "./router-outlet.tsx";
 import { NAV_WIDTH_MAX, NAV_WIDTH_MIN, patchSettings } from "./settings.ts";
@@ -508,6 +509,7 @@ export function ApplicationShell(props: {
           </Show>
           <UpdateToast /> {/* POLYMIND: update (corner popup for a new desktop release) */}
           <RecordingIndicator /> {/* POLYMIND: meetings (global recording banner) */}
+          <RemoteConfirmHost /> {/* POLYMIND: remote access (dialog + pill) */}
           <Show when={view().embedNavigation}>
             <LazySettingsSidebar host={props.host} sidebarProps={view().settingsSidebarProps} />
           </Show>

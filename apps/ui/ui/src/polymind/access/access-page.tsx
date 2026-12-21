@@ -5,6 +5,7 @@ import { SettingsRow, SettingsSection, SettingsStatus, SettingsToggleRow } from 
 import { useApplication } from "../../lib/reactive/context.ts";
 import { parsePort } from "./logic.ts";
 import { advertised, call, createNotice, loadOnce } from "./rpc.ts";
+import { RemoteSection } from "./remote-section.tsx"; // POLYMIND: remote access
 import { ta, type AccessStringKey } from "./strings.ts";
 import { ConfirmButton, PageShell } from "./ui.tsx";
 
@@ -127,6 +128,7 @@ export function AccessPage() {
       <Show when={o.data()}>
         {(d) => (
           <>
+            <RemoteSection /> {/* POLYMIND: remote access (phone link, pairing, paired phones) */}
             <SettingsSection title={ta("accUiTitle")} description={ta("accUiDesc")}>
               <SettingsRow
                 title={ta("accAddress")}

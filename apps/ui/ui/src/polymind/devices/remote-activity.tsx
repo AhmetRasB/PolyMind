@@ -1,0 +1,136 @@
+// POLYMIND: Devices page additions for remote access: the paired phones (scope, "via relay" badge, online) and the
+// "Remote activity" list from the desktop's audit log (connections, approvals, refused requests) with filters.
+// Mounted once from pages/devices/view.tsx. Shows nothing when this build has no remote access or nothing happened yet.
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { SettingsEmpty, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
+import { formatRelativeTimestamp } from "../../lib/format.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { AUDIT_FILTERS, type AuditFilter, filterAudit } from "../access/remote-logic.ts";
+import {
+  refreshAll,
+  remoteAudit,
+  remoteAuditHasMore,
+  remoteAvailable,
+  remoteDevices,
+  remoteStatus,
+  refreshAudit,
+  startRemoteStore,
+} from "../access/remote-store.ts";
+import { auditEventText, dateText, rs, type RemoteStringKey } from "../access/remote-strings.ts";
+import { scopeLabel } from "../access/remote-ui.tsx";
+import "../access/access.css";
+import "../access/remote.css";
+
+const FILTER_LABEL: Record<AuditFilter, RemoteStringKey> = {
+  all: "devFilterAll",
+  connections: "devFilterConnections",
+  approvals: "devFilterApprovals",
+  denied: "devFilterDenied",
+  changes: "devFilterChanges",
+};
+
+export function RemoteDevices() {
+  const app = useApplication();
+  startRemoteStore(app);
+  onSettled(() => {
+    void refreshAll();
+  });
+  const [filter, setFilter] = createSignal<AuditFilter>("all");
+  const [device, setDevice] = createSignal("");
+  const shown = createMemo(() => filterAudit(remoteAudit(), filter(), device() || null));
+  const visible = () => remoteAvailable() && (remoteStatus()?.signedIn === true || remoteDevices().length > 0 || remoteAudit().length > 0);
+  const nameOf = (id: string | null, fallback: string | null) => fallback ?? remoteDevices().find((d) => d.id === id)?.name ?? rs("devUnknownPhone");
+
+  return (
+    <Show when={visible()}>
+      <div class="pm-rm-devices" data-testid="remote-devices">
+        <SettingsSection
+          title={rs("devPhonesTitle")}
+          description={rs("devPhonesDesc")}
+          actions={
+            <button type="button" class="btn btn--sm" onClick={() => app.navigate("access")}>
+              {rs("devManage")}
+            </button>
+          }
+        >
+          <Show when={remoteDevices().length > 0} fallback={<SettingsEmpty message={rs("devNoPhones")} />}>
+            <For each={remoteDevices()} keyed={(d) => d.id}>
+              {(d) => (
+                <div class="pm-rm-devrow" data-testid="remote-device-row">
+                  <div class="pm-rm-phone__head">
+                    <span class="pm-rm-phone__name">{d().name}</span>
+                    <span class="pm-acc-chip" data-testid="remote-via-relay">
+                      {rs("devViaRelay")}
+                    </span>
+                    <span class="pm-acc-chip">{scopeLabel(d().scope)}</span>
+                    <Show when={d().approveDangerous}>
+                      <span class="pm-rm-badge pm-rm-badge--warn">{rs("dangerousBadge")}</span>
+                    </Show>
+                  </div>
+                  <div class="pm-rm-devrow__status">
+                    <SettingsStatus kind={d().online ? "ok" : "muted"} label={d().online ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen")} />
+                  </div>
+                </div>
+              )}
+            </For>
+          </Show>
+        </SettingsSection>
+
+        <SettingsSection
+          title={rs("devActivityTitle")}
+          description={rs("devActivityDesc")}
+          actions={
+            <button type="button" class="btn btn--sm" onClick={() => void refreshAudit()}>
+              {rs("reload")}
+            </button>
+          }
+        >
+          <div class="pm-rm-filters" role="group" aria-label={rs("devActivityTitle")}>
+            <For each={AUDIT_FILTERS}>
+              {(f) => (
+                <button type="button" class="pm-rm-filter" aria-pressed={filter() === f ? "true" : "false"} onClick={() => setFilter(f)}>
+                  {rs(FILTER_LABEL[f])}
+                </button>
+              )}
+            </For>
+            <label class="pm-rm-filters__device">
+              <span class="pm-acc-hint">{rs("devFilterDevice")}</span>
+              <select class="input pm-rm-select" aria-label={rs("devFilterDevice")} value={device()} onChange={(e) => setDevice(e.currentTarget.value)}>
+                <option value="">{rs("devFilterAllDevices")}</option>
+                <For each={remoteDevices()} keyed={(d) => d.id}>
+                  {(d) => <option value={d().id}>{d().name}</option>}
+                </For>
+              </select>
+            </label>
+          </div>
+          <Show
+            when={shown().length > 0}
+            fallback={<SettingsEmpty message={remoteAudit().length === 0 ? rs("devActivityNone") : rs("devActivityNoMatch")} />}
+          >
+            <ul class="pm-rm-audit" data-testid="remote-audit">
+              <For each={shown()} keyed={(e) => e.id}>
+                {(e) => (
+                  <li class="pm-rm-audit__row" data-event={e().event}>
+                    <time class="pm-rm-audit__time" datetime={new Date(e().tsMs).toISOString()}>
+                      {dateText(e().tsMs, "short")}
+                    </time>
+                    <span class="pm-rm-audit__what">
+                      <strong>{nameOf(e().deviceId, e().deviceName)}</strong> {auditEventText(e().event, e().method)}
+                    </span>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+          <Show when={remoteAuditHasMore()}>
+            <div class="pm-rm-more">
+              <button type="button" class="btn btn--sm" onClick={() => void refreshAudit(true)}>
+                {rs("devLoadMore")}
+              </button>
+            </div>
+          </Show>
+        </SettingsSection>
+      </div>
+    </Show>
+  );
+}

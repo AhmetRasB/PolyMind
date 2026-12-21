@@ -1,0 +1,564 @@
+// POLYMIND: Remote access card of the Access page. Four states: not signed in, signed in (link on/off, settings), pairing
+// (dialog) and the list of paired phones. All data comes from `polymind.remote.*` through remote-store.ts.
+import { createSignal, For, onSettled, Show } from "solid-js";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { showInputDialog } from "../../components/input-dialog.tsx";
+import { InlineAlert } from "../../components/solid/inline-alert.tsx";
+import { SettingsRow, SettingsSection, SettingsStatus, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
+import { formatRelativeTimestamp } from "../../lib/format.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { showToast } from "../../lib/toast.ts";
+import { errorText } from "./rpc.ts";
+import { ConfirmationsBanner } from "./remote-confirm.tsx";
+import { PairDialog, SignInDialog } from "./remote-dialogs.tsx";
+import {
+  type RemoteDevice,
+  type RemoteScope,
+  TERMS_URL,
+  exportFileName,
+  linkTone,
+  looksLikeEmail,
+  scopePatch,
+} from "./remote-logic.ts";
+import {
+  refreshAll,
+  remoteAcceptTerms,
+  remoteAvailable,
+  remoteDeleteAccount,
+  remoteDevices,
+  remoteExport,
+  remoteLoadError,
+  remoteLoaded,
+  remoteOffered,
+  remoteSettings,
+  remoteSignOut,
+  remoteStatus,
+  renameRemoteDevice,
+  revokeRemoteDevice,
+  setRemoteScope,
+  setRemoteSettings,
+  startRemoteStore,
+} from "./remote-store.ts";
+import { dateText, rs } from "./remote-strings.ts";
+import { DangerousToggle, ScopeSelect, scopeLabel } from "./remote-ui.tsx";
+
+type Notice = { tone: "success" | "danger" | "info"; text: string };
+
+function downloadJson(name: string, data: unknown): void {
+  const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = name;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+function providerWord(provider: string): string {
+  return provider === "github" ? rs("providerGithub") : rs("providerEmail");
+}
+
+export function RemoteSection() {
+  const app = useApplication();
+  startRemoteStore(app);
+  onSettled(() => {
+    void refreshAll();
+  });
+  const [notice, setNotice] = createSignal<Notice | null>(null);
+  const [signIn, setSignIn] = createSignal<{ method: "github" | "email"; email: string } | null>(null);
+  const [pairing, setPairing] = createSignal(false);
+  const fail = (e: unknown) => setNotice({ tone: "danger", text: errorText(e) });
+
+  return (
+    <Show when={remoteOffered()}>
+      <SettingsSection title={rs("title")} description={rs("desc")}>
+        <Show when={notice()}>
+          {(n) => (
+            <div class="pm-rm-notice">
+              <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={rs("close")}>
+                {n().text}
+              </InlineAlert>
+            </div>
+          )}
+        </Show>
+        <ConfirmationsBanner />
+        <Show
+          when={remoteStatus()}
+          fallback={
+            <SettingsRow
+              title={remoteLoadError() ? rs("loadFailed", { error: remoteLoadError() ?? "" }) : rs("reload")}
+              description={remoteLoaded() ? undefined : "…"}
+            />
+          }
+        >
+          {(st) => (
+            <Show when={remoteAvailable()} fallback={<SettingsRow title={rs("unavailable")} />}>
+              <Show when={st().signedIn} fallback={<SignedOut st={st()} onSignIn={(method, email) => setSignIn({ method, email })} />}>
+                <SignedIn st={st()} onNotice={setNotice} onFail={fail} onPair={() => setPairing(true)} />
+              </Show>
+            </Show>
+          )}
+        </Show>
+      </SettingsSection>
+      <Show when={signIn()}>
+        {(s) => (
+          <SignInDialog
+            method={s().method}
+            email={s().email}
+            acceptTerms={true}
+            onClose={() => {
+              setSignIn(null);
+              void refreshAll();
+            }}
+          />
+        )}
+      </Show>
+      <Show when={pairing()}>
+        <PairDialog
+          onClose={() => {
+            setPairing(false);
+            void refreshAll();
+          }}
+        />
+      </Show>
+    </Show>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------ state 1
+
+function SignedOut(props: { st: NonNullable<ReturnType<typeof remoteStatus>>; onSignIn: (method: "github" | "email", email: string) => void }) {
+  const [accepted, setAccepted] = createSignal(false);
+  const [emailMode, setEmailMode] = createSignal(false);
+  const [email, setEmail] = createSignal("");
+  const [touched, setTouched] = createSignal(false);
+  const emailOk = () => looksLikeEmail(email());
+  const version = () => props.st.termsVersion;
+  return (
+    <>
+      <SettingsRow title={rs("localOnlyTitle")} description={rs("localOnlyDesc")} />
+      <SettingsRow title={rs("cloudTitle")} description={rs("cloudDesc")} />
+      <div class="pm-rm-signin" data-testid="remote-signed-out">
+        <label class="pm-acc-check pm-rm-terms">
+          <input type="checkbox" class="oc-checkbox" checked={accepted()} onChange={(e) => setAccepted(e.currentTarget.checked)} />
+          <span>{version() ? rs("termsAccept", { version: version() ?? "" }) : rs("termsAcceptNoVersion")}</span>
+        </label>
+        <a class="pm-rm-link" href={TERMS_URL} target="_blank" rel="noopener noreferrer">
+          {rs("termsLink")}
+        </a>
+        <div class="pm-acc-actions">
+          <button type="button" class="btn primary" disabled={!accepted()} onClick={() => props.onSignIn("github", "")}>
+            {rs("signInGithub")}
+          </button>
+          <button type="button" class="btn" disabled={!accepted()} aria-expanded={emailMode() ? "true" : "false"} onClick={() => setEmailMode(!emailMode())}>
+            {rs("signInEmail")}
+          </button>
+        </div>
+        <Show when={!accepted()}>
+          <span class="pm-acc-hint">{rs("termsNeeded")}</span>
+        </Show>
+        <Show when={emailMode() && accepted()}>
+          <form
+            class="pm-rm-inline"
+            novalidate
+            onSubmit={(e) => {
+              e.preventDefault();
+              setTouched(true);
+              if (emailOk()) {
+                props.onSignIn("email", email().trim());
+              }
+            }}
+          >
+            <input
+              class="input pm-rm-email"
+              type="email"
+              autocomplete="email"
+              aria-label={rs("emailLabel")}
+              aria-invalid={touched() && !emailOk() ? "true" : undefined}
+              placeholder={rs("emailPlaceholder")}
+              value={email()}
+              onInput={(e) => setEmail(e.currentTarget.value)}
+            />
+            <button type="submit" class="btn primary">
+              {rs("emailSend")}
+            </button>
+          </form>
+          <Show when={touched() && !emailOk()}>
+            <span class="pm-rm-error" role="alert">
+              {rs("emailInvalid")}
+            </span>
+          </Show>
+        </Show>
+      </div>
+    </>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------ state 2
+
+function SignedIn(props: {
+  st: NonNullable<ReturnType<typeof remoteStatus>>;
+  onNotice: (n: Notice | null) => void;
+  onFail: (e: unknown) => void;
+  onPair: () => void;
+}) {
+  const [busy, setBusy] = createSignal<string | null>(null);
+  const [nameDraft, setNameDraft] = createSignal<string | null>(null);
+  const settings = () => remoteSettings();
+  const name = () => nameDraft() ?? settings()?.deviceName ?? props.st.deviceName;
+  const nameChanged = () => name().trim() !== "" && name().trim() !== (settings()?.deviceName ?? props.st.deviceName);
+
+  const save = async (patch: Parameters<typeof setRemoteSettings>[0], key: string, done?: string) => {
+    setBusy(key);
+    try {
+      await setRemoteSettings(patch);
+      if (done) {
+        showToast({ message: done, severity: "success" });
+      }
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const signOut = async () => {
+    const ok = await showConfirmDialog({ title: rs("signOutTitle"), message: rs("signOutBody"), confirmLabel: rs("signOutConfirm"), cancelLabel: rs("cancel") });
+    if (!ok) {
+      return;
+    }
+    setBusy("signout");
+    try {
+      await remoteSignOut();
+      showToast({ message: rs("signedOutDone"), severity: "info" });
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const exportData = async () => {
+    setBusy("export");
+    try {
+      const data = await remoteExport();
+      const file = exportFileName(Date.now());
+      downloadJson(file, data);
+      props.onNotice({ tone: "success", text: rs("exportDone", { file }) });
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const deleteAccount = async () => {
+    const ok = await showConfirmDialog({ title: rs("deleteTitle"), message: rs("deleteBody"), confirmLabel: rs("deleteConfirm"), cancelLabel: rs("cancel"), danger: true });
+    if (!ok) {
+      return;
+    }
+    setBusy("delete");
+    try {
+      await remoteDeleteAccount();
+      showToast({ message: rs("deleteDone"), severity: "info" });
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const acceptTerms = async () => {
+    setBusy("terms");
+    try {
+      await remoteAcceptTerms();
+      showToast({ message: rs("termsAcceptedNow"), severity: "success" });
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const linkLabel = () => {
+    if (!props.st.enabled || props.st.link === "off") {
+      return rs("linkOffline");
+    }
+    return props.st.link === "connected" ? rs("linkOnline") : props.st.link === "connecting" ? rs("linkConnecting") : rs("linkError");
+  };
+  const linkOn = () => props.st.enabled;
+
+  return (
+    <>
+      <SettingsRow
+        title={rs("accountTitle")}
+        description={
+          <span data-testid="remote-account">
+            {props.st.account ? `${props.st.account.label} · ${rs("accountDesc", { provider: providerWord(props.st.account.provider) })}` : ""}
+          </span>
+        }
+        control={
+          <span class="pm-acc-actions">
+            <button type="button" class="btn btn--sm btn--ghost" disabled={busy() !== null} onClick={() => void signOut()}>
+              {rs("signOut")}
+            </button>
+          </span>
+        }
+      />
+      <Show
+        when={props.st.termsRequired}
+        fallback={
+          <SettingsRow
+            title={rs("termsTitle")}
+            description={
+              <span>
+                {props.st.termsVersion ? rs("termsAccepted", { version: props.st.termsVersion }) : rs("termsAcceptedPlain")}{" "}
+                <a class="pm-rm-link" href={TERMS_URL} target="_blank" rel="noopener noreferrer">
+                  {rs("termsLink")}
+                </a>
+              </span>
+            }
+          />
+        }
+      >
+        <SettingsRow
+          role="alert"
+          title={rs("termsTitle")}
+          description={
+            <span>
+              {props.st.termsVersion ? rs("termsUpdated", { version: props.st.termsVersion }) : rs("termsUpdatedPlain")}{" "}
+              <a class="pm-rm-link" href={TERMS_URL} target="_blank" rel="noopener noreferrer">
+                {rs("termsLink")}
+              </a>
+            </span>
+          }
+          control={
+            <button type="button" class="btn btn--sm primary" disabled={busy() !== null} onClick={() => void acceptTerms()}>
+              {rs("termsAcceptNow")}
+            </button>
+          }
+        />
+      </Show>
+      <SettingsRow
+        title={rs("deviceNameTitle")}
+        description={rs("deviceNameDesc")}
+        control={
+          <form
+            class="pm-acc-actions"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (nameChanged()) {
+                void save({ deviceName: name().trim() }, "name", rs("deviceNameSaved")).then(() => setNameDraft(null));
+              }
+            }}
+          >
+            <input
+              class="input pm-rm-name"
+              type="text"
+              maxlength="64"
+              aria-label={rs("deviceNameTitle")}
+              value={name()}
+              onInput={(e) => setNameDraft(e.currentTarget.value)}
+            />
+            <button type="submit" class="btn btn--sm" disabled={!nameChanged() || busy() !== null}>
+              {rs("save")}
+            </button>
+          </form>
+        }
+      />
+      <SettingsToggleRow
+        title={rs("linkTitle")}
+        description={
+          <span>
+            {linkOn() ? rs("linkOnDesc") : rs("linkOffDesc")}
+            <Show when={linkOn() && props.st.link === "error" && props.st.linkError}>
+              {(m) => <span class="pm-rm-error"> {m()}</span>}
+            </Show>
+            <Show when={linkOn() && props.st.lastConnectedMs}>
+              {(ms) => <span> {rs("linkLast", { t: formatRelativeTimestamp(ms()) })}</span>}
+            </Show>
+          </span>
+        }
+        checked={linkOn()}
+        disabled={busy() !== null}
+        saving={busy() === "enabled"}
+        onChange={(on) => void save({ enabled: on }, "enabled")}
+        actions={<SettingsStatus kind={linkTone(props.st)} label={<span data-testid="remote-link-state">{linkLabel()}</span>} />}
+      />
+      <SettingsToggleRow
+        title={rs("trayTitle")}
+        description={rs("trayDesc")}
+        checked={settings()?.closeToTray === true}
+        disabled={busy() !== null || !settings()}
+        saving={busy() === "tray"}
+        onChange={(on) => void save({ closeToTray: on }, "tray")}
+      />
+      <SettingsToggleRow
+        title={rs("awakeTitle")}
+        description={rs("awakeDesc")}
+        checked={settings()?.keepAwake === true}
+        disabled={busy() !== null || !settings()}
+        saving={busy() === "awake"}
+        onChange={(on) => void save({ keepAwake: on }, "awake")}
+      />
+      <Phones st={props.st} onFail={props.onFail} onNotice={props.onNotice} onPair={props.onPair} />
+      <SettingsRow
+        title={rs("exportTitle")}
+        description={rs("exportDesc")}
+        stacked
+        control={
+          <span class="pm-acc-actions">
+            <button type="button" class="btn btn--sm" disabled={busy() !== null} onClick={() => void exportData()}>
+              {rs("exportAction")}
+            </button>
+            <button type="button" class="btn btn--sm btn--ghost pm-rm-delete" disabled={busy() !== null} onClick={() => void deleteAccount()}>
+              {rs("deleteAccount")}
+            </button>
+          </span>
+        }
+      />
+    </>
+  );
+}
+
+// ------------------------------------------------------------------------------------------------ phones
+
+function Phones(props: {
+  st: NonNullable<ReturnType<typeof remoteStatus>>;
+  onFail: (e: unknown) => void;
+  onNotice: (n: Notice | null) => void;
+  onPair: () => void;
+}) {
+  const online = () => remoteDevices().filter((d) => d.online).length;
+  const canPair = () => props.st.enabled;
+  return (
+    <>
+      <SettingsRow
+        title={rs("phonesTitle")}
+        description={
+          <span data-testid="remote-phones-count">
+            {remoteDevices().length > 0 ? rs("phonesCount", { online: online(), total: remoteDevices().length }) : rs("phonesNone")}
+            <Show when={!canPair()}> {rs("pairNeedsLink")}</Show>
+          </span>
+        }
+        control={
+          <button type="button" class="btn btn--sm primary" disabled={!canPair()} onClick={props.onPair}>
+            {rs("pairAction")}
+          </button>
+        }
+      />
+      <For each={remoteDevices()} keyed={(d) => d.id}>
+        {(d) => <PhoneRow device={d()} onFail={props.onFail} />}
+      </For>
+    </>
+  );
+}
+
+function PhoneRow(props: { device: RemoteDevice; onFail: (e: unknown) => void }) {
+  const [busy, setBusy] = createSignal(false);
+  const d = () => props.device;
+  const run = async (task: () => Promise<void>) => {
+    setBusy(true);
+    try {
+      await task();
+    } catch (e) {
+      props.onFail(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const changeScope = (scope: RemoteScope) =>
+    run(async () => {
+      if (scope === d().scope) {
+        return;
+      }
+      await setRemoteScope(scopePatch(d().id, scope, d()));
+      showToast({ message: rs("scopeSaved", { name: d().name, scope: scopeLabel(scope) }), severity: "success" });
+    });
+
+  const changeDangerous = (on: boolean) =>
+    run(async () => {
+      if (on) {
+        const ok = await showConfirmDialog({
+          title: rs("dangerousConfirmTitle", { name: d().name }),
+          message: rs("dangerousConfirmBody"),
+          confirmLabel: rs("dangerousConfirmAction"),
+          cancelLabel: rs("cancel"),
+          danger: true,
+        });
+        if (!ok) {
+          return;
+        }
+      }
+      await setRemoteScope({ id: d().id, scope: d().scope, approveDangerous: on });
+      showToast({ message: on ? rs("dangerousOnSaved", { name: d().name }) : rs("dangerousOffSaved", { name: d().name }), severity: on ? "info" : "success" });
+    });
+
+  const rename = async () => {
+    const value = await showInputDialog({ title: rs("renameTitle"), label: rs("renameLabel"), defaultValue: d().name, submitLabel: rs("save"), cancelLabel: rs("cancel"), requireValue: true, requireChange: true });
+    if (value === null) {
+      return;
+    }
+    await run(async () => {
+      const r = await renameRemoteDevice(d().id, value.trim());
+      showToast({ message: rs("renamed", { name: r.name }), severity: "success" });
+    });
+  };
+
+  const revoke = async () => {
+    const ok = await showConfirmDialog({ title: rs("revokeTitle", { name: d().name }), message: rs("revokeBody"), confirmLabel: rs("revokeConfirm"), cancelLabel: rs("cancel"), danger: true });
+    if (!ok) {
+      return;
+    }
+    await run(async () => {
+      await revokeRemoteDevice(d().id);
+      showToast({ message: rs("revoked", { name: d().name }), severity: "success" });
+    });
+  };
+
+  const seen = () => (d().online ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen"));
+
+  return (
+    <div class="pm-rm-phone" data-testid="remote-phone" data-device={d().id} data-online={d().online ? "" : undefined} aria-busy={busy() ? "true" : undefined}>
+      <div class="pm-rm-phone__head">
+        <span class={["pm-rm-dot", { "pm-rm-dot--on": d().online }]} role="img" aria-label={d().online ? rs("phoneOnline") : seen()} />
+        <span class="pm-rm-phone__name">{d().name}</span>
+        <span class="pm-acc-chip">{rs("devViaRelay")}</span>
+        <Show when={d().approveDangerous}>
+          <span class="pm-rm-badge pm-rm-badge--warn" title={rs("dangerousBadge")}>
+            {rs("dangerousBadge")}
+          </span>
+        </Show>
+      </div>
+      <div class="pm-rm-phone__meta">
+        {seen()} · {rs("phonePairedAt", { t: dateText(d().createdMs) })}
+      </div>
+      <div class="pm-rm-phone__controls">
+        <label class="pm-rm-phone__scope">
+          <span class="pm-acc-hint">{rs("scopeLabel")}</span>
+          <ScopeSelect label={`${d().name}: ${rs("scopeLabel")}`} value={d().scope} disabled={busy()} onChange={(s) => void changeScope(s)} />
+        </label>
+        <span class="pm-acc-actions">
+          <button type="button" class="btn btn--sm btn--ghost" disabled={busy()} onClick={() => void rename()}>
+            {rs("rename")}
+          </button>
+          <button type="button" class="btn btn--sm btn--ghost pm-rm-delete" disabled={busy()} onClick={() => void revoke()}>
+            {rs("revoke")}
+          </button>
+        </span>
+      </div>
+      <DangerousToggle
+        idPrefix={`pm-rm-danger-${d().id}`}
+        checked={d().approveDangerous}
+        scope={d().scope}
+        disabled={busy()}
+        onChange={(on) => void changeDangerous(on)}
+        label={rs("dangerousToggle")}
+        help={rs("dangerousHelp")}
+      />
+    </div>
+  );
+}

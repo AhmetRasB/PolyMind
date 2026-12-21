@@ -1,0 +1,276 @@
+// POLYMIND: Remote access. Pure logic for the Access card, the Devices additions and the desktop confirmation dialog.
+// Shapes follow docs/REMOTE_CONTRACTS.md section 3 (camelCase, times in Unix milliseconds).
+
+export type RemoteScope = "read" | "chat" | "approve" | "full";
+export const REMOTE_SCOPES: readonly RemoteScope[] = ["read", "chat", "approve", "full"];
+
+export type LinkState = "off" | "connecting" | "connected" | "error";
+
+export type RemoteStatus = {
+  available: boolean;
+  signedIn: boolean;
+  account: { label: string; provider: "github" | "email" } | null;
+  enabled: boolean;
+  link: LinkState;
+  linkError: string | null;
+  lastConnectedMs: number | null;
+  relayUrl: string;
+  deviceName: string;
+  desktopDeviceId: string | null;
+  termsRequired: boolean;
+  termsVersion: string | null;
+  phonesOnline: number;
+  phonesTotal: number;
+  pendingConfirmations?: number;
+};
+
+export type RemoteSettings = {
+  enabled: boolean;
+  deviceName: string;
+  relayUrl: string;
+  closeToTray: boolean;
+  keepAwake: boolean;
+};
+
+export type RemoteDevice = {
+  id: string;
+  name: string;
+  scope: RemoteScope;
+  approveDangerous: boolean;
+  createdMs: number;
+  lastSeenMs: number | null;
+  online: boolean;
+};
+
+export type SignInPrompt = {
+  requestId: string;
+  method: "github" | "email";
+  userCode: string | null;
+  verificationUri: string | null;
+  expiresInSecs: number;
+  intervalSecs: number;
+  message: string | null;
+};
+
+export type SignInPollStatus = "pending" | "slow_down" | "approved" | "denied" | "expired" | "terms_required" | "failed";
+export type SignInPoll = { status: SignInPollStatus; intervalSecs: number | null; error: string | null };
+
+export type PairState = "waiting" | "connecting" | "needs_approval" | "approved" | "denied" | "expired" | "cancelled" | "failed";
+export type PairingOffer = { pairId: string; url: string; shortCode: string | null; expiresAtMs: number; ttlSecs: number };
+export type PairingStatus = {
+  pairId: string;
+  state: PairState;
+  expiresAtMs: number;
+  candidate: { name: string; comparisonNumber: string | null } | null;
+  device: RemoteDevice | null;
+};
+
+export type AuditEvent =
+  | "connected"
+  | "disconnected"
+  | "method_denied"
+  | "rate_limited"
+  | "approval_resolved_remote"
+  | "approval_needs_confirm"
+  | "approval_confirmed"
+  | "approval_declined"
+  | "approval_confirm_expired"
+  | "scope_changed"
+  | "paired"
+  | "revoked";
+
+export type AuditEntry = {
+  id: number;
+  tsMs: number;
+  deviceId: string | null;
+  deviceName: string | null;
+  event: string;
+  method: string | null;
+  approvalId: string | null;
+};
+
+export type Confirmation = {
+  approvalId: string;
+  kind: "exec" | "plugin";
+  deviceId: string;
+  deviceName: string;
+  decision: "allow-once" | "allow-always";
+  summary: string;
+  detail: string;
+  cwd: string | null;
+  toolName: string | null;
+  agentId: string | null;
+  sessionKey: string | null;
+  risk: "dangerous";
+  requestedAtMs: number;
+  expiresAtMs: number;
+};
+
+export type ConfirmationEvent = {
+  approvalId: string;
+  state: "pending" | "confirmed" | "declined" | "expired" | "closed";
+  ts?: number;
+  confirmation?: Confirmation | null;
+};
+
+/** The desktop confirmation of a phone's dangerous approval times out after this long (docs/REMOTE_CONTRACTS.md 3.5). */
+export const CONFIRMATION_TIMEOUT_MS = 120_000;
+/** A pairing offer lives 5 minutes (docs/REMOTE_ACCESS.md section 4). */
+export const PAIRING_TTL_MS = 300_000;
+
+export const TERMS_URL = "https://polymind.agotasoft.com/terms";
+
+/** Milliseconds left until `deadlineMs`, never negative. */
+export function msLeft(deadlineMs: number, nowMs: number): number {
+  return Math.max(0, Math.floor(deadlineMs - nowMs));
+}
+
+/** `m:ss` for a countdown (rounded up, so "0:00" only shows when time is really up). */
+export function countdownText(ms: number): string {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, "0")}`;
+}
+
+/** 0..1 share of `totalMs` still left (for a progress bar). */
+export function remainingShare(deadlineMs: number, nowMs: number, totalMs: number): number {
+  if (totalMs <= 0) {
+    return 0;
+  }
+  return Math.min(1, Math.max(0, (deadlineMs - nowMs) / totalMs));
+}
+
+/** The stable error code of a failed remote call (`error.details.code`), falling back to the transport code. */
+export function remoteErrorCode(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const details = (error as { details?: unknown }).details;
+    if (typeof details === "object" && details !== null) {
+      const code = (details as { code?: unknown }).code;
+      if (typeof code === "string") {
+        return code;
+      }
+    }
+    const code = (error as { code?: unknown }).code;
+    if (typeof code === "string") {
+      return code;
+    }
+  }
+  return "";
+}
+
+/** Only `approve` and `full` can resolve approvals, so the dangerous flag means nothing below them. */
+export function dangerousFlagApplies(scope: RemoteScope): boolean {
+  return scope === "approve" || scope === "full";
+}
+
+/** Scope change request: the flag is dropped (turned off) when the new scope cannot approve anything. */
+export function scopePatch(id: string, scope: RemoteScope, current: { approveDangerous: boolean }): { id: string; scope: RemoteScope; approveDangerous?: boolean } {
+  if (!dangerousFlagApplies(scope) && current.approveDangerous) {
+    return { id, scope, approveDangerous: false };
+  }
+  return { id, scope };
+}
+
+export type AuditFilter = "all" | "connections" | "approvals" | "denied" | "changes";
+export const AUDIT_FILTERS: readonly AuditFilter[] = ["all", "connections", "approvals", "denied", "changes"];
+
+const AUDIT_GROUPS: Record<Exclude<AuditFilter, "all">, readonly string[]> = {
+  connections: ["connected", "disconnected"],
+  approvals: ["approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired"],
+  denied: ["method_denied", "rate_limited"],
+  changes: ["scope_changed", "paired", "revoked"],
+};
+
+export function auditGroup(event: string): Exclude<AuditFilter, "all"> | null {
+  for (const [group, events] of Object.entries(AUDIT_GROUPS)) {
+    if (events.includes(event)) {
+      return group as Exclude<AuditFilter, "all">;
+    }
+  }
+  return null;
+}
+
+export function filterAudit(entries: readonly AuditEntry[], filter: AuditFilter, deviceId: string | null): AuditEntry[] {
+  return entries.filter((e) => {
+    if (deviceId && e.deviceId !== deviceId) {
+      return false;
+    }
+    return filter === "all" || auditGroup(e.event) === filter;
+  });
+}
+
+/** Merge a newer page of audit rows into the list (newest first, unique by id). */
+export function mergeAudit(current: readonly AuditEntry[], incoming: readonly AuditEntry[]): AuditEntry[] {
+  const byId = new Map<number, AuditEntry>();
+  for (const e of [...current, ...incoming]) {
+    byId.set(e.id, e);
+  }
+  return [...byId.values()].toSorted((a, b) => b.id - a.id);
+}
+
+/** Add or replace a pending confirmation (oldest first by request time). */
+export function upsertConfirmation(list: readonly Confirmation[], next: Confirmation): Confirmation[] {
+  const rest = list.filter((c) => c.approvalId !== next.approvalId);
+  return [...rest, next].toSorted((a, b) => a.requestedAtMs - b.requestedAtMs);
+}
+
+export function removeConfirmation(list: readonly Confirmation[], approvalId: string): Confirmation[] {
+  return list.filter((c) => c.approvalId !== approvalId);
+}
+
+/** Drop confirmations whose deadline has passed (the server answers deny at that point). */
+export function liveConfirmations(list: readonly Confirmation[], nowMs: number): Confirmation[] {
+  return list.filter((c) => c.expiresAtMs > nowMs);
+}
+
+/** The confirmation the dialog shows: the oldest one that was not hidden by the user. */
+export function dialogConfirmation(list: readonly Confirmation[], hidden: ReadonlySet<string>): Confirmation | null {
+  return list.find((c) => !hidden.has(c.approvalId)) ?? null;
+}
+
+export function linkTone(status: Pick<RemoteStatus, "enabled" | "link">): "ok" | "warn" | "danger" | "muted" {
+  if (!status.enabled || status.link === "off") {
+    return "muted";
+  }
+  return status.link === "connected" ? "ok" : status.link === "error" ? "danger" : "warn";
+}
+
+/** The email entered for a sign-in code is plausible (one @, a dot in the domain, no spaces). */
+export function looksLikeEmail(value: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value.trim());
+}
+
+/** Digits of a typed one-time code, groups and spaces ignored. */
+export function codeDigits(value: string): string {
+  return value.replace(/\D/g, "");
+}
+
+/** The poll delay: the server's interval, at least 1 s, doubled-ish after `slow_down`. */
+export function nextPollDelayMs(intervalSecs: number | null | undefined, slowDown: boolean): number {
+  const base = Math.max(1, intervalSecs ?? 3);
+  return (slowDown ? base + 5 : base) * 1000;
+}
+
+export function isTerminalPairState(state: PairState): boolean {
+  return state === "approved" || state === "denied" || state === "expired" || state === "cancelled" || state === "failed";
+}
+
+/** Terms row: the accepted/current version, or null when the server did not report one. */
+export function termsLabel(version: string | null): string {
+  return version ?? "";
+}
+
+export function lastSeenWord(device: Pick<RemoteDevice, "online" | "lastSeenMs">): "online" | "never" | "ago" {
+  if (device.online) {
+    return "online";
+  }
+  return device.lastSeenMs ? "ago" : "never";
+}
+
+/** Download file name for the account export. */
+export function exportFileName(nowMs: number): string {
+  const d = new Date(nowMs);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `polymind-account-export-${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}.json`;
+}

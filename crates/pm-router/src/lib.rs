@@ -292,6 +292,11 @@ impl Router {
         self.persist_enabled().await
     }
 
+    /// The secret store the router keeps its keys in (other features keep their own secrets next to them).
+    pub fn secret_store(&self) -> Arc<dyn SecretStore> {
+        self.secrets.clone()
+    }
+
     pub async fn add_key(&self, provider_id: &str, label: &str, key: &str) -> PmResult<KeyInfo> {
         self.require_config(provider_id)?;
         let label = label.trim();

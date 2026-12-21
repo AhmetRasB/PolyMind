@@ -264,9 +264,12 @@ impl Engine {
             };
             let message_id = new_id();
             let prefs = self.routing_for(&session);
-            let res = self
-                .stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel)
-                .await;
+            let usage_ctx = pm_types::usage_ctx::UsageCtx { session_id: Some(session.id.clone()), source: if rp.headless { "automation" } else { "chat" }.into() };
+            let res = pm_types::usage_ctx::scope(
+                usage_ctx,
+                self.stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel),
+            )
+            .await;
 
             // context overflow: compact hard and retry
             if let Some(ProviderError::ContextTooLong { .. }) = &res.error {
@@ -587,8 +590,8 @@ impl Engine {
         system: Option<String>,
         messages: Vec<Message>,
         cancel: &CancellationToken,
-        _source: &str,
-        _session_id: Option<&str>,
+        source: &str,
+        session_id: Option<&str>,
     ) -> PmResult<OneShot> {
         let req = ChatRequest {
             model: match target {
@@ -600,7 +603,8 @@ impl Engine {
             ..Default::default()
         };
         let prefs = self.config().routing;
-        let res = match tokio::time::timeout(Duration::from_secs(300), self.stream_turn(None, target, &prefs, req, cancel)).await {
+        let usage_ctx = pm_types::usage_ctx::UsageCtx { session_id: session_id.map(str::to_string), source: source.to_string() };
+        let res = match tokio::time::timeout(Duration::from_secs(300), pm_types::usage_ctx::scope(usage_ctx, self.stream_turn(None, target, &prefs, req, cancel))).await {
             Ok(r) => r,
             Err(_) => return Err(PmError::Other("model call timed out".into())),
         };
@@ -709,15 +713,9 @@ impl Engine {
                     .collect()
             }
         };
-        // Headless runs without a project folder work in a scratch directory, never in the process cwd
-        // (the app's install/working directory must not count as "the project").
-        let cwd: PathBuf = session.cwd.clone().unwrap_or_else(|| {
-            if rp.headless {
-                crate::headless_scratch_dir()
-            } else {
-                std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
-            }
-        });
+        // Runs without a project folder work in a scratch directory, never in the process cwd (the app's
+        // install or launch directory, e.g. "/" when started from Finder, must not count as "the project").
+        let cwd: PathBuf = session.cwd.clone().unwrap_or_else(crate::headless_scratch_dir);
         let plan = session.mode == AgentMode::Plan;
 
         // phase 1: lookup + policy + approval (sequential, prompts in order)
@@ -777,11 +775,17 @@ impl Engine {
                 }
                 i = j;
             } else {
-                let o = self.run_one(rp, &session, &cwd, plan, &preps[i]).await;
                 let risk = preps[i].risk;
                 let ran = preps[i].immediate.is_none();
+                let mutating = matches!(risk, RiskLevel::Write | RiskLevel::WriteExternal | RiskLevel::ExecuteSafe | RiskLevel::Execute | RiskLevel::Dangerous);
+                if ran && mutating {
+                    // Snapshot BEFORE the change too: the first snapshot of a project is the baseline that makes the
+                    // very first edit undoable (unchanged trees are skipped, so this costs nothing later).
+                    self.maybe_checkpoint(&session, message_id, &format!("before {}", preps[i].name)).await;
+                }
+                let o = self.run_one(rp, &session, &cwd, plan, &preps[i]).await;
                 results[i] = Some(o);
-                if ran && matches!(risk, RiskLevel::Write | RiskLevel::WriteExternal | RiskLevel::ExecuteSafe | RiskLevel::Execute | RiskLevel::Dangerous) {
+                if ran && mutating {
                     self.maybe_checkpoint(&session, message_id, &preps[i].name).await;
                 }
                 i += 1;

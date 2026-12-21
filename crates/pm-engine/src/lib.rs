@@ -462,6 +462,18 @@ impl Engine {
         }
     }
 
+    /// "Always allow" grants remembered for a session, as raw keys (`tool|Risk|scope`).
+    pub fn session_grants(&self, session_id: &str) -> Vec<String> {
+        let mut v: Vec<String> = lock(&self.session_allow).get(session_id).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+        v.sort();
+        v
+    }
+
+    /// Forget one remembered grant. Returns whether it existed.
+    pub fn revoke_session_grant(&self, session_id: &str, key: &str) -> bool {
+        lock(&self.session_allow).get_mut(session_id).map(|s| s.remove(key)).unwrap_or(false)
+    }
+
     pub fn cancel_session(&self, session_id: &str) {
         for r in lock(&self.runs).values().filter(|r| r.session_id == session_id) {
             r.cancel.cancel();
@@ -470,6 +482,12 @@ impl Engine {
 
     pub fn active_runs(&self) -> Vec<(String, String)> {
         lock(&self.runs).iter().map(|(k, v)| (k.clone(), v.session_id.clone())).collect()
+    }
+
+    /// Runs without a window attached (automations, channel replies, webhooks, gateway calls):
+    /// `(run id, session id, sub-agent depth)`. POLYMIND: access
+    pub fn headless_runs(&self) -> Vec<(String, String, u32)> {
+        lock(&self.runs).iter().filter(|(_, v)| v.headless).map(|(k, v)| (k.clone(), v.session_id.clone(), v.depth)).collect()
     }
 
     pub(crate) fn register_run(&self, run_id: &str, session: &SessionMeta, depth: u32, cancel: &CancellationToken, headless: bool) {

@@ -217,6 +217,7 @@ struct Tracker {
     out_tokens: u64,
     in_tokens: u64,
     error: Option<String>,
+    ctx: Option<pm_types::usage_ctx::UsageCtx>,
 }
 
 impl Tracker {
@@ -257,7 +258,7 @@ impl Drop for Tracker {
         router.st.write().unwrap().bump_usage(&self.mref.provider, tokens, now);
         let rec = UsageRecord {
             id: new_id(),
-            session_id: None,
+            session_id: self.ctx.as_ref().and_then(|c| c.session_id.clone()),
             model: self.mref.clone(),
             input_tokens: self.in_tokens,
             output_tokens: tokens,
@@ -266,7 +267,7 @@ impl Drop for Tracker {
             duration_ms: self.started.elapsed().as_millis() as u64,
             ok: self.error.is_none(),
             error: self.error.clone(),
-            source: "chat".into(),
+            source: self.ctx.as_ref().map(|c| c.source.clone()).unwrap_or_else(|| "chat".into()),
             created_at: now,
         };
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -563,9 +564,10 @@ impl Router {
         if persist_cd {
             self.persist_cooldowns().await;
         }
+        let uctx = pm_types::usage_ctx::current();
         let rec = UsageRecord {
             id: new_id(),
-            session_id: None,
+            session_id: uctx.as_ref().and_then(|c| c.session_id.clone()),
             model: mref.clone(),
             input_tokens: 0,
             output_tokens: 0,
@@ -574,7 +576,7 @@ impl Router {
             duration_ms: started.elapsed().as_millis() as u64,
             ok: false,
             error: Some(msg),
-            source: "chat".into(),
+            source: uctx.map(|c| c.source).unwrap_or_else(|| "chat".into()),
             created_at: now,
         };
         let store = self.store.clone();
@@ -768,6 +770,7 @@ impl Router {
                             out_tokens: 0,
                             in_tokens: 0,
                             error: None,
+                            ctx: pm_types::usage_ctx::current(),
                         };
                         let stream = futures::stream::once(async move { Ok(first) }).chain(rest).map(move |item| {
                             tracker.observe(&item);

@@ -184,6 +184,9 @@ pub struct ChannelStatus {
     pub error: Option<String>,
     #[serde(default)]
     pub messages_handled: u64,
+    /// Unix ms of the last message this channel answered since the app started (`None` = none yet).
+    #[serde(default)]
+    pub last_activity_at: Option<i64>,
     /// Pending pairing codes (sender, code).
     #[serde(default)]
     pub pending_pairings: Vec<(String, String)>,
@@ -211,6 +214,8 @@ pub enum Delivery {
     Channel { channel_id: String, #[serde(default)] to: Option<String> },
     Webhook { url: String },
     Notification,
+    /// Keep the result in the run history only.
+    None,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -252,4 +257,36 @@ pub struct Automation {
     /// `X-Polymind-Hook-Secret` header (or `?secret=`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webhook_secret: Option<String>,
+}
+
+/// One finished execution of an automation (the run history shown on the Automations page).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AutomationRun {
+    pub id: String,
+    pub automation_id: String,
+    pub automation_name: String,
+    pub started_at: i64,
+    pub finished_at: i64,
+    pub duration_ms: u64,
+    /// "ok" | "error"
+    pub status: String,
+    /// "schedule" | "manual" | "webhook"
+    pub trigger: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    /// First part of the agent's final answer.
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub tokens: u64,
+    /// The answer was sent to its delivery target (false for NO_REPLY or a delivery failure).
+    #[serde(default)]
+    pub delivered: bool,
+    #[serde(default)]
+    pub delivery_error: Option<String>,
 }

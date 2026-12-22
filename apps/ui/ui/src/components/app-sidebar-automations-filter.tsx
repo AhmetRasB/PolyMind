@@ -13,6 +13,7 @@ import { useApplication } from "../lib/reactive/context.ts";
 import { getLocale, registerEnglishCatalog, t } from "../lib/reactive/i18n.ts";
 import { resolveSessionNavigationAgentId } from "../lib/sessions/route-navigation.ts";
 import { normalizeAgentId } from "../lib/sessions/session-key.ts";
+import { DEFAULT_AGENT_FILTER } from "./automations-agent-filter.ts";
 import {
   renderSidebarSectionFilterMenu,
   SectionFilter,
@@ -84,7 +85,12 @@ function automationFilterOptions(context: ApplicationContext | undefined) {
               id: "sidebar-automations-agent",
               label: t("agentScope.label"),
               value: agentValue(),
-              options: [{ value: "", label: t("agentScope.allAgents") }, ...agents()],
+              options: [
+                { value: "", label: t("agentScope.allAgents") },
+                // POLYMIND: automation ("Default", as in the automation form)
+                { value: DEFAULT_AGENT_FILTER, label: t("cron.form.defaultAgent") },
+                ...agents(),
+              ],
               onChange: (value: string) =>
                 setAutomationsFilter({ ...automationsFilter(), agentId: value || null }),
             },

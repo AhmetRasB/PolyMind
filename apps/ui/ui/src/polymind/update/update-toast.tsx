@@ -7,6 +7,7 @@ import {
   snoozeVersion, startUpdateWatcher, updateBusy, updateCallError, updateState, updateWarning,
 } from "./store.ts";
 import { clampPercent, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
+import { createPopupFocus, isPopupEscape } from "./popup-focus.ts";
 import { errorWords, kindLabel, percentText, sizeText, tu } from "./strings.ts";
 import "./update.css";
 
@@ -40,9 +41,52 @@ export function UpdateToast() {
   const lines = createMemo(() => notesPreview(s()?.notes, 4));
   const percent = () => s()?.progress?.percent ?? null;
 
+  // Keyboard: Esc inside the popup closes it, and closing gives focus back (see popup-focus.ts).
+  let stack: HTMLDivElement | undefined;
+  const focus = createPopupFocus({
+    doc: () => document,
+    fallback: () => {
+      const main = document.getElementById("control-ui-main");
+      if (main && !main.hasAttribute("tabindex")) {
+        main.setAttribute("tabindex", "-1"); // as the skip link does: <main> can take focus without joining Tab order
+      }
+      return main;
+    },
+  });
+  const focusInside = () => Boolean(stack?.contains(document.activeElement));
+  const dismiss = (close: () => void | Promise<void>) => void focus.dismiss(close, focusInside());
+  /** What Esc does in each state: the popup's own "Later" / "Hide" / "Close" / "OK". */
+  const escapeAction = (target: EventTarget | null): (() => void | Promise<void>) | null => {
+    const section = (target as Element | null)?.closest?.("[data-testid^='update-']");
+    if (section?.getAttribute("data-testid") === "update-updated") {
+      return acknowledgeUpdated;
+    }
+    const m = mode();
+    if (m === "hidden") {
+      return null;
+    }
+    return m === "available" ? () => snoozeVersion(version()) : closePopup;
+  };
+
   return (
     <>
-      <div class="pm-upd-stack" aria-live="polite">
+      <div
+        ref={stack}
+        class="pm-upd-stack"
+        aria-live="polite"
+        onFocusIn={(e) => focus.enter(e.relatedTarget, (n) => Boolean(stack?.contains(n as Node)))}
+        onKeyDown={(e) => {
+          if (!isPopupEscape(e)) {
+            return;
+          }
+          const action = escapeAction(e.target);
+          if (action) {
+            e.preventDefault();
+            e.stopPropagation();
+            dismiss(action);
+          }
+        }}
+      >
         <Show when={s()?.updated}>
           {(u) => (
             <section class="pm-upd" role="status" data-testid="update-updated">
@@ -54,7 +98,7 @@ export function UpdateToast() {
                 </ul>
               </Show>
               <div class="pm-upd__actions">
-                <button type="button" class="btn btn--sm primary" onClick={() => void acknowledgeUpdated()}>
+                <button type="button" class="btn btn--sm primary" onClick={() => dismiss(acknowledgeUpdated)}>
                   {tu("ok")}
                 </button>
               </div>
@@ -76,10 +120,10 @@ export function UpdateToast() {
                 <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void installAndRestart()}>
                   {tu("updateNow")}
                 </button>
-                <button type="button" class="btn btn--sm" onClick={() => void snoozeVersion(version())}>
+                <button type="button" class="btn btn--sm" onClick={() => dismiss(() => snoozeVersion(version()))}>
                   {tu("later")}
                 </button>
-                <button type="button" class="btn btn--sm pm-upd__link" onClick={() => void skipVersion(version())}>
+                <button type="button" class="btn btn--sm pm-upd__link" onClick={() => dismiss(() => skipVersion(version()))}>
                   {tu("skip")}
                 </button>
               </div>
@@ -96,7 +140,7 @@ export function UpdateToast() {
               </p>
               <p class="pm-upd__sub">{tu("downloadingHint")}</p>
               <div class="pm-upd__actions">
-                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                <button type="button" class="btn btn--sm" onClick={() => dismiss(closePopup)}>
                   {tu("hide")}
                 </button>
               </div>
@@ -109,7 +153,7 @@ export function UpdateToast() {
                 <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void restartNow(false)}>
                   {tu("restart")}
                 </button>
-                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                <button type="button" class="btn btn--sm" onClick={() => dismiss(closePopup)}>
                   {tu("later")}
                 </button>
               </div>
@@ -119,7 +163,7 @@ export function UpdateToast() {
               <h3 class="pm-upd__title">{tu("restarting")}</h3>
               <UpdateProgressBar percent={null} label={tu("restarting")} />
               <div class="pm-upd__actions">
-                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                <button type="button" class="btn btn--sm" onClick={() => dismiss(closePopup)}>
                   {tu("close")}
                 </button>
               </div>
@@ -132,7 +176,7 @@ export function UpdateToast() {
                 <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void retryInstall()}>
                   {tu("retry")}
                 </button>
-                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                <button type="button" class="btn btn--sm" onClick={() => dismiss(closePopup)}>
                   {tu("close")}
                 </button>
               </div>

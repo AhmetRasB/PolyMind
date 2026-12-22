@@ -208,7 +208,7 @@ export function createUsagePage(context: ApplicationContext) {
   function setRouteData(data: UsageRouteData | undefined): void {
     applyRouteData(data);
     if (
-      !routeDataEnabled &&
+      (!routeDataEnabled || needsFirstLoad()) &&
       routeDataInitialized &&
       gateway.client &&
       gateway.connected &&
@@ -260,6 +260,11 @@ export function createUsagePage(context: ApplicationContext) {
       void refreshPolicy.request("publication");
     }
     void refreshPolicy.flushPending();
+  }
+
+  /** True while the page has neither data nor an error to show (the route loader ran before the connection). */
+  function needsFirstLoad(): boolean {
+    return !usageSnapshot?.result && !usageError;
   }
 
   function resetForClientChange() {
@@ -501,7 +506,12 @@ export function createUsagePage(context: ApplicationContext) {
     usageUpdatedAt = publication.updatedAt;
     if (change.identityChanged || change.becameConnected) {
       connectionEpoch = {};
-      if (routeDataInitialized) {
+      if (routeDataInitialized && needsFirstLoad() && !usageLoading()) {
+        // POLYMIND: opened at /usage before the connection was up. The route loader gave an empty page and the refresh
+        // policy only reloads while the window has focus, so the counters stayed "—". A first load always runs.
+        void loadUsage();
+        void providerUsage.load();
+      } else if (routeDataInitialized) {
         void refreshPolicy.request("reconnect").then(() => providerUsage.resume());
       }
     } else if (usageCommitted && routeDataInitialized) {

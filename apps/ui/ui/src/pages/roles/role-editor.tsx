@@ -32,6 +32,7 @@ import {
 import { RolePerson } from "./role-person.tsx";
 import { PERMISSION_KEYS, RoleSummary } from "./role-summary.tsx";
 import type { RolesState } from "./use-roles.ts";
+import { localizeBuiltinAgentName } from "../../polymind/server-text.ts";
 
 const OTHERS: readonly SessionsOthers[] = ["none", "invited", "view", "suggest", "write"];
 const ACCESS: readonly InvitedAccess[] = ["read", "suggest", "send"];
@@ -88,7 +89,14 @@ export function RoleEditor(props: {
     const names = new Map<string, string>();
     for (const agent of agentRows()) {
       if (!names.has(agent.id)) {
-        names.set(agent.id, agent.identity?.name ?? agent.name ?? agent.id);
+        // POLYMIND: built-in agents are named in the UI language
+        names.set(
+          agent.id,
+          localizeBuiltinAgentName(
+            agent.identity?.name ?? agent.name ?? agent.id,
+            (agent as { polymindBuiltin?: unknown }).polymindBuiltin === true,
+          ),
+        );
       }
     }
     return names;

@@ -8,6 +8,7 @@ import {
   type SidebarZoneEntry,
 } from "../app-navigation.ts";
 import { t } from "../lib/reactive/i18n.ts";
+import { moveMenuFocus, PAGES_MENU_ITEMS } from "../polymind/shell/menu-keys.ts";
 import {
   type NavigationDestination,
   navigationSectionChildren,
@@ -156,6 +157,19 @@ export function SidebarPagesMenu(props: {
       class="sidebar-pages sidebar-pages-menu"
       aria-label={t("nav.pages")}
       ref={sidebarNavigationClick("a[href]", props.onNavigate)}
+      onKeyDown={(event) => {
+        // POLYMIND: shell (arrow keys move between page links; the Pin buttons stay reachable with Tab)
+        if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) {
+          return;
+        }
+        const target = event.target instanceof Element ? event.target : null;
+        const active = target?.matches(PAGES_MENU_ITEMS)
+          ? target
+          : (target?.closest("[data-sidebar-entry]")?.querySelector(PAGES_MENU_ITEMS) ?? null);
+        if (moveMenuFocus(event.currentTarget, event.key, active)) {
+          event.preventDefault();
+        }
+      }}
     >
       <For each={routes()}>{renderEntry}</For>
       <Show when={plugins().length > 0}>

@@ -9,8 +9,10 @@ import type {
 } from "../api/types.ts";
 import {
   DEFAULT_SETTINGS_ROUTE,
+  navigationIconForRoute,
   SETTINGS_SEARCHABLE_SUBPAGE_ROUTES,
   subtitleForRoute,
+  titleForRoute,
   visibleSettingsNavigationGroups,
 } from "../app-navigation.ts";
 import type { RouteId } from "../app-route-paths.ts";
@@ -120,6 +122,22 @@ function getCommandPaletteBaseItems(
   );
 }
 
+/**
+ * POLYMIND: shell. Polymind's own pages. Searching "council", "usage" or "dashboard" found nothing before. Hidden
+ * routes are dropped by `paletteItemVisible`.
+ */
+const POLYMIND_PAGES = [
+  "dashboards",
+  "council",
+  "studio",
+  "code",
+  "usage",
+  "systems",
+  "templates",
+  "worktrees",
+  "access",
+] as const satisfies readonly RouteId[];
+
 function getCommandPaletteBaseItemsRaw(
   desktopAvailable: boolean,
   custodianAvailable: boolean,
@@ -132,8 +150,17 @@ function getCommandPaletteBaseItemsRaw(
     }),
     navigationItem("cron", t("palette.items.scheduled"), "scrollText"),
     navigationItem("workboard", ta("boardTitle"), "workboard"), // POLYMIND: automation
-    navigationItem("skill-packs", t("palette.items.skills"), "zap"), // POLYMIND: shell (one Skills & plugins page)
-    navigationItem("plugins", t("palette.items.plugins"), "plug"),
+    // POLYMIND: shell (one Skills & plugins page: "Plugins" opened the same page twice in the list, so it is a search
+    // word of this entry now)
+    {
+      ...navigationItem("skill-packs", t("palette.items.skills"), "zap"),
+      searchText: `${t("palette.items.plugins")} plugins`,
+    },
+    ...POLYMIND_PAGES.map((routeId) =>
+      navigationItem(routeId, titleForRoute(routeId), navigationIconForRoute(routeId), {
+        description: subtitleForRoute(routeId),
+      }),
+    ),
     navigationItem("apps", t("palette.items.apps"), "layoutGrid"),
     navigationItem(DEFAULT_SETTINGS_ROUTE, t("palette.items.settings"), "settings", {
       id: "settings",

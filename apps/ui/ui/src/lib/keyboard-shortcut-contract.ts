@@ -8,6 +8,7 @@ import {
   type KeyboardShortcutModifier,
 } from "../../../src/shared/keyboard-shortcuts.ts";
 import { isNativeWebChromeHost } from "../app/native-web-chrome.ts";
+import { getLocale } from "./reactive/i18n.ts";
 
 export { isApplePlatform } from "../../../src/shared/keyboard-shortcuts.ts";
 
@@ -60,9 +61,26 @@ export function resolveNewSessionShortcut(): KeyboardShortcutCombo {
     : KEYBOARD_SHORTCUT_COMBOS.newSession;
 }
 
+/** POLYMIND: the mouse "key" of a combo ("⌥ Click") in the UI language; the raw name showed in Turkish too. */
+export function clickKeyLabel(locale: string = getLocale()): string {
+  return locale === "tr" || locale.startsWith("tr-") ? "Tıklama" : "Click";
+}
+
+/**
+ * POLYMIND: panel shortcuts that Polymind has no panel for (pressing them does nothing). The shortcuts dialog does not
+ * list them.
+ */
+export const UNAVAILABLE_SHORTCUT_IDS: ReadonlySet<string> = new Set([
+  "browserPanel",
+  "desktopPanel",
+  "discussionPanel",
+  "dashboardPanel",
+]);
+
 export function formatKeyboardShortcutParts(
   combo: KeyboardShortcutCombo,
   applePlatform = isApplePlatform(),
+  locale?: string,
 ): string[] {
   const modifiers: Record<KeyboardShortcutModifier, string> = applePlatform
     ? { mod: "⌘", ctrl: "⌃", shift: "⇧", alt: "⌥" }
@@ -76,7 +94,7 @@ export function formatKeyboardShortcutParts(
     ArrowDown: "↓",
     ArrowLeft: "←",
     ArrowRight: "→",
-    Click: "Click",
+    Click: clickKeyLabel(locale),
   };
   return [
     ...combo.modifiers.map((modifier) => modifiers[modifier]),

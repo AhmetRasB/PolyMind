@@ -1,11 +1,14 @@
 import type { RouteLocation } from "@openclaw/uirouter";
 import { definePage, redirect } from "@openclaw/uirouter";
-import { pathForRoute, routePageSpec, type RouteId } from "../../app-route-paths.ts";
+import { bareDashboardLocation, pathForRoute, routePageSpec, type RouteId } from "../../app-route-paths.ts";
 import type { ApplicationContext } from "../../app/context.ts";
 import { isNativeEmbedHost } from "../../app/native-web-chrome.ts";
 import { hasConfigPageDisplay, isAppearanceDataTarget } from "./config-page-reads.ts";
 import { CONFIG_PAGE_IDS, normalizeConfigSelection, type ConfigPageId } from "./config-sections.ts";
 import { canonicalGeneralSettingsLocation, configRouteData } from "./route-data.ts";
+
+/** Same as DEFAULT_SETTINGS_ROUTE in app-navigation.ts (not imported here to keep the route module small). */
+const DEFAULT_SETTINGS_PAGE: RouteId = "profile";
 
 const MOVED_SECTION_ROUTES: Record<string, readonly [routeId: RouteId, search?: string]> = {
   "communications:__notifications__": ["notifications", ""],
@@ -40,6 +43,9 @@ export function canonicalSettingsLocation(
   location: RouteLocation,
   basePath: string,
 ): RouteLocation | undefined {
+  if (id === "dashboard") {
+    return bareDashboardLocation(location, basePath); // POLYMIND: /dashboard opens the Dashboard page
+  }
   if (id === "memory" && location.pathname.endsWith("/dreams")) {
     return { ...location, pathname: pathForRoute(id, basePath) };
   }
@@ -49,7 +55,8 @@ export function canonicalSettingsLocation(
   if (id === "settings") {
     return isNativeEmbedHost()
       ? undefined
-      : { ...location, pathname: pathForRoute("chat", basePath) };
+      : // POLYMIND: a bare /settings opens the first settings page (as ⌘⇧, does), not the chat.
+        { ...location, pathname: pathForRoute(DEFAULT_SETTINGS_PAGE, basePath) };
   }
   return id && CONFIG_PAGE_IDS.some((pageId) => pageId === id)
     ? movedSectionLocation(id, configRouteData(location), basePath)

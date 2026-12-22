@@ -45,6 +45,7 @@ import { bindDebugPaneHistory } from "./debug-pane-history.ts";
 import { CommandLaneRows } from "./lane-table.tsx";
 import { PolymindDebugSections } from "../../polymind/debug/debug-polymind-sections.tsx";
 import { parseDebugSnapshot, type PolymindDebugSnapshot } from "../../polymind/debug/debug-snapshot.ts";
+import { td } from "../../polymind/debug/strings.ts";
 import "../../styles/debug-data.css";
 
 const formatJson = (value: unknown) => JSON.stringify(value ?? {}, null, 2);
@@ -479,7 +480,7 @@ export function DebugPage() {
           />
           <Row
             info
-            title={t("common.call")}
+            title={td("callRowTitle")}
             control={
               <>
                 <button

@@ -356,7 +356,13 @@ export function subscribeSlashCommands(listener: () => void) {
   };
 }
 
+// POLYMIND: lists built from the server's `commands.list`. Only with such a list is the command set complete enough to
+// call a `/word` unknown (the fallback list lacks the engine's own commands such as /compact or /council).
+const SERVER_COMMAND_LISTS = new WeakSet<SlashCommandDef[]>();
+let serverCommandsKnown = false;
+
 export function replaceSlashCommands(next: SlashCommandDef[]) {
+  serverCommandsKnown = SERVER_COMMAND_LISTS.has(next);
   SLASH_COMMANDS.splice(0, SLASH_COMMANDS.length, ...next);
   for (const listener of slashCommandListeners) {
     listener();
@@ -414,7 +420,9 @@ export function buildSlashCommandsFromEntries(entries: CommandEntry[]): SlashCom
     }
     deduped.set(key, command);
   }
-  return Array.from(deduped.values());
+  const list = Array.from(deduped.values());
+  SERVER_COMMAND_LISTS.add(list);
+  return list;
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = buildFallbackSlashCommands();
@@ -610,6 +618,22 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
   }
 
   return { command, args };
+}
+
+/**
+ * POLYMIND: the name of a `/word` the user typed that is no command (`/foo`, `/foo some text`), or null. Such text
+ * must not go to the model as a plain message. Paths (`/Users/me`, `/tmp/x`) and `/name:arg` forms are not matched,
+ * and nothing is called unknown until the server's command list is loaded.
+ */
+export function unknownSlashCommandName(text: string): string | null {
+  if (!serverCommandsKnown) {
+    return null;
+  }
+  const match = /^\/([\p{L}][\p{L}\p{N}_-]*)(?=\s|$)/u.exec(text.trim());
+  if (!match || parseSlashCommand(text)) {
+    return null;
+  }
+  return match[1] ?? null;
 }
 
 export function isChatControlCommand(text: string): boolean {

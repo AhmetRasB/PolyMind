@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { isConnectionError, localizeServerError } from "./server-errors.ts";
+import {
+  GATEWAY_CLIENT_STOPPED,
+  GATEWAY_CLOSED,
+  GATEWAY_NOT_CONNECTED,
+  GatewayTransportError,
+  gatewayTransportErrorCode,
+} from "@openclaw/gateway-client/browser";
+import { errText } from "./rpc.ts";
+import {
+  isConnectionError,
+  isConnectionErrorValue,
+  localizeErrorValue,
+  localizeServerError,
+} from "./server-errors.ts";
 
 describe("localizeServerError", () => {
   it("turns transport errors into plain words in both languages", () => {
@@ -38,5 +51,23 @@ describe("localizeServerError", () => {
     expect(en.length).toBeLessThan(120);
     expect(en.endsWith("…")).toBe(true);
     expect(localizeServerError("x".repeat(5000), "en").length).toBeLessThanOrEqual(500);
+  });
+});
+
+describe("coded gateway transport errors", () => {
+  it("are recognised by code, not by their English text", () => {
+    const notConnected = new GatewayTransportError(GATEWAY_NOT_CONNECTED);
+    expect(notConnected.message).toBe("gateway not connected");
+    expect(gatewayTransportErrorCode(notConnected)).toBe(GATEWAY_NOT_CONNECTED);
+    expect(localizeErrorValue(notConnected, "tr")).toMatch(/^Polymind'e şu an bağlı değil/);
+    const closed = new GatewayTransportError(GATEWAY_CLOSED, { code: 4000, reason: "probe" });
+    expect(closed.closeCode).toBe(4000);
+    expect(localizeErrorValue(closed, "en")).toMatch(/^The connection to Polymind was interrupted/);
+    // A copy that lost its class (structured clone) still carries the code.
+    expect(localizeErrorValue({ code: "GATEWAY_CLIENT_STOPPED", message: "x" }, "en")).toMatch(/not connected/);
+    expect(isConnectionErrorValue(new GatewayTransportError(GATEWAY_CLIENT_STOPPED))).toBe(true);
+    expect(isConnectionErrorValue(new Error("unknown agent: x"))).toBe(false);
+    expect(localizeErrorValue(new Error("path is not allowed"), "tr")).toBe("Bu yola izin verilmiyor.");
+    expect(errText(notConnected)).not.toContain("gateway");
   });
 });

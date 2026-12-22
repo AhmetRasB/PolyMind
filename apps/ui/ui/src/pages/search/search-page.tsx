@@ -77,6 +77,7 @@ import {
 } from "./search-results.tsx";
 import "./search-page.css";
 import { AdvancedSearchSettings, SearchProviderRow } from "./search-setup.tsx";
+import { normalizeAgentLabel } from "../../lib/agents/display.ts";
 
 registerRouteSubtitlesEnglish();
 
@@ -482,7 +483,7 @@ export function SearchPage() {
   const agentOptions = () =>
     (agents.read().agentsList?.agents ?? [])
       .filter((agent) => agent.kind !== "system")
-      .map((agent) => ({ value: agent.id, label: agent.name || agent.id }));
+      .map((agent) => ({ value: agent.id, label: normalizeAgentLabel(agent) })); // POLYMIND: built-in names in TR
   const disabled = () => !canEdit() || busy() || !configState().configSnapshot;
 
   return (

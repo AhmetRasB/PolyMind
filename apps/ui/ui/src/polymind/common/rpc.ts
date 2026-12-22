@@ -1,7 +1,8 @@
 // POLYMIND: gateway access for the hub pages: a reactive connection handle, a loader with a refresh guard, and event refresh.
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { formatUiError } from "../../lib/format-error.ts";
-import { localizeServerError } from "./server-errors.ts";
+import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
+import { localizeErrorValue, localizeServerError } from "./server-errors.ts";
 import { usePolymindGateway } from "../coding/rpc.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
@@ -25,6 +26,9 @@ export function useHubGateway() {
 
 /** Error text for the UI: raw transport and server texts go through the shared mapping (plain words, Turkish UI). */
 export function errText(e: unknown): string {
+  if (gatewayTransportErrorCode(e)) {
+    return localizeErrorValue(e);
+  }
   return localizeServerError(formatUiError(e) || String(e));
 }
 

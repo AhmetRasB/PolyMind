@@ -37,6 +37,7 @@ import { personActivityLink, personActivityRouting } from "./person-activity-lin
 import { resolveSessionYieldWaitLabel } from "./session-leading-indicator.ts";
 import { Icon } from "./solid/icon.tsx";
 import { Popover, type PopoverHandle } from "./solid/popover.tsx";
+import { focusMenuEdge } from "../polymind/shell/menu-keys.ts";
 import { SessionOwnerAvatar } from "./solid/session-owner-chip.tsx";
 import {
   SessionGlyph,
@@ -339,6 +340,18 @@ export function renderSidebarRail(host: AppSidebarRenderHost): JSX.Element {
             aria-controls="sidebar-pages-menu"
             aria-expanded={pagesMenuOpen() ? "true" : "false"}
             onClick={() => (pagesMenuOpen() ? pagesMenu?.hide() : pagesMenu?.show())}
+            onKeyDown={(event) => {
+              // POLYMIND: shell (ArrowDown / ArrowUp open the Pages menu at its first / last link)
+              if (event.key !== "ArrowDown" && event.key !== "ArrowUp") {
+                return;
+              }
+              event.preventDefault();
+              if (!pagesMenuOpen()) {
+                pagesMenu?.show();
+              }
+              const root = event.currentTarget.getRootNode() as Document | ShadowRoot;
+              focusMenuEdge(() => root.getElementById?.("sidebar-pages-menu"), event.key);
+            }}
           >
             <Icon name="moreHorizontal" />
           </button>

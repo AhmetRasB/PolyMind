@@ -23,6 +23,7 @@ import { projectOwner } from "../lib/reactive/projection.ts";
 import { createSectionItemsSource, sectionLocation } from "../lib/section-navigation.ts";
 import { resolveSessionNavigationAgentId } from "../lib/sessions/route-navigation.ts";
 import { normalizeAgentId } from "../lib/sessions/session-key.ts";
+import { DEFAULT_AGENT_FILTER, jobMatchesAgentFilter } from "./automations-agent-filter.ts";
 import type { AppSidebarRenderHost } from "./app-sidebar-render.tsx";
 import { ta } from "../polymind/automation/strings.ts"; // POLYMIND: automation
 import { AutomationRowMenu, type AutomationMenuPoint } from "./automation-row-menu.tsx";
@@ -130,14 +131,13 @@ export function SidebarAutomations(props: {
   const gateway = projectGateway(app.gateway);
   const scoped = createMemo(() => {
     const filterAgentId = automationsFilter().agentId;
-    const agentId =
-      filterAgentId === null
-        ? null
+    const filter =
+      filterAgentId === null || filterAgentId === DEFAULT_AGENT_FILTER
+        ? filterAgentId
         : normalizeAgentId(filterAgentId ?? resolveSessionNavigationAgentId(app));
     const defaultAgentId = app.agents.state.agentsList?.defaultId;
-    return inventory().jobs.filter(
-      (job) =>
-        agentId === null || normalizeAgentId(job.agentId ?? defaultAgentId ?? agentId) === agentId,
+    return inventory().jobs.filter((job) =>
+      jobMatchesAgentFilter(job.agentId, filter, defaultAgentId),
     );
   });
   const listed = createMemo(

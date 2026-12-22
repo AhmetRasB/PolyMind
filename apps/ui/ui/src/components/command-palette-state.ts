@@ -51,6 +51,7 @@ import {
   type PaletteSessionListSource,
 } from "./command-palette-session-search.ts";
 import type { OpenClawModalDialog } from "./modal-dialog.tsx";
+import { focusWhenInteractive } from "../polymind/shell/focus-restore.ts";
 
 export type { PaletteFilter } from "./command-palette-contract.ts";
 
@@ -285,6 +286,23 @@ export class CommandPaletteState {
     this.clearCatalogSearch();
     this.draft.disconnect();
   }
+
+  /**
+   * POLYMIND: shell. After a page is picked, focus goes to the page (<main>) instead of back to the control that opened
+   * the palette (the rail Search button), so the next Tab starts in the new page.
+   */
+  private readonly focusPageAfterPick = () => {
+    this.inputElement?.closest<OpenClawModalDialog>("openclaw-modal-dialog")?.setReturnFocusTarget(null);
+    focusWhenInteractive(
+      () => document.getElementById("control-ui-main"),
+      (main) => {
+        if (!main.hasAttribute("tabindex")) {
+          main.setAttribute("tabindex", "-1");
+        }
+        main.focus({ preventScroll: true });
+      },
+    );
+  };
 
   openPalette(input?: CommandPaletteOpenInput | CommandPaletteInputHandoff) {
     const opening = !this.open;
@@ -799,6 +817,8 @@ export class CommandPaletteState {
         this.scheduleSessionSearch(this.draft.message, true, this.mentionMenu.open, true),
       mode: this.modes.current,
       onModeChange: this.modes.choose,
+      onComposeOnce: this.modes.composeOnce,
+      onPageChosen: this.focusPageAfterPick,
       mentionMenu: this.mentionMenu,
       mentionHost: this.mentionHost,
       onMentionChange: this.notifyMentionChange,

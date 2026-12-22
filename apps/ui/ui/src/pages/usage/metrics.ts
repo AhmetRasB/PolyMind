@@ -2,7 +2,12 @@ import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/st
 import type { SessionsUsageAggregates } from "../../../../src/shared/usage-types.js";
 import { t } from "../../i18n/index.ts";
 import { registerUsageEnglish } from "../../i18n/locales/en-usage.ts";
-import { createMsFormatter, formatCompactTokenCount, formatTimeMs } from "../../lib/format.ts";
+import {
+  createMsFormatter,
+  formatCompactTokenCount,
+  formatNumber,
+  formatTimeMs,
+} from "../../lib/format.ts";
 
 registerUsageEnglish();
 
@@ -41,7 +46,7 @@ function buildPeakErrorHours(hourMsgs: number[], hourErrors: number[]) {
     .slice(0, 5)
     .map((entry) => ({
       label: formatHourLabel(entry.hour),
-      value: `${(entry.rate * 100).toFixed(2)}%`,
+      value: formatUsagePercent(entry.rate * 100, 2),
       weight: entry.rate,
       sub: `${Math.round(entry.errors).toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.errors"))} · ${Math.round(entry.msgs).toLocaleString()} ${t("usage.overview.messagesAbbrev")}`,
     }));
@@ -114,3 +119,24 @@ export {
   formatFullDate,
   formatUsageTokens,
 };
+
+/**
+ * POLYMIND: a percentage (0-100) in the UI language: "0.00%" in English, "%0,00" in Turkish. `toFixed()+"%"` gave
+ * Turkish users an English number.
+ */
+export function formatUsagePercent(percent: number, digits: number): string {
+  const value = Number.isFinite(percent) ? percent / 100 : 0;
+  return formatNumber(value, {
+    style: "percent",
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}
+
+/** A plain decimal number in the UI language ("12.5" / "12,5"), for texts that add their own "%". */
+export function formatUsageDecimal(value: number, digits: number): string {
+  return formatNumber(Number.isFinite(value) ? value : 0, {
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits,
+  });
+}

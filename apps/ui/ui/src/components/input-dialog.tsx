@@ -12,6 +12,7 @@ import { formatUiError, UserFacingError } from "../lib/format-error.ts";
 import { clearCompositionEnd, isComposingKeyboardEvent, recordCompositionEnd } from "../lib/ime.ts";
 import { projectGateway } from "../lib/reactive/application.ts";
 import { t } from "../lib/reactive/i18n.ts";
+import { abortOnHistoryNavigation, clipToCharacters, nativeMaxLength } from "./dialog-guards.ts";
 import { withPromiseModalHost } from "./promise-modal-host.ts";
 import { DialogHeader } from "./solid/dialog-header.tsx";
 import { InlineAlert } from "./solid/inline-alert.tsx";
@@ -27,7 +28,7 @@ type InputDialogOptions = {
   gateway?: ApplicationGateway;
   requireValue?: boolean;
   requireChange?: boolean;
-  /** Longest value the field accepts (the browser stops typing and pasting beyond it). */
+  /** Longest value the field accepts, in characters (typing and pasting stop there). */
   maxLength?: number;
   canSubmit?: () => boolean;
   submit?: (value: string) => Promise<string | null>;
@@ -40,9 +41,12 @@ export function showInputDialog(options: InputDialogOptions): Promise<string | n
     return Promise.resolve(null);
   }
   inputActive = true;
-  return withPromiseModalHost<string | null>({ signal: options.signal, value: null }, (modal) =>
+  // POLYMIND: shell (browser Back closes the dialog)
+  const history = abortOnHistoryNavigation(options.signal);
+  return withPromiseModalHost<string | null>({ signal: history.signal, value: null }, (modal) =>
     modal.render(() => renderInputDialog(options, modal.finish, () => modal.settled)),
   ).finally(() => {
+    history.dispose();
     inputActive = false;
   });
 }
@@ -166,10 +170,18 @@ function renderInputDialog(
               autocomplete="off"
               spellcheck="false"
               value={rawValue()}
-              maxlength={options.maxLength}
+              maxlength={nativeMaxLength(options.maxLength)}
               disabled={saving()}
               aria-invalid={!saving() && invalid() ? "true" : undefined}
-              onInput={(event) => setRawValue(event.currentTarget.value)}
+              onInput={(event) => {
+                // POLYMIND: the limit counts characters, not UTF-16 units (emoji names were cut in half)
+                const field = event.currentTarget;
+                const clipped = clipToCharacters(field.value, options.maxLength);
+                if (clipped !== field.value) {
+                  field.value = clipped;
+                }
+                setRawValue(clipped);
+              }}
               autofocus
             />
           </label>

@@ -59,11 +59,14 @@ export function selectItem(item: CommandPaletteItem, props: CommandPaletteProps)
     return;
   }
   if (item.action === "nav:new-session") {
-    props.onModeChange("compose");
+    props.onComposeOnce();
     return;
   }
   const page = pageDestination(item, props);
   if (page) {
+    if (!item.messageHit) {
+      props.onPageChosen?.(); // a chat hit focuses its own composer
+    }
     if (page.options) {
       props.onNavigate?.(page.routeId, page.options);
     } else {

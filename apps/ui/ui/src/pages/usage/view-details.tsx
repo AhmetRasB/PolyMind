@@ -11,7 +11,7 @@ import {
   usageSessionKeyLabel,
   usageSessionName,
 } from "./helpers.ts";
-import { charsToTokens, formatUsageTokens } from "./metrics.ts";
+import { charsToTokens, formatUsagePercent, formatUsageTokens } from "./metrics.ts";
 import { renderUsageRefreshStatus } from "./page-shell.tsx";
 import { createUsageRead, UsagePending, UsageReadStatus } from "./read-status.tsx";
 import type { UsageContextDetail, UsageProps, UsageSessionEntry } from "./types.ts";
@@ -294,7 +294,7 @@ function ContextPanel(props: {
         const inputTokens = usage && usage.totalTokens > 0 ? usage.input + usage.cacheRead : 0;
         const contextDescription =
           inputTokens > 0
-            ? `~${Math.min((totalContextTokens / inputTokens) * 100, 100).toFixed(0)}% ${t("usage.details.ofInput")}`
+            ? `~${formatUsagePercent(Math.min((totalContextTokens / inputTokens) * 100, 100), 0)} ${t("usage.details.ofInput")}`
             : t("usage.details.baseContextPerMessage");
         const defaultLimit = 4;
         const hasMore = groups.some(({ entries }) => entries.length > defaultLimit);

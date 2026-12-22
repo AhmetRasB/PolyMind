@@ -11,6 +11,17 @@
   width: min(360px, calc(100vw - 24px));
   pointer-events: none;
 }
+/* Never drawn over another layer: it showed undimmed above the command palette, modal dialogs and the 375 px menu
+   drawer. It comes back when they close. */
+:root.oc-modal-scroll-lock .pm-upd-stack,
+:root:has(dialog:modal, [aria-modal="true"]:not(dialog):not(.pm-upd-dialog)) .pm-upd-stack {
+  visibility: hidden;
+}
+/* Phones: keep it short so it covers as little of the page as possible (the notes stay in Settings > Updates). */
+@media (max-width: 520px) {
+  .pm-upd-stack { right: 12px; left: 12px; width: auto; }
+  .pm-upd-stack .pm-upd__notes { display: none; }
+}
 .pm-upd,
 .pm-upd-dialog {
   pointer-events: auto;

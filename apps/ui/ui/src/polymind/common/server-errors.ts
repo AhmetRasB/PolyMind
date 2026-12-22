@@ -6,6 +6,7 @@
 //   they are. Long echoed input (a 60k-character key in "session not found: ...") is clipped.
 // Feature-specific tables (meetings/server-i18n.ts, channels) still handle their own texts first; this is the fallback
 // every page can use through `localizeServerError` (or `errText` in ./rpc.ts).
+import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 
 export type ErrorLang = "en" | "tr";
@@ -136,6 +137,30 @@ export function localizeServerError(message: string, lang: ErrorLang = getLocale
     }
   }
   return clip(text, MAX_TEXT);
+}
+
+/**
+ * User-facing text for any thrown value. A gateway transport error is matched by its `code` first (the client gives
+ * GATEWAY_NOT_CONNECTED, GATEWAY_CLIENT_STOPPED and GATEWAY_CLOSED), so no English text needs to be parsed.
+ */
+export function localizeErrorValue(error: unknown, lang: ErrorLang = getLocale() === "tr" ? "tr" : "en"): string {
+  const code = gatewayTransportErrorCode(error);
+  if (code === "GATEWAY_CLOSED") {
+    return pick(CONNECTION_LOST, lang);
+  }
+  if (code) {
+    return pick(NOT_CONNECTED, lang);
+  }
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : String(error ?? "");
+  return localizeServerError(message, lang);
+}
+
+/** True for a gateway transport error, by code or by its text. */
+export function isConnectionErrorValue(error: unknown): boolean {
+  if (gatewayTransportErrorCode(error)) {
+    return true;
+  }
+  return isConnectionError(error instanceof Error ? error.message : typeof error === "string" ? error : "");
 }
 
 /** True for the transport errors above (the page can show a "reconnecting" state instead of a failure). */

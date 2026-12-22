@@ -4,7 +4,7 @@ import { getLocale, t } from "../../lib/reactive/i18n.ts";
 import { createMediaQuery } from "../../lib/reactive/platform.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import "../../components/tooltip.ts";
-import { formatUsageTokens, formatDayLabel, formatFullDate } from "./metrics.ts";
+import { formatUsageTokens, formatDayLabel, formatFullDate, formatUsagePercent } from "./metrics.ts";
 import { type ProviderSeries, UNASSIGNED_SERIES_COLOR } from "./provider-series.ts";
 import type { CostDailyEntry, UsageProps, UsageTotals } from "./types.ts";
 
@@ -295,7 +295,7 @@ export function DailyChartCompact(props: {
                   <span class="daily-chart-legend__key" style={{ background: entry.color }} />
                   {entry.label}
                   <Show when={sharesKnown()}>
-                    <b>{`${(entry.share * 100).toFixed(entry.share < 0.1 ? 1 : 0)}%`}</b>
+                    <b>{formatUsagePercent(entry.share * 100, entry.share < 0.1 ? 1 : 0)}</b>
                   </Show>
                 </li>
               )}

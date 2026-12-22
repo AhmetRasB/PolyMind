@@ -29,6 +29,12 @@ import {
   type GatewayProtocolRequestOptions,
 } from "./protocol-request.js";
 import { clearGatewayConnectTimeout, startGatewayConnectTimeout } from "./timeouts.js";
+import {
+  GATEWAY_CLIENT_STOPPED,
+  GATEWAY_CLOSED,
+  GATEWAY_NOT_CONNECTED,
+  GatewayTransportError,
+} from "./transport-error.js";
 
 export {
   GatewayPayloadLimitError,
@@ -133,7 +139,7 @@ export class GatewayProtocolClient<TPlan> {
     this.#socket = null;
     this.#connectFailure = undefined;
     this.#connectTiming = null;
-    this.#requests.flush(new Error("gateway client stopped"));
+    this.#requests.flush(new GatewayTransportError(GATEWAY_CLIENT_STOPPED));
     socket?.close();
   }
 
@@ -144,7 +150,7 @@ export class GatewayProtocolClient<TPlan> {
   ): Promise<T> {
     const socket = this.#socket;
     if (!socket || (this.#socketOpened && !socket.isOpen())) {
-      return Promise.reject(new Error("gateway not connected"));
+      return Promise.reject(new GatewayTransportError(GATEWAY_NOT_CONNECTED));
     }
     if (typeof method !== "string" || method.length === 0) {
       return Promise.reject(new Error("invalid request frame: method must be a non-empty string"));
@@ -282,7 +288,7 @@ export class GatewayProtocolClient<TPlan> {
           this.#requests.flush(
             decision.pendingError ??
               context.connectFailure?.error ??
-              new Error(`gateway closed (${code}): ${reason}`),
+              new GatewayTransportError(GATEWAY_CLOSED, { code, reason }),
           );
           this.#invoke("close", () => this.opts.onClose?.(context, decision));
           closing?.abort();

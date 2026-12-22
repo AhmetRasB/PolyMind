@@ -119,7 +119,10 @@ button.pm-hub-item:hover {
 
 .pm-hub-item__side {
   display: inline-flex;
-  flex: 0 0 auto;
+  /* may shrink: with flex 0 0 auto a long branch name or several buttons pushed the row past 375 px */
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
   flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
@@ -215,7 +218,10 @@ button.pm-hub-item:hover {
   }
 
   .pm-hub-item__side {
+    /* its own line under the title, wrapping inside the row */
+    flex: 1 1 100%;
     justify-content: flex-start;
+    overflow-wrap: anywhere;
   }
 }
 

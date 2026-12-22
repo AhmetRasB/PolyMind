@@ -18,7 +18,7 @@ import "../../components/tooltip.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import type { ProviderUsageSummary } from "./data-types.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
-import { formatDayLabel, formatUsageTokens } from "./metrics.ts";
+import { formatDayLabel, formatUsageDecimal, formatUsagePercent, formatUsageTokens } from "./metrics.ts";
 import type { UsageInsightStats } from "./metrics.ts";
 import type { UsageAggregates, UsageProps, UsageSessionEntry, UsageTotals } from "./types.ts";
 
@@ -209,7 +209,7 @@ export function UsageInsights(props: {
     const savedLabel = compaction ? formatUsageTokens(compaction.netTokensSaved) : empty;
     const savedSub = compaction
       ? t("usage.overview.savedDetail", {
-          percent: compaction.percentSaved.toFixed(1),
+          percent: formatUsageDecimal(compaction.percentSaved, 1),
           outputs: compaction.outputsCompacted.toLocaleString(),
         })
       : t("usage.overview.savedOff");
@@ -240,7 +240,7 @@ export function UsageInsights(props: {
       .slice(0, 5)
       .map((day) => ({
         label: formatDayLabel(day.date),
-        value: `${((day.errors / day.messages) * 100).toFixed(2)}%`,
+        value: formatUsagePercent((day.errors / day.messages) * 100, 2),
         weight: day.errors / day.messages,
         sub: `${day.errors.toLocaleString()} ${normalizeLowercaseStringOrEmpty(t("usage.overview.errors"))} · ${day.messages.toLocaleString()} ${t("usage.overview.messagesAbbrev")} · ${formatUsageTokens(day.tokens)}`,
       }));
@@ -390,7 +390,7 @@ export function UsageInsights(props: {
                   hintId="error-rate"
                   metric="errorRate"
                   hint={t("usage.overview.errorHint")}
-                  value={`${insights().errorRatePct.toFixed(2)}%`}
+                  value={formatUsagePercent(insights().errorRatePct, 2)}
                   sub={`${insights().aggregates.messages.errors} ${normalizeLowercaseStringOrEmpty(t("usage.overview.errors"))} · ${insights().avgDurationLabel} ${t("usage.overview.avgSession")}`}
                   tone={
                     insights().errorRatePct > 5

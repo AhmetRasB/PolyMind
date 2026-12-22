@@ -28,6 +28,7 @@ const S = {
   logLevelCounts: ["{error} errors · {warn} warnings", "{error} hata · {warn} uyarı"],
   logsDropped: ["{count} older lines were dropped", "{count} eski satır silindi"],
   logsDroppedOne: ["1 older line was dropped", "1 eski satır silindi"],
+  callRowTitle: ["Send the request", "İsteği gönder"],
   readOnlyNote: [
     "Only read-only methods are listed here. Anything that changes data is not available in this box.",
     "Burada yalnızca salt okunur yöntemler listelenir. Veri değiştiren hiçbir şey bu kutuda yok.",

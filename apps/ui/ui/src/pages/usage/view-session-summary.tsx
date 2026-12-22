@@ -3,7 +3,7 @@ import { formatDurationCompact } from "../../lib/format-duration.ts";
 import { formatDateTimeRangeMs, formatMs } from "../../lib/reactive/format.ts";
 import { getLocale, t } from "../../lib/reactive/i18n.ts";
 import type { ParsedSessionLog } from "./helpers.ts";
-import { formatUsageTokens } from "./metrics.ts";
+import { formatUsagePercent, formatUsageTokens } from "./metrics.ts";
 import type { UsageSessionEntry } from "./types.ts";
 import { renderInsightList } from "./view-overview.tsx";
 
@@ -96,7 +96,7 @@ export function renderSessionSummary(
           {" "}
           {hasInterval || !usage.messageCounts?.total
             ? t("usage.common.emptyValue")
-            : `${((usage.messageCounts.errors / usage.messageCounts.total) * 100).toFixed(1)}%`}{" "}
+            : formatUsagePercent((usage.messageCounts.errors / usage.messageCounts.total) * 100, 1)}{" "}
           {t("usage.overview.failedShare")}{" "}
         </>
       ),

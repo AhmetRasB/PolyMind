@@ -49,6 +49,21 @@ export class CommandPaletteModes {
 
   readonly choose = (mode: CommandPaletteMode) => this.switch(mode, true);
 
+  /**
+   * POLYMIND: shell. Picking "New session" in Search switches to Compose for this opening only. It used to go through
+   * `choose`, which saved Compose as the default, so every later ⌘K opened in Compose without the page list.
+   */
+  readonly composeOnce = () => {
+    if (this.hooks.locked()) {
+      return;
+    }
+    this.automatic = false;
+    if (this.current !== "compose") {
+      this.current = "compose";
+      this.hooks.switched();
+    }
+  };
+
   follow(attached = false) {
     const draft = this.hooks.draft();
     this.keepSearch &&= draft.prompt && !attached;

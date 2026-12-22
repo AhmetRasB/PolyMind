@@ -124,6 +124,7 @@ export {
   isGatewayConnectAssemblyError,
 } from "./request-error.js";
 export { isGatewayProtocolResponseError } from "./protocol-request.js";
+export * from "./transport-error.js";
 
 class GatewayClientTransportPolicyError extends GatewayWebSocketTransportConfigurationError {}
 

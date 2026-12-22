@@ -7,11 +7,13 @@ import {
   KEYBOARD_SHORTCUT_COMBOS,
   matchesShortcutCombo,
   resolveNewSessionShortcut,
+  UNAVAILABLE_SHORTCUT_IDS,
   type KeyboardShortcutCombo,
 } from "../lib/keyboard-shortcut-contract.ts";
 import { t } from "../lib/reactive/i18n.ts";
 import { readSessionMethodAccess } from "../lib/session-method-access.ts";
 import { defineSolidBridge } from "../lib/solid-bridge.ts";
+import { focusWhenInteractive } from "../polymind/shell/focus-restore.ts";
 import { DialogHeader } from "./solid/dialog-header.tsx";
 import { KeyboardShortcut } from "./solid/kbd.tsx";
 import "./keyboard-shortcuts-dialog.css";
@@ -106,6 +108,7 @@ function resolveKeyboardShortcutSections(
     keyboardShortcutSection(
       section.id,
       section.entries
+        .filter((entry) => !UNAVAILABLE_SHORTCUT_IDS.has(entry.id)) // POLYMIND: no such panel
         .filter(
           (entry) =>
             !mobile ||
@@ -134,6 +137,38 @@ function resolveKeyboardShortcutSections(
   );
 }
 
+// POLYMIND: shell. The dialog lives inside <Show>, so closing it removes the modal element before the modal's own focus
+// return runs, and focus fell to the first rail button. The element that had focus before ⌘/ gets it back.
+let returnFocus: HTMLElement | null = null;
+
+function captureReturnFocus(): void {
+  const active = document.activeElement;
+  returnFocus = active instanceof HTMLElement && active !== document.body ? active : null;
+}
+
+function restoreReturnFocus(): void {
+  const target = returnFocus;
+  returnFocus = null;
+  if (!target) {
+    return;
+  }
+  focusWhenInteractive(
+    () => (target.isConnected ? target : null),
+    (el) => {
+      const active = document.activeElement;
+      // Something else already took focus (a page that opened): leave it.
+      if (
+        !active ||
+        active === document.body ||
+        !active.isConnected ||
+        active.closest("openclaw-keyboard-shortcuts-dialog")
+      ) {
+        el.focus({ preventScroll: true });
+      }
+    },
+  );
+}
+
 type DialogProps = {
   sendShortcut: ChatSendShortcut;
   newSessionHost?: ShellNewSessionHost;
@@ -146,6 +181,7 @@ export const KeyboardShortcutsDialog = defineSolidBridge<DialogProps, DialogMeth
     const close = (event: Event) => {
       event.preventDefault();
       host.isOpen = false;
+      restoreReturnFocus();
     };
     const handleKeydown = async (event: KeyboardEvent) => {
       const modal = event.currentTarget;
@@ -177,6 +213,11 @@ export const KeyboardShortcutsDialog = defineSolidBridge<DialogProps, DialogMeth
       event.preventDefault();
       event.stopPropagation();
       host.isOpen = false;
+      if (!newSession) {
+        restoreReturnFocus();
+      } else {
+        returnFocus = null; // the new session takes focus
+      }
       await host.updateComplete;
       if (
         host.isConnected &&
@@ -198,7 +239,10 @@ export const KeyboardShortcutsDialog = defineSolidBridge<DialogProps, DialogMeth
           <div class="oc-dialog">
             <DialogHeader
               title={t("shortcutsOverlay.title")}
-              onClose={() => (host.isOpen = false)}
+              onClose={() => {
+                host.isOpen = false;
+                restoreReturnFocus();
+              }}
             />
             <div class="oc-dialog__body">
               <For each={resolveKeyboardShortcutSections(props.sendShortcut)}>
@@ -238,7 +282,13 @@ export const KeyboardShortcutsDialog = defineSolidBridge<DialogProps, DialogMeth
     },
     methods: {
       toggle: (host) => {
-        host.isOpen = !host.isOpen;
+        if (host.isOpen) {
+          host.isOpen = false;
+          restoreReturnFocus();
+        } else {
+          captureReturnFocus();
+          host.isOpen = true;
+        }
       },
     },
   },

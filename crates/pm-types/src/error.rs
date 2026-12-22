@@ -102,6 +102,37 @@ fn looks_like_uuid(t: &str) -> bool {
         && b.iter().enumerate().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { *c == b'-' } else { c.is_ascii_hexdigit() })
 }
 
+/// Prefixes of API keys and tokens (a key fragment in an error text is replaced as a whole).
+const KEY_PREFIXES: &[&str] = &[
+    "sk-", "sk_", "pk-", "pk_", "rk_", "gsk_", "xai-", "hf_", "nvapi-", "r8_", "csk-", "pplx-", "fw_", "ghp_", "gho_", "ghu_", "ghs_",
+    "github_pat_", "glpat-", "aiza",
+];
+/// Words in a link that point at a billing, plan or payment page; such links are replaced by `[link]`.
+const BILLING_LINK_WORDS: &[&str] =
+    &["billing", "pricing", "/plans", "/plan/", "upgrade", "credit", "payment", "checkout", "subscri", "purchase", "topup", "top-up"];
+
+fn looks_like_key(t: &str) -> bool {
+    let lower = t.to_ascii_lowercase();
+    KEY_PREFIXES.iter().any(|p| lower.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.chars().any(|c| c.is_ascii_alphanumeric())))
+}
+
+/// A link that starts at `i` (`http://` or `https://`): its end index.
+fn link_end(chars: &[char], i: usize) -> Option<usize> {
+    let starts = |p: &str| p.chars().enumerate().all(|(k, c)| chars.get(i + k).is_some_and(|x| x.eq_ignore_ascii_case(&c)));
+    if !(starts("https://") || starts("http://")) {
+        return None;
+    }
+    let mut j = i;
+    while j < chars.len() && !chars[j].is_whitespace() && !matches!(chars[j], '"' | '\'' | '`' | '<' | '>' | ')' | ']' | '}' | ',') {
+        j += 1;
+    }
+    // a sentence-ending dot is not part of the link
+    while j > i && chars[j - 1] == '.' {
+        j -= 1;
+    }
+    Some(j)
+}
+
 /// What a token is replaced with, or `None` to keep it.
 fn scrub_token(t: &str, after_context: bool) -> Option<&'static str> {
     if let Some((user, host)) = t.split_once('@') {
@@ -130,9 +161,10 @@ fn scrub_token(t: &str, after_context: bool) -> Option<&'static str> {
     None
 }
 
-/// Remove account, organisation and project identifiers and e-mail addresses from a provider's error text
-/// ("Rate limit reached for model `x` in organization `org_01abc…`" → "… in organization `[id]`"). Model names, numbers
-/// such as limits and plain words are kept.
+/// Remove account, organisation and project identifiers, e-mail addresses, API key fragments and billing links from a
+/// provider's error text ("Rate limit reached for model `x` in organization `org_01abc…`" → "… in organization `[id]`",
+/// "Incorrect API key provided: sk-proj-****abcd" → "… provided: [key]", "see https://…/billing" → "see [link]"). Model
+/// names, numbers such as limits, other links and plain words are kept.
 pub fn scrub_account_ids(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
@@ -140,6 +172,30 @@ pub fn scrub_account_ids(text: &str) -> String {
     let mut context = 0u8;
     let mut i = 0;
     while i < chars.len() {
+        if let Some(end) = link_end(&chars, i) {
+            let link: String = chars[i..end].iter().collect::<String>().to_ascii_lowercase();
+            if BILLING_LINK_WORDS.iter().any(|w| link.contains(w)) {
+                out.push_str("[link]");
+                i = end;
+                context = 0;
+                continue;
+            }
+        }
+        // a masked key ("****abcd", "...wxyz" after a key prefix) or a run of stars with a tail
+        if chars[i] == '*' && chars[i..].iter().take_while(|c| **c == '*').count() >= 3 {
+            while i < chars.len() && chars[i] == '*' {
+                i += 1;
+            }
+            let from = i;
+            while i < chars.len() && is_id_char(chars[i]) {
+                i += 1;
+            }
+            while i > from && chars[i - 1] == '.' {
+                i -= 1;
+            }
+            out.push_str("[key]");
+            continue;
+        }
         if !is_id_char(chars[i]) {
             out.push(chars[i]);
             i += 1;
@@ -153,6 +209,21 @@ pub fn scrub_account_ids(text: &str) -> String {
         let core = raw.trim_end_matches(['.', '-', '_', '+']);
         let tail = &raw[core.len()..];
         let lower = core.to_ascii_lowercase();
+        if looks_like_key(core) {
+            out.push_str("[key]");
+            // the masked rest of the same key ("sk-proj-****abcd")
+            i = start + core.len();
+            let from = i;
+            while i < chars.len() && (chars[i] == '*' || is_id_char(chars[i])) {
+                i += 1;
+            }
+            // a sentence-ending dot is not part of the key
+            while i > from && chars[i - 1] == '.' {
+                i -= 1;
+            }
+            context = 0;
+            continue;
+        }
         match scrub_token(core, context > 0) {
             Some(r) => {
                 out.push_str(r);
@@ -171,6 +242,51 @@ pub fn scrub_account_ids(text: &str) -> String {
     }
     out
 }
+
+/// Why a sign-in CLI cannot be used, read from its own output: `"sign_in_again"` (its login expired) or
+/// `"not_eligible"` (the service does not serve this account's tier). `None` when the text says neither, for example a
+/// plain "not logged in".
+pub fn cli_sign_in_problem(text: &str) -> Option<&'static str> {
+    let l = text.to_ascii_lowercase();
+    let has = |needles: &[&str]| needles.iter().any(|n| l.contains(n));
+    if has(&[
+        "ineligibletier",
+        "ineligible tier",
+        "ineligible_tier",
+        "not eligible",
+        "not available for your account",
+        "not available for this account",
+        "isn't available for your account",
+        "not supported for your account",
+    ]) {
+        return Some(CLI_NOT_ELIGIBLE);
+    }
+    if has(&[
+        "reached its time limit",
+        "login has expired",
+        "login expired",
+        "session has expired",
+        "session expired",
+        "token has expired",
+        "token expired",
+        "credentials have expired",
+        "run /login",
+        "log in again",
+        "login again",
+        "sign in again",
+        "re-authenticate",
+        "reauthenticate",
+        "invalid_grant",
+    ]) {
+        return Some(CLI_SIGN_IN_AGAIN);
+    }
+    None
+}
+
+/// [`cli_sign_in_problem`]: the login expired.
+pub const CLI_SIGN_IN_AGAIN: &str = "sign_in_again";
+/// [`cli_sign_in_problem`]: the account's tier is not served.
+pub const CLI_NOT_ELIGIBLE: &str = "not_eligible";
 
 #[cfg(test)]
 mod scrub_tests {
@@ -193,6 +309,39 @@ mod scrub_tests {
         let plain = "HTTP 404: model `llama-3.3-70b-versatile` does not exist or you do not have access to it";
         assert_eq!(scrub_account_ids(plain), plain);
         assert_eq!(scrub_account_ids("Your organization's balance is too low"), "Your organization's balance is too low");
+    }
+
+    #[test]
+    fn removes_key_fragments_and_billing_links() {
+        let s = scrub_account_ids("Incorrect API key provided: sk-proj-****************************abcd. You can find your API key at https://platform.example.com/account/api-keys.");
+        assert!(!s.contains("abcd") && !s.contains("sk-proj"), "{s}");
+        assert!(s.contains("provided: [key]."), "{s}");
+        let s = scrub_account_ids("Invalid API Key gsk_Ab12Cd34Ef56Gh78.");
+        assert_eq!(s, "Invalid API Key [key].");
+        let s = scrub_account_ids("API key not valid: AIzaSyA1b2C3d4E5f6G7h8 (key ...wxyz9 is expired)");
+        assert!(!s.contains("AIza") && s.contains("[key]"), "{s}");
+        let s = scrub_account_ids("key sk-or-v1-abc123...ef45 rejected; masked ***ef45");
+        assert!(!s.contains("abc123") && !s.contains("ef45"), "{s}");
+        let s = scrub_account_ids("You exceeded your current quota, please check your plan and billing details: https://platform.example.com/docs/guides/error-codes/api-errors and https://platform.example.com/account/billing.");
+        assert!(!s.contains("/account/billing") && s.contains("[link]."), "{s}");
+        // a docs link stays
+        assert!(s.contains("https://platform.example.com/docs/guides/error-codes/api-errors"), "{s}");
+        let s = scrub_account_ids("Insufficient credits. Add more at https://example.ai/settings/credits or upgrade (https://example.ai/pricing)");
+        assert!(!s.contains("example.ai"), "{s}");
+        assert!(s.contains("at [link] or upgrade ([link])"), "{s}");
+        // model ids that start like nothing key-shaped stay
+        let plain = "model `gemma-4-31b-it` is not available for this key";
+        assert_eq!(scrub_account_ids(plain), plain);
+    }
+
+    #[test]
+    fn cli_sign_in_problems_are_told_apart() {
+        assert_eq!(cli_sign_in_problem("API Error: 401 Your login reached its time limit. Please run /login"), Some(CLI_SIGN_IN_AGAIN));
+        assert_eq!(cli_sign_in_problem("Error: OAuth token has expired"), Some(CLI_SIGN_IN_AGAIN));
+        assert_eq!(cli_sign_in_problem("{\"reason\":\"INELIGIBLE_TIER\"} ineligibleTier"), Some(CLI_NOT_ELIGIBLE));
+        assert_eq!(cli_sign_in_problem("This service is not available for your account."), Some(CLI_NOT_ELIGIBLE));
+        assert_eq!(cli_sign_in_problem("Not logged in"), None);
+        assert_eq!(cli_sign_in_problem("rate limited"), None);
     }
 
     #[test]

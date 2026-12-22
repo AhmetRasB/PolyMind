@@ -35,10 +35,26 @@ where
 
 pub fn validate_schedule(s: &Schedule) -> Result<(), String> {
     match s {
-        Schedule::Cron { expr } => parse_cron(expr).map(|_| ()),
+        Schedule::Cron { expr } => {
+            let cron = parse_cron(expr)?;
+            // a seconds field (`* * * * * *`) would start a model run every second
+            let now = Local::now();
+            if let Ok(a) = cron.find_next_occurrence(&now, false) {
+                if let Ok(b) = cron.find_next_occurrence(&a, false) {
+                    if (b - a).num_seconds() < 60 {
+                        return Err(too_frequent(expr));
+                    }
+                }
+            }
+            Ok(())
+        }
         Schedule::Every { minutes } if *minutes == 0 => Err("interval must be at least 1 minute".into()),
         _ => Ok(()),
     }
+}
+
+fn too_frequent(expr: &str) -> String {
+    format!("'{}' runs more than once a minute; the shortest schedule is once a minute", expr.trim())
 }
 
 /// Next run (unix ms) strictly after `after_ms`.
@@ -128,8 +144,9 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Sessions whose headless run the user stopped (Background runs > Stop), with the time of the stop. The engine
-/// reports a stopped run as an ordinary empty answer, so the scheduler looks here to record it as "cancelled".
+/// Sessions whose headless run the user stopped (Background runs > Stop), with the time of the stop. A runner that
+/// reports the engine's outcome (`HeadlessRunner::run_outcome`) says itself that a run was stopped; for one that
+/// cannot, the scheduler looks here to record the run as "cancelled".
 /// Session ids are unique across gateways, so one table serves them all.
 static STOPPED_SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> = std::sync::OnceLock::new();
 /// Marks older than this are dropped (a stop that never matched an automation run, e.g. a channel reply).
@@ -536,9 +553,11 @@ impl Gateway {
             None => 0,
         };
         let run_started = now_ms();
-        let outcome = self.runner.run_with_policy(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone()).await;
+        let run = self.runner.run_outcome(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone()).await;
         let finished = now_ms();
-        let cancelled = matches!(&outcome, Ok((sid, _)) if take_stop_mark(sid, run_started));
+        // The engine says itself whether the run was stopped; the stop mark is kept for runners that cannot tell.
+        let cancelled = matches!(&run, Ok(r) if take_stop_mark(&r.session_id, run_started) || r.cancelled);
+        let outcome = run.map(|r| (r.session_id, r.text));
         let (sid, text, result_str, err) = match &outcome {
             Ok((sid, text)) if cancelled => (sid.clone(), text.clone(), "stopped".to_string(), None),
             Ok((sid, text)) => {
@@ -721,6 +740,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cron_with_seconds_is_refused() {
+        assert!(validate_schedule(&Schedule::Cron { expr: "*/5 * * * *".into() }).is_ok());
+        assert!(validate_schedule(&Schedule::Cron { expr: "* * * * *".into() }).is_ok(), "once a minute is the shortest");
+        for e in ["* * * * * *", "*/10 * * * * *"] {
+            let r = validate_schedule(&Schedule::Cron { expr: e.into() });
+            if let Err(m) = r {
+                assert!(m.contains("more than once a minute") || m.contains("invalid cron"), "{e}: {m}");
+            }
+            assert!(validate_schedule(&Schedule::Cron { expr: e.into() }).is_err(), "{e} must be refused");
+        }
+    }
+
+    #[test]
     fn stop_marks_only_count_for_runs_that_started_before_the_stop() {
         let sid = format!("stop-mark-{}", new_id());
         assert!(!take_stop_mark(&sid, 0));
@@ -759,6 +791,60 @@ mod tests {
         assert!(wait_for(|| runner.calls.lock().unwrap().len() == 2 && !gw.running_automations().contains_key("stopme")).await);
         let runs = gw.list_automation_runs(Some("stopme")).await;
         assert_eq!(runs[0].status, "ok", "{runs:?}");
+        gw.shutdown().await;
+    }
+
+    /// The engine's own "stopped" outcome is enough: no stop mark (and no title or session matching) is needed.
+    #[tokio::test]
+    async fn a_run_the_engine_reports_stopped_is_recorded_as_cancelled() {
+        use crate::tests_support::*;
+        let runner = Arc::new(EchoRunner::default());
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        gw.init().await.unwrap();
+        let sid = format!("engine-stopped-{}", new_id());
+        gw.save_automation(automation("enginestop", &sid, None)).await.unwrap();
+        *runner.report_cancelled.lock().unwrap() = true;
+        gw.start_automation_now("enginestop").unwrap();
+        assert!(wait_for(|| !runner.calls.lock().unwrap().is_empty() && !gw.running_automations().contains_key("enginestop")).await);
+        let runs = gw.list_automation_runs(Some("enginestop")).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "cancelled", "{runs:?}");
+        assert!(!runs[0].delivered);
+        assert_eq!(gw.get_automation("enginestop").unwrap().last_result.as_deref(), Some("stopped"));
+        gw.shutdown().await;
+    }
+
+    /// S2-69: "Run now" on a one-shot before its time does not use it up: the planned run still happens.
+    #[tokio::test]
+    async fn run_now_keeps_a_one_shot_armed_for_its_planned_time() {
+        use crate::tests_support::*;
+        let runner = Arc::new(EchoRunner::default());
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        gw.init().await.unwrap();
+        let mut a = automation("once", &format!("once-{}", new_id()), None);
+        let at_ms = now_ms() + 1_500;
+        a.schedule = Schedule::At { at_ms };
+        gw.save_automation(a).await.unwrap();
+        gw.start_automation_now("once").unwrap();
+        assert!(wait_for(|| runner.calls.lock().unwrap().len() == 1 && !gw.running_automations().contains_key("once")).await);
+        let cur = gw.get_automation("once").unwrap();
+        assert!(cur.enabled, "the manual run keeps the one-shot armed");
+        assert_eq!(cur.next_run_at, Some(at_ms));
+        // the planned run comes at its time
+        let mut ok = false;
+        for _ in 0..100 {
+            if gw.list_automation_runs(Some("once")).await.len() == 2 {
+                ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(ok, "the scheduled run did not happen");
+        let runs = gw.list_automation_runs(Some("once")).await;
+        assert_eq!(runs[0].trigger, "schedule", "{runs:?}");
+        assert_eq!(runs[1].trigger, "manual");
+        let cur = gw.get_automation("once").unwrap();
+        assert!(!cur.enabled && cur.next_run_at.is_none(), "used up by its planned run");
         gw.shutdown().await;
     }
 

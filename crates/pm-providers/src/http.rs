@@ -43,6 +43,24 @@ fn snippet(s: &str, max: usize) -> String {
 }
 
 /// Pull a human readable message out of a typical provider error body.
+/// A gateway's catch-all text that hides what the upstream provider said.
+fn is_generic_message(s: &str) -> bool {
+    let l = s.trim().trim_end_matches('.').to_ascii_lowercase();
+    ["provider returned error", "bad request", "invalid request", "upstream error", "error"].contains(&l.as_str())
+}
+
+/// What the upstream provider said behind a gateway's generic error (`error.metadata.raw`, a JSON text or a string).
+fn upstream_detail(v: &Value) -> Option<String> {
+    let raw = v.pointer("/error/metadata/raw").or_else(|| v.pointer("/error/metadata/error"))?;
+    let text = match raw {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    let inner = extract_error_message(&text);
+    let inner = inner.trim();
+    (!inner.is_empty() && !is_generic_message(inner)).then(|| inner.to_string())
+}
+
 pub fn extract_error_message(body: &str) -> String {
     if let Ok(v) = serde_json::from_str::<Value>(body) {
         let candidates = [
@@ -56,6 +74,12 @@ pub fn extract_error_message(body: &str) -> String {
         for c in candidates.into_iter().flatten() {
             if let Some(s) = c.as_str() {
                 if !s.is_empty() {
+                    if is_generic_message(s) {
+                        if let Some(d) = upstream_detail(&v) {
+                            let from = v.pointer("/error/metadata/provider_name").and_then(Value::as_str).map(|p| format!(" from {p}")).unwrap_or_default();
+                            return snippet(&format!("{} (upstream{from}: {d})", s.trim()), 400);
+                        }
+                    }
                     return snippet(s, 400);
                 }
             }
@@ -429,6 +453,24 @@ pub fn with_extra_headers(
         rb = rb.header(k.as_str(), v.as_str());
     }
     rb
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::extract_error_message;
+
+    /// S1-17: a gateway's "Provider returned error" shows what the upstream provider said.
+    #[test]
+    fn a_generic_gateway_error_shows_the_upstream_detail() {
+        let body = r#"{"error":{"message":"Provider returned error","code":400,"metadata":{"raw":"{\"error\":{\"message\":\"tools are not supported by this model\"}}","provider_name":"Example"}}}"#;
+        assert_eq!(extract_error_message(body), "Provider returned error (upstream from Example: tools are not supported by this model)");
+        let plain = r#"{"error":{"message":"Provider returned error","metadata":{"raw":"temperature must be at most 1"}}}"#;
+        assert_eq!(extract_error_message(plain), "Provider returned error (upstream: temperature must be at most 1)");
+        // nothing behind it: unchanged
+        assert_eq!(extract_error_message(r#"{"error":{"message":"Provider returned error"}}"#), "Provider returned error");
+        // a specific message is kept as it is
+        assert_eq!(extract_error_message(r#"{"error":{"message":"max_tokens is too large","metadata":{"raw":"x"}}}"#), "max_tokens is too large");
+    }
 }
 
 #[cfg(test)]

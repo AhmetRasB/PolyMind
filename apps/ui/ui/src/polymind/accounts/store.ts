@@ -43,12 +43,18 @@ export type ProviderView = {
   cli?: { command: string; loginSteps: string[]; interactiveLogin: boolean };
 };
 
+export type CliProblem = "sign_in_again" | "not_eligible";
+
 export type CliView = {
   provider: string;
   displayName: string;
   command: string;
   installed: boolean;
   loggedIn: boolean | null;
+  /** Why it is signed out, when known: an expired login or an account the service does not serve. */
+  problem?: CliProblem | null;
+  /** The check did not finish in time: nothing is known ("couldn't check"). */
+  checkTimedOut?: boolean;
   version: string | null;
   loginSteps: string[];
   interactiveLogin: boolean;
@@ -68,7 +74,8 @@ export type ModelView = {
   vision: boolean;
   reasoning: boolean;
   free: boolean;
-  kind: "free" | "local" | "subscription" | "paid";
+  /** "custom": a remote endpoint the user added; its terms are unknown. */
+  kind: "free" | "local" | "subscription" | "paid" | "custom";
   tags: string[];
   providerEnabled: boolean;
   usable: boolean;

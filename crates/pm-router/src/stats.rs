@@ -6,6 +6,10 @@ use pm_types::{ModelRef, ModelStats};
 use serde::{Deserialize, Serialize};
 
 const MAX_SAMPLES: usize = 100;
+/// A model with this many hard failures (server or network errors, bad answers; not rate limits) ...
+pub(crate) const DEMOTE_AFTER_FAILURES: usize = 3;
+/// ... within this time is ranked after healthy models until the time has passed or it answers again.
+pub(crate) const RECENT_FAILURE_MS: i64 = 15 * 60_000;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -18,6 +22,9 @@ pub(crate) struct StatAcc {
     pub tps: VecDeque<f64>,
     #[serde(default)]
     pub last_used: Option<i64>,
+    /// When the last hard failures happened (unix ms, oldest first; cleared by a success).
+    #[serde(default)]
+    pub recent_failures: VecDeque<i64>,
 }
 
 fn percentile_u64(v: &VecDeque<u64>, p: f64) -> Option<u64> {
@@ -46,6 +53,10 @@ impl StatAcc {
             self.errors as f64 / self.requests as f64
         }
     }
+    /// Hard failures within [`RECENT_FAILURE_MS`] before `now`.
+    pub fn recent_hard_failures(&self, now: i64) -> usize {
+        self.recent_failures.iter().filter(|t| now - **t < RECENT_FAILURE_MS).count()
+    }
     pub fn p50_ttft(&self) -> Option<u64> {
         percentile_u64(&self.ttft_ms, 0.5)
     }
@@ -66,11 +77,18 @@ impl StatsBook {
         self.map.get(&m.to_string())
     }
 
-    pub fn record_error(&mut self, m: &ModelRef, now: i64) {
+    /// `hard`: the model itself failed (server or network error, bad answer), not a rate limit or a key problem.
+    pub fn record_error(&mut self, m: &ModelRef, now: i64, hard: bool) {
         let e = self.map.entry(m.to_string()).or_default();
         e.requests += 1;
         e.errors += 1;
         e.last_used = Some(now);
+        if hard {
+            e.recent_failures.push_back(now);
+            while e.recent_failures.len() > DEMOTE_AFTER_FAILURES * 2 {
+                e.recent_failures.pop_front();
+            }
+        }
         self.dirty = true;
     }
 
@@ -78,6 +96,7 @@ impl StatsBook {
         let e = self.map.entry(m.to_string()).or_default();
         e.requests += 1;
         e.last_used = Some(now);
+        e.recent_failures.clear();
         e.ttft_ms.push_back(ttft_ms);
         while e.ttft_ms.len() > MAX_SAMPLES {
             e.ttft_ms.pop_front();

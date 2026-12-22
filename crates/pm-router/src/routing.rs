@@ -15,7 +15,7 @@ pub(crate) const MAX_ATTEMPTS: usize = 6;
 const FIRST_EVENT_TIMEOUT: Duration = Duration::from_secs(120);
 const QUOTA_COOLDOWN_MS: i64 = 3_600_000;
 /// How long `auto` routing avoids a candidate that answered 400 (it will not serve this kind of request).
-const AUTO_BAD_REQUEST_COOLDOWN_MS: i64 = 10 * 60 * 1000;
+pub(crate) const AUTO_BAD_REQUEST_COOLDOWN_MS: i64 = 2 * 60 * 1000;
 const DEFAULT_RATE_COOLDOWN_MS: u64 = 60_000;
 const MAX_COOLDOWN_MS: u64 = 86_400_000;
 const AUTH_PROVIDER_COOLDOWN_MS: i64 = 300_000;
@@ -46,6 +46,9 @@ pub(crate) struct PlanItem {
 pub(crate) struct Needs {
     pub tools: bool,
     pub vision: bool,
+    /// Rough size of the prompt in tokens (0 = unknown). A free tier whose tokens-per-minute limit is below it
+    /// cannot serve the request at all.
+    pub prompt_tokens: u64,
 }
 
 impl Needs {
@@ -56,8 +59,44 @@ impl Needs {
                 .messages
                 .iter()
                 .any(|m| m.parts.iter().any(|p| matches!(p, ContentPart::Image { .. }))),
+            prompt_tokens: estimate_prompt_tokens(req),
         }
     }
+}
+
+fn estimate_str(s: &str) -> u64 {
+    (s.chars().count() as u64).div_ceil(4)
+}
+
+/// About 4 characters per token, the same rule the engine uses for its context budget.
+pub(crate) fn estimate_prompt_tokens(req: &ChatRequest) -> u64 {
+    let parts: u64 = req
+        .messages
+        .iter()
+        .map(|m| {
+            4 + m
+                .parts
+                .iter()
+                .map(|p| match p {
+                    ContentPart::Text { text } | ContentPart::Thinking { text, .. } | ContentPart::File { text, .. } => estimate_str(text),
+                    ContentPart::Image { .. } => 800,
+                    ContentPart::ToolCall { name, arguments, .. } => estimate_str(name) + estimate_str(&arguments.to_string()),
+                    ContentPart::ToolResult { content, .. } => estimate_str(content),
+                })
+                .sum::<u64>()
+        })
+        .sum();
+    let tools: u64 = req.tools.iter().map(|t| estimate_str(&t.description) + estimate_str(&t.input_schema.to_string()) + 8).sum();
+    req.system.as_deref().map(estimate_str).unwrap_or(0) + parts + tools
+}
+
+/// At most this many skipped candidates are reported as fallback events before one attempt.
+const MAX_SKIP_EVENTS: usize = 8;
+
+/// Run and session id of the call being routed, from the caller's usage context (empty when there is none).
+fn run_ids() -> (String, String) {
+    let session = pm_types::usage_ctx::current().and_then(|c| c.session_id).unwrap_or_default();
+    (pm_types::usage_ctx::current_run_id().unwrap_or_default(), session)
 }
 
 fn rewrap(e: &ProviderError, msg: String) -> ProviderError {
@@ -149,6 +188,8 @@ fn quality(m: &ModelInfo, tier: ProviderTier) -> f64 {
 
 struct Scored {
     mref: ModelRef,
+    /// Failed hard several times recently: ranked after every healthy candidate for a while.
+    demoted: bool,
     free_rank: u8,
     /// Keyless hosted gateway (tiny per-IP limits, may log prompts): after providers the user added a key for.
     anonymous: bool,
@@ -185,7 +226,7 @@ fn cmp_scored(sort: RouteSort, a: &Scored, b: &Scored) -> Ordering {
         RouteSort::Latency => cmp_f(a.ttft, b.ttft).then(a.free_rank.cmp(&b.free_rank)).then(cmp_f(b.quality, a.quality)),
         RouteSort::Quality => cmp_f(b.quality, a.quality).then(a.free_rank.cmp(&b.free_rank)).then(a.err_bucket.cmp(&b.err_bucket)),
     };
-    ord.then_with(|| a.mref.cmp(&b.mref))
+    a.demoted.cmp(&b.demoted).then(ord).then_with(|| a.mref.cmp(&b.mref))
 }
 
 /// Observes a stream to record TTFT / throughput / errors when it ends or is dropped.
@@ -363,6 +404,16 @@ impl Router {
 
     // ------------------------------------------------------------ candidates
 
+    /// The free tokens-per-minute limit of a free model when the prompt is larger than it (the provider would refuse
+    /// the request whatever the key), else `None`.
+    pub(crate) fn tpm_too_small(&self, m: &ModelInfo, needs: &Needs) -> Option<u32> {
+        if needs.prompt_tokens == 0 || !m.free {
+            return None;
+        }
+        let tpm = self.st.read().unwrap().config(&m.provider)?.free_tier?.tpm?;
+        (needs.prompt_tokens > u64::from(tpm)).then_some(tpm)
+    }
+
     /// Models of providers that can serve a request right now, with their tier.
     fn usable_models(&self, now: i64) -> Vec<(ModelInfo, ProviderTier)> {
         let st = self.st.read().unwrap();
@@ -376,11 +427,11 @@ impl Router {
 
     fn score(&self, m: &ModelInfo, tier: ProviderTier) -> Scored {
         let mref = m.model_ref();
-        let (err_rate, ttft, tps) = {
+        let (err_rate, ttft, tps, recent) = {
             let b = self.stats.lock().unwrap();
             match b.get(&mref) {
-                Some(a) => (a.error_rate(), a.p50_ttft().map(|v| v as f64), a.p50_tps()),
-                None => (0.0, None, None),
+                Some(a) => (a.error_rate(), a.p50_ttft().map(|v| v as f64), a.p50_tps(), a.recent_hard_failures(now_ms())),
+                None => (0.0, None, None, 0),
             }
         };
         let ttft = ttft.unwrap_or(1500.0);
@@ -390,6 +441,7 @@ impl Router {
             _ => 1e9,
         };
         Scored {
+            demoted: recent >= crate::stats::DEMOTE_AFTER_FAILURES,
             free_rank: if m.free { 0 } else { 1 },
             anonymous: tier == ProviderTier::Free && self.st.read().unwrap().config(&m.provider).is_some_and(|c| c.auth == AuthMethod::None),
             small: m.tags.iter().any(|t| t == "small"),
@@ -409,7 +461,7 @@ impl Router {
             .usable_models(now)
             .iter()
             .filter(|(m, tier)| {
-                passes(m, prefs, needs) && tags.iter().all(|t| model_has_tag(m, Some(*tier), t))
+                passes(m, prefs, needs) && tags.iter().all(|t| model_has_tag(m, Some(*tier), t)) && self.tpm_too_small(m, needs).is_none()
             })
             .map(|(m, tier)| self.score(m, *tier))
             .collect();
@@ -440,7 +492,7 @@ impl Router {
         let mut cands: Vec<(Scored, usize, i64)> = self
             .usable_models(now)
             .iter()
-            .filter(|(m, _)| !exclude.contains(&m.model_ref()) && passes(m, prefs, needs))
+            .filter(|(m, _)| !exclude.contains(&m.model_ref()) && passes(m, prefs, needs) && self.tpm_too_small(m, needs).is_none())
             .filter_map(|(m, tier)| {
                 let overlap = m.tags.iter().filter(|t| ptags.contains(t)).count();
                 if !ptags.is_empty() && overlap == 0 {
@@ -451,8 +503,9 @@ impl Router {
             })
             .collect();
         cands.sort_by(|a, b| {
-            a.0.free_rank
-                .cmp(&b.0.free_rank)
+            a.0.demoted
+                .cmp(&b.0.demoted)
+                .then(a.0.free_rank.cmp(&b.0.free_rank))
                 .then(b.1.cmp(&a.1))
                 .then(a.0.err_bucket.cmp(&b.0.err_bucket))
                 .then(a.2.cmp(&b.2))
@@ -503,7 +556,11 @@ impl Router {
 
     async fn on_failure(&self, mref: &ModelRef, cred: &Cred, err: &ProviderError, started: Instant) {
         let now = now_ms();
-        self.stats.lock().unwrap().record_error(mref, now);
+        let hard = !matches!(
+            err,
+            ProviderError::RateLimited { .. } | ProviderError::QuotaExhausted { .. } | ProviderError::Auth { .. } | ProviderError::ContextTooLong { .. } | ProviderError::Cancelled
+        );
+        self.stats.lock().unwrap().record_error(mref, now, hard);
         // provider texts carry account / organisation / project ids: never store or show them
         let msg = scrub_account_ids(&err.to_string());
         let mut persist_key = false;
@@ -524,10 +581,16 @@ impl Router {
             // A sign-in CLI that cannot start or whose login expired is not ready until a later check finds it ready.
             if st.config(&mref.provider).is_some_and(|c| c.auth == AuthMethod::CliLogin) {
                 let r = st.cli_ready.entry(mref.provider.clone()).or_default();
+                let problem = cli_sign_in_problem(&msg);
                 match err {
                     ProviderError::Unsupported { .. } => r.installed = Some(false),
                     ProviderError::Auth { .. } => r.logged_in = Some(false),
+                    _ if problem.is_some() => r.logged_in = Some(false),
                     _ => {}
+                }
+                if r.logged_in == Some(false) && problem.is_some() {
+                    r.problem = problem;
+                    r.problem_at = now;
                 }
             }
             let until = match err {
@@ -626,6 +689,10 @@ impl Router {
                 }
             }
             cd_changed = st.provider_cooldown.remove(&mref.provider).is_some() | st.model_cooldown.remove(&mref.to_string()).is_some();
+            // a sign-in CLI that just answered is signed in, whatever an earlier run said
+            if let Some(r) = st.cli_ready.get_mut(&mref.provider) {
+                *r = crate::state::CliReadiness { installed: Some(true), logged_in: Some(true), ..Default::default() };
+            }
             let h = st.health.entry(mref.provider.clone()).or_insert((ProviderHealth::Unknown, None));
             if h.0 != ProviderHealth::Ok {
                 *h = (ProviderHealth::Ok, None);
@@ -708,6 +775,15 @@ impl Router {
         let mut attempts = 0usize;
         let mut last_err: Option<ProviderError> = None;
         let mut prev_failed: Option<(ModelRef, String)> = None;
+        // Candidates passed over without a call (cooling down, no key, retired...): reported as fallbacks to the next
+        // model that is really tried, so the run shows why its first choices were not used.
+        let mut skipped: Vec<(ModelRef, String)> = Vec::new();
+        let note_skip = |skipped: &mut Vec<(ModelRef, String)>, tried: &mut Vec<String>, mref: &ModelRef, why: String| {
+            tried.push(format!("{mref}: {why}"));
+            if skipped.len() < MAX_SKIP_EVENTS && !skipped.iter().any(|(m, _)| m == mref) {
+                skipped.push((mref.clone(), why));
+            }
+        };
         // Earliest moment one of the candidates skipped as "cooling down" frees up (not some unrelated provider).
         let mut wake: Option<i64> = None;
         let mut extended = !(explicit && prefs.allow_fallbacks && primary.is_some());
@@ -730,22 +806,28 @@ impl Router {
                 continue;
             }
             let Some(cfg) = self.st.read().unwrap().config(&mref.provider) else {
-                tried.push(format!("{mref}: unknown provider"));
+                note_skip(&mut skipped, &mut tried, &mref, "unknown provider".into());
                 continue;
             };
             if self.st.read().unwrap().is_media_only(&cfg) {
-                tried.push(format!("{mref}: image, video and speech provider (no chat models)"));
+                note_skip(&mut skipped, &mut tried, &mref, "image, video and speech provider (no chat models)".into());
                 continue;
             }
             let now = now_ms();
             if self.st.read().unwrap().is_gone(&mref.to_string(), now) {
-                tried.push(format!("{mref}: no longer available (the provider answered 404/410)"));
+                note_skip(&mut skipped, &mut tried, &mref, "no longer available (the provider answered 404/410)".into());
+                continue;
+            }
+            let info = self.st.read().unwrap().find_model(&mref);
+            if let Some(tpm) = info.as_ref().and_then(|m| self.tpm_too_small(m, &needs)) {
+                let why = format!("the prompt (about {} tokens) is over its free limit of {tpm} tokens per minute", needs.prompt_tokens);
+                note_skip(&mut skipped, &mut tried, &mref, why);
                 continue;
             }
             let model_cd = self.st.read().unwrap().model_cooldown.get(&mref.to_string()).copied().filter(|&t| t > now);
             if let Some(t) = model_cd {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
-                tried.push(format!("{mref}: cooling down after a rate limit"));
+                note_skip(&mut skipped, &mut tried, &mref, "cooling down after a rate limit".into());
                 continue;
             }
             let plan = self.key_plan_rot(&cfg, now, true, rot);
@@ -758,11 +840,8 @@ impl Router {
                         wake = Some(wake.map_or(t, |w| w.min(t)));
                     }
                 }
-                tried.push(if cooling {
-                    format!("{mref}: key(s) cooling down after an earlier error")
-                } else {
-                    format!("{mref}: no usable key (missing or disabled)")
-                });
+                let why = if cooling { "key(s) cooling down after an earlier error" } else { "no usable key (missing or disabled)" };
+                note_skip(&mut skipped, &mut tried, &mref, why.into());
                 continue;
             }
             for item in plan {
@@ -777,15 +856,10 @@ impl Router {
                     return Err(ProviderError::Cancelled);
                 }
                 attempts += 1;
-                if let Some((from, reason)) = prev_failed.take() {
+                let (run_id, session_id) = run_ids();
+                for (from, reason) in skipped.drain(..).chain(prev_failed.take()) {
                     if from != mref {
-                        self.emit(AgentEvent::ModelFallback {
-                            run_id: String::new(),
-                            session_id: String::new(),
-                            from,
-                            to: mref.clone(),
-                            reason,
-                        });
+                        self.emit(AgentEvent::ModelFallback { run_id: run_id.clone(), session_id: session_id.clone(), from, to: mref.clone(), reason });
                     }
                 }
                 let provider = self.factory.build(&cfg, cred.secret.clone());
@@ -854,7 +928,10 @@ impl Router {
                         }
                         // Errors that are about the model or the endpoint, not the key: another key of the same
                         // model would fail the same way (and a first-token timeout would cost minutes per key).
+                        // A 402 is about the model on this account (another key of the same account type would be asked
+                        // to pay as well), so it is not retried with the next key either.
                         if auto_bad_request
+                            || payment_required(&e)
                             || matches!(
                                 e,
                                 ProviderError::ModelNotFound { .. }
@@ -888,6 +965,11 @@ impl Router {
                 ProviderError::RateLimited {
                     retry_after_ms,
                     message: format!("{summary}. Keys are cooling down after earlier rate limits; {when}."),
+                }
+            }
+            None if tried.iter().any(|t| t.contains("tokens per minute")) && !tried.iter().any(|t| t.contains("no usable key")) => {
+                ProviderError::ContextTooLong {
+                    message: format!("{summary}. The prompt is larger than these free per-minute limits; shorten it or pick a model with a larger limit."),
                 }
             }
             None if tried.iter().any(|t| t.contains("no longer available")) && !tried.iter().any(|t| t.contains("no usable key")) => {

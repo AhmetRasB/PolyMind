@@ -520,9 +520,12 @@ impl Router {
         let Some(res) = res else { return };
         let mut st = self.st.write().unwrap();
         let r = match &res {
-            Ok(()) => CliReadiness { installed: Some(true), logged_in: Some(true) },
-            Err(ProviderError::Unsupported { .. }) => CliReadiness { installed: Some(false), logged_in: None },
-            Err(ProviderError::Auth { .. }) => CliReadiness { installed: Some(true), logged_in: Some(false) },
+            Ok(()) => CliReadiness { installed: Some(true), logged_in: Some(true), ..Default::default() },
+            Err(ProviderError::Unsupported { .. }) => CliReadiness { installed: Some(false), ..Default::default() },
+            Err(e @ ProviderError::Auth { .. }) => {
+                let problem = cli_sign_in_problem(&e.to_string());
+                CliReadiness { installed: Some(true), logged_in: Some(false), problem, problem_at: if problem.is_some() { now_ms() } else { 0 } }
+            }
             Err(_) => return,
         };
         st.cli_ready.insert(provider_id.to_string(), r);
@@ -541,8 +544,31 @@ impl Router {
     /// What the Accounts page found for a sign-in CLI (`installed` / `logged_in`, `None` = could not tell). A CLI that is
     /// known not installed or signed out is not offered by routing until a later check finds it ready.
     pub fn set_cli_readiness(&self, provider_id: &str, installed: Option<bool>, logged_in: Option<bool>) {
+        self.note_cli_detection(provider_id, installed, logged_in, None, None);
+    }
+
+    /// [`Self::set_cli_readiness`] with what the check learned about the sign-in: `problem` (`"sign_in_again"` or
+    /// `"not_eligible"`, from the CLI's own check) and `signed_in_at`, when the sign-in file it was judged by last
+    /// changed (`None` = a live check answered). An expired login or an ineligible account seen in a real run stays
+    /// until the user signs in again (a newer sign-in file) or a live check passes: an old sign-in file alone does not
+    /// make the CLI ready again.
+    pub fn note_cli_detection(&self, provider_id: &str, installed: Option<bool>, logged_in: Option<bool>, problem: Option<&str>, signed_in_at: Option<i64>) {
         let mut st = self.st.write().unwrap();
-        let r = CliReadiness { installed, logged_in: if installed == Some(false) { None } else { logged_in } };
+        let prev = st.cli_ready.get(provider_id).copied().unwrap_or_default();
+        let problem = problem.and_then(|p| [CLI_SIGN_IN_AGAIN, CLI_NOT_ELIGIBLE].into_iter().find(|k| *k == p));
+        let mut r = CliReadiness {
+            installed,
+            logged_in: if installed == Some(false) { None } else { logged_in },
+            problem: if installed == Some(false) { None } else { problem },
+            problem_at: if problem.is_some() { now_ms() } else { 0 },
+        };
+        let stale_sign_in = r.logged_in == Some(true) && signed_in_at.is_some_and(|t| t <= prev.problem_at);
+        let unknown = r.logged_in.is_none() && installed != Some(false);
+        if prev.problem.is_some() && (stale_sign_in || unknown) {
+            r.logged_in = Some(false);
+            r.problem = prev.problem;
+            r.problem_at = prev.problem_at;
+        }
         if r.installed == Some(true) && r.logged_in == Some(true) {
             st.provider_cooldown.remove(provider_id);
             if st.health.get(provider_id).is_some_and(|h| matches!(h.0, ProviderHealth::AuthError | ProviderHealth::NotInstalled)) {
@@ -550,6 +576,11 @@ impl Router {
             }
         }
         st.cli_ready.insert(provider_id.to_string(), r);
+    }
+
+    /// Why a sign-in CLI is not ready, when known: `"sign_in_again"` (its login expired) or `"not_eligible"`.
+    pub fn cli_problem(&self, provider_id: &str) -> Option<&'static str> {
+        self.st.read().unwrap().cli_ready.get(provider_id).and_then(|r| r.problem)
     }
 
     /// Models that answered 404 / 410 and are not offered until the given time (`provider/model`, until ms).

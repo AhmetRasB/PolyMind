@@ -399,7 +399,7 @@ async fn auto_prefers_measured_fast_models() {
         let mut b = r.stats.lock().unwrap();
         for _ in 0..5 {
             b.record_ok(&last, 100, Some(500.0), now_ms());
-            b.record_error(&base[0], now_ms());
+            b.record_error(&base[0], now_ms(), false);
         }
     }
     let after = r.auto_candidates(&["coding".into()], &prefs(), &crate::routing::Needs::default());
@@ -1028,4 +1028,231 @@ async fn media_key_holders_are_listed_but_never_probed_or_routed() {
     assert!(calls_of(&calls).is_empty(), "{:?}", calls_of(&calls));
     let built = factory.1.lock().unwrap().clone();
     assert!(built.iter().all(|id| !MEDIA_ONLY.contains(&id.as_str())), "{built:?}");
+}
+
+/// S1-09: a free tier whose tokens-per-minute limit is below the prompt would refuse it whatever the key.
+#[tokio::test]
+async fn a_prompt_over_the_free_tpm_limit_never_picks_that_model() {
+    let (r, calls) = setup(|_, _, _| Behavior::Ok("served")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let groq_tpm = r.require_config("groq").unwrap().free_tier.and_then(|f| f.tpm).unwrap();
+    assert_eq!(groq_tpm, 8_000);
+    // a 46k-token prompt (about 4 characters per token)
+    let big = req(&"word ".repeat(46_000 * 4 / 5));
+    let needs = crate::routing::Needs { prompt_tokens: crate::routing::estimate_prompt_tokens(&big), ..Default::default() };
+    assert!((45_000..48_000).contains(&needs.prompt_tokens), "{}", needs.prompt_tokens);
+    let small = r.auto_candidates(&[], &prefs(), &crate::routing::Needs { prompt_tokens: 50, ..Default::default() });
+    assert!(small.iter().any(|m| m.provider == "groq"), "{small:?}");
+    let cands = r.auto_candidates(&[], &prefs(), &needs);
+    assert!(!cands.is_empty());
+    assert!(cands.iter().all(|m| m.provider != "groq"), "{cands:?}");
+    let (m, s) = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &prefs(), big.clone(), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "served");
+    assert_ne!(m.provider, "groq");
+    assert!(calls_of(&calls).iter().all(|c| !c.starts_with("groq|")), "{:?}", calls_of(&calls));
+    // an explicit model with that limit is skipped without a call, and the error says why
+    calls.log.lock().unwrap().clear();
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&model_target("groq/openai/gpt-oss-120b", &[]), &p, big, CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::ContextTooLong { .. }), "{e:?}");
+    assert!(e.to_string().contains("tokens per minute"), "{e}");
+    assert!(calls_of(&calls).is_empty());
+}
+
+/// S1-51: skipped candidates (cooling down, no key) and failed ones are each reported as a fallback, with the run's
+/// session and run id.
+#[tokio::test]
+async fn skipped_and_failed_candidates_emit_fallbacks_with_the_session_id() {
+    let (r, calls) = setup(|p, _, _| match p {
+        "cerebras" => Behavior::Err(ProviderError::Server { status: 503, message: "down".into() }),
+        _ => Behavior::Ok("served"),
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    r.add_key("sambanova", "a", "s").await.unwrap();
+    r.st.write().unwrap().model_cooldown.insert("groq/openai/gpt-oss-120b".into(), now_ms() + 60_000);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev = events.clone();
+    r.set_event_sink(EventSink::new(move |e| ev.lock().unwrap().push(e)));
+    let t = model_target("groq/openai/gpt-oss-120b", &["openai/gpt-6.3-astra", "cerebras/gpt-oss-120b", "sambanova/gpt-oss-120b"]);
+    let ctx = pm_types::usage_ctx::UsageCtx { session_id: Some("sess-1".into()), source: "chat".into() };
+    let (m, s) = pm_types::usage_ctx::run_scope(
+        "run-1".into(),
+        pm_types::usage_ctx::scope(ctx, r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(drain(s).await, "served");
+    assert_eq!(m.provider, "sambanova");
+    assert_eq!(calls_of(&calls).len(), 2, "{:?}", calls_of(&calls));
+    let evs = events.lock().unwrap();
+    let fallbacks: Vec<(String, String, String, String, String)> = evs
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::ModelFallback { run_id, session_id, from, to, reason } => {
+                Some((run_id.clone(), session_id.clone(), from.provider.clone(), to.provider.clone(), reason.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let find = |p: &str| fallbacks.iter().find(|f| f.2 == p).unwrap_or_else(|| panic!("no fallback from {p}: {fallbacks:?}"));
+    assert!(find("groq").4.contains("cooling down"), "{fallbacks:?}");
+    assert!(find("openai").4.contains("no usable key"), "{fallbacks:?}");
+    assert_eq!(find("cerebras").3, "sambanova");
+    assert!(fallbacks.iter().all(|f| f.0 == "run-1" && f.1 == "sess-1"), "{fallbacks:?}");
+}
+
+/// S1-23a: an expired login seen in a real run says "sign in again" and is not routed, even while the old sign-in file
+/// is still there; signing in again (a newer file) makes the CLI ready. An ineligible account is told apart.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_expired_cli_login_stays_not_ready_until_the_user_signs_in_again() {
+    let (r, _calls) = setup(|_, _, model| match model {
+        "tier" => Behavior::Err(ProviderError::Auth { message: "ineligibleTier: this account is not eligible".into() }),
+        _ => Behavior::Err(ProviderError::Auth { message: "Your login reached its time limit. Please run /login".into() }),
+    })
+    .await;
+    let mut cfg = r.require_config("claude-cli").unwrap();
+    cfg.id = "test-cli".into();
+    cfg.cli_command = Some("sh".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.set_provider_enabled("test-cli", true).await.unwrap();
+    let old_file = now_ms() - 60_000;
+    r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(old_file));
+    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    assert!(r.chat_stream(&model_target("test-cli/opus", &[]), &p, req("x"), CancellationToken::new()).await.is_err());
+    assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
+    // the Accounts check still finds the old sign-in file: not ready, not offered
+    r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(old_file));
+    assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
+    assert!(!r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    // a check that did not finish learns nothing
+    r.note_cli_detection("test-cli", None, None, None, None);
+    assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
+    // the user signed in again: a newer file
+    r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(now_ms() + 1));
+    assert_eq!(r.cli_problem("test-cli"), None);
+    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    // an account the service does not serve
+    assert!(r.chat_stream(&model_target("test-cli/tier", &[]), &p, req("x"), CancellationToken::new()).await.is_err());
+    assert_eq!(r.cli_problem("test-cli"), Some(CLI_NOT_ELIGIBLE));
+    // the CLI's own check can say so as well; a missing binary clears the reason (it shows "Not installed")
+    r.note_cli_detection("test-cli", Some(true), Some(false), Some("sign_in_again"), None);
+    assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
+    r.note_cli_detection("test-cli", Some(false), None, None, None);
+    assert_eq!(r.cli_problem("test-cli"), None);
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "test-cli").unwrap();
+    assert_eq!(st.health, ProviderHealth::NotInstalled);
+}
+
+/// S1-11: a model with 3 recent hard failures is ranked after healthy models for a while; a success or time ends it.
+#[tokio::test]
+async fn a_model_that_failed_hard_three_times_is_ranked_last_for_a_while() {
+    let (r, _calls) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let needs = crate::routing::Needs::default();
+    let base = r.auto_candidates(&[], &prefs(), &needs);
+    assert!(base.len() >= 3, "{base:?}");
+    let first = base[0].clone();
+    let now = now_ms();
+    // two failures and rate limits do not move it
+    {
+        let mut b = r.stats.lock().unwrap();
+        b.record_error(&first, now, true);
+        b.record_error(&first, now, true);
+        for _ in 0..5 {
+            b.record_error(&first, now, false);
+        }
+        b.map.get_mut(&first.to_string()).unwrap().requests = 2; // keep the long-run error rate out of the picture
+        b.map.get_mut(&first.to_string()).unwrap().errors = 0;
+    }
+    assert_eq!(r.auto_candidates(&[], &prefs(), &needs)[0], first);
+    // the third hard failure: after every healthy model
+    {
+        let mut b = r.stats.lock().unwrap();
+        b.record_error(&first, now, true);
+        let a = b.map.get_mut(&first.to_string()).unwrap();
+        a.requests = 2;
+        a.errors = 0;
+    }
+    let after = r.auto_candidates(&[], &prefs(), &needs);
+    assert_eq!(after.last(), Some(&first), "{after:?}");
+    // the window passes: back in its place
+    {
+        let mut b = r.stats.lock().unwrap();
+        for t in b.map.get_mut(&first.to_string()).unwrap().recent_failures.iter_mut() {
+            *t -= crate::stats::RECENT_FAILURE_MS + 1;
+        }
+    }
+    assert_eq!(r.auto_candidates(&[], &prefs(), &needs)[0], first);
+    // a success clears it at once
+    {
+        let mut b = r.stats.lock().unwrap();
+        for _ in 0..3 {
+            b.record_error(&first, now_ms(), true);
+        }
+        b.record_ok(&first, 100, None, now_ms());
+        let a = b.map.get_mut(&first.to_string()).unwrap();
+        a.requests = 2;
+        a.errors = 0;
+        a.ttft_ms.clear();
+    }
+    assert_eq!(r.auto_candidates(&[], &prefs(), &needs)[0], first);
+}
+
+/// S1-13: a scripted set (402, 429 with a retry hint, 404, ok). The first run reaches the ok model and calls the
+/// 402 and 404 models once each (not once per key); the next run goes straight to the ok model.
+#[tokio::test]
+async fn scripted_failures_pick_the_working_model_first_after_one_round() {
+    let (r, calls) = setup(|p, _, model| match (p, model) {
+        ("sambanova", _) => Behavior::Err(ProviderError::QuotaExhausted { message: "HTTP 402: payment method required".into() }),
+        ("groq", _) => Behavior::Err(ProviderError::RateLimited { retry_after_ms: Some(30_000), message: "HTTP 429: try again in 30s".into() }),
+        ("cerebras", "retired-model") => Behavior::Err(ProviderError::ModelNotFound { message: "HTTP 404: model does not exist".into() }),
+        _ => Behavior::Ok("ok model"),
+    })
+    .await;
+    for (p, k) in [("sambanova", "s1"), ("sambanova", "s2"), ("groq", "g1"), ("cerebras", "c1"), ("cerebras", "c2")] {
+        r.add_key(p, k, k).await.unwrap();
+    }
+    let t = model_target("sambanova/gemma-4-31B-it", &["groq/openai/gpt-oss-120b", "cerebras/retired-model", "cerebras/gpt-oss-120b"]);
+    let p = RoutingPrefs { allow_fallbacks: true, ..prefs() };
+    let (m, s) = r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "ok model");
+    assert_eq!(m.to_string(), "cerebras/gpt-oss-120b");
+    let first = calls_of(&calls);
+    let count = |model: &str| first.iter().filter(|c| c.ends_with(&format!("|{model}"))).count();
+    assert_eq!(count("gemma-4-31B-it"), 1, "402 model retried with another key: {first:?}");
+    assert_eq!(count("retired-model"), 1, "404 model retried: {first:?}");
+    // round two: straight to the model that answered
+    calls.log.lock().unwrap().clear();
+    let (m, s) = r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "ok model");
+    assert_eq!(m.to_string(), "cerebras/gpt-oss-120b");
+    let second = calls_of(&calls);
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert!(second[0].ends_with("|gpt-oss-120b") && second[0].starts_with("cerebras|"), "{second:?}");
+}
+
+/// S1-17: a generic 400 from a gateway shows the (redacted) upstream detail and parks the model only briefly.
+#[tokio::test]
+async fn a_generic_400_shows_the_upstream_detail_and_parks_the_model_briefly() {
+    let (r, _calls) = setup(|_, _, _| {
+        Behavior::Err(ProviderError::bad_request("HTTP 400: Provider returned error (upstream: tools are not supported for key sk-abcdef123456)"))
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let p = RoutingPrefs { only: vec!["groq".into()], allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    let text = e.to_string();
+    assert!(text.contains("tools are not supported"), "{text}");
+    assert!(!text.contains("sk-abcdef123456"), "{text}");
+    let st = r.st.read().unwrap();
+    let parked: Vec<i64> = st.model_cooldown.iter().filter(|(k, _)| k.starts_with("groq/")).map(|(_, v)| *v).collect();
+    assert!(!parked.is_empty());
+    assert!(parked.iter().all(|t| *t <= now_ms() + crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS), "{parked:?}");
+    assert!(crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS <= 5 * 60_000);
 }

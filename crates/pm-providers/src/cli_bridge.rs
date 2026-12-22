@@ -852,6 +852,17 @@ pub struct CliInfo {
     pub installed: bool,
     pub logged_in: Option<bool>,
     pub version: Option<String>,
+    /// Why it is not signed in, when its own check says so: `"sign_in_again"` (expired login) or `"not_eligible"`
+    /// (see [`pm_types::cli_sign_in_problem`]).
+    #[serde(default)]
+    pub problem: Option<String>,
+    /// When the sign-in file it was judged by last changed (unix ms). `None` when a live check answered instead: a
+    /// login problem seen in a real run only counts as fixed once the sign-in is newer than it.
+    #[serde(default)]
+    pub signed_in_at: Option<i64>,
+    /// A probe did not answer in time: what is not known is "couldn't check", never "not installed" or "signed out".
+    #[serde(default)]
+    pub timed_out: bool,
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -895,7 +906,8 @@ pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
 }
 
 async fn detect_cli_within(id: &str, command: &str, limit: Duration) -> CliInfo {
-    let mut info = CliInfo { id: id.to_string(), command: command.to_string(), installed: false, logged_in: None, version: None };
+    let mut info =
+        CliInfo { id: id.to_string(), command: command.to_string(), installed: false, logged_in: None, version: None, problem: None, signed_in_at: None, timed_out: false };
     let cmd = command.to_string();
     let Ok(Ok(program)) = tokio::task::spawn_blocking(move || resolve(&cmd)).await else { return info };
     info.installed = true;
@@ -904,48 +916,70 @@ async fn detect_cli_within(id: &str, command: &str, limit: Duration) -> CliInfo 
     // seeing a login prompt for a tool that cannot start. One that is merely slow stays installed.
     match run_quick_within(&program, &["--version"], limit).await {
         Quick::Ran(true, text) => info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()),
-        Quick::TimedOut => return info,
+        Quick::TimedOut => {
+            info.timed_out = true;
+            return info;
+        }
         Quick::Ran(false, _) | Quick::Failed => {
             info.installed = false;
             return info;
         }
     }
     let home = home_dir();
-    let exists = |p: PathBuf| async move { tokio::fs::metadata(p).await.is_ok() };
-    info.logged_in = match kind_of(if id.is_empty() { command } else { id }).as_str() {
+    // the sign-in file's last change (unix ms), `None` when it does not exist
+    let changed = |p: PathBuf| async move {
+        let meta = tokio::fs::metadata(p).await.ok()?;
+        let t = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis() as i64);
+        Some(t.unwrap_or(0))
+    };
+    let (logged_in, signed_in_at, problem) = match kind_of(if id.is_empty() { command } else { id }).as_str() {
         "claude" => {
             let base = std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from).or_else(|| home.clone().map(|h| h.join(".claude")));
             let file = match base {
-                Some(b) => exists(b.join(".credentials.json")).await,
-                None => false,
+                Some(b) => changed(b.join(".credentials.json")).await,
+                None => None,
             };
-            if file {
-                Some(true)
+            if file.is_some() {
+                (Some(true), file, None)
             } else {
                 match run_quick_within(&program, &["auth", "status"], limit).await {
-                    Quick::Ran(true, _) => Some(true),
-                    Quick::Ran(false, _) => Some(false),
+                    Quick::Ran(true, _) => (Some(true), None, None),
+                    Quick::Ran(false, text) => (Some(false), None, pm_types::cli_sign_in_problem(&text)),
                     // slow or not startable: unknown, not "signed out"
-                    Quick::TimedOut | Quick::Failed => None,
+                    Quick::TimedOut => {
+                        info.timed_out = true;
+                        (None, None, None)
+                    }
+                    Quick::Failed => (None, None, None),
                 }
             }
         }
         "codex" => {
             let base = std::env::var_os("CODEX_HOME").map(PathBuf::from).or_else(|| home.clone().map(|h| h.join(".codex")));
             match base {
-                Some(b) => Some(exists(b.join("auth.json")).await),
-                None => None,
+                Some(b) => {
+                    let file = changed(b.join("auth.json")).await;
+                    (Some(file.is_some()), file, None)
+                }
+                None => (None, None, None),
             }
         }
         "gemini" => {
             let file = match home.clone() {
-                Some(h) => exists(h.join(".gemini").join("oauth_creds.json")).await,
-                None => false,
+                Some(h) => changed(h.join(".gemini").join("oauth_creds.json")).await,
+                None => None,
             };
-            Some(file || std::env::var_os("GEMINI_API_KEY").is_some())
+            if file.is_some() {
+                (Some(true), file, None)
+            } else {
+                (Some(std::env::var_os("GEMINI_API_KEY").is_some()), None, None)
+            }
         }
-        _ => None,
+        _ => (None, None, None),
     };
+    info.logged_in = logged_in;
+    info.signed_in_at = signed_in_at;
+    info.problem = problem.map(str::to_string);
     info
 }
 
@@ -970,6 +1004,44 @@ mod tests {
         assert!(info.installed && info.version.as_deref() == Some("codex 1.2.3"), "{info:?}");
     }
 
+    /// S1-23a: a fake `claude` without a credentials file whose `auth status` says the login expired, or that the
+    /// account is not served, reports why; a plain "not logged in" has no special reason.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cli_check_tells_an_expired_login_from_an_ineligible_account() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        // the credentials file is looked up under CLAUDE_CONFIG_DIR: point it at an empty folder for this process
+        std::env::set_var("CLAUDE_CONFIG_DIR", &cfg);
+        let fake = |name: &str, status: &str| {
+            let p = dir.path().join(name);
+            let body = format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'claude 9.9'; exit 0; fi\necho '{status}'\nexit 1\n"
+            );
+            std::fs::write(&p, body).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            p
+        };
+        let expired = fake("claude-expired", "Your login reached its time limit. Please run /login");
+        let info = super::detect_cli("claude", expired.to_str().unwrap()).await;
+        assert_eq!((info.installed, info.logged_in, info.problem.as_deref()), (true, Some(false), Some("sign_in_again")), "{info:?}");
+        let ineligible = fake("claude-tier", "This service is not available for your account");
+        let info = super::detect_cli("claude", ineligible.to_str().unwrap()).await;
+        assert_eq!(info.problem.as_deref(), Some("not_eligible"), "{info:?}");
+        let out = fake("claude-out", "Not logged in");
+        let info = super::detect_cli("claude", out.to_str().unwrap()).await;
+        assert_eq!((info.logged_in, info.problem.as_deref()), (Some(false), None), "{info:?}");
+        // a credentials file: signed in, judged by the file's time
+        std::fs::write(cfg.join(".credentials.json"), "{}").unwrap();
+        let info = super::detect_cli("claude", out.to_str().unwrap()).await;
+        assert!(info.logged_in == Some(true) && info.signed_in_at.is_some_and(|t| t > 0), "{info:?}");
+        let missing = super::detect_cli("claude", dir.path().join("no-such-claude").to_str().unwrap()).await;
+        assert!(!missing.installed, "{missing:?}");
+        std::env::remove_var("CLAUDE_CONFIG_DIR");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn a_slow_cli_is_installed_and_unknown_not_missing_or_signed_out() {
@@ -979,7 +1051,7 @@ mod tests {
         std::fs::write(&slow, "#!/bin/sh\nsleep 3\necho 'x 1.0'\n").unwrap();
         std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
         let info = super::detect_cli_within("claude-cli", slow.to_str().unwrap(), Duration::from_millis(300)).await;
-        assert!(info.installed && info.logged_in.is_none(), "{info:?}");
+        assert!(info.installed && info.logged_in.is_none() && info.timed_out, "{info:?}");
     }
 
     #[test]

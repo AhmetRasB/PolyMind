@@ -239,6 +239,26 @@ async fn custom_endpoint_and_models_catalog() {
 }
 
 #[tokio::test]
+async fn custom_endpoints_are_local_or_remote_by_their_parsed_host() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    // a remote host that only starts with "localhost": remote, and not called paid
+    let r = c.request("polymind.providers.saveCustom", json!({ "id": "far", "baseUrl": "https://localhost.example.com/v1", "models": ["m1"] })).await;
+    assert_ne!(r["tier"], "local");
+    // a LAN address: local
+    let r = c.request("polymind.providers.saveCustom", json!({ "id": "lan", "baseUrl": "http://192.168.1.20:8000/v1", "models": ["m2"] })).await;
+    assert_eq!(r["tier"], "local");
+    let r = c.request("polymind.providers.saveCustom", json!({ "id": "lan6", "baseUrl": "http://[fd00::5]:8000/v1", "models": ["m3"] })).await;
+    assert_eq!(r["tier"], "local");
+    let models = c.request("polymind.models.list", json!({})).await;
+    let list = models["models"].as_array().unwrap();
+    let kind = |r: &str| list.iter().find(|m| m["ref"] == r).map(|m| m["kind"].clone()).unwrap_or(Value::Null);
+    assert_eq!(kind("far/m1"), "custom");
+    assert_eq!(kind("lan/m2"), "local");
+    assert_eq!(kind("lan6/m3"), "local");
+}
+
+#[tokio::test]
 async fn defaults_aliases_and_routing_roundtrip() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;

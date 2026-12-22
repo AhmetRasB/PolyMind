@@ -260,7 +260,7 @@ const FILTERS: { id: Filter; label: Parameters<typeof ta>[0] }[] = [
   { id: "tools", label: "filterTools" },
   { id: "vision", label: "filterVision" },
 ];
-const BADGE_LABEL = { free: "badgeFree", local: "badgeLocal", subscription: "badgeSub", paid: "badgePaid" } as const;
+const BADGE_LABEL = { free: "badgeFree", local: "badgeLocal", subscription: "badgeSub", paid: "badgePaid", custom: "customBadge" } as const;
 const PAGE = 60;
 
 function matches(m: ModelView, f: Filter): boolean {

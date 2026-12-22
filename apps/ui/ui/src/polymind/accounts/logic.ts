@@ -42,7 +42,9 @@ export function cleanFreeTierNote(note: string | null | undefined): string | nul
   return sanitizeDescription(stripped);
 }
 
-export type CliLike = { installed: boolean; loggedIn: boolean | null } | undefined;
+export type CliLike =
+  | { installed: boolean; loggedIn: boolean | null; problem?: "sign_in_again" | "not_eligible" | null; checkTimedOut?: boolean }
+  | undefined;
 export type ProviderLike = {
   enabled: boolean;
   health: string;
@@ -60,8 +62,11 @@ export type StatusKey =
   | "not_installed"
   | "key_saved"
   | "needs_sign_in"
+  | "sign_in_again"
+  | "not_eligible"
   | "signed_in"
   | "sign_in_unknown"
+  | "check_timed_out"
   | "ready";
 
 /** When every enabled key is cooling down: the earliest moment one comes back. A disabled key never counts. */
@@ -98,8 +103,15 @@ export function providerStatus(p: ProviderLike, cli: CliLike, now = Date.now()):
     if (!cli) {
       return "sign_in_unknown";
     }
+    // a slow tool that did not answer: say "couldn't check", never "not installed" or "signed out"
+    if (cli.checkTimedOut && cli.loggedIn === null) {
+      return "check_timed_out";
+    }
     if (!cli.installed) {
       return "not_installed";
+    }
+    if (cli.problem === "sign_in_again" || cli.problem === "not_eligible") {
+      return cli.problem;
     }
     if (cli.loggedIn === false) {
       return "needs_sign_in";

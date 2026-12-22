@@ -174,6 +174,38 @@ async fn test_provider(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "provider": provider_value(&st), "ok": st.health == ProviderHealth::Ok, "latencyMs": ms, "error": st.last_error }))
 }
 
+/// The host of an http(s) URL, lower-cased, without user info, port or IPv6 brackets.
+/// `None` when the URL has no host.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit_once('@').map(|(_, h)| h).unwrap_or(authority);
+    let host = if let Some(v6) = hostport.strip_prefix('[') {
+        v6.split_once(']').map(|(h, _)| h)?
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    (!host.is_empty()).then_some(host)
+}
+
+/// A server on this machine or on the local network (by the parsed host, never by a substring of the URL).
+fn is_local_host(host: &str) -> bool {
+    use std::net::IpAddr;
+    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") || host == "host.docker.internal" {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified(),
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+                || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback() || v4.is_private() || v4.is_link_local())
+        }
+        Err(_) => false,
+    }
+}
+
 fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
@@ -196,7 +228,10 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if api_key.as_deref().is_some_and(|k| !valid_key(k)) {
         return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
     }
-    let local_host = ["//localhost", "//127.0.0.1", "//[::1]", "//0.0.0.0", "//host.docker.internal"].iter().any(|h| base.contains(h));
+    let Some(host) = url_host(&base) else {
+        return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
+    };
+    let local_host = is_local_host(&host);
     let tier = match p_str(p, "tier") {
         Some("free") => ProviderTier::Free,
         Some("paid") => ProviderTier::Paid,
@@ -343,17 +378,31 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
         let info = tokio::time::timeout(Duration::from_secs(20), pm_providers::detect_cli(&cmd, &cmd)).await.ok();
         // Routing must agree with this page: a CLI found not installed or signed out is not offered.
         match &info {
-            Some(i) => ctx.deps.router.set_cli_readiness(&c.id, Some(i.installed), if i.installed { i.logged_in } else { None }),
+            Some(i) => ctx.deps.router.note_cli_detection(
+                &c.id,
+                Some(i.installed),
+                if i.installed { i.logged_in } else { None },
+                i.problem.as_deref(),
+                i.signed_in_at,
+            ),
             None => ctx.deps.router.set_cli_readiness(&c.id, None, None),
         }
+        // an expired login or an ineligible account (from this check or from a real run) wins over a sign-in file
+        let installed = info.as_ref().map(|i| i.installed).unwrap_or(on_path);
+        let problem = if installed { ctx.deps.router.cli_problem(&c.id) } else { None };
+        let logged_in = if problem.is_some() { Some(false) } else { info.as_ref().and_then(|i| i.logged_in) };
         let (steps, interactive) = cli_login(&cmd);
         json!({
             "provider": c.id,
             "displayName": c.display_name,
             "command": cmd,
             // a check that did not finish says nothing about sign-in, and only PATH about installation
-            "installed": info.as_ref().map(|i| i.installed).unwrap_or(on_path),
-            "loggedIn": info.as_ref().and_then(|i| i.logged_in),
+            "installed": installed,
+            "loggedIn": logged_in,
+            // "sign_in_again" (expired login) / "not_eligible" (this account's tier is not served) / null
+            "problem": problem,
+            // the check did not finish in time: the UI says "couldn't check", not "not installed" / "signed out"
+            "checkTimedOut": info.as_ref().is_none_or(|i| i.timed_out) && problem.is_none() && logged_in.is_none(),
             "version": info.as_ref().and_then(|i| i.version.clone()),
             "loginSteps": steps,
             "interactiveLogin": interactive,
@@ -377,13 +426,15 @@ fn model_value(m: &ModelInfo, st: Option<&ProviderStatus>, stats: Option<&ModelS
         Pricing::Local => "local",
         Pricing::Unknown => "unknown",
     };
-    // "kind" is what the badge shows: local / subscription / free / paid.
+    // "kind" is what the badge shows: local / subscription / free / paid / custom.
     let kind = match (tier, &m.pricing) {
         (Some(ProviderTier::Local), _) | (_, Pricing::Local) => "local",
         (Some(ProviderTier::Subscription), _) | (_, Pricing::Subscription) => "subscription",
         (_, Pricing::Free) => "free",
         (_, Pricing::PerMillion { .. }) => "paid",
         _ if m.free => "free",
+        // a remote endpoint the user added: we know nothing about its terms, so do not call it paid
+        (_, Pricing::Unknown) if st.is_some_and(|s| !s.config.builtin) => "custom",
         _ => "paid",
     };
     let usable = unavailable_until.is_none()
@@ -714,4 +765,50 @@ async fn presets_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "routing");
     Ok(json!({ "slug": slug, "deleted": true }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_local_host, url_host};
+
+    fn local(url: &str) -> bool {
+        url_host(url).is_some_and(|h| is_local_host(&h))
+    }
+
+    #[test]
+    fn local_and_remote_servers_are_told_apart_by_the_parsed_host() {
+        for u in [
+            "http://localhost:8000/v1",
+            "http://LOCALHOST/v1",
+            "http://127.0.0.1:11434",
+            "http://[::1]:8080/v1",
+            "http://0.0.0.0:1234",
+            "http://192.168.1.20:8000/v1",
+            "http://10.0.0.7/v1",
+            "http://172.20.1.1/v1",
+            "http://169.254.3.4/v1",
+            "http://[fd00::5]:8000/v1",
+            "http://[fe80::1]/v1",
+            "http://gpu-box.local:8000/v1",
+            "http://app.localhost/v1",
+            "http://host.docker.internal:8000/v1",
+            "http://user:pw@192.168.0.2:9000/v1",
+        ] {
+            assert!(local(u), "{u} should be local");
+        }
+        for u in [
+            "https://localhost.example.com/v1",
+            "https://example.com/v1?u=//localhost",
+            "https://api.example.com/v1/127.0.0.1",
+            "https://8.8.8.8/v1",
+            "https://172.32.0.1/v1",
+            "https://localhost@evil.example/v1",
+            "https://[2001:db8::1]/v1",
+        ] {
+            assert!(!local(u), "{u} should be remote");
+        }
+        assert_eq!(url_host("https://Api.Example.com:443/v1"), Some("api.example.com".into()));
+        assert_eq!(url_host("https:///v1"), None);
+        assert_eq!(url_host("no-scheme"), None);
+    }
 }

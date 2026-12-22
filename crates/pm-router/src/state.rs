@@ -33,6 +33,10 @@ pub(crate) struct PersistedCooldowns {
 pub(crate) struct CliReadiness {
     pub installed: Option<bool>,
     pub logged_in: Option<bool>,
+    /// Why it is signed out, when known: `pm_types::CLI_SIGN_IN_AGAIN` or `CLI_NOT_ELIGIBLE`.
+    pub problem: Option<&'static str>,
+    /// When `problem` was learned (unix ms).
+    pub problem_at: i64,
 }
 
 impl CliReadiness {

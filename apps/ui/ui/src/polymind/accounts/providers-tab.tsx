@@ -69,6 +69,9 @@ const STATUS: Record<StatusKey, { kind: "ok" | "warn" | "danger" | "muted" | "ac
   not_installed: { kind: "muted", label: "statusNotInstalled" },
   key_saved: { kind: "accent", label: "statusKeySaved" },
   needs_sign_in: { kind: "warn", label: "statusNeedsSignIn" },
+  sign_in_again: { kind: "warn", label: "statusSignInAgain" },
+  check_timed_out: { kind: "muted", label: "statusCheckTimedOut" },
+  not_eligible: { kind: "danger", label: "statusNotEligible" },
   signed_in: { kind: "ok", label: "statusSignedIn" },
   sign_in_unknown: { kind: "muted", label: "statusSignInUnknown" },
   ready: { kind: "accent", label: "statusReady" },
@@ -154,11 +157,23 @@ function CliPanel(props: { p: ProviderView; cli: CliView | undefined }) {
         <Show when={props.cli}>
           {(c) => (
             <>
-              <SettingsStatus kind={c().installed ? "ok" : "muted"} label={c().installed ? ta("cliInstalled") : ta("statusNotInstalled")} />
-              <Show when={c().installed}>
+              <Show when={!(c().checkTimedOut && c().loggedIn === null)} fallback={<SettingsStatus kind="muted" label={ta("statusCheckTimedOut")} />}>
+                <SettingsStatus kind={c().installed ? "ok" : "muted"} label={c().installed ? ta("cliInstalled") : ta("statusNotInstalled")} />
+              </Show>
+              <Show when={c().installed && !(c().checkTimedOut && c().loggedIn === null)}>
                 <SettingsStatus
-                  kind={c().loggedIn === true ? "ok" : c().loggedIn === false ? "warn" : "muted"}
-                  label={c().loggedIn === true ? ta("cliLoggedIn") : c().loggedIn === false ? ta("cliLoggedOut") : ta("cliUnknown")}
+                  kind={c().problem === "not_eligible" ? "danger" : c().loggedIn === true ? "ok" : c().loggedIn === false ? "warn" : "muted"}
+                  label={
+                    c().problem === "sign_in_again"
+                      ? ta("statusSignInAgain")
+                      : c().problem === "not_eligible"
+                        ? ta("statusNotEligible")
+                        : c().loggedIn === true
+                          ? ta("cliLoggedIn")
+                          : c().loggedIn === false
+                            ? ta("cliLoggedOut")
+                            : ta("cliUnknown")
+                  }
                 />
               </Show>
               <Show when={c().version}>{(v) => <span class="pm-acc-hint">{ta("cliVersion", { v: v() })}</span>}</Show>
@@ -169,8 +184,17 @@ function CliPanel(props: { p: ProviderView; cli: CliView | undefined }) {
           {ta("cliRecheck")}
         </button>
       </div>
-      <Show when={props.cli && !props.cli.installed}>
+      <Show when={props.cli && !props.cli.installed && !props.cli.checkTimedOut}>
         <p class="pm-acc-hint">{ta("cliMissing")}</p>
+      </Show>
+      <Show when={props.cli?.checkTimedOut && props.cli.loggedIn === null}>
+        <p class="pm-acc-hint">{ta("cliTimedOutHint")}</p>
+      </Show>
+      <Show when={props.cli?.installed && props.cli.problem === "sign_in_again"}>
+        <p class="pm-acc-hint">{ta("cliSignInAgainHint")}</p>
+      </Show>
+      <Show when={props.cli?.installed && props.cli.problem === "not_eligible"}>
+        <p class="pm-acc-hint">{ta("cliNotEligibleHint")}</p>
       </Show>
       <Show when={steps().length > 0}>
         <p class="pm-acc-hint">{ta("cliRun")}</p>

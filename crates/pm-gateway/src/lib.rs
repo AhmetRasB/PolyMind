@@ -56,6 +56,31 @@ pub trait HeadlessRunner: Send + Sync {
         let _ = policy;
         self.run(prompt, target, agent_profile_id, cwd, session_id).await
     }
+
+    /// Like [`HeadlessRunner::run_with_policy`], and says whether the run was stopped before it finished (the
+    /// engine's own outcome, `Engine::run_headless_outcome`). The default cannot tell and reports `cancelled: false`.
+    async fn run_outcome(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<HeadlessRunOutcome> {
+        let (session_id, text) = self.run_with_policy(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        Ok(HeadlessRunOutcome { session_id, text, cancelled: false })
+    }
+}
+
+/// What one headless run produced.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeadlessRunOutcome {
+    pub session_id: String,
+    /// The final answer (a partial one when `cancelled`).
+    pub text: String,
+    /// The run was stopped before it finished.
+    pub cancelled: bool,
 }
 
 struct ServerHandle {

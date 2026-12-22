@@ -54,6 +54,17 @@ describe("providerStatus", () => {
     expect(providerStatus(cli, undefined)).toBe("sign_in_unknown");
     expect(providerStatus(cli, { installed: true, loggedIn: null })).toBe("sign_in_unknown");
   });
+  it("tells an expired login and an ineligible account from a plain sign-out", () => {
+    const cli = { ...base, auth: "cli_login" as const, health: "auth_error" };
+    expect(providerStatus(cli, { installed: true, loggedIn: false, problem: "sign_in_again" })).toBe("sign_in_again");
+    expect(providerStatus(cli, { installed: true, loggedIn: false, problem: "not_eligible" })).toBe("not_eligible");
+    expect(providerStatus(cli, { installed: true, loggedIn: false, problem: null })).toBe("needs_sign_in");
+    // a check that did not finish: "couldn't check", whether or not the tool was found on PATH
+    expect(providerStatus(cli, { installed: true, loggedIn: null, checkTimedOut: true })).toBe("check_timed_out");
+    expect(providerStatus(cli, { installed: false, loggedIn: null, checkTimedOut: true })).toBe("check_timed_out");
+    // a missing binary wins: it cannot be signed in to at all
+    expect(providerStatus(cli, { installed: false, loggedIn: null, problem: "sign_in_again" })).toBe("not_installed");
+  });
   it("maps API key providers", () => {
     expect(providerStatus({ ...base, health: "ok" }, undefined)).toBe("working");
     expect(providerStatus({ ...base, health: "auth_error" }, undefined)).toBe("rejected");

@@ -126,6 +126,8 @@ pub struct EchoRunner {
     pub policies: Mutex<Vec<Option<AutoApprove>>>,
     /// A test that takes the write half holds every run (after it was recorded in `calls`) until it lets go.
     pub hold: Arc<tokio::sync::RwLock<()>>,
+    /// `run_outcome` reports the run as stopped (like the engine does for a cancelled run).
+    pub report_cancelled: Mutex<bool>,
 }
 
 #[async_trait]
@@ -156,5 +158,18 @@ impl HeadlessRunner for EchoRunner {
     ) -> PmResult<(String, String)> {
         self.policies.lock().unwrap().push(policy);
         self.run(prompt, target, agent, cwd, session_id).await
+    }
+
+    async fn run_outcome(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent: Option<&str>,
+        cwd: Option<std::path::PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<crate::HeadlessRunOutcome> {
+        let (session_id, text) = self.run_with_policy(prompt, target, agent, cwd, session_id, policy).await?;
+        Ok(crate::HeadlessRunOutcome { session_id, text, cancelled: *self.report_cancelled.lock().unwrap() })
     }
 }

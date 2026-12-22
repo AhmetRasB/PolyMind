@@ -12,6 +12,7 @@ pub struct UsageCtx {
 
 tokio::task_local! {
     static CURRENT: UsageCtx;
+    static RUN_ID: String;
 }
 
 /// Run `fut` with `ctx` as the usage context (an outer scope wins: a nested call keeps the caller's context).
@@ -25,4 +26,18 @@ pub async fn scope<F: Future>(ctx: UsageCtx, fut: F) -> F::Output {
 
 pub fn current() -> Option<UsageCtx> {
     CURRENT.try_with(|c| c.clone()).ok()
+}
+
+/// Run `fut` with `run_id` as the id of the agent run it belongs to (an outer scope wins). The router puts it on the
+/// fallback events it emits, so the UI can attach them to the right run.
+pub async fn run_scope<F: Future>(run_id: String, fut: F) -> F::Output {
+    if RUN_ID.try_with(|_| ()).is_ok() {
+        fut.await
+    } else {
+        RUN_ID.scope(run_id, fut).await
+    }
+}
+
+pub fn current_run_id() -> Option<String> {
+    RUN_ID.try_with(|r| r.clone()).ok()
 }

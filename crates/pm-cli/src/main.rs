@@ -10,7 +10,10 @@
 //! polymind keys add <provider> [--label L]   (key read from stdin, never echoed)
 //! polymind keys list [provider]
 //! polymind keys rm <provider> [--label L]
+//! polymind doctor providers [--send] [--provider P]... [--free] [--delay-ms N] [--limit N]
 //! ```
+
+mod doctor;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -74,6 +77,38 @@ enum Cmd {
     Keys {
         #[command(subcommand)]
         cmd: KeysCmd,
+    },
+    /// Health checks.
+    Doctor {
+        #[command(subcommand)]
+        cmd: DoctorCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoctorCmd {
+    /// Check which models of the enabled providers answer. Lists the checks only, unless --send is given: then one
+    /// tiny prompt goes to each model, one at a time. Prints a redacted table (status, error kind, latency); keys are
+    /// never printed.
+    Providers {
+        /// Really send one tiny prompt per model (uses the stored keys and counts against their limits).
+        #[arg(long)]
+        send: bool,
+        /// Only this provider (repeatable).
+        #[arg(long = "provider")]
+        providers: Vec<String>,
+        /// Only models labelled free.
+        #[arg(long)]
+        free: bool,
+        /// Pause before each request, in milliseconds.
+        #[arg(long, default_value_t = 3000)]
+        delay_ms: u64,
+        /// At most this many models.
+        #[arg(long, default_value_t = 60)]
+        limit: usize,
+        /// Seconds to wait for one model's answer.
+        #[arg(long, default_value_t = 60)]
+        timeout_s: u64,
     },
 }
 
@@ -561,6 +596,55 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
     }
 }
 
+async fn cmd_doctor(app: &App, cmd: DoctorCmd) -> Result<(), String> {
+    let DoctorCmd::Providers { send, providers, free, delay_ms, limit, timeout_s } = cmd;
+    let opts = doctor::DoctorOpts {
+        send,
+        providers,
+        free_only: free,
+        delay: Duration::from_millis(delay_ms),
+        limit: limit.max(1),
+        timeout: Duration::from_secs(timeout_s.clamp(5, 600)),
+    };
+    let models = doctor::pick_models(app.router.list_models().await, &opts);
+    if models.is_empty() {
+        return Err("no enabled model matches (add a key or enable a provider first)".into());
+    }
+    let cancel = CancellationToken::new();
+    let c = cancel.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            c.cancel();
+        }
+    });
+    outln!("{}", doctor::header())?;
+    let mut write_err: Option<String> = None;
+    let rows = doctor::check(&*app.router, &models, &opts, &cancel, |r| {
+        if write_err.is_none() {
+            if let Err(e) = outln!("{}", doctor::render_row(r)) {
+                write_err = Some(e);
+                cancel.cancel();
+            }
+        }
+    })
+    .await;
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    if !send {
+        eprintln!("{} model(s) would be checked. Nothing was sent: add --send to send one tiny prompt to each.", rows.len());
+        return Ok(());
+    }
+    let ok = rows.iter().filter(|r| r.status == doctor::Status::Ok).count();
+    eprintln!("{ok} of {} model(s) answered.", rows.len());
+    let refused = doctor::free_but_refused(&rows);
+    if !refused.is_empty() {
+        let list: Vec<String> = refused.iter().map(|r| r.model.to_string()).collect();
+        return Err(format!("{} model(s) labelled free were refused (401/402): {}", refused.len(), list.join(", ")));
+    }
+    Ok(())
+}
+
 async fn real_main() -> Result<(), String> {
     let cli = Cli::parse();
     let mut app = build(cli.data_dir).await.map_err(|e| e.to_string())?;
@@ -584,6 +668,7 @@ async fn real_main() -> Result<(), String> {
         }
         Cmd::Providers => cmd_providers(&app).await,
         Cmd::Keys { cmd } => cmd_keys(&app, cmd).await,
+        Cmd::Doctor { cmd } => cmd_doctor(&app, cmd).await,
         Cmd::Run { cwd, model, plan, task } => {
             let task = require_text(&task, "task")?;
             cmd_run(&mut app, &cwd, model.as_deref(), plan, &task).await

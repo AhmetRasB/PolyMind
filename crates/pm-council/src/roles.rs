@@ -144,8 +144,14 @@ pub struct RoleInfo {
 /// report never mixes "Mimar & Sistem Analisti" and "Architect & System Analyst". Unknown text is returned as it is.
 pub fn localized_role(raw: &str, lang: Lang) -> String {
     let want = raw.trim();
+    // titles older reports were written with
+    let legacy = |key: &str| match key {
+        "coder" => want == "Geliştirici & Kodlama Uzmanı (Coder)",
+        "reviewer" => want == "Kıdemli Kod İnceleyici (Reviewer)",
+        _ => false,
+    };
     for key in ["analyst", "coder", "reviewer", "security", "tester"] {
-        if want.eq_ignore_ascii_case(key) || [Lang::En, Lang::Tr].iter().any(|l| role_info(key, *l).title == want) {
+        if want.eq_ignore_ascii_case(key) || legacy(key) || [Lang::En, Lang::Tr].iter().any(|l| role_info(key, *l).title == want) {
             return role_info(key, lang).title;
         }
     }
@@ -160,24 +166,24 @@ pub fn role_info(key: &str, lang: Lang) -> RoleInfo {
             t(lang, "Analyzes project architecture, requirements, and creates the technical roadmap.", "Proje yapısını inceler, ihtiyaçları ve mimari yol haritasını çizer."),
         ),
         "coder" => (
-            t(lang, "Lead Developer & Coder", "Geliştirici & Kodlama Uzmanı (Coder)"),
+            t(lang, "Lead Developer & Coder", "Geliştirici & Kodlama Uzmanı"),
             "🟢",
-            t(lang, "Implements the roadmap into concrete files, functions, and classes.", "Planı dosyalara kodlar, fonksiyon/sınıf implementasyonlarını yazar."),
+            t(lang, "Implements the roadmap into concrete files, functions, and classes.", "Planı dosyalara döker, fonksiyonları ve sınıfları yazar."),
         ),
         "reviewer" => (
-            t(lang, "Senior Code Reviewer", "Kıdemli Kod İnceleyici (Reviewer)"),
+            t(lang, "Senior Code Reviewer", "Kıdemli Kod İnceleyici"),
             "🔵",
-            t(lang, "Audits code quality, refactoring opportunities, clean code, and performance.", "Kodu denetler, refactoring, temiz kod ve performans açıklarını inceler."),
+            t(lang, "Audits code quality, refactoring opportunities, clean code, and performance.", "Kodu denetler; yeniden düzenleme fırsatlarını, temiz kodu ve performans açıklarını inceler."),
         ),
         "security" => (
             t(lang, "Security & Edge-Case Analyst", "Güvenlik & Uç Durum Analisti"),
             "🔴",
-            t(lang, "Audits security vulnerabilities, fault tolerance, and critical edge cases.", "Güvenlik açıkları, hata toleransı ve kritik edge-case'leri denetler."),
+            t(lang, "Audits security vulnerabilities, fault tolerance, and critical edge cases.", "Güvenlik açıklarını, hata toleransını ve kritik uç durumları denetler."),
         ),
         "tester" => (
             t(lang, "QA & Synthesis Lead", "Test & Sentez Lideri"),
             "🟡",
-            t(lang, "Writes/runs tests, resolves council consensus, and delivers the final action plan.", "Test kodlarını yazar/koşar, ekip mutabakatını sağlar ve nihai planı sunar."),
+            t(lang, "Writes/runs tests, resolves council consensus, and delivers the final action plan.", "Testleri yazar ve çalıştırır, ekip mutabakatını sağlar ve nihai planı sunar."),
         ),
         other => (other.to_string(), "🤖", String::new()),
     };
@@ -188,8 +194,8 @@ pub fn role_info(key: &str, lang: Lang) -> RoleInfo {
 pub fn role_step_label(key: &str, lang: Lang) -> String {
     match key {
         "analyst" => t(lang, "1. Architect & Analyst (Architecture Planning)", "1. Mimar & Analist (Mimari Planlama)"),
-        "coder" => t(lang, "2. Lead Developer / Coder (Implementation)", "2. Geliştirici / Coder (Kod Yazımı)"),
-        "reviewer" => t(lang, "3. Senior Code Reviewer (Code Review)", "3. Kod İnceleyici / Reviewer (Code Review)"),
+        "coder" => t(lang, "2. Lead Developer / Coder (Implementation)", "2. Geliştirici (Kod Yazımı)"),
+        "reviewer" => t(lang, "3. Senior Code Reviewer (Code Review)", "3. Kod İnceleyici (Kod İncelemesi)"),
         "security" => t(lang, "4. Security & Edge-Case Analyst (Security Audit)", "4. Güvenlik & Uç Durum Analisti (Güvenlik Denetimi)"),
         "tester" => t(lang, "5. QA & Synthesis Lead (Testing & Final Consensus)", "5. Test & Sentez Lideri (Test ve Nihai Konsensüs)"),
         other => other.to_string(),
@@ -308,5 +314,14 @@ mod localized_role_tests {
         assert_eq!(localized_role("Mimar & Sistem Analisti", Lang::En), "Architect & System Analyst");
         assert_eq!(localized_role("Architect & System Analyst", Lang::Tr), "Mimar & Sistem Analisti");
         assert_eq!(localized_role("Custom Role", Lang::Tr), "Custom Role");
+        // Turkish titles carry no English in brackets; reports saved with the old titles still match
+        assert_eq!(localized_role("coder", Lang::Tr), "Geliştirici & Kodlama Uzmanı");
+        assert_eq!(localized_role("Kıdemli Kod İnceleyici (Reviewer)", Lang::Tr), "Kıdemli Kod İnceleyici");
+        for key in ROLE_ORDER {
+            let i = role_info(key, Lang::Tr);
+            for en in ["(Coder)", "(Reviewer)", "refactoring", "edge-case", "implementasyon", "/koşar"] {
+                assert!(!i.title.contains(en) && !i.description.contains(en), "{key}: {i:?}");
+            }
+        }
     }
 }

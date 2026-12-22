@@ -1,4 +1,6 @@
 // POLYMIND: Council failure text helpers (pure): classify raw agent errors and shorten them for display.
+import { formatUiError } from "../../lib/format-error.ts";
+import { tc, type CouncilStringKey } from "./strings.ts";
 
 export type ErrorKind = "notFound" | "auth" | "timeout" | "cancelled" | "other";
 
@@ -62,4 +64,28 @@ export function looksLikeFailure(content: string): boolean {
 
 export function isCancelledText(raw: string | null | undefined): boolean {
   return CANCEL_RE.test((raw ?? "").slice(0, 400));
+}
+
+/** Longest task the server takes (characters, `MAX_PROMPT_CHARS` there). */
+export const MAX_TASK_CHARS = 60_000;
+
+/** The server's fixed English refusals of a council request, by the start of their text. */
+const SERVER_ERRORS: readonly [RegExp, CouncilStringKey][] = [
+  [/^unknown run\b/iu, "errUnknownRun"],
+  [/^prompt too long\b/iu, "errPromptTooLong"],
+  [/^(?:project )?folder not found\b/iu, "errFolderMissing"],
+  [/^at least one step must stay active\b/iu, "errNoActiveStep"],
+  [/^not a folder\b/iu, "errFolderMissing"],
+];
+
+/** A failed council request in the UI language: known server refusals get a sentence with what to do. */
+export function councilErrorText(e: unknown): string {
+  const raw = formatUiError(e);
+  const text = raw.trim();
+  for (const [re, key] of SERVER_ERRORS) {
+    if (re.test(text)) {
+      return tc(key, { max: MAX_TASK_CHARS.toLocaleString() });
+    }
+  }
+  return raw;
 }

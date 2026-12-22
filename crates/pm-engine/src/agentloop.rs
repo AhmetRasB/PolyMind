@@ -313,6 +313,11 @@ impl Engine {
                 m.id = message_id.clone();
                 m.model = Some(used_model.clone());
                 m.agent = rp.agent_label.clone().or(profile.as_ref().map(|p| p.name.clone()));
+                // A partial answer the user stopped is kept, but marked: it must not read as a finished answer
+                // (written before the message, so whoever reads the message also sees the mark).
+                if res.cancelled {
+                    crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &message_id).await;
+                }
                 self.deps.store.append_message(&session.id, &m).await?;
                 self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
             }

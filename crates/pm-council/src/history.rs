@@ -55,6 +55,21 @@ fn legacy_safe_project_name(project_name: &str) -> String {
     project_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
+/// A backtick fence longer than any backtick run in `text` (at least three), so a task line made of ``` cannot
+/// close the block early and turn the rest of the task into report headings.
+fn code_fence(text: &str) -> String {
+    let (mut longest, mut run) = (0usize, 0usize);
+    for c in text.chars() {
+        if c == '`' {
+            run += 1;
+            longest = longest.max(run);
+        } else {
+            run = 0;
+        }
+    }
+    "`".repeat((longest + 1).max(3))
+}
+
 /// Markdown report content (`save_session_history` body).
 pub fn render_report(project_name: &str, project_path: &str, turns: &[CouncilTurn], lang: Lang, now: &str) -> String {
     let mut names: Vec<String> = vec![];
@@ -80,7 +95,8 @@ pub fn render_report(project_name: &str, project_path: &str, turns: &[CouncilTur
     for (i, turn) in turns.iter().enumerate() {
         let idx = i + 1;
         lines.push(t(lang, format!("## 👤 User Task (Round {idx})"), format!("## 👤 Kullanıcı Komutu (Tur {idx})")));
-        lines.push(format!("```text\n{}\n```", turn.user_prompt));
+        let fence = code_fence(&turn.user_prompt);
+        lines.push(format!("{fence}\n{}\n{fence}", turn.user_prompt));
         lines.push(String::new());
         for resp in &turn.responses {
             let role = match agent_role(&resp.agent_id, lang) {
@@ -281,7 +297,11 @@ mod tests {
         let r = render_report("My Proj", "/x", &turns, Lang::En, "2026-01-01 10:00:00");
         assert!(r.starts_with("# Council Session Report\n- **Date:** 2026-01-01 10:00:00"));
         assert!(!r.contains("AgentCouncil") && r.contains("- **Task:** do it"));
-        assert!(r.contains("## 👤 User Task (Round 1)\n```text\ndo it\n```"));
+        assert!(r.contains("## 👤 User Task (Round 1)\n```\ndo it\n```"), "{r}");
+        // a task with its own fences gets a longer one: the task stays one block
+        assert_eq!(code_fence("a\n```\n# x\n```"), "````");
+        assert_eq!(code_fence("no ticks"), "```");
+        assert_eq!(code_fence("``````"), "```````");
         assert!(r.contains("### 🤖 Claude Code (Architect & System Analyst)\nBODY"));
         assert!(r.contains("> ❌ **Error:** ERR"));
         assert!(r.contains("### 🤖 a/b (Custom Role)\n> ⚠️ **Session Limit:** ERR"));

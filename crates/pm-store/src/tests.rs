@@ -100,7 +100,12 @@ async fn delete_session_cascades() {
     s.add_checkpoint(&Checkpoint { id: "cp".into(), session_id: "kid".into(), message_id: "m".into(), commit: "x".into(), created_at: 1, files_changed: 1, label: None })
         .await
         .unwrap();
+    s.kv_set(&format!("{MESSAGE_META_PREFIX}grandkid/m1/stop"), &serde_json::json!("aborted")).await.unwrap();
+    s.kv_set(&format!("{MESSAGE_META_PREFIX}other/m2/stop"), &serde_json::json!("aborted")).await.unwrap();
     s.delete_session("root").await.unwrap();
+    // the facts of the deleted messages go with them, others stay
+    assert!(s.kv_list(&format!("{MESSAGE_META_PREFIX}grandkid/")).await.unwrap().is_empty());
+    assert_eq!(s.kv_list(&format!("{MESSAGE_META_PREFIX}other/")).await.unwrap().len(), 1);
     assert!(s.get_session("kid").await.unwrap().is_none());
     assert!(s.get_session("grandkid").await.unwrap().is_none());
     assert!(s.get_session("other").await.unwrap().is_some());

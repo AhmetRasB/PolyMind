@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyError, isCancelledText, looksLikeFailure, truncateText } from "./errors.ts";
+import { classifyError, councilErrorText, isCancelledText, looksLikeFailure, truncateText } from "./errors.ts";
 import {
   canonicalFolder,
   dedupeByFolder,
@@ -16,6 +16,7 @@ import {
   stripVendorPrefix,
   synthesisExists,
   versionIsError,
+  withoutRepeatedTitle,
 } from "./logic.ts";
 import { closeRun, phaseState, reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
 
@@ -73,6 +74,23 @@ describe("errors", () => {
     expect(classifyError("İptal edildi.").kind).toBe("cancelled");
     expect(isCancelledText("Cancelled")).toBe(true);
     expect(isCancelledText("Compilation failed")).toBe(false);
+  });
+  it("turns the server's fixed refusals into sentences", () => {
+    expect(councilErrorText(new Error("unknown run"))).not.toMatch(/unknown run/u);
+    expect(councilErrorText(new Error("prompt too long"))).toContain("60");
+    expect(councilErrorText(new Error("project folder not found: /x"))).not.toMatch(/^project folder/u);
+    expect(councilErrorText(new Error("at least one step must stay active"))).not.toMatch(/^at least/u);
+    expect(councilErrorText(new Error("something else"))).toContain("something else");
+  });
+  it("does not repeat the card title in the final message", () => {
+    expect(withoutRepeatedTitle("Finished with problems: the tests failed.")).toBe("the tests failed.");
+    expect(withoutRepeatedTitle("Sorunlarla tamamlandı: testler başarısız.")).toBe("testler başarısız.");
+    expect(withoutRepeatedTitle("All good.")).toBe("All good.");
+  });
+  it("knows the Turkish role titles with and without the old English brackets", () => {
+    expect(roleKeyFromTitle("Geliştirici & Kodlama Uzmanı")).toBe("coder");
+    expect(roleKeyFromTitle("Geliştirici & Kodlama Uzmanı (Coder)")).toBe("coder");
+    expect(roleKeyFromTitle("Kıdemli Kod İnceleyici")).toBe("reviewer");
   });
   it("cuts very long first lines", () => {
     expect(classifyError("x".repeat(500), 50).short.length).toBe(50);

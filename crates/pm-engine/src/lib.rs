@@ -7,6 +7,7 @@ mod agentloop;
 mod compact;
 mod context;
 mod mentions;
+pub mod msgmeta;
 mod orchestrate;
 mod prompt;
 mod slash;

@@ -8,7 +8,7 @@ type Entry = readonly [en: string, tr: string];
 const S = {
   // page
   intro: [
-    "Five models (or CLI agents) deliberate on your task in order: analyst, developer, reviewer, security, test and synthesis. Then Execute Plan runs code, review, tests, UI build and deploy.",
+    "Five models (or CLI agents) deliberate on your task in order: architect, developer, reviewer, security, test and synthesis. Then Execute Plan runs code, review, tests, UI build and deploy.",
     "Beş model (veya CLI ajanı) görevinizi sırayla değerlendirir: mimar, geliştirici, inceleyici, güvenlik, test ve sentez. Ardından Planı Uygula kod, inceleme, test, arayüz derlemesi ve yayınlamayı çalıştırır.",
   ],
   unavailable: ["The council is not available on this gateway.", "Konsey bu ağ geçidinde kullanılamıyor."],
@@ -224,6 +224,32 @@ const S = {
   replaceIt: ["Replace it", "Yerine başlat"],
   noticeNoFolder: ["The project folder no longer exists.", "Proje klasörü artık yok."],
   errBusy: ["A council run is already active for this project.", "Bu proje için zaten etkin bir konsey çalışması var."],
+  noticeAdoptedExec: [
+    "A plan execution for this project was still running. It is shown here now, and you can stop it with Stop.",
+    "Bu proje için bir plan uygulaması hâlâ çalışıyordu. Aşağıda görünüyor; Durdur ile sonlandırabilirsiniz.",
+  ],
+  errUnknownRun: [
+    "This council run is no longer known to the server (it ended or the server restarted).",
+    "Bu konsey çalışması sunucuda artık yok (bitmiş ya da sunucu yeniden başlamış).",
+  ],
+  errPromptTooLong: [
+    "The task is too long (at most {max} characters). Shorten it and try again.",
+    "Görev çok uzun (en fazla {max} karakter). Kısaltıp yeniden deneyin.",
+  ],
+  errFolderMissing: [
+    "The project folder was not found. Choose an existing folder.",
+    "Proje klasörü bulunamadı. Var olan bir klasör seçin.",
+  ],
+  errNoActiveStep: [
+    "At least one role must stay active. Turn one on under Roles.",
+    "En az bir rol etkin kalmalı. Roller bölümünden birini açın.",
+  ],
+  taskTooLong: ["{n} / {max} characters: shorten the task.", "{n} / {max} karakter: görevi kısaltın."],
+  scopeEdited: ["Unsaved changes", "Kaydedilmemiş değişiklikler"],
+  planNoSynthesisStep: [
+    "Test and synthesis was skipped, so the plan is the answer of the last active role ({role}). Execute Plan runs it as written; each command asks for your approval first.",
+    "Test ve Sentez atlandığı için plan, son etkin rolün ({role}) yanıtıdır. Planı Uygula onu olduğu gibi çalıştırır; her komut önce onayınızı ister.",
+  ],
   genericError: ["Something went wrong", "Bir şeyler ters gitti"],
   notConnected: ["Not connected to the gateway. Wait for the connection, then try again.", "Ağ geçidine bağlı değil. Bağlantıyı bekleyip yeniden deneyin."],
   loadFailed: ["Part of the council could not be loaded.", "Konseyin bir bölümü yüklenemedi."],

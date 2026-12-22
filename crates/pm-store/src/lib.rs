@@ -21,6 +21,10 @@ fn db<E: std::fmt::Display>(e: E) -> PmError {
     PmError::Other(format!("database: {e}"))
 }
 
+/// Key prefix of the per-message facts the engine keeps in the kv table (`msgmeta/<session>/<message>/<field>`,
+/// see `pm_engine::msgmeta`). Deleting a session deletes them too.
+pub const MESSAGE_META_PREFIX: &str = "msgmeta/";
+
 const MIGRATIONS: &[&str] = &[
     // v1
     r#"
@@ -413,6 +417,9 @@ impl Store for SqliteStore {
                 tx.execute("DELETE FROM messages WHERE session_id = ?1", params![sid]).map_err(db)?;
                 tx.execute("DELETE FROM checkpoints WHERE session_id = ?1", params![sid]).map_err(db)?;
                 tx.execute("DELETE FROM sessions WHERE id = ?1", params![sid]).map_err(db)?;
+                // per-message facts (stopped answers, model fallbacks) of the session's messages
+                let meta = format!("{MESSAGE_META_PREFIX}{sid}/");
+                tx.execute("DELETE FROM kv WHERE substr(key, 1, length(?1)) = ?1", params![meta]).map_err(db)?;
             }
             tx.commit().map_err(db)?;
             Ok(())

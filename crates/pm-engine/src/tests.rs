@@ -46,10 +46,11 @@ impl ModelRouter for FakeRouter {
             RouteTarget::Model { model, .. } => model.clone(),
             _ => ModelRef::new("fake", "auto"),
         };
-        if self.hang {
-            return Ok((model, Box::pin(futures::stream::pending())));
-        }
         let evs = (self.script)(target, &req, n);
+        if self.hang {
+            // the scripted events (a partial answer), then nothing more until cancelled
+            return Ok((model, Box::pin(futures::StreamExt::chain(futures::stream::iter(evs.into_iter().map(Ok)), futures::stream::pending()))));
+        }
         Ok((model, Box::pin(futures::stream::iter(evs.into_iter().map(Ok)))))
     }
     async fn list_models(&self) -> Vec<ModelInfo> {
@@ -827,6 +828,42 @@ async fn no_tool_capability_sends_no_tools() {
     let r = &h.router.recorded()[0].1;
     assert!(r.tools.is_empty());
     assert!(r.system.as_deref().unwrap().contains("no tool-calling capability"));
+}
+
+#[tokio::test]
+async fn a_stopped_partial_answer_is_stored_as_stopped() {
+    let h = setup(
+        |_, req, _| if is_title(req) { text_events("t") } else { vec![StreamEvent::TextDelta { text: "half an ans".into() }] },
+        PermissionDecision::Allow,
+        |_| {},
+        true,
+        128_000,
+        true,
+    );
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "long answer please")).await.unwrap();
+    for _ in 0..300 {
+        if h.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.engine.cancel(&run);
+    wait_finished(&h, &run).await;
+    let msgs = h.store.list_messages(&s.id).await.unwrap();
+    let a = msgs.iter().find(|m| m.role == Role::Assistant).expect("the partial answer is kept");
+    assert_eq!(a.text(), "half an ans");
+    let meta = crate::msgmeta::load_session(&*h.store, &s.id).await;
+    assert_eq!(meta.get(&a.id).map(|m| m["stop"].clone()), Some(json!("aborted")));
+    assert_eq!(crate::msgmeta::load_one(&*h.store, &s.id, &a.id).await.unwrap()["stop"], "aborted");
+    // a finished answer carries no mark
+    let h2 = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("done") });
+    let s2 = new_session(&h2).await;
+    let r2 = h2.engine.send(SendArgs::text(&s2.id, "hi")).await.unwrap();
+    wait_finished(&h2, &r2).await;
+    assert!(crate::msgmeta::load_session(&*h2.store, &s2.id).await.is_empty());
+    crate::msgmeta::clear_session(&*h.store, &s.id).await;
+    assert!(crate::msgmeta::load_session(&*h.store, &s.id).await.is_empty());
 }
 
 #[tokio::test]

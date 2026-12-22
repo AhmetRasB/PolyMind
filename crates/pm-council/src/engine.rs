@@ -261,12 +261,12 @@ fn stage_report(lang: Lang, review_skipped: bool, tests_passed: bool, tests_deni
     } else if ui_denied {
         t(lang, "Not run (not confirmed)", "Çalıştırılmadı (onaylanmadı)")
     } else {
-        t(lang, "Not run (no UI build script found)", "Çalıştırılmadı (UI build komutu bulunamadı)")
+        t(lang, "Not run (no UI build script found)", "Çalıştırılmadı (arayüz derleme komutu bulunamadı)")
     };
     t(
         lang,
         format!("• Implementation: Complete\n• Code Review: {review}\n• Tests: {tests}\n• UI Build: {ui}"),
-        format!("• Kod Yazımı: Tamamlandı\n• Code Review: {review}\n• Testler: {tests}\n• Ekran Testi: {ui}"),
+        format!("• Kod Yazımı: Tamamlandı\n• Kod İncelemesi: {review}\n• Testler: {tests}\n• Arayüz Derlemesi: {ui}"),
     )
 }
 
@@ -407,6 +407,11 @@ impl PlanExecutor {
         let granted = self.command_grants.lock().unwrap_or_else(|e| e.into_inner()).contains(&key);
         if !granted {
             if !self.gate.confirm(action, &detail).await {
+                // Stop pressed while the card was open: the card is closed as "no", but the user stopped the run;
+                // that is not a refusal of the command.
+                if cancel.is_cancelled() {
+                    return Gated::Done(Err(ProcError::Cancelled));
+                }
                 return Gated::Denied;
             }
             self.command_grants.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
@@ -417,6 +422,22 @@ impl PlanExecutor {
     #[allow(clippy::too_many_arguments)]
     async fn exec(&self, m: &Member, prompt: &str, project_path: &Path, write_mode: bool, role: &str, lang: Lang, cancel: &CancellationToken) -> AgentResponse {
         if write_mode && !self.confirm_agent_write(m, project_path).await {
+            if cancel.is_cancelled() {
+                // stopped while the write card was open: a stop, not a refusal (and nothing to remember as refused)
+                self.write_denials.lock().unwrap_or_else(|e| e.into_inner()).remove(&format!("{}|{}", m.id(), project_path.display()));
+                return AgentResponse {
+                    agent_id: m.id(),
+                    name: m.name(),
+                    role: role.to_string(),
+                    success: false,
+                    content: String::new(),
+                    execution_time_secs: 0.0,
+                    error: Some(t(lang, "Stopped before it started.", "Başlamadan durduruldu.")),
+                    is_limited: false,
+                    cancelled: true,
+                    denied: false,
+                };
+            }
             return AgentResponse {
                 agent_id: m.id(),
                 name: m.name(),
@@ -512,7 +533,7 @@ impl PlanExecutor {
                     cfg.tester.to_uppercase()
                 ),
                 format!(
-                    "🚀 Plan Uygulama Hattı Başlatılıyor\nProje: {project_name}\nDizin: {project_path}\nCoder: {} | Reviewer: {} | Tester: {}\n\n1. Kod Yazımı ➔ 2. Code Review (Döngü) ➔ 3. Test Kodu & Koşumu ➔ 4. Ekran Testi ➔ 5. Deploy",
+                    "🚀 Plan Uygulama Hattı Başlatılıyor\nProje: {project_name}\nDizin: {project_path}\nGeliştirici: {} | İnceleyici: {} | Testçi: {}\n\n1. Kod Yazımı ➔ 2. Kod İncelemesi (Döngü) ➔ 3. Test Yazma ve Çalıştırma ➔ 4. Arayüz Derlemesi ➔ 5. Yayınlama",
                     cfg.coder.to_uppercase(),
                     cfg.reviewer.to_uppercase(),
                     cfg.tester.to_uppercase()
@@ -587,7 +608,7 @@ impl PlanExecutor {
                         t(
                             lang,
                             format!("🔧 {cn} is fixing review findings (Attempt {review_attempt}/{max_review_attempts})..."),
-                            format!("🔧 {cn} review bulgularını düzeltiyor (Deneme {review_attempt}/{max_review_attempts})..."),
+                            format!("🔧 {cn} inceleme bulgularını düzeltiyor (Deneme {review_attempt}/{max_review_attempts})..."),
                         ),
                     )
                 };
@@ -638,8 +659,8 @@ impl PlanExecutor {
                     "info",
                     t(
                         lang,
-                        format!("📂 Modified Files:\n{}", if status_text.is_empty() { "No tracked git diff detected or untracked files" } else { &status_text }),
-                        format!("📂 Değiştirilen Dosyalar:\n{}", if status_text.is_empty() { "Doğrudan git diff tespit edilemedi veya untracked" } else { &status_text }),
+                        format!("📂 Modified Files:\n{}", if status_text.is_empty() { "No changed or new files found in git" } else { &status_text }),
+                        format!("📂 Değiştirilen Dosyalar:\n{}", if status_text.is_empty() { "Git'te değişen ya da yeni dosya bulunamadı" } else { &status_text }),
                     ),
                 );
 
@@ -655,8 +676,10 @@ impl PlanExecutor {
                     let status_msg = t(
                         lang,
                         format!("═══ [2/5] CODE REVIEW ({rn} - Attempt {review_attempt}/{max_review_attempts}) ═══"),
-                        format!("═══ [2/5] CODE REVIEW ({rn} - Deneme {review_attempt}/{max_review_attempts}) ═══"),
+                        format!("═══ [2/5] KOD İNCELEMESİ ({rn} - Deneme {review_attempt}/{max_review_attempts}) ═══"),
                     );
+                    // the stage header in the run log too, like the other stages
+                    events.message("info", status_msg.clone());
                     events.emit(CouncilEvent::PhaseStarted {
                         phase: 2,
                         name: "Code Review".to_string(),
@@ -755,7 +778,7 @@ impl PlanExecutor {
                         t(
                             lang,
                             format!("✓ Code Review APPROVED!\nReviewer: {rn}\nAttempt: {review_attempt}/{max_review_attempts}"),
-                            format!("✓ Code Review BAŞARIYLA ONAYLANDI!\nİnceleyen: {rn}\nDeneme: {review_attempt}/{max_review_attempts}"),
+                            format!("✓ Kod incelemesi onaylandı!\nİnceleyen: {rn}\nDeneme: {review_attempt}/{max_review_attempts}"),
                         ),
                     );
                     code_approved = true;
@@ -766,7 +789,7 @@ impl PlanExecutor {
                         t(
                             lang,
                             format!("✗ Code Review Rejected (Attempt {review_attempt}/{max_review_attempts})"),
-                            format!("✗ Code Review Reddedildi (Deneme {review_attempt}/{max_review_attempts})"),
+                            format!("✗ Kod incelemesi reddedildi (Deneme {review_attempt}/{max_review_attempts})"),
                         ),
                     );
                     current_feedback = review_resp.content.clone();
@@ -790,7 +813,7 @@ impl PlanExecutor {
         }
 
         if !code_approved {
-            let msg = t(lang, "ERROR: Code implementation and review reached maximum retry limit.", "HATA: Kod geliştirme ve review süreci azami deneme sınırına ulaştı.");
+            let msg = t(lang, "ERROR: Code implementation and review reached maximum retry limit.", "HATA: Kod yazma ve inceleme en fazla deneme sayısına ulaştı.");
             events.message("error", msg.clone());
             out.success = false;
             return self.finish(events, out, msg);
@@ -799,7 +822,7 @@ impl PlanExecutor {
         out.review_skipped = review_skipped;
 
         // ============ STAGE 3: TEST SUITE CREATION & EXECUTION (max 3 retries / swap) ============
-        events.message("info", t(lang, "═══ [3/5] TEST WRITING & EXECUTION STAGE ═══", "═══ [3/5] TEST KODU VE TEST KOŞUMU AŞAMASI ═══"));
+        events.message("info", t(lang, "═══ [3/5] TEST WRITING & EXECUTION STAGE ═══", "═══ [3/5] TEST YAZMA VE ÇALIŞTIRMA AŞAMASI ═══"));
         let test_cmd = detect_test_command(path);
         let mut test_approved = false;
         let mut test_attempt: u32 = 1;
@@ -842,7 +865,7 @@ impl PlanExecutor {
                 test_prompt.push_str(&t(
                     lang,
                     format!("\n\nErrors from the previous test run:\n{test_feedback}\nPlease fix both the implementation and the tests accordingly."),
-                    format!("\n\nÖnceki test koşumunda alınan hatalar:\n{test_feedback}\nLütfen hem kodu hem testleri buna göre düzelt."),
+                    format!("\n\nÖnceki test çalıştırmasında alınan hatalar:\n{test_feedback}\nLütfen hem kodu hem testleri buna göre düzelt."),
                 ));
             }
             events.emit(CouncilEvent::PhaseStarted {
@@ -866,7 +889,7 @@ impl PlanExecutor {
             }
 
             if let Some(cmd) = &test_cmd {
-                events.message("info", t(lang, format!("⚙️ Running Tests: {cmd}"), format!("⚙️ Test Koşuluyor: {cmd}")));
+                events.message("info", t(lang, format!("⚙️ Running Tests: {cmd}"), format!("⚙️ Testler çalıştırılıyor: {cmd}")));
                 match self.run_gated("run_tests", cmd, path, self.env.test_timeout, cancel).await {
                     Gated::Denied => {
                         events.emit(CouncilEvent::TestResult {
@@ -879,7 +902,7 @@ impl PlanExecutor {
                             max_attempts: max_test_attempts,
                             not_available: false,
                         });
-                        events.message("warn", t(lang, "Test run was not confirmed; test stage skipped.", "Test koşumu onaylanmadı; test aşaması atlandı."));
+                        events.message("warn", t(lang, "Test run was not confirmed; test stage skipped.", "Test çalıştırma onaylanmadı; test aşaması atlandı."));
                         tests_denied = true;
                         test_approved = true;
                         break;
@@ -1036,11 +1059,11 @@ impl PlanExecutor {
         }
 
         // ============ STAGE 4: UI / FRONTEND BUILD CHECK (max 3 retries) ============
-        events.message("info", t(lang, "═══ [4/5] UI & FRONTEND BUILD VERIFICATION ═══", "═══ [4/5] EKRAN VE UI BUILD TESTİ ═══"));
+        events.message("info", t(lang, "═══ [4/5] UI & FRONTEND BUILD VERIFICATION ═══", "═══ [4/5] ARAYÜZ DERLEME DOĞRULAMASI ═══"));
         let ui_cmd = detect_ui_build_command(path);
 
         if let Some(ui_cmd) = &ui_cmd {
-            events.message("info", t(lang, format!("📱 UI Build Command Detected: {ui_cmd}"), format!("📱 UI Doğrulama Komutu Tespit Edildi: {ui_cmd}")));
+            events.message("info", t(lang, format!("📱 UI Build Command Detected: {ui_cmd}"), format!("📱 Arayüz derleme komutu bulundu: {ui_cmd}")));
             let mut ui_attempt: u32 = 1;
             let max_ui_attempts: u32 = 3;
             let mut ui_approved = false;
@@ -1058,7 +1081,7 @@ impl PlanExecutor {
                     message: t(
                         lang,
                         format!("🖥️ Running UI / frontend build test ({ui_attempt}/{max_ui_attempts})..."),
-                        format!("🖥️ Ekran / UI build testi koşuluyor ({ui_attempt}/{max_ui_attempts})..."),
+                        format!("🖥️ Arayüz derlemesi çalıştırılıyor ({ui_attempt}/{max_ui_attempts})..."),
                     ),
                 });
                 match self.run_gated("ui_build", ui_cmd, path, self.env.test_timeout, cancel).await {
@@ -1073,7 +1096,7 @@ impl PlanExecutor {
                             max_attempts: max_ui_attempts,
                             not_available: false,
                         });
-                        events.message("warn", t(lang, "UI build was not confirmed; UI stage skipped.", "UI build onaylanmadı; ekran testi aşaması atlandı."));
+                        events.message("warn", t(lang, "UI build was not confirmed; UI stage skipped.", "Arayüz derlemesi onaylanmadı; bu aşama atlandı."));
                         ui_denied = true;
                         ui_approved = true;
                     }
@@ -1096,7 +1119,7 @@ impl PlanExecutor {
                                 t(
                                     lang,
                                     format!("UI build command not available ({ui_cmd}). The build was not run."),
-                                    format!("UI build komutu bulunamadı ({ui_cmd}). Build çalıştırılmadı."),
+                                    format!("Arayüz derleme komutu bulunamadı ({ui_cmd}). Derleme çalıştırılmadı."),
                                 ),
                             );
                             out.ui_build_not_run = true;
@@ -1119,7 +1142,7 @@ impl PlanExecutor {
                                 t(
                                     lang,
                                     format!("✓ UI / Frontend Build Passed!\n\nCommand: {ui_cmd}\n{}", tail(&ui_output, 1000)),
-                                    format!("✓ Ekran / UI Build Testi Başarılı!\n\nKomut: {ui_cmd}\n{}", tail(&ui_output, 1000)),
+                                    format!("✓ Arayüz derlemesi başarılı!\n\nKomut: {ui_cmd}\n{}", tail(&ui_output, 1000)),
                                 ),
                             );
                             ui_approved = true;
@@ -1140,18 +1163,18 @@ impl PlanExecutor {
                                 t(
                                     lang,
                                     format!("✗ UI Build Failed (Attempt {ui_attempt}/{max_ui_attempts})\n\n{}", tail(&ui_output, 1500)),
-                                    format!("✗ Ekran / UI Testi Hatası (Deneme {ui_attempt}/{max_ui_attempts})\n\n{}", tail(&ui_output, 1500)),
+                                    format!("✗ Arayüz derlemesi başarısız (Deneme {ui_attempt}/{max_ui_attempts})\n\n{}", tail(&ui_output, 1500)),
                                 ),
                             );
                             let cn = coder.name();
-                            events.message("warn", t(lang, format!("🔧 {cn} is fixing the UI build error..."), format!("🔧 {cn} UI build hatasını düzeltiyor...")));
+                            events.message("warn", t(lang, format!("🔧 {cn} is fixing the UI build error..."), format!("🔧 {cn} arayüz derleme hatasını düzeltiyor...")));
                             let r = self
                                 .exec(
                                     &coder,
                                     &t(
                                         lang,
                                         format!("UI / build check failed with the following error:\n{}\nPlease fix the files.", tail(&ui_output, FEEDBACK_CHARS)),
-                                        format!("UI / build testi şu hatayla başarısız oldu:\n{}\nLütfen dosyaları açarak düzelt.", tail(&ui_output, FEEDBACK_CHARS)),
+                                        format!("Arayüz derlemesi şu hatayla başarısız oldu:\n{}\nLütfen dosyaları açarak düzelt.", tail(&ui_output, FEEDBACK_CHARS)),
                                     ),
                                     path,
                                     true,
@@ -1173,15 +1196,15 @@ impl PlanExecutor {
             }
             if !ui_approved {
                 out.ui_build_passed = Some(false);
-                events.message("error", t(lang, "⚠️ UI build check did not pass after 3 attempts.", "⚠️ Ekran testi 3 denemede geçemedi."));
+                events.message("error", t(lang, "⚠️ UI build check did not pass after 3 attempts.", "⚠️ Arayüz derlemesi 3 denemede geçemedi."));
             }
         } else {
             events.message(
                 "info",
                 t(
                     lang,
-                    "No dedicated UI/Frontend build script detected; UI stage complete.",
-                    "Bu projede özel bir UI/Frontend build komutu bulunamadı; ekran testi aşaması tamamlandı.",
+                    "No separate UI build script found; UI stage complete.",
+                    "Bu projede ayrı bir arayüz derleme komutu bulunamadı; arayüz aşaması tamamlandı.",
                 ),
             );
         }
@@ -1200,10 +1223,10 @@ impl PlanExecutor {
             problems.push(t(lang, "the test command is not available, so the tests did not run", "test komutu bulunamadığı için testler çalışmadı"));
         }
         if out.ui_build_passed == Some(false) {
-            problems.push(t(lang, "the UI build failed", "UI build başarısız oldu"));
+            problems.push(t(lang, "the UI build failed", "arayüz derlemesi başarısız oldu"));
         }
         if out.ui_build_not_run {
-            problems.push(t(lang, "the UI build command is not available, so the build did not run", "UI build komutu bulunamadığı için build çalışmadı"));
+            problems.push(t(lang, "the UI build command is not available, so the build did not run", "arayüz derleme komutu bulunamadığı için derleme çalışmadı"));
         }
         if !problems.is_empty() {
             let deploy_cmd = detect_deploy_command(path);
@@ -1224,7 +1247,7 @@ impl PlanExecutor {
         }
 
         // ============ STAGE 5: DEPLOYMENT (always behind the confirmation gate) ============
-        events.message("info", t(lang, "═══ [5/5] DEPLOYMENT STAGE ═══", "═══ [5/5] DEPLOY (CANLIYA DAĞITIM) AŞAMASI ═══"));
+        events.message("info", t(lang, "═══ [5/5] DEPLOYMENT STAGE ═══", "═══ [5/5] YAYINLAMA AŞAMASI ═══"));
         let deploy_cmd = detect_deploy_command(path);
         // What really happened in each stage (a skipped review or test run is never reported as passed).
         let stages = stage_report(lang, out.review_skipped, out.tests_passed == Some(true), tests_denied, out.ui_build_passed == Some(true), ui_denied);
@@ -1236,7 +1259,7 @@ impl PlanExecutor {
                 t(
                     lang,
                     format!("✓ Verification stages finished.\n{stages}\n\nDeploy Command: `{deploy_cmd}`\n\nStarting deployment..."),
-                    format!("✓ Doğrulama aşamaları tamamlandı.\n{stages}\n\nDeploy Komutu: `{deploy_cmd}`\n\nDeploy işlemi başlatılıyor..."),
+                    format!("✓ Doğrulama aşamaları tamamlandı.\n{stages}\n\nYayınlama komutu: `{deploy_cmd}`\n\nYayınlama başlatılıyor..."),
                 ),
             );
             events.emit(CouncilEvent::PhaseStarted {
@@ -1246,7 +1269,7 @@ impl PlanExecutor {
                 max_attempts: 1,
                 agent_id: String::new(),
                 agent_name: String::new(),
-                message: t(lang, format!("🚀 Running deploy command ({deploy_cmd})..."), format!("🚀 Deploy komutu yürütülüyor ({deploy_cmd})...")),
+                message: t(lang, format!("🚀 Running deploy command ({deploy_cmd})..."), format!("🚀 Yayınlama komutu çalıştırılıyor ({deploy_cmd})...")),
             });
             match self.run_gated("deploy", &deploy_cmd, path, self.env.deploy_timeout, cancel).await {
                 Gated::Denied => {
@@ -1257,13 +1280,13 @@ impl PlanExecutor {
                         t(
                             lang,
                             "Deployment was not confirmed and has been skipped. All changes are saved and verified locally.",
-                            "Deploy onaylanmadı ve atlandı. Değişiklikler yerel olarak kayıtlı ve doğrulanmış durumdadır.",
+                            "Yayınlama onaylanmadı ve atlandı. Değişiklikler yerel olarak kayıtlı ve doğrulanmış durumda.",
                         )
                     } else {
                         t(
                             lang,
                             format!("Deployment was not confirmed and has been skipped. The changes are saved in the project.\n{stages}"),
-                            format!("Deploy onaylanmadı ve atlandı. Değişiklikler projede kayıtlı.\n{stages}"),
+                            format!("Yayınlama onaylanmadı ve atlandı. Değişiklikler projede kayıtlı.\n{stages}"),
                         )
                     };
                     events.message("warn", msg.clone());
@@ -1274,14 +1297,14 @@ impl PlanExecutor {
                     let o = combined(&run);
                     if run.code == 0 {
                         events.emit(CouncilEvent::DeployResult { success: true, skipped: false, command: Some(deploy_cmd), exit_code: Some(0), output_tail: tail(&o, 2000) });
-                        let msg = t(lang, format!("🎉 DEPLOYMENT COMPLETED SUCCESSFULLY!\n\n{}", tail(&o, 2000)), format!("🎉 DEPLOY BAŞARIYLA TAMAMLANDI!\n\n{}", tail(&o, 2000)));
+                        let msg = t(lang, format!("🎉 DEPLOYMENT COMPLETED SUCCESSFULLY!\n\n{}", tail(&o, 2000)), format!("🎉 YAYINLAMA BAŞARIYLA TAMAMLANDI!\n\n{}", tail(&o, 2000)));
                         events.message("success", msg.clone());
                         out.success = true;
                         out.deployed = true;
                         self.finish(events, out, msg)
                     } else {
                         events.emit(CouncilEvent::DeployResult { success: false, skipped: false, command: Some(deploy_cmd), exit_code: Some(run.code), output_tail: tail(&o, 2000) });
-                        let msg = t(lang, format!("❌ Deployment Failed (Exit Code: {})\n\n{}", run.code, tail(&o, 2000)), format!("❌ Deploy Hatası (Kodu: {})\n\n{}", run.code, tail(&o, 2000)));
+                        let msg = t(lang, format!("❌ Deployment Failed (Exit Code: {})\n\n{}", run.code, tail(&o, 2000)), format!("❌ Yayınlama başarısız (Çıkış kodu: {})\n\n{}", run.code, tail(&o, 2000)));
                         events.message("error", msg.clone());
                         out.success = false;
                         self.finish(events, out, msg)
@@ -1290,7 +1313,7 @@ impl PlanExecutor {
                 Gated::Done(Err(e)) => {
                     let et = proc_err_text(&e, &deploy_cmd, self.env.deploy_timeout.as_secs());
                     events.emit(CouncilEvent::DeployResult { success: false, skipped: false, command: Some(deploy_cmd), exit_code: None, output_tail: et.clone() });
-                    let msg = t(lang, format!("Deployment execution error: {et}"), format!("Deploy çalıştırma hatası: {et}"));
+                    let msg = t(lang, format!("Deployment execution error: {et}"), format!("Yayınlama çalıştırılamadı: {et}"));
                     events.message("error", msg.clone());
                     out.success = false;
                     self.finish(events, out, msg)
@@ -1301,7 +1324,7 @@ impl PlanExecutor {
                 t(
                     lang,
                     format!("🎉 ALL IMPLEMENTATION, REVIEW, AND TEST STAGES COMPLETED!\n\n{stages}\n• Status: All changes are saved and verified in your project workspace.\n(No deploy.sh found in project root; finalized with local verification.)"),
-                    format!("🎉 TÜM GELİŞTİRME, REVIEW VE TEST SÜREÇLERİ TAMAMLANDI!\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı ve doğrulanmış durumdadır.\n(Projede deploy.sh bulunmadığı için canlı dağıtım adımı yerel onay ile sonuçlandırıldı.)"),
+                    format!("🎉 GELİŞTİRME, İNCELEME VE TEST AŞAMALARININ HEPSİ TAMAMLANDI!\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı ve doğrulanmış durumdadır.\n(Projede deploy.sh olmadığı için yayınlama adımı yerel onayla tamamlandı.)"),
                 )
             } else {
                 t(
@@ -1455,7 +1478,8 @@ mod tests {
         assert!(r.contains("Code Review: Skipped") && r.contains("Tests: Not run (not confirmed)") && r.contains("UI Build: Not run (no UI build script"), "{r}");
         assert!(!r.contains("Passed") && !r.contains("Approved"));
         let ok = stage_report(Lang::Tr, false, true, false, true, false);
-        assert!(ok.contains("Code Review: Onaylandı") && ok.contains("Testler: Geçti") && ok.contains("Ekran Testi: Geçti"), "{ok}");
+        assert!(ok.contains("Kod İncelemesi: Onaylandı") && ok.contains("Testler: Geçti") && ok.contains("Arayüz Derlemesi: Geçti"), "{ok}");
+        assert!(!ok.contains("Code Review") && !ok.contains("UI"), "Turkish report without English stage names: {ok}");
     }
 
     #[test]
@@ -1509,6 +1533,26 @@ mod write_gate_tests {
         // read mode never asks
         let _ = ex.exec(&m, "review", dir, false, "reviewer", Lang::En, &CancellationToken::new()).await;
         assert_eq!(deny.asked.load(Ordering::SeqCst), 1);
+    }
+
+    /// Stop pressed while a write or command card is open: the card closes as "no", but the stage is stopped, not
+    /// "denied", and nothing is remembered as refused.
+    #[tokio::test]
+    async fn stop_at_an_approval_is_a_stop_not_a_denial() {
+        let env = Arc::new(CouncilEnv::default());
+        let gate = Arc::new(Rec { actions: Default::default(), allow: false, asked: AtomicUsize::new(0) });
+        let ex = PlanExecutor::new(env.clone(), gate.clone(), RoleConfig::default());
+        let m = Roster::new(env.clone()).resolve("claude").unwrap();
+        let dir = std::path::Path::new("proj-folder");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let r = ex.exec(&m, "do it", dir, true, "coder", Lang::En, &cancel).await;
+        assert!(r.cancelled && !r.denied, "{r:?}");
+        assert_eq!(r.status(), "cancelled");
+        assert!(!ex.write_denied_for(&m, dir));
+        assert!(matches!(ex.run_gated("run_tests", "true", dir, Duration::from_secs(1), &cancel).await, Gated::Done(Err(ProcError::Cancelled))));
+        // without a stop, a "no" is still a denial
+        assert!(matches!(ex.run_gated("run_tests", "true", dir, Duration::from_secs(1), &CancellationToken::new()).await, Gated::Denied));
     }
 }
 

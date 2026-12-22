@@ -338,6 +338,9 @@ impl Engine {
             m.id = message_id;
             m.model = Some(used);
             m.agent = Some(label.clone());
+            if res.cancelled {
+                crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &m.id).await;
+            }
             if self.deps.store.append_message(&session.id, &m).await.is_ok() {
                 self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
             }

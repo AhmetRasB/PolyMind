@@ -301,4 +301,127 @@ describe("council store", () => {
     expect(S.sessionId()).toBe("s1");
     expect(S.rounds()).toHaveLength(1);
   });
+
+  it("a double click on Execute Plan starts one run and shows no busy banner", async () => {
+    const S = await freshStore();
+    let release: (v: unknown) => void = () => undefined;
+    const client = fakeClient({ "polymind.council.execute": () => new Promise((r) => (release = r)) });
+    S.attach(fakeApp(client).app);
+    S.setProjectPathSignal("/p");
+    const planned = emptyRun("r1", "discuss");
+    planned.plan = "THE PLAN";
+    planned.finished = { success: true, message: "" };
+    S.setRounds([{ runId: "r1", prompt: "build it", run: planned }]);
+    flush();
+    // both clicks in the same tick: the second still reads the old (batched) activeRunId
+    const a = S.executePlan("en");
+    const b = S.executePlan("en");
+    release({});
+    await Promise.all([a, b]);
+    flush();
+    expect(calls(client, "polymind.council.execute")).toHaveLength(1);
+    expect(S.startProblem()).toBeNull();
+  });
+
+  it("the second click of a double click on Convene does not stop the run; a later Stop waits for the start", async () => {
+    const S = await freshStore();
+    let release: (v: unknown) => void = () => undefined;
+    const client = fakeClient({
+      "polymind.council.discuss": () => new Promise((r) => (release = r)),
+      "polymind.council.abort": () => ({ aborted: true }),
+    });
+    S.attach(fakeApp(client).app);
+    S.setProjectPathSignal("/p");
+    S.setPrompt("why?");
+    flush();
+    const started = S.discuss("en");
+    flush();
+    // the Stop button is now where Convene was: the double click's second click lands on it
+    await S.abortRun();
+    expect(calls(client, "polymind.council.abort")).toHaveLength(0);
+    expect(S.error()).toBeNull();
+    // a real Stop after the double-click window, while the server has not answered yet: sent once it has
+    const now = Date.now();
+    vi.spyOn(Date, "now").mockReturnValue(now + 5_000);
+    await S.abortRun();
+    expect(calls(client, "polymind.council.abort")).toHaveLength(0);
+    release({ sessionId: "s1" });
+    await started;
+    expect(calls(client, "polymind.council.abort")).toHaveLength(1);
+  });
+
+  it("a reload does not bring back the execution of another session", async () => {
+    const S = await freshStore();
+    const kv = new Map([["polymind.council.prefs.v1", JSON.stringify({ projectPath: "/p", sessionId: "new" })]]);
+    vi.stubGlobal("localStorage", { getItem: (k: string) => kv.get(k) ?? null, setItem: (k: string, v: string) => kv.set(k, v) });
+    const client = fakeClient({
+      "polymind.council.session.get": () => ({ sessionId: "new", projectName: "p", projectPath: "/p", turns: [{ userPrompt: "q", responses: [] }] }),
+      "polymind.council.runs": () => ({ runs: [{ runId: "x1", mode: "execute", running: false, projectPath: "/p", sessionId: "old" }] }),
+    });
+    S.setProjectPathSignal("/p");
+    flush();
+    await S.bootstrap(fakeApp(client).app, "en");
+    flush();
+    expect(S.exec()).toBeNull();
+    expect(calls(client, "polymind.council.run.get")).toHaveLength(0);
+    vi.unstubAllGlobals();
+  });
+
+  it("choosing a project shows a run that is already going there", async () => {
+    const S = await freshStore();
+    const client = fakeClient({
+      "polymind.council.runs": (p) => ({
+        runs: p.projectPath === "/q" ? [{ runId: "live", mode: "execute", running: true, projectPath: "/q", sessionId: "s" }] : [],
+      }),
+    });
+    S.attach(fakeApp(client).app);
+    await S.chooseProject("/q", "q", "en");
+    flush();
+    expect(S.activeRunId()).toBe("live");
+    expect(S.exec()?.runId).toBe("live");
+    expect(S.notice()).toBe("noticeAdoptedExec");
+  });
+
+  it("known server refusals are shown as sentences, not raw English", async () => {
+    const S = await freshStore();
+    const client = fakeClient({
+      "polymind.council.discuss": () => {
+        throw new Error("prompt too long");
+      },
+    });
+    S.attach(fakeApp(client).app);
+    S.setProjectPathSignal("/p");
+    S.setPrompt("x");
+    flush();
+    await S.discuss("en");
+    flush();
+    expect(S.error()).toBe("errPromptTooLong");
+    expect(S.prompt()).toBe("x");
+  });
+
+  it("a finished run clears the busy banner and gets its question back", async () => {
+    const S = await freshStore();
+    let emit: (e: { event: string; payload?: unknown }) => void = () => undefined;
+    const client = fakeClient({
+      "polymind.council.session.get": () => ({ sessionId: "s1", projectName: "p", projectPath: "/p", turns: [{ userPrompt: "the question", responses: [] }] }),
+    });
+    const { app } = fakeApp(client);
+    (app.gateway as unknown as { subscribeEvents: unknown }).subscribeEvents = (fn: typeof emit) => {
+      emit = fn;
+      return () => undefined;
+    };
+    S.attach(app);
+    S.setSessionId("s1");
+    S.setRounds([{ ...runningRound("r1"), prompt: "" }]);
+    S.setActiveRunId("r1");
+    S.setStartProblem({ kind: "busy", text: "errBusy" });
+    flush();
+    emit({ event: "polymind.council.event", payload: { runId: "r1", kind: "finished", success: true, message: "" } });
+    flush();
+    expect(S.startProblem()).toBeNull();
+    expect(S.activeRunId()).toBeNull();
+    await new Promise((r) => setTimeout(r, 0));
+    flush();
+    expect(S.rounds()[0]!.prompt).toBe("the question");
+  });
 });

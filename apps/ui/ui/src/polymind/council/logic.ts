@@ -155,10 +155,13 @@ const ROLE_TITLES: Record<string, RoleKey> = {
   "architect & system analyst": "analyst",
   "mimar & sistem analisti": "analyst",
   "lead developer & coder": "coder",
+  "geliştirici & kodlama uzmanı": "coder",
   "geliştirici & kodlama uzmanı (coder)": "coder",
   "senior code reviewer": "reviewer",
   "kıdemli kod i̇nceleyici (reviewer)": "reviewer",
   "kıdemli kod inceleyici (reviewer)": "reviewer",
+  "kıdemli kod i̇nceleyici": "reviewer",
+  "kıdemli kod inceleyici": "reviewer",
   "security & edge-case analyst": "security",
   "güvenlik & uç durum analisti": "security",
   "qa & synthesis lead": "tester",
@@ -243,4 +246,12 @@ export function historyTitleFromTurns(turns: readonly CouncilTurn[] | undefined,
       .map((l) => l.trim())
       .find(Boolean) ?? "";
   return truncateText(line.replace(/\s+/gu, " "), max);
+}
+
+/**
+ * The server's final message of an execution starts with the same words the card already shows as its title
+ * ("Finished with problems: ..."); the card shows the rest only.
+ */
+export function withoutRepeatedTitle(message: string): string {
+  return message.replace(/^\s*(?:Finished with problems|Sorunlarla tamamlandı|Finished|Tamamlandı)\s*:\s*/iu, "");
 }

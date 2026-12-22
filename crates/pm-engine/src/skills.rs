@@ -888,6 +888,10 @@ pub fn install_skill_dir(roots: &Roots, src: &Path) -> PmResult<SkillRecord> {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
+    // Two installs of the same skill at once: the swap and the read-back must not interleave, or one of them reads
+    // the folder while the other has it moved away.
+    static SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
     replace_dir(&staging, &target)?;
     read_skill_dir(&target, SkillSource::User, None).ok_or_else(|| PmError::other("install failed"))
 }

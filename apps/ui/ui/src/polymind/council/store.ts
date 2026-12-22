@@ -3,6 +3,7 @@
 import { createSignal, flush } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
+import { councilErrorText } from "./errors.ts";
 import { tc } from "./strings.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import {
@@ -160,9 +161,16 @@ function onGatewayEvent(event: { event: string; payload?: unknown }) {
       return;
     }
     updateRun(payload.runId, (r) => reduceCouncilEvent(r, payload));
-    if (payload.kind === "finished" && payload.runId === activeRunId()) {
-      setActiveRunId(null);
-      void refreshHistory();
+    if (payload.kind === "finished") {
+      if (payload.runId === activeRunId()) {
+        setActiveRunId(null);
+        void refreshHistory();
+      }
+      clearRunBanners();
+      // a discussion adopted after a reload has no question on screen: read it back from the saved session
+      if (rounds().some((r) => r.runId === payload.runId && !r.prompt)) {
+        void refillPrompts();
+      }
     }
     return;
   }
@@ -179,6 +187,38 @@ function onGatewayEvent(event: { event: string; payload?: unknown }) {
       // resolved anywhere (approvals inbox, another window): drop the card from whichever run shows it
       dropApprovalCard(id);
     }
+  }
+}
+
+/** "Already active" / "still running" banners belong to a run: once no run is going they only confuse. */
+function clearRunBanners() {
+  if (startProblem()?.kind === "busy") {
+    setStartProblem(null);
+  }
+  if (adoptedNotice) {
+    adoptedNotice = false;
+    setNotice(null);
+  }
+}
+
+/** Fill in the questions of rounds shown without one (adopted while running) from the saved session. */
+async function refillPrompts() {
+  const sid = sessionId();
+  if (!sid) {
+    return;
+  }
+  try {
+    const s = await rpc<{ sessionId: string; turns: CouncilTurn[] }>(METHOD.sessionGet, { sessionId: sid });
+    if (s.sessionId !== sessionId()) {
+      return;
+    }
+    const rs = rounds();
+    if (rs.length === 0 || rs.length !== s.turns.length) {
+      return;
+    }
+    setRounds(rs.map((r, i) => (r.prompt ? r : { ...r, prompt: s.turns[i]?.userPrompt ?? "" })));
+  } catch {
+    // the question stays empty; the answers are still shown
   }
 }
 
@@ -289,7 +329,7 @@ export async function runScan(dir?: string) {
     setError(null);
   } catch (e) {
     if (generation === scanGeneration) {
-      setError(formatUiError(e));
+      setError(councilErrorText(e));
     }
   } finally {
     if (generation === scanGeneration) {
@@ -304,7 +344,7 @@ export async function loadAgents() {
     const res = await rpc<{ agents: AgentAvailability[] }>(METHOD.agents, {});
     setAgents(res.agents);
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
   } finally {
     setAgentsLoading(false);
   }
@@ -324,7 +364,7 @@ export async function savePin(agentId: string, model: string) {
     await rpc(METHOD.pin, { agentId, model });
     await loadAgents();
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
   }
 }
 
@@ -377,24 +417,33 @@ async function restorePendingApprovals(runId: string) {
   }
 }
 
-/** A run of this project is still going on the server (page reloaded, or started elsewhere): show it so it can be stopped. */
-async function adoptRunningRun(): Promise<boolean> {
+/**
+ * A run of this project is still going on the server (page reloaded, or started elsewhere): show it so it can be
+ * stopped. `path` is passed by callers that just chose the project (a signal just written still reads the old value).
+ */
+async function adoptRunningRun(path?: string): Promise<RunSummary["mode"] | null> {
+  const folder = path ?? projectPath();
   try {
-    const list = await rpc<{ runs: RunSummary[] }>(METHOD.runs, { projectPath: projectPath() || undefined });
-    const live = list.runs.find((r) => r.running && sameFolder(r.projectPath, projectPath()));
-    if (!live) {
-      return false;
+    const list = await rpc<{ runs: RunSummary[] }>(METHOD.runs, { projectPath: folder || undefined });
+    const live = list.runs.find((r) => r.running && sameFolder(r.projectPath, folder));
+    if (!live || (path !== undefined && folderKey(path) !== folderKey(projectPath()))) {
+      return null;
     }
     showRun(live, await loadRunView(live));
-    return true;
+    return live.mode;
   } catch {
-    return false;
+    return null;
   }
 }
+
+/** The "still running" notice was set by adopting a run (cleared again when no run is going). */
+let adoptedNotice = false;
 
 async function restoreRuns() {
   const prefs = readPrefs();
   const sid = prefs.sessionId;
+  // the session shown after this step (a signal just written still reads the old value)
+  let shownSession = sessionId();
   if (sid && rounds().length === 0) {
     try {
       const s = await rpc<{ sessionId: string; projectName: string; projectPath: string; turns: CouncilTurn[]; plan?: string | null; ready?: boolean }>(
@@ -403,6 +452,7 @@ async function restoreRuns() {
       );
       if (sameFolder(s.projectPath, projectPath()) || !projectPath()) {
         setSessionId(s.sessionId);
+        shownSession = s.sessionId;
         setRounds(withRestoredPlan(s.turns.map((t, i) => viewFromTurn(`restored-${i}`, t, s.projectName, s.projectPath)), s.plan, s.ready));
       }
     } catch {
@@ -415,7 +465,9 @@ async function restoreRuns() {
     const list = await rpc<{ runs: RunSummary[] }>(METHOD.runs, { projectPath: projectPath() || undefined });
     const mine = list.runs.filter((r) => sameFolder(r.projectPath, projectPath()));
     const live = mine.find((r) => r.running);
-    const latestExec = mine.find((r) => r.mode === "execute");
+    // the last execution only belongs here when it ran the plan of the session on screen: a new discussion must not
+    // show the result of an older, unrelated one
+    const latestExec = mine.find((r) => r.mode === "execute" && Boolean(shownSession) && r.sessionId === shownSession);
     for (const r of [live, latestExec && latestExec !== live ? latestExec : undefined]) {
       if (!r) {
         continue;
@@ -463,11 +515,12 @@ type ErrDetails = { code?: string; runId?: string; roles?: { roleTitle?: string;
 
 async function handleStartError(e: unknown, action: "discuss" | "execute", plan?: StartProblem["plan"]): Promise<void> {
   const d = ((e as { details?: ErrDetails } | null)?.details ?? {}) as ErrDetails;
-  const msg = formatUiError(e);
-  if (d.code === "COUNCIL_BUSY" || /already active/iu.test(msg)) {
+  const msg = councilErrorText(e);
+  if (d.code === "COUNCIL_BUSY" || /already active/iu.test(formatUiError(e))) {
     const adopted = await adoptRunningRun();
     setError(null);
-    setNotice(adopted ? tc("noticeAdopted") : null);
+    adoptedNotice = adopted !== null;
+    setNotice(adopted === "execute" ? tc("noticeAdoptedExec") : adopted ? tc("noticeAdopted") : null);
     setStartProblem({ kind: "busy", text: tc("errBusy"), runId: d.runId, action, plan });
     return;
   }
@@ -503,7 +556,7 @@ export async function stopBusyRun() {
     setStartProblem(null);
     setActiveRunId(null);
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
   }
 }
 
@@ -538,7 +591,7 @@ export function bootstrap(app: ApplicationContext, uiLang: CouncilLang): Promise
     try {
       const [m] = await Promise.all([
         rpc<MembersPayload>(METHOD.members, {}).catch((e: unknown) => {
-          firstError ??= formatUiError(e);
+          firstError ??= councilErrorText(e);
           return null;
         }),
         loadAgentsQuiet(),
@@ -550,7 +603,7 @@ export function bootstrap(app: ApplicationContext, uiLang: CouncilLang): Promise
       try {
         await loadRoles(uiLang, undefined, reconnect);
       } catch (e) {
-        firstError ??= formatUiError(e);
+        firstError ??= councilErrorText(e);
       }
       await runScan();
       firstError ??= error();
@@ -593,7 +646,15 @@ export async function chooseProject(rawPath: string, name: string, uiLang: Counc
   try {
     await loadRoles(uiLang, path);
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
+  }
+  // a run already going for this project (another window, left over): show it, with its approval cards
+  if (path && !activeRunId()) {
+    const adopted = await adoptRunningRun(path);
+    if (adopted) {
+      adoptedNotice = true;
+      setNotice(adopted === "execute" ? tc("noticeAdoptedExec") : tc("noticeAdopted"));
+    }
   }
 }
 
@@ -633,7 +694,7 @@ export async function saveRoles(uiLang: CouncilLang) {
     }
     setError(null);
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
   } finally {
     setSavingRoles(false);
   }
@@ -645,10 +706,40 @@ export function newRunId(): string {
   return (typeof c?.randomUUID === "function" ? c.randomUUID() : `${Date.now().toString(36)}${Math.random().toString(36).slice(2)}`).replace(/[^A-Za-z0-9_-]/gu, "");
 }
 
+/**
+ * A start (discussion or execution) is on its way. A plain variable, not a signal: signal writes are batched, so a
+ * second click in the same tick would still read the old value and start a second run.
+ */
+let starting = false;
+/** When the last run was started (ms): a Stop click right after a start is the second click of a double click. */
+let startedAtMs = 0;
+const DOUBLE_CLICK_MS = 600;
+/** A Stop asked for while the start was still on its way: sent once the server knows the run. */
+let abortWhenStarted: string | null = null;
+
+function beginStart(): boolean {
+  if (starting) {
+    return false;
+  }
+  starting = true;
+  startedAtMs = Date.now();
+  abortWhenStarted = null;
+  return true;
+}
+
+async function endStart(runId: string, ok: boolean) {
+  starting = false;
+  const abort = abortWhenStarted === runId;
+  abortWhenStarted = null;
+  if (ok && abort && activeRunId() === runId) {
+    await abortRun();
+  }
+}
+
 export async function discuss(uiLang: CouncilLang, opts: { takeover?: boolean } = {}) {
   const text = prompt().trim();
   const path = projectPath().trim();
-  if (!text || !path || activeRunId()) {
+  if (!text || !path || activeRunId() || !beginStart()) {
     return;
   }
   const runId = newRunId();
@@ -683,7 +774,9 @@ export async function discuss(uiLang: CouncilLang, opts: { takeover?: boolean } 
     });
     setSessionId(res.sessionId);
     writePrefs({ sessionId: res.sessionId });
+    await endStart(runId, true);
   } catch (e) {
+    void endStart(runId, false);
     setActiveRunId(null);
     setRounds(rounds().filter((r) => r.runId !== runId));
     setPrompt(text);
@@ -695,7 +788,7 @@ export async function executePlan(uiLang: CouncilLang, opts: { takeover?: boolea
   const path = projectPath().trim();
   const lastRound = rounds()[rounds().length - 1];
   const last = opts.plan ?? (lastRound?.run.plan ? { plan: lastRound.run.plan, prompt: lastRound.prompt } : undefined);
-  if (!path || activeRunId() || !last?.plan) {
+  if (!path || activeRunId() || !last?.plan || !beginStart()) {
     return;
   }
   const runId = newRunId();
@@ -721,7 +814,9 @@ export async function executePlan(uiLang: CouncilLang, opts: { takeover?: boolea
       roles: rolesDraft() ?? undefined,
       ...(opts.takeover ? { takeover: true } : {}),
     });
+    await endStart(runId, true);
   } catch (e) {
+    void endStart(runId, false);
     // only undo what this start did: a refused start must not clear a run shown since (busy: the adopted one)
     if (activeRunId() === runId) {
       setActiveRunId(null);
@@ -739,7 +834,7 @@ export async function resolveApproval(id: string, decision: "allow-once" | "deny
     await rpc("approval.resolve", { id, kind: "exec", decision });
     dropApprovalCard(id);
   } catch (err) {
-    setError(formatUiError(err));
+    setError(councilErrorText(err));
   }
 }
 
@@ -758,9 +853,18 @@ export const [stopping, setStopping] = createSignal<string | null>(null);
 
 export async function abortRun() {
   const id = activeRunId();
-  if (!id || stopping() === id) {
+  if (!id || stopping() === id || stoppingId === id) {
     return;
   }
+  if (starting) {
+    // the Stop button took the place of the start button: a click right after the start is the second click of a
+    // double click, not a stop; a later one waits until the server knows the run (else it answers "unknown run")
+    if (Date.now() - startedAtMs >= DOUBLE_CLICK_MS) {
+      abortWhenStarted = id;
+    }
+    return;
+  }
+  stoppingId = id;
   setStopping(id);
   try {
     const res = await rpc<{ aborted?: boolean }>(METHOD.abort, { runId: id });
@@ -779,21 +883,25 @@ export async function abortRun() {
     if (gone) {
       closeMissedRun(id);
     } else {
-      setError(formatUiError(e));
+      setError(councilErrorText(e));
     }
   } finally {
+    stoppingId = null;
     if (stopping() === id) {
       setStopping(null);
     }
   }
 }
 
+/** Plain twin of `stopping` for the same-tick check (signal writes are batched). */
+let stoppingId: string | null = null;
+
 export async function openHistory(fileName: string): Promise<{ markdown: string; turns: CouncilTurn[]; projectPath: string; project: string } | null> {
   try {
     const res = await rpc<{ markdown: string; data?: { turns?: CouncilTurn[]; projectPath?: string; project?: string } | null }>(METHOD.historyGet, { fileName });
     return { markdown: res.markdown, turns: res.data?.turns ?? [], projectPath: res.data?.projectPath ?? "", project: res.data?.project ?? "" };
   } catch (e) {
-    setError(formatUiError(e));
+    setError(councilErrorText(e));
     return null;
   }
 }
@@ -838,7 +946,7 @@ export async function resumeHistory(fileName: string, uiLang: CouncilLang) {
     res = await rpc<Resumed>(METHOD.historyResume, { fileName });
   } catch (e) {
     const d = (e as { details?: { code?: string } } | null)?.details;
-    setError(d?.code === "COUNCIL_HISTORY_EMPTY" ? tc("historyNoData") : formatUiError(e));
+    setError(d?.code === "COUNCIL_HISTORY_EMPTY" ? tc("historyNoData") : councilErrorText(e));
     return;
   } finally {
     resuming = false;
@@ -849,6 +957,11 @@ export async function resumeHistory(fileName: string, uiLang: CouncilLang) {
     return;
   }
   await chooseProject(res.projectPath, res.project, uiLang);
+  flush();
+  if (activeRunId()) {
+    // choosing the project showed a run that is still going there: keep it on screen (its notice says so)
+    return;
+  }
   newSession();
   setSessionId(res.sessionId);
   writePrefs({ sessionId: res.sessionId });

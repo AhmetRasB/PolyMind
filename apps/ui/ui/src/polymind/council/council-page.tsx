@@ -20,7 +20,7 @@ import { copyToClipboard } from "../../lib/clipboard.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
-import { classifyError } from "./errors.ts";
+import { classifyError, MAX_TASK_CHARS } from "./errors.ts";
 import {
   formatHistoryTimestamp,
   memberDisplayName,
@@ -31,6 +31,7 @@ import {
   stripVendorPrefix,
   synthesisExists,
   versionIsError,
+  withoutRepeatedTitle,
 } from "./logic.ts";
 import {
   ROLE_KEYS,
@@ -543,7 +544,7 @@ function ExecutionView(props: { run: RunView }) {
             <InlineAlert tone={ok() ? "success" : "warning"} role="status">
               <strong>{ok() ? tc("finishedOk") : f().cancelled ? tc("cancelled") : tc("finishedFail")}</strong>
               <Show when={f().message && (ok() || Boolean(f().status))}>
-                <span> {f().message}</span>
+                <span> {withoutRepeatedTitle(f().message)}</span>
               </Show>
               <Show when={!ok()}>
                 <div class="council-approval__hint">
@@ -781,6 +782,9 @@ function RolesSection() {
   const table = () => S.roles()?.table ?? [];
   const dirty = () => JSON.stringify(S.roles()?.roles) !== JSON.stringify(draft());
   const scopeLabel = () => {
+    if (dirty()) {
+      return tc("scopeEdited");
+    }
     const sc = S.roles()?.scope;
     return sc === "project" ? tc("scopeProject") : sc === "default" ? tc("scopeDefault") : tc("scopeBuiltin");
   };
@@ -965,7 +969,9 @@ function AgentsSection() {
 function Composer() {
   const running = () => S.activeRunId() !== null;
   const followUp = () => S.rounds().length > 0;
-  const blocked = () => !S.projectPath().trim() || !S.prompt().trim() || running() || blockedRoles().length > 0;
+  const tooLong = () => S.prompt().length > MAX_TASK_CHARS;
+  const noActiveRole = () => (S.rolesDraft()?.activeSteps.length ?? 1) === 0;
+  const blocked = () => !S.projectPath().trim() || !S.prompt().trim() || running() || blockedRoles().length > 0 || tooLong() || noActiveRole();
   const submit = () => {
     if (!blocked()) {
       void S.discuss(uiLang());
@@ -995,6 +1001,14 @@ function Composer() {
               <span class="council-composer__warn">
                 {tc("roleBlocked", { roles: blockedRoles().map((r) => roleTitle(r)).join(", ") })}
               </span>
+            </Show>
+            <Show when={tooLong()}>
+              <span class="council-composer__warn">
+                {tc("taskTooLong", { n: S.prompt().length.toLocaleString(), max: MAX_TASK_CHARS.toLocaleString() })}
+              </span>
+            </Show>
+            <Show when={noActiveRole()}>
+              <span class="council-composer__warn">{tc("errNoActiveStep")}</span>
             </Show>
             <Show when={!S.projectPath().trim()} fallback={<code>{S.projectPath()}</code>}>
               {tc("needProject")}
@@ -1065,6 +1079,15 @@ function PlanBar() {
     return ready && Boolean(r?.plan);
   };
   const cancelled = () => Boolean(last()?.run.finished?.cancelled) || last()?.run.stages.some((s) => s.status === "cancelled") === true;
+  // "Test and synthesis" was switched off: the plan is the last active role's answer, not a synthesis
+  const lastRole = () => {
+    const st = last()?.run.stages ?? [];
+    if (st.length === 0 || st.some((s) => s.role === "tester")) {
+      return null;
+    }
+    const final = st.reduce((a, b) => (b.stage >= a.stage ? b : a));
+    return ROLE_KEYS.includes(final.role as RoleKey) ? roleTitle(final.role) : final.roleTitle || final.role;
+  };
   const showBar = () => Boolean(S.exec()) || (done() && (last()?.run.stages.length ?? 0) > 0);
   return (
     <Show when={showBar()}>
@@ -1073,7 +1096,9 @@ function PlanBar() {
           <div class="council-plan">
             <p class="council-plan__text">
               {hasSynthesis()
-                ? tc("planReady")
+                ? lastRole()
+                  ? tc("planNoSynthesisStep", { role: lastRole() ?? "" })
+                  : tc("planReady")
                 : cancelled()
                   ? tc("planStopped")
                   : last()?.run.planMessage || tc("planNoSynthesis")}

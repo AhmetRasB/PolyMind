@@ -152,7 +152,7 @@ async fn main() -> anyhow::Result<()> {
         UiConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },
     );
     if demo {
-        server.attach_remote(Arc::new(pm_ui_server::FakeRemote::new())); // remote access: scripted account, two phones, a pairing flow
+        server.attach_remote(Arc::new(demo_remote())); // remote access: scripted account, two phones, a pairing flow
     }
     server.start().await?;
     if demo {
@@ -162,6 +162,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::signal::ctrl_c().await?;
     server.stop().await;
     Ok(())
+}
+
+/// The remote service of `--demo`: the scripted one that refuses device ids it never handed out (S2-166).
+fn demo_remote() -> pm_ui_server::FakeRemote {
+    pm_ui_server::FakeRemote::demo()
 }
 
 /// POLYMIND: automation. Same adapter as the desktop app: the gateway runs agent turns through the engine.
@@ -182,6 +187,13 @@ impl pm_gateway::HeadlessRunner for DevRunner {
     /// The engine's own outcome: a stopped automation is recorded as cancelled (S2-139).
     async fn run_outcome(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>) -> PmResult<pm_gateway::HeadlessRunOutcome> {
         let o = self.engine.run_headless_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
+    }
+
+    /// Reports the run's chat as soon as the engine registered the run, so Background runs names it after its
+    /// automation (S2-139).
+    async fn run_outcome_reporting(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>, on_session: pm_gateway::SessionReport) -> PmResult<pm_gateway::HeadlessRunOutcome> {
+        let o = self.engine.run_headless_outcome_reporting(prompt, target, agent_profile_id, cwd, session_id, policy, on_session).await?;
         Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
     }
 }
@@ -611,6 +623,14 @@ fn spawn_demo_phone(server: &UiServer) {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_demo_remote_refuses_unknown_device_ids_and_serves_the_demo_phone() {
+        use pm_ui_server::RemoteControl;
+        let remote = demo_remote();
+        assert!(remote.device_revoked("ffffffffffffffffffffffffffffffff"), "an id the service never handed out is refused");
+        assert!(!remote.device_revoked("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), "the scripted demo phone is served");
+    }
 
     #[test]
     fn the_demo_path_hides_host_clis_and_keeps_git() {

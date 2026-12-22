@@ -259,12 +259,18 @@ fn progress_payload(id: &str, kind: &str, runtime: &str, model: Option<&str>, st
     v
 }
 
-fn publish(ctx: &UiCtx, mut payload: Value) {
-    // The failure text of a job is read on the page: word it in the UI language.
-    if let Some(e) = payload.get("error").and_then(Value::as_str).filter(|_| crate::translate::prefers_turkish(ctx)).map(tr_message) {
-        payload["error"] = json!(e);
-        payload["message"] = json!(e);
-    }
+/// The progress frame of a job: its failure text is read on the page, so each window gets it in its own language
+/// (S2-174). `payload` is in English.
+fn progress_frame(payload: Value) -> crate::hub::OutFrame {
+    crate::translate::in_both(crate::hub::OutFrame::new(EV_PROGRESS, payload), false, |v| {
+        if let Some(e) = v.get("error").and_then(Value::as_str).map(tr_message) {
+            v["error"] = json!(e);
+            v["message"] = json!(e);
+        }
+    })
+}
+
+fn publish(ctx: &UiCtx, payload: Value) {
     let id = payload["id"].as_str().unwrap_or_default().to_string();
     let status = payload["status"].as_str().unwrap_or_default().to_string();
     {
@@ -275,7 +281,7 @@ fn publish(ctx: &UiCtx, mut payload: Value) {
             j.last = payload.clone();
         }
     }
-    ctx.emit_event(EV_PROGRESS, payload);
+    ctx.emit(progress_frame(payload));
 }
 
 /// Registers a job unless the same work (same kind + runtime, and same model for pulls) is already running.
@@ -716,6 +722,16 @@ async fn tune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_failed_job_reaches_each_window_in_its_own_language() {
+        let f = progress_frame(json!({ "id": "j1", "status": "error", "error": "ollama is not installed", "message": "ollama is not installed" }));
+        assert_eq!(f.payload_for(false)["error"], "ollama is not installed");
+        assert_eq!(f.payload_for(true)["error"], "ollama kurulu değil.");
+        assert_eq!(f.payload_for(true)["message"], "ollama kurulu değil.");
+        // a frame with no text for people is sent once, the same to everyone
+        assert!(progress_frame(json!({ "id": "j1", "status": "running", "completed": 5 })).other_language.is_none());
+    }
+
     use super::*;
 
     #[test]

@@ -96,10 +96,16 @@ pub(crate) fn cli_installed(cfg: &ProviderConfig) -> bool {
     }
 }
 
+/// How a stored key is shown: a long key as its first and last four characters, a shorter one (under 24 characters)
+/// as its last three only, a very short one (under 8) not at all (S2-148: a short key must not be half shown).
 pub(crate) fn mask_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
-    if chars.len() < 12 {
+    if chars.len() < 8 {
         return "••••".to_string();
+    }
+    if chars.len() < 24 {
+        let tail: String = chars[chars.len() - 3..].iter().collect();
+        return format!("••••{tail}");
     }
     let head: String = chars[..4].iter().collect();
     let tail: String = chars[chars.len() - 4..].iter().collect();

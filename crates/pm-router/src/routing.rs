@@ -272,7 +272,15 @@ struct Tracker {
     in_tokens: u64,
     error: Option<String>,
     ctx: Option<pm_types::usage_ctx::UsageCtx>,
+    /// The stream said it was done (`StreamEvent::Done`).
+    done: bool,
+    /// The stream ran to its end (set by the marker chained after it).
+    ended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// `UsageRecord::error` of a request the caller stopped before the model finished (Stop, a cancelled run): `ok` stays
+/// true (nothing failed), and the Usage page counts these on their own (S2-103).
+pub const USAGE_STOPPED: &str = "stopped";
 
 impl Tracker {
     fn observe(&mut self, item: &Result<StreamEvent, ProviderError>) {
@@ -288,6 +296,7 @@ impl Tracker {
                 self.out_tokens = usage.output_tokens;
                 self.in_tokens = usage.input_tokens;
             }
+            Ok(StreamEvent::Done { .. }) => self.done = true,
             Ok(_) => {}
             Err(e) => self.error = Some(scrub_account_ids(&e.to_string())),
         }
@@ -315,6 +324,8 @@ impl Drop for Tracker {
         if let Ok(mut st) = router.st.write() {
             st.bump_usage(&self.mref.provider, tokens, now);
         }
+        // dropped before the model finished and without an error: the caller stopped it
+        let stopped = self.error.is_none() && !self.done && !self.ended.load(std::sync::atomic::Ordering::SeqCst);
         let rec = UsageRecord {
             id: new_id(),
             session_id: self.ctx.as_ref().and_then(|c| c.session_id.clone()),
@@ -325,7 +336,7 @@ impl Drop for Tracker {
             ttft_ms: Some(self.ttft_ms),
             duration_ms: self.started.elapsed().as_millis() as u64,
             ok: self.error.is_none(),
-            error: self.error.clone(),
+            error: if stopped { Some(USAGE_STOPPED.to_string()) } else { self.error.clone() },
             source: self.ctx.as_ref().map(|c| c.source.clone()).unwrap_or_else(|| "chat".into()),
             created_at: now,
         };
@@ -958,11 +969,22 @@ impl Router {
                             in_tokens: 0,
                             error: None,
                             ctx: pm_types::usage_ctx::current(),
+                            done: false,
+                            ended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                         };
-                        let stream = futures::stream::once(async move { Ok(first) }).chain(rest).map(move |item| {
-                            tracker.observe(&item);
-                            item
-                        });
+                        let ended = tracker.ended.clone();
+                        // polled only once the provider's stream is exhausted
+                        let end_marker = futures::stream::once(async move {
+                            ended.store(true, std::sync::atomic::Ordering::SeqCst);
+                        })
+                        .filter_map(|_| async { None });
+                        let stream = futures::stream::once(async move { Ok(first) })
+                            .chain(rest)
+                            .map(move |item| {
+                                tracker.observe(&item);
+                                item
+                            })
+                            .chain(end_marker);
                         return Ok((mref, Box::pin(stream)));
                     }
                     Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),

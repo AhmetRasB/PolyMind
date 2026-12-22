@@ -13,7 +13,7 @@ use anyhow::{anyhow, Result};
 use axum::body::Body;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::WebSocketUpgrade;
-use axum::extract::State;
+use axum::extract::{ConnectInfo, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::any;
@@ -96,7 +96,9 @@ impl UiServer {
         }
         let app = AxumRouter::new().fallback(any(handler)).with_state(self.ctx.clone());
         tasks.push(tokio::spawn(async move {
-            let _ = axum::serve(listener, app)
+            // every socket gets a read budget that applies between the WebSocket upgrade and the token check (S2-76)
+            let listener = crate::read_gate::GatedListener(listener);
+            let _ = axum::serve(listener, app.into_make_service_with_connect_info::<crate::read_gate::ConnGate>())
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
                 })
@@ -196,7 +198,7 @@ pub(crate) fn origin_allowed(origin: &str, port: u16, extra: &[String]) -> bool 
 
 // ------------------------------------------------------------------- handler
 
-async fn handler(State(ctx): State<Arc<UiCtx>>, method: Method, uri: Uri, headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
+async fn handler(State(ctx): State<Arc<UiCtx>>, ConnectInfo(gate): ConnectInfo<crate::read_gate::ConnGate>, method: Method, uri: Uri, headers: HeaderMap, ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>) -> Response {
     let port = ctx.local_addr().map(|a| a.port()).unwrap_or(ctx.cfg.port);
     if !host_allowed(headers.get(header::HOST).and_then(|v| v.to_str().ok()), port) {
         return plain(StatusCode::FORBIDDEN, "forbidden host");
@@ -207,10 +209,13 @@ async fn handler(State(ctx): State<Arc<UiCtx>>, method: Method, uri: Uri, header
             Some(o) if origin_allowed(o, port, &ctx.cfg.allowed_origins) => {}
             _ => return plain(StatusCode::FORBIDDEN, "origin not allowed"),
         }
+        // Frames up to MAX_PAYLOAD are for signed-in windows; until the token is proved the socket reads only
+        // PRE_AUTH_READ_BUDGET bytes (read_gate.rs), so one big frame cannot make the server buffer it.
+        gate.0.start_pre_auth();
         return ws
             .max_message_size(crate::conn::MAX_PAYLOAD)
             .max_frame_size(crate::conn::MAX_PAYLOAD)
-            .on_upgrade(move |s| crate::conn::serve(ctx, s));
+            .on_upgrade(move |s| crate::conn::serve(ctx, s, gate.0));
     }
     if method != Method::GET && method != Method::HEAD {
         return plain(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");

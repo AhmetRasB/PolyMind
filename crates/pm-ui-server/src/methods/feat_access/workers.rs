@@ -15,28 +15,19 @@ async fn key_of(ctx: &Arc<UiCtx>, agents: &[pm_types::AgentProfile], session_id:
     Some(ctx.key_of(&meta, agents))
 }
 
-/// A running automation, as far as it helps to find the windowless run it started.
+/// A running automation and the chat its windowless run works in.
 struct RunningAutomation {
     id: String,
     name: String,
     started: i64,
-    /// The chat it continues (known for "continue this chat" automations).
+    /// The chat its runner reported (`Gateway::running_automation_session`); `None` until the run started.
     session: Option<String>,
-    /// The start of its prompt before any `{{...}}` template: a new run's session is titled after the prompt.
-    prompt_head: String,
 }
 
-/// Does the windowless run in `meta` belong to `a`? Its chat is the one `a` continues, or a chat made when `a` started
-/// whose title is the start of `a`'s prompt.
-fn run_belongs_to(a: &RunningAutomation, meta: &pm_types::SessionMeta) -> bool {
-    if let Some(s) = &a.session {
-        return *s == meta.id;
-    }
-    if meta.created_at + 2_000 < a.started {
-        return false;
-    }
-    let n = a.prompt_head.chars().count().min(meta.title.chars().count());
-    a.prompt_head.chars().take(n).eq(meta.title.chars().take(n))
+/// Index of the automation whose run works in `session_id` (S2-139: by the chat id the runner reported, never by the
+/// chat's title).
+fn owner_of(autos: &[RunningAutomation], claimed: &[bool], session_id: &str) -> Option<usize> {
+    (0..autos.len()).find(|&i| !claimed[i] && autos[i].session.as_deref() == Some(session_id))
 }
 
 pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
@@ -47,14 +38,9 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
     let mut autos: Vec<RunningAutomation> = vec![];
     if let Some(gw) = &ctx.deps.gateway {
         for (id, started) in gw.running_automations() {
-            let a = gw.get_automation(&id);
-            let session = a.as_ref().and_then(|a| match &a.delivery {
-                pm_types::Delivery::Session { session_id } => session_id.clone(),
-                _ => None,
-            });
-            let prompt_head = a.as_ref().map(|a| a.prompt.split("{{").next().unwrap_or("").trim_start().to_string()).unwrap_or_default();
-            let name = a.map(|a| a.name).unwrap_or_else(|| id.clone());
-            autos.push(RunningAutomation { id, name, started, session, prompt_head });
+            let session = gw.running_automation_session(&id);
+            let name = gw.get_automation(&id).map(|a| a.name).unwrap_or_else(|| id.clone());
+            autos.push(RunningAutomation { id, name, started, session });
         }
     }
     // the oldest automation claims a run first, so two automations never share one
@@ -65,7 +51,7 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
     let agents = ctx.load_agents().await;
     for (run_id, session_id, depth) in ctx.deps.engine.headless_runs() {
         let meta = ctx.deps.store.get_session(&session_id).await.ok().flatten();
-        let owner = meta.as_ref().filter(|_| depth == 0).and_then(|m| (0..autos.len()).find(|&i| !claimed[i] && run_belongs_to(&autos[i], m)));
+        let owner = if depth == 0 { owner_of(&autos, &claimed, &session_id) } else { None };
         let title = meta.map(|m| m.title).unwrap_or_default();
         let mut row = json!({ "kind": "run", "id": run_id, "title": title, "sessionId": session_id, "sessionKey": key_of(ctx, &agents, &session_id).await, "depth": depth, "startedAt": Value::Null });
         if let Some(i) = owner {
@@ -125,15 +111,13 @@ pub(super) async fn stop(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     match kind {
         "run" => {
             // Only runs that really are windowless can be stopped from here.
-            let Some((_, session_id, _)) = ctx.deps.engine.headless_runs().into_iter().find(|(r, _, _)| r == id) else {
+            if !ctx.deps.engine.headless_runs().iter().any(|(r, _, _)| r == id) {
                 // usually the run just finished on its own while the user confirmed the stop
                 let msg = if crate::translate::prefers_turkish(ctx) { "Bu çalıştırma zaten bitti." } else { "This run has already finished." };
                 return Err(RpcError::invalid(msg));
-            };
-            // an automation's history then records the run as stopped, not as finished
-            if let Some(gw) = &ctx.deps.gateway {
-                gw.note_session_stopped(&session_id);
             }
+            // The engine ends the run as cancelled; an automation's history then records it as stopped
+            // (`Engine::run_headless_outcome`).
             ctx.deps.engine.cancel(id);
             Ok(json!({ "kind": kind, "id": id, "stopped": true }))
         }
@@ -148,34 +132,22 @@ pub(super) async fn stop(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pm_types::*;
 
-    fn meta(id: &str, title: &str, created_at: i64) -> SessionMeta {
-        SessionMeta {
-            id: id.into(), project_id: None, parent_id: None, parent_message_id: None, title: title.into(), kind: SessionKind::Chat, cwd: None,
-            target: RouteTarget::Auto { tags: vec![] }, plan_target: None, compare_models: vec![], agent_profile_id: None, mode: Default::default(),
-            routing: Default::default(), auto_approve: None, created_at, updated_at: created_at, archived: false, pinned: false, cost_usd: 0.0, total_tokens: 0,
-        }
-    }
-
-    fn auto(session: Option<&str>, prompt_head: &str, started: i64) -> RunningAutomation {
-        RunningAutomation { id: "a".into(), name: "A".into(), started, session: session.map(str::to_string), prompt_head: prompt_head.into() }
+    fn auto(id: &str, session: Option<&str>, started: i64) -> RunningAutomation {
+        RunningAutomation { id: id.into(), name: id.to_uppercase(), started, session: session.map(str::to_string) }
     }
 
     #[test]
-    fn an_automation_claims_its_own_run_only() {
-        // a run in a new chat, titled after the prompt and made when the automation started
-        let a = auto(None, "Summarise open todos in the repo", 10_000);
-        assert!(run_belongs_to(&a, &meta("s1", "Summarise open todos in the repo", 10_050)));
-        // a chat made long before (a channel reply in an old chat) or about something else
-        assert!(!run_belongs_to(&a, &meta("s2", "Summarise open todos in the repo", 1_000)));
-        assert!(!run_belongs_to(&a, &meta("s3", "Hello from Telegram", 10_050)));
-        // a long prompt: the title holds its first characters only
-        let long = auto(None, &"x".repeat(200), 10_000);
-        assert!(run_belongs_to(&long, &meta("s4", &"x".repeat(60), 10_000)));
-        // "continue this chat": the chat id decides
-        let cont = auto(Some("chat-9"), "anything", 10_000);
-        assert!(run_belongs_to(&cont, &meta("chat-9", "Older title", 1)));
-        assert!(!run_belongs_to(&cont, &meta("chat-8", "anything", 10_000)));
+    fn an_automation_claims_the_run_in_its_reported_chat_only() {
+        let autos = vec![auto("a", Some("chat-1"), 10), auto("b", None, 20), auto("c", Some("chat-3"), 30)];
+        let claimed = vec![false; 3];
+        assert_eq!(owner_of(&autos, &claimed, "chat-1"), Some(0));
+        assert_eq!(owner_of(&autos, &claimed, "chat-3"), Some(2));
+        // a channel reply or API call in another chat, whatever its title, belongs to no automation
+        assert_eq!(owner_of(&autos, &claimed, "chat-9"), None);
+        // an automation whose chat is not reported yet claims nothing (it is listed as starting instead)
+        assert_eq!(owner_of(&autos, &[false, false, false], ""), None);
+        // a run is claimed once
+        assert_eq!(owner_of(&autos, &[true, false, false], "chat-1"), None);
     }
 }

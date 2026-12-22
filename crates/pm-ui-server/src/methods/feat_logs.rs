@@ -270,6 +270,15 @@ fn debug_snapshot(ctx: &Arc<UiCtx>) -> RpcResult {
     }))
 }
 
+/// The method name a failed request is logged under: a call through the manual call box names the method it called
+/// (S2-138), so the Debug page does not list every such failure as `polymind.debug.call`.
+pub(crate) fn logged_method(method: &str, params: &Value) -> String {
+    match (method, p_str(params, "method").map(str::trim).filter(|m| !m.is_empty())) {
+        ("polymind.debug.call", Some(inner)) => format!("{inner} (via polymind.debug.call)"),
+        _ => method.to_string(),
+    }
+}
+
 async fn debug_call(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let method = p_str(p, "method").ok_or_else(|| RpcError::invalid("method required"))?;
     if !is_read_only(method) {

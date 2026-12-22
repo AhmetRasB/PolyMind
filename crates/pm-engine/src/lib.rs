@@ -970,6 +970,23 @@ impl Engine {
         session_id: Option<String>,
         policy: Option<AutoApprove>,
     ) -> PmResult<HeadlessOutcome> {
+        self.run_headless_outcome_reporting(prompt, target, agent_profile_id, cwd, session_id, policy, |_| {}).await
+    }
+
+    /// Like [`Engine::run_headless_outcome`], and calls `on_session` with the run's chat id once the run is registered
+    /// (it shows in [`Engine::headless_runs`]) and before the model is asked, so a caller knows which windowless run
+    /// is its own without matching titles (S2-139).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_headless_outcome_reporting(
+        self: &Arc<Self>,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+        on_session: impl FnOnce(&str) + Send,
+    ) -> PmResult<HeadlessOutcome> {
         let mut policy = policy.unwrap_or_else(headless_default_policy);
         policy.yolo = false;
         let cwd = cwd.filter(|p| !p.as_os_str().is_empty());
@@ -1001,6 +1018,7 @@ impl Engine {
         rp.headless = true;
         self.register_run(&run_id, &session, 0, &cancel, true);
         lock(&self.headless_policy).insert(run_id.clone(), policy);
+        on_session(&session.id);
         let out = self.run_agent(rp).await;
         lock(&self.headless_policy).remove(&run_id);
         let cancelled = out.stop == StopReason::Cancelled;

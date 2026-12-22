@@ -20,6 +20,7 @@ use std::time::Duration;
 use pm_types::*;
 
 pub use local::LocalRuntime;
+pub use routing::USAGE_STOPPED;
 pub use secrets::{KeyringSecrets, MemorySecrets};
 pub use state::KEYS_PREFIX;
 
@@ -921,6 +922,16 @@ impl ModelRouter for Router {
 
     async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo> {
         self.st.read().unwrap().find_model(m)
+    }
+
+    /// For Auto the head of `auto_candidates` (same filters, order and provider preference as a real request); for a
+    /// fixed model that model. Presets are not resolved here.
+    async fn first_candidate(&self, target: &RouteTarget, prefs: &RoutingPrefs, tools: bool) -> Option<ModelRef> {
+        match target {
+            RouteTarget::Model { model, .. } => Some(model.clone()),
+            RouteTarget::Auto { tags } => self.auto_candidates(tags, prefs, &routing::Needs { tools, ..Default::default() }).into_iter().next(),
+            RouteTarget::Preset { .. } => None,
+        }
     }
 
     async fn refresh(&self) -> Result<(), ProviderError> {

@@ -144,27 +144,6 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Sessions whose headless run the user stopped (Background runs > Stop), with the time of the stop. A runner that
-/// reports the engine's outcome (`HeadlessRunner::run_outcome`) says itself that a run was stopped; for one that
-/// cannot, the scheduler looks here to record the run as "cancelled".
-/// Session ids are unique across gateways, so one table serves them all.
-static STOPPED_SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> = std::sync::OnceLock::new();
-/// Marks older than this are dropped (a stop that never matched an automation run, e.g. a channel reply).
-const STOP_MARK_TTL_MS: i64 = 10 * 60_000;
-
-fn stopped_sessions() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, i64>> {
-    STOPPED_SESSIONS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Was the run in `session_id` that started at `started_ms` stopped by the user? Consumes the mark. A mark set before
-/// the run started belongs to an earlier run of the same session and does not count.
-fn take_stop_mark(session_id: &str, started_ms: i64) -> bool {
-    if session_id.is_empty() {
-        return false;
-    }
-    stopped_sessions().remove(session_id).is_some_and(|at| at >= started_ms)
-}
-
 /// What one execution produced (the run record is built from it).
 struct RunOutcome {
     /// The user stopped the run before it finished.
@@ -433,6 +412,7 @@ impl Gateway {
         // Cleared only after the history row exists, so a listener that sees "not running" also finds the run.
         self.running_auto.lock().unwrap().remove(&a.id);
         self.auto_started.lock().unwrap().remove(&a.id);
+        self.auto_sessions.lock().unwrap().remove(&a.id);
         if let Some(cur) = cur {
             self.emit_automation(&cur);
         }
@@ -484,13 +464,10 @@ impl Gateway {
         self.auto_started.lock().unwrap().clone()
     }
 
-    /// The user stopped the windowless run working in `session_id` (Background runs > Stop). Call it before cancelling
-    /// the run: when that run belongs to an automation, its history row then says "cancelled" instead of "ok".
-    pub fn note_session_stopped(&self, session_id: &str) {
-        let now = now_ms();
-        let mut m = stopped_sessions();
-        m.retain(|_, at| now - *at < STOP_MARK_TTL_MS);
-        m.insert(session_id.to_string(), now);
+    /// The chat the running automation `id` works in, once its runner reported it
+    /// ([`crate::HeadlessRunner::run_outcome_reporting`]); `None` when it is not running or not reported yet.
+    pub fn running_automation_session(&self, id: &str) -> Option<String> {
+        self.auto_sessions.lock().unwrap().get(id).cloned()
     }
 
     /// Is `id` outside its active hours right now? Manual runs follow the window like scheduled ones (the editor says
@@ -552,11 +529,17 @@ impl Gateway {
             Some(id) => self.store.get_session(id).await.ok().flatten().map(|m| m.total_tokens).unwrap_or(0),
             None => 0,
         };
-        let run_started = now_ms();
-        let run = self.runner.run_outcome(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone()).await;
+        // The runner reports the run's chat as soon as it exists, so Background runs can tell this automation's run
+        // from the other windowless runs by its chat id.
+        let sessions = self.auto_sessions.clone();
+        let auto_id = a.id.clone();
+        let report: crate::SessionReport = Box::new(move |sid: &str| {
+            sessions.lock().unwrap().insert(auto_id, sid.to_string());
+        });
+        let run = self.runner.run_outcome_reporting(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone(), report).await;
         let finished = now_ms();
-        // The engine says itself whether the run was stopped; the stop mark is kept for runners that cannot tell.
-        let cancelled = matches!(&run, Ok(r) if take_stop_mark(&r.session_id, run_started) || r.cancelled);
+        // The engine says itself whether the run was stopped (`Engine::run_headless_outcome`).
+        let cancelled = matches!(&run, Ok(r) if r.cancelled);
         let outcome = run.map(|r| (r.session_id, r.text));
         let (sid, text, result_str, err) = match &outcome {
             Ok((sid, text)) if cancelled => (sid.clone(), text.clone(), "stopped".to_string(), None),
@@ -636,20 +619,7 @@ impl Gateway {
                 Ok(())
             }
             Delivery::Channel { channel_id, to } => self.send_to_channel(channel_id, to.as_deref(), text).await,
-            Delivery::Webhook { url } => {
-                let resp = self
-                    .http
-                    .post(url)
-                    .timeout(Duration::from_secs(20))
-                    .json(&json!({"automation": a.name, "automationId": a.id, "text": text}))
-                    .send()
-                    .await
-                    .map_err(|e| PmError::other(e.without_url()))?;
-                if !resp.status().is_success() {
-                    return Err(PmError::Other(format!("webhook returned {}", resp.status())));
-                }
-                Ok(())
-            }
+            Delivery::Webhook { url } => self.post_webhook(url, &json!({"automation": a.name, "automationId": a.id, "text": text})).await,
         }
     }
 }
@@ -752,45 +722,28 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stop_marks_only_count_for_runs_that_started_before_the_stop() {
-        let sid = format!("stop-mark-{}", new_id());
-        assert!(!take_stop_mark(&sid, 0));
-        stopped_sessions().insert(sid.clone(), 1_000);
-        assert!(!take_stop_mark(&sid, 2_000), "a mark from an earlier run of the same session");
-        assert!(!take_stop_mark(&sid, 0), "the mark is consumed");
-        stopped_sessions().insert(sid.clone(), 3_000);
-        assert!(take_stop_mark(&sid, 2_000));
-        assert!(!take_stop_mark("", 0));
-    }
-
-    /// A run the user stops (Background runs > Stop) is recorded as cancelled, not as a finished "ok" run, and
-    /// delivers nothing. The next run of the same session is an ordinary one again.
+    /// Background runs find an automation's windowless run by the chat the runner reported (S2-139): it is known
+    /// while the run works, before the answer, and forgotten once the run ended.
     #[tokio::test]
-    async fn a_stopped_run_is_recorded_as_cancelled() {
+    async fn a_running_automation_knows_its_chat_while_it_runs() {
         use crate::tests_support::*;
-        let store = Arc::new(MemStore::default());
         let runner = Arc::new(EchoRunner::default());
-        let gw = Gateway::new(FakeRouter::new(vec![]), store, Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
         gw.init().await.unwrap();
-        let sid = format!("stopped-{}", new_id());
-        gw.save_automation(automation("stopme", &sid, None)).await.unwrap();
+        let sid = format!("reported-{}", new_id());
+        gw.save_automation(automation("reports", &sid, None)).await.unwrap();
+        assert_eq!(gw.running_automation_session("reports"), None);
 
         let hold = runner.hold.clone().write_owned().await;
-        gw.start_automation_now("stopme").unwrap();
-        assert!(wait_for(|| !runner.calls.lock().unwrap().is_empty()).await);
-        gw.note_session_stopped(&sid);
+        gw.start_automation_now("reports").unwrap();
+        assert!(wait_for(|| gw.running_automation_session("reports").is_some()).await, "the chat is reported before the run ends");
+        assert_eq!(gw.running_automation_session("reports").as_deref(), Some(sid.as_str()));
+        assert!(gw.running_automations().contains_key("reports"), "still running");
         drop(hold);
-        assert!(wait_for(|| !gw.running_automations().contains_key("stopme")).await);
-        let runs = gw.list_automation_runs(Some("stopme")).await;
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].status, "cancelled");
-        assert!(!runs[0].delivered);
-
-        gw.start_automation_now("stopme").unwrap();
-        assert!(wait_for(|| runner.calls.lock().unwrap().len() == 2 && !gw.running_automations().contains_key("stopme")).await);
-        let runs = gw.list_automation_runs(Some("stopme")).await;
-        assert_eq!(runs[0].status, "ok", "{runs:?}");
+        assert!(wait_for(|| !gw.running_automations().contains_key("reports")).await);
+        assert_eq!(gw.running_automation_session("reports"), None, "forgotten once the run ended");
+        let runs = gw.list_automation_runs(Some("reports")).await;
+        assert_eq!(runs[0].status, "ok", "a run nobody stopped is not cancelled: {runs:?}");
         gw.shutdown().await;
     }
 
@@ -812,6 +765,30 @@ mod tests {
         assert!(!runs[0].delivered);
         assert_eq!(gw.get_automation("enginestop").unwrap().last_result.as_deref(), Some("stopped"));
         gw.shutdown().await;
+    }
+
+    /// S2-173: a webhook whose public host name resolves to a link-local or private address is refused when the
+    /// automation delivers (fake resolver, no network), for automation webhooks and webhook channels alike.
+    #[tokio::test]
+    async fn a_webhook_name_that_resolves_to_a_private_address_is_refused_at_send_time() {
+        use crate::tests_support::*;
+        struct Fake;
+        impl crate::outbound::Lookup for Fake {
+            fn lookup(&self, host: String) -> std::pin::Pin<Box<dyn std::future::Future<Output = std::io::Result<Vec<std::net::SocketAddr>>> + Send>> {
+                let ip = if host == "metadata.example.com" { "169.254.169.254" } else { "10.1.2.3" };
+                Box::pin(async move { Ok(vec![std::net::SocketAddr::new(ip.parse().unwrap(), 0)]) })
+            }
+        }
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), Arc::new(EchoRunner::default()));
+        gw.set_webhook_lookup(Arc::new(Fake));
+        for url in ["https://metadata.example.com/hook", "http://intranet.example.com/in"] {
+            let mut a = automation("hook", "s", None);
+            a.delivery = Delivery::Webhook { url: url.into() };
+            let e = gw.deliver(&a, "hello").await.unwrap_err().to_string();
+            assert!(e.contains("private network"), "{url}: {e}");
+        }
+        let e = gw.post_webhook("http://169.254.169.254/latest", &json!({})).await.unwrap_err().to_string();
+        assert!(e.contains("private network"), "{e}");
     }
 
     /// S2-69: "Run now" on a one-shot before its time does not use it up: the planned run still happens.

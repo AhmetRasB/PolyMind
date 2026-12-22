@@ -1790,6 +1790,106 @@ async fn a_stopped_headless_run_comes_back_cancelled() {
     assert!(!out.cancelled && out.text == "done");
 }
 
+/// S2-139: the caller learns the run's chat while the run is registered as headless, before the answer.
+#[tokio::test]
+async fn a_headless_run_reports_its_chat_before_the_answer() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("done") });
+    let seen = Arc::new(Mutex::new(None::<(String, bool)>));
+    let s2 = seen.clone();
+    let e = h.engine.clone();
+    let out = h
+        .engine
+        .run_headless_outcome_reporting("go", None, None, None, None, None, move |sid| {
+            let listed = e.headless_runs().iter().any(|(_, s, _)| s == sid);
+            *s2.lock().unwrap() = Some((sid.to_string(), listed));
+        })
+        .await
+        .unwrap();
+    let (sid, listed) = seen.lock().unwrap().clone().expect("the chat was reported");
+    assert_eq!(sid, out.session_id);
+    assert!(listed, "reported while the run shows among the headless runs");
+    assert_eq!(out.text, "done");
+}
+
+/// S1-58: an Auto turn is sized for the model Auto tries first. Its first candidate has an 8k window, so a big
+/// non-core tool spec is left out, even though a 128k candidate exists; when the router cannot say which model comes
+/// first, the largest window is assumed and the spec is sent.
+#[tokio::test]
+async fn an_auto_turn_is_sized_for_the_first_candidate() {
+    struct BigTool;
+    #[async_trait::async_trait]
+    impl Tool for BigTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec { name: "big_tool".into(), description: "x ".repeat(6_000), input_schema: json!({"type":"object"}) }
+        }
+        fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
+            RiskLevel::ReadOnly
+        }
+        async fn call(&self, _input: Value, _ctx: &ToolContext) -> ToolOutput {
+            ToolOutput::ok("ok")
+        }
+    }
+    struct FirstPick(Arc<FakeRouter>, Option<ModelRef>);
+    #[async_trait::async_trait]
+    impl ModelRouter for FirstPick {
+        async fn chat_stream(&self, t: &RouteTarget, p: &RoutingPrefs, r: ChatRequest, c: CancellationToken) -> Result<(ModelRef, ChatStream), ProviderError> {
+            self.0.chat_stream(t, p, r, c).await
+        }
+        async fn list_models(&self) -> Vec<ModelInfo> {
+            self.0.list_models().await
+        }
+        async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo> {
+            self.0.get_model(m).await
+        }
+        async fn refresh(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn first_candidate(&self, _t: &RouteTarget, _p: &RoutingPrefs, _tools: bool) -> Option<ModelRef> {
+            self.1.clone()
+        }
+    }
+    async fn tools_sent(first: Option<ModelRef>) -> Vec<String> {
+        let inner = Arc::new(FakeRouter {
+            script: Box::new(|_, _, _| text_events("answer")),
+            calls: Mutex::new(vec![]),
+            models: vec![info("small/m", 8_000, true), info("big/m", 128_000, true)],
+            hang: false,
+        });
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let ev2 = events.clone();
+        let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![Arc::new(BigTool), Arc::new(FakeTool { name: "read_file", risk: RiskLevel::ReadOnly, calls: Arc::new(Mutex::new(vec![])) })]));
+        let cfg = EngineConfig { default_target: RouteTarget::Auto { tags: vec![] }, checkpoints_enabled: false, ..Default::default() };
+        let engine = Engine::new(
+            EngineDeps {
+                router: Arc::new(FirstPick(inner.clone(), first)),
+                tools,
+                store: Arc::new(MemStore::default()),
+                checkpointer: None,
+                permission: Arc::new(ScriptGate { decision: PermissionDecision::Allow, asked: AtomicUsize::new(0) }),
+                events: EventSink::new(move |e| ev2.lock().unwrap().push(e)),
+            },
+            cfg,
+        );
+        engine.set_home_dir(Some(tmpdir()));
+        let s = engine.create_session(CreateSessionArgs::default()).await.unwrap();
+        let run = engine.send(SendArgs::text(&s.id, "hello")).await.unwrap();
+        for _ in 0..500 {
+            if events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id, .. } if *run_id == run)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (_, req) = inner.recorded().into_iter().find(|(_, r)| !is_title(r)).expect("the turn reached the router");
+        req.tools.iter().map(|t| t.name.clone()).collect()
+    }
+    let small = tools_sent(Some(mref("small/m"))).await;
+    assert!(!small.contains(&"big_tool".to_string()) && small.contains(&"read_file".to_string()), "{small:?}");
+    let unknown = tools_sent(None).await;
+    assert!(unknown.contains(&"big_tool".to_string()), "{unknown:?}");
+    let big = tools_sent(Some(mref("big/m"))).await;
+    assert!(big.contains(&"big_tool".to_string()), "{big:?}");
+}
+
 /// A prompt too long for the model (413) moves to a model with a larger window instead of failing, and says so.
 #[tokio::test]
 async fn too_long_for_the_model_moves_to_a_larger_window() {

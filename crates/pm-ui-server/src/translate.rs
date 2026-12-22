@@ -426,6 +426,14 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
             extra_tr.push_str(" Görselleri okuyabilen bir model gerekiyor.");
             extra_en.push_str(" A model that can read images is required.");
         }
+        // the router's hint about the kinds Auto leaves out unless allowed (routing.rs auto_left_out_hint, S1-61)
+        if l.contains("signed-in subscription apps are used by auto") {
+            extra_tr.push_str(" Oturum açılmış abonelik uygulamalarını Otomatik yalnızca Yönlendirme bölümünde izin verirseniz kullanır; ya da modellerinden birini seçin.");
+            extra_en.push_str(" Signed-in subscription apps are used by Auto only when you allow them under Routing, or pick one of their models.");
+        } else if l.contains("trial providers are used by auto") {
+            extra_tr.push_str(" Deneme sağlayıcılarını Otomatik yalnızca Yönlendirme bölümünde izin verirseniz kullanır; ya da modellerinden birini seçin.");
+            extra_en.push_str(" Trial providers are used by Auto only when you allow them under Routing, or pick one of their models.");
+        }
         return match (local, tr) {
             (true, true) => format!("Yerel model bulunamadı. Ayarlar'dan bir yerel çalışma zamanı başlatın ve bir model indirin, sonra tekrar deneyin.{extra_tr}"),
             (true, false) => format!("No local model is available. Start a local runtime in Settings and download a model, then try again.{extra_en}"),
@@ -1786,6 +1794,13 @@ mod tests {
         assert!(t.starts_with("Yerel model bulunamadı") && !t.contains("[\""), "{t}");
         assert!(friendly_error(local, false).starts_with("No local model"));
         assert_eq!(friendly_error("boom", true), "boom");
+        // S1-61: the router's opt-in hint reads in the window's language
+        for (kind, tr_word) in [("Signed-in subscription apps", "abonelik uygulamalarını"), ("Trial providers", "Deneme sağlayıcılarını")] {
+            let raw = format!("model not found: no usable model matches tags [] + tool support. Enable a provider and add a key (or start a local runtime) in Settings. {kind} are used by Auto only when you allow them under Routing, or pick one of their models.");
+            let t = friendly_error(&raw, true);
+            assert!(t.contains(tr_word) && t.contains("Yönlendirme") && !t.contains("Routing"), "{t}");
+            assert!(friendly_error(&raw, false).contains("allow them under Routing"));
+        }
     }
 
     #[test]

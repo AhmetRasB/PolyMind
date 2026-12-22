@@ -129,6 +129,13 @@ struct Tot {
     output: u64,
     requests: u64,
     errors: u64,
+    /// Requests the user stopped before the model finished (not errors, S2-103).
+    stopped: u64,
+}
+
+/// Was this request stopped by the user (Stop, a cancelled run) before the model finished?
+fn is_stopped(r: &UsageRecord) -> bool {
+    r.ok && r.error.as_deref() == Some(pm_router::USAGE_STOPPED)
 }
 
 impl Tot {
@@ -138,6 +145,9 @@ impl Tot {
         self.requests += 1;
         if !r.ok {
             self.errors += 1;
+        }
+        if is_stopped(r) {
+            self.stopped += 1;
         }
     }
     fn total(&self) -> u64 {
@@ -149,7 +159,7 @@ impl Tot {
             "input": self.input, "output": self.output, "cacheRead": 0, "cacheWrite": 0,
             "totalTokens": self.total(), "totalCost": 0, "inputCost": 0, "outputCost": 0,
             "cacheReadCost": 0, "cacheWriteCost": 0, "missingCostEntries": 0, "cacheUnmeasuredInput": 0,
-            "requests": self.requests, "errors": self.errors,
+            "requests": self.requests, "errors": self.errors, "stopped": self.stopped,
         })
     }
     fn with_date(&self, date: &str) -> Value {
@@ -256,7 +266,8 @@ fn tot_of(recs: &[&UsageRecord]) -> Tot {
 
 fn message_counts(recs: &[&UsageRecord]) -> Value {
     let errors = recs.iter().filter(|r| !r.ok).count();
-    json!({ "total": recs.len(), "user": 0, "assistant": recs.len() - errors, "toolCalls": 0, "toolResults": 0, "errors": errors })
+    let stopped = recs.iter().filter(|r| is_stopped(r)).count();
+    json!({ "total": recs.len(), "user": 0, "assistant": recs.len() - errors, "toolCalls": 0, "toolResults": 0, "errors": errors, "stopped": stopped })
 }
 
 fn day_message_counts(date: &str, recs: &[&UsageRecord]) -> Value {

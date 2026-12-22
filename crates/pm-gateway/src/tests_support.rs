@@ -172,4 +172,19 @@ impl HeadlessRunner for EchoRunner {
         let (session_id, text) = self.run_with_policy(prompt, target, agent, cwd, session_id, policy).await?;
         Ok(crate::HeadlessRunOutcome { session_id, text, cancelled: *self.report_cancelled.lock().unwrap() })
     }
+
+    /// Reports the chat before the run starts, like the engine does.
+    async fn run_outcome_reporting(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent: Option<&str>,
+        cwd: Option<std::path::PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+        on_session: crate::SessionReport,
+    ) -> PmResult<crate::HeadlessRunOutcome> {
+        on_session(session_id.as_deref().unwrap_or("sess-1"));
+        self.run_outcome(prompt, target, agent, cwd, session_id, policy).await
+    }
 }

@@ -193,23 +193,37 @@ fn record_event(run_id: &str, payload: &Value) -> bool {
     true
 }
 
+/// A failed or stopped `finished` event the adapter makes itself (`message` in English): the run log keeps it in the
+/// page's language, and each window gets it in its own (S2-174).
+fn adapter_finished(run_id: &str, mode: &str, message: &str, status: &str, lang: Lang) -> (Value, OutFrame) {
+    let make = |lang: Lang| {
+        serde_json::to_value(CouncilEnvelope {
+            run_id: run_id.to_string(),
+            event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message: adapter_text(message, lang), status: status.into() },
+        })
+        .unwrap_or(Value::Null)
+    };
+    let frame = crate::translate::in_both(OutFrame::new(EVENT, make(Lang::En)), false, |v| *v = make(Lang::Tr));
+    (make(lang), frame)
+}
+
 /// Send the run's `finished` event (the held one, or a synthesized one when the work ended without it).
 fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
-    let payload = {
+    let frame = {
         let mut s = st();
         let Some(r) = s.runs.get_mut(run_id) else { return };
         if r.finished_at.is_some() {
             return;
         }
         let lang = r.lang;
-        let payload = r.held_finished.take().unwrap_or_else(|| {
-            let message = adapter_text(if crashed { "internal error" } else { "ended without result" }, lang);
-            serde_json::to_value(CouncilEnvelope {
-                run_id: run_id.to_string(),
-                event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message, status: if r.cancelled { "cancelled" } else { "failed" }.into() },
-            })
-            .unwrap_or(Value::Null)
-        });
+        let (payload, frame) = match r.held_finished.take() {
+            // the council's own event: its text is in the page's language already
+            Some(p) => (p.clone(), OutFrame::new(EVENT, p)),
+            None => {
+                let message = if crashed { "internal error" } else { "ended without result" };
+                adapter_finished(run_id, mode, message, if r.cancelled { "cancelled" } else { "failed" }, lang)
+            }
+        };
         r.finished_at = Some(now());
         r.success = payload.get("success").and_then(Value::as_bool);
         let status = payload.get("status").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| if r.success == Some(true) { "completed".into() } else { "failed".into() });
@@ -218,37 +232,33 @@ fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
         }
         r.status = Some(status);
         if r.events.len() < MAX_EVENTS {
-            r.events.push(payload.clone());
+            r.events.push(payload);
         }
-        payload
+        frame
     };
-    ctx.emit(OutFrame::new(EVENT, payload));
+    ctx.emit(frame);
 }
 
 /// End a run whose task did not stop in time: the project lock is released and the UI gets a `finished` event.
 fn force_finish(ctx: &Arc<UiCtx>, run_id: &str, message: &str) {
-    let payload = {
+    let frame = {
         let mut s = st();
         let Some(r) = s.runs.get_mut(run_id) else { return };
         if r.finished_at.is_some() {
             return;
         }
-        let payload = serde_json::to_value(CouncilEnvelope {
-            run_id: run_id.to_string(),
-            event: pm_council::CouncilEvent::Finished { mode: r.mode.into(), success: false, message: adapter_text(message, r.lang), status: "cancelled".into() },
-        })
-        .unwrap_or(Value::Null);
+        let (payload, frame) = adapter_finished(run_id, r.mode, message, "cancelled", r.lang);
         r.finished_at = Some(now());
         r.success = Some(false);
         r.cancelled = true;
         r.status = Some("cancelled".into());
         r.held_finished = None;
         if r.events.len() < MAX_EVENTS {
-            r.events.push(payload.clone());
+            r.events.push(payload);
         }
-        payload
+        frame
     };
-    ctx.emit(OutFrame::new(EVENT, payload));
+    ctx.emit(frame);
 }
 
 fn sink_for(ctx: &Arc<UiCtx>, run_id: &str) -> EventSink {
@@ -1408,6 +1418,15 @@ async fn history_resume(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_finished_event_the_adapter_makes_follows_each_windows_language() {
+        let (stored, f) = adapter_finished("r1", "plan", "Stopped.", "cancelled", Lang::Tr);
+        assert_eq!(stored["message"], "Durduruldu.", "the run log keeps the page's language");
+        assert_eq!(f.payload_for(false)["message"], "Stopped.");
+        assert_eq!(f.payload_for(true)["message"], "Durduruldu.");
+        assert_eq!(f.payload_for(true)["status"], "cancelled");
+    }
 
     #[test]
     fn every_cannot_run_reason_has_a_turkish_text() {

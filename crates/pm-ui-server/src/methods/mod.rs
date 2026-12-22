@@ -45,6 +45,7 @@ pub(crate) use polymind_studio::KV_LIBRARY_SESSION; // POLYMIND: studio
 #[allow(unused_imports)]
 pub(crate) use config::{config_schema, restore_saved_settings, ConfigDoc};
 pub(crate) use approvals::{close_confirmation, pending_confirmation_count, record_unanswered};
+pub(crate) use feat_logs::logged_method; // S2-138
 
 /// Core OpenClaw methods this server implements. See [`advertised_methods`] for the full list.
 pub const METHODS: &[&str] = &[

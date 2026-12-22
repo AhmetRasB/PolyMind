@@ -33,10 +33,16 @@ pub trait FrameIo: Send {
     async fn send_pong(&mut self, payload: Vec<u8>);
     /// Close with a WebSocket-style code and reason (1000 normal, 1008 policy, 1013 slow consumer, ...).
     async fn close(&mut self, code: u16, reason: &str);
+    /// The peer proved the token: transport limits that only apply before that are lifted. Default: nothing to lift.
+    fn authenticated(&mut self) {}
+    /// The transport stopped reading because the peer sent too much before proving the token. Default: never.
+    fn cut_before_auth(&self) -> bool {
+        false
+    }
 }
 
-/// The axum WebSocket of the loopback listener.
-pub(crate) struct WsIo(pub WebSocket);
+/// The axum WebSocket of the loopback listener, with the read budget of its socket (S2-76).
+pub(crate) struct WsIo(pub WebSocket, pub Option<Arc<crate::read_gate::ReadGate>>);
 
 #[async_trait::async_trait]
 impl FrameIo for WsIo {
@@ -57,6 +63,14 @@ impl FrameIo for WsIo {
     }
     async fn close(&mut self, code: u16, reason: &str) {
         let _ = self.0.send(Message::Close(Some(CloseFrame { code, reason: reason.to_string().into() }))).await;
+    }
+    fn authenticated(&mut self) {
+        if let Some(g) = &self.1 {
+            g.open();
+        }
+    }
+    fn cut_before_auth(&self) -> bool {
+        self.1.as_ref().is_some_and(|g| g.spent())
     }
 }
 

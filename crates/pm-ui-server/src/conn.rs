@@ -235,8 +235,8 @@ struct Done {
 }
 
 /// Run one loopback WebSocket connection to completion.
-pub(crate) async fn serve(ctx: Arc<UiCtx>, socket: WebSocket) {
-    serve_io(ctx, Box::new(WsIo(socket)), Principal::Local).await;
+pub(crate) async fn serve(ctx: Arc<UiCtx>, socket: WebSocket, gate: Arc<crate::read_gate::ReadGate>) {
+    serve_io(ctx, Box::new(WsIo(socket, Some(gate))), Principal::Local).await;
 }
 
 /// Run one connection over any [`FrameIo`] for `principal`. Returns immediately (closing the transport) when the
@@ -287,7 +287,12 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     })
     .await;
     let Ok(Some(text)) = first else {
-        close(io, 1008, "handshake timeout").await;
+        if io.cut_before_auth() {
+            // more than the pre-auth read budget (read_gate.rs): best effort, the peer may already see the socket end
+            close(io, 1009, "handshake too big").await;
+        } else {
+            close(io, 1008, "handshake timeout").await;
+        }
         return;
     };
     if !is_device && text.len() > MAX_HANDSHAKE_FRAME {
@@ -314,6 +319,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         return;
     }
     if !is_device {
+        io.authenticated();
         drop(pre_auth.take());
         let Some(g) = ConnGuard::take(&ctx, false) else {
             close(io, 1013, "too many connections").await;
@@ -419,7 +425,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                     Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false }
                                 }
                                 Err(e) => {
-                                    crate::logcap::note_rpc_error(&ctx2.boot_id, &method, &e.code, &e.message); // POLYMIND: logs (Debug page)
+                                    crate::logcap::note_rpc_error(&ctx2.boot_id, &methods::logged_method(&method, &params), &e.code, &e.message); // POLYMIND: logs (Debug page)
                                     // waiting for the desktop is not a failed attempt
                                     Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval && e.code != codes::NEEDS_DESKTOP_CONFIRM }
                                 }

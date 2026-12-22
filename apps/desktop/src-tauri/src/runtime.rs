@@ -191,6 +191,23 @@ impl HeadlessRunner for EngineRunner {
         let o = self.engine.run_headless_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
         Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
     }
+
+    /// Same run, and the chat it uses is reported as soon as the run is registered, so Background runs can name a
+    /// running automation before it ends.
+    #[allow(clippy::too_many_arguments)] // mirrors the HeadlessRunner trait method
+    async fn run_outcome_reporting(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+        on_session: pm_gateway::SessionReport,
+    ) -> PmResult<pm_gateway::HeadlessRunOutcome> {
+        let o = self.engine.run_headless_outcome_reporting(prompt, target, agent_profile_id, cwd, session_id, policy, on_session).await?;
+        Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
+    }
 }
 
 /// Build the core and start the loopback server. `static_dir` must contain the built UI (`index.html`).

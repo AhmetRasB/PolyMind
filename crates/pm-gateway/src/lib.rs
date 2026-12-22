@@ -6,6 +6,7 @@ mod channels;
 mod common;
 mod http;
 mod openai;
+mod outbound;
 mod routing;
 mod sched;
 #[cfg(test)]
@@ -71,7 +72,29 @@ pub trait HeadlessRunner: Send + Sync {
         let (session_id, text) = self.run_with_policy(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
         Ok(HeadlessRunOutcome { session_id, text, cancelled: false })
     }
+
+    /// Like [`HeadlessRunner::run_outcome`], and calls `on_session` with the run's chat id as soon as the run is
+    /// registered (`Engine::run_headless_outcome_reporting`), before the answer. The scheduler uses it to tell which
+    /// windowless run belongs to which automation. The default can only report the chat once the run has ended.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_outcome_reporting(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+        on_session: SessionReport,
+    ) -> PmResult<HeadlessRunOutcome> {
+        let out = self.run_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        on_session(&out.session_id);
+        Ok(out)
+    }
 }
+
+/// Called once with the chat id of a headless run ([`HeadlessRunner::run_outcome_reporting`]).
+pub type SessionReport = Box<dyn FnOnce(&str) + Send>;
 
 /// What one headless run produced.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -96,6 +119,8 @@ pub struct Gateway {
     pub(crate) events: EventSink,
     pub(crate) runner: Arc<dyn HeadlessRunner>,
     pub(crate) http: reqwest::Client,
+    /// Client of outgoing webhooks: public addresses only, checked when sending (S2-173, outbound.rs).
+    pub(crate) webhook_http: Mutex<reqwest::Client>,
     pub(crate) cfg: RwLock<GatewayConfig>,
     extra: Mutex<Option<axum::Router>>,
     server: tokio::sync::Mutex<Option<ServerHandle>>,
@@ -108,12 +133,33 @@ pub struct Gateway {
     pub(crate) running_auto: Mutex<HashSet<String>>,
     /// When each currently running automation started (unix ms).
     pub(crate) auto_started: Mutex<std::collections::HashMap<String, i64>>,
+    /// The chat each currently running automation works in, once the runner reported it.
+    pub(crate) auto_sessions: Arc<Mutex<std::collections::HashMap<String, String>>>,
     /// Serialises automation map changes with their store writes, so the saved row always matches the latest
     /// in-memory state (a run finishing while the user saves or deletes cannot write back an older copy).
     pub(crate) auto_persist: tokio::sync::Mutex<()>,
 }
 
 const CFG_KEY: &str = "gateway/config";
+
+impl Gateway {
+    /// Send one outgoing webhook (JSON body) to a public address; a private one is refused, also when a public name
+    /// resolves to it at send time.
+    pub(crate) async fn post_webhook(&self, url: &str, body: &serde_json::Value) -> PmResult<()> {
+        outbound::check_url(url)?;
+        let client = self.webhook_http.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let resp = client.post(url).timeout(Duration::from_secs(20)).json(body).send().await.map_err(outbound::send_error)?;
+        if !resp.status().is_success() {
+            return Err(PmError::Other(format!("webhook returned {}", resp.status())));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_webhook_lookup(&self, lookup: Arc<dyn outbound::Lookup>) {
+        *self.webhook_http.lock().unwrap() = outbound::webhook_client(lookup);
+    }
+}
 /// The API keys of the local server live in the secret store (OS keychain), not in the SQLite config row.
 const KEYS_PROVIDER: &str = "gateway";
 const KEYS_LABEL: &str = "api-keys";
@@ -138,6 +184,7 @@ impl Gateway {
             events,
             runner,
             http,
+            webhook_http: Mutex::new(outbound::webhook_client(Arc::new(outbound::SystemLookup))),
             cfg: RwLock::new(GatewayConfig::default()),
             extra: Mutex::new(None),
             server: tokio::sync::Mutex::new(None),
@@ -149,6 +196,7 @@ impl Gateway {
             sched: Mutex::new(None),
             running_auto: Mutex::new(HashSet::new()),
             auto_started: Mutex::new(Default::default()),
+            auto_sessions: Arc::new(Mutex::new(Default::default())),
             auto_persist: tokio::sync::Mutex::new(()),
         })
     }

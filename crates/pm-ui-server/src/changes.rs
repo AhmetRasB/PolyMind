@@ -33,6 +33,10 @@ pub(crate) fn change_event(method: &str, params: &Value, payload: &Value) -> Opt
             // nothing changed when the grant was already gone
             (payload["outcome"] == "revoked").then(|| (GRANTS_CHANGED, json!({ "reason": "revoke", "grantId": text(params, "grantId"), "ts": ts })))
         }
+        // the auto-approve panel's own revoke (one session's grant); nothing changed when it was already gone
+        "polymind.autoApprove.revokeGrant" if payload["removed"] == true => {
+            Some((GRANTS_CHANGED, json!({ "reason": "revoke", "sessionKey": text(params, "sessionKey"), "key": text(params, "key"), "ts": ts })))
+        }
         "approval.resolve" if params["decision"] == "allow-always" && payload["applied"] == true => {
             Some((GRANTS_CHANGED, json!({ "reason": "grant", "approvalId": text(params, "id"), "ts": ts })))
         }
@@ -65,6 +69,10 @@ mod tests {
         let (e, p) = change_event("exec.approval.grants.revoke", &json!({ "grantId": "s|k" }), &json!({ "outcome": "revoked" })).unwrap();
         assert_eq!((e, p["reason"].as_str(), p["grantId"].as_str()), (GRANTS_CHANGED, Some("revoke"), Some("s|k")));
         assert!(change_event("exec.approval.grants.revoke", &json!({ "grantId": "s|k" }), &json!({ "outcome": "not-found" })).is_none());
+        // S2-10: the auto-approve panel's revoke announces itself too
+        let (e, p) = change_event("polymind.autoApprove.revokeGrant", &json!({ "sessionKey": "agent:main:x", "key": "shell:git" }), &json!({ "ok": true, "removed": true })).unwrap();
+        assert_eq!((e, p["reason"].as_str(), p["key"].as_str(), p["sessionKey"].as_str()), (GRANTS_CHANGED, Some("revoke"), Some("shell:git"), Some("agent:main:x")));
+        assert!(change_event("polymind.autoApprove.revokeGrant", &json!({ "key": "shell:git" }), &json!({ "ok": true, "removed": false })).is_none());
         let (e, _) = change_event("approval.resolve", &json!({ "id": "a1", "decision": "allow-always" }), &json!({ "applied": true })).unwrap();
         assert_eq!(e, GRANTS_CHANGED);
         assert!(change_event("approval.resolve", &json!({ "id": "a1", "decision": "allow-once" }), &json!({ "applied": true })).is_none());

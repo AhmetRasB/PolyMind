@@ -381,6 +381,11 @@ async fn debug_snapshot_lists_unknown_methods_and_errors_and_the_call_box_is_rea
     let snap = c.request("polymind.debug.snapshot", json!({})).await;
     let names: Vec<&str> = snap["rpc"]["unknownMethods"].as_array().unwrap().iter().filter_map(|u| u["method"].as_str()).collect();
     assert!(names.contains(&"nothing.list") && !names.contains(&"polymind.debug.call"), "{names:?}");
+    // S2-138: the error rows name the method the call box called
+    let errors: Vec<&str> = snap["rpc"]["errors"].as_array().unwrap().iter().filter_map(|e| e["method"].as_str()).collect();
+    assert_eq!(errors[0], "nothing.list (via polymind.debug.call)", "newest first: {errors:?}");
+    assert!(errors.contains(&"config.set (via polymind.debug.call)"), "{errors:?}");
+    assert!(errors.contains(&"polymind.debug.call"), "a call with no method keeps the call box's own name: {errors:?}");
 }
 
 #[tokio::test]

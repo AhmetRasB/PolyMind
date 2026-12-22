@@ -278,7 +278,14 @@ impl Engine {
             let mut specs: Vec<ToolSpec> = tools.iter().filter(|t| !(plan_mode && Self::refused_in_plan(t))).map(|t| t.spec()).collect();
             let window = match &target {
                 RouteTarget::Model { .. } => budget::target_window(&target, info.as_ref(), &[]),
-                _ => budget::target_window(&target, None, &self.deps.router.list_models().await),
+                // Auto: the window of the model it will try first (S1-58), else the largest one Auto may pick
+                _ => match self.deps.router.first_candidate(&target, &self.routing_for(&session), tools_ok).await {
+                    Some(first) => match self.deps.router.get_model(&first).await {
+                        Some(i) => budget::target_window(&RouteTarget::Model { model: first, fallbacks: vec![] }, Some(&i), &[]),
+                        None => budget::target_window(&target, None, &self.deps.router.list_models().await),
+                    },
+                    None => budget::target_window(&target, None, &self.deps.router.list_models().await),
+                },
             };
             // Small-window models: the fixed part of the request (rules, memory bank, tool specs) is cut to a budget
             // so an ordinary turn stays small (an 8k model gets ~2.5k tokens of it).

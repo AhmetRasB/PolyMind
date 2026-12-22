@@ -394,3 +394,22 @@ async fn usage_groups_by_provider_model_day_source_and_filters() {
     assert_eq!(l.len(), 2);
     assert!(l.iter().any(|x| x["content"].as_str().unwrap().contains("rate limited")));
 }
+
+/// S2-103: a request the user stopped is counted on its own, not as an error and not hidden among plain successes.
+#[tokio::test]
+async fn stopped_requests_have_their_own_count() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let now = pm_types::now_ms();
+    let mut stopped = rec("s1", None, "groq", "llama-3.3-70b", 10, 4, true, "chat", now - 1000);
+    stopped.error = Some(pm_router::USAGE_STOPPED.into());
+    for r in [stopped, rec("s2", None, "groq", "llama-3.3-70b", 10, 4, true, "chat", now - 900), rec("s3", None, "groq", "llama-3.3-70b", 10, 0, false, "chat", now - 800)] {
+        h.store.record_usage(&r).await.unwrap();
+    }
+    let r = c.request("sessions.usage", json!({ "range": "30d", "mode": "utc", "projection": "overview" })).await;
+    assert_eq!(r["totals"]["requests"], 3);
+    assert_eq!(r["totals"]["errors"], 1);
+    assert_eq!(r["totals"]["stopped"], 1);
+    assert_eq!(r["aggregates"]["messages"]["stopped"], 1);
+    assert_eq!(r["aggregates"]["messages"]["errors"], 1);
+}

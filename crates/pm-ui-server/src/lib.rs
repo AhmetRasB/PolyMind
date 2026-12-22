@@ -15,6 +15,7 @@ mod hub;
 mod logcap; // POLYMIND: logs
 mod methods;
 mod policy; // remote access
+mod read_gate; // pre-auth read budget (S2-76)
 mod remote; // remote access
 mod remote_fake; // remote access
 mod send;

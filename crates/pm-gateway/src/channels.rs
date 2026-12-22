@@ -431,19 +431,7 @@ impl ChanCtx {
             }
             ChannelKind::Webhook => {
                 let url = self.setting("url").ok_or_else(|| PmError::Invalid("webhook channel has no outgoing `url` setting".into()))?;
-                let resp = self
-                    .gw
-                    .http
-                    .post(url)
-                    .timeout(Duration::from_secs(20))
-                    .json(&json!({"text": text, "channel": cfg.name}))
-                    .send()
-                    .await
-                    .map_err(|e| PmError::other(e.without_url()))?;
-                if !resp.status().is_success() {
-                    return Err(PmError::Other(format!("webhook returned {}", resp.status())));
-                }
-                Ok(())
+                self.gw.post_webhook(&url, &json!({"text": text, "channel": cfg.name})).await
             }
         }
     }

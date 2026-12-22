@@ -77,13 +77,23 @@ pub(crate) fn fit_disk(disk: &DiskContext, max_chars: usize) -> Option<DiskConte
     Some(out)
 }
 
-/// The window a request must fit for `target`: the model's own window, or for Auto the largest window among the
-/// tool-capable chat models the tags allow (if even the largest is small, every candidate is small).
+/// Whether Auto leaves `m` out unless the user allowed its kind or asked for it by tag: signed-in subscription apps,
+/// trial providers and experimental models.
+fn auto_skips(m: &ModelInfo, tags: &[String]) -> bool {
+    [model_label::SUBSCRIPTION, model_label::TRIAL, model_label::EXPERIMENTAL]
+        .iter()
+        .any(|l| m.tags.iter().any(|t| t == l) && !tags.iter().any(|t| t == l))
+}
+
+/// The window a request must fit for `target`: the model's own window, or for Auto (when the router cannot say which
+/// model it tries first) the largest window among the tool-capable chat models the tags allow, leaving out the ones
+/// Auto skips (if even the largest is small, every candidate is small).
 pub(crate) fn target_window(target: &RouteTarget, info: Option<&ModelInfo>, models: &[ModelInfo]) -> u64 {
     match target {
         RouteTarget::Model { .. } => info.and_then(|i| i.context_window).map(u64::from).unwrap_or(UNKNOWN_WINDOW),
         RouteTarget::Auto { tags } => models
             .iter()
+            .filter(|m| !auto_skips(m, tags))
             .filter(|m| m.capabilities.tools && tags.iter().all(|t| if t == "free" { m.free } else { m.tags.iter().any(|x| x == t) }))
             .filter_map(|m| m.context_window.map(u64::from))
             .max()
@@ -99,6 +109,29 @@ mod tests {
 
     fn spec(name: &str, desc_len: usize) -> ToolSpec {
         ToolSpec { name: name.into(), description: "x".repeat(desc_len), input_schema: json!({"type": "object"}) }
+    }
+
+    fn model(id: &str, window: u32, tags: &[&str]) -> ModelInfo {
+        ModelInfo {
+            id: id.into(), provider: "p".into(), display_name: id.into(), description: None, context_window: Some(window), max_output: None,
+            capabilities: Capabilities { tools: true, vision: false, reasoning: false, streaming: true, json_mode: false },
+            input_modalities: vec![Modality::Text], output_modalities: vec![Modality::Text], pricing: Pricing::Free, free: true,
+            tags: tags.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    /// S1-58: without a known first candidate Auto assumes the largest window of the models it may pick, not of the
+    /// subscription, trial or experimental ones it skips unless asked for by tag.
+    #[test]
+    fn auto_window_leaves_out_the_models_auto_skips() {
+        let models = vec![
+            model("small", 8_000, &[]),
+            model("cli", 1_000_000, &[model_label::SUBSCRIPTION]),
+            model("trial", 500_000, &[model_label::TRIAL]),
+            model("exp", 400_000, &[model_label::EXPERIMENTAL]),
+        ];
+        assert_eq!(target_window(&RouteTarget::Auto { tags: vec![] }, None, &models), 8_000);
+        assert_eq!(target_window(&RouteTarget::Auto { tags: vec![model_label::TRIAL.into()] }, None, &models), 500_000);
     }
 
     #[test]

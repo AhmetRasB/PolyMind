@@ -956,21 +956,30 @@ async fn idle_sockets_without_the_token_do_not_lock_out_the_real_window() {
     }
     let (mut c, _) = Client::open(&h).await;
     assert_eq!(c.request("health", json!({})).await["ok"], true);
-    // a huge `connect` before the token is checked is refused at once
+    // A huge `connect` before the token is checked is refused at once: the server stops reading at the pre-auth budget
+    // (S2-76, read_gate.rs) and closes with 1009, or the peer only sees the socket end when the close frame is lost to
+    // the unread rest of the frame.
     let mut req = h.url.as_str().into_client_request().unwrap();
     req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
     let (mut big, _) = tokio_tungstenite::connect_async(req).await.unwrap();
     let _ = big.next().await;
     let pad = "x".repeat(200 * 1024);
-    big.send(WsMsg::Text(json!({ "type": "req", "id": "1", "method": "connect", "params": { "pad": pad } }).to_string().into())).await.unwrap();
-    let mut code = None;
-    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(5), big.next()).await {
-        if let Ok(WsMsg::Close(Some(f))) = m {
-            code = Some(u16::from(f.code));
-            break;
+    let _ = tokio::time::timeout(Duration::from_secs(10), big.send(WsMsg::Text(json!({ "type": "req", "id": "1", "method": "connect", "params": { "pad": pad } }).to_string().into()))).await;
+    let mut ended = None;
+    while let Ok(m) = tokio::time::timeout(Duration::from_secs(10), big.next()).await {
+        match m {
+            Some(Ok(WsMsg::Close(Some(f)))) => {
+                ended = Some(Some(u16::from(f.code)));
+                break;
+            }
+            Some(Ok(WsMsg::Close(None))) | Some(Err(_)) | None => {
+                ended = Some(None);
+                break;
+            }
+            Some(Ok(_)) => continue,
         }
     }
-    assert_eq!(code, Some(1009));
+    assert!(matches!(ended, Some(Some(1009)) | Some(None)), "the big pre-auth frame must end the socket: {ended:?}");
     drop(idle);
 }
 

@@ -11,6 +11,7 @@ use crate::{MemorySecrets, Router};
 #[derive(Default)]
 struct MemStore {
     kv: Mutex<HashMap<String, serde_json::Value>>,
+    usage: Arc<Mutex<Vec<UsageRecord>>>,
 }
 
 fn unsupported<T>() -> PmResult<T> {
@@ -73,7 +74,8 @@ impl Store for MemStore {
     async fn add_checkpoint(&self, _: &Checkpoint) -> PmResult<()> {
         unsupported()
     }
-    async fn record_usage(&self, _: &UsageRecord) -> PmResult<()> {
+    async fn record_usage(&self, r: &UsageRecord) -> PmResult<()> {
+        self.usage.lock().unwrap().push(r.clone());
         Ok(())
     }
     async fn usage_summary(&self, _: &UsageQuery) -> PmResult<UsageSummary> {
@@ -1488,4 +1490,70 @@ async fn a_new_key_lists_models_and_removed_models_are_flagged() {
     assert!(r.delisted_models().is_empty());
     // no key: nothing is listed
     assert!(r.refresh_provider("openai").await.is_err());
+}
+
+/// S2-103: a stream the caller drops before the model finished is recorded as stopped (ok, with its own marker), a
+/// finished one as a plain success, so the Usage page can count stopped requests apart from errors.
+#[tokio::test]
+async fn a_stopped_stream_is_recorded_as_stopped_not_as_a_plain_success() {
+    let calls = Arc::new(Calls::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_: &str, _: Option<&str>, _: &str| Behavior::Ok("hi")), calls });
+    let store = Arc::new(MemStore::default());
+    let usage = store.usage.clone();
+    let r = Router::build(store, Arc::new(MemorySecrets::new()), factory, Router::builtin_catalog(), false).await.unwrap();
+    for id in ["claude-cli", "codex-cli", "gemini-cli"] {
+        r.set_provider_enabled(id, false).await.unwrap();
+    }
+    r.add_key("groq", "a", "k1").await.unwrap();
+    let t = model_target("groq/openai/gpt-oss-120b", &[]);
+    let wait = |n: usize| {
+        let usage = usage.clone();
+        async move {
+            // the record is written by a spawned task: wait for it, not for a fixed time
+            for _ in 0..500 {
+                if usage.lock().unwrap().len() >= n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("no usage record");
+        }
+    };
+
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "hi");
+    wait(1).await;
+    let (_, mut s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert!(matches!(s.next().await, Some(Ok(StreamEvent::TextDelta { .. }))));
+    drop(s); // Stop: the rest is never read
+    wait(2).await;
+
+    let recs = usage.lock().unwrap().clone();
+    assert!(recs[0].ok && recs[0].error.is_none(), "{:?}", recs[0]);
+    assert!(recs[1].ok, "a stop is not an error");
+    assert_eq!(recs[1].error.as_deref(), Some(crate::USAGE_STOPPED));
+}
+
+/// S1-58: the engine sizes an Auto request for the model Auto tries first; that is the head of the real candidate list.
+#[tokio::test]
+async fn first_candidate_is_the_head_of_the_auto_candidates() {
+    let (r, _) = setup(|_, _, _| Behavior::Ok("hi")).await;
+    r.add_key("groq", "a", "k1").await.unwrap();
+    let auto = RouteTarget::Auto { tags: vec![] };
+    let head = r.auto_candidates(&[], &prefs(), &crate::routing::Needs { tools: true, ..Default::default() }).into_iter().next();
+    assert!(head.is_some());
+    assert_eq!(r.first_candidate(&auto, &prefs(), true).await, head);
+    let fixed = model_target("groq/openai/gpt-oss-120b", &[]);
+    assert_eq!(r.first_candidate(&fixed, &prefs(), true).await, Some("groq/openai/gpt-oss-120b".parse().unwrap()));
+    assert_eq!(r.first_candidate(&RouteTarget::Preset { slug: "x".into() }, &prefs(), true).await, None);
+}
+
+/// S2-148: a short key shows only its last few characters; a long one its first and last four.
+#[test]
+fn short_keys_show_only_their_last_characters() {
+    use crate::state::mask_key;
+    assert_eq!(mask_key("abc"), "••••");
+    assert_eq!(mask_key("abcdefgh"), "••••fgh");
+    assert_eq!(mask_key("sk-0123456789abcdef"), "••••def");
+    assert_eq!(mask_key("gsk_abcdefghijklmnop1234"), "gsk_…1234");
 }

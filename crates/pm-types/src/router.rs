@@ -194,4 +194,12 @@ pub trait ModelRouter: Send + Sync {
     async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo>;
     /// Re-query providers for their model lists.
     async fn refresh(&self) -> Result<(), ProviderError>;
+
+    /// The model `target` would try first right now for a request that needs tools when `tools` is set, so a caller
+    /// can size the request for that model's window (S1-58). `None` = the router cannot tell (the default); callers
+    /// then assume the largest window the target allows.
+    async fn first_candidate(&self, target: &RouteTarget, prefs: &RoutingPrefs, tools: bool) -> Option<ModelRef> {
+        let _ = (target, prefs, tools);
+        None
+    }
 }

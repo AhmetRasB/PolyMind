@@ -784,6 +784,16 @@ async fn build_job(ctx: &UiCtx, snap: &Snapshot, a: &Automation) -> Value {
 
 /// The scheduler seeds the heartbeat job as "Proactive check" (stored in English); while the user has not renamed
 /// it, it is shown in the window's language.
+/// The `cron` event of a run that started or finished. The seeded automation's name follows each window's language
+/// (S2-174).
+fn cron_frame(action: &str, a: &Automation, state: Value) -> crate::hub::OutFrame {
+    let payload = json!({
+        "action": action, "jobId": a.id,
+        "job": { "id": a.id, "name": a.name, "enabled": a.enabled, "updatedAtMs": now_ms(), "state": state },
+    });
+    crate::translate::in_both(crate::hub::OutFrame::new("cron", payload), false, |v| localize_seeded_name(&mut v["job"], a, true))
+}
+
 fn localize_seeded_name(job: &mut Value, a: &Automation, turkish: bool) {
     if turkish && a.id == "heartbeat" && a.name == "Proactive check" {
         job["name"] = json!("Proaktif kontrol");
@@ -1535,13 +1545,7 @@ fn watch_changes(ctx: &Arc<UiCtx>, gw: Arc<Gateway>) {
                             };
                             if action != "updated" {
                                 let st = RunState { running_at: state.3, last_run_at: a.last_run_at, ..Default::default() };
-                                ctx.emit_event(
-                                    "cron",
-                                    json!({
-                                        "action": action, "jobId": a.id,
-                                        "job": { "id": a.id, "name": a.name, "enabled": a.enabled, "updatedAtMs": now_ms(), "state": state_json(a, &st) },
-                                    }),
-                                );
+                                ctx.emit(cron_frame(action, a, state_json(a, &st)));
                             }
                         }
                         _ => {}
@@ -1708,6 +1712,21 @@ mod tests {
             permissions: None,
             webhook_secret: None,
         }
+    }
+
+    /// S2-174: the seeded automation's name in a `cron` event follows each window's language; other names are the
+    /// user's own and go out once.
+    #[test]
+    fn cron_events_name_the_seeded_automation_in_each_windows_language() {
+        let mut a = auto(Delivery::Notification, Schedule::Every { minutes: 30 }, true);
+        a.id = "heartbeat".into();
+        a.name = "Proactive check".into();
+        let f = cron_frame("started", &a, json!({}));
+        assert_eq!(f.payload_for(false)["job"]["name"], "Proactive check");
+        assert_eq!(f.payload_for(true)["job"]["name"], "Proaktif kontrol");
+        let own = cron_frame("finished", &auto(Delivery::Notification, Schedule::Every { minutes: 5 }, true), json!({}));
+        assert!(own.other_language.is_none());
+        assert_eq!(own.payload_for(true)["job"]["name"], "n");
     }
 
     #[test]

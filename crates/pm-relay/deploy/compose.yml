@@ -26,7 +26,7 @@ services:
     volumes: ["relay-data:/data"]            # SQLite (WAL) lives here
     environment:
       PM_RELAY_LISTEN: "0.0.0.0:8080"
-      PM_RELAY_TRUSTED_PROXIES: ${PM_RELAY_TRUSTED_PROXIES:-172.31.240.1/32}   # the relay-net gateway below
+      PM_RELAY_TRUSTED_PROXIES: ${PM_RELAY_TRUSTED_PROXIES:-10.88.40.1/32}   # the relay-net gateway below; change it together with the subnet
       PM_RELAY_DB_PATH: /data/relay.db
       PM_RELAY_PUBLIC_URL: ${PM_RELAY_PUBLIC_URL:-https://polymind-relay.agotasoft.com}
       PM_RELAY_ALLOWED_ORIGINS: ${PM_RELAY_ALLOWED_ORIGINS:-https://polymind-app.agotasoft.com}
@@ -53,8 +53,10 @@ networks:
   relay-net:
     ipam:
       config:
-        - subnet: 172.31.240.0/24
-          gateway: 172.31.240.1
+        # Pick a range no other Docker network on the host uses (`docker network inspect` shows them). Set all three
+        # values in .env when the default overlaps: PM_RELAY_SUBNET, PM_RELAY_GATEWAY, PM_RELAY_TRUSTED_PROXIES.
+        - subnet: ${PM_RELAY_SUBNET:-10.88.40.0/24}
+          gateway: ${PM_RELAY_GATEWAY:-10.88.40.1}
 
 volumes:
   relay-data: {}

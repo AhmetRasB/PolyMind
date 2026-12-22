@@ -30,9 +30,13 @@ import type {
   SessionDeleteTarget,
   SessionListOptions,
 } from "../../lib/sessions/session-capability.ts";
-import { sessionDeleteConfirmationMessage } from "../../lib/sessions/session-delete-confirmation.ts";
+import {
+  sessionDeleteChildrenNotice,
+  sessionDeleteConfirmationMessage,
+} from "../../lib/sessions/session-delete-confirmation.ts";
 import { resolveUiSessionRowAgentId } from "../../lib/sessions/session-key.ts";
 import { formatPreservedWorktreesNotice } from "../../lib/sessions/worktree-preservation.ts";
+import { showToast } from "../../lib/toast.ts";
 import { runControlUiPluginAction } from "../../plugins/control-ui-actions.ts";
 import { sessionAgentId, sessionPathAgentId } from "./agent-scope.ts";
 import type { SessionsPageMutationResult } from "./mutation-runner.ts";
@@ -278,6 +282,11 @@ export function createSessionsPageMutations(host: SessionsPageMutationHost) {
       }
       if (result.preservedWorktrees.length > 0) {
         window.alert(formatPreservedWorktreesNotice(result.preservedWorktrees));
+      }
+      // POLYMIND: name the forks and sub-chats the server deleted with them (S2-27).
+      const childrenNotice = sessionDeleteChildrenNotice(result.removedChildren);
+      if (childrenNotice) {
+        showToast({ severity: undefined, message: childrenNotice });
       }
       if (result.deleted.length > 0) {
         host.onDeleted(scope, requests, result.deleted);

@@ -34,6 +34,13 @@ export const PreservedSessionWorktreeSchema = closedObject({
   reason: WorktreePreservationReasonSchema,
 });
 
+// POLYMIND: a chat deleted together with the one asked for (a fork or sub-chat under it), so the UI can name it.
+export const SessionsDeleteRemovedChildSchema = closedObject({
+  key: NonEmptyString,
+  title: Type.String(),
+  parentSessionId: Type.Optional(Type.Union([Type.String(), Type.Null()])),
+});
+
 export const SessionsDeleteResultSchema = closedObject({
   ok: Type.Literal(true),
   key: NonEmptyString,
@@ -41,9 +48,11 @@ export const SessionsDeleteResultSchema = closedObject({
   archived: Type.Array(NonEmptyString),
   purgeStatus: Type.Optional(Type.Enum(["purged", "already-absent"], { type: "string" })),
   worktreePreserved: Type.Optional(PreservedSessionWorktreeSchema),
+  removedChildren: Type.Optional(Type.Array(SessionsDeleteRemovedChildSchema)), // POLYMIND
 });
 
 export type SessionsDeleteParams = Static<typeof SessionsDeleteParamsSchema>;
 export type WorktreePreservationReason = Static<typeof WorktreePreservationReasonSchema>;
 export type PreservedSessionWorktree = Static<typeof PreservedSessionWorktreeSchema>;
 export type SessionsDeleteResult = Static<typeof SessionsDeleteResultSchema>;
+export type SessionsDeleteRemovedChild = Static<typeof SessionsDeleteRemovedChildSchema>;

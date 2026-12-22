@@ -50,6 +50,9 @@ const ModelUnavailableReasonSchema = Type.Union([
   Type.Literal("auth-failed"),
   Type.Literal("cooldown"),
   Type.Literal("unsupported-runtime"),
+  // POLYMIND: a model the provider no longer offers (404/410), and a signed-in CLI whose account may not use it.
+  Type.Literal("model-gone"),
+  Type.Literal("not-eligible"),
 ]);
 
 const ModelServiceTierObservationSchema = closedObject({
@@ -62,6 +65,8 @@ const ModelRuntimeProperties = {
   manualSelectionAllowed: Type.Optional(Type.Boolean()),
   unavailableReason: Type.Optional(ModelUnavailableReasonSchema),
   unavailableUntil: Type.Optional(Type.Integer({ minimum: 0 })),
+  // POLYMIND: why a signed-in CLI cannot run the model ("sign_in_again", "not_eligible").
+  cliProblem: Type.Optional(NonEmptyString),
   contextWindow: Type.Optional(Type.Integer({ minimum: 1 })),
   contextTokens: Type.Optional(Type.Integer({ minimum: 1 })),
   local: Type.Optional(Type.Boolean()),

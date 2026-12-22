@@ -32,6 +32,14 @@ describe("unknown slash commands (Polymind)", () => {
     expect(unknownSlashCommandName("/123")).toBeNull();
   });
 
+  it("sends a message that starts with a folder, but still catches /foo (S2-154)", () => {
+    replaceSlashCommands(serverList());
+    expect(unknownSlashCommandName("/tmp is full")).toBeNull();
+    expect(unknownSlashCommandName("/var has no space left")).toBeNull();
+    expect(unknownSlashCommandName("/Users is where homes live")).toBeNull();
+    expect(unknownSlashCommandName("/foo is full")).toBe("foo");
+  });
+
   it("calls nothing unknown before the server's list is loaded", () => {
     replaceSlashCommands(buildFallbackSlashCommands());
     expect(unknownSlashCommandName("/foo")).toBeNull();

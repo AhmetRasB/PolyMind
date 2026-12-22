@@ -633,8 +633,40 @@ export function unknownSlashCommandName(text: string): string | null {
   if (!match || parseSlashCommand(text)) {
     return null;
   }
-  return match[1] ?? null;
+  const name = match[1] ?? null;
+  // A message about a top-level folder ("/tmp is full") is a message, not a command (S2-154).
+  return name && ROOT_FOLDERS.has(name) ? null : name;
 }
+
+/** Top-level folders of macOS and Linux that a message may start with. */
+const ROOT_FOLDERS = new Set([
+  "Applications",
+  "Library",
+  "System",
+  "Users",
+  "Volumes",
+  "bin",
+  "boot",
+  "dev",
+  "etc",
+  "home",
+  "lib",
+  "media",
+  "mnt",
+  "nix",
+  "opt",
+  "private",
+  "proc",
+  "root",
+  "run",
+  "sbin",
+  "snap",
+  "srv",
+  "sys",
+  "tmp",
+  "usr",
+  "var",
+]);
 
 export function isChatControlCommand(text: string): boolean {
   const key = parseSlashCommand(text)?.command.key;

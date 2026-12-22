@@ -7,7 +7,7 @@ import type {
   ModelCatalogResult,
   SessionsListResult,
 } from "../../api/types.ts";
-import { t } from "../../i18n/index.ts";
+import { i18n, t } from "../../i18n/index.ts";
 import { registerModelControlsEnglish } from "../../i18n/locales/en-model-controls.ts";
 import { resolveModelRuntimeEntry } from "../model-runtime-choice.ts";
 import {
@@ -262,6 +262,17 @@ export function hasNoConnectedChatModel(
   );
 }
 
+const POLYMIND_UNAVAILABLE_TEXT = {
+  "not-eligible": [
+    "This account may not use this model through its CLI. Pick another model.",
+    "Bu hesap bu modeli CLI üzerinden kullanamıyor. Başka bir model seçin.",
+  ],
+  "model-gone": [
+    "The provider no longer offers this model. Pick another model.",
+    "Sağlayıcı bu modeli artık sunmuyor. Başka bir model seçin.",
+  ],
+} as const;
+
 export function chatModelUnavailableMessage(
   reason: ModelCatalogEntry["unavailableReason"],
   inference?: "worker",
@@ -274,6 +285,11 @@ export function chatModelUnavailableMessage(
   }
   if (reason === "unsupported-runtime") {
     return t("chat.modelControls.runtimeUnavailable");
+  }
+  // POLYMIND: reasons only the Polymind server sends (S1-59).
+  if (reason === "not-eligible" || reason === "model-gone") {
+    const [en, tr] = POLYMIND_UNAVAILABLE_TEXT[reason];
+    return i18n.getLocale() === "tr" ? tr : en;
   }
   return reason === "auth-failed"
     ? `${t("modelSetup.failure.auth")}. ${t("modelSetup.failureGuidance.auth")}`

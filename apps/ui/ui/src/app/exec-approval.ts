@@ -14,6 +14,8 @@ import { beginControlUiInteraction, classifyControlUiErrorOutcome } from "./inte
 
 export type ExecApprovalRequestPayload = {
   command: string;
+  /** POLYMIND: the server's own title of an exec request ("Install Ollama"), shown instead of "wants to run". */
+  title?: string;
   acceptsNote?: boolean;
   turnActor?: ApprovalTurnActor;
   warningText?: string | null;
@@ -179,6 +181,12 @@ function parseStreamProposal(value: unknown): ExecApprovalRequestPayload["stream
     : undefined;
 }
 
+/** POLYMIND: the server's own title of an exec request ("Install Ollama"), kept so the card can show it. */
+function execTitle(value: unknown): { title?: string } {
+  const title = normalizeOptionalString(value);
+  return title ? { title } : {};
+}
+
 export function isPolymindEditTool(toolName: unknown): boolean {
   return toolName === "edit_file" || toolName === "write_file";
 }
@@ -238,6 +246,7 @@ function parseApprovalRequested(
           request: {
             ...source,
             command,
+            ...execTitle(request.title), // POLYMIND
             ...(request.acceptsNote === true ? { acceptsNote: true } : {}),
             warningText: friendlyWarning(readStringValue(request.warningText)), // POLYMIND: TR
             streamProposal: parseStreamProposal(request.streamProposal),

@@ -7,6 +7,7 @@ import {
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { t } from "../i18n/index.ts";
 import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
+import { chatServerErrorText } from "../polymind/chat/server-codes.ts";
 import { localizeErrorValue, localizeServerError } from "../polymind/common/server-errors.ts";
 import { redactToolDetail } from "./browser-redact.ts";
 import {
@@ -29,6 +30,12 @@ export function formatUiError(error: unknown, fallback = ""): string {
   // POLYMIND: gateway transport errors are matched by their code, not by the English text (S2-133).
   if (gatewayTransportErrorCode(error)) {
     return localizeErrorValue(error);
+  }
+  // POLYMIND: Polymind server errors with a known detail code (attachment_*, session_not_found, unknown_model,
+  // main_session_protected, ...) are worded in the UI language on every screen, not only in chat (S2-132, S2-31).
+  const coded = chatServerErrorText(error);
+  if (coded) {
+    return coded;
   }
   let message = formatErrorMessage(error);
   for (const cause of collectErrorGraphCandidates(error, readErrorCauses)) {

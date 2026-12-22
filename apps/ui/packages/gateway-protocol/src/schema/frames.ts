@@ -188,8 +188,10 @@ export const HelloOkSchema = closedObject({
     tickIntervalMs: Type.Integer({ minimum: 1 }),
     attachments: Type.Optional(
       closedObject({
+        // POLYMIND: the Polymind server sends maxCount (files per message) and maxBytes, and no image limit (S2-170).
+        maxCount: Type.Optional(Type.Integer({ minimum: 1 })),
         maxBytes: Type.Integer({ minimum: 1 }),
-        maxImageBytes: Type.Integer({ minimum: 1 }),
+        maxImageBytes: Type.Optional(Type.Integer({ minimum: 1 })),
         maxVideoUploadBytes: Type.Optional(Type.Integer({ minimum: 1 })),
       }),
     ),

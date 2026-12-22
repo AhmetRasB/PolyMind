@@ -284,15 +284,8 @@ export function useSessionMenuEntries(
     switch (view) {
       case "advanced": {
         const involvementEntries = state.involvingMeContext ? [] : involvement();
+        // POLYMIND: no "Icon & color": the Polymind server keeps no session icon or color (S2-31).
         return [
-          submenu({
-            view: "icon",
-            label: t("sessionsView.setIconColorMenu"),
-            icon: "palette",
-            disabled: actions.actionDisabled("set-icon") && actions.actionDisabled("set-color"),
-            title:
-              state.actionDisabledReasons["set-icon"] ?? state.actionDisabledReasons["set-color"],
-          }),
           item({
             kind: "fork",
             label: t("sessionsView.forkSession"),
@@ -423,20 +416,8 @@ export function useSessionMenuEntries(
     ...(batch() ? [archive()] : []),
   ];
   function organization(): MenuEntry[] {
-    const owners = ownerStatus();
-    const canAssign = owners.owners.length > 1;
     return [
-      ...(!batch() && actions.ownerMenu.showAssignmentRow()
-        ? [
-            submenu({
-              view: "assign-owner",
-              label: t(!canAssign && owners.loading ? "common.loading" : "sessionsView.assignTo"),
-              icon: "users",
-              disabled: canAssign ? actions.actionDisabled("assign-owner") : !owners.error,
-              title: state.actionDisabledReasons["assign-owner"],
-            }),
-          ]
-        : []),
+      // POLYMIND: no "Assign to…": the Polymind server has no session owners to assign (S2-31).
       submenu({
         view: "group",
         label: t(batch() ? "sessionsView.moveToGroupMenuCount" : "sessionsView.moveToGroupMenu", {

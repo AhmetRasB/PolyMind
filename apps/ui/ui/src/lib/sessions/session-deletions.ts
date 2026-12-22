@@ -352,6 +352,7 @@ export function createSessionDeletions(host: DeletionHost) {
         ...(result.preservedWorktrees[0]
           ? { worktreePreserved: result.preservedWorktrees[0] }
           : {}),
+        ...(result.removedChildren?.length ? { removedChildren: result.removedChildren } : {}), // POLYMIND
       };
     },
     applyRetained(

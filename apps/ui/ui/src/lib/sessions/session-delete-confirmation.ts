@@ -25,3 +25,29 @@ export function sessionDeleteConfirmationMessage(
         : "sessionsView.deleteMixedSessionsConfirm",
   );
 }
+
+/** Most chat names listed in the notice; the rest are counted. */
+const MAX_NAMED_CHILDREN = 3;
+
+/**
+ * POLYMIND: the notice after a delete that also removed forks or sub-chats (the server's `removedChildren`), naming
+ * them (S2-27). Null when nothing else was deleted.
+ */
+export function sessionDeleteChildrenNotice(
+  children: readonly { key: string; title?: string | null }[] | undefined,
+): string | null {
+  const names = (children ?? [])
+    .map((child) => child.title?.trim() || child.key)
+    .filter((name) => name.length > 0)
+    .map((name) => `“${name}”`);
+  if (names.length === 0) {
+    return null;
+  }
+  const shown = names.slice(0, MAX_NAMED_CHILDREN).join(", ");
+  return names.length > MAX_NAMED_CHILDREN
+    ? t("sessionsView.deleteSessionChildrenRemovedMore", {
+        names: shown,
+        count: String(names.length - MAX_NAMED_CHILDREN),
+      })
+    : t("sessionsView.deleteSessionChildrenRemoved", { names: shown });
+}

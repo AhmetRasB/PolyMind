@@ -9,7 +9,10 @@ import { readSessionMethodAccess } from "../lib/session-method-access.ts";
 import type { SessionOwnerOption } from "../lib/session-owner.ts";
 import { resolveSessionRenamePatch } from "../lib/session-rename.ts";
 import { expectedSessionPlacement } from "../lib/sessions/placement-guards.ts";
-import { sessionDeleteConfirmationMessage } from "../lib/sessions/session-delete-confirmation.ts";
+import {
+  sessionDeleteChildrenNotice,
+  sessionDeleteConfirmationMessage,
+} from "../lib/sessions/session-delete-confirmation.ts";
 import { resolveUiSessionRowAgentId } from "../lib/sessions/session-key.ts";
 import { canPromoteSidebarSession } from "../lib/sessions/sidebar-placement.ts";
 import {
@@ -152,6 +155,11 @@ export async function deleteSessionsBatch(
     const result = await scope.sessions.deleteMany(requests);
     if (result.queued?.length) {
       return;
+    }
+    // POLYMIND: name the forks and sub-chats the server deleted with them (S2-27).
+    const childrenNotice = sessionDeleteChildrenNotice(result.removedChildren);
+    if (childrenNotice) {
+      showToast({ severity: undefined, message: childrenNotice });
     }
     if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
       if (result.preservedWorktrees.length > 0) {
@@ -614,6 +622,11 @@ export async function deleteSession(
     });
     if (!outcome || outcome.queued) {
       return;
+    }
+    // POLYMIND: name the forks and sub-chats the server deleted with it (S2-27).
+    const childrenNotice = sessionDeleteChildrenNotice(outcome.removedChildren);
+    if (childrenNotice) {
+      showToast({ severity: undefined, message: childrenNotice });
     }
     if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
       if (outcome.worktreePreserved) {

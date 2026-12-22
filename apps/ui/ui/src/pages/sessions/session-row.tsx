@@ -29,7 +29,7 @@ import {
   resolveSessionPreferredFace,
   sessionNavigationTarget,
 } from "../../lib/sessions/route-navigation.ts";
-import { parseAgentSessionKey } from "../../lib/sessions/session-key.ts";
+import { isProtectedSessionLifecycleKey, parseAgentSessionKey } from "../../lib/sessions/session-key.ts";
 import { SubagentAvatarBadge } from "../chat/components/chat-subagent-badge.tsx";
 import { categoryDropHandlers } from "./sessions-filters.tsx";
 import type { SessionsProps } from "./view-types.ts";
@@ -345,7 +345,13 @@ export function SessionRow(props: SessionRowProps) {
           />
           <Show when={!props.selecting}>
             <span class="session-row__actions">
-              <Show when={row().archived !== true && row().kind !== "global"}>
+              {/* POLYMIND: the Main chat cannot be archived (the server refuses it), so it gets no archive button (S2-31). */}
+              <Show
+                when={
+                  row().archived !== true &&
+                  !isProtectedSessionLifecycleKey(row(), props.mainKey ?? "main")
+                }
+              >
                 <IconButton
                   size={28}
                   glyph="row"

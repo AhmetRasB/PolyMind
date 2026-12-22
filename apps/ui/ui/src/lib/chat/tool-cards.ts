@@ -24,6 +24,7 @@ import {
 } from "../../../../src/chat/tool-content.js";
 import { readBrowserTabTarget } from "../../components/browser/browser-target.ts";
 import type { ToolCard, ToolCardOutcome, ToolOutputMetadata } from "./chat-types.ts";
+import { polymindToolOutcome } from "../../polymind/chat/tool-outcome.ts"; // POLYMIND
 import { getMessageDerivations } from "./message-derivations.ts";
 import { isToolResultMessage } from "./message-normalizer.ts";
 import { readPreparedActivity } from "./tool-call-grouping.ts";
@@ -148,28 +149,6 @@ export function isToolCardSkipped(card: ToolCard): boolean {
   );
 }
 
-/** POLYMIND: why the server did not run a tool ("denied" by the user, "plan-blocked" in Plan mode). */
-export type PolymindToolOutcome = "denied" | "plan-blocked";
-
-export function readPolymindToolOutcome(
-  card: Pick<ToolCard, "details" | "outputText" | "isError">,
-): PolymindToolOutcome | undefined {
-  const value = readRecord(card.details)?.polymindOutcome;
-  if (value === "denied" || value === "plan-blocked") {
-    return value;
-  }
-  // A transcript reloaded from storage carries only the text the engine returned for these two cases.
-  if (card.isError === true && typeof card.outputText === "string") {
-    if (card.outputText.startsWith("The user denied permission")) {
-      return "denied";
-    }
-    if (card.outputText.startsWith("Plan mode is active")) {
-      return "plan-blocked";
-    }
-  }
-  return undefined;
-}
-
 export function isToolCardError(card: ToolCard): boolean {
   if (isToolCardSkipped(card)) {
     return false;
@@ -188,10 +167,11 @@ export function resolveToolCardOutcome(
   if (isToolCardSkipped(card)) {
     return "skipped";
   }
-  // POLYMIND: a denied or Plan-blocked call is not a failure.
-  const polymind = readPolymindToolOutcome(card);
+  // POLYMIND: a call that was denied, stopped (Stop, Esc, app closed) or timed out was skipped, not failed; a
+  // Plan-blocked call is blocked (S2-169).
+  const polymind = polymindToolOutcome(card);
   if (polymind) {
-    return polymind === "denied" ? "skipped" : "blocked";
+    return polymind === "plan-blocked" ? "blocked" : "skipped";
   }
   if (card.toolOutput?.outcome === "unknown") {
     return isToolCardError(card) ? "failed" : "unknown";

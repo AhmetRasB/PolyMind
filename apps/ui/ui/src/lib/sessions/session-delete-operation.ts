@@ -101,6 +101,10 @@ function performSessionDelete(
       return {
         deleted: true,
         ...(response.worktreePreserved ? { worktreePreserved: response.worktreePreserved } : {}),
+        // POLYMIND: forks and sub-chats the server deleted with it, named in a notice (S2-27).
+        ...(Array.isArray(response.removedChildren) && response.removedChildren.length > 0
+          ? { removedChildren: response.removedChildren }
+          : {}),
       };
     } catch (error) {
       if (!host.owns(deletion)) {
@@ -194,6 +198,9 @@ export async function settleSessionDeleteBatch(
         result.deleted.push(...callerTargets.keys());
         if (outcome.worktreePreserved) {
           result.preservedWorktrees.push(outcome.worktreePreserved);
+        }
+        if (outcome.removedChildren?.length) {
+          (result.removedChildren ??= []).push(...outcome.removedChildren); // POLYMIND (S2-27)
         }
       }
     } catch (error) {

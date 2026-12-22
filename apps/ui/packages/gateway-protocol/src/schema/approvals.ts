@@ -194,6 +194,8 @@ const ApprovalHistorySourceAttributionSchema = closedObject({
 const ApprovalHistoryResolverAttributionSchema = closedObject({
   kind: stringLiteralUnion(["device", "channel", "runtime", "system"]),
   id: Type.Optional(NonEmptyString),
+  // POLYMIND: the name of the phone that decided, shown in the history instead of its id (S2-37).
+  label: Type.Optional(NonEmptyString),
 });
 
 const ApprovalResolutionFields = {

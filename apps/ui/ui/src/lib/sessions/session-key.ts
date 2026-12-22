@@ -420,7 +420,8 @@ export function resolveAgentIdFromSessionKey(sessionKey: string | undefined | nu
   return normalizeAgentId(parsed?.agentId ?? DEFAULT_AGENT_ID);
 }
 
-function isProtectedSessionLifecycleKey(
+/** POLYMIND: exported so a row's own archive button hides for Main and global rows too (S2-31). */
+export function isProtectedSessionLifecycleKey(
   row: { key: string; kind?: string },
   configuredMainKey: string,
 ): boolean {

@@ -1,6 +1,7 @@
 import type { GatewaySessionMessageSubscription } from "@openclaw/gateway-client/browser";
 import type {
   PreservedSessionWorktree,
+  SessionsDeleteRemovedChild,
   SessionsDeleteResult,
   SessionsListParams,
 } from "../../../../packages/gateway-protocol/src/index.js";
@@ -121,7 +122,10 @@ export type SessionDeleteTarget = SessionDeleteOptions & {
   key: string;
 };
 
-export type SessionDeleteOutcome = Pick<SessionsDeleteResult, "deleted" | "worktreePreserved"> & {
+export type SessionDeleteOutcome = Pick<
+  SessionsDeleteResult,
+  "deleted" | "worktreePreserved" | "removedChildren"
+> & {
   queued?: true;
 };
 
@@ -130,6 +134,8 @@ export type SessionDeleteBatchResult = {
   queued?: string[];
   errors: { target: SessionDeleteTarget; error: unknown }[];
   preservedWorktrees: PreservedSessionWorktree[];
+  /** POLYMIND: forks and sub-chats the server deleted along with the targets (S2-27). */
+  removedChildren?: SessionsDeleteRemovedChild[];
 };
 
 export type SessionCompactResult = {

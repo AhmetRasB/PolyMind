@@ -102,7 +102,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
             "maxPayload": MAX_PAYLOAD,
             "maxBufferedBytes": 52_428_800,
             "tickIntervalMs": ctx.cfg.tick_interval_ms,
-            "attachments": { "maxCount": 8, "maxBytes": 20_971_520 },
+            "attachments": { "maxCount": 8, "maxBytes": 20_971_520, "maxImageBytes": 20_971_520 },
         },
     });
     if let Principal::Device { scope, .. } = principal {

@@ -31,6 +31,8 @@ export function resolveChatAttachmentLimits(
   if (!limits) {
     limits = {
       ...policy.attachments,
+      // POLYMIND: a server that names no separate image limit means "same as any file", not "no images".
+      maxImageBytes: policy.attachments.maxImageBytes ?? policy.attachments.maxBytes,
       maxBatchBytes: resolveChatAttachmentFrameBudgetBytes(policy.maxPayload ?? Infinity),
     };
     limitsByPolicy.set(policy, limits);

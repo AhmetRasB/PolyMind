@@ -7,7 +7,10 @@
 
 use crate::types::{BackendMode, Permission, PermissionReport, PermissionState, Source};
 
+// Only the macOS code paths show these hints.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) const SYSTEM_DENIED_HINT: &str = "Open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Polymind under \"System Audio Recording Only\", then press Check again (restart Polymind if macOS asks).";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const MIC_DENIED_HINT: &str = "Open System Settings > Privacy & Security > Microphone, turn on Polymind, then press Check again.";
 
 fn p(state: PermissionState, hint: Option<&str>, url: Option<&str>) -> Permission {

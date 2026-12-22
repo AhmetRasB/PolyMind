@@ -8,7 +8,8 @@ mod menu;
 mod power;
 mod runtime;
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use tauri::path::BaseDirectory;
@@ -24,6 +25,53 @@ use tauri_plugin_opener::OpenerExt;
 /// Pages of the UI itself (our loopback server). Everything else belongs in the system browser.
 fn is_internal(url: &tauri::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")) && matches!(url.scheme(), "http" | "https")
+}
+
+/// A popup for the UI itself (same loopback port). Popups are never iframes, so other loopback ports (the local API,
+/// a dev server the agent started) go to the system browser like any other site instead of a bare in-app window.
+fn is_same_app(url: &tauri::Url, app_url: &tauri::Url) -> bool {
+    is_internal(url) && url.port_or_known_default() == app_url.port_or_known_default()
+}
+
+/// Where each running download is being written. WebKit (macOS) reports a finished download without its path, so the
+/// destination picked when it started is remembered by URL (first in, first out for repeated downloads of one URL).
+#[derive(Default)]
+struct DownloadPaths(Mutex<HashMap<String, Vec<PathBuf>>>);
+
+impl DownloadPaths {
+    fn started(&self, url: &str, destination: &Path) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.entry(url.to_string()).or_default().push(destination.to_path_buf());
+    }
+
+    /// The file a finished download was written to: the path the webview reports, else the remembered one.
+    fn finished(&self, url: &str, reported: Option<PathBuf>) -> Option<PathBuf> {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let remembered = match m.get_mut(url) {
+            Some(list) => {
+                let first = (!list.is_empty()).then(|| list.remove(0));
+                if list.is_empty() {
+                    m.remove(url);
+                }
+                first
+            }
+            None => None,
+        };
+        reported.filter(|p| !p.as_os_str().is_empty()).or(remembered)
+    }
+}
+
+/// The core could not start (database, missing UI bundle...): say why in a native dialog and quit when it is closed,
+/// instead of the app vanishing without a word.
+fn startup_failed(app: &tauri::AppHandle, labels: &menu::Labels, err: &anyhow::Error) {
+    use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+    tracing::error!("Polymind could not start: {err:#}");
+    let exit_handle = app.clone();
+    app.dialog()
+        .message(format!("{}\n\n{err:#}", labels.startup_failed))
+        .title(app.package_info().name.clone())
+        .kind(MessageDialogKind::Error)
+        .show(move |_| exit_handle.exit(1));
 }
 
 /// In-document loads that never leave the app: `srcdoc` and blank iframes, blob previews (PDF), data images.
@@ -87,11 +135,11 @@ fn load_zoom(app: &tauri::AppHandle) -> f64 {
 
 pub(crate) fn apply_zoom(app: &tauri::AppHandle, action: &str) {
     let Some(state) = app.try_state::<Mutex<f64>>() else { return };
-    let z = {
-        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
-        *g = next_zoom(*g, action);
-        *g
-    };
+    // The file is written under the lock too: menu shortcuts and the UI's zoom buttons can race, and the last level
+    // shown must be the one remembered.
+    let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
+    *g = next_zoom(*g, action);
+    let z = *g;
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_zoom(z);
     }
@@ -170,9 +218,18 @@ pub fn run() {
             let data_dir = app.path().app_data_dir()?;
             // One copy per data folder: a second launch brings the running window forward and quits before it opens
             // the database or starts any channel, automation or remote link.
-            if instance::signal_running(&data_dir) {
-                tracing::info!("Polymind is already running; showed its window instead");
-                std::process::exit(0);
+            match instance::claim(&data_dir) {
+                instance::Claim::Mine(lock) => {
+                    app.manage(lock);
+                }
+                instance::Claim::Taken => {
+                    if instance::wake_running(&data_dir, std::time::Duration::from_secs(5)) {
+                        tracing::info!("Polymind is already running; showed its window instead");
+                    } else {
+                        tracing::warn!("another Polymind holds this data folder but did not answer; not starting a second copy");
+                    }
+                    std::process::exit(0);
+                }
             }
             let show_handle = handle.clone();
             if let Err(e) = instance::listen(&data_dir, move || show_main(&show_handle)) {
@@ -183,9 +240,15 @@ pub fn run() {
             let labels = menu::labels(menu::system_lang(), &handle.package_info().name);
             app.set_menu(menu::app_menu(&handle, &labels)?)?;
             app.manage(Mutex::new(load_zoom(&handle)));
-            let core = tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle)))
-                .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
+            let core = match tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle))) {
+                Ok(core) => core,
+                Err(e) => {
+                    startup_failed(&handle, &labels, &e);
+                    return Ok(());
+                }
+            };
             let url = core.server.url_with_token();
+            let app_url: tauri::Url = url.parse()?;
             let remote = core.remote.clone();
             // A missing tray (e.g. a Linux desktop without an indicator area) must not stop the app; without one the
             // window can only be brought back from the dock, so close-to-tray then stays off outside macOS.
@@ -202,7 +265,8 @@ pub fn run() {
             let nav_handle = handle.clone();
             let window_handle = handle.clone();
             let download_handle = handle.clone();
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
+            let downloads = DownloadPaths::default();
+            WebviewWindowBuilder::new(app, "main", WebviewUrl::External(app_url.clone()))
                 // The webview shows an external (loopback) URL, so `target="_blank"` and off-site links would
                 // otherwise do nothing: send them to the system browser instead.
                 .on_navigation(move |u| {
@@ -214,7 +278,7 @@ pub fn run() {
                     }
                 })
                 .on_new_window(move |u, _features| {
-                    if is_internal(&u) {
+                    if is_same_app(&u, &app_url) {
                         NewWindowResponse::Allow
                     } else {
                         open_external(&window_handle, &u);
@@ -224,10 +288,18 @@ pub fn run() {
                 // Exports and `<a download>` links: without a handler WebKit cancels them silently. Files go to the
                 // Downloads folder (never overwriting) and are shown in the file manager once written.
                 .on_download(move |_webview, event| {
-                    if let DownloadEvent::Finished { path: Some(path), success: true, .. } = event {
-                        if let Err(e) = download_handle.opener().reveal_item_in_dir(&path) {
-                            tracing::warn!("could not show the downloaded file: {e}");
-                        }
+                    match event {
+                        DownloadEvent::Requested { url, destination } => downloads.started(url.as_str(), destination),
+                        DownloadEvent::Finished { url, path, success } => match (downloads.finished(url.as_str(), path), success) {
+                            (Some(path), true) => {
+                                if let Err(e) = download_handle.opener().reveal_item_in_dir(&path) {
+                                    tracing::warn!("could not show the downloaded file: {e}");
+                                }
+                            }
+                            (_, true) => tracing::info!("download finished"),
+                            (_, false) => tracing::warn!("a download failed or was cancelled"),
+                        },
+                        _ => {}
                     }
                     true
                 })
@@ -277,7 +349,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_in_document, is_internal, next_zoom};
+    use super::{is_in_document, is_internal, is_same_app, next_zoom, DownloadPaths};
+    use std::path::PathBuf;
 
     #[test]
     fn zoom_steps_are_clamped_and_do_not_drift() {
@@ -303,6 +376,35 @@ mod tests {
         for out in ["https://console.groq.com/keys", "http://127.0.0.1.evil.example/", "file:///etc/passwd", "https://localhost.evil.example/"] {
             assert!(!is_internal(&out.parse().unwrap()), "{out}");
         }
+    }
+
+    #[test]
+    fn popups_stay_in_the_app_only_for_its_own_port() {
+        let app: tauri::Url = "http://127.0.0.1:17890/#token=x".parse().unwrap();
+        assert!(is_same_app(&"http://127.0.0.1:17890/chat?session=a".parse().unwrap(), &app));
+        assert!(is_same_app(&"http://localhost:17890/".parse().unwrap(), &app));
+        for out in ["http://127.0.0.1:4141/docs", "http://localhost:3000/", "http://127.0.0.1.evil.example:17890/", "about:blank"] {
+            assert!(!is_same_app(&out.parse().unwrap(), &app), "{out}");
+        }
+    }
+
+    #[test]
+    fn finished_downloads_find_their_file() {
+        let d = DownloadPaths::default();
+        // macOS: the finish event carries no path, the one picked at the start is used.
+        d.started("blob:http://127.0.0.1:17890/a", &PathBuf::from("/Downloads/report.pdf"));
+        assert_eq!(d.finished("blob:http://127.0.0.1:17890/a", None), Some(PathBuf::from("/Downloads/report.pdf")));
+        assert_eq!(d.finished("blob:http://127.0.0.1:17890/a", None), None, "forgotten once finished");
+        // Windows/Linux report the path themselves; it wins and the remembered entry is still cleared.
+        d.started("http://127.0.0.1:17890/x.csv", &PathBuf::from("/Downloads/x.csv"));
+        assert_eq!(d.finished("http://127.0.0.1:17890/x.csv", Some(PathBuf::from("/D/x (1).csv"))), Some(PathBuf::from("/D/x (1).csv")));
+        assert!(d.0.lock().unwrap().is_empty());
+        // The same URL twice: each finish takes one entry, in order.
+        d.started("u", &PathBuf::from("/D/a"));
+        d.started("u", &PathBuf::from("/D/a (1)"));
+        assert_eq!(d.finished("u", None), Some(PathBuf::from("/D/a")));
+        assert_eq!(d.finished("u", Some(PathBuf::new())), Some(PathBuf::from("/D/a (1)")));
+        assert_eq!(d.finished("never-started", None), None);
     }
 
     #[test]

@@ -78,6 +78,8 @@ pub struct Labels {
     pub minimize: &'static str,
     pub maximize: &'static str,
     pub help: &'static str,
+    /// First line of the dialog shown when the app cannot start; the technical reason follows it.
+    pub startup_failed: &'static str,
 }
 
 pub fn labels(lang: Lang, app: &str) -> Labels {
@@ -110,6 +112,7 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             minimize: "Minimize",
             maximize: "Zoom",
             help: "Help",
+            startup_failed: "Polymind could not start. The reason is below; after fixing it, open the app again.",
         },
         Lang::Tr => Labels {
             tray_open: format!("{app} Uygulamasını Aç"),
@@ -139,6 +142,7 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             minimize: "Simge Durumuna Küçült",
             maximize: "Büyüt",
             help: "Yardım",
+            startup_failed: "Polymind başlatılamadı. Nedeni aşağıda; sorunu giderdikten sonra uygulamayı yeniden açın.",
         },
     }
 }
@@ -322,7 +326,7 @@ mod tests {
         let en = format!("{:?}", labels(Lang::En, "Polymind"));
         let tr = format!("{:?}", labels(Lang::Tr, "Polymind"));
         // Every English label word must be gone in Turkish (only the product name may repeat).
-        for word in ["Open", "Quit", "Zoom", "About", "Hide", "Window", "Edit", "Help", "Select", "Paste", "Close", "Minimize", "Size"] {
+        for word in ["Open", "Quit", "Zoom", "About", "Hide", "Window", "Edit", "Help", "Select", "Paste", "Close", "Minimize", "Size", "could not start"] {
             assert!(en.contains(word), "{word}");
             assert!(!tr.contains(word), "{word} left in Turkish: {tr}");
         }

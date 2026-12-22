@@ -68,7 +68,21 @@ struct NativeUpdater {
 impl NativeUpdater {
     async fn find(&self) -> Result<Option<tauri_plugin_updater::Update>, String> {
         use tauri_plugin_updater::UpdaterExt;
-        self.app.updater().map_err(|e| e.to_string())?.check().await.map_err(|e| e.to_string())
+        let app = self.app.clone();
+        self.app
+            .updater_builder()
+            // Windows only: the plugin starts the installer and ends the process at once, so `RunEvent::Exit` never
+            // comes. Stop channel bots, MCP servers and the relay link first, as a normal quit does (the plugin's own
+            // default hook only did the window cleanup, which is kept).
+            .on_before_exit(move || {
+                app.cleanup_before_exit();
+                shutdown_before_forced_exit(&app);
+            })
+            .build()
+            .map_err(|e| e.to_string())?
+            .check()
+            .await
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -110,6 +124,20 @@ impl pm_ui_server::AppUpdater for NativeUpdater {
     fn restart(&self) {
         self.app.request_restart()
     }
+}
+
+/// Runs from inside a server request (the update install), so the server itself is left alone: stopping it would wait
+/// for that very request. Bounded, so a stuck MCP server cannot hold up the update.
+fn shutdown_before_forced_exit(app: &AppHandle) {
+    use tauri::Manager;
+    let Some(core) = app.try_state::<Arc<Core>>().map(|c| c.inner().clone()) else { return };
+    // A plain thread: this hook is called on a runtime worker, where blocking on the runtime would panic.
+    let worker = std::thread::spawn(move || {
+        tauri::async_runtime::block_on(async move {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), core.shutdown_services()).await;
+        })
+    });
+    let _ = worker.join();
 }
 
 /// Adapter so the gateway (channels, automations, HTTP) can run agent turns.
@@ -243,11 +271,17 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
 }
 
 impl Core {
-    pub async fn shutdown(&self) {
+    /// Everything that talks to the outside or owns child processes: the relay link, pending approvals, channel bots
+    /// and automations, MCP servers.
+    pub async fn shutdown_services(&self) {
         self.remote.shutdown().await;
         self.gate.cancel_all();
         self.gateway.shutdown().await;
         self.mcp.shutdown().await;
+    }
+
+    pub async fn shutdown(&self) {
+        self.shutdown_services().await;
         self.server.stop().await;
     }
 }

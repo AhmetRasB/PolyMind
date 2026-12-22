@@ -114,3 +114,11 @@ const modelMaker = (option: ChatModelPickerOption) =>
 export function compactModelOptionName(option: ChatModelPickerOption, label: string) {
   return compactModelName(label, option.value, modelMaker(option));
 }
+
+/**
+ * POLYMIND: a model the provider no longer offers (the router stores it as unavailable after a 404 or 410). The server
+ * sends it with `available: false` and `unavailableReason: "model-gone"`; it is shown marked and cannot be picked.
+ */
+export function isModelGoneOption(entry: { disabled?: boolean; unavailableReason?: unknown }): boolean {
+  return Boolean(entry.disabled) && entry.unavailableReason === "model-gone";
+}

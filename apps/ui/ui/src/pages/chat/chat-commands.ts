@@ -3,7 +3,7 @@ import type { ModelCatalogEntry } from "../../api/types.ts";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { retryControlUiImport } from "../../app/stale-chunk-reload.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { readSessionMethodAccess } from "../../lib/session-method-access.ts";
 import type { SessionCapability } from "../../lib/sessions/index.ts";
 import { scopedAgentIdForSession, visibleSessionMatches } from "../../lib/sessions/navigation.ts";
@@ -239,7 +239,7 @@ export async function dispatchChatSlashCommand(
     );
   } catch (error) {
     if (isCurrent()) {
-      setChatError(host, formatUiError(error));
+      setChatError(host, formatChatError(error));
     }
     return "failed";
   } finally {

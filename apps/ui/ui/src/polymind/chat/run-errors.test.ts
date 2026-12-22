@@ -62,6 +62,29 @@ describe("friendlyRunError", () => {
       "Accounts & models",
     );
   });
+  it("says a 402 model is not free on the account, not rate limited", () => {
+    const raw = "Model error: quota exhausted: all 1 attempt(s) failed: a/x: quota exhausted: HTTP 402: Payment Required";
+    const text = friendlyRunError(raw);
+    expect(text).toBe("This model is not free on your account. Pick another model, or switch back to Auto (free first).");
+    expect(text).not.toMatch(/rate limit/i);
+    expect(friendlyRunError(raw, "x")).toMatch(/^x is not free on your account/);
+    expect(friendlyRunError("anything", undefined, "payment_required")).toMatch(/not free on your account/);
+  });
+  it("says how long a rate-limited model is busy when the router knows", () => {
+    expect(
+      friendlyRunError(
+        "Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (cooling down: 2). Keys are cooling down after earlier rate limits; the first one is usable again in about 45 seconds.",
+      ),
+    ).toBe("Busy: the provider is rate limiting this model. Usable again in about 45 s, or pick another model.");
+    expect(
+      friendlyRunError("Model error: rate limited: all 0 attempt(s) failed. Skipped 1 model(s) (cooling down: 1). Keys are cooling down after earlier rate limits; the first one is usable again in about 12 minutes."),
+    ).toMatch(/about 12 min,/);
+    expect(friendlyRunError("Model error: all 1 attempt(s) failed: 429 rate limit exceeded")).toMatch(/Try again in a moment/);
+  });
+  it("uses the server's rate_limit kind for a bare quota text", () => {
+    expect(friendlyRunError("quota exhausted: daily limit", undefined, "rate_limit")).toMatch(/rate limiting this model/);
+    expect(friendlyRunError("quota exhausted: daily limit")).toBe("quota exhausted: daily limit");
+  });
   it("leaves unknown errors untouched", () => {
     expect(friendlyRunError("disk full")).toBe("disk full");
   });

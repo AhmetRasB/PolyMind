@@ -21,7 +21,8 @@ import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session
 import "../common/hub.css";
 import {
   badBranchName,
-  branchKeptKey,
+  branchKeptError,
+  isUnbornHead,
   branchSlug,
   defaultStartBranch,
   existingBranchFolder,
@@ -300,7 +301,7 @@ export function WorktreesPage() {
     setRemoving(true);
     setRmError(null);
     try {
-      const r = await gw.call<{ branchError?: string }>("worktrees.remove", {
+      const r = await gw.call<{ branchError?: string; branchErrorCode?: string }>("worktrees.remove", {
         projectId: d.w.projectId,
         path: d.w.path,
         force: d.force,
@@ -309,8 +310,8 @@ export function WorktreesPage() {
       if (rm()?.w.id === d.w.id) {
         setRm(null);
       }
-      const kept = r.branchError ? branchKeptKey(r.branchError) : null;
-      say(r.branchError ? "info" : "success", r.branchError ? tw("removedBranchKept", { e: kept ? tw(kept) : r.branchError }) : tw("removed"));
+      const kept = r.branchError ? branchKeptError(r.branchError, r.branchErrorCode) : null;
+      say(r.branchError ? "info" : "success", r.branchError ? tw("removedBranchKept", { e: kept ? tw(kept.key, kept.params) : r.branchError }) : tw("removed"));
       // another Remove can start while the list reloads
       removeBusy = false;
       setRemoving(false);
@@ -457,7 +458,9 @@ export function WorktreesPage() {
                                   </span>
                                   <span class="pm-hub-item__meta">
                                     <Show when={w.head}>
-                                      <span class="pm-hub-mono">{w.head}</span>
+                                      <Show when={!isUnbornHead(w.head)} fallback={<span>{tw("noCommitsYet")}</span>}>
+                                        <span class="pm-hub-mono">{w.head}</span>
+                                      </Show>
                                     </Show>
                                     <Show when={w.headSubject}>
                                       <span>{w.headSubject}</span>

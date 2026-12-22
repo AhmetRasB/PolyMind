@@ -83,7 +83,43 @@ export type WtErrorKey =
   | "errNameRequired"
   | "errOffline"
   | "errFolderGone"
-  | "errNoCommits";
+  | "errNoCommits"
+  | "errGitFailed"
+  | "errGitTimeout"
+  | "errGitMissing"
+  | "errPermission"
+  | "errGitBusy"
+  | "errUnknownRef"
+  | "errExists"
+  | "errCannotCreate"
+  | "errMainCheckout"
+  | "errPickBranch"
+  | "errBranchInUseOther"
+  | "errNotGit";
+
+/** Server codes whose text needs no values from the message. Codes with values (BAD_BRANCH, BRANCH_IN_USE, ...) are
+ *  read from the message first, in `worktreeError`. */
+const CODE_KEYS: Readonly<Record<string, WtErrorKey>> = {
+  GIT_FAILED: "errGitFailed",
+  git_failed: "errGitFailed",
+  GIT_TIMEOUT: "errGitTimeout",
+  git_timeout: "errGitTimeout",
+  GIT_MISSING: "errGitMissing",
+  git_missing: "errGitMissing",
+  PERMISSION: "errPermission",
+  GIT_BUSY: "errGitBusy",
+  UNKNOWN_REF: "errUnknownRef",
+  EXISTS: "errExists",
+  MAIN_CHECKOUT: "errMainCheckout",
+  PICK_BRANCH: "errPickBranch",
+  BRANCH_IN_USE: "errBranchInUseOther",
+  NOT_WORKTREE: "errNotWorktree",
+  NO_COMMITS: "errNoCommits",
+  BAD_FOLDER: "errBadFolder",
+  folder_gone: "errFolderGone",
+  NOT_GIT: "errNotGit",
+  not_git: "errNotGit",
+};
 
 /** Maps the server's fixed English worktree errors (and git's most common ones) to a translatable key with its
  *  values. Unknown text gives null and is shown as it is. */
@@ -133,10 +169,31 @@ export function worktreeError(message: string, code?: string | null): { key: WtE
   if (/does not exist any more/i.test(m)) {
     return { key: "errFolderGone", params: {} };
   }
+  if ((r = /^Cannot create the folder (.+?)\.?$/s.exec(m.trim()))) {
+    return { key: "errCannotCreate", params: { path: r[1] ?? "" } };
+  }
+  const byCode = code ? CODE_KEYS[code] : undefined;
+  if (byCode) {
+    return { key: byCode, params: {} };
+  }
   return null;
 }
 
 /** git's reason for keeping a branch after a remove, as a translatable key when it is the usual one (not merged). */
-export function branchKeptKey(error: string): "branchNotMerged" | null {
-  return /not fully merged/i.test(error) ? "branchNotMerged" : null;
+export function branchKeptKey(error: string, code?: string | null): "branchNotMerged" | null {
+  return code === "BRANCH_NOT_MERGED" || /not fully merged/i.test(error) ? "branchNotMerged" : null;
+}
+
+/** Why a branch was kept after a remove (`branchError` + `branchErrorCode`), as a translatable key and values, or
+ *  null when only the server's text is known. */
+export function branchKeptError(error: string, code?: string | null): { key: WtErrorKey | "branchNotMerged"; params: Record<string, string> } | null {
+  if (branchKeptKey(error, code)) {
+    return { key: "branchNotMerged", params: {} };
+  }
+  return worktreeError(error, code);
+}
+
+/** git reports the head of a repository with no commits as all zeros: that is not a commit to show. */
+export function isUnbornHead(head: string | null | undefined): boolean {
+  return typeof head === "string" && /^0+$/.test(head.trim());
 }

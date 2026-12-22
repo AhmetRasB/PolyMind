@@ -5,7 +5,7 @@ import { hasOperatorReadAccess, invitedSessionAccess } from "../../app/operator-
 import { t } from "../../i18n/index.ts";
 import { registerModelControlsEnglish } from "../../i18n/locales/en-model-controls.ts";
 import { storedChatOutboxScopeKey } from "../../lib/chat/outbox-store.ts";
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { isGatewayCapabilityAdvertised } from "../../lib/gateway-methods.ts";
 import {
   readSessionMethodAccess,
@@ -399,7 +399,7 @@ export function renderChatPaneComposerControls(params: {
               await state.rememberAccessProgram?.(preferenceAgentId ?? "main", next, ownsRoute);
             } catch (error) {
               if (ownsRoute()) {
-                showToast({ severity: "error", message: formatUiError(error) });
+                showToast({ severity: "error", message: formatChatError(error) });
               }
             }
           }

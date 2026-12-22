@@ -8,6 +8,7 @@ import {
 } from "../../../../packages/gateway-protocol/src/connect-error-details.js";
 import { resolveGatewayErrorDetailCode } from "../../api/gateway-connect-errors.ts";
 import { formatUiError } from "../../lib/format-error.ts";
+import { chatServerErrorText } from "../../polymind/chat/server-codes.ts";
 
 type ErrorWithMessageAndDetails = {
   message?: unknown;
@@ -87,6 +88,11 @@ function formatErrorFromMessageAndDetails(error: ErrorWithMessageAndDetails): st
 }
 
 export function formatConnectError(error: unknown): string {
+  // POLYMIND: known Polymind server codes (attachments, a deleted session, an empty message, ...) in the UI language
+  const coded = chatServerErrorText(error);
+  if (coded) {
+    return coded;
+  }
   const message =
     error && typeof error === "object"
       ? formatErrorFromMessageAndDetails(error as ErrorWithMessageAndDetails)

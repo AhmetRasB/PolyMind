@@ -1,4 +1,4 @@
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { getAcceptedChatHistorySession } from "./chat-history-state.ts";
 import { loadChatHistory } from "./chat-history.ts";
@@ -51,7 +51,7 @@ export function startPresentedWelcome(
     })
     .catch((error: unknown) => {
       if (isCurrent()) {
-        state.setRecoverableChatError(formatUiError(error), error);
+        state.setRecoverableChatError(formatChatError(error), error);
       }
     });
 }

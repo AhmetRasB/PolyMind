@@ -16,7 +16,7 @@ import {
 } from "../../lib/chat/outbox-store-projection.ts";
 import type { StoredChatOutboxScope } from "../../lib/chat/outbox-store-scope.ts";
 import { storedChatOutboxScopeKey } from "../../lib/chat/outbox-store.ts";
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { isGatewayCapabilityAdvertised } from "../../lib/gateway-methods.ts";
 import { isSessionRunStateActive } from "../../lib/session-run-state.ts";
 import {
@@ -240,7 +240,7 @@ async function reconcileStoredChatOutboxHead(
     recovery = await import("./chat-outbox-readiness.ts");
   } catch (error) {
     if (isCurrent()) {
-      surfaceChatDeliveryFailure(host, outbox.sessionKey, outbox.agentId, formatUiError(error), {
+      surfaceChatDeliveryFailure(host, outbox.sessionKey, outbox.agentId, formatChatError(error), {
         routingSessionKey,
       });
     }
@@ -466,7 +466,7 @@ async function drainStoredChatOutbox(
           if (!currentHost || !itemIsCurrent(currentHost)) {
             return stop();
           }
-          const message = formatUiError(error);
+          const message = formatChatError(error);
           const updated = updateQueuedMessage(currentHost, item.id, (entry) => ({
             ...entry,
             sendState: "failed",

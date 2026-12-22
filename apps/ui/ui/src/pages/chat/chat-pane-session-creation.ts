@@ -6,7 +6,7 @@ import { isArchiveHeld, undoHeldArchive } from "../../components/session-archive
 import { t } from "../../i18n/index.ts";
 import { registerSessionNavigationEnglish } from "../../i18n/locales/en-session-navigation.ts";
 import { registerSessionOrganizationSharedEnglish } from "../../i18n/locales/en-session-organization-shared.ts";
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import {
   readSessionMethodAccess,
   type SessionMethodAccess,
@@ -93,7 +93,7 @@ export abstract class ChatPaneSessionCreation extends ChatPaneRetainedPresentati
       });
     } catch (error) {
       if (isCurrent()) {
-        state.lastError = formatUiError(error);
+        state.lastError = formatChatError(error);
       }
     } finally {
       if (this.activeCatalogContinuation === continuation) {
@@ -369,7 +369,7 @@ export abstract class ChatPaneSessionCreation extends ChatPaneRetainedPresentati
       });
     } catch (error) {
       if (isCurrent() && state.sessionKey === previousSessionKey) {
-        setChatError(state, formatUiError(error));
+        setChatError(state, formatChatError(error));
       }
       return false;
     } finally {

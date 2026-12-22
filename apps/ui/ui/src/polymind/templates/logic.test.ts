@@ -61,6 +61,9 @@ describe("gateway codes", () => {
     expect(errorKey("not_export")).toBe("errNotExport");
     expect(errorKey("no_templates")).toBe("errNoTemplates");
     expect(errorKey("bad_model")).toBe("errBadModel");
+    expect(errorKey("not_found")).toBe("errNotFound");
+    expect(errorKey("name_required")).toBe("needName");
+    expect(errorKey("prompt_required")).toBe("needPrompt");
     expect(errorKey(null)).toBeNull();
     expect(errorKey("OTHER")).toBeNull();
   });

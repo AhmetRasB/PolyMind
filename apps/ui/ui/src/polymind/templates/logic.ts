@@ -79,7 +79,7 @@ export function errorCode(e: unknown): string | null {
   return typeof code === "string" ? code : null;
 }
 
-type ErrorKey = "errNotJson" | "errNotExport" | "errNoTemplates" | "needName" | "needPrompt" | "errBadModel";
+type ErrorKey = "errNotJson" | "errNotExport" | "errNoTemplates" | "needName" | "needPrompt" | "errBadModel" | "errNotFound";
 
 /** The strings-table key for a gateway error code of the templates methods, or null to show the gateway's text. */
 export function errorKey(code: string | null): ErrorKey | null {
@@ -96,6 +96,8 @@ export function errorKey(code: string | null): ErrorKey | null {
       return "needPrompt";
     case "bad_model":
       return "errBadModel";
+    case "not_found":
+      return "errNotFound";
     default:
       return null;
   }

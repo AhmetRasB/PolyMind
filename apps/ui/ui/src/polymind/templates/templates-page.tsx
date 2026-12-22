@@ -325,7 +325,12 @@ export function TemplatesPage() {
       <SettingsWorkspace id="sessions-hub-panel">
         <SettingsPage wide>
           <div class="pm-hub">
-            <Show when={advertised(METHOD)} fallback={<SettingsEmpty message={tt("unavailable")} />}>
+            <Show
+              when={advertised(METHOD)}
+              fallback={
+                connected() ? <SettingsEmpty message={tt("unavailable")} /> : <InlineAlert tone="warning" role="status">{tt("offline")}</InlineAlert>
+              }
+            >
               <Show when={notice()}>
                 {(n) => (
                   <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tt("close")}>

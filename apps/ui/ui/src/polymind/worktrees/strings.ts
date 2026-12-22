@@ -7,9 +7,9 @@ const S = {
     "Extra folders of the same git project, each on its own branch, so an agent can work without touching your main folder.",
     "Aynı git projesinin, her biri kendi dalında ekstra klasörleri: bir ajan ana klasörünüze dokunmadan çalışabilir.",
   ],
-  unavailable: ["Worktrees are not available on this gateway.", "Çalışma ağaçları bu ağ geçidinde kullanılamıyor."],
+  unavailable: ["This Polymind version has no worktrees.", "Bu Polymind sürümünde çalışma ağaçları yok."],
   loading: ["Looking at your projects…", "Projeleriniz inceleniyor…"],
-  offline: ["Not connected. The list loads as soon as the connection is back.", "Bağlantı yok. Bağlantı geri gelince liste yüklenir."],
+  offline: ["Connecting to Polymind… The list loads as soon as the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince liste yüklenir."],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
@@ -50,6 +50,7 @@ const S = {
   // rows
   main: ["Main folder", "Ana klasör"],
   detached: ["detached", "ayrık"],
+  noCommitsYet: ["no commits yet", "henüz commit yok"],
   dirtyN: ["{n} changed files", "{n} değişen dosya"],
   dirtyOne: ["1 changed file", "1 değişen dosya"],
   clean: ["No changes", "Değişiklik yok"],
@@ -146,7 +147,7 @@ const S = {
     "Bu çalışma ağacı kilitli. Yine de kaldırmak için aşağıdaki kutuyu işaretleyin.",
   ],
   errNameRequired: ["Enter a folder name.", "Bir klasör adı yazın."],
-  errOffline: ["Not connected to the gateway. Try again once the connection is back.", "Ağ geçidine bağlı değil. Bağlantı geri gelince yeniden deneyin."],
+  errOffline: ["Connecting to Polymind… Try again once the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince yeniden deneyin."],
   errFolderGone: ["The project folder does not exist any more. It was moved or deleted.", "Proje klasörü artık yok. Taşınmış ya da silinmiş."],
   errNoCommits: [
     "This repository has no commits yet. Make a first commit, then create a worktree.",
@@ -172,6 +173,33 @@ const S = {
     "Her dal zaten bir klasörde açık. Bunun yerine yeni bir dal oluşturun.",
   ],
   errNotWorktree: ["That folder is no longer a worktree of this repository. Refresh the list.", "Bu klasör artık bu deponun bir çalışma ağacı değil. Listeyi yenileyin."],
+  errGitFailed: ["git could not do this.", "git bu işlemi yapamadı."],
+  errGitTimeout: ["git took too long and was stopped. Try again.", "git çok uzun sürdü ve durduruldu. Yeniden deneyin."],
+  errGitMissing: [
+    "Git is not installed or not on the PATH.",
+    "Git kurulu değil ya da PATH içinde bulunamadı.",
+  ],
+  errPermission: ["git could not write there: permission denied.", "git oraya yazamadı: izin verilmedi."],
+  errGitBusy: [
+    "Another git command is running in this repository. Try again in a moment.",
+    "Bu depoda başka bir git komutu çalışıyor. Biraz sonra yeniden deneyin.",
+  ],
+  errUnknownRef: ["git does not know that branch or commit.", "git bu dalı ya da işlemeyi tanımıyor."],
+  errExists: ["That folder or branch already exists. Pick another name.", "Bu klasör ya da dal zaten var. Başka bir ad seçin."],
+  errCannotCreate: ["Cannot create the folder {path}.", "{path} klasörü oluşturulamıyor."],
+  errMainCheckout: [
+    "The main folder of a repository cannot be removed here.",
+    "Bir deponun ana klasörü buradan kaldırılamaz.",
+  ],
+  errPickBranch: [
+    "Pick either an existing branch to open or a new branch name.",
+    "Ya açılacak var olan bir dal seçin ya da yeni bir dal adı yazın.",
+  ],
+  errBranchInUseOther: [
+    "That branch is already open in another folder. Pick another branch or create a new one.",
+    "Bu dal zaten başka bir klasörde açık. Başka bir dal seçin ya da yeni bir dal oluşturun.",
+  ],
+  errNotGit: ["This folder is not a git repository.", "Bu klasör bir git deposu değil."],
 } as const satisfies Record<string, Entry>;
 
 export type WtKey = keyof typeof S;

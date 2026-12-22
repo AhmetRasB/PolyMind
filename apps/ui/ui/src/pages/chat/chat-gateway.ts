@@ -8,6 +8,7 @@ import { asNullableRecord as asRecord } from "@openclaw/normalization-core/recor
 import { projectAssistantDisplayContent } from "../../../../src/shared/assistant-display-content.js";
 import { resolveAssistantMessagePhase } from "../../../../src/shared/chat-message-content.js";
 import { t } from "../../i18n/index.ts";
+import { friendlyRunError } from "../../polymind/chat/run-errors.ts";
 import { trimAccumulatedStreamPrefix } from "../../lib/chat/chat-types.ts";
 import { isAssistantHeartbeatAckForDisplay } from "../../lib/chat/heartbeat-display.ts";
 import { extractText } from "../../lib/chat/message-extract.ts";
@@ -94,6 +95,11 @@ function resolveGatewayErrorText(
 ): string {
   const errorText = payload.errorMessage?.trim();
   if (errorText) {
+    // POLYMIND: the server's error kind tells "not free on this account" (402) from "rate limited" (429)
+    const serverKind: unknown = payload.errorKind;
+    if (serverKind === "payment_required" || serverKind === "rate_limit") {
+      return friendlyRunError(errorText, undefined, serverKind);
+    }
     const detail = formatGatewayErrorDetail(payload);
     return detail ? `${errorText}\n\n${detail}` : errorText;
   }

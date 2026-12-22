@@ -37,6 +37,7 @@ import {
   syncToolStreamMessages,
 } from "./tool-stream-state.ts";
 import { handleStreamStatus, acceptsToolStreamSession } from "./tool-stream-status.ts";
+import { chatNoticeText } from "../../polymind/chat/server-codes.ts";
 
 const PROVIDER_POLICY_PRECEDENCE = {
   buffering: 0,
@@ -374,6 +375,10 @@ function handleNoticeEvent(host: ToolStreamHost, payload: AgentEventPayload): bo
     if (value) {
       notice[field] = value;
     }
+  }
+  // POLYMIND: a fixed server notice is worded by its code, in this window's language
+  if (systemNotice && notice.message) {
+    notice.message = chatNoticeText(data.code, notice.message);
   }
   const existingIndex = current.findIndex((candidate) => candidate.key === notice.key);
   host.guardianNotices =

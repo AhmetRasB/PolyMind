@@ -525,6 +525,8 @@ export function createPositionRail(props: PositionRailParams) {
       event.key !== "Escape" ||
       event.defaultPrevented ||
       interactionState.dismissed ||
+      // POLYMIND: no preview is open, so Esc is not ours: leave it to the composer and dialogs
+      (interactionState.hoveredId === null && interactionState.focusedId === null) ||
       !rail ||
       rail.ownerDocument.defaultView?.getComputedStyle(rail).display === "none"
     ) {

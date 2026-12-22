@@ -7,13 +7,36 @@ function attemptCount(lower: string): number | null {
   return m ? Number(m[1]) : null;
 }
 
+/**
+ * A 402 (Payment Required) answer: the model is not free on this account, so waiting does not help. Same test as the
+ * server's `needs_payment` (crates/pm-ui-server/src/convert.rs), which sends `errorKind: "payment_required"`.
+ */
+export function needsPayment(lower: string): boolean {
+  return /\bhttp 402\b/u.test(lower) || lower.includes("payment required") || lower.includes("payment_required");
+}
+
+/** How long until a rate-limited model is usable again, from the router's text ("usable again in about 45 seconds",
+ *  "retry in 30s"), as a short translated duration. Null when the text does not say. */
+export function rateLimitWait(lower: string): string | null {
+  const about = /usable again in about (\d+) (second|minute|hour)s?\b/u.exec(lower);
+  if (about) {
+    const unit = about[2] === "second" ? "wait.seconds" : about[2] === "minute" ? "wait.minutes" : "wait.hours";
+    return ct(unit, { n: Number(about[1]) });
+  }
+  const retry = /\bretry in (\d+)\s*s\b/u.exec(lower);
+  return retry ? ct("wait.seconds", { n: Number(retry[1]) }) : null;
+}
+
 /** `Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (no usable key ...)` etc. */
-export function friendlyRunError(raw: string, model?: string): string {
+export function friendlyRunError(raw: string, model?: string, kind?: string): string {
   const text = raw.trim();
   if (!text) {
     return text;
   }
   const lower = text.toLowerCase();
+  if (kind === "payment_required" || needsPayment(lower)) {
+    return model ? ct("err.notFreeNamed", { model }) : ct("err.notFree");
+  }
   const attempts = attemptCount(lower);
   // When real calls were made, the skipped models (no key, cooling down) are not why the run failed: the answer must
   // come from the call errors, not from "no key is added".
@@ -40,8 +63,16 @@ export function friendlyRunError(raw: string, model?: string): string {
       return ct("err.auth");
     }
     if (/\brate[ -]limit|\b429\b/u.test(lower) || (nothingTried && cooling)) {
-      return ct("err.rateLimited");
+      return rateLimitedText(lower);
     }
   }
+  if (kind === "rate_limit") {
+    return rateLimitedText(lower);
+  }
   return text;
+}
+
+function rateLimitedText(lower: string): string {
+  const wait = rateLimitWait(lower);
+  return wait ? ct("err.busyRetryIn", { wait }) : ct("err.rateLimited");
 }

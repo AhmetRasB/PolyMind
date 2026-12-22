@@ -1,5 +1,5 @@
 import { sameQueuedDeliveryVersion } from "../../lib/chat/outbox-store-codec.ts";
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { visibleSessionMatches } from "../../lib/sessions/navigation.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { setChatError } from "./chat-history-state.ts";
@@ -68,7 +68,7 @@ export function admitInitialTurnHandoff(host: ChatHost, sessionKey: string): boo
       })
       .catch((error: unknown) => {
         if (isCurrent()) {
-          setChatError(host, formatUiError(error));
+          setChatError(host, formatChatError(error));
         }
       });
   }

@@ -17,6 +17,7 @@ import { ChatModelCatalogState } from "./chat-model-catalog-state.tsx";
 import {
   FAVORITES_GROUP,
   hasModelPickerOptions,
+  isModelGoneOption,
   isModelPickerOptionSelected,
   modelPickerOptionKey,
   modelRowKey,
@@ -135,13 +136,6 @@ function optionBlocksSelection(entry: ModelPresentationProps["entry"]) {
   );
 }
 
-/**
- * POLYMIND: a model the provider no longer offers (the router stores it as unavailable after a 404 or 410). The server
- * sends it with `available: false` and `unavailableReason: "model-gone"`; it is shown marked and cannot be picked.
- */
-export function isModelGoneOption(entry: { disabled?: boolean; unavailableReason?: unknown }): boolean {
-  return Boolean(entry.disabled) && entry.unavailableReason === "model-gone";
-}
 
 function optionPresentation(options: ModelPresentationProps) {
   const selected = isModelPickerOptionSelected(

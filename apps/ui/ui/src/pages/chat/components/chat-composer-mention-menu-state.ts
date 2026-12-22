@@ -91,6 +91,26 @@ export type MentionMenuState = {
   selectedProfileId: string | undefined;
 };
 
+/**
+ * POLYMIND: a plain Enter on a mention menu whose search finished with nothing to pick. It must not send the
+ * half-typed "@part": the menu closes instead (re6-chat-files.md 4).
+ */
+export function emptyMenuEnter(
+  event: Pick<KeyboardEvent, "key" | "shiftKey" | "altKey" | "ctrlKey" | "metaKey">,
+  searchReady: boolean,
+  count: number,
+): boolean {
+  return (
+    searchReady &&
+    count === 0 &&
+    event.key === "Enter" &&
+    !event.shiftKey &&
+    !event.altKey &&
+    !event.ctrlKey &&
+    !event.metaKey
+  );
+}
+
 export function createHumanMentionMenu(onOpenChange?: (nextOpen: boolean) => void) {
   let directory: HumanMentionDirectory | undefined;
   let generation = 0;
@@ -307,6 +327,14 @@ export function createHumanMentionMenu(onOpenChange?: (nextOpen: boolean) => voi
       }
       const users = draft.search?.kind === "ready" ? draft.search.result.users : [];
       const invites = canInviteNew(draft, host);
+      if (emptyMenuEnter(event, draft.search?.kind === "ready", users.length + (invites ? 1 : 0))) {
+        // POLYMIND: Enter on an open menu with no match only closes it, so a half-typed "@part" is never sent by
+        // accident. A second Enter sends the text as typed (so `@groq` still reaches the model alias).
+        event.preventDefault();
+        close(draft);
+        handled = true;
+        return;
+      }
       handled = handleComposerMenuKeydown(event, {
         count: users.length + (invites ? 1 : 0),
         index: draft.index,

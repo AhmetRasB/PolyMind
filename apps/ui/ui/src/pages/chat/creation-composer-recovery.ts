@@ -1,4 +1,4 @@
-import { formatUiError } from "../../lib/format-error.ts";
+import { formatChatError } from "./chat-error-text.ts";
 import { areUiSessionKeysEquivalent } from "../../lib/sessions/session-key.ts";
 import type { CreationComposerTransfer } from "../new-session/creation-composer.ts";
 import { setChatError } from "./chat-history-state.ts";
@@ -39,7 +39,7 @@ export function connectCreatedComposerQueue(
       .catch((error: unknown) => {
         finished = true;
         if (transfer.isCurrent()) {
-          setChatError(host, formatUiError(error));
+          setChatError(host, formatChatError(error));
         }
       })
       .finally(() => {

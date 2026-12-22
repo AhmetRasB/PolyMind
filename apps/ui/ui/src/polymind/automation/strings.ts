@@ -86,6 +86,28 @@ const S = {
   cron: ["Cron", "Cron"],
   total: ["{n} total", "toplam {n}"],
   runStarted: ["Run started. It shows up in the history.", "Çalıştırma başladı. Geçmişte görünecek."],
+  outsideActiveHours: [
+    "Not started: this automation only runs during its active hours ({hours}). Change the hours or try again then.",
+    "Başlatılmadı: bu otomasyon yalnızca etkin saatlerinde ({hours}) çalışır. Saatleri değiştirin ya da o saatlerde yeniden deneyin.",
+  ],
+  outsideActiveHoursPlain: [
+    "Not started: this automation only runs during its active hours. Change the hours or try again then.",
+    "Başlatılmadı: bu otomasyon yalnızca etkin saatlerinde çalışır. Saatleri değiştirin ya da o saatlerde yeniden deneyin.",
+  ],
+  activeHoursBadge: ["Runs {start}–{end}", "{start}–{end} arası çalışır"],
+  stopped: ["Stopped", "Durduruldu"],
+  ranOnce: ["Ran once · {when}", "Bir kez çalıştı · {when}"],
+  // editor: the time between runs
+  everyWholeMinutes: [
+    "Automations run on whole minutes. Enter a time such as 2 minutes or 1.5 hours.",
+    "Otomasyonlar tam dakikalarda çalışır. 2 dakika ya da 1,5 saat gibi bir süre girin.",
+  ],
+  everyAtLeastMinute: ["The time between runs must be at least 1 minute.", "Çalıştırmalar arasındaki süre en az 1 dakika olmalı."],
+  // accessible names of the card buttons: they say which automation they act on
+  runNowFor: ["Run {name} now", "{name} otomasyonunu şimdi çalıştır"],
+  retryFor: ["Run {name} again", "{name} otomasyonunu yeniden çalıştır"],
+  openSessionFor: ["Open the session of {name}", "{name} oturumunu aç"],
+  editFor: ["Edit {name}", "{name} otomasyonunu düzenle"],
   // Settings > Automation: the hub that links the automation features
   hubIntro: [
     "Everything that runs without you typing a message: scheduled jobs, webhooks and the agent runs they start.",

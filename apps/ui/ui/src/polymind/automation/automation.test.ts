@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import type { CronJob } from "../../api/types.ts";
 import { DEFAULT_CRON_FORM } from "../../lib/cron/editor-state.ts";
-import { jobToForm } from "../../lib/cron/form.ts";
+import { DEFAULT_AUTOMATIONS_FILTER } from "../../lib/cron/automations-filter.ts";
+import { parseCronDurationMs } from "../../lib/cron/decimal.ts";
+import { jobToForm, validateCronForm } from "../../lib/cron/form.ts";
+import { cronRunNotStartedMessage, isCronRunNotStartedNotice } from "../../lib/cron/run-feedback.ts";
+import { scheduleKindPatch } from "../../pages/cron/schedule-sentence.ts";
 import { countText, durationText, formatWhen, runRefusal, scheduleSummary, utcOffsetAt } from "./board-logic.ts";
 import { seededCardText, ta } from "./strings.ts";
 
@@ -119,5 +123,44 @@ describe("workboard run details", () => {
     if (minutes === 0) {
       expect(offset).toBe("+00:00");
     }
+  });
+});
+
+describe("QA re6: automation fixes", () => {
+  it("reads a decimal comma like a decimal point", () => {
+    expect(parseCronDurationMs("1,5", "hours")).toBe(5_400_000);
+    expect(parseCronDurationMs("1.5", "hours")).toBe(5_400_000);
+    expect(parseCronDurationMs(",5", "hours")).toBe(1_800_000);
+    expect(parseCronDurationMs("1,5,0", "hours")).toBeUndefined();
+  });
+
+  it("asks for whole minutes instead of rounding 1.5 minutes to 2", () => {
+    const every = (everyAmount: string, everyUnit: "seconds" | "minutes" | "hours") =>
+      validateCronForm({ ...DEFAULT_CRON_FORM, scheduleKind: "every", everyAmount, everyUnit, payloadText: "x" }).everyAmount;
+    expect(every("1,5", "minutes")).toBe(ta("everyWholeMinutes"));
+    expect(every("1.5", "minutes")).toBe(ta("everyWholeMinutes"));
+    expect(every("90", "seconds")).toBe(ta("everyWholeMinutes"));
+    expect(every("30", "seconds")).toBe(ta("everyAtLeastMinute"));
+    expect(every("1,5", "hours")).toBeUndefined();
+    expect(every("2", "minutes")).toBeUndefined();
+    expect(every("0", "minutes")).toBe("cron.errors.everyAmountInvalid");
+  });
+
+  it("never switches 'delete after run' on when Once is chosen", () => {
+    expect(scheduleKindPatch({ scheduleKind: "every" }, "at").deleteAfterRun).toBe(false);
+    expect(scheduleKindPatch({ scheduleKind: "cron" }, "at").deleteAfterRun).toBe(false);
+    expect(jobToForm(job({ schedule: { kind: "at", at: "2030-01-01T09:00:00Z" } }), DEFAULT_CRON_FORM).deleteAfterRun).toBe(false);
+  });
+
+  it("explains a Run now refused by the active hours, with the hours", () => {
+    const result = { ok: true, ran: false, reason: "outside-active-hours", activeHours: { start: "09:00", end: "18:00" } } as never;
+    expect(isCronRunNotStartedNotice(result)).toBe(true);
+    expect(cronRunNotStartedMessage(result)).toBe(ta("outsideActiveHours", { hours: "09:00–18:00" }));
+    expect(runRefusal("outside-active-hours", { start: "09:00", end: "18:00" })).toBe(ta("outsideActiveHours", { hours: "09:00–18:00" }));
+    expect(runRefusal("outside-active-hours")).toBe(ta("outsideActiveHoursPlain"));
+  });
+
+  it("lists every agent's automations by default", () => {
+    expect(DEFAULT_AUTOMATIONS_FILTER.agentId).toBeNull();
   });
 });

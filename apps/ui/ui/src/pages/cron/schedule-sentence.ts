@@ -208,10 +208,8 @@ export function scheduleKindPatch(
   return {
     scheduleKind: value,
     ...(value === "event" ? { triggerEnabled: false, deleteAfterRun: false } : {}),
-    ...(value === "at" && (form.scheduleKind === "every" || form.scheduleKind === "cron")
-      ? { deleteAfterRun: true }
-      : value === "every" || value === "cron"
-        ? { deleteAfterRun: false }
-        : {}),
+    // POLYMIND: a one-time automation is kept (with its run history) after it ran. There is no visible "delete after
+    // run" control, so choosing Once must not switch deletion on behind the user's back.
+    ...(value === "at" || value === "every" || value === "cron" ? { deleteAfterRun: false } : {}),
   };
 }

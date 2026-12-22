@@ -24,6 +24,7 @@ export function CronView(props: CronProps) {
   const mode = () => (props.editingJob ? "job" : props.createOpen ? "create" : "overview");
   const canCreate = () => props.canCreate ?? props.canManage;
   const sidebarListsJobs = () => sectionListsItems("automations");
+  const app = useApplication();
   return (
     <>
       {mode() === "overview" && props.unresolvedJob && props.connected && !props.listError ? (
@@ -71,9 +72,14 @@ export function CronView(props: CronProps) {
                       </button>
                     </Show>
                     <Show when={!sidebarListsJobs()}>
-                      <a class="btn btn--sm" href="?activity" data-app-route="">
+                      {/* POLYMIND: a relative "?activity" link resolved against the shell and opened the chat */}
+                      <button
+                        type="button"
+                        class="btn btn--sm"
+                        onClick={() => app.navigate("cron", { search: "?activity" })}
+                      >
                         {t("cron.list.runHistory")}
-                      </a>
+                      </button>
                     </Show>
                   </span>
                 ) : undefined

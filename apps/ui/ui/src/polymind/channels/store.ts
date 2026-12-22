@@ -5,7 +5,8 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
-import type { ChannelRow } from "./logic.ts";
+import { isOfflineError, type ChannelRow } from "./logic.ts";
+import { tc } from "./strings.ts";
 
 export type KindView = { id: string; label: string; available: boolean; reason: string | null };
 export type AgentView = { id: string; handle: string; name: string; model: string };
@@ -121,8 +122,14 @@ export function say(tone: "success" | "danger" | "info", text: string) {
   }
 }
 
+/** An error as the user reads it: the client's English "not connected" becomes the page's own sentence. */
+export function errorText(e: unknown): string {
+  const text = formatUiError(e);
+  return isOfflineError(text) ? tc("offline") : text;
+}
+
 export function fail(e: unknown) {
-  say("danger", formatUiError(e));
+  say("danger", errorText(e));
 }
 
 // The 5 s poll, change events and actions overlap loads: only the newest request may publish, so an older answer
@@ -146,7 +153,7 @@ export async function load(quiet = false) {
     // A quiet (background) failure stays quiet while there is something to show; with nothing loaded yet it is the
     // only answer the user gets, e.g. when the poll overtook the first load.
     if (seq === loadSeq && (!quiet || data() === null)) {
-      setLoadError(formatUiError(e));
+      setLoadError(errorText(e));
     }
   } finally {
     if (seq === loadSeq) {
@@ -192,13 +199,22 @@ export async function removeChannel(id: string) {
   await load(true);
 }
 
+/** Channels with a test in flight. A plain set, not the signal: a second click in the same tick reads it at once. */
+const testing = new Set<string>();
+
 export async function testChannel(id: string) {
+  if (testing.has(id)) {
+    return;
+  }
+  testing.add(id);
   setTests((t) => ({ ...t, [id]: "running" }));
   try {
     const r = await call<TestResult>(METHOD.test, { id });
     publishTest(id, r);
   } catch (e) {
-    publishTest(id, { ok: false, detail: formatUiError(e), identity: null, simulated: false, ms: 0, testedAt: Date.now() });
+    publishTest(id, { ok: false, detail: errorText(e), identity: null, simulated: false, ms: 0, testedAt: Date.now() });
+  } finally {
+    testing.delete(id);
   }
   await load(true);
 }

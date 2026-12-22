@@ -156,10 +156,12 @@ export function SchedulePreview(props: CronProps) {
       });
     },
   );
+  // The field already shows its own (translated) message: the scheduler's would only repeat it.
+  const fieldHasError = () => Boolean(props.fieldErrors.cronExpr || props.fieldErrors.everyAmount || props.fieldErrors.scheduleAt);
   const fmt = (ms: number) =>
     new Date(ms).toLocaleString(i18n.getLocale(), { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   return (
-    <Show when={preview()}>
+    <Show when={preview() && !(preview()?.ok === false && fieldHasError()) ? preview() : null}>
       {(p) => (
         <div class="cron-help cron-schedule-preview" data-test-id="cron-schedule-preview" aria-live="polite">
           <Show

@@ -92,3 +92,18 @@ export function testLine(r: TestOutcome):
   }
   return r.identity ? { key: "testOkAs", params: { who: r.identity } } : { key: "testOk" };
 }
+
+/** The model presets read as words, not as their ref ("polymind/free" is "Free models only"). */
+export function modelPresetKey(ref: string | null | undefined): "fModelFree" | "fModelAny" | null {
+  return ref === "polymind/free" ? "fModelFree" : ref === "polymind/auto" ? "fModelAny" : null;
+}
+
+/** "*" anywhere in the allowed senders lets anyone who finds the bot talk to the agent. */
+export function allowsEveryone(list: readonly string[]): boolean {
+  return list.some((s) => s.trim() === "*");
+}
+
+/** The gateway client's own "not connected" errors are English: the page shows its own sentence instead. */
+export function isOfflineError(message: string): boolean {
+  return /^(gateway )?not connected\.?$/i.test(message.trim());
+}

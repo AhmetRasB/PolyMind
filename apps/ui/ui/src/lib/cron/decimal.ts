@@ -19,6 +19,10 @@ export function parseCronDurationMs(
   allowNumberSyntax = false,
 ): number | undefined {
   let trimmed = value.trim();
+  // A decimal comma ("1,5", as typed in Turkish and most European locales) means the same as "1.5".
+  if (/^\d*,\d+$/u.test(trimmed)) {
+    trimmed = trimmed.replace(",", ".");
+  }
   if (allowNumberSyntax && !CRON_POSITIVE_DECIMAL_RE.test(trimmed)) {
     trimmed = String(Number(trimmed));
   }

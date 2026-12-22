@@ -85,6 +85,16 @@ export function createDeliveryConversations(deps: DeliveryConversationsDependenc
     const editing = deps.currentCronState().cronEditingJob;
     const resolved = invalidateStaleDeliveryRoute(current, patch, editing);
     const next = normalizeCronFormState({ ...current, ...resolved }, resolved);
+    // POLYMIND: a webhook address is not a chat recipient (and the other way round): switching between the two
+    // modes starts the shared "to" field empty instead of carrying the old value over.
+    if (
+      patch.deliveryMode !== undefined &&
+      patch.deliveryTo === undefined &&
+      patch.deliveryMode !== current.deliveryMode &&
+      (patch.deliveryMode === "webhook" || current.deliveryMode === "webhook")
+    ) {
+      next.deliveryTo = "";
+    }
     const leavingRecentChat =
       current.sessionTarget === "current" && next.sessionTarget !== "current";
     const pickingAgent = patch.agentId !== undefined || patch.clearAgent !== undefined;

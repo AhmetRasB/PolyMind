@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowListText, parseAllowList, secretFields, stateKey, stateTone, testLine } from "./logic.ts";
+import { allowListText, allowsEveryone, isOfflineError, modelPresetKey, parseAllowList, secretFields, stateKey, stateTone, testLine } from "./logic.ts";
 
 describe("parseAllowList", () => {
   it("splits lines, commas and semicolons, trims, and drops duplicates ignoring case and a leading @", () => {
@@ -51,5 +51,31 @@ describe("testLine", () => {
   });
   it("never ends a failure with an empty colon", () => {
     expect(testLine({ ...base, ok: false, detail: "  " })).toEqual({ key: "testFailBare" });
+  });
+});
+
+describe("modelPresetKey", () => {
+  it("names the presets and leaves real models alone", () => {
+    expect(modelPresetKey("polymind/free")).toBe("fModelFree");
+    expect(modelPresetKey("polymind/auto")).toBe("fModelAny");
+    expect(modelPresetKey("openai/gpt-x")).toBeNull();
+    expect(modelPresetKey(null)).toBeNull();
+  });
+});
+
+describe("allowsEveryone", () => {
+  it("spots the wildcard alone or among ids", () => {
+    expect(allowsEveryone(["*"])).toBe(true);
+    expect(allowsEveryone(["42", " * "])).toBe(true);
+    expect(allowsEveryone(["42", "a*b"])).toBe(false);
+    expect(allowsEveryone([])).toBe(false);
+  });
+});
+
+describe("isOfflineError", () => {
+  it("recognises the client's English offline errors only", () => {
+    expect(isOfflineError("gateway not connected")).toBe(true);
+    expect(isOfflineError("not connected")).toBe(true);
+    expect(isOfflineError("Slack is not connected to the workspace")).toBe(false);
   });
 });

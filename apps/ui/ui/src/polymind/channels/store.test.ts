@@ -126,4 +126,26 @@ describe("channels store, fresh module", () => {
     emit({ event: store.EVENT });
     expect(pending).toHaveLength(2);
   });
+
+  it("sends one test for two clicks in the same tick", async () => {
+    const store = await fresh();
+    const { app, pending } = fakeApp();
+    store.bindApp(app);
+    const a = store.testChannel("a");
+    const b = store.testChannel("a");
+    await settle();
+    expect(pending.filter((p) => p.method === store.METHOD.test)).toHaveLength(1);
+    pending[0]!.resolve({ ok: false, detail: "No token is stored for this channel.", identity: null, simulated: true, ms: 0, testedAt: 1 });
+    await settle();
+    pending[1]!.resolve(view("a"));
+    pending[2]!.resolve({ requests: [] });
+    await Promise.all([a, b]);
+    expect(store.tests()["a"]).toMatchObject({ ok: false, detail: "No token is stored for this channel." });
+  });
+
+  it("shows its own sentence instead of the client's English offline error", async () => {
+    const store = await fresh();
+    expect(store.errorText(new Error("gateway not connected"))).not.toMatch(/gateway not connected/);
+    expect(store.errorText(new Error("That channel no longer exists."))).toBe("That channel no longer exists.");
+  });
 });

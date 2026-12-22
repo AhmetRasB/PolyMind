@@ -4,6 +4,7 @@ import { resolveCronTriggerMinIntervalMs } from "../../../../src/config/cron-lim
 import { hasCanonicalCronDeliveryMode } from "../../../../src/cron/store/delivery-codec.js";
 import type { CronJob, CronPayload } from "../../api/types.ts";
 import { toNumber } from "../format.ts";
+import { ta } from "../../polymind/automation/strings.ts";
 import { parseCronDurationMs, parseFailureAlertCooldownMs } from "./decimal.ts";
 import { DEFAULT_CRON_FORM } from "./editor-state.ts";
 import {
@@ -161,6 +162,12 @@ export function validateCronForm(
     const everyMs = parseCronDurationMs(form.everyAmount, form.everyUnit);
     if (everyMs === undefined) {
       errors.everyAmount = "cron.errors.everyAmountInvalid";
+    } else if (everyMs < 60_000) {
+      // the scheduler refuses less; say so here instead of after Save
+      errors.everyAmount = ta("everyAtLeastMinute");
+    } else if (everyMs % 60_000 !== 0) {
+      // the scheduler counts whole minutes: 1.5 minutes used to become 2 without a word
+      errors.everyAmount = ta("everyWholeMinutes");
     } else if (form.triggerEnabled && everyMs < resolveCronTriggerMinIntervalMs()) {
       errors.everyAmount = "cron.errors.triggerIntervalTooShort";
     }
@@ -289,7 +296,8 @@ export function jobToForm(job: CronJob, prev: CronFormState): CronFormState {
     sessionKey: job.sessionKey ?? "",
     clearAgent: false,
     enabled: job.enabled,
-    deleteAfterRun: job.deleteAfterRun ?? job.schedule.kind === "at",
+    // POLYMIND: an ended one-shot is kept with its history; nothing is deleted after a run unless asked for
+    deleteAfterRun: job.deleteAfterRun ?? false,
     scheduleKind: job.schedule.kind,
     eventSource: "mcp-events",
     eventServer: "",

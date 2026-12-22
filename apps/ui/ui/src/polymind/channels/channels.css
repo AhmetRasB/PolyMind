@@ -168,3 +168,18 @@
   flex-direction: column;
   align-items: flex-start;
 }
+
+/* the one-time webhook secret, focused when it appears (inside its row, or at the top as a fallback) */
+.pm-ch-secret-wrap {
+  min-width: 0;
+  outline: none;
+}
+
+.pm-ch-item > .pm-ch-secret-wrap {
+  padding: var(--space-2) var(--list-row-padding-inline, var(--space-4));
+}
+
+.pm-ch-secret-wrap:focus-visible {
+  outline: 2px solid var(--accent, currentColor);
+  outline-offset: 2px;
+}

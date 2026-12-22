@@ -37,9 +37,13 @@ export function scheduleSummary(card: { schedule?: ScheduleLike }): string {
   return when ? `${ta("once")} · ${when}` : ta("once");
 }
 
-/** Why `cron.run` answered `{ ran: false }`, in the UI language. */
-export function runRefusal(reason: string | undefined): string {
+/** Why `cron.run` answered `{ ran: false }`, in the UI language. `activeHours` comes with "outside-active-hours". */
+export function runRefusal(reason: string | undefined, activeHours?: { start?: string; end?: string } | null): string {
   switch (reason) {
+    case "outside-active-hours":
+      return activeHours?.start && activeHours.end
+        ? ta("outsideActiveHours", { hours: `${activeHours.start}–${activeHours.end}` })
+        : ta("outsideActiveHoursPlain");
     case "already-running":
       return ta("alreadyRunning");
     case "invalid-spec":

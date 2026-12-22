@@ -18,6 +18,9 @@ export type AutomationsFilter = {
 };
 
 export const DEFAULT_AUTOMATIONS_FILTER: AutomationsFilter = {
+  // POLYMIND: every agent's automations by default. Scoping to the current chat's agent hid a new automation made for
+  // another agent, with no hint that a filter was on.
+  agentId: null,
   status: "all",
   scheduleKind: "all",
   lastRun: "all",
@@ -32,7 +35,7 @@ export { automationsFilter, setAutomationsFilter };
 export function automationsFiltered(): boolean {
   const filter = automationsFilter();
   return (
-    filter.agentId !== undefined ||
+    typeof filter.agentId === "string" ||
     filter.status !== DEFAULT_AUTOMATIONS_FILTER.status ||
     filter.scheduleKind !== DEFAULT_AUTOMATIONS_FILTER.scheduleKind ||
     filter.lastRun !== DEFAULT_AUTOMATIONS_FILTER.lastRun ||

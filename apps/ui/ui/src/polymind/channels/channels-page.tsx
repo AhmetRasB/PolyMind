@@ -20,17 +20,29 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
-import { formatUiError } from "../../lib/format-error.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
-import { allowListText, MODEL_PRESETS, parseAllowList, secretFields, stateKey, stateTone, testLine, type ChannelRow, type TestOutcome } from "./logic.ts";
+import {
+  allowListText,
+  allowsEveryone,
+  MODEL_PRESETS,
+  modelPresetKey,
+  parseAllowList,
+  secretFields,
+  stateKey,
+  stateTone,
+  testLine,
+  type ChannelRow,
+  type TestOutcome,
+} from "./logic.ts";
 import {
   activate,
   advertised,
   bindApp,
   data,
+  errorText,
   fail,
   load,
   loadError,
@@ -139,7 +151,10 @@ export function ChannelsPage() {
                       {tc("detachedBody")}
                     </InlineAlert>
                   </Show>
-                  <Show when={secretOnce()}>{(s) => <SecretOnce channelId={s().channelId} name={s().name} secret={s().secret} />}</Show>
+                  {/* The one-time secret shows inside its channel's row; here only while that row is not listed yet. */}
+                  <Show when={secretOnce() && !d().channels.some((c) => c.id === secretOnce()?.channelId) ? secretOnce() : null}>
+                    {(s) => <SecretOnce channelId={s().channelId} name={s().name} secret={s().secret} />}
+                  </Show>
                   <ListSection editor={editor()} setEditor={setEditor} />
                   <PairingSection />
                   <AddSection editor={editor()} setEditor={setEditor} />
@@ -173,7 +188,14 @@ function WebhookAddress(props: { channel: ChannelRow }) {
 
 function SecretOnce(props: { channelId: string; name: string; secret: string }) {
   const channel = () => data()?.channels.find((c) => c.id === props.channelId);
+  // Shown only this once: bring it to where the user is (the add form may be far below) and move focus to it.
+  const reveal = (el: HTMLDivElement) =>
+    queueMicrotask(() => {
+      el.scrollIntoView?.({ block: "center", behavior: "smooth" });
+      el.focus?.({ preventScroll: true });
+    });
   return (
+    <div class="pm-ch-secret-wrap" tabindex={-1} ref={reveal} data-testid="channel-secret-panel">
     <InlineAlert tone="warning" title={`${tc("secretOnceTitle")} (${props.name})`} onDismiss={() => setSecretOnce(null)} dismissLabel={tc("close")}>
       <div class="pm-ch-secret-once">
         <span>{tc("secretOnceBody")}</span>
@@ -184,6 +206,7 @@ function SecretOnce(props: { channelId: string; name: string; secret: string }) 
         <Show when={channel()}>{(c) => <WebhookAddress channel={c()} />}</Show>
       </div>
     </InlineAlert>
+    </div>
   );
 }
 
@@ -213,6 +236,10 @@ function ListSection(props: { editor: Editor | null; setEditor: (e: Editor | nul
 function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setEditor: (e: Editor | null) => void }) {
   const row = props.row;
   const [busy, setBusy] = createSignal(false);
+  // An error of this row's own switch, shown next to it (the page notice may be scrolled out of view).
+  const [rowError, setRowError] = createSignal<string | null>(null);
+  // Plain flag, not the signal: a second click in the same tick must already see it.
+  let toggling = false;
   const key = () => stateKey(row());
   const test = () => tests()[row().id];
   const testResult = () => {
@@ -239,20 +266,31 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
     } else if (r.agentProfileId && data()?.agents) {
       parts.push(tc("factAgentMissing"));
     }
-    parts.push(r.model ? tc("factModel", { model: r.model }) : tc("factAutoModel"));
-    parts.push(r.tokenSet ? tc("tokenSet", { hint: r.tokenHint ?? "" }) : tc("tokenMissing"));
+    const preset = modelPresetKey(r.model);
+    parts.push(r.model ? tc("factModel", { model: preset ? tc(preset) : r.model }) : tc("factAutoModel"));
+    if (r.kind === "webhook") {
+      parts.push(r.tokenSet ? tc("hookSecretSet", { hint: r.tokenHint ?? "" }) : tc("hookSecretMissing"));
+    } else {
+      parts.push(r.tokenSet ? tc("tokenSet", { hint: r.tokenHint ?? "" }) : tc("tokenMissing"));
+    }
     if (r.pendingPairings > 0) {
       parts.push(tc("factPending", { n: r.pendingPairings }));
     }
     return parts.filter(Boolean).join(" · ");
   };
   const toggle = async (on: boolean) => {
+    if (toggling) {
+      return;
+    }
+    toggling = true;
     setBusy(true);
+    setRowError(null);
     try {
       await setChannelEnabled(row().id, on);
     } catch (e) {
-      fail(e);
+      setRowError(errorText(e));
     } finally {
+      toggling = false;
       setBusy(false);
     }
   };
@@ -298,6 +336,13 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
                 {row().error}
               </span>
             </Show>
+            <Show when={rowError()}>
+              {(e) => (
+                <span class="pm-ch-error" role="alert" data-testid="channel-row-error">
+                  {e()}
+                </span>
+              )}
+            </Show>
           </>
         }
         control={
@@ -305,7 +350,10 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
             <button type="button" class="btn btn--sm" disabled={busy() || test() === "running"} onClick={() => void testChannel(row().id)}>
               {test() === "running" ? tc("testing") : tc("test")}
             </button>
-            <button type="button" class="btn btn--sm" aria-expanded={editing() ? "true" : "false"} onClick={() => props.setEditor(editing() ? null : { mode: "edit", id: row().id })}>
+            <button type="button" class="btn btn--sm" aria-expanded={editing() ? "true" : "false"} onClick={() => {
+                setRowError(null);
+                props.setEditor(editing() ? null : { mode: "edit", id: row().id });
+              }}>
               {editing() ? tc("close") : tc("edit")}
             </button>
             <button type="button" class="btn btn--sm danger" disabled={busy()} onClick={() => void remove()}>
@@ -319,6 +367,9 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
         <div class="pm-ch-test pm-ch-hook">
           <WebhookAddress channel={row()} />
         </div>
+      </Show>
+      <Show when={secretOnce()?.channelId === row().id ? secretOnce() : null}>
+        {(s) => <SecretOnce channelId={s().channelId} name={s().name} secret={s().secret} />}
       </Show>
       <Show when={testResult()}>{(r) => <TestLine r={r} />}</Show>
       <Show when={editing()}>
@@ -460,6 +511,8 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
   const [rotate, setRotate] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // Plain flag, not the `busy` signal: Solid batches the write, so a second submit in the same tick would read it stale.
+  let submitting = false;
   const kindLabel = () => props.channel?.kindLabel ?? props.kindLabel ?? kind;
   const modelOptions = createMemo(() => {
     const list: { value: string; label: string }[] = [
@@ -490,10 +543,14 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
   const secretPlaceholder = (set: boolean, hint: string | null) => (set ? tc("fSecretSet", { hint: hint ?? "" }) : tc("fSecretEmpty"));
   const submit = async (event: Event) => {
     event.preventDefault();
+    if (submitting) {
+      return;
+    }
     if (!name().trim()) {
       setError(tc("needName"));
       return;
     }
+    submitting = true;
     setBusy(true);
     setError(null);
     try {
@@ -521,8 +578,9 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       say("success", init ? tc("saved") : tc("added", { name: r.channel.name }));
       props.onDone();
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
+      submitting = false;
       setBusy(false);
     }
   };
@@ -531,6 +589,9 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       class="pm-ch-panel pm-ch-form"
       ref={(el) => queueMicrotask(() => el.scrollIntoView?.({ block: "nearest", behavior: "smooth" }))}
       onSubmit={(e) => void submit(e)}
+      // a changed field makes the last error stale
+      onInput={() => setError(null)}
+      onChange={() => setError(null)}
       onKeyDown={(e) => {
         // Esc closes the form (a native select or the browser may already have used the key)
         if (e.key === "Escape" && !e.defaultPrevented && !busy()) {
@@ -545,6 +606,7 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       <label class="pm-ch-field">
         <span>{tc("fName")}</span>
         <input class="settings-input" required maxlength={80} value={name()} disabled={busy()} onInput={(e) => setName(e.currentTarget.value)} />
+        <span class="pm-ch-hint">{tc("fNameHint")}</span>
       </label>
       <Show when={fields.token}>
         <label class="pm-ch-field">
@@ -579,7 +641,7 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       <Show when={fields.tokenIsHookSecret}>
         <div class="pm-ch-field pm-ch-span">
           <span>{tc("fTokenSecret")}</span>
-          <span class="pm-ch-hint">{init?.tokenSet ? tc("fSecretSet", { hint: init.tokenHint ?? "" }) : tc("fSecretNone")}</span>
+          <span class="pm-ch-hint">{init?.tokenSet ? tc("fHookSecretSet", { hint: init.tokenHint ?? "" }) : tc("fSecretNone")}</span>
           <Show when={init}>
             {(c) => (
               <>
@@ -611,6 +673,11 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
           <span>{tc("fAllow")}</span>
           <textarea class="settings-input" spellcheck={false} rows={3} value={allow()} disabled={busy()} onInput={(e) => setAllow(e.currentTarget.value)} />
           <span class="pm-ch-hint">{tc("fAllowHint")}</span>
+          <Show when={allowsEveryone(parseAllowList(allow()))}>
+            <span class="pm-ch-error" role="status" data-testid="channel-allow-everyone">
+              {tc("fAllowEveryone")}
+            </span>
+          </Show>
         </label>
         <label class="pm-ch-field pm-ch-span">
           <span>{tc("fDefaultTo")}</span>

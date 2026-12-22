@@ -11,12 +11,12 @@ const S = {
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
-  cancel: ["Cancel", "Vazgeç"],
+  cancel: ["Cancel", "İptal"],
   show: ["Show", "Göster"],
   hide: ["Hide", "Gizle"],
   intro: [
-    "Let people talk to your Polymind agents from Telegram, Discord, Slack or any service that can call a webhook. Tokens are kept in the system keychain, never in the settings file.",
-    "İnsanların Polymind ajanlarınızla Telegram, Discord, Slack veya webhook çağırabilen herhangi bir servisten konuşmasını sağlayın. Anahtarlar sistem anahtar zincirinde saklanır, ayar dosyasında asla.",
+    "Let people talk to your Polymind agents from Telegram, Discord, Slack or any service that can call a webhook. Tokens are never written to the settings file.",
+    "İnsanların Polymind ajanlarınızla Telegram, Discord, Slack veya webhook çağırabilen herhangi bir servisten konuşmasını sağlayın. Anahtarlar asla ayar dosyasına yazılmaz.",
   ],
   detachedTitle: ["The channel service is not running in this session", "Kanal servisi bu oturumda çalışmıyor"],
   detachedBody: [
@@ -48,13 +48,15 @@ const S = {
   factPending: ["waiting for approval: {n}", "onay bekleyen: {n}"],
   tokenSet: ["token ending {hint}", "{hint} ile biten anahtar"],
   tokenMissing: ["no token", "anahtar yok"],
+  hookSecretSet: ["secret ending {hint}", "{hint} ile biten gizli anahtar"],
+  hookSecretMissing: ["no secret", "gizli anahtar yok"],
   toggleLabel: ["Turn {name} on or off", "{name} kanalını aç veya kapat"],
   // actions
   test: ["Test connection", "Bağlantıyı dene"],
   testing: ["Testing…", "Deneniyor…"],
   edit: ["Edit", "Düzenle"],
   remove: ["Delete", "Sil"],
-  removeConfirm: ["Delete the channel {name}? Its token is removed from the keychain and people can no longer reach your agents through it.", "{name} kanalı silinsin mi? Anahtarı anahtar zincirinden kaldırılır ve insanlar artık ajanlarınıza bu kanal üzerinden ulaşamaz."],
+  removeConfirm: ["Delete the channel {name}? Its token is deleted too and people can no longer reach your agents through it.", "{name} kanalı silinsin mi? Anahtarı da silinir ve insanlar artık ajanlarınıza bu kanal üzerinden ulaşamaz."],
   removed: ["Channel {name} deleted.", "{name} kanalı silindi."],
   testOk: ["Connection works.", "Bağlantı çalışıyor."],
   testOkAs: ["Connection works ({who}).", "Bağlantı çalışıyor ({who})."],
@@ -95,6 +97,7 @@ const S = {
   fSecretSet: ["Set (ends {hint}). Leave empty to keep it.", "Ayarlı ({hint} ile biter). Korumak için boş bırakın."],
   fSecretEmpty: ["Paste the token", "Anahtarı yapıştırın"],
   fSecretNone: ["Not set yet", "Henüz ayarlanmadı"],
+  fHookSecretSet: ["Set (ends {hint}). Only creating a new one below changes it.", "Ayarlı ({hint} ile biter). Yalnızca aşağıdan yenisini oluşturmak değiştirir."],
   fAgent: ["Agent that answers", "Yanıtlayan ajan"],
   fAgentDefault: ["Default agent", "Varsayılan ajan"],
   fAgentMissing: ["Deleted agent", "Silinmiş ajan"],
@@ -106,6 +109,10 @@ const S = {
   fAllowHint: [
     "One id or username per line. Anyone else who writes to the bot gets a pairing code that you approve below. Use * to allow everyone.",
     "Her satıra bir kimlik veya kullanıcı adı. Bota yazan diğer herkes aşağıda onaylayacağınız bir eşleştirme kodu alır. Herkese izin vermek için * yazın.",
+  ],
+  fAllowEveryone: [
+    "With * anyone who finds this bot can talk to your agent and use its tools. Only use it for a bot nobody else can reach.",
+    "* ile bu botu bulan herkes ajanınızla konuşabilir ve araçlarını kullanabilir. Yalnızca başkasının ulaşamadığı bir bot için kullanın.",
   ],
   fMention: ["Only answer when mentioned in groups", "Gruplarda yalnızca anıldığında yanıtla"],
   fMentionDesc: ["Direct messages are always answered.", "Doğrudan mesajlar her zaman yanıtlanır."],
@@ -155,6 +162,7 @@ const S = {
   // errors
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   needName: ["Give the channel a name.", "Kanala bir ad verin."],
+  offline: ["Polymind is not connected right now. Try again once it is back.", "Polymind şu anda bağlı değil. Bağlantı geri gelince yeniden deneyin."],
 } as const satisfies Record<string, Entry>;
 
 const REASONS_TR: Record<string, string> = {

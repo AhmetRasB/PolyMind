@@ -26,6 +26,10 @@ export type BoardCard = {
   schedule?: { kind: string; expr?: string; everyMs?: number; at?: string } | null;
   enabled?: boolean;
   nextRunAtMs?: number | null;
+  /** A one-time automation that already ran (kept with its history). */
+  oneShotEnded?: boolean;
+  lastRunAtMs?: number | null;
+  activeHours?: { start?: string; end?: string } | null;
   runningAtMs?: number | null;
   projectDir?: string | null;
   model?: string | null;
@@ -34,6 +38,8 @@ export type BoardCard = {
   runAtMs?: number;
   durationMs?: number;
   status?: string;
+  /** The user stopped this run before it finished. */
+  stopped?: boolean;
   summary?: string;
   error?: string;
   trigger?: string;
@@ -66,6 +72,9 @@ export function WorkboardPage() {
   // Jobs whose "Run now" is in flight; several cards can be started at once.
   const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
   const isBusy = (jobId: string | undefined) => Boolean(jobId && busy().has(jobId));
+  // The double-click guard. A plain set, not the signal: Solid batches signal writes, so a second click in the same
+  // tick would still read the old `busy()` and start a second run.
+  const inFlight = new Set<string>();
   const [loading, setLoading] = createSignal(false);
 
   // Events, the timer and the buttons can overlap loads: only the newest request may publish its result.
@@ -121,13 +130,18 @@ export function WorkboardPage() {
     if (!client || !jobId) {
       return;
     }
-    if (isBusy(jobId)) {
+    if (inFlight.has(jobId)) {
       return;
     }
+    inFlight.add(jobId);
     setBusy((s) => new Set(s).add(jobId));
     try {
-      const res = await client.request<{ ok?: boolean; ran?: boolean; reason?: string }>("cron.run", { id: jobId, mode: "force" });
-      const next = res?.ran === false ? ({ tone: "danger", text: runRefusal(res.reason) } as const) : ({ tone: "success", text: ta("runStarted") } as const);
+      const res = await client.request<{ ok?: boolean; ran?: boolean; reason?: string; activeHours?: { start?: string; end?: string } | null }>("cron.run", {
+        id: jobId,
+        mode: "force",
+      });
+      const next =
+        res?.ran === false ? ({ tone: "danger", text: runRefusal(res.reason, res.activeHours) } as const) : ({ tone: "success", text: ta("runStarted") } as const);
       setNotice(next);
       if (next.tone === "success") {
         // a success note goes away on its own; a newer note stays
@@ -137,6 +151,7 @@ export function WorkboardPage() {
     } catch (e) {
       setNotice({ tone: "danger", text: `${ta("actionFailed")}: ${formatUiError(e)}` });
     } finally {
+      inFlight.delete(jobId);
       setBusy((s) => {
         const next = new Set(s);
         next.delete(jobId);
@@ -207,25 +222,47 @@ export function WorkboardPage() {
                                   <CardBody card={card()} column={col.id} />
                                   <div class="workboard__actions">
                                     <Show when={card().kind === "job" && col.id === "scheduled"}>
-                                      <button type="button" class="btn btn--sm" disabled={isBusy(card().jobId)} onClick={() => void run(card().jobId)}>
+                                      <button
+                                        type="button"
+                                        class="btn btn--sm"
+                                        aria-label={ta("runNowFor", { name: seededCardText(card().title, "title") })}
+                                        disabled={isBusy(card().jobId)}
+                                        onClick={() => void run(card().jobId)}
+                                      >
                                         {ta("runNow")}
                                       </button>
                                     </Show>
                                     <Show when={card().kind === "run" && col.id === "failed"}>
-                                      <button type="button" class="btn btn--sm" disabled={isBusy(card().jobId)} onClick={() => void run(card().jobId)}>
+                                      <button
+                                        type="button"
+                                        class="btn btn--sm"
+                                        aria-label={ta("retryFor", { name: seededCardText(card().title, "title") })}
+                                        disabled={isBusy(card().jobId)}
+                                        onClick={() => void run(card().jobId)}
+                                      >
                                         {ta("retry")}
                                       </button>
                                     </Show>
                                     <Show when={card().sessionKey}>
                                       {(key) => (
-                                        <button type="button" class="btn btn--sm" onClick={() => openChatSession(app, key())}>
+                                        <button
+                                          type="button"
+                                          class="btn btn--sm"
+                                          aria-label={ta("openSessionFor", { name: seededCardText(card().title, "title") })}
+                                          onClick={() => openChatSession(app, key())}
+                                        >
                                           {ta("openSession")}
                                         </button>
                                       )}
                                     </Show>
                                     <Show when={card().jobId}>
                                       {(jobId) => (
-                                        <button type="button" class="btn btn--sm btn--ghost" onClick={() => edit(jobId())}>
+                                        <button
+                                          type="button"
+                                          class="btn btn--sm btn--ghost"
+                                          aria-label={ta("editFor", { name: seededCardText(card().title, "title") })}
+                                          onClick={() => edit(jobId())}
+                                        >
                                           {ta("edit")}
                                         </button>
                                       )}
@@ -256,8 +293,11 @@ function CardBody(props: { card: BoardCard; column: string }) {
       <Show when={c().kind === "job"}>
         <div class="workboard__meta">
           <span>{scheduleSummary(c())}</span>
-          <Show when={!c().enabled}>
+          <Show when={!c().enabled && !c().oneShotEnded}>
             <span class="workboard__badge">{ta("paused")}</span>
+          </Show>
+          <Show when={c().activeHours?.start && c().activeHours?.end ? c().activeHours : null}>
+            {(h) => <span class="workboard__badge">{ta("activeHoursBadge", { start: h().start ?? "", end: h().end ?? "" })}</span>}
           </Show>
         </div>
         <Show when={c().prompt}>
@@ -268,7 +308,11 @@ function CardBody(props: { card: BoardCard; column: string }) {
         </Show>
         <Show when={props.column === "scheduled"}>
           <div class="workboard__meta">
-            {c().enabled && c().nextRunAtMs ? ta("nextRun", { when: formatWhen(c().nextRunAtMs) }) : ta("noNextRun")}
+            {c().enabled && c().nextRunAtMs
+              ? ta("nextRun", { when: formatWhen(c().nextRunAtMs) })
+              : c().oneShotEnded && c().lastRunAtMs
+                ? ta("ranOnce", { when: formatWhen(c().lastRunAtMs) })
+                : ta("noNextRun")}
           </div>
         </Show>
         <Show when={c().projectDir}>
@@ -285,6 +329,9 @@ function CardBody(props: { card: BoardCard; column: string }) {
           </Show>
           <Show when={c().usage?.total_tokens}>
             <span>{ta("tokens", { n: countText(c().usage?.total_tokens ?? 0) })}</span>
+          </Show>
+          <Show when={c().stopped}>
+            <span class="workboard__badge">{ta("stopped")}</span>
           </Show>
           <Show when={c().trigger}>
             <span class="workboard__badge">{c().trigger === "manual" ? ta("manualRun") : c().trigger === "webhook" ? ta("webhookRun") : ta("scheduleRun")}</span>

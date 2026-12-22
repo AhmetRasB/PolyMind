@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { localizeServerText, serverCode } from "./server-i18n.ts";
+import { codeText, localizeServerError, localizeServerText, serverCode } from "./server-i18n.ts";
 
 const tr = (s: string | null | undefined) => localizeServerText(s, "tr");
 
@@ -74,5 +74,26 @@ describe("serverCode", () => {
   it("the new server texts read in Turkish", () => {
     expect(tr("gateway request aborted")).not.toBe("gateway request aborted");
     expect(tr("this file is not audio or video")).not.toBe("this file is not audio or video");
+  });
+});
+
+describe("coded errors (S2-163)", () => {
+  // The server answers a refused recording path with FILE_NOT_ALLOWED and a text in the language it guessed.
+  const refused = (message: string) => ({ message, details: { code: "FILE_NOT_ALLOWED" }, gatewayCode: "INVALID_REQUEST" });
+  it("a refused recording path shows the UI's own text in English and Turkish, whatever the server wrote", () => {
+    const en = localizeServerError(refused("Bu dosya kullanılamaz: kendi klasörlerinizden bir ses ya da video dosyası seçin"), "en");
+    const trText = localizeServerError(refused("this file cannot be used: pick an audio or video file from your own folders"), "tr");
+    expect(en).toBe(codeText("FILE_NOT_ALLOWED", "en"));
+    expect(en).toMatch(/^This file cannot be used/);
+    expect(trText).toBe(codeText("FILE_NOT_ALLOWED", "tr"));
+    expect(trText).toMatch(/^Bu dosya kullanılamaz/);
+  });
+  it("an uncoded error still goes through the text mapping", () => {
+    expect(localizeServerError(new Error("meeting not found"), "tr")).toBe("Toplantı bulunamadı.");
+    expect(localizeServerError({ message: "meeting not found", details: { code: "MEETING_NOT_FOUND" } }, "en")).toBe("meeting not found");
+    expect(codeText("NOPE", "en")).toBeNull();
+  });
+  it("the English server text alone also reads in Turkish", () => {
+    expect(tr("this file cannot be used: pick an audio or video file from your own folders")).toMatch(/^Bu dosya kullanılamaz/);
   });
 });

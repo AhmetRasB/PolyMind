@@ -1,5 +1,5 @@
 import type { App } from "../../remote/app.ts";
-import { tr } from "../../remote/i18n.ts";
+import { currentLang, setLang, tr, type Lang } from "../../remote/i18n.ts";
 import { RelayError, pollUntilApproved } from "../../remote/relay-client.ts";
 import { h, replace, safeHref } from "./dom.ts";
 import { banner, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
@@ -15,6 +15,17 @@ function termsBlock(app: App, version: string | null, onChange: (accepted: boole
     h("a", { href: safeHref(app.cfg.termsUrl) ?? "#", target: "_blank", rel: "noopener noreferrer" }, tr("terms.read")),
     h("label", { class: "r-check", for: "terms-ok" }, cb, h("span", null, tr("terms.accept"))),
   );
+}
+
+/** Language picker for the pages shown before sign-in (Settings, where it also lives, is only reachable after). */
+export function langPicker(): HTMLElement {
+  const sel = h("select", { class: "r-input", id: "login-lang", "data-testid": "login-lang", "aria-label": tr("settings.language") }, h("option", { value: "en" }, "English"), h("option", { value: "tr" }, "Türkçe")) as HTMLSelectElement;
+  sel.value = currentLang();
+  sel.onchange = () => {
+    setLang(sel.value as Lang);
+    location.reload();
+  };
+  return h("div", { class: "r-field" }, h("label", { for: "login-lang" }, tr("settings.language")), sel);
 }
 
 export function renderLogin(app: App, nav: Nav): Page {
@@ -123,6 +134,7 @@ export function renderLogin(app: App, nav: Nav): Page {
   const cancel = () => {
     flow?.abort();
     busy = false;
+    replace(errBox);
     showChoices();
   };
 
@@ -151,7 +163,10 @@ export function renderLogin(app: App, nav: Nav): Page {
     );
   };
 
-  root.append(errBox, dynamic);
+  // The last sign-out could not reach the relay: say it once here, where the user lands.
+  const offlineNote = app.state.signedOutOffline ? banner("warn", tr("settings.signedOutOffline")) : null;
+  if (offlineNote) app.set({ signedOutOffline: false });
+  root.append(...(offlineNote ? [offlineNote] : []), errBox, dynamic, h("div", { class: "r-card" }, langPicker()));
   replace(dynamic, spinnerRow(tr("common.loading")));
   app.client
     .termsInfo()

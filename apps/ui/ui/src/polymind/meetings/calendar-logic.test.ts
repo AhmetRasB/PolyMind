@@ -5,6 +5,7 @@ import {
   connectorSteps,
   failedCount,
   groupEvents,
+  hiddenEventCount,
   icsFileProblem,
   isAdvertised,
   linkProblem,
@@ -131,5 +132,21 @@ describe("helpers", () => {
 
   it("has Turkish text for every English key", () => {
     expect(CALENDAR_TR_KEYS.sort()).toEqual(CALENDAR_EN_KEYS.sort());
+  });
+});
+
+describe("hiddenEventCount (S2-113)", () => {
+  it("says how many events the capped list left out", () => {
+    const ev = (n: number) => Array.from({ length: n }, (_, i) => ({ id: String(i) }));
+    expect(hiddenEventCount({ events: ev(300), total: 312, truncated: true })).toBe(12);
+    expect(hiddenEventCount({ events: ev(5), total: 5, truncated: false })).toBe(0);
+    expect(hiddenEventCount({ events: ev(5), total: 9, truncated: false })).toBe(0);
+    expect(hiddenEventCount({ events: ev(5) })).toBe(0);
+    expect(hiddenEventCount({ events: "x", total: "y" })).toBe(0);
+    expect(hiddenEventCount(null)).toBe(0);
+  });
+  it("the panel shows the count in English and Turkish", () => {
+    expect(CALENDAR_EN_KEYS).toContain("events.more");
+    expect(CALENDAR_TR_KEYS).toContain("events.more");
   });
 });

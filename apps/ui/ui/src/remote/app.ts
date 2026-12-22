@@ -77,6 +77,8 @@ export type AppState = {
   scopeNote: string | null;
   /** enrolment failed (for example LIMIT_REACHED): the relay error code */
   identityError: string | null;
+  /** the last sign-out could not reach the relay: the sign-in page says so once */
+  signedOutOffline: boolean;
 };
 
 export type Route =
@@ -136,6 +138,7 @@ export class App extends EventTarget {
     customRelayConfirmed: false,
     scopeNote: null,
     identityError: null,
+    signedOutOffline: false,
   };
   origin: string;
   keys: KeyStore;
@@ -143,6 +146,8 @@ export class App extends EventTarget {
   proto: ProtoModule | null = null;
   gateway: GatewaySession | null = null;
   readonly activity: ActivityEntry[] = [];
+  /** Unsent composer text per computer, kept in memory while the app runs (a trip to Approvals and back keeps it). */
+  readonly drafts = new Map<string, string>();
   private gatewayListeners = new Set<(event: string, payload: unknown) => void>();
   private readyListeners = new Set<(h: HelloInfo, reconnect: boolean) => void>();
   private pairAbort: AbortController | null = null;
@@ -257,6 +262,7 @@ export class App extends EventTarget {
   }
 
   async onSignedIn(): Promise<void> {
+    this.set({ signedOutOffline: false });
     await this.log("sign_in");
     await this.refreshSession();
   }
@@ -267,15 +273,17 @@ export class App extends EventTarget {
    */
   async signOut(): Promise<boolean> {
     this.stopGateway();
+    this.drafts.clear();
     const told = await this.client.logout();
     await this.log("sign_out");
-    this.set({ session: null, identity: null, devices: [] });
+    this.set({ session: null, identity: null, devices: [], signedOutOffline: !told });
     return told;
   }
 
   async forgetEverything(): Promise<void> {
     this.stopGateway();
     this.activity.length = 0;
+    this.drafts.clear();
     await this.keys.wipeRelay(this.origin);
     this.set({ session: null, identity: null, computers: [], devices: [] });
   }
@@ -310,6 +318,18 @@ export class App extends EventTarget {
   }
 
   async pair(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {
+    try {
+      return await this.pairInner(input, onProgress);
+    } catch (e) {
+      // A failed link is spent (declined, cancelled, used or expired). Keeping it would make the route guard send every
+      // other page back to the pairing page, so the browser's Back button could not leave it. The page keeps its own copy
+      // for "Try again".
+      if (input.kind === "link" && this.state.pendingLink === input.link) this.set({ pendingLink: null });
+      throw e;
+    }
+  }
+
+  private async pairInner(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {
     // Enrol (or confirm the enrolment) now: idempotent for this key, and it restarts the relay's "waiting to pair"
     // timer. A phone the relay dropped because it never paired gets a new device id here.
     // The abort handle exists before the first await, so a cancel during enrolment also stops the pairing.

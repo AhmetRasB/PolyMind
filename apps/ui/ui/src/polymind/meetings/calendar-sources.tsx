@@ -8,6 +8,7 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import type { StudioGateway } from "../studio/api.ts";
 import { Badge, ErrorNote, Field, StudioDialog } from "../studio/ui.tsx";
+import { focusWhenConnected } from "../access/logic.ts";
 import { cal } from "./calendar-i18n.ts";
 import { agoParts, connectorBadge, connectorSteps, linkProblem, meetingDayText, timeRange, type CalConnector, type CalSettings, type CalSource } from "./calendar-logic.ts";
 import type { CalendarData } from "./calendar-panel.tsx";
@@ -188,7 +189,7 @@ export function CalendarSourcesDialog(props: {
                         aria-label={cal("links.rename")}
                         placeholder={cal("links.renamePrompt")}
                         value={draft()}
-                        ref={(el) => queueMicrotask(() => el.focus())}
+                        ref={(el) => focusWhenConnected(el)}
                         onInput={(e) => setDraft(e.currentTarget.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {

@@ -14,6 +14,7 @@ import {
   dayLabel,
   failedCount,
   groupEvents,
+  hiddenEventCount,
   icsFileProblem,
   peopleCount,
   startingSoon,
@@ -87,6 +88,8 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
   const gw = useStudioGateway();
   const [data, setData] = createSignal<CalendarData | null>(null);
   const [events, setEvents] = createSignal<CalEvent[]>([]);
+  // Events the server left out (it caps the list and says how many there are).
+  const [hidden, setHidden] = createSignal(0);
   const [loaded, setLoaded] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
@@ -110,13 +113,14 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
       const from = startOfToday();
       const [list, ev] = await Promise.all([
         gw.call<CalendarData>("polymind.calendar.sources.list"),
-        gw.call<{ events: CalEvent[] }>("polymind.calendar.events", { fromMs: from, toMs: from + 31 * DAY }),
+        gw.call<{ events: CalEvent[]; total?: number; truncated?: boolean }>("polymind.calendar.events", { fromMs: from, toMs: from + 31 * DAY }),
       ]);
       if (seq !== loadSeq) {
         return;
       }
       setData(list);
       setEvents(Array.isArray(ev?.events) ? ev.events : []);
+      setHidden(hiddenEventCount(ev));
       setError(null);
     } catch (e) {
       if (seq === loadSeq) {
@@ -396,6 +400,11 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
                 </div>
               )}
             </For>
+          </Show>
+          <Show when={hidden() > 0}>
+            <p class="studio-note" data-testid="calendar-more">
+              {cal("events.more", { n: hidden() })}
+            </p>
           </Show>
           <p class={["calpanel__status", { "calpanel__status--warn": failed() > 0 }]}>
             {failed() > 0 ? cal("status.errors", { n: failed() }) : statusLine()}

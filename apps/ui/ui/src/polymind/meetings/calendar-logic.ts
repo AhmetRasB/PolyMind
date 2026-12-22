@@ -274,3 +274,10 @@ export function isAdvertised(methods: readonly string[] | null | undefined, meth
 export function failedCount(sources: CalSource[], connectors: CalConnector[]): number {
   return sources.filter((s) => s.enabled && s.lastOk === false).length + connectors.filter((c) => c.enabled && c.lastOk === false).length;
 }
+
+/** How many events the server left out of `polymind.calendar.events` (it sends at most `limit`, and says the total). */
+export function hiddenEventCount(answer: { events?: unknown; total?: unknown; truncated?: unknown } | null | undefined): number {
+  const shown = Array.isArray(answer?.events) ? answer.events.length : 0;
+  const total = typeof answer?.total === "number" && Number.isFinite(answer.total) ? Math.floor(answer.total) : shown;
+  return answer?.truncated === false ? 0 : Math.max(0, total - shown);
+}

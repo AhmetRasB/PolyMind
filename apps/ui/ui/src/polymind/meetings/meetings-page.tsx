@@ -101,6 +101,15 @@ function idFromSearch(search: string): string {
 export function MeetingsPage(props: { search?: string }) {
   const initialId = () => idFromSearch(props.search ?? window.location.search);
   const gw = useStudioGateway();
+  // Once shown, the page stays mounted through a dropped connection (an open form, notes being typed and the selected
+  // meeting survive a reconnect); a status line says what is going on.
+  let seenConnected = false;
+  const mounted = createMemo(() => {
+    if (gw.connected()) {
+      seenConnected = true;
+    }
+    return seenConnected;
+  });
   const [rows, setRows] = createSignal<MeetingRow[] | null>(null);
   const [query, setQuery] = createSignal("");
   const [selected, setSelected] = createSignal(initialId());
@@ -305,14 +314,12 @@ export function MeetingsPage(props: { search?: string }) {
       />
       <SettingsWorkspace id="meetings-panel">
         <SettingsPage wide>
-          <Show
-            when={gw.connected()}
-            fallback={
-              <div class="settings-empty" role="status">
-                {pm("common.disconnected")}
-              </div>
-            }
-          >
+          <Show when={!gw.connected()}>
+            <div class="settings-empty" role="status" data-testid="meetings-connection">
+              {mounted() ? pm("common.reconnecting") : pm("common.disconnected")}
+            </div>
+          </Show>
+          <Show when={mounted()}>
             <ErrorNote message={error()} onRetry={() => void loadList()} />
             <Show when={gone()}>
               <p class="studio-note meetings-gone" role="status">

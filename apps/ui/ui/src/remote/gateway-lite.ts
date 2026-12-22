@@ -29,6 +29,11 @@ export class GatewayRequestError extends Error {
     const ms = typeof this.details.retryAfterMs === "number" ? this.details.retryAfterMs : 1000;
     return Math.max(1, Math.ceil(ms / 1000));
   }
+  /** With needsDesktopConfirm: when the computer stops waiting for its user (the deadline its own dialog shows). */
+  get confirmExpiresAtMs(): number | null {
+    const v = this.details.expiresAtMs;
+    return typeof v === "number" && Number.isFinite(v) && v > 0 ? v : null;
+  }
   get approvalGone(): boolean {
     return this.details.code === "APPROVAL_NOT_FOUND" || this.details.reason === "APPROVAL_NOT_FOUND" || this.code === "APPROVAL_NOT_FOUND";
   }

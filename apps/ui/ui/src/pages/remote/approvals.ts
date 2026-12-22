@@ -2,15 +2,21 @@ import type { App } from "../../remote/app.ts";
 import { capabilities, parseApproval, type ApprovalView } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { countdown as clock, tr } from "../../remote/i18n.ts";
+import { cardDeadline, liveNotices, type Notice } from "../../remote/page-logic.ts";
 import { h, replace } from "./dom.ts";
 import { banner, topBar, type Nav, type Page } from "./common.ts";
 import { connectionBanner, openErrorBanner, openErrorText } from "./chat.ts";
 
-type Card = ApprovalView & { phase: "idle" | "sending" | "waiting-desktop" | "error"; error?: string; open: boolean; renderedExpired?: boolean };
+type Card = ApprovalView & { phase: "idle" | "sending" | "waiting-desktop" | "error"; error?: string; open: boolean; renderedExpired?: boolean; confirmBy?: number | null };
 
 export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: string): Page {
   const cards = new Map<string, Card>();
-  const notices: Array<{ kind: "ok" | "warn"; text: string }> = [];
+  // Newest first; each names its item and goes away after a few seconds (they used to pile up, nameless, for ever).
+  let notices: Notice[] = [];
+  const notify = (kind: Notice["kind"], text: string) => {
+    notices = liveNotices([{ kind, text, at: Date.now() }, ...notices], Date.now());
+  };
+  const itemName = (c: ApprovalView | undefined) => (c ? c.tool || c.title || tr("approvals.action") : tr("approvals.action"));
   let handledFocus = false;
   /** the approval lists were read at least once since this page opened (before that, "none" or "gone" would be a guess) */
   let loaded = false;
@@ -34,16 +40,17 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     try {
       await g.request("approval.resolve", { id: c.id, decision });
       cards.delete(c.id);
-      notices.unshift({ kind: "ok", text: decision === "deny" ? tr("approvals.denied") : tr("approvals.approved") });
+      notify("ok", tr(decision === "deny" ? "approvals.deniedItem" : "approvals.approvedItem", { name: itemName(c) }));
       void app.log("approval_" + (decision === "deny" ? "denied" : "approved"));
     } catch (e) {
       if (e instanceof GatewayRequestError && e.needsDesktopConfirm) {
         // Dangerous approval from a phone without the approveDangerous flag: the desktop asks the user again.
         c.phase = "waiting-desktop";
+        c.confirmBy = e.confirmExpiresAtMs;
         void app.log("approval_needs_desktop_confirm");
       } else if (e instanceof GatewayRequestError && e.approvalGone) {
         cards.delete(c.id);
-        notices.unshift({ kind: "warn", text: tr("approvals.gone") });
+        notify("warn", tr("approvals.goneItem", { name: itemName(c) }));
       } else if (e instanceof GatewayRequestError && e.methodDenied) {
         // The scope was lowered on the computer after this phone connected: the policy refuses the call.
         c.phase = "error";
@@ -61,10 +68,11 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
   };
 
   const countdown = (c: Card) => {
-    const left = Math.max(0, Math.round((c.expiresAtMs - Date.now()) / 1000));
-    if (!c.expiresAtMs) return "";
+    const d = cardDeadline(c);
+    if (!d.at) return "";
+    const left = Math.max(0, Math.round((d.at - Date.now()) / 1000));
     if (left <= 0) return tr("approvals.expired");
-    return tr("approvals.expiresIn", { t: clock(left) });
+    return tr(d.confirm ? "approvals.confirmWithin" : "approvals.expiresIn", { t: clock(left) });
   };
 
   const cardEl = (c: Card) => {
@@ -96,7 +104,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     if (disposed) return;
     const ready = app.state.activeComputer === computerId && app.state.gateway === "ready";
     replace(bannerBox, openError ? openErrorBanner(openError, nav, open) : connectionBanner(app, nav, computerId));
-    notices.length = Math.min(notices.length, 3);
+    notices = liveNotices(notices, Date.now());
     replace(noticeBox, ...notices.map((n) => banner(n.kind, n.text)));
     const items = [...cards.values()].sort((a, b) => (a.expiresAtMs || Infinity) - (b.expiresAtMs || Infinity));
     if (!items.length) replace(list, ready && loaded ? h("div", { class: "r-card" }, h("strong", null, tr("approvals.none")), h("div", { class: "r-muted" }, tr("approvals.noneHelp"))) : null);
@@ -105,7 +113,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       handledFocus = true;
       if (cards.has(focus)) document.getElementById(`ap-${focus}`)?.scrollIntoView({ block: "center" });
       else {
-        notices.unshift({ kind: "warn", text: tr("approvals.gone") });
+        notify("warn", tr("approvals.gone"));
         draw();
       }
     }
@@ -130,7 +138,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       // A dropped connection resyncs on the next ready; a refusal must be visible instead of an empty page.
       if (disposed || !(e instanceof GatewayRequestError) || ["DISCONNECTED", "STOPPED", "NOT_CONNECTED"].includes(e.code)) return;
       loaded = true;
-      notices.unshift({ kind: "warn", text: e.methodDenied ? tr("approvals.err.denied") : tr("approvals.loadFailed") });
+      notify("warn", e.methodDenied ? tr("approvals.err.denied") : tr("approvals.loadFailed"));
       draw();
     }
   };
@@ -144,7 +152,8 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       if (v && document.visibilityState !== "visible") void app.log("approval_requested");
     } else {
       const id = (payload as { id?: string } | null)?.id ?? "";
-      if (cards.delete(id)) notices.unshift({ kind: "ok", text: tr("approvals.handledElsewhere") });
+      const gone = cards.get(id);
+      if (cards.delete(id)) notify("ok", tr("approvals.handledElsewhereItem", { name: itemName(gone) }));
     }
     draw();
   });
@@ -161,6 +170,12 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       if (el) el.textContent = countdown(c);
       const exp = c.expiresAtMs > 0 && c.expiresAtMs <= Date.now();
       if (exp !== !!c.renderedExpired) redraw = true;
+    }
+    // A notice that just timed out goes away (redrawing only the notices does not touch the cards being tapped).
+    const live = liveNotices(notices, Date.now());
+    if (live.length !== notices.length) {
+      notices = live;
+      replace(noticeBox, ...notices.map((n) => banner(n.kind, n.text)));
     }
     if (redraw) draw();
   }, 1000);

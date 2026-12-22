@@ -1,5 +1,6 @@
 import type { App } from "../../remote/app.ts";
 import { tr } from "../../remote/i18n.ts";
+import { PAIR_CANCEL_ARM_MS } from "../../remote/page-logic.ts";
 import { normalizeShortCode, parsePairingLink, type PairProgress, type ParsedLink } from "../../remote/pairing.ts";
 import { h, replace } from "./dom.ts";
 import { banner, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
@@ -13,6 +14,8 @@ export function renderPair(app: App, nav: Nav): Page {
   let drawGen = 0;
   let disposed = false;
   let running = false;
+  /** the pending link the page last drew (a change elsewhere redraws the page when idle) */
+  let shownLink: ParsedLink | null = app.state.pendingLink;
 
   const run = async (input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }) => {
     if (running) return;
@@ -23,7 +26,10 @@ export function renderPair(app: App, nav: Nav): Page {
     const steps = h("div", { class: "r-list" });
     const sasBox = h("div");
     const err = h("div", { "aria-live": "assertive" });
-    replace(body, h("div", { class: "r-card" }, h("h2", null, tr("pair.working")), steps, sasBox), err, h("button", { class: "r-btn block", type: "button", onclick: () => (app.cancelPairing(), nav.go({ name: "computers" })) }, tr("common.cancel")));
+    // Cancel shows where "Pair" was: it stays off for a moment, so the second tap of a double tap cannot cancel at once.
+    const cancelBtn = h("button", { class: "r-btn block", type: "button", disabled: true, "data-testid": "pair-cancel", onclick: () => (app.cancelPairing(), nav.go({ name: "computers" })) }, tr("common.cancel")) as HTMLButtonElement;
+    setTimeout(() => (cancelBtn.disabled = false), PAIR_CANCEL_ARM_MS);
+    replace(body, h("div", { class: "r-card" }, h("h2", null, tr("pair.working")), steps, sasBox), err, cancelBtn);
     const onProgress = (p: PairProgress) => {
       const name = p.computerName ?? "";
       if (p.step === "lookup") replace(steps, spinnerRow(tr("pair.step.lookup")));
@@ -47,7 +53,15 @@ export function renderPair(app: App, nav: Nav): Page {
         h("a", { class: "r-btn block", href: "#/" }, tr("pair.backToList")),
       );
     } catch (e) {
-      replace(body, banner("error", relayErrorText(e)), h("button", { class: "r-btn primary block", type: "button", onclick: () => ((running = false), draw()) }, tr("pair.tryAgain")));
+      // app.pair dropped a failed link (so Back and other routes can leave this page); "Try again" puts it back.
+      shownLink = app.state.pendingLink;
+      const retry = () => {
+        running = false;
+        if (input.kind === "link" && !app.state.pendingLink) app.set({ pendingLink: input.link });
+        shownLink = app.state.pendingLink;
+        draw();
+      };
+      replace(body, banner("error", relayErrorText(e)), h("button", { class: "r-btn primary block", type: "button", "data-testid": "pair-retry", onclick: retry }, tr("pair.tryAgain")));
     }
   };
 
@@ -163,7 +177,7 @@ export function renderPair(app: App, nav: Nav): Page {
   };
 
   draw();
-  let shownLink = app.state.pendingLink;
+  shownLink = app.state.pendingLink;
   const off = app.onChange(() => {
     // A link set or dropped elsewhere (a QR opened while this page shows): redraw when idle. Other state changes must not
     // redraw, that would switch off a running camera and drop what the user typed.

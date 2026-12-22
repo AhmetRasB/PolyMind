@@ -71,6 +71,7 @@ const EXACT: Record<string, string> = {
   "this meeting has no saved audio to transcribe": "Bu toplantının yazıya dökülecek kayıtlı sesi yok.",
   "this file is not audio or video": "Bu dosya ses ya da video değil.",
   "no speech was heard": "Hiç konuşma duyulmadı.",
+  "this file cannot be used: pick an audio or video file from your own folders": "Bu dosya kullanılamaz: kendi klasörlerinden bir ses ya da video dosyası seç.",
   // connection to the app (the gateway client's own texts)
   "gateway not connected": "Polymind'e bağlı değil.",
   // recording
@@ -263,8 +264,27 @@ export function serverText(text: string | null | undefined): string {
   return localizeServerText(text, getLocale() === "tr" ? "tr" : "en");
 }
 
-/** The message of a failed gateway call, in the current UI language when it is a known server text. */
-export function serverError(error: unknown): string {
+// Errors the UI words itself from `details.code`, in the UI language, whatever language the server guessed for its text.
+const CODE_TEXT: Record<string, { en: string; tr: string }> = {
+  // a recording picked by path that is missing, outside the user's folders or not media (one answer for all three)
+  FILE_NOT_ALLOWED: {
+    en: "This file cannot be used: pick an audio or video file from your own folders.",
+    tr: "Bu dosya kullanılamaz: kendi klasörlerinden bir ses ya da video dosyası seç.",
+  },
+};
+
+/** The UI's own text for a coded server error, or null when the code has none. */
+export function codeText(code: string, lang: string): string | null {
+  const t = CODE_TEXT[code];
+  return t ? (lang === "tr" ? t.tr : t.en) : null;
+}
+
+/** [`serverError`] for a given language: the coded text when there is one, else the server's text localized. */
+export function localizeServerError(error: unknown, lang: string): string {
+  const coded = codeText(serverCode(error), lang);
+  if (coded !== null) {
+    return coded;
+  }
   let message: string;
   if (error instanceof Error) {
     message = error.message;
@@ -273,7 +293,12 @@ export function serverError(error: unknown): string {
   } else {
     message = String(error);
   }
-  return serverText(message);
+  return localizeServerText(message, lang);
+}
+
+/** The message of a failed gateway call, in the current UI language when it is a known server text or code. */
+export function serverError(error: unknown): string {
+  return localizeServerError(error, getLocale() === "tr" ? "tr" : "en");
 }
 
 /** The stable code of a failed gateway call (`details.code` from the server, else the gateway's own code). */

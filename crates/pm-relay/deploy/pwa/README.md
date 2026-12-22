@@ -11,9 +11,8 @@ From the repository root:
 cd apps/ui
 pnpm install --frozen-lockfile
 git checkout pnpm-workspace.yaml                                              # pnpm may rewrite it
-cd ui                                                                         # the build:remote script lives in apps/ui/ui
-REMOTE_RELAY_ORIGIN=https://polymind-relay.agotasoft.com pnpm build:remote   # -> apps/ui/dist/remote-ui
-cd ../../..
+REMOTE_RELAY_ORIGIN=https://polymind-relay.agotasoft.com pnpm build:remote   # root script -> apps/ui/dist/remote-ui
+cd ../..
 docker build -f crates/pm-relay/deploy/pwa/Dockerfile \
   --build-arg RELAY_ORIGIN=https://polymind-relay.agotasoft.com \
   -t "$REGISTRY/polymind-pwa:$(git rev-parse --short HEAD)" .

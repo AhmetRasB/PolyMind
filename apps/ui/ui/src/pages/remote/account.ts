@@ -4,6 +4,10 @@ import { h, relTime, replace } from "./dom.ts";
 import { banner, relayErrorText, topBar, type Nav, type Page } from "./common.ts";
 import { installHint } from "./install.ts";
 import { defaultDeviceName } from "../../remote/device.ts";
+import { accountLabel, clipCodePoints } from "../../remote/page-logic.ts";
+
+/** The phone name limit, counted in characters (code points) like the check in app.renameThisPhone. */
+const NAME_MAX = 64;
 
 export function renderActivity(app: App, nav: Nav): Page {
   const local = h("div", { class: "r-list" });
@@ -35,7 +39,21 @@ export function renderActivity(app: App, nav: Nav): Page {
 
 export function renderSettings(app: App, nav: Nav): Page {
   const msg = h("div", { "aria-live": "polite" });
-  const name = h("input", { class: "r-input", id: "dev-name", maxlength: 64, "aria-describedby": "dev-name-help", value: app.state.identity?.name ?? "", "data-testid": "device-name" }) as HTMLInputElement;
+  // No maxlength attribute: it counts UTF-16 units, so only 32 emoji fit. The input is clipped to 64 code points instead.
+  const name = h("input", { class: "r-input", id: "dev-name", "aria-describedby": "dev-name-help", value: app.state.identity?.name ?? "", "data-testid": "device-name" }) as HTMLInputElement;
+  name.addEventListener("input", () => {
+    const clipped = clipCodePoints(name.value, NAME_MAX);
+    if (clipped !== name.value) name.value = clipped;
+  });
+  const who = h("p", { class: "r-muted", "data-testid": "account-who" }, tr("common.loading"));
+  app.client
+    .account()
+    .then((info) => {
+      const l = accountLabel(info);
+      if (l) who.textContent = tr(l.key, l.vars);
+      else who.remove();
+    })
+    .catch(() => who.remove());
   if (!app.state.identity) {
     // not paired yet: the name it will enrol with
     void app.keys.getSetting<string>(`phoneName:${app.origin}`).then((n) => {
@@ -76,6 +94,7 @@ export function renderSettings(app: App, nav: Nav): Page {
         "div",
         { class: "r-card" },
         h("h2", null, tr("settings.account")),
+        who,
         action(tr("settings.signOut"), "", async () => {
           await app.signOut();
           nav.replace({ name: "login" });

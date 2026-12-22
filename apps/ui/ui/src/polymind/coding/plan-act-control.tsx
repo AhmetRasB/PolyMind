@@ -1,6 +1,6 @@
 // Plan / Act toggle of the chat composer (Cline-style) + the separate plan-model dialog.
 // Plan = the engine's read-only mode. The session row exposes it as `permissionMode: "read-only"`.
-import { createSignal, onSettled, Show } from "solid-js";
+import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
@@ -20,15 +20,31 @@ export function PlanActToggle(props: {
   onError: (message: string | null) => void;
 }) {
   const [pending, setPending] = createSignal<"plan" | "act" | null>(null);
-  const shown = () => pending() ?? props.mode;
+  // The server has switched, but the session row (props.mode) may arrive a moment later: keep showing the new mode
+  // until it does, instead of flicking back to the old one. Dropped as soon as the row reports anything else.
+  const [settled, setSettled] = createSignal<{ mode: "plan" | "act"; from: "plan" | "act" } | null>(null);
+  let settleTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(settleTimer));
+  const shown = () => {
+    const waiting = pending();
+    if (waiting) {
+      return waiting;
+    }
+    const done = settled();
+    return done && props.mode === done.from ? done.mode : props.mode;
+  };
   async function choose(mode: "plan" | "act") {
-    if (mode === shown() || props.disabled) {
+    if (mode === shown() || props.disabled || pending()) {
       return;
     }
+    const from = props.mode;
     setPending(mode);
     props.onError(null);
     try {
-      await props.gateway.call<ModePayload>("polymind.mode.set", { sessionKey: props.sessionKey, mode });
+      const result = await props.gateway.call<ModePayload>("polymind.mode.set", { sessionKey: props.sessionKey, mode });
+      clearTimeout(settleTimer);
+      setSettled({ mode: result?.mode === "plan" || result?.mode === "act" ? result.mode : mode, from });
+      settleTimer = setTimeout(() => setSettled(null), 5000);
     } catch (error) {
       props.onError(pt("mode.failed", { error: errorText(error) }));
     } finally {

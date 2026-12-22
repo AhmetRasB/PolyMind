@@ -23,7 +23,10 @@ export function friendlyRunError(raw: string, model?: string): string {
     lower.includes("no provider had usable credentials") ||
     lower.includes("stored key secret missing") ||
     lower.includes("add an api key");
-  if (missingKey && nothingTried) {
+  // Keys that exist but are parked after a rate limit mean "wait", not "add a key", even when other models of the
+  // route had no key at all.
+  const cooling = lower.includes("cooling down");
+  if (missingKey && nothingTried && !cooling) {
     return model ? ct("err.noKeyNamed", { model }) : ct("err.noKey");
   }
   if (lower.includes("passed the routing filters")) {
@@ -36,7 +39,7 @@ export function friendlyRunError(raw: string, model?: string): string {
     if (/\bunauthorized\b|\binvalid[ _]api[ _]key\b|\b401\b/u.test(lower)) {
       return ct("err.auth");
     }
-    if (/\brate[ -]limit|\b429\b/u.test(lower) || (nothingTried && lower.includes("cooling down"))) {
+    if (/\brate[ -]limit|\b429\b/u.test(lower) || (nothingTried && cooling)) {
       return ct("err.rateLimited");
     }
   }

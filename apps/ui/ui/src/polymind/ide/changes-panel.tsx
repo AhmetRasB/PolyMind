@@ -32,6 +32,8 @@ export function ChangesPanel(props: { store: IdeStore }) {
   }));
   const since = () => data()?.checkpoints.find((c) => c.id === (s.sinceId() ?? data()?.sinceId));
   const needsSession = () => !s.sessionKey();
+  /** Opens a new (untracked) folder in the file tree. */
+  const showFolder = (path: string) => s.revealInTree(path, { expand: true });
 
   return (
     <div class="ide-changes">
@@ -58,6 +60,14 @@ export function ChangesPanel(props: { store: IdeStore }) {
           <Switch>
             <Match when={needsSession()}>
               <p class="ide-hint">{pi("changes.noSession")}</p>
+            </Match>
+            <Match when={!data() && s.changesError()}>
+              {/* the error is shown above; offer a retry instead of a "Loading" that never ends */}
+              <div class="ide-hint">
+                <button type="button" class="btn btn--sm" onClick={() => void s.loadChanges()}>
+                  {pi("common.retry")}
+                </button>
+              </div>
             </Match>
             <Match when={data() && !data()!.available}>
               <p class="ide-hint">{data()?.reason === "no_project" ? pi("changes.noProject") : pi("changes.noCheckpointer")}</p>
@@ -132,12 +142,18 @@ export function ChangesPanel(props: { store: IdeStore }) {
         <Match when={source() === "git"}>
           <Show when={gitFiles().length > 0} fallback={<p class="ide-hint">{s.git().isGit ? pi("changes.gitClean") : pi("changes.notGit")}</p>}>
             <div class="ide-changes__list">
-              <For each={gitFiles().filter((f) => !f.dir)} keyed={(f) => f.path}>
+              {/* git lists a new folder as one entry: it has no diff, so a click shows its files in the tree instead */}
+              <For each={gitFiles()} keyed={(f) => f.path}>
                 {(f) => (
-                  <button type="button" class="ide-change" onClick={() => s.openDiff(f().path, "git")} title={f().path}>
+                  <button
+                    type="button"
+                    class="ide-change"
+                    onClick={() => (f().dir ? void showFolder(f().path) : s.openDiff(f().path, "git"))}
+                    title={f().dir ? `${f().path}/ · ${pi("changes.untrackedFolder")}` : f().path}
+                  >
                     <span class={["ide-change__letter", gitLetterClass(f().status)]}>{f().status === "?" ? "U" : f().status}</span>
                     <span class="ide-change__name">
-                      {basename(f().path)}
+                      {f().dir ? `${basename(f().path)}/` : basename(f().path)}
                       <small>{dirname(f().path)}</small>
                     </span>
                   </button>

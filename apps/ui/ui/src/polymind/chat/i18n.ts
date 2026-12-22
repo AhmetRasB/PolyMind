@@ -1,4 +1,5 @@
-// POLYMIND: strings of the chat additions (slash commands, run errors, message actions, token counts).
+// POLYMIND: strings of the chat additions (slash commands, run errors, message actions, token counts) and of chat
+// notices upstream left as fixed English text (`ui.*`).
 // English is the source; Turkish is complete. Other locales fall back to English.
 import { getLocale } from "../../lib/reactive/i18n.ts";
 
@@ -34,6 +35,9 @@ const en = {
   "msg.retryTitle": "Send the last message again",
   "msg.edit": "Edit and resend",
   "msg.editTitle": "Edit this message and send it again",
+  "edit.replaceTitle": "Replace your draft?",
+  "edit.replaceBody": "The message box has text you have not sent. Editing this message puts its text there instead.",
+  "edit.replaceConfirm": "Replace",
   "msg.tokens": "{count} tokens",
   "tool.denied": "Denied",
   "tool.planBlocked": "Blocked in Plan mode",
@@ -47,6 +51,22 @@ const en = {
   "model.setNoKey": "Model set to {model}. No key is added for it yet: add one under Accounts & models, or pick another model.",
   "stop.nothing": "Nothing is running in this chat.",
   "export.done": "Chat exported as a Markdown file (look in your downloads).",
+  "ui.clearUnavailable":
+    "Couldn’t clear the conversation. The Gateway was unavailable before clearing started. Reconnect and try again.",
+  "ui.clearUncertainRefreshed":
+    "The clear request may have completed. Current history was refreshed; review it before resuming queued messages.",
+  "ui.clearUncertainStale":
+    "The clear request may have completed. Cached history was cleared, but current history could not be refreshed; reconnect and review it before resuming queued messages.",
+  "ui.clearPreceding": "A preceding /clear may have completed. Review the current conversation before retrying.",
+  "ui.connectionChanged": "The Gateway connection changed. Retry the command.",
+  "ui.conversationChanged": "The conversation changed. Review this message before retrying.",
+  "ui.sendOnReconnect": "Message will send when the Gateway reconnects.",
+  "ui.retrySoon": "The Gateway asked us to retry this message shortly.",
+  "ui.revealFailed": "Couldn’t show the session workspace. Open the folder manually on the Gateway device.",
+  "ui.fileLoadFailed": "Couldn’t load {path}. Check that the file still exists.",
+  "ui.artifactLoadFailed": "Couldn’t load artifact {id}. Check that the artifact is still available.",
+  "ui.documentMoved": "The document’s workspace changed. Reopen the document before following its links.",
+  "ui.continueRun": "Continue from where you stopped. Check which actions already completed before retrying anything.",
 } as const;
 
 const tr: Record<keyof typeof en, string> = {
@@ -81,6 +101,9 @@ const tr: Record<keyof typeof en, string> = {
   "msg.retryTitle": "Son mesajı yeniden gönder",
   "msg.edit": "Düzenle ve yeniden gönder",
   "msg.editTitle": "Bu mesajı düzenleyip yeniden gönder",
+  "edit.replaceTitle": "Taslağınız değiştirilsin mi?",
+  "edit.replaceBody": "Mesaj kutusunda gönderilmemiş bir metin var. Bu mesajı düzenlerseniz onun yerine bu mesajın metni gelir.",
+  "edit.replaceConfirm": "Değiştir",
   "msg.tokens": "{count} token",
   "tool.denied": "Reddedildi",
   "tool.planBlocked": "Plan modunda engellendi",
@@ -94,6 +117,22 @@ const tr: Record<keyof typeof en, string> = {
   "model.setNoKey": "Model {model} olarak ayarlandı. Bunun için henüz anahtar eklenmedi: Hesaplar ve modeller altından ekle ya da başka bir model seç.",
   "stop.nothing": "Bu sohbette çalışan bir şey yok.",
   "export.done": "Sohbet Markdown dosyası olarak dışa aktarıldı (indirilenlere bak).",
+  "ui.clearUnavailable":
+    "Konuşma temizlenemedi. Temizleme başlamadan önce Gateway'e ulaşılamadı. Yeniden bağlanıp tekrar deneyin.",
+  "ui.clearUncertainRefreshed":
+    "Temizleme isteği tamamlanmış olabilir. Güncel geçmiş yenilendi; sıradaki mesajları sürdürmeden önce gözden geçirin.",
+  "ui.clearUncertainStale":
+    "Temizleme isteği tamamlanmış olabilir. Önbellekteki geçmiş temizlendi ama güncel geçmiş yenilenemedi; sıradaki mesajları sürdürmeden önce yeniden bağlanıp gözden geçirin.",
+  "ui.clearPreceding": "Önceki bir /clear tamamlanmış olabilir. Yeniden denemeden önce güncel konuşmayı gözden geçirin.",
+  "ui.connectionChanged": "Gateway bağlantısı değişti. Komutu yeniden deneyin.",
+  "ui.conversationChanged": "Konuşma değişti. Yeniden denemeden önce bu mesajı gözden geçirin.",
+  "ui.sendOnReconnect": "Mesaj, Gateway yeniden bağlanınca gönderilecek.",
+  "ui.retrySoon": "Gateway bu mesajın birazdan yeniden denenmesini istedi.",
+  "ui.revealFailed": "Oturumun çalışma alanı gösterilemedi. Klasörü Gateway'in çalıştığı cihazda elle açın.",
+  "ui.fileLoadFailed": "{path} yüklenemedi. Dosyanın hâlâ var olduğunu kontrol edin.",
+  "ui.artifactLoadFailed": "{id} çıktısı yüklenemedi. Hâlâ erişilebilir olduğunu kontrol edin.",
+  "ui.documentMoved": "Belgenin çalışma alanı değişti. Bağlantılarını izlemeden önce belgeyi yeniden açın.",
+  "ui.continueRun": "Kaldığın yerden devam et. Bir şeyi yeniden denemeden önce hangi adımların zaten tamamlandığını kontrol et.",
 };
 
 export type ChatKey = keyof typeof en;

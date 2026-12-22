@@ -68,34 +68,37 @@ export function renderLogin(app: App, nav: Nav): Page {
     }
   };
 
-  const startEmail = async (email: string) => {
-    if (busy || !accepted || !email.includes("@")) return;
+  const startEmail = async (raw: string) => {
+    const email = raw.trim();
+    if (busy || !accepted) return;
+    if (!/^[^\s@]+@[^\s@]+$/.test(email)) return replace(errBox, banner("error", tr("login.email.invalid")));
     busy = true;
     flow = new AbortController();
     replace(errBox);
     try {
-      const s = await app.client.emailStart(email.trim(), version ?? undefined);
+      const s = await app.client.emailStart(email, version ?? undefined);
       const code = h("input", { class: "r-input", id: "email-code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 12, placeholder: "00000000", "data-testid": "email-code" }) as HTMLInputElement;
-      const verifyBtn = h(
-        "button",
-        {
-          class: "r-btn primary block",
-          type: "button",
-          onclick: async () => {
-            const c = code.value.replace(/[\s-]/g, "");
-            if (!/^\d{8}$/.test(c)) return replace(errBox, banner("error", tr("err.CODE_INVALID")));
-            (verifyBtn as HTMLButtonElement).disabled = true;
-            replace(errBox);
-            try {
-              await app.client.emailVerify(s.request_id, c);
-            } catch (e) {
-              (verifyBtn as HTMLButtonElement).disabled = false;
-              replace(errBox, banner("error", relayErrorText(e)));
-            }
-          },
-        },
-        tr("login.email.verify"),
-      );
+      const verify = async () => {
+        if (verifyBtn.disabled) return;
+        // Full-width digits from some phone keyboards count as digits too.
+        const c = code.value.normalize("NFKC").replace(/[\s-]/g, "");
+        if (!/^\d{8}$/.test(c)) return replace(errBox, banner("error", tr("err.CODE_INVALID")));
+        verifyBtn.disabled = true;
+        replace(errBox);
+        try {
+          await app.client.emailVerify(s.request_id, c);
+        } catch (e) {
+          verifyBtn.disabled = false;
+          replace(errBox, banner("error", relayErrorText(e)));
+        }
+      };
+      const verifyBtn = h("button", { class: "r-btn primary block", type: "button", onclick: () => void verify() }, tr("login.email.verify")) as HTMLButtonElement;
+      code.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing) {
+          e.preventDefault();
+          void verify();
+        }
+      });
       replace(
         dynamic,
         h(
@@ -128,6 +131,12 @@ export function renderLogin(app: App, nav: Nav): Page {
     const gh = h("button", { class: "r-btn primary block", type: "button", "data-testid": "github-btn", onclick: () => void startGithub() }, tr("login.github")) as HTMLButtonElement;
     const em = h("button", { class: "r-btn block", type: "button", "data-testid": "email-btn", onclick: () => void startEmail(email.value) }, tr("login.email")) as HTMLButtonElement;
     gh.disabled = em.disabled = !accepted;
+    email.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.isComposing) {
+        e.preventDefault();
+        void startEmail(email.value);
+      }
+    });
     const t = termsBlock(app, version, (v) => {
       accepted = v;
       gh.disabled = em.disabled = !v;
@@ -164,29 +173,40 @@ export function renderTerms(app: App, nav: Nav): Page {
   const errBox = h("div");
   let ok = false;
   const btn = h("button", { class: "r-btn primary block", type: "button", disabled: true, "data-testid": "terms-accept" }, tr("terms.acceptBtn")) as HTMLButtonElement;
-  replace(root, spinnerRow(tr("common.loading")));
-  app.client
-    .termsStatus()
-    .then((s) => {
-      const t = termsBlock(app, s.current_version, (v) => {
-        ok = v;
-        btn.disabled = !v;
-      });
-      btn.onclick = async () => {
-        if (!ok) return;
-        btn.disabled = true;
-        try {
-          await app.client.acceptTerms(s.current_version);
-          await app.log("terms_accepted", s.current_version);
-          await app.refreshSession();
-          nav.replace(app.state.pendingLink ? { name: "pair" } : { name: "computers" });
-        } catch (e) {
-          btn.disabled = false;
-          replace(errBox, banner("error", relayErrorText(e)));
-        }
-      };
-      replace(root, banner("warn", tr("terms.required")), t, btn, errBox);
-    })
-    .catch((e) => replace(root, banner("error", relayErrorText(e))));
+  // The guard keeps a signed-in account with new terms on this page: a failed load must offer a way on (retry or sign out).
+  const failed = (e: unknown) =>
+    replace(
+      root,
+      banner("error", relayErrorText(e)),
+      h("button", { class: "r-btn primary block", type: "button", onclick: load }, tr("close.retry")),
+      h("button", { class: "r-btn block", type: "button", onclick: () => void app.signOut().then(() => nav.replace({ name: "login" })) }, tr("settings.signOut")),
+    );
+  function load(): void {
+    replace(root, spinnerRow(tr("common.loading")));
+    app.client.termsStatus().then(show, failed);
+  }
+  const show = (s: { current_version: string }) => {
+    ok = false;
+    btn.disabled = true;
+    const t = termsBlock(app, s.current_version, (v) => {
+      ok = v;
+      btn.disabled = !v;
+    });
+    btn.onclick = async () => {
+      if (!ok) return;
+      btn.disabled = true;
+      try {
+        await app.client.acceptTerms(s.current_version);
+        await app.log("terms_accepted", s.current_version);
+        await app.refreshSession();
+        nav.replace(app.state.pendingLink ? { name: "pair" } : { name: "computers" });
+      } catch (e) {
+        btn.disabled = false;
+        replace(errBox, banner("error", relayErrorText(e)));
+      }
+    };
+    replace(root, banner("warn", tr("terms.required")), t, btn, errBox);
+  };
+  load();
   return { el: wrap, dispose: () => {} };
 }

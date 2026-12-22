@@ -4,8 +4,10 @@ import {
   applyHunk,
   basename,
   countDiffLines,
+  createTermFeed,
   crumbs,
   dirname,
+  diskAction,
   extname,
   folderStatuses,
   formatAgentQuote,
@@ -225,5 +227,86 @@ describe("stepIndex", () => {
     expect(stepIndex(2, 1, 3)).toBe(2);
     expect(stepIndex(-1, 1, 3)).toBe(0);
     expect(stepIndex(1, 1, 3)).toBe(2);
+  });
+});
+
+describe("diskAction", () => {
+  const open = (hash: string, dirty = false, conflict: { currentHash: string } | null = null) => ({ hash, dirty, conflict });
+
+  it("leaves an unchanged file alone", () => {
+    expect(diskAction(open("a"), { exists: true, hash: "a" })).toBe("none");
+    expect(diskAction(open("a"), { exists: true })).toBe("none");
+  });
+
+  it("reloads a clean tab and flags a dirty one when the file changed", () => {
+    expect(diskAction(open("a"), { exists: true, hash: "b" })).toBe("reload");
+    expect(diskAction(open("a", true), { exists: true, hash: "b" })).toBe("conflict");
+    // already flagged at that hash: no repeat
+    expect(diskAction(open("a", true, { currentHash: "b" }), { exists: true, hash: "b" })).toBe("none");
+    // changed once more: flag the new hash
+    expect(diskAction(open("a", true, { currentHash: "b" }), { exists: true, hash: "c" })).toBe("conflict");
+  });
+
+  it("reports a deleted file once, also over an older change warning", () => {
+    expect(diskAction(open("a"), { exists: false })).toBe("gone");
+    expect(diskAction(open("a", true, { currentHash: "b" }), { exists: false })).toBe("gone");
+    expect(diskAction(open("a", false, { currentHash: "" }), { exists: false })).toBe("none");
+  });
+
+  it("does not warn again after Keep mine on a deleted file", () => {
+    expect(diskAction(open("", true), { exists: false })).toBe("none");
+    // it came back meanwhile: the kept text differs from it
+    expect(diskAction(open("", true), { exists: true, hash: "x" })).toBe("conflict");
+  });
+
+  it("clears the warning when the file is back to what the tab holds", () => {
+    expect(diskAction(open("a", true, { currentHash: "" }), { exists: true, hash: "a" })).toBe("clear");
+    expect(diskAction(open("a", true, { currentHash: "b" }), { exists: true, hash: "a" })).toBe("clear");
+  });
+});
+
+describe("createTermFeed", () => {
+  const feed = () => {
+    const out: string[] = [];
+    return { out, f: createTermFeed<string>((c) => out.push(c)) };
+  };
+
+  it("holds live output until the replay and drops what the replay already has", () => {
+    const { out, f } = feed();
+    f.push(2, "b");
+    f.push(3, "c");
+    expect(out).toEqual([]);
+    expect(f.synced()).toBe(false);
+    f.replay(2, "ab");
+    expect(out).toEqual(["ab", "c"]);
+    f.push(3, "c");
+    f.push(4, "d");
+    expect(out).toEqual(["ab", "c", "d"]);
+  });
+
+  it("keeps the first prompt of a new terminal printed before its id was known", () => {
+    const { out, f } = feed();
+    // seq 1 went out before the panel knew the terminal: only the replay has it
+    f.replay(1, "$ ");
+    f.push(2, "ls");
+    expect(out).toEqual(["$ ", "ls"]);
+  });
+
+  it("writes everything held when the replay failed, and replays only once", () => {
+    const { out, f } = feed();
+    f.push(5, "x");
+    f.push(null, "[ended]");
+    f.replay(null, null);
+    expect(out).toEqual(["x", "[ended]"]);
+    f.replay(9, "late");
+    expect(out).toEqual(["x", "[ended]"]);
+  });
+
+  it("writes chunks without a seq as they come", () => {
+    const { out, f } = feed();
+    f.replay(0, null);
+    f.push(null, "a");
+    f.push(null, "a");
+    expect(out).toEqual(["a", "a"]);
   });
 });

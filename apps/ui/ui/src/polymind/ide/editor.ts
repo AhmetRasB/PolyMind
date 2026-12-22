@@ -291,7 +291,20 @@ export function createTextEditor(o: TextEditorOptions): TextEditor {
     view,
     getText: () => view.state.doc.toString(),
     setText(text) {
-      view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: text } });
+      // A reload from disk (the agent changed the file) replaces the whole text: keep the caret on its line and
+      // column and the scroll position, instead of jumping to the top on every change.
+      const state = view.state;
+      if (text === state.doc.toString()) {
+        return;
+      }
+      const head = state.selection.main.head;
+      const at = state.doc.lineAt(head);
+      const top = view.scrollDOM.scrollTop;
+      view.dispatch({ changes: { from: 0, to: state.doc.length, insert: text } });
+      const doc = view.state.doc;
+      const line = doc.line(Math.min(at.number, doc.lines));
+      view.dispatch({ selection: { anchor: Math.min(line.from + (head - at.from), line.to) } });
+      view.scrollDOM.scrollTop = top;
     },
     focus: () => view.focus(),
     goto(line, col = 1) {

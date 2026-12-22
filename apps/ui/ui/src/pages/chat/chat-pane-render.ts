@@ -72,7 +72,9 @@ import {
   hasAbortableSessionRun,
   hasDirectSessionRun,
 } from "./run-lifecycle.ts";
-import { registerResendHandler } from "../../polymind/chat/resend.ts"; // POLYMIND
+import { showConfirmDialog } from "../../components/confirm-dialog.ts"; // POLYMIND
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND
+import { registerResendHandler, type ResendMode } from "../../polymind/chat/resend.ts"; // POLYMIND
 import { lockChatScroll, scheduleChatScroll } from "./scroll.ts";
 import { resolveChatProjectionRunId } from "./tool-stream-snapshot.ts";
 import { workspaceResultConflictFromPlacement } from "./workspace-conflict.ts";
@@ -90,6 +92,37 @@ export class ChatPaneRuntime extends ChatPaneLayoutRender {
     this.resendRegistration?.();
     this.resendRegistration = undefined;
     super.dispose();
+  }
+
+  // POLYMIND: "try again" sends the text again; "edit and resend" puts it in the composer. A draft the user has not
+  // sent is not overwritten without asking.
+  private async resendFromTranscript(
+    state: NonNullable<typeof this.state>,
+    sessionKey: string,
+    text: string,
+    mode: ResendMode,
+  ): Promise<void> {
+    const stillShown = () => this.state === state && state.sessionKey === sessionKey;
+    if (!stillShown()) {
+      return;
+    }
+    if (mode === "send") {
+      await state.handleSendChat(text);
+      return;
+    }
+    const draft = state.chatMessage.trim();
+    if (draft && draft !== text.trim()) {
+      const replace = await showConfirmDialog({
+        title: ct("edit.replaceTitle"),
+        message: ct("edit.replaceBody"),
+        confirmLabel: ct("edit.replaceConfirm"),
+      });
+      if (!replace || !stillShown()) {
+        return;
+      }
+    }
+    state.handleChatDraftChange(text, []);
+    this.focusComposerInput();
   }
 
   render(
@@ -229,22 +262,6 @@ export class ChatPaneRuntime extends ChatPaneLayoutRender {
       onDenied: (reason) => this.publishHeaderError(reason, undefined, true),
       onRewind: (entryId) => this.rewindToMessage(entryId),
       onFork: (entryId) => this.forkFromMessage(entryId),
-    });
-    // POLYMIND: "try again" / "edit and resend" buttons of the transcript land here. The registration is replaced
-    // on every render and dropped on dispose, so a pane that switched sessions (or was closed) never sends into a
-    // session it no longer shows.
-    const resendSessionKey = state.sessionKey;
-    this.resendRegistration?.();
-    this.resendRegistration = registerResendHandler(resendSessionKey, (text, mode) => {
-      if (this.state !== state || state.sessionKey !== resendSessionKey) {
-        return;
-      }
-      if (mode === "send") {
-        void state.handleSendChat(text);
-        return;
-      }
-      state.handleChatDraftChange(text, []);
-      this.focusComposerInput();
     });
     const setReply = (target: ChatProps["replyTarget"]) => {
       state.chatReplyTarget = target;
@@ -390,6 +407,20 @@ export class ChatPaneRuntime extends ChatPaneLayoutRender {
         sessionDisabledBanner ?? placementComposer.disabledBanner ?? modelUnavailableBanner,
       ...chatSubmitState(state, initialHistoryUnavailable, nativeConversation, selectedSession),
     };
+    // POLYMIND: "try again" / "edit and resend" buttons of the transcript land here. The registration is replaced
+    // on every render and dropped on dispose, so a pane that switched sessions (or was closed) never sends into a
+    // session it no longer shows. Only a pane that can write into its own chat registers (not a catalog, read-only,
+    // shared-suggestion or archived chat), so the buttons are hidden there. The new registration is made before the
+    // old one is dropped, so the buttons do not flicker on every render.
+    const resendSessionKey = state.sessionKey;
+    const previousResendRegistration = this.resendRegistration;
+    this.resendRegistration =
+      nativeConversation && composerAvailability.canCompose
+        ? registerResendHandler(resendSessionKey, (text, mode) => {
+            void this.resendFromTranscript(state, resendSessionKey, text, mode);
+          })
+        : undefined;
+    previousResendRegistration?.();
     const mentionsUnsupported = !nativeConversation || selectedSession?.incognito || !selfProfileId;
     const conversationAttention = this.projectConversationAttention(
       state,

@@ -506,7 +506,7 @@ export function closeRun(run: RunView): RunView {
 
 // -------------------------------------------------- derived execution info
 
-export type PhaseState = "pending" | "running" | "passed" | "failed" | "skipped" | "denied";
+export type PhaseState = "pending" | "running" | "passed" | "failed" | "skipped" | "denied" | "cancelled";
 
 export function phaseState(run: RunView, phase: number): PhaseState {
   const p = run.phases.find((x) => x.phase === phase);
@@ -524,9 +524,16 @@ export function phaseState(run: RunView, phase: number): PhaseState {
     }
   } else if (last.outputs.length > 0) {
     const lastOut = last.outputs[last.outputs.length - 1]!;
-    return lastOut.success ? "passed" : lastOut.status === "denied" ? "denied" : "failed";
+    return lastOut.success
+      ? "passed"
+      : lastOut.status === "denied"
+        ? "denied"
+        : lastOut.status === "cancelled"
+          ? "cancelled"
+          : "failed";
   }
-  return run.finished ? "failed" : "running";
+  // a phase that was still working when the run was stopped was stopped, it did not fail
+  return run.finished ? (run.finished.cancelled ? "cancelled" : "failed") : "running";
 }
 
 export function parseApprovalEvent(

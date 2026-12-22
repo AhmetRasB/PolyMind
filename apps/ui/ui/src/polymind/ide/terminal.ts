@@ -10,6 +10,8 @@ export type TermHandle = {
   focus(): void;
   dispose(): void;
   size(): { cols: number; rows: number };
+  /** Follows the editor font size setting (and refits, which tells the shell its new size). */
+  setFontSize(size: number): void;
 };
 
 function cssVar(el: HTMLElement, name: string, fallback: string): string {
@@ -62,6 +64,12 @@ export function createTerm(
     fit: doFit,
     focus: () => term.focus(),
     size: () => ({ cols: term.cols, rows: term.rows }),
+    setFontSize(size) {
+      if (term.options.fontSize !== size) {
+        term.options.fontSize = size;
+        doFit();
+      }
+    },
     dispose() {
       obs.disconnect();
       term.dispose();

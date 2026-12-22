@@ -39,6 +39,7 @@ import type { ChatPageHost } from "./chat-state-host.ts";
 import { resolveChatAgentId, selectedChatSessionRow } from "./chat-state-route.ts";
 import { showMoveToProjectDialog } from "./components/move-to-project-dialog.tsx";
 import { buildContinueInTerminalCommand } from "./continue-in-terminal-command.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 async function openHeaderSessionGroup(
   owner: Pick<ReturnType<ChatHeaderSessionActionSource["readOwner"]>, "context" | "state">,
@@ -104,8 +105,7 @@ export async function revealHeaderWorkspace(
   });
   if (!result.ok) {
     owner.publishHeaderError(
-      result.error ??
-        "Couldn’t show the session workspace. Open the folder manually on the Gateway device.",
+      result.error ?? ct("ui.revealFailed"),
       outcomeOwner,
     );
   }

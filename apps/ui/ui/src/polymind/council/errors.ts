@@ -28,11 +28,17 @@ export function classifyError(raw: string | null | undefined, max = 200): { kind
     .split(/\r?\n/u)
     .map((l) => l.trim())
     .filter((l) => l && !/^at\s/u.test(l) && !/^\{?\s*(errno|code|syscall|path|spawnargs|cmd)\b/u.test(l) && !/^[}\]]/u.test(l));
-  let first = (lines[0] ?? text).replace(/^(?:[A-Za-z]*Error:\s*)+/u, "");
-  if (first.length > max) {
-    first = `${first.slice(0, max - 1).trimEnd()}…`;
+  const first = (lines[0] ?? text).replace(/^(?:[A-Za-z]*Error:\s*)+/u, "");
+  return { kind, short: truncateText(first, max) };
+}
+
+/** Shortens `text` to at most `max` characters (with "…"), never cutting an emoji or other astral character in half. */
+export function truncateText(text: string, max: number): string {
+  if (text.length <= max) {
+    return text;
   }
-  return { kind, short: first };
+  const chars = Array.from(text);
+  return chars.length > max ? `${chars.slice(0, Math.max(0, max - 1)).join("").trimEnd()}…` : text;
 }
 
 const FAILURE_IN_CONTENT = [

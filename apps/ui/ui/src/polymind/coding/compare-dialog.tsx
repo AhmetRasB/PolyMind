@@ -103,9 +103,13 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
       failures = 0;
       await poll();
     } catch (e) {
-      setError(pt("cmp.startFailed", { error: errorText(e) }));
+      if (!disposed) {
+        setError(pt("cmp.startFailed", { error: errorText(e) }));
+      }
     } finally {
-      setBusy(false);
+      if (!disposed) {
+        setBusy(false);
+      }
     }
   }
 
@@ -121,7 +125,11 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
     try {
       await navigator.clipboard.writeText(column.text);
       setCopied(column.model);
-      setTimeout(() => setCopied((c) => (c === column.model ? null : c)), 1500);
+      setTimeout(() => {
+        if (!disposed) {
+          setCopied((c) => (c === column.model ? null : c));
+        }
+      }, 1500);
     } catch {
       // clipboard may be unavailable; nothing to show
     }
@@ -201,6 +209,15 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
                 placeholder={pt("cmp.promptPlaceholder")}
                 value={prompt()}
                 onInput={(event) => setPrompt(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  // Ctrl+Enter / Cmd+Enter runs the comparison; plain Enter keeps adding lines
+                  if (event.key === "Enter" && (event.ctrlKey || event.metaKey) && !event.isComposing) {
+                    event.preventDefault();
+                    if (!busy()) {
+                      void start();
+                    }
+                  }
+                }}
               />
             </label>
           </>

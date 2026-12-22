@@ -60,6 +60,7 @@ import {
 import { formatConnectError } from "./connect-error.ts";
 import { isQueuedMessageBeingEdited } from "./queued-message-edit.ts";
 import { isChatBusy, reconcileChatRunFromSessionRow } from "./run-lifecycle.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 function isFailedChatInput(entry: ChatQueueItem): boolean {
   return entry.sendState === "failed" && !entry.attachmentStorageError && !entry.intent;
@@ -409,7 +410,7 @@ export async function reconcileStoredChatOutboxHead(
           (reviewedRetry &&
             (!row || (row.lifecycleRevision ?? null) !== item.retryLifecycleRevision))))
     ) {
-      const error = "The conversation changed. Review this message before retrying.";
+      const error = ct("ui.conversationChanged");
       const retained = updateQueuedMessage(host, item.id, (entry) => ({
         ...entry,
         sendState: rejectionState,

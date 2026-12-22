@@ -1,9 +1,10 @@
 // POLYMIND: Code view > Terminal. Real shells (portable-pty on the server, xterm.js here), up to 4 at once. They keep
 // running while the page is closed and are listed again when it is reopened.
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { errorCode, errorText } from "./api.ts";
 import { pi } from "./i18n.ts";
+import { createTermFeed, type TermFeed } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
 import type { TermHandle } from "./terminal.ts";
 
@@ -29,13 +30,23 @@ export function TerminalPanel(props: { store: IdeStore }) {
   const [active, setActive] = createSignal<string | null>(null);
   const [error, setError] = createSignal<string | null>(null);
   const handles = new Map<string, TermHandle>();
-  /** Output that arrived before the xterm of that terminal existed. */
-  const early = new Map<string, Uint8Array[]>();
+  /** Output of each terminal of this panel, in order and exactly once (see createTermFeed). */
+  const feeds = new Map<string, TermFeed<Uint8Array>>();
   const ready = new Set<string>();
   const queued = new Map<string, string[]>();
-  const reattached = new Set<string>();
   let counter = 0;
   let host: HTMLDivElement | undefined;
+  /** The panel was closed: a terminal screen still being set up must not be created any more. */
+  let disposed = false;
+
+  function feedFor(id: string): TermFeed<Uint8Array> {
+    let f = feeds.get(id);
+    if (!f) {
+      f = createTermFeed<Uint8Array>((bytes) => handles.get(id)?.write(bytes));
+      feeds.set(id, f);
+    }
+    return f;
+  }
 
   function sendInput(id: string, text: string) {
     if (!ready.has(id)) {
@@ -46,7 +57,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
   }
 
   function markReady(id: string) {
-    if (ready.has(id)) {
+    if (ready.has(id) || !feeds.has(id)) {
       return;
     }
     ready.add(id);
@@ -58,58 +69,70 @@ export function TerminalPanel(props: { store: IdeStore }) {
 
   s.gw.onEvent((event, payload) => {
     const id = typeof payload.terminalId === "string" ? payload.terminalId : null;
-    if (!id) {
+    // only terminals of this panel; output from before a feed existed is in the replay
+    const feed = id ? feeds.get(id) : undefined;
+    if (!id || !feed) {
       return;
     }
     if (event === "polymind.ide.terminal.data" && typeof payload.data === "string") {
-      const bytes = b64ToBytes(payload.data);
-      const h = handles.get(id);
-      if (h) {
-        h.write(bytes);
-      } else if (terms().some((t) => t.id === id)) {
-        early.set(id, [...(early.get(id) ?? []), bytes]);
+      feed.push(typeof payload.seq === "number" ? payload.seq : null, b64ToBytes(payload.data));
+      if (feed.synced()) {
+        markReady(id);
       }
-      markReady(id);
     } else if (event === "polymind.ide.terminal.exit") {
       setTerms((list) => list.map((t) => (t.id === id ? { ...t, exited: true } : t)));
-      handles.get(id)?.write(new TextEncoder().encode(`\r\n\x1b[2m[${pi("terminal.exited")}]\x1b[0m\r\n`));
+      feed.push(null, new TextEncoder().encode(`\r\n\x1b[2m[${pi("terminal.exited")}]\x1b[0m\r\n`));
     }
   });
 
-  async function mount(id: string, el: HTMLElement, replay: boolean) {
+  async function mount(id: string, el: HTMLElement) {
     const mod = await import("./terminal.ts");
+    // closed while xterm was loading (the panel, or this terminal): nothing to show any more
+    if (disposed || handles.has(id) || !feeds.has(id) || !el.isConnected) {
+      return;
+    }
     const h = mod.createTerm(el, {
       fontSize: s.settings().fontSize,
       onData: (text) => sendInput(id, text),
       onResize: (cols, rows) => void s.gw.call("polymind.ide.terminal.resize", { terminalId: id, cols, rows }).catch(() => undefined),
     });
     handles.set(id, h);
-    for (const b of early.get(id) ?? []) {
-      h.write(b);
+    // The server keeps the recent output of every terminal: a new one may already have printed its prompt before
+    // the open call answered, a reattached one has its history there. The feed puts live output after it.
+    let hadOutput = false;
+    try {
+      const r = await s.gw.call<{ data: string; seq?: number }>("polymind.ide.terminal.replay", { terminalId: id });
+      const bytes = r.data ? b64ToBytes(r.data) : null;
+      hadOutput = Boolean(bytes && bytes.length > 0);
+      feeds.get(id)?.replay(typeof r.seq === "number" ? r.seq : null, bytes);
+    } catch {
+      feeds.get(id)?.replay(null, null);
     }
-    early.delete(id);
-    if (replay) {
-      try {
-        const r = await s.gw.call<{ data: string }>("polymind.ide.terminal.replay", { terminalId: id });
-        if (r.data) {
-          h.write(b64ToBytes(r.data));
-        }
-        markReady(id);
-      } catch {
-        markReady(id);
-      }
+    if (disposed || handles.get(id) !== h) {
+      return;
+    }
+    if (hadOutput) {
+      markReady(id);
     } else {
+      // the shell has not printed yet: typing is sent once it does, or after a short while
       setTimeout(() => markReady(id), 1500);
     }
     const { cols, rows } = h.fit();
     void s.gw.call("polymind.ide.terminal.resize", { terminalId: id, cols, rows }).catch(() => undefined);
-    h.focus();
+    if (active() === id) {
+      h.focus();
+    }
   }
 
   async function open() {
     setError(null);
     try {
       const r = await s.call<{ terminalId: string; shell: string }>("polymind.ide.terminal.open", { cols: 100, rows: 28 });
+      if (disposed) {
+        // the panel was hidden while the shell started: it keeps running and is listed again next time
+        return;
+      }
+      feedFor(r.terminalId);
       const title = `${shellName(r.shell)} ${++counter}`;
       setTerms((list) => [...list, { id: r.terminalId, title, exited: false }]);
       setActive(r.terminalId);
@@ -122,7 +145,9 @@ export function TerminalPanel(props: { store: IdeStore }) {
     await s.gw.call("polymind.ide.terminal.close", { terminalId: id }).catch(() => undefined);
     handles.get(id)?.dispose();
     handles.delete(id);
+    feeds.delete(id);
     ready.delete(id);
+    queued.delete(id);
     const rest = terms().filter((t) => t.id !== id);
     setTerms(rest);
     if (active() === id) {
@@ -133,17 +158,30 @@ export function TerminalPanel(props: { store: IdeStore }) {
     }
   }
 
+  // the font size setting of the editors applies to the terminals too
+  createEffect(
+    () => s.settings().fontSize,
+    (size) => {
+      for (const h of handles.values()) {
+        h.setFontSize(size);
+      }
+    },
+  );
+
   onSettled(() => {
     // terminals that survived a page change
     void (async () => {
       try {
         const root = s.root()?.root;
         const r = await s.gw.call<{ terminals: { terminalId: string; cwd: string; shell?: string; root?: string; alive: boolean }[] }>("polymind.ide.terminal.list");
+        if (disposed) {
+          return;
+        }
         const norm = (v: string) => v.replace(/\\/g, "/").replace(/\/+$/, "");
         const mine = r.terminals.filter((t) => t.alive && root && t.root && norm(t.root) === norm(root));
         if (mine.length > 0) {
           for (const t of mine) {
-            reattached.add(t.terminalId);
+            feedFor(t.terminalId);
           }
           setTerms(mine.map((t) => ({ id: t.terminalId, title: `${shellName(t.shell)} ${++counter}`, exited: false })));
           setActive(mine[0]?.terminalId ?? null);
@@ -151,7 +189,9 @@ export function TerminalPanel(props: { store: IdeStore }) {
           await open();
         }
       } catch {
-        await open();
+        if (!disposed) {
+          await open();
+        }
       }
     })();
     const ro = new ResizeObserver(() => {
@@ -166,11 +206,13 @@ export function TerminalPanel(props: { store: IdeStore }) {
       ro.observe(host);
     }
     return () => {
+      disposed = true;
       ro.disconnect();
       for (const h of handles.values()) {
         h.dispose();
       }
       handles.clear();
+      feeds.clear();
     };
   });
 
@@ -208,7 +250,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
             <div
               class={["ide-terminal__screen", active() !== t().id && "ide-pane--hidden"]}
               ref={(el) => {
-                queueMicrotask(() => void mount(t().id, el, reattached.has(t().id)));
+                queueMicrotask(() => void mount(t().id, el));
               }}
             />
           )}

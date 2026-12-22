@@ -43,6 +43,10 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
   let checkpointed = false;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let building = false;
+  /** A write is running (a plain flag: a signal read in the same tick would still show the old value). */
+  let writing = false;
+  /** An edit made while a write was running: written as soon as that write is done. */
+  let flushAgain = false;
 
   const change = () => (source === "session" ? s.changes()?.files.find((f) => f.path === path) : undefined);
   const gitFile = () => s.git().files.find((f) => f.path === path);
@@ -129,13 +133,20 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       clearTimeout(timer);
       timer = null;
     }
-    if (!editor || hash === null || saving()) {
+    if (!editor || hash === null) {
+      return;
+    }
+    if (writing) {
+      // never drop it: the running write ends with another one
+      flushAgain = true;
       return;
     }
     const text = editor.getText();
     if (!isMerge && text === (loaded()?.current ?? null)) {
       return;
     }
+    writing = true;
+    let failed = false;
     setSaving(true);
     try {
       if (!isMerge && !checkpointed) {
@@ -158,13 +169,22 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       void s.loadChanges();
       void s.refreshTree();
     } catch (e) {
+      failed = true;
       if (errorCode(e).code === "CONFLICT") {
         setConflict(true);
       } else {
         s.toast("error", pi("save.failed", { error: errorText(e) }));
       }
     } finally {
+      writing = false;
       setSaving(false);
+      if (flushAgain) {
+        flushAgain = false;
+        // after a failure the banner / toast asks the user first (no write loop)
+        if (editor && !failed) {
+          void flush();
+        }
+      }
     }
   }
 

@@ -5,13 +5,18 @@ import { pi } from "./i18n.ts";
 import { basename, dirname } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
 
+type Kept = { query: string; glob: string; regex: boolean; caseSensitive: boolean; result: SearchResult | null };
+/** The last search of each workspace: switching to Files and back keeps it (the panel itself is remounted). */
+const kept = new WeakMap<IdeStore, Kept>();
+
 export function SearchPanel(props: { store: IdeStore }) {
   const s = props.store;
-  const [query, setQuery] = createSignal("");
-  const [glob, setGlob] = createSignal("");
-  const [regex, setRegex] = createSignal(false);
-  const [caseSensitive, setCaseSensitive] = createSignal(false);
-  const [result, setResult] = createSignal<SearchResult | null>(null);
+  const last = kept.get(s);
+  const [query, setQuery] = createSignal(last?.query ?? "");
+  const [glob, setGlob] = createSignal(last?.glob ?? "");
+  const [regex, setRegex] = createSignal(last?.regex ?? false);
+  const [caseSensitive, setCaseSensitive] = createSignal(last?.caseSensitive ?? false);
+  const [result, setResult] = createSignal<SearchResult | null>(last?.result ?? null);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -26,6 +31,7 @@ export function SearchPanel(props: { store: IdeStore }) {
       setBusy(false);
       setResult(null);
       setError(null);
+      kept.delete(s);
       return;
     }
     const mine = ++ticket;
@@ -40,6 +46,7 @@ export function SearchPanel(props: { store: IdeStore }) {
       if (mine === ticket) {
         setResult(r);
         setError(null);
+        kept.set(s, { query: q, glob: glob(), regex: regex(), caseSensitive: caseSensitive(), result: r });
       }
     } catch (e) {
       if (mine === ticket) {
@@ -60,7 +67,14 @@ export function SearchPanel(props: { store: IdeStore }) {
   };
   onSettled(() => {
     input?.focus();
-    return () => timer && clearTimeout(timer);
+    input?.select();
+    return () => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      // a search still waiting or running when the panel closes is dropped: the next visit shows the last finished one
+      ticket++;
+    };
   });
 
   const groups = () => {

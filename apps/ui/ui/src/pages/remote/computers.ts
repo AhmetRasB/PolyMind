@@ -52,8 +52,13 @@ export function renderComputers(app: App, nav: Nav): Page {
 
   const forget = async (id: string) => {
     if (!confirm(tr("computers.forgetConfirm"))) return;
-    await app.forgetComputer(id);
-    void load();
+    try {
+      await app.forgetComputer(id);
+    } catch (e) {
+      replace(note, banner("error", relayErrorText(e)));
+      return;
+    }
+    if (!disposed) void load();
   };
 
   const draw = () => {
@@ -66,15 +71,29 @@ export function renderComputers(app: App, nav: Nav): Page {
     replace(list, ...[...computers].sort((a, b) => Number(b.online) - Number(a.online) || last(b) - last(a)).map(card));
   };
 
+  // One polling loop: a load started while another runs (after "forget") only marks that a fresh one is due.
+  let loading = false;
+  let again = false;
   const load = async () => {
+    clearTimeout(timer);
+    if (loading) {
+      again = true;
+      return;
+    }
+    loading = true;
     try {
       await app.refreshDevices();
-      replace(note);
+      if (!disposed) replace(note);
     } catch (e) {
-      replace(note, banner("error", relayErrorText(e)));
+      if (!disposed) replace(note, banner("error", relayErrorText(e)));
     }
+    loading = false;
     if (disposed) return;
     draw();
+    if (again) {
+      again = false;
+      return void load();
+    }
     timer = setTimeout(load, 8000);
   };
   replace(list, h("div", { class: "r-muted" }, tr("common.loading")));

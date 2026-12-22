@@ -3,7 +3,7 @@ import { friendlyRunError } from "./run-errors.ts";
 
 describe("friendlyRunError", () => {
   const raw =
-    "Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (no usable key (missing, disabled or cooling down): 2). Keys are cooling down.";
+    "Model error: auth: all 0 attempt(s) failed. Skipped 2 model(s) (no usable key (missing or disabled): 2). Add an API key for one of these providers in Settings.";
   it("explains a missing key instead of 'rate limited'", () => {
     const text = friendlyRunError(raw);
     expect(text).not.toMatch(/rate limited/i);
@@ -48,6 +48,18 @@ describe("friendlyRunError", () => {
   it("maps an all-skipped cooldown to a rate limit", () => {
     expect(friendlyRunError("Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (cooling down: 2)")).toMatch(
       /rate limiting/,
+    );
+  });
+  it("says 'wait' when some keys are cooling down and other models have no key", () => {
+    const text = friendlyRunError(
+      "Model error: rate limited: all 0 attempt(s) failed. Skipped 3 model(s) (no usable key (missing or disabled): 1, cooling down: 2). Keys are cooling down after earlier rate limits; retry in 30s.",
+    );
+    expect(text).toMatch(/rate limiting/);
+    expect(text).not.toContain("No key");
+  });
+  it("explains a route where no provider had credentials", () => {
+    expect(friendlyRunError("Model error: auth: no model could be tried (no provider had usable credentials)")).toContain(
+      "Accounts & models",
     );
   });
   it("leaves unknown errors untouched", () => {

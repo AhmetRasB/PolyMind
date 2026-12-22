@@ -38,6 +38,7 @@ import type {
   WorkspaceFileLinkTarget,
 } from "./chat-sidebar-content-types.ts";
 import { ideAdvertised, openCodeView } from "../../../polymind/ide/open.ts"; // POLYMIND: ide
+import { ct } from "../../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 registerChatSessionEnglish();
 
@@ -134,7 +135,7 @@ function openFile(
           () => refreshSessionWorkspace(state, true),
         ),
       ),
-    `Couldn’t load ${path}. Check that the file still exists.`,
+    ct("ui.fileLoadFailed", { path }),
     {
       line: opts.line,
       disposition: opts.disposition,
@@ -410,7 +411,7 @@ export function prepareSessionWorkspace(
           readWorkspaceContent(state, workspace, (runtime) =>
             runtime.loadSessionWorkspaceArtifactContent(state, workspace, artifactId, signal),
           ),
-        `Couldn’t load artifact ${artifactId}. Check that the artifact is still available.`,
+        ct("ui.artifactLoadFailed", { id: artifactId }),
         {
           disposition: artifactDisposition,
           intent: openIntent,

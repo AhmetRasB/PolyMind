@@ -67,6 +67,8 @@ const en = {
   "approve.networkNote": "Web access is a way for prompts hidden in pages to reach the agent. It is off in the safe defaults.",
   "approve.loadFailed": "Could not load the approval settings: {error}",
   "approve.saveFailed": "Could not save: {error}",
+  "approve.loading": "Loading the approval settings…",
+  "approve.retry": "Retry",
   "approve.dependsOn": "Needs “{name}”",
   // checkpoints
   "cp.button": "Checkpoints",
@@ -244,6 +246,8 @@ const tr: Record<CodingKey, string> = {
   "approve.networkNote": "Web erişimi, sayfalara gizlenmiş istemlerin ajana ulaşmasının bir yoludur. Güvenli varsayılanlarda kapalıdır.",
   "approve.loadFailed": "Onay ayarları yüklenemedi: {error}",
   "approve.saveFailed": "Kaydedilemedi: {error}",
+  "approve.loading": "Onay ayarları yükleniyor…",
+  "approve.retry": "Yeniden dene",
   "approve.dependsOn": "“{name}” gerekir",
   "cp.button": "Kontrol noktaları",
   "cp.buttonTitle": "Kontrol noktaları: her değişiklikten sonra projenin anlık görüntüsü ve geri yükleme",

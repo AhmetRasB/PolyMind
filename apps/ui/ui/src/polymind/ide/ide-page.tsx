@@ -45,10 +45,19 @@ export function IdePage(props: { search: string }) {
     { equals: (a, b) => (a?.sessionKey ?? null) === (b?.sessionKey ?? null) && (a?.projectId ?? null) === (b?.projectId ?? null) },
   );
 
+  // Once the page has been connected it stays mounted through a dropped connection: unmounting the workspace would
+  // throw away unsaved editor text and the review state. A banner says the gateway is gone until it is back.
+  const wasConnected = createMemo((previous = false) => previous || gw.connected());
+
   return (
     <ShellLayoutBoundary traits={{}}>
       <div class="ide-page">
-        <Show when={gw.connected()} fallback={<div class="ide-center">{pi("common.disconnected")}</div>}>
+        <Show when={wasConnected() && !gw.connected()}>
+          <div class="ide-banner ide-banner--warn" role="status">
+            {pi("common.connectionLost")}
+          </div>
+        </Show>
+        <Show when={wasConnected()} fallback={<div class="ide-center">{pi("common.disconnected")}</div>}>
           <Show when={target()} keyed fallback={<ProjectPicker gw={gw} onPick={(id) => {
             const url = new URL(window.location.href);
             url.search = "";
@@ -126,8 +135,14 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
   createEffect(
     () => props.gw.revision(),
     () => {
-      if (props.gw.connected() && s.root()) {
+      if (!props.gw.connected()) {
+        return;
+      }
+      if (s.root()) {
         void s.refreshAll();
+      } else if (s.rootError()) {
+        // the first load failed because the connection dropped: try again now that it is back
+        void s.loadRoot().then(() => setRootReady(true));
       }
     },
   );
@@ -395,7 +410,8 @@ function Toolbar(props: {
         </button>
         <Show when={props.menuOpen === "settings"}>
           <div class="ide-menu ide-menu--drop ide-settings" role="dialog" aria-label={pi("settings.title")}>
-            <label class="ide-settings__row">
+            {/* not a <label>: a click on the text would press the first button inside it (smaller) */}
+            <div class="ide-settings__row" role="group" aria-label={pi("settings.fontSize")}>
               <span>{pi("settings.fontSize")}</span>
               <span class="ide-stepper">
                 <button type="button" class="ide-iconbtn" aria-label={pi("settings.smaller")} onClick={() => s.setSettings({ fontSize: s.settings().fontSize - 1 })}>
@@ -406,7 +422,7 @@ function Toolbar(props: {
                   +
                 </button>
               </span>
-            </label>
+            </div>
             <label class="ide-settings__row">
               <span>{pi("settings.wrap")}</span>
               <input type="checkbox" checked={s.settings().wrap} onChange={(e) => s.setSettings({ wrap: e.currentTarget.checked })} />

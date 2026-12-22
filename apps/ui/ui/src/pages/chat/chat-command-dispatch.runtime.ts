@@ -297,9 +297,6 @@ function injectCommandResult(host: ChatCommandHost, content: string) {
   ]);
 }
 
-const UNCERTAIN_CLEAR_SUCCESSOR_ERROR =
-  "A preceding /clear may have completed. Review the current conversation before retrying.";
-
 export async function executeQueuedChatCommand(
   host: ChatHost,
   outbox: StoredChatOutbox,
@@ -348,7 +345,7 @@ export async function executeQueuedChatCommand(
   if (commandName === "reset") {
     const resetTarget = captureChatCommandTarget(host);
     if (!resetTarget) {
-      setCommandState("failed", "The Gateway connection changed. Retry the command.");
+      setCommandState("failed", ct("ui.connectionChanged"));
       return "stop";
     }
     const initialAccess = readChatResetTargetAccess(host, resetTarget);
@@ -494,7 +491,7 @@ export async function executeQueuedChatCommand(
         successor &&
         !updateQueuedMessage(host, successor.id, (entry) => ({
           ...entry,
-          sendError: UNCERTAIN_CLEAR_SUCCESSOR_ERROR,
+          sendError: ct("ui.clearPreceding"), // POLYMIND: translated
           sendState: "held",
         }))
       ) {

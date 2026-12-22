@@ -12,8 +12,23 @@ type RouteLeaveGuard = {
 const guards = new Set<RouteLeaveGuard>();
 
 export function registerRouteLeaveGuard(guard: RouteLeaveGuard): () => void {
-  guards.add(guard);
-  return () => void guards.delete(guard);
+  // One question at a time: a second Back press or sidebar click while the dialog is open shares its answer instead of
+  // stacking a second dialog on top of the first.
+  let asking: Promise<boolean> | undefined;
+  const entry: RouteLeaveGuard = {
+    blocks: (next) => guard.blocks(next),
+    confirm: () => {
+      asking ??= Promise.resolve()
+        .then(() => guard.confirm())
+        .catch(() => false)
+        .finally(() => {
+          asking = undefined;
+        });
+      return asking;
+    },
+  };
+  guards.add(entry);
+  return () => void guards.delete(entry);
 }
 
 export function blockingRouteLeaveGuard(next: RouteLocation): RouteLeaveGuard | undefined {

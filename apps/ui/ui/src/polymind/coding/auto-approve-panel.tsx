@@ -1,7 +1,7 @@
 // Cline-style auto-approve matrix, bound to the session (`polymind.autoApprove.*` with sessionKey) or to the global
 // default. Read / edit / commands / browser / web / MCP / YOLO; YOLO needs an explicit confirmation (also enforced
 // by the server). Safe defaults: reads inside the project only; everything else asks.
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsRow, SettingsSection, SettingsSegmented } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
@@ -68,12 +68,30 @@ export function AutoApprovePanel(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [confirmYolo, setConfirmYolo] = createSignal(false);
 
+  const [loaded, setLoaded] = createSignal(false);
+  // Only the newest read may land: a slow answer from before a save or a scope switch must not put old values back.
+  let readSeq = 0;
+  let disposed = false;
+  onCleanup(() => {
+    disposed = true;
+  });
   const load = async () => {
+    const mine = ++readSeq;
     try {
-      setData(await props.gateway.call<Payload>("polymind.autoApprove.get", props.sessionKey ? { sessionKey: props.sessionKey } : {}));
+      const next = await props.gateway.call<Payload>("polymind.autoApprove.get", props.sessionKey ? { sessionKey: props.sessionKey } : {});
+      if (disposed || mine !== readSeq) {
+        return;
+      }
+      setData(next);
       setError(null);
     } catch (e) {
-      setError(pt("approve.loadFailed", { error: errorText(e) }));
+      if (!disposed && mine === readSeq) {
+        setError(pt("approve.loadFailed", { error: errorText(e) }));
+      }
+    } finally {
+      if (!disposed && mine === readSeq) {
+        setLoaded(true);
+      }
     }
   };
   onSettled(() => {
@@ -138,7 +156,27 @@ export function AutoApprovePanel(props: {
 
   return (
     <div class="polymind-approve" data-polymind-approve>
-      <Show when={error()}>{(message) => <InlineAlert tone="danger">{message()}</InlineAlert>}</Show>
+      <Show when={error()}>
+        {(message) => (
+          <InlineAlert
+            tone="danger"
+            action={
+              data() ? undefined : (
+                <button type="button" class="btn btn--sm" disabled={busy()} onClick={() => void load()}>
+                  {pt("approve.retry")}
+                </button>
+              )
+            }
+          >
+            {message()}
+          </InlineAlert>
+        )}
+      </Show>
+      <Show when={!loaded() && !data()}>
+        <div class="polymind-empty" role="status">
+          {pt("approve.loading")}
+        </div>
+      </Show>
       <Show when={props.sessionKey}>
         <div class="polymind-approve__scope">
           <span class="polymind-field__label">{pt("approve.scopeLabel")}</span>

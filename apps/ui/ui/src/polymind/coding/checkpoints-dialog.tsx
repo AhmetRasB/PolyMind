@@ -58,7 +58,8 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
   let diffToken = 0;
 
   // One list call at a time: "chat" events arrive for every streamed piece of an answer, so event-driven reloads are
-  // debounced and folded into a single follow-up call instead of piling up (and answering out of order).
+  // throttled and folded into a single follow-up call instead of piling up (and answering out of order). A throttle,
+  // not a debounce: a long run streams without pause, and its new checkpoints must still show up while it works.
   let loading = false;
   let again = false;
   let reloadTimer: ReturnType<typeof setTimeout> | undefined;
@@ -80,8 +81,13 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
     }
   }
   function scheduleLoad() {
-    clearTimeout(reloadTimer);
-    reloadTimer = setTimeout(() => void load(), 400);
+    if (reloadTimer !== undefined || disposed) {
+      return;
+    }
+    reloadTimer = setTimeout(() => {
+      reloadTimer = undefined;
+      void load();
+    }, 800);
   }
 
   async function loadOnce() {
@@ -114,11 +120,11 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
     const token = ++diffToken;
     try {
       const result = await props.gateway.call<DiffPayload>("polymind.checkpoints.diff", { sessionKey: props.sessionKey, checkpointId: id });
-      if (token === diffToken) {
+      if (token === diffToken && !disposed) {
         setDiff(result);
       }
     } catch (e) {
-      if (token === diffToken) {
+      if (token === diffToken && !disposed) {
         setDiffError(pt("cp.diffFailed", { error: errorText(e) }));
       }
     } finally {
@@ -150,19 +156,30 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
     }
     setRestoreBusy(true);
     setRestoreError(null);
+    const mode = restoreMode();
     try {
-      await props.gateway.call("polymind.checkpoints.restore", { sessionKey: props.sessionKey, checkpointId: cp.id, mode: restoreMode() });
+      await props.gateway.call("polymind.checkpoints.restore", { sessionKey: props.sessionKey, checkpointId: cp.id, mode });
       showToast({ message: pt("cp.restore.done"), severity: "success" });
+      if (disposed) {
+        return;
+      }
       setRestoring(false);
-      if (restoreMode() === "files") {
+      if (mode === "files") {
         await select(cp.id);
       } else {
         props.onClose();
       }
     } catch (e) {
-      setRestoreError(pt("cp.restore.failed", { error: errorText(e) }));
+      if (disposed) {
+        // the dialog was closed while restoring: say it where it can still be seen
+        showToast({ message: pt("cp.restore.failed", { error: errorText(e) }), severity: "error" });
+      } else {
+        setRestoreError(pt("cp.restore.failed", { error: errorText(e) }));
+      }
     } finally {
-      setRestoreBusy(false);
+      if (!disposed) {
+        setRestoreBusy(false);
+      }
     }
   }
 
@@ -280,7 +297,9 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
                               <div class="polymind-cp__files">
                                 <For each={result().files}>
                                   {(file) => {
-                                    const parsed = () => parseUnifiedDiff(file.diff);
+                                    // parsed once per file: a large diff is not parsed again on every render
+                                    const files = parseUnifiedDiff(file.diff);
+                                    const parsed = () => files;
                                     return (
                                       <div class="polymind-cp__file" data-polymind-diff-file={file.path}>
                                         <Show

@@ -30,6 +30,17 @@ describe("resolveModelArg", () => {
     expect(resolveModelArg(models, "auto")).toEqual({ kind: "ok", ref: "auto", available: true });
     expect(resolveModelArg(models, "preset/coding").kind).toBe("ok");
   });
+  it("lets the server decide when there is no catalog", () => {
+    expect(resolveModelArg([], "groq/llama-3.3-70b")).toEqual({ kind: "ok", ref: "groq/llama-3.3-70b", available: true });
+  });
+  it("matches case-insensitively and ignores surrounding spaces", () => {
+    expect(resolveModelArg(models, "  OVH/GPT-OSS-120B ")).toEqual({ kind: "ok", ref: "ovh/gpt-oss-120b", available: true });
+  });
+  it("suggests models that share a word when nothing contains the text", () => {
+    const r = resolveModelArg(models, "gpt-x");
+    expect(r.kind).toBe("unknown");
+    expect(r.kind === "unknown" && r.suggestions).toEqual(["openai/gpt-oss-120b", "ovh/gpt-oss-120b"]);
+  });
   it("lists refs that resolve back to the same model", () => {
     for (const m of models.filter((e) => e.id !== "auto")) {
       const r = resolveModelArg(models, modelRefOf(m));

@@ -2,11 +2,11 @@
 import { Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { ct } from "./i18n.ts";
-import { resendMessage } from "./resend.ts";
+import { canResend, resendMessage } from "./resend.ts";
 
 export function ResendButtons(props: { sessionKey?: string; text?: string; disabled?: boolean }) {
   return (
-    <Show when={props.text?.trim() && !props.disabled}>
+    <Show when={props.text?.trim() && !props.disabled && canResend(props.sessionKey)}>
       <openclaw-tooltip prop:content={ct("msg.retryTitle")}>
         <button
           class="chat-footer-btn"

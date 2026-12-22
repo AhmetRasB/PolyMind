@@ -34,6 +34,10 @@ export function resolveModelArg(models: readonly ModelCatalogEntry[], arg: strin
     return { kind: "ok", ref: want, available: true };
   }
   const list = models.filter((m) => m.manualSelectionAllowed !== false);
+  if (list.length === 0) {
+    // no catalog (not loaded yet, or every provider is off): nothing to check against, the server decides
+    return { kind: "ok", ref: want, available: true };
+  }
   const low = want.toLowerCase();
   const ok = (m: ModelCatalogEntry): ModelArgResult => ({ kind: "ok", ref: refOf(m), available: m.available !== false });
   const exact = list.filter((m) => refOf(m).toLowerCase() === low);

@@ -26,6 +26,14 @@ describe("friendly names", () => {
     expect(friendlyCheckpointLabel("before discard")).toBe("Git geri alma öncesi (Kod görünümü)");
     expect(friendlySummary("Edit src/a.rs")).toBe("Düzenle: src/a.rs");
     expect(friendlySummary("Run: ls -la")).toBe("Çalıştır: ls -la");
+    // same wording as the approval history rows
+    expect(friendlySummary("Read output of job-1")).toBe("Çıktıyı oku: job-1");
+    expect(friendlySummary("Open https://x.test in browser")).toBe("Tarayıcıda aç: https://x.test");
+    expect(friendlySummary("Grep `todo`")).toBe("İçerikte ara (grep): `todo`");
+    expect(friendlySummary("Something new")).toBe("Something new");
+    locale.value = "tr-TR";
+    expect(friendlySummary("Edit a")).toBe("Düzenle: a");
+    locale.value = "tr";
     expect(friendlyWarning("This action is classified as dangerous.")).toBe("Bu işlem tehlikeli olarak sınıflandırıldı.");
     expect(friendlyWarning("Something else")).toBe("Something else");
     expect(friendlyWarning(null)).toBeNull();

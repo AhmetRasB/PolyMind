@@ -293,7 +293,12 @@ function approvalText(a: PendingApproval): { title: string; lead: string; detail
 
 function StopButton(props: { compact?: boolean }) {
   return (
-    <button class={["btn danger", { "btn--sm": props.compact }]} type="button" onClick={() => void S.abortRun()}>
+    <button
+      class={["btn danger", { "btn--sm": props.compact }]}
+      type="button"
+      disabled={S.stopping() !== null && S.stopping() === S.activeRunId()}
+      onClick={() => void S.abortRun()}
+    >
       <Icon name="square" />
       {tc("stop")}
     </button>
@@ -350,6 +355,8 @@ function phaseChip(state: PhaseState, phase: number, run: RunView) {
     }
     case "denied":
       return <Chip kind="warn" label={tc("denied")} />;
+    case "cancelled":
+      return <Chip kind="muted" label={tc("cancelled")} />;
     case "failed":
       return <Chip kind="danger" label={phase === 2 ? tc("changesRequested") : tc("failed")} />;
     default:
@@ -518,7 +525,7 @@ function ExecutionView(props: { run: RunView }) {
         {(f) => {
           const stateWord = (phase: number) => {
             const st = phaseState(props.run, phase);
-            return st === "passed" ? tc("stPassed") : st === "failed" ? tc("stFailed") : tc("stNotRun");
+            return st === "passed" ? tc("stPassed") : st === "failed" ? tc("stFailed") : st === "cancelled" ? tc("stStopped") : tc("stNotRun");
           };
           // the verdict comes from what really happened, not from the success text of the run
           const anyFailed = () => PHASES.some((p) => phaseState(props.run, p) === "failed");
@@ -580,7 +587,7 @@ function ProjectSection() {
               value={S.sourceDir()}
               onInput={(e) => S.setSourceDir(e.currentTarget.value)}
               onKeyDown={(e) => {
-                if (e.key === "Enter") {
+                if (e.key === "Enter" && !e.isComposing) {
                   void S.runScan();
                 }
               }}
@@ -603,7 +610,11 @@ function ProjectSection() {
             onChange={(e) => onPick(e.currentTarget.value)}
           >
             <option value="" selected={!S.projectPath()}>
-              {projects().length === 0 && registered().length === 0 ? tc("noProjects") : tc("pickProject")}
+              {projects().length === 0 && registered().length === 0
+                ? S.scanning() || !S.loaded()
+                  ? tc("scanning")
+                  : tc("noProjects")
+                : tc("pickProject")}
             </option>
             <Show when={projects().length > 0}>
               <optgroup label={tc("scanned")}>
@@ -808,13 +819,13 @@ function RolesSection() {
             }}>
             {tc("resetRoles")}
           </button>
-          <button class="btn btn--sm primary" type="button" disabled={!dirty()} onClick={() => void S.saveRoles(uiLang())}>
+          <button class="btn btn--sm primary" type="button" disabled={!dirty() || S.savingRoles()} onClick={() => void S.saveRoles(uiLang())}>
             {tc("saveRoles")}
           </button>
         </>
       }
     >
-      <Show when={draft()} fallback={<SettingsEmpty message={tc("loading")} />}>
+      <Show when={draft()} fallback={<SettingsEmpty message={S.loaded() ? tc("rolesLoadFailed") : tc("loading")} />}>
         <For each={S.roleSwaps()}>
           {(sw) => (
             <p class="council-note" role="status">
@@ -905,7 +916,7 @@ function AgentRow(props: { agent: AgentAvailability }) {
           disabled={!props.agent.installed || broken()}
           onInput={(e) => setPin(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter") {
+            if (e.key === "Enter" && !e.isComposing && pin() !== (props.agent.modelPin ?? "")) {
               void S.savePin(props.agent.id, pin());
             }
           }}
@@ -972,7 +983,7 @@ function Composer() {
           disabled={running()}
           onInput={(e) => S.setPrompt(e.currentTarget.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing) {
               e.preventDefault();
               submit();
             }
@@ -1076,7 +1087,7 @@ function PlanBar() {
         <Show when={S.exec()}>{(run) => <ExecutionView run={run()} />}</Show>
         <Show when={S.exec()?.finished && !running()}>
           <div class="council-plan council-plan--again">
-            <button class="btn btn--sm" type="button" onClick={() => void S.executePlan(uiLang())}>
+            <button class="btn btn--sm" type="button" disabled={!last()?.run.plan} onClick={() => void S.executePlan(uiLang())}>
               <Icon name="refresh" />
               {tc("execute")}
             </button>
@@ -1090,13 +1101,17 @@ function PlanBar() {
 function HistorySection() {
   const [openFile, setOpenFile] = createSignal<string | null>(null);
   const [text, setText] = createSignal("");
+  let wanted: string | null = null;
   const toggle = async (file: string) => {
     if (openFile() === file) {
+      wanted = null;
       setOpenFile(null);
       return;
     }
+    wanted = file;
     const h = await S.openHistory(file);
-    if (h) {
+    // only the report clicked last opens (a slower, earlier answer must not show under another session)
+    if (h && wanted === file) {
       setText(h.markdown);
       setOpenFile(file);
     }
@@ -1113,7 +1128,7 @@ function HistorySection() {
         }
       }}
     >
-      <Show when={S.history().length > 0} fallback={<SettingsEmpty message={tc("historyEmpty")} />}>
+      <Show when={S.history().length > 0} fallback={<SettingsEmpty message={S.loaded() ? tc("historyEmpty") : tc("loading")} />}>
         <For each={S.history()} keyed={(h) => h.fileName}>
           {(h) => (
             <div class="council-history">
@@ -1198,7 +1213,25 @@ export function CouncilPage() {
             >
               <Show when={S.error()}>
                 {(err) => (
-                  <InlineAlert tone="danger" role="alert" onDismiss={() => S.setError(null)}>
+                  <InlineAlert
+                    tone="danger"
+                    role="alert"
+                    onDismiss={() => S.setError(null)}
+                    action={
+                      // the first load left something out (members, roles or projects): offer to load again
+                      S.loaded() && (!S.members() || !S.rolesDraft() || !S.scan()) ? (
+                        <button
+                          class="btn btn--sm"
+                          type="button"
+                          aria-label={`${tc("retry")}: ${tc("loadFailed")}`}
+                          onClick={() => void S.bootstrap(app, uiLang())}
+                        >
+                          <Icon name="refresh" />
+                          {tc("retry")}
+                        </button>
+                      ) : undefined
+                    }
+                  >
                     {err()}
                   </InlineAlert>
                 )}

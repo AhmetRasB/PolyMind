@@ -51,4 +51,48 @@ describe("parseUnifiedDiff", () => {
     const files = parseUnifiedDiff("--- a/z\r\n+++ b/z\r\n@@ -1 +1 @@\r\n-a\r\n+b\r\n... [diff truncated]\r\n");
     expect(files[0]?.truncated).toBe(true);
   });
+
+  it("reads git's quoted paths back as UTF-8", () => {
+    const text = [
+      'diff --git "a/caf\\303\\251 \\"x\\".txt" "b/caf\\303\\251 \\"x\\".txt"',
+      '--- "a/caf\\303\\251 \\"x\\".txt"',
+      '+++ "b/caf\\303\\251 \\"x\\".txt"',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/plain name.md b/plain name.md",
+      "--- a/plain name.md",
+      "+++ b/plain name.md",
+      "@@ -1 +1 @@",
+      "-c",
+      "+d",
+    ].join("\n");
+    expect(parseUnifiedDiff(text).map((f) => [f.path, f.oldPath])).toEqual([
+      ['café "x".txt', undefined],
+      ["plain name.md", undefined],
+    ]);
+    const unicode = parseUnifiedDiff('--- "a/\\360\\237\\232\\200.txt"\n+++ "b/\\360\\237\\232\\200.txt"\n@@ -1 +1 @@\n-a\n+b');
+    expect(unicode[0]?.path).toBe("\u{1F680}.txt");
+    // a rename between quoted and plain names, and a diff -u date after a tab
+    const renamed = parseUnifiedDiff('--- a/old.txt\t2026-01-01 10:00\n+++ "b/\\304\\237.txt"\n@@ -1 +1 @@\n-a\n+b');
+    expect(renamed[0]).toMatchObject({ path: "\u011f.txt", oldPath: "old.txt" });
+  });
+
+  it("starts the next file even when a hunk's line counts are too large", () => {
+    const text = ["--- a/one", "+++ b/one", "@@ -1,5 +1,5 @@", "-x", "+y", "--- a/two", "+++ b/two", "@@ -1 +1 @@", "-p", "+q"].join("\n");
+    const files = parseUnifiedDiff(text);
+    expect(files.map((f) => f.path)).toEqual(["one", "two"]);
+    expect(files.map((f) => f.stat)).toEqual([
+      { added: 1, removed: 1 },
+      { added: 1, removed: 1 },
+    ]);
+  });
+
+  it("keeps a real '-- x' / '++ y' pair at the end of a correct hunk", () => {
+    const text = ["--- a/q.sql", "+++ b/q.sql", "@@ -1,2 +1,2 @@", " select 1;", "--- old comment", "+++ new comment", "@@ -9 +9 @@", "-a", "+b"].join("\n");
+    const files = parseUnifiedDiff(text);
+    expect(files).toHaveLength(1);
+    expect(files[0]?.lines.filter((l) => l.kind === "del").map((l) => l.text)).toEqual(["-- old comment", "a"]);
+    expect(files[0]?.lines.filter((l) => l.kind === "add").map((l) => l.text)).toEqual(["++ new comment", "b"]);
+  });
 });

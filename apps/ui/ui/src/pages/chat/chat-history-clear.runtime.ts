@@ -14,6 +14,7 @@ import { clearRetainedReconnectReply } from "./chat-reconnect-reply.ts";
 import type { ChatHistoryHost } from "./chat-state-contract.ts";
 import { reconcileChatRunLifecycle } from "./run-lifecycle.ts";
 import { scheduleChatScroll } from "./scroll.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 type ClearChatHistoryState = ChatHistoryHost &
   Parameters<typeof reconcileChatRunLifecycle>[0] &
@@ -68,7 +69,7 @@ export async function clearChatHistory(
     if (resetResult === "not-started") {
       setChatError(
         state,
-        "Couldn’t clear the conversation. The Gateway was unavailable before clearing started. Reconnect and try again.",
+        ct("ui.clearUnavailable"),
       );
       scheduleChatScroll(state);
       return "failed";
@@ -102,8 +103,8 @@ export async function clearChatHistory(
         setChatError(
           state,
           historyRefreshed
-            ? "The clear request may have completed. Current history was refreshed; review it before resuming queued messages."
-            : "The clear request may have completed. Cached history was cleared, but current history could not be refreshed; reconnect and review it before resuming queued messages.",
+            ? ct("ui.clearUncertainRefreshed")
+            : ct("ui.clearUncertainStale"),
         );
         scheduleChatScroll(state);
       }

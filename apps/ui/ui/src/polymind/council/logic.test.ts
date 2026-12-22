@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyError, isCancelledText, looksLikeFailure } from "./errors.ts";
+import { classifyError, isCancelledText, looksLikeFailure, truncateText } from "./errors.ts";
 import {
   canonicalFolder,
   dedupeByFolder,
@@ -17,7 +17,7 @@ import {
   synthesisExists,
   versionIsError,
 } from "./logic.ts";
-import { closeRun, reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
+import { closeRun, phaseState, reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
 
 const resp = (over: Partial<AgentResponse> = {}): AgentResponse => ({
   agentId: "claude",
@@ -317,5 +317,67 @@ describe("closeRun", () => {
   it("leaves a finished run alone", () => {
     const done = reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "finished", success: true, message: "ok", status: "completed" });
     expect(closeRun(done)).toBe(done);
+  });
+});
+
+/** No lone half of a surrogate pair (what cutting an emoji in the middle leaves behind). */
+const wellFormed = (s: string) =>
+  Array.from(s).every((ch) => {
+    const c = ch.codePointAt(0)!;
+    return c < 0xd800 || c > 0xdfff;
+  });
+
+describe("unicode-safe shortening", () => {
+  it("never cuts an emoji in half", () => {
+    const text = `${"a".repeat(8)}😀😀😀`;
+    const out = truncateText(text, 10);
+    expect(out).toBe(`${"a".repeat(8)}😀…`);
+    expect(wellFormed(out)).toBe(true);
+  });
+  it("leaves short text alone (an emoji counts as one character)", () => {
+    expect(truncateText("😀😀", 2)).toBe("😀😀");
+    expect(truncateText("İstanbul", 20)).toBe("İstanbul");
+  });
+  it("history titles and error lines stay well formed", () => {
+    const title = historyTitleFromTurns([{ userPrompt: `${"ş".repeat(88)}🚀🚀🚀`, responses: [] }]);
+    expect(wellFormed(title)).toBe(true);
+    expect(Array.from(title)).toHaveLength(90);
+    const short = classifyError(`Error: ${"x".repeat(199)}🔥🔥`).short;
+    expect(wellFormed(short)).toBe(true);
+    expect(short.endsWith("…")).toBe(true);
+  });
+});
+
+describe("Windows drive roots", () => {
+  it("keeps the separator of a drive root", () => {
+    expect(canonicalFolder("C:\\")).toBe("C:\\");
+    expect(canonicalFolder("D:/")).toBe("D:/");
+    expect(canonicalFolder("C:\\Users\\me\\")).toBe("C:\\Users\\me");
+    expect(sameFolder("C:\\", "c:/")).toBe(true);
+  });
+});
+
+describe("phaseState of a stopped execution", () => {
+  it("a phase that was working when the run was stopped is stopped, not failed", () => {
+    let run = reduceCouncilEvent(emptyRun("x", "execute"), { kind: "phaseStarted", phase: 1, name: "code", attempt: 1, maxAttempts: 1 });
+    expect(phaseState(run, 1)).toBe("running");
+    run = reduceCouncilEvent(run, { kind: "finished", success: false, message: "", status: "cancelled" });
+    expect(phaseState(run, 1)).toBe("cancelled");
+    expect(phaseState(run, 3)).toBe("pending");
+  });
+  it("a phase still open when the run failed is failed", () => {
+    let run = reduceCouncilEvent(emptyRun("x", "execute"), { kind: "phaseStarted", phase: 1, name: "code", attempt: 1, maxAttempts: 1 });
+    run = reduceCouncilEvent(run, { kind: "finished", success: false, message: "boom", status: "failed" });
+    expect(phaseState(run, 1)).toBe("failed");
+  });
+  it("a developer answer that was stopped marks the code phase stopped", () => {
+    let run = reduceCouncilEvent(emptyRun("x", "execute"), { kind: "phaseStarted", phase: 1, name: "code", attempt: 1, maxAttempts: 1 });
+    run = reduceCouncilEvent(run, {
+      kind: "agentOutput",
+      phase: 1,
+      status: "cancelled",
+      response: { agentId: "c", name: "C", role: "coder", success: false, content: "", error: "cancelled", executionTimeSecs: 1, isLimited: false },
+    });
+    expect(phaseState(run, 1)).toBe("cancelled");
   });
 });

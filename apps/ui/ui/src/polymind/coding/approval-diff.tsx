@@ -1,11 +1,12 @@
 // Diff shown inside a write/edit approval card, with a switch to the raw text.
-import { createSignal, For, Show } from "solid-js";
+import { createMemo, createSignal, For, Show } from "solid-js";
 import { FileDiffView, parseUnifiedDiff } from "./diff-view.tsx";
 import { pt } from "./i18n.ts";
 
 export function ApprovalDiff(props: { diff: string }) {
   const [raw, setRaw] = createSignal(false);
-  const files = () => parseUnifiedDiff(props.diff);
+  // parsed once per diff text, not again when the raw/rendered switch flips
+  const files = createMemo(() => parseUnifiedDiff(props.diff));
   return (
     <div class="polymind-approval-diff" data-approval-arguments data-polymind-approval-diff>
       <Show

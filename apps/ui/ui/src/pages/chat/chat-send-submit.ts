@@ -33,6 +33,7 @@ import {
   dispatchChatSlashCommand,
   requireChatSessionAction,
   shouldQueueLocalSlashCommand,
+  stopChatRunWithNotice,
 } from "./chat-commands.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { readChatFailureEvidence, retirePrivateChatFailure } from "./chat-failure-evidence.ts";
@@ -96,7 +97,6 @@ import { foldPastedTextAttachments } from "./pasted-text-card.ts";
 import { activeQueuedMessageEdit, retireEditedQueuedMessageSource } from "./queued-message-edit.ts";
 import {
   chatFailureRunId,
-  handleAbortChat,
   hasDirectSessionRun,
   isChatBusy,
   isChatStopCommand,
@@ -297,7 +297,7 @@ export async function handleSendChat(
       }
       host.chatRunError = null;
       recordHistory();
-      await handleAbortChat(host, { scope: "session", preserveDraft: !fromComposer });
+      await stopChatRunWithNotice(host, { preserveDraft: !fromComposer }); // POLYMIND: note when idle
       return undefined;
     }
 

@@ -17,7 +17,7 @@ import {
   type TreeEntry,
 } from "./api.ts";
 import { pi } from "./i18n.ts";
-import { ancestors, basename, dirname, ideTabId, joinPath, movedPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
+import { ancestors, basename, dirname, diskAction, ideTabId, joinPath, movedPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
 import type { TextEditor } from "./editor.ts";
 
 export type SideTab = "files" | "search" | "changes";
@@ -147,13 +147,21 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   // ------------------------------------------------------------------------------------------- tree
+  /** Latest listing request per folder: an older answer that arrives late (a slow refresh) must not replace a newer one. */
+  const dirTicket = new Map<string, number>();
   async function loadDir(path: string) {
-    setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: true, error: null, truncated: false } }));
+    const mine = (dirTicket.get(path) ?? 0) + 1;
+    dirTicket.set(path, mine);
+    setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: true, error: null, truncated: d[path]?.truncated ?? false } }));
     try {
       const r = await call<{ entries: TreeEntry[]; truncated: boolean }>("polymind.ide.tree", { path });
-      setDirs((d) => ({ ...d, [path]: { entries: r.entries, loading: false, error: null, truncated: r.truncated } }));
+      if (dirTicket.get(path) === mine) {
+        setDirs((d) => ({ ...d, [path]: { entries: r.entries, loading: false, error: null, truncated: r.truncated } }));
+      }
     } catch (e) {
-      setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: false, error: errorText(e), truncated: false } }));
+      if (dirTicket.get(path) === mine) {
+        setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: false, error: errorText(e), truncated: false } }));
+      }
     }
   }
 
@@ -170,9 +178,10 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     setExpanded(next);
   }
 
-  async function revealInTree(path: string) {
+  /** Shows `path` in the file tree (its folders opened); `expand` opens a folder `path` itself too. */
+  async function revealInTree(path: string, opts: { expand?: boolean } = {}) {
     const next = new Set(expanded());
-    for (const dir of ancestors(path)) {
+    for (const dir of opts.expand && path ? [...ancestors(path), path] : ancestors(path)) {
       next.add(dir);
       if (!dirs()[dir]) {
         await loadDir(dir);
@@ -200,15 +209,18 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     void loadGit();
   }
 
-  async function ensureFileList(force = false) {
+  /** Loads the project's file list for quick open; resolves false when it could not be listed. */
+  async function ensureFileList(force = false): Promise<boolean> {
     if (!force && allFiles().length > 0) {
-      return;
+      return true;
     }
     try {
       const r = await call<{ files: string[] }>("polymind.ide.fileList");
       setAllFiles(r.files);
+      return true;
     } catch {
-      // quick open simply shows nothing
+      // quick open says so (and keeps an older list)
+      return false;
     }
   }
 
@@ -388,7 +400,8 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       return;
     }
     // Comparing a big document on every key stroke would be slow: only small ones are compared exactly.
-    const dirty = doc.length > 200_000 ? true : doc.toString() !== fs.saved;
+    // A kept copy of a file deleted on disk (hash "") stays unsaved until it is written back.
+    const dirty = doc.length > 200_000 || fs.read?.hash === "" ? true : doc.toString() !== fs.saved;
     if (dirty !== fs.dirty) {
       patchFile(path, { dirty });
     }
@@ -415,7 +428,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       const r = await call<{ hash: string; size: number; mtimeMs: number }>("polymind.ide.file.write", {
         path,
         content: text,
-        expectedHash: fs.read.hash,
+        // "" = kept after the file was deleted on disk: write it back (if it reappeared meanwhile, the server refuses and
+        // the next disk check shows the conflict)
+        ...(fs.read.hash === "" ? { create: true } : { expectedHash: fs.read.hash }),
       });
       patchFile(path, {
         saving: false,
@@ -459,7 +474,10 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   async function keepMine(path: string) {
     const fs = files()[path];
     if (fs?.read && fs.conflict) {
-      patchFile(path, { read: { ...fs.read, hash: fs.conflict.currentHash }, conflict: null });
+      // a file deleted on disk ("" hash): the tab's text is now the only copy, so it counts as unsaved and Save
+      // writes it back (`create`)
+      const gone = fs.conflict.currentHash === "";
+      patchFile(path, { read: { ...fs.read, hash: fs.conflict.currentHash }, conflict: null, ...(gone ? { dirty: true } : {}) });
       toast("info", pi("conflict.keptMine"));
     }
   }
@@ -548,9 +566,13 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   async function deleteEntry(path: string) {
+    const inside = (p: string) => p === path || p.startsWith(`${path}/`);
+    const unsaved = Object.values(files()).filter((f) => f.dirty && inside(f.path)).length;
     const ok = await showConfirmDialog({
       title: pi("tree.deleteTitle"),
-      message: pi("tree.deleteMessage", { name: basename(path) }),
+      message: unsaved > 0
+        ? `${pi("tree.deleteMessage", { name: basename(path) })} ${pi("tree.deleteUnsaved", { n: unsaved })}`
+        : pi("tree.deleteMessage", { name: basename(path) }),
       confirmLabel: pi("tree.delete"),
       cancelLabel: pi("common.cancel"),
       danger: true,
@@ -560,7 +582,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
     try {
       const r = await call<{ trashId: string }>("polymind.ide.file.delete", { path });
-      for (const t of tabs().filter((x) => x.path === path || x.path.startsWith(`${path}/`))) {
+      for (const t of tabs().filter((x) => inside(x.path))) {
         await closeTab(t.id, true);
       }
       await loadDir(dirname(path));
@@ -606,12 +628,16 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   // ------------------------------------------------------------------------------------------ changes
+  /** Latest change-list request: a periodic refresh that started before the user picked another checkpoint answers
+   * for the old one and must not replace the list of the new one. */
+  let changesTicket = 0;
   async function loadChanges(since?: string) {
     // a write is only visible to reads after a flush: use the new value directly
     const sinceCheckpoint = since !== undefined ? since || null : sinceId();
     if (since !== undefined) {
       setSinceId(sinceCheckpoint);
     }
+    const mine = ++changesTicket;
     const key = sessionKey();
     if (!key) {
       // no chat: there are no checkpoints to compare, only git
@@ -621,7 +647,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       }
       try {
         const r = await call<{ reviewed?: Record<string, string> }>("polymind.ide.reviewed.get");
-        setReviewedMap(r.reviewed ?? {});
+        if (mine === changesTicket) {
+          setReviewedMap(r.reviewed ?? {});
+        }
       } catch {
         // marks simply show as not reviewed
       }
@@ -632,6 +660,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         sessionKey: key,
         ...(sinceCheckpoint ? { sinceCheckpointId: sinceCheckpoint } : {}),
       });
+      if (mine !== changesTicket) {
+        return;
+      }
       setChanges(r);
       setReviewedMap(r.reviewed ?? {});
       setChangesError(null);
@@ -643,6 +674,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         // the hashes only drive the "reviewed" marks: a failed stat keeps the change list it belongs to
         try {
           const st = await call<{ files: { path: string; hash?: string }[] }>("polymind.ide.stat", { paths });
+          if (mine !== changesTicket) {
+            return;
+          }
           setHashes(Object.fromEntries(st.files.filter((f) => f.hash).map((f) => [f.path, f.hash as string])));
         } catch {
           // the next refresh tries again
@@ -651,7 +685,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         setHashes({});
       }
     } catch (e) {
-      setChangesError(errorText(e));
+      if (mine === changesTicket) {
+        setChangesError(errorText(e));
+      }
     }
   }
 
@@ -851,28 +887,31 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           if (!fs?.read || fs.saving) {
             continue;
           }
-          if (!f.exists) {
-            if (!fs.conflict) {
-              patchFile(f.path, { conflict: { currentHash: "", origin: "disk" } });
-            }
-            continue;
-          }
-          if (f.hash && f.hash !== fs.read.hash && f.hash !== fs.conflict?.currentHash) {
-            if (fs.dirty) {
-              patchFile(f.path, { conflict: { currentHash: f.hash, origin: "disk" } });
-            } else {
-              const read = await readFile(f.path);
-              if (read) {
-                patchFile(f.path, { read, saved: read.content ?? "", dirty: false, conflict: null });
-                editors.get(fileTabId(f.path))?.setText(read.content ?? "");
-                patchFile(f.path, { dirty: false });
-              }
+          const action = diskAction({ hash: fs.read.hash, dirty: fs.dirty, conflict: fs.conflict }, f);
+          if (action === "gone") {
+            patchFile(f.path, { conflict: { currentHash: "", origin: "disk" } });
+          } else if (action === "clear") {
+            patchFile(f.path, { conflict: null });
+          } else if (action === "conflict") {
+            patchFile(f.path, { conflict: { currentHash: f.hash ?? "", origin: "disk" } });
+          } else if (action === "reload") {
+            const read = await readFile(f.path);
+            // the user may have typed while the file was read: keep their text then, as a conflict
+            const now = files()[f.path];
+            if (read && now && !now.dirty) {
+              patchFile(f.path, { read, saved: read.content ?? "", dirty: false, conflict: null });
+              editors.get(fileTabId(f.path))?.setText(read.content ?? "");
+              patchFile(f.path, { dirty: false });
+            } else if (read && now) {
+              patchFile(f.path, { conflict: { currentHash: read.hash, origin: "disk" } });
             }
           }
         }
       }
       await Promise.all([refreshTree(), loadChanges()]);
-      if (allFiles().length) {
+      // Listing every file of a big project each tick is costly: only while quick open shows the list (opening it
+      // lists again anyway).
+      if (quickOpen()) {
         void ensureFileList(true);
       }
     } catch {

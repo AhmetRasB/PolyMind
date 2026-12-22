@@ -251,7 +251,8 @@ async function executeModel(
   args: string,
   context: SlashCommandContext,
 ): Promise<SlashCommandResult> {
-  if (!args) {
+  if (!args.trim()) {
+    // POLYMIND: `/model ` with only spaces lists the models too (it used to match every model as "ambiguous")
     try {
       const { session, defaults, models } = await loadModelCommandState(
         client,

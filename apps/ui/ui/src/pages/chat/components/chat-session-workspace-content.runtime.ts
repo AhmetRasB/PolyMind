@@ -51,6 +51,7 @@ import type {
   FileSidebarContent,
   SidebarContent,
 } from "./chat-sidebar-content-types.ts";
+import { ct } from "../../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 export { downloadSessionFile };
 export { checkFileLinkAvailability } from "./chat-file-link-availability.ts";
@@ -91,9 +92,7 @@ export async function loadSessionWorkspaceFileContent(
       reference.result.source?.root !== document.workspaceSource?.root ||
       reference.result.source?.fileRoot !== document.workspaceSource?.fileRoot)
   ) {
-    throw new Error(
-      "The document’s workspace changed. Reopen the document before following its links.",
-    );
+    throw new Error(ct("ui.documentMoved"));
   }
   if (!reference) {
     return null;

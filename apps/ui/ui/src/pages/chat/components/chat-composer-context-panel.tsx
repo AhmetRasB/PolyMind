@@ -108,7 +108,9 @@ export function ChatComposerContextPanel(
     open: boolean;
   },
 ) {
-  const showCosts = () => !props.currentGroup && !props.hasSubscription;
+  // POLYMIND: token counts only. The server reports no prices (every cost is 0), so a cost column would show a
+  // made-up "$0.00" next to each run.
+  const showCosts = () => false;
   const usageHref = () => `${normalizeBasePath(props.providerUsage?.basePath ?? "")}/usage`;
   const formatStat = (value: number | null) =>
     value === null ? t("usage.common.emptyValue") : formatCompactTokenCount(value);

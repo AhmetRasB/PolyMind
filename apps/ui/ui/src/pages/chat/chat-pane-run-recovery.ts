@@ -18,6 +18,7 @@ import {
 } from "./chat-state-route.ts";
 import type { ChatProps } from "./chat-view.tsx";
 import { chatFailureRunId } from "./run-lifecycle.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 export function bindChatPaneRunRecovery(
   state: ChatPageHost,
@@ -127,8 +128,7 @@ export function createChatPaneRunRecoveryActions(
     state.chatStream == null &&
     options.latestFailedRunId() === runId;
   const canAct = (runId: string) => ownsFailure(runId) && !state.chatSending;
-  const continuation =
-    "Continue from where you stopped. Check which actions already completed before retrying anything.";
+  const continuation = ct("ui.continueRun");
   const sendContinuation = (runId: string) => {
     options.cancelRetry?.();
     void state.handleSendChat(continuation, { recoveryRunId: runId });

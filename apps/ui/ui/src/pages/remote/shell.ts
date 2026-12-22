@@ -95,10 +95,12 @@ function registerServiceWorker(): void {
   if (!("serviceWorker" in navigator) || !window.isSecureContext) return;
   const showUpdate = (reg: ServiceWorkerRegistration) => {
     if (document.getElementById("sw-update")) return;
-    const bar = h(
+    const bar: HTMLElement = h(
       "div",
       { class: "r-update", id: "sw-update", role: "status" },
       h("span", { class: "grow" }, tr("update.available")),
+      // The bar sits over the chat composer: it can be put off (it comes back on the next start).
+      h("button", { class: "r-btn ghost", type: "button", onclick: () => bar.remove() }, tr("update.later")),
       h("button", { class: "r-btn primary", type: "button", onclick: () => reg.waiting?.postMessage({ type: "SKIP_WAITING" }) }, tr("update.reload")),
     );
     document.body.append(bar);

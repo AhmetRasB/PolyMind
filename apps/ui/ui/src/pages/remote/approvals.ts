@@ -4,7 +4,7 @@ import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { countdown as clock, tr } from "../../remote/i18n.ts";
 import { h, replace } from "./dom.ts";
 import { banner, topBar, type Nav, type Page } from "./common.ts";
-import { connectionBanner } from "./chat.ts";
+import { connectionBanner, openErrorBanner, openErrorText } from "./chat.ts";
 
 type Card = ApprovalView & { phase: "idle" | "sending" | "waiting-desktop" | "error"; error?: string; open: boolean; renderedExpired?: boolean };
 
@@ -15,6 +15,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
   /** the approval lists were read at least once since this page opened (before that, "none" or "gone" would be a guess) */
   let loaded = false;
   let disposed = false;
+  let openError: ReturnType<typeof openErrorText> | null = null;
   const list = h("div", { class: "r-list", "data-testid": "approval-list" });
   const bannerBox = h("div");
   const noticeBox = h("div", { class: "r-list", "aria-live": "polite" });
@@ -26,7 +27,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
 
   const decide = async (c: Card, decision: "allow-once" | "deny") => {
     const g = app.gateway;
-    if (!g) return;
+    if (!g || app.state.activeComputer !== computerId || c.phase === "sending") return;
     c.phase = "sending";
     c.error = undefined;
     draw();
@@ -93,12 +94,14 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
 
   const draw = () => {
     if (disposed) return;
-    replace(bannerBox, connectionBanner(app, nav, computerId));
-    replace(noticeBox, ...notices.slice(0, 3).map((n) => banner(n.kind, n.text)));
-    const items = [...cards.values()].sort((a, b) => a.expiresAtMs - b.expiresAtMs);
-    if (!items.length) replace(list, app.state.gateway === "ready" && loaded ? h("div", { class: "r-card" }, h("strong", null, tr("approvals.none")), h("div", { class: "r-muted" }, tr("approvals.noneHelp"))) : null);
+    const ready = app.state.activeComputer === computerId && app.state.gateway === "ready";
+    replace(bannerBox, openError ? openErrorBanner(openError, nav, open) : connectionBanner(app, nav, computerId));
+    notices.length = Math.min(notices.length, 3);
+    replace(noticeBox, ...notices.map((n) => banner(n.kind, n.text)));
+    const items = [...cards.values()].sort((a, b) => (a.expiresAtMs || Infinity) - (b.expiresAtMs || Infinity));
+    if (!items.length) replace(list, ready && loaded ? h("div", { class: "r-card" }, h("strong", null, tr("approvals.none")), h("div", { class: "r-muted" }, tr("approvals.noneHelp"))) : null);
     else replace(list, ...items.map(cardEl));
-    if (focus && !handledFocus && loaded && app.state.gateway === "ready") {
+    if (focus && !handledFocus && loaded && ready) {
       handledFocus = true;
       if (cards.has(focus)) document.getElementById(`ap-${focus}`)?.scrollIntoView({ block: "center" });
       else {
@@ -110,7 +113,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
 
   const load = async () => {
     const g = app.gateway;
-    if (!g) return;
+    if (!g || app.state.activeComputer !== computerId) return;
     try {
       const [ex, pl] = await Promise.all([g.request<unknown[]>("exec.approval.list"), g.request<unknown[]>("plugin.approval.list").catch(() => [])]);
       const keep = new Map(cards);
@@ -145,7 +148,10 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     }
     draw();
   });
-  const offReady = app.onGatewayReady(() => void load());
+  // A ready from the session of another computer (still open when this page mounts) must not fill this list.
+  const offReady = app.onGatewayReady(() => {
+    if (app.state.activeComputer === computerId) void load();
+  });
   const offChange = app.onChange(draw);
   const tick = setInterval(() => {
     // update the countdown text in place (a full redraw every second would eat taps); redraw only when a card just expired
@@ -158,8 +164,16 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     }
     if (redraw) draw();
   }, 1000);
-  void app.openComputer(computerId).catch(() => {});
-  draw();
+  function open(): void {
+    openError = null;
+    draw();
+    app.openComputer(computerId).catch((e) => {
+      if (disposed) return;
+      openError = openErrorText(e);
+      draw();
+    });
+  }
+  open();
   return {
     el: wrap,
     dispose: () => {

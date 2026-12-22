@@ -498,6 +498,91 @@ export function formatAgentQuote(input: QuoteInput, instruction = ""): string {
   return instruction ? `${body}${instruction}` : body;
 }
 
+// ------------------------------------------------------------------------------- open file vs disk
+
+export type DiskAction = "none" | "gone" | "clear" | "conflict" | "reload";
+
+/**
+ * What a periodic check does with an open file tab, given the file on disk. `open.hash` is the hash the tab was read at;
+ * "" means the user kept their copy of a file that was deleted on disk ("Keep mine"): the next save creates it again,
+ * so a missing file is no news then.
+ */
+export function diskAction(
+  open: { hash: string; dirty: boolean; conflict: { currentHash: string } | null },
+  disk: { exists: boolean; hash?: string },
+): DiskAction {
+  if (!disk.exists) {
+    return open.hash === "" || open.conflict?.currentHash === "" ? "none" : "gone";
+  }
+  if (!disk.hash) {
+    return "none";
+  }
+  if (disk.hash === open.hash) {
+    // the file is back to what the tab holds (deleted and restored, or a change undone): the warning is moot
+    return open.conflict ? "clear" : "none";
+  }
+  if (disk.hash === open.conflict?.currentHash) {
+    return "none";
+  }
+  return open.dirty ? "conflict" : "reload";
+}
+
+// ------------------------------------------------------------------------------------ terminal output
+
+export type TermFeed<T> = {
+  /** A live output chunk (`seq` from the event; null when the event had none: always written). */
+  push(seq: number | null, chunk: T): void;
+  /** The server's buffered output up to `seq` (null on a failed replay: everything held is written). Once only. */
+  replay(seq: number | null, chunk: T | null): void;
+  synced(): boolean;
+};
+
+/**
+ * Puts a terminal's output on screen exactly once and in order. Live chunks are held until the replay of the server's
+ * buffer arrives; the replay already holds every chunk up to its `seq`, so those are dropped and only newer ones follow.
+ * Without this, a new terminal lost the first prompt (printed before the open call answered) and a reattached one
+ * showed output twice.
+ */
+export function createTermFeed<T>(write: (chunk: T) => void): TermFeed<T> {
+  let synced = false;
+  let last = 0;
+  let held: { seq: number | null; chunk: T }[] = [];
+  const out = (seq: number | null, chunk: T) => {
+    if (seq !== null) {
+      if (seq <= last) {
+        return;
+      }
+      last = seq;
+    }
+    write(chunk);
+  };
+  return {
+    push(seq, chunk) {
+      if (synced) {
+        out(seq, chunk);
+      } else {
+        held.push({ seq, chunk });
+      }
+    },
+    replay(seq, chunk) {
+      if (synced) {
+        return;
+      }
+      synced = true;
+      if (chunk !== null) {
+        write(chunk);
+      }
+      last = seq ?? 0;
+      const list = held;
+      held = [];
+      for (const h of list) {
+        out(h.seq, h.chunk);
+      }
+    },
+    synced: () => synced,
+  };
+}
+
 // ----------------------------------------------------------------------------------- misc
 
 export function formatSize(bytes: number): string {

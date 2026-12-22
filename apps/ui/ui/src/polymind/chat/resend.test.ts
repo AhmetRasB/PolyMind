@@ -1,3 +1,4 @@
+import { createMemo, createRoot, flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
 import { canResend, registerResendHandler, resendMessage } from "./resend.ts";
 
@@ -31,5 +32,39 @@ describe("resend registry", () => {
     disposeFirst();
     expect(canResend("s3")).toBe(false);
     expect(resendMessage("s3", "c", "send")).toBe(false);
+  });
+  it("keeps the session resendable while one pane replaces its registration", () => {
+    const disposeOld = registerResendHandler("s4", vi.fn());
+    const fresh = vi.fn();
+    const disposeNew = registerResendHandler("s4", fresh);
+    disposeOld();
+    expect(canResend("s4")).toBe(true);
+    expect(resendMessage("s4", "x", "edit")).toBe(true);
+    expect(fresh).toHaveBeenCalledWith("x", "edit");
+    disposeNew();
+    disposeNew();
+    expect(canResend("s4")).toBe(false);
+  });
+  it("updates the buttons when a pane starts or stops handling a session", () => {
+    createRoot((disposeRoot) => {
+      const visible = createMemo(() => canResend("s6"));
+      expect(visible()).toBe(false);
+      const dispose = registerResendHandler("s6", vi.fn());
+      flush();
+      expect(visible()).toBe(true);
+      dispose();
+      flush();
+      expect(visible()).toBe(false);
+      disposeRoot();
+    });
+  });
+  it("does not let a stale disposer remove a newer registration", () => {
+    const handler = vi.fn();
+    const dispose = registerResendHandler("s5", handler);
+    dispose();
+    const again = registerResendHandler("s5", vi.fn());
+    dispose();
+    expect(canResend("s5")).toBe(true);
+    again();
   });
 });

@@ -18,9 +18,10 @@ import { chatOutboxOwner } from "./chat-outbox-owner.ts";
 import { readChatSessionActionAccess } from "./chat-session-action-access.ts";
 import { transcriptMessageSourceKey } from "./chat-thread-item-identity.ts";
 import type { ChatExportResult } from "./export.ts";
-import { handleAbortChat } from "./run-lifecycle.ts";
+import { handleAbortChat, hasAbortableSessionRun } from "./run-lifecycle.ts";
 import type { ChatScrollHost } from "./scroll.ts";
 import { lastUserMessageIndex } from "./stream-causal-boundary.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 export type ChatCommandDispatchResult =
   | "completed"
@@ -111,7 +112,7 @@ export function readChatResetTargetAccess(
   target: ChatCommandTarget,
 ): { allowed: true } | { allowed: false; reason: string } {
   if (!isChatCommandTargetCurrent(host, target)) {
-    return { allowed: false, reason: "The Gateway connection changed. Retry the command." };
+    return { allowed: false, reason: ct("ui.connectionChanged") };
   }
   const access = readSessionMethodAccess(currentSessionAccessSnapshot(host), {
     method: "chat.send",
@@ -161,6 +162,29 @@ export function reserveSteerOrder(host: ChatCommandHost) {
   );
 }
 
+/**
+ * POLYMIND: `/stop`, typed or picked from the menu. Says so when there was nothing to stop (the command used to end
+ * without any feedback). A run the server still reports (after a reload, or a run being started) counts as running;
+ * the note is skipped when the abort could not reach the server or the user moved to another chat meanwhile.
+ */
+export async function stopChatRunWithNotice(
+  host: ChatCommandHost,
+  opts?: { preserveDraft?: boolean },
+): Promise<void> {
+  const idle =
+    !hasAbortableSessionRun(host) && !host.chatQueue?.some((item) => item.sendState === "sending");
+  const stopSessionKey = host.sessionKey;
+  await handleAbortChat(host, { scope: "session", ...(opts?.preserveDraft ? { preserveDraft: true } : {}) });
+  if (idle && host.connected && host.sessionKey === stopSessionKey) {
+    const { injectPolymindCommandNote } = await retryControlUiImport(
+      () => import("./chat-command-dispatch.runtime.ts"),
+    );
+    if (host.sessionKey === stopSessionKey) {
+      injectPolymindCommandNote(host, "stop.nothing");
+    }
+  }
+}
+
 export async function dispatchChatSlashCommand(
   host: ChatCommandHost,
   name: string,
@@ -171,15 +195,7 @@ export async function dispatchChatSlashCommand(
     if (!requireChatSessionAction(host, "abort")) {
       return "failed";
     }
-    // POLYMIND: say so when there was nothing to stop (the command used to end without any feedback)
-    const idle = !host.chatRunId;
-    await handleAbortChat(host, { scope: "session" });
-    if (idle) {
-      const { injectPolymindCommandNote } = await retryControlUiImport(
-        () => import("./chat-command-dispatch.runtime.ts"),
-      );
-      injectPolymindCommandNote(host, "stop.nothing");
-    }
+    await stopChatRunWithNotice(host);
     return "completed";
   }
   if (

@@ -7,6 +7,10 @@ if (typeof window !== "undefined") {
     e.preventDefault();
     deferred = e as Event & { prompt?: () => Promise<void> };
   });
+  // Installed: the hint has nothing left to offer.
+  window.addEventListener("appinstalled", () => {
+    deferred = null;
+  });
 }
 
 function standalone(): boolean {
@@ -27,7 +31,22 @@ export function installHint(): HTMLElement {
           "div",
           { class: "r-banner" },
           h("div", null, tr("install.android")),
-          h("button", { class: "r-btn primary block", type: "button", style: "margin-top:8px", onclick: () => void deferred?.prompt?.() }, tr("install.button")),
+          h(
+            "button",
+            {
+              class: "r-btn primary block",
+              type: "button",
+              style: "margin-top:8px",
+              onclick: () => {
+                // The browser allows one prompt per event: drop it, so a second tap does not throw and the hint goes away.
+                const d = deferred;
+                deferred = null;
+                void d?.prompt?.().catch(() => {});
+                render();
+              },
+            },
+            tr("install.button"),
+          ),
         ),
       );
     } else if (ios) {
@@ -35,6 +54,12 @@ export function installHint(): HTMLElement {
     }
   };
   render();
-  window.addEventListener("beforeinstallprompt", () => setTimeout(render, 0));
+  // Every page mount builds a new hint: a listener whose box left the page removes itself instead of piling up.
+  const onPrompt = () =>
+    setTimeout(() => {
+      if (!box.isConnected) window.removeEventListener("beforeinstallprompt", onPrompt);
+      else render();
+    }, 0);
+  window.addEventListener("beforeinstallprompt", onPrompt);
   return box;
 }

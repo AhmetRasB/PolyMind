@@ -1,5 +1,6 @@
 // POLYMIND: Council pure helpers (no Solid, no gateway): folder de-duplication, error classification, friendly member
 // names, history titles and the "is this member usable" rules. Kept apart so they can be unit tested.
+import { truncateText } from "./errors.ts";
 import { ROLE_KEYS, type CouncilTurn, type MembersPayload, type RoleConfig, type RoleKey } from "./model.ts";
 
 // ------------------------------------------------------------------ folders
@@ -8,7 +9,11 @@ import { ROLE_KEYS, type CouncilTurn, type MembersPayload, type RoleConfig, type
 export function canonicalFolder(path: string): string {
   let p = path.trim();
   if (p.length > 1) {
+    const sep = p.slice(-1);
     p = p.replace(/[\\/]+$/u, "") || p.slice(0, 1);
+    if (/^[A-Za-z]:$/u.test(p) && (sep === "\\" || sep === "/")) {
+      p += sep; // "C:\" is the drive root, "C:" alone means "the current folder of drive C"
+    }
   }
   return p.replace(/^\/private(?=\/(?:var|tmp|etc)(?:\/|$))/u, "");
 }
@@ -237,6 +242,5 @@ export function historyTitleFromTurns(turns: readonly CouncilTurn[] | undefined,
       .split(/\r?\n/u)
       .map((l) => l.trim())
       .find(Boolean) ?? "";
-  const flat = line.replace(/\s+/gu, " ");
-  return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
+  return truncateText(line.replace(/\s+/gu, " "), max);
 }

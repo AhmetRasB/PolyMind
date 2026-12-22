@@ -41,6 +41,7 @@ import {
   retireOutboxPayload,
 } from "./outbox-payloads.ts";
 import { isQueuedMessageBeingEdited } from "./queued-message-edit.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
 
 export function settleQueuedChatSendFailure(
   host: ChatHost,
@@ -176,8 +177,8 @@ export function settleQueuedChatSendFailure(
       setChatError(
         host,
         retryDelayMs === null
-          ? "Message will send when the Gateway reconnects."
-          : "The Gateway asked us to retry this message shortly.",
+          ? ct("ui.sendOnReconnect")
+          : ct("ui.retrySoon"),
       );
     }
     if (retryDelayMs !== null) {

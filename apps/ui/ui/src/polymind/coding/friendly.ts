@@ -1,6 +1,7 @@
 // Human names for the agent's raw tool names, approval summaries and checkpoint labels ("edit_file", "Edit src/a.rs",
 // "before edit_file"), in the UI language. Pure text helpers: no gateway, no state.
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { approvalSummaryTr } from "../common/approval-summary.ts";
 
 function isTr(): boolean {
   const l = String(getLocale() ?? "en").toLowerCase();
@@ -88,28 +89,10 @@ export function isBeforeToolCheckpoint(label: string | null | undefined): boolea
   return /^before\s+\S+$/i.test(l) && !OWN_EN[l.toLowerCase()];
 }
 
-const SUMMARY_TR: [RegExp, string][] = [
-  [/^Edit (.+)$/s, "Düzenle: $1"],
-  [/^Write (.+)$/s, "Yaz: $1"],
-  [/^Read (.+)$/s, "Oku: $1"],
-  [/^List (.+)$/s, "Listele: $1"],
-  [/^Glob (.+)$/s, "Dosya bul: $1"],
-  [/^Grep (.+)$/s, "Ara: $1"],
-  [/^Fetch (.+)$/s, "Getir: $1"],
-  [/^Run: (.+)$/s, "Çalıştır: $1"],
-];
-
-/** The server's English one-line summary of a tool call ("Edit src/a.rs"), in the UI language. */
+/** The server's English one-line summary of a tool call ("Edit src/a.rs"), in the UI language. Uses the same rules as
+ *  the approval history, so a live approval card and its history row read the same. */
 export function friendlySummary(summary: string): string {
-  if (!isTr()) {
-    return summary;
-  }
-  for (const [re, to] of SUMMARY_TR) {
-    if (re.test(summary)) {
-      return summary.replace(re, to);
-    }
-  }
-  return summary;
+  return isTr() ? approvalSummaryTr(summary) : summary;
 }
 
 const WARNING_TR: Names = {

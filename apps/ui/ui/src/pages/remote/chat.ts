@@ -2,8 +2,9 @@ import type { App } from "../../remote/app.ts";
 import { ChatModel, capabilities, linesFromHistory, type ChatLine } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { tr } from "../../remote/i18n.ts";
+import { RelayError } from "../../remote/relay-client.ts";
 import { h, replace } from "./dom.ts";
-import { banner, describeClose, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
+import { banner, describeClose, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
 
 /** Plain text with ``` fences turned into <pre>; everything is inserted as text nodes. */
 export function renderRich(text: string): Node[] {
@@ -26,11 +27,31 @@ export function connectionBanner(app: App, nav: Nav, computerId: string): HTMLEl
     if (k === "terms") actions.push(h("a", { class: "r-btn primary block", href: "#/terms" }, tr("close.terms.action")));
     // Every fatal state without its own fix (a refused connect, a too big message, terms accepted meanwhile) can be retried here.
     if (k !== "revoked" && k !== "unauthorized" && k !== "account-deleted") actions.push(h("button", { class: "r-btn block", type: "button", "data-testid": "conn-retry", onclick: () => app.restartGateway() }, tr("close.retry")));
+    // The account is gone: the only way on is a fresh sign-in.
+    if (k === "account-deleted") actions.push(h("button", { class: "r-btn primary block", type: "button", onclick: () => void app.signOut().then(() => nav.replace({ name: "login" })) }, tr("settings.signOut")));
     return h("div", { class: "r-banner error", "data-testid": "conn-fatal", role: "alert" }, h("div", null, describeClose(k)), ...actions);
   }
   const k = gatewayDetail.kind;
   const msg = gateway === "backoff" ? (k ? describeClose(k) : tr("conn.reconnecting")) : tr("conn.connecting");
   return h("div", { class: "r-banner warn", "data-testid": "conn-banner", role: "status" }, h("div", { class: "r-row" }, h("span", { class: "r-spin" }), h("span", { class: "grow" }, msg)), gateway === "backoff" && gatewayDetail.delayMs ? h("div", { class: "r-muted" }, tr("conn.retryIn", { s: Math.ceil(gatewayDetail.delayMs / 1000) })) : null);
+}
+
+/** Text for a failed `openComputer` (not paired on this phone, enrolment refused, relay unreachable). */
+export function openErrorText(e: unknown): { text: string; notPaired: boolean } {
+  if (e instanceof RelayError && e.code === "NOT_PAIRED") return { text: tr("chat.notPaired"), notPaired: true };
+  return { text: relayErrorText(e), notPaired: false };
+}
+
+/** Banner for a failed `openComputer`: it replaces the "connecting" banner, which would otherwise spin forever. */
+export function openErrorBanner(err: { text: string; notPaired: boolean }, nav: Nav, retry: () => void): HTMLElement {
+  return h(
+    "div",
+    { class: "r-banner error", "data-testid": "open-failed", role: "alert" },
+    h("div", null, err.text),
+    err.notPaired
+      ? h("button", { class: "r-btn primary block", type: "button", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairThis"))
+      : h("button", { class: "r-btn block", type: "button", onclick: retry }, tr("close.retry")),
+  );
 }
 
 export function renderChat(app: App, nav: Nav, computerId: string): Page {
@@ -64,13 +85,15 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
   };
 
   let sendNote = "";
+  let openError: ReturnType<typeof openErrorText> | null = null;
   const caps = () => capabilities(app.state.hello?.scopes ?? []);
   const drawState = () => {
-    const ready = app.state.gateway === "ready";
-    status.className = `r-pill ${ready ? "ok" : app.state.gateway === "fatal" ? "danger" : "warn"}`;
-    status.textContent = ready ? tr("conn.online") : app.state.gateway === "fatal" ? tr("conn.offline") : tr("conn.connecting");
-    const b = connectionBanner(app, nav, computerId);
-    replace(bannerBox, b);
+    if (disposed) return;
+    const ready = app.state.activeComputer === computerId && app.state.gateway === "ready";
+    const down = !!openError || app.state.gateway === "fatal";
+    status.className = `r-pill ${ready ? "ok" : down ? "danger" : "warn"}`;
+    status.textContent = ready ? tr("conn.online") : down ? tr("conn.offline") : tr("conn.connecting");
+    replace(bannerBox, openError ? openErrorBanner(openError, nav, open) : connectionBanner(app, nav, computerId));
     const c = caps();
     const canSend = ready && c.canWrite;
     input.disabled = !canSend;
@@ -81,9 +104,11 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     apprLink.classList.toggle("primary", pendingApprovals > 0);
   };
 
-  const resync = async (g = app.gateway!) => {
+  const resync = async () => {
     // Resync after (re)connect: re-read what the screen shows. This is the documented set for any client of this tunnel:
     // chat.history of the open session, sessions.messages.subscribe (events), exec/plugin approval lists.
+    const g = app.gateway;
+    if (!g) return;
     try {
       const main = g.hello?.mainSessionKey;
       if (main && main !== model.sessionKey) model = new ChatModel(main);
@@ -106,7 +131,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
   const send = async () => {
     const text = input.value.trim();
     const g = app.gateway;
-    if (!text || !g || app.state.gateway !== "ready") return;
+    if (!text || !g || app.state.gateway !== "ready" || app.state.activeComputer !== computerId) return;
     const idem = crypto.randomUUID();
     sendNote = "";
     input.value = "";
@@ -152,11 +177,23 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
       drawState();
     }
   });
-  const offReady = app.onGatewayReady(() => void resync());
+  // A ready from the session of another computer (still open when this page mounts) must not fill this chat.
+  const offReady = app.onGatewayReady(() => {
+    if (app.state.activeComputer === computerId) void resync();
+  });
   const offChange = app.onChange(drawState);
-  replace(msgsEl, spinnerRow(tr("common.loading")));
-  void app.openComputer(computerId).catch((e) => replace(bannerBox, banner("error", e instanceof Error && /NOT_PAIRED/.test(e.message) ? tr("chat.notPaired") : tr("err.generic"))));
-  drawState();
+  function open(): void {
+    openError = null;
+    if (!model.lines.length) replace(msgsEl, spinnerRow(tr("common.loading")));
+    drawState();
+    app.openComputer(computerId).catch((e) => {
+      if (disposed) return;
+      openError = openErrorText(e);
+      if (!model.lines.length) replace(msgsEl);
+      drawState();
+    });
+  }
+  open();
   return {
     el: wrap,
     dispose: () => {

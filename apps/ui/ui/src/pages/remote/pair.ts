@@ -9,11 +9,15 @@ export function renderPair(app: App, nav: Nav): Page {
   const body = h("div", { class: "r-main" });
   const wrap = h("div", { style: "display:contents" }, topBar(tr("pair.title"), { back: () => (app.cancelPairing(), nav.go({ name: "computers" })) }), body);
   let stopScan: (() => void) | null = null;
+  let scanning = false;
+  let drawGen = 0;
+  let disposed = false;
   let running = false;
 
   const run = async (input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }) => {
     if (running) return;
     running = true;
+    drawGen++; // a camera still opening is switched off when it arrives
     stopScan?.();
     stopScan = null;
     const steps = h("div", { class: "r-list" });
@@ -60,6 +64,7 @@ export function renderPair(app: App, nav: Nav): Page {
 
   const draw = () => {
     const link = app.state.pendingLink;
+    drawGen++;
     stopScan?.();
     stopScan = null;
     if (link) {
@@ -89,14 +94,23 @@ export function renderPair(app: App, nav: Nav): Page {
         type: "button",
         "data-testid": "scan-btn",
         onclick: async () => {
+          // One camera at a time: a second tap while the permission prompt is open must not start a second stream.
+          if (scanning || stopScan) return;
+          scanning = true;
+          const gen = ++drawGen;
           try {
             replace(scanBox, video);
-            stopScan = await startScan(video, (text) => {
+            const stop = await startScan(video, (text) => {
               stopScan = null;
               if (!fromText(text)) replace(scanBox, banner("error", tr("pair.err.PAIRING_BAD_URL")));
             });
+            // Left the page or redrew it while the camera was opening: switch the camera off again at once.
+            if (disposed || gen !== drawGen) stop();
+            else stopScan = stop;
           } catch {
-            replace(scanBox, banner("error", tr("pair.scan.denied")));
+            if (!disposed && gen === drawGen) replace(scanBox, banner("error", tr("pair.scan.denied")));
+          } finally {
+            scanning = false;
           }
         },
       },
@@ -104,7 +118,27 @@ export function renderPair(app: App, nav: Nav): Page {
     );
     const paste = h("input", { class: "r-input", id: "paste", placeholder: "https://…/p#…", autocomplete: "off", autocapitalize: "off", spellcheck: false, "data-testid": "paste-input" }) as HTMLInputElement;
     const code = h("input", { class: "r-input", id: "code", placeholder: "ABCD-EFGHJK", autocomplete: "off", autocapitalize: "characters", spellcheck: false, maxlength: 14, "data-testid": "code-input" }) as HTMLInputElement;
-    const msg = h("div", { "aria-live": "polite" });
+    // Each error shows next to its own field (on a small screen a message at the bottom of the page is out of sight).
+    const pasteMsg = h("div", { "aria-live": "polite" });
+    const codeMsg = h("div", { "aria-live": "polite" });
+    const usePaste = () => {
+      if (!fromText(paste.value)) replace(pasteMsg, banner("error", tr("pair.err.PAIRING_BAD_URL")));
+    };
+    const useCode = () => {
+      const n = normalizeShortCode(app.proto!, code.value);
+      if (!n) return replace(codeMsg, banner("error", tr("pair.err.BAD_CODE")));
+      replace(codeMsg);
+      void run({ kind: "code", code: n });
+    };
+    const onEnter = (fn: () => void) => (e: Event) => {
+      const k = e as KeyboardEvent;
+      if (k.key === "Enter" && !k.isComposing) {
+        k.preventDefault();
+        fn();
+      }
+    };
+    paste.addEventListener("keydown", onEnter(usePaste));
+    code.addEventListener("keydown", onEnter(useCode));
     replace(
       body,
       h("div", { class: "r-card" }, h("h2", null, tr("pair.intro")), h("p", { class: "r-muted" }, tr("pair.introHelp")), canScan() ? scanBtn : h("div", { class: "r-banner" }, tr("pair.scan.unsupported")), scanBox),
@@ -113,18 +147,8 @@ export function renderPair(app: App, nav: Nav): Page {
         { class: "r-card" },
         h("h2", null, tr("pair.paste.title")),
         h("div", { class: "r-field" }, h("label", { for: "paste" }, tr("pair.paste.label")), paste),
-        h(
-          "button",
-          {
-            class: "r-btn block",
-            type: "button",
-            "data-testid": "paste-go",
-            onclick: () => {
-              if (!fromText(paste.value)) replace(msg, banner("error", tr("pair.err.PAIRING_BAD_URL")));
-            },
-          },
-          tr("pair.paste.go"),
-        ),
+        h("button", { class: "r-btn block", type: "button", "data-testid": "paste-go", onclick: usePaste }, tr("pair.paste.go")),
+        pasteMsg,
       ),
       h(
         "div",
@@ -132,35 +156,32 @@ export function renderPair(app: App, nav: Nav): Page {
         h("h2", null, tr("pair.code.title")),
         h("p", { class: "r-muted" }, tr("pair.code.help")),
         h("div", { class: "r-field" }, h("label", { for: "code" }, tr("pair.code.label")), code),
-        h(
-          "button",
-          {
-            class: "r-btn block",
-            type: "button",
-            "data-testid": "code-go",
-            onclick: () => {
-              const n = normalizeShortCode(app.proto!, code.value);
-              if (!n) return replace(msg, banner("error", tr("pair.err.BAD_CODE")));
-              void run({ kind: "code", code: n });
-            },
-          },
-          tr("pair.code.go"),
-        ),
+        h("button", { class: "r-btn block", type: "button", "data-testid": "code-go", onclick: useCode }, tr("pair.code.go")),
+        codeMsg,
       ),
-      msg,
     );
   };
 
   draw();
+  let shownLink = app.state.pendingLink;
   const off = app.onChange(() => {
-    // the pending link may be set by a scan or paste: redraw only when idle
-    if (!running && !body.querySelector("input:focus")) draw();
+    // A link set or dropped elsewhere (a QR opened while this page shows): redraw when idle. Other state changes must not
+    // redraw, that would switch off a running camera and drop what the user typed.
+    if (running || app.state.pendingLink === shownLink) return;
+    shownLink = app.state.pendingLink;
+    draw();
   });
   return {
     el: wrap,
     dispose: () => {
+      disposed = true;
+      drawGen++;
       off();
       stopScan?.();
+      stopScan = null;
+      // Left by the browser's back button or a route change while pairing ran: stop it, so the computer does not keep asking
+      // its user to approve a phone that is gone. A finished pairing has nothing left to stop.
+      if (running) app.abortPairing();
     },
   };
 }

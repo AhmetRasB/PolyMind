@@ -18,6 +18,7 @@ import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
+import { validateSecretForm, withoutResult } from "./logic.ts";
 import { tsec } from "./strings.ts";
 
 type KeyRow = {
@@ -102,12 +103,10 @@ export function SecretsPage() {
       return;
     }
     const key = value().trim();
-    if (!f.provider) {
-      setFormError(tsec("dlgPickProvider"));
-      return;
-    }
-    if (!key) {
-      setFormError(tsec("dlgValuePh"));
+    const existingLabels = (L.data()?.providers ?? []).find((p) => p.provider === f.provider)?.keys.map((k) => k.label) ?? [];
+    const invalid = validateSecretForm({ mode: f.mode, provider: f.provider, label: f.label, value: key, existingLabels });
+    if (invalid) {
+      setFormError(tsec(invalid));
       return;
     }
     setSaving(true);
@@ -116,10 +115,7 @@ export function SecretsPage() {
       await gw.call("polymind.secrets.set", { provider: f.provider, apiKey: key, ...(f.label.trim() ? { label: f.label.trim() } : {}) });
       closeForm();
       say("success", tsec("saved"));
-      setResults((r) => {
-        const { [f.provider]: _gone, ...rest } = r;
-        return rest;
-      });
+      setResults((r) => withoutResult(r, f.provider));
       await L.load(true);
     } catch (e) {
       setFormError(errText(e));
@@ -137,6 +133,7 @@ export function SecretsPage() {
     try {
       await gw.call("polymind.secrets.remove", { provider: d.provider.provider, label: d.key.label });
       setDel(null);
+      setResults((r) => withoutResult(r, d.provider.provider)); // an old test result no longer describes the keys
       say("success", tsec("deleted"));
       await L.load(true);
     } catch (e) {
@@ -388,10 +385,10 @@ export function SecretsPage() {
           <CodingDialog
             title={tsec("delTitle")}
             width="460px"
-            onClose={() => setDel(null)}
+            onClose={() => !deleting() && setDel(null)}
             footer={
               <>
-                <button class="btn" type="button" onClick={() => setDel(null)}>{tsec("cancel")}</button>
+                <button class="btn" type="button" disabled={deleting()} onClick={() => setDel(null)}>{tsec("cancel")}</button>
                 <button class="btn danger" type="button" disabled={deleting()} onClick={() => void confirmDelete()}>
                   {tsec("delConfirm")}
                 </button>

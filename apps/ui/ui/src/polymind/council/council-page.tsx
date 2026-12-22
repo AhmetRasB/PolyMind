@@ -595,7 +595,13 @@ function ProjectSection() {
         stacked
         title={tc("pickProject")}
         control={
-          <select class="settings-select council-select" aria-label={tc("pickProject")} onChange={(e) => onPick(e.currentTarget.value)}>
+          <select
+            class="settings-select council-select"
+            aria-label={tc("pickProject")}
+            disabled={S.activeRunId() !== null}
+            title={S.activeRunId() !== null ? tc("projectBusy") : undefined}
+            onChange={(e) => onPick(e.currentTarget.value)}
+          >
             <option value="" selected={!S.projectPath()}>
               {projects().length === 0 && registered().length === 0 ? tc("noProjects") : tc("pickProject")}
             </option>
@@ -635,6 +641,8 @@ function ProjectSection() {
             aria-label={tc("projectPath")}
             placeholder={tc("projectPathPlaceholder")}
             value={S.projectPath()}
+            disabled={S.activeRunId() !== null}
+            title={S.activeRunId() !== null ? tc("projectBusy") : undefined}
             onChange={(e) => S.setManualPath(e.currentTarget.value, uiLang())}
           />
         }

@@ -17,7 +17,7 @@ import {
   synthesisExists,
   versionIsError,
 } from "./logic.ts";
-import { reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
+import { closeRun, reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
 
 const resp = (over: Partial<AgentResponse> = {}): AgentResponse => ({
   agentId: "claude",
@@ -277,5 +277,45 @@ describe("withRestoredPlan", () => {
     expect(withRestoredPlan(rounds, "PLAN", false)).toBe(rounds);
     expect(withRestoredPlan(rounds, null, undefined)).toBe(rounds);
     expect(withRestoredPlan([], "PLAN", true)).toEqual([]);
+  });
+});
+
+describe("malformed events", () => {
+  it("a stage or output event without a response does not throw", () => {
+    const run = reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "stageFinished", stage: 1, role: "analyst", status: "failed", error: "boom" });
+    expect(run.stages[0]!.status).toBe("failed");
+    expect(run.stages[0]!.response?.error).toBe("boom");
+    const ex = reduceCouncilEvent(emptyRun("r", "execute"), { kind: "agentOutput", phase: 1, response: null });
+    expect(ex.phases[0]!.attempts[0]!.outputs[0]!.success).toBe(false);
+  });
+  it("keeps the denied flag of an execution output", () => {
+    const ex = reduceCouncilEvent(emptyRun("r", "execute"), { kind: "agentOutput", phase: 1, response: { ...resp(), success: false, denied: true } });
+    expect(ex.phases[0]!.attempts[0]!.outputs[0]!.status).toBe("denied");
+  });
+  it("drops a summary without rows and fills missing row fields", () => {
+    expect(reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "summary", summary: { title: "x" } }).summary).toBeUndefined();
+    const s = reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "summary", summary: { rows: [{ agentId: "a" }, null] } }).summary!;
+    expect(s.rows).toHaveLength(1);
+    expect(s.rows[0]!.role).toBe("");
+    expect(s.rows[0]!.seconds).toBe(0);
+  });
+  it("maps unknown log levels to info", () => {
+    let run = reduceCouncilEvent(emptyRun("r", "execute"), { kind: "message", level: "loud", text: "a" });
+    run = reduceCouncilEvent(run, { kind: "message", level: "warning", text: "b" });
+    run = reduceCouncilEvent(run, { kind: "message", level: "error", text: "c" });
+    expect(run.log.map((l) => l.level)).toEqual(["info", "warn", "error"]);
+  });
+});
+
+describe("closeRun", () => {
+  it("closes a run whose finished event was missed, stopping its working stages", () => {
+    const run = reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "stageStarted", stage: 1, total: 5, role: "analyst" });
+    const closed = closeRun(run);
+    expect(closed.finished?.cancelled).toBe(true);
+    expect(closed.stages[0]!.status).toBe("cancelled");
+  });
+  it("leaves a finished run alone", () => {
+    const done = reduceCouncilEvent(emptyRun("r", "discuss"), { kind: "finished", success: true, message: "ok", status: "completed" });
+    expect(closeRun(done)).toBe(done);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   CHECK_INTERVAL_MS,
   FIRST_CHECK_MS,
+  RETRY_MS,
   clampPercent,
   formatBytes,
   nextCheckDelay,
@@ -23,6 +24,13 @@ describe("nextCheckDelay", () => {
     expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: null, now: 1000 })).toBe(FIRST_CHECK_MS);
     expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: 1000, now: 1000 })).toBe(CHECK_INTERVAL_MS);
     expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: 1000, now: 1000 + CHECK_INTERVAL_MS + 5 })).toBe(0);
+  });
+  it("spaces out retries after a check that could not reach the server (no tight loop)", () => {
+    const now = 1000 + CHECK_INTERVAL_MS + 5;
+    expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: 1000, lastFailedAt: now, now })).toBe(RETRY_MS);
+    expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: null, lastFailedAt: 0, now: 0 })).toBe(RETRY_MS);
+    expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: 1000, lastFailedAt: 0, now: 1000 })).toBe(CHECK_INTERVAL_MS);
+    expect(nextCheckDelay({ enabled: true, supported: true, lastRunAt: 0, lastFailedAt: 0, now: RETRY_MS + CHECK_INTERVAL_MS })).toBe(0);
   });
   it("never checks when switched off or without an updater (plain browser)", () => {
     expect(nextCheckDelay({ enabled: false, supported: true, lastRunAt: null, now: 0 })).toBeNull();

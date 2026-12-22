@@ -54,6 +54,7 @@ const S = {
   ],
   heardFailed: ["Could not turn your speech into text: {e}", "Konuşmanız metne çevrilemedi: {e}"],
   replyFailed: ["The reply failed: {e}", "Yanıt alınamadı: {e}"],
+  replyTimeout: ["the answer took longer than 3 minutes and was stopped", "yanıt 3 dakikadan uzun sürdü ve durduruldu"],
   speechFailed: ["Speech playback failed: {e}", "Seslendirme başarısız: {e}"],
   fellBack: ["The speech model did not answer, so the browser voice was used.", "Ses modeli yanıt vermedi, tarayıcı sesi kullanıldı."],
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
@@ -96,8 +97,8 @@ const S = {
   micDefault: ["Browser default", "Tarayıcı varsayılanı"],
   // language aware models
   recommendedTr: ["Recommended for Turkish", "Türkçe için önerilir"],
-  noLanguage: ["no Turkish", "Türkçe yok"],
-  noLanguageDesc: ["This model does not speak Turkish; pick another one for Turkish text.", "Bu model Türkçe konuşmaz; Türkçe metin için başka bir model seçin."],
+  noLanguage: ["not for this language", "bu dil için uygun değil"],
+  noLanguageDesc: ["This model does not support the language you speak; pick another one.", "Bu model konuştuğunuz dili desteklemiyor; başka bir model seçin."],
   lockedTurkish: ["For Turkish, a free {provider} key is the best choice.", "Türkçe için ücretsiz bir {provider} anahtarı en iyi seçimdir."],
   autoBrowserTr: ["Automatic uses your system's Turkish voice here, which sounds better than the other available voices.", "Otomatik mod burada sisteminizin Türkçe sesini kullanır; bu, diğer kullanılabilir seslerden daha iyi duyulur."],
   voiceBest: ["Best available ({name})", "En iyi olan ({name})"],

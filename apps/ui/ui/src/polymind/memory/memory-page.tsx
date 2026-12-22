@@ -21,6 +21,7 @@ import { Switch } from "../../components/solid/switch.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
+  addTarget,
   fileNameStamp,
   formatWhen,
   memoryCount,
@@ -153,10 +154,12 @@ export function MemoryPage() {
     () => [current(), addDirty()] as const,
     ([value, dirty]) => {
       if (!dirty) {
-        setAddScope(parseScope(value).scope === "all" ? "personal" : value);
+        setAddScope(value);
       }
     },
   );
+  // a folder that is no longer one of your projects (or a removed project) falls back to personal
+  const addValue = createMemo(() => addTarget(addScope(), overview()));
 
   const toast = (message: string, severity: "success" | "error" = "success") => {
     showToast({ message, severity });
@@ -183,7 +186,7 @@ export function MemoryPage() {
       setError(mt("tooLong"));
       return;
     }
-    const target = parseScope(addScope());
+    const target = parseScope(addValue());
     await guarded(async () => {
       await gw.call(M.add, {
         content,
@@ -289,7 +292,11 @@ export function MemoryPage() {
         return;
       }
       if (format === "copy") {
-        await navigator.clipboard.writeText(res.content);
+        try {
+          await navigator.clipboard.writeText(res.content);
+        } catch {
+          throw new Error(mt("exportFailed", { e: mt("clipboardBlocked") }));
+        }
         toast(mt("exportCopied", { n: res.count }));
         return;
       }
@@ -298,7 +305,7 @@ export function MemoryPage() {
       if (downloadText(file, res.content, format === "json" ? "application/json" : "text/markdown")) {
         toast(mt("exportDone", { n: res.count, file }));
       } else {
-        throw new Error(mt("exportFailed", { e: "download" }));
+        throw new Error(mt("exportFailed", { e: mt("downloadBlocked") }));
       }
     });
   }
@@ -388,7 +395,7 @@ export function MemoryPage() {
                     <span>{mt("saveTo")}</span>
                     <SettingsSelect
                       aria-label={mt("saveTo")}
-                      value={addScope()}
+                      value={addValue()}
                       options={addOptions()}
                       onChange={(event) => {
                         setAddDirty(true);

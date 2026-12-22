@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanFreeTierNote, modelPickable, needsKey, providerStatus, sameRouting, sanitizeDescription, testFailureText } from "./logic.ts";
+import { cleanFreeTierNote, coolingUntil, modelPickable, movedKeyOrder, needsKey, providerStatus, sameRouting, sanitizeDescription, testFailureText } from "./logic.ts";
 
 const base = { enabled: true, health: "unknown", auth: "api_key" as const, keys: [] };
 
@@ -82,5 +82,37 @@ describe("modelPickable and wording", () => {
     expect(sanitizeDescription("xAI Grok models. Paid API key; free credits may be offered.")).toBe("xAI Grok models. API key.");
     expect(sanitizeDescription("Decentralised GPU inference. Prepaid balance; there is no free tier.")).toBe("Decentralised GPU inference. There is no free tier.");
     expect(sanitizeDescription("Open-model inference. Pay per use.")).toBe("Open-model inference.");
+  });
+});
+
+describe("key pool", () => {
+  it("ignores disabled keys when deciding that a provider is cooling down", () => {
+    const keys = [
+      { cooldownUntil: 5000, enabled: false },
+      { cooldownUntil: null, enabled: true },
+    ];
+    expect(coolingUntil({ ...base, keys }, 1000)).toBeNull();
+    expect(providerStatus({ ...base, keys, health: "ok" }, undefined, 1000)).toBe("working");
+    const all = [
+      { cooldownUntil: 5000, enabled: true },
+      { cooldownUntil: 3000, enabled: true },
+      { cooldownUntil: 9000, enabled: false },
+    ];
+    expect(coolingUntil({ ...base, keys: all }, 1000)).toBe(3000);
+    expect(coolingUntil({ ...base, keys: all }, 6000)).toBeNull();
+    expect(coolingUntil({ ...base, keys: [{ cooldownUntil: 5000, enabled: false }] }, 1000)).toBeNull();
+  });
+  it("moves stored keys around an environment key that sorts first", () => {
+    const keys = [
+      { label: "env", fromEnv: true },
+      { label: "a", fromEnv: false },
+      { label: "b", fromEnv: false },
+    ];
+    expect(movedKeyOrder(keys, "b", -1)).toEqual(["b", "a"]);
+    expect(movedKeyOrder(keys, "a", 1)).toEqual(["b", "a"]);
+    expect(movedKeyOrder(keys, "a", -1)).toBeNull();
+    expect(movedKeyOrder(keys, "b", 1)).toBeNull();
+    expect(movedKeyOrder(keys, "env", 1)).toBeNull();
+    expect(movedKeyOrder(keys, "missing", 1)).toBeNull();
   });
 });

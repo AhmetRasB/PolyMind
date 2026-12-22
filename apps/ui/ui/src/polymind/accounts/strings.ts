@@ -8,6 +8,7 @@ type Entry = readonly [en: string, tr: string];
 const S = {
   unavailable: ["Accounts and models are not available on this gateway.", "Hesaplar ve modeller bu ağ geçidinde kullanılamıyor."],
   loading: ["Loading…", "Yükleniyor…"],
+  notConnected: ["Not connected to Polymind. Wait a moment and try again.", "Polymind'a bağlı değil. Biraz bekleyip yeniden deneyin."],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   save: ["Save", "Kaydet"],

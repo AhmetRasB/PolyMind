@@ -74,7 +74,8 @@ export function AccessPage() {
   const revealToken = async () => {
     try {
       const r = await call<{ token: string }>("polymind.access.token.reveal");
-      n.say((await copyText(r.token)) ? "success" : "danger", ta("accTokenCopied"));
+      const ok = await copyText(r.token);
+      n.say(ok ? "success" : "danger", ok ? ta("accTokenCopied") : ta("copyFailed"));
     } catch (e) {
       n.fail(e);
     }
@@ -271,7 +272,10 @@ export function AccessPage() {
                         <button
                           type="button"
                           class="btn btn--sm"
-                          onClick={async () => n.say((await copyText(k())) ? "success" : "danger", ta("copied"))}
+                          onClick={async () => {
+                            const ok = await copyText(k());
+                            n.say(ok ? "success" : "danger", ok ? ta("copied") : ta("copyFailed"));
+                          }}
                         >
                           {ta("copy")}
                         </button>

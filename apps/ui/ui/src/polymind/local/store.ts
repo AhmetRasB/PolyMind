@@ -5,6 +5,7 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
+import { activeJobIds, dropVanishedJobs } from "./logic.ts";
 
 export type Fit = "gpu" | "offload" | "cpu" | "too_big";
 export type Speed = "fast" | "ok" | "slow";
@@ -209,7 +210,12 @@ export function dismissJob(id: string) {
   setJobs((l) => l.filter((j) => j.id !== id));
 }
 
+let loadGen = 0;
+
 export async function load(quiet = false, refresh = false) {
+  // Only the newest load may publish: a slow earlier reply must not overwrite a newer one.
+  const gen = ++loadGen;
+  const activeBefore = activeJobIds(jobs());
   if (!quiet) {
     setLoading(true);
   }
@@ -220,9 +226,15 @@ export async function load(quiet = false, refresh = false) {
       call<{ runtimes: RuntimeView[]; jobs: JobView[] }>(METHOD.runtimes),
       call<{ models: InstalledModel[]; jobs: JobView[] }>(METHOD.models),
     ]);
+    if (gen !== loadGen) {
+      return;
+    }
     setData(rec);
     setRuntimes(rt.runtimes);
     setInstalled(models.models);
+    // jobs whose final progress event was lost (reconnect, sleep) would otherwise spin forever
+    const serverIds = rt.jobs.map((j) => j.id);
+    setJobs((list) => dropVanishedJobs(list, activeBefore, serverIds));
     // jobs that were started before this page opened
     for (const j of rt.jobs) {
       if (!jobs().some((x) => x.id === j.id)) {
@@ -230,11 +242,13 @@ export async function load(quiet = false, refresh = false) {
       }
     }
   } catch (e) {
-    if (!quiet) {
+    if (!quiet && gen === loadGen) {
       setLoadError(formatUiError(e));
     }
   } finally {
-    setLoading(false);
+    if (gen === loadGen) {
+      setLoading(false);
+    }
   }
 }
 

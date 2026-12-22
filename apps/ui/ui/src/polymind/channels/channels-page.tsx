@@ -227,7 +227,11 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
     if (r.kind !== "webhook") {
       parts.push(r.allowFrom.includes("*") ? tc("factAllSenders") : r.allowFrom.length > 0 ? tc("factSenders", { n: r.allowFrom.length }) : tc("factNoSenders"));
     }
-    parts.push(agentName() ? tc("factAgent", { name: agentName() ?? "" }) : r.agentProfileId ? "" : "");
+    if (agentName()) {
+      parts.push(tc("factAgent", { name: agentName() ?? "" }));
+    } else if (r.agentProfileId && data()?.agents) {
+      parts.push(tc("factAgentMissing"));
+    }
     parts.push(r.model ? tc("factModel", { model: r.model }) : tc("factAutoModel"));
     parts.push(r.tokenSet ? tc("tokenSet", { hint: r.tokenHint ?? "" }) : tc("tokenMissing"));
     if (r.pendingPairings > 0) {
@@ -464,7 +468,15 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
     }
     return list;
   });
-  const agentOptions = createMemo(() => [{ value: "", label: tc("fAgentDefault") }, ...(data()?.agents ?? []).map((a) => ({ value: a.id, label: `${a.name} (@${a.handle})` }))]);
+  const agentOptions = createMemo(() => {
+    const list = [{ value: "", label: tc("fAgentDefault") }, ...(data()?.agents ?? []).map((a) => ({ value: a.id, label: `${a.name} (@${a.handle})` }))];
+    // A deleted agent stays selected (and visible as such) until the user picks another one.
+    const cur = agent();
+    if (cur && !list.some((o) => o.value === cur)) {
+      list.push({ value: cur, label: tc("fAgentMissing") });
+    }
+    return list;
+  });
   const secretPlaceholder = (set: boolean, hint: string | null) => (set ? tc("fSecretSet", { hint: hint ?? "" }) : tc("fSecretEmpty"));
   const submit = async (event: Event) => {
     event.preventDefault();

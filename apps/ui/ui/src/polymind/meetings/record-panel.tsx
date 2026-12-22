@@ -225,8 +225,8 @@ export function RecordPanel(props: {
   }
 
   async function startClicked() {
-    if (!wantMic() && !wantSystem()) {
-      setError(pmr("src.mic"));
+    if (!wantMic() && !(wantSystem() && systemOk())) {
+      setError(pmr("src.none"));
       return;
     }
     if (status()?.consent === false) {

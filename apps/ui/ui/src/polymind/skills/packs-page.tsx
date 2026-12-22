@@ -48,13 +48,30 @@ import {
   type PluginView,
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
-import { installFacts, looksLikeGitSource } from "./logic.ts";
+import { installFacts, installNotes, looksLikeGitSource } from "./logic.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
 registerRouteSubtitlesEnglish();
 
 const PAGE_SIZE = 24;
+
+/** The "installed" message, with the MCP / hooks notes in the UI language. */
+function installedMessage(plugin: PluginView): string {
+  const notes = installNotes(plugin);
+  const parts = [tl("impDone", { name: plugin.name, s: plugin.skills, c: plugin.commands })];
+  if (notes.mcpServers.length > 0) {
+    parts.push(tl("impMcp", { n: notes.mcpServers.length, list: notes.mcpServers.join(", ") }));
+  }
+  if (notes.hooksIgnored) {
+    parts.push(tl("impHooks"));
+  }
+  return parts.join(" ");
+}
+
+function originLabel(origin: string): string {
+  return origin === "bundled" ? tl("fromBundled") : origin === "git" ? tl("originGit") : origin === "folder" ? tl("originFolder") : origin;
+}
 
 export function SkillPacksPage() {
   const app = useApplication();
@@ -138,8 +155,7 @@ function ImportSection() {
       if (res.kind === "marketplace") {
         say("success", tl("impMarket", { name: res.name, n: res.plugins }));
       } else {
-        const extra = res.warnings.length > 0 ? ` ${res.warnings.join(" ")}` : "";
-        say("success", tl("impDone", { name: res.plugin.name, s: res.plugin.skills, c: res.plugin.commands }) + extra);
+        say("success", installedMessage(res.plugin));
       }
       setValue("");
       await load(true);
@@ -229,9 +245,10 @@ function InstalledSection() {
                     </>
                   }
                   onChange={(v) => {
+                    // reload either way so the switch shows the real state after a failure too
                     void setPluginEnabled(p().name, v)
-                      .then(() => load(true))
-                      .catch(fail);
+                      .catch(fail)
+                      .finally(() => load(true));
                   }}
                 />
                 <Show when={reviewing() === p().name}>
@@ -390,7 +407,7 @@ function CatalogSection() {
     try {
       const res = await installRef(e.ref);
       if (res.kind === "plugin") {
-        say("success", tl("impDone", { name: res.plugin.name, s: res.plugin.skills, c: res.plugin.commands }) + (res.warnings.length > 0 ? ` ${res.warnings.join(" ")}` : ""));
+        say("success", installedMessage(res.plugin));
       }
       await load(true);
     } catch (err) {
@@ -416,7 +433,7 @@ function CatalogSection() {
                     <div class="settings-row__text">
                       <span class="settings-row__title pm-skills-title">
                         {c().name}
-                        <span class="pm-skills-badge">{c().origin === "bundled" ? tl("fromBundled") : c().origin}</span>
+                        <span class="pm-skills-badge">{originLabel(c().origin)}</span>
                       </span>
                       <span class="settings-row__desc">{c().owner ?? ""} {tl("mkPlugins", { n: c().plugins.length })}</span>
                     </div>
@@ -486,6 +503,7 @@ function CatalogSection() {
 function MarketsSection() {
   const [value, setValue] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  const [removing, setRemoving] = createSignal<string | null>(null);
   const add = async (event: Event) => {
     event.preventDefault();
     const v = value().trim();
@@ -494,7 +512,7 @@ function MarketsSection() {
     }
     setBusy(true);
     try {
-      const looksLikeUrl = /^https:\/\//i.test(v) || /^[\w.-]+\/[\w.-]+$/.test(v);
+      const looksLikeUrl = looksLikeGitSource(v);
       const res = await addMarketplace(looksLikeUrl ? { url: v } : { path: v });
       if (res.kind === "marketplace") {
         say("success", tl("impMarket", { name: res.name, n: res.plugins }));
@@ -526,10 +544,26 @@ function MarketsSection() {
                     <button
                       type="button"
                       class="btn btn--sm btn--ghost"
-                      onClick={() => {
-                        void removeMarketplace(m().id)
-                          .then(() => load(true))
-                          .catch(fail);
+                      disabled={removing() !== null}
+                      onClick={async () => {
+                        const target = m();
+                        const ok = await showConfirmDialog({
+                          title: tl("mkRemoveTitle", { name: target.name }),
+                          message: tl("mkRemoveConfirm"),
+                          confirmLabel: tl("mkRemove"),
+                          danger: true,
+                        });
+                        if (!ok) {
+                          return;
+                        }
+                        setRemoving(target.id);
+                        void removeMarketplace(target.id)
+                          .then(() => {
+                            say("success", tl("mkRemoved", { name: target.name }));
+                            return load(true);
+                          })
+                          .catch(fail)
+                          .finally(() => setRemoving(null));
                       }}
                     >
                       {tl("mkRemove")}

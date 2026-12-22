@@ -11,6 +11,7 @@ const S = {
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
+  notConnected: ["Not connected to the gateway.", "Ağ geçidine bağlı değil."],
   intro: [
     "Skills are folders with a SKILL.md that teach the agent a task; plugins bundle skills, slash commands and MCP servers. Only a skill's name and description are sent to the model: the full text is loaded when it is needed. Nothing in a plugin is ever run when you install it.",
     "Beceriler, ajana bir işi öğreten ve SKILL.md içeren klasörlerdir; eklentiler beceri, slash komutu ve MCP sunucularını bir arada getirir. Modele yalnızca becerinin adı ve açıklaması gönderilir, tam metin gerektiğinde yüklenir. Bir eklentideki hiçbir şey kurulurken çalıştırılmaz.",
@@ -27,6 +28,10 @@ const S = {
   impBusy: ["Importing…", "İçe aktarılıyor…"],
   impDone: ["Installed {name}: {s} skills, {c} commands.", "{name} kuruldu: {s} beceri, {c} komut."],
   impMarket: ["Added the marketplace {name} with {n} plugins.", "{name} pazar yeri {n} eklentiyle eklendi."],
+  impMcp: [
+    "It includes {n} MCP server(s) ({list}). They are not started: review them under MCP servers first.",
+    "{n} MCP sunucusu içeriyor ({list}). Başlatılmadılar: önce MCP sunucuları bölümünden gözden geçirin.",
+  ],
   impHooks: ["Hooks in this plugin are ignored; Polymind never runs them.", "Bu eklentideki kancalar (hooks) yok sayılır, Polymind bunları hiç çalıştırmaz."],
   // confirm before installing
   cfTitle: ["Install {name}?", "{name} kurulsun mu?"],
@@ -84,6 +89,14 @@ const S = {
   mkTitle: ["Marketplaces", "Pazar yerleri"],
   mkDesc: ["A marketplace is a git repository or folder with .claude-plugin/marketplace.json listing plugins.", "Pazar yeri, eklentileri listeleyen .claude-plugin/marketplace.json içeren bir git deposu ya da klasördür."],
   mkRemove: ["Remove", "Kaldır"],
+  mkRemoveTitle: ["Remove the marketplace {name}?", "{name} pazar yeri kaldırılsın mı?"],
+  mkRemoveConfirm: [
+    "Its plugins leave the catalog. Plugins you already installed from it stay installed.",
+    "Eklentileri katalogdan çıkar. Ondan daha önce kurduğunuz eklentiler kurulu kalır.",
+  ],
+  mkRemoved: ["Removed the marketplace {name}.", "{name} pazar yeri kaldırıldı."],
+  originGit: ["git", "git"],
+  originFolder: ["folder", "klasör"],
   mkPlugins: ["{n} plugins", "{n} eklenti"],
   mkBundled: ["bundled", "paketli"],
   // folders

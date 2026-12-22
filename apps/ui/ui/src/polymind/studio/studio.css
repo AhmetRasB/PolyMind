@@ -44,7 +44,6 @@
   white-space: nowrap;
 }
 
-.studio-badge--free,
 .studio-badge--ok {
   border-color: color-mix(in srgb, var(--ok) 45%, transparent);
   background: var(--ok-subtle);

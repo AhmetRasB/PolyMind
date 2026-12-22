@@ -17,8 +17,8 @@ import type {
 } from "../../api/types.ts";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { t } from "../../i18n/index.ts";
-import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND
-import { resolveModelArg } from "../../polymind/chat/model-arg.ts"; // POLYMIND
+import { ct, localizeSlashArgs } from "../../polymind/chat/i18n.ts"; // POLYMIND
+import { modelRefOf, resolveModelArg } from "../../polymind/chat/model-arg.ts"; // POLYMIND
 import { registerChatCommandResultsEnglish } from "../../i18n/locales/en-chat-command-results.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
 import {
@@ -193,7 +193,7 @@ function executeHelp(): SlashCommandResult {
       currentCategory = cat;
       lines.push(`**${getSlashCommandCategoryLabel(cat)}**`);
     }
-    const argStr = cmd.args ? ` ${cmd.args}` : "";
+    const argStr = cmd.args ? ` ${localizeSlashArgs(cmd.args)}` : ""; // POLYMIND: TR argument hints
     const local = cmd.executeLocal ? "" : ` *(${t("chat.commandResults.help.agentCommand")})*`;
     lines.push(`\`/${cmd.name}${argStr}\` — ${getSlashCommandDescription(cmd)}${local}`);
   }
@@ -261,7 +261,8 @@ async function executeModel(
       const model = session?.model || defaults?.model || "default";
       const available = models
         .filter((entry) => entry.available !== false && entry.manualSelectionAllowed !== false)
-        .map((entry) => entry.id);
+        // POLYMIND: list provider/model refs: a bare id shared by two providers is refused as ambiguous by /model
+        .map((entry) => modelRefOf(entry));
       const lines = [t("chat.commandResults.model.current", { model: `\`${model}\`` })];
       if (available.length > 0) {
         const remaining =
@@ -292,11 +293,9 @@ async function executeModel(
     const found = resolveModelArg(models, requestedModel);
     if (found.kind !== "ok") {
       const list = found.suggestions.map((m) => `\`${m}\``).join(", ");
+      const key = found.kind === "ambiguous" ? "model.ambiguous" : list ? "model.unknown" : "model.unknownBare";
       return {
-        content: ct(found.kind === "unknown" ? "model.unknown" : "model.ambiguous", {
-          model: `\`${requestedModel}\``,
-          suggestions: list || "-",
-        }),
+        content: ct(key, { model: `\`${requestedModel}\``, suggestions: list }),
       };
     }
     requestedModel = found.ref;

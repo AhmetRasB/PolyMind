@@ -101,6 +101,8 @@ const S = {
   exportFailed: ["Could not export: {e}", "Dışa aktarılamadı: {e}"],
   exportDone: ["Saved {n} memories to {file}", "{n} anı {file} dosyasına kaydedildi"],
   exportNone: ["There is nothing to export yet.", "Henüz dışa aktarılacak bir şey yok."],
+  downloadBlocked: ["the browser did not start the download.", "tarayıcı indirmeyi başlatmadı."],
+  clipboardBlocked: ["the clipboard is not available here.", "pano burada kullanılamıyor."],
   importBtn: ["Import", "İçe aktar"],
   openProjectScope: ["Memory of this scope", "Bu kapsamın belleği"],
   tooLong: ["A memory can be at most 2000 characters.", "Bir anı en fazla 2000 karakter olabilir."],

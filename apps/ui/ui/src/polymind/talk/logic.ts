@@ -44,10 +44,15 @@ export function cleanForSpeech(text: string): string {
     if (fenced) {
       continue;
     }
+    // Horizontal rules (---, ***, ___) and table separator rows say nothing.
+    if (/^([-*_]\s*){3,}$/.test(line.trim()) || /^\|?[\s:|-]+\|[\s:|-]*$/.test(line.trim())) {
+      continue;
+    }
     const cleaned = line
       .replace(/^[#>]+\s*/, "")
       .replace(/^[-*+]\s+/, "")
-      .replace(/\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1")
+      .replace(/\s*\|\s*/g, " ")
       .replace(/[*`_~]/g, "")
       .trim();
     if (cleaned) {
@@ -198,8 +203,8 @@ export type BrowserVoice = { name: string; lang: string; localService?: boolean;
 
 /** Two letter language the page works in: the chosen one, else the page language. */
 export function effectiveLanguage(chosen: string, pageLocale: string): string {
-  const code = chosen === "auto" ? pageLocale : chosen;
-  return (code.split(/[-_]/)[0] ?? "en").toLowerCase();
+  const code = chosen === "auto" || !chosen ? pageLocale : chosen;
+  return (code.split(/[-_]/)[0] || "en").toLowerCase();
 }
 
 /** 0 = basic, 1 = on this device, 2 = natural / neural / enhanced, 3 = premium. From the name the system gives the voice. */
@@ -218,18 +223,27 @@ function sameLanguage(v: BrowserVoice, lang: string): boolean {
   return v.lang.split(/[-_]/)[0]?.toLowerCase() === lang.toLowerCase();
 }
 
-/** The voice to speak with: the one the user chose if it still exists, else the best voice of the language
- *  (premium / enhanced / natural first, the exact region such as tr-TR before others), else none. */
+/** The voice to speak with: the one the user chose if it still exists and speaks the language (or the system has no
+ *  voice of the language at all), else the best voice of the language (premium / enhanced / natural first, the exact
+ *  region such as tr-TR before others), else none. A voice picked for another language is not used after the
+ *  language changes: Turkish text read by an English voice is unintelligible. */
 export function pickBrowserVoice(voices: readonly BrowserVoice[], lang: string, preferredName = "", region = ""): BrowserVoice | undefined {
+  const pool = voices.filter((v) => sameLanguage(v, lang));
   if (preferredName) {
     const chosen = voices.find((v) => v.name === preferredName);
-    if (chosen) {
+    if (chosen && (pool.length === 0 || sameLanguage(chosen, lang))) {
       return chosen;
     }
   }
-  const pool = voices.filter((v) => sameLanguage(v, lang));
   const exact = (v: BrowserVoice) => (region && v.lang.replace("_", "-").toLowerCase() === region.toLowerCase() ? 1 : 0);
   return [...pool].sort((a, b) => voiceQuality(b) - voiceQuality(a) || exact(b) - exact(a) || Number(b.default ?? false) - Number(a.default ?? false) || a.name.localeCompare(b.name))[0];
+}
+
+/** How long the browser may take to say `piece` at `rate` before the page stops waiting for its `end` event (some
+ *  browsers never fire it). Generous: about 8 characters a second at normal speed, slower speech waits longer. */
+export function browserSpeechGuardMs(pieceLength: number, rate: number): number {
+  const r = Number.isFinite(rate) && rate > 0 ? rate : 1;
+  return Math.round(5000 + (pieceLength * 125) / Math.min(1, r));
 }
 
 /** Should the page offer the "download an enhanced voice" hint? */

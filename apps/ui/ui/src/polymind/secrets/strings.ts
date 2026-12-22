@@ -62,6 +62,18 @@ const S = {
   dlgSaving: ["Saving…", "Kaydediliyor…"],
   dlgReplaceNote: ["The old value is overwritten and cannot be shown again.", "Eski değerin üzerine yazılır ve bir daha gösterilemez."],
   dlgPickProvider: ["Choose a provider", "Bir sağlayıcı seçin"],
+  dlgValueBad: [
+    "That does not look like an API key: it may not contain spaces or line breaks.",
+    "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu içeremez.",
+  ],
+  dlgLabelBad: [
+    "The name may use letters, digits, space, '-', '_' and '.' (at most 40), and cannot be \"env\".",
+    "Ad yalnızca harf, rakam, boşluk, '-', '_' ve '.' içerebilir (en çok 40) ve \"env\" olamaz.",
+  ],
+  dlgLabelTaken: [
+    "This provider already has a key with that name. Pick another name, or use Replace on that key.",
+    "Bu sağlayıcının bu adda bir anahtarı zaten var. Başka bir ad seçin ya da o anahtarda Değiştir'i kullanın.",
+  ],
   saved: ["Saved. The key is in the keychain.", "Kaydedildi. Anahtar, anahtar zincirinde."],
   // delete
   delTitle: ["Delete this key?", "Bu anahtar silinsin mi?"],

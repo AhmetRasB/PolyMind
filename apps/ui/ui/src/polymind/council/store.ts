@@ -17,6 +17,7 @@ import {
   versionIsError,
 } from "./logic.ts";
 import {
+  closeRun,
   emptyRun,
   parseApprovalEvent,
   pendingApprovalsOfRun,
@@ -107,6 +108,8 @@ export const [loaded, setLoaded] = createSignal(false);
 let appRef: ApplicationContext | null = null;
 let subscribed = false;
 let bootstrapping: Promise<void> | null = null;
+/** Connection the state was last fully loaded on (a new one means a reconnect: events may have been missed). */
+let bootstrappedClient: unknown = null;
 
 export function setLang(value: CouncilLang) {
   setLangSignal(value);
@@ -170,10 +173,22 @@ function onGatewayEvent(event: { event: string; payload?: unknown }) {
   }
   if (event.event === "exec.approval.resolved") {
     const id = (event.payload as { id?: string } | undefined)?.id;
-    const rid = activeRunId();
-    if (id && rid) {
-      updateRun(rid, (r) => ({ ...r, approvals: r.approvals.filter((x) => x.id !== id) }));
+    if (id) {
+      // resolved anywhere (approvals inbox, another window): drop the card from whichever run shows it
+      dropApprovalCard(id);
     }
+  }
+}
+
+function dropApprovalCard(id: string) {
+  for (const r of rounds()) {
+    if (r.run.approvals.some((x) => x.id === id)) {
+      updateRun(r.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
+    }
+  }
+  const e = exec();
+  if (e && e.approvals.some((x) => x.id === id)) {
+    updateRun(e.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
   }
 }
 
@@ -218,15 +233,21 @@ export function brokenAgentIds(): Set<string> {
 
 let rolesGeneration = 0;
 
-async function loadRoles(uiLang: CouncilLang, path?: string) {
+async function loadRoles(uiLang: CouncilLang, path?: string, keepEditedDraft = false) {
   const generation = (rolesGeneration += 1);
   // `path` is passed by chooseProject: a signal just written still reads the old value until the batch flushes
   const asked = path ?? projectPath();
+  const before = roles();
+  const draftBefore = rolesDraft();
   const res = await rpc<RolesPayload>(METHOD.rolesGet, { projectPath: asked || undefined, lang: uiLang });
   if (generation !== rolesGeneration || (path === undefined && asked !== projectPath())) {
     return; // a newer project choice is already loading: never show the roles of the previous one
   }
   setRoles(res);
+  // a reconnect reloads the roles: unsaved edits of the same project stay
+  if (keepEditedDraft && before && draftBefore && rolesDraft() === draftBefore && JSON.stringify(before.roles) !== JSON.stringify(draftBefore)) {
+    return;
+  }
   applyRoleDraft(res.roles);
 }
 
@@ -311,8 +332,16 @@ function showRun(r: RunSummary, view: RunView) {
     setExec(view);
   } else if (r.running) {
     setSessionId(r.sessionId);
-    const rs = rounds().filter((x) => x.runId !== r.runId);
-    setRounds([...rs, { runId: r.runId, prompt: "", run: view }]);
+    // the run's events do not carry the question: keep the one this page already shows (reconnect, remount)
+    const rs = rounds();
+    const i = rs.findIndex((x) => x.runId === r.runId);
+    if (i >= 0) {
+      const next = rs.slice();
+      next[i] = { ...rs[i]!, run: view };
+      setRounds(next);
+    } else {
+      setRounds([...rs, { runId: r.runId, prompt: "", run: view }]);
+    }
   }
   if (r.running) {
     setActiveRunId(r.runId);
@@ -378,6 +407,25 @@ async function restoreRuns() {
         continue;
       }
       showRun(r, await loadRunView(r));
+    }
+    // the run this page followed ended while the connection was down: its "finished" event was missed
+    const followed = activeRunId();
+    if (followed && !list.runs.some((r) => r.runId === followed && r.running)) {
+      const known = list.runs.find((r) => r.runId === followed);
+      const mode = known?.mode ?? (exec()?.runId === followed ? "execute" : "discuss");
+      let view: RunView | null = null;
+      try {
+        view = await loadRunView({ runId: followed, mode, running: false, projectPath: projectPath(), sessionId: sessionId() ?? "" });
+      } catch {
+        // the server no longer knows the run: what was shown stays, closed below
+      }
+      // one write (reads right after a write may still see the old value); never leave stages "working" for a run
+      // the server no longer runs
+      updateRun(followed, (shown) => closeRun(view ?? shown));
+      if (activeRunId() === followed) {
+        setActiveRunId(null);
+        void refreshHistory();
+      }
     }
   } catch {
     // nothing to restore
@@ -454,16 +502,41 @@ export function bootstrap(app: ApplicationContext, uiLang: CouncilLang): Promise
   if (bootstrapping) {
     return bootstrapping;
   }
+  const client = app.gateway.snapshot.client;
+  if (client && client === bootstrappedClient) {
+    // the page was opened again on the same connection: events kept flowing into the store, so the state is current
+    // (a full reload here would replace unsaved role edits and the roles of a loaded session)
+    void refreshHistory();
+    return Promise.resolve();
+  }
+  const reconnect = bootstrappedClient !== null;
   bootstrapping = (async () => {
+    // each source loads on its own: one failing never hides the others (or their errors)
+    let firstError: string | null = null;
     try {
-      const [m] = await Promise.all([rpc<MembersPayload>(METHOD.members, {}), loadAgentsQuiet(), refreshHistory()]);
-      setMembers(m);
-      await loadRoles(uiLang);
+      const [m] = await Promise.all([
+        rpc<MembersPayload>(METHOD.members, {}).catch((e: unknown) => {
+          firstError ??= formatUiError(e);
+          return null;
+        }),
+        loadAgentsQuiet(),
+        refreshHistory(),
+      ]);
+      if (m) {
+        setMembers(m);
+      }
+      try {
+        await loadRoles(uiLang, undefined, reconnect);
+      } catch (e) {
+        firstError ??= formatUiError(e);
+      }
       await runScan();
+      firstError ??= error();
       await restoreRuns();
-      setError(null);
-    } catch (e) {
-      setError(formatUiError(e));
+      setError(firstError);
+      if (client && firstError === null) {
+        bootstrappedClient = client;
+      }
     } finally {
       setLoaded(true);
       bootstrapping = null;
@@ -483,6 +556,11 @@ export async function chooseProject(rawPath: string, name: string, uiLang: Counc
   // one spelling per folder, so roles saved for it are found again whichever list entry is picked
   const path = canonicalFolder(rawPath);
   if (folderKey(path) === folderKey(projectPath())) {
+    return;
+  }
+  if (activeRunId()) {
+    // switching would clear the rounds of the run that is still going (it could then not be followed or stopped)
+    setError(tc("projectBusy"));
     return;
   }
   setProjectPathSignal(path);
@@ -592,6 +670,7 @@ export async function executePlan(uiLang: CouncilLang, opts: { takeover?: boolea
   setActiveRunId(runId);
   setError(null);
   setNotice(null);
+  setStartProblem(null);
   setScrollTick(scrollTick() + 1);
   try {
     await rpc(METHOD.execute, {
@@ -616,13 +695,7 @@ export async function executePlan(uiLang: CouncilLang, opts: { takeover?: boolea
 export async function resolveApproval(id: string, decision: "allow-once" | "deny") {
   try {
     await rpc("approval.resolve", { id, kind: "exec", decision });
-    for (const r of rounds()) {
-      updateRun(r.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
-    }
-    const e = exec();
-    if (e) {
-      updateRun(e.runId, (run) => ({ ...run, approvals: run.approvals.filter((x) => x.id !== id) }));
-    }
+    dropApprovalCard(id);
   } catch (err) {
     setError(formatUiError(err));
   }

@@ -1,6 +1,12 @@
 // POLYMIND: turn the engine's raw English run errors into short, translated sentences.
 import { ct } from "./i18n.ts";
 
+/** Number of real provider calls in a router summary (`all 2 attempt(s) failed`), or null when not stated. */
+function attemptCount(lower: string): number | null {
+  const m = /\ball (\d+) attempt\(s\) failed/u.exec(lower);
+  return m ? Number(m[1]) : null;
+}
+
 /** `Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (no usable key ...)` etc. */
 export function friendlyRunError(raw: string, model?: string): string {
   const text = raw.trim();
@@ -8,12 +14,16 @@ export function friendlyRunError(raw: string, model?: string): string {
     return text;
   }
   const lower = text.toLowerCase();
+  const attempts = attemptCount(lower);
+  // When real calls were made, the skipped models (no key, cooling down) are not why the run failed: the answer must
+  // come from the call errors, not from "no key is added".
+  const nothingTried = attempts === null || attempts === 0;
   const missingKey =
     lower.includes("no usable key") ||
     lower.includes("no provider had usable credentials") ||
     lower.includes("stored key secret missing") ||
     lower.includes("add an api key");
-  if (missingKey) {
+  if (missingKey && nothingTried) {
     return model ? ct("err.noKeyNamed", { model }) : ct("err.noKey");
   }
   if (lower.includes("passed the routing filters")) {
@@ -22,11 +32,11 @@ export function friendlyRunError(raw: string, model?: string): string {
   if (lower.includes("no usable model matches")) {
     return lower.includes('"local"') ? ct("err.noLocal") : ct("err.noModel");
   }
-  if (lower.startsWith("model error") || lower.includes("attempt(s) failed")) {
-    if (lower.includes("unauthorized") || lower.includes("invalid api key") || lower.includes("401")) {
+  if (lower.startsWith("model error") || attempts !== null) {
+    if (/\bunauthorized\b|\binvalid[ _]api[ _]key\b|\b401\b/u.test(lower)) {
       return ct("err.auth");
     }
-    if (lower.includes("rate limit") || lower.includes("429") || lower.includes("cooling down")) {
+    if (/\brate[ -]limit|\b429\b/u.test(lower) || (nothingTried && lower.includes("cooling down"))) {
       return ct("err.rateLimited");
     }
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveModelArg } from "./model-arg.ts";
+import { modelRefOf, resolveModelArg } from "./model-arg.ts";
 
 const models = [
   { id: "auto", provider: "polymind", name: "Auto (free first)", available: true },
@@ -29,5 +29,12 @@ describe("resolveModelArg", () => {
     expect(resolveModelArg(models, "@fast").kind).toBe("ok");
     expect(resolveModelArg(models, "auto")).toEqual({ kind: "ok", ref: "auto", available: true });
     expect(resolveModelArg(models, "preset/coding").kind).toBe("ok");
+  });
+  it("lists refs that resolve back to the same model", () => {
+    for (const m of models.filter((e) => e.id !== "auto")) {
+      const r = resolveModelArg(models, modelRefOf(m));
+      expect(r.kind === "ok" && r.ref).toBe(modelRefOf(m));
+    }
+    expect(modelRefOf({ id: "openai/gpt", provider: "openai" })).toBe("openai/gpt");
   });
 });

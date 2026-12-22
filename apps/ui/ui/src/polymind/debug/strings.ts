@@ -24,6 +24,7 @@ const S = {
     "Log capture is not installed in this build, so the Logs page only shows a few messages.",
     "Bu sürümde günlük kaydı kurulu değil; Günlükler sayfası yalnızca birkaç ileti gösterir.",
   ],
+  logLevelCounts: ["{error} errors · {warn} warnings", "{error} hata · {warn} uyarı"],
   logsDropped: ["{count} older lines were dropped", "{count} eski satır silindi"],
   readOnlyNote: [
     "Only read-only methods are listed here. Anything that changes data is not available in this box.",

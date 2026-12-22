@@ -19,6 +19,7 @@ import {
   isTerminalPairState,
   msLeft,
   nextPollDelayMs,
+  pairOfferDead,
   remoteErrorCode,
   remainingShare,
 } from "./remote-logic.ts";
@@ -113,8 +114,11 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
   }
 
   async function verify(): Promise<void> {
+    if (verifying()) {
+      return;
+    }
     const digits = codeDigits(code());
-    if (digits.length !== 8 || !requestId || verifying()) {
+    if (digits.length !== 8 || !requestId) {
       setVerifyError(rs("siCodeInvalid"));
       return;
     }
@@ -267,7 +271,10 @@ export function PairDialog(props: { onClose: () => void }) {
   const state = () => status()?.state ?? "waiting";
   const deadline = () => status()?.expiresAtMs ?? offer()?.expiresAtMs ?? 0;
   const left = createMemo(() => msLeft(deadline(), remoteNow()));
-  const timedOut = () => offer() !== null && !terminal && (expiredLocal() || (deadline() > 0 && left() === 0 && state() !== "needs_approval"));
+  // `expiredLocal` is set together with `terminal` (the desktop no longer knows the offer), so it must win over it:
+  // otherwise the dead QR code stays up with no way to get a new one.
+  const timedOut = () =>
+    pairOfferDead({ hasOffer: offer() !== null, terminal, gone: expiredLocal(), deadlineMs: deadline(), leftMs: left(), state: state() });
 
   function cancelOffer(pairId: string | null): void {
     if (pairId) {

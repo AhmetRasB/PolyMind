@@ -148,9 +148,11 @@ function TextPane(props: { store: IdeStore; tab: IdeTab }) {
       if (!host || editor) {
         return;
       }
+      // a draft is the unsaved text of this file from before the tab moved (rename): keep it
+      const draft = fs()?.draft;
       editor = mod.createTextEditor({
         parent: host,
-        doc: fs()?.saved ?? read.content ?? "",
+        doc: draft ?? fs()?.saved ?? read.content ?? "",
         path,
         readOnly: read.readOnly,
         settings: s.settings(),
@@ -167,6 +169,9 @@ function TextPane(props: { store: IdeStore; tab: IdeTab }) {
       });
       editor.setSettings(s.settings());
       s.editors.set(tabId, editor);
+      if (draft !== undefined) {
+        s.patchFile(path, { draft: undefined, dirty: draft !== (fs()?.saved ?? "") });
+      }
       const g = fs()?.goto;
       if (g) {
         editor.goto(g.line);

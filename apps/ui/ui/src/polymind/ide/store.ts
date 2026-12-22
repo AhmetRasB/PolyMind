@@ -17,7 +17,7 @@ import {
   type TreeEntry,
 } from "./api.ts";
 import { pi } from "./i18n.ts";
-import { ancestors, basename, dirname, joinPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
+import { ancestors, basename, dirname, ideTabId, joinPath, movedPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
 import type { TextEditor } from "./editor.ts";
 
 export type SideTab = "files" | "search" | "changes";
@@ -41,6 +41,8 @@ export type FileState = {
   conflict: { currentHash: string; origin: "disk" | "save" } | null;
   /** Line to scroll to once the editor shows it. */
   goto: { line: number; nonce: number } | null;
+  /** Unsaved editor text carried over when the tab is remounted (a rename moves the tab); the editor starts from it. */
+  draft?: string;
 };
 
 export type IdeSettings = { fontSize: number; wrap: boolean };
@@ -211,7 +213,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   // ------------------------------------------------------------------------------------------ tabs
-  const fileTabId = (path: string) => `file:${path}`;
+  const fileTabId = (path: string) => ideTabId({ kind: "file", path });
   const patchFile = (path: string, patch: Partial<FileState>) =>
     setFiles((f) => ({ ...f, [path]: { ...(f[path] ?? emptyFile(path)), ...patch } }));
 
@@ -219,11 +221,15 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     return { path, loading: false, error: null, read: null, saved: "", dirty: false, saving: false, conflict: null, goto: null };
   }
 
-  async function readFile(path: string): Promise<FileRead | null> {
+  /** Reads a file; a failure is shown on the file's tab unless `quiet` (reads for a diff or a revert, where the path
+   * may be gone or not open at all: reporting there would leave a stray entry in the open-files map). */
+  async function readFile(path: string, quiet = false): Promise<FileRead | null> {
     try {
       return await call<FileRead>("polymind.ide.file.read", { path });
     } catch (e) {
-      patchFile(path, { loading: false, error: errorText(e) });
+      if (!quiet) {
+        patchFile(path, { loading: false, error: errorText(e) });
+      }
       return null;
     }
   }
@@ -310,7 +316,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   function openDiff(path: string, source: ChangeSource) {
-    const id = `diff:${source}:${path}`;
+    const id = ideTabId({ kind: "diff", path, source });
     batch(() => {
       if (!tabs().some((t) => t.id === id)) {
         setTabs((t) => [...t, { id, kind: "diff", path, source }]);
@@ -320,7 +326,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   function openMerge(path: string) {
-    const id = `merge:${path}`;
+    const id = ideTabId({ kind: "merge", path });
     batch(() => {
       if (!tabs().some((t) => t.id === id)) {
         setTabs((t) => [...t, { id, kind: "merge", path }]);
@@ -497,26 +503,39 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     const to = joinPath(dirname(path), newName);
     try {
       await call("polymind.ide.file.rename", { from: path, to });
-      // retarget open tabs under the renamed path
-      const moved = (p: string) => (p === path ? to : p.startsWith(`${path}/`) ? to + p.slice(path.length) : p);
+      // retarget open tabs under the renamed path; a moved tab remounts, so its unsaved text is carried over
+      const moved = (p: string) => movedPath(p, path, to);
+      const oldTabs = tabs();
+      const nextTabs = oldTabs.map((t) => {
+        const np = moved(t.path);
+        if (np === t.path) {
+          return t;
+        }
+        const next = { ...t, path: np } as IdeTab;
+        return { ...next, id: ideTabId(next) } as IdeTab;
+      });
+      const idMap = new Map(oldTabs.map((t, i) => [t.id, nextTabs[i]!.id]));
+      const drafts = new Map<string, string>();
+      for (const [k, v] of Object.entries(files())) {
+        const ed = editors.get(fileTabId(k));
+        if (v.dirty && ed && moved(k) !== k) {
+          drafts.set(k, ed.getText());
+        }
+      }
       batch(() => {
-        setTabs((list) =>
-          list.map((t) => {
-            const np = moved(t.path);
-            return np === t.path ? t : ({ ...t, path: np, id: t.kind === "file" ? fileTabId(np) : t.id.replace(t.path, np) } as IdeTab);
-          }),
-        );
+        setTabs(nextTabs);
         setFiles((f) => {
           const out: Record<string, FileState> = {};
           for (const [k, v] of Object.entries(f)) {
             const np = moved(k);
-            out[np] = { ...v, path: np };
+            const draft = drafts.get(k);
+            out[np] = { ...v, path: np, ...(draft !== undefined ? { draft } : {}) };
           }
           return out;
         });
         const a = activeId();
         if (a) {
-          setActiveId(a.replace(path, to));
+          setActiveId(idMap.get(a) ?? a);
         }
       });
       await loadDir(dirname(path));
@@ -588,8 +607,10 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
 
   // ------------------------------------------------------------------------------------------ changes
   async function loadChanges(since?: string) {
+    // a write is only visible to reads after a flush: use the new value directly
+    const sinceCheckpoint = since !== undefined ? since || null : sinceId();
     if (since !== undefined) {
-      setSinceId(since);
+      setSinceId(sinceCheckpoint);
     }
     const key = sessionKey();
     if (!key) {
@@ -609,20 +630,25 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     try {
       const r = await call<ChangesResult>("polymind.ide.changes", {
         sessionKey: key,
-        ...(sinceId() ? { sinceCheckpointId: sinceId() } : {}),
+        ...(sinceCheckpoint ? { sinceCheckpointId: sinceCheckpoint } : {}),
       });
       setChanges(r);
       setReviewedMap(r.reviewed ?? {});
       setChangesError(null);
-      const paths = r.files.map((f) => f.path);
-      if (paths.length) {
-        const st = await call<{ files: { path: string; hash?: string }[] }>("polymind.ide.stat", { paths });
-        setHashes(Object.fromEntries(st.files.filter((f) => f.hash).map((f) => [f.path, f.hash as string])));
-      } else {
-        setHashes({});
-      }
       if (r.files.length === 0 && r.git.files.length > 0 && changeSource() === "session") {
         setChangeSource("git");
+      }
+      const paths = r.files.map((f) => f.path);
+      if (paths.length) {
+        // the hashes only drive the "reviewed" marks: a failed stat keeps the change list it belongs to
+        try {
+          const st = await call<{ files: { path: string; hash?: string }[] }>("polymind.ide.stat", { paths });
+          setHashes(Object.fromEntries(st.files.filter((f) => f.hash).map((f) => [f.path, f.hash as string])));
+        } catch {
+          // the next refresh tries again
+        }
+      } else {
+        setHashes({});
       }
     } catch (e) {
       setChangesError(errorText(e));
@@ -702,7 +728,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       return false;
     }
     // what is on disk now, so "Undo" can put it back
-    const before = await readFile(path).catch(() => null);
+    const before = await readFile(path, true);
     const beforeText = before?.kind === "text" ? (before.content ?? "") : null;
     let trashId: string | null = null;
     try {
@@ -718,7 +744,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           const r = await call<{ trashId: string }>("polymind.ide.file.delete", { path });
           trashId = r.trashId;
         } else if (baseText !== undefined) {
-          const cur = await readFile(path);
+          const cur = await readFile(path, true);
           await call("polymind.ide.file.write", {
             path,
             content: baseText,
@@ -765,11 +791,11 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   async function baseOf(path: string, source: ChangeSource): Promise<{ base: string; current: string | null; currentHash: string | null; note?: "truncated" | "binary" | "mismatch" }> {
     if (source === "git") {
       const d = await call<{ base: string | null }>("polymind.ide.git.diff", { path });
-      const read = await readFile(path).catch(() => null);
+      const read = await readFile(path, true);
       return { base: d.base ?? "", current: read?.kind === "text" ? (read.content ?? "") : null, currentHash: read?.hash ?? null };
     }
     const change = changes()?.files.find((f) => f.path === path);
-    const read = change?.status === "deleted" ? null : await readFile(path);
+    const read = change?.status === "deleted" ? null : await readFile(path, true);
     if (read && read.kind !== "text") {
       return { base: "", current: null, currentHash: read.hash, note: "binary" };
     }
@@ -790,13 +816,32 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   // ------------------------------------------------------------------------------------------ refresh
-  let refreshing = false;
-  /** Checks open files against the disk (the agent may have changed them) and reloads tree, git and changes. */
-  async function refreshAll(_full = false) {
+  let refreshing: Promise<void> | null = null;
+  let refreshAgain = false;
+  /**
+   * Checks open files against the disk (the agent may have changed them) and reloads tree, git and changes. A call made
+   * while a refresh runs (for example right after a revert) is not dropped: one more refresh follows, and the returned
+   * promise settles after it.
+   */
+  async function refreshAll(_full = false): Promise<void> {
     if (refreshing) {
-      return;
+      refreshAgain = true;
+      return refreshing;
     }
-    refreshing = true;
+    refreshing = (async () => {
+      do {
+        refreshAgain = false;
+        await refreshOnce();
+      } while (refreshAgain);
+    })();
+    try {
+      await refreshing;
+    } finally {
+      refreshing = null;
+    }
+  }
+
+  async function refreshOnce() {
     try {
       const open = Object.keys(files());
       if (open.length) {
@@ -832,8 +877,6 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       }
     } catch {
       // the next tick tries again
-    } finally {
-      refreshing = false;
     }
   }
 

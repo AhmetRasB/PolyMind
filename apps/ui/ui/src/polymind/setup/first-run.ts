@@ -25,7 +25,8 @@ export function installFirstRun(app: ApplicationContext): void {
     return;
   }
   let checked = false;
-  const stop = app.gateway.subscribe((snapshot) => {
+  let stop: (() => void) | undefined;
+  const check = (snapshot: typeof app.gateway.snapshot) => {
     if (checked || snapshot.phase !== "connected" || !snapshot.client) {
       return;
     }
@@ -34,7 +35,7 @@ export function installFirstRun(app: ApplicationContext): void {
       return;
     }
     checked = true;
-    stop();
+    stop?.();
     const path = location.pathname.replace(/\/+$/, "");
     const onLanding = path === "" || path === "/" || path.startsWith("/chat") || path.startsWith("/new");
     if (!onLanding) {
@@ -49,5 +50,8 @@ export function installFirstRun(app: ApplicationContext): void {
         }
       })
       .catch(() => undefined);
-  });
+  };
+  stop = app.gateway.subscribe(check);
+  // the gateway may already be connected (warm boot): no further snapshot would arrive to trigger the check
+  check(app.gateway.snapshot);
 }

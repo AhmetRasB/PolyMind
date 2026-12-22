@@ -232,15 +232,18 @@ function SignedIn(props: {
   const name = () => nameDraft() ?? settings()?.deviceName ?? props.st.deviceName;
   const nameChanged = () => name().trim() !== "" && name().trim() !== (settings()?.deviceName ?? props.st.deviceName);
 
-  const save = async (patch: Parameters<typeof setRemoteSettings>[0], key: string, done?: string) => {
+  /** True when the change was saved. */
+  const save = async (patch: Parameters<typeof setRemoteSettings>[0], key: string, done?: string): Promise<boolean> => {
     setBusy(key);
     try {
       await setRemoteSettings(patch);
       if (done) {
         showToast({ message: done, severity: "success" });
       }
+      return true;
     } catch (e) {
       props.onFail(e);
+      return false;
     } finally {
       setBusy(null);
     }
@@ -371,9 +374,19 @@ function SignedIn(props: {
             class="pm-acc-actions"
             onSubmit={(e) => {
               e.preventDefault();
-              if (nameChanged()) {
-                void save({ deviceName: name().trim() }, "name", rs("deviceNameSaved")).then(() => setNameDraft(null));
+              if (!nameChanged()) {
+                return;
               }
+              if (deviceNameProblem(name()) !== null) {
+                props.onNotice({ tone: "danger", text: deviceNameProblem(name()) === "long" ? rs("renameTooLong") : rs("renameInvalid") });
+                return;
+              }
+              // A failed save keeps what was typed (the error is shown above the card).
+              void save({ deviceName: name().trim() }, "name", rs("deviceNameSaved")).then((ok) => {
+                if (ok) {
+                  setNameDraft(null);
+                }
+              });
             }}
           >
             <input

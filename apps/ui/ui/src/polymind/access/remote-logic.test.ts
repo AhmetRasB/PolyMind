@@ -21,6 +21,7 @@ import {
   mergeAudit,
   msLeft,
   nextPollDelayMs,
+  pairOfferDead,
   remainingShare,
   remoteErrorCode,
   remoteRelayCode,
@@ -261,5 +262,15 @@ describe("phone names", () => {
     expect(m.get("bbbb2")).toBe("iPhone (d3)");
     const same = distinctDeviceNames([dev("aaaa1", "iPhone", 10), dev("bbbb2", "iPhone", 20)], day);
     expect(same.get("aaaa1")).not.toBe(same.get("bbbb2"));
+  });
+
+  it("shows a pairing offer the desktop forgot as expired even though polling already stopped", () => {
+    const base = { hasOffer: true, terminal: false, gone: false, deadlineMs: 10_000, leftMs: 5_000, state: "waiting" as const };
+    expect(pairOfferDead(base)).toBe(false);
+    expect(pairOfferDead({ ...base, terminal: true, gone: true })).toBe(true);
+    expect(pairOfferDead({ ...base, leftMs: 0 })).toBe(true);
+    expect(pairOfferDead({ ...base, leftMs: 0, state: "needs_approval" })).toBe(false);
+    expect(pairOfferDead({ ...base, leftMs: 0, terminal: true })).toBe(false);
+    expect(pairOfferDead({ ...base, hasOffer: false, gone: true })).toBe(false);
   });
 });

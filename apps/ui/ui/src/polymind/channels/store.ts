@@ -111,21 +111,31 @@ export function fail(e: unknown) {
   say("danger", formatUiError(e));
 }
 
+// The 5 s poll, change events and actions overlap loads: only the newest request may publish, so an older answer
+// can never bring back a deleted channel or an answered pairing request.
+let loadSeq = 0;
+
 export async function load(quiet = false) {
+  const seq = ++loadSeq;
   if (!quiet) {
     setLoading(true);
+    setLoadError(null);
   }
   try {
-    setLoadError(null);
-    const [view, pairing] = await Promise.all([call<ChannelsView>(METHOD.list), call<{ requests: PairingView[] }>(METHOD.pairings)]);
-    setData(view);
-    setPairings(pairing.requests);
+    const [view, pairing] = await Promise.all([call<ChannelsView>(METHOD.list), call<{ requests?: PairingView[] }>(METHOD.pairings)]);
+    if (seq === loadSeq) {
+      setData(view);
+      setPairings(Array.isArray(pairing?.requests) ? pairing.requests : []);
+      setLoadError(null);
+    }
   } catch (e) {
-    if (!quiet) {
+    if (!quiet && seq === loadSeq) {
       setLoadError(formatUiError(e));
     }
   } finally {
-    setLoading(false);
+    if (seq === loadSeq) {
+      setLoading(false);
+    }
   }
 }
 
@@ -133,7 +143,7 @@ export async function load(quiet = false) {
 export async function loadModels() {
   try {
     const r = await call<{ models: ModelChoice[] }>(METHOD.models);
-    setModels(r.models.filter((m) => m.usable));
+    setModels((Array.isArray(r?.models) ? r.models : []).filter((m) => m.usable));
   } catch {
     setModels([]);
   }

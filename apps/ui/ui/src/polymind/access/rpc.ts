@@ -55,7 +55,8 @@ export function loadOnce<T>(method: string, params: () => unknown = () => ({})):
     try {
       const value = await call<T>(method, params());
       if (mine === serial) {
-        setData(value);
+        // Function form: a generic `T` could itself be a function, which the setter would call.
+        setData(() => value as T);
         setError(null);
       }
     } catch (e) {

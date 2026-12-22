@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isDestructiveTool, newToolNames, parseMcpImport, toolWords } from "./mcp-logic.ts";
+import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, toolWords } from "./mcp-logic.ts";
 
 describe("parseMcpImport", () => {
   it("accepts valid entries and lists the invalid ones with a reason", () => {
@@ -71,5 +71,15 @@ describe("newToolNames", () => {
     expect(newToolNames(undefined, ["a", "b"])).toEqual([]);
     expect(newToolNames(["a"], ["a", "danger_wipe"])).toEqual(["danger_wipe"]);
     expect(newToolNames(["a", "b"], ["a"])).toEqual([]);
+  });
+});
+
+describe("firstCommandWord", () => {
+  it("returns the program, keeping spaces inside a quoted path", () => {
+    expect(firstCommandWord("npx -y @scope/server /tmp")).toBe("npx");
+    expect(firstCommandWord('"C:\\Program Files\\nodejs\\npx.cmd" -y x')).toBe("C:\\Program Files\\nodejs\\npx.cmd");
+    expect(firstCommandWord('"/opt/my \\"tool\\"/bin" --serve')).toBe('/opt/my "tool"/bin');
+    expect(firstCommandWord("uvx")).toBe("uvx");
+    expect(firstCommandWord("")).toBe("");
   });
 });

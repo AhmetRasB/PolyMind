@@ -203,6 +203,10 @@ const S = {
     "This saved session has no round data to load (only its report was saved). You can still read and copy the report.",
     "Bu kayıtlı oturumda yüklenecek tur verisi yok (yalnızca raporu kaydedilmiş). Raporu okuyup kopyalayabilirsiniz.",
   ],
+  projectBusy: [
+    "Wait for the running council to finish (or stop it) before choosing another project.",
+    "Başka bir proje seçmeden önce çalışan konseyin bitmesini bekleyin (ya da durdurun).",
+  ],
   historyBusy: ["Wait for the running discussion to finish (or stop it) before loading another session.", "Başka bir oturumu yüklemeden önce çalışan tartışmanın bitmesini bekleyin (ya da durdurun)."],
   noticeResumed: [
     "Loaded {n} round(s) of “{project}”: the answers, the plan and the roles are back. Ask a follow-up to continue.",

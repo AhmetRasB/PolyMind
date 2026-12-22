@@ -9,6 +9,11 @@ import type { TermHandle } from "./terminal.ts";
 
 type Term = { id: string; title: string; exited: boolean };
 
+/** "zsh", "bash", "pwsh": the name of the shell program, for the tab title. */
+function shellName(shell: string | undefined): string {
+  return ((shell ?? "").split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "") || "shell";
+}
+
 function b64ToBytes(b64: string): Uint8Array {
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
@@ -105,7 +110,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     setError(null);
     try {
       const r = await s.call<{ terminalId: string; shell: string }>("polymind.ide.terminal.open", { cols: 100, rows: 28 });
-      const title = `${(r.shell.split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "") || "shell"} ${++counter}`;
+      const title = `${shellName(r.shell)} ${++counter}`;
       setTerms((list) => [...list, { id: r.terminalId, title, exited: false }]);
       setActive(r.terminalId);
     } catch (e) {
@@ -140,7 +145,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
           for (const t of mine) {
             reattached.add(t.terminalId);
           }
-          setTerms(mine.map((t) => ({ id: t.terminalId, title: `${t.shell || "shell"} ${++counter}`, exited: false })));
+          setTerms(mine.map((t) => ({ id: t.terminalId, title: `${shellName(t.shell)} ${++counter}`, exited: false })));
           setActive(mine[0]?.terminalId ?? null);
         } else {
           await open();

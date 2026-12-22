@@ -79,7 +79,25 @@ export async function startCapture(options: CaptureOptions, cfg: Partial<VadConf
     throw new CaptureError("failed", error instanceof Error ? error.message : String(error));
   }
   const mime = pickRecorderMime((m) => MediaRecorder.isTypeSupported(m));
-  const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+  let recorder: MediaRecorder;
+  let ctx: AudioContext;
+  let analyser: AnalyserNode;
+  try {
+    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    ctx = new AudioContext();
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+  } catch (error) {
+    // Never leave the microphone on when the recorder could not be set up.
+    stream.getTracks().forEach((track) => track.stop());
+    throw new CaptureError("failed", error instanceof Error ? error.message : String(error));
+  }
+  // Safari creates the context suspended outside a click (the next turn of a continuous conversation): without
+  // resume() the analyser reads silence and the turn would never be detected.
+  if (ctx.state === "suspended") {
+    void ctx.resume().catch(() => undefined);
+  }
   const type = recorder.mimeType || mime || "audio/webm";
   const chunks: Blob[] = [];
   recorder.ondataavailable = (e) => {
@@ -87,21 +105,22 @@ export async function startCapture(options: CaptureOptions, cfg: Partial<VadConf
       chunks.push(e.data);
     }
   };
-  const ctx = new AudioContext();
-  const analyser = ctx.createAnalyser();
-  analyser.fftSize = 1024;
-  ctx.createMediaStreamSource(stream).connect(analyser);
   const buffer = new Float32Array(analyser.fftSize);
   const vadCfg: VadConfig = { ...VAD_DEFAULTS, silenceMs: options.silenceMs, ...cfg };
   let vad = initialVad();
   let reason: CaptureEnd = "manual";
   let finished = false;
+  let stopRequested = false;
+  let stopGuard: number | undefined;
   let resolveResult!: (r: CaptureResult) => void;
   const result = new Promise<CaptureResult>((resolve) => {
     resolveResult = resolve;
   });
   const TICK_MS = 60;
   const timer = window.setInterval(() => {
+    if (stopRequested) {
+      return;
+    }
     analyser.getFloatTimeDomainData(buffer);
     const rms = rmsOf(buffer);
     options.onLevel(Math.min(1, rms * 6));
@@ -114,30 +133,57 @@ export async function startCapture(options: CaptureOptions, cfg: Partial<VadConf
       stop(step.event);
     }
   }, TICK_MS);
-  const cleanup = () => {
-    window.clearInterval(timer);
-    stream.getTracks().forEach((track) => track.stop());
-    void ctx.close().catch(() => undefined);
-    options.onLevel(0);
-  };
-  recorder.onstop = () => {
+  const finish = () => {
     if (finished) {
       return;
     }
     finished = true;
-    cleanup();
+    window.clearInterval(timer);
+    window.clearTimeout(stopGuard);
+    stream.getTracks().forEach((track) => track.stop());
+    void ctx.close().catch(() => undefined);
+    options.onLevel(0);
     resolveResult({ blob: reason === "cancelled" ? null : new Blob(chunks, { type }), mime: type, heardSpeech: vad.heardSpeech, end: reason });
   };
+  recorder.onstop = finish;
+  // A recorder that fails (device unplugged, encoder error) ends the capture with what was recorded so far.
+  recorder.onerror = () => stop("manual");
+  /** Asks the recorder to stop; the result comes with its `stop` event, after the last audio chunk was delivered.
+   *  Only the first request counts (the detector keeps reporting the end of the turn on every tick), except that a
+   *  later cancel still drops the recording. */
   function stop(why: CaptureEnd) {
-    if (recorder.state === "inactive") {
-      if (!finished) {
-        recorder.onstop?.(new Event("stop"));
+    if (finished) {
+      return;
+    }
+    if (stopRequested) {
+      if (why === "cancelled") {
+        reason = "cancelled";
       }
       return;
     }
+    stopRequested = true;
     reason = why;
-    recorder.stop();
+    window.clearInterval(timer);
+    if (recorder.state === "inactive") {
+      finish();
+      return;
+    }
+    try {
+      recorder.stop();
+    } catch {
+      finish();
+      return;
+    }
+    // Some engines never fire `stop` after an error: do not hang the conversation.
+    stopGuard = window.setTimeout(finish, 3000);
   }
-  recorder.start(250);
+  try {
+    recorder.start(250);
+  } catch (error) {
+    stopRequested = true;
+    reason = "cancelled";
+    finish();
+    throw new CaptureError("failed", error instanceof Error ? error.message : String(error));
+  }
   return { result, stop: () => stop("manual"), cancel: () => stop("cancelled") };
 }

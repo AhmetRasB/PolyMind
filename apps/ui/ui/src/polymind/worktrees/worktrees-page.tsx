@@ -19,7 +19,7 @@ import { openChatSession } from "../common/open-session.ts";
 import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
-import { branchSlug, defaultStartBranch, selectableBranches, type BranchRow } from "./logic.ts";
+import { branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, worktreeError, type BranchRow } from "./logic.ts";
 import { tw } from "./strings.ts";
 
 type Session = { key: string; title: string; updatedAt: number; running: boolean };
@@ -60,6 +60,19 @@ type Branches = { branches: BranchRow[]; defaultBranch?: string; headBranch?: st
 
 const METHOD = "worktrees.list";
 
+/** An error from a worktree call, in the UI language when the server's text is one of its fixed messages. */
+function wtErrorText(e: unknown): string {
+  const code = (e as { details?: { code?: string } })?.details?.code;
+  const message = errText(e);
+  const known = worktreeError(message, code);
+  return known ? tw(known.key, known.params) : message;
+}
+
+/** The row's title: the branch, or "Detached at abc123" (the server sends the English "(detached)"). */
+function branchLabel(w: { branch: string; detached: boolean; head: string }): string {
+  return w.detached ? tw("detachedAt", { head: w.head || "HEAD" }) : w.branch;
+}
+
 type CreateForm = { projectId: string; kind: "new" | "existing"; newBranch: string; base: string; existing: string; folder: string; folderTouched: boolean };
 
 export function WorktreesPage() {
@@ -95,7 +108,7 @@ export function WorktreesPage() {
       const r = await gw.call<{ key: string; entry?: { agentId?: string } }>("sessions.create", {
         cwd: w.path,
         ...(w.projectId ? { projectId: w.projectId } : {}),
-        label: w.isMain ? `${w.projectName ?? w.name}` : `${w.projectName ?? ""} · ${w.branch}`.replace(/^ · /, ""),
+        label: w.isMain ? `${w.projectName ?? w.name}` : `${w.projectName ?? ""} · ${branchLabel(w)}`.replace(/^ · /, ""),
       });
       openChatSession(app, r.key, { agentId: r.entry?.agentId });
     } catch (e) {
@@ -119,7 +132,7 @@ export function WorktreesPage() {
       say("info", r.pruned > 0 ? tw("pruned", { n: r.pruned }) : tw("prunedNone"));
       await L.load(true);
     } catch (e) {
-      say("danger", tw("actionFailed", { e: errText(e) }));
+      say("danger", tw("actionFailed", { e: wtErrorText(e) }));
     } finally {
       setBusy(null);
     }
@@ -132,15 +145,19 @@ export function WorktreesPage() {
   const [creating, setCreating] = createSignal(false);
   const [formError, setFormError] = createSignal<string | null>(null);
 
+  let branchesSeq = 0;
   async function loadBranches(projectId: string) {
+    const seq = ++branchesSeq;
     setBranches(null);
+    setFormError(null);
     if (!projectId) {
+      setBranchesLoading(false);
       return;
     }
     setBranchesLoading(true);
     try {
       const b = await gw.call<Branches>("worktrees.branches", { projectId });
-      if (form()?.projectId === projectId) {
+      if (seq === branchesSeq && form()?.projectId === projectId) {
         setBranches(b);
         const f = form();
         if (f) {
@@ -148,9 +165,13 @@ export function WorktreesPage() {
         }
       }
     } catch (e) {
-      setFormError(errText(e));
+      if (seq === branchesSeq) {
+        setFormError(wtErrorText(e));
+      }
     } finally {
-      setBranchesLoading(false);
+      if (seq === branchesSeq) {
+        setBranchesLoading(false);
+      }
     }
   }
 
@@ -161,7 +182,7 @@ export function WorktreesPage() {
     void loadBranches(id);
   }
 
-  const folderFor = (f: CreateForm) => branchSlug(f.kind === "new" ? f.newBranch : f.existing);
+  const folderFor = (f: CreateForm) => (f.kind === "new" ? branchSlug(f.newBranch) : existingBranchFolder(f.existing, branches()?.branches ?? []));
   const effectiveFolder = (f: CreateForm) => (f.folderTouched ? f.folder : folderFor(f));
   const project = (id: string) => (L.data()?.projects ?? []).find((p) => p.id === id);
   const previewPath = (f: CreateForm) => {
@@ -190,7 +211,7 @@ export function WorktreesPage() {
       say("success", tw("created", { path: r.path }));
       await L.load(true);
     } catch (e) {
-      setFormError(errText(e));
+      setFormError(wtErrorText(e));
     } finally {
       setCreating(false);
     }
@@ -200,6 +221,9 @@ export function WorktreesPage() {
   const [rm, setRm] = createSignal<{ w: Worktree; force: boolean; deleteBranch: boolean; needForce: boolean } | null>(null);
   const [removing, setRemoving] = createSignal(false);
   const [rmError, setRmError] = createSignal<string | null>(null);
+
+  /** git refuses without --force for changed or locked worktrees (a missing folder is only pruned). */
+  const rmNeedsForce = (d: { w: Worktree; needForce: boolean }) => !d.w.missing && ((d.w.dirtyCount ?? 0) > 0 || d.w.locked || d.needForce);
 
   async function confirmRemove() {
     const d = rm();
@@ -223,8 +247,11 @@ export function WorktreesPage() {
       if (code === "DIRTY") {
         setRm({ ...d, needForce: true });
         setRmError(tw("needForce"));
+      } else if (code === "LOCKED") {
+        setRm({ ...d, needForce: true });
+        setRmError(tw("errLocked"));
       } else {
-        setRmError(errText(e));
+        setRmError(wtErrorText(e));
       }
     } finally {
       setRemoving(false);
@@ -304,7 +331,7 @@ export function WorktreesPage() {
                               <div class="pm-hub-item">
                                 <span class="pm-hub-item__main">
                                   <span class="pm-hub-item__title">
-                                    <strong>{w.branch}</strong>
+                                    <strong>{branchLabel(w)}</strong>
                                   </span>
                                   <span class="pm-hub-item__meta">
                                     <span class="pm-hub-mono">{w.path}</span>
@@ -496,7 +523,7 @@ export function WorktreesPage() {
             footer={
               <>
                 <button class="btn" type="button" onClick={() => setRm(null)}>{tw("cancel")}</button>
-                <button class="btn danger" type="button" disabled={removing() || (((d().w.dirtyCount ?? 0) > 0 || d().needForce) && !d().force)} onClick={() => void confirmRemove()}>
+                <button class="btn danger" type="button" disabled={removing() || (rmNeedsForce(d()) && !d().force)} onClick={() => void confirmRemove()}>
                   {removing() ? tw("rmRemoving") : tw("rmConfirm")}
                 </button>
               </>
@@ -506,17 +533,20 @@ export function WorktreesPage() {
               <Show when={rmError()}>
                 {(e) => <InlineAlert tone="warning" role="alert">{e()}</InlineAlert>}
               </Show>
-              <p>{tw("rmText", { path: d().w.path, branch: d().w.branch })}</p>
+              <p>{d().w.detached ? tw("rmTextDetached", { path: d().w.path, head: d().w.head || "HEAD" }) : tw("rmText", { path: d().w.path, branch: d().w.branch })}</p>
+              <Show when={d().w.locked}>
+                <InlineAlert tone="warning">{tw("rmLocked", { reason: d().w.lockReason ? ` (${d().w.lockReason})` : "" })}</InlineAlert>
+              </Show>
               <Show when={(d().w.dirtyCount ?? 0) > 0}>
                 <InlineAlert tone="warning">{(d().w.dirtyCount ?? 0) === 1 ? tw("rmDirtyOne") : tw("rmDirty", { n: d().w.dirtyCount ?? 0 })}</InlineAlert>
               </Show>
               <Show when={d().w.sessions.length > 0}>
                 <InlineAlert tone="info">{d().w.sessions.length === 1 ? tw("rmSessionOne") : tw("rmSessions", { n: d().w.sessions.length })}</InlineAlert>
               </Show>
-              <Show when={(d().w.dirtyCount ?? 0) > 0 || d().needForce}>
+              <Show when={rmNeedsForce(d())}>
                 <label class="pm-hub-actions">
                   <input type="checkbox" checked={d().force} onChange={(e) => setRm({ ...d(), force: e.currentTarget.checked })} />
-                  <span>{tw("rmForce")}</span>
+                  <span>{d().w.locked && !((d().w.dirtyCount ?? 0) > 0) ? tw("rmForceLocked") : tw("rmForce")}</span>
                 </label>
               </Show>
               <Show when={!d().w.detached}>

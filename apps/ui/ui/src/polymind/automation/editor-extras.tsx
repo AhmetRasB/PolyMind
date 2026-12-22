@@ -165,7 +165,7 @@ export function SchedulePreview(props: CronProps) {
             when={p().ok}
             fallback={
               <span class="cron-error" role="alert">
-                {p().error}
+                {ta("previewInvalid", { e: p().error ?? "" })}
               </span>
             }
           >
@@ -180,8 +180,11 @@ export function SchedulePreview(props: CronProps) {
                 )}
               </For>
             </Show>
-            <Show when={p().note}>
+            <Show when={p().note && (p().nextRuns ?? []).length > 0}>
               <div>{ta("previewPast")}</div>
+            </Show>
+            <Show when={(p().nextRuns ?? []).length > 0 && p().utcOffset}>
+              {(offset) => <div>{ta("previewLocalTime", { offset: offset() })}</div>}
             </Show>
           </Show>
         </div>

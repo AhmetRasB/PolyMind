@@ -83,6 +83,14 @@ const emptyTranscriptItems: [] = [];
 
 export class ChatPaneRuntime extends ChatPaneLayoutRender {
   private readonly resourceProps = createChatPaneResourceProps();
+  private resendRegistration: (() => void) | undefined; // POLYMIND
+
+  override dispose() {
+    // POLYMIND: a closed pane no longer answers "try again" / "edit and resend".
+    this.resendRegistration?.();
+    this.resendRegistration = undefined;
+    super.dispose();
+  }
 
   render(
     readProviderReview?: () => ChatProviderReviewOwner | undefined,
@@ -222,8 +230,15 @@ export class ChatPaneRuntime extends ChatPaneLayoutRender {
       onRewind: (entryId) => this.rewindToMessage(entryId),
       onFork: (entryId) => this.forkFromMessage(entryId),
     });
-    // POLYMIND: "try again" / "edit and resend" buttons of the transcript land here.
-    registerResendHandler(state.sessionKey, (text, mode) => {
+    // POLYMIND: "try again" / "edit and resend" buttons of the transcript land here. The registration is replaced
+    // on every render and dropped on dispose, so a pane that switched sessions (or was closed) never sends into a
+    // session it no longer shows.
+    const resendSessionKey = state.sessionKey;
+    this.resendRegistration?.();
+    this.resendRegistration = registerResendHandler(resendSessionKey, (text, mode) => {
+      if (this.state !== state || state.sessionKey !== resendSessionKey) {
+        return;
+      }
       if (mode === "send") {
         void state.handleSendChat(text);
         return;

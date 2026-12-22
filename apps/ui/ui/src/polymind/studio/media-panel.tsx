@@ -9,9 +9,11 @@ import {
   errorMessage,
   fileName,
   loadFileBlobUrl,
+  releaseFileBlobUrl,
   type StudioGateway,
 } from "./api.ts";
 import { ps, type StudioKey } from "./i18n.ts";
+import { clampDuration, effectiveOption, runnablePicks } from "./media-logic.ts";
 import { Badge, ErrorNote, Field } from "./ui.tsx";
 
 type Kind = "image" | "video" | "speech" | "transcription" | "music";
@@ -36,7 +38,6 @@ type MediaModel = {
   local: boolean;
   voices: string[];
   sizes: string[];
-  priceHint: string | null;
   languages?: string[] | null;
   turkishReason?: string | null;
   signupUrl: string | null;
@@ -195,7 +196,8 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         setFormError(ps("media.generateBlocked", { type: kindLabel(k) }));
         return;
       }
-      if (picked()[k].length === 0) {
+      // a picked model that lost its key or left the list since it was ticked must not be sent
+      if (runnablePicks(picked()[k], models() ?? [], k).length === 0) {
         setFormError(ps("media.pickModel", { type: kindLabel(k) }));
         return;
       }
@@ -204,22 +206,26 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     let started = 0;
     try {
       for (const k of ks) {
-        const params: Record<string, unknown> = { kind: k, models: picked()[k], prompt: prompt() };
+        const params: Record<string, unknown> = {
+          kind: k,
+          models: runnablePicks(picked()[k], models() ?? [], k),
+          prompt: prompt(),
+        };
         if (k === "image") {
           params.count = count();
-          const s = size()[k] ?? sizesFor(k)[0];
+          const s = effectiveOption(size()[k], sizesFor(k));
           if (s) {
             params.size = s;
           }
         }
         if (k === "video" || k === "music") {
-          params.durationSecs = duration();
-          const s = size()[k];
+          params.durationSecs = clampDuration(duration());
+          const s = effectiveOption(size()[k], sizesFor(k));
           if (s) {
             params.size = s;
           }
         }
-        if (k === "speech" && voice()) {
+        if (k === "speech" && voice() && voicesFor().includes(voice())) {
           params.voice = voice();
         }
         if (k === "transcription") {
@@ -236,6 +242,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       showToast({ message: (started === 1 ? ps("media.startedOne") : ps("media.started", { n: started })), severity: "success" });
     } catch (e) {
       setFormError(errorMessage(e));
+      // the types before the failing one did start: say so, they are already in the queue
+      if (started > 0) {
+        showToast({ message: started === 1 ? ps("media.startedOne") : ps("media.started", { n: started }), severity: "info" });
+      }
     } finally {
       setStarting(false);
     }
@@ -356,7 +366,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                       <Field label={ps("media.size")}>
                         <select
                           class="settings-select settings-input"
-                          value={size().image ?? sizesFor("image")[0] ?? ""}
+                          value={effectiveOption(size().image, sizesFor("image")) ?? ""}
                           onChange={(event) => setSize((prev) => ({ ...prev, image: event.currentTarget.value }))}
                         >
                           <For each={sizesFor("image")}>{(s) => <option value={s}>{s}</option>}</For>
@@ -388,14 +398,15 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                           min="1"
                           max="600"
                           value={duration()}
-                          onInput={(event) => setDuration(Number(event.currentTarget.value) || 5)}
+                          onInput={(event) => setDuration(Number(event.currentTarget.value))}
+                          onBlur={() => setDuration(clampDuration(duration()))}
                         />
                       </Field>
                       <Show when={k === "video" && sizesFor("video").length > 0}>
                         <Field label={ps("media.size")}>
                           <select
                             class="settings-select settings-input"
-                            value={size().video ?? ""}
+                            value={effectiveOption(size().video, sizesFor("video")) ?? ""}
                             onChange={(event) => setSize((prev) => ({ ...prev, video: event.currentTarget.value }))}
                           >
                             <For each={sizesFor("video")}>{(s) => <option value={s}>{s}</option>}</For>
@@ -408,7 +419,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                     <Field label={ps("media.voice")}>
                       <select
                         class="settings-select settings-input"
-                        value={voice()}
+                        value={voicesFor().includes(voice()) ? voice() : ""}
                         onChange={(event) => setVoice(event.currentTarget.value)}
                       >
                         <option value="">{ps("media.voiceDefault")}</option>
@@ -491,9 +502,6 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
       <span>
         <span class="studio-model__name">
           {cleanName(m().displayName)}
-          <Show when={m().free && !m().needsKey}>
-            <Badge kind="free">{ps("media.freeBadge")}</Badge>
-          </Show>
           <Show when={m().keyless && !m().local}>
             <Badge kind="ok">{ps("media.keyless")}</Badge>
           </Show>
@@ -501,7 +509,7 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
             <Badge>{ps("media.local")}</Badge>
           </Show>
           <Show when={m().needsKey}>
-            <Badge kind="key">{m().free ? ps("media.freeNeedsKey") : ps("media.needsKey")}</Badge>
+            <Badge kind="key">{ps("media.needsKey")}</Badge>
           </Show>
           <Show when={getLocale() === "tr" && m().turkishReason}>
             <Badge kind="ok">{ps("media.recommendedTr")}</Badge>
@@ -580,17 +588,43 @@ function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: M
   const [url, setUrl] = createSignal<string | null>(null);
   const [failure, setFailure] = createSignal<string | null>(null);
   onSettled(() => {
-    if (a().path && (isImage() || isVideo() || isAudio())) {
-      loadFileBlobUrl(gw, a().path)
-        .then(setUrl)
-        .catch((e) => setFailure(errorMessage(e)));
+    const path = a().path;
+    if (!path || !(isImage() || isVideo() || isAudio())) {
+      return;
     }
+    let gone = false;
+    let held = false;
+    loadFileBlobUrl(gw, path)
+      .then((u) => {
+        if (gone) {
+          releaseFileBlobUrl(path);
+          return;
+        }
+        held = true;
+        setUrl(u);
+      })
+      .catch((e) => {
+        if (!gone) {
+          setFailure(errorMessage(e));
+        }
+      });
+    return () => {
+      gone = true;
+      if (held) {
+        releaseFileBlobUrl(path);
+      }
+    };
   });
   const reveal = () =>
     void gw.call("polymind.files.reveal", { path: a().path }).catch((e) =>
       showToast({ message: ps("docs.openFailed", { message: errorMessage(e) }), severity: "error" }),
     );
-  const copy = () => void navigator.clipboard?.writeText(a().text ?? "");
+  const copy = () => {
+    const write = navigator.clipboard?.writeText(a().text ?? "");
+    void write?.catch((e: unknown) =>
+      showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" }),
+    );
+  };
   return (
     <figure class={["studio-tile", { "studio-tile--wide": isVideo() || Boolean(a().text) }]} style={{ margin: 0 }}>
       <div class="studio-tile__media">

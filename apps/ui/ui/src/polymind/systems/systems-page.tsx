@@ -1,6 +1,6 @@
 // POLYMIND: Systems. This computer and the Polymind server: versions, data folder and database sizes, MCP servers,
 // CLI agents found on the machine, local model services and the updater, with a refresh button.
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -16,10 +16,11 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
-import { formatBytes, formatDuration } from "../common/format.ts";
+import { formatBytes } from "../common/format.ts";
 import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { ts, type SysKey } from "./strings.ts";
+import { gbText, mcpStateView, uptimeParts } from "./logic.ts";
+import { ts } from "./strings.ts";
 
 type Info = {
   ts: number;
@@ -36,10 +37,23 @@ type UpdateCheck = { unsupported?: boolean; current?: string; available?: boolea
 
 const METHOD = "polymind.system.info";
 const OS_NAME: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
-const MCP_KIND: Record<string, "ok" | "warn" | "danger" | "muted" | "running"> = { running: "ok", starting: "running", stopped: "muted", error: "danger", disabled: "muted" };
 
-function gbText(mb: number | null | undefined): string {
-  return mb == null ? "-" : (mb / 1024).toFixed(mb >= 10 * 1024 ? 0 : 1);
+function ramText(totalMb: number | null, freeMb: number | null): string {
+  const total = gbText(totalMb);
+  if (!total || !totalMb) {
+    return ts("unknown");
+  }
+  const free = gbText(freeMb);
+  return free ? ts("ramValue", { total, free }) : ts("ramValueTotal", { total });
+}
+
+function gpuNames(gpus: unknown): string[] {
+  return Array.isArray(gpus) ? gpus.filter((g): g is string => typeof g === "string" && g.trim() !== "") : [];
+}
+
+function uptimeText(ms: number): string {
+  const u = uptimeParts(ms);
+  return ts(u.key, u.params);
 }
 
 export function SystemsPage() {
@@ -55,6 +69,8 @@ export function SystemsPage() {
     },
   );
   const [copied, setCopied] = createSignal(false);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(copiedTimer));
   const [upd, setUpd] = createSignal<{ busy: boolean; result: UpdateCheck | null; error: string | null }>({ busy: false, result: null, error: null });
   async function checkUpdates() {
     setUpd({ busy: true, result: null, error: null });
@@ -67,7 +83,8 @@ export function SystemsPage() {
   async function copyPath(path: string) {
     if (await copyToClipboard(path)) {
       setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => setCopied(false), 1800);
     }
   }
   const go = (route: string) => app.navigate(route as Parameters<typeof app.navigate>[0]);
@@ -110,9 +127,9 @@ export function SystemsPage() {
                             />
                             <SettingsRow
                               title={ts("ram")}
-                              control={<SettingsValue value={h().ramMb ? ts("ramValue", { total: gbText(h().ramMb), free: gbText(h().ramFreeMb) }) : ts("unknown")} />}
+                              control={<SettingsValue value={ramText(h().ramMb, h().ramFreeMb)} />}
                             />
-                            <SettingsRow title={ts("gpu")} control={<SettingsValue value={h().gpus.length > 0 ? h().gpus.join(", ") : ts("noGpu")} />} />
+                            <SettingsRow title={ts("gpu")} control={<SettingsValue value={gpuNames(h().gpus).length > 0 ? gpuNames(h().gpus).join(", ") : ts("noGpu")} />} />
                             <SettingsRow
                               title={ts("disk")}
                               control={<SettingsValue value={h().diskTotalGb ? ts("diskValue", { free: Math.round(h().diskFreeGb ?? 0), total: Math.round(h().diskTotalGb ?? 0) }) : ts("unknown")} />}
@@ -124,7 +141,7 @@ export function SystemsPage() {
 
                     <SettingsSection title={ts("appTitle")} description={ts("appDesc")}>
                       <SettingsRow title={ts("version")} control={<SettingsValue mono value={d().app.version} />} />
-                      <SettingsRow title={ts("uptime")} control={<SettingsValue value={formatDuration(d().app.uptimeMs)} />} />
+                      <SettingsRow title={ts("uptime")} control={<SettingsValue value={uptimeText(d().app.uptimeMs)} />} />
                       <SettingsRow title={ts("activeRuns")} control={<SettingsValue value={String(d().app.activeRuns)} />} />
                       <SettingsRow
                         title={ts("dataDir")}
@@ -162,7 +179,7 @@ export function SystemsPage() {
                               {(r) => (
                                 <Show when={!r().unsupported} fallback={ts("updBrowser")}>
                                   <Show when={r().available} fallback={ts("updUpToDate", { v: r().current ?? d().app.version })}>
-                                    {ts("updAvailable", { v: r().version ?? "" })}
+                                    {r().version ? ts("updAvailable", { v: r().version ?? "" }) : ts("updAvailableNoVersion")}
                                   </Show>
                                 </Show>
                               )}
@@ -210,7 +227,7 @@ export function SystemsPage() {
                                 </span>
                               </span>
                               <span class="pm-hub-item__side">
-                                <SettingsStatus kind={MCP_KIND[s.state] ?? "muted"} label={ts(`mcpState_${s.state}` as SysKey)} />
+                                <SettingsStatus kind={mcpStateView(s.state).kind} label={ts(mcpStateView(s.state).label)} />
                               </span>
                             </div>
                           )}
@@ -253,7 +270,7 @@ export function SystemsPage() {
                       description={ts("localDesc")}
                       actions={<button class="btn btn--sm" type="button" onClick={() => go("local-models")}>{ts("localManage")}</button>}
                     >
-                      <Show when={d().local.runtimes.length > 0} fallback={<SettingsEmpty message={ts("localEmpty")} />}>
+                      <Show when={d().local.runtimes.length > 0} fallback={<SettingsEmpty message={d().local.error === "timeout" ? ts("localTimeout") : ts("localEmpty")} />}>
                         <For each={d().local.runtimes}>
                           {(r) => (
                             <div class="pm-hub-item">

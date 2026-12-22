@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest";
 import {
+  addTarget,
   excerpt,
   highlightParts,
   importable,
   importFormatForFile,
+  invalidJsonImport,
   keyKind,
   memoryCount,
   offCount,
@@ -51,6 +53,19 @@ describe("scopes", () => {
     expect(memoryCount(null, "all")).toBe(0);
   });
 
+  it("saves new memories only to personal or a known project", () => {
+    const withOrphan: MemoryOverview = {
+      ...overview,
+      projects: [...overview.projects, { ...overview.projects[0], key: "/old/x", id: null, name: "x", known: false }],
+    };
+    expect(addTarget("all", withOrphan)).toBe("personal");
+    expect(addTarget("personal", withOrphan)).toBe("personal");
+    expect(addTarget("project:/w/acme", withOrphan)).toBe("project:/w/acme");
+    expect(addTarget("project:/old/x", withOrphan)).toBe("personal");
+    expect(addTarget("project:/gone", withOrphan)).toBe("personal");
+    expect(addTarget("project:/w/acme", null)).toBe("personal");
+  });
+
   it("counts memories that are not used", () => {
     const m = (active: boolean) => ({ active }) as MemoryEntry;
     expect(offCount([m(true), m(false), m(false)])).toBe(2);
@@ -91,6 +106,15 @@ describe("import helpers", () => {
     expect(importFormatForFile("notes.txt")).toBe("text");
     expect(importFormatForFile("export.zip")).toBe("auto");
   });
+  it("rejects broken JSON only when JSON was chosen", () => {
+    expect(invalidJsonImport("json", "[1, 2")).toBe(true);
+    expect(invalidJsonImport("json", ' ["a", "b"] ')).toBe(false);
+    // automatic mode leaves text that merely starts like JSON to the server, which falls back to text
+    expect(invalidJsonImport("auto", "[[Obsidian note]] I like tea")).toBe(false);
+    expect(invalidJsonImport("auto", "[1] first fact")).toBe(false);
+    expect(invalidJsonImport("text", "{not json}")).toBe(false);
+  });
+
   it("keeps only new, ticked, non-empty items", () => {
     const item = (index: number, status: ImportItem["status"], content = "x"): ImportItem => ({
       index,

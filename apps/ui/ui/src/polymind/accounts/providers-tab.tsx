@@ -27,7 +27,7 @@ import {
   type ProviderView,
   type Tier,
 } from "./store.ts";
-import { cleanFreeTierNote, coolingUntil, needsKey, providerStatus, sanitizeDescription, testFailureText, type StatusKey } from "./logic.ts";
+import { cleanFreeTierNote, coolingUntil, movedKeyOrder, needsKey, providerStatus, sanitizeDescription, testFailureText, type StatusKey } from "./logic.ts";
 import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -96,10 +96,14 @@ function CopyLine(props: { text: string }) {
         type="button"
         class="btn btn--sm btn--ghost"
         onClick={() => {
-          void navigator.clipboard?.writeText(props.text).then(() => {
-            setDone(true);
-            setTimeout(() => setDone(false), 1500);
-          });
+          // No clipboard (insecure context) or a refused write: leave the button as is, the text stays selectable.
+          void navigator.clipboard
+            ?.writeText(props.text)
+            .then(() => {
+              setDone(true);
+              setTimeout(() => setDone(false), 1500);
+            })
+            .catch(() => undefined);
         }}
       >
         {done() ? ta("copied") : ta("copy")}
@@ -219,13 +223,13 @@ function KeyPanel(props: { p: ProviderView }) {
       setBusy(false);
     }
   };
-  const move = async (index: number, dir: -1 | 1) => {
-    const order = props.p.keys.filter((k) => !k.fromEnv).map((k) => k.label);
-    const j = index + dir;
-    if (j < 0 || j >= order.length) {
+  // Only stored keys move; an environment key keeps its place, so positions are counted among stored keys.
+  const movable = createMemo(() => props.p.keys.filter((k) => !k.fromEnv).map((k) => k.label));
+  const move = async (label: string, dir: -1 | 1) => {
+    const order = movedKeyOrder(props.p.keys, label, dir);
+    if (!order) {
       return;
     }
-    [order[index], order[j]] = [order[j]!, order[index]!];
     setBusy(true);
     try {
       await reorderKeys(props.p.id, order);
@@ -260,10 +264,10 @@ function KeyPanel(props: { p: ProviderView }) {
               <KeyRow
                 p={props.p}
                 k={k()}
-                index={props.p.keys.findIndex((x) => x.label === k().label)}
-                count={props.p.keys.length}
+                index={movable().indexOf(k().label)}
+                count={movable().length}
                 busy={busy()}
-                onMove={(d) => void move(props.p.keys.findIndex((x) => x.label === k().label), d)}
+                onMove={(d) => void move(k().label, d)}
                 onRemove={() => void remove(k())}
               />
             )}

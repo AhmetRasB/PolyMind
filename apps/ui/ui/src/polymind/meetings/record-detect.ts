@@ -10,7 +10,8 @@ const EVENT = "polymind.meetings.event";
 
 export function installMeetingDetect(app: ApplicationContext): void {
   const shown = new Set<string>();
-  let started = false;
+  // The client the watcher was started on: a reconnect (new client, e.g. after the server restarted) starts it again.
+  let startedOn: unknown = null;
 
   function toast(d: Detected) {
     shown.add(d.id);
@@ -58,10 +59,14 @@ export function installMeetingDetect(app: ApplicationContext): void {
   }
 
   app.gateway.subscribe((snapshot) => {
-    if (started || snapshot.phase !== "connected" || !snapshot.client || !advertises(snapshot.hello?.features?.methods)) {
+    if (snapshot.phase !== "connected") {
+      startedOn = null;
       return;
     }
-    started = true;
+    if (snapshot.phase !== "connected" || !snapshot.client || startedOn === snapshot.client || !advertises(snapshot.hello?.features?.methods)) {
+      return;
+    }
+    startedOn = snapshot.client;
     // Starts the server-side watcher and shows a call that is already running when the app opens.
     void snapshot.client
       .request<{ detected?: Detected[] }>("polymind.meetings.record.detect", {})

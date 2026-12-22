@@ -57,9 +57,39 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
   const selected = () => list()?.checkpoints.find((c) => c.id === selectedId()) ?? null;
   let diffToken = 0;
 
+  // One list call at a time: "chat" events arrive for every streamed piece of an answer, so event-driven reloads are
+  // debounced and folded into a single follow-up call instead of piling up (and answering out of order).
+  let loading = false;
+  let again = false;
+  let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
   async function load() {
+    if (loading) {
+      again = true;
+      return;
+    }
+    loading = true;
+    try {
+      await loadOnce();
+    } finally {
+      loading = false;
+    }
+    if (again && !disposed) {
+      again = false;
+      void load();
+    }
+  }
+  function scheduleLoad() {
+    clearTimeout(reloadTimer);
+    reloadTimer = setTimeout(() => void load(), 400);
+  }
+
+  async function loadOnce() {
     try {
       const next = await props.gateway.call<ListPayload>("polymind.checkpoints.list", { sessionKey: props.sessionKey });
+      if (disposed) {
+        return;
+      }
       setList(next);
       setLoadError(null);
       if (selectedId() && !next.checkpoints.some((c) => c.id === selectedId())) {
@@ -68,7 +98,9 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
         setRestoring(false);
       }
     } catch (e) {
-      setLoadError(pt("cp.loadFailed", { error: errorText(e) }));
+      if (!disposed) {
+        setLoadError(pt("cp.loadFailed", { error: errorText(e) }));
+      }
     }
   }
 
@@ -101,10 +133,14 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
     // new snapshots arrive while the agent works
     const stop = props.gateway.onEvent((event) => {
       if (event === "chat" || event === "sessions.changed") {
-        void load();
+        scheduleLoad();
       }
     });
-    return stop;
+    return () => {
+      disposed = true;
+      clearTimeout(reloadTimer);
+      stop();
+    };
   });
 
   async function restore() {

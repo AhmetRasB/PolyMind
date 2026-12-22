@@ -29,6 +29,27 @@ describe("friendlyRunError", () => {
     expect(text).not.toContain('["local"]');
     expect(text).toMatch(/local/i);
   });
+  it("does not blame a missing key when real calls failed", () => {
+    const text = friendlyRunError(
+      "Model error: provider error: all 2 attempt(s) failed: openai/gpt: 500 internal error; groq/llama: 503 unavailable. Skipped 3 model(s) (no usable key (missing or disabled): 3)",
+    );
+    expect(text).not.toContain("Accounts & models");
+    expect(text).toContain("500 internal error");
+  });
+  it("reports an auth failure of a real call even when other models had no key", () => {
+    expect(
+      friendlyRunError("Model error: auth: all 1 attempt(s) failed: openai/gpt: 401 Unauthorized. Skipped 1 model(s) (no usable key (missing or disabled): 1)"),
+    ).toMatch(/rejected the key/);
+  });
+  it("does not read 401 or 429 inside longer numbers", () => {
+    const raw = "Model error: context length exceeded: 140123 tokens > 4290000";
+    expect(friendlyRunError(raw)).toBe(raw);
+  });
+  it("maps an all-skipped cooldown to a rate limit", () => {
+    expect(friendlyRunError("Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (cooling down: 2)")).toMatch(
+      /rate limiting/,
+    );
+  });
   it("leaves unknown errors untouched", () => {
     expect(friendlyRunError("disk full")).toBe("disk full");
   });

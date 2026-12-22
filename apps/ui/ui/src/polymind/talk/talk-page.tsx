@@ -43,6 +43,7 @@ import {
   startConversation,
   state,
   stopConversation,
+  stopVoiceTest,
   testing,
   testVoice,
   turns,
@@ -73,14 +74,12 @@ function modelLabel(m: ModelView): string {
   return `${m.displayName} (${tags})`;
 }
 
-/** One line under a model picker: why the active model is recommended for Turkish (only when the language is Turkish). */
+/** One line under a model picker: why the active model is recommended for Turkish (only when the language is Turkish),
+ *  or that it does not support the language spoken. */
 function reasonFor(group: ModelGroup, chosen: string): string {
-  if (workingLanguage() !== "tr") {
-    return "";
-  }
   const id = chosen || group.auto || "";
   const m = group.models.find((x) => x.id === id);
-  const badge = m ? turkishBadge(m, "tr") : null;
+  const badge = m ? turkishBadge(m, workingLanguage()) : null;
   if (badge) {
     return `${tt("recommendedTr")}: ${trReason(badge.reason)}`;
   }
@@ -104,7 +103,10 @@ export function TalkPage() {
   bindApp(app);
   const connected = () => app.gateway.snapshot.phase === "connected";
   // The microphone only runs while this page is open: leaving it ends the conversation.
-  onCleanup(() => stopConversation());
+  onCleanup(() => {
+    stopConversation();
+    stopVoiceTest();
+  });
   createEffect(
     () => advertised(METHOD.state) && connected(),
     (ok) => {
@@ -298,7 +300,11 @@ function browserNote(): string {
 }
 
 function copyText(text: string) {
-  void navigator.clipboard?.writeText(text).then(() => setNotice({ tone: "success", text: tt("copied") })).catch(() => setNotice({ tone: "danger", text: tt("copyFailed") }));
+  if (!navigator.clipboard) {
+    setNotice({ tone: "danger", text: tt("copyFailed") });
+    return;
+  }
+  void navigator.clipboard.writeText(text).then(() => setNotice({ tone: "success", text: tt("copied") })).catch(() => setNotice({ tone: "danger", text: tt("copyFailed") }));
 }
 
 function stepTitle(step: GuideStep): string {
@@ -455,8 +461,7 @@ function VoiceSection() {
       return [first, ...(matching.length > 0 ? matching : all).sort((a, b) => voiceQuality(b) - voiceQuality(a) || a.name.localeCompare(b.name)).map((v) => ({ value: v.name, label: `${v.name} (${v.lang})` }))];
     }
     const first = { value: "", label: tt("voiceDefault") };
-    const model = st().tts.models.find((m) => m.id === st().tts.active);
-    return [first, ...(model?.voices ?? []).map((v) => ({ value: v, label: v }))];
+    return [first, ...(activeModel()?.voices ?? []).map((v) => ({ value: v, label: v }))];
   });
   const languageOptions = () => LANGUAGES.map((l) => ({ value: l.code, label: getLocale() === "tr" ? l.tr : l.en }));
   return (

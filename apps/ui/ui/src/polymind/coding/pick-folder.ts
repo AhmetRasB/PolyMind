@@ -12,3 +12,19 @@ export async function pickPolymindFolder(client: Requester): Promise<string | nu
     return null;
   }
 }
+
+export type FolderPick = { kind: "picked"; path: string } | { kind: "cancelled" } | { kind: "fallback" };
+
+/** Like `pickPolymindFolder`, but tells a closed dialog ("cancelled": do nothing) apart from a host without a native
+ *  dialog or a failed call ("fallback": show the in-page folder browser). */
+export async function pickPolymindFolderResult(client: Requester): Promise<FolderPick> {
+  try {
+    const result = await client.request<PickResult>("polymind.projects.pickFolder", {});
+    if (typeof result?.path === "string" && result.path) {
+      return { kind: "picked", path: result.path };
+    }
+    return result?.cancelled === true ? { kind: "cancelled" } : { kind: "fallback" };
+  } catch {
+    return { kind: "fallback" };
+  }
+}

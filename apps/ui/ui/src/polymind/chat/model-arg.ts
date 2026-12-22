@@ -22,6 +22,11 @@ function refOf(e: ModelCatalogEntry): string {
   return e.provider && !e.id.startsWith(`${e.provider}/`) ? `${e.provider}/${e.id}` : e.id;
 }
 
+/** The `provider/model` ref `/model` accepts for a catalog entry (a bare id is ambiguous across providers). */
+export function modelRefOf(e: ModelCatalogEntry): string {
+  return refOf(e);
+}
+
 /** Aliases (`@name`), auto / free and presets are resolved by the server and pass through unchanged. */
 export function resolveModelArg(models: readonly ModelCatalogEntry[], arg: string): ModelArgResult {
   const want = arg.trim();

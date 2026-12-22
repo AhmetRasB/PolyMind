@@ -36,7 +36,13 @@ export function RemoteDevices() {
     void refreshAll();
   });
   const [filter, setFilter] = createSignal<AuditFilter>("all");
-  const [device, setDevice] = createSignal("");
+  const [picked, setDevice] = createSignal("");
+  // A phone removed while it was picked leaves no option to show; fall back to all phones instead of an empty list
+  // whose selector already reads "All phones".
+  const device = createMemo(() => {
+    const id = picked();
+    return id && remoteDevices().some((d) => d.id === id) ? id : "";
+  });
   const shown = createMemo(() => filterAudit(remoteAudit(), filter(), device() || null));
   const visible = () => remoteAvailable() && (remoteStatus()?.signedIn === true || remoteDevices().length > 0 || remoteAudit().length > 0);
   // Phones with the same name get their pairing day; a row shows the phone's current name (after a rename too), and the

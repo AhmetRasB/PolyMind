@@ -322,6 +322,18 @@ export function nextPollDelayMs(intervalSecs: number | null | undefined, slowDow
   return (slowDown ? base + 5 : base) * 1000;
 }
 
+/**
+ * The pairing dialog shows "expired, get a new code" instead of the QR / short code. `gone` (the desktop no longer knows
+ * the offer) wins over `terminal`, which is set at the same moment; the clock only counts while the offer is live and
+ * nobody is waiting for the owner's approval.
+ */
+export function pairOfferDead(p: { hasOffer: boolean; terminal: boolean; gone: boolean; deadlineMs: number; leftMs: number; state: PairState }): boolean {
+  if (!p.hasOffer) {
+    return false;
+  }
+  return p.gone || (!p.terminal && p.deadlineMs > 0 && p.leftMs === 0 && p.state !== "needs_approval");
+}
+
 export function isTerminalPairState(state: PairState): boolean {
   return state === "approved" || state === "denied" || state === "expired" || state === "cancelled" || state === "failed";
 }

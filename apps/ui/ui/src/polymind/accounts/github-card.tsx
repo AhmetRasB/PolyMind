@@ -1,10 +1,11 @@
 // POLYMIND: optional GitHub sign-in (Device Flow) card. The token never reaches the UI: the server keeps it in the OS
 // keychain and only sends the profile (login, name, avatar).
-import { createSignal, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { advertised } from "./store.ts";
+import { ta } from "./strings.ts";
 
 type Status = {
   signedIn: boolean;
@@ -31,10 +32,19 @@ export function GithubCard(props: { app: ApplicationContext }) {
   const [error, setError] = createSignal<string | null>(null);
   const call = <T,>(method: string) => {
     const client = props.app.gateway.snapshot.client;
-    return client ? client.request<T>(method, {}) : Promise.reject(new Error("not connected"));
+    return client ? client.request<T>(method, {}) : Promise.reject(new Error(ta("notConnected")));
   };
   const load = () => call<Status>("polymind.github.status").then(setStatus, () => undefined);
-  void load();
+  // Load when the method becomes available (first `hello`, and again after a reconnect), not only once at mount:
+  // a mount before the connection is up would otherwise leave the card hidden for good.
+  createEffect(
+    () => advertised("polymind.github.status"),
+    (ok) => {
+      if (ok) {
+        void load();
+      }
+    },
+  );
   const off = props.app.gateway.subscribeEvents((e) => {
     if ((e as { event?: string }).event === "polymind.github.changed") {
       void load();
@@ -51,7 +61,10 @@ export function GithubCard(props: { app: ApplicationContext }) {
       setError(formatUiError(e));
     }
   };
-  const run = (method: string) => () => call(method).then(load, (e) => setError(formatUiError(e)));
+  const run = (method: string) => () => {
+    setError(null);
+    return call(method).then(load, (e) => setError(formatUiError(e)));
+  };
 
   return (
     <Show when={advertised("polymind.github.status") && status()}>

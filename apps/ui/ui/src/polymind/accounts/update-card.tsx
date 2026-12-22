@@ -10,6 +10,10 @@ import {
 } from "../update/store.ts";
 import { errorWords, tu, whenText } from "../update/strings.ts";
 import { UpdateProgressBar } from "../update/update-toast.tsx";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+
+// Turkish writes the percent sign first ("%42").
+const percentText = (n: number) => (getLocale() === "tr" ? `%${Math.round(n)}` : `${Math.round(n)}%`);
 
 export function UpdateCard(props: { app: ApplicationContext }) {
   onSettled(() => startUpdateWatcher(props.app));
@@ -104,7 +108,7 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             </Show>
             <Show when={st().phase === "downloading"}>
               <UpdateProgressBar percent={st().progress?.percent ?? null} label={tu("progressLabel")} />
-              <p class="muted">{st().progress?.percent ?? 0}%</p>
+              <p class="muted">{percentText(st().progress?.percent ?? 0)}</p>
             </Show>
             <Show when={st().phase === "restarting"}>
               <p class="muted">{tu("restarting")}</p>

@@ -18,4 +18,18 @@ describe("resend registry", () => {
     expect(canResend("s2")).toBe(true);
     expect(canResend("nope")).toBe(false);
   });
+  it("drops a pane's handler on dispose and falls back to another pane of the same session", () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    const disposeFirst = registerResendHandler("s3", first);
+    const disposeSecond = registerResendHandler("s3", second);
+    expect(resendMessage("s3", "a", "send")).toBe(true);
+    expect(second).toHaveBeenCalledWith("a", "send");
+    disposeSecond();
+    expect(resendMessage("s3", "b", "send")).toBe(true);
+    expect(first).toHaveBeenCalledWith("b", "send");
+    disposeFirst();
+    expect(canResend("s3")).toBe(false);
+    expect(resendMessage("s3", "c", "send")).toBe(false);
+  });
 });

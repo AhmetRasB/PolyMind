@@ -16,10 +16,9 @@ import { Switch } from "../../components/solid/switch.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
-import { categoryLabel, entryDescription, paramHint, paramLabel, type Lang } from "./catalog-text.ts";
-import { newToolNames } from "./mcp-logic.ts";
+import { categoryLabel, entryDescription, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
 import { ps, type StudioKey } from "./i18n.ts";
-import { isDestructiveTool, parseMcpImport, type ParsedImport } from "./mcp-logic.ts";
+import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, type ParsedImport } from "./mcp-logic.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
 
 type McpTool = { name: string; description: string; autoApprove: boolean };
@@ -54,7 +53,6 @@ type CatalogEntry = {
   description: string;
   category: string;
   replaces: string | null;
-  free: boolean;
   requiresKey: string | null;
   license: string | null;
   homepage: string | null;
@@ -143,7 +141,11 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   gw.onEvent((event) => {
     if (event === "polymind.mcp.status" || event === "config.changed") {
       clearTimeout(timer);
-      timer = setTimeout(() => void reload(), 250);
+      // the marketplace's "Installed" marks follow the same changes
+      timer = setTimeout(() => {
+        void reload();
+        void loadCatalog();
+      }, 250);
     }
   });
   onSettled(() => () => clearTimeout(timer));
@@ -222,6 +224,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
             categoryLabel(e.category, uiLang()),
             ...e.tags,
             e.replaces ?? "",
+            replacesLabel(e.replaces ?? "", uiLang()),
           ].some((x) =>
             x.toLowerCase().includes(q),
           )),
@@ -598,9 +601,6 @@ function MarketRow(props: { entry: CatalogEntry; onInstall: () => void }) {
         <>
           {e().name}
           <span class="studio-badges">
-            <Show when={e().free}>
-              <Badge kind="free">{ps("mcp.badge.free")}</Badge>
-            </Show>
             <Show when={e().license}>
               <Badge title={ps("mcp.license", { license: e().license ?? "" })}>{e().license}</Badge>
             </Show>
@@ -622,7 +622,7 @@ function MarketRow(props: { entry: CatalogEntry; onInstall: () => void }) {
           {entryDescription(e(), uiLang())}
           <Show when={e().replaces}>
             {" "}
-            <em>{ps("mcp.replaces", { name: e().replaces ?? "" })}</em>
+            <em>{ps("mcp.replaces", { name: replacesLabel(e().replaces ?? "", uiLang()) })}</em>
           </Show>
           <Show when={e().requires.length > 0}>
             {" "}
@@ -702,7 +702,7 @@ function InstallDialog(props: {
   const setValue = (name: string, v: string) => setValues((prev) => ({ ...prev, [name]: v }));
   const missingCommand = () => {
     const p = preview();
-    return p && p.commandAvailable === false ? p.commandLine.split(" ")[0]!.replace(/"/g, "") : null;
+    return p && p.commandAvailable === false ? firstCommandWord(p.commandLine) : null;
   };
 
   return (

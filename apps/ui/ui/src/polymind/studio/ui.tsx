@@ -45,7 +45,7 @@ export function StudioDialog(props: {
 }
 
 export function Badge(props: {
-  kind?: "free" | "key" | "ok" | "muted" | "warn";
+  kind?: "key" | "ok" | "muted" | "warn";
   children: JSX.Element;
   title?: string;
 }) {

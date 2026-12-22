@@ -3,6 +3,8 @@
 export const FIRST_CHECK_MS = 15_000;
 export const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
 export const SNOOZE_MS = 24 * 60 * 60 * 1000;
+/** After a check that could not reach the server (disconnected, timed out): wait this long before the next try. */
+export const RETRY_MS = 5 * 60 * 1000;
 
 export type UpdatePhase = "idle" | "downloading" | "ready" | "restarting" | "failed";
 export type UpdateErrorInfo = { code: string; detail: string };
@@ -35,14 +37,22 @@ export type UpdateState = {
  * When should the next automatic check run? `null` = never (switched off, or not connected to an updater).
  * First check shortly after start, then every 6 hours counted from the last check that really ran.
  */
-export function nextCheckDelay(opts: { enabled: boolean; supported: boolean; lastRunAt: number | null; now: number }): number | null {
+export function nextCheckDelay(opts: {
+  enabled: boolean;
+  supported: boolean;
+  lastRunAt: number | null;
+  now: number;
+  /** When the last attempt failed to reach the server; a failure never makes the next try sooner than RETRY_MS. */
+  lastFailedAt?: number | null;
+}): number | null {
   if (!opts.enabled || !opts.supported) {
     return null;
   }
-  if (opts.lastRunAt === null) {
-    return FIRST_CHECK_MS;
+  const due = opts.lastRunAt === null ? FIRST_CHECK_MS : Math.max(0, opts.lastRunAt + CHECK_INTERVAL_MS - opts.now);
+  if (opts.lastFailedAt == null) {
+    return due;
   }
-  return Math.max(0, opts.lastRunAt + CHECK_INTERVAL_MS - opts.now);
+  return Math.max(due, opts.lastFailedAt + RETRY_MS - opts.now, 0);
 }
 
 export type PopupMode = "available" | "downloading" | "ready" | "restarting" | "failed" | "hidden";

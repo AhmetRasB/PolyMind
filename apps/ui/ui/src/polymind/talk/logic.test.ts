@@ -2,6 +2,7 @@
 import { describe, expect, it } from "vitest";
 import {
   autoUsesBrowserVoice,
+  browserSpeechGuardMs,
   canInterrupt,
   effectiveLanguage,
   pickBrowserVoice,
@@ -166,5 +167,32 @@ describe("language aware models", () => {
     expect(autoUsesBrowserVoice({ ...base, auto: null })).toBe(true);
     expect(autoUsesBrowserVoice({ ...base, modelCount: 0 })).toBe(true);
     expect(autoUsesBrowserVoice({ ...base, lang: "en" })).toBe(false);
+  });
+});
+
+describe("sweep fixes", () => {
+  it("does not read rules, table separators, pipes or image marks aloud", () => {
+    expect(cleanForSpeech("Intro\n---\n| a | b |\n|---|:-:|\n| 1 | 2 |\n![chart](x.png)")).toBe("Intro a b 1 2 chart");
+  });
+  it("falls back to English for an empty page language", () => {
+    expect(effectiveLanguage("auto", "")).toBe("en");
+    expect(effectiveLanguage("", "tr-TR")).toBe("tr");
+  });
+  it("drops a chosen voice of another language once the language changes", () => {
+    const voices = [
+      { name: "Samantha", lang: "en-US" },
+      { name: "Yelda", lang: "tr-TR" },
+    ];
+    expect(pickBrowserVoice(voices, "tr", "Samantha")?.name).toBe("Yelda");
+    expect(pickBrowserVoice(voices, "en", "Samantha")?.name).toBe("Samantha");
+    // No voice of the language at all: the user's pick is better than nothing.
+    expect(pickBrowserVoice(voices, "de", "Samantha")?.name).toBe("Samantha");
+  });
+  it("waits longer for slow browser speech", () => {
+    expect(browserSpeechGuardMs(100, 0.5)).toBeGreaterThan(browserSpeechGuardMs(100, 1));
+    expect(browserSpeechGuardMs(100, 2)).toBe(browserSpeechGuardMs(100, 1));
+    expect(browserSpeechGuardMs(100, Number.NaN)).toBe(browserSpeechGuardMs(100, 1));
+    // 360 characters at half speed take about 48 s: the guard must not cut in first.
+    expect(browserSpeechGuardMs(360, 0.5)).toBeGreaterThan(60_000);
   });
 });

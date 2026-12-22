@@ -16,6 +16,7 @@ const S = {
   confirm: ["Confirm", "Onayla"],
   copy: ["Copy", "Kopyala"],
   copied: ["Copied", "Kopyalandı"],
+  copyFailed: ["Could not copy to the clipboard. Allow clipboard access and try again.", "Panoya kopyalanamadı. Pano erişimine izin verip yeniden deneyin."],
   delete: ["Delete", "Sil"],
   save: ["Save", "Kaydet"],
   edit: ["Edit", "Düzenle"],
@@ -351,9 +352,16 @@ const S = {
 
 export type AccessStringKey = keyof typeof S;
 
+/** Text for a key built at runtime (`infStatus_${status}`) that this build has no entry for: the raw tail after the
+ * prefix, so a value a newer server sends shows up as itself instead of throwing and taking the whole page down. */
+export function missingText(key: string): string {
+  const cut = key.indexOf("_");
+  return cut >= 0 ? key.slice(cut + 1) : key;
+}
+
 export function ta(key: AccessStringKey, vars?: Record<string, string | number>): string {
-  const entry = S[key];
-  let text: string = getLocale() === "tr" ? entry[1] : entry[0];
+  const entry = (S as Record<string, Entry | undefined>)[key];
+  let text: string = entry ? (getLocale() === "tr" ? entry[1] : entry[0]) : missingText(key);
   if (vars) {
     for (const [name, value] of Object.entries(vars)) {
       text = text.split(`{${name}}`).join(String(value));

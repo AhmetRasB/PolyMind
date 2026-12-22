@@ -80,7 +80,13 @@ export function ScopeSelect(props: { value: RemoteScope; onChange: (scope: Remot
       title={scopeHelp(props.value)}
       disabled={props.disabled}
       value={props.value}
-      onChange={(e) => props.onChange(e.currentTarget.value as RemoteScope)}
+      onChange={(e) => {
+        // Controlled: the select keeps showing the saved scope until the desktop confirms the change (a failed save or a
+        // cancelled confirmation must not leave the new level on screen).
+        const want = e.currentTarget.value as RemoteScope;
+        e.currentTarget.value = props.value;
+        props.onChange(want);
+      }}
     >
       <For each={REMOTE_SCOPES}>{(scope) => <option value={scope}>{scopeLabel(scope)}</option>}</For>
     </select>

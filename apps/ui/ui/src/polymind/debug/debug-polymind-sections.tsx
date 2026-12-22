@@ -83,7 +83,10 @@ export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot |
               control={
                 <Status
                   kind={snapshot().logs.captureInstalled ? "ok" : "warn"}
-                  label={`${snapshot().logs.levels.error ?? 0} error · ${snapshot().logs.levels.warn ?? 0} warn`}
+                  label={td("logLevelCounts", {
+                    error: snapshot().logs.levels.error ?? 0,
+                    warn: snapshot().logs.levels.warn ?? 0,
+                  })}
                 />
               }
             />

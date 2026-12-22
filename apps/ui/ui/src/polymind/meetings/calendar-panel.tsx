@@ -95,20 +95,30 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
   const lang = () => (getLocale() === "tr" ? "tr" : "en");
   const fail = (e: unknown) => showToast({ message: cal("toast.failed", { message: errorMessage(e) }), severity: "error" });
 
+  // Loads overlap (reconnect, update events, the dialog's own changes): only the newest one may publish.
+  let loadSeq = 0;
   async function load() {
+    const seq = ++loadSeq;
     try {
       const from = startOfToday();
       const [list, ev] = await Promise.all([
         gw.call<CalendarData>("polymind.calendar.sources.list"),
         gw.call<{ events: CalEvent[] }>("polymind.calendar.events", { fromMs: from, toMs: from + 31 * DAY }),
       ]);
+      if (seq !== loadSeq) {
+        return;
+      }
       setData(list);
-      setEvents(ev.events);
+      setEvents(Array.isArray(ev?.events) ? ev.events : []);
       setError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      if (seq === loadSeq) {
+        setError(errorMessage(e));
+      }
     } finally {
-      setLoaded(true);
+      if (seq === loadSeq) {
+        setLoaded(true);
+      }
     }
   }
 

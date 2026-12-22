@@ -36,7 +36,18 @@ let lastClient: unknown;
 let started = false;
 let timer: ReturnType<typeof setTimeout> | undefined;
 let lastRunAt: number | null = null;
+/** Set when the last automatic or manual check could not reach the server; keeps retries spaced out. */
+let lastFailedAt: number | null = null;
 let pollTimer: ReturnType<typeof setInterval> | undefined;
+/** How long to wait for the restarted app to answer as the new version before giving up. */
+const RESTART_WAIT_MS = 3 * 60 * 1000;
+/** Plain mirror of `busy` for the re-entry guards: a signal read right after its write can be stale (batched). */
+let busyNow: "check" | "install" | "restart" | null = null;
+
+function setBusyNow(next: "check" | "install" | "restart" | null) {
+  busyNow = next;
+  setBusy(next);
+}
 
 /** True when this server has an updater behind it (desktop app). False in a plain browser. */
 export function updatesAvailable(): boolean {
@@ -75,22 +86,24 @@ export async function refreshStatus(): Promise<void> {
 
 /** `silent` = background check: failures stay quiet (they show in the Updates card only). */
 export async function checkNow(silent = false): Promise<void> {
-  if (busy()) {
+  if (busyNow) {
     return;
   }
-  setBusy("check");
+  setBusyNow("check");
   if (!silent) {
     setCallError(null);
   }
   try {
     apply(await call<UpdateState>(M.check));
     lastRunAt = Date.now();
+    lastFailedAt = null;
   } catch (e) {
+    lastFailedAt = Date.now();
     if (!silent) {
       setCallError(formatUiError(e));
     }
   } finally {
-    setBusy(null);
+    setBusyNow(null);
     schedule();
   }
 }
@@ -108,20 +121,20 @@ export async function persistDrafts(): Promise<void> {
 
 /** "Update now": download, verify, install, then restart (asking first when tasks are running). */
 export async function installAndRestart(): Promise<void> {
-  if (busy()) {
+  if (busyNow) {
     return;
   }
   setCallError(null);
   if (latest?.phase !== "ready") {
-    setBusy("install");
+    setBusyNow("install");
     try {
       apply(await call<UpdateState>(M.install));
     } catch (e) {
       setCallError(formatUiError(e));
-      setBusy(null);
+      setBusyNow(null);
       return;
     }
-    setBusy(null);
+    setBusyNow(null);
   }
   if (latest?.phase === "ready") {
     await restartNow(false);
@@ -134,7 +147,10 @@ export async function retryInstall(): Promise<void> {
 }
 
 export async function restartNow(force: boolean): Promise<void> {
-  setBusy("restart");
+  if (busyNow) {
+    return;
+  }
+  setBusyNow("restart");
   setCallError(null);
   try {
     await persistDrafts();
@@ -151,7 +167,7 @@ export async function restartNow(force: boolean): Promise<void> {
   } catch (e) {
     setCallError(formatUiError(e));
   } finally {
-    setBusy(null);
+    setBusyNow(null);
   }
 }
 
@@ -162,10 +178,17 @@ export function cancelWarning(): void {
 /** After the restart request the app goes away and comes back as the new version; reload as soon as it answers as new. */
 function pollForRestart(before: string) {
   clearInterval(pollTimer);
+  const giveUpAt = Date.now() + RESTART_WAIT_MS;
   pollTimer = setInterval(() => {
+    if (Date.now() > giveUpAt) {
+      // The app did not come back as the new version: stop asking and show where things stand.
+      clearInterval(pollTimer);
+      void refreshStatus();
+      return;
+    }
     void call<UpdateState>(M.status)
       .then((s) => {
-        if (s.current !== before) {
+        if (s.current && s.current !== before) {
           clearInterval(pollTimer);
           window.location.reload();
         }
@@ -214,7 +237,13 @@ export function closePopup(): void {
 /** (Re)arm the single timer for the next automatic check. */
 function schedule() {
   clearTimeout(timer);
-  const delay = nextCheckDelay({ enabled: latest?.autoCheck ?? true, supported: updatesAvailable(), lastRunAt, now: Date.now() });
+  const delay = nextCheckDelay({
+    enabled: latest?.autoCheck ?? true,
+    supported: updatesAvailable(),
+    lastRunAt,
+    lastFailedAt,
+    now: Date.now(),
+  });
   if (delay === null) {
     return;
   }
@@ -282,11 +311,12 @@ export function resetUpdateStoreForTests(): void {
   clearTimeout(timer);
   clearInterval(pollTimer);
   put(null);
-  setBusy(null);
+  setBusyNow(null);
   setCallError(null);
   setWarning(null);
   setClosed(false);
   lastRunAt = null;
+  lastFailedAt = null;
   lastClient = undefined;
   started = false;
   app = undefined;

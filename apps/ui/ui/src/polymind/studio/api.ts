@@ -95,30 +95,63 @@ export function formatBytes(bytes: number): string {
 
 // ---- file previews (images / video / audio) are read through the gateway and shown from blob URLs.
 
-const blobCache = new Map<string, string>();
+// Each URL counts the tiles showing it: only URLs nobody shows are revoked when the cache is over its size, so a
+// long gallery never loses the picture of a tile that is still on screen.
+const blobCache = new Map<string, { url: string; refs: number }>();
+const blobPending = new Map<string, Promise<string>>();
 const BLOB_CACHE_MAX = 40;
 
-export async function loadFileBlobUrl(gateway: StudioGateway, path: string): Promise<string> {
-  const hit = blobCache.get(path);
-  if (hit) {
-    return hit;
+function pruneBlobCache(): void {
+  for (const [path, entry] of blobCache) {
+    if (blobCache.size <= BLOB_CACHE_MAX) {
+      return;
+    }
+    if (entry.refs <= 0) {
+      URL.revokeObjectURL(entry.url);
+      blobCache.delete(path);
+    }
   }
+}
+
+async function fetchBlobUrl(gateway: StudioGateway, path: string): Promise<string> {
   const res = await gateway.call<{ mime: string; base64: string }>("polymind.media.read", { path });
   const bin = atob(res.base64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i += 1) {
     bytes[i] = bin.charCodeAt(i);
   }
-  const url = URL.createObjectURL(new Blob([bytes], { type: res.mime }));
-  blobCache.set(path, url);
-  if (blobCache.size > BLOB_CACHE_MAX) {
-    const oldest = blobCache.keys().next().value;
-    if (oldest !== undefined) {
-      URL.revokeObjectURL(blobCache.get(oldest)!);
-      blobCache.delete(oldest);
-    }
+  return URL.createObjectURL(new Blob([bytes], { type: res.mime }));
+}
+
+/** Blob URL for a file preview. Call `releaseFileBlobUrl(path)` once the preview is gone. */
+export async function loadFileBlobUrl(gateway: StudioGateway, path: string): Promise<string> {
+  const hit = blobCache.get(path);
+  if (hit) {
+    hit.refs += 1;
+    return hit.url;
   }
+  let pending = blobPending.get(path);
+  if (!pending) {
+    pending = fetchBlobUrl(gateway, path).finally(() => blobPending.delete(path));
+    blobPending.set(path, pending);
+  }
+  const url = await pending;
+  const entry = blobCache.get(path);
+  if (entry) {
+    entry.refs += 1;
+    return entry.url;
+  }
+  blobCache.set(path, { url, refs: 1 });
+  pruneBlobCache();
   return url;
+}
+
+export function releaseFileBlobUrl(path: string): void {
+  const entry = blobCache.get(path);
+  if (entry) {
+    entry.refs = Math.max(0, entry.refs - 1);
+    pruneBlobCache();
+  }
 }
 
 export function fileName(path: string): string {

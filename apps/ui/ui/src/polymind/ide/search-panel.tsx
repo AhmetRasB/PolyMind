@@ -21,6 +21,9 @@ export function SearchPanel(props: { store: IdeStore }) {
   async function run() {
     const q = query();
     if (!q.trim()) {
+      // a search still running for the old text must not fill the cleared panel
+      ticket++;
+      setBusy(false);
       setResult(null);
       setError(null);
       return;

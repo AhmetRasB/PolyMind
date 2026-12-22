@@ -64,9 +64,26 @@ export type StatusKey =
   | "sign_in_unknown"
   | "ready";
 
+/** When every enabled key is cooling down: the earliest moment one comes back. A disabled key never counts. */
 export function coolingUntil(p: ProviderLike, now = Date.now()): number | null {
-  const active = p.keys.filter((k) => k.cooldownUntil && k.cooldownUntil > now);
-  return p.keys.length > 0 && active.length === p.keys.filter((k) => k.enabled).length && active.length > 0 ? Math.min(...active.map((k) => k.cooldownUntil as number)) : null;
+  const enabled = p.keys.filter((k) => k.enabled);
+  const active = enabled.filter((k) => k.cooldownUntil && k.cooldownUntil > now);
+  return active.length > 0 && active.length === enabled.length ? Math.min(...active.map((k) => k.cooldownUntil as number)) : null;
+}
+
+/**
+ * Keys the user can reorder (environment keys are fixed) and the new order after moving `label` one step.
+ * Returns null when the move is not possible (unknown key, environment key, already at the edge).
+ */
+export function movedKeyOrder(keys: { label: string; fromEnv: boolean }[], label: string, dir: -1 | 1): string[] | null {
+  const order = keys.filter((k) => !k.fromEnv).map((k) => k.label);
+  const i = order.indexOf(label);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= order.length) {
+    return null;
+  }
+  [order[i], order[j]] = [order[j]!, order[i]!];
+  return order;
 }
 
 /**

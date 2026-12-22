@@ -13,6 +13,7 @@ import {
   autoUsesBrowserVoice,
   base64ToBlob,
   blobToBase64,
+  browserSpeechGuardMs,
   canInterrupt,
   effectiveLanguage,
   messageText,
@@ -145,19 +146,39 @@ function fail(e: unknown, key: "actionFailed" | "heardFailed" | "replyFailed" | 
 
 // ------------------------------------------------------------------ state and settings
 
-export async function loadState(refresh = false): Promise<void> {
-  if (loading()) {
-    return;
+let inFlight: Promise<void> | null = null;
+let again: { refresh: boolean } | null = null;
+
+/** Reads the state. A request made while one is running is not dropped: one more read follows the running one
+ *  (otherwise the answer of a read that started before a settings change would overwrite that change). */
+export function loadState(refresh = false): Promise<void> {
+  if (inFlight) {
+    again = { refresh: refresh || (again?.refresh ?? false) };
+    return inFlight;
   }
   setLoading(true);
-  try {
-    setState(await call<TalkState>(METHOD.state, { refresh, uiLanguage: getLocale() }));
-    setLoadError(null);
-  } catch (e) {
-    setLoadError(formatUiError(e));
-  } finally {
-    setLoading(false);
-  }
+  const once = async (r: boolean): Promise<void> => {
+    try {
+      setState(await call<TalkState>(METHOD.state, { refresh: r, uiLanguage: getLocale() }));
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(formatUiError(e));
+    }
+  };
+  inFlight = (async () => {
+    try {
+      await once(refresh);
+      while (again) {
+        const next = again;
+        again = null;
+        await once(next.refresh);
+      }
+    } finally {
+      inFlight = null;
+      setLoading(false);
+    }
+  })();
+  return inFlight;
 }
 
 export async function saveSettings(patch: Partial<TalkSettings>): Promise<void> {
@@ -170,7 +191,7 @@ export async function saveSettings(patch: Partial<TalkSettings>): Promise<void> 
     await loadState(false);
   } catch (e) {
     fail(e);
-    await loadState(true);
+    await loadState(false);
   }
 }
 
@@ -310,8 +331,10 @@ async function loop(me: Run): Promise<void> {
       }
       heard = await capture.result;
     } catch (e) {
-      say("danger", captureMessage(e));
-      setPhase("error");
+      if (alive()) {
+        say("danger", captureMessage(e));
+        setPhase("error");
+      }
       return;
     }
     me.capture = undefined;
@@ -408,11 +431,17 @@ async function askChat(text: string, signal: AbortSignal, onPartial: (text: stri
   const runId = crypto.randomUUID();
   let unsubscribe: () => void = () => undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: () => void = () => undefined;
+  const abortRun = () => void c.request("chat.abort", { sessionKey, runId }).catch(() => undefined);
   const done = new Promise<string>((resolve, reject) => {
     let latest = "";
-    timer = setTimeout(() => reject(new Error("the reply took too long")), 180_000);
-    const onAbort = () => {
-      void c.request("chat.abort", { sessionKey, runId }).catch(() => undefined);
+    timer = setTimeout(() => {
+      // Do not leave the answer running on the server when the page gave up on it.
+      abortRun();
+      reject(new Error(tt("replyTimeout")));
+    }, 180_000);
+    onAbort = () => {
+      abortRun();
       reject(new DOMException("interrupted", "AbortError"));
     };
     if (signal.aborted) {
@@ -440,11 +469,15 @@ async function askChat(text: string, signal: AbortSignal, onPartial: (text: stri
       }
     });
   });
+  // When chat.send itself fails `done` is never awaited: keep its later rejection from going unhandled.
+  done.catch(() => undefined);
   try {
     await c.request("chat.send", { sessionKey, message: text, idempotencyKey: runId });
     return await done;
   } finally {
     clearTimeout(timer);
+    // An interrupt after the answer arrived (while it is spoken) must not abort the finished run again.
+    signal.removeEventListener("abort", onAbort);
     unsubscribe();
   }
 }
@@ -521,13 +554,22 @@ function playClip(me: Run | null, blob: Blob, signal: AbortSignal): Promise<void
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     audio.playbackRate = settings()?.speed ?? 1;
+    let settled = false;
     const finish = (error?: unknown) => {
+      if (settled) {
+        return; // play() rejects after an interrupting pause(): already handled
+      }
+      settled = true;
+      signal.removeEventListener("abort", stop);
       audio.pause();
       URL.revokeObjectURL(url);
       if (me) {
-        me.stopAudio = undefined;
+        if (me.stopAudio === stop) {
+          me.stopAudio = undefined;
+        }
+      } else if (testStop === stop) {
+        testStop = undefined;
       }
-      testStop = undefined;
       if (error) {
         reject(error);
       } else {
@@ -561,10 +603,14 @@ function speakInBrowser(me: Run | null, text: string, signal: AbortSignal): Prom
         return;
       }
       finished = true;
+      signal.removeEventListener("abort", stop);
       if (me) {
-        me.stopAudio = undefined;
+        if (me.stopAudio === stop) {
+          me.stopAudio = undefined;
+        }
+      } else if (testStop === stop) {
+        testStop = undefined;
       }
-      testStop = undefined;
       resolve();
     };
     const stop = () => {
@@ -600,12 +646,18 @@ function speakInBrowser(me: Run | null, text: string, signal: AbortSignal): Prom
       if (voice) {
         u.voice = voice;
       }
-      // Some browsers never fire `end` when no voice is installed: do not hang the conversation.
-      const guard = setTimeout(next, 4000 + piece.length * 120);
+      // Some browsers never fire `end` when no voice is installed: do not hang the conversation. Each utterance
+      // advances once only (guard or end/error), or a late `end` would skip the next piece.
+      let advanced = false;
       const advance = () => {
+        if (advanced) {
+          return;
+        }
+        advanced = true;
         clearTimeout(guard);
         next();
       };
+      const guard = setTimeout(advance, browserSpeechGuardMs(piece.length, u.rate));
       u.onend = advance;
       u.onerror = advance;
       speechSynthesis.speak(u);
@@ -617,11 +669,16 @@ function speakInBrowser(me: Run | null, text: string, signal: AbortSignal): Prom
 let testStop: (() => void) | undefined;
 let testAbort: AbortController | undefined;
 
+/** Stops a running voice test (the page calls it when it closes). */
+export function stopVoiceTest(): void {
+  testAbort?.abort();
+  testStop?.();
+}
+
 /** Speaks the sample sentence with the selected voice (also checks that the speech model works). */
 export async function testVoice(): Promise<void> {
   if (testing()) {
-    testAbort?.abort();
-    testStop?.();
+    stopVoiceTest();
     return;
   }
   setTesting(true);

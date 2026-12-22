@@ -141,7 +141,12 @@ export function TemplatesPage() {
   }
 
   // ------------------------------------------------------- starters / io
+  const [addingStarters, setAddingStarters] = createSignal(false);
   async function addStarters() {
+    if (addingStarters()) {
+      return;
+    }
+    setAddingStarters(true);
     const sets: [Parameters<typeof tt>[0], Parameters<typeof tt>[0], Parameters<typeof tt>[0], "act" | "plan"][] = [
       ["s1Name", "s1Desc", "s1Prompt", "plan"],
       ["s2Name", "s2Desc", "s2Prompt", "plan"],
@@ -156,6 +161,9 @@ export function TemplatesPage() {
       await L.load(true);
     } catch (err) {
       say("danger", tt("actionFailed", { e: errText(err) }));
+      await L.load(true);
+    } finally {
+      setAddingStarters(false);
     }
   }
 
@@ -179,10 +187,14 @@ export function TemplatesPage() {
       return;
     }
     if (file.size > 5_000_000) {
-      setImporting({ text: "", busy: false, error: tt("actionFailed", { e: "file too large" }) });
+      setImporting({ text: "", busy: false, error: tt("impTooBig") });
       return;
     }
-    setImporting({ text: await file.text(), busy: false, error: null });
+    try {
+      setImporting({ text: await file.text(), busy: false, error: null });
+    } catch (err) {
+      setImporting({ text: "", busy: false, error: tt("actionFailed", { e: errText(err) }) });
+    }
   }
   async function runImport() {
     const i = importing();
@@ -248,7 +260,7 @@ export function TemplatesPage() {
                   <Show
                     when={d().templates.length > 0}
                     fallback={
-                      <InlineAlert tone="info" title={tt("emptyTitle")} action={<button class="btn btn--sm primary" type="button" onClick={() => void addStarters()}>{tt("addStarters")}</button>}>
+                      <InlineAlert tone="info" title={tt("emptyTitle")} action={<button class="btn btn--sm primary" type="button" disabled={addingStarters()} onClick={() => void addStarters()}>{tt("addStarters")}</button>}>
                         {tt("emptyText")}
                       </InlineAlert>
                     }

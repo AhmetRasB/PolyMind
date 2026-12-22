@@ -42,6 +42,7 @@ const en = {
   "clear.body": "Every message in this chat is removed and cannot be brought back.",
   "clear.confirm": "Clear",
   "model.unknown": "There is no model called {model}. Did you mean: {suggestions}? Type /model to see the list.",
+  "model.unknownBare": "There is no model called {model}. Type /model to see the list.",
   "model.ambiguous": "{model} matches several models: {suggestions}. Type the full provider/model name.",
   "model.setNoKey": "Model set to {model}. No key is added for it yet: add one under Accounts & models, or pick another model.",
   "stop.nothing": "Nothing is running in this chat.",
@@ -88,6 +89,7 @@ const tr: Record<keyof typeof en, string> = {
   "clear.body": "Bu sohbetteki tüm mesajlar silinir ve geri getirilemez.",
   "clear.confirm": "Temizle",
   "model.unknown": "{model} adında bir model yok. Bunlardan biri mi: {suggestions}? Listeyi görmek için /model yaz.",
+  "model.unknownBare": "{model} adında bir model yok. Listeyi görmek için /model yaz.",
   "model.ambiguous": "{model} birden çok modelle eşleşiyor: {suggestions}. Tam sağlayıcı/model adını yaz.",
   "model.setNoKey": "Model {model} olarak ayarlandı. Bunun için henüz anahtar eklenmedi: Hesaplar ve modeller altından ekle ya da başka bir model seç.",
   "stop.nothing": "Bu sohbette çalışan bir şey yok.",
@@ -95,6 +97,9 @@ const tr: Record<keyof typeof en, string> = {
 };
 
 export type ChatKey = keyof typeof en;
+
+/** Both tables, for the completeness test. */
+export const chatStringTables = { en, tr } as const;
 
 function table(): Record<ChatKey, string> {
   const locale = String(getLocale() ?? "en").toLowerCase();

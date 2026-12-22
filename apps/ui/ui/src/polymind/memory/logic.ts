@@ -71,6 +71,18 @@ export function validScope(value: string, overview: MemoryOverview | null): Scop
   return s.scope === "project" && s.projectKey ? projectScopeValue(s.projectKey) : (s.scope as ScopeValue);
 }
 
+/**
+ * Where "Add a memory" saves: the chosen value when it is personal or a project that is still in the user's projects,
+ * otherwise personal. A folder that is no longer a project (or a removed one) is never offered as a destination.
+ */
+export function addTarget(value: string, overview: MemoryOverview | null): ScopeValue {
+  const s = parseScope(value);
+  if (s.scope === "project" && s.projectKey && overview?.projects.some((p) => p.key === s.projectKey && p.known)) {
+    return projectScopeValue(s.projectKey);
+  }
+  return "personal";
+}
+
 export function memoryCount(overview: MemoryOverview | null, value: string): number {
   if (!overview) {
     return 0;
@@ -194,6 +206,23 @@ export type ImportItem = {
   status: "new" | "duplicate" | "tooLong" | "empty";
   note: string;
 };
+
+/**
+ * True when the user picked the JSON format and the text does not parse, so the page can say so before asking the
+ * server. In automatic mode the server falls back to text for anything that is not JSON (e.g. "[[Note]]" or
+ * "[1] fact" lines), so nothing is rejected here.
+ */
+export function invalidJsonImport(format: ImportFormat, text: string): boolean {
+  if (format !== "json") {
+    return false;
+  }
+  try {
+    JSON.parse(text.trim());
+    return false;
+  } catch {
+    return true;
+  }
+}
 
 /** Items the user left ticked and the server marked importable. */
 export function importable(items: readonly ImportItem[], excluded: ReadonlySet<number>): ImportItem[] {

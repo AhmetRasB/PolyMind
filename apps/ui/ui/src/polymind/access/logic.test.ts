@@ -9,7 +9,8 @@ import {
   presetKey,
   setMatrixKey,
 } from "./logic.ts";
-import { ACCESS_STRINGS } from "./strings.ts";
+import { ACCESS_STRINGS, missingText, ta, type AccessStringKey } from "./strings.ts";
+import { rs, type RemoteStringKey } from "./remote-strings.ts";
 
 describe("access logic", () => {
   it("formats sizes and durations", () => {
@@ -20,6 +21,26 @@ describe("access logic", () => {
     expect(formatDuration(450)).toBe("450 ms");
     expect(formatDuration(65_000)).toBe("1 min 5 s");
     expect(formatDuration(-1)).toBe("");
+  });
+
+  it("formats durations in Turkish and never shows 1000 ms", () => {
+    expect(formatDuration(65_000, "tr")).toBe("1 dk 5 sn");
+    expect(formatDuration(3_720_000, "tr")).toBe("1 sa 2 dk");
+    expect(formatDuration(12_000, "tr")).toBe("12 sn");
+    expect(formatDuration(999.7)).toBe("1 s");
+    expect(formatDuration(999.7, "tr")).toBe("1 sn");
+    expect(formatDuration(Number.NaN)).toBe("");
+  });
+
+  it("does not throw for a key built from a value this build does not know", () => {
+    // A newer server may send a council status, check id or scope the strings do not have yet.
+    expect(() => ta("porStatus_running" as AccessStringKey)).not.toThrow();
+    expect(ta("porStatus_running" as AccessStringKey)).toBe("running");
+    expect(ta("appConfigure_new_page" as AccessStringKey)).toBe("new_page");
+    expect(missingText("plain")).toBe("plain");
+    expect(rs("scope_admin" as RemoteStringKey)).toBe("admin");
+    expect(ta("porStatus_completed")).toBe("completed");
+    expect(ACCESS_STRINGS).toHaveProperty("copyFailed");
   });
 
   it("maps states to status kinds", () => {

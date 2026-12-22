@@ -3,6 +3,7 @@
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { SettingsRow, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { useApplication } from "../../lib/reactive/context.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { openChatSession } from "../common/open-session.ts";
 import { formatDuration } from "./logic.ts";
 import { advertised, call, createNotice, loadOnce } from "./rpc.ts";
@@ -178,7 +179,7 @@ export function WorkersPage() {
                               <span>{when(r().finishedAt)}</span>
                             </Show>
                             <Show when={r().durationMs}>
-                              <span>{ta("wrkDuration", { d: formatDuration(r().durationMs ?? 0) })}</span>
+                              <span>{ta("wrkDuration", { d: formatDuration(r().durationMs ?? 0, getLocale() === "tr" ? "tr" : "en") })}</span>
                             </Show>
                             <Show when={r().tokens}>
                               <span>{ta("wrkTokens", { n: r().tokens ?? 0 })}</span>

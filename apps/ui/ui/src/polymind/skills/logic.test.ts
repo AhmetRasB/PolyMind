@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { installFacts, looksLikeGitSource } from "./logic.ts";
+import { installFacts, installNotes, looksLikeGitSource } from "./logic.ts";
 
 const entry = { displayName: "Sales", name: "sales", kind: "git" as const, url: "https://github.com/o/r", collection: "Bundled", skills: 3, commands: 2, mcpServers: ["crm"], license: "MIT", version: "1.0.0" };
 
@@ -23,5 +23,20 @@ describe("looksLikeGitSource", () => {
     expect(looksLikeGitSource("owner/repo")).toBe(true);
     expect(looksLikeGitSource("~/skills/my-skill")).toBe(false);
     expect(looksLikeGitSource("/Users/me/skills")).toBe(false);
+  });
+  it("keeps relative folders as folders, like the gateway does", () => {
+    expect(looksLikeGitSource("./my-skill")).toBe(false);
+    expect(looksLikeGitSource("../x")).toBe(false);
+    expect(looksLikeGitSource("a/b/c")).toBe(false);
+    expect(looksLikeGitSource("C:\\skills\\x")).toBe(false);
+    expect(looksLikeGitSource(" owner/repo.git ")).toBe(true);
+    expect(looksLikeGitSource("my-org/.github")).toBe(false);
+  });
+});
+
+describe("installNotes", () => {
+  it("reports MCP servers and ignored hooks", () => {
+    expect(installNotes({ mcpServers: ["crm", "mail"], hooksIgnored: ["PreToolUse"] })).toEqual({ mcpServers: ["crm", "mail"], hooksIgnored: true });
+    expect(installNotes({ mcpServers: [], hooksIgnored: [] })).toEqual({ mcpServers: [], hooksIgnored: false });
   });
 });

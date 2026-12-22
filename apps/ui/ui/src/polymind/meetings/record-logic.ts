@@ -60,7 +60,11 @@ export function applySegmentEvent(
   segments: readonly Segment[],
   event: { index: number; segment: Segment; segmentCount: number },
 ): { segments: Segment[]; reload: boolean } {
-  if (segments.length + 1 !== event.segmentCount || event.index < 0 || event.index > segments.length) {
+  // The event comes off the wire: a malformed one (no text, a non-integer index) means "reload", never a crash or a
+  // segment spliced in at the wrong place.
+  const seg = event.segment as Partial<Segment> | null | undefined;
+  const wellFormed = !!seg && typeof seg === "object" && typeof seg.text === "string" && Number.isInteger(event.index);
+  if (!wellFormed || segments.length + 1 !== event.segmentCount || event.index < 0 || event.index > segments.length) {
     return { segments: [...segments], reload: true };
   }
   const next = [...segments];

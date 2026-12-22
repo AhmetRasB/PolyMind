@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { downloadBlock, mergeTiers } from "./logic.ts";
+import { activeJobIds, downloadBlock, dropVanishedJobs, installReasonKey, mergeTiers } from "./logic.ts";
 
 describe("mergeTiers", () => {
   it("merges tiers that recommend the same model", () => {
@@ -27,5 +27,34 @@ describe("downloadBlock", () => {
     expect(downloadBlock({ ...ok, diskOk: false }, true, false)).toBe("no_disk");
     expect(downloadBlock({ ...ok, installed: true }, true, false)).toBe("installed");
     expect(downloadBlock(ok, true, true)).toBe("pulling");
+  });
+});
+
+describe("dropVanishedJobs", () => {
+  const list = [
+    { id: "a", status: "running" },
+    { id: "b", status: "running" },
+    { id: "c", status: "done" },
+    { id: "d", status: "awaiting_approval" },
+  ];
+  it("removes active jobs the gateway forgot, keeps newer and finished ones", () => {
+    const before = activeJobIds(list.slice(0, 3));
+    expect(before).toEqual(["a", "b"]);
+    const out = dropVanishedJobs(list, before, ["b"]);
+    expect(out.map((j) => j.id)).toEqual(["b", "c", "d"]);
+  });
+  it("returns the same array when nothing vanished", () => {
+    expect(dropVanishedJobs(list, ["a"], ["a"])).toBe(list);
+  });
+});
+
+describe("installReasonKey", () => {
+  it("maps the gateway's manual install reasons", () => {
+    expect(installReasonKey("winget is not available; use the download page")).toBe("rtNoWinget");
+    expect(installReasonKey("Homebrew is not installed; use the download page")).toBe("rtNoBrew");
+    expect(installReasonKey("On Linux use the official install script from the download page (it needs sudo)")).toBe("rtLinuxScript");
+    expect(installReasonKey("Download the installer from the official page")).toBe("rtManual");
+    expect(installReasonKey(null)).toBe("rtManual");
+    expect(installReasonKey("something new")).toBeNull();
   });
 });

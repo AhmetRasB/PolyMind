@@ -89,6 +89,23 @@ export function categoryLabel(slug: string, lang: Lang): string {
   return capitalise(slug.replace(/[-_]+/gu, " ").trim());
 }
 
+/** Generic phrases in a catalog entry's "replaces" text; product names stay as they are. */
+const REPLACES_TR: Record<string, string> = {
+  "hosted search APIs": "barındırılan arama API'leri",
+  "Cloud memory services": "Bulut bellek hizmetleri",
+};
+
+/** "Perplexity / hosted search APIs" -> "Perplexity / barındırılan arama API'leri" in the Turkish UI. */
+export function replacesLabel(text: string, lang: Lang): string {
+  if (lang !== "tr") {
+    return text;
+  }
+  return text
+    .split(" / ")
+    .map((part) => REPLACES_TR[part.trim()] ?? part)
+    .join(" / ");
+}
+
 /** The description shown for a catalog entry: Turkish one-liner when there is one, else the catalog text. */
 export function entryDescription(entry: { id: string; description: string }, lang: Lang): string {
   return (lang === "tr" ? ENTRY_TR[entry.id] : undefined) ?? entry.description;

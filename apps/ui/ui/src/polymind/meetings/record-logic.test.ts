@@ -45,6 +45,16 @@ describe("live segments", () => {
     expect(r.reload).toBe(true);
     expect(r.segments).toHaveLength(1);
   });
+  it("asks for a reload instead of splicing a malformed event", () => {
+    const base = [seg(0, "a")];
+    const noIndex = applySegmentEvent(base, { index: Number(undefined), segment: seg(0, "b"), segmentCount: 2 });
+    expect(noIndex.reload).toBe(true);
+    const noSegment = applySegmentEvent(base, { index: 1, segment: undefined as never, segmentCount: 2 });
+    expect(noSegment.reload).toBe(true);
+    const noText = applySegmentEvent(base, { index: 1, segment: { seq: 1 } as never, segmentCount: 2 });
+    expect(noText.reload).toBe(true);
+    expect(noText.segments.map((s) => s.text)).toEqual(["a"]);
+  });
 });
 
 describe("permissions", () => {

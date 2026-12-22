@@ -59,7 +59,7 @@ import {
   type RuntimeView,
   type UseCaseId,
 } from "./store.ts";
-import { downloadBlock, mergeTiers } from "./logic.ts";
+import { downloadBlock, installReasonKey, mergeTiers } from "./logic.ts";
 import { tl, type LocalStringKey } from "./strings.ts";
 import "./local.css";
 
@@ -189,7 +189,7 @@ function HardwareSection() {
               }
             />
             <Show when={h().gpus.length > 0} fallback={<SettingsRow title={tl("hwGpu")} description={tl("hwNoGpu")} />}>
-              <For each={h().gpus} keyed={(g) => g.name}>
+              <For each={h().gpus} keyed={false}>
                 {(g) => (
                   <SettingsRow
                     title={tl("hwGpu")}
@@ -235,6 +235,10 @@ function RuntimeRow(props: { r: RuntimeView }) {
       : props.r.installed
         ? { kind: "warn" as const, label: tl("rtStopped") }
         : { kind: "muted" as const, label: tl("rtMissing") };
+  const manualReason = () => {
+    const key = installReasonKey(props.r.install.reason);
+    return key ? tl(key) : (props.r.install.reason ?? tl("rtManual"));
+  };
   const start = async () => {
     setBusy(true);
     try {
@@ -301,7 +305,7 @@ function RuntimeRow(props: { r: RuntimeView }) {
       </div>
       <Show when={!props.r.installed && !props.r.install.available}>
         <div class="pm-local-panel">
-          <p class="pm-local-hint">{props.r.install.reason ?? tl("rtManual")}</p>
+          <p class="pm-local-hint">{manualReason()}</p>
         </div>
       </Show>
       <Show when={open() && props.r.install.command}>
@@ -401,7 +405,7 @@ function JobRow(props: { j: JobView }) {
             <span class="settings-row__desc pm-local-mono pm-local-log">{props.j.message}</span>
           </Show>
           <Show when={props.j.status === "error" && (props.j.error || props.j.message)}>
-            <span class="settings-row__desc pm-local-meta--error">{props.j.error ?? props.j.message}</span>
+            <span class="settings-row__desc pm-local-meta--error">{props.j.error || props.j.message}</span>
           </Show>
         </div>
         <div class="settings-row__control">

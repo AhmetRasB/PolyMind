@@ -405,8 +405,10 @@ const S = {
 export type RemoteStringKey = keyof typeof S;
 
 export function rs(key: RemoteStringKey, vars?: Record<string, string | number>): string {
-  const entry = S[key];
-  let text: string = getLocale() === "tr" ? entry[1] : entry[0];
+  // A key built at runtime (`scope_${scope}`) for a value this build does not know: show the value, never throw.
+  const entry = (S as Record<string, Entry | undefined>)[key];
+  const cut = key.indexOf("_");
+  let text: string = entry ? (getLocale() === "tr" ? entry[1] : entry[0]) : cut >= 0 ? key.slice(cut + 1) : key;
   if (vars) {
     for (const [name, value] of Object.entries(vars)) {
       text = text.split(`{${name}}`).join(String(value));

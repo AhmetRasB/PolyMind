@@ -35,8 +35,8 @@ export const SS = {
   back: ["Back", "Geri"],
   stepOf: ["Step", "Adım"],
   cardWarning: [
-    "This provider asks for a payment method on its own website before the key works. Polymind never sees or handles it. Skip this one if you prefer.",
-    "Bu sağlayıcı, anahtar çalışmadan önce kendi sitesinde bir ödeme yöntemi ister. Polymind bunu görmez ve işlemez. İstemiyorsanız bunu atlayın.",
+    "This provider asks for extra account details on its own website before the key works. Polymind never sees or handles them. Skip this one if you prefer.",
+    "Bu sağlayıcı, anahtar çalışmadan önce kendi sitesinde ek hesap bilgisi ister. Polymind bunları görmez ve işlemez. İstemiyorsanız bunu atlayın.",
   ],
   openSite: ["Open the sign-up page", "Kayıt sayfasını aç"],
   pasteKey: ["Paste your API key", "API anahtarınızı yapıştırın"],

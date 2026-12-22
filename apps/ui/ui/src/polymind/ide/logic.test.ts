@@ -11,14 +11,17 @@ import {
   formatAgentQuote,
   fuzzyFilter,
   fuzzyScore,
+  ideTabId,
   isImagePath,
   isValidEntryName,
   languageLabel,
   lineDiffCounts,
+  movedPath,
   normalizeLinkedPath,
   parseUnifiedDiff,
   reverseApplyDiff,
   revertHunk,
+  stepIndex,
   type Hunk,
 } from "./logic.ts";
 
@@ -192,5 +195,35 @@ describe("lineDiffCounts", () => {
     expect(lineDiffCounts("a\nb\nc\n", "a\nB\nc\n")).toEqual({ additions: 1, deletions: 1 });
     expect(lineDiffCounts("same\n", "same\n")).toEqual({ additions: 0, deletions: 0 });
     expect(lineDiffCounts("a\nb\n", "")).toEqual({ additions: 0, deletions: 2 });
+  });
+});
+
+describe("rename retargeting", () => {
+  it("moves the renamed file and everything under a renamed folder, nothing else", () => {
+    expect(movedPath("src/a.ts", "src/a.ts", "src/b.ts")).toBe("src/b.ts");
+    expect(movedPath("src/a/x.ts", "src/a", "src/z")).toBe("src/z/x.ts");
+    // a sibling that only shares the prefix stays where it is
+    expect(movedPath("src/ab.ts", "src/a", "src/z")).toBe("src/ab.ts");
+    expect(movedPath("lib/a.ts", "src/a.ts", "src/b.ts")).toBe("lib/a.ts");
+  });
+
+  it("builds tab ids from kind, source and path", () => {
+    expect(ideTabId({ kind: "file", path: "a/b.ts" })).toBe("file:a/b.ts");
+    expect(ideTabId({ kind: "diff", path: "git", source: "git" })).toBe("diff:git:git");
+    expect(ideTabId({ kind: "merge", path: "x.ts" })).toBe("merge:x.ts");
+    // a tab id recomputed after a rename never keeps a piece of the old path
+    const renamed = { kind: "diff" as const, source: "git", path: movedPath("git", "git", "repo") };
+    expect(ideTabId(renamed)).toBe("diff:git:repo");
+  });
+});
+
+describe("stepIndex", () => {
+  it("stays inside the list and at 0 for an empty one", () => {
+    expect(stepIndex(0, 1, 0)).toBe(0);
+    expect(stepIndex(0, -1, 0)).toBe(0);
+    expect(stepIndex(0, -1, 3)).toBe(0);
+    expect(stepIndex(2, 1, 3)).toBe(2);
+    expect(stepIndex(-1, 1, 3)).toBe(0);
+    expect(stepIndex(1, 1, 3)).toBe(2);
   });
 });

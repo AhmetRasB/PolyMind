@@ -1,8 +1,7 @@
 // POLYMIND: Workboard. Scheduled agent work as four columns (scheduled, running, done, failed), built by the server
 // from the automations and their run history (`polymind.automation.board`). No separate data: a card is an automation
 // or one of its runs.
-import { i18n } from "../../i18n/index.ts";
-import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { toSanitizedMarkdownHtml } from "../../components/markdown.ts";
@@ -13,6 +12,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { openChatSession } from "../common/open-session.ts";
+import { formatWhen, runRefusal, scheduleSummary } from "./board-logic.ts";
 import { seededCardText, ta, type AutomationStringKey } from "./strings.ts";
 import "./workboard.css";
 
@@ -54,37 +54,6 @@ const COLUMNS = [
   { id: "failed", title: "colFailed", empty: "emptyFailed" },
 ] as const satisfies readonly { id: string; title: AutomationStringKey; empty: AutomationStringKey }[];
 
-/** "in 5 min", "tomorrow 09:00", "12 Mar 09:00": short and in the UI language. */
-export function formatWhen(ms: number | null | undefined, now = Date.now()): string {
-  if (!ms) {
-    return "";
-  }
-  const d = new Date(ms);
-  const sameDay = d.toDateString() === new Date(now).toDateString();
-  const time = d.toLocaleTimeString(i18n.getLocale(), { hour: "2-digit", minute: "2-digit" });
-  if (sameDay) {
-    return time;
-  }
-  return `${d.toLocaleDateString(i18n.getLocale(), { day: "numeric", month: "short" })} ${time}`;
-}
-
-export function scheduleSummary(card: Pick<BoardCard, "schedule">): string {
-  const s = card.schedule;
-  if (!s) {
-    return "";
-  }
-  if (s.kind === "every" && s.everyMs) {
-    const minutes = Math.round(s.everyMs / 60_000);
-    return minutes % 60 === 0 && minutes >= 60
-      ? ta("everyHours", { n: minutes / 60 })
-      : ta("everyMinutes", { n: minutes });
-  }
-  if (s.kind === "cron") {
-    return s.expr ?? ta("cron");
-  }
-  return `${ta("once")} · ${formatWhen(s.at ? Date.parse(s.at) : null)}`;
-}
-
 export function WorkboardPage() {
   const app = useApplication();
   const gateway = projectGateway(app.gateway);
@@ -94,19 +63,29 @@ export function WorkboardPage() {
   const [busy, setBusy] = createSignal<string | null>(null);
   const [loading, setLoading] = createSignal(false);
 
+  // Events, the timer and the buttons can overlap loads: only the newest request may publish its result.
+  let loadSeq = 0;
   const load = async () => {
     const client = app.gateway.snapshot.client;
     if (!client) {
       return;
     }
+    const seq = ++loadSeq;
     setLoading(true);
     try {
-      setBoard(await client.request<Board>("polymind.automation.board", {}));
-      setError(null);
+      const next = await client.request<Board>("polymind.automation.board", {});
+      if (seq === loadSeq) {
+        setBoard(next);
+        setError(null);
+      }
     } catch (e) {
-      setError(`${ta("loadFailed")} ${formatUiError(e)}`);
+      if (seq === loadSeq) {
+        setError(`${ta("loadFailed")} ${formatUiError(e)}`);
+      }
     } finally {
-      setLoading(false);
+      if (seq === loadSeq) {
+        setLoading(false);
+      }
     }
   };
 
@@ -141,7 +120,7 @@ export function WorkboardPage() {
     try {
       const res = await client.request<{ ok?: boolean; ran?: boolean; reason?: string }>("cron.run", { id: jobId, mode: "force" });
       if (res?.ran === false) {
-        setError(res.reason === "already-running" ? ta("emptyRunning") : ta("actionFailed"));
+        setError(runRefusal(res.reason));
       } else {
         setError(null);
       }
@@ -187,7 +166,7 @@ export function WorkboardPage() {
           </Show>
           <Show
             when={connected() && board()}
-            fallback={<SettingsEmpty message={connected() ? ta("loading") : ta("loading")} />}
+            fallback={<SettingsEmpty message={connected() ? (error() ? ta("loadFailed") : ta("loading")) : ta("notConnected")} />}
           >
             {(b) => (
               <Show when={b().available} fallback={<SettingsEmpty message={ta("unavailable")} />}>
@@ -224,9 +203,13 @@ export function WorkboardPage() {
                                         </button>
                                       )}
                                     </Show>
-                                    <button type="button" class="btn btn--sm btn--ghost" onClick={() => edit(card().jobId)}>
-                                      {ta("edit")}
-                                    </button>
+                                    <Show when={card().jobId}>
+                                      {(jobId) => (
+                                        <button type="button" class="btn btn--sm btn--ghost" onClick={() => edit(jobId())}>
+                                          {ta("edit")}
+                                        </button>
+                                      )}
+                                    </Show>
                                   </div>
                                 </article>
                               )}

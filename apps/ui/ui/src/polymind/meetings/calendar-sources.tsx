@@ -414,7 +414,7 @@ function ConnectorRow(props: {
         <Show when={canToggle()}>
           <span class="calset__inline">
             <span>{cal("conn.use")}</span>
-            <Switch ariaLabel={`${cal("conn.use")}: ${c().key}`} checked={c().enabled} saving={props.busy} onChange={(on) => {
+            <Switch ariaLabel={`${cal("conn.use")}: ${c().key === "google" ? cal("conn.google") : cal("conn.microsoft")}`} checked={c().enabled} saving={props.busy} onChange={(on) => {
               props.onToggle(on);
               return false;
             }} />

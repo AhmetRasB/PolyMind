@@ -139,8 +139,12 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
         e.preventDefault();
         s.setSideTab("search");
       } else if (mod && e.key.toLowerCase() === "s") {
+        // an editor that has focus already saved on its own Mod-s (and marked the event handled): do not save twice
+        const handled = e.defaultPrevented;
         e.preventDefault();
-        void s.saveActive();
+        if (!handled) {
+          void s.saveActive();
+        }
       } else if (e.ctrlKey && e.key === "`") {
         e.preventDefault();
         s.setTerminalOpen(!s.terminalOpen());

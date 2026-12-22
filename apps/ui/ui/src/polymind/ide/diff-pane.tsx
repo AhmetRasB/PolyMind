@@ -106,6 +106,8 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
         onSelection: setSelection,
         onChunks: setPending,
       });
+      // the font size only reaches an editor through setSettings (wrap is already part of its extensions)
+      editor.setSettings(s.settings());
     } finally {
       building = false;
     }
@@ -189,11 +191,19 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       }
     },
   );
+  // Editor settings changed in the toolbar: the store only updates the text editors, so follow them here.
+  createEffect(
+    () => s.settings(),
+    (next) => {
+      editor?.setSettings(next);
+    },
+  );
   onSettled(() => {
     void load();
     return () => {
+      // closing the tab right after an edit (or a Reject) must not drop it: write it now (the text is read at once)
       if (timer) {
-        clearTimeout(timer);
+        void flush();
       }
       editor?.destroy();
     };
@@ -320,7 +330,14 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
           <div class="ide-center">{pi("common.loading")}</div>
         </Match>
         <Match when={loaded()?.note || loaded()?.current === null}>
-          <RawDiff store={s} path={path} note={loaded()?.note ?? null} status={change()?.status} base={loaded()?.base ?? ""} />
+          <RawDiff
+            store={s}
+            path={path}
+            source={source}
+            note={loaded()?.note ?? null}
+            deleted={source === "git" ? gitFile()?.status === "D" : change()?.status === "deleted"}
+            onRestore={revert}
+          />
         </Match>
         <Match when={true}>
           <div class="ide-cm ide-cm--diff" ref={(el) => (host = el)} />
@@ -331,36 +348,44 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
 }
 
 /** The diff cannot be shown as two editors (cut by the server, binary, or the file is gone): show the text. */
-function RawDiff(props: { store: IdeStore; path: string; note: "truncated" | "binary" | "mismatch" | null; status?: string; base: string }) {
+function RawDiff(props: {
+  store: IdeStore;
+  path: string;
+  source: "session" | "git";
+  note: "truncated" | "binary" | "mismatch" | null;
+  deleted: boolean;
+  onRestore: () => void;
+}) {
   const s = props.store;
-  const diff = () => s.changes()?.files.find((f) => f.path === props.path)?.diff ?? "";
+  // only the chat's change list carries diff text; a git change has none to show here
+  const diff = () => (props.source === "session" ? (s.changes()?.files.find((f) => f.path === props.path)?.diff ?? "") : "");
   const lines = () => diff().split("\n");
   return (
     <div class="ide-rawdiff">
       <div class="ide-banner ide-banner--info">
-        {props.status === "deleted"
-          ? pi("review.deleted")
+        {props.deleted
+          ? props.source === "git"
+            ? pi("review.deletedGit")
+            : pi("review.deleted")
           : props.note === "truncated"
             ? pi("review.truncated")
-            : props.note === "binary"
-              ? pi("review.binary")
-              : pi("review.mismatch")}
-        <Show when={props.status === "deleted"}>
-          <button
-            type="button"
-            class="btn btn--sm"
-            onClick={() => void s.revertFile(props.path, "session", "deleted", props.base)}
-          >
+            : props.source === "git"
+              ? pi("review.binaryGit")
+              : props.note === "binary"
+                ? pi("review.binary")
+                : pi("review.mismatch")}
+        <Show when={props.deleted}>
+          <button type="button" class="btn btn--sm" onClick={() => props.onRestore()}>
             {pi("review.restoreFile")}
           </button>
         </Show>
       </div>
-      <pre class="ide-rawdiff__pre">
-        {lines().map((l) => (
-          <div class={l.startsWith("+") && !l.startsWith("+++") ? "ide-add" : l.startsWith("-") && !l.startsWith("---") ? "ide-del" : l.startsWith("@@") ? "ide-hunk" : ""}>{l || " "}</div>
-        ))}
-      </pre>
       <Show when={diff()}>
+        <pre class="ide-rawdiff__pre">
+          {lines().map((l) => (
+            <div class={l.startsWith("+") && !l.startsWith("+++") ? "ide-add" : l.startsWith("-") && !l.startsWith("---") ? "ide-del" : l.startsWith("@@") ? "ide-hunk" : ""}>{l || " "}</div>
+          ))}
+        </pre>
         <p class="ide-hint">{pi("review.rawCounts", { a: countDiffLines(diff()).additions, d: countDiffLines(diff()).deletions })}</p>
       </Show>
     </div>

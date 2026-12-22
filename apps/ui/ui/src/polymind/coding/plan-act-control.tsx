@@ -92,12 +92,15 @@ export function PlanModelDialog(props: { gateway: CodingGateway; sessionKey: str
     })),
   ];
   async function save(value: string) {
+    const previous = current();
     setCurrent(value);
     setSaving(true);
     setError(null);
     try {
       await props.gateway.call("polymind.mode.set", { sessionKey: props.sessionKey, planModel: value || null });
     } catch (e) {
+      // the server kept the old plan model: show that one again, not the choice that failed
+      setCurrent(previous);
       setError(pt("mode.failed", { error: errorText(e) }));
     } finally {
       setSaving(false);

@@ -78,9 +78,14 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
   async function loadDocs(id: string) {
     try {
       const res = await gw.call<{ documents: Doc[] }>("polymind.knowledge.documents", { collection: id });
-      setDocs(res.documents);
+      // a slow answer for a collection that was closed or swapped for another one must not show up under it
+      if (open() === id) {
+        setDocs(res.documents);
+      }
     } catch (e) {
-      setError(errorMessage(e));
+      if (open() === id) {
+        setError(errorMessage(e));
+      }
     }
   }
   createEffect(
@@ -430,7 +435,8 @@ function SearchTester(props: { gateway: StudioGateway; collections: Collection[]
     try {
       const res = await props.gateway.call<{ hits: Hit[] }>("polymind.knowledge.search", {
         query: q().trim(),
-        collections: collection() ? [collection()] : [],
+        // a collection deleted since it was picked falls back to searching all of them
+        collections: collection() && props.collections.some((c) => c.id === collection()) ? [collection()] : [],
         limit: 6,
       });
       setHits(res.hits);
@@ -462,7 +468,7 @@ function SearchTester(props: { gateway: StudioGateway; collections: Collection[]
             class="settings-select settings-input"
             style={{ flex: "0 1 12rem" }}
             aria-label={ps("lib.collections")}
-            value={collection()}
+            value={props.collections.some((c) => c.id === collection()) ? collection() : ""}
             onChange={(event) => setCollection(event.currentTarget.value)}
           >
             <option value="">{ps("lib.searchAll")}</option>
@@ -554,16 +560,25 @@ function MemorySection(props: { gateway: StudioGateway }) {
 
   const scopeParams = (): Record<string, unknown> =>
     scope() === "project" && projectId() ? { projectId: projectId() } : {};
+  // Switching personal/project or the project quickly: only the newest list may land.
+  let loadSeq = 0;
   async function load() {
+    const seq = ++loadSeq;
     if (scope() === "project" && !projectId()) {
       setItems([]);
       return;
     }
     try {
       const res = await gw.call<{ memories: Memory[] }>("polymind.memory.list", scopeParams());
+      if (seq !== loadSeq) {
+        return;
+      }
       setItems(res.memories);
       setError(null);
     } catch (e) {
+      if (seq !== loadSeq) {
+        return;
+      }
       setError(errorMessage(e));
       setItems((p) => p ?? []);
     }

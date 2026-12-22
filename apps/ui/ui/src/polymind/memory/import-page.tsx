@@ -15,6 +15,7 @@ import { showToast } from "../../lib/toast.ts";
 import {
   importable,
   importFormatForFile,
+  invalidJsonImport,
   parseScope,
   projectScopeValue,
   type ImportFormat,
@@ -103,14 +104,10 @@ export function MemoryImportPage() {
     }
     const dest = parseScope(destination());
     const body = text().trim();
-    if (format() === "json" || (format() === "auto" && /^(\{|\[\s*["{[\d])/.test(body))) {
-      try {
-        JSON.parse(body);
-      } catch {
-        setPreview(null);
-        setError(mt("impBadJson"));
-        return;
-      }
+    if (invalidJsonImport(format(), body)) {
+      setPreview(null);
+      setError(mt("impBadJson"));
+      return;
     }
     setBusy("preview");
     try {
@@ -124,7 +121,7 @@ export function MemoryImportPage() {
       setItems(res.items);
       setExcluded(new Set<number>());
       setDone(null);
-      setError(res.items.length === 0 ? mt(/^[[{]/.test(body) ? "impBadJson" : "impNoEntries") : null);
+      setError(res.items.length === 0 ? mt("impNoEntries") : null);
     } catch (e) {
       setPreview(null);
       setError(errText(e));

@@ -1,7 +1,7 @@
 // POLYMIND: Code view > Cmd/Ctrl+P fuzzy file finder.
 import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { pi } from "./i18n.ts";
-import { basename, dirname, fuzzyFilter } from "./logic.ts";
+import { basename, dirname, fuzzyFilter, stepIndex } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
 
 export function QuickOpen(props: { store: IdeStore }) {
@@ -37,10 +37,10 @@ export function QuickOpen(props: { store: IdeStore }) {
               close();
             } else if (e.key === "ArrowDown") {
               e.preventDefault();
-              setIndex((i) => Math.min(i + 1, results().length - 1));
+              setIndex((i) => stepIndex(i, 1, results().length));
             } else if (e.key === "ArrowUp") {
               e.preventDefault();
-              setIndex((i) => Math.max(i - 1, 0));
+              setIndex((i) => stepIndex(i, -1, results().length));
             } else if (e.key === "Enter") {
               e.preventDefault();
               choose(results()[index()]);

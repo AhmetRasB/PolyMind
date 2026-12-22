@@ -112,6 +112,39 @@ const S = {
     "git refused: the folder has uncommitted changes. Tick the box below to remove it anyway.",
     "git reddetti: klasörde işlenmemiş değişiklikler var. Yine de kaldırmak için aşağıdaki kutuyu işaretleyin.",
   ],
+  rmTextDetached: [
+    "The folder {path} will be deleted from disk. It is not on a branch (detached at {head}); commits that no branch points to can be lost.",
+    "{path} klasörü diskten silinecek. Bir dalda değil ({head} üzerinde ayrık); hiçbir dalın göstermediği işlemeler kaybolabilir.",
+  ],
+  detachedAt: ["Detached at {head}", "{head} üzerinde ayrık"],
+  rmLocked: [
+    "This worktree is locked{reason}. Removing it anyway unlocks and deletes it.",
+    "Bu çalışma ağacı kilitli{reason}. Yine de kaldırmak kilidi açar ve klasörü siler.",
+  ],
+  rmForceLocked: ["Remove it anyway, even though it is locked", "Kilitli olsa da yine de kaldır"],
+  // server and git errors, worded here
+  errExistsNotEmpty: ["{path} already exists and is not empty. Pick another folder name.", "{path} zaten var ve boş değil. Başka bir klasör adı seçin."],
+  errBranchInUse: [
+    "The branch {branch} is already open in {path}. Pick another branch or create a new one.",
+    "{branch} dalı zaten {path} içinde açık. Başka bir dal seçin ya da yeni bir dal oluşturun.",
+  ],
+  errBadBranch: [
+    "'{branch}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.",
+    "'{branch}' geçerli bir dal adı değil. Boşluk olmadan harf, rakam, '-', '_', '.' ve '/' kullanın.",
+  ],
+  errUnknownBranch: ["'{branch}' is not a known branch.", "'{branch}' bilinen bir dal değil."],
+  errUnknownBase: ["'{ref}' is not a known commit or branch.", "'{ref}' bilinen bir işleme ya da dal değil."],
+  errBadFolder: [
+    "The folder name may only use letters, digits, '-', '_' and '.' (max 64) and must not start with a dot.",
+    "Klasör adında yalnızca harf, rakam, '-', '_' ve '.' olabilir (en çok 64) ve nokta ile başlayamaz.",
+  ],
+  errBranchExists: ["A branch named {branch} already exists. Pick another name or use \"Existing branch\".", "{branch} adında bir dal zaten var. Başka bir ad seçin ya da \"Var olan dal\" seçeneğini kullanın."],
+  errRunActive: ["A run in \"{title}\" is still working in this worktree. Stop it first.", "\"{title}\" oturumundaki bir çalışma bu klasörde hâlâ sürüyor. Önce onu durdurun."],
+  errLocked: [
+    "This worktree is locked. Tick the box below to remove it anyway.",
+    "Bu çalışma ağacı kilitli. Yine de kaldırmak için aşağıdaki kutuyu işaretleyin.",
+  ],
+  errNotWorktree: ["That folder is no longer a worktree of this repository. Refresh the list.", "Bu klasör artık bu deponun bir çalışma ağacı değil. Listeyi yenileyin."],
 } as const satisfies Record<string, Entry>;
 
 export type WtKey = keyof typeof S;

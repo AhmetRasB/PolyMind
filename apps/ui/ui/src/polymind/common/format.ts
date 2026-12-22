@@ -9,7 +9,8 @@ export function formatBytes(n: number | null | undefined): string {
   const units = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
   let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
+  // 1023.7 KB would round to "1024 KB": move up a unit when the rounded value reaches 1024.
+  while (Math.round(v) >= 1024 && i < units.length - 1) {
     v /= 1024;
     i += 1;
   }
@@ -20,13 +21,14 @@ export function formatCount(n: number | null | undefined): string {
   if (n == null || !Number.isFinite(n)) {
     return "-";
   }
-  if (n >= 1_000_000) {
-    return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  // Thresholds compare the rounded value, so 999 999 reads "1.0M" (not "1000k") and 9 960 reads "10k" (not "10.0k").
+  if (Math.round(n / 1000) >= 1000) {
+    return `${(n / 1_000_000).toFixed(n >= 9_950_000 ? 0 : 1)}M`;
   }
-  if (n >= 10_000) {
+  if (n >= 9_950) {
     return `${Math.round(n / 1000)}k`;
   }
-  if (n >= 1000) {
+  if (n >= 999.5) {
     return `${(n / 1000).toFixed(1)}k`;
   }
   return String(Math.round(n));

@@ -1,9 +1,9 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { categoryLabel, ENTRY_TR, entryDescription, paramHint, paramLabel } from "./catalog-text.ts";
+import { categoryLabel, ENTRY_TR, entryDescription, paramHint, paramLabel, replacesLabel } from "./catalog-text.ts";
 
-type Entry = { id: string; description: string; category: string; params: Record<string, string> };
+type Entry = { id: string; description: string; category: string; params: Record<string, string>; replaces: string | null };
 const catalog: Entry[] = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../../../../../catalog/mcp.json", import.meta.url)), "utf8"),
 );
@@ -44,5 +44,31 @@ describe("marketplace texts", () => {
     expect(paramLabel({ name: "ROOT_DIR", label: "Pick a folder" }, "en")).toBe("Pick a folder");
     expect(paramLabel({ name: "ROOT_DIR" }, "tr")).toBe("Klasör");
     expect(paramHint({ name: "X", description: "(optional) JSON file" }, "en")).toBe("JSON file");
+  });
+  it("shows no English phrase in the Turkish \"alternative to\" line", () => {
+    for (const e of catalog) {
+      if (e.replaces) {
+        expect(replacesLabel(e.replaces, "tr"), e.id).not.toMatch(/\b(services|hosted|APIs|cloud)\b/u);
+        expect(replacesLabel(e.replaces, "en")).toBe(e.replaces);
+      }
+    }
+    expect(replacesLabel("Perplexity / hosted search APIs", "tr")).toBe("Perplexity / barındırılan arama API'leri");
+  });
+  it("carries no pricing words in the catalogs", () => {
+    const words = /\b(pric\w*|credits?|billing|paid|pay per use|free tier|subscription|purchased?)\b/iu;
+    for (const file of ["mcp.json", "media.json"]) {
+      const text = readFileSync(fileURLToPath(new URL(`../../../../../../catalog/${file}`, import.meta.url)), "utf8");
+      const values: string[] = [];
+      JSON.parse(text, (key, value: unknown) => {
+        if (typeof value === "string" && key !== "model" && key !== "id" && key !== "homepage") {
+          values.push(value);
+        }
+        return value;
+      });
+      for (const v of values) {
+        expect(v, file).not.toMatch(words);
+      }
+      expect(text, file).not.toMatch(/"priceHint"/u);
+    }
   });
 });

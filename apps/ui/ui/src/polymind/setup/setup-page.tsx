@@ -11,6 +11,7 @@ import { addKey, advertised, bindApp, loadProviders, METHOD, providers, removeKe
 import { sanitizeDescription } from "../accounts/logic.ts";
 import { GENERIC_STEPS, GUIDES } from "./guides.ts";
 import { markSetupDone } from "./first-run.ts";
+import { addedKeyLabel, orderPicked, pickedForMore } from "./logic.ts";
 import { L, SS } from "./strings.ts";
 import "./setup.css";
 
@@ -63,12 +64,16 @@ export function SetupPage() {
 
   function begin() {
     // keep the order of the list, not the order of clicking
-    const order = keyed().map((p) => p.id);
-    setPicked((cur) => order.filter((id) => cur.includes(id)));
+    const next = orderPicked(
+      keyed().map((p) => p.id),
+      picked(),
+    );
+    setPicked(next);
     setIndex(0);
     setSecret("");
+    setVisible(false);
     setMessage(null);
-    setStep(picked().length ? "key" : "done");
+    setStep(next.length ? "key" : "done");
   }
 
   function advance() {
@@ -98,20 +103,29 @@ export function SetupPage() {
     }
     setBusy(true);
     setMessage(null);
+    const before = p.keys.map((k) => k.label);
+    let saved = false;
+    // a key that failed its test must not linger next to the corrected one
+    const dropAdded = async () => {
+      const after = ((providers() ?? []).find((x) => x.id === p.id)?.keys ?? []).map((k) => k.label);
+      const label = addedKeyLabel(before, after);
+      if (label !== null) {
+        await removeKey(p.id, label).catch(() => undefined);
+      }
+    };
     try {
-      const before = new Set(p.keys.map((k) => k.label));
       await addKey(p.id, key, "");
+      saved = true;
       setSecret("");
       const r = await testProvider(p.id);
       if (!r.ok) {
-        // a key that failed its test must not linger next to the corrected one
-        const added = (providers() ?? []).find((x) => x.id === p.id)?.keys.find((k) => !before.has(k.label));
-        if (added) {
-          await removeKey(p.id, added.label).catch(() => undefined);
-        }
+        await dropAdded();
       }
       setOutcomes((o) => ({ ...o, [p.id]: r.ok ? { state: "ok", latencyMs: r.latencyMs } : { state: "failed", error: r.error ?? "" } }));
     } catch (e) {
+      if (saved) {
+        await dropAdded();
+      }
       setOutcomes((o) => ({ ...o, [p.id]: { state: "failed", error: formatUiError(e) } }));
     } finally {
       setBusy(false);
@@ -312,7 +326,10 @@ export function SetupPage() {
               <button class="btn primary" type="button" onClick={finish}>
                 {L(SS.startChat)}
               </button>
-              <button class="btn btn--ghost" type="button" onClick={() => { setStep("pick"); }}>
+              <button class="btn btn--ghost" type="button" onClick={() => {
+                  setPicked(pickedForMore(picked(), outcomes()));
+                  setStep("pick");
+                }}>
                 {L(SS.addMore)}
               </button>
             </div>

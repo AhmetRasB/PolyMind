@@ -31,6 +31,8 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
   const [copied, setCopied] = createSignal<string | null>(null);
   let sessionKey: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let disposed = false;
+  let failures = 0;
 
   onSettled(() => {
     void loadModelChoices(props.gateway)
@@ -38,7 +40,10 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
       .catch((e) => setError(errorText(e)));
     return () => clearTimeout(timer);
   });
-  onCleanup(() => clearTimeout(timer));
+  onCleanup(() => {
+    disposed = true;
+    clearTimeout(timer);
+  });
 
   const visible = createMemo(() => {
     const q = filter().trim().toLowerCase();
@@ -50,17 +55,32 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
   };
 
   async function poll() {
-    if (!sessionKey) {
+    const key = sessionKey;
+    if (!key || disposed) {
       return;
     }
     try {
-      const next = await props.gateway.call<ComparePayload>("polymind.compare.get", { sessionKey });
+      const next = await props.gateway.call<ComparePayload>("polymind.compare.get", { sessionKey: key });
+      // closed, or "New comparison" pressed while this call was in flight: drop the stale answer
+      if (disposed || sessionKey !== key) {
+        return;
+      }
+      failures = 0;
+      setError(null);
       setResult(next);
       if (next.running) {
         timer = setTimeout(() => void poll(), 1000);
       }
     } catch (e) {
+      if (disposed || sessionKey !== key) {
+        return;
+      }
+      // a dropped connection or a busy server is often momentary: keep following the answers for a while
+      failures += 1;
       setError(pt("cmp.loadFailed", { error: errorText(e) }));
+      if (failures < 10) {
+        timer = setTimeout(() => void poll(), Math.min(1000 * 2 ** failures, 15000));
+      }
     }
   }
 
@@ -76,7 +96,11 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
         models: picked(),
         ...(props.projectId ? { projectId: props.projectId } : {}),
       });
+      if (disposed) {
+        return;
+      }
       sessionKey = started.sessionKey;
+      failures = 0;
       await poll();
     } catch (e) {
       setError(pt("cmp.startFailed", { error: errorText(e) }));
@@ -88,6 +112,7 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
   function reset() {
     clearTimeout(timer);
     sessionKey = null;
+    failures = 0;
     setResult(null);
     setError(null);
   }
@@ -184,6 +209,11 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
         {(data) => (
           <>
             <div class="polymind-compare__prompt">{data().prompt}</div>
+            <Show when={!data().running && data().error && data().columns.some((c) => c.status === "failed")}>
+              <InlineAlert tone="danger" compact>
+                {pt("cmp.errorDetail", { error: data().error ?? "" })}
+              </InlineAlert>
+            </Show>
             <div class="polymind-compare__columns" style={{ "--polymind-columns": String(data().columns.length) }}>
               <For each={data().columns}>
                 {(column) => (

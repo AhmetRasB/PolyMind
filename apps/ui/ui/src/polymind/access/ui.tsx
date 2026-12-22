@@ -10,7 +10,7 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
-import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { getLocale, registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { advertised, bindApp, type Notice } from "./rpc.ts";
 import { ta } from "./strings.ts";
@@ -119,13 +119,13 @@ export function ConfirmButton(props: {
   );
 }
 
-/** `Date` as a short local time. */
+/** `Date` as a short local time, in the language of the UI (not the browser's: a Turkish UI shows Turkish month names). */
 export function when(ms: number | null | undefined): string {
   if (!ms) {
     return "";
   }
   try {
-    return new Date(ms).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+    return new Date(ms).toLocaleString(getLocale() === "tr" ? "tr-TR" : undefined, { dateStyle: "medium", timeStyle: "short" });
   } catch {
     return "";
   }

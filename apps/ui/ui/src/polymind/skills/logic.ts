@@ -39,7 +39,23 @@ export function installFacts(e: InstallFactsInput): InstallFacts {
   };
 }
 
-/** Does the text look like a git URL or GitHub `owner/repo` (as opposed to a folder path)? */
+/**
+ * Does the text look like a git URL or GitHub `owner/repo` (as opposed to a folder path)? Mirrors the gateway's
+ * shorthand rule: exactly two parts of letters, digits, `-`, `_` or `.`, neither starting with a dot, so `./skill`
+ * and `../x` stay folders.
+ */
 export function looksLikeGitSource(v: string): boolean {
-  return /^https:\/\//i.test(v) || /^[\w.-]+\/[\w.-]+$/.test(v);
+  const t = v.trim();
+  if (/^https:\/\//i.test(t)) {
+    return true;
+  }
+  const parts = t.replace(/\.git$/i, "").split("/");
+  return parts.length === 2 && parts.every((p) => /^[A-Za-z0-9_-][\w.-]*$/.test(p));
+}
+
+export type InstallNotes = { mcpServers: string[]; hooksIgnored: boolean };
+
+/** What to tell the user after a plugin install (said in the UI language instead of the gateway's English warnings). */
+export function installNotes(plugin: { mcpServers: readonly string[]; hooksIgnored: readonly string[] }): InstallNotes {
+  return { mcpServers: [...plugin.mcpServers], hooksIgnored: plugin.hooksIgnored.length > 0 };
 }

@@ -1,6 +1,6 @@
 // POLYMIND: Meetings. Create a meeting, add a recording (file or microphone) or a transcript, get a summary with
 // decisions and action items from your own models, export it, link it to a project, send action items to a chat.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { ShellLayoutBoundary } from "../../app/shell-layout-traits-solid.tsx";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
@@ -61,15 +61,17 @@ function statusBadgeKind(key: ReturnType<typeof statusKey>): "ok" | "warn" | "mu
   return "muted";
 }
 
-function initialId(): string {
+function idFromSearch(search: string): string {
   try {
-    return new URLSearchParams(window.location.search).get("id") ?? "";
+    return new URLSearchParams(search).get("id") ?? "";
   } catch {
     return "";
   }
 }
 
-export function MeetingsPage() {
+/** `search` is the route's query (`?id=`); it changes without a remount when a link opens another meeting. */
+export function MeetingsPage(props: { search?: string }) {
+  const initialId = () => idFromSearch(props.search ?? window.location.search);
   const gw = useStudioGateway();
   const [rows, setRows] = createSignal<MeetingRow[] | null>(null);
   const [query, setQuery] = createSignal("");
@@ -83,12 +85,21 @@ export function MeetingsPage() {
 
   const fail = (e: unknown) => showToast({ message: pm("common.failed", { message: errorMessage(e) }), severity: "error" });
 
+  // Searches and refreshes overlap: only the newest list request may publish (a slow older search must not win).
+  let listSeq = 0;
   async function loadList() {
+    const seq = ++listSeq;
     try {
       const res = await gw.call<{ meetings: MeetingRow[] }>("polymind.meetings.list", { query: query().trim() || undefined });
-      setRows(res.meetings);
+      if (seq !== listSeq) {
+        return;
+      }
+      setRows(Array.isArray(res?.meetings) ? res.meetings : []);
       setError(null);
     } catch (e) {
+      if (seq !== listSeq) {
+        return;
+      }
       setError(errorMessage(e));
       setRows((p) => p ?? []);
     }
@@ -188,6 +199,23 @@ export function MeetingsPage() {
         return () => clearInterval(timer);
       }
       return undefined;
+    },
+  );
+
+  // A link to another meeting while the page is open (banner "Open meeting", detected-meeting toast).
+  createEffect(
+    () => idFromSearch(props.search ?? ""),
+    (id) => {
+      if (!id || id === selected()) {
+        return;
+      }
+      if (gw.connected()) {
+        select(id);
+      } else {
+        // Loaded by the connection effect once the gateway is back.
+        setSelected(id);
+        setDetail(null);
+      }
     },
   );
 
@@ -991,7 +1019,16 @@ function TranscriptSection(props: {
     setStarting(false);
     chunks = [];
     const mime = recorderMime();
-    recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    try {
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch {
+      // The webview offers the API but cannot record this stream: release the microphone again.
+      stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      recorder = null;
+      setMicError(pm("record.unsupported"));
+      return;
+    }
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) {
         chunks.push(e.data);
@@ -1018,6 +1055,25 @@ function TranscriptSection(props: {
       recorder.stop();
     }
   }
+  // Leaving the meeting (another one opened, page closed) while recording: release the microphone and drop the
+  // half-finished take instead of leaving the mic on with nobody to stop it.
+  onCleanup(() => {
+    clearInterval(timer);
+    if (recorder) {
+      recorder.ondataavailable = null;
+      recorder.onstop = null;
+      if (recorder.state !== "inactive") {
+        try {
+          recorder.stop();
+        } catch {
+          // already stopped
+        }
+      }
+      recorder = null;
+    }
+    stream?.getTracks().forEach((t) => t.stop());
+    stream = null;
+  });
 
   return (
     <>

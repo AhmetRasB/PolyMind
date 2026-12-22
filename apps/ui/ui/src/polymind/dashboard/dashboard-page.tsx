@@ -17,6 +17,7 @@ import { formatCount, localDayStart } from "../common/format.ts";
 import { openChatSession } from "../common/open-session.ts";
 import { createLoader, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
+import { councilStatusKind, healthView, jobStatusKind, kindKey, statusKey } from "./logic.ts";
 import { td, type DashKey } from "./strings.ts";
 
 type Health = "unknown" | "ok" | "no_key" | "auth_error" | "rate_limited" | "down" | "not_installed";
@@ -45,16 +46,6 @@ type ProviderRow = {
 
 const METHOD = "polymind.dashboard.overview";
 
-const HEALTH: Record<Health, { label: DashKey; kind: "ok" | "warn" | "danger" | "muted" }> = {
-  ok: { label: "healthOk", kind: "ok" },
-  no_key: { label: "healthNoKey", kind: "warn" },
-  auth_error: { label: "healthAuth", kind: "danger" },
-  rate_limited: { label: "healthRate", kind: "warn" },
-  down: { label: "healthDown", kind: "danger" },
-  not_installed: { label: "healthNotInstalled", kind: "muted" },
-  unknown: { label: "healthUnknown", kind: "muted" },
-};
-
 const QUICK: { route: string; icon: IconName; label: DashKey }[] = [
   { route: "new-session", icon: "messageSquarePlus", label: "qNewChat" },
   { route: "council", icon: "users", label: "qCouncil" },
@@ -66,9 +57,14 @@ const QUICK: { route: string; icon: IconName; label: DashKey }[] = [
   { route: "systems", icon: "monitor", label: "qSystems" },
 ];
 
-function statusLabel(kind: "completed" | "failed" | "cancelled" | "queued" | "running" | "succeeded" | string): string {
-  const key = `st_${kind}` as DashKey;
-  return ["st_completed", "st_failed", "st_cancelled", "st_queued", "st_running", "st_succeeded"].includes(key) ? td(key) : kind;
+function statusLabel(status: string): string {
+  const key = statusKey(status);
+  return key ? td(key) : status;
+}
+
+function kindLabel(kind: string): string {
+  const key = kindKey(kind);
+  return key ? td(key) : kind;
 }
 
 export function DashboardPage() {
@@ -230,7 +226,7 @@ export function DashboardPage() {
                               </span>
                               <span class="pm-hub-item__side">
                                 <Show when={p.enabled} fallback={<SettingsStatus kind="muted" label={td("disabled")} />}>
-                                  <SettingsStatus kind={HEALTH[p.health].kind} label={td(HEALTH[p.health].label)} />
+                                  <SettingsStatus kind={healthView(p.health).kind} label={td(healthView(p.health).label)} />
                                 </Show>
                               </span>
                             </div>
@@ -260,7 +256,7 @@ export function DashboardPage() {
                                 </span>
                                 <Show when={c.status}>
                                   <span class="pm-hub-item__side">
-                                    <SettingsStatus kind={c.status === "completed" ? "ok" : c.status === "failed" ? "danger" : "muted"} label={statusLabel(c.status)} />
+                                    <SettingsStatus kind={councilStatusKind(c.status)} label={statusLabel(c.status)} />
                                   </span>
                                 </Show>
                               </div>
@@ -279,15 +275,15 @@ export function DashboardPage() {
                             {(j) => (
                               <div class="pm-hub-item">
                                 <span class="pm-hub-item__main">
-                                  <span class="pm-hub-item__title">{j.prompt}</span>
+                                  <span class="pm-hub-item__title">{j.prompt || kindLabel(j.kind)}</span>
                                   <span class="pm-hub-item__meta">
-                                    <span>{["image", "video", "speech", "transcription", "music"].includes(j.kind) ? td(`k_${j.kind}` as DashKey) : j.kind}</span>
+                                    <span>{kindLabel(j.kind)}</span>
                                     <span class="pm-hub-mono">{j.model}</span>
                                     <span>{formatRelativeTimestamp(j.createdAt)}</span>
                                   </span>
                                 </span>
                                 <span class="pm-hub-item__side">
-                                  <SettingsStatus kind={j.status === "succeeded" ? "ok" : j.status === "failed" ? "danger" : j.status === "running" || j.status === "queued" ? "running" : "muted"} label={statusLabel(j.status)} />
+                                  <SettingsStatus kind={jobStatusKind(j.status)} label={statusLabel(j.status)} />
                                 </span>
                               </div>
                             )}

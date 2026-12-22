@@ -73,6 +73,7 @@ const S = {
   impRunning: ["Importing…", "İçe aktarılıyor…"],
   impDone: ["Imported {n} templates.", "{n} şablon içe aktarıldı."],
   impSkipped: ["{n} skipped: {e}", "{n} atlandı: {e}"],
+  impTooBig: ["That file is larger than 5 MB.", "Bu dosya 5 MB'tan büyük."],
   expDone: ["Exported {n} templates.", "{n} şablon dışa aktarıldı."],
   expEmpty: ["There is nothing to export.", "Dışa aktarılacak bir şey yok."],
   // starters

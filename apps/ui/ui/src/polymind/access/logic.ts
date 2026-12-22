@@ -17,19 +17,23 @@ export function formatBytes(n: number | null | undefined): string {
   return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
-export function formatDuration(ms: number): string {
+/** A run length ("1 min 5 s"; in Turkish "1 dk 5 sn"). */
+export function formatDuration(ms: number, lang: "en" | "tr" = "en"): string {
   if (!Number.isFinite(ms) || ms < 0) {
     return "";
   }
+  const u = lang === "tr" ? { ms: "ms", s: "sn", min: "dk", h: "sa" } : { ms: "ms", s: "s", min: "min", h: "h" };
   if (ms < 1000) {
-    return `${Math.round(ms)} ms`;
+    // 999.6 ms rounds to 1000: say "1 s" instead of "1000 ms".
+    const r = Math.round(ms);
+    return r < 1000 ? `${r} ${u.ms}` : `1 ${u.s}`;
   }
   const s = Math.round(ms / 1000);
   if (s < 60) {
-    return `${s} s`;
+    return `${s} ${u.s}`;
   }
   const m = Math.floor(s / 60);
-  return m < 60 ? `${m} min ${s % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
+  return m < 60 ? `${m} ${u.min} ${s % 60} ${u.s}` : `${Math.floor(m / 60)} ${u.h} ${m % 60} ${u.min}`;
 }
 
 export type AppState = "ok" | "idle" | "off" | "error" | "missing";

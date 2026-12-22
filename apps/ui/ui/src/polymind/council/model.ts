@@ -214,6 +214,52 @@ const str = (v: unknown, d = ""): string => (typeof v === "string" ? v : d);
 const num = (v: unknown, d = 0): number => (typeof v === "number" ? v : d);
 const bool = (v: unknown): boolean => v === true;
 
+/** A member response from an event, with every field present (a malformed event must not break the page). */
+function asResponse(v: unknown): AgentResponse {
+  const r = (v && typeof v === "object" ? v : {}) as Record<string, unknown>;
+  const error = r.error;
+  return {
+    ...(r as Partial<AgentResponse>),
+    agentId: str(r.agentId),
+    name: str(r.name),
+    role: str(r.role),
+    success: bool(r.success),
+    content: str(r.content),
+    executionTimeSecs: num(r.executionTimeSecs),
+    error: typeof error === "string" ? error : null,
+    isLimited: bool(r.isLimited),
+    ...(typeof r.status === "string" ? { status: r.status } : {}),
+  } as AgentResponse;
+}
+
+const LOG_LEVELS: readonly LogLine["level"][] = ["info", "success", "warn", "error"];
+
+function asSummary(v: unknown): CouncilSummary | undefined {
+  const s = v && typeof v === "object" ? (v as Partial<CouncilSummary>) : null;
+  if (!s || !Array.isArray(s.rows)) {
+    return undefined;
+  }
+  return {
+    title: str(s.title),
+    rows: s.rows
+      .filter((row): row is SummaryRow => Boolean(row) && typeof row === "object")
+      .map((row) => ({
+        ...row,
+        agentId: str(row.agentId),
+        name: str(row.name),
+        role: str(row.role),
+        statusLabel: str(row.statusLabel),
+        success: bool(row.success),
+        isLimited: bool(row.isLimited),
+        seconds: num(row.seconds),
+      })),
+    totalSeconds: num(s.totalSeconds),
+    succeeded: num(s.succeeded),
+    failed: num(s.failed),
+    limited: num(s.limited),
+  };
+}
+
 /** Outcome of one stage. Unknown or missing `status` values behave like the older success/limited flags. */
 export function stageStatusOf(r: AgentResponse, declared?: string): StageStatus {
   const d = declared || r.status || "";
@@ -305,7 +351,7 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
     }
     case "stageFinished": {
       const stage = num(ev.stage);
-      const raw = ev.response as AgentResponse;
+      const raw = asResponse(ev.response);
       const status = stageStatusOf(raw, str(ev.status));
       const response = { ...normalizeResponse(raw, status, str(ev.error)), status };
       const existing = run.stages.find((s) => s.stage === stage);
@@ -346,8 +392,8 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       break;
     }
     case "agentOutput": {
-      const raw = ev.response as AgentResponse;
-      const denied = (raw as { denied?: boolean }).denied === true;
+      const raw = asResponse(ev.response);
+      const denied = (raw as { denied?: unknown }).denied === true;
       const status = stageStatusOf(raw, denied ? "denied" : str(ev.status));
       latestAttempt(run, num(ev.phase)).outputs.push({ ...normalizeResponse(raw, status, str(ev.error)), status });
       break;
@@ -410,13 +456,16 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       break;
     }
     case "message":
-      run.log.push({ level: (str(ev.level, "info") as LogLine["level"]) ?? "info", text: str(ev.text) });
+      run.log.push({
+        level: LOG_LEVELS.find((l) => l === ev.level) ?? (ev.level === "warning" ? "warn" : "info"),
+        text: str(ev.text),
+      });
       if (run.log.length > 400) {
         run.log.splice(0, run.log.length - 400);
       }
       break;
     case "summary":
-      run.summary = ev.summary as CouncilSummary;
+      run.summary = asSummary(ev.summary);
       break;
     case "planReady":
       run.plan = str(ev.plan);
@@ -445,6 +494,14 @@ export function reduceCouncilEvent(prev: RunView, ev: Ev): RunView {
       break;
   }
   return run;
+}
+
+/**
+ * A run the server no longer runs, whose `finished` event this page missed (connection lost): close it as stopped so
+ * no stage stays "working" and the composer is free again. A run that already finished is returned as it is.
+ */
+export function closeRun(run: RunView): RunView {
+  return run.finished ? run : reduceCouncilEvent(run, { kind: "finished", success: false, message: "", status: "cancelled" });
 }
 
 // -------------------------------------------------- derived execution info

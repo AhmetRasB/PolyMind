@@ -5,6 +5,7 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
+import { ta } from "./strings.ts";
 
 export type Tier = "free" | "local" | "subscription" | "paid";
 export type Health = "unknown" | "ok" | "no_key" | "auth_error" | "rate_limited" | "down" | "not_installed";
@@ -172,7 +173,7 @@ export function advertised(method: string): boolean {
 function call<T>(method: string, params: unknown = {}): Promise<T> {
   const client = appRef?.gateway.snapshot.client;
   if (!client) {
-    return Promise.reject(new Error("not connected"));
+    return Promise.reject(new Error(ta("notConnected")));
   }
   return client.request<T>(method, params);
 }

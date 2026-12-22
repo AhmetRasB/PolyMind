@@ -35,6 +35,26 @@ export function ancestors(path: string): string[] {
   return parts.slice(0, -1).map((_, i) => parts.slice(0, i + 1).join("/"));
 }
 
+/** Where `p` ends up when the file or folder `from` is renamed to `to` (paths outside `from` stay as they are). */
+export function movedPath(p: string, from: string, to: string): string {
+  if (p === from) {
+    return to;
+  }
+  return p.startsWith(`${from}/`) ? to + p.slice(from.length) : p;
+}
+
+/** The id of a Code view tab: one tab per file, per (source, file) diff and per file merge. */
+export function ideTabId(tab: { kind: "file" | "diff" | "merge"; path: string; source?: string }): string {
+  switch (tab.kind) {
+    case "file":
+      return `file:${tab.path}`;
+    case "diff":
+      return `diff:${tab.source ?? "session"}:${tab.path}`;
+    default:
+      return `merge:${tab.path}`;
+  }
+}
+
 /** A name that is safe as a single file or folder name (no separators, not "." / ".."). */
 export function isValidEntryName(name: string): boolean {
   const n = name.trim();
@@ -214,6 +234,14 @@ export function fuzzyScore(query: string, path: string): number | null {
     score += 20;
   }
   return score - path.length * 0.02;
+}
+
+/** Moves a list highlight by `delta`, kept inside 0..count-1 (0 when the list is empty). */
+export function stepIndex(index: number, delta: number, count: number): number {
+  if (count <= 0) {
+    return 0;
+  }
+  return Math.min(Math.max(index + delta, 0), count - 1);
 }
 
 export function fuzzyFilter(query: string, paths: readonly string[], limit = 50): string[] {

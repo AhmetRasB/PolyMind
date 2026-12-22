@@ -188,3 +188,15 @@ export function newToolNames(seen: readonly string[] | undefined, current: reado
   const known = new Set(seen);
   return current.filter((name) => !known.has(name));
 }
+
+// ------------------------------------------------------------ command line
+
+/** The program of a displayed command line: `"C:\Program Files\x.exe" --y` -> `C:\Program Files\x.exe`. */
+export function firstCommandWord(commandLine: string): string {
+  const line = commandLine.trim();
+  const quoted = /^"((?:[^"\\]|\\.)*)"/u.exec(line);
+  if (quoted) {
+    return quoted[1]!.replace(/\\"/gu, '"');
+  }
+  return line.split(/\s+/u)[0] ?? "";
+}

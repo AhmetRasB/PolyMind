@@ -34,7 +34,9 @@ export function UpdateToast() {
   });
   const s = updateState;
   const mode = createMemo(() => popupMode(s(), popupClosed()));
-  const version = () => s()?.installVersion ?? s()?.version ?? "";
+  // "Available" names the newest found version; a leftover installVersion from an earlier failed install would name an
+  // older one (and Later / Skip would act on it). Download, ready and failed name the version being installed.
+  const version = () => (mode() === "available" ? s()?.version : (s()?.installVersion ?? s()?.version)) ?? "";
   const lines = createMemo(() => notesPreview(s()?.notes, 4));
   const percent = () => s()?.progress?.percent ?? null;
 
@@ -164,7 +166,7 @@ export function UpdateToast() {
                   <button type="button" class="btn btn--sm primary" ref={cancel} onClick={cancelWarning}>
                     {tu("cancel")}
                   </button>
-                  <button type="button" class="btn btn--sm danger" onClick={() => void restartNow(true)}>
+                  <button type="button" class="btn btn--sm danger" disabled={updateBusy() !== null} onClick={() => void restartNow(true)}>
                     {tu("updateAnyway")}
                   </button>
                 </div>

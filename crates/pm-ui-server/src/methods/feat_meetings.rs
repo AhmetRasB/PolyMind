@@ -1012,10 +1012,19 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         tokio::fs::write(&target, &bytes).await.map_err(|e| RpcError::unavailable(format!("cannot save the file: {e}")))?;
         (target, name)
     } else if let Some(src) = p_str(p, "path").filter(|s| !s.trim().is_empty()) {
-        let src = PathBuf::from(src.trim());
-        if !src.is_file() {
-            return Err(RpcError::invalid(format!("file not found: {}", src.display())).with_detail_code("FILE_NOT_FOUND"));
-        }
+        let raw = PathBuf::from(src.trim());
+        let refused = if crate::translate::prefers_turkish(ctx) {
+            "Bu dosya kullanılamaz: kendi klasörlerinizden bir ses ya da video dosyası seçin"
+        } else {
+            "this file cannot be used: pick an audio or video file from your own folders"
+        };
+        // One answer for "missing", "not allowed here" and "not audio", so the call cannot be used to probe which
+        // files exist on this computer.
+        let src = tokio::task::spawn_blocking(move || allowed_audio_source(&raw, &user_file_roots()))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| RpcError::invalid(refused).with_detail_code("FILE_NOT_ALLOWED"))?;
         let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         let target = dir.join(&name);
         tokio::fs::copy(&src, &target).await.map_err(|e| RpcError::unavailable(format!("cannot copy the file: {e}")))?;
@@ -1059,6 +1068,41 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.updated_at = now();
     save(ctx, &m).await?;
     Ok(json!({ "meeting": full_view(&m), "jobs": serde_json::to_value(jobs)? }))
+}
+
+/// Folders a meeting recording may be picked from by path: the user's home folder, the temp folder and removable
+/// drives. System folders, other users' folders and app internals are not on the list.
+fn user_file_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
+    v.push(std::env::temp_dir());
+    if cfg!(target_os = "macos") {
+        v.push(PathBuf::from("/Volumes"));
+    } else if cfg!(unix) {
+        v.extend(["/media", "/mnt", "/run/media"].iter().map(PathBuf::from));
+    }
+    v
+}
+
+/// The real path of a recording picked by path, or `None` when it must not be used: missing, not a regular file,
+/// outside `roots` (compared after resolving `..` and symlinks), inside a hidden folder such as `~/.ssh`, or not audio
+/// or video by its first bytes.
+fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    use std::io::Read as _;
+    if !path.is_absolute() {
+        return None;
+    }
+    let real = std::fs::canonicalize(path).ok()?;
+    if !std::fs::metadata(&real).ok()?.is_file() {
+        return None;
+    }
+    let root = roots.iter().filter_map(|r| std::fs::canonicalize(r).ok()).filter(|r| real.starts_with(r)).max_by_key(|r| r.components().count())?;
+    let rel = real.strip_prefix(&root).ok()?;
+    if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
+        return None;
+    }
+    let mut head = [0u8; 64];
+    let n = std::fs::File::open(&real).ok()?.read(&mut head).ok()?;
+    looks_like_media(&head[..n]).then_some(real)
 }
 
 /// Whether the first bytes of a file can be audio or video. Known containers pass; an image, an empty file or plain
@@ -1769,6 +1813,39 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_recording_by_path_must_be_media_in_a_user_folder() {
+        let home = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let roots = vec![home.path().to_path_buf()];
+        let wav = home.path().join("call.wav");
+        std::fs::write(&wav, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
+        assert_eq!(allowed_audio_source(&wav, &roots), std::fs::canonicalize(&wav).ok());
+        // the same audio outside the user's folders, in a hidden folder, or reached through `..` from one
+        let outside = other.path().join("call.wav");
+        std::fs::copy(&wav, &outside).unwrap();
+        assert_eq!(allowed_audio_source(&outside, &roots), None);
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        let hidden = home.path().join(".ssh").join("call.wav");
+        std::fs::copy(&wav, &hidden).unwrap();
+        assert_eq!(allowed_audio_source(&hidden, &roots), None);
+        let escape = home.path().join("..").join(other.path().file_name().unwrap()).join("call.wav");
+        assert_eq!(allowed_audio_source(&escape, &roots), None);
+        // text renamed to .wav, a folder, a missing file and a relative path all get the same "no"
+        let text = home.path().join("notes.wav");
+        std::fs::write(&text, "root:x:0:0:root:/root:/bin/sh\n").unwrap();
+        assert_eq!(allowed_audio_source(&text, &roots), None);
+        assert_eq!(allowed_audio_source(home.path(), &roots), None);
+        assert_eq!(allowed_audio_source(&home.path().join("missing.wav"), &roots), None);
+        assert_eq!(allowed_audio_source(std::path::Path::new("call.wav"), &roots), None);
+        #[cfg(unix)]
+        {
+            assert_eq!(allowed_audio_source(std::path::Path::new("/etc/passwd"), &user_file_roots()), None);
+            std::os::unix::fs::symlink(&outside, home.path().join("link.wav")).unwrap();
+            assert_eq!(allowed_audio_source(&home.path().join("link.wav"), &roots), None, "a link out of the folder is judged by its target");
+        }
+    }
 
     #[test]
     fn plain_paragraphs_become_segments_without_speakers() {

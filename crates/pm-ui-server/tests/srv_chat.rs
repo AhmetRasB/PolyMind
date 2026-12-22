@@ -26,9 +26,16 @@ impl Provider for NoProvider {
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         Ok(self.cfg.default_models.clone())
     }
-    async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+    async fn chat_stream(&self, req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
         // a little latency, so a second send can arrive while a run is still going
         tokio::time::sleep(Duration::from_millis(60)).await;
+        let last_user = req.messages.iter().rev().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default();
+        if last_user.contains("take your time") {
+            tokio::time::sleep(Duration::from_millis(1_500)).await;
+        }
+        if last_user.contains("please fail") {
+            return Err(ProviderError::Other { message: "scripted failure".into() });
+        }
         let events: Vec<Result<StreamEvent, ProviderError>> = vec![Ok(StreamEvent::TextDelta { text: "ok".into() }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })];
         Ok(Box::pin(futures::stream::iter(events)))
     }
@@ -292,6 +299,11 @@ async fn deleting_a_chat_removes_and_announces_its_child_chats() {
 
     let d = c.request("sessions.delete", json!({ "key": parent["key"] })).await;
     assert_eq!(d["deleted"], true);
+    // the reply names the chats that went with it, and promises no archived copy
+    let mut gone: Vec<&str> = d["removedChildren"].as_array().unwrap().iter().map(|r| r["title"].as_str().unwrap()).collect();
+    gone.sort();
+    assert_eq!(gone, vec!["Child", "Grandchild"], "{d}");
+    assert_eq!(d["archived"], json!([]));
     let left: Vec<String> = h.store.list_sessions(None, true).await.unwrap().into_iter().map(|s| s.title).collect();
     assert!(!left.iter().any(|t| ["Parent", "Child", "Grandchild"].contains(&t.as_str())), "the whole tree is gone: {left:?}");
     for k in [&child["key"], &grandchild["key"], &parent["key"]] {
@@ -522,4 +534,185 @@ async fn too_many_or_too_big_attachments_are_refused_with_a_code() {
     assert_eq!(r["error"]["details"]["code"], "attachment_too_many", "{r}");
     let sid = session_id_titled(&h.store, "Files").await;
     assert!(h.store.list_messages(&sid).await.unwrap().is_empty(), "nothing was sent");
+}
+
+/// S1-34: a message typed after a failed run is never dropped: a new send starts a run, and so does the same message
+/// sent again with the key of the failed one.
+#[tokio::test]
+async fn a_send_after_a_failed_run_is_not_dropped() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "AfterError" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let sid = session_id_titled(&h.store, "AfterError").await;
+
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "please fail", "idempotencyKey": "k-fail" })).await;
+    assert_eq!(r["status"], "started", "{r}");
+    let err = c.wait_event(|e| e["event"] == "chat" && e["payload"]["runId"] == "k-fail" && e["payload"]["state"] == "error").await;
+    assert!(err.is_some(), "the failure is visible");
+    wait_idle(&mut c, &key).await;
+
+    // the next message starts a run and gets an answer
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "next one", "idempotencyKey": "k-next" })).await;
+    assert_eq!(r["status"], "started", "{r}");
+    let fin = c.wait_event(|e| e["event"] == "chat" && e["payload"]["runId"] == "k-next" && e["payload"]["state"] == "final").await;
+    assert!(fin.is_some(), "the message after the error got a run");
+
+    // the failed message sent again with its old key runs again instead of being answered "ok" and lost
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "please fail again", "idempotencyKey": "k-fail" })).await;
+    assert_eq!(r["status"], "started", "a retry with the failed key must start a run: {r}");
+    wait_idle(&mut c, &key).await;
+    let users: Vec<String> = h.store.list_messages(&sid).await.unwrap().iter().filter(|m| m.role == Role::User).map(|m| m.text()).collect();
+    assert_eq!(users, vec!["please fail", "next one", "please fail again"], "no typed text is lost");
+}
+
+// ------------------------------------------------------------------ S1-35: Auto run with two fallbacks
+
+/// `pa` is rate limited, `pb` has a server error, `pc` answers.
+struct ScriptedProvider {
+    cfg: ProviderConfig,
+}
+
+#[async_trait::async_trait]
+impl Provider for ScriptedProvider {
+    fn config(&self) -> &ProviderConfig {
+        &self.cfg
+    }
+    async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+        Ok(self.cfg.default_models.clone())
+    }
+    async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        match self.cfg.id.as_str() {
+            "pa" => Err(ProviderError::RateLimited { retry_after_ms: None, message: "slow down".into() }),
+            "pb" => Err(ProviderError::Server { status: 503, message: "overloaded".into() }),
+            _ => {
+                let events: Vec<Result<StreamEvent, ProviderError>> =
+                    vec![Ok(StreamEvent::TextDelta { text: "hello from pc".into() }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })];
+                Ok(Box::pin(futures::stream::iter(events)))
+            }
+        }
+    }
+}
+
+struct ScriptedFactory;
+impl ProviderFactory for ScriptedFactory {
+    fn build(&self, cfg: &ProviderConfig, _key: Option<String>) -> Arc<dyn Provider> {
+        Arc::new(ScriptedProvider { cfg: cfg.clone() })
+    }
+}
+
+/// Three free providers with one tool-capable model each, built from the shape of a catalog entry.
+fn three_provider_catalog() -> String {
+    let all: Vec<Value> = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    let tpl = all.iter().find(|c| c["id"] == "groq").unwrap().clone();
+    let out: Vec<Value> = ["pa", "pb", "pc"]
+        .iter()
+        .map(|id| {
+            let mut c = tpl.clone();
+            c["id"] = json!(id);
+            c["displayName"] = json!(id.to_uppercase());
+            c["apiKeyEnv"] = json!(format!("PM_TEST_{}_KEY", id.to_uppercase()));
+            c["baseUrl"] = json!("http://127.0.0.1:9/v1");
+            c.as_object_mut().unwrap().remove("freeTier");
+            let mut m = c["defaultModels"][0].clone();
+            m["id"] = json!("m");
+            m["provider"] = json!(id);
+            m["displayName"] = json!(format!("{id} m"));
+            c["defaultModels"] = json!([m]);
+            c
+        })
+        .collect();
+    serde_json::to_string(&out).unwrap()
+}
+
+#[tokio::test]
+async fn an_auto_run_with_two_fallbacks_names_the_answering_model_and_each_reason() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let hub = UiEventHub::new();
+    let gate = Arc::new(UiPermissionGate::new());
+    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(ScriptedFactory), &three_provider_catalog()).await.unwrap();
+    for p in ["pa", "pb", "pc"] {
+        router.add_key(p, "k", "test-key-0001").await.unwrap();
+    }
+    router.set_event_sink(hub.event_sink());
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+    let order: Vec<String> = ["pa", "pb", "pc"].iter().map(|s| s.to_string()).collect();
+    let cfg = EngineConfig {
+        default_target: RouteTarget::Auto { tags: vec!["free".into()] },
+        routing: RoutingPrefs { order: order.clone(), only: order, ..Default::default() },
+        checkpoints_enabled: false,
+        ..Default::default()
+    };
+    let engine = Engine::new(
+        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+        cfg,
+    );
+    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+    let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
+    let addr = server.start().await.unwrap();
+    let h = Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, store };
+
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "Auto" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "hi", "idempotencyKey": "auto-1" })).await;
+    assert_eq!(r["status"], "started", "{r}");
+    let fin = c
+        .wait_event(|e| e["event"] == "chat" && e["payload"]["runId"] == "auto-1" && matches!(e["payload"]["state"].as_str(), Some("final" | "error")))
+        .await
+        .expect("the run ends");
+    assert_eq!(fin["payload"]["state"], "final", "{fin}");
+    let route = &fin["payload"]["message"]["polymindRoute"];
+    assert_eq!(route["answered"], "pc/m", "{fin}");
+    assert_eq!(route["requested"], "pa/m", "{route}");
+    assert_eq!(route["fallbacks"], 2, "{route}");
+    assert_eq!(route["summary"], "Answered by pc/m after 2 fallbacks", "{route}");
+    let codes: Vec<&str> = route["hops"].as_array().unwrap().iter().map(|h| h["reasonCode"].as_str().unwrap()).collect();
+    assert_eq!(codes, vec!["rate_limit", "server_error"], "{route}");
+
+    // the same note comes back with the history
+    let p = c.request("chat.history", json!({ "sessionKey": key })).await;
+    let last = p["messages"].as_array().unwrap().iter().rev().find(|m| m["role"] == "assistant").unwrap().clone();
+    assert_eq!(last["polymindRoute"]["fallbacks"], 2, "{last}");
+    assert_eq!(last["polymindRoute"]["hops"][1]["from"], "pb/m", "{last}");
+}
+
+/// S2-73: a Stop without a run id (what the phone sends) stops the run but keeps the messages queued behind it.
+#[tokio::test]
+async fn a_stop_without_a_run_id_keeps_queued_messages() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "QueueStop" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let sid = session_id_titled(&h.store, "QueueStop").await;
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "q-slow" })).await;
+    assert_eq!(r["status"], "started");
+    let r = c.request("chat.send", json!({ "sessionKey": key, "message": "queued after", "idempotencyKey": "q-next" })).await;
+    assert_eq!(r["status"], "started");
+    let a = c.request("chat.abort", json!({ "sessionKey": key })).await;
+    assert_eq!(a["aborted"], true, "{a}");
+    let fin = c.wait_event(|e| e["event"] == "chat" && e["payload"]["runId"] == "q-next" && e["payload"]["state"] == "final").await;
+    assert!(fin.is_some(), "the queued message ran after the stop");
+    wait_idle(&mut c, &key).await;
+    let users: Vec<String> = h.store.list_messages(&sid).await.unwrap().iter().filter(|m| m.role == Role::User).map(|m| m.text()).collect();
+    assert_eq!(users, vec!["take your time", "queued after"]);
+}
+
+/// S2-31: the Main session cannot be archived.
+#[tokio::test]
+async fn the_main_session_cannot_be_archived() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let list = c.request("sessions.list", json!({})).await;
+    let main = list["sessions"].as_array().unwrap().iter().find(|s| s["isMain"] == true).cloned().expect("a Main session");
+    let r = c.request_raw("sessions.patch", json!({ "key": main["key"], "archived": true, "label": "Renamed" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["details"]["code"], "main_session_protected", "{r}");
+    let list = c.request("sessions.list", json!({})).await;
+    let again = list["sessions"].as_array().unwrap().iter().find(|s| s["isMain"] == true).cloned().unwrap();
+    assert_eq!(again["archived"], false);
+    assert_ne!(again["label"], "Renamed", "nothing of the refused patch was applied");
+    // un-archiving (a no-op) and other edits still work
+    c.request("sessions.patch", json!({ "key": main["key"], "archived": false, "pinned": true })).await;
 }

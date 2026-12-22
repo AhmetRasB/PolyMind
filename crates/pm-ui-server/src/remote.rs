@@ -547,9 +547,64 @@ impl Confirmation {
     }
 }
 
+/// Strip what a phone does not need to know about this computer from an answer it may otherwise read: process id,
+/// host name, OS, uptime, connection and log counters in `status` / `health`, the command-line paths of Council
+/// agents, and the folder that holds exported conversations. The desktop's own windows get the full answers.
+pub(crate) fn redact_for_device(method: &str, payload: &mut Value) {
+    fn keep_only(v: &mut Value, keys: &[&str]) {
+        if let Value::Object(m) = v {
+            m.retain(|k, _| keys.contains(&k.as_str()));
+        }
+    }
+    fn drop_key_deep(v: &mut Value, key: &str) {
+        match v {
+            Value::Object(m) => {
+                m.remove(key);
+                m.values_mut().for_each(|x| drop_key_deep(x, key));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| drop_key_deep(x, key)),
+            _ => {}
+        }
+    }
+    match method {
+        "status" => keep_only(payload, &["ok", "version", "activeRuns"]),
+        "health" => keep_only(payload, &["ok", "ts", "defaultAgentId"]),
+        m if m.starts_with("polymind.council.") => drop_key_deep(payload, "binPath"),
+        m if m.starts_with("polymind.portals.") => {
+            if let Value::Object(o) = payload {
+                o.remove("dir");
+                o.remove("path");
+            }
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_phone_reads_no_host_diagnostics() {
+        let mut status = json!({ "ok": true, "ts": 1, "uptimeMs": 5, "version": "1.2.3", "bootId": "b", "os": "macos", "arch": "aarch64", "pid": 42,
+            "host": "my-mac", "connections": 2, "activeRuns": 1, "runs": [{ "runId": "r", "sessionId": "s", "lane": "main" }],
+            "logs": { "buffered": 3 }, "rpc": { "calls": 9 } });
+        redact_for_device("status", &mut status);
+        assert_eq!(status, json!({ "ok": true, "version": "1.2.3", "activeRuns": 1 }));
+        let mut health = json!({ "ok": true, "ts": 1, "defaultAgentId": "main", "uptimeMs": 5, "components": { "uiServer": { "connections": 2 } } });
+        redact_for_device("health", &mut health);
+        assert_eq!(health, json!({ "ok": true, "ts": 1, "defaultAgentId": "main" }));
+        let mut agents = json!({ "agents": [{ "id": "claude", "binPath": "/Users/me/.local/bin/claude", "installed": true }], "defaultRoles": {} });
+        redact_for_device("polymind.council.agents", &mut agents);
+        assert_eq!(agents["agents"][0], json!({ "id": "claude", "installed": true }));
+        let mut list = json!({ "dir": "/Users/me/Library/Polymind/portals", "files": [{ "name": "a.md" }] });
+        redact_for_device("polymind.portals.list", &mut list);
+        assert_eq!(list, json!({ "files": [{ "name": "a.md" }] }));
+        // other answers are left alone
+        let mut other = json!({ "pid": 1, "host": "x" });
+        redact_for_device("sessions.list", &mut other);
+        assert_eq!(other, json!({ "pid": 1, "host": "x" }));
+    }
 
     #[test]
     fn rpc_errors_carry_the_relay_code_when_there_is_one() {

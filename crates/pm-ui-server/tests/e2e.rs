@@ -488,14 +488,18 @@ async fn connection_and_approval_limits() {
     }
     assert!(closed, "a connection that keeps sending bad approvals must be closed");
 
-    // at most 16 simultaneous connections
+    // at most 16 simultaneous signed-in connections; sockets that have not sent the token yet do not count (S2-75,
+    // tests/remote.rs idle_sockets_without_the_token_do_not_lock_out_the_real_window)
     let mut open = vec![];
     let mut refused = false;
     for _ in 0..20 {
         let ws = Client::connect_raw(&h, Some(&good_origin)).await.unwrap();
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
+        let _challenge = tokio::time::timeout(Duration::from_secs(5), c.ws.next()).await;
+        let hello = json!({ "type": "req", "id": "c1", "method": "connect", "params": { "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } } });
+        c.ws.send(WsMsg::Text(hello.to_string().into())).await.unwrap();
         match tokio::time::timeout(Duration::from_secs(5), c.ws.next()).await {
-            Ok(Some(Ok(WsMsg::Text(_)))) => open.push(c),
+            Ok(Some(Ok(WsMsg::Text(t)))) if t.contains("hello-ok") => open.push(c),
             _ => {
                 refused = true;
                 break;

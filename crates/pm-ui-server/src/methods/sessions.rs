@@ -470,12 +470,22 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     Ok(out.into())
 }
 
+/// `sessions.patch {archived: true}` on the Main session.
+fn main_archive_refused(turkish: bool) -> RpcError {
+    let msg = if turkish { "Ana oturum arşivlenemez." } else { "The Main session cannot be archived." };
+    RpcError::invalid(msg).with_detail_code("main_session_protected")
+}
+
 pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let store = &ctx.deps.store;
     // checked first, so a refused mode does not leave the rest of the patch half applied
     check_permission_mode(p)?;
     let mut meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
+    // The pinned Main session is where new work lands: archiving it would hide it. Refused before anything changes.
+    if p_bool(p, "archived") == Some(true) && ctx.is_main(&meta.id) {
+        return Err(main_archive_refused(crate::translate::prefers_turkish(ctx)));
+    }
     let mut touch = false;
     let mut mutated = false;
 
@@ -563,6 +573,9 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // sub-chat keeps writing into a chat that no longer exists and the list keeps showing it.
     let kids = descendants(ctx, &meta.id).await;
     let kid_keys: Vec<(String, String)> = kids.iter().map(|k| (ctx.key_of(k, &agents), ctx.agent_id_of(k, &agents))).collect();
+    // The chats deleted with this one, named, so the UI can say which forks and sub-chats went too. Nothing is kept
+    // as an archived copy: `archived` stays empty and the UI must not promise one.
+    let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
     for s in std::iter::once(&meta).chain(kids.iter()) {
         abort_session(ctx, &s.id, None, true);
         ctx.deps.engine.cancel_session(&s.id);
@@ -584,7 +597,7 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         ctx.emit_event("sessions.changed", json!({ "sessionKey": key, "agentId": kid_agent, "reason": "delete", "ts": now() }));
     }
     ctx.emit_event("sessions.changed", json!({ "sessionKey": canonical, "agentId": agent, "reason": "delete", "ts": now() }));
-    Ok(json!({ "ok": true, "key": canonical, "deleted": true, "archived": [] }))
+    Ok(json!({ "ok": true, "key": canonical, "deleted": true, "archived": [], "removedChildren": removed }))
 }
 
 /// Every chat under `id` at any depth (forks, sub-chats, sub-agent runs). Cycle-safe.

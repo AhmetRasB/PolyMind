@@ -166,7 +166,11 @@ pub fn parse_permission_mode(s: &str) -> Option<(AgentMode, Option<AutoApprove>)
 
 // ------------------------------------------------------------ messages
 
-const MAX_INLINE_IMAGE_B64: usize = 2_000_000;
+/// Largest image (base64 characters) sent back with the history: a 3 MB screenshot (4 MB as base64) must still be
+/// visible after a reload.
+const MAX_INLINE_IMAGE_B64: usize = 12_000_000;
+/// All images of one message together: the reply frame stays well under the 25 MB socket limit.
+const MAX_INLINE_IMAGES_TOTAL_B64: usize = 16_000_000;
 const MAX_FILE_TEXT: usize = 8_000;
 
 fn clip(s: &str, max: usize) -> String {
@@ -250,13 +254,15 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
         Role::System => vec![],
         Role::User => {
             let mut blocks = Vec::new();
+            let mut image_bytes = 0usize;
             for p in &m.parts {
                 match p {
                     ContentPart::Text { text } => blocks.push(text_block(&command_display(text).unwrap_or_else(|| text.clone()))),
                     ContentPart::Image { media_type, data_base64 } => {
-                        if data_base64.len() > MAX_INLINE_IMAGE_B64 {
+                        if data_base64.len() > MAX_INLINE_IMAGE_B64 || image_bytes + data_base64.len() > MAX_INLINE_IMAGES_TOTAL_B64 {
                             blocks.push(text_block(&format!("[image omitted: {media_type}, too large for history]")));
                         } else {
+                            image_bytes += data_base64.len();
                             blocks.push(json!({ "type": "image", "data": data_base64, "mimeType": media_type }));
                         }
                     }
@@ -326,6 +332,10 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
             }
             if let Some(route) = o.meta.as_ref().and_then(|m| route_wire(&m["route"], o.turkish)) {
                 v["polymindRoute"] = route;
+            }
+            if let Some((usage, stats)) = o.meta.as_ref().and_then(|m| stats_wire(&m["stats"])) {
+                v["usage"] = usage;
+                v["polymindStats"] = stats;
             }
             vec![v]
         }
@@ -456,17 +466,71 @@ pub fn fallback_notice(from: &str, to: &str, code: &str, tr: bool) -> String {
 
 /// `polymindRoute` of a message or run: the model asked for, the one that answered, and why (code + text).
 /// `stored` is `{from, to, reasonCode}`; anything else gives `None`.
+/// `hops` (each switch with its own reason, oldest first) and `fallbacks` (their count) are added; a fact stored
+/// before hops existed counts as one switch.
 pub fn route_wire(stored: &Value, tr: bool) -> Option<Value> {
     let from = stored["from"].as_str().filter(|s| !s.is_empty())?;
     let to = stored["to"].as_str().filter(|s| !s.is_empty())?;
     let code = stored["reasonCode"].as_str().unwrap_or("unavailable");
+    let mut hops: Vec<(String, String, String)> = stored["hops"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| {
+                    let f = h["from"].as_str().filter(|s| !s.is_empty())?;
+                    let t = h["to"].as_str().filter(|s| !s.is_empty())?;
+                    Some((f.to_string(), t.to_string(), h["reasonCode"].as_str().unwrap_or("unavailable").to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if hops.is_empty() {
+        hops.push((from.to_string(), to.to_string(), code.to_string()));
+    }
+    let message = if hops.len() > 1 { fallback_chain_notice(to, &hops, tr) } else { fallback_notice(from, to, code, tr) };
+    let hops_wire: Vec<Value> = hops
+        .iter()
+        .map(|(f, t, c)| json!({ "from": f, "to": t, "reasonCode": c, "reason": fallback_reason_text(c, tr) }))
+        .collect();
     Some(json!({
         "requested": from,
         "answered": to,
         "reasonCode": code,
         "reason": fallback_reason_text(code, tr),
-        "message": fallback_notice(from, to, code, tr),
+        "message": message,
+        "fallbacks": hops.len(),
+        "summary": answered_after_text(to, hops.len(), tr),
+        "hops": hops_wire,
     }))
+}
+
+/// "Answered by c/z after 2 fallbacks" (one switch: "Answered by c/z after 1 fallback").
+pub fn answered_after_text(to: &str, n: usize, tr: bool) -> String {
+    match (tr, n) {
+        (true, _) => format!("Yanıtı {to} verdi ({n} model atlandı)"),
+        (false, 1) => format!("Answered by {to} after 1 fallback"),
+        (false, _) => format!("Answered by {to} after {n} fallbacks"),
+    }
+}
+
+/// Several switches: who answers, how many models were skipped, and each one's own reason.
+pub fn fallback_chain_notice(to: &str, hops: &[(String, String, String)], tr: bool) -> String {
+    let parts: Vec<String> = hops
+        .iter()
+        .map(|(f, _, c)| {
+            let why = fallback_reason_text(c, tr);
+            if tr {
+                format!("{f} atlandı, çünkü {why}")
+            } else {
+                format!("{f} was skipped because {why}")
+            }
+        })
+        .collect();
+    if tr {
+        format!("Yanıtı {to} veriyor, {} model atlandı: {}.", hops.len(), parts.join("; "))
+    } else {
+        format!("{to} is answering after {} fallbacks: {}.", hops.len(), parts.join("; "))
+    }
 }
 
 /// A 402 (Payment Required) answer: the model is not usable for free on this account. `l` is lowercase.
@@ -502,6 +566,26 @@ pub fn stop_reason_wire(r: StopReason) -> &'static str {
     }
 }
 
+/// `usage` and `polymindStats` (`{ttftMs?, durationMs, tokensPerSecond?}`) of an answer from its stored stats.
+/// Tokens per second count the output after the first token arrived.
+pub fn stats_wire(stored: &Value) -> Option<(Value, Value)> {
+    let input = stored["inputTokens"].as_u64()?;
+    let output = stored["outputTokens"].as_u64().unwrap_or(0);
+    let duration = stored["durationMs"].as_u64().unwrap_or(0);
+    let ttft = stored["ttftMs"].as_u64();
+    let usage = usage_json(&Usage { input_tokens: input, output_tokens: output, ..Default::default() });
+    let mut stats = json!({ "durationMs": duration });
+    if let Some(t) = ttft {
+        stats["ttftMs"] = json!(t);
+    }
+    let gen_ms = duration.saturating_sub(ttft.unwrap_or(0));
+    if output > 0 && gen_ms > 0 {
+        let tps = output as f64 * 1000.0 / gen_ms as f64;
+        stats["tokensPerSecond"] = json!((tps * 10.0).round() / 10.0);
+    }
+    Some((usage, stats))
+}
+
 pub fn usage_json(u: &Usage) -> Value {
     json!({
         "input": u.input_tokens,
@@ -516,6 +600,57 @@ pub fn usage_json(u: &Usage) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_answer_carries_its_usage_and_speed() {
+        let (usage, stats) = stats_wire(&json!({ "inputTokens": 1200, "outputTokens": 300, "ttftMs": 500, "durationMs": 3500 })).unwrap();
+        assert_eq!(usage["totalTokens"], 1500);
+        assert_eq!(stats["ttftMs"], 500);
+        assert_eq!(stats["tokensPerSecond"], 100.0);
+        assert!(stats_wire(&Value::Null).is_none());
+        let mut m = Message::assistant_text("hi");
+        m.model = Some("p/m".parse().unwrap());
+        let o = ConvertOpts { meta: Some(json!({ "stats": { "inputTokens": 10, "outputTokens": 0, "durationMs": 20 } })), ..Default::default() };
+        let v = &convert_message(&m, &o)[0];
+        assert_eq!((v["provider"].as_str(), v["usage"]["input"].as_u64()), (Some("p"), Some(10)));
+        assert!(v["polymindStats"].get("tokensPerSecond").is_none(), "no output, no speed");
+    }
+
+    #[test]
+    fn a_large_screenshot_survives_a_reload() {
+        let three_mb = "A".repeat(4_000_000); // a 3 MB PNG as base64
+        let mut m = Message::new(Role::User, vec![ContentPart::Image { media_type: "image/png".into(), data_base64: three_mb.clone() }]);
+        let out = convert_message(&m, &ConvertOpts::default());
+        assert_eq!(out[0]["content"][0]["type"], "image", "a 3 MB image is kept");
+        // several big images in one message: the first ones are kept, the rest are named, the frame stays small
+        m.parts = (0..6).map(|_| ContentPart::Image { media_type: "image/png".into(), data_base64: three_mb.clone() }).collect();
+        let out = convert_message(&m, &ConvertOpts::default());
+        let kinds: Vec<&str> = out[0]["content"].as_array().unwrap().iter().map(|b| b["type"].as_str().unwrap()).collect();
+        assert_eq!(kinds.iter().filter(|k| **k == "image").count(), 4, "{kinds:?}");
+        assert!(out[0].to_string().len() < 20_000_000);
+    }
+
+    #[test]
+    fn a_route_with_two_switches_counts_them_and_keeps_each_reason() {
+        let stored = json!({ "from": "a/x", "to": "c/z", "reasonCode": "rate_limit", "hops": [
+            { "from": "a/x", "to": "b/y", "reasonCode": "rate_limit" },
+            { "from": "b/y", "to": "c/z", "reasonCode": "server_error" },
+        ] });
+        let en = route_wire(&stored, false).unwrap();
+        assert_eq!(en["fallbacks"], 2);
+        assert_eq!(en["summary"], "Answered by c/z after 2 fallbacks");
+        assert_eq!(en["hops"][1]["reason"], "its provider returned a server error");
+        let m = en["message"].as_str().unwrap();
+        assert!(m.starts_with("c/z is answering after 2 fallbacks: a/x was skipped") && m.contains("b/y was skipped because its provider"), "{m}");
+        let tr = route_wire(&stored, true).unwrap();
+        assert_eq!(tr["summary"], "Yanıtı c/z verdi (2 model atlandı)");
+        let m = tr["message"].as_str().unwrap();
+        assert!(m.contains("2 model atlandı") && !m.contains("skipped") && !m.contains("fallback"), "{m}");
+        // a fact stored before hops existed is one switch
+        let old = route_wire(&json!({ "from": "a/x", "to": "b/y", "reasonCode": "no_key" }), false).unwrap();
+        assert_eq!((old["fallbacks"].as_u64(), old["summary"].as_str()), (Some(1), Some("Answered by b/y after 1 fallback")));
+        assert_eq!(old["message"], "b/y is answering: a/x was skipped because it has no usable key.");
+    }
 
     #[test]
     fn dashed_roundtrip() {

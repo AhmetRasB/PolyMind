@@ -264,6 +264,9 @@ async fn media_models_generate_read_and_files_policy() {
     let flux = list.iter().find(|m| m["id"] == "pollinations/flux").unwrap();
     assert_eq!(flux["needsKey"], true);
     assert_eq!(flux["signupUrl"], "https://enter.pollinations.ai");
+    // Pollinations is listed in the "no model ready" key steps of its locked models
+    assert_eq!(flux["keySetup"]["name"], "Pollinations");
+    assert_eq!(flux["keySetup"]["url"], "https://enter.pollinations.ai");
 
     // validation errors come back as errors, not panics
     assert_eq!(c.request_raw("polymind.media.generate", json!({ "kind": "image", "prompt": "", "models": ["fakeimg/tiny"] })).await["ok"], false);
@@ -271,11 +274,14 @@ async fn media_models_generate_read_and_files_policy() {
 
     let out = c.request("polymind.media.generate", json!({ "kind": "image", "prompt": "a cat", "models": ["fakeimg/tiny"], "size": "512x512" })).await;
     let job = out["jobs"][0].clone();
+    // no pricing leaves the server: media answers carry no costUsd
+    assert!(job.as_object().is_some_and(|o| !o.contains_key("costUsd")), "{job}");
     let id = job["id"].as_str().unwrap().to_string();
     let ev = c.event(|e| e["event"] == "polymind.media.job" && e["payload"]["id"] == id.as_str() && e["payload"]["status"] == "succeeded").await;
     let path = ev["payload"]["assets"][0]["path"].as_str().unwrap().to_string();
     let jobs = c.request("polymind.media.jobs", json!({})).await;
     assert_eq!(jobs["jobs"][0]["status"], "succeeded");
+    assert!(jobs["jobs"].as_array().unwrap().iter().all(|j| j.as_object().is_some_and(|o| !o.contains_key("costUsd"))), "{jobs}");
 
     let read = c.request("polymind.media.read", json!({ "path": path })).await;
     assert_eq!(read["mime"], "image/png");
@@ -288,6 +294,16 @@ async fn media_models_generate_read_and_files_policy() {
     let ev = c.event(|e| e["event"] == "polymind.media.job" && e["payload"]["id"] == id2.as_str() && e["payload"]["status"] == "failed").await;
     assert!(ev["payload"]["error"].as_str().unwrap().contains("exploded"));
     c.request("polymind.media.cancel", json!({ "jobId": id2 })).await;
+
+    // a gallery item can be deleted: the job and its file are gone, other windows get a "deleted" event
+    let del = c.request("polymind.media.delete", json!({ "jobId": id })).await;
+    assert_eq!(del["deleted"], true);
+    let ev = c.event(|e| e["event"] == "polymind.media.job" && e["payload"]["id"] == id.as_str() && e["payload"]["deleted"] == true).await;
+    assert!(ev["payload"].get("costUsd").is_none());
+    assert!(!std::path::Path::new(&path).exists());
+    let jobs = c.request("polymind.media.jobs", json!({})).await;
+    assert!(jobs["jobs"].as_array().unwrap().iter().all(|j| j["id"] != id.as_str()));
+    assert_eq!(c.request("polymind.media.delete", json!({ "jobId": id })).await["deleted"], false);
 
     // files outside the studio are not readable (media.read) and programs are never launched (files.open)
     let secret = h.tmp.path().join("secret.txt");
@@ -330,10 +346,18 @@ async fn knowledge_memory_and_session_switch() {
 
     // memory: personal + project scopes
     let m = c.request("polymind.memory.add", json!({ "content": "Prefers Turkish answers" })).await["memory"].clone();
-    c.request("polymind.memory.add", json!({ "content": "Uses pnpm", "projectId": "proj-1" })).await;
+    let proj_dir = h.tmp.path().join("proj");
+    std::fs::create_dir_all(&proj_dir).unwrap();
+    let proj = c.request("projects.register", json!({ "path": proj_dir.to_string_lossy() })).await;
+    let pid = proj["id"].as_str().unwrap().to_string();
+    c.request("polymind.memory.add", json!({ "content": "Uses pnpm", "projectId": pid })).await;
+    // a project id nobody registered (and no memory uses) is refused with a code the page translates
+    let ghost = c.request_raw("polymind.memory.add", json!({ "content": "Ghost fact", "projectId": "ghost-project" })).await;
+    assert_eq!(ghost["ok"], false);
+    assert_eq!(ghost["error"]["details"]["code"], "unknown_project", "{ghost}");
     let personal = c.request("polymind.memory.list", json!({})).await;
     assert_eq!(personal["memories"].as_array().unwrap().len(), 1);
-    let project = c.request("polymind.memory.list", json!({ "projectId": "proj-1" })).await;
+    let project = c.request("polymind.memory.list", json!({ "projectId": pid })).await;
     assert_eq!(project["memories"].as_array().unwrap().len(), 1);
     let upd = c.request("polymind.memory.update", json!({ "id": m["id"], "content": "Prefers Turkish replies" })).await;
     assert_eq!(upd["memory"]["content"], "Prefers Turkish replies");

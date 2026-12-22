@@ -844,3 +844,160 @@ async fn a_phone_cannot_start_a_session_in_a_free_folder() {
     assert!(ok["key"].is_string(), "{ok}");
     assert!(h.remote.audit_events().iter().any(|e| e == "method_denied"));
 }
+
+// ---------------------------------------------------------------- S2-83, S2-85, S2-86
+
+#[tokio::test]
+async fn revoking_a_phone_closes_its_live_session_and_refuses_its_calls() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let id = local.request("polymind.remote.devices.list", json!({})).await["devices"][0]["id"].as_str().unwrap().to_string();
+    // two live sessions of the same phone: one is idle when the phone is revoked, the other sends right after
+    let (mut idle, _) = Phone::open(&h, Principal::device(id.clone(), "Lost phone", grant(Scope::Chat, false))).await;
+    let (mut busy, _) = Phone::open(&h, Principal::device(id.clone(), "Lost phone", grant(Scope::Chat, false))).await;
+    assert_eq!(idle.request("health", json!({})).await["ok"], true);
+    assert_eq!(busy.request("health", json!({})).await["ok"], true);
+    local.request("polymind.remote.devices.revoke", json!({ "id": id })).await;
+    // the idle session is closed without sending anything
+    let (code, reason) = idle.closed_with().await.expect("a close frame");
+    assert_eq!((code, reason.as_str()), (1008, "device revoked"));
+    // any call that still reaches the server fails (or finds the session closed)
+    let req = json!({ "type": "req", "id": "late", "method": "chat.send", "params": { "sessionKey": "agent:main:main", "message": "after revoke", "idempotencyKey": "rv1" } });
+    let _ = busy.peer.inbound.send(req.to_string()).await;
+    let mut answered_ok = false;
+    while let Ok(Some(t)) = tokio::time::timeout(Duration::from_secs(10), busy.peer.outbound.recv()).await {
+        let f: Value = serde_json::from_str(&t).unwrap();
+        if f["type"] == "res" && f["ok"] == true {
+            answered_ok = true;
+        }
+    }
+    assert!(!answered_ok, "a revoked phone must not run another request");
+    let _ = (&mut busy.task).await;
+    assert_eq!(busy.peer.close_reason().map(|c| c.0), Some(1008));
+    // a new session of the revoked phone runs nothing either
+    let (mut again, _) = Phone::open(&h, Principal::device(id.clone(), "Lost phone", grant(Scope::Chat, false))).await;
+    let r = again.request_raw("health", json!({})).await;
+    assert_eq!((error_code(&r), detail_code(&r)), ("REMOTE_METHOD_DENIED".to_string(), "device_revoked".to_string()), "{r}");
+    assert_eq!(again.closed_with().await.map(|c| c.0), Some(1008));
+}
+
+#[tokio::test]
+async fn a_phone_reaches_files_only_in_registered_projects() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let proj = h.dir.path().join("proj");
+    let free = h.dir.path().join("free");
+    for d in [&proj, &free] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join("a.txt"), "hello").unwrap();
+    }
+    let project = local.request("projects.register", json!({ "path": proj.display().to_string() })).await;
+    let in_project = local.request("sessions.create", json!({ "label": "in project", "projectId": project["id"] })).await["key"].as_str().unwrap().to_string();
+    let in_free = local.request("sessions.create", json!({ "label": "elsewhere", "cwd": free.display().to_string() })).await["key"].as_str().unwrap().to_string();
+    let plain = local.request("sessions.create", json!({ "label": "plain" })).await["key"].as_str().unwrap().to_string();
+
+    let (mut read, _) = Phone::open(&h, dev("t-files", Scope::Read, false)).await;
+    // inside a registered project: allowed
+    let ok = read.request("polymind.ide.file.read", json!({ "sessionKey": in_project, "path": "a.txt" })).await;
+    assert!(ok.to_string().contains("hello"), "{ok}");
+    read.request("sessions.files.get", json!({ "sessionKey": in_project, "path": "a.txt" })).await;
+    // a desktop chat in some other folder: refused for every file method, the folder is not named
+    for m in ["polymind.ide.file.read", "polymind.ide.tree", "polymind.ide.search", "sessions.files.get", "sessions.files.list"] {
+        let r = read.request_raw(m, json!({ "sessionKey": in_free, "path": "a.txt", "query": "hello" })).await;
+        assert_eq!(error_code(&r), "REMOTE_METHOD_DENIED", "{m}: {r}");
+        assert_eq!(r["error"]["details"]["reason"], "outside_project", "{m}");
+        assert!(!r.to_string().contains(&free.display().to_string()), "{m} must not echo the folder: {r}");
+    }
+    // a chat without a folder still answers (with an empty panel)
+    assert!(read.request("sessions.files.list", json!({ "sessionKey": plain })).await["files"].is_array());
+
+    // a chat phone cannot get there through a child session or a fork either
+    let (mut chat, _) = Phone::open(&h, dev("t-child", Scope::Chat, false)).await;
+    let r = chat.request_raw("sessions.create", json!({ "label": "child", "parentSessionKey": in_free })).await;
+    assert_eq!(r["error"]["details"]["reason"], "outside_project", "{r}");
+    let r = chat.request_raw("sessions.fork", json!({ "sessionKey": in_free, "entryId": "x" })).await;
+    assert_eq!(r["error"]["details"]["reason"], "outside_project", "{r}");
+    let child = chat.request("sessions.create", json!({ "label": "child", "parentSessionKey": in_project })).await;
+    assert!(child["key"].is_string(), "a child of a project chat is fine: {child}");
+    assert!(h.remote.audit_rows().iter().any(|a| a.event == "method_denied" && a.method.as_deref() == Some("sessions.create")));
+    // the desktop itself is not limited
+    local.request("polymind.ide.file.read", json!({ "sessionKey": in_free, "path": "a.txt" })).await;
+}
+
+#[tokio::test]
+async fn a_read_phone_gets_no_host_diagnostics_from_status() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let full = local.request("status", json!({})).await;
+    assert!(full.get("pid").is_some() && full.get("host").is_some(), "the desktop keeps the full answer: {full}");
+    let (mut read, _) = Phone::open(&h, dev("t-status", Scope::Read, false)).await;
+    let s = read.request("status", json!({})).await;
+    let mut keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(keys, vec!["activeRuns", "ok", "version"], "{s}");
+    let health = read.request("health", json!({})).await;
+    assert!(health.get("components").is_none() && health.get("uptimeMs").is_none(), "{health}");
+}
+
+// ---------------------------------------------------------------- S2-75, S2-76 (pre-auth sockets)
+
+#[tokio::test]
+async fn idle_sockets_without_the_token_do_not_lock_out_the_real_window() {
+    let h = harness().await;
+    let mut idle = Vec::new();
+    for _ in 0..20 {
+        let mut req = h.url.as_str().into_client_request().unwrap();
+        req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
+        // the challenge arrives, and then the socket says nothing
+        let first = tokio::time::timeout(Duration::from_secs(10), ws.next()).await.unwrap();
+        assert!(matches!(first, Some(Ok(WsMsg::Text(_)))), "{first:?}");
+        idle.push(ws);
+    }
+    let (mut c, _) = Client::open(&h).await;
+    assert_eq!(c.request("health", json!({})).await["ok"], true);
+    // a huge `connect` before the token is checked is refused at once
+    let mut req = h.url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
+    let (mut big, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let _ = big.next().await;
+    let pad = "x".repeat(200 * 1024);
+    big.send(WsMsg::Text(json!({ "type": "req", "id": "1", "method": "connect", "params": { "pad": pad } }).to_string().into())).await.unwrap();
+    let mut code = None;
+    while let Ok(Some(m)) = tokio::time::timeout(Duration::from_secs(5), big.next()).await {
+        if let Ok(WsMsg::Close(Some(f))) = m {
+            code = Some(u16::from(f.code));
+            break;
+        }
+    }
+    assert_eq!(code, Some(1009));
+    drop(idle);
+}
+
+// ---------------------------------------------------------------- S2-84
+
+#[tokio::test]
+async fn revoking_a_phone_declines_its_pending_confirmation() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let dev_id = local.request("polymind.remote.devices.list", json!({})).await["devices"][0]["id"].as_str().unwrap().to_string();
+    local.request("polymind.remote.devices.setScope", json!({ "id": dev_id, "scope": "approve" })).await;
+    let (mut phone, _) = Phone::open(&h, Principal::device(dev_id.clone(), "Lost phone", grant(Scope::Approve, false))).await;
+    let id = start_danger_run(&mut local, "run-revoked").await;
+    let r = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
+    assert_eq!(error_code(&r), "REMOTE_NEEDS_DESKTOP_CONFIRM", "{r}");
+    local.next_event_where(|e| e["event"] == "polymind.remote.confirmation" && e["payload"]["state"] == "pending").await;
+
+    local.request("polymind.remote.devices.revoke", json!({ "id": dev_id })).await;
+    // the dialog is closed (the desktop is told the confirmation is gone), the engine is denied
+    let gone = local.next_event_where(|e| e["event"] == "polymind.remote.confirmation" && e["payload"]["state"] != "pending").await;
+    assert_eq!(gone["payload"]["approvalId"], id.as_str(), "{gone}");
+    assert!(!h.gate.is_pending(&id));
+    let evs = local.collect_run("run-revoked").await;
+    assert!(tool_result_is_error(&evs), "a revoked phone's allow must not run");
+    assert!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"].as_array().unwrap().is_empty());
+    // Allow at the computer is no longer possible
+    let late = local.request_raw("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await;
+    assert_eq!(detail_code(&late), "REMOTE_CONFIRMATION_NOT_FOUND", "{late}");
+    assert_eq!(phone.closed_with().await.map(|c| c.0), Some(1008));
+}

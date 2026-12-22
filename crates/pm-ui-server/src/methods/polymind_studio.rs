@@ -42,6 +42,7 @@ pub const METHODS: &[&str] = &[
     "polymind.media.generate",
     "polymind.media.jobs",
     "polymind.media.cancel",
+    "polymind.media.delete",
     "polymind.media.read",
     // knowledge
     "polymind.knowledge.collections",
@@ -84,6 +85,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.media.generate" => media_generate(ctx, p).await,
         "polymind.media.jobs" => media_jobs(ctx, p).await,
         "polymind.media.cancel" => media_cancel(ctx, p),
+        "polymind.media.delete" => media_delete(ctx, p).await,
         "polymind.media.read" => media_read(ctx, p).await,
         "polymind.knowledge.collections" => k_collections(ctx).await,
         "polymind.knowledge.createCollection" => k_create_collection(ctx, p).await,
@@ -612,7 +614,8 @@ fn provider_label(provider: &str) -> String {
 /// What a user has to do to unlock a keyed provider: the key's name, the provider's own sign-up page, whether
 /// the Accounts page lists the provider (else the environment variables that work today).
 fn key_setup(provider: &str, in_accounts: &HashSet<String>) -> Value {
-    match pm_media::util::key_info(provider) {
+    // `setup_info` also knows Pollinations, whose keyed models need its key too
+    match pm_media::util::setup_info(provider) {
         Some(k) => json!({
             "name": k.name,
             "url": k.url,
@@ -685,20 +688,32 @@ async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
         pm_media::GenerateError::Invalid(i) => RpcError::invalid(i.message).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
         pm_media::GenerateError::Other(e) => e.into(),
     })?;
-    Ok(json!({ "jobs": serde_json::to_value(jobs)? }))
+    // `jobs_json` leaves out `costUsd`: the app shows no pricing
+    Ok(json!({ "jobs": pm_media::jobs_json(&jobs) }))
 }
 
 async fn media_jobs(ctx: &UiCtx, p: &Value) -> RpcResult {
     let hub = media(ctx)?;
     let limit = p_u64(p, "limit").unwrap_or(60).clamp(1, 500) as usize;
     let jobs = hub.list_jobs(limit).await;
-    Ok(json!({ "jobs": serde_json::to_value(jobs)? }))
+    Ok(json!({ "jobs": pm_media::jobs_json(&jobs) }))
 }
 
 fn media_cancel(ctx: &UiCtx, p: &Value) -> RpcResult {
     let hub = media(ctx)?;
     hub.cancel(need(p, "jobId")?);
     Ok(json!({ "ok": true }))
+}
+
+/// Delete a finished job and its files (a running job is refused with code `job_running`).
+async fn media_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let hub = media(ctx)?;
+    let id = need(p, "jobId")?;
+    match hub.delete_job(id).await {
+        Ok(found) => Ok(json!({ "ok": true, "deleted": found })),
+        Err(pm_types::PmError::Invalid(m)) => Err(RpcError::invalid(m).with_details(json!({ "code": "job_running" }))),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Canonical form for comparisons (strips the Windows `\\?\` prefix too).
@@ -940,8 +955,23 @@ async fn memory_list(ctx: &UiCtx, p: &Value) -> RpcResult {
     Ok(json!({ "memories": k.list_memories(scope_project(p), false).await?, "projectId": scope_project(p) }))
 }
 
+/// A project id a memory may be saved under: a registered project (its folder or its id) or a project that already
+/// owns memories (its folder may be gone). Anything else is a typo or a stale page and is refused.
+async fn known_memory_project(ctx: &UiCtx, k: &pm_knowledge::KnowledgeStore, id: &str) -> Result<bool, RpcError> {
+    let registered = ctx.deps.store.list_projects().await.unwrap_or_default();
+    if registered.iter().any(|pr| pr.id == id || pr.path.to_string_lossy() == id) {
+        return Ok(true);
+    }
+    Ok(k.list_memories(Some(id), false).await?.iter().any(|m| m.project_id.as_deref() == Some(id)))
+}
+
 async fn memory_add(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
+    if let Some(id) = scope_project(p) {
+        if !known_memory_project(ctx, &k, id).await? {
+            return Err(RpcError::invalid("unknown project").with_detail_code("unknown_project"));
+        }
+    }
     let tags = p_str_list(p, "tags");
     let m = k.remember(scope_project(p), need(p, "content")?, &tags).await?;
     // `remember` refreshes an identical memory instead of storing it twice: say so, the page tells the user

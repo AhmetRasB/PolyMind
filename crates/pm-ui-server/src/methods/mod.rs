@@ -228,9 +228,17 @@ pub async fn dispatch_as(ctx: &Arc<UiCtx>, principal: &Principal, method: &str, 
             ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event: "method_denied", method: Some(method.to_string()), approval_id: None });
             return Err(e);
         }
+        // registered projects only (S2-85), host details stripped from the answer (S2-86)
+        if let Err(e) = files::device_folder_guard(ctx, method, &p).await {
+            ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event: "method_denied", method: Some(method.to_string()), approval_id: None });
+            return Err(e);
+        }
         if method == "approval.resolve" {
             return approvals::resolve_as(ctx, principal, &p).await.map(Reply::from);
         }
+        let mut r = dispatch_inner(ctx, method, p).await?;
+        crate::remote::redact_for_device(method, &mut r.payload);
+        return Ok(r);
     }
     dispatch_inner(ctx, method, p).await
 }

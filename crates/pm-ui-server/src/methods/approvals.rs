@@ -173,20 +173,27 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
 
 /// An approval that ended without an answer from anyone (the gate's time ran out, or its run was stopped): write
 /// its history row, `expired` / `timeout` or `cancelled` / `run-aborted`. Nothing when it was answered.
-pub(crate) fn record_unanswered(ctx: &UiCtx, id: &str, info: &crate::translate::ApprovalInfo) {
+/// Returns why nobody answered (`timeout` or `run-aborted`), or `None` when someone did (their row is the record).
+pub(crate) fn record_unanswered(ctx: &UiCtx, id: &str, info: &crate::translate::ApprovalInfo) -> Option<&'static str> {
     if answered(ctx, id) {
-        return;
+        return None;
     }
     let mut row = snapshot(id, info);
-    // the gate gives up at `expires_at`; a second of slack for the timer
-    if now() + 1_000 >= info.expires_at {
-        row["status"] = json!("expired");
-        row["reason"] = json!("timeout");
-    } else {
-        row["status"] = json!("cancelled");
-        row["reason"] = json!("run-aborted");
-    }
+    let reason = unanswered_reason(now(), info.expires_at);
+    row["status"] = json!(if reason == "timeout" { "expired" } else { "cancelled" });
+    row["reason"] = json!(reason);
     claim(ctx, id, info, &row, json!({ "kind": "system" }));
+    Some(reason)
+}
+
+/// The gate gives up at `expires_at` (a second of slack for the timer); before that, an unanswered request ended
+/// because its run stopped.
+fn unanswered_reason(now_ms: i64, expires_at: i64) -> &'static str {
+    if now_ms + 1_000 >= expires_at {
+        "timeout"
+    } else {
+        "run-aborted"
+    }
 }
 
 // ------------------------------------------------------------------ desktop confirmation of phone decisions
@@ -424,7 +431,8 @@ pub(crate) fn list(ctx: &Arc<UiCtx>, kind: &str) -> RpcResult {
     let g = lk(&ctx.approvals);
     let mut items: Vec<_> = g.values().filter(|a| a.kind.prefix() == kind).collect();
     items.sort_by_key(|a| a.created_at);
-    Ok(Value::Array(items.into_iter().map(|a| a.payload.clone()).collect()))
+    let tr = crate::translate::prefers_turkish(ctx);
+    Ok(Value::Array(items.into_iter().map(|a| crate::translate::localize_approval_payload(&a.payload, tr)).collect()))
 }
 
 pub(crate) fn exec_approvals_get(ctx: &Arc<UiCtx>) -> RpcResult {
@@ -446,6 +454,13 @@ pub(crate) fn exec_approvals_get(ctx: &Arc<UiCtx>) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_card_says_whether_the_run_stopped_or_the_time_ran_out() {
+        assert_eq!(unanswered_reason(10_000, 300_000), "run-aborted");
+        assert_eq!(unanswered_reason(299_500, 300_000), "timeout");
+        assert_eq!(unanswered_reason(400_000, 300_000), "timeout");
+    }
 
     #[test]
     fn a_phone_resolver_fits_the_history_schema() {

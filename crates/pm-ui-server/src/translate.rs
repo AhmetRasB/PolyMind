@@ -287,6 +287,24 @@ fn claim_router_chain(answered: &ModelRef) -> Vec<(ModelRef, ModelRef, &'static 
 /// How long a run-less router fallback may wait for the engine's event of the same switch.
 const ROUTER_FALLBACK_WINDOW: Duration = Duration::from_secs(120);
 
+/// The warning line of an approval card, by `warningCode`, in the reader's language.
+pub(crate) fn approval_warning_text(code: &str, turkish: bool) -> &'static str {
+    match (code, turkish) {
+        ("dangerous", true) => "Bu işlem tehlikeli olarak sınıflandırıldı.",
+        _ => "This action is classified as dangerous.",
+    }
+}
+
+/// An approval request as one reader sees it: the warning follows that reader's language (a phone in Turkish gets
+/// Turkish while the computer shows English).
+pub(crate) fn localize_approval_payload(payload: &Value, turkish: bool) -> Value {
+    let mut p = payload.clone();
+    if let Some(code) = p["request"]["warningCode"].as_str().map(str::to_string) {
+        p["request"]["warningText"] = json!(approval_warning_text(&code, turkish));
+    }
+    p
+}
+
 /// The model switch of a run: asked-for model, the one answering now, why.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RouteNote {
@@ -295,11 +313,18 @@ pub(crate) struct RouteNote {
     pub code: &'static str,
     /// Not yet written to the next assistant message of the run.
     pub unsaved: bool,
+    /// Every switch of the run in order (a -> b, b -> c), each with its own reason.
+    pub hops: Vec<(ModelRef, ModelRef, &'static str)>,
 }
 
 impl RouteNote {
+    fn new(from: &ModelRef, to: &ModelRef, code: &'static str) -> Self {
+        Self { from: from.clone(), to: to.clone(), code, unsaved: true, hops: vec![(from.clone(), to.clone(), code)] }
+    }
+
     fn stored(&self) -> Value {
-        json!({ "from": self.from.to_string(), "to": self.to.to_string(), "reasonCode": self.code })
+        let hops: Vec<Value> = self.hops.iter().map(|(f, t, c)| json!({ "from": f.to_string(), "to": t.to_string(), "reasonCode": c })).collect();
+        json!({ "from": self.from.to_string(), "to": self.to.to_string(), "reasonCode": self.code, "hops": hops })
     }
 }
 
@@ -312,16 +337,30 @@ fn merge_route(note: &mut Option<RouteNote>, from: &ModelRef, to: &ModelRef, cod
                 n.code = code;
                 n.unsaved = true;
             }
+            // the same switch reported twice (router, then engine): the hop learns the real reason
+            if let Some(h) = n.hops.iter_mut().find(|h| &h.0 == from && &h.1 == to).filter(|h| h.2 == "unavailable" && code != "unavailable") {
+                h.2 = code;
+                n.unsaved = true;
+            }
+            false
+        }
+        // the engine repeats one hop of a longer chain the router already reported
+        Some(n) if n.hops.iter().any(|h| &h.0 == from && &h.1 == to) => {
+            if let Some(h) = n.hops.iter_mut().find(|h| &h.0 == from && &h.1 == to).filter(|h| h.2 == "unavailable" && code != "unavailable") {
+                h.2 = code;
+                n.unsaved = true;
+            }
             false
         }
         // the router went on: a -> b, then b -> c
         Some(n) if &n.to == from => {
             n.to = to.clone();
+            n.hops.push((from.clone(), to.clone(), code));
             n.unsaved = true;
             true
         }
         _ => {
-            *note = Some(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
+            *note = Some(RouteNote::new(from, to, code));
             true
         }
     }
@@ -805,14 +844,15 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             // answered some other way (desktop window, run cancelled, expiry): a waiting phone confirmation is moot
             crate::methods::close_confirmation(ctx, &request_id, crate::remote::ConfirmEnd::Closed);
             if let Some(info) = info {
-                if !allowed {
-                    // denied by nobody: the time ran out or the run stopped. The history still shows it.
-                    crate::methods::record_unanswered(ctx, &request_id, &info);
+                // denied by nobody: the time ran out or the run stopped. The history still shows it, and the event
+                // says so (`reason`), so a card closed by Stop or Esc does not read as the user's "Denied".
+                let unanswered = if allowed { None } else { crate::methods::record_unanswered(ctx, &request_id, &info) };
+                let mut ev = json!({ "id": request_id, "decision": if allowed { "allow-once" } else { "deny" }, "ts": now() });
+                if let Some(reason) = unanswered {
+                    ev["reason"] = json!(reason);
+                    ev["resolvedBy"] = json!("system");
                 }
-                ctx.emit_event(
-                    &format!("{}.approval.resolved", info.kind.prefix()),
-                    json!({ "id": request_id, "decision": if allowed { "allow-once" } else { "deny" }, "ts": now() }),
-                );
+                ctx.emit_event(&format!("{}.approval.resolved", info.kind.prefix()), ev);
                 let mut out = None;
                 {
                     let mut runs = lk(&ctx.runs);
@@ -1146,8 +1186,10 @@ async fn on_model_fallback(ctx: &Arc<UiCtx>, run_id: String, session_id: String,
 /// both models and a stable `reasonCode`) plus a notice in the user's language.
 fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static str, tr: bool, frames: &mut Vec<OutFrame>) {
     if merge_route(&mut r.route, from, to, code) {
-        let n = r.route.clone().unwrap_or(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
+        let n = r.route.clone().unwrap_or_else(|| RouteNote::new(from, to, code));
         let (f, t) = (n.from.to_string(), n.to.to_string());
+        let wire = route_wire(&n.stored(), tr);
+        let hops = wire.as_ref().map(|w| w["hops"].clone()).unwrap_or(Value::Null);
         frames.push(r.lifecycle(
             "fallback",
             json!({
@@ -1155,9 +1197,11 @@ fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static 
                 "fromProvider": n.from.provider, "fromModel": n.from.model,
                 "toProvider": n.to.provider, "toModel": n.to.model,
                 "reasonCode": n.code, "reason": fallback_reason_text(n.code, tr),
+                "fallbacks": n.hops.len().max(1), "hops": hops,
             }),
         ));
-        frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&f, &t, n.code, tr) })));
+        let message = wire.and_then(|w| w["message"].as_str().map(str::to_string)).unwrap_or_else(|| fallback_notice(&f, &t, n.code, tr));
+        frames.push(r.agent("notice", json!({ "phase": "warning", "message": message })));
     }
     r.model = Some(to.clone());
 }
@@ -1229,7 +1273,8 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
                 r["cwd"] = json!(c.display().to_string());
             }
             if req.risk == RiskLevel::Dangerous {
-                r["warningText"] = json!("This action is classified as dangerous.");
+                r["warningCode"] = json!("dangerous");
+                r["warningText"] = json!(approval_warning_text("dangerous", tr));
             }
             (ApprovalKind::Exec, r)
         }
@@ -1474,7 +1519,11 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
         r.terminal_sent = true;
     }
     lk(&ctx.status).insert(session_id.clone(), SessionStatus { status, run_id: oc_run.clone(), error: error.clone() });
-    ctx.remember_done(&oc_run);
+    // A failed run's key is not remembered: the same message sent again (a retry, or a send the UI made with the key
+    // it had before the failure) must start a new run instead of being answered "ok" and silently dropped.
+    if error.is_none() {
+        ctx.remember_done(&oc_run);
+    }
     lk(&ctx.seq).remove(&session_id);
     for f in frames {
         ctx.emit(f);
@@ -1590,6 +1639,15 @@ mod tests {
     }
 
     #[test]
+    fn the_danger_warning_follows_the_reader() {
+        let p = json!({ "id": "a", "request": { "warningCode": "dangerous", "warningText": "This action is classified as dangerous." } });
+        assert_eq!(localize_approval_payload(&p, true)["request"]["warningText"], "Bu işlem tehlikeli olarak sınıflandırıldı.");
+        assert_eq!(localize_approval_payload(&p, false)["request"]["warningText"], "This action is classified as dangerous.");
+        let plain = json!({ "id": "b", "request": { "command": "ls" } });
+        assert_eq!(localize_approval_payload(&plain, true), plain);
+    }
+
+    #[test]
     fn a_local_install_card_names_what_it_installs() {
         assert_eq!(local_install_title(&json!({ "runtime": "ollama" }), false), "Install Ollama");
         assert_eq!(local_install_title(&json!({ "runtime": "lmstudio" }), true), "LM Studio kurulumu");
@@ -1645,6 +1703,15 @@ mod tests {
         assert!(!merge_route(&mut g, &a, &b, "no_key"));
         assert_eq!(g.as_ref().map(|n| (n.code, n.unsaved)), Some(("no_key", true)));
         assert_eq!(n.stored()["reasonCode"], "rate_limit");
+        // each switch keeps its own reason
+        let hops: Vec<&str> = n.hops.iter().map(|h| h.2).collect();
+        assert_eq!(hops, vec!["rate_limit", "server_error"]);
+        assert_eq!(n.stored()["hops"][1]["reasonCode"], "server_error");
+        // the engine repeating the second hop with a generic reason changes nothing
+        let mut again = note.clone();
+        again.as_mut().unwrap().unsaved = false;
+        assert!(!merge_route(&mut again, &b, &c, "unavailable"));
+        assert_eq!(again.unwrap().hops.len(), 2);
     }
 
     #[test]

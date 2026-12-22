@@ -106,6 +106,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("invalid cron expression {}", "Geçersiz cron ifadesi: {}"),
     ("'{}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5", "'{}' geçerli bir cron ifadesi değil: beş alan kullanın (dakika saat gün ay haftanın günü), örneğin 0 9 * * 1-5."),
     ("'{}' never runs: no date matches it", "'{}' hiç çalışmaz: ona uyan bir tarih yok."),
+    ("'{}' runs more than once a minute; the shortest schedule is once a minute", "'{}' dakikada birden çok çalışır; en sık zamanlama dakikada bir kezdir."),
     ("the interval must be a whole number of minutes", "Aralık tam dakika olmalı (örneğin 2 dakika ya da 1,5 saat)."),
     ("active hours must look like 09:00 to 18:00", "Etkin saatler 09:00 - 18:00 biçiminde olmalı."),
     ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
@@ -289,8 +290,12 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
             let s = Schedule::Cron { expr: expr.to_string() };
             // The parser's own text ("Component error: Number out of bounds") means nothing to the user and has no
             // translation: say what a cron expression looks like instead.
-            if pm_gateway::validate_schedule(&s).is_err() {
-                return Err(format!("'{expr}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5"));
+            match pm_gateway::validate_schedule(&s) {
+                Err(e) if e.contains("more than once a minute") => return Err(e),
+                Err(_) => {
+                    return Err(format!("'{expr}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5"))
+                }
+                Ok(()) => {}
             }
             // A valid expression that matches no date (30 February) would be saved as "on" and never run.
             if pm_gateway::compute_next(&s, now_ms(), None).is_none() {
@@ -421,6 +426,8 @@ struct RunState {
     last_duration_ms: Option<u64>,
     consecutive_errors: u32,
     last_delivered: Option<bool>,
+    /// Why the last result could not be delivered (a failed delivery is shown as failed, not just "not delivered").
+    last_delivery_error: Option<String>,
 }
 
 /// A run the user stopped before it finished (Background runs > Stop).
@@ -478,6 +485,7 @@ fn run_state(a: &Automation, runs: &[&AutomationRun], running_at: Option<i64>) -
         st.last_error = r.error.clone();
         st.last_duration_ms = Some(r.duration_ms);
         st.last_delivered = Some(r.delivered);
+        st.last_delivery_error = r.delivery_error.clone();
         // a stopped run is neither a success nor a failure: it does not end or extend a streak of errors
         st.consecutive_errors = runs.iter().filter(|r| !is_stopped(r)).take_while(|r| r.status != "ok").count() as u32;
     } else if let Some(t) = a.last_run_at {
@@ -522,6 +530,9 @@ fn state_json(a: &Automation, st: &RunState) -> Value {
         s.insert("lastDelivered".into(), json!(d));
         let status = if !delivery_requested(a) { "not-requested" } else if d { "delivered" } else { "not-delivered" };
         s.insert("lastDeliveryStatus".into(), json!(status));
+    }
+    if let Some(e) = &st.last_delivery_error {
+        s.insert("lastDeliveryError".into(), json!(e));
     }
     if matches!(a.schedule, Schedule::At { .. }) && !a.enabled && st.last_run_at.is_some() {
         s.insert("oneShotEnded".into(), json!(true));
@@ -636,7 +647,7 @@ fn compact_json(job: &Value) -> Value {
     o.insert("lastRunAt".into(), json!(last.map(iso)));
     o.insert("lastRunStatus".into(), st.get("lastRunStatus").cloned().unwrap_or(Value::Null));
     o.insert("lastRunError".into(), st.get("lastError").cloned().unwrap_or(Value::Null));
-    for k in ["runningAtMs", "lastDurationMs", "oneShotEnded", "lastDelivered", "lastDeliveryStatus"] {
+    for k in ["runningAtMs", "lastDurationMs", "oneShotEnded", "lastDelivered", "lastDeliveryStatus", "lastDeliveryError"] {
         if let Some(v) = st.get(k) {
             o.insert(k.into(), v.clone());
         }
@@ -767,7 +778,16 @@ async fn build_job(ctx: &UiCtx, snap: &Snapshot, a: &Automation) -> Value {
     let (target, key) = session_target_of(ctx, a).await;
     let mut job = job_json(a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &snap.channels);
+    localize_seeded_name(&mut job, a, crate::translate::prefers_turkish(ctx));
     job
+}
+
+/// The scheduler seeds the heartbeat job as "Proactive check" (stored in English); while the user has not renamed
+/// it, it is shown in the window's language.
+fn localize_seeded_name(job: &mut Value, a: &Automation, turkish: bool) {
+    if turkish && a.id == "heartbeat" && a.name == "Proactive check" {
+        job["name"] = json!("Proaktif kontrol");
+    }
 }
 
 async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -852,6 +872,7 @@ async fn one(ctx: &Arc<UiCtx>, gw: &Gateway, id: &str) -> RpcResult {
     let (target, key) = session_target_of(ctx, &a).await;
     let mut job = job_json(&a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &channel_refs(gw).await);
+    localize_seeded_name(&mut job, &a, crate::translate::prefers_turkish(ctx));
     Ok(job)
 }
 
@@ -1742,6 +1763,19 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_delivery_is_reported_with_its_reason() {
+        let a = auto(Delivery::Webhook { url: "https://example.invalid/hook".into() }, Schedule::Every { minutes: 5 }, true);
+        let mut r = run_with("ok");
+        r.delivery_error = Some("the webhook answered 500".into());
+        let st = run_state(&a, &[&r], None);
+        let j = state_json(&a, &st);
+        assert_eq!(j["lastDeliveryStatus"], "not-delivered");
+        assert_eq!(j["lastDeliveryError"], "the webhook answered 500");
+        let ok = run_with("ok");
+        assert!(state_json(&a, &run_state(&a, &[&ok], None)).get("lastDeliveryError").is_none());
+    }
+
+    #[test]
     fn next_run_skips_slots_outside_the_active_hours() {
         let mut a = auto(Delivery::None, Schedule::Every { minutes: 30 }, true);
         // a slot today at 05:00 local, window 09:00-10:00: the first slot shown is 09:00
@@ -1775,6 +1809,33 @@ mod tests {
         let e = schedule_from_json(&json!({ "kind": "cron", "expr": "0 7 30 2 *" })).unwrap_err();
         assert!(e.contains("never runs"), "{e}");
         assert!(tr_message(&e).contains("hiç çalışmaz"));
+        // S2-81: a per-second cron is refused (never saved as a job that starts a model run every second)
+        for fast in ["* * * * * *", "*/5 * * * * *"] {
+            let e = schedule_from_json(&json!({ "kind": "cron", "expr": fast })).unwrap_err();
+            assert!(e.contains("more than once a minute") || e.contains("is not a valid cron expression"), "{fast}: {e}");
+            assert!(!tr_message(&e).contains("minute"), "{}", tr_message(&e));
+        }
+        assert!(schedule_from_json(&json!({ "kind": "cron", "expr": "* * * * *" })).is_ok(), "once a minute is allowed");
+        assert_eq!(
+            tr_message("'* * * * * *' runs more than once a minute; the shortest schedule is once a minute"),
+            "'* * * * * *' dakikada birden çok çalışır; en sık zamanlama dakikada bir kezdir."
+        );
+    }
+
+    #[test]
+    fn the_seeded_heartbeat_name_follows_the_language() {
+        let mut a = auto(Delivery::Notification, Schedule::Every { minutes: 60 }, false);
+        (a.id, a.name) = ("heartbeat".into(), "Proactive check".into());
+        let mut job = json!({ "name": a.name });
+        localize_seeded_name(&mut job, &a, true);
+        assert_eq!(job["name"], "Proaktif kontrol");
+        let mut job = json!({ "name": a.name });
+        localize_seeded_name(&mut job, &a, false);
+        assert_eq!(job["name"], "Proactive check");
+        a.name = "My check".into();
+        let mut job = json!({ "name": a.name });
+        localize_seeded_name(&mut job, &a, true);
+        assert_eq!(job["name"], "My check", "a name the user chose stays");
     }
 
     #[test]

@@ -212,6 +212,12 @@ pub(crate) fn main_title(turkish: bool) -> &'static str {
     if turkish { "Ana oturum" } else { MAIN_TITLE }
 }
 
+/// The engine names a chat without a title "New chat" (stored in English); it is shown in the window's language until
+/// the chat gets a real title. `None` for any other title.
+pub(crate) fn seeded_title(title: &str, turkish: bool) -> Option<String> {
+    (title == "New chat" && turkish).then(|| "Yeni sohbet".to_string())
+}
+
 /// "session not found" with a stable `details.code` and the key cut to 80 characters (a huge key is not echoed back).
 pub(crate) fn session_not_found(key: &str) -> RpcError {
     let shown: String = key.chars().take(80).collect();
@@ -519,7 +525,12 @@ impl UiCtx {
         let (status, last_run, last_err) = self.session_status_of(&meta.id);
         let aa = self.global_auto_approve();
         // the seeded "Main" title follows the window's language; a title the user gave it stays as typed
-        let title = if is_main && meta.title == MAIN_TITLE { main_title(crate::translate::prefers_turkish(self)).to_string() } else { meta.title.clone() };
+        let tr = crate::translate::prefers_turkish(self);
+        let title = if is_main && meta.title == MAIN_TITLE {
+            main_title(tr).to_string()
+        } else {
+            seeded_title(&meta.title, tr).unwrap_or_else(|| meta.title.clone())
+        };
         let mut r = json!({
             "key": key,
             "kind": "direct",
@@ -528,7 +539,8 @@ impl UiCtx {
             "hasMessages": meta.updated_at > meta.created_at || meta.total_tokens > 0,
             "displayName": title,
             "derivedTitle": title,
-            "label": if is_main { Value::Null } else { json!(meta.title) },
+            // the seeded "New chat" is no label the user gave: the UI shows `displayName` (in its language) instead
+            "label": if is_main || meta.title == "New chat" { Value::Null } else { json!(meta.title) },
             "updatedAt": meta.updated_at,
             "createdAt": meta.created_at,
             "hasActiveRun": !active.is_empty(),
@@ -668,5 +680,8 @@ mod tests {
         assert_eq!(e.details.unwrap()["code"], "session_not_found");
         assert_eq!(session_not_found("abc").message, "session not found: abc");
         assert_eq!((main_title(false), main_title(true)), ("Main", "Ana oturum"));
+        assert_eq!(seeded_title("New chat", true).as_deref(), Some("Yeni sohbet"));
+        assert_eq!(seeded_title("New chat", false), None);
+        assert_eq!(seeded_title("My plan", true), None);
     }
 }

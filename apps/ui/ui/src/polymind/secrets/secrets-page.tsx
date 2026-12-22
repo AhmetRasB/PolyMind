@@ -15,10 +15,11 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
+import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { knownServerError, validateSecretForm, withoutResult } from "./logic.ts";
+import { cleanSecretValue, hasKey, knownServerError, validateSecretForm, withoutResult } from "./logic.ts";
 import { tsec } from "./strings.ts";
 
 type KeyRow = {
@@ -48,10 +49,17 @@ type Form = { mode: "add" | "replace"; provider: string; label: string; labelLoc
 
 const METHOD = "polymind.secrets.list";
 const KEY_KIND = { ok: "ok", disabled: "muted", cooldown: "warn", error: "danger" } as const;
+const FORM_ID = "pm-sec-form";
 
 export function SecretsPage() {
   const { app, gw, advertised } = useHubGateway();
   const connected = () => app.gateway.snapshot.phase === "connected";
+  /** Until the `hello` frame lands it is unknown whether the server has secrets: show the loading state, not
+   * "not available" (that used to flash on every reload). */
+  const helloKnown = () => {
+    void advertised(METHOD); // tracks the gateway revision
+    return isGatewayMethodAdvertised(app.gateway.snapshot, METHOD) !== null;
+  };
   const L = createLoader(() => gw.call<Listing>(METHOD, {}));
   createEffect(
     () => advertised(METHOD) && connected(),
@@ -63,7 +71,8 @@ export function SecretsPage() {
   );
   refreshOnEvents(gw, ["polymind.accounts.changed"], () => void L.load(true), 600);
 
-  const [notice, setNotice] = createSignal<{ tone: "success" | "danger"; text: string } | null>(null);
+  type Notice = { tone: "success" | "danger"; text: string };
+  const [notice, setNotice] = createSignal<Notice | null>(null);
   const [form, setForm] = createSignal<Form | null>(null);
   const [value, setValue] = createSignal("");
   const [visible, setVisible] = createSignal(false);
@@ -78,11 +87,48 @@ export function SecretsPage() {
   const missing = createMemo(() => (L.data()?.providers ?? []).filter((p) => p.status === "notSet"));
 
   function say(tone: "success" | "danger", text: string) {
-    setNotice({ tone, text });
+    const mine: Notice = { tone, text };
+    setNotice(mine);
     if (tone === "success") {
-      setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 4000);
+      // Compare the notice itself: a second identical notice keeps its own full 4 s.
+      setTimeout(() => setNotice((n) => (n === mine ? null : n)), 4000);
     }
   }
+
+  /** A server or connection error in the reader's language where it is a known one. */
+  function readable(e: unknown): string {
+    const text = errText(e);
+    const known = knownServerError(text);
+    return known ? tsec(known) : text;
+  }
+
+  // Plain flags, not the signals: Solid batches signal writes, so a second click in the same tick would still read
+  // `saving() === false` and send the call twice.
+  let saveInFlight = false;
+  let deleteInFlight = false;
+
+  // Another window deleted the key this dialog is about: close a Delete dialog (nothing left to do) and tell a
+  // Replace dialog (saving would silently create the key again).
+  createEffect(
+    () => {
+      const listing = L.data();
+      const d = del();
+      const f = form();
+      return {
+        delGone: Boolean(d && !hasKey(listing, d.provider.provider, d.key.label)),
+        replaceGone: Boolean(f && f.mode === "replace" && !hasKey(listing, f.provider, f.label)),
+      };
+    },
+    ({ delGone, replaceGone }) => {
+      if (delGone && !deleteInFlight) {
+        setDel(null);
+        say("success", tsec("keyGone"));
+      }
+      if (replaceGone && !saveInFlight) {
+        setFormError(tsec("dlgReplaceGone"));
+      }
+    },
+  );
 
   function openForm(next: Form) {
     setValue("");
@@ -100,23 +146,24 @@ export function SecretsPage() {
   /** Cancel, Esc and the close button: a save in flight finishes first, so its result cannot close a dialog opened
    * after it, and a refusal is not lost. */
   function dismissForm() {
-    if (!saving()) {
+    if (!saveInFlight) {
       closeForm();
     }
   }
 
   async function save() {
     const f = form();
-    if (!f || saving()) {
+    if (!f || saveInFlight) {
       return;
     }
-    const key = value().trim();
+    const key = cleanSecretValue(value());
     const existingLabels = (L.data()?.providers ?? []).find((p) => p.provider === f.provider)?.keys.map((k) => k.label) ?? [];
     const invalid = validateSecretForm({ mode: f.mode, provider: f.provider, label: f.label, value: key, existingLabels });
     if (invalid) {
       setFormError(tsec(invalid));
       return;
     }
+    saveInFlight = true;
     setSaving(true);
     setFormError(null);
     try {
@@ -126,19 +173,19 @@ export function SecretsPage() {
       setResults((r) => withoutResult(r, f.provider));
       await L.load(true);
     } catch (e) {
-      const text = errText(e);
-      const known = knownServerError(text);
-      setFormError(known ? tsec(known) : text);
+      setFormError(readable(e));
     } finally {
+      saveInFlight = false;
       setSaving(false);
     }
   }
 
   async function confirmDelete() {
     const d = del();
-    if (!d || deleting()) {
+    if (!d || deleteInFlight) {
       return;
     }
+    deleteInFlight = true;
     setDeleting(true);
     try {
       await gw.call("polymind.secrets.remove", { provider: d.provider.provider, label: d.key.label });
@@ -148,21 +195,35 @@ export function SecretsPage() {
       await L.load(true);
     } catch (e) {
       setDel(null);
-      say("danger", tsec("actionFailed", { e: errText(e) }));
+      if (knownServerError(errText(e)) === "keyGone") {
+        // Deleted in another window meanwhile: the outcome the user asked for.
+        setResults((r) => withoutResult(r, d.provider.provider));
+        say("success", tsec("keyGone"));
+        void L.load(true);
+      } else {
+        say("danger", tsec("actionFailed", { e: readable(e) }));
+      }
     } finally {
+      deleteInFlight = false;
       setDeleting(false);
     }
   }
 
+  let testInFlight = false;
   async function test(provider: string) {
+    if (testInFlight) {
+      return;
+    }
+    testInFlight = true;
     setTesting(provider);
     try {
       const r = await gw.call<TestResult>("polymind.secrets.test", { provider });
       setResults((all) => ({ ...all, [provider]: r }));
       void L.load(true);
     } catch (e) {
-      setResults((all) => ({ ...all, [provider]: { ok: false, latencyMs: null, error: errText(e) } }));
+      setResults((all) => ({ ...all, [provider]: { ok: false, latencyMs: null, error: readable(e) } }));
     } finally {
+      testInFlight = false;
       setTesting(null);
     }
   }
@@ -178,7 +239,7 @@ export function SecretsPage() {
         subtitle={tsec("subtitle")}
         actions={
           <span class="pm-hub-actions">
-            <button class="btn btn--sm" type="button" disabled={L.loading()} onClick={() => void L.load()}>
+            <button class="btn btn--sm" type="button" disabled={L.loading() || !connected() || !advertised(METHOD)} onClick={() => void L.load()}>
               <Icon name="repeat" /> {tsec("refresh")}
             </button>
             <button class="btn btn--sm primary" type="button" disabled={!L.data()} onClick={() => openForm({ mode: "add", provider: "", label: "", labelLocked: false })}>
@@ -190,7 +251,14 @@ export function SecretsPage() {
       <SettingsWorkspace>
         <SettingsPage wide>
           <div class="pm-hub">
-            <Show when={advertised(METHOD)} fallback={<SettingsEmpty message={tsec("unavailable")} />}>
+            <Show
+              when={advertised(METHOD)}
+              fallback={
+                <Show when={connected() && helloKnown()} fallback={<SettingsLoadingSkeleton label={tsec("loading")} rows={4} />}>
+                  <SettingsEmpty message={tsec("unavailable")} />
+                </Show>
+              }
+            >
               <p class="pm-hub-muted">{tsec("storeNote")}</p>
               <Show when={notice()}>
                 {(n) => (
@@ -202,7 +270,7 @@ export function SecretsPage() {
               <Show when={L.error()}>
                 {(e) => (
                   <InlineAlert tone="danger" role="alert" action={<button class="btn btn--sm" type="button" onClick={() => void L.load()}>{tsec("retry")}</button>}>
-                    {tsec("loadFailed", { e: e() })}
+                    {tsec("loadFailed", { e: knownServerError(e()) === "offline" ? tsec("offline") : e() })}
                   </InlineAlert>
                 )}
               </Show>
@@ -237,10 +305,21 @@ export function SecretsPage() {
                             </span>
                             <span class="pm-hub-item__side">
                               <SettingsStatus kind="ok" label={tsec("statusSet")} />
-                              <button class="btn btn--sm" type="button" disabled={testing() !== null} onClick={() => void test(p.provider)}>
+                              <button
+                                class="btn btn--sm"
+                                type="button"
+                                aria-label={tsec("testFor", { provider: p.providerName })}
+                                disabled={testing() !== null}
+                                onClick={() => void test(p.provider)}
+                              >
                                 {testing() === p.provider ? tsec("testing") : tsec("test")}
                               </button>
-                              <button class="btn btn--sm" type="button" onClick={() => openForm({ mode: "add", provider: p.provider, label: "", labelLocked: false })}>
+                              <button
+                                class="btn btn--sm"
+                                type="button"
+                                aria-label={tsec("addFor", { provider: p.providerName })}
+                                onClick={() => openForm({ mode: "add", provider: p.provider, label: "", labelLocked: false })}
+                              >
                                 {tsec("add")}
                               </button>
                             </span>
@@ -266,10 +345,20 @@ export function SecretsPage() {
                                       label={k.status === "ok" ? tsec("keyOk") : k.status === "disabled" ? tsec("keyDisabled") : k.status === "cooldown" ? tsec("keyCooldown") : tsec("keyError")}
                                     />
                                     <Show when={!k.fromEnv}>
-                                      <button class="btn btn--sm" type="button" onClick={() => openForm({ mode: "replace", provider: p.provider, label: k.label, labelLocked: true })}>
+                                      <button
+                                        class="btn btn--sm"
+                                        type="button"
+                                        aria-label={tsec("replaceFor", { label: k.label, provider: p.providerName })}
+                                        onClick={() => openForm({ mode: "replace", provider: p.provider, label: k.label, labelLocked: true })}
+                                      >
                                         {tsec("replace")}
                                       </button>
-                                      <button class="btn btn--sm danger" type="button" onClick={() => setDel({ provider: p, key: k })}>
+                                      <button
+                                        class="btn btn--sm danger"
+                                        type="button"
+                                        aria-label={tsec("removeFor", { label: k.label, provider: p.providerName })}
+                                        onClick={() => setDel({ provider: p, key: k })}
+                                      >
                                         {tsec("remove")}
                                       </button>
                                     </Show>
@@ -295,7 +384,7 @@ export function SecretsPage() {
                               <span class="pm-hub-mono">{p.provider}</span>
                               <Show when={p.signupUrl}>
                                 {(u) => (
-                                  <a href={u()} target={EXTERNAL_LINK_TARGET} rel={buildExternalLinkRel()}>
+                                  <a href={u()} target={EXTERNAL_LINK_TARGET} rel={buildExternalLinkRel()} aria-label={tsec("getKeyFor", { provider: p.providerName })}>
                                     {tsec("getKey")}
                                   </a>
                                 )}
@@ -304,7 +393,12 @@ export function SecretsPage() {
                           </span>
                           <span class="pm-hub-item__side">
                             <SettingsStatus kind="muted" label={tsec("statusNotSet")} />
-                            <button class="btn btn--sm" type="button" onClick={() => openForm({ mode: "add", provider: p.provider, label: "", labelLocked: false })}>
+                            <button
+                              class="btn btn--sm"
+                              type="button"
+                              aria-label={tsec("addFor", { provider: p.providerName })}
+                              onClick={() => openForm({ mode: "add", provider: p.provider, label: "", labelLocked: false })}
+                            >
                               {tsec("add")}
                             </button>
                           </span>
@@ -329,13 +423,15 @@ export function SecretsPage() {
             footer={
               <>
                 <button class="btn" type="button" disabled={saving()} onClick={dismissForm}>{tsec("cancel")}</button>
-                <button class="btn primary" type="button" disabled={saving() || !value().trim() || !f().provider} onClick={() => void save()}>
+                {/* A submit of the form below (through `form=`), so Enter in a field saves too. */}
+                <button class="btn primary" type="submit" form={FORM_ID} disabled={saving() || !cleanSecretValue(value()) || !f().provider}>
                   {saving() ? tsec("dlgSaving") : tsec("dlgSave")}
                 </button>
               </>
             }
           >
             <form
+              id={FORM_ID}
               class="pm-hub-form"
               onSubmit={(e) => {
                 e.preventDefault();
@@ -395,7 +491,7 @@ export function SecretsPage() {
           <CodingDialog
             title={tsec("delTitle")}
             width="460px"
-            onClose={() => !deleting() && setDel(null)}
+            onClose={() => !deleteInFlight && setDel(null)}
             footer={
               <>
                 <button class="btn" type="button" disabled={deleting()} onClick={() => setDel(null)}>{tsec("cancel")}</button>

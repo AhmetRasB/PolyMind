@@ -12,6 +12,8 @@ import { sanitizeDescription } from "../accounts/logic.ts";
 import { GENERIC_STEPS, GUIDES } from "./guides.ts";
 import { markSetupDone } from "./first-run.ts";
 import { addedKeyLabel, orderPicked, pickedForMore } from "./logic.ts";
+import { apiKeyProblem, cleanSecretValue, knownServerError } from "../secrets/logic.ts";
+import { tsec } from "../secrets/strings.ts";
 import { L, SS } from "./strings.ts";
 import "./setup.css";
 
@@ -32,6 +34,8 @@ export function SetupPage() {
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal<string | null>(null);
   let seeded = false;
+  // A plain flag, not `busy()`: Solid batches signal writes, so a second click in the same tick would read the old value.
+  let saveInFlight = false;
 
   const reload = () => {
     setMessage(null);
@@ -99,12 +103,25 @@ export function SetupPage() {
     advance();
   }
 
+  /** A known server refusal in the reader's language; other text as it came. */
+  const readable = (text: string) => {
+    const known = knownServerError(text);
+    return known ? tsec(known) : text;
+  };
+
   async function saveAndTest() {
     const p = current();
-    const key = secret().trim();
-    if (!p || !key || busy()) {
+    const key = cleanSecretValue(secret());
+    if (!p || !key || saveInFlight) {
       return;
     }
+    // A key that cannot be one is a form problem, not a failed test: say what is wrong and keep the field.
+    const problem = apiKeyProblem(key);
+    if (problem) {
+      setMessage(tsec(problem));
+      return;
+    }
+    saveInFlight = true;
     setBusy(true);
     setMessage(null);
     const before = p.keys.map((k) => k.label);
@@ -129,9 +146,13 @@ export function SetupPage() {
     } catch (e) {
       if (saved) {
         await dropAdded();
+        setOutcomes((o) => ({ ...o, [p.id]: { state: "failed", error: readable(formatUiError(e)) } }));
+      } else {
+        // Refused before any test ran (the key was not stored): a form message, not "the test failed".
+        setMessage(readable(formatUiError(e)));
       }
-      setOutcomes((o) => ({ ...o, [p.id]: { state: "failed", error: formatUiError(e) } }));
     } finally {
+      saveInFlight = false;
       setBusy(false);
     }
   }
@@ -264,6 +285,9 @@ export function SetupPage() {
                 <Show when={g()?.needsCard}>
                   <p class="pm-setup__warn">{L(SS.cardWarning)}</p>
                 </Show>
+                <Show when={g()?.advanced}>
+                  {(adv) => <p class="pm-setup__warn">{L(adv())}</p>}
+                </Show>
                 <ol class="pm-setup__steps">
                   <For each={steps()}>{(s) => <li>{L(s)}</li>}</For>
                 </ol>
@@ -289,7 +313,10 @@ export function SetupPage() {
                       visible={visible()}
                       disabled={busy()}
                       toggleLabel={L(SS.show)}
-                      onInput={setSecret}
+                      onInput={(v) => {
+                        setSecret(v);
+                        setMessage(null);
+                      }}
                       onToggle={() => setVisible((v) => !v)}
                     />
                     <Show when={prefixWarn()}>
@@ -305,7 +332,7 @@ export function SetupPage() {
                 </Show>
                 <Show when={outcome()?.state === "failed"}>
                   <p class="pm-setup__warn">
-                    {L(SS.failed)} {(outcome() as { error: string }).error || L(SS.failedGeneric)}
+                    {L(SS.failed)} {readable((outcome() as { error: string }).error) || L(SS.failedGeneric)}
                   </p>
                 </Show>
                 <Show when={message()}>
@@ -317,7 +344,7 @@ export function SetupPage() {
                     when={outcome()?.state === "ok"}
                     fallback={
                       <>
-                        <button class="btn primary" type="button" disabled={busy() || !secret().trim()} onClick={() => void saveAndTest()}>
+                        <button class="btn primary" type="button" disabled={busy() || !cleanSecretValue(secret())} onClick={() => void saveAndTest()}>
                           {busy() ? L(SS.testing) : L(SS.saveTest)}
                         </button>
                         <button class="btn btn--ghost" type="button" disabled={busy()} onClick={skip}>

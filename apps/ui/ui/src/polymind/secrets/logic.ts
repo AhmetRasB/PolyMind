@@ -11,49 +11,96 @@ export type SecretFormInput = {
   existingLabels: readonly string[];
 };
 
-export type SecretFormError = "dlgPickProvider" | "dlgValuePh" | "dlgValueBad" | "dlgLabelBad" | "dlgLabelTaken";
+export type SecretFormError =
+  | "dlgPickProvider"
+  | "dlgValuePh"
+  | "dlgValueSpace"
+  | "dlgValueLong"
+  | "dlgValueChars"
+  | "dlgLabelBad"
+  | "dlgLabelTaken"
+  | "dlgReplaceGone";
 
 const LABEL_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
 /** The server's limit is in UTF-8 bytes (Rust `str::len`), not UTF-16 code units. */
 const MAX_KEY_BYTES = 4096;
 /** Rust `char::is_whitespace` also counts U+0085 (NEL), which JavaScript's `\s` does not. */
 const KEY_SPACE_RE = /[\s\u0085]/;
+/** Invisible format characters that pasting from web pages brings along (zero-width space / joiners, word joiner, BOM,
+ * soft hyphen). No provider key contains them, and neither `\s` nor Rust's `is_whitespace` matches them. */
+const INVISIBLE_RE = /[\u00ad\u200b-\u200d\u2060\ufeff]/g;
+/** API keys are printable ASCII. */
+const KEY_CHARS_RE = /^[\x21-\x7e]+$/;
 
 function utf8Length(text: string): number {
   return new TextEncoder().encode(text).length;
+}
+
+/** The value that is sent: trimmed, with the invisible characters a paste may carry removed. */
+export function cleanSecretValue(value: string): string {
+  return value.replace(INVISIBLE_RE, "").trim();
+}
+
+export type ApiKeyProblem = "dlgValuePh" | "dlgValueSpace" | "dlgValueLong" | "dlgValueChars";
+
+/** Why `value` (after `cleanSecretValue`) cannot be an API key, null when it can. Shared with the setup wizard. */
+export function apiKeyProblem(value: string): ApiKeyProblem | null {
+  const key = cleanSecretValue(value);
+  if (!key) {
+    return "dlgValuePh";
+  }
+  if (KEY_SPACE_RE.test(key)) {
+    return "dlgValueSpace";
+  }
+  if (utf8Length(key) > MAX_KEY_BYTES) {
+    return "dlgValueLong";
+  }
+  if (!KEY_CHARS_RE.test(key)) {
+    return "dlgValueChars";
+  }
+  return null;
+}
+
+/** Labels are case-insensitively distinct from the reserved "env" (environment-variable keys). */
+function reservedLabel(label: string): boolean {
+  return label.toLowerCase() === "env";
 }
 
 export function validateSecretForm(input: SecretFormInput): SecretFormError | null {
   if (!input.provider) {
     return "dlgPickProvider";
   }
-  const key = input.value.trim();
-  if (!key) {
-    return "dlgValuePh";
-  }
-  if (KEY_SPACE_RE.test(key) || utf8Length(key) > MAX_KEY_BYTES) {
-    return "dlgValueBad";
+  const keyProblem = apiKeyProblem(input.value);
+  if (keyProblem) {
+    return keyProblem;
   }
   const label = input.label.trim();
+  if (input.mode === "replace") {
+    // The key was deleted (in another window) after the dialog opened: saving would silently create it again.
+    return label && !input.existingLabels.includes(label) ? "dlgReplaceGone" : null;
+  }
   if (label) {
-    if (label === "env" || !LABEL_RE.test(label)) {
+    if (reservedLabel(label) || !LABEL_RE.test(label)) {
       return "dlgLabelBad";
     }
-    if (input.mode === "add" && input.existingLabels.includes(label)) {
+    if (input.existingLabels.includes(label)) {
       return "dlgLabelTaken";
     }
   }
   return null;
 }
 
+export type ServerErrorKey = SecretFormError | "dlgCliProvider" | "offline" | "keyGone";
+
 /**
- * Maps the English refusals of `polymind.keys.add` to the page's own (translated) message keys, so a refusal the
- * local checks could not foresee still reads in the reader's language. Unknown text returns null and is shown as is.
+ * Maps the English refusals of `polymind.keys.add` / `.remove` and of the connection to the page's own (translated)
+ * message keys, so a refusal the local checks could not foresee still reads in the reader's language. Unknown text
+ * returns null and is shown as is.
  */
-export function knownServerError(text: string): SecretFormError | "dlgCliProvider" | null {
+export function knownServerError(text: string): ServerErrorKey | null {
   const t = text.toLowerCase();
   if (t.includes("does not look like an api key")) {
-    return "dlgValueBad";
+    return "dlgValueSpace";
   }
   if (t.includes("label may use letters")) {
     return "dlgLabelBad";
@@ -63,6 +110,12 @@ export function knownServerError(text: string): SecretFormError | "dlgCliProvide
   }
   if (t.includes("apikey required")) {
     return "dlgValuePh";
+  }
+  if (t.includes("not connected") || t.includes("gateway closed") || t.includes("socket closed")) {
+    return "offline";
+  }
+  if (t.startsWith("not found: key") || t.includes("not found: key '")) {
+    return "keyGone";
   }
   return null;
 }
@@ -74,4 +127,12 @@ export function withoutResult<T>(results: Record<string, T>, provider: string): 
   }
   const { [provider]: _gone, ...rest } = results;
   return rest;
+}
+
+/** Does `listing` still hold the key `label` of `provider`? (Used to close dialogs whose key was deleted elsewhere.) */
+export function hasKey(listing: { providers: { provider: string; keys: { label: string }[] }[] } | null, provider: string, label: string): boolean {
+  if (!listing) {
+    return true; // nothing loaded yet: no evidence that it is gone
+  }
+  return listing.providers.some((p) => p.provider === provider && p.keys.some((k) => k.label === label));
 }

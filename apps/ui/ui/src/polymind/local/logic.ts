@@ -136,12 +136,17 @@ export type LocalErrorKey =
   | "errInvalidModel"
   | "errNumCtx"
   | "errOllamaAnswered"
+  | "errApprovalExpired"
+  | "errBuiltinId"
+  | "errBadId"
+  | "errBadUrl"
+  | "errBadKey"
   | "rtManual";
 
 // Ordered: the first match wins. Groups become the named params, in order. Messages may carry a "invalid: " or
 // "unsupported: " prefix (job errors) or be wrapped by the RPC layer, so nothing is anchored at the start.
 const ERROR_PATTERNS: readonly (readonly [RegExp, LocalErrorKey, readonly string[]])[] = [
-  [/^not connected$/i, "errNotConnected", []],
+  [/\bnot connected\b/i, "errNotConnected", []],
   [/^cancelled$/i, "errCancelled", []],
   [/Ollama did not answer within (\d+) ?s/i, "errOllamaTimeout", ["n"]],
   [/LM Studio's server did not answer/i, "errLmsNoAnswer", []],
@@ -166,6 +171,12 @@ const ERROR_PATTERNS: readonly (readonly [RegExp, LocalErrorKey, readonly string
   [/numCtx must be between (\d+) and (\d+)/i, "errNumCtx", ["min", "max"]],
   [/Ollama answered (.*)$/i, "errOllamaAnswered", ["detail"]],
   [/this runtime has to be installed manually|install it manually/i, "rtManual", []],
+  [/the approval request expired/i, "errApprovalExpired", []],
+  // polymind.providers.saveCustom (the custom server form)
+  [/'([^']+)' is a built-in provider id/i, "errBuiltinId", ["id"]],
+  [/id may only contain letters/i, "errBadId", []],
+  [/baseUrl must start with http/i, "errBadUrl", []],
+  [/does not look like an API key/i, "errBadKey", []],
 ];
 
 /** Known English gateway / pm-local error messages as a translation key plus params (null = show the text as is). */
@@ -183,4 +194,23 @@ export function localErrorKey(message: string | null | undefined): { key: LocalE
     }
   }
   return null;
+}
+
+/** `v` with at most `digits` decimals in `locale` ("18,7" in Turkish, "18.7" in English). */
+export function formatNumber(v: number, locale: string, digits = 1): string {
+  return new Intl.NumberFormat(locale, { maximumFractionDigits: digits, minimumFractionDigits: 0 }).format(Number.isFinite(v) ? v : 0);
+}
+
+/** Download size in GB as the catalog lists it; small models read in MB instead of "0 GB". */
+export function sizeParts(sizeGb: number): { value: number; unit: "GB" | "MB"; digits: number } {
+  if (sizeGb < 0.1) {
+    return { value: Math.max(1, Math.round(sizeGb * 1000)), unit: "MB", digits: 0 };
+  }
+  return { value: Math.round(sizeGb * 10) / 10, unit: "GB", digits: 1 };
+}
+
+/** Is `id` (as the gateway stores it: lower case) already a custom server? Built-in ids are refused by the gateway. */
+export function customIdTaken(id: string, providers: readonly { id: string; builtin?: boolean }[]): boolean {
+  const want = id.trim().toLowerCase();
+  return want !== "" && providers.some((p) => p.id === want && p.builtin !== true);
 }

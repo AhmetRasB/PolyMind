@@ -1,5 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { activeJobIds, downloadBlock, dropVanishedJobs, formatEtaUnits, installReasonKey, localErrorKey, mergeServerJobs, mergeTiers, phaseKey } from "./logic.ts";
+import {
+  activeJobIds,
+  customIdTaken,
+  downloadBlock,
+  dropVanishedJobs,
+  formatEtaUnits,
+  formatNumber,
+  installReasonKey,
+  localErrorKey,
+  mergeServerJobs,
+  mergeTiers,
+  phaseKey,
+  sizeParts,
+} from "./logic.ts";
 
 describe("mergeTiers", () => {
   it("merges tiers that recommend the same model", () => {
@@ -150,5 +163,33 @@ describe("localErrorKey", () => {
     expect(localErrorKey(null)).toBeNull();
     // a model id that merely contains a word must not be mistaken for "cancelled"
     expect(localErrorKey("cancelled-model failed")).toBeNull();
+  });
+});
+
+describe("QA re6 fixes", () => {
+  it("maps connection loss, approval expiry and the custom-server refusals", () => {
+    expect(localErrorKey("gateway not connected")?.key).toBe("errNotConnected");
+    expect(localErrorKey("not connected")?.key).toBe("errNotConnected");
+    expect(localErrorKey("the approval request expired")?.key).toBe("errApprovalExpired");
+    expect(localErrorKey("'groq' is a built-in provider id; pick another id")).toEqual({ key: "errBuiltinId", params: { id: "groq" } });
+    expect(localErrorKey("id may only contain letters, digits, '-', '_' and '.'")?.key).toBe("errBadId");
+    expect(localErrorKey("baseUrl must start with http:// or https://")?.key).toBe("errBadUrl");
+    expect(localErrorKey("that does not look like an API key (no spaces or line breaks allowed)")?.key).toBe("errBadKey");
+  });
+  it("formats numbers in the UI language", () => {
+    expect(formatNumber(18.7, "tr-TR")).toBe("18,7");
+    expect(formatNumber(18.7, "en-US")).toBe("18.7");
+    expect(formatNumber(6, "tr-TR")).toBe("6");
+  });
+  it("shows tiny downloads in MB instead of 0 GB", () => {
+    expect(sizeParts(0.046)).toEqual({ value: 46, unit: "MB", digits: 0 });
+    expect(sizeParts(18.66)).toEqual({ value: 18.7, unit: "GB", digits: 1 });
+  });
+  it("finds an existing custom server id, ignoring built-ins and case", () => {
+    const list = [{ id: "lan-box", builtin: false }, { id: "groq", builtin: true }];
+    expect(customIdTaken("LAN-box", list)).toBe(true);
+    expect(customIdTaken("groq", list)).toBe(false);
+    expect(customIdTaken("new", list)).toBe(false);
+    expect(customIdTaken("  ", list)).toBe(false);
   });
 });

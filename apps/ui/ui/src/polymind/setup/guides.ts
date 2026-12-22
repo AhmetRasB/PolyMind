@@ -98,6 +98,12 @@ export const GUIDES: Record<string, Guide> = {
       "Bir API belirteci VE Cloudflare hesap kimliği gerekir (sonrasında Hesaplar ve modeller'de taban adresi ayarlayın).",
     ],
     gets: ["Open models on Cloudflare GPUs, 10,000 free Neurons per day.", "Cloudflare GPU'larında açık modeller, günde 10.000 ücretsiz Neuron."],
+    steps: [
+      ["Open the Cloudflare dashboard and sign up or sign in.", "Cloudflare panelini açın ve kaydolun ya da giriş yapın."],
+      ["Copy your account id (Account home → the account's menu → Copy account ID).", "Hesap kimliğinizi kopyalayın (Account home → hesabın menüsü → Copy account ID)."],
+      ["Create an API token with the Workers AI template and copy it.", "Workers AI şablonuyla bir API belirteci oluşturup kopyalayın."],
+      ["Paste the token here. Afterwards, in Accounts & models, set Cloudflare's base URL with your account id, or the test fails.", "Belirteci buraya yapıştırın. Sonra Hesaplar ve modeller'de Cloudflare taban adresini hesap kimliğinizle ayarlayın; yoksa test başarısız olur."],
+    ],
   },
 };
 

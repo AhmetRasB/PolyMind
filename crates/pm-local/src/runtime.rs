@@ -258,12 +258,22 @@ pub fn parse_lms_status(out: &str) -> (bool, Option<u16>) {
     (false, None)
 }
 
+/// Is `v` the answer of Ollama's `/api/version`? Any other JSON (an error body, another server's reply) is not.
+fn ollama_version_answer(v: &Value) -> Option<Option<String>> {
+    let version = v.get("version")?;
+    Some(version.as_str().map(String::from))
+}
+
 async fn probe_ollama(c: &reqwest::Client, root: &str) -> Option<(Option<String>, usize)> {
-    let v: Value = c.get(format!("{root}/api/version")).send().await.ok()?.json().await.ok()?;
-    let version = v.get("version").and_then(|x| x.as_str()).map(String::from);
+    // A server on the port that answers with an error status (or JSON without a version) is not a running Ollama.
+    let r = c.get(format!("{root}/api/version")).send().await.ok()?;
+    if !r.status().is_success() {
+        return None;
+    }
+    let version = ollama_version_answer(&r.json::<Value>().await.ok()?)?;
     let n = match c.get(format!("{root}/api/tags")).send().await {
-        Ok(r) => r.json::<Value>().await.ok().and_then(|v| v.get("models").and_then(|m| m.as_array()).map(|a| a.len())).unwrap_or(0),
-        Err(_) => 0,
+        Ok(r) if r.status().is_success() => r.json::<Value>().await.ok().map(|v| parse_ollama_tags(&v).len()).unwrap_or(0),
+        _ => 0,
     };
     Some((version, n))
 }
@@ -439,7 +449,8 @@ pub fn parse_ollama_tags(v: &Value) -> Vec<InstalledModel> {
         .map(|a| {
             a.iter()
                 .filter_map(|m| {
-                    let name = m.get("name").or_else(|| m.get("model")).and_then(|n| n.as_str())?;
+                    // An entry without a usable name could not be called or deleted: leave it out.
+                    let name = m.get("name").or_else(|| m.get("model")).and_then(|n| n.as_str()).map(str::trim).filter(|n| !n.is_empty())?;
                     let d = m.get("details");
                     let s = |k: &str| d.and_then(|d| d.get(k)).and_then(|x| x.as_str()).filter(|x| !x.is_empty()).map(String::from);
                     let lower = name.to_ascii_lowercase();
@@ -645,6 +656,18 @@ mod tests {
         assert_eq!(m[0].kind, "llm");
         assert_eq!(m[1].kind, "embedding");
         assert!(parse_ollama_tags(&json!({})).is_empty());
+        // entries without a name are dropped, a negative size reads as 0
+        let m = parse_ollama_tags(&json!({"models":[{"name":"","size":-5},{"name":"  "},{"model":"qwen3:8b","size":-5}]}));
+        assert_eq!(m.len(), 1);
+        assert_eq!((m[0].id.as_str(), m[0].size_bytes), ("qwen3:8b", 0));
+    }
+
+    #[test]
+    fn only_a_version_answer_means_ollama() {
+        assert_eq!(ollama_version_answer(&json!({"version":"0.13.5"})), Some(Some("0.13.5".into())));
+        assert_eq!(ollama_version_answer(&json!({"error":"boom"})), None);
+        assert_eq!(ollama_version_answer(&json!({"detail":"Not Found"})), None);
+        assert_eq!(ollama_version_answer(&json!([])), None);
     }
 
     #[test]

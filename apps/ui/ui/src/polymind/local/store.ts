@@ -5,7 +5,8 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
-import { activeJobIds, formatEtaUnits, mergeServerJobs } from "./logic.ts";
+import { activeJobIds, formatEtaUnits, formatNumber, mergeServerJobs } from "./logic.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { localError, tl } from "./strings.ts";
 
 export type Fit = "gpu" | "offload" | "cpu" | "too_big";
@@ -131,8 +132,11 @@ export const METHOD = {
   tune: "polymind.local.tune",
   settings: "polymind.local.settings",
   saveCustom: "polymind.providers.saveCustom",
+  providers: "polymind.providers.list",
 } as const;
 export const EVENT = "polymind.local.progress";
+/** Settings changed in another window (the uncensored switch): reload. */
+export const CHANGED_EVENT = "polymind.local.changed";
 
 let appRef: ApplicationContext | undefined;
 let subscribed = false;
@@ -144,6 +148,8 @@ export const [jobs, setJobs] = createSignal<JobView[]>([]);
 export const [loadError, setLoadError] = createSignal<string | null>(null);
 export const [loading, setLoading] = createSignal(false);
 export const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
+/** The approval-requested notice of an install job, removed when that job ends. */
+let installNoticeJob: string | null = null;
 
 export function bindApp(app: ApplicationContext) {
   appRef = app;
@@ -154,6 +160,9 @@ export function bindApp(app: ApplicationContext) {
       const ev = e as { event?: string; payload?: unknown };
       if (ev.event === EVENT && ev.payload) {
         onProgress(ev.payload as JobView);
+      } else if (ev.event === CHANGED_EVENT && data() !== null) {
+        clearTimeout(reloadTimer);
+        reloadTimer = setTimeout(() => void load(true), 300);
       }
     });
   }
@@ -164,6 +173,18 @@ export function advertised(method: string): boolean {
   return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
 }
 
+/** The `hello` frame arrived, so `advertised()` is a real answer (before it, "not available" would only flash). */
+export function helloKnown(method: string): boolean {
+  gatewayRevision();
+  return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) !== null : false;
+}
+
+/** Connected to the gateway right now (actions are disabled while offline). */
+export function online(): boolean {
+  gatewayRevision();
+  return appRef?.gateway.snapshot.phase === "connected" && Boolean(appRef.gateway.snapshot.client);
+}
+
 function call<T>(method: string, params: unknown = {}): Promise<T> {
   const client = appRef?.gateway.snapshot.client;
   if (!client) {
@@ -172,10 +193,14 @@ function call<T>(method: string, params: unknown = {}): Promise<T> {
   return client.request<T>(method, params);
 }
 
-export function say(tone: "success" | "danger" | "info", text: string) {
-  setNotice({ tone, text });
+type Notice = { tone: "success" | "danger" | "info"; text: string };
+
+export function say(tone: Notice["tone"], text: string) {
+  const mine: Notice = { tone, text };
+  setNotice(mine);
   if (tone === "success") {
-    setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 4000);
+    // Compare the notice itself: a second identical notice keeps its own full 4 s.
+    setTimeout(() => setNotice((n) => (n === mine ? null : n)), 4000);
   }
 }
 
@@ -217,6 +242,10 @@ function onProgress(p: JobView) {
     next[i] = { ...next[i], ...p };
     return next;
   });
+  if (terminal && p.id === installNoticeJob) {
+    installNoticeJob = null;
+    setNotice((n) => (n?.tone === "info" ? null : n));
+  }
   if (terminal) {
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => void load(true), 400);
@@ -269,7 +298,8 @@ export async function load(quiet = false, refresh = false) {
 
 export async function installRuntime(runtime: RuntimeId) {
   const r = await call<{ id: string; command: string; approvalId: string }>(METHOD.install, { runtime });
-  say("info", r.command);
+  installNoticeJob = r.id;
+  say("info", tl("rtApprovalAsked", { name: runtime === "ollama" ? "Ollama" : "LM Studio", cmd: r.command }));
   return r;
 }
 
@@ -302,25 +332,38 @@ export async function setShowUncensored(value: boolean) {
   await load(true);
 }
 
+/** The providers the gateway knows (to warn before a custom server replaces one with the same id). */
+export async function providerList(): Promise<{ id: string; builtin?: boolean }[]> {
+  const r = await call<{ providers?: { id: string; builtin?: boolean }[] }>(METHOD.providers);
+  return r.providers ?? [];
+}
+
 export async function saveCustomEndpoint(input: { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] }) {
-  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined });
+  // A server the user runs (this machine or another one on the network) is local, never a paid cloud provider: the
+  // gateway would otherwise class every non-loopback address as paid.
+  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined, tier: "local" });
 }
 
 // ----------------------------------------------------------------- formatting
 
+/** A number in the UI language (Turkish uses a decimal comma), at most `digits` decimals. */
+export function num(v: number, digits = 1): string {
+  return formatNumber(v, getLocale() === "tr" ? "tr-TR" : "en-US", digits);
+}
+
 export function gb(mb: number): string {
   const v = mb / 1024;
-  return v >= 10 ? `${Math.round(v)}` : `${+v.toFixed(1)}`;
+  return v >= 10 ? num(Math.round(v), 0) : num(v, 1);
 }
 
 export function formatBytes(n: number): string {
   if (n >= 1e9) {
-    return `${+(n / 1e9).toFixed(n >= 1e10 ? 0 : 1)} GB`;
+    return `${num(n / 1e9, n >= 1e10 ? 0 : 1)} GB`;
   }
   if (n >= 1e6) {
-    return `${Math.round(n / 1e6)} MB`;
+    return `${num(Math.round(n / 1e6), 0)} MB`;
   }
-  return `${Math.round(n / 1e3)} KB`;
+  return `${num(Math.round(n / 1e3), 0)} KB`;
 }
 
 export function formatEta(secs: number): string {

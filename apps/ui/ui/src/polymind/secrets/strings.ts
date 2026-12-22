@@ -2,7 +2,7 @@
 import { makeTranslator, type Entry } from "../common/translate.ts";
 
 const S = {
-  title: ["Secrets", "Gizli bilgiler"],
+  title: ["Secrets", "Gizli Bilgiler"],
   subtitle: [
     "API keys kept in this computer's secure keychain. Only names and status are shown here, never the values.",
     "Bu bilgisayarın güvenli anahtar zincirinde tutulan API anahtarları. Burada yalnızca adlar ve durum görünür, değerler asla.",
@@ -14,8 +14,10 @@ const S = {
   close: ["Close", "Kapat"],
   cancel: ["Cancel", "Vazgeç"],
   loadFailed: ["Could not load the secrets: {e}", "Gizli bilgiler yüklenemedi: {e}"],
+  offline: ["Not connected to Polymind. Wait for the connection to come back, then try again.", "Polymind'a bağlı değil. Bağlantı geri gelince yeniden deneyin."],
+  keyGone: ["This key no longer exists. It was probably deleted in another window.", "Bu anahtar artık yok. Büyük olasılıkla başka bir pencerede silindi."],
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
-  addSecret: ["Add a secret", "Gizli bilgi ekle"],
+  addSecret: ["Add a key", "Anahtar ekle"],
   storeNote: [
     "A key is sent once to the keychain and never comes back to this screen. To change it, replace it.",
     "Anahtar anahtar zincirine bir kez gönderilir ve bu ekrana asla geri gelmez. Değiştirmek için üzerine yazın.",
@@ -46,7 +48,12 @@ const S = {
   testOk: ["Works ({ms} ms)", "Çalışıyor ({ms} ms)"],
   testFail: ["Did not work: {e}", "Çalışmadı: {e}"],
   testFailNoText: ["Did not work.", "Çalışmadı."],
-  add: ["Add key", "Anahtar ekle"],
+  add: ["Add a key", "Anahtar ekle"],
+  addFor: ["Add a key for {provider}", "{provider} için anahtar ekle"],
+  testFor: ["Test the keys of {provider}", "{provider} anahtarlarını dene"],
+  replaceFor: ["Replace the key \"{label}\" of {provider}", "{provider} sağlayıcısının \"{label}\" anahtarını değiştir"],
+  removeFor: ["Delete the key \"{label}\" of {provider}", "{provider} sağlayıcısının \"{label}\" anahtarını sil"],
+  getKeyFor: ["Get a key for {provider} (opens in a new window)", "{provider} için anahtar al (yeni pencerede açılır)"],
   replace: ["Replace", "Değiştir"],
   remove: ["Delete", "Sil"],
   // dialog
@@ -62,17 +69,29 @@ const S = {
   dlgSaving: ["Saving…", "Kaydediliyor…"],
   dlgReplaceNote: ["The old value is overwritten and cannot be shown again.", "Eski değerin üzerine yazılır ve bir daha gösterilemez."],
   dlgPickProvider: ["Choose a provider", "Bir sağlayıcı seçin"],
-  dlgValueBad: [
+  dlgValueSpace: [
     "That does not look like an API key: it may not contain spaces or line breaks.",
     "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu içeremez.",
   ],
+  dlgValueLong: [
+    "That is too long for an API key (at most 4096 characters). Check that only the key was pasted.",
+    "Bu bir API anahtarı için fazla uzun (en çok 4096 karakter). Yalnızca anahtarın yapıştırıldığını kontrol edin.",
+  ],
+  dlgValueChars: [
+    "That does not look like an API key: keys use only plain Latin letters, digits and symbols.",
+    "Bu bir API anahtarına benzemiyor: anahtarlar yalnızca düz Latin harfleri, rakamlar ve simgeler içerir.",
+  ],
   dlgLabelBad: [
-    "The name may use letters, digits, space, '-', '_' and '.' (at most 40), and cannot be \"env\".",
-    "Ad yalnızca harf, rakam, boşluk, '-', '_' ve '.' içerebilir (en çok 40) ve \"env\" olamaz.",
+    "The name may use Latin letters (a-z), digits, space, '-', '_' and '.' (at most 40), and cannot be \"env\".",
+    "Ad yalnızca Latin harfleri (a-z, Türkçe karakter olmadan), rakam, boşluk, '-', '_' ve '.' içerebilir (en çok 40) ve \"env\" olamaz.",
   ],
   dlgLabelTaken: [
     "This provider already has a key with that name. Pick another name, or use Replace on that key.",
     "Bu sağlayıcının bu adda bir anahtarı zaten var. Başka bir ad seçin ya da o anahtarda Değiştir'i kullanın.",
+  ],
+  dlgReplaceGone: [
+    "This key was deleted in the meantime (perhaps in another window). Close this dialog and add it again.",
+    "Bu anahtar bu arada silindi (belki başka bir pencerede). Bu pencereyi kapatıp yeniden ekleyin.",
   ],
   dlgCliProvider: [
     "This provider signs in through its own command-line tool, so it takes no API key here.",

@@ -20,6 +20,7 @@ import {
   SettingsUnavailable,
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
+import { copyToClipboard } from "../../lib/clipboard.ts";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
@@ -38,6 +39,7 @@ import {
   formatCtx,
   formatEta,
   gb,
+  helloKnown,
   installed,
   installRuntime,
   jobs,
@@ -46,6 +48,9 @@ import {
   loading,
   METHOD,
   notice,
+  num,
+  online,
+  providerList,
   pullModel,
   runtimes,
   saveCustomEndpoint,
@@ -61,11 +66,13 @@ import {
   type RuntimeView,
   type UseCaseId,
 } from "./store.ts";
-import { downloadBlock, installReasonKey, mergeTiers, phaseKey } from "./logic.ts";
-import { localError, tl, type LocalStringKey } from "./strings.ts";
+import { customIdTaken, downloadBlock, installReasonKey, mergeTiers, phaseKey, sizeParts } from "./logic.ts";
+import { catalogText, localError, tl, type LocalStringKey } from "./strings.ts";
 import "./local.css";
 
 const PANEL_ID = "pm-local-panel";
+/** The one "install a runtime first" hint every disabled Download button points at (instead of repeating it per row). */
+const NO_RUNTIME_ID = "pm-local-no-runtime";
 const USE_CASE_LABEL: Record<UseCaseId, LocalStringKey> = {
   chat: "ucChat",
   coding: "ucCoding",
@@ -74,6 +81,28 @@ const USE_CASE_LABEL: Record<UseCaseId, LocalStringKey> = {
   small: "ucSmall",
   uncensored: "ucUncensored",
 };
+
+/** "18,7 GB" / "46 MB" for a catalog size in GB. */
+function sizeText(sizeGb: number): string {
+  const p = sizeParts(sizeGb);
+  return `${num(p.value, p.digits)} ${p.unit}`;
+}
+
+/** A command with a Copy button (commands are only ever shown and copied, never run from here). */
+function CommandLine(props: { command: string }) {
+  const copy = async () => {
+    const ok = await copyToClipboard(props.command);
+    say(ok ? "success" : "danger", ok ? tl("copied") : tl("copyFailed"));
+  };
+  return (
+    <div class="pm-local-code">
+      <code>{props.command}</code>
+      <button type="button" class="btn btn--sm btn--ghost" aria-label={tl("copyCommand")} title={tl("copyCommand")} onClick={() => void copy()}>
+        <Icon name="copy" /> {tl("copy")}
+      </button>
+    </div>
+  );
+}
 
 function ExternalLink(props: { href: string; class?: string; children: string }) {
   return (
@@ -102,7 +131,15 @@ export function LocalModelsPage() {
     <div class="pm-local-page">
       <SettingsPageHeader title={t("tabs.localModels")} subtitle={t("subtitles.localModels")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.recommend)} fallback={<SettingsUnavailable message={tl("unavailable")} />}>
+        <Show
+          when={advertised(METHOD.recommend)}
+          fallback={
+            // Before the `hello` frame it is unknown whether the gateway has local models: load, do not say "not available".
+            <Show when={connected() && helloKnown(METHOD.recommend)} fallback={<SettingsLoadingSkeleton rows={5} />}>
+              <SettingsUnavailable message={tl("unavailable")} />
+            </Show>
+          }
+        >
           <div class="pm-local-stack">
             <p class="pm-local-hint">{tl("intro")}</p>
             <Show when={notice()}>
@@ -169,7 +206,7 @@ function HardwareSection() {
       title={tl("hwTitle")}
       description={tl("hwDesc")}
       actions={
-        <button type="button" class="btn btn--sm" disabled={loading()} onClick={() => void load(false, true)}>
+        <button type="button" class="btn btn--sm" disabled={loading() || !online()} onClick={() => void load(false, true)}>
           {tl("refresh")}
         </button>
       }
@@ -242,17 +279,28 @@ function RuntimeRow(props: { r: RuntimeView }) {
     const key = installReasonKey(props.r.install.reason);
     return key ? tl(key) : (props.r.install.reason ?? tl("rtManual"));
   };
+  // A plain flag, not `busy()`: Solid batches signal writes, so a second click in the same tick would read the old value.
+  let inFlight = false;
   const start = async () => {
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
     setBusy(true);
     try {
       await startRuntime(props.r.id);
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
   const install = async () => {
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
     setBusy(true);
     try {
       await installRuntime(props.r.id);
@@ -260,11 +308,30 @@ function RuntimeRow(props: { r: RuntimeView }) {
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
+  let runButton: HTMLButtonElement | undefined;
+  const toggle = () => {
+    const next = !open();
+    setOpen(next);
+    if (next) {
+      // Focus moves into the panel, so Escape (handled on the row) and Enter work right away.
+      queueMicrotask(() => runButton?.focus());
+    }
+  };
   return (
-    <div class="pm-local-item" role="listitem">
+    <div
+      class="pm-local-item"
+      role="listitem"
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && open()) {
+          e.stopPropagation();
+          setOpen(false);
+        }
+      }}
+    >
       <div class="settings-row">
         <div class="settings-row__text">
           <span class="settings-row__title pm-local-title">
@@ -290,7 +357,7 @@ function RuntimeRow(props: { r: RuntimeView }) {
             <span class="pm-local-hint pm-local-log">{installJob()?.status === "awaiting_approval" ? tl("rtWaiting") : installJob()?.message}</span>
           </Show>
           <Show when={props.r.installed && !props.r.running && props.r.canStart}>
-            <button type="button" class="btn btn--sm primary" disabled={busy()} onClick={() => void start()}>
+            <button type="button" class="btn btn--sm primary" disabled={busy() || !online()} onClick={() => void start()}>
               {busy() ? tl("rtStarting") : tl("rtStart")}
             </button>
           </Show>
@@ -299,7 +366,7 @@ function RuntimeRow(props: { r: RuntimeView }) {
               {tl("rtOfficial")}
             </ExternalLink>
             <Show when={props.r.install.available}>
-              <button type="button" class="btn btn--sm primary" aria-expanded={open() ? "true" : "false"} onClick={() => setOpen(!open())}>
+              <button type="button" class="btn btn--sm primary" aria-expanded={open() ? "true" : "false"} onClick={toggle}>
                 {tl("rtInstall")}
               </button>
             </Show>
@@ -313,13 +380,11 @@ function RuntimeRow(props: { r: RuntimeView }) {
       </Show>
       <Show when={open() && props.r.install.command}>
         {(cmd) => (
-          <div class="pm-local-panel" onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setOpen(false); } }}>
+          <div class="pm-local-panel">
             <p class="pm-local-hint">{tl("rtCommand")}</p>
-            <div class="pm-local-code">
-              <code>{cmd()}</code>
-            </div>
+            <CommandLine command={cmd()} />
             <div class="pm-local-actions">
-              <button type="button" class="btn primary" disabled={busy()} onClick={() => void install()}>
+              <button ref={runButton} type="button" class="btn primary" disabled={busy() || !online()} onClick={() => void install()}>
                 {tl("rtRunCommand")}
               </button>
               <button type="button" class="btn btn--ghost" onClick={() => setOpen(false)}>
@@ -337,7 +402,9 @@ function RuntimeRow(props: { r: RuntimeView }) {
 
 function jobTitle(j: JobView): string {
   if (j.kind === "install") {
-    return tl("dlInstalling", { name: j.runtime === "ollama" ? "Ollama" : "LM Studio" });
+    const name = j.runtime === "ollama" ? "Ollama" : "LM Studio";
+    // "Installing" only while it can still happen; a denied or cancelled one did not install anything.
+    return j.status === "running" || j.status === "awaiting_approval" ? tl("dlInstalling", { name }) : tl("dlInstallOf", { name });
   }
   return tl("dlPulling", { name: j.model ?? "" });
 }
@@ -427,7 +494,7 @@ function JobRow(props: { j: JobView }) {
               </button>
             }
           >
-            <button type="button" class="btn btn--sm" onClick={() => void cancelJob(props.j.id).catch(fail)}>
+            <button type="button" class="btn btn--sm" disabled={!online()} onClick={() => void cancelJob(props.j.id).catch(fail)}>
               {tl("dlCancel")}
             </button>
           </Show>
@@ -512,6 +579,9 @@ function RecommendSection() {
           }}
         />
       </div>
+      <Show when={usable().length === 0}>
+        <p id={NO_RUNTIME_ID} class="pm-local-hint">{tl("needRuntime")}</p>
+      </Show>
       <div id={PANEL_ID} role="tabpanel">
         <Show when={active() === "uncensored"}>
           <div class="pm-local-panel pm-local-panel--flat">
@@ -524,7 +594,7 @@ function RecommendSection() {
           <Show when={tiers().length > 0 && active() !== "uncensored"}>
             <div class="pm-local-tiers" role="list">
               <For each={tiers()} keyed={(r) => r.key}>
-                {(r) => <ModelRow m={r().model as RecModel} tier={r().labels.join(" · ")} tierDesc={r().descs[r().descs.length - 1]} runtime={chosen()} />}
+                {(r) => <ModelRow m={r().model as RecModel} tier={r().labels.join(" · ")} tierDesc={r().descs[0]} runtime={chosen()} />}
               </For>
             </div>
             <h3 class="pm-local-subhead">{tl("allModels")}</h3>
@@ -570,20 +640,25 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
         return undefined;
     }
   };
+  let inFlight = false;
   const download = async () => {
     const rt = props.runtime;
-    if (!rt) {
+    if (!rt || inFlight) {
       return;
     }
+    inFlight = true;
     setBusy(true);
     try {
       await pullModel(rt, target());
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
+  const describedBy = () => (block() === "no_runtime" ? NO_RUNTIME_ID : blockText() ? `${blockId}-why` : undefined);
+  const pullCommand = () => (props.runtime === "lmstudio" ? `lms get ${props.m.lmstudio}` : `ollama pull ${props.m.ollamaTag}`);
   return (
     <div class="pm-local-item pm-local-model" role="listitem">
       <div class="settings-row">
@@ -598,7 +673,7 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
           </span>
           <span class="settings-row__desc pm-local-meta">
             <span>
-              {props.m.quant} · {Math.round(props.m.sizeGb * 10) / 10} GB
+              {props.m.quant} · {sizeText(props.m.sizeGb)}
             </span>
             <span>{tl("memNeed", { gb: gb(props.m.needMb), ctx: formatCtx(props.m.ctx) })}</span>
             <Show when={props.m.fit !== "too_big" && !props.m.embedding}>
@@ -641,23 +716,23 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
           >
             <Icon name={open() ? "chevronUp" : "chevronsUpDown"} />
           </button>
-          <button type="button" class="btn btn--sm primary" disabled={!canDownload() || busy()} title={blockText()} aria-describedby={blockText() ? `${blockId}-why` : undefined} onClick={() => void download()}>
+          <button type="button" class="btn btn--sm primary" disabled={!canDownload() || busy() || !online()} title={blockText()} aria-describedby={describedBy()} onClick={() => void download()}>
             {pulling() ? tl("dlRunning") : tl("download")}
           </button>
-          <Show when={blockText()}>{(why) => <span id={`${blockId}-why`} class="pm-local-hint pm-local-why">{why()}</span>}</Show>
+          <Show when={block() !== "no_runtime" && blockText()}>{(why) => <span id={`${blockId}-why`} class="pm-local-hint pm-local-why">{why()}</span>}</Show>
         </div>
       </div>
       <Show when={open()}>
         <div class="pm-local-panel">
           <Show when={props.m.note}>
-            <p class="pm-local-hint">{props.m.note}</p>
+            <p class="pm-local-hint">{catalogText(props.m.note)}</p>
           </Show>
           <div class="pm-local-meta">
             <span>
-              {tl("license")}: {props.m.license}
+              {tl("license")}: {catalogText(props.m.license)}
             </span>
-            <span class="pm-local-mono">{props.runtime === "lmstudio" ? `lms get ${props.m.lmstudio}` : `ollama pull ${props.m.ollamaTag}`}</span>
           </div>
+          <CommandLine command={pullCommand()} />
           <Show when={props.runtime === "lmstudio" && !props.m.lmstudioExact}>
             <p class="pm-local-hint">{tl("lmsSearch", { q: props.m.lmstudio })}</p>
           </Show>
@@ -667,7 +742,7 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
               <For each={props.m.alternatives} keyed={(a) => a.ollamaTag}>
                 {(a) => (
                   <span class="pm-local-mono">
-                    {a().quant} · {Math.round(a().sizeGb * 10) / 10} GB
+                    {a().quant} · {sizeText(a().sizeGb)}
                   </span>
                 )}
               </For>
@@ -699,7 +774,11 @@ function InstalledRow(props: { m: InstalledModel }) {
   const [busy, setBusy] = createSignal(false);
   const runtimeName = () => (props.m.runtime === "ollama" ? "Ollama" : "LM Studio");
   const rec = createMemo(() => data()?.models.find((r) => r.ollamaTag === props.m.id || r.id === props.m.id));
+  let inFlight = false;
   const del = async () => {
+    if (inFlight) {
+      return;
+    }
     // the native confirm() is not reliable in the desktop webview
     const ok = await showConfirmDialog({
       title: tl("instDeleteTitle"),
@@ -708,9 +787,10 @@ function InstalledRow(props: { m: InstalledModel }) {
       cancelLabel: tl("instDeleteCancel"),
       danger: true,
     });
-    if (!ok) {
+    if (!ok || inFlight) {
       return;
     }
+    inFlight = true;
     setBusy(true);
     try {
       await deleteModel(props.m.runtime, props.m.id);
@@ -718,11 +798,16 @@ function InstalledRow(props: { m: InstalledModel }) {
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
   const tune = async () => {
+    if (inFlight) {
+      return;
+    }
     const n = rec()?.numCtx ?? 16384;
+    inFlight = true;
     setBusy(true);
     try {
       const name = await tuneModel(props.m.id, n);
@@ -730,6 +815,7 @@ function InstalledRow(props: { m: InstalledModel }) {
     } catch (e) {
       say("danger", tl("actionFailed", { e: localError(formatUiError(e)) }));
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
@@ -754,12 +840,12 @@ function InstalledRow(props: { m: InstalledModel }) {
         </div>
         <div class="settings-row__control">
           <Show when={props.m.runtime === "ollama" && props.m.kind === "llm" && (rec()?.numCtx ?? 0) > 4096}>
-            <button type="button" class="btn btn--sm" disabled={busy()} title={tl("instTuneHint", { ctx: formatCtx(rec()?.numCtx ?? 0) })} onClick={() => void tune()}>
+            <button type="button" class="btn btn--sm" disabled={busy() || !online()} title={tl("instTuneHint", { ctx: formatCtx(rec()?.numCtx ?? 0) })} onClick={() => void tune()}>
               {tl("instTune")}
             </button>
           </Show>
           <Show when={props.m.runtime === "ollama"} fallback={<span class="pm-local-hint">{tl("instLmsDelete")}</span>}>
-            <button type="button" class="btn btn--sm danger" disabled={busy()} onClick={() => void del()}>
+            <button type="button" class="btn btn--sm danger" disabled={busy() || !online()} onClick={() => void del()}>
               {tl("instDelete")}
             </button>
           </Show>
@@ -781,11 +867,44 @@ function CustomSection() {
   const [modelIds, setModelIds] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  let inFlight = false;
+  let firstField: HTMLInputElement | undefined;
+  /** Any edit clears an old server refusal, so it never sits next to a different problem. */
+  const edit = (set: (v: string) => void) => (v: string) => {
+    set(v);
+    setError(null);
+  };
+  const toggle = () => {
+    const next = !open();
+    setOpen(next);
+    if (next) {
+      // Focus moves into the form, so Escape (handled on the form) closes it right away.
+      queueMicrotask(() => firstField?.focus());
+    }
+  };
   const submit = async (event: Event) => {
     event.preventDefault();
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
     setBusy(true);
     setError(null);
     try {
+      // Saving an id that already exists replaces that server: ask first.
+      const existing = await providerList().catch(() => []);
+      if (customIdTaken(id(), existing)) {
+        const ok = await showConfirmDialog({
+          title: tl("customReplaceTitle"),
+          message: tl("customReplaceText", { id: id().trim().toLowerCase() }),
+          confirmLabel: tl("customReplace"),
+          cancelLabel: tl("customCancel"),
+          danger: true,
+        });
+        if (!ok) {
+          return;
+        }
+      }
       await saveCustomEndpoint({
         id: id().trim(),
         displayName: name().trim() || id().trim(),
@@ -803,8 +922,9 @@ function CustomSection() {
       setOpen(false);
       say("success", tl("customSaved"));
     } catch (e) {
-      setError(formatUiError(e));
+      setError(localError(formatUiError(e)));
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
@@ -813,7 +933,7 @@ function CustomSection() {
       title={tl("customTitle")}
       description={tl("customDesc")}
       actions={
-        <button type="button" class="btn btn--sm" aria-expanded={open() ? "true" : "false"} onClick={() => setOpen(!open())}>
+        <button type="button" class="btn btn--sm" aria-expanded={open() ? "true" : "false"} onClick={toggle}>
           {open() ? tl("close") : tl("customAdd")}
         </button>
       }
@@ -832,26 +952,36 @@ function CustomSection() {
         >
           <label class="pm-local-field">
             <span>{tl("customId")}</span>
-            <input class="settings-input" required maxlength={48} pattern="[A-Za-z0-9._\-]+" placeholder="llamacpp" value={id()} disabled={busy()} onInput={(e) => setId(e.currentTarget.value)} />
+            <input
+              ref={firstField}
+              class="settings-input"
+              required
+              maxlength={48}
+              pattern="[A-Za-z0-9._\-]+"
+              placeholder="my-server"
+              value={id()}
+              disabled={busy()}
+              onInput={(e) => edit(setId)(e.currentTarget.value)}
+            />
           </label>
           <label class="pm-local-field">
             <span>{tl("customName")}</span>
-            <input class="settings-input" value={name()} disabled={busy()} onInput={(e) => setName(e.currentTarget.value)} />
+            <input class="settings-input" maxlength={80} value={name()} disabled={busy()} onInput={(e) => edit(setName)(e.currentTarget.value)} />
           </label>
           <label class="pm-local-field">
             <span>{tl("customUrl")}</span>
-            <input class="settings-input" required type="url" value={url()} disabled={busy()} onInput={(e) => setUrl(e.currentTarget.value)} />
+            <input class="settings-input" required type="url" value={url()} disabled={busy()} onInput={(e) => edit(setUrl)(e.currentTarget.value)} />
           </label>
           <label class="pm-local-field">
             <span>{tl("customKey")}</span>
-            <SettingsSecretInput ariaLabel={tl("customKey")} value={key()} visible={visible()} disabled={busy()} toggleLabel={visible() ? tl("hide") : tl("show")} onInput={setKey} onToggle={() => setVisible(!visible())} />
+            <SettingsSecretInput ariaLabel={tl("customKey")} value={key()} visible={visible()} disabled={busy()} toggleLabel={visible() ? tl("hide") : tl("show")} onInput={edit(setKey)} onToggle={() => setVisible(!visible())} />
           </label>
           <label class="pm-local-field pm-local-span">
             <span>{tl("customModels")}</span>
-            <textarea class="settings-input" spellcheck={false} value={modelIds()} disabled={busy()} onInput={(e) => setModelIds(e.currentTarget.value)} />
+            <textarea class="settings-input" spellcheck={false} value={modelIds()} disabled={busy()} onInput={(e) => edit(setModelIds)(e.currentTarget.value)} />
           </label>
           <div class="pm-local-actions pm-local-span">
-            <button type="submit" class="btn primary" disabled={busy() || !id().trim() || !url().trim()}>
+            <button type="submit" class="btn primary" disabled={busy() || !online() || !id().trim() || !url().trim()}>
               {tl("customSave")}
             </button>
             <Show when={error()}>

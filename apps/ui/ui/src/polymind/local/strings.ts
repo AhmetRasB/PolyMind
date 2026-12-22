@@ -55,7 +55,18 @@ const S = {
   rtNoWinget: ["winget is not available here: install it from the official page, then refresh.", "Burada winget yok: resmi sayfadan kurun, sonra yenileyin."],
   rtNoBrew: ["Homebrew is not installed: install it from the official page, then refresh.", "Homebrew kurulu değil: resmi sayfadan kurun, sonra yenileyin."],
   rtLinuxScript: ["On Linux, use the official install script from the official page (it needs sudo), then refresh.", "Linux'ta resmi sayfadaki kurulum betiğini kullanın (sudo gerekir), sonra yenileyin."],
-  rtWaiting: ["Waiting for your approval in the approval prompt…", "Onay isteminde onayınız bekleniyor…"],
+  rtWaiting: [
+    "Waiting for your approval: open the notifications (bell) and choose Allow once or Deny.",
+    "Onayınız bekleniyor: bildirimleri (zil) açıp Bir kez izin ver veya Reddet'i seçin.",
+  ],
+  rtApprovalAsked: [
+    "Approval requested to install {name} with: {cmd}. Answer it in the notifications (bell).",
+    "{name} kurulumu için onay istendi: {cmd}. Bildirimlerden (zil) yanıtlayın.",
+  ],
+  copy: ["Copy", "Kopyala"],
+  copyCommand: ["Copy the command", "Komutu kopyala"],
+  copied: ["Command copied.", "Komut kopyalandı."],
+  copyFailed: ["Could not copy. Select the command and copy it by hand.", "Kopyalanamadı. Komutu seçip elle kopyalayın."],
   rtLmsHint: ["Open LM Studio once so it installs the `lms` command line tool, then refresh.", "`lms` komut satırı aracının kurulması için LM Studio'yu bir kez açın, sonra yenileyin."],
   ollamaDesc: ["Simple, runs in the background, many models.", "Basit, arka planda çalışır, çok sayıda model."],
   lmstudioDesc: ["Desktop app with its own model browser.", "Kendi model tarayıcısı olan masaüstü uygulaması."],
@@ -72,10 +83,11 @@ const S = {
   dlFailed: ["Failed", "Başarısız"],
   dlAwaiting: ["Waiting for approval", "Onay bekleniyor"],
   dlInstalling: ["Installing {name}", "{name} kuruluyor"],
+  dlInstallOf: ["Install of {name}", "{name} kurulumu"],
   dlPulling: ["Downloading {name}", "{name} indiriliyor"],
   // recommendations
   recTitle: ["Recommended for this computer", "Bu bilgisayar için önerilenler"],
-  recDesc: ["Sizes and speeds are estimates for a {ctx} token context. Pick a use case.", "Boyut ve hızlar {ctx} tokenlık bağlam için tahmindir. Bir kullanım seçin."],
+  recDesc: ["Sizes and speeds are estimates for a context of {ctx} tokens. Pick a use case.", "Boyut ve hızlar {ctx} tokenlık bağlam için tahmindir. Bir kullanım seçin."],
   ucChat: ["Chat", "Sohbet"],
   ucCoding: ["Coding", "Kodlama"],
   ucVision: ["Vision", "Görsel"],
@@ -132,11 +144,18 @@ const S = {
   customTitle: ["Another local server", "Başka bir yerel sunucu"],
   customDesc: ["Any OpenAI-compatible server on this or another machine (llama.cpp, vLLM, Jan, LocalAI…).", "Bu veya başka bir makinedeki OpenAI uyumlu herhangi bir sunucu (llama.cpp, vLLM, Jan, LocalAI…)."],
   customAdd: ["Add server", "Sunucu ekle"],
-  customId: ["Id", "Kod"],
+  customId: ["Id", "Kimlik"],
   customName: ["Name", "Ad"],
   customUrl: ["Base URL", "Taban adres"],
   customKey: ["API key (optional)", "API anahtarı (isteğe bağlı)"],
-  customModels: ["Model ids (one per line, optional)", "Model kodları (her satıra bir, isteğe bağlı)"],
+  customModels: ["Model ids (one per line, optional)", "Model kimlikleri (her satıra bir, isteğe bağlı)"],
+  customReplaceTitle: ["Replace this server?", "Bu sunucu değiştirilsin mi?"],
+  customReplaceText: [
+    "A server with the id \"{id}\" already exists. Saving replaces its address, name and model list.",
+    "\"{id}\" kimlikli bir sunucu zaten var. Kaydetmek adresini, adını ve model listesini değiştirir.",
+  ],
+  customReplace: ["Replace", "Değiştir"],
+  customCancel: ["Cancel", "Vazgeç"],
   customSave: ["Save server", "Sunucuyu kaydet"],
   customSaved: ["Server saved. Find it under Accounts & models.", "Sunucu kaydedildi. Hesaplar ve modeller bölümünde görünür."],
   // advanced
@@ -185,11 +204,38 @@ const S = {
   errInvalidModel: ["Invalid model name (example: qwen3:8b).", "Geçersiz model adı (örnek: qwen3:8b)."],
   errNumCtx: ["The context must be between {min} and {max} tokens.", "Bağlam {min} ile {max} token arasında olmalı."],
   errOllamaAnswered: ["Ollama answered {detail}", "Ollama şu yanıtı verdi: {detail}"],
+  errApprovalExpired: ["Nobody answered the approval request in time, so nothing was installed.", "Onay isteği zamanında yanıtlanmadı; hiçbir şey kurulmadı."],
+  errBuiltinId: ["\"{id}\" is the id of a built-in provider. Pick another id.", "\"{id}\" yerleşik bir sağlayıcının kimliği. Başka bir kimlik seçin."],
+  errBadId: ["The id may only use letters, digits, '-', '_' and '.'.", "Kimlik yalnızca harf, rakam, '-', '_' ve '.' içerebilir."],
+  errBadUrl: ["The base URL must start with http:// or https://.", "Taban adres http:// veya https:// ile başlamalı."],
+  errBadKey: ["That does not look like an API key: it may not contain spaces or line breaks.", "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu içeremez."],
   // errors
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
 } as const satisfies Record<string, Entry>;
 
 export type LocalStringKey = keyof typeof S;
+
+// Catalog notes and licences come from pm-local in English; their Turkish forms (unknown text stays as it is).
+const CATALOG_TR: Record<string, string> = {
+  "mixture of experts: big-model quality at small-model speed": "uzmanlar karışımı: küçük model hızında büyük model kalitesi",
+  "mixture of experts: fast for its size": "uzmanlar karışımı: boyutuna göre hızlı",
+  "workstation class": "iş istasyonu sınıfı",
+  "agentic coding model: tool calling, long context": "ajan tipi kodlama modeli: araç çağırma, uzun bağlam",
+  "good at OCR / documents": "metin tanıma (OCR) ve belgelerde iyi",
+  "tiny, English": "çok küçük, İngilizce",
+  "default choice for RAG, English": "RAG için varsayılan seçim, İngilizce",
+  "multilingual (good for Turkish), long inputs": "çok dilli (Türkçe için iyi), uzun girdiler",
+  "multilingual, 100+ languages": "çok dilli, 100'den fazla dil",
+  "multilingual, best retrieval quality here": "çok dilli, buradaki en iyi arama kalitesi",
+  "community model without safety refusals": "güvenlik retleri kaldırılmış topluluk modeli",
+  "see model page": "model sayfasına bakın",
+  "community / see model page": "topluluk / model sayfasına bakın",
+};
+
+/** A catalog note or licence in the UI language. */
+export function catalogText(text: string): string {
+  return getLocale() === "tr" ? (CATALOG_TR[text] ?? text) : text;
+}
 
 export function tl(key: LocalStringKey, params?: Record<string, string | number>): string {
   const entry: Entry = S[key];

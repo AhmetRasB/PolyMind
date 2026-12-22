@@ -376,12 +376,14 @@ pub fn authorize(principal: &Principal, method: &str, params: &Value) -> Result<
 
 /// Parameter-level rules for methods that are allowed in general.
 fn check_params(method: &str, p: &Value) -> Result<(), RpcError> {
+    // `null` is the same as leaving a field out (the handlers read these with `p_str`), anything else counts as set.
+    let set = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     match method {
         // A session's permission mode is the approval policy: it is changed on the computer, never from a phone.
-        "sessions.patch" | "sessions.create" if p.get("permissionMode").is_some() => Err(denied(method, "param_permission_mode", None)),
+        "sessions.patch" | "sessions.create" if set("permissionMode") => Err(denied(method, "param_permission_mode", None)),
         // A free working folder would let a phone point an agent (and its "read in the project" auto-approval) at any
         // folder of this computer. Phones start sessions in registered projects (`projectId`) or the default place.
-        "sessions.create" if ["cwd", "workspaceDir"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) => Err(denied(method, "param_cwd", None)),
+        "sessions.create" if set("cwd") || set("workspaceDir") => Err(denied(method, "param_cwd", None)),
         "polymind.ide.file.write" | "polymind.ide.file.create" => {
             let n = p.get("content").and_then(Value::as_str).map(str::len).unwrap_or(0);
             if n > MAX_REMOTE_WRITE_BYTES {
@@ -555,6 +557,35 @@ mod tests {
             assert!(authorize(&Principal::Local, "sessions.create", &json!({ k: "/tmp/x" })).is_ok());
         }
         assert!(authorize(&dev(Scope::Chat), "sessions.create", &json!({ "projectId": "p1", "cwd": null })).is_ok());
+        // null means "not given" for the permission mode too; an empty string or another type still counts as set
+        assert!(authorize(&full, "sessions.patch", &json!({ "key": "main", "permissionMode": null })).is_ok());
+        for v in [json!(""), json!(1), json!({ "mode": "yolo" })] {
+            assert!(authorize(&full, "sessions.create", &json!({ "permissionMode": v })).is_err(), "{v}");
+            assert!(authorize(&full, "sessions.create", &json!({ "cwd": v })).is_err(), "{v}");
+        }
+        // the write limit counts bytes, not characters: 2 MiB of a 2-byte letter is over the limit
+        let wide = "ş".repeat(MAX_REMOTE_WRITE_BYTES / 2 + 1);
+        assert!(authorize(&full, "polymind.ide.file.create", &json!({ "path": "a", "content": wide })).is_err());
+    }
+
+    #[test]
+    fn no_table_entry_is_shadowed_by_an_earlier_one() {
+        // First match wins: an entry that an earlier pattern already covers would never be used, so a reviewer
+        // reading the table would be misled about its class.
+        for (i, (p, _)) in TABLE.iter().enumerate() {
+            let probe = p.strip_suffix('*').map(|pre| format!("{pre}x")).unwrap_or_else(|| p.to_string());
+            if let Some((q, _)) = TABLE[..i].iter().find(|(q, _)| matches(q, &probe)) {
+                panic!("{p} is shadowed by the earlier entry {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn look_alike_method_names_are_not_allowed() {
+        // only exact names and the listed prefixes count: case, spaces and other characters do not sneak past
+        for m in ["Chat.send", "chat.send ", " chat.send", "chat.send\u{0}", "chat.sendx", "polymind.ide.terminal", "approval.resolve.now"] {
+            assert!(authorize(&dev(Scope::Full), m, &json!({})).is_err(), "{m:?}");
+        }
     }
 
     #[test]

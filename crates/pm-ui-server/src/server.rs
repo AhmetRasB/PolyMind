@@ -67,6 +67,12 @@ impl UiServer {
         *crate::ctx::lk(&self.ctx.addr) = Some(addr);
 
         self.ctx.load_state().await;
+        // the default model, routing, aliases, auto-approve, instructions and checkpoints the user saved, before the
+        // first chat can start (the host builds the engine with built-in defaults)
+        let restored = crate::methods::restore_saved_settings(&self.ctx).await;
+        if restored > 0 {
+            tracing::info!("restored {restored} saved engine setting(s)");
+        }
         if let Err(e) = self.ctx.create_main_session(crate::convert::MAIN_AGENT).await {
             tracing::warn!("could not create the main session: {e}");
         }
@@ -316,7 +322,10 @@ fn pin_base_href(html: &[u8]) -> Vec<u8> {
     if text.contains("<base ") {
         return html.to_vec();
     }
-    match text.find("<head").and_then(|i| text[i..].find('>').map(|j| i + j + 1)) {
+    // `<head>` / `<head lang=..>`, never `<header>` inside the body
+    let lower = text.to_ascii_lowercase();
+    let head = lower.match_indices("<head").map(|(i, _)| i).find(|&i| matches!(lower.as_bytes().get(i + 5), Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')));
+    match head.and_then(|i| text[i..].find('>').map(|j| i + j + 1)) {
         Some(at) => format!("{}<base href=\"/\">{}", &text[..at], &text[at..]).into_bytes(),
         None => html.to_vec(),
     }
@@ -419,6 +428,15 @@ mod tests {
         assert_eq!(percent_decode("x%4"), "x%4");
         assert_eq!(percent_decode("%zz"), "%zz");
         assert!(safe_join(Path::new("/srv/ui"), "/%a\u{e9}/x").is_some());
+    }
+
+    #[test]
+    fn base_href_goes_into_head_not_header() {
+        let pin = |s: &str| String::from_utf8(pin_base_href(s.as_bytes())).unwrap();
+        assert_eq!(pin("<body><header>x</header></body>"), "<body><header>x</header></body>");
+        assert_eq!(pin("<HEAD lang=\"tr\"><title>ş</title></HEAD>"), "<HEAD lang=\"tr\"><base href=\"/\"><title>ş</title></HEAD>");
+        assert_eq!(pin("<header>a</header><head><meta></head>"), "<header>a</header><head><base href=\"/\"><meta></head>");
+        assert_eq!(pin("<head><base href=\"/x/\"></head>"), "<head><base href=\"/x/\"></head>");
     }
 
     #[tokio::test]

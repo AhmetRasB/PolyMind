@@ -165,13 +165,13 @@ fn parse_sources(v: Option<&Value>, fallback: &[String]) -> Result<Vec<Source>, 
     };
     let mut out: Vec<Source> = vec![];
     for s in raw {
-        let src = Source::parse(&s).ok_or_else(|| RpcError::invalid(format!("unknown audio source '{s}' (use mic or system)")))?;
+        let src = Source::parse(&s).ok_or_else(|| RpcError::invalid(format!("unknown audio source '{s}' (use mic or system)")).with_detail_code("UNKNOWN_SOURCE"))?;
         if !out.contains(&src) {
             out.push(src);
         }
     }
     if out.is_empty() {
-        return Err(RpcError::invalid("choose at least one audio source (microphone or meeting app audio)"));
+        return Err(RpcError::invalid("choose at least one audio source (microphone or meeting app audio)").with_detail_code("NO_SOURCE"));
     }
     Ok(out)
 }
@@ -229,7 +229,7 @@ async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meetin
                 *lock(&counters.last_error) = Some(e.clone());
                 let first = lock(&rec.warned).insert(e.chars().take(80).collect());
                 if first {
-                    emit(&ctx, json!({ "kind": "warning", "meetingId": meeting_id, "message": format!("A speech chunk could not be transcribed: {e}"), "ts": now() }));
+                    emit(&ctx, json!({ "kind": "warning", "code": "CHUNK_FAILED", "meetingId": meeting_id, "message": format!("A speech chunk could not be transcribed: {e}"), "detail": e, "ts": now() }));
                 }
             }
         }
@@ -376,8 +376,33 @@ async fn open_settings(p: &Value) -> RpcResult {
 
 // ------------------------------------------------------------------ RPC: start / stop / pause / status
 
-fn default_title() -> String {
-    format!("Meeting {}", chrono::Local::now().format("%d %b %Y %H:%M"))
+/// Title of a recording started without one, in the language the summary is written in.
+fn default_title(language: &str) -> String {
+    let t = chrono::Local::now();
+    if language.to_lowercase().starts_with("tr") {
+        format!("Toplantı {}", t.format("%d.%m.%Y %H:%M"))
+    } else {
+        format!("Meeting {}", t.format("%d %b %Y %H:%M"))
+    }
+}
+
+/// Marks the meeting as recording. An existing meeting is read again first (under the caller's write lock), so an
+/// edit saved while the capture was opening is kept and a file transcription started meanwhile is not overrun.
+async fn mark_recording(ctx: &UiCtx, mut m: Meeting, existing: bool, at: i64) -> Result<Meeting, RpcError> {
+    if existing {
+        m = load(ctx, &m.id).await?;
+        if m.status == "transcribing" {
+            return Err(RpcError::invalid("this meeting is being transcribed from a file; wait for it to finish").with_detail_code("MEETING_TRANSCRIBING"));
+        }
+    }
+    m.status = "recording".into();
+    m.clear_error();
+    if m.segments.is_empty() {
+        m.source = "recording".into();
+    }
+    m.updated_at = at;
+    save(ctx, &m).await?;
+    Ok(m)
 }
 
 fn problem_error(StartError(list): StartError) -> RpcError {
@@ -393,10 +418,10 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::new("CONSENT_REQUIRED", "confirm the recording notice first: tell the participants you are recording and check the law where you and they are"));
     }
     if lock(&rec.active).is_some() {
-        return Err(RpcError::invalid("a recording is already running (or still being finished)"));
+        return Err(RpcError::invalid("a recording is already running (or still being finished)").with_detail_code("RECORDING_BUSY"));
     }
     if rec.starting.swap(true, Ordering::SeqCst) {
-        return Err(RpcError::invalid("a recording is already being started"));
+        return Err(RpcError::invalid("a recording is already being started").with_detail_code("RECORDING_BUSY"));
     }
     struct Starting<'a>(&'a AtomicBool);
     impl Drop for Starting<'_> {
@@ -409,16 +434,25 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let sources = parse_sources(p.get("sources"), &settings.sources)?;
     let mode = BackendMode::from_env();
 
-    let mut m = match p_str(p, "meetingId").filter(|s| !s.is_empty()) {
-        Some(id) => load(ctx, id).await?,
+    let summary_language = p_str(p, "summaryLanguage").unwrap_or("en").to_string();
+    let existing = p_str(p, "meetingId").filter(|s| !s.is_empty());
+    let m = match existing {
+        Some(id) => {
+            let mut m = load(ctx, id).await?;
+            // Left "recording" by a crash: attach that earlier audio first, so this recording does not hide it.
+            if m.status == "recording" {
+                recover_interrupted(ctx, &mut m).await;
+            }
+            m
+        }
         None => {
             let t = now();
-            let title = p_str(p, "title").map(|s| s.trim().chars().take(200).collect::<String>()).filter(|s| !s.is_empty()).unwrap_or_else(default_title);
+            let title = p_str(p, "title").map(|s| s.trim().chars().take(200).collect::<String>()).filter(|s| !s.is_empty()).unwrap_or_else(|| default_title(&summary_language));
             Meeting { id: new_id(), title, date: t, source: "recording".into(), status: "empty".into(), created_at: t, updated_at: t, ..Default::default() }
         }
     };
     if m.status == "transcribing" {
-        return Err(RpcError::invalid("this meeting is being transcribed from a file; wait for it to finish"));
+        return Err(RpcError::invalid("this meeting is being transcribed from a file; wait for it to finish").with_detail_code("MEETING_TRANSCRIBING"));
     }
     let offset_ms = m.segments.iter().filter_map(|s| s.start_ms).max().map(|x| x + 1500).unwrap_or(0);
 
@@ -434,33 +468,14 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let engine = Engine::new(ctx.clone(), preferred, language.clone(), mode == BackendMode::Fake);
     let model = engine.first_model().await;
     if model.is_none() && !engine.scripted() {
-        problems.push(SourceProblem { source: sources[0], kind: "stt".into(), message: "No transcription model is usable, so no live transcript will appear. The audio is still recorded and can be transcribed afterwards: add a free Groq key in Accounts & models or start a local whisper server.".into() });
+        problems.push(SourceProblem { source: sources[0], kind: "stt".into(), message: "No transcription model is usable, so no live transcript will appear. The audio is still recorded and can be transcribed afterwards: add a Groq or Gemini key in Accounts & models or start a local whisper server.".into() });
     }
     let counters = Arc::new(Counters::default());
     let tasks = spawn_pipeline(ctx, &rec, &engine, &m.id, offset_ms, &session.sources(), chunks, &counters, dir.join(".chunks"));
 
     let started_at = now();
-    m.status = "recording".into();
-    m.error = None;
-    if m.segments.is_empty() {
-        m.source = "recording".into();
-    }
-    m.updated_at = started_at;
-    let saved = {
-        let _w = rec.write.lock().await;
-        save(ctx, &m).await
-    };
-    if let Err(e) = saved {
-        // Nothing may keep the microphone open when the recording could not be registered.
-        for t in &tasks {
-            t.abort();
-        }
-        let _ = tokio::task::spawn_blocking(move || session.stop()).await;
-        let _ = tokio::fs::remove_dir_all(&dir).await;
-        return Err(e);
-    }
     let started_sources = session.sources();
-    *lock(&rec.active) = Some(Active {
+    let mut active = Active {
         meeting_id: m.id.clone(),
         title: m.title.clone(),
         started_at,
@@ -476,10 +491,31 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         offset_ms,
         final_model: Some(settings.final_model.clone()).filter(|s| !s.is_empty()),
         language,
-        summary_language: p_str(p, "summaryLanguage").unwrap_or("en").to_string(),
+        summary_language,
         auto_summarize: p_bool(p, "autoSummarize").unwrap_or(settings.auto_summarize),
         final_elapsed_ms: 0,
-    });
+    };
+    // The record is marked and the recorder registered under one write lock: a list or get that runs in between
+    // would otherwise see "recording" with no active recorder and treat it as a crashed recording.
+    let w = rec.write.lock().await;
+    let m = match mark_recording(ctx, m, existing.is_some(), started_at).await {
+        Ok(m) => m,
+        Err(e) => {
+            drop(w);
+            // Nothing may keep the microphone open when the recording could not be registered.
+            for t in &active.tasks {
+                t.abort();
+            }
+            if let Some(session) = active.session.take() {
+                let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+            }
+            let _ = tokio::fs::remove_dir_all(&active.dir).await;
+            return Err(e);
+        }
+    };
+    active.title = m.title.clone();
+    *lock(&rec.active) = Some(active);
+    drop(w);
     lock(&rec.detected).clear();
     state_event(ctx, &m.id, "recording", json!({ "sources": started_sources.iter().map(|s| s.as_str()).collect::<Vec<_>>() }));
     Ok(json!({
@@ -492,9 +528,9 @@ async fn pause_resume(ctx: &Arc<UiCtx>, pause: bool) -> RpcResult {
     let rec = recorder(ctx);
     let id = {
         let mut g = lock(&rec.active);
-        let a = g.as_mut().ok_or_else(|| RpcError::invalid("nothing is being recorded"))?;
+        let a = g.as_mut().ok_or_else(|| RpcError::invalid("nothing is being recorded").with_detail_code("NOT_RECORDING"))?;
         if a.state == "finalizing" {
-            return Err(RpcError::invalid("the recording is already finishing"));
+            return Err(RpcError::invalid("the recording is already finishing").with_detail_code("RECORDING_FINISHING"));
         }
         if let Some(s) = a.session.as_mut() {
             if pause {
@@ -514,11 +550,11 @@ async fn stop(ctx: &Arc<UiCtx>) -> RpcResult {
     let rec = recorder(ctx);
     let (session, id) = {
         let mut g = lock(&rec.active);
-        let a = g.as_mut().ok_or_else(|| RpcError::invalid("nothing is being recorded"))?;
+        let a = g.as_mut().ok_or_else(|| RpcError::invalid("nothing is being recorded").with_detail_code("NOT_RECORDING"))?;
         if a.state == "finalizing" {
-            return Err(RpcError::invalid("the recording is already finishing"));
+            return Err(RpcError::invalid("the recording is already finishing").with_detail_code("RECORDING_FINISHING"));
         }
-        let Some(s) = a.session.take() else { return Err(RpcError::invalid("the recording is already finishing")) };
+        let Some(s) = a.session.take() else { return Err(RpcError::invalid("the recording is already finishing").with_detail_code("RECORDING_FINISHING")) };
         a.final_elapsed_ms = s.elapsed_ms();
         a.state = "finalizing";
         a.stage = "stopping".into();
@@ -659,13 +695,12 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
                 m.audio = Some(AudioRef { path: mixed_path.to_string_lossy().to_string(), name: "recording.wav".into(), size });
             }
             let failed = counters.failed.load(Ordering::Relaxed);
-            m.error = if m.segments.is_empty() && failed > 0 {
-                lock(&counters.last_error).clone().map(|e| format!("nothing could be transcribed live ({e}); the audio was saved, you can transcribe the recording file"))
-            } else if m.segments.is_empty() {
-                Some("no speech was heard".into())
-            } else {
-                None
-            };
+            let last_error = lock(&counters.last_error).clone();
+            match last_error.filter(|_| m.segments.is_empty() && failed > 0) {
+                Some(e) => m.set_error("LIVE_TRANSCRIPTION_FAILED", format!("nothing could be transcribed live ({e}); the audio was saved, you can transcribe the recording file")),
+                None if m.segments.is_empty() => m.set_error("NO_SPEECH", "no speech was heard"),
+                None => m.clear_error(),
+            }
             m.updated_at = now();
             had_text = !m.segments.is_empty();
             let _ = save(&ctx, &m).await;
@@ -820,29 +855,53 @@ pub(super) async fn recover_interrupted(ctx: &UiCtx, m: &mut Meeting) {
             }
         }
     }
+    let mut audio: Option<AudioRef> = None;
     if let Some(dir) = newest {
-        if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
-            while let Ok(Some(e)) = rd.next_entry().await {
-                let p = e.path();
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.ends_with("-mic.wav") || name.ends_with("-system.wav") {
-                    wavs.push(p);
+        let out = dir.join("recording-recovered.wav");
+        if out.is_file() {
+            // Already mixed by an earlier pass whose save did not land.
+            let size = tokio::fs::metadata(&out).await.map(|x| x.len()).unwrap_or(0);
+            audio = Some(AudioRef { path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size });
+        } else {
+            if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+                while let Ok(Some(e)) = rd.next_entry().await {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.ends_with("-mic.wav") || name.ends_with("-system.wav") {
+                        wavs.push(e.path());
+                    }
+                }
+            }
+            wavs.sort();
+            if !wavs.is_empty() {
+                let (i, o) = (wavs.clone(), out.clone());
+                if tokio::task::spawn_blocking(move || pm_audio_capture::wav::mix_files(&i, &o)).await.map(|r| r.is_ok()).unwrap_or(false) {
+                    let size = tokio::fs::metadata(&out).await.map(|x| x.len()).unwrap_or(0);
+                    audio = Some(AudioRef { path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size });
                 }
             }
         }
-        if !wavs.is_empty() {
-            let out = dir.join("recording-recovered.wav");
-            let (i, o) = (wavs.clone(), out.clone());
-            if tokio::task::spawn_blocking(move || pm_audio_capture::wav::mix_files(&i, &o)).await.map(|r| r.is_ok()).unwrap_or(false) {
-                let size = tokio::fs::metadata(&out).await.map(|x| x.len()).unwrap_or(0);
-                m.audio = Some(AudioRef { path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size });
-            }
-        }
     }
-    m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
-    m.error = Some(if m.audio.is_some() { "the recording was interrupted (the app closed); the audio up to the last few seconds was saved, add it for transcription".into() } else { "the recording was interrupted before any audio was saved".into() });
-    m.updated_at = now();
-    let _ = save(ctx, m).await;
+    // Saved on the current record under the write lock, and only if it is still a dead recording: a recording
+    // that started meanwhile, or another reader that already recovered it, wins.
+    let rec = recorder(ctx);
+    let _w = rec.write.lock().await;
+    let Ok(mut cur) = load(ctx, &m.id).await else { return };
+    if cur.status != "recording" || is_active(ctx, &cur.id) {
+        *m = cur;
+        return;
+    }
+    if audio.is_some() {
+        cur.audio = audio;
+    }
+    cur.status = if cur.segments.is_empty() { "empty".into() } else { "ready".into() };
+    if cur.audio.is_some() {
+        cur.set_error("RECORDING_INTERRUPTED", "the recording was interrupted (the app closed); the audio up to the last few seconds was saved, add it for transcription");
+    } else {
+        cur.set_error("RECORDING_INTERRUPTED_NO_AUDIO", "the recording was interrupted before any audio was saved");
+    }
+    cur.updated_at = now();
+    let _ = save(ctx, &cur).await;
+    *m = cur;
 }
 
 // ------------------------------------------------------------------ dispatch
@@ -871,6 +930,14 @@ pub(super) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_title_follows_the_summary_language() {
+        assert!(default_title("tr").starts_with("Toplantı "), "{}", default_title("tr"));
+        assert!(default_title("tr-TR").starts_with("Toplantı "));
+        assert!(default_title("en").starts_with("Meeting "));
+        assert!(default_title("").starts_with("Meeting "));
+    }
 
     #[test]
     fn retranscribe_keeps_typed_lines_and_earlier_recordings() {

@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
+use super::auth::{check_order, valid_key, valid_label, ENV_LABEL};
 use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -186,12 +187,15 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if existing.as_ref().is_some_and(|s| s.config.builtin) {
         return Err(RpcError::invalid(format!("'{id}' is a built-in provider id; pick another id")));
     }
-    let base = req_str(p, "baseUrl")?.trim_end_matches('/').to_string();
-    if !(base.starts_with("http://") || base.starts_with("https://")) || base.len() < 10 {
+    let base = req_str(p, "baseUrl")?.trim().trim_end_matches('/').to_string();
+    if !(base.starts_with("http://") || base.starts_with("https://")) || base.len() < 10 || base.len() > 2048 || base.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
     }
-    let name = p_str(p, "displayName").unwrap_or(&id).to_string();
+    let name = p_str(p, "displayName").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&id).chars().filter(|c| !c.is_control()).take(80).collect::<String>();
     let api_key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if api_key.as_deref().is_some_and(|k| !valid_key(k)) {
+        return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
+    }
     let local_host = ["//localhost", "//127.0.0.1", "//[::1]", "//0.0.0.0", "//host.docker.internal"].iter().any(|h| base.contains(h));
     let tier = match p_str(p, "tier") {
         Some("free") => ProviderTier::Free,
@@ -269,16 +273,16 @@ fn refresh_models_later(ctx: &Arc<UiCtx>) {
 async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "provider")?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if key.len() > 4096 || key.chars().any(char::is_whitespace) {
+    if !valid_key(key) {
         return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
     }
     let st = status_of(ctx, id).await?;
     if st.config.auth == AuthMethod::CliLogin {
         return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
     }
-    let label = match p_str(p, "label") {
+    let label = match p_str(p, "label").map(str::trim) {
         Some(l) => {
-            if l == "env" || l.len() > 40 || !l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ')) {
+            if !valid_label(l) {
                 return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
             }
             l.to_string()
@@ -300,6 +304,9 @@ async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn keys_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "provider")?;
     let label = req_str(p, "label")?;
+    if label == ENV_LABEL {
+        return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
+    }
     ctx.deps.router.remove_key(id, label).await?;
     refresh_models_later(ctx);
     changed(ctx, "keys");
@@ -311,6 +318,7 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // Either one key + priority, or the whole order (first = tried first).
     let order = p_str_list(p, "order");
     if !order.is_empty() {
+        check_order(&order, &status_of(ctx, id).await?.keys)?;
         for (i, l) in order.iter().enumerate() {
             ctx.deps.router.set_key_priority(id, l, (i as i32) * 10).await?;
         }
@@ -486,6 +494,8 @@ async fn persist_engine_settings(ctx: &Arc<UiCtx>, keys: &[&str]) -> Result<(), 
 }
 
 async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    // Same lock as `config.*`: a config document save running at the same time must not undo this change.
+    let _g = ctx.config_lock.lock().await;
     let mut cfg = ctx.deps.engine.config();
     if let Some(v) = p.get("model").filter(|v| !v.is_null()) {
         let mut t = parse_target_param(v, "model")?;
@@ -503,7 +513,7 @@ async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     ctx.deps.engine.update_config(cfg);
     persist_engine_settings(ctx, &["defaultTarget", "defaultPlanTarget"]).await?;
-    ctx.emit_event("config.changed", json!({ "paths": ["agents.defaults.model", "agents.defaults.planModel"] }));
+    ctx.emit_event("config.changed", json!({ "paths": ["agents.defaults.model", "agents.defaults.planModel"], "changedPaths": ["agents.defaults.model", "agents.defaults.planModel"] }));
     ctx.emit_event("agent.identity.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "models");
     Ok(defaults_value(ctx))
@@ -560,11 +570,14 @@ fn alias_from_param(v: &Value) -> Result<ModelAlias, RpcError> {
 }
 
 async fn apply_aliases(ctx: &Arc<UiCtx>, list: Vec<ModelAlias>) -> RpcResult {
-    let mut cfg = ctx.deps.engine.config();
-    cfg.aliases = list;
-    ctx.deps.engine.update_config(cfg);
-    persist_engine_settings(ctx, &["aliases"]).await?;
-    ctx.emit_event("config.changed", json!({ "paths": ["polymind.aliases"] }));
+    {
+        let _g = ctx.config_lock.lock().await;
+        let mut cfg = ctx.deps.engine.config();
+        cfg.aliases = list;
+        ctx.deps.engine.update_config(cfg);
+        persist_engine_settings(ctx, &["aliases"]).await?;
+    }
+    ctx.emit_event("config.changed", json!({ "paths": ["polymind.aliases"], "changedPaths": ["polymind.aliases"] }));
     changed(ctx, "aliases");
     aliases_list(ctx).await
 }
@@ -607,11 +620,14 @@ fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
 
 async fn routing_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let prefs = prefs_from(p.get("prefs").ok_or_else(|| RpcError::invalid("prefs required"))?)?;
-    let mut cfg = ctx.deps.engine.config();
-    cfg.routing = prefs;
-    ctx.deps.engine.update_config(cfg);
-    persist_engine_settings(ctx, &["routing"]).await?;
-    ctx.emit_event("config.changed", json!({ "paths": ["polymind.routing"] }));
+    {
+        let _g = ctx.config_lock.lock().await;
+        let mut cfg = ctx.deps.engine.config();
+        cfg.routing = prefs;
+        ctx.deps.engine.update_config(cfg);
+        persist_engine_settings(ctx, &["routing"]).await?;
+    }
+    ctx.emit_event("config.changed", json!({ "paths": ["polymind.routing"], "changedPaths": ["polymind.routing"] }));
     changed(ctx, "routing");
     routing_get(ctx).await
 }

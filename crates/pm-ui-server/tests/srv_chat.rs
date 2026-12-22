@@ -69,7 +69,7 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<t
 
 struct Client {
     ws: Ws,
-    _events: VecDeque<Value>,
+    events: VecDeque<Value>,
     next_id: u64,
 }
 
@@ -78,7 +78,7 @@ impl Client {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
-        let mut c = Client { ws, _events: VecDeque::new(), next_id: 0 };
+        let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
         c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
@@ -103,6 +103,30 @@ impl Client {
             let f = self.read().await;
             if f["type"] == "res" && f["id"] == id.as_str() {
                 return f;
+            }
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+
+    /// The first event (already received or arriving within a few seconds) that `pred` accepts.
+    async fn wait_event(&mut self, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(i) = self.events.iter().position(&pred) {
+                return self.events.remove(i);
+            }
+            let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(left, self.ws.next()).await {
+                Ok(Some(Ok(WsMsg::Text(t)))) => {
+                    let f: Value = serde_json::from_str(&t).unwrap();
+                    if f["type"] == "event" {
+                        self.events.push_back(f);
+                    }
+                }
+                Ok(Some(Ok(_))) => continue,
+                _ => return None,
             }
         }
     }
@@ -215,4 +239,127 @@ async fn files_panel_sorts_before_cutting_and_checks_absolute_paths() {
     let st = c.request("sessions.files.stat", json!({ "sessionKey": key, "files": [{ "path": "a.txt" }, { "path": format!("{root}-old/secret.txt") }, { "path": "nope.txt" }] })).await;
     let status: Vec<&str> = st["files"].as_array().unwrap().iter().filter_map(|f| f["status"].as_str()).collect();
     assert_eq!(status, vec!["file", "missing", "missing"]);
+}
+
+fn texts(page: &Value) -> Vec<String> {
+    page["messages"].as_array().unwrap().iter().map(|m| m.to_string()).collect()
+}
+
+#[tokio::test]
+async fn history_pages_by_offset_and_a_lost_boundary_gives_an_empty_page() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "Long" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let sid = session_id_titled(&h.store, "Long").await;
+    for i in 0..10 {
+        h.store.append_message(&sid, &Message::new(Role::User, vec![ContentPart::text(format!("message number {i:02}"))])).await.unwrap();
+    }
+    // the copy-transcript loop: offset = how many of the newest messages it already has
+    let p1 = c.request("chat.history", json!({ "sessionKey": key, "limit": 4 })).await;
+    assert_eq!((p1["messages"].as_array().unwrap().len(), &p1["hasMore"], &p1["nextOffset"]), (4, &json!(true), &json!(4)), "{p1}");
+    assert!(texts(&p1)[3].contains("message number 09"));
+    let p2 = c.request("chat.history", json!({ "sessionKey": key, "limit": 4, "offset": 4 })).await;
+    let t2 = texts(&p2);
+    assert_eq!(t2.len(), 4, "{p2}");
+    assert!(t2[0].contains("message number 02") && t2[3].contains("message number 05"), "{t2:?}");
+    assert_eq!(p2["nextOffset"], 8);
+    let p3 = c.request("chat.history", json!({ "sessionKey": key, "limit": 4, "offset": 8 })).await;
+    assert_eq!((texts(&p3).len(), &p3["hasMore"]), (2, &json!(false)), "{p3}");
+
+    // an older page from the cursor the first page gave
+    let older = c.request("chat.history", json!({ "sessionKey": key, "limit": 4, "cursor": p1["olderCursor"] })).await;
+    assert_eq!(texts(&older), t2, "the cursor page is the page before the first one");
+
+    // a boundary that is no longer in the transcript: nothing older, not the newest messages again
+    let lost = c.request("chat.history", json!({ "sessionKey": key, "limit": 4, "messageId": "gone" })).await;
+    assert_eq!((texts(&lost).len(), &lost["hasMore"]), (0, &json!(false)), "{lost}");
+}
+
+#[tokio::test]
+async fn deleting_a_chat_removes_and_announces_its_child_chats() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.request("sessions.subscribe", json!({})).await;
+    let parent = c.request("sessions.create", json!({ "label": "Parent" })).await;
+    let child = c.request("sessions.create", json!({ "label": "Child", "parentSessionKey": parent["key"] })).await;
+    let grandchild = c.request("sessions.create", json!({ "label": "Grandchild", "parentSessionKey": child["key"] })).await;
+    let gid = session_id_titled(&h.store, "Grandchild").await;
+    c.request("sessions.patch", json!({ "key": grandchild["key"], "category": "Work", "unread": true })).await;
+    c.events.clear();
+
+    let d = c.request("sessions.delete", json!({ "key": parent["key"] })).await;
+    assert_eq!(d["deleted"], true);
+    let left: Vec<String> = h.store.list_sessions(None, true).await.unwrap().into_iter().map(|s| s.title).collect();
+    assert!(!left.iter().any(|t| ["Parent", "Child", "Grandchild"].contains(&t.as_str())), "the whole tree is gone: {left:?}");
+    for k in [&child["key"], &grandchild["key"], &parent["key"]] {
+        let ev = c.wait_event(|e| e["event"] == "sessions.changed" && e["payload"]["reason"] == "delete" && e["payload"]["sessionKey"] == *k).await;
+        assert!(ev.is_some(), "a delete event for {k}");
+    }
+    assert!(h.store.kv_get(&format!("oc/cat/{gid}")).await.unwrap().is_none(), "the grandchild's group entry is dropped");
+    assert!(h.store.kv_get(&format!("oc/unread/{gid}")).await.unwrap().is_none(), "and its unread mark");
+}
+
+#[tokio::test]
+async fn a_refused_permission_mode_changes_nothing() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let before = h.store.list_sessions(None, true).await.unwrap().len();
+    let r = c.request_raw("sessions.create", json!({ "label": "Half", "permissionMode": "bogus" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(h.store.list_sessions(None, true).await.unwrap().len(), before, "no half-made chat is left behind");
+
+    let s = c.request("sessions.create", json!({ "label": "Kept" })).await;
+    let r = c.request_raw("sessions.patch", json!({ "key": s["key"], "label": "Renamed", "pinned": true, "permissionMode": "bogus" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    let sid = session_id_titled(&h.store, "Kept").await;
+    let m = h.store.get_session(&sid).await.unwrap().unwrap();
+    assert_eq!((m.title.as_str(), m.pinned), ("Kept", false), "the rest of the patch is not applied either");
+}
+
+#[tokio::test]
+async fn search_ignores_accents_like_the_index_does() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.request("sessions.create", json!({ "label": "Şirket notları" })).await;
+    let sid = session_id_titled(&h.store, "Şirket notları").await;
+    let text = format!("{} bugün Güneş açtı ve hava ısındı", "lorem ipsum ".repeat(20));
+    h.store.append_message(&sid, &Message::new(Role::User, vec![ContentPart::text(text)])).await.unwrap();
+    let r = c.request("sessions.search", json!({ "query": "gunes" })).await;
+    let results = r["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1, "{r}");
+    assert!(results[0]["snippet"].as_str().unwrap().contains("Güneş açtı"), "{r}");
+    // the chat list's title filter too
+    let l = c.request("sessions.list", json!({ "search": "sirket" })).await;
+    assert_eq!(l["count"], 1, "{l}");
+}
+
+#[tokio::test]
+async fn files_panel_finds_names_without_accents_and_takes_its_absolute_root_back() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("proj");
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    std::fs::write(dir.join("docs").join("Şirket Planı.md"), "x").unwrap();
+    std::fs::write(dir.join("other.md"), "x").unwrap();
+    let s = c.request("sessions.create", json!({ "label": "Docs", "cwd": dir.display().to_string() })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+
+    let r = c.request("sessions.files.list", json!({ "sessionKey": key, "search": "sirket plani" })).await;
+    let names: Vec<&str> = r["browser"]["entries"].as_array().unwrap().iter().filter_map(|e| e["name"].as_str()).collect();
+    assert_eq!(names, vec!["Şirket Planı.md"], "{r}");
+    assert_eq!(r["browser"]["search"], "sirket plani", "the search is echoed as typed");
+
+    // the absolute root (or a folder under it) the panel was given comes back as the same listing
+    let root = r["root"].as_str().unwrap().to_string();
+    let l = c.request("sessions.files.list", json!({ "sessionKey": key, "path": format!("{root}/docs") })).await;
+    assert_eq!(l["browser"]["path"], "docs", "{l}");
+    let l = c.request("sessions.files.list", json!({ "sessionKey": key, "path": "/docs" })).await;
+    assert_eq!(l["browser"]["path"], "docs", "a leading slash still means under the folder: {l}");
+
+    // stat checks at most the protocol's 64 paths
+    let many: Vec<Value> = (0..100).map(|i| json!({ "path": format!("f{i}.md") })).collect();
+    let st = c.request("sessions.files.stat", json!({ "sessionKey": key, "files": many })).await;
+    assert_eq!(st["files"].as_array().unwrap().len(), 64);
 }

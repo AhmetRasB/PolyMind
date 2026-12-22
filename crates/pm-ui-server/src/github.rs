@@ -5,7 +5,8 @@
 //! keychain, `github` / `token`); only the non-secret profile (login, name, avatar) is kept in the SQLite kv.
 //! Scope is `read:user`: no repository access.
 
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use pm_types::{SecretStore, Store};
@@ -37,6 +38,13 @@ pub struct GithubLogin {
     pending: Mutex<Option<Pending>>,
     last_error: Mutex<Option<String>>,
     task: Mutex<Option<JoinHandle<()>>>,
+    /// Bumped by every `start` and `cancel`: a poll task that ended after a newer flow began must not clear that
+    /// flow's code or report its own outcome.
+    flow: AtomicU64,
+}
+
+fn lk<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 fn now_ms() -> i64 {
@@ -59,18 +67,19 @@ impl GithubLogin {
             pending: Mutex::new(None),
             last_error: Mutex::new(None),
             task: Mutex::new(None),
+            flow: AtomicU64::new(0),
         })
     }
 
     pub async fn status(&self) -> Value {
         let profile = self.store.kv_get(KV_PROFILE).await.ok().flatten();
         let signed_in = profile.is_some() && self.secrets.get(SECRET_PROVIDER, SECRET_LABEL).await.is_some();
-        let pending = self.pending.lock().unwrap().clone().filter(|p| p.expires_at_ms > now_ms());
+        let pending = lk(&self.pending).clone().filter(|p| p.expires_at_ms > now_ms());
         json!({
             "signedIn": signed_in,
             "profile": if signed_in { profile.unwrap_or(Value::Null) } else { Value::Null },
             "pending": pending.map(|p| json!({ "userCode": p.user_code, "verificationUri": p.verification_uri, "expiresAt": p.expires_at_ms })),
-            "error": self.last_error.lock().unwrap().clone(),
+            "error": lk(&self.last_error).clone(),
         })
     }
 
@@ -78,7 +87,8 @@ impl GithubLogin {
     /// ends (signed in, denied, expired, failed).
     pub async fn start(self: &Arc<Self>, on_done: impl Fn() + Send + Sync + 'static) -> Result<Value, String> {
         self.cancel();
-        *self.last_error.lock().unwrap() = None;
+        let flow = self.flow.fetch_add(1, Ordering::SeqCst) + 1;
+        *lk(&self.last_error) = None;
         let r: Value = self
             .http
             .post(format!("{}/login/device/code", self.web_base))
@@ -99,22 +109,32 @@ impl GithubLogin {
         let (Some(device), Some(user_code), Some(uri)) = (r["device_code"].as_str(), r["user_code"].as_str(), r["verification_uri"].as_str()) else {
             return Err("unexpected answer from GitHub".into());
         };
-        let interval = r["interval"].as_u64().unwrap_or(5).max(1);
+        let interval = r["interval"].as_u64().unwrap_or(5).clamp(1, 60);
         let expires_in = r["expires_in"].as_u64().unwrap_or(900);
+        // a newer `start` (or a `cancel`) ran while this one waited for GitHub: that one wins
+        if self.flow.load(Ordering::SeqCst) != flow {
+            return Err("A newer sign-in was started.".into());
+        }
+        let expires_in = expires_in.min(24 * 3600);
         let pending = Pending { user_code: user_code.to_string(), verification_uri: uri.to_string(), expires_at_ms: now_ms() + (expires_in as i64) * 1000 };
-        *self.pending.lock().unwrap() = Some(pending.clone());
+        *lk(&self.pending) = Some(pending.clone());
 
         let me = self.clone();
         let device = device.to_string();
         let handle = tokio::spawn(async move {
             let outcome = me.poll(&device, interval, expires_in).await;
-            *me.pending.lock().unwrap() = None;
+            if me.flow.load(Ordering::SeqCst) != flow {
+                return;
+            }
+            *lk(&me.pending) = None;
             if let Err(e) = outcome {
-                *me.last_error.lock().unwrap() = Some(e);
+                *lk(&me.last_error) = Some(e);
             }
             on_done();
         });
-        *self.task.lock().unwrap() = Some(handle);
+        if let Some(old) = lk(&self.task).replace(handle) {
+            old.abort();
+        }
         Ok(json!({ "userCode": pending.user_code, "verificationUri": pending.verification_uri, "expiresAt": pending.expires_at_ms, "interval": interval }))
     }
 
@@ -142,7 +162,7 @@ impl GithubLogin {
             match r["error"].as_str() {
                 Some("authorization_pending") => continue,
                 Some("slow_down") => {
-                    interval = r["interval"].as_u64().unwrap_or(interval + 5);
+                    interval = r["interval"].as_u64().unwrap_or(interval + 5).clamp(1, 60);
                     continue;
                 }
                 Some("access_denied") => return Err("Sign-in was cancelled on GitHub.".into()),
@@ -176,10 +196,11 @@ impl GithubLogin {
 
     /// Stop a running sign-in.
     pub fn cancel(&self) {
-        if let Some(t) = self.task.lock().unwrap().take() {
+        self.flow.fetch_add(1, Ordering::SeqCst);
+        if let Some(t) = lk(&self.task).take() {
             t.abort();
         }
-        *self.pending.lock().unwrap() = None;
+        *lk(&self.pending) = None;
     }
 
     /// Forget the account: the token leaves the keychain, the profile leaves the store. (The token stays valid on
@@ -188,6 +209,53 @@ impl GithubLogin {
         self.cancel();
         let _ = self.secrets.delete(SECRET_PROVIDER, SECRET_LABEL).await;
         let _ = self.store.kv_delete(KV_PROFILE).await;
-        *self.last_error.lock().unwrap() = None;
+        *lk(&self.last_error) = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use axum::{Json, Router};
+
+    /// GitHub stand-in: a device code per request (after a short delay, so two starts overlap) and "still pending".
+    async fn fake_github() -> String {
+        let n = Arc::new(AtomicU64::new(0));
+        let app = Router::new()
+            .route(
+                "/login/device/code",
+                post(move || {
+                    let n = n.clone();
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let i = n.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "device_code": format!("dev{i}"), "user_code": format!("CODE-{i}"), "verification_uri": "https://example.invalid/device", "expires_in": u64::MAX, "interval": 1 }))
+                    }
+                }),
+            )
+            .route("/login/oauth/access_token", post(|| async { Json(json!({ "error": "authorization_pending" })) }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn overlapping_starts_leave_one_flow() {
+        let base = fake_github().await;
+        let store = pm_store::SqliteStore::open_in_memory().unwrap();
+        let gh = GithubLogin::with_endpoints("test", &base, &base, Arc::new(pm_router::MemorySecrets::new()), store);
+        let (a, b) = tokio::join!(gh.start(|| {}), gh.start(|| {}));
+        assert_eq!(a.is_ok() as u8 + b.is_ok() as u8, 1, "{a:?} {b:?}");
+        let winner = a.or(b).unwrap();
+        // a huge `expires_in` from the server is capped instead of overflowing the deadline
+        assert!(winner["expiresAt"].as_i64().unwrap() <= now_ms() + 24 * 3600 * 1000);
+        let st = gh.status().await;
+        assert_eq!(st["pending"]["userCode"], winner["userCode"], "{st}");
+        assert!(st["error"].is_null());
+        gh.cancel();
+        assert!(gh.status().await["pending"].is_null());
+        assert!(lk(&gh.task).is_none());
     }
 }

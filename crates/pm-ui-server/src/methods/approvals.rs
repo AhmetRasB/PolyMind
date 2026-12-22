@@ -71,6 +71,8 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     if wire == "deny" || !dangerous || *approve_dangerous {
         let out = apply(ctx, id, wire, note, Resolver::Remote { device_id, device_name }).await;
         if out.is_ok() {
+            // e.g. a phone denies what another phone asked the computer to confirm: that dialog is moot now
+            close_confirmation(ctx, id, ConfirmEnd::Closed);
             audit(ctx, Some((device_id, device_name)), "approval_resolved_remote", None, Some(id));
         }
         return out;
@@ -78,19 +80,8 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     request_confirmation(ctx, device_id, device_name, id, wire, note)
 }
 
-/// Answer the engine's gate and write the history row (the former body of `resolve`).
-async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resolver: Resolver<'_>) -> RpcResult {
-    let decision = decision_from_wire(wire, note).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
-    let info = lk(&ctx.approvals).get(id).cloned();
-    if ctx.deps.gate.is_pending(id) {
-        ctx.deps.gate.respond(id, decision);
-    } else if info.is_some() {
-        // the engine announced the request but has not reached the gate yet
-        ctx.deps.gate.respond_or_remember(id, decision);
-    } else {
-        return Err(stale(id));
-    }
-    let info = info.ok_or_else(|| stale(id))?;
+/// The history row of an approval (`status`, `decision`, `reason` are set by the caller).
+fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
     let req = &info.payload["request"];
     let presentation = match info.kind {
         ApprovalKind::Exec => json!({ "kind": "exec", "commandText": req["command"], "allowedDecisions": req["allowedDecisions"], "agentId": req["agentId"] }),
@@ -99,34 +90,66 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
             "severity": req["severity"], "allowedDecisions": req["allowedDecisions"],
         }),
     };
-    let allowed = wire != "deny";
-    let approval = json!({
+    json!({
         "id": id,
         "urlPath": format!("/approval/{id}"),
         "createdAtMs": info.created_at,
         "expiresAtMs": info.expires_at,
         "presentation": presentation,
-        "status": if allowed { "allowed" } else { "denied" },
         "resolvedAtMs": now(),
-        "decision": wire,
-        "reason": "user",
-    });
-    {
-        let mut item = approval.clone();
-        let agent = req["agentId"].as_str().filter(|a| !a.is_empty()).map(str::to_string);
-        let mut src = json!({ "sessionKey": info.session_key });
-        if let (Some(a), true) = (&agent, !info.session_key.is_empty()) {
-            src["agentId"] = json!(a);
-        }
-        if !info.session_key.is_empty() {
-            item["source"] = src;
-        }
-        item["resolver"] = resolver.to_value();
-        let mut log = lk(&ctx.approval_log);
-        log.push_front(item);
-        log.truncate(HISTORY_MAX);
-        // "allow-always" grants are kept by the engine (and its store) once the gate answer reaches it.
+    })
+}
+
+/// Already answered here? (the history row is written in the same locked step that claims the answer)
+fn answered(ctx: &UiCtx, id: &str) -> bool {
+    lk(&ctx.approval_log).iter().any(|a| a["id"].as_str() == Some(id))
+}
+
+/// Claim the answer of `id` and write its history row, in one locked step: the first answer wins, so a desktop
+/// click and a phone tap (or a double click) that arrive together cannot both reach the engine.
+fn claim(ctx: &UiCtx, id: &str, info: &crate::translate::ApprovalInfo, row: &Value, resolver: Value) -> bool {
+    let mut item = row.clone();
+    let req = &info.payload["request"];
+    let agent = req["agentId"].as_str().filter(|a| !a.is_empty()).map(str::to_string);
+    let mut src = json!({ "sessionKey": info.session_key });
+    if let (Some(a), true) = (&agent, !info.session_key.is_empty()) {
+        src["agentId"] = json!(a);
     }
+    if !info.session_key.is_empty() {
+        item["source"] = src;
+    }
+    item["resolver"] = resolver;
+    let mut log = lk(&ctx.approval_log);
+    if log.iter().any(|a| a["id"].as_str() == Some(id)) {
+        return false;
+    }
+    log.push_front(item);
+    log.truncate(HISTORY_MAX);
+    true
+}
+
+/// Answer the engine's gate and write the history row (the former body of `resolve`).
+async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resolver: Resolver<'_>) -> RpcResult {
+    let decision = decision_from_wire(wire, note).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
+    let Some(info) = lk(&ctx.approvals).get(id).cloned() else {
+        // No record to show. The computer still answers an engine that is waiting; a phone never does, since
+        // without the record it cannot be told whether the action is dangerous.
+        if matches!(resolver, Resolver::Local) {
+            ctx.deps.gate.respond(id, decision);
+        }
+        return Err(stale(id));
+    };
+    let allowed = wire != "deny";
+    let mut approval = snapshot(id, &info);
+    approval["status"] = json!(if allowed { "allowed" } else { "denied" });
+    approval["decision"] = json!(wire);
+    approval["reason"] = json!("user");
+    if !claim(ctx, id, &info, &approval, resolver.to_value()) {
+        return Err(stale(id));
+    }
+    // Waiting at the gate: answered now. Not there yet: remembered for when the engine arrives.
+    // "allow-always" grants are kept by the engine (and its store) once the gate answer reaches it.
+    ctx.deps.gate.respond_or_remember(id, decision);
     Ok(json!({ "applied": true, "approval": approval }))
 }
 
@@ -158,6 +181,10 @@ fn needs_confirm(approval_id: &str, expires_ms: i64) -> RpcError {
 /// A phone wants to allow a dangerous approval it may not decide alone: park it, tell the desktop, answer the phone.
 fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id: &str, wire: &str, note: Option<&str>) -> RpcResult {
     let info = lk(&ctx.approvals).get(id).cloned().ok_or_else(|| stale(id))?;
+    if answered(ctx, id) {
+        // answered at the computer a moment ago (the engine has not reported it yet)
+        return Err(stale(id));
+    }
     if let Some(existing) = lk(&ctx.confirmations).get(id) {
         // a retry (or another phone) does not create a second dialog
         return Err(needs_confirm(id, existing.expires_ms));
@@ -213,12 +240,22 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
             let Some(c) = m.remove(&approval_id) else { return };
             c
         };
-        // no answer at the computer: deny (remembered when the engine has not reached the gate yet)
+        // no answer at the computer: deny (remembered when the engine has not reached the gate yet), with a history
+        // row "expired". Skipped when the approval was answered some other way in the meantime.
         let deny = PermissionDecision::Deny { reason: Some("no confirmation at the computer".into()) };
-        if ctx.deps.gate.is_pending(&approval_id) {
-            ctx.deps.gate.respond(&approval_id, deny);
-        } else if lk(&ctx.approvals).contains_key(&approval_id) {
-            ctx.deps.gate.respond_or_remember(&approval_id, deny);
+        let info = lk(&ctx.approvals).get(&approval_id).cloned();
+        match info {
+            Some(info) => {
+                let mut row = snapshot(&approval_id, &info);
+                row["status"] = json!("expired");
+                row["reason"] = json!("timeout");
+                if claim(&ctx, &approval_id, &info, &row, json!({ "kind": "system" })) {
+                    ctx.deps.gate.respond_or_remember(&approval_id, deny);
+                }
+            }
+            None => {
+                ctx.deps.gate.respond(&approval_id, deny);
+            }
         }
         audit(&ctx, Some((&c.device_id, &c.device_name)), "approval_confirm_expired", None, Some(&approval_id));
         emit_confirmation(&ctx, &approval_id, ConfirmEnd::Expired.as_str(), None);

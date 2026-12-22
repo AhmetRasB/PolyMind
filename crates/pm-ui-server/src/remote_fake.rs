@@ -31,6 +31,21 @@ pub struct FakeRemote {
     s: Mutex<State>,
 }
 
+/// Activity rows kept; older ones are dropped (a long demo session with a busy phone must not grow without end).
+const MAX_AUDIT: usize = 2000;
+
+impl State {
+    fn push_audit(&mut self, device_id: Option<String>, device_name: Option<String>, event: &str, method: Option<String>, approval_id: Option<String>) {
+        let id = self.next_audit_id;
+        self.next_audit_id += 1;
+        self.audit.push(RemoteAuditEntry { id, ts_ms: now(), device_id, device_name, event: event.to_string(), method, approval_id });
+        if self.audit.len() > MAX_AUDIT {
+            let extra = self.audit.len() - MAX_AUDIT;
+            self.audit.drain(..extra);
+        }
+    }
+}
+
 fn device(id: &str, name: &str, scope: Scope, approve_dangerous: bool, online: bool) -> RemoteDevice {
     let t = now();
     RemoteDevice { id: id.into(), name: name.into(), scope, approve_dangerous, created_ms: t - 9 * 86_400_000, last_seen_ms: Some(if online { t - 5_000 } else { t - 3 * 3_600_000 }), online }
@@ -252,7 +267,9 @@ impl RemoteControl for FakeRemote {
     async fn account_delete(&self) -> RemoteResult<()> {
         self.sign_out().await?;
         let mut s = self.st();
-        s.devices.clear();
+        // the phones are gone with the account: their sessions must not run another request
+        let ids: Vec<String> = s.devices.drain(..).map(|d| d.id).collect();
+        s.revoked.extend(ids);
         s.audit.clear();
         s.offer = None;
         Ok(())
@@ -302,21 +319,24 @@ impl RemoteControl for FakeRemote {
 
     async fn revoke_device(&self, id: &str) -> RemoteResult<()> {
         let mut s = self.st();
-        let before = s.devices.len();
-        s.devices.retain(|d| d.id != id);
-        if s.devices.len() == before {
-            return Err(RemoteError::new(codes::DEVICE_NOT_FOUND, "no such device"));
-        }
+        let pos = s.devices.iter().position(|d| d.id == id).ok_or_else(|| RemoteError::new(codes::DEVICE_NOT_FOUND, "no such device"))?;
+        let gone = s.devices.remove(pos);
         s.revoked.push(id.to_string());
+        s.push_audit(Some(gone.id), Some(gone.name), "revoked", None, None);
         Ok(())
     }
 
     async fn set_device_grant(&self, id: &str, grant: DeviceGrant) -> RemoteResult<RemoteDevice> {
         let mut s = self.st();
         let d = s.devices.iter_mut().find(|d| d.id == id).ok_or_else(|| RemoteError::new(codes::DEVICE_NOT_FOUND, "no such device"))?;
+        let changed = d.grant() != grant;
         d.scope = grant.scope;
         d.approve_dangerous = grant.approve_dangerous;
-        Ok(d.clone())
+        let d = d.clone();
+        if changed {
+            s.push_audit(Some(d.id.clone()), Some(d.name.clone()), "scope_changed", None, None);
+        }
+        Ok(d)
     }
 
     async fn rename_device(&self, id: &str, name: &str) -> RemoteResult<RemoteDevice> {
@@ -388,9 +408,7 @@ impl RemoteControl for FakeRemote {
         if let Some((_, _, st)) = s.offer.as_mut() {
             *st = PairingState::Approved;
         }
-        let aid = s.next_audit_id;
-        s.next_audit_id += 1;
-        s.audit.push(RemoteAuditEntry { id: aid, ts_ms: now(), device_id: Some(d.id.clone()), device_name: Some(d.name.clone()), event: "paired".into(), method: None, approval_id: None });
+        s.push_audit(Some(d.id.clone()), Some(d.name.clone()), "paired", None, None);
         Ok(d)
     }
 
@@ -424,10 +442,7 @@ impl RemoteControl for FakeRemote {
     }
 
     fn record_audit(&self, rec: AuditRecord) {
-        let mut s = self.st();
-        let id = s.next_audit_id;
-        s.next_audit_id += 1;
-        s.audit.push(RemoteAuditEntry { id, ts_ms: now(), device_id: rec.device_id, device_name: rec.device_name, event: rec.event.to_string(), method: rec.method, approval_id: rec.approval_id });
+        self.st().push_audit(rec.device_id, rec.device_name, rec.event, rec.method, rec.approval_id);
     }
 
     fn notify(&self, _kind: &str) {
@@ -436,6 +451,10 @@ impl RemoteControl for FakeRemote {
 
     fn live_grant(&self, device_id: &str) -> Option<DeviceGrant> {
         self.st().devices.iter().find(|d| d.id == device_id).map(RemoteDevice::grant)
+    }
+
+    fn device_revoked(&self, device_id: &str) -> bool {
+        self.st().revoked.iter().any(|r| r == device_id)
     }
 }
 
@@ -481,6 +500,43 @@ mod tests {
         assert_eq!(f.pairing_status(&offer.pair_id).await.unwrap().state, PairingState::Expired);
         let e = f.pairing_approve(&offer.pair_id, DeviceGrant::new(Scope::Chat, false), None).await.unwrap_err();
         assert_eq!(e.code, codes::PAIRING_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn revoke_and_scope_changes_are_logged_and_reported() {
+        let f = FakeRemote::new();
+        let id = f.list_devices().await.unwrap()[0].id.clone();
+        let g = f.live_grant(&id).unwrap();
+        // the same grant again is not a change
+        f.set_device_grant(&id, g).await.unwrap();
+        assert!(!f.audit_events().contains(&"scope_changed".to_string()));
+        f.set_device_grant(&id, DeviceGrant::new(Scope::Read, false)).await.unwrap();
+        assert_eq!(f.audit_events().last().map(String::as_str), Some("scope_changed"));
+        assert!(!f.device_revoked(&id));
+        f.revoke_device(&id).await.unwrap();
+        assert!(f.device_revoked(&id) && f.live_grant(&id).is_none());
+        let last = f.audit_rows().pop().unwrap();
+        assert_eq!((last.event.as_str(), last.device_id.as_deref()), ("revoked", Some(id.as_str())));
+        assert_eq!(f.revoke_device(&id).await.unwrap_err().code, codes::DEVICE_NOT_FOUND);
+        // deleting the account ends every remaining phone
+        let rest: Vec<String> = f.list_devices().await.unwrap().into_iter().map(|d| d.id).collect();
+        assert!(!rest.is_empty());
+        f.account_delete().await.unwrap();
+        assert!(rest.iter().all(|r| f.device_revoked(r)));
+        assert!(f.list_devices().await.unwrap().is_empty() && f.audit_rows().is_empty());
+    }
+
+    #[test]
+    fn the_activity_log_is_capped() {
+        let f = FakeRemote::new();
+        for _ in 0..MAX_AUDIT + 50 {
+            f.record_audit(AuditRecord { device_id: None, device_name: None, event: "rate_limited", method: None, approval_id: None });
+        }
+        let rows = f.audit_rows();
+        assert_eq!(rows.len(), MAX_AUDIT);
+        // ids keep counting up and the newest rows are the ones kept
+        assert!(rows.windows(2).all(|w| w[0].id < w[1].id));
+        assert_eq!(rows.last().unwrap().id as usize, 7 + MAX_AUDIT + 50);
     }
 
     #[tokio::test]

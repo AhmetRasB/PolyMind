@@ -279,3 +279,29 @@ async fn a_model_that_ignores_the_json_shape_falls_back_to_an_honest_heuristic()
     let e = c.request("polymind.meetings.create", json!({ "title": "Empty" })).await["meeting"]["id"].as_str().unwrap().to_string();
     assert_eq!(c.request_raw("polymind.meetings.summarize", json!({ "id": e })).await["ok"], false);
 }
+
+#[tokio::test]
+async fn two_transcriptions_started_at_once_run_only_once_and_errors_carry_codes() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    let mut c2 = Client::open(&h).await;
+    let r = c.request_raw("polymind.meetings.get", json!({ "id": "nope" })).await;
+    assert_eq!(r["error"]["details"]["code"], "MEETING_NOT_FOUND", "{r}");
+    let id = c.request("polymind.meetings.create", json!({ "title": "Double click" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    assert_eq!(c.request_raw("polymind.meetings.create", json!({ "title": "ç".repeat(201) })).await["error"]["details"]["code"], "TITLE_TOO_LONG");
+
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"RIFFfakewav");
+    let p = json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": b64, "fileName": "a.wav" });
+    let (a, b) = tokio::join!(c.request_raw("polymind.meetings.transcribe", p.clone()), c2.request_raw("polymind.meetings.transcribe", p.clone()));
+    assert_eq!([&a, &b].iter().filter(|r| r["ok"] == true).count(), 1, "exactly one starts:\n{a}\n{b}");
+    let refused = if a["ok"] == true { &b } else { &a };
+    assert_eq!(refused["error"]["details"]["code"], "MEETING_TRANSCRIBING", "{refused}");
+
+    // cancelled: back to empty, with no error left on the record
+    let x = c.request("polymind.meetings.cancelTranscription", json!({ "id": id })).await;
+    assert_eq!(x["meeting"]["status"], "empty");
+    assert!(x["meeting"].get("errorCode").is_none(), "{x}");
+    let r = c.request_raw("polymind.meetings.summarize", json!({ "id": id })).await;
+    assert_eq!(r["error"]["details"]["code"], "NO_TRANSCRIPT", "{r}");
+}

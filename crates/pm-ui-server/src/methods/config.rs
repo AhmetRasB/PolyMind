@@ -18,6 +18,10 @@ use crate::wire::*;
 
 pub const REDACTED: &str = "__OPENCLAW_REDACTED__";
 
+/// Global instructions go into every prompt; this is far above any sensible text and stops a pasted file from
+/// eating the whole context window.
+const GLOBAL_INSTRUCTIONS_MAX: usize = 100_000;
+
 /// Interface preferences the UI keeps in the config document under `ui.prefs` (language, theme, layout, ...).
 const KV_UI_PREFS: &str = "polymind/ui-prefs";
 
@@ -400,7 +404,11 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             cfg.checkpoints_enabled = b.as_bool().ok_or_else(|| issue("polymind.checkpointsEnabled", "expected boolean"))?;
         }
         if let Some(s) = field("globalInstructions") {
-            cfg.global_instructions = s.as_str().ok_or_else(|| issue("polymind.globalInstructions", "expected string"))?.to_string();
+            let s = s.as_str().ok_or_else(|| issue("polymind.globalInstructions", "expected string"))?;
+            if s.chars().count() > GLOBAL_INSTRUCTIONS_MAX {
+                return Err(issue("polymind.globalInstructions", format!("too long ({GLOBAL_INSTRUCTIONS_MAX} characters at most)")));
+            }
+            cfg.global_instructions = s.to_string();
         }
         if let Some(n) = field("maxTurns") {
             cfg.max_turns = n.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(|| issue("polymind.maxTurns", "expected 1..1000"))? as u32;
@@ -742,6 +750,37 @@ mod tests {
         }
         let (_, n) = settings_onto(EngineConfig::default(), &Map::new());
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn settings_written_by_other_pages_restore_too() {
+        // `polymind.coding.autoApprove.set` stores the serde form of AutoApprove; the access and labs pages keep their
+        // own keys in the same record. Those must neither break the restore nor be applied as engine settings.
+        let aa = AutoApprove { edit_project: true, mcp_tool_allowlist: vec!["mcp__fs__read".into()], ..AutoApprove::default() };
+        let mut saved = Map::new();
+        saved.insert("autoApprove".into(), serde_json::to_value(&aa).unwrap());
+        saved.insert("aliases".into(), json!([{ "handle": "fast", "target": { "type": "model", "model": "groq/llama-3", "fallbacks": [] } }]));
+        saved.insert("labs".into(), json!({ "anything": true }));
+        saved.insert("roles".into(), json!(["x"]));
+        let (cfg, n) = settings_onto(EngineConfig::default(), &saved);
+        assert_eq!(n, 2);
+        assert_eq!(cfg.auto_approve, aa);
+        assert_eq!(cfg.aliases.len(), 1);
+        assert_eq!(cfg.aliases[0].handle, "fast");
+        // a partial (older) autoApprove keeps the conservative defaults for the missing toggles
+        let mut old = Map::new();
+        old.insert("autoApprove".into(), json!({ "readProject": true, "yolo": false }));
+        let (cfg, n) = settings_onto(EngineConfig::default(), &old);
+        assert_eq!(n, 1);
+        assert!(!cfg.auto_approve.execute_all);
+    }
+
+    #[test]
+    fn every_persisted_key_is_an_engine_setting() {
+        let v = serde_json::to_value(EngineConfig::default()).unwrap();
+        for k in PERSISTED_ENGINE_KEYS {
+            assert!(v.get(*k).is_some(), "'{k}' is not an EngineConfig field: it would never be saved or restored");
+        }
     }
 
     #[test]

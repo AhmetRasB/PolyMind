@@ -122,11 +122,7 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
         all.extend(conv);
     }
     let total = all.len();
-    let selector = p_str(p, "messageId").map(str::to_string).or_else(|| p_str(p, "cursor").and_then(cursor_decode));
-    let end = match &selector {
-        Some(mid) => all.iter().position(|m| m["__openclaw"]["id"].as_str() == Some(mid)).unwrap_or(total),
-        None => total,
-    };
+    let end = window_end(&all, p);
     let mut start = end.saturating_sub(limit);
     let mut size: usize = all[start..end].iter().map(|m| m.to_string().len()).sum();
     while size > max_bytes && end - start > 1 {
@@ -214,6 +210,23 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
     Ok(out)
 }
 
+/// Where the history window ends (exclusive). An older page names its boundary: `messageId` or `cursor` (the window
+/// ends just before that message), or `offset` (how many of the newest messages the caller already has; the copy
+/// transcript loop pages with it). A boundary that is no longer in the transcript (the chat was reset or the message
+/// edited away) gives an empty page, never the newest messages again: the caller would add them twice.
+fn window_end(all: &[Value], p: &Value) -> usize {
+    let total = all.len();
+    let selector = match p_str(p, "messageId") {
+        Some(mid) => Some(Some(mid.to_string())),
+        None => p_str(p, "cursor").map(cursor_decode),
+    };
+    match selector {
+        Some(Some(mid)) => all.iter().position(|m| m["__openclaw"]["id"].as_str() == Some(mid.as_str())).unwrap_or(0),
+        Some(None) => 0,
+        None => total.saturating_sub(p_u64(p, "offset").unwrap_or(0).min(total as u64) as usize),
+    }
+}
+
 fn window_first_id(all: &[Value], start: usize) -> Option<String> {
     all.get(start).and_then(|m| m["__openclaw"]["id"].as_str()).map(str::to_string)
 }
@@ -234,5 +247,20 @@ mod tests {
         assert!(c.starts_with("history-page:"));
         assert_eq!(cursor_decode(&c).as_deref(), Some("m-1"));
         assert!(cursor_decode("garbage").is_none());
+    }
+
+    #[test]
+    fn window_end_follows_boundaries_and_offsets() {
+        let all: Vec<Value> = (0..5).map(|i| json!({ "__openclaw": { "id": format!("m{i}") } })).collect();
+        assert_eq!(window_end(&all, &json!({})), 5);
+        assert_eq!(window_end(&all, &json!({ "messageId": "m3" })), 3);
+        assert_eq!(window_end(&all, &json!({ "cursor": cursor_encode("sid", "m2") })), 2);
+        // the copy-transcript loop: offset = how many of the newest it already has
+        assert_eq!(window_end(&all, &json!({ "offset": 2 })), 3);
+        assert_eq!(window_end(&all, &json!({ "offset": 99 })), 0);
+        // a boundary that is gone gives an empty older page, not the newest messages again
+        assert_eq!(window_end(&all, &json!({ "messageId": "gone" })), 0);
+        assert_eq!(window_end(&all, &json!({ "cursor": cursor_encode("sid", "gone") })), 0);
+        assert_eq!(window_end(&all, &json!({ "cursor": "garbage" })), 0);
     }
 }

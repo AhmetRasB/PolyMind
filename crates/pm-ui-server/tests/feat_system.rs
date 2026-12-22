@@ -218,6 +218,21 @@ async fn templates_crud_export_import() {
     assert!(names.contains(&"Review 2") && names.contains(&"Review 2 (2)"), "{names:?}");
     let junk = c.request_raw("polymind.templates.import", json!({ "json": "not json" })).await;
     assert_eq!(junk["ok"], false);
+    assert_eq!(junk["error"]["details"]["code"], "not_json");
+    let other = c.request_raw("polymind.templates.import", json!({ "json": { "format": "something-else", "templates": [] } })).await;
+    assert_eq!(other["error"]["details"]["code"], "not_export");
+    // Per-item problems also come back as codes with their position, so the page can word them in Turkish.
+    let bad = json!([{ "name": "", "prompt": "x" }, { "name": "No prompt" }, { "name": "Bad model", "prompt": "x", "model": "nope" }, "just text"]);
+    let imp = c.request("polymind.templates.import", json!({ "json": bad })).await;
+    assert_eq!((imp["imported"].as_u64(), imp["skipped"].as_u64()), (Some(0), Some(4)));
+    let codes: Vec<(u64, &str)> = imp["problems"].as_array().unwrap().iter().map(|p| (p["index"].as_u64().unwrap(), p["code"].as_str().unwrap())).collect();
+    assert_eq!(codes, vec![(1, "name_required"), (2, "prompt_required"), (3, "bad_model"), (4, "invalid")]);
+    assert_eq!(imp["errors"].as_array().unwrap().len(), 4);
+    // a huge file reports at most 10 problems
+    let many: Vec<Value> = (0..500).map(|_| json!({ "name": "" })).collect();
+    let imp = c.request("polymind.templates.import", json!({ "json": many })).await;
+    assert_eq!(imp["skipped"], 500);
+    assert_eq!((imp["errors"].as_array().unwrap().len(), imp["problems"].as_array().unwrap().len()), (10, 10));
     c.request("polymind.templates.delete", json!({ "id": id })).await;
     assert_eq!(c.request("polymind.templates.list", json!({})).await["templates"].as_array().unwrap().len(), 1);
 }

@@ -151,6 +151,11 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
             ctx.deps.gate.cancel_all_for_session(&session.id);
         }
         lk(&ctx.queue).entry(session.id.clone()).or_default().push_back(QueuedSend { run_id: req.run_id.clone(), args, text });
+        // The run may have finished (and drained an empty queue) between the busy check and the push: nothing would
+        // start this message until the next run of the session ends, so start it now.
+        if !is_busy(ctx, &session.id) {
+            drain_queue(ctx, &session.id).await;
+        }
         return Ok(SendStatus::Started);
     }
     dispatch(ctx, &session.id, req.run_id.clone(), args, hold).await?;
@@ -176,17 +181,34 @@ async fn dispatch(ctx: &Arc<UiCtx>, session_id: &str, run_id: String, args: Send
     }
 }
 
-/// Called when a top-level run ended: start the next queued message of that session.
+/// Called when a top-level run ended: start the next queued message of that session. A queued message that cannot
+/// start is reported as failed and the next one is tried, so one bad message does not strand the rest of the queue.
 pub(crate) async fn drain_queue(ctx: &Arc<UiCtx>, session_id: &str) {
-    let next = lk(&ctx.queue).get_mut(session_id).and_then(|q| q.pop_front());
-    let Some(q) = next else { return };
-    if let Err(e) = dispatch(ctx, session_id, q.run_id.clone(), q.args, false).await {
-        tracing::warn!("queued send failed: {e}");
-        let key = ctx.key_for_id(session_id).await;
-        ctx.emit(crate::hub::OutFrame::new(
-            "chat",
-            json!({ "runId": q.run_id, "sessionKey": key, "seq": 0, "state": "error", "errorMessage": e.message, "errorKind": "unknown" }),
-        ));
+    loop {
+        // a run already going (started by a concurrent drain) drains the queue itself when it ends
+        if is_busy(ctx, session_id) {
+            return;
+        }
+        let next = {
+            let mut queue = lk(&ctx.queue);
+            let q = queue.get_mut(session_id).and_then(|q| q.pop_front());
+            if queue.get(session_id).is_some_and(|q| q.is_empty()) {
+                queue.remove(session_id);
+            }
+            q
+        };
+        let Some(q) = next else { return };
+        match dispatch(ctx, session_id, q.run_id.clone(), q.args, false).await {
+            Ok(()) => return,
+            Err(e) => {
+                tracing::warn!("queued send failed: {e}");
+                let key = ctx.key_for_id(session_id).await;
+                ctx.emit(crate::hub::OutFrame::new(
+                    "chat",
+                    json!({ "runId": q.run_id, "sessionKey": key, "seq": 0, "state": "error", "errorMessage": e.message, "errorKind": "unknown" }),
+                ));
+            }
+        }
     }
 }
 

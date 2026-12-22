@@ -205,6 +205,7 @@ async fn settings_persist_are_validated_and_only_usable_models_can_be_chosen() {
     let bad = c.request_raw("polymind.talk.settings.set", json!({ "settings": { "sttModel": "groq/whisper-large-v3" } })).await;
     assert_eq!(bad["ok"], false, "{bad}");
     assert!(bad["error"]["message"].as_str().unwrap().contains("cannot be used"));
+    assert_eq!(bad["error"]["details"]["code"], "MODEL_NOT_USABLE", "{bad}");
     let s = c.request("polymind.talk.state", json!({ "refresh": true })).await;
     assert_eq!(s["settings"]["sttModel"], "fakevoice/ear");
     // Out of range values are clamped.
@@ -255,11 +256,13 @@ async fn speak_returns_audio_strips_markdown_and_picks_the_saved_voice() {
     // Only code: nothing to say.
     let bad = c.request_raw("tts.speak", json!({ "text": "```\ncode\n```" })).await;
     assert_eq!(bad["ok"], false);
+    assert_eq!(bad["error"]["details"]["code"], "NOTHING_TO_SAY", "{bad}");
     // The browser voice is chosen: the server does not pretend to speak.
     c.request("polymind.talk.settings.set", json!({ "settings": { "ttsModel": "browser" } })).await;
     let bad = c.request_raw("tts.speak", json!({ "text": "Hi" })).await;
     assert_eq!(bad["ok"], false);
     assert!(bad["error"]["message"].as_str().unwrap().contains("browser voice"));
+    assert_eq!(bad["error"]["details"]["code"], "BROWSER_VOICE_SELECTED", "{bad}");
     h.server.stop().await;
 }
 

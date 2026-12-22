@@ -44,6 +44,10 @@ pub const METHODS: &[&str] = &[
 const META_PREFIX: &str = "ui/cron-meta/";
 /// How many upcoming run times the preview returns.
 const PREVIEW_COUNT: usize = 5;
+/// Size limits (characters) of what the user types.
+const MAX_NAME: usize = 200;
+const MAX_DESCRIPTION: usize = 2_000;
+const MAX_PROMPT: usize = 200_000;
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     if !METHODS.contains(&method) {
@@ -123,6 +127,13 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("a name is required", "Bir ad gerekli."),
     ("that agent does not exist", "Bu ajan yok."),
     ("automation is already running", "Otomasyon zaten çalışıyor."),
+    ("active hours follow this computer's time zone (UTC{}); leave the time zone empty", "Etkin saatler bu bilgisayarın saat dilimine (UTC{}) göre çalışır; saat dilimini boş bırakın."),
+    ("the schedule runs in this computer's time zone (UTC{}); leave the time zone empty", "Zamanlama bu bilgisayarın saat diliminde (UTC{}) çalışır; saat dilimini boş bırakın."),
+    ("this one-time automation already ran; pick a new time to run it again", "Bu tek seferlik otomasyon zaten çalıştı; yeniden çalıştırmak için yeni bir zaman seçin."),
+    ("the name must be at most {} characters", "Ad en fazla {} karakter olabilir."),
+    ("the name must not contain line breaks", "Ad satır sonu içermemeli."),
+    ("the description must be at most {} characters", "Açıklama en fazla {} karakter olabilir."),
+    ("the prompt must be at most {} characters", "İstem en fazla {} karakter olabilir."),
 ];
 
 fn tr_message(msg: &str) -> String {
@@ -225,11 +236,40 @@ pub(crate) fn parse_at(s: &str) -> Option<i64> {
     }
     for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
         if let Ok(n) = chrono::NaiveDateTime::parse_from_str(s, f) {
-            // A time repeated by the autumn clock change is read as its first occurrence (not refused).
-            return Local.from_local_datetime(&n).earliest().map(|d| d.timestamp_millis());
+            return local_wall_ms(&Local, n);
         }
     }
     None
+}
+
+/// A wall-clock time in `tz` -> unix ms. A time repeated by the autumn clock change is read as its first
+/// occurrence; a time skipped by the spring change (02:30 on that night) moves one hour forward, like a clock would.
+fn local_wall_ms<T: TimeZone>(tz: &T, n: chrono::NaiveDateTime) -> Option<i64> {
+    tz.from_local_datetime(&n)
+        .earliest()
+        .or_else(|| tz.from_local_datetime(&(n + chrono::Duration::hours(1))).earliest())
+        .map(|d| d.timestamp_millis())
+}
+
+/// This computer's UTC offset right now, as "+03:00".
+fn local_offset() -> String {
+    Local::now().format("%:z").to_string()
+}
+
+/// Is `tz` this computer's own time zone? The scheduler works in local time, so another zone cannot be honoured.
+/// Empty, "local" and "user" mean the computer's zone; a named zone counts when its UTC offset matches the
+/// computer's on every day of the coming year (so "Europe/Istanbul" on a computer in Istanbul is fine).
+fn is_local_zone(tz: &str) -> bool {
+    let tz = tz.trim();
+    if tz.is_empty() || tz.eq_ignore_ascii_case("local") || tz.eq_ignore_ascii_case("user") {
+        return true;
+    }
+    let today = Local::now().date_naive();
+    (0..=366u64).all(|d| {
+        let Some(day) = today.checked_add_days(chrono::Days::new(d)) else { return true };
+        let noon = day.format("%Y-%m-%dT12:00:00").to_string();
+        pm_calendar::wall_time_ms(&noon, Some(tz)) == pm_calendar::wall_time_ms(&noon, None)
+    })
 }
 
 pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
@@ -239,6 +279,9 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
             let expr = v.get("expr").and_then(|e| e.as_str()).unwrap_or("").trim();
             if expr.is_empty() {
                 return Err("a cron expression is required".into());
+            }
+            if !is_local_zone(v.get("tz").and_then(Value::as_str).unwrap_or("")) {
+                return Err(format!("the schedule runs in this computer's time zone (UTC{}); leave the time zone empty", local_offset()));
             }
             Schedule::Cron { expr: expr.to_string() }
         }
@@ -291,6 +334,9 @@ fn active_hours_from_json(v: &Value) -> Result<Option<String>, String> {
     let spec = format!("{start}-{end}");
     if pm_gateway::parse_active_hours(&spec).is_none() {
         return Err("active hours must look like 09:00 to 18:00".into());
+    }
+    if !is_local_zone(v.get("timezone").and_then(Value::as_str).unwrap_or("")) {
+        return Err(format!("active hours follow this computer's time zone (UTC{}); leave the time zone empty", local_offset()));
     }
     Ok(Some(spec))
 }
@@ -703,7 +749,7 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     for a in &snap.automations {
         jobs.push(build_job(ctx, &snap, a).await);
     }
-    let q = p_str(p, "query").unwrap_or("").trim().to_lowercase();
+    let q = fold(p_str(p, "query").unwrap_or("").trim());
     let enabled = p_str(p, "enabled").unwrap_or("all");
     let kind = p_str(p, "scheduleKind").unwrap_or("all");
     let last = p_str(p, "lastRunStatus").unwrap_or("all");
@@ -723,9 +769,9 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     None => last == "unknown",
                 })
             && (q.is_empty()
-                || j["name"].as_str().unwrap_or("").to_lowercase().contains(&q)
-                || j["payload"]["message"].as_str().unwrap_or("").to_lowercase().contains(&q)
-                || j["description"].as_str().unwrap_or("").to_lowercase().contains(&q))
+                || fold(j["name"].as_str().unwrap_or("")).contains(&q)
+                || fold(j["payload"]["message"].as_str().unwrap_or("")).contains(&q)
+                || fold(j["description"].as_str().unwrap_or("")).contains(&q))
     });
     let sort_by = p_str(p, "sortBy").unwrap_or("nextRunAtMs");
     let desc = p_str(p, "sortDir") == Some("desc");
@@ -865,6 +911,9 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
         if t.trim().is_empty() {
             return Err(RpcError::invalid("the prompt is required"));
         }
+        if t.trim().chars().count() > MAX_PROMPT {
+            return Err(RpcError::invalid(format!("the prompt must be at most {MAX_PROMPT} characters")));
+        }
         a.prompt = t.trim().to_string();
     } else if !patch {
         return Err(RpcError::invalid("the prompt is required"));
@@ -892,6 +941,29 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
     Ok(())
 }
 
+/// A typed name: trimmed, one line, at most [`MAX_NAME`] characters.
+fn clean_name(n: &str) -> Result<String, RpcError> {
+    let n = n.trim();
+    if n.is_empty() {
+        return Err(RpcError::invalid("a name is required"));
+    }
+    if n.chars().any(char::is_control) {
+        return Err(RpcError::invalid("the name must not contain line breaks"));
+    }
+    if n.chars().count() > MAX_NAME {
+        return Err(RpcError::invalid(format!("the name must be at most {MAX_NAME} characters")));
+    }
+    Ok(n.to_string())
+}
+
+fn clean_description(d: &str) -> Result<String, RpcError> {
+    let d = d.trim();
+    if d.chars().count() > MAX_DESCRIPTION {
+        return Err(RpcError::invalid(format!("the description must be at most {MAX_DESCRIPTION} characters")));
+    }
+    Ok(d.to_string())
+}
+
 fn agent_profile(v: &Value) -> Option<String> {
     v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "main").map(str::to_string)
 }
@@ -900,7 +972,7 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     // The UI leaves the name out when the user did not type one: it is taken from the prompt.
     let name = match p_str(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
-        Some(n) => n.to_string(),
+        Some(n) => clean_name(n)?,
         None => {
             let pl = p.get("payload").unwrap_or(&Value::Null);
             let text = pl.get("message").or_else(|| pl.get("text")).and_then(|t| t.as_str()).unwrap_or("");
@@ -935,7 +1007,7 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let mut meta = Meta { created_at_ms: now_ms(), updated_at_ms: now_ms(), ..Default::default() };
     apply_payload(p.get("payload").unwrap_or(&Value::Null), &mut a, &mut meta, false)?;
-    meta.description = p_str(p, "description").unwrap_or("").trim().to_string();
+    meta.description = clean_description(p_str(p, "description").unwrap_or(""))?;
     meta.delete_after_run = p.get("deleteAfterRun").and_then(|d| d.as_bool());
     if let Some(h) = p.get("activeHours").filter(|h| !h.is_null()) {
         a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
@@ -944,7 +1016,11 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let session_target = p_str(p, "sessionTarget").unwrap_or("isolated");
     a.delivery = resolve_delivery(ctx, session_target, p_str(p, "sessionKey"), p.get("delivery")).await?;
     let saved = gw.save_automation(a).await?;
-    save_meta(ctx, &saved.id, &meta).await?;
+    if let Err(e) = save_meta(ctx, &saved.id, &meta).await {
+        // half a job (no side record) would lose its description and "delete after run": take it back
+        let _ = gw.delete_automation(&saved.id).await;
+        return Err(e);
+    }
     changed(ctx);
     one(ctx, &gw, &saved.id).await
 }
@@ -965,20 +1041,18 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("trigger scripts are not supported in Polymind"));
     }
     if let Some(n) = patch.get("name").and_then(|n| n.as_str()) {
-        if n.trim().is_empty() {
-            return Err(RpcError::invalid("a name is required"));
-        }
-        a.name = n.trim().to_string();
+        a.name = clean_name(n)?;
     }
     if let Some(n) = patch.get("displayName").and_then(|n| n.as_str()) {
         if !n.trim().is_empty() {
-            a.name = n.trim().to_string();
+            a.name = clean_name(n)?;
         }
     }
     if let Some(d) = patch.get("description").and_then(|d| d.as_str()) {
-        meta.description = d.trim().to_string();
+        meta.description = clean_description(d)?;
     }
-    if let Some(e) = patch.get("enabled").and_then(|e| e.as_bool()) {
+    let enabled_patch = patch.get("enabled").and_then(|e| e.as_bool());
+    if let Some(e) = enabled_patch {
         a.enabled = e;
     }
     if let Some(d) = patch.get("deleteAfterRun") {
@@ -988,7 +1062,21 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         a.agent_profile_id = agent_profile(v);
     }
     if let Some(s) = patch.get("schedule") {
+        let was_ended_one_shot = matches!(a.schedule, Schedule::At { .. }) && !a.enabled && a.last_run_at.is_some();
+        let old = a.schedule.clone();
         a.schedule = schedule_from_json(s).map_err(RpcError::invalid)?;
+        if matches!(a.schedule, Schedule::At { .. }) && a.schedule != old {
+            // A new time is a new one-shot: it runs then (or right away when that time has passed), even if an
+            // earlier time already ran. Rescheduling an ended one-shot turns it back on unless the patch says otherwise.
+            a.last_run_at = None;
+            if was_ended_one_shot && enabled_patch.is_none() {
+                a.enabled = true;
+            }
+        }
+    }
+    if a.enabled && matches!(a.schedule, Schedule::At { .. }) && pm_gateway::compute_next(&a.schedule, now_ms(), a.last_run_at).is_none() {
+        // turned on again without a new time: it would sit "on" and never run
+        return Err(RpcError::invalid("this one-time automation already ran; pick a new time to run it again"));
     }
     if let Some(h) = patch.get("activeHours") {
         a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
@@ -1084,6 +1172,8 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Ok(()) => Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() })),
         // started by the scheduler between the check above and this call
         Err(PmError::Invalid(m)) if m.contains("already running") => Ok(json!({ "ok": true, "ran": false, "reason": "already-running" })),
+        // deleted in the meantime
+        Err(PmError::NotFound(_)) => Err(not_found(&id)),
         Err(e) => Err(e.into()),
     }
 }
@@ -1177,7 +1267,7 @@ async fn runs(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(s) = p_str(p, "deliveryStatus") {
         delivery.push(s.to_string());
     }
-    let q = p_str(p, "query").unwrap_or("").trim().to_lowercase();
+    let q = fold(p_str(p, "query").unwrap_or("").trim());
     let run_id = p_str(p, "runId");
     all.retain(|r| {
         let st = if r.status == "ok" { "ok" } else { "error" };
@@ -1186,9 +1276,9 @@ async fn runs(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             && (statuses.is_empty() || statuses.iter().any(|s| s == st))
             && (delivery.is_empty() || delivery.iter().any(|s| s == ds))
             && (q.is_empty()
-                || r.automation_name.to_lowercase().contains(&q)
-                || r.summary.as_deref().unwrap_or("").to_lowercase().contains(&q)
-                || r.error.as_deref().unwrap_or("").to_lowercase().contains(&q))
+                || fold(&r.automation_name).contains(&q)
+                || fold(r.summary.as_deref().unwrap_or("")).contains(&q)
+                || fold(r.error.as_deref().unwrap_or("")).contains(&q))
     });
     if p_str(p, "sortDir") == Some("asc") {
         all.reverse();
@@ -1283,6 +1373,11 @@ async fn board(ctx: &Arc<UiCtx>) -> RpcResult {
     }
     let counts = json!({ "scheduled": scheduled.len(), "running": running.len(), "done": snap.runs.iter().filter(|r| r.status == "ok" && by_id.contains_key(r.automation_id.as_str())).count(), "failed": snap.runs.iter().filter(|r| r.status != "ok" && by_id.contains_key(r.automation_id.as_str())).count() });
     Ok(json!({ "available": true, "now": now_ms(), "columns": { "scheduled": scheduled, "running": running, "done": done, "failed": failed }, "counts": counts }))
+}
+
+/// Search folding: lower case, and "İ" matches a typed "i" (Unicode lowers it to "i" plus a combining dot).
+fn fold(s: &str) -> String {
+    s.to_lowercase().chars().filter(|c| *c != '\u{307}').collect()
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -1607,6 +1702,42 @@ mod tests {
         // a pattern never matches a message shorter than its fixed parts
         assert_eq!(tr_lookup(&[("ab{}ba", "x{}")], "aba"), None);
         assert_eq!(tr_lookup(&[("ab{}ba", "x{}")], "abba").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn time_zones_other_than_the_computers_are_refused() {
+        for tz in ["", "local", "user", " Local "] {
+            assert!(is_local_zone(tz), "{tz}");
+        }
+        // UTC+14 and UTC-12 cannot both be this computer's zone
+        let far = ["Pacific/Kiritimati", "Etc/GMT+12"].into_iter().find(|z| !is_local_zone(z)).expect("one zone is foreign");
+        let e = schedule_from_json(&json!({ "kind": "cron", "expr": "0 9 * * *", "tz": far })).unwrap_err();
+        assert!(e.starts_with("the schedule runs in this computer's time zone (UTC"), "{e}");
+        assert!(tr_message(&e).starts_with("Zamanlama bu bilgisayarın saat diliminde (UTC"), "{}", tr_message(&e));
+        assert!(schedule_from_json(&json!({ "kind": "cron", "expr": "0 9 * * *", "tz": "local" })).is_ok());
+        let e = active_hours_from_json(&json!({ "start": "09:00", "end": "18:00", "timezone": far })).unwrap_err();
+        assert!(e.starts_with("active hours follow"), "{e}");
+        assert!(active_hours_from_json(&json!({ "start": "09:00", "end": "18:00", "timezone": "user" })).is_ok());
+    }
+
+    #[test]
+    fn typed_text_is_bounded() {
+        assert_eq!(clean_name("  Daily  ").unwrap(), "Daily");
+        assert!(clean_name("   ").is_err());
+        assert!(clean_name("two\nlines").unwrap_err().message.contains("line breaks"));
+        assert!(clean_name(&"ş".repeat(MAX_NAME)).is_ok(), "the limit counts characters, not bytes");
+        let e = clean_name(&"x".repeat(MAX_NAME + 1)).unwrap_err();
+        assert_eq!(tr_message(&e.message), format!("Ad en fazla {MAX_NAME} karakter olabilir."));
+        assert!(clean_description(&"d".repeat(MAX_DESCRIPTION + 1)).is_err());
+        let mut a = auto(Delivery::None, Schedule::Every { minutes: 5 }, true);
+        let e = apply_payload(&json!({ "kind": "agentTurn", "message": "p".repeat(MAX_PROMPT + 1) }), &mut a, &mut Meta::default(), false).unwrap_err();
+        assert!(e.message.contains("at most"), "{}", e.message);
+    }
+
+    #[test]
+    fn search_folds_turkish_dotted_i() {
+        assert!(fold("İstanbul raporu").contains(&fold("istanbul")));
+        assert!(fold("ISTANBUL").contains("istanbul"));
     }
 
     #[test]

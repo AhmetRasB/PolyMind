@@ -149,6 +149,7 @@ impl Client {
         }
     }
 
+    #[allow(dead_code)]
     async fn event(&mut self, name: &str) -> Value {
         loop {
             if let Some(pos) = self.events.iter().position(|e| e["event"] == name) {
@@ -375,4 +376,41 @@ async fn channel_delivery_one_shot_cleanup_and_turkish_errors() {
     assert_eq!(pv["error"], "Aralık en az 1 dakika olmalı.");
     let r = tr.request_raw("polymind.channels.delete", json!({ "id": "nope" })).await;
     assert_eq!(r["error"]["message"], "Bu kanal artık yok.");
+}
+
+#[tokio::test]
+async fn ended_one_shots_are_rescheduled_not_silently_left_on() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let once = c
+        .request("cron.add", json!({ "name": "Once", "schedule": { "kind": "at", "at": "2020-01-01T00:00:00.000Z" }, "sessionTarget": "isolated", "payload": { "kind": "agentTurn", "message": "once" } }))
+        .await;
+    let id = once["id"].as_str().unwrap().to_string();
+    wait_runs(&mut c, &id, 1).await;
+    for _ in 0..50 {
+        if c.request("cron.get", json!({ "id": id })).await["enabled"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // turning it on again without a new time would leave it "on" with no run: refused with a reason
+    let r = c.request_raw("cron.update", json!({ "id": id, "patch": { "enabled": true } })).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]["message"].as_str().unwrap().contains("already ran"), "{r}");
+    // a new time (the edit form does not send `enabled`) schedules it again
+    let upd = c.request("cron.update", json!({ "id": id, "patch": { "schedule": { "kind": "at", "at": "2099-06-01T09:00:00.000Z" } } })).await;
+    assert_eq!(upd["enabled"], true);
+    assert_eq!(upd["state"]["nextRunAtMs"].as_i64(), Some(4_083_987_600_000));
+
+    // a time zone the scheduler cannot honour is refused instead of being ignored
+    let far = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "0 9 * * *", "tz": "Pacific/Kiritimati" } })).await;
+    let far2 = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "0 9 * * *", "tz": "Etc/GMT+12" } })).await;
+    assert!(far["ok"] == false || far2["ok"] == false, "{far} {far2}");
+    let local = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "0 9 * * *", "tz": "local" } })).await;
+    assert_eq!(local["ok"], true);
+    // a newline in the name is refused; Turkish search finds "İ"
+    let r = c.request_raw("cron.update", json!({ "id": id, "patch": { "name": "a\nb" } })).await;
+    assert_eq!(r["ok"], false);
+    c.request("cron.update", json!({ "id": id, "patch": { "name": "İstanbul raporu" } })).await;
+    assert_eq!(c.request("cron.list", json!({ "query": "istanbul" })).await["total"], 1);
 }

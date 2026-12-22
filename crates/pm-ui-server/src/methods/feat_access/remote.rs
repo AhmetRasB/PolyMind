@@ -98,8 +98,10 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         }
         "polymind.remote.signOut" => {
             r.sign_out().await?;
-            changed(ctx, "status");
-            changed(ctx, "devices");
+            // signing out switches remote access off and ends the phone sessions
+            for what in ["status", "devices", "audit", "settings"] {
+                changed(ctx, what);
+            }
             Ok(json!({ "ok": true }))
         }
         "polymind.remote.terms.accept" => {
@@ -113,8 +115,10 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
                 return Err(RpcError::invalid("confirm: true required to delete the account").with_detail_code(codes::BAD_REQUEST));
             }
             r.account_delete().await?;
-            changed(ctx, "status");
-            changed(ctx, "devices");
+            // the account takes its phones, the activity log and any open pairing offer with it
+            for what in ["status", "devices", "audit", "pairing", "settings"] {
+                changed(ctx, what);
+            }
             Ok(json!({ "ok": true }))
         }
         "polymind.remote.settings.get" => Ok(json!({ "settings": to_json(&r.settings().await?) })),

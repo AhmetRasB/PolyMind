@@ -126,6 +126,12 @@ async fn role_by_id(ctx: &UiCtx, id: &str) -> Option<Role> {
     all_roles(ctx).await.into_iter().find(|r| r.id == id)
 }
 
+/// Case-blind name comparison that also folds non-ASCII letters ("İş" and "iş", "Ünal" and "ünal").
+fn same_name(a: &str, b: &str) -> bool {
+    let fold = |s: &str| s.trim().chars().flat_map(|c| if c == 'İ' { 'i'.to_lowercase() } else { c.to_lowercase() }).collect::<String>();
+    fold(a) == fold(b)
+}
+
 fn slug(name: &str) -> String {
     let s: String = name.to_lowercase().chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
     let s = s.split('-').filter(|p| !p.is_empty()).collect::<Vec<_>>().join("-");
@@ -188,6 +194,9 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if name.chars().count() > 60 {
         return Err(RpcError::invalid("name is too long (60 characters at most)"));
     }
+    if name.chars().any(char::is_control) {
+        return Err(RpcError::invalid("the name cannot contain control characters"));
+    }
     let description: String = p_str(p, "description").unwrap_or("").chars().take(300).collect();
     // Switches not mentioned stay off (the default matrix only has "read in the project" on).
     let mut base = serde_json::to_value(AutoApprove { read_project: false, ..AutoApprove::default() }).unwrap_or(Value::Null);
@@ -223,7 +232,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             id
         }
     };
-    if custom_roles(ctx).await.iter().filter(|r| r.name.eq_ignore_ascii_case(name) && r.id != id).count() > 0 {
+    if custom_roles(ctx).await.iter().any(|r| same_name(&r.name, name) && r.id != id) {
         return Err(RpcError::invalid("a role with this name exists already"));
     }
     m.insert(id.clone(), json!({ "id": id, "name": name, "description": description, "autoApprove": serde_json::to_value(&aa).unwrap_or(Value::Null), "tools": tools }));
@@ -253,6 +262,20 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     if asg.get("global").and_then(|v| v.get("roleId")).and_then(Value::as_str) == Some(id) {
         let _ = detach(ctx, "global", "").await;
+    }
+    // An agent that was deleted meanwhile cannot be detached: drop its row anyway, otherwise a later role with the same
+    // id would silently inherit the old assignment.
+    let mut left = assignments(ctx).await;
+    let mut stale = false;
+    for key in ["agents", "projects"] {
+        if let Some(o) = left.get_mut(key).and_then(Value::as_object_mut) {
+            let before = o.len();
+            o.retain(|_, v| v.get("roleId").and_then(Value::as_str) != Some(id));
+            stale |= o.len() != before;
+        }
+    }
+    if stale {
+        kv_put(ctx, KV_ASSIGN, left).await?;
     }
     let mut m = kv_object(ctx, KV_ROLES).await;
     m.remove(id);
@@ -490,6 +513,13 @@ mod tests {
         assert!(coder.tools.iter().any(|t| t == "edit_file") && full.tools.is_empty());
         // Dangerous never auto-approves, not even for the widest role
         assert!(!full.aa.allows(pm_types::RiskLevel::Dangerous));
+    }
+
+    #[test]
+    fn role_names_compare_without_case_in_any_script() {
+        assert!(same_name("Reviewer", " reviewer "));
+        assert!(same_name("İnceleyici", "inceleyici") && same_name("ÜNAL", "ünal"));
+        assert!(!same_name("Coder", "Coders"));
     }
 
     #[test]

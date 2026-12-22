@@ -61,6 +61,13 @@ fn default_value(d: &Def) -> Value {
     }
 }
 
+/// Serialises the read-change-write of the saved switches: two quick toggles must not drop each other's change.
+/// (Not `config_lock`: applying `checkpoints` / `maxTurns` takes that one.)
+fn flags_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 async fn saved(ctx: &UiCtx) -> serde_json::Map<String, Value> {
     kv_object(ctx, KV_FLAGS).await
 }
@@ -182,16 +189,19 @@ pub(super) async fn set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     let d = def(id).ok_or_else(|| RpcError::invalid(format!("unknown lab: {id}")))?;
     let v = parse_value(d, p.get("value").unwrap_or(&Value::Null)).ok_or_else(|| RpcError::invalid("invalid value for this lab"))?;
+    let _g = flags_lock().lock().await;
     let mut flags = saved(ctx).await;
     flags.insert(id.to_string(), v);
     kv_put(ctx, KV_FLAGS, flags.clone()).await?;
     apply(ctx, id, &flags).await?;
+    drop(_g);
     super::changed(ctx, "labs");
     list(ctx).await
 }
 
 /// One lab back to its default, or all of them (no `id`).
 pub(super) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let _g = flags_lock().lock().await;
     let mut flags = saved(ctx).await;
     let ids: Vec<String> = match p_str(p, "id") {
         Some(i) => {
@@ -213,6 +223,7 @@ pub(super) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         did_saver |= saver;
         apply(ctx, i, &flags).await?;
     }
+    drop(_g);
     super::changed(ctx, "labs");
     list(ctx).await
 }

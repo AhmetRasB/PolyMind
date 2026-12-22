@@ -37,10 +37,34 @@ fn slash_notes() -> &'static Mutex<std::collections::HashMap<String, String>> {
     S.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Notices the engine raised before its run existed (`/team` usage, `/model` hints ...), with their time.
-fn pending_notices() -> &'static Mutex<Vec<(i64, String)>> {
-    static S: std::sync::OnceLock<Mutex<Vec<(i64, String)>>> = std::sync::OnceLock::new();
+/// Notices the engine raised before its run existed (`/team` usage, `/model` hints, the file-restore warning of an
+/// edited message ...), with their time and level.
+fn pending_notices() -> &'static Mutex<Vec<(i64, NoticeLevel, String)>> {
+    static S: std::sync::OnceLock<Mutex<Vec<(i64, NoticeLevel, String)>>> = std::sync::OnceLock::new();
     S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// How old a stashed notice may be when a slash command's run picks it up.
+const SLASH_NOTICE_WINDOW_MS: i64 = 5_000;
+/// How old a stashed warning may be when an ordinary run picks it up (`edit_and_resend` warns, then starts its run).
+const RUN_NOTICE_WINDOW_MS: i64 = 2_000;
+
+/// Take the stashed notices a run that starts now should show. A slash command's run takes every fresh notice (they
+/// are its answer); an ordinary top-level run takes only fresh warnings and errors, so a restore warning raised just
+/// before it is not lost; a sub-agent's run takes nothing. Expired notices are dropped either way.
+fn take_pending_notices(slash: bool, top_level: bool, now_ms: i64) -> Vec<(NoticeLevel, String)> {
+    let within = |t: i64, window: i64| (0..window).contains(&(now_ms - t));
+    let mut p = lk(pending_notices());
+    if slash {
+        return std::mem::take(&mut *p).into_iter().filter(|(t, _, _)| within(*t, SLASH_NOTICE_WINDOW_MS)).map(|(_, l, m)| (l, m)).collect();
+    }
+    p.retain(|(t, _, _)| within(*t, SLASH_NOTICE_WINDOW_MS));
+    if !top_level {
+        return Vec::new();
+    }
+    let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *p).into_iter().partition(|(t, l, _)| within(*t, RUN_NOTICE_WINDOW_MS) && *l != NoticeLevel::Info);
+    *p = keep;
+    take.into_iter().map(|(_, l, m)| (l, m)).collect()
 }
 
 /// Added to "Model switched to <ref>" when the provider of that model has no key yet.
@@ -111,7 +135,49 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
             return format!("Yeni görev oluşturuldu: \"{title}\". Kenar çubuğundan açıp bir mesaj göndererek devam edebilirsiniz.");
         }
     }
-    msg.to_string()
+    engine_notice_text(msg).unwrap_or_else(|| msg.to_string())
+}
+
+/// Turkish for the notices the engine and the scheduler raise outside slash commands (edit, restore, compaction,
+/// turn limit, model errors, automations). `None` = no translation known.
+fn engine_notice_text(msg: &str) -> Option<String> {
+    let exact = [
+        (
+            "Files changed after this message were not restored: no checkpoint from before them exists.",
+            "Bu mesajdan sonra değişen dosyalar geri yüklenmedi: öncesine ait bir kontrol noktası yok.",
+        ),
+        ("Checkpoint restored", "Kontrol noktası geri yüklendi"),
+        ("Conversation compacted to fit the context window", "Sohbet, bağlam penceresine sığması için özetlendi"),
+    ];
+    if let Some((_, t)) = exact.iter().find(|(en, _)| *en == msg) {
+        return Some(t.to_string());
+    }
+    if let Some(rest) = msg.strip_prefix("Could not restore files before edit: ") {
+        return Some(format!("Düzenlemeden önce dosyalar geri yüklenemedi: {rest}"));
+    }
+    if let Some(n) = turn_limit_of(msg) {
+        return Some(format!("{n} turdan sonra durduruldu (sınıra ulaşıldı). Devam etmek için yeni bir mesaj gönderin."));
+    }
+    if let Some(rest) = msg.strip_prefix("Model error: ") {
+        return Some(format!("Model hatası: {}", friendly_error(rest, true)));
+    }
+    if let Some(rest) = msg.strip_prefix("Automation '") {
+        // "Automation '<name>' failed: <e>" / "Automation '<name>' delivery failed: <e>" (the error may contain quotes)
+        if let Some((name, e)) = rest.split_once("' delivery failed: ") {
+            return Some(format!("'{name}' otomasyonunun sonucu iletilemedi: {e}"));
+        }
+        if let Some((name, e)) = rest.split_once("' failed: ") {
+            return Some(format!("'{name}' otomasyonu başarısız oldu: {e}"));
+        }
+    }
+    None
+}
+
+/// `N` of the engine's "Stopped after N turns (limit reached). ..." message.
+fn turn_limit_of(msg: &str) -> Option<u64> {
+    let rest = msg.strip_prefix("Stopped after ")?;
+    let (n, tail) = rest.split_once(' ')?;
+    tail.starts_with("turns (limit reached)").then(|| n.parse().ok()).flatten()
 }
 
 /// The warning shown when the router moved a run to another model.
@@ -131,6 +197,11 @@ fn tags_of(msg: &str) -> Vec<String> {
 
 /// Engine / router error text without internal jargon, with a hint on what to do.
 pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
+    if tr {
+        if let Some(n) = turn_limit_of(msg) {
+            return format!("{n} turdan sonra durduruldu (sınıra ulaşıldı). Devam etmek için yeni bir mesaj gönderin.");
+        }
+    }
     let l = msg.to_lowercase();
     if l.contains("passed the routing filters") {
         return if tr {
@@ -441,20 +512,18 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             // A run without a model is a slash command: its notices become the answer text of the run.
             let slash = model.is_none() && parent_run_id.is_none();
             let tr = prefers_turkish(ctx);
-            let early: Vec<String> = if slash {
+            if slash {
                 lk(slash_runs()).insert(run_id.clone());
-                let fresh = now();
-                std::mem::take(&mut *lk(pending_notices())).into_iter().filter(|(t, _)| fresh - t < 5_000).map(|(_, m)| m).collect()
-            } else {
-                lk(pending_notices()).clear();
-                Vec::new()
-            };
+            }
+            let early = take_pending_notices(slash, parent_run_id.is_none(), now());
             let mut frames = Vec::new();
             {
                 let mut runs = lk(&ctx.runs);
                 if let Some(r) = runs.get_mut(&run_id) {
-                    for m in &early {
-                        append_note(r, &slash_notice_text(m, tr));
+                    if slash {
+                        for (_, m) in &early {
+                            append_note(r, &slash_notice_text(m, tr));
+                        }
                     }
                     r.model = model.clone();
                     frames.push(r.lifecycle("start", json!({})));
@@ -462,6 +531,11 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                         frames.push(r.lifecycle("model", json!({ "provider": m.provider, "model": m.model })));
                     }
                     frames.push(r.chat("status", json!({ "phase": "starting_model" })));
+                    if !slash {
+                        for (_, m) in &early {
+                            frames.push(r.agent("notice", json!({ "phase": "warning", "message": slash_notice_text(m, tr) })));
+                        }
+                    }
                 }
             }
             if let Ok(Some(meta)) = ctx.deps.store.get_session(&session_id).await {
@@ -692,12 +766,13 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 match target {
                     Some((k, r)) if slash.contains(k) => append_note(r, &slash_notice_text(&message, tr)),
                     Some((_, r)) => {
+                        let shown = slash_notice_text(&message, tr);
                         out = Some(if lower.contains("compact") {
-                            r.agent("compaction", json!({ "phase": "end", "message": message }))
+                            r.agent("compaction", json!({ "phase": "end", "message": shown }))
                         } else if level == NoticeLevel::Info {
-                            r.agent("notice", json!({ "phase": "info", "message": message }))
+                            r.agent("notice", json!({ "phase": "info", "message": shown }))
                         } else {
-                            r.agent("notice", json!({ "phase": "warning", "message": message }))
+                            r.agent("notice", json!({ "phase": "warning", "message": shown }))
                         });
                     }
                     None => stash = true,
@@ -705,7 +780,7 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             }
             if stash {
                 let mut p = lk(pending_notices());
-                p.push((now(), message));
+                p.push((now(), level, message));
                 if p.len() > 8 {
                     p.remove(0);
                 }
@@ -969,7 +1044,7 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
             }
         }
         frames.extend(r.flush_text());
-        let usage = usage.filter(|u| u.input_tokens + u.output_tokens > 0).unwrap_or(r.usage);
+        let usage = usage.filter(|u| u.input_tokens > 0 || u.output_tokens > 0).unwrap_or(r.usage);
         // pending tool cards are closed explicitly
         if stop == StopReason::Cancelled || error.is_some() {
             for c in std::mem::take(&mut r.open_tools) {
@@ -1079,6 +1154,48 @@ mod tests {
         assert!(slash_notice_text("Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task", true).contains("Örnek: /team"));
         assert_eq!(slash_notice_text("Switched to PLAN mode", true), "PLAN moduna geçildi");
         assert_eq!(slash_notice_text("something else", true), "something else");
+    }
+
+    #[test]
+    fn engine_notices_follow_the_language() {
+        let none = "Files changed after this message were not restored: no checkpoint from before them exists.";
+        assert_eq!(slash_notice_text(none, false), none);
+        assert!(slash_notice_text(none, true).starts_with("Bu mesajdan sonra değişen dosyalar geri yüklenmedi"));
+        assert_eq!(slash_notice_text("Could not restore files before edit: disk full", true), "Düzenlemeden önce dosyalar geri yüklenemedi: disk full");
+        let limit = "Stopped after 50 turns (limit reached). Send another message to continue.";
+        assert!(slash_notice_text(limit, true).starts_with("50 turdan sonra durduruldu"));
+        assert!(friendly_error(limit, true).starts_with("50 turdan sonra durduruldu"));
+        assert_eq!(friendly_error(limit, false), limit);
+        assert_eq!(turn_limit_of("Stopped after many turns (limit reached)."), None);
+        assert_eq!(slash_notice_text("Automation 'Günlük özet' failed: timeout", true), "'Günlük özet' otomasyonu başarısız oldu: timeout");
+        assert_eq!(
+            slash_notice_text("Automation 'x' delivery failed: webhook 'y' failed: 500", true),
+            "'x' otomasyonunun sonucu iletilemedi: webhook 'y' failed: 500"
+        );
+        assert_eq!(slash_notice_text("Model error: boom", true), "Model hatası: boom");
+        assert_eq!(slash_notice_text("Conversation compacted to fit the context window", true), "Sohbet, bağlam penceresine sığması için özetlendi");
+        assert_eq!(slash_notice_text("Model error: boom", false), "Model error: boom");
+    }
+
+    #[test]
+    fn stashed_notices_reach_the_next_run() {
+        // far from the real clock, so notices other tests stash meanwhile (stamped with `now()`) never match
+        let t0 = 1_000_000;
+        let stash = |at: i64, l: NoticeLevel, m: &str| lk(pending_notices()).push((at, l, m.to_string()));
+        lk(pending_notices()).clear();
+        // `edit_and_resend` warns, then starts an ordinary run right away: the warning must not be dropped
+        stash(t0, NoticeLevel::Warn, "restore warning");
+        stash(t0, NoticeLevel::Info, "Checkpoint restored");
+        assert!(take_pending_notices(false, false, t0 + 10).is_empty(), "a sub-agent's run takes nothing");
+        let got = take_pending_notices(false, true, t0 + 10);
+        assert_eq!(got.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["restore warning"]);
+        assert!(take_pending_notices(false, true, t0 + 20).is_empty(), "taken once");
+        // the info notice stays for a slash command's run, which takes everything fresh
+        assert_eq!(take_pending_notices(true, true, t0 + 30).len(), 1);
+        // old notices are dropped
+        stash(t0, NoticeLevel::Error, "old");
+        assert!(take_pending_notices(false, true, t0 + RUN_NOTICE_WINDOW_MS + 1).is_empty());
+        assert!(take_pending_notices(true, true, t0 + SLASH_NOTICE_WINDOW_MS + 1).is_empty());
     }
 
     #[test]

@@ -120,6 +120,8 @@ impl Settings {
         // By characters: `String::truncate` panics inside a multi-byte letter.
         self.voice = self.voice.chars().take(120).collect();
         self.session_key = self.session_key.chars().take(200).collect();
+        self.stt_model = self.stt_model.chars().take(200).collect();
+        self.tts_model = self.tts_model.chars().take(200).collect();
         self.style = self.style.chars().filter(|c| !matches!(c, '[' | ']' | '\n' | '\r')).take(200).collect();
     }
 
@@ -158,13 +160,13 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if !next.stt_model.is_empty() {
         let m = usable_model(ctx, MediaKind::Transcription, &next.stt_model).await?;
         if m.is_none() {
-            return Err(RpcError::invalid(format!("{} cannot be used for transcription right now (add its key in Accounts & models, or pick another model)", next.stt_model)));
+            return Err(RpcError::invalid(format!("{} cannot be used for transcription right now (add its key in Accounts & models, or pick another model)", next.stt_model)).with_detail_code("MODEL_NOT_USABLE"));
         }
     }
     if !next.tts_model.is_empty() && next.tts_model != "browser" {
         let m = usable_model(ctx, MediaKind::Speech, &next.tts_model).await?;
         if m.is_none() {
-            return Err(RpcError::invalid(format!("{} cannot be used for speech right now (add its key in Accounts & models, or pick another model)", next.tts_model)));
+            return Err(RpcError::invalid(format!("{} cannot be used for speech right now (add its key in Accounts & models, or pick another model)", next.tts_model)).with_detail_code("MODEL_NOT_USABLE"));
         }
     }
     ctx.deps.store.kv_set(KV_SETTINGS, &next.to_value()).await.map_err(|e| RpcError::new("INTERNAL", e.to_string()))?;
@@ -174,7 +176,7 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 // ================================================================== models
 
 fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
-    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("voice needs the media service, which is not configured here"))
+    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("voice needs the media service, which is not configured here").with_detail_code("MEDIA_UNAVAILABLE"))
 }
 
 static MODEL_CACHE: OnceLock<Mutex<Option<(Instant, Vec<MediaModelInfo>)>>> = OnceLock::new();
@@ -222,7 +224,7 @@ fn looks_turkish(text: &str) -> bool {
 
 /// `(rank, model)` of the usable models of one kind, best first. Rank `None` = the model is known not to support
 /// the language (English only voices for Turkish text): it stays listed but is never chosen automatically.
-/// Without a language: free before paid, then by provider preference. With one: by language fit first.
+/// Without a language: by the catalog's `free` flag, then by provider preference. With one: by language fit first.
 fn ranked(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Vec<(Option<u8>, MediaModelInfo)> {
     let mut v: Vec<(Option<u8>, MediaModelInfo)> = list
         .iter()
@@ -536,7 +538,7 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let raw = p.get("text").and_then(Value::as_str).unwrap_or("");
     let text: String = clean_for_speech(raw).chars().take(MAX_SPEECH_CHARS).collect();
     if text.trim().is_empty() {
-        return Err(RpcError::invalid("there is nothing to say once code and formatting are removed"));
+        return Err(RpcError::invalid("there is nothing to say once code and formatting are removed").with_detail_code("NOTHING_TO_SAY"));
     }
     let settings = load_settings(ctx).await;
     let hub = media(ctx)?;
@@ -545,14 +547,22 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         chosen = m.to_string();
     }
     if chosen == "browser" {
-        return Err(RpcError::unavailable("the browser voice is selected: the page speaks with the browser, not the server"));
+        return Err(RpcError::unavailable("the browser voice is selected: the page speaks with the browser, not the server").with_detail_code("BROWSER_VOICE_SELECTED"));
     }
     // Language of the text: the setting, else Turkish letters in the text itself, else the page language.
     let lang = settings.language_code().or_else(|| looks_turkish(&text).then(|| "tr".to_string())).or_else(|| rank_language(&settings, p));
     let cands = candidates(ctx, MediaKind::Speech, &chosen, lang.as_deref()).await?;
     if cands.is_empty() {
-        let lang_name = lang.as_deref().map(|l| pm_media::providers::gemini::language_name(l));
-        return Err(RpcError::unavailable(if chosen.is_empty() { match lang_name { Some(n) => format!("no usable speech model speaks {n}: add a free Google AI Studio (Gemini) key in Accounts & models, or use the browser voice"), None => "no speech model is usable: add a key in Accounts & models, start a local speech server, or use the browser voice".to_string() } } else { format!("{chosen} cannot be used for speech right now") }));
+        let lang_name = lang.as_deref().map(pm_media::providers::gemini::language_name);
+        let (code, msg) = if chosen.is_empty() {
+            match lang_name {
+                Some(n) => ("NO_TTS_MODEL_FOR_LANGUAGE", format!("no usable speech model speaks {n}: add a Google AI Studio (Gemini) key in Accounts & models, or use the browser voice")),
+                None => ("NO_TTS_MODEL", "no speech model is usable: add a key in Accounts & models, start a local speech server, or use the browser voice".to_string()),
+            }
+        } else {
+            ("MODEL_NOT_USABLE", format!("{chosen} cannot be used for speech right now"))
+        };
+        return Err(RpcError::unavailable(msg).with_detail_code(code));
     }
     let wanted_voice = p_str(p, "voiceId").map(str::to_string).or_else(|| (!settings.voice.is_empty()).then(|| settings.voice.clone()));
     let mut last_err = String::new();
@@ -582,7 +592,7 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Err(e) => last_err = format!("{}: {e}", m.model),
         }
     }
-    Err(RpcError::new("UNAVAILABLE", format!("speech failed ({last_err})")))
+    Err(RpcError::new("UNAVAILABLE", format!("speech failed ({last_err})")).with_detail_code("SPEECH_FAILED"))
 }
 
 // ================================================================== transcription
@@ -612,7 +622,11 @@ async fn transcribe_file(ctx: &UiCtx, path: &std::path::Path, language: Option<S
     // The spoken language (when known) decides which models fit; the page language is only the fallback.
     let cands = candidates(ctx, MediaKind::Transcription, &chosen, language.as_deref().or(ui_language.as_deref())).await?;
     if cands.is_empty() {
-        return Err(RpcError::unavailable(if chosen.is_empty() { "no transcription model is usable: add a free Gemini (Google AI Studio) or Groq key in Accounts & models, or start a local whisper server".to_string() } else { format!("{chosen} cannot be used for transcription right now") }));
+        return Err(if chosen.is_empty() {
+            RpcError::unavailable("no transcription model is usable: add a Gemini (Google AI Studio) or Groq key in Accounts & models, or start a local whisper server").with_detail_code("NO_STT_MODEL")
+        } else {
+            RpcError::unavailable(format!("{chosen} cannot be used for transcription right now")).with_detail_code("MODEL_NOT_USABLE")
+        });
     }
     let mut last_err = String::new();
     for m in cands {
@@ -626,7 +640,7 @@ async fn transcribe_file(ctx: &UiCtx, path: &std::path::Path, language: Option<S
             Err(e) => last_err = format!("{}: {e}", m.model),
         }
     }
-    Err(RpcError::new("UNAVAILABLE", format!("transcription failed ({last_err})")))
+    Err(RpcError::new("UNAVAILABLE", format!("transcription failed ({last_err})")).with_detail_code("TRANSCRIPTION_FAILED"))
 }
 
 fn voice_tmp_path(ext: &str) -> std::path::PathBuf {
@@ -645,7 +659,7 @@ async fn write_tmp(ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, RpcErr
 async fn transcribe_upload(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
     if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
-        return Err(RpcError::invalid("the recording is too long (limit 25 MB)"));
+        return Err(RpcError::invalid("the recording is too long (limit 25 MB)").with_detail_code("RECORDING_TOO_LONG"));
     }
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| RpcError::invalid("`audioBase64` is not valid base64"))?;
     if bytes.len() < 200 {
@@ -703,7 +717,7 @@ fn session_append(p: &Value) -> RpcResult {
     let mut s = sessions();
     let d = s.get_mut(id).ok_or_else(|| RpcError::invalid("unknown dictation session"))?;
     if d.audio.len() + chunk.len() > DICTATION_MAX_BYTES {
-        return Err(RpcError::invalid("the recording is too long (limit 10 minutes)"));
+        return Err(RpcError::invalid("the recording is too long (limit 10 minutes)").with_detail_code("RECORDING_TOO_LONG"));
     }
     d.audio.extend_from_slice(&chunk);
     Ok(json!({ "ok": true }))
@@ -754,7 +768,7 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = match write_tmp("wav", &wav).await {
         Ok(p) => p,
         Err(e) => {
-            emit(json!({ "type": "error", "message": e.message, "transcriptionSessionId": id }));
+            emit(json!({ "type": "error", "message": e.message, "code": detail_code(&e), "transcriptionSessionId": id }));
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
             return Ok(json!({ "ok": true }));
         }
@@ -770,11 +784,16 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
         }
         Err(e) => {
-            emit(json!({ "type": "error", "message": e.message, "transcriptionSessionId": id }));
+            emit(json!({ "type": "error", "message": e.message, "code": detail_code(&e), "transcriptionSessionId": id }));
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
         }
     }
     Ok(json!({ "ok": true }))
+}
+
+/// The stable code of an error (its detail code, else its protocol code), for the page to translate.
+fn detail_code(e: &RpcError) -> String {
+    e.details.as_ref().and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or(&e.code).to_string()
 }
 
 #[cfg(test)]
@@ -813,7 +832,8 @@ mod tests {
     }
 
     fn info(model: &str, kind: MediaKind, free: bool) -> MediaModelInfo {
-        MediaModelInfo { model: model.parse().unwrap(), kind, display_name: model.into(), description: None, free, needs_key: false, local: model.starts_with("local/"), voices: vec![], sizes: vec![], price_hint: None }
+        // Built from JSON so the test does not depend on optional fields of the struct.
+        serde_json::from_value(json!({ "model": model, "kind": kind, "displayName": model, "free": free, "needsKey": false, "local": model.starts_with("local/") })).unwrap()
     }
 
     fn first(list: &[MediaModelInfo], kind: MediaKind, lang: Option<&str>) -> Option<String> {
@@ -890,6 +910,15 @@ mod tests {
         let s = Settings::from_value(&json!({ "voice": "ş".repeat(300), "sessionKey": "ğ".repeat(500) }));
         assert_eq!(s.voice.chars().count(), 120);
         assert_eq!(s.session_key.chars().count(), 200);
+    }
+
+    #[test]
+    fn errors_report_their_detail_code_and_model_ids_are_bounded() {
+        assert_eq!(detail_code(&RpcError::invalid("x").with_detail_code("NO_STT_MODEL")), "NO_STT_MODEL");
+        assert_eq!(detail_code(&RpcError::unavailable("x")), "UNAVAILABLE");
+        let s = Settings::from_value(&json!({ "sttModel": format!("x/{}", "ç".repeat(400)), "ttsModel": "ş".repeat(300) }));
+        assert_eq!(s.stt_model.chars().count(), 200);
+        assert_eq!(s.tts_model.chars().count(), 200);
     }
 
     #[test]

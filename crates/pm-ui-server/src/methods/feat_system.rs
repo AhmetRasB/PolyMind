@@ -910,6 +910,8 @@ async fn worktrees_prune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 const KV_TEMPLATES: &str = "polymind/templates/";
 const MAX_TEMPLATES: usize = 200;
+/// How many per-item problems `templates.import` reports (a huge file does not grow the answer without bound).
+const MAX_IMPORT_PROBLEMS: usize = 10;
 
 fn str_field(p: &Value, k: &str, max: usize) -> String {
     p_str(p, k).unwrap_or("").trim().chars().take(max).collect()
@@ -919,14 +921,14 @@ fn template_from(p: &Value, id: &str, created: i64) -> Result<Value, RpcError> {
     let name = str_field(p, "name", 80);
     let prompt = p_str(p, "prompt").unwrap_or("").trim().chars().take(20_000).collect::<String>();
     if name.is_empty() {
-        return Err(RpcError::invalid("A template needs a name."));
+        return Err(RpcError::invalid("A template needs a name.").with_detail_code("name_required"));
     }
     if prompt.is_empty() {
-        return Err(RpcError::invalid("A template needs a prompt."));
+        return Err(RpcError::invalid("A template needs a prompt.").with_detail_code("prompt_required"));
     }
     let model = str_field(p, "model", 200);
     if !model.is_empty() && model != "auto" && parse_target(&model).is_none() {
-        return Err(RpcError::invalid("That model is not valid. Use provider/model or leave it empty for automatic."));
+        return Err(RpcError::invalid("That model is not valid. Use provider/model or leave it empty for automatic.").with_detail_code("bad_model"));
     }
     let mode = match p_str(p, "mode") {
         Some("plan") => "plan",
@@ -1032,19 +1034,19 @@ async fn templates_export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let doc: Value = match p.get("json") {
-        Some(Value::String(s)) => serde_json::from_str(s).map_err(|_| RpcError::invalid("That is not valid JSON."))?,
+        Some(Value::String(s)) => serde_json::from_str(s).map_err(|_| RpcError::invalid("That is not valid JSON.").with_detail_code("not_json"))?,
         Some(v) if v.is_object() || v.is_array() => v.clone(),
-        _ => return Err(RpcError::invalid("json required")),
+        _ => return Err(RpcError::invalid("json required").with_detail_code("not_json")),
     };
     let items: Vec<Value> = match &doc {
         Value::Array(a) => a.clone(),
         Value::Object(o) => {
             if o.get("format").and_then(Value::as_str).is_some_and(|f| f != "polymind-templates") {
-                return Err(RpcError::invalid("This file is not a Polymind template export."));
+                return Err(RpcError::invalid("This file is not a Polymind template export.").with_detail_code("not_export"));
             }
-            o.get("templates").and_then(Value::as_array).cloned().ok_or_else(|| RpcError::invalid("This file has no templates."))?
+            o.get("templates").and_then(Value::as_array).cloned().ok_or_else(|| RpcError::invalid("This file has no templates.").with_detail_code("no_templates"))?
         }
-        _ => return Err(RpcError::invalid("This file has no templates.")),
+        _ => return Err(RpcError::invalid("This file has no templates.").with_detail_code("no_templates")),
     };
     let store = &ctx.deps.store;
     let projects = store.list_projects().await?;
@@ -1053,10 +1055,26 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut room = MAX_TEMPLATES.saturating_sub(existing.len());
     let (mut imported, mut skipped) = (0usize, 0usize);
     let mut errors: Vec<String> = Vec::new();
+    // The same problems as codes (`limit`, `name_required`, `prompt_required`, `bad_model`, `invalid`) with the 1-based
+    // position in the file, so the page can word them in the language of the UI; `errors` stays the English text.
+    let mut problems: Vec<Value> = Vec::new();
     for (i, it) in items.iter().enumerate() {
         if room == 0 {
             skipped += 1;
-            errors.push(format!("#{}: the limit of {MAX_TEMPLATES} templates is reached", i + 1));
+            if errors.len() < MAX_IMPORT_PROBLEMS {
+                errors.push(format!("#{}: the limit of {MAX_TEMPLATES} templates is reached", i + 1));
+                problems.push(json!({ "index": i + 1, "code": "limit", "limit": MAX_TEMPLATES }));
+            }
+            continue;
+        }
+        // an entry that is not an object (a bare string, a number) cannot be a template; writing fields into it
+        // would panic
+        if !it.is_object() {
+            skipped += 1;
+            if errors.len() < MAX_IMPORT_PROBLEMS {
+                errors.push(format!("#{}: not a template", i + 1));
+                problems.push(json!({ "index": i + 1, "code": "invalid" }));
+            }
             continue;
         }
         let mut item = it.clone();
@@ -1080,12 +1098,15 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
             Err(e) => {
                 skipped += 1;
-                errors.push(format!("#{}: {}", i + 1, e.message));
+                if errors.len() < MAX_IMPORT_PROBLEMS {
+                    errors.push(format!("#{}: {}", i + 1, e.message));
+                    let code = e.details.as_ref().and_then(|d| d["code"].as_str()).unwrap_or("invalid");
+                    problems.push(json!({ "index": i + 1, "code": code }));
+                }
             }
         }
     }
-    errors.truncate(10);
-    Ok(json!({ "imported": imported, "skipped": skipped, "errors": errors }))
+    Ok(json!({ "imported": imported, "skipped": skipped, "errors": errors, "problems": problems }))
 }
 
 #[cfg(test)]

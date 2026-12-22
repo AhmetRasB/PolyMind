@@ -585,4 +585,74 @@ async fn terminals_echo_scrub_secrets_limit_and_clean_up() {
     h.server.stop().await;
 }
 
+#[tokio::test]
+async fn parallel_review_marks_are_all_kept_and_inputs_are_bounded() {
+    let h = harness().await;
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        clients.push(Client::open(&h).await);
+    }
+    let key = clients[0].key.clone();
+    for c in clients.iter_mut() {
+        c.key = key.clone();
+    }
+    // four windows mark files of the same chat at the same time: no mark may be lost
+    let marks = clients.iter_mut().enumerate().map(|(i, c)| async move {
+        for j in 0..5 {
+            c.ide("polymind.ide.reviewed.set", json!({ "path": format!("d/f{i}-{j}.txt"), "hash": format!("h{i}{j}") })).await;
+        }
+    });
+    futures::future::join_all(marks).await;
+    let c = &mut clients[0];
+    let got = c.ide("polymind.ide.reviewed.get", json!({})).await;
+    assert_eq!(got["reviewed"].as_object().unwrap().len(), 20, "{got}");
+    assert_eq!(got["reviewed"]["d/f3-4.txt"], "h34");
+    c.ide_err("polymind.ide.reviewed.set", json!({ "path": "a.txt", "hash": "x".repeat(200) })).await;
+    // stat hashes every file it is given: the list is bounded
+    let many: Vec<String> = (0..501).map(|i| format!("x{i}.txt")).collect();
+    c.ide_err("polymind.ide.stat", json!({ "paths": many })).await;
+    assert_eq!(c.ide("polymind.ide.stat", json!({ "paths": ["nope.txt"] })).await["files"][0]["exists"], false);
+    h.server.stop().await;
+}
 
+#[tokio::test]
+async fn the_folder_picker_lists_every_subfolder_of_a_crowded_folder() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    // many files first in name order, the folders after them
+    for i in 0..5200 {
+        std::fs::write(dir.join(format!("a{i:05}.txt")), "").unwrap();
+    }
+    for d in ["zz1", "zz2", "zz3"] {
+        std::fs::create_dir(dir.join(d)).unwrap();
+    }
+    let l = c.request("fs.listDir", json!({ "path": dir.display().to_string() })).await;
+    let names: Vec<&str> = l["entries"].as_array().unwrap().iter().map(|e| e["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["zz1", "zz2", "zz3"], "{l}");
+    assert!(l.get("truncated").is_none());
+    // a missing folder is reported the way the new-chat folder check recognises; relative paths are refused
+    let r = c.raw("fs.listDir", json!({ "path": dir.join("gone").display().to_string() })).await;
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("ENOENT:"), "{r}");
+    let r = c.raw("fs.listDir", json!({ "path": "some/relative" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    // "~" is the home folder
+    let home = c.request("fs.listDir", json!({ "path": "~" })).await;
+    assert_eq!(home["path"], home["home"]);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_bad_plan_model_leaves_the_mode_unchanged() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = c.key.clone();
+    assert_eq!(c.request("polymind.mode.get", json!({ "sessionKey": key })).await["mode"], "act");
+    let r = c.raw("polymind.mode.set", json!({ "sessionKey": key, "mode": "plan", "planModel": "bogus" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(c.request("polymind.mode.get", json!({ "sessionKey": key })).await["mode"], "act");
+    let r = c.raw("polymind.mode.set", json!({ "sessionKey": key, "mode": "nope" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(c.request("polymind.mode.set", json!({ "sessionKey": key, "mode": "plan" })).await["mode"], "plan");
+    h.server.stop().await;
+}

@@ -16,6 +16,26 @@ const PREF_KEY_MAX: usize = 200;
 const PREF_VALUE_MAX: usize = 256 * 1024;
 
 const KV_DISPLAY_NAME: &str = "polymind/display-name";
+/// Project names show in the sidebar and the project picker.
+const PROJECT_NAME_MAX: usize = 120;
+
+/// A project name as typed: trimmed, at most `PROJECT_NAME_MAX` characters, no control characters. `None` = no name.
+fn project_name(raw: Option<&str>) -> Result<Option<String>, RpcError> {
+    let Some(n) = raw.map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
+    if n.chars().count() > PROJECT_NAME_MAX {
+        return Err(RpcError::invalid(format!("project name is too long ({PROJECT_NAME_MAX} characters at most)")));
+    }
+    if n.chars().any(char::is_control) {
+        return Err(RpcError::invalid("project name cannot contain line breaks or control characters"));
+    }
+    Ok(Some(n.to_string()))
+}
+
+/// Two registrations of the same folder at once (two windows, a double click) must not create two projects.
+fn register_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
 
 async fn profile(ctx: &Arc<UiCtx>) -> Value {
     let name = match ctx.deps.store.kv_get(KV_DISPLAY_NAME).await {
@@ -52,6 +72,9 @@ pub(crate) async fn set_display_name(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(n) = name {
         if n.chars().count() > 80 {
             return Err(RpcError::invalid("display name is too long (80 characters at most)"));
+        }
+        if n.chars().any(char::is_control) {
+            return Err(RpcError::invalid("display name cannot contain line breaks or control characters"));
         }
         ctx.deps.store.kv_set(KV_DISPLAY_NAME, &json!(n)).await?;
     } else {
@@ -149,7 +172,8 @@ pub(crate) async fn projects_list(ctx: &Arc<UiCtx>) -> RpcResult {
 }
 
 pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let path = p_str(p, "path").ok_or_else(|| RpcError::invalid("path required"))?.to_string();
+    let path = p_str(p, "path").map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("path required"))?.to_string();
+    let given_name = project_name(p_str(p, "name"))?;
     let canon = tokio::task::spawn_blocking(move || std::fs::canonicalize(&path).map(clean_path))
         .await
         .map_err(|e| RpcError::invalid(e.to_string()))?
@@ -157,16 +181,17 @@ pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult 
     if !canon.is_dir() {
         return Err(RpcError::invalid("path is not a directory"));
     }
+    let _g = register_lock().lock().await;
     let existing = ctx.deps.store.list_projects().await?;
     if let Some(mut e) = existing.into_iter().find(|x| x.path == canon) {
         e.last_opened_at = Some(now());
-        if let Some(n) = p_str(p, "name") {
-            e.name = n.to_string();
+        if let Some(n) = given_name {
+            e.name = n;
         }
         ctx.deps.store.upsert_project(&e).await?;
         return Ok(project_record(&e));
     }
-    let name = p_str(p, "name").map(str::to_string).or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "project".into());
+    let name = given_name.or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "project".into());
     let pr = Project { id: new_id(), name, path: canon, created_at: now(), last_opened_at: Some(now()) };
     ctx.deps.store.upsert_project(&pr).await?;
     Ok(project_record(&pr))
@@ -183,7 +208,7 @@ pub(crate) async fn projects_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "projectId").or_else(|| p_str(p, "id")).ok_or_else(|| RpcError::invalid("projectId required"))?;
-    let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?;
+    let name = project_name(p_str(p, "name"))?.ok_or_else(|| RpcError::invalid("name required"))?;
     let mut pr = ctx
         .deps
         .store
@@ -192,7 +217,7 @@ pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .into_iter()
         .find(|x| x.id == id)
         .ok_or_else(|| RpcError::invalid(format!("project not found: {id}")))?;
-    pr.name = name.to_string();
+    pr.name = name;
     ctx.deps.store.upsert_project(&pr).await?;
     Ok(project_record(&pr))
 }
@@ -200,6 +225,16 @@ pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_names_are_trimmed_and_checked() {
+        assert_eq!(project_name(Some("  Ödev projesi  ")).unwrap().as_deref(), Some("Ödev projesi"));
+        assert_eq!(project_name(Some("   ")).unwrap(), None);
+        assert_eq!(project_name(None).unwrap(), None);
+        assert!(project_name(Some(&"ş".repeat(PROJECT_NAME_MAX))).unwrap().is_some(), "the cap counts characters, not bytes");
+        assert!(project_name(Some(&"a".repeat(PROJECT_NAME_MAX + 1))).is_err());
+        assert!(project_name(Some("a\nb")).is_err());
+    }
 
     #[test]
     fn verbatim_prefix_is_stripped() {

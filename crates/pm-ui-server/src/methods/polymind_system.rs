@@ -21,9 +21,15 @@ pub const METHODS: &[&str] = &[
     "polymind.update.ackUpdated",
 ];
 
+/// Browsers and mail apps cut longer addresses anyway; a bigger one is a runaway client, not a link.
+const URL_MAX: usize = 8192;
+
 /// Only these schemes ever leave the app.
 pub(crate) fn openable(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
+    if u.len() > URL_MAX {
+        return false;
+    }
     let rest = ["https://", "http://", "mailto:"].iter().find_map(|s| u.strip_prefix(s));
     rest.is_some_and(|r| !r.is_empty()) && !u.contains(|c: char| c.is_whitespace() || c.is_control())
 }
@@ -71,5 +77,8 @@ mod tests {
         for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://x", "https://a b", "tel:123", "/relative", "", "https://a\u{0}b", "mailto:"] {
             assert!(!openable(bad), "{bad}");
         }
+        assert!(openable("  HTTPS://Example.com/ödev  "), "case and surrounding spaces do not matter; unicode paths open");
+        assert!(!openable(&format!("https://x.y/{}", "a".repeat(8200))), "oversized");
+        assert!(!openable("https://a\u{2028}b"), "unicode line separator");
     }
 }

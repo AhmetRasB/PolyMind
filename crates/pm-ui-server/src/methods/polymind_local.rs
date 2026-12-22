@@ -85,7 +85,7 @@ fn map_err(e: LocalError) -> RpcError {
 }
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
-    Some(match method {
+    let r = match method {
         "polymind.local.hardware" => hardware(p).await,
         "polymind.local.recommend" => recommend(ctx, p).await,
         "polymind.local.runtimes" => runtimes(ctx, p).await,
@@ -98,7 +98,60 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.local.tune" => tune(ctx, p).await,
         "polymind.local.settings" => settings(ctx, p).await,
         _ => return None,
+    };
+    // Errors the user reads follow the UI language (pm-local and this module word them in English).
+    Some(match r {
+        Err(mut e) if crate::translate::prefers_turkish(ctx) => {
+            e.message = tr_message(&e.message);
+            Err(e)
+        }
+        r => r,
     })
+}
+
+/// Turkish forms of the English errors of `pm_local` and of this module (`{}` keeps the variable part).
+/// More specific patterns come first: the first match wins.
+const TR_MESSAGES: &[(&str, &str)] = &[
+    ("invalid model name (example: qwen3.5:9b)", "Geçersiz model adı (örnek: qwen3.5:9b)."),
+    ("invalid model name: {}", "Geçersiz model adı: {}"),
+    ("cannot reach Ollama at {}", "Ollama'ya ulaşılamıyor: {}"),
+    ("cannot reach Ollama: {}", "Ollama'ya ulaşılamıyor: {}"),
+    ("Ollama answered {}", "Ollama hata döndürdü: {}"),
+    ("download stalled (no data for 300 s)", "İndirme durdu (300 saniye boyunca veri gelmedi)."),
+    ("Ollama sent an unreadable answer (a progress line over 1 MB)", "Ollama okunamayan bir yanıt gönderdi (1 MB'tan uzun bir ilerleme satırı)."),
+    ("the download ended before Ollama reported success", "İndirme, Ollama başarılı olduğunu bildirmeden sona erdi."),
+    ("Ollama at {} runs on another machine; start it there", "{} adresindeki Ollama başka bir bilgisayarda çalışıyor; onu orada başlatın."),
+    ("ollama serve exited early ({})", "ollama serve erken kapandı ({})."),
+    ("Ollama did not answer within 25 s", "Ollama 25 saniye içinde yanıt vermedi."),
+    ("the `lms` CLI is not available: open LM Studio once, then retry", "`lms` komut satırı aracı yok: LM Studio'yu bir kez açın, sonra yeniden deneyin."),
+    ("the `lms` CLI is not available; open LM Studio once", "`lms` komut satırı aracı yok; LM Studio'yu bir kez açın."),
+    ("lms server start failed: {}", "LM Studio sunucusu başlatılamadı: {}"),
+    ("LM Studio's server did not answer", "LM Studio sunucusu yanıt vermedi."),
+    ("lms get exited with code {}", "lms get {} çıkış koduyla sona erdi."),
+    ("LM Studio models are deleted in the LM Studio app (My Models)", "LM Studio modelleri LM Studio uygulamasında (My Models) silinir."),
+    ("this runtime has to be installed manually", "Bu çalışma ortamının elle kurulması gerekiyor."),
+    ("unknown install method", "Bilinmeyen kurulum yöntemi."),
+    ("winget is not available; use the download page", "winget yok; indirme sayfasını kullanın."),
+    ("Homebrew is not installed; use the download page", "Homebrew kurulu değil; indirme sayfasını kullanın."),
+    ("On Linux use the official install script from the download page (it needs sudo)", "Linux'ta indirme sayfasındaki resmi kurulum betiğini kullanın (sudo gerekir)."),
+    ("Download the installer from the official page", "Yükleyiciyi resmi sayfadan indirin."),
+    ("install it manually", "Elle kurun."),
+    ("an install is already in progress", "Zaten bir kurulum sürüyor."),
+    ("the installer exited with code {}", "Yükleyici {} çıkış koduyla sona erdi."),
+    ("numCtx must be between 2048 and 1048576", "Bağlam uzunluğu 2048 ile 1048576 arasında olmalı."),
+    ("model not found: {}", "Model bulunamadı: {}"),
+    ("unknown runtime: {}", "Bilinmeyen çalışma ortamı: {}"),
+    ("unknown runtime", "Bilinmeyen çalışma ortamı."),
+    ("cannot start {}", "Başlatılamadı: {}"),
+    ("cancelled", "İptal edildi."),
+    ("{} is already downloading", "{} zaten indiriliyor."),
+    ("{} is already installed", "{} zaten kurulu."),
+    ("{} is not installed", "{} kurulu değil."),
+    ("{} required", "{} gerekli."),
+];
+
+fn tr_message(msg: &str) -> String {
+    super::feat_automation::tr_lookup(TR_MESSAGES, msg).unwrap_or_else(|| msg.to_string())
 }
 
 // ---------------------------------------------------------------- helpers
@@ -179,7 +232,12 @@ fn progress_payload(id: &str, kind: &str, runtime: &str, model: Option<&str>, st
     v
 }
 
-fn publish(ctx: &UiCtx, payload: Value) {
+fn publish(ctx: &UiCtx, mut payload: Value) {
+    // The failure text of a job is read on the page: word it in the UI language.
+    if let Some(e) = payload.get("error").and_then(Value::as_str).filter(|_| crate::translate::prefers_turkish(ctx)).map(tr_message) {
+        payload["error"] = json!(e);
+        payload["message"] = json!(e);
+    }
     let id = payload["id"].as_str().unwrap_or_default().to_string();
     let status = payload["status"].as_str().unwrap_or_default().to_string();
     {
@@ -369,7 +427,7 @@ async fn install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let plan = info.install.clone();
     let Some(command) = plan.command.clone().filter(|_| plan.available) else {
         return Err(RpcError::invalid(plan.reason.clone().unwrap_or_else(|| "install it manually".into()))
-            .with_details(json!({ "code": "MANUAL_INSTALL", "reason": "MANUAL_INSTALL", "url": plan.url })));
+            .with_details(json!({ "code": "MANUAL_INSTALL", "reason": "MANUAL_INSTALL", "reasonCode": plan.reason_code, "url": plan.url })));
     };
     let (id, cancel) = register_job("install", &runtime, None).ok_or_else(|| RpcError::invalid("an install is already in progress"))?;
     let approval_id = new_id();
@@ -485,6 +543,24 @@ mod tests {
         ] {
             assert!(!is_loopback_url(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn local_errors_have_turkish_forms() {
+        assert_eq!(tr_message("Ollama did not answer within 25 s"), "Ollama 25 saniye içinde yanıt vermedi.");
+        assert_eq!(tr_message("download stalled (no data for 300 s)"), "İndirme durdu (300 saniye boyunca veri gelmedi).");
+        assert_eq!(tr_message("lms get exited with code 3"), "lms get 3 çıkış koduyla sona erdi.");
+        assert_eq!(tr_message("Ollama at 10.0.0.5:11434 runs on another machine; start it there"), "10.0.0.5:11434 adresindeki Ollama başka bir bilgisayarda çalışıyor; onu orada başlatın.");
+        assert_eq!(tr_message("invalid model name (example: qwen3.5:9b)"), "Geçersiz model adı (örnek: qwen3.5:9b).");
+        assert_eq!(tr_message("invalid model name: a b"), "Geçersiz model adı: a b");
+        assert_eq!(tr_message("qwen3:8b is already downloading"), "qwen3:8b zaten indiriliyor.");
+        assert_eq!(tr_message("LM Studio is not installed"), "LM Studio kurulu değil.");
+        assert_eq!(tr_message("unknown runtime: x (ollama | lmstudio)"), "Bilinmeyen çalışma ortamı: x (ollama | lmstudio)");
+        assert_eq!(tr_message("unknown runtime"), "Bilinmeyen çalışma ortamı.");
+        assert_eq!(tr_message("runtime required"), "runtime gerekli.");
+        assert_eq!(tr_message("cannot reach Ollama at http://127.0.0.1:11434: connection refused"), "Ollama'ya ulaşılamıyor: http://127.0.0.1:11434: connection refused");
+        // unknown text (for example a model's own error from lms) stays as it is
+        assert_eq!(tr_message("Model ghost/xyz was not found in the catalog"), "Model ghost/xyz was not found in the catalog");
     }
 
     #[test]

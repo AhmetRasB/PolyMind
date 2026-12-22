@@ -203,6 +203,43 @@ fn err_json(e: &Option<(String, String)>) -> Value {
     }
 }
 
+/// Serializes every load-change-save of the saved state: a skip and a finishing download (or two windows) at the same
+/// time must not overwrite each other's change.
+fn persist_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// A version string from the UI (skip / snooze): trimmed and bounded, so a bad client cannot grow the saved state.
+fn version_param(p: &Value) -> Result<String, RpcError> {
+    // Control characters are checked before trimming, so a trailing line break is refused too.
+    match p.get("version").and_then(Value::as_str).filter(|v| !v.contains(char::is_control)).map(str::trim) {
+        Some(v) if !v.is_empty() && v.len() <= 64 => Ok(v.to_string()),
+        _ => Err(RpcError::invalid("version required")),
+    }
+}
+
+/// Marks a claimed install as failed if the install future ends without finishing (a panic in the updater), so the
+/// phase never stays "downloading" for the rest of the session.
+struct InstallGuard {
+    ctx: Arc<UiCtx>,
+    armed: bool,
+}
+
+impl Drop for InstallGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let rt = rt_set(&self.ctx, |r| {
+                if r.phase == Phase::Downloading {
+                    r.phase = Phase::Failed;
+                    r.error = Some(("other".to_string(), "The download stopped unexpectedly.".to_string()));
+                }
+            });
+            emit_progress(&self.ctx, &rt);
+        }
+    }
+}
+
 async fn load(ctx: &Arc<UiCtx>) -> Persist {
     match ctx.deps.store.kv_get(KV_STATE).await {
         Ok(Some(v)) => serde_json::from_value(v).unwrap_or_default(),
@@ -289,27 +326,37 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
         "polymind.update.install" => install(ctx, u).await,
         "polymind.update.restart" => restart(ctx, u, p_bool(p, "force").unwrap_or(false)).await,
         "polymind.update.skip" => {
-            let v = p_str(p, "version").ok_or_else(|| RpcError::invalid("version required"))?;
-            let mut st = load(ctx).await;
-            st.skip(v, p_bool(p, "skip").unwrap_or(true));
-            save(ctx, &st).await;
+            let v = version_param(p)?;
+            {
+                let _g = persist_lock().lock().await;
+                let mut st = load(ctx).await;
+                st.skip(&v, p_bool(p, "skip").unwrap_or(true));
+                save(ctx, &st).await;
+            }
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.snooze" => {
-            let v = p_str(p, "version").ok_or_else(|| RpcError::invalid("version required"))?;
-            let mut st = load(ctx).await;
-            st.snooze(v, now());
-            save(ctx, &st).await;
+            let v = version_param(p)?;
+            {
+                let _g = persist_lock().lock().await;
+                let mut st = load(ctx).await;
+                st.snooze(&v, now());
+                save(ctx, &st).await;
+            }
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.setAuto" => {
             let on = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
-            let mut st = load(ctx).await;
-            st.auto = Some(on);
-            save(ctx, &st).await;
+            {
+                let _g = persist_lock().lock().await;
+                let mut st = load(ctx).await;
+                st.auto = Some(on);
+                save(ctx, &st).await;
+            }
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.ackUpdated" => {
+            let _g = persist_lock().lock().await;
             let mut st = load(ctx).await;
             let current = u.current_version();
             if st.installed.as_ref().is_some_and(|i| i.version == current) {
@@ -320,6 +367,7 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
                     rt_set(ctx, |r| *r = Runtime::default());
                 }
             }
+            drop(_g);
             Ok(snapshot(ctx, u).await)
         }
         _ => Err(RpcError::invalid("unknown update method")),
@@ -331,6 +379,7 @@ async fn check(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
         return Ok(snapshot(ctx, u).await);
     }
     let found = u.check().await;
+    let _g = persist_lock().lock().await;
     let mut st = load(ctx).await;
     match found {
         Ok(info) => {
@@ -344,14 +393,20 @@ async fn check(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
         }
     }
     save(ctx, &st).await;
+    drop(_g);
     Ok(snapshot(ctx, u).await)
 }
 
 async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
     let current = u.current_version();
-    let Some(release) = load(ctx).await.available.filter(|a| a.version != current) else {
+    let saved = load(ctx).await;
+    let Some(release) = saved.available.filter(|a| a.version != current) else {
         return Err(RpcError::invalid("There is no newer version to install. Check for updates first."));
     };
+    // Already downloaded and waiting for a restart (a second window, a retry after the popup): nothing to fetch again.
+    if saved.installed.as_ref().is_some_and(|i| i.version == release.version) && rt_get(ctx).phase != Phase::Failed {
+        return Ok(snapshot(ctx, u).await);
+    }
     // Claim the install in one step: two clicks (two windows) must not start two downloads.
     let rt = {
         let mut m = lk(runtimes());
@@ -363,6 +418,7 @@ async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
         r.clone()
     };
     emit_progress(ctx, &rt);
+    let mut guard = InstallGuard { ctx: ctx.clone(), armed: true };
 
     let gate = Mutex::new(ProgressGate::new());
     let cb_ctx = ctx.clone();
@@ -376,12 +432,17 @@ async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
         });
         emit_progress(&cb_ctx, &rt);
     });
-    match u.install(cb).await {
+    let res = u.install(cb).await;
+    guard.armed = false;
+    match res {
         Ok(()) => {
             // Re-read: the download can take minutes, and a skip / snooze / auto-check choice made meanwhile must survive.
-            let mut st = load(ctx).await;
-            st.installed = Some(release);
-            save(ctx, &st).await;
+            {
+                let _g = persist_lock().lock().await;
+                let mut st = load(ctx).await;
+                st.installed = Some(release);
+                save(ctx, &st).await;
+            }
             let rt = rt_set(ctx, |r| {
                 r.phase = Phase::Ready;
                 r.error = None;
@@ -411,8 +472,11 @@ async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcR
     if !st.installed.as_ref().is_some_and(|i| i.version != current) {
         return Err(RpcError::invalid("No installed update is waiting for a restart."));
     }
-    if rt_get(ctx).phase == Phase::Restarting {
-        return Ok(snapshot(ctx, u).await);
+    match rt_get(ctx).phase {
+        Phase::Restarting => return Ok(snapshot(ctx, u).await),
+        // A newer version is downloading over the waiting one: restarting now would cut it off half written.
+        Phase::Downloading => return Err(RpcError::invalid("An update is still downloading. Restart when it is ready.")),
+        _ => {}
     }
     let running = running_tasks(ctx).await;
     if running["total"].as_u64().unwrap_or(0) > 0 && !force {
@@ -424,7 +488,8 @@ async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcR
     let claimed = {
         let mut m = lk(runtimes());
         let r = m.entry(rt_key(ctx)).or_default();
-        if r.phase == Phase::Restarting {
+        if matches!(r.phase, Phase::Restarting | Phase::Downloading) {
+            // Restarting already, or a download started while the running tasks were counted.
             None
         } else {
             r.phase = Phase::Restarting;

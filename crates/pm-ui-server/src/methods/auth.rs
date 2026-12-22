@@ -30,13 +30,15 @@ fn provider_status(st: &ProviderStatus) -> &'static str {
 }
 
 fn profile_value(k: &KeyInfo) -> Value {
+    // The key read from the provider's environment variable comes back on every start: it cannot be signed out here.
+    let from_env = k.label == ENV_LABEL;
     let mut v = json!({
         "profileId": k.label,
         "type": "api_key",
         "status": "ok",
         "displayName": format!("{} ({})", k.label, k.masked),
-        "source": "saved",
-        "logoutSupported": true,
+        "source": if from_env { "env" } else { "saved" },
+        "logoutSupported": !from_env,
         "enabled": k.enabled,
         "priority": k.priority,
     });
@@ -91,9 +93,31 @@ fn provider_param(p: &Value) -> Result<&str, RpcError> {
     p_str(p, "provider").ok_or_else(|| RpcError::invalid("provider required"))
 }
 
-/// Same rule as `polymind.keys.add`.
-fn valid_label(l: &str) -> bool {
-    l != "env" && l.len() <= 40 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+/// The label of the key the router reads from the provider's environment variable.
+pub(crate) const ENV_LABEL: &str = "env";
+
+/// A saved key's label (shared with `polymind.keys.add`). The caller trims it first; "env" in any case is reserved.
+pub(crate) fn valid_label(l: &str) -> bool {
+    !l.is_empty() && !l.eq_ignore_ascii_case(ENV_LABEL) && l.len() <= 40 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+}
+
+/// An API key as pasted: one token, no spaces, line breaks or control characters (shared with `polymind.keys.*`).
+pub(crate) fn valid_key(k: &str) -> bool {
+    !k.is_empty() && k.len() <= 4096 && !k.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// Every label must name a saved key of the provider, once: checked before anything changes, so a stale list from
+/// another window never leaves the order half applied.
+pub(crate) fn check_order(order: &[String], keys: &[KeyInfo]) -> Result<(), RpcError> {
+    for (i, l) in order.iter().enumerate() {
+        if order[..i].contains(l) {
+            return Err(RpcError::invalid(format!("key '{l}' is listed twice")));
+        }
+        if !keys.iter().any(|k| &k.label == l) {
+            return Err(RpcError::invalid(format!("not found: key '{l}'")));
+        }
+    }
+    Ok(())
 }
 
 fn refresh_models_later(ctx: &Arc<UiCtx>) {
@@ -113,7 +137,7 @@ fn keys_changed(ctx: &Arc<UiCtx>) {
 pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if key.len() > 4096 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    if !valid_key(key) {
         return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
     }
     let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
@@ -121,7 +145,7 @@ pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
     }
     let existing = st.keys;
-    let label = match p_str(p, "profileId") {
+    let label = match p_str(p, "profileId").map(str::trim) {
         Some(l) => {
             // "env" is the key read from the environment variable; a saved key must not take its place.
             if !valid_label(l) {
@@ -146,22 +170,39 @@ pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 pub(crate) async fn logout(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let mut labels = p_str_list(p, "profileIds");
+    if labels.iter().any(|l| l == ENV_LABEL) {
+        return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
+    }
     if labels.is_empty() {
-        labels = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).map(|s| s.keys.into_iter().filter(|k| k.label != "env").map(|k| k.label).collect()).unwrap_or_default();
+        labels = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).map(|s| s.keys.into_iter().filter(|k| k.label != ENV_LABEL).map(|k| k.label).collect()).unwrap_or_default();
     }
     let mut removed = Vec::new();
+    let mut failed = None;
     for l in labels {
-        ctx.deps.router.remove_key(provider, &l).await?;
-        removed.push(l);
+        match ctx.deps.router.remove_key(provider, &l).await {
+            Ok(()) => removed.push(l),
+            Err(e) => {
+                failed = Some(e);
+                break;
+            }
+        }
     }
-    refresh_models_later(ctx);
-    keys_changed(ctx);
+    // Keys removed before a failure are gone: the pages must show that even when the call fails.
+    if !removed.is_empty() {
+        refresh_models_later(ctx);
+        keys_changed(ctx);
+    }
+    if let Some(e) = failed {
+        return Err(e.into());
+    }
     Ok(json!({ "provider": provider, "removedProfiles": removed, "abortedRunIds": [] }))
 }
 
 pub(crate) async fn order_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let ids = p_str_list(p, "profileIds");
+    let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
+    check_order(&ids, &st.keys)?;
     for (i, l) in ids.iter().enumerate() {
         ctx.deps.router.set_key_priority(provider, l, (i as i32) * 10).await?;
     }
@@ -196,13 +237,32 @@ pub(crate) async fn probe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 #[cfg(test)]
 mod tests {
-    use super::valid_label;
+    use super::*;
 
     #[test]
     fn saved_keys_cannot_take_the_env_label() {
         assert!(valid_label("key-1") && valid_label("work key.2"));
-        for bad in ["env", "a/b", "x\ny", &"k".repeat(41)] {
+        for bad in ["env", "ENV", "Env", "", "a/b", "x\ny", "ç", &"k".repeat(41)] {
             assert!(!valid_label(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn keys_are_one_printable_token() {
+        assert!(valid_key("sk-abc_123.XYZ"));
+        for bad in ["", "a b", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{a0}b", &"k".repeat(4097)] {
+            assert!(!valid_key(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn key_order_is_checked_before_it_is_applied() {
+        let key = |l: &str| KeyInfo { provider_id: "groq".into(), label: l.into(), masked: "x".into(), priority: 0, enabled: true, cooldown_until: None, last_error: None };
+        let keys = [key("a"), key("b")];
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(check_order(&s(&["b", "a"]), &keys).is_ok());
+        assert!(check_order(&[], &keys).is_ok());
+        assert!(check_order(&s(&["a", "ghost"]), &keys).is_err(), "unknown label");
+        assert!(check_order(&s(&["a", "a"]), &keys).is_err(), "listed twice");
     }
 }

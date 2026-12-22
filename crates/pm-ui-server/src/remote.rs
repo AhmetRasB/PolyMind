@@ -368,9 +368,16 @@ pub trait RemoteControl: Send + Sync {
     /// A push hint for the phones (`kind` = `approval`; never any content). Called when an approval is requested.
     fn notify(&self, _kind: &str) {}
     /// The device's current grant. Consulted before every request of a live session, so `setScope` takes effect at
-    /// once. `None` = no opinion (the grant the session started with applies); revoke closes the session itself.
+    /// once. `None` = no opinion (the grant the session started with applies); revoke closes the session itself and
+    /// reports it through [`RemoteControl::device_revoked`].
     fn live_grant(&self, _device_id: &str) -> Option<DeviceGrant> {
         None
+    }
+    /// `true` = this phone was revoked (or removed with the account) on this computer. Consulted together with
+    /// [`RemoteControl::live_grant`]: a session of a revoked phone must not run another request, even in the short
+    /// window before the implementation closed it. The default (`false`) keeps the grant the session started with.
+    fn device_revoked(&self, _device_id: &str) -> bool {
+        false
     }
 }
 

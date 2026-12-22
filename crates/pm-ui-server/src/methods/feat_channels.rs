@@ -57,7 +57,8 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
             e.message = tr_message(&e.message);
             Err(e)
         }
-        Ok(mut v) if method == "polymind.channels.test" && v["simulated"] == true => {
+        // the simulated check and the runtime's fixed results; a platform's own error text stays as it came
+        Ok(mut v) if method == "polymind.channels.test" => {
             if let Some(s) = v["detail"].as_str().map(tr_message) {
                 v["detail"] = json!(s);
             }
@@ -119,6 +120,14 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("Simulated check (demo server): the token is stored, nothing was sent to the platform.", "Simülasyon denemesi (demo sunucusu): anahtar kayıtlı, platforma hiçbir şey gönderilmedi."),
     ("No token is stored for this channel.", "Bu kanal için kayıtlı bir anahtar yok."),
     ("Slack also needs the app-level token (xapp-...) before it can connect.", "Slack bağlanabilmek için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
+    ("the name must not contain line breaks", "Ad satır sonu içermemeli."),
+    ("not found: channel {}", "Bu kanal artık yok."),
+    // results of a real connection test (pm-gateway)
+    ("no token is stored for this channel", "Bu kanal için kayıtlı bir anahtar yok."),
+    ("no webhook secret is stored yet; save the channel to generate one", "Henüz kayıtlı bir webhook gizli anahtarı yok; oluşturmak için kanalı kaydedin."),
+    ("{} accepted the bot token.", "{} bot anahtarını kabul etti."),
+    ("The bot token works, but the app-level token (xapp-...) for Socket Mode is missing.", "Bot anahtarı çalışıyor, ancak Socket Mode için uygulama düzeyindeki anahtar (xapp-...) eksik."),
+    ("The webhook secret is stored. Nothing was sent.", "Webhook gizli anahtarı kayıtlı. Hiçbir şey gönderilmedi."),
 ];
 
 fn tr_message(msg: &str) -> String {
@@ -332,10 +341,20 @@ async fn gateway_base(ctx: &Arc<UiCtx>) -> (Option<String>, bool) {
         Some(gw) => {
             let st = gw.status().await;
             // Not running: still offer the address it will have once started (from the saved host and port).
-            let planned = if st.running { st.url } else { let c = gw.config().await; Some(format!("http://{}:{}", c.host, c.port)) };
+            let planned = if st.running { st.url } else { let c = gw.config().await; Some(format!("http://{}:{}", url_host(&c.host), c.port)) };
             (planned, st.running)
         }
         None => (None, false),
+    }
+}
+
+/// A host as it goes into a URL: an IPv6 address needs brackets ("[::1]").
+fn url_host(h: &str) -> String {
+    let h = h.trim();
+    if h.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{h}]")
+    } else {
+        h.to_string()
     }
 }
 
@@ -419,6 +438,9 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
         if n.is_empty() || n.chars().count() > 80 {
             return Err(RpcError::invalid("name must be 1-80 characters"));
         }
+        if n.chars().any(char::is_control) {
+            return Err(RpcError::invalid("the name must not contain line breaks"));
+        }
         cfg.name = n.to_string();
     }
     if cfg.name.trim().is_empty() {
@@ -456,10 +478,11 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
             if s.chars().count() > 128 || s.chars().any(char::is_control) {
                 return Err(RpcError::invalid("an allowed sender is not valid"));
             }
+            // checked while reading, so a huge list is refused before the duplicate check gets slow
+            if list.len() >= MAX_ALLOW {
+                return Err(RpcError::invalid(format!("at most {MAX_ALLOW} allowed senders")));
+            }
             list.push(s);
-        }
-        if list.len() > MAX_ALLOW {
-            return Err(RpcError::invalid(format!("at most {MAX_ALLOW} allowed senders")));
         }
         cfg.allow_from = list;
     }
@@ -660,7 +683,8 @@ async fn resolve_pairing(ctx: &Arc<UiCtx>, channel_id: &str, code: &str, approve
 async fn pairing_resolve(ctx: &Arc<UiCtx>, p: &Value, approve: bool) -> RpcResult {
     let channel = p_str(p, "channelId").ok_or_else(|| RpcError::invalid("channelId required"))?;
     let code = p_str(p, "code").ok_or_else(|| RpcError::invalid("code required"))?;
-    let sender = find_row(ctx, channel).await.and_then(|r| r.pairings.iter().find(|q| q.code == code.trim()).map(|q| q.sender.clone()));
+    let code = code.trim();
+    let sender = find_row(ctx, channel).await.and_then(|r| r.pairings.iter().find(|q| q.code == code).map(|q| q.sender.clone()));
     resolve_pairing(ctx, channel, code, approve).await?;
     Ok(json!({ "ok": true, "sender": sender, "approved": approve }))
 }
@@ -748,7 +772,8 @@ async fn upstream_pairing_list(ctx: &Arc<UiCtx>) -> RpcResult {
 async fn upstream_pairing_resolve(ctx: &Arc<UiCtx>, p: &Value, approve: bool) -> RpcResult {
     let account = p_str(p, "accountId").ok_or_else(|| RpcError::invalid("accountId required"))?;
     let code = p_str(p, "requestId").ok_or_else(|| RpcError::invalid("requestId required"))?;
-    let sender = find_row(ctx, account).await.and_then(|r| r.pairings.iter().find(|q| q.code == code.trim()).map(|q| q.sender.clone())).unwrap_or_default();
+    let code = code.trim();
+    let sender = find_row(ctx, account).await.and_then(|r| r.pairings.iter().find(|q| q.code == code).map(|q| q.sender.clone())).unwrap_or_default();
     resolve_pairing(ctx, account, code, approve).await?;
     if approve {
         Ok(json!({ "requestId": code, "senderId": sender, "notification": "not-requested", "commandOwnerBootstrap": "not-requested", "identityLink": "not-requested" }))
@@ -805,5 +830,17 @@ mod tests {
         let e = parse_kind("whatsapp").unwrap_err();
         assert!(tr_message(&e.message).starts_with("WhatsApp kullanılamıyor"), "{}", tr_message(&e.message));
         assert_eq!(tr_message("gateway exploded"), "gateway exploded");
+        // fixed results of a real connection test
+        assert_eq!(tr_message("Telegram accepted the bot token."), "Telegram bot anahtarını kabul etti.");
+        assert_eq!(tr_message("no token is stored for this channel"), "Bu kanal için kayıtlı bir anahtar yok.");
+        assert_eq!(tr_message("not found: channel 1234"), "Bu kanal artık yok.");
+        assert!(tr_message("The bot token works, but the app-level token (xapp-...) for Socket Mode is missing.").starts_with("Bot anahtarı çalışıyor"));
+    }
+
+    #[test]
+    fn planned_webhook_address_brackets_ipv6() {
+        assert_eq!(url_host("127.0.0.1"), "127.0.0.1");
+        assert_eq!(url_host("::1"), "[::1]");
+        assert_eq!(url_host("localhost"), "localhost");
     }
 }

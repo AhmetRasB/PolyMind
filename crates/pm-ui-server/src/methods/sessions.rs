@@ -38,39 +38,90 @@ fn is_internal(s: &SessionMeta) -> bool {
 /// Lower-cased `s` for matching, with the byte offset in `s` of every byte of the result (plus one past the end).
 /// Folds per character so offsets stay exact, and maps the Turkish dotted capital `İ` to a plain `i` (Rust's
 /// `to_lowercase` gives `i` + a combining dot, which would neither match "istanbul" nor keep offsets aligned).
-fn fold_case(s: &str) -> (String, Vec<usize>) {
+/// With `loose` also without accents (`ş` -> `s`, `ı` -> `i`, `é` -> `e`, combining marks dropped): the transcript
+/// search index ignores diacritics, so "gunes" finds "Güneş" and the snippet must find it too.
+pub(crate) fn fold_with(s: &str, loose: bool) -> (String, Vec<usize>) {
     let mut out = String::with_capacity(s.len());
     let mut map = Vec::with_capacity(s.len() + 1);
     for (i, c) in s.char_indices() {
         let before = out.len();
         if c == 'İ' {
             out.push('i');
+        } else if loose && ('\u{300}'..='\u{36f}').contains(&c) {
+            // a combining accent (decomposed text): nothing
+        } else if loose {
+            out.extend(c.to_lowercase().map(base_letter));
         } else {
             out.extend(c.to_lowercase());
         }
-        map.extend(std::iter::repeat(i).take(out.len() - before));
+        map.extend(std::iter::repeat_n(i, out.len() - before));
     }
     map.push(s.len());
     (out, map)
 }
 
-/// ~60 bytes of context either side of the first case-insensitive match of `q_folded` (already folded), on char
-/// boundaries, newlines flattened. None when the text does not contain the query.
-fn snippet_around(text: &str, q_folded: &str) -> Option<String> {
-    let (lower, map) = fold_case(text);
-    let at_l = lower.find(q_folded)?;
-    let at = map[at_l];
-    let match_end = map[at_l + q_folded.len()];
+/// The plain letter under a lower-case accented Latin letter (Turkish and the common Western European ones).
+fn base_letter(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'ç' | 'ć' | 'č' => 'c',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ę' | 'ě' => 'e',
+        'ğ' => 'g',
+        'ì' | 'í' | 'î' | 'ï' | 'ı' | 'ī' => 'i',
+        'ñ' | 'ń' | 'ň' => 'n',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ő' => 'o',
+        'ś' | 'ş' | 'š' => 's',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' | 'ů' | 'ű' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ź' | 'ż' | 'ž' => 'z',
+        _ => c,
+    }
+}
+
+/// Whether `haystack` contains `needle`, ignoring case and accents (the chat list's title filter).
+fn loose_contains(haystack: &str, needle: &str) -> bool {
+    fold_with(haystack, true).0.contains(&fold_with(needle, true).0)
+}
+
+/// The search snippet for a transcript hit: ~60 bytes either side of the first match of `query`. Tried in order:
+/// the whole query by case, then also ignoring accents, then each of its words (longest first), because the search
+/// index matches words in any order and without accents. A hit whose shown text has none of them (the match was in
+/// an attached file) gets the start of the message. None for a message without text.
+fn snippet_for(text: &str, query: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let mut words: Vec<&str> = query.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    words.sort_by_key(|w| std::cmp::Reverse(w.len()));
+    let strict = fold_with(text, false);
+    let loose = fold_with(text, true);
+    let needles = std::iter::once((fold_with(query, false).0, false))
+        .chain(std::iter::once((fold_with(query, true).0, true)))
+        .chain(words.into_iter().map(|w| (fold_with(w, true).0, true)));
+    for (needle, is_loose) in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let (folded, map) = if is_loose { &loose } else { &strict };
+        if let Some(at) = folded.find(&needle) {
+            return Some(cut_around(text, map[at], map[at + needle.len()]));
+        }
+    }
+    Some(cut_around(text, 0, 60))
+}
+
+/// `text[at..match_end]` with ~60 bytes either side, on char boundaries, newlines flattened, `…` where cut.
+fn cut_around(text: &str, at: usize, match_end: usize) -> String {
     let start = text.char_indices().map(|(i, _)| i).find(|&i| i + 60 >= at).unwrap_or(0);
     let end = text.char_indices().map(|(i, _)| i).find(|&i| i >= match_end + 60).unwrap_or(text.len());
-    let mut snippet = text[start..end].replace('\n', " ");
+    let mut snippet = text[start..end].replace(['\r', '\n'], " ");
     if start > 0 {
         snippet.insert(0, '…');
     }
     if end < text.len() {
         snippet.push('…');
     }
-    Some(snippet)
+    snippet
 }
 
 /// The wire key of `meta`'s parent chat (for `spawnedBy`), None for a top-level chat.
@@ -108,8 +159,7 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         sessions.retain(|s| s.kind != SessionKind::SubAgent);
     }
     if let Some(q) = p_str(p, "search") {
-        let q = q.to_lowercase();
-        sessions.retain(|s| s.title.to_lowercase().contains(&q));
+        sessions.retain(|s| loose_contains(&s.title, q));
     }
     if let Some(pin) = p_bool(p, "pinned") {
         sessions.retain(|s| s.pinned == pin);
@@ -130,7 +180,7 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         sessions = keep;
     }
-    sessions.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
     let total = sessions.len();
     let offset = p_u64(p, "offset").unwrap_or(0) as usize;
     let limit = p_u64(p, "limit").unwrap_or(500).clamp(1, 2000) as usize;
@@ -165,12 +215,14 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let limit = p_u64(p, "limit").unwrap_or(25).clamp(1, 25) as usize;
     let hits = ctx.deps.store.search_messages(query, 200).await?;
     let agents = ctx.load_agents().await;
-    let q = fold_case(query).0;
     let mut results = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (meta, msg) in hits {
-        if meta.archived || results.len() >= limit || is_internal(&meta) {
+        if results.len() >= limit {
+            break;
+        }
+        if meta.archived || is_internal(&meta) {
             continue;
         }
         let role = match msg.role {
@@ -178,7 +230,7 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Role::Assistant => "assistant",
             _ => continue,
         };
-        let Some(snippet) = snippet_around(&msg.text(), &q) else { continue };
+        let Some(snippet) = snippet_for(&msg.text(), query) else { continue };
         let key = ctx.key_of(&meta, &agents);
         results.push(json!({
             "sessionKey": key,
@@ -233,6 +285,14 @@ pub(crate) async fn subscribe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "subscribed": true }))
 }
 
+/// A `permissionMode` param, when there is one, that `apply_permission_mode` would refuse.
+fn check_permission_mode(p: &Value) -> Result<(), RpcError> {
+    match p_str(p, "permissionMode") {
+        Some(mode) if parse_permission_mode(mode).is_none() => Err(RpcError::invalid(format!("invalid permissionMode: {mode}"))),
+        _ => Ok(()),
+    }
+}
+
 async fn apply_permission_mode(ctx: &UiCtx, id: &str, mode: &str) -> Result<(), RpcError> {
     let (agent_mode, aa) = parse_permission_mode(mode).ok_or_else(|| RpcError::invalid(format!("invalid permissionMode: {mode}")))?;
     ctx.deps.engine.set_mode(id, agent_mode).await?;
@@ -254,6 +314,8 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             }
         }
     }
+    // refuse a bad mode before anything is created: a half-made chat would stay in the list after the error
+    check_permission_mode(p)?;
     let agents = ctx.load_agents().await;
     let agent = sanitize_agent_id(p_str(p, "agentId").unwrap_or(MAIN_AGENT));
     let profile = if agent == MAIN_AGENT { None } else { ctx.find_profile(&agents, &agent) };
@@ -359,6 +421,8 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
 pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let store = &ctx.deps.store;
+    // checked first, so a refused mode does not leave the rest of the patch half applied
+    check_permission_mode(p)?;
     let mut meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     let mut touch = false;
     let mut mutated = false;
@@ -436,21 +500,48 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let agents = ctx.load_agents().await;
     let canonical = ctx.key_of(&meta, &agents);
     let agent = ctx.agent_id_of(&meta, &agents);
-    abort_session(ctx, &meta.id, None, true);
-    ctx.deps.engine.cancel_session(&meta.id);
-    ctx.deps.store.delete_session(&meta.id).await?;
-    for kv in [format!("{KV_CAT}{}", meta.id), format!("{}{}", crate::ctx::KV_UNREAD, meta.id), format!("{}{}", crate::ctx::KV_EPOCH, meta.id)] {
-        let _ = ctx.deps.store.kv_delete(&kv).await;
+    // The store deletes the chats under this one too: stop their runs and drop their state as well, or a running
+    // sub-chat keeps writing into a chat that no longer exists and the list keeps showing it.
+    let kids = descendants(ctx, &meta.id).await;
+    let kid_keys: Vec<(String, String)> = kids.iter().map(|k| (ctx.key_of(k, &agents), ctx.agent_id_of(k, &agents))).collect();
+    for s in std::iter::once(&meta).chain(kids.iter()) {
+        abort_session(ctx, &s.id, None, true);
+        ctx.deps.engine.cancel_session(&s.id);
     }
-    ctx.set_unread(&meta.id, false).await;
+    ctx.deps.store.delete_session(&meta.id).await?;
+    for s in std::iter::once(&meta).chain(kids.iter()) {
+        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id)] {
+            let _ = ctx.deps.store.kv_delete(&kv).await;
+        }
+        ctx.set_unread(&s.id, false).await;
+        crate::ctx::lk(&ctx.status).remove(&s.id);
+        crate::ctx::lk(&ctx.seq).remove(&s.id);
+    }
     if ctx.is_main(&meta.id) {
         ctx.mains.write().unwrap_or_else(|e| e.into_inner()).retain(|_, id| *id != meta.id);
         let _ = ctx.deps.store.kv_delete(&format!("{}{agent}", crate::ctx::KV_MAIN)).await;
     }
-    crate::ctx::lk(&ctx.status).remove(&meta.id);
-    crate::ctx::lk(&ctx.seq).remove(&meta.id);
+    for (key, kid_agent) in kid_keys {
+        ctx.emit_event("sessions.changed", json!({ "sessionKey": key, "agentId": kid_agent, "reason": "delete", "ts": now() }));
+    }
     ctx.emit_event("sessions.changed", json!({ "sessionKey": canonical, "agentId": agent, "reason": "delete", "ts": now() }));
     Ok(json!({ "ok": true, "key": canonical, "deleted": true, "archived": [] }))
+}
+
+/// Every chat under `id` at any depth (forks, sub-chats, sub-agent runs). Cycle-safe.
+async fn descendants(ctx: &UiCtx, id: &str) -> Vec<SessionMeta> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::from([id.to_string()]);
+    let mut queue = vec![id.to_string()];
+    while let Some(pid) = queue.pop() {
+        for c in ctx.deps.store.child_sessions(&pid).await.unwrap_or_default() {
+            if seen.insert(c.id.clone()) {
+                queue.push(c.id.clone());
+                out.push(c);
+            }
+        }
+    }
+    out
 }
 
 /// Clear the transcript and rotate the wire `sessionId`.
@@ -464,22 +555,32 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     ctx.deps.engine.cancel_session(&meta.id);
     let store = &ctx.deps.store;
     let children = store.child_sessions(&meta.id).await?;
-    for c in &children {
+    for (i, c) in children.iter().enumerate() {
         let mut detached = c.clone();
         detached.parent_id = None;
-        store.upsert_session(&detached).await?;
+        if let Err(e) = store.upsert_session(&detached).await {
+            for done in &children[..i] {
+                let _ = store.upsert_session(done).await;
+            }
+            return Err(e.into());
+        }
     }
-    let deleted = store.delete_session(&meta.id).await;
-    // re-attach even when the delete failed, so a failed reset never orphans the child chats
-    for c in &children {
-        store.upsert_session(c).await?;
+    if let Err(e) = store.delete_session(&meta.id).await {
+        // re-attach when the delete failed, so a failed reset never orphans the child chats
+        for c in &children {
+            let _ = store.upsert_session(c).await;
+        }
+        return Err(e.into());
     }
-    deleted?;
+    // the chat row comes back before its children are re-attached: a failure there loses no chat
     let mut fresh = meta.clone();
     fresh.updated_at = now();
     fresh.total_tokens = 0;
     fresh.cost_usd = 0.0;
     store.upsert_session(&fresh).await?;
+    for c in &children {
+        store.upsert_session(c).await?;
+    }
     let _ = store.kv_delete(&format!("engine:summary:{}", meta.id)).await;
     ctx.bump_epoch(&meta.id).await;
     crate::ctx::lk(&ctx.status).remove(&meta.id);
@@ -548,6 +649,12 @@ struct Groups {
     section_order: Vec<String>,
 }
 
+/// Group edits read, change and write back one stored list: two at once must not lose one of them.
+fn groups_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 async fn load_groups(ctx: &UiCtx) -> Groups {
     let v = ctx.deps.store.kv_get(KV_GROUPS).await.ok().flatten().unwrap_or(Value::Null);
     let strs = |k: &str| -> Vec<String> { v.get(k).and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default() };
@@ -593,6 +700,7 @@ fn group_name(p: &Value) -> Result<String, RpcError> {
 
 pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = group_name(p)?;
+    let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     if !g.names.contains(&name) {
         g.names.push(name);
@@ -605,6 +713,7 @@ pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = group_name(p)?;
     let to = p_str(p, "to").ok_or_else(|| RpcError::invalid("to required"))?.to_string();
+    let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     for n in &mut g.names {
         if *n == name {
@@ -624,6 +733,7 @@ pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = group_name(p)?;
+    let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     g.names.retain(|n| *n != name);
     for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
@@ -637,6 +747,7 @@ pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 pub(crate) async fn groups_put(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     if p_has(p, "names") {
         g.names = clean_names(p_str_list(p, "names"));
@@ -690,15 +801,34 @@ mod tests {
 
     #[test]
     fn snippets_match_turkish_case_and_stay_aligned() {
-        let q = fold_case("istanbul").0;
-        assert_eq!(fold_case("İSTANBUL").0, q, "the dotted capital folds to a plain i");
+        assert_eq!(fold_with("İSTANBUL", false).0, "istanbul", "the dotted capital folds to a plain i");
         let text = format!("{}İstanbul'a gittik", "İ".repeat(100));
-        let s = snippet_around(&text, &q).expect("match");
+        let s = snippet_for(&text, "istanbul").expect("match");
         assert!(s.contains("İstanbul'a gittik"), "{s}");
         assert!(s.starts_with('…') && !s.ends_with('…'), "{s}");
-        assert!(snippet_around("nothing here", &q).is_none());
         // a match at the very end, multi-byte text around it, never panics
-        assert_eq!(snippet_around("çok güzel ğ", &fold_case("Ğ").0).as_deref(), Some("çok güzel ğ"));
+        assert_eq!(snippet_for("çok güzel ğ", "Ğ").as_deref(), Some("çok güzel ğ"));
+        assert!(snippet_for("  ", "x").is_none(), "no text, no hit");
+    }
+
+    #[test]
+    fn snippets_follow_the_index_without_accents_and_by_word() {
+        let filler = "x".repeat(200);
+        // the search index ignores accents: "gunes" finds "Güneş", and so must the snippet
+        let s = snippet_for(&format!("{filler} bugün Güneş açtı"), "gunes").unwrap();
+        assert!(s.contains("Güneş açtı"), "{s}");
+        // decomposed text (u + combining diaeresis) too
+        let s = snippet_for(&format!("{filler} Gu\u{308}nes"), "günes").unwrap();
+        assert!(s.contains("Gu\u{308}nes"), "{s}");
+        // words in another order than typed: the snippet shows the longest word
+        let s = snippet_for(&format!("{filler} the build passed on linux {filler}"), "linux build").unwrap();
+        assert!(s.contains("linux"), "{s}");
+        // a hit whose shown text has none of the words (the match was in an attachment): the start of the message
+        let s = snippet_for(&format!("look at this file\r\n{filler}"), "zebra").unwrap();
+        assert!(s.starts_with("look at this file  x") && s.ends_with('…'), "{s}");
+        assert!(loose_contains("Şirket Planı", "sirket plani"));
+        assert!(loose_contains("İSTANBUL notları", "istanbul"));
+        assert!(!loose_contains("Ankara", "izmir"));
     }
 
     #[test]

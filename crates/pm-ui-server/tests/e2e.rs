@@ -120,6 +120,36 @@ async fn harness() -> Harness {
     Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), gate, server, _store: store }
 }
 
+/// The settings the user saved (`app/settings`) are back in the engine once the server started; a value that no
+/// longer parses keeps the built-in default instead of failing the start.
+#[tokio::test]
+async fn saved_engine_settings_are_restored_at_start() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .kv_set("app/settings", &json!({ "maxTurns": 7, "globalInstructions": "Yanıtları Türkçe ver.", "checkpointsEnabled": "not a bool" }))
+        .await
+        .unwrap();
+    let hub = UiEventHub::new();
+    let gate = Arc::new(UiPermissionGate::new());
+    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), Router::builtin_catalog()).await.unwrap();
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+    let cfg = EngineConfig { checkpoints_enabled: true, ..Default::default() };
+    let engine = Engine::new(
+        EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+        cfg,
+    );
+    let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+    let deps = UiDeps { engine: engine.clone(), router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let server = UiServer::new(deps, UiConfig { tick_interval_ms: 60_000, ..Default::default() });
+    assert_eq!(engine.config().max_turns, 60, "nothing applied before start");
+    server.start().await.unwrap();
+    let c = engine.config();
+    assert_eq!(c.max_turns, 7);
+    assert_eq!(c.global_instructions, "Yanıtları Türkçe ver.");
+    assert!(c.checkpoints_enabled, "an unreadable saved value keeps the default");
+    server.stop().await;
+}
+
 // ---------------------------------------------------------------- client
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;

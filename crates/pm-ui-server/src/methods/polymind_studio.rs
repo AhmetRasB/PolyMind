@@ -580,7 +580,6 @@ fn model_json(m: &MediaModelInfo) -> Value {
         "local": m.local,
         "voices": m.voices,
         "sizes": m.sizes,
-        "priceHint": m.price_hint,
         "languages": pm_media::lang::languages(&m.model.to_string()),
         "turkishReason": pm_media::lang::turkish_reason(m.kind, &m.model.to_string()),
         "signupUrl": if m.needs_key { signup_url(provider) } else { None },

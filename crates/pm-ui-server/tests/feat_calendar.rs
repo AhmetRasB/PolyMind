@@ -34,7 +34,10 @@ async fn feed_server(feed: String) -> u16 {
                 let n = s.read(&mut buf).await.unwrap_or(0);
                 let req = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (status, headers, body): (&str, String, Vec<u8>) = if path.starts_with("/cal.ics") {
+                if path.starts_with("/slow") {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                }
+                let (status, headers, body): (&str, String, Vec<u8>) = if path.starts_with("/cal.ics") || path.starts_with("/slow") {
                     ("200 OK", "Content-Type: text/calendar\r\n".into(), feed.into_bytes())
                 } else if path.starts_with("/html") {
                     ("200 OK", "Content-Type: text/html\r\n".into(), b"<html>Sign in</html>".to_vec())
@@ -236,6 +239,7 @@ async fn meeting_record_from_an_event_is_linked_once() {
     assert_eq!(m["date"], d0);
     assert_eq!(m["participants"], json!(["Ayse", "Can"]));
     assert!(m["notes"].as_str().unwrap().contains("https://meet.google.com/abc-defg-hij"));
+    assert!(m["notes"].as_str().unwrap().starts_with("Join: "), "{m}");
     // again: the same record comes back, no duplicate
     let r2 = c.request("polymind.calendar.createMeeting", json!({ "eventId": e["id"] })).await;
     assert_eq!(r2["existing"], true);
@@ -244,8 +248,14 @@ async fn meeting_record_from_an_event_is_linked_once() {
     // the event now points at its record
     let ev = c.request("polymind.calendar.events", json!({ "fromMs": d0 - DAY, "toMs": d0 + 2 * DAY })).await;
     assert_eq!(ev["events"][0]["meetingId"], m["id"]);
-    // unknown event
-    assert_eq!(c.request_raw("polymind.calendar.createMeeting", json!({ "eventId": "nope" })).await["ok"], false);
+    // unknown event, with a code the page can translate
+    let r = c.request_raw("polymind.calendar.createMeeting", json!({ "eventId": "nope" })).await;
+    assert_eq!(r["error"]["details"]["code"], "EVENT_NOT_FOUND", "{r}");
+    // labels follow the page language
+    let wide = c.request("polymind.calendar.events", json!({ "fromMs": d0 - DAY, "toMs": d0 + 10 * DAY })).await;
+    let z = wide["events"].as_array().unwrap().iter().find(|e| e["uid"] == "zoom@t").unwrap().clone();
+    let r = c.request("polymind.calendar.createMeeting", json!({ "eventId": z["id"], "language": "tr" })).await;
+    assert!(r["meeting"]["notes"].as_str().unwrap().starts_with("Katıl: https://us02web.zoom.us/"), "{r}");
 }
 
 #[tokio::test]
@@ -271,8 +281,12 @@ async fn private_networks_odd_schemes_html_and_big_files_are_refused() {
         let t = c.request("polymind.calendar.sources.test", json!({ "url": url })).await;
         assert_eq!(t["ok"], false, "{why} should be refused: {t}");
         assert!(!t["error"].as_str().unwrap_or("").is_empty(), "{why}");
+        // every refusal has a stable code the page can translate
+        let code = t["errorCode"].as_str().unwrap_or("");
+        assert!(!code.is_empty() && code != "FAILED", "{why}: {t}");
         let a = c.request_raw("polymind.calendar.sources.add", json!({ "url": url })).await;
         assert_eq!(a["ok"], false, "{why}");
+        assert_eq!(a["error"]["details"]["code"], code, "{why}: {a}");
         // errors never repeat the link
         assert!(!a.to_string().contains("meta-data") && !a.to_string().contains(&format!("{port}")), "{why}: {a}");
     }
@@ -312,4 +326,34 @@ async fn ics_file_import_settings_and_connectors() {
     let l = c.request("polymind.calendar.sources.list", json!({})).await;
     assert_eq!(l["connectors"][1]["lastOk"], false);
     assert!(l["connectors"][1]["lastError"].as_str().unwrap().contains("not installed"));
+    assert_eq!(l["connectors"][1]["lastErrorCode"], "CONNECTOR_NOT_INSTALLED");
+}
+
+#[tokio::test]
+async fn a_slow_refresh_keeps_a_rename_made_meanwhile_and_never_brings_back_a_removed_calendar() {
+    let (ics, _) = feed();
+    let port = feed_server(ics).await;
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let mut c2 = Client::open(&h).await;
+    let added = c.request("polymind.calendar.sources.add", json!({ "url": format!("http://127.0.0.1:{port}/slow.ics") })).await;
+    let id = added["source"]["id"].as_str().unwrap().to_string();
+
+    // renamed and switched off while the refresh is downloading: both survive the refresh
+    let (r, _) = tokio::join!(c2.request("polymind.calendar.sources.refresh", json!({ "id": id })), async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        c.request("polymind.calendar.sources.update", json!({ "id": id, "name": "Renamed", "enabled": false })).await
+    });
+    assert_eq!(r["results"][0]["ok"], true, "{r}");
+    let s = &c.request("polymind.calendar.sources.list", json!({})).await["sources"][0];
+    assert_eq!((s["name"].clone(), s["enabled"].clone(), s["lastOk"].clone()), (json!("Renamed"), json!(false), json!(true)), "{s}");
+
+    // removed while the refresh is downloading: it stays removed, and its events are gone
+    let (_, _) = tokio::join!(c2.request("polymind.calendar.sources.refresh", json!({ "id": id })), async {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        c.request("polymind.calendar.sources.remove", json!({ "id": id })).await
+    });
+    assert_eq!(c.request("polymind.calendar.sources.list", json!({})).await["sources"].as_array().unwrap().len(), 0);
+    let u = c.request_raw("polymind.calendar.sources.update", json!({ "id": id, "enabled": true })).await;
+    assert_eq!(u["error"]["details"]["code"], "SOURCE_NOT_FOUND", "{u}");
 }

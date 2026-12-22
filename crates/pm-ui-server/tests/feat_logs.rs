@@ -295,6 +295,9 @@ async fn connected_screens_are_listed_renamed_and_disconnected() {
     let again = me.request("device.pair.list", json!({})).await;
     let d = again["paired"].as_array().unwrap().iter().find(|d| d["deviceId"] == "screen-other").unwrap().clone();
     assert_eq!(d["operatorLabel"], "Desk monitor");
+    // a label stays on one line
+    let r = me.request("device.pair.rename", json!({ "deviceId": "screen-other", "label": "Çalışma\nmasası\t" })).await;
+    assert_eq!(r["label"], "Çalışma masası");
     me.request("device.pair.rename", json!({ "deviceId": "screen-other", "label": "  " })).await;
     let cleared = me.request("device.pair.list", json!({})).await;
     assert!(cleared["paired"].as_array().unwrap().iter().find(|d| d["deviceId"] == "screen-other").unwrap().get("operatorLabel").is_none());
@@ -313,6 +316,16 @@ async fn connected_screens_are_listed_renamed_and_disconnected() {
     assert_eq!(left["paired"].as_array().unwrap().len(), 1);
     assert_eq!(left["paired"][0]["deviceId"], "screen-me");
     assert_eq!(me.request("status", json!({})).await["connections"], 1);
+}
+
+#[tokio::test]
+async fn debug_snapshot_says_tracking_is_on_before_the_first_counted_call() {
+    let h = harness().await;
+    let (mut c, _hello) = Client::open(&h, "dbg-first").await;
+    // the very first request on a fresh server: nothing has been counted yet, but tracking is installed
+    let snap = c.request("polymind.debug.snapshot", json!({})).await;
+    assert_eq!(snap["rpc"]["tracked"], true);
+    assert_eq!(snap["rpc"]["failed"], 0);
 }
 
 #[tokio::test]

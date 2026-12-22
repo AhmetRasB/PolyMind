@@ -67,7 +67,7 @@ const KV_PREFIX: &str = "meetings/m/";
 const PROVIDER_ID: &str = "polymind-meetings";
 const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSCRIPT_CHARS: usize = 2_000_000;
-/// Transcripts longer than this are summarized in pieces first (small free models have small context windows).
+/// Transcripts longer than this are summarized in pieces first (small models have small context windows).
 const CHUNK_CHARS: usize = 14_000;
 const MAX_CHUNKS: usize = 24;
 const SUMMARY_TIMEOUT_SECS: u64 = 180;
@@ -169,6 +169,10 @@ pub struct Meeting {
     /// "empty" | "transcribing" | "ready" | "failed"
     pub status: String,
     pub error: Option<String>,
+    /// Stable code for `error` (`TRANSCRIPTION_LOST`, `NO_SPEECH`, ...), so the page can say it in the user's
+    /// language; `error` stays the English text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
     pub segments: Vec<Segment>,
     pub audio: Option<AudioRef>,
     pub job: Option<JobRef>,
@@ -177,13 +181,25 @@ pub struct Meeting {
     pub updated_at: i64,
 }
 
+impl Meeting {
+    fn set_error(&mut self, code: &str, message: impl Into<String>) {
+        self.error = Some(message.into());
+        self.error_code = Some(code.to_string());
+    }
+
+    fn clear_error(&mut self) {
+        self.error = None;
+        self.error_code = None;
+    }
+}
+
 fn kv_key(id: &str) -> String {
     format!("{KV_PREFIX}{id}")
 }
 
 async fn load(ctx: &UiCtx, id: &str) -> Result<Meeting, RpcError> {
-    let v = ctx.deps.store.kv_get(&kv_key(id)).await?.ok_or_else(|| RpcError::invalid("meeting not found"))?;
-    serde_json::from_value(v).map_err(|e| RpcError::invalid(format!("meeting record is damaged: {e}")))
+    let v = ctx.deps.store.kv_get(&kv_key(id)).await?.ok_or_else(|| RpcError::invalid("meeting not found").with_detail_code("MEETING_NOT_FOUND"))?;
+    serde_json::from_value(v).map_err(|e| RpcError::invalid(format!("meeting record is damaged: {e}")).with_detail_code("MEETING_DAMAGED"))
 }
 
 async fn save(ctx: &UiCtx, m: &Meeting) -> Result<(), RpcError> {
@@ -472,14 +488,31 @@ fn opt_str(v: &Value, k: &str) -> Option<String> {
     v.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null")).map(str::to_string)
 }
 
-/// Extracts the first top-level JSON object from a model reply (tolerates code fences and chatter around it).
+/// Extracts the JSON object from a model reply (tolerates code fences and chatter around it, including chatter that
+/// itself has braces, such as "{name}" before the object or an example after it).
 fn extract_json(text: &str) -> Option<Value> {
     let start = text.find('{')?;
     let end = text.rfind('}')?;
     if end <= start {
         return None;
     }
-    serde_json::from_str::<Value>(&text[start..=end]).ok().filter(Value::is_object)
+    if let Some(v) = serde_json::from_str::<Value>(&text[start..=end]).ok().filter(Value::is_object) {
+        return Some(v);
+    }
+    // The widest span failed: read one value from each '{' and keep the first object that has a summary in it.
+    let mut first: Option<Value> = None;
+    for (i, _) in text.match_indices('{').take(64) {
+        let mut it = serde_json::Deserializer::from_str(&text[i..]).into_iter::<Value>();
+        if let Some(Ok(v)) = it.next() {
+            if v.get("overview").is_some() || v.get("summary").is_some() {
+                return Some(v);
+            }
+            if v.is_object() && first.is_none() {
+                first = Some(v);
+            }
+        }
+    }
+    first
 }
 
 /// Builds a [`Summary`] from the model's JSON reply. None when the reply is not the requested shape.
@@ -667,14 +700,14 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, system: &str, prompt: Stri
     let prefs = RoutingPrefs::default();
     let cancel = CancellationToken::new();
     let run = async {
-        let (used, mut stream) = ctx.deps.router.chat_stream(target, &prefs, req, cancel.clone()).await.map_err(|e| RpcError::unavailable(format!("the model could not be reached: {e}")))?;
+        let (used, mut stream) = ctx.deps.router.chat_stream(target, &prefs, req, cancel.clone()).await.map_err(|e| RpcError::unavailable(format!("the model could not be reached: {e}")).with_detail_code("MODEL_UNREACHABLE"))?;
         let mut text = String::new();
         while let Some(ev) = stream.next().await {
             match ev {
                 Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
                 Ok(StreamEvent::Done { .. }) => break,
                 Ok(_) => {}
-                Err(e) => return Err(RpcError::unavailable(format!("the model failed: {e}"))),
+                Err(e) => return Err(RpcError::unavailable(format!("the model failed: {e}")).with_detail_code("MODEL_FAILED")),
             }
         }
         Ok((text, Some(used)))
@@ -683,7 +716,7 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, system: &str, prompt: Stri
         Ok(r) => r,
         Err(_) => {
             cancel.cancel();
-            Err(RpcError::unavailable("the model took too long to answer"))
+            Err(RpcError::unavailable("the model took too long to answer").with_detail_code("MODEL_TIMEOUT"))
         }
     }
 }
@@ -715,19 +748,19 @@ fn summary_prompt(m: &Meeting, body: &str, language: &str, partial: bool) -> Str
     p
 }
 
-/// Summarizes the meeting through the user's chosen model (or the free auto route). Long transcripts are reduced in
+/// Summarizes the meeting through the user's chosen model (or the automatic route). Long transcripts are reduced in
 /// pieces first.
 async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &str) -> Result<Summary, RpcError> {
     let target = target_of(model)?;
     let full = transcript_text(m);
     if full.trim().is_empty() {
-        return Err(RpcError::invalid("this meeting has no transcript to summarize yet"));
+        return Err(RpcError::invalid("this meeting has no transcript to summarize yet").with_detail_code("NO_TRANSCRIPT"));
     }
     let mut used: Option<ModelRef> = None;
     let body = if full.chars().count() > CHUNK_CHARS {
         let chunks = chunk_sentences(&full.replace('\n', " \n "), CHUNK_CHARS);
         if chunks.len() > MAX_CHUNKS {
-            return Err(RpcError::invalid("the transcript is too long to summarize in one go (split the meeting)"));
+            return Err(RpcError::invalid("the transcript is too long to summarize in one go (split the meeting)").with_detail_code("TRANSCRIPT_TOO_LONG"));
         }
         let total = chunks.len();
         let mut notes = String::new();
@@ -755,7 +788,7 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
 // ------------------------------------------------------------------ transcription
 
 fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
-    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("the media studio is not set up in this build, so audio cannot be transcribed here (you can still paste a transcript)"))
+    ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("the media studio is not set up in this build, so audio cannot be transcribed here (you can still paste a transcript)").with_detail_code("MEDIA_UNAVAILABLE"))
 }
 
 fn safe_file_name(name: &str) -> String {
@@ -779,24 +812,51 @@ async fn reconcile(ctx: &UiCtx, m: &mut Meeting) {
     if m.status != "transcribing" {
         return;
     }
-    let Some(job) = m.job.clone() else {
-        m.status = "failed".into();
-        m.error = Some("no transcription job is attached to this meeting".into());
+    let mut next = m.clone();
+    if !reconcile_jobs(ctx, &mut next).await {
         return;
+    }
+    // Committed on the current record under the write lock: an edit, a cancel or another reader's pass saved
+    // meanwhile is never overwritten with this older copy.
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
+    let Ok(mut cur) = load(ctx, &m.id).await else { return };
+    if cur.status != "transcribing" || cur.job != m.job {
+        *m = cur;
+        return;
+    }
+    cur.segments = next.segments;
+    cur.status = next.status;
+    cur.error = next.error;
+    cur.error_code = next.error_code;
+    cur.job = next.job;
+    cur.updated_at = next.updated_at;
+    let _ = save(ctx, &cur).await;
+    *m = cur;
+}
+
+/// Applies the state of the media jobs to `m`. False when nothing changed (still running, or no media service).
+async fn reconcile_jobs(ctx: &UiCtx, m: &mut Meeting) -> bool {
+    let Some(job) = m.job.clone() else {
+        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
+        m.set_error("TRANSCRIPTION_NO_JOB", "no transcription job is attached to this meeting");
+        m.updated_at = now();
+        return true;
     };
     let Ok(hub) = media(ctx) else {
-        return;
+        return false;
     };
     let jobs: Vec<MediaJob> = hub.list_jobs(500).await.into_iter().filter(|j| job.job_ids.contains(&j.id)).collect();
     if jobs.is_empty() {
-        m.status = "failed".into();
-        m.error = Some("the transcription job was lost (the app was restarted); add the file again".into());
-        let _ = save(ctx, m).await;
-        return;
+        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
+        m.set_error("TRANSCRIPTION_LOST", "the transcription job was lost (the app was restarted); add the file again");
+        m.job = None;
+        m.updated_at = now();
+        return true;
     }
     let active = jobs.iter().any(|j| matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running));
     if active {
-        return;
+        return false;
     }
     let done = jobs.iter().find(|j| j.status == MediaJobStatus::Succeeded && j.assets.iter().any(|a| a.text.as_deref().is_some_and(|t| !t.trim().is_empty())));
     if let Some(j) = done {
@@ -804,32 +864,27 @@ async fn reconcile(ctx: &UiCtx, m: &mut Meeting) {
         let text: String = text.chars().take(MAX_TRANSCRIPT_CHARS).collect();
         m.segments = parse_transcript(&text);
         m.status = "ready".into();
-        m.error = None;
-        m.job = None;
-        m.updated_at = now();
+        m.clear_error();
     } else {
-        let all_cancelled = jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled);
         m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
-        m.error = Some(if all_cancelled {
-            "transcription was cancelled".into()
+        if jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled) {
+            m.set_error("TRANSCRIPTION_CANCELLED", "transcription was cancelled");
         } else {
-            jobs.iter().filter_map(|j| j.error.clone()).next().unwrap_or_else(|| "the transcription returned no text".into())
-        });
-        m.job = None;
-        m.updated_at = now();
+            match jobs.iter().filter_map(|j| j.error.clone()).next() {
+                Some(e) => m.set_error("TRANSCRIPTION_FAILED", e),
+                None => m.set_error("TRANSCRIPTION_EMPTY", "the transcription returned no text"),
+            }
+        }
     }
-    let _ = save(ctx, m).await;
+    m.job = None;
+    m.updated_at = now();
+    true
 }
 
 async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
-    let mut m = load(ctx, id).await?;
-    if m.status == "transcribing" {
-        return Err(RpcError::invalid("this meeting is already being transcribed"));
-    }
-    if rec::is_active(ctx, &m.id) {
-        return Err(RpcError::invalid("this meeting is being recorded; stop the recording first"));
-    }
+    let m = load(ctx, id).await?;
+    refuse_busy(ctx, &m)?;
     let hub = media(ctx)?;
     let models: Vec<ModelRef> = {
         let mut v = vec![];
@@ -839,13 +894,13 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         v
     };
     if models.is_empty() {
-        return Err(RpcError::invalid("choose a transcription model"));
+        return Err(RpcError::invalid("choose a transcription model").with_detail_code("NO_MODEL_CHOSEN"));
     }
-    let dir = meetings_dir(ctx).join(&m.id);
+    let dir = meetings_dir(ctx).join(id);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the meeting folder: {e}")))?;
     let (path, name): (PathBuf, String) = if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
         if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
-            return Err(RpcError::invalid("the file is too large (64 MB limit); pick it by path instead"));
+            return Err(RpcError::invalid("the file is too large (64 MB limit); pick it by path instead").with_detail_code("FILE_TOO_LARGE"));
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64"))?;
         let name = safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm"));
@@ -855,7 +910,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     } else if let Some(src) = p_str(p, "path").filter(|s| !s.trim().is_empty()) {
         let src = PathBuf::from(src.trim());
         if !src.is_file() {
-            return Err(RpcError::invalid(format!("file not found: {}", src.display())));
+            return Err(RpcError::invalid(format!("file not found: {}", src.display())).with_detail_code("FILE_NOT_FOUND"));
         }
         let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         let target = dir.join(&name);
@@ -873,10 +928,27 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         ..Default::default()
     };
     let jobs = hub.generate(req).await?;
+    // Copying a large file and queueing take a while: the record is read again under the write lock, so an edit
+    // saved meanwhile is kept, and a second transcription started meanwhile (double click) is not doubled.
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
+    let fresh = match load(ctx, id).await {
+        Ok(f) => refuse_busy(ctx, &f).map(|_| f),
+        Err(e) => Err(e),
+    };
+    let mut m = match fresh {
+        Ok(f) => f,
+        Err(e) => {
+            for j in &jobs {
+                hub.cancel(&j.id);
+            }
+            return Err(e);
+        }
+    };
     m.audio = Some(AudioRef { path: path.to_string_lossy().to_string(), name, size });
     m.job = Some(JobRef { job_ids: jobs.iter().map(|j| j.id.clone()).collect(), models: models.iter().map(|x| x.to_string()).collect(), started_at: now() });
     m.status = "transcribing".into();
-    m.error = None;
+    m.clear_error();
     if m.source == "manual" || m.segments.is_empty() {
         m.source = "audio".into();
     }
@@ -885,7 +957,21 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     Ok(json!({ "meeting": full_view(&m), "jobs": serde_json::to_value(jobs)? }))
 }
 
+/// A meeting that is being transcribed or recorded cannot start another transcription.
+fn refuse_busy(ctx: &UiCtx, m: &Meeting) -> Result<(), RpcError> {
+    if m.status == "transcribing" {
+        return Err(RpcError::invalid("this meeting is already being transcribed").with_detail_code("MEETING_TRANSCRIBING"));
+    }
+    // The recorder's own state, not the stored status: a meeting left "recording" by a crash is not busy.
+    if rec::is_active(ctx, &m.id) {
+        return Err(RpcError::invalid("this meeting is being recorded; stop the recording first").with_detail_code("MEETING_RECORDING"));
+    }
+    Ok(())
+}
+
 async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
     let mut m = load(ctx, need(p, "id")?).await?;
     if let (Some(job), Ok(hub)) = (m.job.clone(), media(ctx)) {
         for id in &job.job_ids {
@@ -895,7 +981,7 @@ async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
     if m.status == "transcribing" {
         m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
         m.job = None;
-        m.error = None;
+        m.clear_error();
         m.updated_at = now();
         save(ctx, &m).await?;
     }
@@ -1000,7 +1086,7 @@ async fn check_project(ctx: &UiCtx, id: &str) -> Result<(), RpcError> {
     if ctx.deps.store.list_projects().await?.iter().any(|p| p.id == id) {
         Ok(())
     } else {
-        Err(RpcError::invalid("that project does not exist"))
+        Err(RpcError::invalid("that project does not exist").with_detail_code("PROJECT_NOT_FOUND"))
     }
 }
 
@@ -1014,7 +1100,7 @@ const MAX_DATE_MS: i64 = 253_402_300_799_999;
 fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
     if let Some(t) = p.get("transcript").and_then(Value::as_str) {
         if t.chars().count() > MAX_TRANSCRIPT_CHARS {
-            return Err(RpcError::invalid("the transcript is too long"));
+            return Err(RpcError::invalid("the transcript is too long").with_detail_code("TRANSCRIPT_TOO_LONG"));
         }
         m.segments = parse_transcript(t);
         // A running transcription or recording keeps its state (it ends by itself and sets the final one).
@@ -1032,7 +1118,7 @@ fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
 async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
     let title = need(p, "title")?.trim().to_string();
     if title.chars().count() > 200 {
-        return Err(RpcError::invalid("the title is too long (200 characters)"));
+        return Err(RpcError::invalid("the title is too long (200 characters)").with_detail_code("TITLE_TOO_LONG"));
     }
     let t = now();
     let mut m = Meeting {
@@ -1066,7 +1152,7 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
     if let Some(t) = p_str(p, "title") {
         let t = t.trim();
         if t.is_empty() {
-            return Err(RpcError::invalid("the title cannot be empty"));
+            return Err(RpcError::invalid("the title cannot be empty").with_detail_code("TITLE_EMPTY"));
         }
         m.title = t.chars().take(200).collect();
     }
@@ -1127,9 +1213,12 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
+    // Under the write lock: an edit or a summary that is saving right now must not bring the record back.
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
     let m = load(ctx, id).await?;
     if rec::is_active(ctx, id) {
-        return Err(RpcError::invalid("this meeting is being recorded; stop the recording before deleting it"));
+        return Err(RpcError::invalid("this meeting is being recorded; stop the recording before deleting it").with_detail_code("MEETING_RECORDING"));
     }
     if let (Some(job), Ok(hub)) = (&m.job, media(ctx)) {
         for j in &job.job_ids {
@@ -1274,12 +1363,12 @@ async fn send_action_items(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let m = load(ctx, need(p, "id")?).await?;
     let key = need(p, "sessionKey")?;
     let Some(summary) = &m.summary else {
-        return Err(RpcError::invalid("this meeting has no action items yet"));
+        return Err(RpcError::invalid("this meeting has no action items yet").with_detail_code("NO_ACTION_ITEMS"));
     };
     let wanted = crate::wire::p_str_list(p, "itemIds");
     let items: Vec<&ActionItem> = summary.action_items.iter().filter(|a| wanted.is_empty() && !a.done || wanted.contains(&a.id)).collect();
     if items.is_empty() {
-        return Err(RpcError::invalid("there are no open action items to send"));
+        return Err(RpcError::invalid("there are no open action items to send").with_detail_code("NO_ACTION_ITEMS"));
     }
     let session = ctx.resolve_session(key, None, true).await?;
     let names = project_names(ctx).await;
@@ -1357,7 +1446,7 @@ fn transcripts_get_value(m: &Meeting, include: bool, offset: usize, limit: usize
                     u["speakerId"] = json!(sp.to_lowercase().replace(' ', "-"));
                 }
                 if let Some(ms) = seg.start_ms {
-                    u["startedAt"] = json!(iso(m.date + ms as i64));
+                    u["startedAt"] = json!(iso(m.date.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX))));
                 }
                 u
             })
@@ -1621,6 +1710,37 @@ mod tests {
         assert_eq!(safe_file_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_file_name("C:\\x\\a b.mp3"), "a b.mp3");
         assert_eq!(safe_file_name("..."), "recording");
+    }
+
+    #[test]
+    fn summary_json_is_found_among_braces_in_chatter() {
+        let reply = "Here is {the} summary:\n{\"overview\":\"Done.\",\"decisions\":[],\"actionItems\":[],\"risks\":[]}\nTemplate: {x}";
+        let v = extract_json(reply).unwrap();
+        assert_eq!(v["overview"], "Done.");
+        assert!(summary_from_json(&v).is_some());
+        assert!(extract_json("{not json} and {also not}").is_none());
+    }
+
+    #[test]
+    fn error_code_travels_with_the_error_and_is_omitted_when_clear() {
+        let mut m = Meeting::default();
+        m.set_error("NO_SPEECH", "no speech was heard");
+        let v = full_view(&m);
+        assert_eq!(v["errorCode"], "NO_SPEECH");
+        assert_eq!(v["error"], "no speech was heard");
+        m.clear_error();
+        let v = full_view(&m);
+        assert!(v.get("errorCode").is_none() && v["error"].is_null());
+        // Records saved before the field existed still load.
+        let old: Meeting = serde_json::from_value(json!({ "id": "x", "error": "boom" })).unwrap();
+        assert_eq!((old.error.as_deref(), old.error_code), (Some("boom"), None));
+    }
+
+    #[test]
+    fn utterance_times_never_overflow() {
+        let m = Meeting { id: "m".into(), date: MAX_DATE_MS, segments: vec![Segment { seq: 0, start_ms: Some(u64::MAX), speaker: None, text: "x".into() }], ..Default::default() };
+        let v = transcripts_get_value(&m, true, 0, 10);
+        assert!(v["utterances"][0]["startedAt"].as_str().is_some());
     }
 
     #[test]

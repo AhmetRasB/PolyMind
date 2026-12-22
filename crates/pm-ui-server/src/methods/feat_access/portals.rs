@@ -17,6 +17,51 @@ use crate::wire::*;
 const KV_INDEX: &str = "portals/index";
 const MAX_EXPORTS: usize = 500;
 
+/// Serialises the read-change-write of the export index: two exports at once must not drop each other's entry.
+fn index_lock() -> &'static tokio::sync::Mutex<()> {
+    static L: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    L.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// How the exported document is written: the reader's language and clock. Both are optional request fields
+/// (`lang`: `en` | `tr`, `utcOffsetMin`: minutes east of UTC as the UI's clock sees it); without them: English, UTC.
+#[derive(Clone, Copy)]
+struct Style {
+    tr: bool,
+    /// Minutes east of UTC (Istanbul: 180).
+    offset_min: i64,
+}
+
+impl Style {
+    fn from_params(p: &Value) -> Self {
+        let tr = p_str(p, "lang").is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+        // Real zones lie between UTC-12 and UTC+14; anything else is ignored rather than trusted.
+        let offset_min = p.get("utcOffsetMin").and_then(Value::as_i64).filter(|m| (-720..=840).contains(m)).unwrap_or(0);
+        Self { tr, offset_min }
+    }
+    fn t(&self, en: &'static str, tr: &'static str) -> &'static str {
+        if self.tr {
+            tr
+        } else {
+            en
+        }
+    }
+    fn local_ms(&self, ms: i64) -> i64 {
+        ms.saturating_add(self.offset_min * 60_000)
+    }
+    /// `2026-12-22 11:05 UTC+03:00` (or `... UTC`).
+    fn pretty(&self, ms: i64) -> String {
+        let (y, mo, d, h, mi, _) = civil(self.local_ms(ms));
+        let zone = if self.offset_min == 0 {
+            "UTC".to_string()
+        } else {
+            let a = self.offset_min.abs();
+            format!("UTC{}{:02}:{:02}", if self.offset_min < 0 { '-' } else { '+' }, a / 60, a % 60)
+        };
+        format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} {zone}")
+    }
+}
+
 fn export_dir(ctx: &UiCtx) -> PathBuf {
     data_subdir(ctx, "exports")
 }
@@ -47,9 +92,9 @@ fn stamp(ms: i64) -> String {
     format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
 }
 
+#[cfg(test)]
 fn pretty(ms: i64) -> String {
-    let (y, mo, d, h, mi, _) = civil(ms);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} UTC")
+    Style { tr: false, offset_min: 0 }.pretty(ms)
 }
 
 // ------------------------------------------------------------------ text
@@ -169,9 +214,9 @@ pub(crate) fn md_to_html(md: &str) -> String {
     out
 }
 
-fn html_doc(title: &str, meta: &str, body: &str) -> String {
+fn html_doc(lang: &str, title: &str, meta: &str, body: &str) -> String {
     format!(
-        "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
+        "<!doctype html>\n<html lang=\"{lang}\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
 <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n<title>{t}</title>\n<style>\n\
 :root{{color-scheme:light dark;--fg:#1c1c1e;--bg:#fff;--muted:#6b6b70;--line:#e3e3e6;--card:#f6f6f8;--accent:#3b5bdb}}\n\
 @media (prefers-color-scheme:dark){{:root{{--fg:#ececf0;--bg:#141416;--muted:#9a9aa2;--line:#2c2c31;--card:#1d1d21;--accent:#8aa2ff}}}}\n\
@@ -185,6 +230,7 @@ h1{{font-size:1.7rem;margin:0 0 .3rem}}h2,h3,h4{{margin:1.6em 0 .4em}}\n\
 pre{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;overflow:auto}}code{{font:13px/1.5 ui-monospace,Menlo,Consolas,monospace}}\n\
 blockquote{{margin:1em 0;padding:.2em 1em;border-left:3px solid var(--line);color:var(--muted)}}hr{{border:0;border-top:1px solid var(--line)}}\n\
 </style>\n</head>\n<body>\n<main>\n<h1>{t}</h1>\n<div class=\"meta\">{meta}</div>\n{body}\n</main>\n</body>\n</html>\n",
+        lang = if lang == "tr" { "tr" } else { "en" },
         t = esc(title),
         meta = meta,
         body = body
@@ -199,21 +245,22 @@ struct Rendered {
     html: String,
 }
 
-async fn render_session(ctx: &UiCtx, id: &str) -> Result<Rendered, RpcError> {
+async fn render_session(ctx: &UiCtx, id: &str, st: Style) -> Result<Rendered, RpcError> {
     let meta = ctx.deps.store.get_session(id).await?.ok_or_else(|| RpcError::invalid("unknown session"))?;
     let msgs = ctx.deps.store.list_messages(id).await?;
-    let title = if meta.title.trim().is_empty() { "Polymind chat".to_string() } else { meta.title.clone() };
+    let title = if meta.title.trim().is_empty() { st.t("Polymind chat", "Polymind sohbeti").to_string() } else { meta.title.clone() };
     let when = now();
-    let mut md = format!("# {title}\n\n- Exported: {}\n- Messages: {}\n\n---\n\n", pretty(when), msgs.len());
+    let mut md = String::new();
     let mut body = String::new();
     let mut shown = 0;
+    let assistant = st.t("Assistant", "Asistan");
     for m in &msgs {
         let who = match m.role {
-            Role::User => "You".to_string(),
+            Role::User => st.t("You", "Siz").to_string(),
             Role::Assistant => match (&m.agent, &m.model) {
-                (Some(a), _) => format!("Assistant ({a})"),
-                (None, Some(mr)) => format!("Assistant ({mr})"),
-                _ => "Assistant".to_string(),
+                (Some(a), _) => format!("{assistant} ({a})"),
+                (None, Some(mr)) => format!("{assistant} ({mr})"),
+                _ => assistant.to_string(),
             },
             _ => continue,
         };
@@ -227,9 +274,9 @@ async fn render_session(ctx: &UiCtx, id: &str) -> Result<Rendered, RpcError> {
                     }
                     text.push_str(t);
                 }
-                ContentPart::Image { .. } => notes.push("[image]".into()),
-                ContentPart::File { path, .. } => notes.push(format!("[file: {}]", Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())),
-                ContentPart::ToolCall { name, .. } => notes.push(format!("[tool: {name}]")),
+                ContentPart::Image { .. } => notes.push(st.t("[image]", "[görsel]").into()),
+                ContentPart::File { path, .. } => notes.push(format!("[{}: {}]", st.t("file", "dosya"), Path::new(path).file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default())),
+                ContentPart::ToolCall { name, .. } => notes.push(format!("[{}: {name}]", st.t("tool", "araç"))),
                 _ => {}
             }
         }
@@ -259,21 +306,32 @@ async fn render_session(ctx: &UiCtx, id: &str) -> Result<Rendered, RpcError> {
         }
         body.push_str("</section>\n");
     }
-    let html = html_doc(&title, &format!("Exported from Polymind, {} · {shown} messages", pretty(when)), &body);
+    // The header counts the turns that are in the file, the same number the HTML shows (tool and system rows are
+    // left out of both).
+    let head = format!("# {title}\n\n- {}: {}\n- {}: {shown}\n\n---\n\n", st.t("Exported", "Dışa aktarıldı"), st.pretty(when), st.t("Messages", "Mesajlar"));
+    md.insert_str(0, &head);
+    let meta_line = if st.tr { format!("Polymind'den dışa aktarıldı, {} · {shown} mesaj", st.pretty(when)) } else { format!("Exported from Polymind, {} · {shown} messages", st.pretty(when)) };
+    let html = html_doc(if st.tr { "tr" } else { "en" }, &title, &esc(&meta_line), &body);
     Ok(Rendered { title, markdown: md, html })
 }
 
 // ------------------------------------------------------------------ council export
 
-async fn render_council(ctx: &Arc<UiCtx>, file_name: &str) -> Result<Rendered, RpcError> {
+async fn render_council(ctx: &Arc<UiCtx>, file_name: &str, st: Style) -> Result<Rendered, RpcError> {
     let got = super::super::polymind_council::dispatch(ctx, "polymind.council.history.get", &json!({ "fileName": file_name }))
         .await
         .ok_or_else(|| RpcError::unavailable("council reports are not available"))??;
     let md = got.get("markdown").and_then(Value::as_str).unwrap_or("").to_string();
-    let title = got.pointer("/data/title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| md.lines().find_map(|l| l.strip_prefix("# ").map(str::to_string))).unwrap_or_else(|| "Council report".into());
+    let title = got.pointer("/data/title").and_then(Value::as_str).filter(|t| !t.is_empty()).map(str::to_string).or_else(|| md.lines().find_map(|l| l.strip_prefix("# ").map(str::to_string))).unwrap_or_else(|| st.t("Council report", "Konsey raporu").into());
     let project = got.pointer("/data/project").and_then(Value::as_str).unwrap_or("");
-    let meta = format!("Council report{} · exported {}", if project.is_empty() { String::new() } else { format!(" · {}", esc(project)) }, pretty(now()));
-    let html = html_doc(&title, &meta, &md_to_html(&md));
+    let meta = format!(
+        "{}{} · {} {}",
+        st.t("Council report", "Konsey raporu"),
+        if project.is_empty() { String::new() } else { format!(" · {}", esc(project)) },
+        st.t("exported", "dışa aktarıldı"),
+        esc(&st.pretty(now()))
+    );
+    let html = html_doc(if st.tr { "tr" } else { "en" }, &title, &meta, &md_to_html(&md));
     Ok(Rendered { title, markdown: md, html })
 }
 
@@ -316,20 +374,22 @@ pub(super) async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if !["html", "md"].contains(&format) {
         return Err(RpcError::invalid("format must be html or md"));
     }
+    let st = Style::from_params(p);
     let (rendered, source) = match kind {
         "session" => {
             let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
-            (render_session(ctx, id).await?, id.to_string())
+            (render_session(ctx, id, st).await?, id.to_string())
         }
         "council" => {
             let f = p_str(p, "fileName").ok_or_else(|| RpcError::invalid("fileName required"))?;
-            (render_council(ctx, f).await?, f.to_string())
+            (render_council(ctx, f, st).await?, f.to_string())
         }
         _ => return Err(RpcError::invalid("kind must be session or council")),
     };
     let dir = export_dir(ctx);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the export folder: {e}")))?;
-    let base = format!("{kind}-{}-{}", slug(&rendered.title), stamp(now()));
+    // The name carries the reader's clock, like the date inside the file.
+    let base = format!("{kind}-{}-{}", slug(&rendered.title), stamp(st.local_ms(now())));
     let content = if format == "html" { &rendered.html } else { &rendered.markdown };
     // `create_new` claims the name atomically: two exports in the same second never overwrite each other.
     let mut name = format!("{base}.{format}");
@@ -356,6 +416,7 @@ pub(super) async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Err(e) => return Err(RpcError::unavailable(format!("cannot write the file: {e}"))),
         }
     }
+    let _g = index_lock().lock().await;
     let mut idx = kv_object(ctx, KV_INDEX).await;
     idx.insert(name.clone(), json!({ "kind": kind, "title": rendered.title, "source": source, "createdAt": now() }));
     // Keep the index in step with the folder: forget entries whose file is gone.
@@ -413,6 +474,7 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("invalid file name"));
     }
     tokio::fs::remove_file(export_dir(ctx).join(name)).await.map_err(|_| RpcError::invalid("file not found"))?;
+    let _g = index_lock().lock().await;
     let mut idx = kv_object(ctx, KV_INDEX).await;
     idx.remove(name);
     kv_put(ctx, KV_INDEX, idx).await?;
@@ -455,7 +517,29 @@ mod tests {
 
     #[test]
     fn html_document_carries_a_locked_down_policy() {
-        let d = html_doc("T <x>", "meta", "<p>b</p>");
+        let d = html_doc("en", "T <x>", "meta", "<p>b</p>");
         assert!(d.contains("default-src 'none'") && d.contains("<title>T &lt;x&gt;</title>") && !d.contains("<script"));
+        assert!(d.contains("<html lang=\"en\">"));
+        // the language attribute only ever takes one of the two known values
+        assert!(html_doc("\"><script>", "t", "m", "b").contains("<html lang=\"en\">"));
+        assert!(html_doc("tr", "t", "m", "b").contains("<html lang=\"tr\">"));
+    }
+
+    #[test]
+    fn the_reader_clock_and_language_are_used_and_bad_values_ignored() {
+        let ms = 1_709_164_800_000; // 2024-02-29 00:00 UTC
+        let ist = Style::from_params(&json!({ "lang": "tr-TR", "utcOffsetMin": 180 }));
+        assert!(ist.tr);
+        assert_eq!(ist.pretty(ms), "2024-02-29 03:00 UTC+03:00");
+        assert_eq!(stamp(ist.local_ms(ms)), "20240229-030000");
+        let ny = Style::from_params(&json!({ "utcOffsetMin": -300 }));
+        assert!(!ny.tr);
+        assert_eq!(ny.pretty(ms), "2024-02-28 19:00 UTC-05:00");
+        // half-hour zones keep their minutes
+        assert_eq!(Style::from_params(&json!({ "utcOffsetMin": 330 })).pretty(ms), "2024-02-29 05:30 UTC+05:30");
+        for bad in [json!({ "utcOffsetMin": 100_000 }), json!({ "utcOffsetMin": "180" }), json!({ "utcOffsetMin": -721 }), json!({})] {
+            assert_eq!(Style::from_params(&bad).pretty(ms), "2024-02-29 00:00 UTC", "{bad}");
+        }
+        assert_eq!(ist.t("You", "Siz"), "Siz");
     }
 }

@@ -17,6 +17,7 @@
 //! * `polymind.ide.file.create|rename|delete`, `polymind.ide.trash.list|restore` (delete moves into
 //!   `<data dir>/ide-trash/<id>/` and can be undone)
 //! * `polymind.ide.search`      ripgrep when it is on PATH, otherwise a built-in walker (10 s cap, 1 MB per file)
+//!
 //! Every change emits `polymind.ide.file.changed {projectRoot,path,op,hash?,from?}` so open editors refresh.
 //!
 //! Git (read-only `git` CLI in the folder; a non-repo answers `isGit:false`)
@@ -96,6 +97,8 @@ const MAX_TEXT: u64 = 2 * 1024 * 1024;
 const MAX_IMAGE: u64 = 5 * 1024 * 1024;
 const MAX_WRITE: usize = 8 * 1024 * 1024;
 const MAX_DIFF: usize = 400_000;
+/// Files one `stat` call may hash (each up to 2 MB).
+const MAX_STAT: usize = 500;
 const SEARCH_TIME: Duration = Duration::from_secs(10);
 const GIT_TIME: Duration = Duration::from_secs(20);
 
@@ -127,6 +130,9 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         "polymind.ide.fileList" => blocking(move || file_list(&sc.root)).await,
         "polymind.ide.stat" => {
             let paths = p_str_list(p, "paths");
+            if paths.len() > MAX_STAT {
+                return Err(RpcError::invalid(format!("at most {MAX_STAT} paths")));
+            }
             blocking(move || Ok(stat(&sc.root, &paths))).await
         }
         "polymind.ide.file.read" => {
@@ -559,6 +565,10 @@ fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, creat
                 return Err(RpcError::invalid("not a file"));
             }
             refuse_git_real(root, &real)?;
+            // the temp file + rename would replace a read-only file without complaint (file.read says readOnly)
+            if std::fs::metadata(&real).map(|m| m.permissions().readonly()).unwrap_or(false) {
+                return Err(RpcError::invalid("the file is read-only"));
+            }
             let expected = expected.ok_or_else(|| RpcError::invalid("expectedHash required"))?;
             let current = std::fs::read(&real).map_err(|e| RpcError::invalid(format!("could not read the file: {e}")))?;
             let current_hash = sha_hex(&current);
@@ -865,10 +875,18 @@ async fn search(root: &Path, p: &Value) -> RpcResult {
     blocking(move || search_walk(&root, &query, glob.as_deref(), regex_mode, case_sensitive, limit)).await
 }
 
+/// One line of `rg --null` output: `path\0line:col:text` (a NUL after the name, so a name with `:` parses too).
+fn parse_rg_line(line: &str) -> Option<(&str, u64, usize, &str)> {
+    let (path, rest) = line.split_once('\0')?;
+    let mut it = rest.splitn(3, ':');
+    let (ln, col, text) = (it.next()?, it.next()?, it.next()?);
+    Some((path, ln.parse().ok()?, col.parse().ok()?, text))
+}
+
 async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, case_sensitive: bool, limit: usize) -> RpcResult {
     use tokio::io::{AsyncBufReadExt, BufReader};
     let mut cmd = tokio::process::Command::new(rg);
-    cmd.current_dir(root).args(["--line-number", "--column", "--no-heading", "--with-filename", "--color", "never", "--max-columns", "300", "--max-columns-preview", "--max-filesize", "1M", "--hidden"]);
+    cmd.current_dir(root).args(["--line-number", "--column", "--no-heading", "--with-filename", "--null", "--color", "never", "--max-columns", "300", "--max-columns-preview", "--max-filesize", "1M", "--hidden"]);
     for s in SKIP {
         cmd.arg("--glob").arg(format!("!{s}"));
     }
@@ -883,24 +901,26 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| RpcError::unavailable(e.to_string()))?;
     let stdout = child.stdout.take().ok_or_else(|| RpcError::unavailable("no output"))?;
-    let mut lines = BufReader::new(stdout).lines();
+    // raw bytes per line: a match in a file that is not UTF-8 must not end the whole search
+    let mut reader = BufReader::new(stdout);
+    let mut raw: Vec<u8> = Vec::new();
     let mut matches: Vec<Value> = Vec::new();
     let mut files: std::collections::HashSet<String> = Default::default();
     let mut truncated = false;
     let deadline = Instant::now() + SEARCH_TIME;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        let line = match tokio::time::timeout(left, lines.next_line()).await {
-            Ok(Ok(Some(l))) => l,
-            Ok(_) => break,
+        raw.clear();
+        match tokio::time::timeout(left, reader.read_until(b'\n', &mut raw)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => break,
+            Ok(Ok(_)) => {}
             Err(_) => {
                 truncated = true;
                 break;
             }
-        };
-        let mut it = line.splitn(4, ':');
-        let (Some(path), Some(ln), Some(col), Some(text)) = (it.next(), it.next(), it.next(), it.next()) else { continue };
-        let (Ok(ln), Ok(col)) = (ln.parse::<u64>(), col.parse::<usize>()) else { continue };
+        }
+        let line = String::from_utf8_lossy(&raw);
+        let Some((path, ln, col, text)) = parse_rg_line(line.trim_end_matches(['\r', '\n'])) else { continue };
         if matches.len() >= limit {
             truncated = true;
             break;
@@ -956,7 +976,8 @@ fn search_walk(root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, c
         if bytes.iter().take(8192).any(|b| *b == 0) {
             return true;
         }
-        let Ok(text) = std::str::from_utf8(&bytes) else { return true };
+        // like rg: a file in another encoding is still searched (its odd bytes cannot match ASCII/UTF-8 text)
+        let text = String::from_utf8_lossy(&bytes);
         scanned += 1;
         for (i, line) in text.lines().enumerate() {
             if let Some(m) = re.find(line) {
@@ -1353,15 +1374,30 @@ async fn reviewed_get(ctx: &Arc<UiCtx>, sc: &Scope) -> RpcResult {
     Ok(json!({ "reviewed": reviewed_map_at(ctx, &reviewed_scope_key(sc)).await }))
 }
 
+const MAX_REVIEWED: usize = 20_000;
+
 async fn reviewed_set(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
+    // Marks are a read-modify-write of one kv value: several quick clicks (each its own request, handled in parallel)
+    // must not lose each other's mark.
+    static WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let key = reviewed_scope_key(sc);
     let path = components(&req_str(p, "path")?)?.join("/");
     if path.is_empty() {
         return Err(RpcError::invalid("path required"));
     }
+    let hash = p_str(p, "hash");
+    if hash.is_some_and(|h| h.len() > 128) {
+        return Err(RpcError::invalid("hash is too long"));
+    }
+    let _w = WRITE.lock().await;
     let mut map = reviewed_map_at(ctx, &key).await;
-    match p_str(p, "hash") {
-        Some(h) => map[&path] = json!(h),
+    match hash {
+        Some(h) => {
+            if map.as_object().is_some_and(|o| o.len() >= MAX_REVIEWED && !o.contains_key(&path)) {
+                return Err(RpcError::invalid("too many review marks in this chat"));
+            }
+            map[&path] = json!(h)
+        }
         None => {
             if let Some(o) = map.as_object_mut() {
                 o.remove(&path);
@@ -1647,6 +1683,9 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let root = sc.root.clone();
     let ctx2 = ctx.clone();
     let res = blocking(move || {
+        // opens run on several blocking threads: without this, two at once could both pass the limit check
+        static OPENING: Mutex<()> = Mutex::new(());
+        let _opening = lock(&OPENING);
         if live_count() >= MAX_TERMINALS {
             return Err(RpcError::new("TERMINAL_LIMIT", "at most 4 terminals"));
         }
@@ -1707,6 +1746,7 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
             let mut buf = vec![0u8; 16 * 1024];
             loop {
                 match reader.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         let seq = {
@@ -1883,6 +1923,40 @@ mod tests {
         // a source that cannot be moved leaves no half entry behind
         assert!(trash_put(trash.path(), &root, &root.join("missing.txt"), false).is_err());
         assert_eq!(std::fs::read_dir(trash.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn rg_lines_with_colons_in_the_name_parse() {
+        assert_eq!(parse_rg_line("./a:1:b.txt\x0012:5:x = a:b"), Some(("./a:1:b.txt", 12, 5, "x = a:b")));
+        assert_eq!(parse_rg_line("./f\x001:1:"), Some(("./f", 1, 1, "")));
+        assert_eq!(parse_rg_line("./f:1:1:no nul"), None);
+        assert_eq!(parse_rg_line("./f\x00x:1:t"), None);
+    }
+
+    #[test]
+    fn the_walker_searches_files_in_other_encodings_and_names_with_colons() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("latin.txt"), b"caf\xe9 hello\nhello again\n").unwrap();
+        let v = search_walk(&root, "hello", None, false, false, 100).unwrap();
+        assert_eq!(v["matches"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["matches"][0]["col"], 6);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let f = root.join("ro.txt");
+        std::fs::write(&f, "a").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let e = do_write(&root, "ro.txt", "b", Some(&sha_hex(b"a")), false).err().expect("read-only must be refused");
+        assert!(e.message.contains("read-only"), "{}", e.message);
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "a");
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(do_write(&root, "ro.txt", "b", Some(&sha_hex(b"a")), false).is_ok());
     }
 
     #[test]

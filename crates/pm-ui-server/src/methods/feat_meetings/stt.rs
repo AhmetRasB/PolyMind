@@ -1,5 +1,5 @@
 //! Speech-to-text for live meeting chunks: runs each speech chunk through the user's usable transcription models
-//! (local whisper server first, then free cloud ones) with the same one-shot media path the voice conversation uses,
+//! (local whisper server first, then cloud ones) with the same one-shot media path the voice conversation uses,
 //! and cleans the text (overlap between chunks, typical silence hallucinations).
 
 use std::path::Path;
@@ -43,7 +43,7 @@ fn provider_rank(provider: &str) -> u8 {
     }
 }
 
-/// Usable transcription models, best first: local, then free, then by provider preference.
+/// Usable transcription models, best first: local, then by the catalog's `free` flag, then by provider preference.
 pub(super) fn usable_sorted(list: &[MediaModelInfo]) -> Vec<MediaModelInfo> {
     let mut v: Vec<MediaModelInfo> = list.iter().filter(|m| m.kind == MediaKind::Transcription && !m.needs_key).cloned().collect();
     v.sort_by_key(|m| (!m.local, !m.free, provider_rank(&m.model.provider)));
@@ -111,7 +111,7 @@ impl Engine {
         for attempt in 0..2 {
             let cands = self.order(self.models(attempt == 1).await);
             if cands.is_empty() {
-                last = "no transcription model is usable: add a Groq key (free) in Accounts & models, or start a local whisper server".into();
+                last = "no transcription model is usable: add a Groq key in Accounts & models, or start a local whisper server".into();
                 continue;
             }
             for m in cands {
@@ -260,7 +260,8 @@ mod tests {
     #[test]
     fn local_models_come_first() {
         fn mi(p: &str, free: bool, local: bool) -> MediaModelInfo {
-            MediaModelInfo { model: ModelRef { provider: p.into(), model: "whisper".into() }, kind: MediaKind::Transcription, display_name: p.into(), description: None, free, needs_key: false, local, voices: vec![], sizes: vec![], price_hint: None }
+            // Built from JSON so the test does not depend on optional fields of the struct.
+            serde_json::from_value(serde_json::json!({ "model": format!("{p}/whisper"), "kind": "transcription", "displayName": p, "free": free, "needsKey": false, "local": local })).unwrap()
         }
         let v = usable_sorted(&[mi("gemini", true, false), mi("groq", true, false), mi("local", true, true), mi("elevenlabs", false, false)]);
         assert_eq!(v.iter().map(|m| m.model.provider.as_str()).collect::<Vec<_>>(), ["local", "groq", "gemini", "elevenlabs"]);

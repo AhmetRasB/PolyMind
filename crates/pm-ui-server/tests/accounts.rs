@@ -381,3 +381,121 @@ async fn user_prefs_are_bounded_but_removals_make_room() {
     assert_eq!(c.request_raw("users.prefs.set", json!({ "entries": { "": 1 } })).await["ok"], false);
     assert_eq!(c.request_raw("users.prefs.set", json!({ "entries": { "big": "x".repeat(300 * 1024) } })).await["ok"], false);
 }
+
+#[tokio::test]
+async fn key_labels_and_orders_are_checked_before_anything_changes() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_one_0123456789abcdef", "label": "one" })).await;
+    c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_two_0123456789abcdef", "label": " two " })).await;
+    for bad in [
+        json!({ "provider": "groq", "apiKey": "gsk_x_0123456789abcdef", "label": "ENV" }),
+        json!({ "provider": "groq", "apiKey": "gsk_x_0123456789abcdef", "label": "a/b" }),
+        json!({ "provider": "groq", "apiKey": "gsk_x\u{0}0123456789abcdef" }),
+    ] {
+        assert_eq!(c.request_raw("polymind.keys.add", bad.clone()).await["ok"], false, "{bad}");
+    }
+    let labels = |v: &Value| provider(v, "groq")["keys"].as_array().unwrap().iter().map(|k| k["label"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(labels(&list), ["one", "two"], "labels are stored trimmed");
+
+    // a stale order (a key another window removed) changes nothing at all
+    let r = c.request_raw("polymind.keys.setPriority", json!({ "provider": "groq", "order": ["two", "ghost", "one"] })).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(c.request_raw("polymind.keys.setPriority", json!({ "provider": "groq", "order": ["two", "two"] })).await["ok"], false);
+    assert_eq!(c.request_raw("models.authOrderSet", json!({ "provider": "groq", "profileIds": ["two", "ghost"] })).await["ok"], false);
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(labels(&list), ["one", "two"], "order unchanged");
+    c.request("models.authOrderSet", json!({ "provider": "groq", "profileIds": ["two", "one"] })).await;
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(labels(&list), ["two", "one"]);
+
+    // the environment key is not removable from here
+    assert_eq!(c.request_raw("polymind.keys.remove", json!({ "provider": "groq", "label": "env" })).await["ok"], false);
+    assert_eq!(c.request_raw("models.authLogout", json!({ "provider": "groq", "profileIds": ["env"] })).await["ok"], false);
+
+    // a logout that fails half way still reports the keys it removed to the pages
+    c.events.clear();
+    let r = c.request_raw("models.authLogout", json!({ "provider": "groq", "profileIds": ["one", "ghost"] })).await;
+    assert_eq!(r["ok"], false);
+    c.event("polymind.accounts.changed").await;
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(labels(&list), ["two"]);
+
+    // custom endpoints: the address is trimmed, a key with a line break is refused before anything is saved
+    let bad = c.request_raw("polymind.providers.saveCustom", json!({ "id": "lab2", "baseUrl": "https://x.example/v1", "apiKey": "sk-a\nb" })).await;
+    assert_eq!(bad["ok"], false);
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert!(list["providers"].as_array().unwrap().iter().all(|p| p["id"] != "lab2"), "nothing saved");
+    let r = c.request("polymind.providers.saveCustom", json!({ "id": "lab2", "displayName": "  ", "baseUrl": "  https://x.example/v1/  " })).await;
+    assert_eq!(r["baseUrl"], "https://x.example/v1");
+    assert_eq!(r["displayName"], "lab2", "a blank name falls back to the id");
+}
+
+#[tokio::test]
+async fn engine_settings_are_saved_for_the_next_start() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.models.defaults.set", json!({ "model": "groq/llama-3.3-70b-versatile" })).await;
+    c.request("polymind.routing.set", json!({ "prefs": { "sort": "latency" } })).await;
+    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/llama-3.1-8b-instant" }] })).await;
+    let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
+    c.request("config.patch", json!({ "raw": "{\"polymind\":{\"globalInstructions\":\"Kısa yanıt ver.\",\"maxTurns\":12}}", "baseHash": hash })).await;
+    let saved = h._store.kv_get("app/settings").await.unwrap().expect("settings saved");
+    assert_eq!(saved["defaultTarget"]["model"], "groq/llama-3.3-70b-versatile", "{saved}");
+    assert_eq!(saved["routing"]["sort"], "latency");
+    assert_eq!(saved["aliases"][0]["handle"], "fast");
+    assert_eq!(saved["globalInstructions"], "Kısa yanıt ver.");
+    assert_eq!(saved["maxTurns"], 12);
+
+    let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
+    let huge = json!({ "polymind": { "globalInstructions": "ü".repeat(100_001) } }).to_string();
+    let r = c.request_raw("config.patch", json!({ "raw": huge, "baseHash": hash })).await;
+    assert_eq!(r["ok"], false, "oversized global instructions are refused");
+    assert_eq!(h._store.kv_get("app/settings").await.unwrap().unwrap()["globalInstructions"], "Kısa yanıt ver.");
+}
+
+#[tokio::test]
+async fn concurrent_settings_writes_do_not_undo_each_other() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    for i in 0..8 {
+        let sort = if i % 2 == 0 { "latency" } else { "throughput" };
+        let raw = json!({ "polymind": { "globalInstructions": format!("round {i}") } }).to_string();
+        let (pa, pb) = tokio::join!(
+            // no base hash: the patch applies on top of whatever the other window just saved
+            a.request("config.patch", json!({ "raw": raw })),
+            b.request("polymind.routing.set", json!({ "prefs": { "sort": sort } })),
+        );
+        assert_eq!(pa["ok"], true);
+        assert_eq!(pb["prefs"]["sort"], sort);
+        let doc = a.request("config.get", json!({})).await;
+        assert_eq!(doc["config"]["polymind"]["routing"]["sort"], sort, "round {i}: the routing change was lost");
+        assert_eq!(doc["config"]["polymind"]["globalInstructions"], format!("round {i}"));
+    }
+}
+
+#[tokio::test]
+async fn profile_and_project_names_are_cleaned() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    assert_eq!(c.request_raw("users.setDisplayName", json!({ "displayName": "Ayşe\nYılmaz" })).await["ok"], false);
+    let p = c.request("users.setDisplayName", json!({ "displayName": "  Ayşe Yılmaz  " })).await;
+    assert_eq!(p["profile"]["displayName"], "Ayşe Yılmaz");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_string_lossy().to_string();
+    let (mut b, _) = Client::open(&h).await;
+    let (r1, r2) = tokio::join!(
+        c.request("projects.register", json!({ "path": path.clone(), "name": "  Ödev  " })),
+        b.request("projects.register", json!({ "path": path.clone() })),
+    );
+    assert_eq!(r1["id"], r2["id"], "one folder, one project");
+    let list = c.request("projects.list", json!({})).await;
+    assert_eq!(list["projects"].as_array().unwrap().len(), 1);
+    assert_eq!(c.request_raw("projects.rename", json!({ "projectId": r1["id"], "name": "   " })).await["ok"], false);
+    assert_eq!(c.request_raw("projects.rename", json!({ "projectId": r1["id"], "name": "a\tb" })).await["ok"], false);
+    let r = c.request("projects.rename", json!({ "projectId": r1["id"], "name": " Tez çalışması " })).await;
+    assert_eq!(r["displayName"], "Tez çalışması");
+}

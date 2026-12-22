@@ -110,7 +110,8 @@ impl FrameIo for ChannelIo {
         match self.tx.try_send(text) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
-                *self.close.lock().unwrap_or_else(|e| e.into_inner()) = Some((1013, "slow consumer".into()));
+                // The first reason wins, same as `close`: a session the server already closed keeps its own code.
+                self.close.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| (1013, "slow consumer".into()));
                 false
             }
             Err(mpsc::error::TrySendError::Closed(_)) => false,
@@ -143,5 +144,22 @@ mod tests {
         assert_eq!(peer.close_reason(), Some((1013, "slow consumer".into())));
         drop(peer.inbound);
         assert!(matches!(io.recv().await, Inbound::Closed));
+    }
+
+    #[tokio::test]
+    async fn the_first_close_reason_wins_and_a_gone_peer_is_not_slow() {
+        let (mut io, peer) = ChannelIo::pair(0);
+        // capacity 0 is raised to 1
+        assert!(io.send_text("a".into()).await);
+        io.close(1008, "policy").await;
+        assert!(!io.send_text("b".into()).await, "queue full");
+        io.close(1000, "bye").await;
+        assert_eq!(peer.close_reason(), Some((1008, "policy".into())));
+        // the phone side went away: sending fails without inventing a slow-consumer reason
+        let (mut io, peer) = ChannelIo::pair(4);
+        let reason = peer.close.clone();
+        drop(peer);
+        assert!(!io.send_text("x".into()).await);
+        assert_eq!(*reason.lock().unwrap(), None);
     }
 }

@@ -71,7 +71,9 @@ fn parse_day(s: &str) -> Option<i64> {
     if it.next().is_some() || !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    Some(days_from_civil(y, m, d))
+    let days = days_from_civil(y, m, d);
+    // "2026-02-31" is not a day (it would silently become March 3)
+    (civil_from_days(days) == (y, m, d)).then_some(days)
 }
 
 /// "UTC+3", "UTC-5:30", "UTC" -> minutes east of UTC.
@@ -343,6 +345,18 @@ fn source_label(src: &str) -> String {
     src.to_string()
 }
 
+fn deleted_label(tr: bool) -> String {
+    if tr { "Silinmiş oturum" } else { "Deleted session" }.to_string()
+}
+
+fn unattributed_label(src: &str, tr: bool) -> String {
+    if tr {
+        format!("Oturumsuz ({})", source_label(src))
+    } else {
+        format!("No session ({})", source_label(src))
+    }
+}
+
 /// Reads the records inside the requested dates and groups them per session. `selected_days` narrows the
 /// records themselves (the page's day filter).
 async fn load(ctx: &Arc<UiCtx>, p: &Value, apply_days: bool) -> Result<Loaded, RpcError> {
@@ -367,6 +381,8 @@ async fn load(ctx: &Arc<UiCtx>, p: &Value, apply_days: bool) -> Result<Loaded, R
     let metas: HashMap<String, SessionMeta> =
         store.list_sessions(None, true).await.unwrap_or_default().into_iter().map(|m| (m.id.clone(), m)).collect();
     let agents = ctx.load_agents().await;
+    // The labels of sessions without a title of their own are read on the page: word them in the UI language.
+    let tr = crate::translate::prefers_turkish(ctx);
 
     let mut groups: BTreeMap<String, SessionInfo> = BTreeMap::new();
     for r in records {
@@ -383,9 +399,9 @@ async fn load(ctx: &Arc<UiCtx>, p: &Value, apply_days: bool) -> Result<Loaded, R
                     let agent = ctx.agent_id_of(m, &agents);
                     (ctx.key_of(m, &agents), m.title.clone(), Some(ctx.wire_session_id(id)), Some(agent))
                 }
-                None => (format!("{DELETED}{id}"), "Deleted session".to_string(), None, None),
+                None => (format!("{DELETED}{id}"), deleted_label(tr), None, None),
             },
-            None => (format!("{UNATTRIBUTED}{}", r.source), format!("No session ({})", source_label(&r.source)), None, None),
+            None => (format!("{UNATTRIBUTED}{}", r.source), unattributed_label(&r.source, tr), None, None),
         };
         let g = groups.entry(key.clone()).or_insert_with(|| SessionInfo {
             key,
@@ -859,9 +875,18 @@ mod tests {
         let d = parse_day("2026-12-22").unwrap();
         assert_eq!(fmt_day(d), "2026-12-22");
         assert_eq!(fmt_day(parse_day("2000-01-01").unwrap()), "2000-01-01");
-        for bad in ["9223372036854775807-01-01", "0-01-01", "2026-13-01", "2026-01-32", "2026-01", "x-y-z"] {
+        assert_eq!(fmt_day(parse_day("2024-02-29").unwrap()), "2024-02-29");
+        for bad in ["9223372036854775807-01-01", "0-01-01", "2026-13-01", "2026-01-32", "2026-01", "x-y-z", "2026-02-29", "2026-04-31"] {
             assert_eq!(parse_day(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn fallback_labels_follow_the_ui_language() {
+        assert_eq!(deleted_label(false), "Deleted session");
+        assert_eq!(deleted_label(true), "Silinmiş oturum");
+        assert_eq!(unattributed_label("telegram", false), "No session (telegram)");
+        assert_eq!(unattributed_label("telegram", true), "Oturumsuz (telegram)");
     }
 
     #[test]

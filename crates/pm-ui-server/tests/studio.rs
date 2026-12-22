@@ -248,6 +248,8 @@ async fn media_models_generate_read_and_files_policy() {
     assert_eq!(sana["keyless"], true);
     assert_eq!(sana["rateLimit"], json!({ "count": 1, "perSeconds": 45 }));
     assert_eq!(models["defaultImageModel"], "pollinations/sana");
+    // no price text reaches the UI
+    assert!(list.iter().all(|m| m.get("priceHint").is_none()));
     let flux = list.iter().find(|m| m["id"] == "pollinations/flux").unwrap();
     assert_eq!(flux["needsKey"], true);
     assert_eq!(flux["signupUrl"], "https://enter.pollinations.ai");

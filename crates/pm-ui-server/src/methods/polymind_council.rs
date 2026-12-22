@@ -89,6 +89,8 @@ struct RunRec {
     orphaned: bool,
     /// Approval cards currently open for this run.
     open_approvals: u32,
+    /// Language of the page that started the run: the adapter's own messages use it.
+    lang: Lang,
 }
 
 struct SessionRec {
@@ -165,20 +167,30 @@ fn spawn_watchdog(ctx: &Arc<UiCtx>, run_id: &str) {
 
 /// Record the event in the run log and broadcast it.
 fn publish(ctx: &UiCtx, run_id: &str, payload: Value) {
+    if record_event(run_id, &payload) {
+        ctx.emit(OutFrame::new(EVENT, payload));
+    }
+}
+
+/// Keeps `payload` in the run log; false when it must not be sent now (held `finished`, or the run already ended).
+fn record_event(run_id: &str, payload: &Value) -> bool {
     let is_finished = payload.get("kind").and_then(Value::as_str) == Some("finished");
-    {
-        let mut s = st();
-        if let Some(r) = s.runs.get_mut(run_id) {
-            if is_finished {
-                r.held_finished = Some(payload);
-                return;
-            }
-            if r.events.len() < MAX_EVENTS {
-                r.events.push(payload.clone());
-            }
+    let mut s = st();
+    if let Some(r) = s.runs.get_mut(run_id) {
+        // A run that was already ended (stopped, or force-finished because its task did not wind down) sends
+        // nothing more: `finished` stays the last event the page sees.
+        if r.finished_at.is_some() {
+            return false;
+        }
+        if is_finished {
+            r.held_finished = Some(payload.clone());
+            return false;
+        }
+        if r.events.len() < MAX_EVENTS {
+            r.events.push(payload.clone());
         }
     }
-    ctx.emit(OutFrame::new(EVENT, payload));
+    true
 }
 
 /// Send the run's `finished` event (the held one, or a synthesized one when the work ended without it).
@@ -189,8 +201,9 @@ fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
         if r.finished_at.is_some() {
             return;
         }
+        let lang = r.lang;
         let payload = r.held_finished.take().unwrap_or_else(|| {
-            let message = if crashed { "internal error" } else { "ended without result" };
+            let message = adapter_text(if crashed { "internal error" } else { "ended without result" }, lang);
             serde_json::to_value(CouncilEnvelope {
                 run_id: run_id.to_string(),
                 event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message: message.into(), status: if r.cancelled { "cancelled" } else { "failed" }.into() },
@@ -222,7 +235,7 @@ fn force_finish(ctx: &Arc<UiCtx>, run_id: &str, message: &str) {
         }
         let payload = serde_json::to_value(CouncilEnvelope {
             run_id: run_id.to_string(),
-            event: pm_council::CouncilEvent::Finished { mode: r.mode.into(), success: false, message: message.into(), status: "cancelled".into() },
+            event: pm_council::CouncilEvent::Finished { mode: r.mode.into(), success: false, message: adapter_text(message, r.lang), status: "cancelled".into() },
         })
         .unwrap_or(Value::Null);
         r.finished_at = Some(now());
@@ -525,6 +538,28 @@ fn default_roles(av: &Availability) -> RoleConfig {
     models.sort_by_key(|(_, free, local)| (!*free, !*local));
     let ids: Vec<String> = models.into_iter().take(20).map(|(id, _, _)| id.clone()).collect();
     RoleConfig::defaults_for(&usable_cli, &ids)
+}
+
+/// The adapter's own run messages (the page shows them as is) in the language of the page.
+fn adapter_text(msg: &str, lang: Lang) -> String {
+    if lang != Lang::Tr {
+        return msg.to_string();
+    }
+    if let Some(rest) = msg.strip_prefix("Not enough members answered (") {
+        // "Not enough members answered ({succeeded} of {required} needed), so ..."
+        if let Some((a, b)) = rest.split_once(" of ").and_then(|(a, r)| Some((a, r.split_once(" needed)")?.0))) {
+            return format!("Yeterli üye yanıt vermedi (gereken {b}, yanıt veren {a}); bu yüzden uygulanacak bir plan yok. Başarısız olan üyeleri düzeltip yeniden çalıştırın.");
+        }
+    }
+    match msg {
+        "internal error" => "İç hata.",
+        "ended without result" => "Sonuç olmadan sona erdi.",
+        "Stopped." => "Durduruldu.",
+        "Stopped: a newer run took over this project." => "Durduruldu: bu projeyi daha yeni bir çalışma devraldı.",
+        "The council result is ready." => "Konsey sonucu hazır.",
+        other => other,
+    }
+    .to_string()
 }
 
 /// A short "cannot run" reason in the language of the page (the UI shows it as is).
@@ -1061,6 +1096,7 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cancelled: false,
         orphaned: false,
         open_approvals: 0,
+        lang,
     })?;
     spawn_watchdog(ctx, &run_id);
 
@@ -1086,6 +1122,11 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 #[allow(clippy::too_many_arguments)]
 async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, prompt: &str, responses: Vec<AgentResponse>, lang: Lang, cfg: &RoleConfig, min_stages: usize) {
+    // A run that was force-finished (stopped, or taken over by a newer run) must not add a late round to the session
+    // or rewrite its report under the newer run.
+    if st().runs.get(run_id).is_some_and(|r| r.finished_at.is_some()) {
+        return;
+    }
     let ready = is_ready(&responses, min_stages);
     let succeeded = responses.iter().filter(|r| r.usable()).count();
     let required = pm_council::required_successes(min_stages, responses.len());
@@ -1118,9 +1159,9 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
         }
     }
     let message = if ready {
-        "The council result is ready.".to_string()
+        adapter_text("The council result is ready.", lang)
     } else {
-        format!("Not enough members answered ({succeeded} of {required} needed), so there is no plan to execute. Fix the members that failed and run it again.")
+        adapter_text(&format!("Not enough members answered ({succeeded} of {required} needed), so there is no plan to execute. Fix the members that failed and run it again."), lang)
     };
     publish(
         ctx,
@@ -1210,6 +1251,7 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cancelled: false,
         orphaned: false,
         open_approvals: 0,
+        lang,
     })?;
     spawn_watchdog(ctx, &run_id);
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
@@ -1390,7 +1432,29 @@ mod tests {
             cancelled: false,
             orphaned: false,
             open_approvals: 0,
+            lang: Lang::default(),
         }
+    }
+
+    #[test]
+    fn adapter_messages_follow_the_page_language() {
+        assert_eq!(adapter_text("Stopped.", Lang::En), "Stopped.");
+        assert_eq!(adapter_text("Stopped.", Lang::Tr), "Durduruldu.");
+        let m = "Not enough members answered (1 of 3 needed), so there is no plan to execute. Fix the members that failed and run it again.";
+        assert_eq!(adapter_text(m, Lang::En), m);
+        assert!(adapter_text(m, Lang::Tr).starts_with("Yeterli üye yanıt vermedi (gereken 3, yanıt veren 1)"), "{}", adapter_text(m, Lang::Tr));
+        assert_eq!(adapter_text("something new", Lang::Tr), "something new");
+    }
+
+    #[test]
+    fn nothing_is_published_after_a_run_was_finished() {
+        let id = format!("t-{}", uuid::Uuid::new_v4().simple());
+        register_run(rec(&id, &format!("/tmp/council-pub-{id}"), true)).unwrap();
+        assert!(!record_event(&id, &json!({ "runId": id, "kind": "stageStarted" })));
+        assert!(!record_event(&id, &json!({ "runId": id, "kind": "finished" })));
+        let s = st();
+        let r = s.runs.get(&id).unwrap();
+        assert!(r.events.is_empty() && r.held_finished.is_none());
     }
 
     #[test]

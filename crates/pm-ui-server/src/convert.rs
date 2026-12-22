@@ -400,7 +400,8 @@ pub fn usage_json(u: &Usage) -> Value {
         "output": u.output_tokens,
         "cacheRead": u.cached_input_tokens,
         "cacheWrite": 0,
-        "totalTokens": u.input_tokens + u.output_tokens,
+        // provider-reported counts: a bogus huge value must not panic (debug) or wrap
+        "totalTokens": u.input_tokens.saturating_add(u.output_tokens),
     })
 }
 
@@ -514,5 +515,11 @@ mod tests {
         assert_eq!(error_kind("rate limited: slow down"), "rate_limit");
         assert_eq!(error_kind("context too long"), "context_length");
         assert_eq!(error_kind("boom"), "unknown");
+    }
+
+    #[test]
+    fn huge_usage_does_not_overflow() {
+        let u = Usage { input_tokens: u64::MAX, output_tokens: 5, ..Default::default() };
+        assert_eq!(usage_json(&u)["totalTokens"], u64::MAX);
     }
 }

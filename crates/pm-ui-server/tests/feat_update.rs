@@ -139,11 +139,12 @@ struct Scripted {
     restarts: AtomicUsize,
     fail_install: AtomicBool,
     has_update: AtomicBool,
+    installs: AtomicUsize,
 }
 
 impl Scripted {
     fn new() -> Arc<Self> {
-        Arc::new(Self { restarted: AtomicBool::new(false), restarts: AtomicUsize::new(0), fail_install: AtomicBool::new(false), has_update: AtomicBool::new(true) })
+        Arc::new(Self { restarted: AtomicBool::new(false), restarts: AtomicUsize::new(0), fail_install: AtomicBool::new(false), has_update: AtomicBool::new(true), installs: AtomicUsize::new(0) })
     }
 }
 
@@ -159,6 +160,7 @@ impl pm_ui_server::AppUpdater for Scripted {
         Ok(pm_ui_server::UpdateInfo { current: self.current_version(), available: if self.restarted.load(Ordering::SeqCst) { None } else { Some("2.0.0".into()) }, notes: Some("- faster\n- fixes".into()) })
     }
     async fn install(&self, progress: pm_ui_server::UpdateProgressFn) -> Result<(), String> {
+        self.installs.fetch_add(1, Ordering::SeqCst);
         for i in 0..=10u64 {
             progress(i * 100, Some(1000));
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -284,4 +286,33 @@ async fn a_failed_install_says_why_and_can_be_retried() {
     assert_eq!(s["phase"], "ready", "second try works");
     assert!(s["error"].is_null());
     assert_eq!(u.restarts.load(Ordering::SeqCst), 0, "installing never restarts by itself");
+}
+
+#[tokio::test]
+async fn a_second_window_cannot_start_a_second_download_and_choices_made_meanwhile_survive() {
+    let u = Scripted::new();
+    let h = harness(u.clone()).await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    a.request("polymind.update.check", json!({})).await;
+    let (first, (second, skipped)) = tokio::join!(a.request("polymind.update.install", json!({})), async {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let second = b.request_raw("polymind.update.install", json!({})).await;
+        let skipped = b.request("polymind.update.skip", json!({ "version": "2.0.0" })).await;
+        (second, skipped)
+    });
+    assert_eq!(second["ok"], false, "the download is already running: {second}");
+    assert_eq!(skipped["phase"], "downloading");
+    assert_eq!(first["phase"], "ready");
+    assert_eq!(first["skippedVersion"], "2.0.0", "a skip made during the download is kept");
+    assert_eq!(u.installs.load(Ordering::SeqCst), 1);
+
+    // installing again while the same version waits for a restart downloads nothing
+    let again = b.request("polymind.update.install", json!({})).await;
+    assert_eq!(again["phase"], "ready");
+    assert_eq!(u.installs.load(Ordering::SeqCst), 1);
+
+    for bad in [json!({}), json!({ "version": "  " }), json!({ "version": "9".repeat(65) }), json!({ "version": "1.0\n" })] {
+        assert_eq!(b.request_raw("polymind.update.snooze", bad.clone()).await["ok"], false, "{bad}");
+    }
 }

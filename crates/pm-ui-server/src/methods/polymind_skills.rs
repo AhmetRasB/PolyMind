@@ -336,9 +336,10 @@ fn valid_git_url(raw: &str) -> Result<String, RpcError> {
         return Err(RpcError::invalid("invalid git URL"));
     }
     if let Some(rest) = t.strip_prefix("https://") {
-        let host = rest.split('/').next().unwrap_or("");
-        if host.is_empty() || host.contains('@') && host.starts_with('@') {
-            return Err(RpcError::invalid("invalid git URL"));
+        let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+        // `https://user:token@host/...` would keep a password in the saved marketplace list and in git's error text
+        if host.is_empty() || host.contains('@') {
+            return Err(RpcError::invalid("invalid git URL (a user name or password in the URL is not supported)"));
         }
         return Ok(t.to_string());
     }
@@ -1108,7 +1109,7 @@ mod tests {
     fn git_urls_are_restricted() {
         assert!(valid_git_url("https://github.com/a/b.git").is_ok());
         assert_eq!(valid_git_url("anthropics/knowledge-work-plugins").unwrap(), "https://github.com/anthropics/knowledge-work-plugins.git");
-        for bad in ["file:///etc", "ssh://git@x/y", "git@github.com:a/b.git", "-oProxyCommand=x", "ext::sh -c id", "http://x/y", "https://a b/c", "a/b/c", "", "../x"] {
+        for bad in ["https://user:secret@github.com/a/b.git", "https://@github.com/a/b", "https:///a/b", "file:///etc", "ssh://git@x/y", "git@github.com:a/b.git", "-oProxyCommand=x", "ext::sh -c id", "http://x/y", "https://a b/c", "a/b/c", "", "../x"] {
             assert!(valid_git_url(bad).is_err(), "{bad}");
         }
         assert!(valid_ref("main").is_ok() && valid_ref("v1.2/x").is_ok());

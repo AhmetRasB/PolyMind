@@ -34,6 +34,9 @@ pub const METHODS: &[&str] = &[
     "polymind.debug.call",
 ];
 
+/// `conn.rs` calls `logcap::note_rpc_ok` / `note_rpc_error` for every request it answers, and it is the only
+/// transport that dispatches methods, so request tracking is part of every build of this server.
+const RPC_TRACKING_INSTALLED: bool = true;
 const KV_DEVICE_LABELS: &str = "oc/device-labels";
 const LOG_FILE_LABEL: &str = "Polymind (RAM)";
 const SCOPES: [&str; 6] = ["operator.admin", "operator.read", "operator.write", "operator.approvals", "operator.pairing", "operator.talk.secrets"];
@@ -261,7 +264,9 @@ fn debug_snapshot(ctx: &Arc<UiCtx>) -> RpcResult {
         "rpc": {
             "calls": calls,
             "failed": failed,
-            "tracked": calls > 0,
+            // the connection loop (`conn.rs`) records every answered request, so tracking is always on
+            // in this build; `calls` is 0 only until the first request finishes (this one counts after it returns)
+            "tracked": RPC_TRACKING_INSTALLED,
             "errors": errors.iter().map(|e| json!({ "ts": e.ts_ms, "method": e.method, "code": e.code, "message": e.message })).collect::<Vec<_>>(),
             "unknownMethods": unknown.iter().map(|u| json!({ "method": u.method, "count": u.count, "firstAt": u.first_ms, "lastAt": u.last_ms })).collect::<Vec<_>>(),
         },
@@ -380,7 +385,8 @@ async fn device_pair_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn device_pair_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "deviceId").ok_or_else(|| RpcError::invalid("deviceId required"))?;
-    let label: String = p.get("label").and_then(Value::as_str).unwrap_or("").trim().chars().take(80).collect();
+    // one line: control characters (line breaks, tabs, escapes) become spaces before trimming and clipping
+    let label: String = p.get("label").and_then(Value::as_str).unwrap_or("").chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(80).collect();
     if !connected_clients(ctx).iter().any(|c| c.device_id == id) {
         return Err(RpcError::invalid("this device is not connected any more"));
     }

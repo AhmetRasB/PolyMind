@@ -174,8 +174,61 @@ fn source_view(s: &Source) -> Value {
     json!({
         "id": s.id, "kind": s.kind, "name": s.name, "enabled": s.enabled, "urlHint": s.url_hint,
         "createdAt": s.created_at, "lastSyncAt": s.last_sync_at, "lastAttemptAt": s.last_attempt_at,
-        "lastOk": s.last_ok, "lastError": s.last_error, "eventCount": s.event_count,
+        "lastOk": s.last_ok, "lastError": s.last_error, "lastErrorCode": s.last_error.as_deref().map(error_code), "eventCount": s.event_count,
     })
+}
+
+/// Stable code for an error text of this module, so the page can say it in the user's language (the English text
+/// stays in `error` / `lastError`, and is the only place the details of a tool's own message live).
+fn error_code(msg: &str) -> &'static str {
+    const CODES: &[(&str, &str)] = &[
+        ("paste the calendar link first", "LINK_EMPTY"),
+        ("the link is too long", "LINK_TOO_LONG"),
+        ("this is not a valid web address", "LINK_INVALID"),
+        ("only http and https links are supported", "LINK_SCHEME"),
+        ("the link has no host name", "LINK_NO_HOST"),
+        ("this address is not allowed", "ADDRESS_BLOCKED"),
+        ("this host name points to an address that is not allowed", "ADDRESS_BLOCKED"),
+        ("the link redirects to a private network address", "ADDRESS_PRIVATE"),
+        ("this host name points to a private network address", "ADDRESS_PRIVATE"),
+        ("the host name could not be found", "HOST_NOT_FOUND"),
+        ("the server did not answer in time", "TIMEOUT"),
+        ("could not connect to the server", "CONNECT_FAILED"),
+        ("the download failed", "DOWNLOAD_FAILED"),
+        ("could not start the download", "DOWNLOAD_FAILED"),
+        ("the server redirected", "REDIRECT_INVALID"),
+        ("the link redirects to an unsupported address", "REDIRECT_INVALID"),
+        ("too many redirects", "REDIRECT_INVALID"),
+        ("the server refused the link", "LINK_REFUSED"),
+        ("the server answered", "HTTP_ERROR"),
+        ("the calendar is larger than 5 MB", "TOO_LARGE"),
+        ("the file is larger than 5 MB", "TOO_LARGE"),
+        ("the link did not return a calendar", "NOT_A_CALENDAR"),
+        ("this file is not a calendar", "NOT_A_CALENDAR"),
+        ("the link is missing from the keychain", "LINK_MISSING"),
+        ("the keychain refused to store the link", "KEYCHAIN_FAILED"),
+        ("this calendar is already added", "ALREADY_ADDED"),
+        ("the server is not installed", "CONNECTOR_NOT_INSTALLED"),
+        ("the server is not running", "CONNECTOR_NOT_RUNNING"),
+        ("the server has no calendar tool", "CONNECTOR_NO_TOOL"),
+        ("enter your Google account e-mail", "EMAIL_NEEDED"),
+        ("enter a valid e-mail address", "EMAIL_INVALID"),
+        ("the calendar tool needs a value", "TOOL_INPUT_UNKNOWN"),
+        ("the calendar tool did not answer in time", "TOOL_TIMEOUT"),
+        ("sign-in needed", "SIGN_IN_NEEDED"),
+        ("already refreshing", "BUSY"),
+        ("unknown calendar source", "SOURCE_NOT_FOUND"),
+        ("calendar not found", "SOURCE_NOT_FOUND"),
+        ("this event is no longer in the calendar", "EVENT_NOT_FOUND"),
+    ];
+    CODES.iter().find(|(prefix, _)| msg.starts_with(prefix)).map(|(_, c)| *c).unwrap_or("FAILED")
+}
+
+/// An `INVALID_REQUEST` error carrying the code of its text.
+fn invalid(msg: impl Into<String>) -> RpcError {
+    let msg = msg.into();
+    let code = error_code(&msg);
+    RpcError::invalid(msg).with_detail_code(code)
 }
 
 // ------------------------------------------------------------------ safe fetch
@@ -334,12 +387,30 @@ async fn fetch_text(link: &str) -> Result<String, String> {
     Err("too many redirects".into())
 }
 
+/// `X-WR-CALNAME`, also with parameters (`X-WR-CALNAME;VALUE=TEXT:Work`) and iCalendar text escapes.
 fn calendar_name(text: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let l = l.trim_end_matches('\r');
         // `get`: a line that starts with a multi-byte letter must not be sliced inside it.
-        let head = l.get(..13)?;
-        (l.len() > 14 && head.eq_ignore_ascii_case("X-WR-CALNAME:")).then(|| l[13..].replace("\\,", ",").trim().to_string()).filter(|n| !n.is_empty())
+        let head = l.get(..12)?;
+        if !head.eq_ignore_ascii_case("X-WR-CALNAME") || !matches!(l.as_bytes().get(12), Some(b':' | b';')) {
+            return None;
+        }
+        let (_, value) = l.split_once(':')?;
+        let mut out = String::new();
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('n' | 'N') => out.push(' '),
+                Some(x) => out.push(x),
+                None => {}
+            }
+        }
+        Some(out.trim().to_string()).filter(|n| !n.is_empty())
     })
 }
 
@@ -416,6 +487,15 @@ async fn find_connector(ctx: &UiCtx, c: &Connector) -> Option<Found> {
     Some(Found { server: st.config.name.clone(), state: st.state, error: st.error.clone(), tool })
 }
 
+/// A start/end-of-range field name (normalised): `startDateTime`, `start_time`, `rangeEnd`, `end`. Not any name
+/// that merely contains the word ("attendees", "sendUpdates", "extendedProperties" contain "end").
+fn is_range_field(n: &str, word: &str) -> bool {
+    const TAILS: &[&str] = &["", "time", "date", "datetime", "at", "ms"];
+    let starts = n.strip_prefix(word).is_some_and(|rest| TAILS.contains(&rest));
+    let ends = ["range", "window", "period", "time", "date", "dt"].iter().any(|head| n.strip_prefix(head).is_some_and(|rest| rest == word));
+    starts || ends
+}
+
 /// Fills a tool input from its schema: time range, calendar, e-mail, page size. Unknown required fields are an error.
 fn build_input(schema: &Value, from: i64, to: i64, email: &str) -> Result<Value, String> {
     let rfc = |ms: i64| chrono::DateTime::from_timestamp_millis(ms).unwrap().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
@@ -429,15 +509,13 @@ fn build_input(schema: &Value, from: i64, to: i64, email: &str) -> Result<Value,
             (!email.is_empty()).then(|| json!(email))
         } else if n.contains("calendarid") {
             Some(json!("primary"))
-        } else if n.contains("start") || n == "timemin" || n == "from" || n == "mindate" {
+        } else if is_range_field(&n, "start") || matches!(n.as_str(), "timemin" | "from" | "fromdate" | "datefrom" | "mindate" | "after" | "since") {
             Some(json!(rfc(from)))
-        } else if n.contains("end") || n == "timemax" || n == "to" || n == "maxdate" {
+        } else if is_range_field(&n, "end") || matches!(n.as_str(), "timemax" | "to" | "todate" | "dateto" | "maxdate" | "before" | "until") {
             Some(json!(rfc(to)))
         } else if n == "maxresults" || n == "top" || n == "limit" || n == "pagesize" || n == "count" {
             Some(if ty == "string" { json!("250") } else { json!(250) })
-        } else if n == "detailed" {
-            Some(json!(true))
-        } else if n == "singleevents" {
+        } else if n == "detailed" || n == "singleevents" {
             Some(json!(true))
         } else if n == "orderby" {
             Some(json!("startTime"))
@@ -500,7 +578,17 @@ impl Drop for Guard {
     }
 }
 
-async fn finish(ctx: &UiCtx, mut src: Source, res: Result<(Vec<Event>, Option<String>), String>) -> Result<u32, String> {
+async fn finish(ctx: &UiCtx, src: Source, res: Result<(Vec<Event>, Option<String>), String>) -> Result<u32, String> {
+    // The fetch can take half a minute: the source is read again, so a rename or switch-off saved meanwhile is kept,
+    // and a calendar removed meanwhile is not brought back (with a link that is no longer in the keychain).
+    let mut src = match load_source(ctx, &src.id).await {
+        Some(cur) => cur,
+        None if src.kind.starts_with("ics-") => {
+            let _ = ctx.deps.store.kv_delete(&format!("{KV_EVENTS}{}", src.id)).await;
+            return res.map(|(events, _)| events.len() as u32);
+        }
+        None => src,
+    };
     let t = now();
     src.last_attempt_at = Some(t);
     let out = match res {
@@ -535,6 +623,7 @@ async fn sync_source(ctx: &Arc<UiCtx>, id: &str) -> Result<u32, String> {
     let src = match load_source(ctx, id).await {
         Some(s) => s,
         None => match CONNECTORS.iter().find(|c| c.id == id) {
+            // A connector's row is made by its first sync.
             Some(c) => Source { id: c.id.into(), kind: c.id.into(), name: if c.key == "google" { "Google Calendar".into() } else { "Microsoft 365 / Outlook".into() }, enabled: true, created_at: now(), ..Default::default() },
             None => return Err("unknown calendar source".into()),
         },
@@ -658,6 +747,7 @@ async fn connector_rows(ctx: &UiCtx, st: &Settings) -> Vec<Value> {
             "lastAttemptAt": meta.as_ref().and_then(|m| m.last_attempt_at),
             "lastOk": meta.as_ref().and_then(|m| m.last_ok),
             "lastError": meta.as_ref().and_then(|m| m.last_error.clone()),
+            "lastErrorCode": meta.as_ref().and_then(|m| m.last_error.as_deref().map(error_code)),
             "eventCount": meta.as_ref().map(|m| m.event_count).unwrap_or(0),
         }));
     }
@@ -680,33 +770,37 @@ fn test_view(events: &[Event], name: Option<String>) -> Value {
 }
 
 async fn sources_test(p: &Value) -> RpcResult {
-    let url = p_str(p, "url").ok_or_else(|| RpcError::invalid("paste the calendar link first"))?;
+    let url = p_str(p, "url").ok_or_else(|| invalid("paste the calendar link first"))?;
     let from = local_midnight_ms(0);
     // A failed test is an answer, not a protocol error.
     Ok(match fetch_events(url, from, from + 30 * DAY_MS).await {
         Ok((events, name)) => test_view(&events, name),
-        Err(e) => json!({ "ok": false, "error": e }),
+        Err(e) => json!({ "ok": false, "error": e, "errorCode": error_code(&e) }),
     })
 }
 
 async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // Trimmed before it is stored, so the duplicate check below matches a link pasted with a trailing space.
-    let link = p_str(p, "url").ok_or_else(|| RpcError::invalid("paste the calendar link first"))?.trim().to_string();
-    let url = normalize_url(&link).map_err(RpcError::invalid)?;
+    let link = p_str(p, "url").ok_or_else(|| invalid("paste the calendar link first"))?.trim().to_string();
+    let url = normalize_url(&link).map_err(invalid)?;
     let store = secrets(ctx);
     for s in all_sources(ctx).await.into_iter().filter(|s| s.kind == "ics-url") {
         if store.get(SECRET_PROVIDER, &s.id).await.is_some_and(|x| x.trim() == link) {
-            return Err(RpcError::invalid(format!("this calendar is already added as \"{}\"", s.name)));
+            return Err(invalid(format!("this calendar is already added as \"{}\"", s.name)));
         }
     }
     let from = local_midnight_ms(0);
-    let (events, cal_name) = fetch_events(&link, from, from + 30 * DAY_MS).await.map_err(RpcError::invalid)?;
+    let (events, cal_name) = fetch_events(&link, from, from + 30 * DAY_MS).await.map_err(invalid)?;
     let id = new_id();
-    store.set(SECRET_PROVIDER, &id, &link).await.map_err(|_| RpcError::unavailable("the keychain refused to store the link"))?;
+    store.set(SECRET_PROVIDER, &id, &link).await.map_err(|_| RpcError::unavailable("the keychain refused to store the link").with_detail_code("KEYCHAIN_FAILED"))?;
     let name = p_str(p, "name").map(|n| clip(n, 80)).or(cal_name.map(|n| clip(&n, 80))).unwrap_or_else(|| url.host_str().unwrap_or("Calendar").to_string());
     let t = now();
     let src = Source { id: id.clone(), kind: "ics-url".into(), name, enabled: true, url_hint: Some(url_hint(&link)), created_at: t, last_sync_at: Some(t), last_attempt_at: Some(t), last_ok: Some(true), event_count: events.len() as u32, ..Default::default() };
-    save_source(ctx, &src).await?;
+    if let Err(e) = save_source(ctx, &src).await {
+        // No source row: the secret link must not stay behind in the keychain.
+        let _ = store.delete(SECRET_PROVIDER, &id).await;
+        return Err(e);
+    }
     save_cache(ctx, &id, &events).await;
     changed(ctx, Some(&id));
     Ok(json!({ "source": source_view(&src), "test": test_view(&events, None) }))
@@ -714,7 +808,7 @@ async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn sources_update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
-    let mut s = load_source(ctx, id).await.ok_or_else(|| RpcError::invalid("calendar not found"))?;
+    let mut s = load_source(ctx, id).await.ok_or_else(|| invalid("calendar not found"))?;
     if let Some(n) = p_str(p, "name") {
         s.name = clip(n, 80);
     }
@@ -729,7 +823,7 @@ async fn sources_update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn sources_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
     if load_source(ctx, id).await.is_none() {
-        return Err(RpcError::invalid("calendar not found"));
+        return Err(invalid("calendar not found"));
     }
     let _ = secrets(ctx).delete(SECRET_PROVIDER, id).await;
     let _ = ctx.deps.store.kv_delete(&format!("{KV_SOURCES}{id}")).await;
@@ -757,7 +851,7 @@ async fn sources_refresh(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let r = sync_source(ctx, &id).await;
         results.push(match r {
             Ok(n) => json!({ "id": id, "ok": true, "count": n }),
-            Err(e) => json!({ "id": id, "ok": false, "error": clip(&e, 300) }),
+            Err(e) => json!({ "id": id, "ok": false, "error": clip(&e, 300), "errorCode": error_code(&e) }),
         });
     }
     Ok(json!({ "results": results }))
@@ -766,10 +860,10 @@ async fn sources_refresh(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let text = p.get("text").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("text is required"))?;
     if text.len() > MAX_BYTES {
-        return Err(RpcError::invalid("the file is larger than 5 MB"));
+        return Err(invalid("the file is larger than 5 MB"));
     }
     let from = now() - 30 * DAY_MS;
-    let events = parse_events(text, from, from + 210 * DAY_MS).map_err(|_| RpcError::invalid("this file is not a calendar (.ics)"))?;
+    let events = parse_events(text, from, from + 210 * DAY_MS).map_err(|_| invalid("this file is not a calendar (.ics)"))?;
     let id = new_id();
     let name = p_str(p, "name").map(|n| clip(n, 80)).or(calendar_name(text).map(|n| clip(&n, 80))).unwrap_or_else(|| "Imported calendar".into());
     let t = now();
@@ -801,7 +895,7 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(e) = p.get("googleEmail").and_then(Value::as_str) {
         let e = e.trim();
         if !e.is_empty() && (!e.contains('@') || e.len() > 200 || e.contains(char::is_whitespace)) {
-            return Err(RpcError::invalid("enter a valid e-mail address"));
+            return Err(invalid("enter a valid e-mail address"));
         }
         s.google_email = e.to_string();
     }
@@ -888,11 +982,14 @@ async fn find_event(ctx: &UiCtx, event_id: &str) -> Option<Event> {
 
 async fn create_meeting(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let event_id = p_str(p, "eventId").ok_or_else(|| RpcError::invalid("eventId is required"))?;
+    // One at a time: a double click (or the banner and the panel at once) must not make two meetings for one event.
+    static CREATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _one = CREATING.lock().await;
     if let Some(mid) = linked_meeting(ctx, event_id).await {
         let got = super::feat_meetings::dispatch(ctx, "polymind.meetings.get", &json!({ "id": mid })).await.unwrap_or_else(|| Err(RpcError::unavailable("meetings are not available")))?;
         return Ok(json!({ "meeting": got["meeting"], "existing": true, "eventId": event_id }));
     }
-    let e = find_event(ctx, event_id).await.ok_or_else(|| RpcError::invalid("this event is no longer in the calendar; refresh and try again"))?;
+    let e = find_event(ctx, event_id).await.ok_or_else(|| invalid("this event is no longer in the calendar; refresh and try again"))?;
     let mut people: Vec<String> = vec![];
     for pe in e.organizer.iter().chain(e.attendees.iter()) {
         if let Some(n) = pe.name.clone().or_else(|| pe.email.clone()) {
@@ -902,17 +999,20 @@ async fn create_meeting(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     people.truncate(60);
+    // Labels in the page language (`language`: "tr" or "en"), as the user reads and edits these notes.
+    let tr = p_str(p, "language").is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+    let (join, place, untitled) = if tr { ("Katıl", "Konum", "Takvim toplantısı") } else { ("Join", "Location", "Calendar meeting") };
     let mut notes = String::new();
     if let Some(u) = &e.join_url {
-        notes.push_str(&format!("Join: {u}\n"));
+        notes.push_str(&format!("{join}: {u}\n"));
     }
     if let Some(l) = e.location.as_deref().filter(|l| Some(*l) != e.join_url.as_deref()) {
-        notes.push_str(&format!("Location: {}\n", clip(l, 300)));
+        notes.push_str(&format!("{place}: {}\n", clip(l, 300)));
     }
     if let Some(d) = &e.description {
         notes.push_str(&format!("\n{}\n", clip(d, 600)));
     }
-    let title = if e.title.trim().is_empty() { "Calendar meeting".to_string() } else { clip(e.title.trim(), 200) };
+    let title = if e.title.trim().is_empty() { untitled.to_string() } else { clip(e.title.trim(), 200) };
     let params = json!({ "title": title, "date": e.start_ms, "participants": people, "notes": notes.trim(), "calendarEventId": event_id });
     let created = super::feat_meetings::dispatch(ctx, "polymind.meetings.create", &params).await.unwrap_or_else(|| Err(RpcError::unavailable("meetings are not available")))?;
     let mid = created["meeting"]["id"].as_str().unwrap_or_default().to_string();
@@ -983,6 +1083,40 @@ mod tests {
         let m = json!({ "properties": { "startDateTime": {"type":"string"}, "endDateTime": {"type":"string"} }, "required": ["startDateTime", "endDateTime"] });
         assert!(build_input(&m, 0, 1000, "").is_ok());
         assert_eq!(norm_tool("mcp__microsoft-365__get-calendar-view"), "get_calendar_view");
+    }
+
+    #[test]
+    fn range_fields_are_matched_by_name_not_by_substring() {
+        let schema = json!({ "properties": { "attendees": {"type":"string"}, "sendUpdates": {"type":"string"}, "extendedProperties": {"type":"string"}, "startDateTime": {"type":"string"}, "rangeEnd": {"type":"string"}, "dtstart": {"type":"string"}, "startIndex": {"type":"integer"} } });
+        let v = build_input(&schema, 0, 86_400_000, "").unwrap();
+        assert_eq!(v["startDateTime"], "1970-01-01T00:00:00Z");
+        assert_eq!(v["rangeEnd"], "1970-01-02T00:00:00Z");
+        assert_eq!(v["dtstart"], "1970-01-01T00:00:00Z");
+        for k in ["attendees", "sendUpdates", "extendedProperties", "startIndex"] {
+            assert!(v.get(k).is_none(), "{k}: {v}");
+        }
+    }
+
+    #[test]
+    fn calendar_name_reads_parameters_escapes_and_short_names() {
+        assert_eq!(calendar_name("X-WR-CALNAME;VALUE=TEXT:Ekip\\; Plan\\nQ1\r\n").as_deref(), Some("Ekip; Plan Q1"));
+        assert_eq!(calendar_name("X-WR-CALNAME:A\r\n").as_deref(), Some("A"));
+        assert_eq!(calendar_name("X-WR-CALNAMEX:nope\r\n"), None);
+        assert_eq!(calendar_name("x-wr-calname:küçük\r\n").as_deref(), Some("küçük"));
+    }
+
+    #[test]
+    fn errors_carry_stable_codes() {
+        for (input, code) in [("", "LINK_EMPTY"), ("ftp://x/y", "LINK_SCHEME"), ("not a url", "LINK_INVALID")] {
+            let e = normalize_url(input).unwrap_err();
+            assert_eq!(error_code(&e), code, "{input}: {e}");
+        }
+        assert_eq!(error_code("sign-in needed: token expired"), "SIGN_IN_NEEDED");
+        assert_eq!(error_code("something a tool said"), "FAILED");
+        assert_eq!(invalid("calendar not found").details.unwrap()["code"], "SOURCE_NOT_FOUND");
+        let v = source_view(&Source { last_error: Some("the server answered 500".into()), ..Default::default() });
+        assert_eq!(v["lastErrorCode"], "HTTP_ERROR");
+        assert!(source_view(&Source::default())["lastErrorCode"].is_null());
     }
 
     #[test]

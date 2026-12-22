@@ -122,7 +122,7 @@ fn excerpt(s: &str, max: usize) -> String {
 
 async fn projects_recent(ctx: &Arc<UiCtx>) -> RpcResult {
     let mut projects = ctx.deps.store.list_projects().await?;
-    projects.sort_by(|a, b| b.last_opened_at.unwrap_or(b.created_at).cmp(&a.last_opened_at.unwrap_or(a.created_at)));
+    projects.sort_by_key(|p| std::cmp::Reverse(p.last_opened_at.unwrap_or(p.created_at)));
     let folders: Vec<Value> = projects
         .iter()
         .take(12)
@@ -158,19 +158,43 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(std::env::temp_dir)
 }
 
+const MAX_DIR_ENTRIES: usize = 2000;
+const MAX_DIR_SCAN: usize = 200_000;
+
 /// Directory-only listing for the folder picker. Local loopback + token only; no file contents are exposed.
 async fn fs_list_dir(p: &Value) -> RpcResult {
-    let requested = p_str(p, "path").map(PathBuf::from);
+    let requested = p_str(p, "path").map(str::to_string);
     let out = tokio::task::spawn_blocking(move || -> Result<Value, String> {
         let home = home_dir();
-        let target = requested.unwrap_or_else(|| home.clone());
-        let canon = std::fs::canonicalize(&target).map_err(|e| format!("cannot open folder: {e}"))?;
+        let target = match requested.as_deref() {
+            None | Some("~") => home.clone(),
+            Some(r) => match r.strip_prefix("~/").or_else(|| r.strip_prefix("~\\")) {
+                Some(rest) => home.join(rest),
+                None => PathBuf::from(r),
+            },
+        };
+        // a relative path would be read against the server's own working folder
+        if !target.is_absolute() {
+            return Err("path must be absolute".into());
+        }
+        // "ENOENT:" / "ENOTDIR:" is what the new-chat folder check recognises as a missing folder
+        let canon = std::fs::canonicalize(&target).map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => format!("ENOENT: cannot open folder: {e}"),
+            _ => format!("cannot open folder: {e}"),
+        })?;
         if !canon.is_dir() {
             return Err("ENOTDIR: not a directory".into());
         }
         let mut entries: Vec<(String, PathBuf, bool)> = Vec::new();
         let rd = std::fs::read_dir(&canon).map_err(|e| format!("cannot read folder: {e}"))?;
-        for ent in rd.flatten().take(5000) {
+        // The caps count folders (a folder with many files must still list all its subfolders) plus a bound on
+        // the raw entries read, so a huge folder cannot stall the picker.
+        let mut truncated = false;
+        for (n, ent) in rd.flatten().enumerate() {
+            if n >= MAX_DIR_SCAN || entries.len() >= MAX_DIR_ENTRIES {
+                truncated = true;
+                break;
+            }
             let Ok(meta) = ent.metadata() else { continue };
             let is_dir = meta.is_dir() || (meta.file_type().is_symlink() && ent.path().is_dir());
             if !is_dir {
@@ -183,7 +207,6 @@ async fn fs_list_dir(p: &Value) -> RpcResult {
         entries.sort_by_key(|(n, _, _)| n.to_lowercase());
         let list: Vec<Value> = entries
             .into_iter()
-            .take(2000)
             .map(|(name, path, hidden)| {
                 let mut v = json!({ "name": name, "path": clean_path(&path) });
                 if hidden {
@@ -193,6 +216,9 @@ async fn fs_list_dir(p: &Value) -> RpcResult {
             })
             .collect();
         let mut v = json!({ "path": clean_path(&canon), "home": clean_path(&home), "entries": list });
+        if truncated {
+            v["truncated"] = json!(true);
+        }
         if let Some(parent) = canon.parent() {
             v["parent"] = json!(clean_path(parent));
         }
@@ -599,7 +625,13 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .await?;
     let run_id = new_id();
     let req = SendRequest { run_id: run_id.clone(), message: prompt, attachments: vec![], queue_mode: None, require_idle: false, mentions: vec![] };
-    send_message(ctx, &meta, req, false).await?;
+    if let Err(e) = send_message(ctx, &meta, req, false).await {
+        // nothing was started: do not leave an empty compare chat in the list
+        if let Err(de) = ctx.deps.store.delete_session(&meta.id).await {
+            tracing::warn!("could not remove the unused compare chat {}: {de}", meta.id);
+        }
+        return Err(e);
+    }
     ctx.emit_session_changed(&meta, "created").await;
     let agents = ctx.load_agents().await;
     Ok(json!({ "sessionKey": ctx.key_of(&meta, &agents), "sessionId": meta.id, "runId": run_id }))
@@ -695,6 +727,19 @@ mod tests {
     fn excerpt_collapses_whitespace_and_cuts_on_chars() {
         assert_eq!(excerpt("  a\n\tb  c ", 10), "a b c");
         assert_eq!(excerpt("çğüşöıİ", 3), "çğü…");
+    }
+
+    #[test]
+    fn saved_auto_approve_parses_back_at_start_up() {
+        // what `polymind.autoApprove.set` (global) stores is what start-up restores
+        let mut aa = safe_defaults();
+        aa.edit_project = true;
+        aa.mcp_tool_allowlist = vec!["srv__tool".into()];
+        let mut saved = Map::new();
+        saved.insert("autoApprove".into(), aa_value(&aa));
+        let (cfg, n) = super::super::config::settings_onto(pm_engine::EngineConfig::default(), &saved);
+        assert_eq!(n, 1);
+        assert_eq!(aa_value(&cfg.auto_approve), aa_value(&aa));
     }
 
     #[test]

@@ -742,6 +742,29 @@ async fn remote_methods_drive_the_service_and_emit_changes() {
 }
 
 #[tokio::test]
+async fn revoke_and_account_delete_reach_the_activity_list_and_the_page() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let id = c.request("polymind.remote.devices.list", json!({})).await["devices"][0]["id"].as_str().unwrap().to_string();
+    c.request("polymind.remote.devices.setScope", json!({ "id": id, "scope": "read" })).await;
+    c.request("polymind.remote.devices.revoke", json!({ "id": id })).await;
+    let audit = c.request("polymind.remote.audit.list", json!({ "limit": 2 })).await["entries"].clone();
+    assert_eq!((audit[0]["event"].as_str(), audit[0]["deviceId"].as_str()), (Some("revoked"), Some(id.as_str())), "{audit}");
+    assert_eq!(audit[1]["event"], "scope_changed");
+    assert_eq!(detail_code(&c.request_raw("polymind.remote.devices.revoke", json!({ "id": id })).await), "REMOTE_DEVICE_NOT_FOUND");
+
+    // deleting the account empties the activity list too: the page is told to reload it
+    c.events.clear();
+    c.request("polymind.remote.account.delete", json!({ "confirm": true })).await;
+    for what in ["status", "devices", "audit", "pairing"] {
+        c.next_event_where(|e| e["event"] == "polymind.remote.changed" && e["payload"]["what"] == what).await;
+    }
+    assert_eq!(c.request("polymind.remote.audit.list", json!({})).await["entries"], json!([]));
+    let st = c.request("polymind.remote.status", json!({})).await;
+    assert_eq!((st["signedIn"].as_bool(), st["phonesTotal"].as_u64()), (Some(false), Some(0)));
+}
+
+#[tokio::test]
 async fn sign_in_follows_the_script() {
     let h = harness_with(false).await;
     h.server.attach_remote(Arc::new(FakeRemote::signed_out()));

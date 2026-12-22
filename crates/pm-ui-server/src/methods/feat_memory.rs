@@ -449,6 +449,12 @@ fn strip_bullet(line: &str) -> Option<&str> {
     None
 }
 
+/// `s` without `prefix` when it starts with it, ignoring ASCII case (`prefix` is ASCII).
+fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
+}
+
 fn parse_text(text: &str) -> Vec<Parsed> {
     let mut out: Vec<Parsed> = Vec::new();
     let mut hint: Option<String> = None;
@@ -472,13 +478,14 @@ fn parse_text(text: &str) -> Vec<Parsed> {
         if t.starts_with('#') {
             flush(&mut cur, &hint, &mut out);
             let title = t.trim_start_matches('#').trim().trim_end_matches(':').trim();
-            let low = title.to_lowercase();
+            // Turkish capital dotted I lowercases to "i" + a combining dot: fold it first ("KİŞİSEL" -> "kişisel")
+            let low = title.replace('\u{130}', "i").to_lowercase();
             if low == "personal" || low == "kisisel" || low == "ki\u{15f}isel" {
                 hint = Some("personal".into());
-            } else if let Some(name) = low.strip_prefix("project:").or_else(|| low.strip_prefix("proje:")) {
-                // keep the original casing of the name
-                let off = title.len() - name.len();
-                hint = Some(format!("project:{}", title[off..].trim()));
+            } else if let Some(name) = strip_prefix_ascii_ci(title, "project:").or_else(|| strip_prefix_ascii_ci(title, "proje:")) {
+                // the name keeps its original casing (it is cut from `title`, never from the lowercased copy,
+                // whose byte offsets differ for letters such as "İ")
+                hint = Some(format!("project:{}", name.trim()));
             }
             continue;
         }
@@ -674,9 +681,13 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 }
         });
         let marker = (project.clone(), content.to_string());
-        let repeat = saved_now.contains(&marker);
+        if before || saved_now.contains(&marker) {
+            // already saved (possibly under another alias of the same project, which `remember` would not
+            // recognise and would store a second time): nothing to write
+            duplicates += 1;
+            continue;
+        }
         match k.remember(project.as_deref(), content, &tags).await {
-            Ok(_) if before || repeat => duplicates += 1,
             Ok(_) => {
                 saved_now.insert(marker);
                 imported += 1;
@@ -792,6 +803,20 @@ mod tests {
         let v = parse_text(t);
         assert_eq!(v[0].scope_hint.as_deref(), Some("personal"));
         assert_eq!(v[1].scope_hint.as_deref(), Some("project:Acme API"));
+    }
+
+    #[test]
+    fn unicode_headings_never_panic_and_keep_the_name() {
+        // "İ" grows by one byte when lowercased; seven of them used to underflow the slice offset
+        let v = parse_text("# Proje: İİİİİİİİ\n- a fact\n");
+        assert_eq!(v[0].scope_hint.as_deref(), Some("project:İİİİİİİİ"));
+        let v = parse_text("# PROJE: İstanbul Şube\n- b fact\n");
+        assert_eq!(v[0].scope_hint.as_deref(), Some("project:İstanbul Şube"));
+        let v = parse_text("## KİŞİSEL\n- çay sever\n");
+        assert_eq!(v[0].scope_hint.as_deref(), Some("personal"));
+        // a heading shorter than the prefix, or with a multi-byte letter where the prefix would end
+        assert_eq!(parse_text("# Proj\n- c\n")[0].scope_hint, None);
+        assert_eq!(parse_text("# Projeç\n- d\n")[0].scope_hint, None);
     }
 
     #[test]

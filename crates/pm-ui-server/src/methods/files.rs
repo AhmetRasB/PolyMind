@@ -23,6 +23,8 @@ const MAX_SEARCH_HITS: usize = 200;
 const MAX_SEARCH_VISITS: usize = 50_000;
 /// Entries of one folder read before sorting; only the first `MAX_ENTRIES` of the sorted list are sent.
 const MAX_SCAN: usize = 20_000;
+/// Paths one `sessions.files.stat` checks (the protocol's limit; each one is a disk lookup).
+const MAX_STAT: usize = 64;
 /// Folders never listed or searched (huge or internal).
 const SKIP: &[&str] = &[".git", "node_modules", "target", ".DS_Store"];
 
@@ -126,14 +128,19 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let Some(root) = root else {
         return Ok(json!({ "sessionKey": key, "files": [], "browser": { "path": "", "entries": [] } }));
     };
-    let rel = p.get("path").and_then(Value::as_str).unwrap_or("").trim_matches('/').to_string();
-    let search = p_str(p, "search").map(str::to_lowercase);
+    let raw = p.get("path").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    let search = p_str(p, "search").map(str::to_string);
     let tr = crate::translate::prefers_turkish(ctx);
     tokio::task::spawn_blocking(move || -> RpcResult {
-        let dir = resolve_under(&root, &rel).filter(|d| d.is_dir()).ok_or_else(|| not_found(tr, "folder"))?;
+        // the panel may send back the absolute `root` it was given, or a folder under it; any other leading-slash
+        // path ("/src") is read as relative to the folder, as before
+        let rel = requested_rel(&root, &raw).unwrap_or_else(|| raw.clone());
+        let dir = resolve_under(&root, rel.trim_matches(['/', '\\'])).filter(|d| d.is_dir()).ok_or_else(|| not_found(tr, "folder"))?;
+        // file names match ignoring case and accents ("sirket" finds "Şirket.md")
+        let needle = search.as_deref().map(|q| super::sessions::fold_with(q, true).0);
         let mut entries: Vec<Value> = Vec::new();
         let mut truncated = false;
-        if let Some(q) = &search {
+        if let Some(q) = &needle {
             let mut stack = vec![dir.clone()];
             let mut visited = 0usize;
             'walk: while let Some(d) = stack.pop() {
@@ -152,7 +159,7 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     if md.is_dir() && !md.file_type().is_symlink() {
                         stack.push(e.path());
                     }
-                    if name.to_lowercase().contains(q.as_str()) {
+                    if super::sessions::fold_with(&name, true).0.contains(q.as_str()) {
                         entries.push(entry_json(&root, &e.path(), &md));
                         if entries.len() >= MAX_SEARCH_HITS {
                             truncated = true;
@@ -274,7 +281,7 @@ async fn stat(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let wanted: Vec<String> = p
         .get("files")
         .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).map(str::to_string).collect())
+        .map(|a| a.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).map(str::to_string).take(MAX_STAT).collect())
         .unwrap_or_default();
     let files = tokio::task::spawn_blocking(move || -> Vec<Value> {
         wanted

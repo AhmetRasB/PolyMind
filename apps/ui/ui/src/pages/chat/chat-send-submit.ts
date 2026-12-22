@@ -14,7 +14,12 @@ import { registerChatComposerEnglish } from "../../i18n/locales/en-chat-composer
 import { registerChatGoalsEnglish } from "../../i18n/locales/en-chat-goals.ts";
 import { registerMcpEnglish } from "../../i18n/locales/en-mcp.ts";
 import type { ChatQueueItem } from "../../lib/chat/chat-types.ts";
-import { canSubmitBeforeChatHistory, parseSlashCommand } from "../../lib/chat/commands.ts";
+import {
+  canSubmitBeforeChatHistory,
+  parseSlashCommand,
+  unknownSlashCommandName,
+} from "../../lib/chat/commands.ts";
+import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND
 import { extractCompanionCommandQuestion } from "../../lib/chat/companion-question.ts";
 import { resolveCurrentUserIdentity } from "../../lib/chat/current-user-identity.ts";
 import { trimHumanMentions } from "../../lib/chat/human-mentions.ts";
@@ -301,6 +306,13 @@ export async function handleSendChat(
       return undefined;
     }
 
+    // POLYMIND: an unknown `/word` is not sent to the model; the draft stays so it can be fixed.
+    const unknownCommand =
+      !rawParsedCommand && !widgetPrompt && !inlineEdit ? unknownSlashCommandName(userMessage) : null;
+    if (unknownCommand) {
+      setChatError(host, ct("cmd.unknown", { command: unknownCommand }));
+      return undefined;
+    }
     const parsed = rawParsedCommand;
     if (parsed?.command.key === "btw") {
       if (attachments?.some((item) => item.recordedAudio)) {

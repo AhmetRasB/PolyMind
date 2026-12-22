@@ -6,6 +6,7 @@ import {
 } from "@openclaw/normalization-core/error-coercion";
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { t } from "../i18n/index.ts";
+import { localizeServerError } from "../polymind/common/server-errors.ts";
 import { redactToolDetail } from "./browser-redact.ts";
 import {
   isProgrammingError,
@@ -33,7 +34,8 @@ export function formatUiError(error: unknown, fallback = ""): string {
       message = message.replace(` | ${cause.message}`, "");
     }
   }
-  return redactToolDetail(message) || fallback;
+  // POLYMIND: raw gateway/server texts ("gateway not connected", "unknown agent: x") become plain EN/TR text.
+  return localizeServerError(redactToolDetail(message)) || fallback;
 }
 
 export function formatUiErrorDetails(error: unknown): string {

@@ -27,6 +27,7 @@ import {
   modelProviderId,
 } from "./chat-model-picker-options.ts";
 import { ChatModelSearchContext, type ChatModelSearchRow } from "./chat-model-picker-search.ts";
+import { ct } from "../../../polymind/chat/i18n.ts"; // POLYMIND
 import type { createModelPickerWindow } from "./chat-model-picker-window.tsx";
 import type { ChatModelPickerParams } from "./chat-model-picker.tsx";
 
@@ -134,6 +135,14 @@ function optionBlocksSelection(entry: ModelPresentationProps["entry"]) {
   );
 }
 
+/**
+ * POLYMIND: a model the provider no longer offers (the router stores it as unavailable after a 404 or 410). The server
+ * sends it with `available: false` and `unavailableReason: "model-gone"`; it is shown marked and cannot be picked.
+ */
+export function isModelGoneOption(entry: { disabled?: boolean; unavailableReason?: unknown }): boolean {
+  return Boolean(entry.disabled) && entry.unavailableReason === "model-gone";
+}
+
 function optionPresentation(options: ModelPresentationProps) {
   const selected = isModelPickerOptionSelected(
     options.entry,
@@ -158,8 +167,15 @@ function optionPresentation(options: ModelPresentationProps) {
       ? options.contextWindow
       : undefined;
   const contextOption = context?.options.find((option) => option.id === context.selected);
-  const modelMeta = blocked ? "" : (contextOption?.label ?? formatModelContextMeta(options.entry));
-  const accessibleStatus = coolingDown
+  const gone = isModelGoneOption(options.entry);
+  const modelMeta = gone
+    ? ct("model.gone")
+    : blocked
+      ? ""
+      : (contextOption?.label ?? formatModelContextMeta(options.entry));
+  const accessibleStatus = gone
+    ? ct("model.gone")
+    : coolingDown
     ? t("chat.modelControls.cooldownStatus")
     : needsAuth
       ? t("modelSetup.candidates.signInNeeded")

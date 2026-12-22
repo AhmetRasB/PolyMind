@@ -8,6 +8,7 @@ import type { ApplicationContext } from "../../app/context.ts";
 import { capturePlacementStartupConnection } from "../../app/session-placement-startup.ts";
 import { findMenuSearch, menuOwnsShortcut } from "../../components/menu-shortcuts.ts";
 import { hasModalSurface, registryFor } from "../../components/overlay-registry.ts";
+import { chatPaneHasPendingApproval } from "./pending-approval-dom.ts"; // POLYMIND
 import type { BoardProvider } from "../../lib/board/provider.ts";
 import type { BoardFace } from "../../lib/board/settings.ts";
 import type { BoardSnapshot } from "../../lib/board/types.ts";
@@ -206,7 +207,8 @@ export function stopChatRunFromEscape(
     registryFor(doc).stack.length > 0 ||
     keyboardEventPathHasInteractiveTarget(event) ||
     root.closest("[inert]") ||
-    hasModalSurface(doc)
+    hasModalSurface(doc) ||
+    chatPaneHasPendingApproval(root)
   ) {
     return;
   }

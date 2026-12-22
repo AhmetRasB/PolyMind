@@ -9,6 +9,7 @@ import { t } from "../i18n/index.ts";
 import { pathDisplayName } from "./path-display.ts";
 import { isDashboardSessionKey } from "./sessions/session-key.ts";
 import { plainTitle } from "../polymind/chat/titles.ts"; // POLYMIND
+import { ct } from "../polymind/chat/i18n.ts"; // POLYMIND
 
 const CHANNEL_LABELS = new Map<string, string>([
   ["imessage", "iMessage"],
@@ -148,8 +149,16 @@ function usableTitle(value: string | undefined, key: string): string | undefined
   return title === key ? undefined : title;
 }
 
+function isMainSessionKey(key: string): boolean {
+  return key === "main" || /^agent:[^:]+:main$/u.test(key);
+}
+
+// POLYMIND: the server seeds the main chat with the English title "Main"; show the localized name instead.
+const SEEDED_MAIN_TITLE = /^main(?: session)?$/iu;
+
 function explicitTitle(key: string, row: SessionDisplayRow) {
-  return usableTitle(row.label, key) ?? usableTitle(row.displayName, key);
+  const title = usableTitle(row.label, key) ?? usableTitle(row.displayName, key);
+  return title && isMainSessionKey(key) && SEEDED_MAIN_TITLE.test(title) ? undefined : title;
 }
 
 export function isSessionTitlePending(key: string, row?: SessionDisplayRow): boolean {
@@ -178,8 +187,8 @@ function parseSessionKey(key: string): {
 } {
   const normalized = normalizeLowercaseStringOrEmpty(key);
 
-  if (key === "main" || /^agent:[^:]+:main$/u.test(key)) {
-    return { prefix: "", fallbackName: "Main session" };
+  if (isMainSessionKey(key)) {
+    return { prefix: "", fallbackName: ct("session.main") };
   }
 
   if (key.includes(":subagent:")) {
@@ -217,17 +226,17 @@ function parseSessionKey(key: string): {
       return { prefix: "", fallbackName: key };
     }
     const channelLabel = formatSessionChannelLabel(channel);
-    return { prefix: "", fallbackName: `${channelLabel} Group` };
+    return { prefix: "", fallbackName: ct("session.group", { channel: channelLabel }) };
   }
 
   for (const [ch, label] of CHANNEL_LABELS) {
     if (key === ch || key.startsWith(`${ch}:`)) {
-      return { prefix: "", fallbackName: `${label} Session` };
+      return { prefix: "", fallbackName: ct("session.channel", { channel: label }) };
     }
   }
 
   if (isDashboardSessionKey(key)) {
-    return { prefix: "", fallbackName: "New session" };
+    return { prefix: "", fallbackName: ct("session.new") };
   }
 
   const agentKeyMatch = key.match(/^agent:[^:]+:(?:explicit:)?(.+)$/);

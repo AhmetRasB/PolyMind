@@ -44,9 +44,10 @@ export function reconcileWaitingApprovalsFromSnapshot(
       resolvedIds.delete(approvalId);
     }
   }
+  // POLYMIND: Polymind's own edit reviews arrive as plugin approvals ("polymind"); they hold the run the same way.
   const matchingApprovals = queue.filter(
     (approval) =>
-      approval.kind === "exec" &&
+      (approval.kind === "exec" || (approval.kind === "plugin" && approval.pluginId === "polymind")) &&
       approval.request.sessionKey &&
       uiSessionEventMatches(host, approval.request.sessionKey, approval.request.agentId),
   );
@@ -68,7 +69,10 @@ export function reconcileWaitingApprovalsFromSnapshot(
   }
   for (const approval of matchingApprovals) {
     const runId = toTrimmedString(approval.request.runId);
-    if (!runId || !host.knownAgentRunIds?.has(runId) || resolvedIds.has(approval.id)) {
+    // POLYMIND: no upstream run-id check. After a reload no agent event arrives while a run waits for an answer, so
+    // its run id is not "known" yet; an approval the Polymind server still holds for this chat is itself proof that
+    // the run is waiting.
+    if (!runId || resolvedIds.has(approval.id)) {
       continue;
     }
     waiting.set(approval.id, {

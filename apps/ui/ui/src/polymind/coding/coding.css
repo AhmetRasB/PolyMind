@@ -55,6 +55,13 @@
     flex: 0 0 auto;
     min-width: max-content;
   }
+  /* The resting (unfocused) phone composer is a one-row grid: "+", the text, then mic/Talk/Send. Its footer must stay
+     `display: contents` (composer-mobile.css), or the mic and Talk buttons fall below the screen at 375 px. */
+  .agent-chat__composer-shell[data-composer-resting="true"]
+    .agent-chat__input
+    .agent-chat__composer-footer.agent-chat__composer-footer:has(.polymind-composer-controls) {
+    display: contents;
+  }
 }
 /* Below a medium pane the chip labels collapse to icons; the title attribute keeps the name. */
 @container chat-composer (max-width: 680px) {

@@ -50,12 +50,33 @@ function getLocaleFormatters() {
   return localeFormatters;
 }
 
+// POLYMIND: Intl's narrow Turkish units are ambiguous ("17d" is minutes, "17s" hours, "17h" weeks), so Turkish
+// uses fixed short abbreviations instead ("17 dk", "3 sa", "2 gün").
+const TR_NARROW_UNITS: Partial<Record<string, string>> = {
+  millisecond: "ms",
+  second: "sn",
+  minute: "dk",
+  hour: "sa",
+  day: "gün",
+  week: "hf",
+  month: "ay",
+  year: "yıl",
+};
+
+function isTurkishLocale(locale: string): boolean {
+  return locale === "tr" || locale.startsWith("tr-");
+}
+
 export function formatUnit({
   value,
   unit,
   unitDisplay = "narrow",
 }: (DurationPart | { value: number; unit: "byte" }) & { unitDisplay?: "narrow" | "long" }): string {
   const formatters = getLocaleFormatters();
+  const trUnit = unitDisplay === "narrow" && isTurkishLocale(formatters.locale) ? TR_NARROW_UNITS[unit] : undefined;
+  if (trUnit) {
+    return `${formatNumber(Number(value), { maximumFractionDigits: 0 })} ${trUnit}`;
+  }
   const key = `${unit}:${unitDisplay}` as const;
   return (formatters.units[key] ??= new Intl.NumberFormat(formatters.locale, {
     style: "unit",
@@ -67,10 +88,12 @@ export function formatUnit({
 
 function formatRelative(value: number, unit: RelativeTimeUnit): string {
   const formatters = getLocaleFormatters();
-  return (formatters.relative ??= new Intl.RelativeTimeFormat(formatters.locale, {
+  const text = (formatters.relative ??= new Intl.RelativeTimeFormat(formatters.locale, {
     numeric: "auto",
     style: "narrow",
   })).format(value, unit);
+  // POLYMIND: Turkish narrow text is "17 dk. önce"; drop the abbreviation dots ("17 dk önce").
+  return isTurkishLocale(formatters.locale) ? text.replace(/(\p{L})\.(?=\s|$)/gu, "$1") : text;
 }
 
 export function formatTimeAgo(

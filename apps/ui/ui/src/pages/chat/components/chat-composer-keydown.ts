@@ -9,6 +9,7 @@ import type { SkillMenuHost } from "./chat-composer-skill-menu-state.ts";
 import type { SlashMenuHost } from "./chat-composer-slash-menu-state.ts";
 import { commitComposerDraft } from "./chat-composer-state.ts";
 import type { ChatComposerProps, ChatComposerState } from "./chat-composer-types.ts";
+import { chatPaneHasPendingApproval } from "../pending-approval-dom.ts"; // POLYMIND
 
 type ComposerKeyDownDeps = {
   prediction?: { text: string | null; dismiss: () => void };
@@ -186,7 +187,12 @@ export function createComposerKeyDownHandler({
       }
     }
 
-    if (event.key === "Escape" && stopRunFromEscape({ state, props, onStop })) {
+    if (
+      event.key === "Escape" &&
+      // POLYMIND: Esc in the message box does not deny a pending approval card.
+      !chatPaneHasPendingApproval(event.target as Element | null) &&
+      stopRunFromEscape({ state, props, onStop })
+    ) {
       event.preventDefault();
       return;
     }

@@ -22,6 +22,7 @@ import { orderSessionPullRequests } from "../../lib/session-pull-request-present
 import { scopedSessionArtifactKey } from "../../lib/sessions/session-key.ts";
 import { ContentPresentation } from "../../lib/solid/presentation.ts";
 import { PluginSurface } from "../../plugins/control-ui-view.solid.tsx";
+import { isApprovalExpired } from "./approval-expiry.ts"; // POLYMIND
 import { getChatHistoryLoadState } from "./chat-history-state.ts";
 import { hasTerminalRunStatus, isChatRunWorking } from "./chat-run-working.ts";
 import { forwardChatWheelToTranscript } from "./chat-scroll-input.ts";
@@ -139,7 +140,8 @@ function ChatFooterContent(
                 ),
                 pendingCount: input.props.approvalPendingCount,
                 onOpenPending: input.props.onOpenPendingApprovals,
-                busy: input.props.approvalBusy === true,
+                busy:
+                  input.props.approvalBusy === true || isApprovalExpired(input.props.inlineApproval),
                 connected: input.props.connected,
                 canGrant: input.props.approvalCanGrant,
                 error: input.props.approvalErrors?.get(input.props.inlineApproval!.id) ?? null,
@@ -283,7 +285,9 @@ function ChatComposerView(input: ChatViewInput) {
                   ),
                   pendingCount: input.props.approvalPendingCount,
                   onOpenPending: input.props.onOpenPendingApprovals,
-                  busy: input.props.approvalBusy ?? false,
+                  busy:
+                    (input.props.approvalBusy ?? false) ||
+                    isApprovalExpired(input.props.inlineApproval),
                   connected: input.props.connected,
                   canGrant: input.props.approvalCanGrant,
                   error: input.props.approvalErrors?.get(input.props.inlineApproval!.id) ?? null,

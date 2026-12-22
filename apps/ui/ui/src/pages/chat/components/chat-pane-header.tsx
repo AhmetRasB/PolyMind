@@ -278,7 +278,11 @@ function ChatPaneHeaderChrome(
         {/* POLYMIND: Plan/Act mode badge */}
         <Show when={!mobile() && props.session}>
           <ModeBadge permissionMode={props.session?.permissionMode} />
-          <TokenBadge totalTokens={props.session?.totalTokens} />
+          <TokenBadge
+            totalTokens={props.session?.totalTokens}
+            sessionKey={props.session?.key}
+            sessionId={props.session?.sessionId}
+          />
         </Show>
         <Show when={!mobile() && props.publicAccessIndicator}>
           {(indicator) => <ChatSessionPublicIndicator {...indicator()} />}

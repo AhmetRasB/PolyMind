@@ -4566,6 +4566,7 @@ dependencies = [
  "chrono",
  "dirs",
  "futures",
+ "libc",
  "pm-types",
  "regex",
  "serde",
@@ -4582,6 +4583,7 @@ name = "pm-engine"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "pm-compact",
  "pm-types",
@@ -4679,6 +4681,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "chrono",
  "futures",
  "pm-types",
  "reqwest",
@@ -4828,6 +4831,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
+ "encoding_rs",
  "html2text",
  "ignore",
  "lopdf",

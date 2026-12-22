@@ -27,7 +27,10 @@
     },
     "createUpdaterArtifacts": true,
     "macOS": {
-      "entitlements": "Entitlements.plist"
+      "entitlements": "Entitlements.plist",
+      "files": {
+        "Resources/tr.lproj/InfoPlist.strings": "tr.lproj/InfoPlist.strings"
+      }
     }
   },
   "plugins": {

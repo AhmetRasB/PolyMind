@@ -3,6 +3,8 @@
 //! The webview loads the UI from `http://127.0.0.1:<port>/#token=...`; there is no Tauri IPC surface for it
 //! (the native folder dialog is reached through the `polymind.projects.pickFolder` gateway method).
 
+mod instance;
+mod menu;
 mod power;
 mod runtime;
 
@@ -13,14 +15,21 @@ use tauri::path::BaseDirectory;
 use tauri::webview::NewWindowResponse;
 use std::sync::Mutex;
 
-use tauri::menu::{Menu, MenuItem, Submenu};
+use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
+use tauri::webview::DownloadEvent;
 use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_opener::OpenerExt;
 
 /// Pages of the UI itself (our loopback server). Everything else belongs in the system browser.
 fn is_internal(url: &tauri::Url) -> bool {
     matches!(url.host_str(), Some("127.0.0.1") | Some("localhost") | Some("[::1]") | Some("::1")) && matches!(url.scheme(), "http" | "https")
+}
+
+/// In-document loads that never leave the app: `srcdoc` and blank iframes, blob previews (PDF), data images.
+/// The navigation handler also sees iframe loads, so refusing these would leave those frames empty.
+fn is_in_document(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "about" | "blob" | "data")
 }
 
 /// Hand a link to the system browser. Only web and mail links: never file:, javascript: or custom schemes.
@@ -77,9 +86,9 @@ fn load_zoom(app: &tauri::AppHandle) -> f64 {
 }
 
 pub(crate) fn apply_zoom(app: &tauri::AppHandle, action: &str) {
-    let state = app.state::<Mutex<f64>>();
+    let Some(state) = app.try_state::<Mutex<f64>>() else { return };
     let z = {
-        let mut g = state.lock().unwrap();
+        let mut g = state.lock().unwrap_or_else(|e| e.into_inner());
         *g = next_zoom(*g, action);
         *g
     };
@@ -101,10 +110,10 @@ fn show_main(app: &tauri::AppHandle) {
 }
 
 /// Tray icon with Open / Quit. Created once; it is harmless when close-to-tray is off.
-fn build_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+fn build_tray(app: &tauri::AppHandle, labels: &menu::Labels) -> tauri::Result<()> {
     let menu = Menu::with_items(
         app,
-        &[&MenuItem::with_id(app, "tray-open", "Open Polymind", true, None::<&str>)?, &MenuItem::with_id(app, "tray-quit", "Quit Polymind", true, None::<&str>)?],
+        &[&MenuItem::with_id(app, "tray-open", &labels.tray_open, true, None::<&str>)?, &MenuItem::with_id(app, "tray-quit", &labels.tray_quit, true, None::<&str>)?],
     )?;
     let mut b = TrayIconBuilder::with_id("main").tooltip("Polymind").menu(&menu).show_menu_on_left_click(true).on_menu_event(|app, event| match event.id().as_ref() {
         "tray-open" => show_main(app),
@@ -158,36 +167,46 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
-            // Zoom (Cmd/Ctrl + / - / 0): an extra menu next to the standard ones; the level is remembered.
-            let zoom_menu = Submenu::with_items(
-                &handle,
-                "Zoom",
-                true,
-                &[
-                    &MenuItem::with_id(&handle, "zoom-in", "Zoom In", true, Some("CmdOrCtrl+="))?,
-                    &MenuItem::with_id(&handle, "zoom-out", "Zoom Out", true, Some("CmdOrCtrl+-"))?,
-                    &MenuItem::with_id(&handle, "zoom-reset", "Actual Size", true, Some("CmdOrCtrl+0"))?,
-                ],
-            )?;
-            let menu = Menu::default(&handle)?;
-            menu.append(&zoom_menu)?;
-            app.set_menu(menu)?;
-            app.manage(Mutex::new(load_zoom(&handle)));
             let data_dir = app.path().app_data_dir()?;
+            // One copy per data folder: a second launch brings the running window forward and quits before it opens
+            // the database or starts any channel, automation or remote link.
+            if instance::signal_running(&data_dir) {
+                tracing::info!("Polymind is already running; showed its window instead");
+                std::process::exit(0);
+            }
+            let show_handle = handle.clone();
+            if let Err(e) = instance::listen(&data_dir, move || show_main(&show_handle)) {
+                tracing::warn!("could not watch for a second launch: {e}");
+            }
+            // Menu bar and tray in the system language. Zoom (Cmd/Ctrl + / - / 0) is an extra menu next to the
+            // standard ones; the level is remembered.
+            let labels = menu::labels(menu::system_lang(), &handle.package_info().name);
+            app.set_menu(menu::app_menu(&handle, &labels)?)?;
+            app.manage(Mutex::new(load_zoom(&handle)));
             let core = tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle)))
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             let url = core.server.url_with_token();
             let remote = core.remote.clone();
-            build_tray(&handle)?;
+            // A missing tray (e.g. a Linux desktop without an indicator area) must not stop the app; without one the
+            // window can only be brought back from the dock, so close-to-tray then stays off outside macOS.
+            let has_tray = match build_tray(&handle, &labels) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!("tray icon unavailable: {e}");
+                    false
+                }
+            };
+            let can_hide = has_tray || cfg!(target_os = "macos");
             spawn_keep_awake(remote.clone());
             tracing::info!("Polymind UI server on {}", core.server.url());
             let nav_handle = handle.clone();
             let window_handle = handle.clone();
+            let download_handle = handle.clone();
             WebviewWindowBuilder::new(app, "main", WebviewUrl::External(url.parse()?))
                 // The webview shows an external (loopback) URL, so `target="_blank"` and off-site links would
                 // otherwise do nothing: send them to the system browser instead.
                 .on_navigation(move |u| {
-                    if is_internal(u) {
+                    if is_internal(u) || is_in_document(u) {
                         true
                     } else {
                         open_external(&nav_handle, u);
@@ -202,6 +221,16 @@ pub fn run() {
                         NewWindowResponse::Deny
                     }
                 })
+                // Exports and `<a download>` links: without a handler WebKit cancels them silently. Files go to the
+                // Downloads folder (never overwriting) and are shown in the file manager once written.
+                .on_download(move |_webview, event| {
+                    if let DownloadEvent::Finished { path: Some(path), success: true, .. } = event {
+                        if let Err(e) = download_handle.opener().reveal_item_in_dir(&path) {
+                            tracing::warn!("could not show the downloaded file: {e}");
+                        }
+                    }
+                    true
+                })
                 .title("Polymind")
                 .inner_size(1360.0, 880.0)
                 .min_inner_size(900.0, 600.0)
@@ -213,7 +242,7 @@ pub fn run() {
                 w.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         let s = remote.settings_snapshot();
-                        if s.close_to_tray && s.enabled {
+                        if can_hide && s.close_to_tray && s.enabled {
                             api.prevent_close();
                             let _ = hide_handle.hide();
                         }
@@ -221,7 +250,7 @@ pub fn run() {
                 });
             }
             if let Some(w) = app.get_webview_window("main") {
-                let _ = w.set_zoom(*app.state::<Mutex<f64>>().lock().unwrap());
+                let _ = w.set_zoom(*app.state::<Mutex<f64>>().lock().unwrap_or_else(|e| e.into_inner()));
             }
             app.manage(Arc::new(core));
             Ok(())
@@ -248,7 +277,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_internal, next_zoom};
+    use super::{is_in_document, is_internal, next_zoom};
 
     #[test]
     fn zoom_steps_are_clamped_and_do_not_drift() {
@@ -273,6 +302,16 @@ mod tests {
         }
         for out in ["https://console.groq.com/keys", "http://127.0.0.1.evil.example/", "file:///etc/passwd", "https://localhost.evil.example/"] {
             assert!(!is_internal(&out.parse().unwrap()), "{out}");
+        }
+    }
+
+    #[test]
+    fn in_document_frames_are_not_sent_to_the_browser() {
+        for ok in ["about:srcdoc", "about:blank", "blob:http://127.0.0.1:17890/1b2c", "data:image/png;base64,AAAA"] {
+            assert!(is_in_document(&ok.parse().unwrap()), "{ok}");
+        }
+        for out in ["https://example.com/", "file:///etc/passwd", "javascript:alert(1)", "polymind://x"] {
+            assert!(!is_in_document(&out.parse().unwrap()), "{out}");
         }
     }
 }

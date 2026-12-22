@@ -1,0 +1,4 @@
+/* Turkish texts of the macOS permission prompts (English ones are in Info.plist). */
+"NSMicrophoneUsageDescription" = "Polymind mikrofonu dikte, sesli konuşmalar ve toplantı kayıtları için kullanır. Bulut tabanlı bir konuşma modeli seçmediğiniz sürece ses bu bilgisayardan çıkmaz.";
+"NSAudioCaptureUsageDescription" = "Polymind, toplantılarınızı yazıya dökebilmek ve özetleyebilmek için toplantı uygulamalarınızın (Meet, Teams, Zoom) sesini kaydedebilir.";
+"NSCalendarsUsageDescription" = "Polymind, toplantılarınızı kaydetmeyi önerebilmek için takviminizi okuyabilir.";

@@ -104,8 +104,11 @@ impl pm_ui_server::AppUpdater for NativeUpdater {
             .map_err(|e| e.to_string())
     }
 
+    /// Goes through the normal exit (`RunEvent::Exit` shuts the core down cleanly) and then relaunches. `restart()`
+    /// would park the calling server task forever when called off the main thread, so the reply to the UI never
+    /// went out and the shutdown waited on that request until its timeout.
     fn restart(&self) {
-        self.app.restart()
+        self.app.request_restart()
     }
 }
 

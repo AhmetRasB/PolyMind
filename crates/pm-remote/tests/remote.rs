@@ -468,7 +468,10 @@ async fn revoking_from_the_desktop_closes_the_live_session_within_five_seconds()
 
     let t = Instant::now();
     d.link.revoke_device(&dev_id).await.unwrap();
-    assert_eq!(p.wait_end().await, Ended::Closed(CloseReason::Revoked));
+    // Either the desktop's REVOKED close frame or the relay dropping the socket (it deletes the device at the same
+    // moment) can reach the phone first; both end the session, and the reconnect below must be refused either way.
+    let ended = p.wait_end().await;
+    assert!(matches!(ended, Ended::Closed(CloseReason::Revoked) | Ended::Socket), "ended: {ended:?}");
     assert!(t.elapsed() < Duration::from_secs(5), "took {:?}", t.elapsed());
     assert!(d.link.list_devices().await.unwrap().is_empty());
     // the reconnect is refused (by the relay, and by the desktop even without the relay)

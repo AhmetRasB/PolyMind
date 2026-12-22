@@ -19,6 +19,7 @@ import { resolveAgentAvatarUrl, resolveAssistantTextAvatar } from "../avatar.ts"
 import { resolveAgentConfigEntryTarget } from "../config/config-state-model.ts";
 import type { AgentIdentity } from "../identity-avatar-view.ts";
 import { normalizeAgentId } from "../sessions/session-key.ts";
+import { localizeBuiltinAgentName } from "../../polymind/server-text.ts"; // POLYMIND
 
 type AgentRosterEntry = {
   id: string;
@@ -87,12 +88,13 @@ export function normalizeAgentLabel(
   agent: AgentRosterEntry,
   hydratedIdentity?: { name?: string } | null,
 ) {
-  return (
+  const label =
     normalizeOptionalString(agent.name) ??
     normalizeOptionalString(agent.identity?.name) ??
     normalizeOptionalString(hydratedIdentity?.name) ??
-    agent.id
-  );
+    agent.id;
+  // POLYMIND: built-in agents ("Coder", "Planner" ...) are named in the UI language
+  return localizeBuiltinAgentName(label, (agent as { polymindBuiltin?: unknown }).polymindBuiltin === true);
 }
 
 export function countAgentLabels(agents: readonly AgentRosterEntry[]) {
@@ -112,7 +114,9 @@ export function normalizeAgentTargetLabel(
     hydratedIdentity?.nameSource && hydratedIdentity.nameSource !== "default"
       ? normalizeOptionalString(hydratedIdentity.name)
       : undefined;
-  return resolvedName ?? normalizeAgentLabel(agent);
+  return resolvedName
+    ? localizeBuiltinAgentName(resolvedName, (agent as { polymindBuiltin?: unknown }).polymindBuiltin === true)
+    : normalizeAgentLabel(agent);
 }
 
 export function resolveAgentTextAvatar(

@@ -62,7 +62,7 @@ const S = {
   mcpSummary: ["{r} of {e} enabled servers running", "Etkin {e} sunucunun {r} tanesi çalışıyor"],
   // cli
   cliTitle: ["CLI agents", "CLI ajanları"],
-  cliDesc: ["Command line tools found on this computer that Polymind can use with your own subscription.", "Bu bilgisayarda bulunan ve kendi aboneliğinizle kullanılabilen komut satırı araçları."],
+  cliDesc: ["Command line tools found on this computer that Polymind can use with their own sign-in.", "Bu bilgisayarda bulunan ve kendi oturumlarıyla kullanılabilen komut satırı araçları."],
   cliEmpty: ["No CLI agent is known to this gateway.", "Bu ağ geçidinin bildiği bir CLI ajanı yok."],
   cliInstalled: ["Installed", "Kurulu"],
   cliMissing: ["Not installed", "Kurulu değil"],

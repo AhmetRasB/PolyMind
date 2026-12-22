@@ -290,6 +290,56 @@ export function parseUnifiedDiff(diff: string): Hunk[] {
   return hunks.filter((h) => h.lines.length > 0);
 }
 
+/**
+ * Added / removed line counts between two texts (a line LCS after trimming the common head and tail). Very large
+ * middles fall back to a multiset count, which is exact for pure additions / removals and close otherwise.
+ */
+export function lineDiffCounts(base: string, current: string): { additions: number; deletions: number } {
+  const split = (t: string) => (t === "" ? [] : t.replace(/\n$/, "").split("\n"));
+  const a = split(base);
+  const b = split(current);
+  let start = 0;
+  while (start < a.length && start < b.length && a[start] === b[start]) {
+    start++;
+  }
+  let endA = a.length;
+  let endB = b.length;
+  while (endA > start && endB > start && a[endA - 1] === b[endB - 1]) {
+    endA--;
+    endB--;
+  }
+  const midA = a.slice(start, endA);
+  const midB = b.slice(start, endB);
+  if (midA.length === 0 || midB.length === 0) {
+    return { additions: midB.length, deletions: midA.length };
+  }
+  let common = 0;
+  if (midA.length * midB.length <= 4_000_000) {
+    let prev = new Uint32Array(midB.length + 1);
+    let row = new Uint32Array(midB.length + 1);
+    for (let i = 1; i <= midA.length; i++) {
+      for (let j = 1; j <= midB.length; j++) {
+        row[j] = midA[i - 1] === midB[j - 1] ? prev[j - 1]! + 1 : Math.max(prev[j]!, row[j - 1]!);
+      }
+      [prev, row] = [row, prev];
+    }
+    common = prev[midB.length]!;
+  } else {
+    const counts = new Map<string, number>();
+    for (const l of midA) {
+      counts.set(l, (counts.get(l) ?? 0) + 1);
+    }
+    for (const l of midB) {
+      const n = counts.get(l) ?? 0;
+      if (n > 0) {
+        counts.set(l, n - 1);
+        common++;
+      }
+    }
+  }
+  return { additions: midB.length - common, deletions: midA.length - common };
+}
+
 export function countDiffLines(diff: string): { additions: number; deletions: number } {
   let additions = 0;
   let deletions = 0;

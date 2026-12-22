@@ -9,7 +9,7 @@ import type {
   StreamApprovalProposal,
 } from "../../../packages/gateway-protocol/src/schema/approvals.js";
 import type { ExecApprovalCommandSpan } from "../../../src/infra/exec-approvals-core.ts";
-import { friendlySummary, friendlyToolName } from "../polymind/coding/friendly.ts"; // POLYMIND
+import { friendlySummary, friendlyToolName, friendlyWarning } from "../polymind/coding/friendly.ts"; // POLYMIND
 import { beginControlUiInteraction, classifyControlUiErrorOutcome } from "./interaction-timing.ts";
 
 export type ExecApprovalRequestPayload = {
@@ -239,7 +239,7 @@ function parseApprovalRequested(
             ...source,
             command,
             ...(request.acceptsNote === true ? { acceptsNote: true } : {}),
-            warningText: readStringValue(request.warningText) ?? null,
+            warningText: friendlyWarning(readStringValue(request.warningText)), // POLYMIND: TR
             streamProposal: parseStreamProposal(request.streamProposal),
             cwd: readStringValue(request.cwd) ?? null,
             envKeys: isStringArray(request.envKeys) ? request.envKeys : undefined,

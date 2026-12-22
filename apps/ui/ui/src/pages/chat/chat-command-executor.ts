@@ -18,6 +18,7 @@ import type {
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { t } from "../../i18n/index.ts";
 import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND
+import { resolveModelArg } from "../../polymind/chat/model-arg.ts"; // POLYMIND
 import { registerChatCommandResultsEnglish } from "../../i18n/locales/en-chat-command-results.ts";
 import type { ChatAttachment } from "../../lib/chat/chat-types.ts";
 import {
@@ -282,13 +283,35 @@ async function executeModel(
     }
   }
 
-  const requestedModel = args.trim();
+  // POLYMIND: find the model in the catalog first: an unknown id is answered now with suggestions (one note, not a
+  // note plus an error banner), not by the next message failing; a model without a key is set with a warning.
+  let requestedModel = args.trim();
+  let missingKey = false;
+  try {
+    const { models } = await loadModelCommandState(client, context, sessionKey);
+    const found = resolveModelArg(models, requestedModel);
+    if (found.kind !== "ok") {
+      const list = found.suggestions.map((m) => `\`${m}\``).join(", ");
+      return {
+        content: ct(found.kind === "unknown" ? "model.unknown" : "model.ambiguous", {
+          model: `\`${requestedModel}\``,
+          suggestions: list || "-",
+        }),
+      };
+    }
+    requestedModel = found.ref;
+    missingKey = !found.available;
+  } catch {
+    // the catalog could not be read: let the server decide (it refuses unknown models too)
+  }
   return patchSession(
     context,
     sessionKey,
     { model: requestedModel },
     () => ({
-      content: t("chat.commandResults.model.set", { model: `\`${requestedModel}\`` }),
+      content: missingKey
+        ? ct("model.setNoKey", { model: `\`${requestedModel}\`` })
+        : t("chat.commandResults.model.set", { model: `\`${requestedModel}\`` }),
     }),
     "chat.commandResults.model.setFailed",
     { ownsModelOverride: context.ownsModelOverride },

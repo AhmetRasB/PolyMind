@@ -2,6 +2,7 @@
 // folder, with +/- counts, review state and "revert all to checkpoint N".
 import { createMemo, For, Match, Show, Switch } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { friendlyCheckpointLabel } from "../coding/friendly.ts";
 import { pi } from "./i18n.ts";
 import { basename, dirname, gitLetterClass } from "./logic.ts";
@@ -11,7 +12,8 @@ const STATUS_LETTER = { added: "A", modified: "M", deleted: "D" } as const;
 
 function when(ms: number): string {
   try {
-    return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+    // the app language decides the clock (24-hour in Turkish), not the browser's
+    return new Date(ms).toLocaleTimeString(getLocale() === "tr" ? "tr-TR" : "en-US", { hour: "2-digit", minute: "2-digit" });
   } catch {
     return "";
   }

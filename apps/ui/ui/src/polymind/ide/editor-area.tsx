@@ -78,8 +78,8 @@ function TabButton(props: { store: IdeStore; tab: IdeTab }) {
       <button
         type="button"
         class="ide-tab__close"
-        title={pi("tabs.close")}
-        aria-label={pi("tabs.close")}
+        title={pi("tabs.closeNamed", { name: tabTitle(props.tab) })}
+        aria-label={pi("tabs.closeNamed", { name: tabTitle(props.tab) })}
         onClick={() => void s.closeTab(props.tab.id)}
       >
         <Show when={fs()?.dirty} fallback={<Icon name="x" />}>
@@ -96,7 +96,7 @@ function Welcome(props: { store: IdeStore }) {
   return (
     <div class="ide-welcome">
       <h2>{pi("welcome.title")}</h2>
-      <p>{pi("welcome.body")}</p>
+      <p>{s.sessionKey() ? pi("welcome.body") : pi("welcome.bodyProject")}</p>
       <ul>
         <li>
           <kbd>{modKey()}P</kbd> {pi("welcome.quickOpen")}
@@ -117,7 +117,7 @@ function Welcome(props: { store: IdeStore }) {
         </button>
         <Show when={s.sessionKey()}>
           <button type="button" class="btn btn--sm" onClick={() => s.setSideTab("changes")}>
-            {changed() > 0 ? pi("welcome.reviewChanges", { n: changed() }) : pi("side.changes")}
+            {changed() === 1 ? pi("welcome.reviewChangesOne") : changed() > 0 ? pi("welcome.reviewChanges", { n: changed() }) : pi("side.changes")}
           </button>
         </Show>
       </div>

@@ -2,8 +2,10 @@
 // replace, go to line, save, conflict handling), review of what the agent wrote (side-by-side / unified diffs with hunk
 // accept / reject), project search, quick open, real terminals and "Open in VS Code / Cursor / Zed / ...".
 // No AI inline completion in this version. CodeMirror 6, xterm.js and portable-pty are MIT licensed.
-import { createEffect, createSignal, For, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Match, onSettled, Show, Switch } from "solid-js";
 import { ShellLayoutBoundary } from "../../app/shell-layout-traits-solid.tsx";
+import { registerRouteLeaveGuard } from "../../app/route-leave-guard.ts";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import { ChangesPanel } from "./changes-panel.tsx";
 import { EditorArea, modKey, StatusBar } from "./editor-area.tsx";
@@ -11,7 +13,7 @@ import { FileTree } from "./file-tree.tsx";
 import { chatHrefFromHere, followAppLink } from "./link.ts";
 import { errorText, useIdeGateway, type Target } from "./api.ts";
 import { pi } from "./i18n.ts";
-import { crumbs, normalizeLinkedPath } from "./logic.ts";
+import { basename, crumbs, normalizeLinkedPath } from "./logic.ts";
 import { QuickOpen } from "./quick-open.tsx";
 import { SearchPanel } from "./search-panel.tsx";
 import { createIdeStore, type IdeStore, type SideTab } from "./store.ts";
@@ -20,8 +22,8 @@ import "./ide.css";
 
 type Recent = { projectId: string; name: string; path: string; exists: boolean };
 
-function readParams() {
-  const p = new URLSearchParams(window.location.search);
+function readParams(search: string) {
+  const p = new URLSearchParams(search);
   return {
     session: p.get("session"),
     project: p.get("project"),
@@ -30,56 +32,30 @@ function readParams() {
   };
 }
 
-export function IdePage() {
+/** `search` is the route's query (`?session=` / `?project=` / `?file=&line=`); it changes without a remount. */
+export function IdePage(props: { search: string }) {
   const gw = useIdeGateway();
-  const initial = readParams();
-  const [target, setTarget] = createSignal<Target | null>(
-    initial.session ? { sessionKey: initial.session } : initial.project ? { projectId: initial.project } : null,
-  );
-  const [resolved, setResolved] = createSignal<Target | null>(null);
-  const [error, setError] = createSignal<string | null>(null);
-
-  // A project (without a chat) is shown with its newest chat, so "Changes" has a session to read checkpoints from.
-  createEffect(
-    () => [target(), gw.connected(), gw.revision()] as const,
-    ([t, connected]) => {
-      if (!t || !connected) {
-        setResolved(null);
-        return;
-      }
-      if (t.sessionKey || !t.projectId) {
-        setResolved(t);
-        return;
-      }
-      const projectId = t.projectId;
-      void (async () => {
-        try {
-          const r = await gw.call<{ sessions?: { key?: string; updatedAt?: number }[] }>("sessions.list", { projectId });
-          const newest = [...(r.sessions ?? [])].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0))[0];
-          setResolved(newest?.key ? { sessionKey: newest.key, projectId } : t);
-        } catch (e) {
-          setError(errorText(e));
-          setResolved(t);
-        }
-      })();
+  const params = createMemo(() => readParams(props.search));
+  // A new chat or project opens a new workspace; a new `file` alone opens that file in the current one.
+  const target = createMemo<Target | null>(
+    () => {
+      const p = params();
+      return p.session ? { sessionKey: p.session } : p.project ? { projectId: p.project } : null;
     },
+    { equals: (a, b) => (a?.sessionKey ?? null) === (b?.sessionKey ?? null) && (a?.projectId ?? null) === (b?.projectId ?? null) },
   );
 
   return (
     <ShellLayoutBoundary traits={{}}>
       <div class="ide-page">
         <Show when={gw.connected()} fallback={<div class="ide-center">{pi("common.disconnected")}</div>}>
-          <Show when={resolved()} keyed fallback={<Show when={!target()}><ProjectPicker gw={gw} onPick={(id) => {
+          <Show when={target()} keyed fallback={<ProjectPicker gw={gw} onPick={(id) => {
             const url = new URL(window.location.href);
-            url.searchParams.delete("session");
+            url.search = "";
             url.searchParams.set("project", id);
-            window.history.replaceState(window.history.state, "", url);
-            setTarget({ projectId: id });
-          }} /></Show>}>
-            {(t) => <IdeWorkspace gw={gw} target={t} file={initial.file} line={initial.line} />}
-          </Show>
-          <Show when={error()}>
-            <div class="ide-hint ide-hint--error">{error()}</div>
+            followAppLink(`${url.pathname}${url.search}`);
+          }} />}>
+            {(t) => <IdeWorkspace gw={gw} target={t} file={() => params().file} line={() => params().line} />}
           </Show>
         </Show>
       </div>
@@ -124,22 +100,28 @@ function ProjectPicker(props: { gw: ReturnType<typeof useIdeGateway>; onPick: (p
   );
 }
 
-function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Target; file: string | null; line: number | null }) {
+function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Target; file: () => string | null; line: () => number | null }) {
   const store = createIdeStore(props.gw, props.target);
   const s = store;
   const [sideWidth, setSideWidth] = createSignal(Number(localStorage.getItem("polymind.ide.sideWidth")) || 280);
   const [menuOpen, setMenuOpen] = createSignal<"openIn" | "settings" | null>(null);
 
+  const [rootReady, setRootReady] = createSignal(false);
   onSettled(() => {
-    void s.loadRoot().then(() => {
-      if (props.file) {
-        const link = normalizeLinkedPath(props.file, s.root()?.root);
+    void s.loadRoot().then(() => setRootReady(true));
+  });
+  // `?file=` (and `&line=`) opens that file: on the first load and whenever a link changes only the file
+  createEffect(
+    () => [rootReady(), props.file(), props.line()] as const,
+    ([ready, file, line]) => {
+      if (ready && file) {
+        const link = normalizeLinkedPath(file, s.root()?.root);
         if (link.path) {
-          void s.openFile(link.path, { line: props.line ?? link.line });
+          void s.openFile(link.path, { line: line ?? link.line });
         }
       }
-    });
-  });
+    },
+  );
   props.gw.onEvent((event) => s.onGatewayEvent(event));
   createEffect(
     () => props.gw.revision(),
@@ -174,17 +156,43 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
         s.setQuickOpen(true);
       }
     };
+    const dirtyFiles = () => Object.values(s.files()).filter((f) => f.dirty);
     const unsaved = (e: BeforeUnloadEvent) => {
-      if (Object.values(s.files()).some((f) => f.dirty)) {
+      if (dirtyFiles().length > 0) {
         e.preventDefault();
       }
     };
+    // Leaving the Code view inside the app (sidebar, links, Back / Forward) would drop unsaved edits: ask first.
+    // Compared with where this workspace was opened, not with window.location: on Back / Forward the address has
+    // already changed when the router asks. Only another page or another project / chat leaves the workspace.
+    const ownPath = window.location.pathname;
+    const own = readParams(window.location.search);
+    const stopGuard = registerRouteLeaveGuard({
+      blocks: (next) => {
+        if (dirtyFiles().length === 0) {
+          return false;
+        }
+        const p = readParams(next.search);
+        return next.pathname !== ownPath || p.project !== own.project || p.session !== own.session;
+      },
+      confirm: () => {
+        const dirty = dirtyFiles();
+        return showConfirmDialog({
+          title: pi("leave.title"),
+          message: dirty.length === 1 ? pi("leave.messageOne", { name: basename(dirty[0]!.path) }) : pi("leave.messageMany", { n: dirty.length }),
+          confirmLabel: pi("leave.discard"),
+          cancelLabel: pi("common.cancel"),
+          danger: true,
+        });
+      },
+    });
     const click = () => setMenuOpen(null);
     window.addEventListener("keydown", keys);
     window.addEventListener("keydown", quick, true);
     window.addEventListener("beforeunload", unsaved);
     window.addEventListener("click", click);
     return () => {
+      stopGuard();
       window.removeEventListener("keydown", keys);
       window.removeEventListener("keydown", quick, true);
       window.removeEventListener("beforeunload", unsaved);

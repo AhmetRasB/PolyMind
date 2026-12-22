@@ -222,7 +222,7 @@ fn demo_answer(prompt: &str, after_tool: bool) -> String {
 /// The scripted replies answer in the language of the prompt (Turkish letters or common Turkish words).
 fn looks_turkish(prompt: &str) -> bool {
     let lower = prompt.to_lowercase();
-    lower.chars().any(|c| "çğıöşü".contains(c)) || [" bir ", " ve ", " nedir", "neden", "nasıl", "değiş", "yap", "açıkla"].iter().any(|w| lower.contains(w))
+    lower.chars().any(|c| "çğıöşü".contains(c)) || ["merhaba", "selam", " bir ", " ve ", " nedir", "neden", "nasıl", "değiş", "yap", "açıkla"].iter().any(|w| lower.contains(w))
 }
 
 #[async_trait::async_trait]

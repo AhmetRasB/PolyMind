@@ -1,10 +1,11 @@
-// POLYMIND: Providers tab: all catalog providers grouped Free / Local / Subscription (CLI) / Paid, with key pools.
+// POLYMIND: Providers tab: all catalog providers grouped Free / Local / CLI sign-in / Paid, with key pools.
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsSection, SettingsEmpty, SettingsSecretInput, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
 import { formatUiError } from "../../lib/format-error.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import {
   addKey,
   advertised,
@@ -39,7 +40,7 @@ const GROUPS: { tier: Tier; title: "groupFree" | "groupLocal" | "groupSubscripti
 ];
 
 function timeLabel(ms: number): string {
-  return new Date(ms).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+  return new Date(ms).toLocaleTimeString(getLocale() === "tr" ? "tr-TR" : "en-US", { hour: "2-digit", minute: "2-digit" });
 }
 
 const STATUS: Record<StatusKey, { kind: "ok" | "warn" | "danger" | "muted" | "accent"; label: Parameters<typeof ta>[0] }> = {

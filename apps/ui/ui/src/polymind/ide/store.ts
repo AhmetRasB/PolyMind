@@ -1,5 +1,5 @@
 // POLYMIND: state and actions of the Code view. One store per opened project (created inside the page component).
-import { createSignal, onSettled } from "solid-js";
+import { createSignal, flush, onSettled } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { showToast } from "../../lib/toast.ts";
@@ -87,6 +87,8 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   const [changeSource, setChangeSource] = sig<ChangeSource>("session");
   const [sinceId, setSinceId] = sig<string | null>(null);
   const [hashes, setHashes] = sig<Record<string, string>>({});
+  /** "Reviewed" marks (path -> file hash): per chat, or per project folder when the view has no chat. */
+  const [reviewedMap, setReviewedMap] = sig<Record<string, string>>({});
   const [openIn, setOpenIn] = sig<OpenInApp[]>([]);
   const [allFiles, setAllFiles] = sig<string[]>([]);
   const [quickOpen, setQuickOpen] = sig(false);
@@ -129,11 +131,13 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       const info = await call<RootInfo>("polymind.ide.root");
       setRoot(info);
       setRootError(null);
+      // reads see a write only after a flush: the helpers below read root()
+      flush();
       void loadDir("");
       void loadGit();
       void loadChanges();
       void call<{ apps: OpenInApp[] }>("polymind.ide.openIn.list").then((r) => setOpenIn(r.apps)).catch(() => undefined);
-      restoreTabs();
+      await restoreTabs(info.root);
     } catch (e) {
       setRoot(null);
       setRootError(errorText(e));
@@ -234,6 +238,8 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   function persistTabs() {
+    // the tab list may have been written in this same tick
+    flush();
     const r = root();
     if (!r) {
       return;
@@ -248,18 +254,34 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
   }
 
-  function restoreTabs() {
-    const r = root();
-    if (!r || tabs().length > 0) {
+  /** Reopens the file tabs of the last visit (a file that is gone since then is skipped). */
+  async function restoreTabs(rootPath: string) {
+    if (tabs().length > 0) {
       return;
     }
+    let saved: { files?: string[]; active?: string } | null = null;
     try {
-      const saved = JSON.parse(localStorage.getItem(`polymind.ide.tabs.${r.root}`) ?? "null") as { files?: string[]; active?: string } | null;
-      for (const path of saved?.files ?? []) {
-        void openFile(path, { activate: path === saved?.active?.replace(/^file:/, "") });
-      }
+      saved = JSON.parse(localStorage.getItem(`polymind.ide.tabs.${rootPath}`) ?? "null") as { files?: string[]; active?: string } | null;
     } catch {
       // ignore a broken saved value
+    }
+    const list = (saved?.files ?? []).filter((p): p is string => typeof p === "string" && p.length > 0);
+    if (list.length === 0) {
+      return;
+    }
+    let present = list;
+    try {
+      const st = await call<{ files: { path: string; exists: boolean }[] }>("polymind.ide.stat", { paths: list });
+      const exists = new Set(st.files.filter((f) => f.exists).map((f) => f.path));
+      present = list.filter((p) => exists.has(p));
+    } catch {
+      // open them anyway; a missing file shows its own error
+    }
+    const active = saved?.active?.replace(/^file:/, "");
+    await Promise.all(present.map((path) => openFile(path, { activate: false })));
+    const focus = present.includes(active ?? "") ? active! : present.at(-1);
+    if (focus) {
+      activate(fileTabId(focus));
     }
   }
 
@@ -571,7 +593,17 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
     const key = sessionKey();
     if (!key) {
+      // no chat: there are no checkpoints to compare, only git
       setChanges(null);
+      if (changeSource() === "session") {
+        setChangeSource("git");
+      }
+      try {
+        const r = await call<{ reviewed?: Record<string, string> }>("polymind.ide.reviewed.get");
+        setReviewedMap(r.reviewed ?? {});
+      } catch {
+        // marks simply show as not reviewed
+      }
       return;
     }
     try {
@@ -580,6 +612,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         ...(sinceId() ? { sinceCheckpointId: sinceId() } : {}),
       });
       setChanges(r);
+      setReviewedMap(r.reviewed ?? {});
       setChangesError(null);
       const paths = r.files.map((f) => f.path);
       if (paths.length) {
@@ -597,29 +630,16 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   function isReviewed(path: string, hash: string | undefined): boolean {
-    const mark = changes()?.reviewed?.[path];
+    const mark = reviewedMap()[path];
     return Boolean(mark && hash && mark === hash);
   }
 
+  /** Marks a file reviewed at `hash` (null clears it). Without a chat the mark belongs to the project folder. */
   async function setReviewed(path: string, hash: string | null) {
     const key = sessionKey();
-    if (!key) {
-      return;
-    }
     try {
-      await call("polymind.ide.reviewed.set", { sessionKey: key, path, hash });
-      setChanges((c) => {
-        if (!c) {
-          return c;
-        }
-        const reviewed = { ...c.reviewed };
-        if (hash) {
-          reviewed[path] = hash;
-        } else {
-          delete reviewed[path];
-        }
-        return { ...c, reviewed };
-      });
+      const r = await call<{ reviewed?: Record<string, string> }>("polymind.ide.reviewed.set", { ...(key ? { sessionKey: key } : {}), path, hash });
+      setReviewedMap(r.reviewed ?? {});
     } catch (e) {
       toast("error", errorText(e));
     }
@@ -664,27 +684,39 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
   }
 
-  async function revertFile(path: string, source: ChangeSource, status?: string, baseText?: string) {
+  /** Reverts one file; resolves true when it was reverted (false on Cancel or failure). */
+  async function revertFile(path: string, source: ChangeSource, status?: string, baseText?: string): Promise<boolean> {
+    const untracked = source === "git" && status === "?";
     const ok = await showConfirmDialog({
-      title: pi("review.revertFileTitle"),
-      message: pi("review.revertFileMessage", { name: basename(path) }),
-      confirmLabel: pi("review.revertFile"),
+      title: untracked ? pi("review.deleteUntrackedTitle") : pi("review.revertFileTitle"),
+      message: untracked
+        ? pi("review.deleteUntrackedMessage", { name: basename(path) })
+        : source === "git"
+          ? pi("review.revertGitMessage", { name: basename(path) })
+          : pi("review.revertFileMessage", { name: basename(path) }),
+      confirmLabel: untracked ? pi("review.deleteUntracked") : pi("review.revertFile"),
       cancelLabel: pi("common.cancel"),
       danger: true,
     });
     if (!ok) {
-      return;
+      return false;
     }
     // what is on disk now, so "Undo" can put it back
     const before = await readFile(path).catch(() => null);
     const beforeText = before?.kind === "text" ? (before.content ?? "") : null;
+    let trashId: string | null = null;
     try {
       if (source === "git") {
-        await call("polymind.ide.git.discard", { path, confirm: true, sessionKey: sessionKey() });
+        // the server takes the checkpoint and keeps the current file in the trash before it touches anything
+        const r = await call<{ trashId?: string | null }>("polymind.ide.git.discard", { path, confirm: true, ...(sessionKey() ? { sessionKey: sessionKey() } : {}) });
+        trashId = r.trashId ?? null;
       } else {
-        await checkpointBefore("ide: before revert");
+        if (!(await checkpointBefore("ide: before revert"))) {
+          return false;
+        }
         if (status === "added") {
-          await call("polymind.ide.file.delete", { path });
+          const r = await call<{ trashId: string }>("polymind.ide.file.delete", { path });
+          trashId = r.trashId;
         } else if (baseText !== undefined) {
           const cur = await readFile(path);
           await call("polymind.ide.file.write", {
@@ -695,27 +727,37 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           });
         }
       }
+      const undo = async () => {
+        try {
+          if (trashId && (untracked || status === "added")) {
+            // the file was moved to the trash: put it back
+            await call("polymind.ide.trash.restore", { trashId });
+          } else if (beforeText !== null) {
+            await call("polymind.ide.file.write", { path, content: beforeText, create: true });
+          } else if (trashId) {
+            await call("polymind.ide.trash.restore", { trashId });
+          }
+          await refreshAll(true);
+        } catch (e) {
+          toast("error", pi("review.revertFailed", { error: errorText(e) }));
+        }
+      };
+      const canUndo = trashId !== null || beforeText !== null;
       void showToast({
         severity: "success",
-        message: pi("review.reverted", { name: basename(path) }),
-        ...(beforeText !== null
-          ? {
-              actionLabel: pi("tree.undo"),
-              onAction: () =>
-                void (async () => {
-                  try {
-                    await call("polymind.ide.file.write", { path, content: beforeText, create: true });
-                    await refreshAll(true);
-                  } catch (e) {
-                    toast("error", pi("review.revertFailed", { error: errorText(e) }));
-                  }
-                })(),
-            }
-          : {}),
+        message: untracked ? pi("tree.deleted", { name: basename(path) }) : pi("review.reverted", { name: basename(path) }),
+        ...(canUndo ? { actionLabel: pi("tree.undo"), onAction: () => void undo() } : {}),
       });
+      if (untracked || status === "added") {
+        for (const t of tabs().filter((x) => x.kind === "file" && x.path === path)) {
+          await closeTab(t.id, true);
+        }
+      }
       await refreshAll(true);
+      return true;
     } catch (e) {
       toast("error", pi("review.revertFailed", { error: errorText(e) }));
+      return false;
     }
   }
 
@@ -900,6 +942,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     copyPath,
     openExternally,
     loadChanges,
+    reviewedMap,
     isReviewed,
     setReviewed,
     checkpointBefore,

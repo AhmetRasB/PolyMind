@@ -31,11 +31,20 @@ fn slash_runs() -> &'static Mutex<HashSet<String>> {
     S.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Answer text of slash command runs (by UI run id), sent as a stored-style chat message when the run ends.
+fn slash_notes() -> &'static Mutex<std::collections::HashMap<String, String>> {
+    static S: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
 /// Notices the engine raised before its run existed (`/team` usage, `/model` hints ...), with their time.
 fn pending_notices() -> &'static Mutex<Vec<(i64, String)>> {
     static S: std::sync::OnceLock<Mutex<Vec<(i64, String)>>> = std::sync::OnceLock::new();
     S.get_or_init(|| Mutex::new(Vec::new()))
 }
+
+/// Added to "Model switched to <ref>" when the provider of that model has no key yet.
+const NO_KEY_SUFFIX: &str = ". No key is added for this model yet";
 
 /// True when the most recently connected screen runs in Turkish.
 pub(crate) fn prefers_turkish(ctx: &UiCtx) -> bool {
@@ -52,6 +61,7 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         ("Conversation compacted: older turns were summarized.", "Sohbet özetlendi: eski konuşmalar kısaltıldı, bağlamda yer açıldı."),
         ("Nothing to carry over yet.", "Taşınacak bir şey yok. Önce biraz konuşun, sonra /newtask ile devam edin."),
         ("Usage: /council <question>", "Kullanım: /council <soru>"),
+        ("Start a new chat to clear the context (this chat keeps its history).", "Bağlamı temizlemek için yeni bir sohbet başlatın (bu sohbet geçmişini korur)."),
         ("Usage: /deep-planning <what you want to build or change>", "Kullanım: /deep-planning <yapmak veya değiştirmek istediğiniz şey>"),
         (
             "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task",
@@ -67,7 +77,29 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         return format!("Özetleme başarısız oldu: {rest}");
     }
     if let Some(rest) = msg.strip_prefix("Model switched to ") {
-        return format!("Model değiştirildi: {rest}");
+        return match rest.split_once(NO_KEY_SUFFIX) {
+            Some((model, _)) => format!("Model değiştirildi: {model}. Bu model için henüz anahtar eklenmedi: Hesaplar ve modeller altından ekleyin ya da başka bir model seçin."),
+            None => format!("Model değiştirildi: {rest}"),
+        };
+    }
+    if let Some(rest) = msg.strip_prefix(pm_engine::slash_text::NO_PROJECT) {
+        return format!("Bu sohbetin proje klasörü yok. {} komutunu kullanmak için bir proje klasöründe sohbet başlatın.", rest.trim());
+    }
+    if let Some(rest) = msg.strip_prefix(pm_engine::slash_text::UNKNOWN_MODEL) {
+        // "Unknown model 'x'. Did you mean: a, b?" / "... Use /model with ..."
+        let (name, tail) = rest.split_once(". ").unwrap_or((rest, ""));
+        let hint = if let Some(list) = tail.strip_prefix("Did you mean: ") {
+            format!("Bunlardan biri mi: {}", list)
+        } else {
+            "/model ile bir @takma ad, auto ya da Ayarlar > Hesaplar ve modeller'deki bir sağlayıcı/model yazın.".to_string()
+        };
+        return format!("Bilinmeyen model{}. {hint}", name.trim_end_matches('.'));
+    }
+    if let Some(rest) = msg.strip_prefix("Usage: /model <alias or provider/model>. Aliases: ") {
+        return format!("Kullanım: /model <takma ad veya sağlayıcı/model>. Takma adlar: {rest}");
+    }
+    if let Some(rest) = msg.strip_prefix("Commands:\n") {
+        return format!("Komutlar:\n{rest}");
     }
     if let Some(rest) = msg.strip_prefix("Switched to ") {
         if let Some(mode) = rest.strip_suffix(" mode") {
@@ -621,6 +653,24 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             }
         }
         AgentEvent::Notice { level, message } => {
+            // `/model provider/x` to a provider without a key: say so now, not when the next message fails
+            let message = match message.strip_prefix("Model switched to ").and_then(|r| r.split_once('/')) {
+                Some((provider, _)) => {
+                    let no_key = ctx
+                        .deps
+                        .router
+                        .list_providers()
+                        .await
+                        .iter()
+                        .any(|s| s.config.id == provider && s.health == ProviderHealth::NoKey);
+                    if no_key {
+                        format!("{message}{NO_KEY_SUFFIX}: add one under Accounts & models, or pick another model.")
+                    } else {
+                        message
+                    }
+                }
+                None => message,
+            };
             let lower = message.to_lowercase();
             let tr = prefers_turkish(ctx);
             let mut out = None;
@@ -657,14 +707,15 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
     }
 }
 
-/// Add a slash command's notice to the text of its run (shown as the assistant answer).
+/// Add a slash command's notice to the answer of its run. It is not streamed: when the run ends it is sent as one
+/// message marked `__polymindNote`, which the chat keeps on screen although it is not part of the transcript.
 fn append_note(r: &mut RunState, note: &str) {
-    if !r.text.is_empty() {
-        r.text.push_str("\n\n");
-        r.pending_text.push_str("\n\n");
+    let mut notes = lk(slash_notes());
+    let text = notes.entry(r.oc_run_id.clone()).or_default();
+    if !text.is_empty() {
+        text.push_str("\n\n");
     }
-    r.text.push_str(note);
-    r.pending_text.push_str(note);
+    text.push_str(note);
 }
 
 /// What an edit will change, as a small diff, built from the tool input when the engine could not preview the file.
@@ -886,6 +937,26 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
         let Some(mut r) = runs.remove(&run_id) else { return };
         oc_run = r.oc_run_id.clone();
         parent = r.parent.clone();
+        if let Some(note) = lk(slash_notes()).remove(&oc_run) {
+            if error.is_none() && stop != StopReason::Cancelled {
+                // like a `chat.inject` message: kept by the chat across history reloads (see __polymindNote)
+                let id = uuid::Uuid::new_v4().simple().to_string();
+                let mut m = live_assistant(&note, now());
+                m["__polymindNote"] = json!(true);
+                m["__openclaw"] = json!({ "id": id });
+                frames.push(OutFrame::new(
+                    "chat",
+                    json!({ "runId": format!("inject-{id}"), "sessionKey": r.session_key, "agentId": r.agent_id, "seq": 0, "state": "final", "message": m }),
+                ));
+            } else {
+                if !r.text.is_empty() {
+                    r.text.push_str("\n\n");
+                    r.pending_text.push_str("\n\n");
+                }
+                r.text.push_str(&note);
+                r.pending_text.push_str(&note);
+            }
+        }
         frames.extend(r.flush_text());
         let usage = usage.filter(|u| u.input_tokens + u.output_tokens > 0).unwrap_or(r.usage);
         // pending tool cards are closed explicitly

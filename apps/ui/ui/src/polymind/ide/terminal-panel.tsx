@@ -105,7 +105,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     setError(null);
     try {
       const r = await s.call<{ terminalId: string; shell: string }>("polymind.ide.terminal.open", { cols: 100, rows: 28 });
-      const title = `${r.shell.split(/[\\/]/).pop() ?? "shell"} ${++counter}`;
+      const title = `${(r.shell.split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "") || "shell"} ${++counter}`;
       setTerms((list) => [...list, { id: r.terminalId, title, exited: false }]);
       setActive(r.terminalId);
     } catch (e) {
@@ -133,14 +133,14 @@ export function TerminalPanel(props: { store: IdeStore }) {
     void (async () => {
       try {
         const root = s.root()?.root;
-        const r = await s.gw.call<{ terminals: { terminalId: string; cwd: string; root?: string; alive: boolean }[] }>("polymind.ide.terminal.list");
+        const r = await s.gw.call<{ terminals: { terminalId: string; cwd: string; shell?: string; root?: string; alive: boolean }[] }>("polymind.ide.terminal.list");
         const norm = (v: string) => v.replace(/\\/g, "/").replace(/\/+$/, "");
         const mine = r.terminals.filter((t) => t.alive && root && t.root && norm(t.root) === norm(root));
         if (mine.length > 0) {
           for (const t of mine) {
             reattached.add(t.terminalId);
           }
-          setTerms(mine.map((t) => ({ id: t.terminalId, title: `shell ${++counter}`, exited: false })));
+          setTerms(mine.map((t) => ({ id: t.terminalId, title: `${t.shell || "shell"} ${++counter}`, exited: false })));
           setActive(mine[0]?.terminalId ?? null);
         } else {
           await open();

@@ -455,7 +455,7 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
     ];
     for (const m of models()) {
       if (!(MODEL_PRESETS as readonly string[]).includes(m.ref)) {
-        list.push({ value: m.ref, label: `${m.name} (${m.providerName})` });
+        list.push({ value: m.ref, label: `${m.providerName} · ${m.name}` });
       }
     }
     const cur = model();

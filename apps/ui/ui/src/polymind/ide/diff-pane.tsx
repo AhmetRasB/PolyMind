@@ -1,14 +1,14 @@
 // POLYMIND: Code view > review of what the agent wrote: side-by-side / unified diff of one file with hunk-level
 // Accept / Reject (rejecting edits the file on disk, after a checkpoint), Revert file, Mark reviewed, ask the agent.
 // The "merge" variant resolves a file the agent changed while the user had unsaved edits.
-import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { errorCode, errorText } from "./api.ts";
 import type { DiffEditor } from "./editor.ts";
 import { askAgent } from "./handoff.ts";
 import { pi } from "./i18n.ts";
 import { editorLabels } from "./labels.ts";
-import { basename, countDiffLines } from "./logic.ts";
+import { basename, countDiffLines, lineDiffCounts } from "./logic.ts";
 import type { IdeStore, IdeTab } from "./store.ts";
 
 type Loaded = {
@@ -46,10 +46,15 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
 
   const change = () => (source === "session" ? s.changes()?.files.find((f) => f.path === path) : undefined);
   const gitFile = () => s.git().files.find((f) => f.path === path);
-  const counts = () => {
+  // the chat's change list carries its counts; a git change is counted from the two texts shown
+  const counts = createMemo(() => {
     const c = change();
-    return c ? { additions: c.additions, deletions: c.deletions } : { additions: 0, deletions: 0 };
-  };
+    if (c) {
+      return { additions: c.additions, deletions: c.deletions };
+    }
+    const l = loaded();
+    return l && !l.note && l.current !== null ? lineDiffCounts(l.base, l.current) : null;
+  });
   const reviewed = () => s.isReviewed(path, s.hashes()[path] ?? hash ?? undefined);
 
   async function load() {
@@ -205,8 +210,14 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
 
   const revert = () => {
     const l = loaded();
-    void s.revertFile(path, source, change()?.status, l?.base).then(() => void s.closeTab(tab.id, true));
+    // Cancel keeps the tab; only a real revert closes it
+    void s.revertFile(path, source, source === "git" ? gitFile()?.status : change()?.status, l?.base).then((done) => {
+      if (done) {
+        void s.closeTab(tab.id, true);
+      }
+    });
   };
+  const untracked = () => source === "git" && gitFile()?.status === "?";
 
   const toggleReviewed = async () => {
     const h = s.hashes()[path] ?? hash;
@@ -230,9 +241,9 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
         <span class="ide-diffbar__name" title={path}>
           <Icon name={isMerge ? "fileDiff" : "diff"} /> {basename(path)}
         </span>
-        <Show when={!isMerge}>
+        <Show when={!isMerge && counts()}>
           <span class="ide-diffbar__counts">
-            <span class="ide-add">+{counts().additions}</span> <span class="ide-del">-{counts().deletions}</span>
+            <span class="ide-add">+{counts()!.additions}</span> <span class="ide-del">-{counts()!.deletions}</span>
           </span>
         </Show>
         <span class="ide-diffbar__fill" />
@@ -269,7 +280,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
             <Icon name="badgeCheck" /> {reviewed() ? pi("review.unmark") : pi("review.markReviewed")}
           </button>
           <button type="button" class="btn btn--sm ide-danger" onClick={revert}>
-            {pi("review.revertFile")}
+            {untracked() ? pi("review.deleteUntracked") : pi("review.revertFile")}
           </button>
         </Show>
         <Show when={isMerge}>

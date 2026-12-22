@@ -527,6 +527,53 @@ pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
     Summary { overview, decisions, action_items: actions, risks: vec![], model: None, source: "heuristic".into(), generated_at: now(), language: None }
 }
 
+/// Comparable form of a summary line: lower case, no "Decision:"/"Action item:"/"Risk:" or speaker prefix, letters and
+/// digits only.
+fn summary_key(text: &str) -> String {
+    let mut t = text.trim().to_lowercase();
+    for prefix in ["decision:", "decided:", "action item:", "action:", "todo:", "risk:", "karar:", "görev:", "eylem:", "risk -", "- "] {
+        if let Some(rest) = t.strip_prefix(prefix) {
+            t = rest.trim().to_string();
+        }
+    }
+    // "You: I will send..." and "I will send..." are the same item
+    if let Some((head, rest)) = t.split_once(": ") {
+        if head.split_whitespace().count() <= 3 && !rest.is_empty() {
+            t = rest.to_string();
+        }
+    }
+    t.chars().filter(|c| c.is_alphanumeric() || c.is_whitespace()).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn same_item(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return a == b;
+    }
+    if a == b {
+        return true;
+    }
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    long.contains(short) && short.len() * 10 >= long.len() * 8
+}
+
+/// Each point appears once: repeats inside a list are dropped, and a line already listed as a decision is not repeated
+/// as an action item or a risk (an action item is not repeated as a risk either).
+pub fn dedupe_summary(s: &mut Summary) {
+    let mut seen: Vec<String> = vec![];
+    let keep = |text: &str, seen: &mut Vec<String>| {
+        let k = summary_key(text);
+        if seen.iter().any(|x| same_item(x, &k)) {
+            false
+        } else {
+            seen.push(k);
+            true
+        }
+    };
+    s.decisions.retain(|d| keep(d, &mut seen));
+    s.action_items.retain(|a| keep(&a.text, &mut seen));
+    s.risks.retain(|r| keep(r, &mut seen));
+}
+
 fn summary_markdown(m: &Meeting, s: &Summary) -> String {
     let mut out = format!("# {}\n\n", m.title);
     out.push_str(&s.overview);
@@ -684,6 +731,7 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
         Some(s) => s,
         None => heuristic_summary(m, &reply),
     };
+    dedupe_summary(&mut s);
     s.model = used.map(|u| u.to_string());
     s.language = Some(language.to_string());
     Ok(s)
@@ -1441,6 +1489,21 @@ mod tests {
         assert_eq!(s.action_items[0].due, None);
         assert!(summary_from_json(&json!({ "decisions": [] })).is_none());
         assert!(extract_json("no json at all").is_none());
+    }
+
+    #[test]
+    fn summary_items_are_listed_once() {
+        let mut s = summary_from_json(&json!({
+            "overview": "o",
+            "decisions": ["Decision: we drop the legacy endpoint.", "We drop the legacy endpoint", "Ship on Friday"],
+            "actionItems": ["You: I will send the updated checklist to Can.", "I will send the updated checklist to Can", "Book the room"],
+            "risks": ["We drop the legacy endpoint.", "Vendor may be late", "vendor may be late!"],
+        }))
+        .unwrap();
+        dedupe_summary(&mut s);
+        assert_eq!(s.decisions, vec!["Decision: we drop the legacy endpoint.", "Ship on Friday"]);
+        assert_eq!(s.action_items.iter().map(|a| a.text.as_str()).collect::<Vec<_>>(), vec!["You: I will send the updated checklist to Can.", "Book the room"]);
+        assert_eq!(s.risks, vec!["Vendor may be late"]);
     }
 
     #[test]

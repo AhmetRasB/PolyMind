@@ -385,7 +385,11 @@ function ExecApprovalCardContent(
       : rawSeverity() === "danger" || rawSeverity() === "critical" || rawSeverity() === "error"
         ? "danger"
         : "info";
-  const pluginId = () => (active().kind === "plugin" ? active().pluginId?.trim() : null);
+  // POLYMIND: "polymind" is the app's own edit review, not a plugin: no raw id chip for it
+  const pluginId = () => {
+    const id = active().kind === "plugin" ? active().pluginId?.trim() : null;
+    return id === "polymind" ? null : id;
+  };
   const agentId = () => active().request.agentId?.trim();
   const commandAgent = () => active().kind === "exec" && agentId();
   const agentLabel = createApprovalAgentLabel();

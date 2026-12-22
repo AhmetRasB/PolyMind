@@ -17,7 +17,7 @@ const en = {
   "cmd.new": "Start a new chat",
   "cmd.clear": "Clear this conversation",
   "cmd.stop": "Stop the current run",
-  "cmd.btw": "Ask a side question without interrupting the run",
+  "cmd.btw": "Ask a side question in a side chat (a copy of this one), without interrupting the run",
   "cmd.exportSession": "Export this chat as Markdown",
   "cmd.fork": "Continue from here in a new chat",
   "cmd.modeSet.plan": "Plan mode on: Polymind reads and plans, nothing is changed.",
@@ -41,6 +41,11 @@ const en = {
   "clear.title": "Clear this conversation?",
   "clear.body": "Every message in this chat is removed and cannot be brought back.",
   "clear.confirm": "Clear",
+  "model.unknown": "There is no model called {model}. Did you mean: {suggestions}? Type /model to see the list.",
+  "model.ambiguous": "{model} matches several models: {suggestions}. Type the full provider/model name.",
+  "model.setNoKey": "Model set to {model}. No key is added for it yet: add one under Accounts & models, or pick another model.",
+  "stop.nothing": "Nothing is running in this chat.",
+  "export.done": "Chat exported as a Markdown file (look in your downloads).",
 } as const;
 
 const tr: Record<keyof typeof en, string> = {
@@ -58,7 +63,7 @@ const tr: Record<keyof typeof en, string> = {
   "cmd.new": "Yeni sohbet başlat",
   "cmd.clear": "Bu konuşmayı temizle",
   "cmd.stop": "Çalışan işlemi durdur",
-  "cmd.btw": "İşlemi bölmeden yan bir soru sor",
+  "cmd.btw": "Yan bir soruyu yan sohbette (bu sohbetin kopyası) sor; çalışan iş bölünmez",
   "cmd.exportSession": "Bu sohbeti Markdown olarak dışa aktar",
   "cmd.fork": "Buradan yeni bir sohbette devam et",
   "cmd.modeSet.plan": "Plan modu açık: Polymind okur ve plan yapar, hiçbir şeyi değiştirmez.",
@@ -82,6 +87,11 @@ const tr: Record<keyof typeof en, string> = {
   "clear.title": "Bu konuşma temizlensin mi?",
   "clear.body": "Bu sohbetteki tüm mesajlar silinir ve geri getirilemez.",
   "clear.confirm": "Temizle",
+  "model.unknown": "{model} adında bir model yok. Bunlardan biri mi: {suggestions}? Listeyi görmek için /model yaz.",
+  "model.ambiguous": "{model} birden çok modelle eşleşiyor: {suggestions}. Tam sağlayıcı/model adını yaz.",
+  "model.setNoKey": "Model {model} olarak ayarlandı. Bunun için henüz anahtar eklenmedi: Hesaplar ve modeller altından ekle ya da başka bir model seç.",
+  "stop.nothing": "Bu sohbette çalışan bir şey yok.",
+  "export.done": "Sohbet Markdown dosyası olarak dışa aktarıldı (indirilenlere bak).",
 };
 
 export type ChatKey = keyof typeof en;
@@ -98,4 +108,30 @@ export function ct(key: ChatKey, params?: Record<string, string | number>): stri
     return text;
   }
   return text.replace(/\{(\w+)\}/g, (_, name: string) => String(params[name] ?? `{${name}}`));
+}
+
+const ARG_TR: Record<string, string> = {
+  title: "başlık",
+  model: "model",
+  message: "mesaj",
+  question: "soru",
+  task: "görev",
+  text: "metin",
+  name: "ad",
+  path: "yol",
+  focus: "odak",
+  level: "düzey",
+  mode: "kip",
+  instructions: "yönergeler",
+};
+
+/** Argument hints of the slash menu ("[title]", "<model>") in the UI language. */
+export function localizeSlashArgs(args: string): string {
+  if (table() !== tr) {
+    return args;
+  }
+  return args.replace(/([<[])([a-z][a-z-]*)([>\]])/giu, (all, open: string, name: string, close: string) => {
+    const word = ARG_TR[name.toLowerCase()];
+    return word ? `${open}${word}${close}` : all;
+  });
 }

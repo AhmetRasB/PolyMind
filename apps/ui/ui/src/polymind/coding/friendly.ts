@@ -34,6 +34,20 @@ const TOOL_TR: Names = {
 const NOUN_EN: Names = { edit_file: "file edit", write_file: "file write", bash: "command", web_fetch: "web fetch" };
 const NOUN_TR: Names = { edit_file: "Dosya düzenleme", write_file: "Dosya yazma", bash: "Komut", web_fetch: "Web getirme" };
 
+/** Labels of checkpoints Polymind takes itself (Code view, discard), not after a tool. */
+const OWN_EN: Names = {
+  "ide: before revert": "Before revert (Code view)",
+  "ide: before review edit": "Before review edit (Code view)",
+  "before discard": "Before git revert (Code view)",
+  ide: "Code view",
+};
+const OWN_TR: Names = {
+  "ide: before revert": "Geri alma öncesi (Kod görünümü)",
+  "ide: before review edit": "İnceleme düzenlemesi öncesi (Kod görünümü)",
+  "before discard": "Git geri alma öncesi (Kod görünümü)",
+  ide: "Kod görünümü",
+};
+
 /** "edit_file" -> "Edit file" / "Dosya düzenleme". Unknown names pass through. */
 export function friendlyToolName(name: string | null | undefined): string {
   const n = (name ?? "").trim();
@@ -43,14 +57,22 @@ export function friendlyToolName(name: string | null | undefined): string {
   return (isTr() ? TOOL_TR : TOOL_EN)[n] ?? n;
 }
 
-/** "before edit_file" -> "Before file edit" / "Dosya düzenleme öncesi". Other labels pass through. */
+/** "before edit_file" -> "Before file edit" / "Dosya düzenleme öncesi", "edit_file" -> "After file edit". Other labels pass through. */
 export function friendlyCheckpointLabel(label: string | null | undefined): string | null {
   const l = (label ?? "").trim();
   if (!l) {
     return null;
   }
+  const own = (isTr() ? OWN_TR : OWN_EN)[l.toLowerCase()];
+  if (own) {
+    return own;
+  }
   const m = /^before\s+(\S+)$/i.exec(l);
   if (!m) {
+    // a bare tool name is the checkpoint taken right after that tool ran
+    if (TOOL_EN[l]) {
+      return isTr() ? `${NOUN_TR[l] ?? TOOL_TR[l] ?? l} sonrası` : `After ${NOUN_EN[l] ?? (TOOL_EN[l] ?? l).toLowerCase()}`;
+    }
     return l;
   }
   const tool = m[1] ?? "";
@@ -62,7 +84,8 @@ export function friendlyCheckpointLabel(label: string | null | undefined): strin
 
 /** A checkpoint taken right before a tool call is not "after" any message. */
 export function isBeforeToolCheckpoint(label: string | null | undefined): boolean {
-  return /^before\s+\S+$/i.test((label ?? "").trim());
+  const l = (label ?? "").trim();
+  return /^before\s+\S+$/i.test(l) && !OWN_EN[l.toLowerCase()];
 }
 
 const SUMMARY_TR: [RegExp, string][] = [
@@ -87,4 +110,16 @@ export function friendlySummary(summary: string): string {
     }
   }
   return summary;
+}
+
+const WARNING_TR: Names = {
+  "This action is classified as dangerous.": "Bu işlem tehlikeli olarak sınıflandırıldı.",
+};
+
+/** The server's fixed English warning on a dangerous approval, in the UI language (other text is kept as it is). */
+export function friendlyWarning(text: string | null | undefined): string | null {
+  if (!text) {
+    return null;
+  }
+  return isTr() ? (WARNING_TR[text.trim()] ?? text) : text;
 }

@@ -1,7 +1,7 @@
 // POLYMIND: global recording indicator. While a meeting recording is active a slim banner (title, timer, Stop and
 // "Open meeting") shows on every page and the Meetings entry of the sidebar gets a red dot, so nobody is recorded
 // without the screen saying so. Driven by the server's record status and `polymind.meetings.event` state events.
-import { createSignal, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, onSettled, Show } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { useOptionalApplication } from "../../lib/reactive/context.ts";
 import { showToast } from "../../lib/toast.ts";
@@ -101,6 +101,18 @@ export function RecordingIndicator() {
       start(application);
     }
   });
+  // Reserve the banner's height at the top of the app while it shows (see record-global.css).
+  createEffect(
+    () => bannerVisible(status(), onMeetings()),
+    (visible) => {
+      const el = document.documentElement;
+      if (visible) {
+        el.setAttribute("data-recglobal-banner", "");
+      } else {
+        el.removeAttribute("data-recglobal-banner");
+      }
+    },
+  );
   const title = () => status()?.title || "";
   const text = () => {
     const s = status()?.state;

@@ -24,7 +24,17 @@ export function UpdateCard(props: { app: ApplicationContext }) {
   return (
     <Show when={updatesAvailable() && s()}>
       {(st) => (
-        <section class="pm-acc-github pm-upd-card" data-testid="update-card">
+        <section
+          class="pm-acc-github pm-upd-card"
+          id="updates"
+          data-testid="update-card"
+          ref={(el) => {
+            // /settings/updates lands here (?section=updates): bring the card into view
+            if (new URLSearchParams(window.location.search).get("section") === "updates") {
+              requestAnimationFrame(() => el.scrollIntoView({ block: "start", behavior: "smooth" }));
+            }
+          }}
+        >
           <h3>
             {tu("cardTitle")}
             <Show when={(st().available && st().notify) || st().phase === "ready"}>
@@ -57,19 +67,28 @@ export function UpdateCard(props: { app: ApplicationContext }) {
           </Show>
 
           <Show when={st().available || st().phase === "ready"}>
-            <p>
-              <strong>{tu("availableLine", { version: st().installVersion ?? st().version ?? "" })}</strong>
-              <Show when={st().skippedVersion && st().skippedVersion === st().version}>
-                {" "}
-                <span class="muted">{tu("skippedNote")}</span>{" "}
-                <button class="btn btn--sm pm-upd__link" type="button" onClick={() => void skipVersion(st().version ?? "", false)}>
-                  {tu("stopSkipping")}
-                </button>
-              </Show>
-              <Show when={st().snoozedUntil}>
-                {(u) => <span class="muted"> {tu("snoozedNote", { when: whenText(u()) })}</span>}
-              </Show>
-            </p>
+            <Show when={st().phase === "ready"}>
+              {/* downloaded and installed: the same words as the corner popup, only a restart is left */}
+              <p>
+                <strong>{tu("readyTitle", { version: st().installVersion ?? st().version ?? "" })}</strong>{" "}
+                <span class="muted">{tu("readyHint")}</span>
+              </p>
+            </Show>
+            <Show when={st().phase !== "ready"}>
+              <p>
+                <strong>{tu("availableLine", { version: st().installVersion ?? st().version ?? "" })}</strong>
+                <Show when={st().skippedVersion && st().skippedVersion === st().version}>
+                  {" "}
+                  <span class="muted">{tu("skippedNote")}</span>{" "}
+                  <button class="btn btn--sm pm-upd__link" type="button" onClick={() => void skipVersion(st().version ?? "", false)}>
+                    {tu("stopSkipping")}
+                  </button>
+                </Show>
+                <Show when={st().snoozedUntil}>
+                  {(u) => <span class="muted"> {tu("snoozedNote", { when: whenText(u()) })}</span>}
+                </Show>
+              </p>
+            </Show>
             <Show when={noteLines().length > 0}>
               <div class="pm-upd-card__notes">
                 <div class="muted">{tu("notes")}</div>
@@ -98,7 +117,7 @@ export function UpdateCard(props: { app: ApplicationContext }) {
                   disabled={updateBusy() !== null}
                   onClick={() => void (st().phase === "ready" ? restartNow(false) : st().phase === "failed" ? retryInstall() : installAndRestart())}
                 >
-                  {st().phase === "failed" ? tu("retry") : tu("installRestart")}
+                  {st().phase === "failed" ? tu("retry") : st().phase === "ready" ? tu("restart") : tu("installRestart")}
                 </button>
               </div>
             </Show>

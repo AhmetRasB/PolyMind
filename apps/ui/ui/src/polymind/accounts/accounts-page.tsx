@@ -1,4 +1,4 @@
-// POLYMIND: Settings > Accounts & models. Providers (free / local / subscription / paid, BYOK key pools),
+// POLYMIND: Settings > Accounts & models. Providers (free / local / CLI sign-in / paid, BYOK key pools),
 // models (defaults, @aliases, catalog with live stats) and routing (preferences, presets).
 import { createEffect, createSignal, Match, Show, Switch } from "solid-js";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";

@@ -1107,11 +1107,51 @@
   background-color: var(--bg) !important;
 }
 
+.ide-picker,
+.ide-picker__item {
+  box-sizing: border-box;
+  max-width: 100%;
+  min-width: 0;
+}
+.ide-picker p {
+  overflow-wrap: anywhere;
+}
+.ide-picker__item span {
+  flex: 1 1 auto;
+}
+.ide-terminal__bar {
+  min-width: 0;
+  overflow-x: auto;
+}
+.ide-term-tab,
+.ide-terminal__bar > .ide-iconbtn {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* phones: tree above the editor (full width), terminal controls stay on screen */
 @media (max-width: 760px) {
+  .ide-body {
+    flex-direction: column;
+  }
   .ide-side {
-    width: 200px !important;
+    width: auto !important;
+    max-height: 34vh;
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .ide-resizer {
+    display: none;
+  }
+  .ide-main {
+    flex: 1 1 auto;
+    min-height: 240px;
   }
   .ide-toolbar__title {
     max-width: 14ch;
+  }
+  .ide-picker {
+    margin: 16px auto;
+    padding: 0 12px;
   }
 }

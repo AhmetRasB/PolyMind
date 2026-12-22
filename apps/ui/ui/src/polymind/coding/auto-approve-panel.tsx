@@ -123,10 +123,12 @@ export function AutoApprovePanel(props: {
 
   const toggle = (key: Setting, checked: boolean) => {
     if (key === "yolo" && checked) {
+      // the switch stays off until the warning below is confirmed
       setConfirmYolo(true);
-      return;
+      return false;
     }
     void send({ patch: { [key]: checked } });
+    return undefined;
   };
 
   const disabled = (row: Row) => {
@@ -221,7 +223,7 @@ export function AutoApprovePanel(props: {
               <SettingsRow
                 title={pt("approve.yolo")}
                 description={pt("approve.yolo.hint")}
-                control={<Switch checked={current().yolo || confirmYolo()} disabled={busy()} ariaLabel={pt("approve.yolo")} onChange={(checked) => toggle("yolo", checked)} />}
+                control={<Switch checked={current().yolo} disabled={busy()} ariaLabel={pt("approve.yolo")} onChange={(checked) => toggle("yolo", checked)} />}
               />
             </SettingsSection>
             <Show when={confirmYolo()}>

@@ -4,6 +4,7 @@ import {
   getSlashCommandDescription,
   type SlashCommandDef,
 } from "../../../lib/chat/commands.ts";
+import { localizeSlashArgs } from "../../../polymind/chat/i18n.ts"; // POLYMIND
 import { renderComposerMenuOption as ComposerMenuOption } from "./chat-composer-menu.tsx";
 import { renderSlashMatchedName, SlashCommandTrail } from "./chat-composer-slash-menu-dom.tsx";
 import {
@@ -47,7 +48,7 @@ export function SlashMenuOptions(props: {
             {/* POLYMIND: always the command itself; the translated text is the description beside it. */}
             /{renderSlashMatchedName(childProps.command.name, props.query)}
             {childProps.command.args ? (
-              <span class="slash-menu-args"> {childProps.command.args}</span>
+              <span class="slash-menu-args"> {localizeSlashArgs(childProps.command.args)}</span>
             ) : null}
           </>
         }

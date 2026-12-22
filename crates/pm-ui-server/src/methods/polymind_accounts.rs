@@ -274,7 +274,7 @@ async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let st = status_of(ctx, id).await?;
     if st.config.auth == AuthMethod::CliLogin {
-        return Err(RpcError::invalid("subscription CLIs use their own login; Polymind never stores their credentials"));
+        return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
     }
     let label = match p_str(p, "label") {
         Some(l) => {

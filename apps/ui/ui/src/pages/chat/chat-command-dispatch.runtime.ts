@@ -156,6 +156,10 @@ export async function dispatchCapturedChatSlashCommand(
         if (result === "empty") {
           injectCommandResult(host, t("chat.commandResults.emptyExport"));
           scheduleChatScroll(host, false, false, { contentChanged: true });
+        } else if (result === "downloaded") {
+          // POLYMIND: the download alone was easy to miss
+          injectCommandResult(host, ct("export.done"));
+          scheduleChatScroll(host, false, false, { contentChanged: true });
         }
         return "completed";
       } catch (error) {
@@ -275,6 +279,12 @@ export async function dispatchCapturedChatSlashCommand(
   return "completed";
 }
 
+/** POLYMIND: a short answer of a local command (Polymind wording) as a note in the chat. */
+export function injectPolymindCommandNote(host: ChatCommandHost, key: "stop.nothing" | "export.done") {
+  injectCommandResult(host, ct(key));
+  scheduleChatScroll(host, false, false, { contentChanged: true });
+}
+
 function injectCommandResult(host: ChatCommandHost, content: string) {
   publishChatSessionProjectionMessages(host, [
     ...host.chatMessages,
@@ -282,6 +292,7 @@ function injectCommandResult(host: ChatCommandHost, content: string) {
       role: "system",
       content,
       timestamp: Date.now(),
+      __polymindNote: true, // POLYMIND: kept when the history is refreshed (see private-command-display.ts)
     },
   ]);
 }
@@ -512,6 +523,11 @@ export async function executeQueuedChatCommand(
     }
     if (commandScopeIsCurrent()) {
       setChatError(host, null);
+      // POLYMIND: a command the user cancelled in its confirm dialog (/clear) gives the typed text back
+      if (dispatchResult === "cancelled" && !host.chatMessage.trim() && item.text.trim()) {
+        host.chatMessage = item.text;
+        host.composerDraftChanged?.();
+      }
     }
   } catch (err) {
     if (!ownerIsCurrent()) {

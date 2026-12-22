@@ -15,6 +15,7 @@ import { Badge, ErrorNote, Field, SearchField, StudioDialog } from "../studio/ui
 import { CalendarPanel } from "./calendar-panel.tsx";
 import { RecordPanel } from "./record-panel.tsx";
 import { pm } from "./i18n.ts";
+import { plainTitle } from "../chat/titles.ts";
 import {
   clock,
   downloadText,
@@ -612,7 +613,7 @@ function SummarySection(props: {
           setSessions(
             (res.sessions ?? [])
               .filter((r) => r.key && !/:main$/u.test(r.key))
-              .map((r) => ({ key: r.key, title: r.label || r.displayName || r.key })),
+              .map((r) => ({ key: r.key, title: plainTitle(r.label || r.displayName) || r.key })),
           ),
         )
         .catch(() => setSessions([]));
@@ -678,7 +679,7 @@ function SummarySection(props: {
               <span>{pm("summary.model")}</span>
               <select class="settings-select settings-input" value={model()} onChange={(e) => setModel(e.currentTarget.value)}>
                 <option value="">{pm("summary.modelAuto")}</option>
-                <For each={props.models}>{(o) => <option value={o.ref}>{`${o.name} (${o.providerName})`}</option>}</For>
+                <For each={props.models}>{(o) => <option value={o.ref}>{`${o.providerName} · ${o.name}`}</option>}</For>
               </select>
             </label>
             <label class="meetings-inline">
@@ -732,7 +733,11 @@ function SummarySection(props: {
                   </ul>
                 </Show>
                 <Show when={sum().model}>
-                  {(name) => <p class="studio-note">{pm("summary.byModel", { model: name() })}</p>}
+                  {(name) => {
+                    // POLYMIND: the catalog name ("Claude Code · Haiku"), not the raw ref
+                    const known = () => props.models.find((o) => o.ref === name());
+                    return <p class="studio-note">{pm("summary.byModel", { model: known() ? `${known()!.providerName} · ${known()!.name}` : name() })}</p>;
+                  }}
                 </Show>
               </div>
             )}

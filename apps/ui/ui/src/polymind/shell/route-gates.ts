@@ -29,7 +29,7 @@ export const ROUTE_ALIASES = {
   "skill-workshop": ["skill-packs", ""],
   "model-providers": ["accounts", ""],
   "model-setup": ["accounts", ""],
-  updates: ["accounts", ""],
+  updates: ["accounts", "?section=updates"],
   mcp: ["studio", "?tab=tools"],
 } as const satisfies Readonly<Record<string, readonly [string, string]>>;
 

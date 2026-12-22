@@ -14,8 +14,8 @@ pub(crate) enum Slash {
     NotCommand,
     /// Continue the normal send with this text.
     Replace(String),
-    /// Fully handled (Notice emitted).
-    Done,
+    /// Fully handled: this short answer is the whole reply (shown in the chat as the answer of an instant run).
+    Note(NoticeLevel, String),
     /// Needs an async run.
     Action(SlashAction),
 }
@@ -42,6 +42,36 @@ const BUILTINS: &[(&str, &str)] = &[
     ("team", "Run an agent team: /team [parallel|council|pipeline|coordinator] @a @b : task"),
     ("help", "List available commands"),
 ];
+
+pub(crate) const DEEP_PLANNING_USAGE: &str = "Usage: /deep-planning <what you want to build or change>";
+pub(crate) const COUNCIL_USAGE: &str = "Usage: /council <question>";
+pub(crate) const TEAM_USAGE: &str = "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task";
+pub const NO_PROJECT: &str = "This chat has no project folder. Start a chat in a project folder to use";
+pub const UNKNOWN_MODEL: &str = "Unknown model";
+
+/// A few model ids close to what was typed (same provider or a shared word), for the "unknown model" answer.
+fn model_suggestions(models: &[ModelInfo], typed: &str) -> String {
+    let low = typed.to_lowercase();
+    let provider = low.split('/').next().unwrap_or("").to_string();
+    let split = |t: &str| t.split(|c: char| matches!(c, '/' | '-' | ':' | '.' | '_') || c.is_whitespace()).map(str::to_string).collect::<Vec<_>>();
+    // generic words such as "model" say nothing about which model was meant
+    let words: Vec<String> = split(&low).into_iter().filter(|w| w.len() >= 3 && !matches!(w.as_str(), "model" | "models" | "chat" | "latest" | "preview" | "instruct" | "free" | "beta")).collect();
+    let mut picks: Vec<String> = models
+        .iter()
+        .filter(|m| {
+            (!provider.is_empty() && m.provider.eq_ignore_ascii_case(&provider))
+                || split(&m.id.to_lowercase()).iter().any(|t| words.iter().any(|w| t.starts_with(w.as_str())))
+        })
+        .map(|m| m.model_ref().to_string())
+        .collect();
+    picks.dedup();
+    picks.truncate(5);
+    if picks.is_empty() {
+        "Use /model with an @alias, auto, or a provider/model from Settings > Accounts & models.".into()
+    } else {
+        format!("Did you mean: {}?", picks.join(", "))
+    }
+}
 
 const DEEP_PLANNING: &str = "Do deep planning for the following task. Work in these steps and do not edit anything yet:\n\
 1. Explore: read the relevant code, configs, tests and docs with read-only tools; map how the pieces fit together.\n\
@@ -110,72 +140,75 @@ impl Engine {
             "plan" | "act" => {
                 let mode = if lname == "plan" { AgentMode::Plan } else { AgentMode::Act };
                 if let Err(e) = self.set_mode(&session.id, mode).await {
-                    self.notice(NoticeLevel::Error, e.to_string());
-                    return Slash::Done;
+                    return Slash::Note(NoticeLevel::Error, e.to_string());
                 }
                 if args.is_empty() {
-                    self.notice(NoticeLevel::Info, format!("Switched to {} mode", lname.to_uppercase()));
-                    Slash::Done
+                    Slash::Note(NoticeLevel::Info, format!("Switched to {} mode", lname.to_uppercase()))
                 } else {
                     Slash::Replace(args.to_string())
                 }
             }
             "compact" | "smol" => Slash::Action(SlashAction::Compact),
-            "clear" => {
-                self.notice(NoticeLevel::Info, "Start a new chat to clear the context (this chat keeps its history).");
-                Slash::Done
-            }
+            "clear" => Slash::Note(NoticeLevel::Info, "Start a new chat to clear the context (this chat keeps its history).".into()),
             "deep-planning" => {
                 if args.is_empty() {
-                    self.notice(NoticeLevel::Info, "Usage: /deep-planning <what you want to build or change>");
-                    Slash::Done
+                    Slash::Note(NoticeLevel::Info, DEEP_PLANNING_USAGE.into())
                 } else {
                     Slash::Replace(with_args(DEEP_PLANNING, args))
                 }
             }
             "newtask" => Slash::Action(SlashAction::NewTask),
+            // both read the project folder: without one the agent could only guess
+            "review" | "init" if session.cwd.is_none() => Slash::Note(NoticeLevel::Info, format!("{NO_PROJECT} /{lname}")),
             "review" => Slash::Replace(if args.is_empty() { REVIEW.to_string() } else { format!("{REVIEW}\n\nFocus: {args}") }),
             "init" => Slash::Replace(if args.is_empty() { INIT.to_string() } else { format!("{INIT}\n\nExtra instructions: {args}") }),
             "model" => {
                 if args.is_empty() {
                     let al = self.config().aliases.iter().map(|a| format!("@{}", a.handle.trim_start_matches('@'))).collect::<Vec<_>>().join(", ");
-                    self.notice(NoticeLevel::Info, format!("Usage: /model <alias or provider/model>. Aliases: {al}"));
-                    return Slash::Done;
+                    return Slash::Note(NoticeLevel::Info, format!("Usage: /model <alias or provider/model>. Aliases: {al}"));
                 }
                 match self.resolve_target_str(args).await {
                     Ok(target) => {
+                        // a provider/model the catalog does not know would only fail on the next message
+                        if let RouteTarget::Model { model, .. } = &target {
+                            let known = self.deps.router.list_models().await;
+                            if !known.is_empty() && !known.iter().any(|m| m.model_ref() == *model) {
+                                return Slash::Note(NoticeLevel::Error, format!("{UNKNOWN_MODEL} '{args}'. {}", model_suggestions(&known, args)));
+                            }
+                        }
+                        let shown = match &target {
+                            RouteTarget::Model { model, .. } => model.to_string(),
+                            _ => args.to_string(),
+                        };
                         let mut s = session.clone();
                         s.target = target;
                         s.updated_at = now_ms();
-                        if self.deps.store.upsert_session(&s).await.is_ok() {
-                            self.emit(AgentEvent::SessionUpdated { session: s });
-                            self.notice(NoticeLevel::Info, format!("Model switched to {args}"));
+                        match self.deps.store.upsert_session(&s).await {
+                            Ok(()) => {
+                                self.emit(AgentEvent::SessionUpdated { session: s });
+                                Slash::Note(NoticeLevel::Info, format!("Model switched to {shown}"))
+                            }
+                            Err(e) => Slash::Note(NoticeLevel::Error, e.to_string()),
                         }
                     }
-                    Err(e) => self.notice(NoticeLevel::Error, e.to_string()),
+                    Err(e) => Slash::Note(NoticeLevel::Error, e.to_string()),
                 }
-                Slash::Done
             }
             "council" => {
                 if args.is_empty() {
-                    self.notice(NoticeLevel::Info, "Usage: /council <question>");
-                    Slash::Done
+                    Slash::Note(NoticeLevel::Info, COUNCIL_USAGE.into())
                 } else {
                     Slash::Action(SlashAction::Council(args.to_string()))
                 }
             }
             "team" => match parse_team(&session.id, args) {
                 Ok(a) => Slash::Action(SlashAction::Team(a)),
-                Err(m) => {
-                    self.notice(NoticeLevel::Info, m);
-                    Slash::Done
-                }
+                Err(m) => Slash::Note(NoticeLevel::Info, m),
             },
             "help" => {
                 let cmds = all_commands(self, session.cwd.clone()).await;
                 let list = cmds.iter().map(|c| format!("/{} - {}", c.name, c.description)).collect::<Vec<_>>().join("\n");
-                self.notice(NoticeLevel::Info, format!("Commands:\n{list}"));
-                Slash::Done
+                Slash::Note(NoticeLevel::Info, format!("Commands:\n{list}"))
             }
             _ => {
                 // workflows, then skills
@@ -318,7 +351,7 @@ impl Engine {
 }
 
 fn parse_team(session_id: &str, args: &str) -> Result<RunTeamArgs, String> {
-    let usage = "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task";
+    let usage = TEAM_USAGE;
     let mut rest = args.trim();
     let mut mode = TeamMode::Parallel;
     let first = rest.split_whitespace().next().unwrap_or("").to_lowercase();

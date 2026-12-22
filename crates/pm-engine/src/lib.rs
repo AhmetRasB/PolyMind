@@ -10,6 +10,10 @@ mod mentions;
 mod orchestrate;
 mod prompt;
 mod slash;
+/// Fixed English texts of slash command answers that the UI layer translates.
+pub mod slash_text {
+    pub use crate::slash::{NO_PROJECT, UNKNOWN_MODEL};
+}
 pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
 #[cfg(test)]
 mod tests;
@@ -610,8 +614,8 @@ impl Engine {
             match self.interpret_slash(&session, &text).await {
                 slash::Slash::NotCommand => {}
                 slash::Slash::Replace(t) => text = t,
-                slash::Slash::Done => {
-                    self.emit_instant_run(&run_id, &session);
+                slash::Slash::Note(level, note) => {
+                    self.emit_instant_run(&run_id, &session, Some((level, note)));
                     return Ok(run_id);
                 }
                 slash::Slash::Action(a) => action = Some(a),
@@ -682,7 +686,9 @@ impl Engine {
         Ok(self.launch(&session, rp))
     }
 
-    fn emit_instant_run(&self, run_id: &str, session: &SessionMeta) {
+    /// A run that only answers with a short note (slash command help, usage, errors). The note comes after the run
+    /// started, so the UI attaches it to this run (and so to this chat), never to another chat's run.
+    fn emit_instant_run(&self, run_id: &str, session: &SessionMeta, note: Option<(NoticeLevel, String)>) {
         self.emit(AgentEvent::RunStarted {
             run_id: run_id.to_string(),
             session_id: session.id.clone(),
@@ -691,6 +697,9 @@ impl Engine {
             agent: None,
             mode: session.mode,
         });
+        if let Some((level, message)) = note {
+            self.notice(level, message);
+        }
         self.emit(AgentEvent::RunFinished {
             run_id: run_id.to_string(),
             session_id: session.id.clone(),

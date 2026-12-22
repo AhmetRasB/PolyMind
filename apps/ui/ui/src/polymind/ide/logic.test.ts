@@ -14,6 +14,7 @@ import {
   isImagePath,
   isValidEntryName,
   languageLabel,
+  lineDiffCounts,
   normalizeLinkedPath,
   parseUnifiedDiff,
   reverseApplyDiff,
@@ -181,5 +182,15 @@ describe("ask the agent", () => {
   it("uses one line number for one line and a longer fence when the text has fences", () => {
     const q = formatAgentQuote({ path: "a.md", startLine: 7, endLine: 7, text: "```js\nx\n```" });
     expect(q.startsWith("`a.md:7`\n````\n")).toBe(true);
+  });
+});
+
+describe("lineDiffCounts", () => {
+  it("counts an added line, a new file and a changed line", () => {
+    expect(lineDiffCounts("a\nb\n", "a\nx\nb\n")).toEqual({ additions: 1, deletions: 0 });
+    expect(lineDiffCounts("", "one\ntwo\n")).toEqual({ additions: 2, deletions: 0 });
+    expect(lineDiffCounts("a\nb\nc\n", "a\nB\nc\n")).toEqual({ additions: 1, deletions: 1 });
+    expect(lineDiffCounts("same\n", "same\n")).toEqual({ additions: 0, deletions: 0 });
+    expect(lineDiffCounts("a\nb\n", "")).toEqual({ additions: 0, deletions: 2 });
   });
 });

@@ -171,7 +171,15 @@ export async function dispatchChatSlashCommand(
     if (!requireChatSessionAction(host, "abort")) {
       return "failed";
     }
+    // POLYMIND: say so when there was nothing to stop (the command used to end without any feedback)
+    const idle = !host.chatRunId;
     await handleAbortChat(host, { scope: "session" });
+    if (idle) {
+      const { injectPolymindCommandNote } = await retryControlUiImport(
+        () => import("./chat-command-dispatch.runtime.ts"),
+      );
+      injectPolymindCommandNote(host, "stop.nothing");
+    }
     return "completed";
   }
   if (

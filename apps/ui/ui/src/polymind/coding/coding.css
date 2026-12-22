@@ -190,6 +190,13 @@
   display: grid;
   gap: var(--space-3, 12px);
 }
+/* the dialog intro stays put while the list scrolls: keep the first heading clear of it */
+.polymind-dialog .oc-dialog__body > .polymind-approve {
+  padding-top: var(--space-3, 12px);
+}
+.polymind-dialog .oc-dialog__body:has(> .polymind-approve) {
+  border-top: 1px solid var(--border);
+}
 .polymind-approve__scope {
   display: flex;
   align-items: center;

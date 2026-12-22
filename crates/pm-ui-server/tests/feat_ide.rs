@@ -416,11 +416,9 @@ async fn git_status_diff_log_and_discard_after_a_checkpoint() {
     let log = c.ide("polymind.ide.git.log", json!({ "path": "a.txt" })).await;
     assert_eq!(log["commits"].as_array().unwrap().len(), 1);
 
-    // discard needs confirm, tracked files only
+    // discard needs confirm
     let e = c.ide_err("polymind.ide.git.discard", json!({ "path": "a.txt" })).await;
     assert!(e["message"].as_str().unwrap().contains("confirm"));
-    let e = c.ide_err("polymind.ide.git.discard", json!({ "path": "new.txt", "confirm": true })).await;
-    assert!(e["message"].as_str().unwrap().contains("not tracked"));
 
     let r = c.ide("polymind.ide.git.discard", json!({ "path": "a.txt", "confirm": true })).await;
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\ntwo\n");
@@ -436,6 +434,15 @@ async fn git_status_diff_log_and_discard_after_a_checkpoint() {
     assert_eq!(ch["checkpoints"][0]["number"], 1);
     assert_eq!(ch["sinceId"], first.as_str());
     assert_eq!(ch["git"]["isGit"], true);
+
+    // an untracked file is "reverted" by deleting it: checkpoint first, the file goes to the trash (undoable)
+    let r = c.ide("polymind.ide.git.discard", json!({ "path": "new.txt", "confirm": true })).await;
+    assert_eq!(r["deleted"], true);
+    assert!(r["checkpointId"].is_string(), "a checkpoint must be taken first: {r}");
+    assert!(!dir.join("new.txt").exists());
+    let back = c.ide("polymind.ide.trash.restore", json!({ "trashId": r["trashId"] })).await;
+    assert!(back.is_object());
+    assert_eq!(std::fs::read_to_string(dir.join("new.txt")).unwrap(), "fresh\n");
     h.server.stop().await;
 }
 

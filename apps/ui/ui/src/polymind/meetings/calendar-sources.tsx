@@ -59,7 +59,7 @@ export function CalendarSourcesDialog(props: {
   const checkLink = (): boolean => {
     const p = linkProblem(url());
     if (p) {
-      setErr(p === "empty" ? cal("links.url") : cal("links.testFail", { message: "http(s) / webcal" }));
+      setErr(p === "empty" ? cal("links.url") : cal("links.badLink"));
       return false;
     }
     return true;
@@ -84,6 +84,7 @@ export function CalendarSourcesDialog(props: {
       setUrl("");
       setName("");
       setTest(null);
+      showToast({ message: cal("links.added"), severity: "success" });
       props.onChanged();
     }
   }
@@ -184,6 +185,7 @@ export function CalendarSourcesDialog(props: {
                     <span class={["calsrc__state", { "calsrc__state--bad": s().lastOk === false }]}>
                       <Show when={s().urlHint}>
                         <span class="calsrc__host">{s().urlHint}</span>
+                        {" · "}
                       </Show>
                       {s().lastOk === false ? cal("links.error", { message: s().lastError ?? "" }) : s().lastSyncAt ? cal("links.synced", { n: s().eventCount, time: ago(s().lastSyncAt, props.now) }) : cal("links.never")}
                     </span>

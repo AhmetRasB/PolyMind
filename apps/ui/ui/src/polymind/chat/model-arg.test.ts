@@ -1,0 +1,33 @@
+import { describe, expect, it } from "vitest";
+import { resolveModelArg } from "./model-arg.ts";
+
+const models = [
+  { id: "auto", provider: "polymind", name: "Auto (free first)", available: true },
+  { id: "gpt-oss-120b", provider: "openai", name: "gpt-oss 120B", available: false },
+  { id: "gpt-oss-120b", provider: "ovh", name: "gpt-oss 120B", available: true },
+  { id: "sonnet", provider: "claude-cli", name: "Claude Sonnet", available: true },
+];
+
+describe("resolveModelArg", () => {
+  it("accepts a full provider/model id and reports a missing key", () => {
+    expect(resolveModelArg(models, "openai/gpt-oss-120b")).toEqual({ kind: "ok", ref: "openai/gpt-oss-120b", available: false });
+  });
+  it("accepts a unique short name", () => {
+    expect(resolveModelArg(models, "sonnet")).toEqual({ kind: "ok", ref: "claude-cli/sonnet", available: true });
+  });
+  it("asks for the full name when several match", () => {
+    const r = resolveModelArg(models, "gpt-oss-120b");
+    expect(r.kind).toBe("ambiguous");
+    expect(r.kind === "ambiguous" && r.suggestions[0]).toBe("ovh/gpt-oss-120b");
+  });
+  it("rejects an unknown id with suggestions", () => {
+    const r = resolveModelArg(models, "nosuch/model");
+    expect(r.kind).toBe("unknown");
+    expect(r.kind === "unknown" && r.suggestions.length).toBeGreaterThan(0);
+  });
+  it("passes aliases, auto and presets through", () => {
+    expect(resolveModelArg(models, "@fast").kind).toBe("ok");
+    expect(resolveModelArg(models, "auto")).toEqual({ kind: "ok", ref: "auto", available: true });
+    expect(resolveModelArg(models, "preset/coding").kind).toBe("ok");
+  });
+});

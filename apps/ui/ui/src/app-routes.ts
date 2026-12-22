@@ -25,6 +25,7 @@ import {
 } from "./app-route-paths.ts";
 import type { SolidRouteProps } from "./app-route-types.tsx";
 import { retireBootComposer } from "./app/boot-composer.ts";
+import { blockingRouteLeaveGuard } from "./app/route-leave-guard.ts";
 import type { ApplicationContext } from "./app/context.ts";
 import { gatewayPresentationScope } from "./app/gateway-presentation-scope.ts";
 import { retryControlUiImport } from "./app/stale-chunk-reload.ts";
@@ -213,14 +214,18 @@ export function createApplicationRouter(): ApplicationRouter {
         canonical.pathname !== requested.pathname
           ? (routeIdFromPath(canonical.pathname, context.basePath) ?? routeId)
           : routeId;
-      return router.navigate(
-        destination,
-        context,
-        routeId === "config"
-          ? { ...options, history: options?.history === "push" ? "push" : "replace" }
-          : options,
-        canonical,
-      );
+      const go = () =>
+        router.navigate(
+          destination,
+          context,
+          routeId === "config"
+            ? { ...options, history: options?.history === "push" ? "push" : "replace" }
+            : options,
+          canonical,
+        );
+      // POLYMIND: a page with unsaved work (the Code view) may ask before it is left.
+      const guard = options?.history === "none" ? undefined : blockingRouteLeaveGuard(canonical);
+      return guard ? guard.confirm().then((ok) => (ok ? go() : undefined)) : go();
     },
     routeIdFromPath,
   };
@@ -441,6 +446,22 @@ export async function startApplicationRouter(
         });
       });
       const stopHistory = history.listen((next) => {
+        // POLYMIND: Back / Forward away from a page with unsaved work: stay until the user agrees to leave.
+        const guard = blockingRouteLeaveGuard(next);
+        const here = router.getState().location;
+        if (guard && here && !sameRouteLocation(here, next)) {
+          history.push(here);
+          void guard.confirm().then((ok) => {
+            if (ok && listening) {
+              history.replace(next);
+              follow(next);
+            }
+          });
+          return;
+        }
+        follow(next);
+      });
+      function follow(next: RouteLocation) {
         if (context.nativeConversation?.interceptNavigation(next)) {
           const current = router.getState().location;
           if (current) {
@@ -466,7 +487,7 @@ export async function startApplicationRouter(
           return;
         }
         listener(canonical);
-      });
+      }
       return () => {
         listening = false;
         interrupted = undefined;

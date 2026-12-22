@@ -21,11 +21,13 @@
 //!
 //! Git (read-only `git` CLI in the folder; a non-repo answers `isGit:false`)
 //! * `polymind.ide.git.status|diff|log`, `polymind.ide.git.discard {path,confirm:true,sessionKey?}` (file goes to the
-//!   trash and a checkpoint is taken first, then `git checkout HEAD -- path`).
+//!   trash and a checkpoint is taken first, then `git checkout HEAD -- path`; an untracked file is moved to the trash,
+//!   answer `deleted:true`). A checkpoint that fails stops the discard before anything is touched.
 //!
 //! Review of the agent's work
 //! * `polymind.ide.checkpoint.take`, `polymind.ide.changes {sessionKey,sinceCheckpointId?}`,
-//!   `polymind.ide.reviewed.get|set` (kv `ide/reviewed/<session id>`).
+//!   `polymind.ide.reviewed.get|set` (kv `ide/reviewed/<session id>`; without a chat the marks belong to the folder,
+//!   kv `ide/reviewed/root/<sha256 of the folder>`).
 //!
 //! Open in another editor: `polymind.ide.openIn.list`, `polymind.ide.openIn {app,path?,line?}`. Fixed allow-list of
 //! apps, `Command` with an argument array (no shell), the path must be inside the project. `POLYMIND_IDE_OPEN_DRY_RUN`
@@ -1172,19 +1174,32 @@ async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("this folder is not a git repository"));
     }
     let tracked = git(&sc.root, &["ls-files", "--error-unmatch", "--", &rel]).await.map(|o| o.ok).unwrap_or(false);
-    if !tracked {
+    // A new file git does not know yet has no earlier version: "revert" means removing it (into the trash, undoable).
+    let untracked = !tracked
+        && git(&sc.root, &["status", "--porcelain", "--untracked-files=all", "--", &rel])
+            .await
+            .map(|o| text_of(&o).lines().any(|l| l.starts_with("??")))
+            .unwrap_or(false);
+    if !tracked && !untracked {
         return Err(RpcError::invalid("file is not tracked by git"));
     }
-    // 1. keep what is on disk (undoable), 2. checkpoint, 3. restore from HEAD
+    // 1. checkpoint (a failed one stops here), 2. keep what is on disk (undoable), 3. restore from HEAD / remove
+    let checkpoint_id = take_checkpoint(ctx, sc, Some("before discard".into()))
+        .await
+        .map_err(|e| RpcError::invalid(format!("could not take a safety checkpoint: {}", e.message)))?
+        .map(|c| c.id);
     let root = sc.root.clone();
     let trash = trash_dir(ctx);
     let rel2 = rel.clone();
     let trash_id = blocking(move || match resolve_entry(&root, &rel2) {
-        Ok(src) => trash_put(&trash, &root, &src, true).map(Some),
+        Ok(src) => trash_put(&trash, &root, &src, !untracked).map(Some),
         Err(_) => Ok(None), // already deleted on disk
     })
     .await?;
-    let checkpoint_id = take_checkpoint(ctx, sc, Some("before discard".into())).await.ok().flatten().map(|c| c.id);
+    if untracked {
+        event(ctx, sc, &rel, "delete", json!({}));
+        return Ok(json!({ "path": rel, "checkpointId": checkpoint_id, "trashId": trash_id, "deleted": true }));
+    }
     let out = git(&sc.root, &["checkout", "HEAD", "--", &rel]).await;
     if !out.map(|o| o.ok).unwrap_or(false) {
         return Err(RpcError::invalid("git could not restore this file from HEAD"));
@@ -1280,25 +1295,37 @@ fn reviewed_key(session_id: &str) -> String {
     format!("ide/reviewed/{session_id}")
 }
 
-async fn reviewed_map(ctx: &Arc<UiCtx>, session_id: &str) -> Value {
-    match ctx.deps.store.kv_get(&reviewed_key(session_id)).await {
+/// Marks of a chat (`ide/reviewed/<session id>`), or of the project folder when the Code view has no chat
+/// (`ide/reviewed/root/<sha256 of the folder>`).
+fn reviewed_scope_key(sc: &Scope) -> String {
+    match &sc.session {
+        Some(meta) => reviewed_key(&meta.id),
+        None => format!("ide/reviewed/root/{}", sha_hex(clean(&sc.root).as_bytes())),
+    }
+}
+
+async fn reviewed_map_at(ctx: &Arc<UiCtx>, key: &str) -> Value {
+    match ctx.deps.store.kv_get(key).await {
         Ok(Some(v)) if v.is_object() => v,
         _ => json!({}),
     }
 }
 
+async fn reviewed_map(ctx: &Arc<UiCtx>, session_id: &str) -> Value {
+    reviewed_map_at(ctx, &reviewed_key(session_id)).await
+}
+
 async fn reviewed_get(ctx: &Arc<UiCtx>, sc: &Scope) -> RpcResult {
-    let meta = sc.session.as_ref().ok_or_else(|| RpcError::invalid("sessionKey required"))?;
-    Ok(json!({ "reviewed": reviewed_map(ctx, &meta.id).await }))
+    Ok(json!({ "reviewed": reviewed_map_at(ctx, &reviewed_scope_key(sc)).await }))
 }
 
 async fn reviewed_set(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
-    let meta = sc.session.as_ref().ok_or_else(|| RpcError::invalid("sessionKey required"))?;
+    let key = reviewed_scope_key(sc);
     let path = components(&req_str(p, "path")?)?.join("/");
     if path.is_empty() {
         return Err(RpcError::invalid("path required"));
     }
-    let mut map = reviewed_map(ctx, &meta.id).await;
+    let mut map = reviewed_map_at(ctx, &key).await;
     match p_str(p, "hash") {
         Some(h) => map[&path] = json!(h),
         None => {
@@ -1307,7 +1334,7 @@ async fn reviewed_set(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
             }
         }
     }
-    ctx.deps.store.kv_set(&reviewed_key(&meta.id), &map).await?;
+    ctx.deps.store.kv_set(&key, &map).await?;
     Ok(json!({ "reviewed": map }))
 }
 
@@ -1446,6 +1473,8 @@ struct Term {
     killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
     pid: Option<u32>,
     cwd: String,
+    /// File name of the shell ("zsh", "bash", "pwsh"), so a reattached tab keeps its title.
+    shell: String,
     /// Absolute project folder the terminal belongs to (the list answer carries it, so a reloaded page can reattach).
     root: String,
     alive: Arc<AtomicBool>,
@@ -1628,6 +1657,7 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
             killer: Mutex::new(child.clone_killer()),
             pid,
             cwd: rel_of(&root, &cwd),
+            shell: Path::new(&shell).file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "shell".into()),
             root: clean(&root),
             alive: alive.clone(),
             ring: ring.clone(),
@@ -1710,7 +1740,7 @@ fn term_close(p: &Value) -> RpcResult {
 
 fn term_list() -> Value {
     let r = lock(registry());
-    let mut v: Vec<Value> = r.iter().map(|(id, t)| json!({ "terminalId": id, "cwd": t.cwd, "root": t.root, "pid": t.pid, "alive": t.alive.load(Ordering::SeqCst) })).collect();
+    let mut v: Vec<Value> = r.iter().map(|(id, t)| json!({ "terminalId": id, "cwd": t.cwd, "shell": t.shell, "root": t.root, "pid": t.pid, "alive": t.alive.load(Ordering::SeqCst) })).collect();
     v.sort_by_key(|x| x["terminalId"].as_str().unwrap_or("").to_string());
     json!({ "terminals": v })
 }

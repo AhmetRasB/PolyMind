@@ -1,20 +1,30 @@
 /* POLYMIND: global recording banner and sidebar dot. */
+/* The banner is a full-width strip above the app. While it shows, the app is pushed down by its height (the same
+   inset the shell keeps for a notch), so it never covers a toolbar, a page title or the mobile header. */
+:root {
+  --recglobal-height: 36px;
+}
+html[data-recglobal-banner] {
+  --safe-area-top: calc(env(safe-area-inset-top, 0px) + var(--recglobal-height));
+}
 .recglobal {
   position: fixed;
-  inset-block-start: 6px;
-  inset-inline-end: 76px;
+  inset-block-start: env(safe-area-inset-top, 0px);
+  inset-inline: 0;
+  /* it sits inside main.content, whose children get a top margin */
+  margin: 0;
   z-index: 60;
+  box-sizing: border-box;
+  height: var(--recglobal-height);
   display: flex;
   align-items: center;
+  justify-content: center;
   gap: var(--space-2, 8px);
-  max-width: min(640px, calc(100vw - 24px));
-  padding: 6px 8px 6px 12px;
-  border-radius: 999px;
+  padding: 0 12px;
   background: #b42318;
   color: #fff;
   font-size: 0.85rem;
   font-weight: 600;
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
 }
 .recglobal[data-kind="paused"],
 .recglobal[data-kind="finalizing"] {
@@ -64,16 +74,16 @@
     opacity: 0.25;
   }
 }
-@media (max-width: 900px) {
-  .recglobal {
-    inset-inline: 56px;
-    max-width: none;
-    justify-content: center;
-  }
+.recglobal__btn {
+  padding-block: 1px;
 }
 @media (max-width: 480px) {
+  .recglobal {
+    gap: 6px;
+    padding: 0 8px;
+  }
   .recglobal__text {
-    display: none;
+    flex: 0 1 auto;
   }
 }
 @media (prefers-reduced-motion: reduce) {

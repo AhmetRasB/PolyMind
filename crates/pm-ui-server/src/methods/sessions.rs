@@ -347,10 +347,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     if p_has(p, "model") {
-        meta.target = match p.get("model").and_then(Value::as_str).and_then(parse_target) {
-            Some(t) => t,
-            None => ctx.deps.engine.config().default_target,
-        };
+        meta.target = patch_model_target(ctx, p.get("model").and_then(Value::as_str).unwrap_or("")).await?;
         mutated = true;
     }
     if mutated {
@@ -586,3 +583,38 @@ pub(crate) async fn groups_put(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
     Ok(groups_value(&g))
 }
+
+/// The model of a `sessions.patch`: empty = the default, `@alias`, `auto` / `free` / `fast`, `preset/<slug>` or
+/// `provider/model`. A `provider/model` the catalog does not know is refused (it would only fail on the next message).
+async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, RpcError> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(ctx.deps.engine.config().default_target);
+    }
+    if let Some(handle) = raw.strip_prefix('@') {
+        let cfg = ctx.deps.engine.config();
+        return cfg
+            .aliases
+            .iter()
+            .find(|a| a.handle.trim_start_matches('@').eq_ignore_ascii_case(handle))
+            .map(|a| a.target.clone())
+            .ok_or_else(|| RpcError::invalid(format!("unknown alias '@{handle}'")));
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "free" => return Ok(RouteTarget::Auto { tags: vec!["free".into()] }),
+        "fast" => return Ok(RouteTarget::Auto { tags: vec!["free".into(), "fast".into()] }),
+        _ => {}
+    }
+    let Some(target) = parse_target(raw) else {
+        return Ok(ctx.deps.engine.config().default_target);
+    };
+    if let RouteTarget::Model { model, .. } = &target {
+        let known = ctx.deps.router.list_models().await;
+        // an empty list means the catalog is not loaded yet: do not refuse on that
+        if !known.is_empty() && !known.iter().any(|m| m.model_ref() == *model) {
+            return Err(RpcError::invalid(format!("unknown model '{raw}' (pick one from the model list or use provider/model)")));
+        }
+    }
+    Ok(target)
+}
+

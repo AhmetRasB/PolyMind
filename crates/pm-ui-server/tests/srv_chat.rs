@@ -482,7 +482,14 @@ async fn quick_sends_run_one_after_another_and_one_key_makes_one_run() {
     });
     let replies = futures::future::join_all(futs).await;
     assert!(replies.iter().all(|r| r["status"] == "started"), "{replies:?}");
-    wait_idle(&mut clients[0], &key).await;
+    // On a slow machine the session looks idle for a moment between two queued runs, so wait for the transcript too.
+    for _ in 0..100 {
+        wait_idle(&mut clients[0], &key).await;
+        if h.store.list_messages(&sid).await.unwrap().len() >= 10 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let roles: Vec<Role> = h.store.list_messages(&sid).await.unwrap().iter().map(|m| m.role).collect();
     assert_eq!(roles.len(), 10, "five questions, five answers: {roles:?}");
     for pair in roles.chunks(2) {

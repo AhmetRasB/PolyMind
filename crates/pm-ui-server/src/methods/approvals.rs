@@ -31,7 +31,9 @@ fn stale(id: &str) -> RpcError {
     RpcError::invalid(format!("unknown or expired approval id: {id}")).with_details(json!({ "reason": "APPROVAL_NOT_FOUND", "code": "APPROVAL_NOT_FOUND" }))
 }
 
-/// Who answered an approval (`resolver` of the history row).
+/// Who answered an approval (`resolver` of the history row). The phone's name is not part of the history row (the
+/// schema has no field for it) but is kept here for when it gets one.
+#[allow(dead_code)]
 enum Resolver<'a> {
     /// A window of this computer (the loopback principal).
     Local,
@@ -42,11 +44,16 @@ enum Resolver<'a> {
 }
 
 impl Resolver<'_> {
+    /// The history row's `resolver`. The approval history schema is closed (`kind` is device, channel, runtime or
+    /// system, plus an optional `id`): an unknown kind or extra field made the UI drop the whole history after a
+    /// phone answered. A phone is a `device` with its id; the phone's name is kept server side for the audit log.
     fn to_value(&self) -> Value {
         match self {
             Resolver::Local => json!({ "kind": "device" }),
-            Resolver::Remote { device_id, device_name } => json!({ "kind": "remote", "deviceId": device_id, "deviceName": device_name }),
-            Resolver::RemoteConfirmed { device_id, device_name } => json!({ "kind": "remote", "deviceId": device_id, "deviceName": device_name, "confirmedAtComputer": true }),
+            Resolver::Remote { device_id, .. } | Resolver::RemoteConfirmed { device_id, .. } if !device_id.is_empty() => {
+                json!({ "kind": "device", "id": device_id })
+            }
+            Resolver::Remote { .. } | Resolver::RemoteConfirmed { .. } => json!({ "kind": "device" }),
         }
     }
 }
@@ -85,10 +92,21 @@ fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
     let req = &info.payload["request"];
     let presentation = match info.kind {
         ApprovalKind::Exec => json!({ "kind": "exec", "commandText": req["command"], "allowedDecisions": req["allowedDecisions"], "agentId": req["agentId"] }),
-        ApprovalKind::Plugin => json!({
-            "kind": "plugin", "title": clip(req["title"].as_str().unwrap_or(""), 80), "description": clip(req["description"].as_str().unwrap_or(""), 512), "detail": req["detail"],
-            "severity": req["severity"], "allowedDecisions": req["allowedDecisions"],
-        }),
+        ApprovalKind::Plugin => {
+            let severity = match req["severity"].as_str() {
+                Some(s @ ("info" | "warning" | "critical")) => s,
+                _ => "warning",
+            };
+            let mut v = json!({
+                "kind": "plugin", "title": clip(req["title"].as_str().unwrap_or(""), 80), "description": clip(req["description"].as_str().unwrap_or(""), 512),
+                "severity": severity, "allowedDecisions": req["allowedDecisions"],
+            });
+            // optional in the schema, but never null or empty
+            if let Some(d) = req["detail"].as_str().filter(|d| !d.trim().is_empty()) {
+                v["detail"] = json!(d.chars().take(16_384).collect::<String>());
+            }
+            v
+        }
     };
     json!({
         "id": id,
@@ -151,6 +169,24 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
     // "allow-always" grants are kept by the engine (and its store) once the gate answer reaches it.
     ctx.deps.gate.respond_or_remember(id, decision);
     Ok(json!({ "applied": true, "approval": approval }))
+}
+
+/// An approval that ended without an answer from anyone (the gate's time ran out, or its run was stopped): write
+/// its history row, `expired` / `timeout` or `cancelled` / `run-aborted`. Nothing when it was answered.
+pub(crate) fn record_unanswered(ctx: &UiCtx, id: &str, info: &crate::translate::ApprovalInfo) {
+    if answered(ctx, id) {
+        return;
+    }
+    let mut row = snapshot(id, info);
+    // the gate gives up at `expires_at`; a second of slack for the timer
+    if now() + 1_000 >= info.expires_at {
+        row["status"] = json!("expired");
+        row["reason"] = json!("timeout");
+    } else {
+        row["status"] = json!("cancelled");
+        row["reason"] = json!("run-aborted");
+    }
+    claim(ctx, id, info, &row, json!({ "kind": "system" }));
 }
 
 // ------------------------------------------------------------------ desktop confirmation of phone decisions
@@ -312,17 +348,29 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Optio
     }
 }
 
+/// `approval.history`: newest first, `limit` rows (1-100, default 50) per page. `nextCursor` is the id of the last row
+/// of the page; the next page starts after it (an id that is gone gives an empty page, not the first page again).
 fn history(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let limit = p_u64(p, "limit").unwrap_or(50).clamp(1, 100) as usize;
     let kind = p_str(p, "kind");
+    let cursor = p_str(p, "cursor");
     let log = lk(&ctx.approval_log);
-    let items: Vec<Value> = log
-        .iter()
-        .filter(|a| kind.map(|k| a["presentation"]["kind"].as_str() == Some(k)).unwrap_or(true))
-        .take(limit)
-        .cloned()
-        .collect();
-    Ok(json!({ "items": items }))
+    let all: Vec<&Value> = log.iter().filter(|a| kind.map(|k| a["presentation"]["kind"].as_str() == Some(k)).unwrap_or(true)).collect();
+    let start = match cursor {
+        None => 0,
+        Some(c) => match all.iter().position(|a| a["id"].as_str() == Some(c)) {
+            Some(i) => i + 1,
+            None => all.len(),
+        },
+    };
+    let page: Vec<Value> = all.iter().skip(start).take(limit).map(|v| (*v).clone()).collect();
+    let mut out = json!({ "items": page });
+    if start + limit < all.len() {
+        if let Some(last) = out["items"].as_array().and_then(|a| a.last()).and_then(|a| a["id"].as_str()).map(str::to_string) {
+            out["nextCursor"] = json!(last);
+        }
+    }
+    Ok(out)
 }
 
 /// The standing grants ("Always allow") of every session, from the engine (which keeps them in the store, so they
@@ -344,6 +392,7 @@ async fn grants_list(ctx: &Arc<UiCtx>) -> RpcResult {
         let tool = parts.next().unwrap_or("");
         let scope = parts.nth(1).unwrap_or("");
         let command = if scope.is_empty() { tool.to_string() } else { format!("{tool} {scope}") };
+        let (uses, last_used) = ctx.deps.engine.grant_usage(&g.session_id, &g.grant_key).await;
         grants.push(json!({
             "grantId": format!("{sk}|{}", g.grant_key),
             "mintedByApprovalId": g.approval_id.clone().unwrap_or_default(),
@@ -356,8 +405,8 @@ async fn grants_list(ctx: &Arc<UiCtx>) -> RpcResult {
             "expiresAtMs": Value::Null,
             "revokedAtMs": Value::Null,
             "revokedBy": Value::Null,
-            "lastUsedAtMs": Value::Null,
-            "useCount": 0,
+            "lastUsedAtMs": last_used,
+            "useCount": uses,
         }));
     }
     Ok(json!({ "grants": grants }))
@@ -392,4 +441,18 @@ pub(crate) fn exec_approvals_get(ctx: &Arc<UiCtx>) -> RpcResult {
             "autoAllowSkills": false,
         },
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_phone_resolver_fits_the_history_schema() {
+        let r = Resolver::Remote { device_id: "dev-1", device_name: "Phone" }.to_value();
+        assert_eq!(r, json!({ "kind": "device", "id": "dev-1" }));
+        let c = Resolver::RemoteConfirmed { device_id: "dev-1", device_name: "Phone" }.to_value();
+        assert_eq!(c, json!({ "kind": "device", "id": "dev-1" }));
+        assert_eq!(Resolver::Local.to_value(), json!({ "kind": "device" }));
+    }
 }

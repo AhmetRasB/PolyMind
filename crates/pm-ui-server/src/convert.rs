@@ -391,7 +391,11 @@ pub fn live_assistant(text: &str, ts: i64) -> Value {
 /// (English, may carry provider text, which is never shown as is).
 pub fn fallback_reason_code(raw: &str) -> &'static str {
     let l = raw.to_lowercase();
-    if l.contains("cooling down") {
+    if needs_payment(&l) {
+        "payment_required"
+    } else if l.starts_with("context too long") || l.contains("http 413") {
+        "context_too_long"
+    } else if l.contains("cooling down") {
         "cooling_down"
     } else if l.contains("no usable key") || l.contains("key secret missing") || l.contains("no key") {
         "no_key"
@@ -431,6 +435,10 @@ pub fn fallback_reason_text(code: &str, tr: bool) -> &'static str {
         ("server_error", true) => "sağlayıcısı bir sunucu hatası verdi",
         ("unsupported", false) => "it cannot handle this request",
         ("unsupported", true) => "bu isteği işleyemiyor",
+        ("payment_required", false) => "it is not free on this account",
+        ("payment_required", true) => "bu hesapta ücretsiz değil",
+        ("context_too_long", false) => "the conversation is too long for it",
+        ("context_too_long", true) => "sohbet bu model için fazla uzun",
         (_, false) => "it was not available",
         (_, true) => "kullanılamıyordu",
     }
@@ -461,12 +469,20 @@ pub fn route_wire(stored: &Value, tr: bool) -> Option<Value> {
     }))
 }
 
-/// Map an engine error string to a `chat.error` kind.
+/// A 402 (Payment Required) answer: the model is not usable for free on this account. `l` is lowercase.
+fn needs_payment(l: &str) -> bool {
+    l.contains("http 402") || l.contains("payment required") || l.contains("payment_required")
+}
+
+/// Map an engine error string to a `chat.error` kind. A 402 is `payment_required` (the model is not free on this
+/// account: waiting does not help), not `rate_limit`.
 pub fn error_kind(msg: &str) -> &'static str {
     let l = msg.to_lowercase();
-    if l.contains("rate limit") || l.contains("rate-limit") || l.contains("429") || l.contains("quota") {
+    if needs_payment(&l) {
+        "payment_required"
+    } else if l.contains("rate limit") || l.contains("rate-limit") || l.contains("429") || l.contains("quota") {
         "rate_limit"
-    } else if l.contains("context") && (l.contains("long") || l.contains("length") || l.contains("window")) {
+    } else if (l.contains("context") && (l.contains("long") || l.contains("length") || l.contains("window"))) || l.contains("http 413") {
         "context_length"
     } else if l.contains("timed out") || l.contains("timeout") {
         "timeout"
@@ -653,6 +669,13 @@ mod tests {
         assert_eq!(error_kind("rate limited: slow down"), "rate_limit");
         assert_eq!(error_kind("context too long"), "context_length");
         assert_eq!(error_kind("boom"), "unknown");
+        // a 402 is "not free on this account", never a rate limit (the router wraps it as a quota error)
+        assert_eq!(error_kind("quota exhausted: 1 attempt: a/x: quota exhausted: HTTP 402: Payment Required"), "payment_required");
+        assert_eq!(error_kind("quota exhausted: insufficient_quota"), "rate_limit");
+        assert_eq!(error_kind("server error (413): HTTP 413: Request too large"), "context_length");
+        assert_eq!(fallback_reason_code("quota exhausted: HTTP 402: x"), "payment_required");
+        assert_eq!(fallback_reason_code("context too long: HTTP 413: x"), "context_too_long");
+        assert!(fallback_notice("a/x", "b/y", "payment_required", true).contains("ücretsiz değil"));
     }
 
     #[test]

@@ -395,11 +395,9 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
                 let cut = if p_str(p, "forkFrom") == Some("last-completed") { msgs.iter().rev().find(|m| m.role == Role::Assistant || m.role == Role::User) } else { msgs.last() };
                 match cut {
                     Some(m) => {
+                        let auto_title = super::polymind_coding::fork_title(ctx, par).await;
                         let mut child = ctx.deps.engine.fork(&par.id, &m.id).await?;
-                        child.title = title.clone().unwrap_or_else(|| {
-                            let base = par.title.trim_end_matches(" (fork)").trim_end_matches(" (çatal)");
-                            format!("{} ({})", base, if crate::translate::prefers_turkish(ctx) { "çatal" } else { "fork" })
-                        });
+                        child.title = title.clone().unwrap_or(auto_title);
                         store.upsert_session(&child).await?;
                         Some(child)
                     }
@@ -864,7 +862,8 @@ async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, 
             ctx,
             &format!("unknown model '{}' (pick one from the model list or use provider/model)", clean_label(raw)),
             &format!("bilinmeyen model '{}' (listeden bir model seçin ya da sağlayıcı/model yazın)", clean_label(raw)),
-        )));
+        ))
+        .with_detail_code("unknown_model"));
     };
     if let RouteTarget::Model { model, .. } = &target {
         let known = ctx.deps.router.list_models().await;
@@ -874,7 +873,8 @@ async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, 
                 ctx,
                 &format!("unknown model '{}' (pick one from the model list or use provider/model)", clean_label(raw)),
                 &format!("bilinmeyen model '{}' (listeden bir model seçin ya da sağlayıcı/model yazın)", clean_label(raw)),
-            )));
+            ))
+            .with_detail_code("unknown_model"));
         }
     }
     Ok(target)

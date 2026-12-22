@@ -152,6 +152,8 @@ pub(crate) struct QueuedSend {
     pub run_id: String,
     pub args: pm_engine::SendArgs,
     pub text: String,
+    /// Temp folders holding this message's file attachments (removed once the engine read them).
+    pub temp_dirs: Vec<PathBuf>,
 }
 
 /// Shared by the HTTP server, every connection and the event translator.
@@ -171,6 +173,10 @@ pub struct UiCtx {
     /// user message id -> `chat.send` idempotency key, so history rows match the optimistic bubble after a reload
     pub(crate) user_idem: Mutex<HashMap<String, String>>,
     pub(crate) queue: Mutex<HashMap<String, VecDeque<QueuedSend>>>,
+    /// One `chat.send` at a time per session (session id -> lock), so two quick sends never both start a run.
+    pub(crate) send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Idempotency keys of `chat.send` calls being handled right now (claimed before the first await).
+    pub(crate) sending: Mutex<HashSet<String>>,
     pub(crate) holds: Mutex<HashMap<String, Vec<OutFrame>>>,
     pub(crate) done_keys: Mutex<VecDeque<String>>,
     pub(crate) seq: Mutex<HashMap<String, SeqCache>>,
@@ -198,6 +204,21 @@ pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Title the pinned Main session is created with (stored once, so it is shown in each window's language instead).
+const MAIN_TITLE: &str = "Main";
+
+/// "Main" in the user's language.
+pub(crate) fn main_title(turkish: bool) -> &'static str {
+    if turkish { "Ana oturum" } else { MAIN_TITLE }
+}
+
+/// "session not found" with a stable `details.code` and the key cut to 80 characters (a huge key is not echoed back).
+pub(crate) fn session_not_found(key: &str) -> RpcError {
+    let shown: String = key.chars().take(80).collect();
+    let shown = if shown.len() < key.len() { format!("{shown}…") } else { shown };
+    RpcError::invalid(format!("session not found: {shown}")).with_detail_code("session_not_found")
+}
+
 impl UiCtx {
     pub fn new(deps: UiDeps, cfg: UiConfig, token: String) -> Arc<Self> {
         Arc::new(Self {
@@ -215,6 +236,8 @@ impl UiCtx {
             pending: Mutex::new(HashMap::new()),
             user_idem: Mutex::new(HashMap::new()),
             queue: Mutex::new(HashMap::new()),
+            send_locks: Mutex::new(HashMap::new()),
+            sending: Mutex::new(HashSet::new()),
             holds: Mutex::new(HashMap::new()),
             done_keys: Mutex::new(VecDeque::new()),
             seq: Mutex::new(HashMap::new()),
@@ -417,7 +440,7 @@ impl UiCtx {
         let meta = self
             .deps
             .engine
-            .create_session(pm_engine::CreateSessionArgs { title: Some("Main".into()), agent_profile_id: profile_id, ..Default::default() })
+            .create_session(pm_engine::CreateSessionArgs { title: Some(MAIN_TITLE.into()), agent_profile_id: profile_id, ..Default::default() })
             .await?;
         self.mains.write().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), meta.id.clone());
         self.deps.store.kv_set(&format!("{KV_MAIN}{agent}"), &json!(meta.id)).await?;
@@ -443,7 +466,7 @@ impl UiCtx {
                 if create_main {
                     self.create_main_session(&agent).await
                 } else {
-                    Err(RpcError::invalid(format!("session not found: {key}")))
+                    Err(session_not_found(key))
                 }
             }
             Some(id) => {
@@ -458,7 +481,7 @@ impl UiCtx {
                         }
                     }
                 }
-                Err(RpcError::invalid(format!("session not found: {key}")))
+                Err(session_not_found(key))
             }
         }
     }
@@ -495,14 +518,16 @@ impl UiCtx {
         let active = self.active_runs_of(&meta.id);
         let (status, last_run, last_err) = self.session_status_of(&meta.id);
         let aa = self.global_auto_approve();
+        // the seeded "Main" title follows the window's language; a title the user gave it stays as typed
+        let title = if is_main && meta.title == MAIN_TITLE { main_title(crate::translate::prefers_turkish(self)).to_string() } else { meta.title.clone() };
         let mut r = json!({
             "key": key,
             "kind": "direct",
             "agentId": agent,
             "sessionId": self.wire_session_id(&meta.id),
             "hasMessages": meta.updated_at > meta.created_at || meta.total_tokens > 0,
-            "displayName": meta.title,
-            "derivedTitle": meta.title,
+            "displayName": title,
+            "derivedTitle": title,
             "label": if is_main { Value::Null } else { json!(meta.title) },
             "updatedAt": meta.updated_at,
             "createdAt": meta.created_at,
@@ -629,5 +654,19 @@ impl UiCtx {
     /// Engine run id of an active run with this OpenClaw id.
     pub fn engine_run_of(&self, oc_run_id: &str) -> Option<String> {
         lk(&self.runs).iter().find(|(_, r)| r.oc_run_id == oc_run_id).map(|(k, _)| k.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn not_found_is_coded_and_short() {
+        let e = session_not_found(&"k".repeat(5000));
+        assert!(e.message.chars().count() < 120, "{}", e.message);
+        assert_eq!(e.details.unwrap()["code"], "session_not_found");
+        assert_eq!(session_not_found("abc").message, "session not found: abc");
+        assert_eq!((main_title(false), main_title(true)), ("Main", "Ana oturum"));
     }
 }

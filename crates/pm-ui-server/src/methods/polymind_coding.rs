@@ -549,6 +549,34 @@ async fn checkpoints_restore(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 // ---------------------------------------------------------------- sub-chat
 
+/// Title of a new fork of `parent`, in the user's language: "X (fork)", then "X (fork 2)", "X (fork 3)" for later
+/// forks of the same chat, so they can be told apart. A fork of a fork does not stack the suffix.
+pub(crate) async fn fork_title(ctx: &UiCtx, parent: &SessionMeta) -> String {
+    let word = if crate::translate::prefers_turkish(ctx) { "çatal" } else { "fork" };
+    let base = strip_fork_suffix(&parent.title);
+    let siblings = ctx.deps.store.list_sessions(None, true).await.unwrap_or_default();
+    let taken = siblings
+        .iter()
+        .filter(|s| s.parent_id.as_deref() == Some(parent.id.as_str()) && strip_fork_suffix(&s.title) == base && s.title != base)
+        .count();
+    if taken == 0 { format!("{base} ({word})") } else { format!("{base} ({word} {})", taken + 1) }
+}
+
+/// "X (fork)", "X (fork 2)", "X (çatal 3)" -> "X".
+pub(crate) fn strip_fork_suffix(title: &str) -> &str {
+    let t = title.trim_end();
+    let Some(inner) = t.strip_suffix(')') else { return t };
+    for word in [" (fork", " (çatal"] {
+        if let Some(pos) = inner.rfind(word) {
+            let rest = &inner[pos + word.len()..];
+            if rest.is_empty() || rest.strip_prefix(' ').is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())) {
+                return &t[..pos];
+            }
+        }
+    }
+    t
+}
+
 pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
@@ -557,6 +585,8 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let entry = entry.split(':').next().unwrap_or(entry);
     let msgs = ctx.deps.store.list_messages(&meta.id).await?;
     let idx = msgs.iter().position(|m| m.id == entry).ok_or_else(|| RpcError::invalid(format!("message not found: {entry}")))?;
+    // computed before the fork exists (it counts the earlier forks of this chat)
+    let wanted = fork_title(ctx, &meta).await;
     let (child, editor_text) = if msgs[idx].role == Role::User {
         // Like OpenClaw: fork *before* the user message and hand its text back for editing.
         let child = if idx == 0 {
@@ -565,7 +595,7 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 .create_session(pm_engine::CreateSessionArgs {
                     parent_id: Some(meta.id.clone()),
                     parent_message_id: Some(entry.to_string()),
-                    title: Some(format!("{} (fork)", meta.title)),
+                    title: Some(wanted.clone()),
                     kind: Some(SessionKind::SubChat),
                     ..Default::default()
                 })
@@ -577,6 +607,12 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     } else {
         (ctx.deps.engine.fork(&meta.id, &msgs[idx].id).await?, None)
     };
+    // the engine names a fork "X (fork)" in English: give it the title in the user's language, numbered
+    let mut child = child;
+    if child.title != wanted && strip_fork_suffix(&child.title) == strip_fork_suffix(&meta.title) {
+        child.title = wanted;
+        ctx.deps.store.upsert_session(&child).await?;
+    }
     let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
     ctx.emit_session_changed(&child, "created").await;
     let agents = ctx.load_agents().await;
@@ -713,6 +749,16 @@ async fn users_mentionable(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fork_suffixes_are_recognised() {
+        assert_eq!(strip_fork_suffix("Plan (fork)"), "Plan");
+        assert_eq!(strip_fork_suffix("Plan (fork 3)"), "Plan");
+        assert_eq!(strip_fork_suffix("Plan (çatal 2)"), "Plan");
+        assert_eq!(strip_fork_suffix("Plan (forked)"), "Plan (forked)");
+        assert_eq!(strip_fork_suffix("Plan (fork x)"), "Plan (fork x)");
+        assert_eq!(strip_fork_suffix("Plan"), "Plan");
+    }
 
     #[test]
     fn diff_counts_ignore_headers_but_not_dash_lines() {

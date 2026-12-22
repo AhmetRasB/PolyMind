@@ -197,6 +197,56 @@ pub struct Skill {
     pub enabled: bool,
 }
 
+/// Largest attachment text put into a message (characters, roughly).
+const MAX_ATTACHMENT_TEXT: usize = 100_000;
+
+/// The text of an attached file as the model sees it. A binary file (a PDF, an archive, an image sent as a file) is
+/// not dumped as garbage: the model is told what it is and that its content is not included. A file that is cut says
+/// so, with its real size.
+pub(crate) fn attachment_text(buf: &[u8], total: u64) -> String {
+    let head = &buf[..buf.len().min(8192)];
+    let kind = if head.starts_with(b"%PDF") {
+        Some("a PDF document")
+    } else if head.starts_with(b"PK\x03\x04") {
+        Some("a ZIP archive (or an Office document)")
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        Some("a gzip archive")
+    } else if head.contains(&0) || std::str::from_utf8(head).is_err() && String::from_utf8_lossy(head).matches('\u{FFFD}').count() > head.len() / 20 + 1 {
+        Some("binary data")
+    } else {
+        None
+    };
+    let size = total.max(buf.len() as u64);
+    if let Some(k) = kind {
+        return format!("[This file is {k} ({size} bytes). Its content cannot be read as text, so it is not included. Ask the user for a text version if you need it.]");
+    }
+    let text = String::from_utf8_lossy(buf);
+    if size > buf.len() as u64 || text.len() > MAX_ATTACHMENT_TEXT {
+        let mut end = text.len().min(MAX_ATTACHMENT_TEXT);
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return format!("{}\n[This file was cut: it has {size} bytes and only the first {end} are included.]", &text[..end]);
+    }
+    text.into_owned()
+}
+
+/// What a headless run ([`Engine::run_headless_outcome`]) ended with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeadlessOutcome {
+    pub session_id: String,
+    /// The final answer (a partial one when `cancelled`).
+    pub text: String,
+    /// The run was stopped before it finished (Stop on the Workboard, cancel of the session or the run).
+    pub cancelled: bool,
+    pub run_id: String,
+}
+
+/// Store key of a standing grant's use count.
+fn grant_use_key(session_id: &str, key: &str) -> String {
+    format!("grant-use/{session_id}/{key}")
+}
+
 /// Bookkeeping for a live run.
 #[derive(Clone)]
 pub(crate) struct RunInfo {
@@ -216,6 +266,8 @@ pub struct Engine {
     pub(crate) session_allow: Mutex<HashMap<String, HashMap<String, SessionGrant>>>,
     /// Set once the stored grants have been merged into `session_allow`.
     grants_loaded: tokio::sync::OnceCell<()>,
+    /// How often each standing grant let a call through, and when last (`session|grant key` -> (count, ms)).
+    grant_use: Mutex<HashMap<String, (u64, i64)>>,
     /// Permission policy of live headless runs (by run id). Headless runs never use the interactive
     /// auto-approve settings or YOLO.
     pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
@@ -233,6 +285,7 @@ impl Engine {
             runs: Mutex::new(HashMap::new()),
             session_allow: Mutex::new(HashMap::new()),
             grants_loaded: tokio::sync::OnceCell::new(),
+            grant_use: Mutex::new(HashMap::new()),
             headless_policy: Mutex::new(HashMap::new()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
@@ -506,6 +559,40 @@ impl Engine {
         lock(&self.session_allow).get(session_id).is_some_and(|s| s.contains_key(key))
     }
 
+    /// Count one call a standing grant let through (kept in the store, so the count survives a restart).
+    pub(crate) async fn note_grant_use(&self, session_id: &str, key: &str) {
+        let id = format!("{session_id}|{key}");
+        let known = lock(&self.grant_use).get(&id).copied();
+        let base = match known {
+            Some(v) => v.0,
+            None => self.stored_grant_use(session_id, key).await.0,
+        };
+        let (count, at) = {
+            let mut m = lock(&self.grant_use);
+            // another call may have counted meanwhile: never go backwards
+            let cur = m.get(&id).map(|v| v.0).unwrap_or(base).max(base);
+            let v = (cur + 1, now_ms());
+            m.insert(id, v);
+            v
+        };
+        let _ = self.deps.store.kv_set(&grant_use_key(session_id, key), &serde_json::json!({ "count": count, "lastUsedAt": at })).await;
+    }
+
+    async fn stored_grant_use(&self, session_id: &str, key: &str) -> (u64, Option<i64>) {
+        match self.deps.store.kv_get(&grant_use_key(session_id, key)).await {
+            Ok(Some(v)) => (v["count"].as_u64().unwrap_or(0), v["lastUsedAt"].as_i64()),
+            _ => (0, None),
+        }
+    }
+
+    /// How often a standing grant let a call through, and when it last did.
+    pub async fn grant_usage(&self, session_id: &str, key: &str) -> (u64, Option<i64>) {
+        if let Some((c, at)) = lock(&self.grant_use).get(&format!("{session_id}|{key}")).copied() {
+            return (c, Some(at));
+        }
+        self.stored_grant_use(session_id, key).await
+    }
+
     /// "Always allow" grants remembered for a session, as raw keys (`tool|Risk|scope`).
     pub async fn session_grants(&self, session_id: &str) -> Vec<String> {
         self.ensure_grants_loaded().await;
@@ -533,6 +620,8 @@ impl Engine {
             }
             removed
         };
+        lock(&self.grant_use).remove(&format!("{session_id}|{key}"));
+        let _ = self.deps.store.kv_delete(&grant_use_key(session_id, key)).await;
         let stored = match self.deps.store.delete_session_grant(session_id, key).await {
             Ok(b) => b,
             Err(e) => {
@@ -575,14 +664,16 @@ impl Engine {
             let content = tokio::task::spawn_blocking(move || {
                 use std::io::Read;
                 let mut buf = Vec::new();
-                std::fs::File::open(&p)?.take(MAX_ATTACHMENT_READ).read_to_end(&mut buf)?;
-                Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).into_owned())
+                let f = std::fs::File::open(&p)?;
+                let total = f.metadata().map(|m| m.len()).unwrap_or(0);
+                f.take(MAX_ATTACHMENT_READ).read_to_end(&mut buf)?;
+                Ok::<_, std::io::Error>((buf, total))
             })
                 .await
                 .ok()
                 .and_then(|r| r.ok());
             let body = match content {
-                Some(c) => context::clip(&c, 100_000),
+                Some((buf, total)) => attachment_text(&buf, total),
                 None => "[could not read this file]".into(),
             };
             parts.push(ContentPart::File { path: path.clone(), text: body });
@@ -863,6 +954,21 @@ impl Engine {
         session_id: Option<String>,
         policy: Option<AutoApprove>,
     ) -> PmResult<(String, String)> {
+        let out = self.run_headless_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        Ok((out.session_id, out.text))
+    }
+
+    /// Like [`Engine::run_headless_with`], and says whether the run was stopped (cancelled) before it finished: a
+    /// stopped run is not a normal (empty or partial) answer.
+    pub async fn run_headless_outcome(
+        self: &Arc<Self>,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<HeadlessOutcome> {
         let mut policy = policy.unwrap_or_else(headless_default_policy);
         policy.yolo = false;
         let cwd = cwd.filter(|p| !p.as_os_str().is_empty());
@@ -896,9 +1002,10 @@ impl Engine {
         lock(&self.headless_policy).insert(run_id.clone(), policy);
         let out = self.run_agent(rp).await;
         lock(&self.headless_policy).remove(&run_id);
+        let cancelled = out.stop == StopReason::Cancelled;
         match out.error {
-            Some(e) if out.text.is_empty() => Err(PmError::Other(e)),
-            _ => Ok((session.id, out.text)),
+            Some(e) if out.text.is_empty() && !cancelled => Err(PmError::Other(e)),
+            _ => Ok(HeadlessOutcome { session_id: session.id, text: out.text, cancelled, run_id }),
         }
     }
 }

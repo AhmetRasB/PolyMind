@@ -44,7 +44,7 @@ pub(crate) use polymind_studio::KV_LIBRARY_SESSION; // POLYMIND: studio
 
 #[allow(unused_imports)]
 pub(crate) use config::{config_schema, restore_saved_settings, ConfigDoc};
-pub(crate) use approvals::{close_confirmation, pending_confirmation_count};
+pub(crate) use approvals::{close_confirmation, pending_confirmation_count, record_unanswered};
 
 /// Core OpenClaw methods this server implements. See [`advertised_methods`] for the full list.
 pub const METHODS: &[&str] = &[
@@ -427,20 +427,57 @@ async fn dispatch_inner(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Repl
         "talk.config" => Ok(json!({ "config": {} })),
         other => {
             note_unknown_method(other);
-            Err(RpcError::unknown_method(other))
+            Err(RpcError::unknown_method(&loggable_method(other)))
         }
     };
     v.map(Reply::from)
 }
 
+/// Most distinct unknown method names logged per process (a client sending random names cannot fill the log).
+const MAX_UNKNOWN_LOGGED: usize = 64;
+
+/// A method name as it may appear in a log line or an error: control characters (line breaks that could forge a log
+/// line) are escaped and the name is cut to 80 characters.
+fn loggable_method(method: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in method.chars().enumerate() {
+        if i >= 80 {
+            out.push('…');
+            break;
+        }
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// Log each method the UI asked for that Polymind does not implement, once per process, so gaps show up in the log
-/// instead of only as an error toast.
+/// instead of only as an error toast. Names are escaped and cut, and at most [`MAX_UNKNOWN_LOGGED`] are logged.
 fn note_unknown_method(method: &str) {
     use std::collections::HashSet;
     use std::sync::{Mutex, OnceLock};
     static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let seen = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    if seen.lock().map(|mut s| s.insert(method.to_string())).unwrap_or(false) {
-        tracing::warn!(target: "pm_ui_server::unknown_method", "UI called unimplemented method {method}");
+    let shown = loggable_method(method);
+    let fresh = seen.lock().map(|mut s| s.len() < MAX_UNKNOWN_LOGGED && s.insert(shown.clone())).unwrap_or(false);
+    if fresh {
+        tracing::warn!(target: "pm_ui_server::unknown_method", "UI called unimplemented method {shown}");
+    }
+}
+
+#[cfg(test)]
+mod unknown_method_tests {
+    use super::*;
+
+    #[test]
+    fn unknown_method_names_cannot_forge_log_lines() {
+        let m = loggable_method("x\nERROR fake line\r\u{202E}");
+        assert!(!m.contains('\n') && !m.contains('\r') && !m.contains('\u{202E}'), "{m}");
+        assert!(m.starts_with("x\\u{a}ERROR"), "{m}");
+        assert_eq!(loggable_method(&"a".repeat(500)).chars().count(), 81);
+        assert_eq!(loggable_method("sessions.list"), "sessions.list");
     }
 }

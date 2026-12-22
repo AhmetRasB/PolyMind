@@ -70,8 +70,23 @@ fn take_pending_notices(slash: bool, top_level: bool, now_ms: i64) -> Vec<(Notic
 /// Added to "Model switched to <ref>" when the provider of that model has no key yet.
 const NO_KEY_SUFFIX: &str = ". No key is added for this model yet";
 
-/// True when the most recently connected screen runs in Turkish.
+tokio::task_local! {
+    /// The language of the connection whose request is being handled (set by `conn.rs` around each method call).
+    static REQUEST_TURKISH: bool;
+}
+
+/// Run `fut` (one RPC method call) in the language of the connection that sent it: errors and texts a method builds
+/// follow that window, not the window that connected last.
+pub(crate) async fn with_request_language<F: std::future::Future>(turkish: bool, fut: F) -> F::Output {
+    REQUEST_TURKISH.scope(turkish, fut).await
+}
+
+/// True when the screen that sent the current request runs in Turkish; outside a request (events broadcast to every
+/// window), when the most recently connected screen does.
 pub(crate) fn prefers_turkish(ctx: &UiCtx) -> bool {
+    if let Ok(tr) = REQUEST_TURKISH.try_with(|t| *t) {
+        return tr;
+    }
     crate::clients::list(&ctx.boot_id).iter().rev().find_map(|c| c.locale.as_deref()).is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"))
 }
 
@@ -161,6 +176,23 @@ fn engine_notice_text(msg: &str) -> Option<String> {
     if let Some(rest) = msg.strip_prefix("Model error: ") {
         return Some(format!("Model hatası: {}", friendly_error(rest, true)));
     }
+    // team / sub-agent errors (orchestrate), as `PmError::Invalid` prints them
+    let bare = msg.strip_prefix("invalid: ").unwrap_or(msg);
+    if let Some(rest) = bare.strip_prefix("unknown team member '") {
+        return Some(format!("Bilinmeyen ekip üyesi '{}'. @ ile bir takma ad, ajan ya da sağlayıcı/model yazın.", rest.trim_end_matches('\'')));
+    }
+    if bare == "a team needs at least one member" || bare == "empty team" {
+        return Some("Ekipte en az bir üye (@ajan veya @model) olmalı.".into());
+    }
+    if let Some(rest) = bare.strip_prefix("maximum sub-agent depth (") {
+        let n = rest.split(')').next().unwrap_or("");
+        return Some(format!("Alt ajan derinlik sınırına ({n}) ulaşıldı: bir alt ajan daha fazla alt ajan başlatamaz."));
+    }
+    if let Some(rest) = bare.strip_prefix("skill '") {
+        if let Some((name, list)) = rest.split_once("' not found. Available: ") {
+            return Some(format!("'{name}' becerisi bulunamadı. Kullanılabilenler: {list}"));
+        }
+    }
     if let Some(rest) = msg.strip_prefix("Automation '") {
         // "Automation '<name>' failed: <e>" / "Automation '<name>' delivery failed: <e>" (the error may contain quotes)
         if let Some((name, e)) = rest.split_once("' delivery failed: ") {
@@ -173,6 +205,41 @@ fn engine_notice_text(msg: &str) -> Option<String> {
     None
 }
 
+/// Stable code of a known slash or team notice, so a client can react without matching English text. `None` =
+/// a free-form notice.
+pub(crate) fn notice_code(msg: &str) -> Option<&'static str> {
+    let bare = msg.strip_prefix("invalid: ").unwrap_or(msg);
+    let codes: [(&str, &str); 14] = [
+        ("Usage: /", "slash_usage"),
+        ("Nothing to compact yet.", "nothing_to_compact"),
+        ("Conversation compacted", "compacted"),
+        ("Compaction failed: ", "compaction_failed"),
+        ("Nothing to carry over yet.", "nothing_to_carry_over"),
+        ("Model switched to ", "model_switched"),
+        ("Switched to ", "mode_switched"),
+        ("New task created: ", "new_task_created"),
+        ("Start a new chat to clear the context", "clear_needs_new_chat"),
+        ("unknown team member '", "unknown_team_member"),
+        ("a team needs at least one member", "team_empty"),
+        ("empty team", "team_empty"),
+        ("maximum sub-agent depth (", "agent_depth_limit"),
+        ("skill '", "skill_not_found"),
+    ];
+    if bare.starts_with(pm_engine::slash_text::NO_PROJECT) {
+        return Some("no_project_folder");
+    }
+    if bare.starts_with(pm_engine::slash_text::UNKNOWN_MODEL) {
+        return Some("unknown_model");
+    }
+    if turn_limit_of(bare).is_some() {
+        return Some("turn_limit");
+    }
+    if bare.starts_with("skill '") && !bare.contains("' not found") {
+        return None;
+    }
+    codes.iter().find(|(p, _)| bare.starts_with(p)).map(|(_, c)| *c)
+}
+
 /// `N` of the engine's "Stopped after N turns (limit reached). ..." message.
 fn turn_limit_of(msg: &str) -> Option<u64> {
     let rest = msg.strip_prefix("Stopped after ")?;
@@ -180,11 +247,41 @@ fn turn_limit_of(msg: &str) -> Option<u64> {
     tail.starts_with("turns (limit reached)").then(|| n.parse().ok()).flatten()
 }
 
-/// Fallbacks the router reported without a run id (it does not know the run): `(when, from, reason code)`. The
-/// engine's own event for the same switch (with the run id, but only a generic reason) picks the code up from here.
-fn router_fallbacks() -> &'static Mutex<Vec<(Instant, ModelRef, &'static str)>> {
-    static S: std::sync::OnceLock<Mutex<Vec<(Instant, ModelRef, &'static str)>>> = std::sync::OnceLock::new();
+/// A fallback the router reported without a run id (it does not know the run).
+#[derive(Debug, Clone)]
+struct RouterFallback {
+    at: Instant,
+    from: ModelRef,
+    to: ModelRef,
+    code: &'static str,
+    /// Some run already took it (several runs at once: it waits for the run whose answer comes from `to`).
+    claimed: bool,
+}
+
+/// Recent run-less router fallbacks. The engine's own event for the same switch (with the run id, but only a generic
+/// reason) picks the code up from here, and an Auto run (the engine cannot tell it switched) claims the switch when
+/// its answer arrives from the model the router switched to.
+fn router_fallbacks() -> &'static Mutex<Vec<RouterFallback>> {
+    static S: std::sync::OnceLock<Mutex<Vec<RouterFallback>>> = std::sync::OnceLock::new();
     S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Unclaimed router fallbacks that end at `answered`, oldest first (a -> b, b -> c for `c`), marked as claimed.
+fn claim_router_chain(answered: &ModelRef) -> Vec<(ModelRef, ModelRef, &'static str)> {
+    let mut stash = lk(router_fallbacks());
+    stash.retain(|f| f.at.elapsed() < ROUTER_FALLBACK_WINDOW);
+    let mut chain = Vec::new();
+    let mut want = answered.clone();
+    while let Some(f) = stash.iter_mut().rev().find(|f| !f.claimed && f.to == want) {
+        f.claimed = true;
+        chain.push((f.from.clone(), f.to.clone(), f.code));
+        want = f.from.clone();
+        if chain.len() > 8 {
+            break;
+        }
+    }
+    chain.reverse();
+    chain
 }
 
 /// How long a run-less router fallback may wait for the engine's event of the same switch.
@@ -577,7 +674,7 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     frames.push(r.chat("status", json!({ "phase": "starting_model" })));
                     if !slash {
                         for (_, m) in &early {
-                            frames.push(r.agent("notice", json!({ "phase": "warning", "message": slash_notice_text(m, tr) })));
+                            frames.push(r.agent("notice", json!({ "phase": "warning", "message": slash_notice_text(m, tr), "code": notice_code(m) })));
                         }
                     }
                 }
@@ -708,6 +805,10 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             // answered some other way (desktop window, run cancelled, expiry): a waiting phone confirmation is moot
             crate::methods::close_confirmation(ctx, &request_id, crate::remote::ConfirmEnd::Closed);
             if let Some(info) = info {
+                if !allowed {
+                    // denied by nobody: the time ran out or the run stopped. The history still shows it.
+                    crate::methods::record_unanswered(ctx, &request_id, &info);
+                }
                 ctx.emit_event(
                     &format!("{}.approval.resolved", info.kind.prefix()),
                     json!({ "id": request_id, "decision": if allowed { "allow-once" } else { "deny" }, "ts": now() }),
@@ -797,12 +898,13 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     Some((k, r)) if slash.contains(k) => append_note(r, &slash_notice_text(&message, tr)),
                     Some((_, r)) => {
                         let shown = slash_notice_text(&message, tr);
+                        let code = notice_code(&message);
                         out = Some(if lower.contains("compact") {
-                            r.agent("compaction", json!({ "phase": "end", "message": shown }))
+                            r.agent("compaction", json!({ "phase": "end", "message": shown, "code": code }))
                         } else if level == NoticeLevel::Info {
-                            r.agent("notice", json!({ "phase": "info", "message": shown }))
+                            r.agent("notice", json!({ "phase": "info", "message": shown, "code": code }))
                         } else {
-                            r.agent("notice", json!({ "phase": "warning", "message": shown }))
+                            r.agent("notice", json!({ "phase": "warning", "message": shown, "code": code }))
                         });
                     }
                     None => stash = true,
@@ -892,6 +994,21 @@ fn args_suffix(summary: &str, input: &Value) -> String {
     if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" ")) }
 }
 
+/// Tool name of the install approval the Local models page raises.
+const LOCAL_INSTALL_TOOL: &str = "local_install";
+
+/// "Install Ollama" / "Ollama kurulumu" for a local runtime install approval.
+fn local_install_title(input: &Value, tr: bool) -> String {
+    let id = input.get("runtime").and_then(Value::as_str).unwrap_or_default();
+    let name = match id.to_ascii_lowercase().as_str() {
+        "ollama" => "Ollama".to_string(),
+        "lmstudio" | "lm-studio" | "lm_studio" => "LM Studio".to_string(),
+        "" => if tr { "yerel çalışma zamanı".to_string() } else { "a local runtime".to_string() },
+        other => other.to_string(),
+    };
+    if tr { format!("{name} kurulumu") } else { format!("Install {name}") }
+}
+
 /// Tools whose summary already is the full command line.
 fn is_shell_tool(tool: &str) -> bool {
     matches!(tool, "bash" | "bash_output" | "kill_job" | "shell" | "exec")
@@ -972,15 +1089,17 @@ async fn on_model_fallback(ctx: &Arc<UiCtx>, run_id: String, session_id: String,
     let router_origin = run_id.is_empty();
     {
         let mut stash = lk(router_fallbacks());
-        stash.retain(|(at, _, _)| at.elapsed() < ROUTER_FALLBACK_WINDOW);
+        stash.retain(|f| f.at.elapsed() < ROUTER_FALLBACK_WINDOW);
         if router_origin {
-            stash.push((Instant::now(), from.clone(), code));
+            stash.push(RouterFallback { at: Instant::now(), from: from.clone(), to: to.clone(), code, claimed: false });
             if stash.len() > 32 {
                 stash.remove(0);
             }
-        } else if code == "unavailable" {
-            if let Some((_, _, c)) = stash.iter().rev().find(|(_, f, _)| f == &from) {
-                code = c;
+        } else if let Some(f) = stash.iter_mut().rev().find(|f| f.from == from) {
+            // the engine's repeat of a switch the router reported: same switch, the router's reason is the real one
+            f.claimed = true;
+            if code == "unavailable" {
+                code = f.code;
             }
         }
     }
@@ -989,7 +1108,6 @@ async fn on_model_fallback(ctx: &Arc<UiCtx>, run_id: String, session_id: String,
             code = c;
         }
     }
-    let tr = prefers_turkish(ctx);
     let mut frames = Vec::new();
     {
         let mut runs = lk(&ctx.runs);
@@ -1011,26 +1129,37 @@ async fn on_model_fallback(ctx: &Arc<UiCtx>, run_id: String, session_id: String,
             Some(run_id.clone())
         };
         if let Some(r) = target.and_then(|k| runs.get_mut(&k)) {
-            if merge_route(&mut r.route, &from, &to, code) {
-                let n = r.route.clone().unwrap_or(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
-                let (f, t) = (n.from.to_string(), n.to.to_string());
-                frames.push(r.lifecycle(
-                    "fallback",
-                    json!({
-                        "from": f, "to": t,
-                        "fromProvider": n.from.provider, "fromModel": n.from.model,
-                        "toProvider": n.to.provider, "toModel": n.to.model,
-                        "reasonCode": n.code, "reason": fallback_reason_text(n.code, tr),
-                    }),
-                ));
-                frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&f, &t, n.code, tr) })));
+            if router_origin {
+                if let Some(f) = lk(router_fallbacks()).iter_mut().rev().find(|f| f.from == from && f.to == to) {
+                    f.claimed = true;
+                }
             }
-            r.model = Some(to);
+            apply_route(r, &from, &to, code, prefers_turkish(ctx), &mut frames);
         }
     }
     for f in frames {
         ctx.emit(f);
     }
+}
+
+/// Fold one switch into the run and, when it is news, queue the `fallback` lifecycle event (with the run's own id,
+/// both models and a stable `reasonCode`) plus a notice in the user's language.
+fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static str, tr: bool, frames: &mut Vec<OutFrame>) {
+    if merge_route(&mut r.route, from, to, code) {
+        let n = r.route.clone().unwrap_or(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
+        let (f, t) = (n.from.to_string(), n.to.to_string());
+        frames.push(r.lifecycle(
+            "fallback",
+            json!({
+                "from": f, "to": t,
+                "fromProvider": n.from.provider, "fromModel": n.from.model,
+                "toProvider": n.to.provider, "toModel": n.to.model,
+                "reasonCode": n.code, "reason": fallback_reason_text(n.code, tr),
+            }),
+        ));
+        frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&f, &t, n.code, tr) })));
+    }
+    r.model = Some(to.clone());
 }
 
 async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
@@ -1058,9 +1187,23 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     } else {
         req.summary.clone()
     };
-    // "Always allow" is never remembered for a dangerous action (the engine asks again every time): not offered
-    let allowed = if req.risk == RiskLevel::Dangerous { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
+    // "Always allow" is never remembered for a dangerous action (the engine asks again every time), nor for an
+    // install of a local runtime (each install is its own decision): not offered
+    let once_only = req.risk == RiskLevel::Dangerous || req.tool == LOCAL_INSTALL_TOOL;
+    let allowed = if once_only { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
     let (kind, request) = match &req.diff {
+        // an install from the Local models page: an exec card showing the exact install command, named after what it
+        // installs and not tied to a chat it does not belong to (no "New session" label)
+        _ if req.tool == LOCAL_INSTALL_TOOL => (
+            ApprovalKind::Exec,
+            json!({
+                "command": command, "sessionKey": Value::Null, "agentId": agent, "runId": oc_run,
+                "host": "gateway", "allowedDecisions": allowed, "acceptsNote": false, "toolName": req.tool,
+                "risk": serde_json::to_value(req.risk).unwrap_or(Value::Null),
+                "title": local_install_title(&req.input, tr),
+                "detail": local_install_title(&req.input, tr),
+            }),
+        ),
         Some(diff) if !diff.trim().is_empty() => (
             ApprovalKind::Plugin,
             json!({
@@ -1150,7 +1293,24 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
     }
     // An answer given by another model than the one asked for keeps that fact (and why) for the history.
     let mut meta = None;
+    let mut route_frames = Vec::new();
     if message.role == Role::Assistant {
+        // An Auto run (or one of several runs at once) the router switched without naming the run: its answer comes
+        // from the model the router switched to, so the switch is this run's.
+        if let (Some(r), Some(model)) = (run_engine.as_ref(), message.model.as_ref()) {
+            let needs = lk(&ctx.runs).get(r).is_some_and(|st| st.route.as_ref().is_none_or(|n| &n.to != model));
+            if needs {
+                let chain = claim_router_chain(model);
+                if !chain.is_empty() {
+                    let tr = prefers_turkish(ctx);
+                    if let Some(st) = lk(&ctx.runs).get_mut(r) {
+                        for (from, to, code) in &chain {
+                            apply_route(st, from, to, code, tr, &mut route_frames);
+                        }
+                    }
+                }
+            }
+        }
         let route = run_engine.as_ref().and_then(|r| {
             let mut runs = lk(&ctx.runs);
             let n = runs.get_mut(r)?.route.as_mut().filter(|n| n.unsaved)?;
@@ -1173,7 +1333,7 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
             turkish: prefers_turkish(ctx),
         },
     );
-    let mut frames = Vec::new();
+    let mut frames = route_frames;
     if message.role == Role::Assistant {
         if let Some(r) = run_engine.as_ref() {
             if let Some(st) = lk(&ctx.runs).get_mut(r) {
@@ -1410,6 +1570,51 @@ mod tests {
         stash(t0, NoticeLevel::Error, "old");
         assert!(take_pending_notices(false, true, t0 + RUN_NOTICE_WINDOW_MS + 1).is_empty());
         assert!(take_pending_notices(true, true, t0 + SLASH_NOTICE_WINDOW_MS + 1).is_empty());
+    }
+
+    #[test]
+    fn an_unclaimed_router_switch_goes_to_the_run_answered_by_its_target() {
+        let m = |s: &str| -> ModelRef { s.parse().unwrap() };
+        {
+            let mut st = lk(router_fallbacks());
+            for (f, t) in [("zz1/a", "zz1/b"), ("zz1/b", "zz1/c"), ("zz2/a", "zz2/b")] {
+                st.push(RouterFallback { at: Instant::now(), from: m(f), to: m(t), code: "rate_limit", claimed: false });
+            }
+        }
+        // a run answered by zz1/c takes the whole chain a -> b -> c, oldest first
+        let chain = claim_router_chain(&m("zz1/c"));
+        assert_eq!(chain.iter().map(|(f, t, _)| format!("{f}>{t}")).collect::<Vec<_>>(), vec!["zz1/a>zz1/b", "zz1/b>zz1/c"]);
+        // claimed once only; another switch stays for its own run
+        assert!(claim_router_chain(&m("zz1/c")).is_empty());
+        assert_eq!(claim_router_chain(&m("zz2/b")).len(), 1);
+    }
+
+    #[test]
+    fn a_local_install_card_names_what_it_installs() {
+        assert_eq!(local_install_title(&json!({ "runtime": "ollama" }), false), "Install Ollama");
+        assert_eq!(local_install_title(&json!({ "runtime": "lmstudio" }), true), "LM Studio kurulumu");
+        assert_eq!(local_install_title(&json!({}), false), "Install a local runtime");
+    }
+
+    #[tokio::test]
+    async fn a_request_answers_in_its_own_windows_language() {
+        assert!(with_request_language(true, async { REQUEST_TURKISH.try_with(|t| *t).unwrap() }).await);
+        assert!(!with_request_language(false, async { REQUEST_TURKISH.try_with(|t| *t).unwrap() }).await);
+        assert!(REQUEST_TURKISH.try_with(|t| *t).is_err(), "outside a request the last window decides");
+    }
+
+    #[test]
+    fn team_errors_are_coded_and_translated() {
+        let m = "invalid: unknown team member '@nobody'";
+        assert_eq!(notice_code(m), Some("unknown_team_member"));
+        assert!(slash_notice_text(m, true).starts_with("Bilinmeyen ekip üyesi '@nobody'"), "{}", slash_notice_text(m, true));
+        assert_eq!(slash_notice_text(m, false), m);
+        assert_eq!(notice_code("invalid: maximum sub-agent depth (3) reached"), Some("agent_depth_limit"));
+        assert!(slash_notice_text("invalid: maximum sub-agent depth (3) reached", true).contains("(3)"));
+        assert_eq!(notice_code("Usage: /council <question>"), Some("slash_usage"));
+        assert_eq!(notice_code("Nothing to compact yet."), Some("nothing_to_compact"));
+        assert_eq!(notice_code("Stopped after 40 turns (limit reached). Send a new message to continue."), Some("turn_limit"));
+        assert_eq!(notice_code("something else"), None);
     }
 
     #[test]

@@ -115,13 +115,38 @@ async fn send_text(io: &mut dyn FrameIo, s: String) -> bool {
 }
 
 fn parse_req(text: &str) -> Option<(String, String, Value)> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    if v.get("type").and_then(Value::as_str) != Some("req") {
-        return None;
+    match classify_frame(text) {
+        Frame::Req(id, method, params) => Some((id, method, params)),
+        _ => None,
     }
-    let id = v.get("id").and_then(Value::as_str)?.to_string();
-    let method = v.get("method").and_then(Value::as_str)?.to_string();
-    Some((id, method, v.get("params").cloned().unwrap_or(Value::Null)))
+}
+
+/// What a text frame from the client is.
+#[derive(Debug, PartialEq)]
+enum Frame {
+    Req(String, String, Value),
+    /// Valid JSON that is not a usable request but names its id: answered with INVALID_REQUEST.
+    BadReq(String),
+    /// Valid JSON that is not a request and has no id (a stray `res`/`event` frame): ignored.
+    Other,
+    /// Not JSON at all (or a lone surrogate): the connection is closed with 1007.
+    Malformed,
+}
+
+fn classify_frame(text: &str) -> Frame {
+    let Ok(v) = serde_json::from_str::<Value>(text) else { return Frame::Malformed };
+    let id = v.get("id").and_then(Value::as_str).map(str::to_string);
+    let is_req = v.get("type").and_then(Value::as_str) == Some("req");
+    match (id, v.get("method").and_then(Value::as_str)) {
+        (Some(id), Some(m)) if is_req && !m.is_empty() => Frame::Req(id, m.to_string(), v.get("params").cloned().unwrap_or(Value::Null)),
+        (Some(id), _) if is_req || v.get("type").is_none() => Frame::BadReq(id),
+        _ => Frame::Other,
+    }
+}
+
+/// Does this screen run in Turkish (from the `connect` params)?
+fn connection_turkish(locale: Option<&str>) -> bool {
+    locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"))
 }
 
 struct ConnGuard(Arc<UiCtx>, bool);
@@ -232,11 +257,12 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     // POLYMIND: devices (list of connected UI clients; the Devices page can ask one to leave)
     let mut info = crate::clients::info_from_connect(&conn_id, &params, None, now());
     if let Principal::Device { id: device_id, name, .. } = &principal {
-        let turkish = info.locale.as_deref().is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+        let turkish = connection_turkish(info.locale.as_deref());
         info.label = if turkish { format!("{name} (aktarıcı üzerinden)") } else { format!("{name} (via relay)") };
         info.mode = "remote".into();
         info.device_id = device_id.clone();
     }
+    let turkish = connection_turkish(info.locale.as_deref());
     let client = crate::clients::register(&ctx.boot_id, info);
     if !send_text(io, res_ok(&id, hello_ok(&ctx, &conn_id, &principal))).await {
         return;
@@ -263,9 +289,30 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                             close(io, 1009, "message too big").await;
                             break;
                         }
-                        let Some((id, method, params)) = parse_req(&t) else {
-                            continue;
+                        let (id, method, params) = match classify_frame(&t) {
+                            Frame::Req(id, method, params) => (id, method, params),
+                            Frame::BadReq(id) => {
+                                let e = RpcError::invalid("malformed request: a request needs type \"req\", an id and a method").with_detail_code("malformed_request");
+                                let _ = done_tx.send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
+                                continue;
+                            }
+                            Frame::Other => continue,
+                            Frame::Malformed => {
+                                close(io, 1007, "malformed frame").await;
+                                break;
+                            }
                         };
+                        // a phone revoked on this computer runs nothing more, not even in the moment before its
+                        // session is closed
+                        if let Principal::Device { id: device_id, .. } = &principal {
+                            if ctx.remote().device_revoked(device_id) {
+                                let e = RpcError::new(codes::METHOD_DENIED, "this device was removed on the computer").with_detail_code("device_revoked");
+                                let _ = send_text(io, res_err(&id, &e)).await;
+                                audit(&ctx, &principal, "method_denied");
+                                close(io, 1008, "device revoked").await;
+                                break;
+                            }
+                        }
                         if let Some(b) = bucket.as_mut() {
                             if let Err(wait) = b.take(Instant::now()) {
                                 let mut e = RpcError::new(codes::RATE_LIMITED, "too many requests, slow down").with_detail_code(codes::RATE_LIMITED);
@@ -284,7 +331,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                         let who = effective_principal(&ctx, &principal);
                         tokio::spawn(async move {
                             let is_approval = method == "approval.resolve";
-                            let d = match methods::dispatch_as(&ctx2, &who, &method, params).await {
+                            let d = match crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params)).await {
                                 Ok(r) => {
                                     crate::logcap::note_rpc_ok(&ctx2.boot_id); // POLYMIND: logs (Debug page)
                                     Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false }
@@ -383,5 +430,19 @@ mod tests {
         assert_eq!((id.as_str(), m.as_str(), p["a"].as_i64()), ("1", "health", Some(1)));
         assert!(parse_req(r#"{"type":"res"}"#).is_none());
         assert!(parse_req("nope").is_none());
+    }
+
+    #[test]
+    fn malformed_frames_are_told_apart() {
+        assert_eq!(classify_frame("{nope"), Frame::Malformed);
+        // a lone surrogate is not valid JSON text
+        assert_eq!(classify_frame(r#"{"type":"req","id":"1","method":"\ud800"}"#), Frame::Malformed);
+        assert_eq!(classify_frame(r#"{"type":"req","id":"7"}"#), Frame::BadReq("7".into()));
+        assert_eq!(classify_frame(r#"{"type":"req","id":"7","method":""}"#), Frame::BadReq("7".into()));
+        assert_eq!(classify_frame(r#"{"id":"8","method":42}"#), Frame::BadReq("8".into()));
+        assert_eq!(classify_frame(r#"{"type":"res","id":"9"}"#), Frame::Other);
+        assert_eq!(classify_frame("[]"), Frame::Other);
+        assert!(matches!(classify_frame(r#"{"type":"req","id":"1","method":"health"}"#), Frame::Req(..)));
+        assert!(connection_turkish(Some("tr-TR")) && !connection_turkish(Some("en")) && !connection_turkish(None));
     }
 }

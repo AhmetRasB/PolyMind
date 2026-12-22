@@ -540,12 +540,29 @@ async fn commit(ctx: &Arc<UiCtx>, old: &ConfigDoc, new: Value, summary: bool) ->
     Ok(out)
 }
 
+/// Does this change turn YOLO (approve everything, dangerous actions included) on?
+fn yolo_turned_on(old: &Value, new: &Value) -> bool {
+    let on = |d: &Value| d.pointer("/polymind/autoApprove/yolo").and_then(Value::as_bool) == Some(true);
+    !on(old) && on(new)
+}
+
+/// Turning YOLO on through the config document needs the same explicit acknowledgement as
+/// `polymind.coding.autoApprove.set` (`acknowledgeYolo: true`); without it nothing is applied.
+fn check_yolo_ack(p: &Value, old: &Value, new: &Value) -> Result<(), RpcError> {
+    if yolo_turned_on(old, new) && p_bool(p, "acknowledgeYolo") != Some(true) {
+        return Err(RpcError::invalid("YOLO approves every action including dangerous ones; set acknowledgeYolo:true to confirm")
+            .with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
+    }
+    Ok(())
+}
+
 pub(crate) async fn set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let _g = ctx.config_lock.lock().await;
     let cur = build_doc(ctx).await;
     check_hash(p, &cur.hash, true)?;
     let mut new = parse_raw(p)?;
     restore_redacted(&mut new, &cur.doc);
+    check_yolo_ack(p, &cur.doc, &new)?;
     commit(ctx, &cur, new, false).await
 }
 
@@ -561,6 +578,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut new = cur.doc.clone();
     merge_patch(&mut new, &patch, "", &replace);
     restore_redacted(&mut new, &cur.doc);
+    check_yolo_ack(p, &cur.doc, &new)?;
     commit(ctx, &cur, new, p_str(p, "response") == Some("summary")).await
 }
 
@@ -690,6 +708,19 @@ pub(crate) fn config_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn turning_yolo_on_needs_the_acknowledgement() {
+        let off = json!({ "polymind": { "autoApprove": { "yolo": false } } });
+        let on = json!({ "polymind": { "autoApprove": { "yolo": true } } });
+        let e = check_yolo_ack(&json!({}), &off, &on).unwrap_err();
+        assert_eq!(e.details.unwrap()["code"], "YOLO_NOT_ACKNOWLEDGED");
+        assert!(check_yolo_ack(&json!({ "acknowledgeYolo": true }), &off, &on).is_ok());
+        // already on, or turning it off, needs nothing
+        assert!(check_yolo_ack(&json!({}), &on, &on).is_ok());
+        assert!(check_yolo_ack(&json!({}), &on, &off).is_ok());
+        assert!(check_yolo_ack(&json!({}), &json!({}), &json!({ "polymind": {} })).is_ok());
+    }
 
     #[test]
     fn merge_patch_semantics() {

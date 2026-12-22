@@ -101,6 +101,52 @@ pub(crate) fn auto_model_ref() -> ModelRef {
     ModelRef::new("auto", "auto")
 }
 
+/// What a replacement for a model whose window was too small must offer.
+pub(crate) struct WindowNeeds<'a> {
+    /// The model that answered "too long" (when known).
+    pub failed: Option<&'a ModelRef>,
+    /// Its context window (0 = unknown).
+    pub failed_window: u64,
+    /// Estimated request size in tokens.
+    pub estimate: u64,
+    pub tools: bool,
+    pub vision: bool,
+    /// Only models usable for free (the failed model was a free one, or the routing asks for free models).
+    pub free_only: bool,
+}
+
+/// A model with a larger context window than the one that answered "too long": free models first, then the same
+/// provider, then the smallest window that fits (plus up to three more as fallbacks). `None` = nothing larger.
+pub(crate) fn larger_window_target(models: &[ModelInfo], prefs: &RoutingPrefs, need: &WindowNeeds<'_>) -> Option<RouteTarget> {
+    let floor = need.failed_window.max(need.estimate.saturating_mul(5) / 4);
+    let provider_ok = |p: &str| (prefs.only.is_empty() || prefs.only.iter().any(|o| o.eq_ignore_ascii_case(p))) && !prefs.ignore.iter().any(|o| o.eq_ignore_ascii_case(p));
+    let mut c: Vec<&ModelInfo> = models
+        .iter()
+        .filter(|m| {
+            Some(&m.model_ref()) != need.failed
+                && m.context_window.is_some_and(|w| u64::from(w) > floor)
+                && (!need.tools || m.capabilities.tools)
+                && (!need.vision || m.capabilities.vision)
+                && (!need.free_only || m.free)
+                && provider_ok(&m.provider)
+        })
+        .collect();
+    c.sort_by_key(|m| (!m.free, need.failed.is_none_or(|f| f.provider != m.provider), m.context_window.unwrap_or(0)));
+    let mut it = c.into_iter().map(ModelInfo::model_ref);
+    let model = it.next()?;
+    Some(RouteTarget::Model { model, fallbacks: it.take(3).collect() })
+}
+
+/// The model an "everything failed" router message names first (`provider/model: ...`), among the known models.
+pub(crate) fn model_named_in(models: &[ModelInfo], message: &str) -> Option<ModelRef> {
+    models
+        .iter()
+        .map(ModelInfo::model_ref)
+        .filter_map(|r| message.find(&format!("{r}:")).map(|at| (at, r)))
+        .min_by_key(|(at, r)| (*at, std::cmp::Reverse(r.to_string().len())))
+        .map(|(_, r)| r)
+}
+
 impl Engine {
     pub(crate) async fn run_agent(self: &Arc<Self>, rp: RunParams) -> LoopOutcome {
         // A run whose future is dropped (a sub-agent whose tool task was aborted on cancel, a headless caller that
@@ -181,6 +227,9 @@ impl Engine {
         let mut last_text = String::new();
         let mut compactions = 0u32;
         let mut ctx_retries = 0u32;
+        // After a "prompt too long" answer: a model with a larger window, used for the rest of the run.
+        let mut bigger: Option<RouteTarget> = None;
+        let mut bumps = 0u32;
 
         loop {
             if rp.cancel.is_cancelled() {
@@ -194,7 +243,7 @@ impl Engine {
             turn += 1;
 
             let session = self.load_session(&rp.session_id).await?;
-            let target = self.resolve_target(&session, rp, profile.as_ref());
+            let target = bigger.clone().unwrap_or_else(|| self.resolve_target(&session, rp, profile.as_ref()));
             {
                 let mut runs = lock(&self.runs);
                 if let Some(r) = runs.get_mut(&rp.run_id) {
@@ -260,6 +309,8 @@ impl Engine {
                 }
             }
 
+            let needs_tools = !specs.is_empty();
+            let needs_vision = history.iter().any(|m| m.parts.iter().any(|p| matches!(p, ContentPart::Image { .. })));
             let req = ChatRequest {
                 model: model_ref.as_ref().map(|m| m.model.clone()).unwrap_or_default(),
                 system: Some(system),
@@ -276,8 +327,36 @@ impl Engine {
             )
             .await;
 
-            // context overflow: compact hard and retry
-            if let Some(ProviderError::ContextTooLong { .. }) = &res.error {
+            // context overflow (a 413 or a "too long" 400): first move to a model with a larger window, else compact hard
+            // and retry
+            if let Some(ProviderError::ContextTooLong { message }) = &res.error {
+                if bumps < 2 && res.text.is_empty() && res.calls.is_empty() && !rp.cancel.is_cancelled() {
+                    let models = self.deps.router.list_models().await;
+                    let failed = model_ref.clone().or_else(|| model_named_in(&models, message));
+                    let failed_window = match &failed {
+                        Some(f) => models.iter().find(|m| &m.model_ref() == f).and_then(|m| m.context_window).map(u64::from).unwrap_or(0),
+                        None => 0,
+                    };
+                    let free_only = prefs.free_only
+                        || matches!(&target, RouteTarget::Auto { tags } if tags.iter().any(|t| t == "free"))
+                        || failed.as_ref().is_none_or(|f| models.iter().any(|m| &m.model_ref() == f && m.free));
+                    let want = WindowNeeds { failed: failed.as_ref(), failed_window, estimate: est, tools: needs_tools, vision: needs_vision, free_only };
+                    if let Some(t) = larger_window_target(&models, &prefs, &want) {
+                        bumps += 1;
+                        if let RouteTarget::Model { model: to, .. } = &t {
+                            self.emit(AgentEvent::ModelFallback {
+                                run_id: rp.run_id.clone(),
+                                session_id: session.id.clone(),
+                                from: failed.clone().unwrap_or_else(auto_model_ref),
+                                to: to.clone(),
+                                reason: format!("context too long: the request (about {est} tokens) does not fit"),
+                            });
+                        }
+                        bigger = Some(t);
+                        turn -= 1;
+                        continue;
+                    }
+                }
                 if ctx_retries < 2 && res.text.is_empty() && res.calls.is_empty() {
                     ctx_retries += 1;
                     if matches!(self.compact(&session.id, &target, true, &rp.cancel).await, Ok(true)) {
@@ -657,9 +736,13 @@ impl Engine {
         let auto = if risk == RiskLevel::Dangerous && (rp.headless || !aa.yolo) {
             false
         } else {
-            aa.allows(risk)
-                || (name.starts_with("mcp__") && (aa.mcp_tool_allowlist.iter().any(|t| t == name) || extra_mcp.iter().any(|t| t == name)))
-                || remembered
+            let by_policy = aa.allows(risk)
+                || (name.starts_with("mcp__") && (aa.mcp_tool_allowlist.iter().any(|t| t == name) || extra_mcp.iter().any(|t| t == name)));
+            if !by_policy && remembered {
+                // the "Always allow" grant is what let this call through: count it for the grants list
+                self.note_grant_use(&session.id, &grant_key).await;
+            }
+            by_policy || remembered
         };
         if auto {
             return Ok(());

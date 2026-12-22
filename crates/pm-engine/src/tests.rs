@@ -1464,7 +1464,7 @@ async fn huge_attachment_is_read_bounded_and_clipped() {
         _ => None,
     });
     let t = file_text.expect("file part");
-    assert!(t.len() < 100_100 && t.ends_with("[truncated]"));
+    assert!(t.len() < 100_200 && t.contains("This file was cut: it has 3000000 bytes"), "{}", &t[t.len().saturating_sub(120)..]);
 }
 
 // ------------------------------------------------------------------ sweep 2 (2026-12-22)
@@ -1750,4 +1750,112 @@ fn concurrent_skill_installs_and_state_saves_do_not_collide() {
     assert!(leftovers.is_empty(), "staging/backup folders left: {leftovers:?}");
     let tmp_files: Vec<_> = std::fs::read_dir(home.join(".polymind")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp")).collect();
     assert!(tmp_files.is_empty(), "{tmp_files:?}");
+}
+
+// ------------------------------------------------------------------ fix wave 2
+
+/// A headless run that is stopped says so (the scheduler records it as cancelled, not as an empty answer).
+#[tokio::test]
+async fn a_stopped_headless_run_comes_back_cancelled() {
+    let h = setup(|_, _, _| vec![StreamEvent::TextDelta { text: "partial".into() }], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let e = h.engine.clone();
+    let task = tokio::spawn(async move { e.run_headless_outcome("hang", None, None, None, None, None).await });
+    let mut sid = None;
+    for _ in 0..200 {
+        if let Some((_, s, _)) = h.engine.headless_runs().first().cloned() {
+            sid = Some(s);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    h.engine.cancel_session(&sid.expect("the run started"));
+    let out = tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap().unwrap();
+    assert!(out.cancelled, "{out:?}");
+    assert_eq!(out.text, "partial", "the partial answer is kept");
+    // an ordinary run is not cancelled
+    let h2 = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("done") });
+    let out = h2.engine.run_headless_outcome("go", None, None, None, None, None).await.unwrap();
+    assert!(!out.cancelled && out.text == "done");
+}
+
+/// A prompt too long for the model (413) moves to a model with a larger window instead of failing, and says so.
+#[tokio::test]
+async fn too_long_for_the_model_moves_to_a_larger_window() {
+    let router = Arc::new(FakeRouter {
+        script: Box::new(|_, _, _| text_events("answer")),
+        calls: Mutex::new(vec![]),
+        models: vec![info("small/m", 8_000, true), info("big/m", 128_000, true), info("huge/m", 1_000_000, true)],
+        hang: false,
+    });
+    struct TooLong(Arc<FakeRouter>);
+    #[async_trait::async_trait]
+    impl ModelRouter for TooLong {
+        async fn chat_stream(&self, t: &RouteTarget, p: &RoutingPrefs, r: ChatRequest, c: CancellationToken) -> Result<(ModelRef, ChatStream), ProviderError> {
+            if matches!(t, RouteTarget::Model { model, .. } if model.provider == "small") {
+                self.0.calls.lock().unwrap().push((t.clone(), r));
+                return Err(ProviderError::ContextTooLong { message: "1 attempt: small/m: context too long: HTTP 413: request too large".into() });
+            }
+            self.0.chat_stream(t, p, r, c).await
+        }
+        async fn list_models(&self) -> Vec<ModelInfo> {
+            self.0.list_models().await
+        }
+        async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo> {
+            self.0.get_model(m).await
+        }
+        async fn refresh(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+    let store = Arc::new(MemStore::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine_with(Arc::new(TooLong(router.clone())), None, store.clone(), events.clone());
+    let mut cfg = engine.config();
+    cfg.default_target = model_target("small/m");
+    engine.update_config(cfg);
+    let s = engine.create_session(CreateSessionArgs::default()).await.unwrap();
+    let run = engine.send(SendArgs::text(&s.id, "a long question")).await.unwrap();
+    for _ in 0..300 {
+        if events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id, .. } if *run_id == run)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let evs = events.lock().unwrap().clone();
+    let fin = evs.iter().find(|e| matches!(e, AgentEvent::RunFinished { run_id, .. } if *run_id == run)).expect("finished");
+    assert!(matches!(fin, AgentEvent::RunFinished { error: None, .. }), "{fin:?}");
+    let answer = store.list_messages(&s.id).await.unwrap().into_iter().find(|m| m.role == Role::Assistant).expect("an answer");
+    assert_eq!(answer.model, Some(mref("big/m")), "the smallest larger window that fits");
+    assert!(
+        evs.iter().any(|e| matches!(e, AgentEvent::ModelFallback { run_id, from, to, reason, .. }
+            if *run_id == run && *from == mref("small/m") && *to == mref("big/m") && reason.starts_with("context too long"))),
+        "the switch is reported with the run id"
+    );
+}
+
+#[test]
+fn larger_window_picks_free_and_fitting_models() {
+    let mut paid = info("paid/x", 200_000, true);
+    paid.free = false;
+    let models = vec![info("a/small", 8_000, true), info("b/mid", 32_000, true), info("c/notools", 500_000, false), paid];
+    let prefs = RoutingPrefs::default();
+    let failed = mref("a/small");
+    let need = agentloop::WindowNeeds { failed: Some(&failed), failed_window: 8_000, estimate: 20_000, tools: true, vision: false, free_only: true };
+    assert_eq!(agentloop::larger_window_target(&models, &prefs, &need), Some(RouteTarget::Model { model: mref("b/mid"), fallbacks: vec![] }));
+    // nothing larger that fits: no switch
+    let need = agentloop::WindowNeeds { estimate: 400_000, ..need };
+    assert!(agentloop::larger_window_target(&models, &prefs, &need).is_none());
+    assert_eq!(agentloop::model_named_in(&models, "2 attempts: b/mid: context too long, a/small: x"), Some(mref("b/mid")));
+}
+
+#[test]
+fn binary_and_cut_attachments_say_so() {
+    let pdf = attachment_text(b"%PDF-1.7\n\x00\x01binary", 12_345);
+    assert!(pdf.contains("PDF document") && pdf.contains("12345 bytes") && !pdf.contains("binary\u{1}"), "{pdf}");
+    assert!(attachment_text(b"PK\x03\x04xx", 10).contains("ZIP"));
+    assert!(attachment_text(&[0u8, 1, 2, 3], 4).contains("binary data"));
+    let cut = attachment_text(b"hello", 900_000);
+    assert!(cut.starts_with("hello") && cut.contains("was cut") && cut.contains("900000 bytes"), "{cut}");
+    assert_eq!(attachment_text("plain text ğüş".as_bytes(), 16), "plain text ğüş");
 }

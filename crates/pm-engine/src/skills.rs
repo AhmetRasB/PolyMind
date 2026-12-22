@@ -718,18 +718,40 @@ pub fn read_plugin(dir: &Path) -> PmResult<PluginInfo> {
     Ok(info)
 }
 
+/// Folder-safe name of a plugin or skill. Letters and digits of any script are kept (an Arabic or Turkish name
+/// stays readable), everything else becomes `-`. A name with nothing usable left becomes `plugin-<hash>` of the
+/// original, so two such names do not collapse into one folder; Windows device names get a suffix.
 pub fn sanitize_plugin_name(s: &str) -> String {
-    let mut out: String = s.trim().to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
+    let mut out: String = s.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
     out = out.trim_matches(|c| c == '-' || c == '.').to_string();
     while out.contains("--") {
         out = out.replace("--", "-");
     }
     if out.is_empty() {
-        "plugin".into()
-    } else {
-        out.chars().take(64).collect()
+        if s.trim().is_empty() {
+            return "plugin".into();
+        }
+        // FNV-1a: stable across runs and platforms
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in s.trim().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        return format!("plugin-{:08x}", h as u32);
     }
+    let mut out: String = out.chars().take(64).collect::<String>().trim_end_matches(['-', '.']).to_string();
+    let stem = out.split('.').next().unwrap_or("");
+    let reserved = matches!(stem, "con" | "prn" | "aux" | "nul")
+        || ((stem.starts_with("com") || stem.starts_with("lpt")) && stem.len() == 4 && stem.as_bytes()[3].is_ascii_digit());
+    if reserved {
+        out.push_str("-plugin");
+    }
+    out
 }
+
+/// Start of the error an install gets when another plugin or skill already has its name (the caller may ask the
+/// user and install again with `replace`).
+pub const NAME_TAKEN: &str = "already installed";
 
 /// Slash commands of a plugin: `commands/*.md`. `${CLAUDE_PLUGIN_ROOT}` is expanded to the plugin folder.
 pub fn plugin_commands(info: &PluginInfo) -> Vec<(String, String, String)> {
@@ -829,9 +851,15 @@ fn copy_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> PmRe
     Ok(())
 }
 
-/// Copies a plugin folder into `~/.polymind/plugins/<name>`. Replaces a previous install of the same name.
-/// Nothing is executed. `subdir` selects a sub-folder of `src` (git-subdir marketplace entries).
+/// Copies a plugin folder into `~/.polymind/plugins/<name>`. Nothing is executed. Reinstalling (an update) from the
+/// same source replaces the previous copy; a plugin of the same name from another source is never replaced
+/// silently: the install is refused with a [`NAME_TAKEN`] error (see [`install_plugin_dir_with`]).
 pub fn install_plugin_dir(roots: &Roots, src: &Path, name_hint: Option<&str>, source: &str) -> PmResult<PluginInfo> {
+    install_plugin_dir_with(roots, src, name_hint, source, false)
+}
+
+/// [`install_plugin_dir`]; `replace` = the user confirmed replacing a same-name plugin from another source.
+pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str>, source: &str, replace: bool) -> PmResult<PluginInfo> {
     let plugins_dir = roots.plugins_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
     let mut info = read_plugin(src)?;
     if info.skill_dirs.is_empty() && info.command_files.is_empty() && info.mcp_json.is_none() {
@@ -843,6 +871,13 @@ pub fn install_plugin_dir(roots: &Roots, src: &Path, name_hint: Option<&str>, so
         }
     }
     let target = plugins_dir.join(&info.name);
+    if !replace && target.exists() {
+        let same_source = read_install_meta(&target).is_some_and(|m| m.source == source);
+        let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+        if !same_source && !same_folder {
+            return Err(PmError::Invalid(format!("{NAME_TAKEN}: a plugin named '{}' is already installed from another source; remove it first or replace it", info.name)));
+        }
+    }
     fs::create_dir_all(&plugins_dir)?;
     let staging = plugins_dir.join(format!(".staging-{}", unique_suffix()));
     let _ = fs::remove_dir_all(&staging);
@@ -873,11 +908,25 @@ pub fn uninstall_plugin(roots: &Roots, name: &str) -> PmResult<()> {
     save_state(roots, &st)
 }
 
-/// Saves a loose skill folder into `~/.polymind/skills/<name>`.
+/// Saves a loose skill folder into `~/.polymind/skills/<name>`. A different skill of the same name is not replaced
+/// silently ([`NAME_TAKEN`]); reinstalling from the installed folder itself is fine. See [`install_skill_dir_with`].
 pub fn install_skill_dir(roots: &Roots, src: &Path) -> PmResult<SkillRecord> {
+    install_skill_dir_with(roots, src, false)
+}
+
+/// [`install_skill_dir`]; `replace` = the user confirmed replacing a same-name skill.
+pub fn install_skill_dir_with(roots: &Roots, src: &Path, replace: bool) -> PmResult<SkillRecord> {
     let rec = read_skill_dir(src, SkillSource::User, None).ok_or_else(|| PmError::Invalid("no SKILL.md in this folder".into()))?;
     let dest_root = roots.user_skills_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
     let target = dest_root.join(sanitize_plugin_name(&rec.name));
+    if !replace && target.exists() {
+        let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+        let same_content = read_skill_dir(&target, SkillSource::User, None).is_some_and(|old| old.description == rec.description)
+            && fs::read(src.join("SKILL.md")).ok() == fs::read(target.join("SKILL.md")).ok();
+        if !same_folder && !same_content {
+            return Err(PmError::Invalid(format!("{NAME_TAKEN}: a skill named '{}' is already installed; remove it first or replace it", rec.name)));
+        }
+    }
     fs::create_dir_all(&dest_root)?;
     // Copy first, replace after: reinstalling from the installed folder itself (or a failed copy) must not
     // delete the only copy of the skill.
@@ -1230,6 +1279,51 @@ mod tests {
         assert_eq!(fm.get("description"), Some("first line\né second"));
         let (fm, _) = parse_skill_md("---\ndescription: >\n    şu an\n  ğüç\n---\n");
         assert_eq!(fm.get("description"), Some("şu an ğüç"));
+    }
+
+    #[test]
+    fn a_same_name_install_from_elsewhere_is_not_a_silent_replace() {
+        let home = tmp("h5");
+        let roots = Roots { cwd: None, home: Some(home), bundled: None };
+        let a = tmp("pa");
+        write(&a.join("SKILL.md"), "---\nname: tool\ndescription: first\n---\nA");
+        let b = tmp("pb");
+        write(&b.join("SKILL.md"), "---\nname: tool\ndescription: second\n---\nB");
+        install_plugin_dir(&roots, &a, Some("tool"), "folder:a").unwrap();
+        // an update from the same source replaces
+        install_plugin_dir(&roots, &a, Some("tool"), "folder:a").unwrap();
+        // another source with the same name is refused, and the first one stays
+        let e = install_plugin_dir(&roots, &b, Some("tool"), "folder:b").unwrap_err().to_string();
+        assert!(e.contains(NAME_TAKEN), "{e}");
+        let kept = roots.plugins_dir().unwrap().join("tool");
+        assert!(fs::read_to_string(kept.join("SKILL.md")).unwrap().contains("first"));
+        // unless the user said to replace it
+        install_plugin_dir_with(&roots, &b, Some("tool"), "folder:b", true).unwrap();
+        assert!(fs::read_to_string(kept.join("SKILL.md")).unwrap().contains("second"));
+
+        // loose skills too
+        let s1 = tmp("s1");
+        write(&s1.join("SKILL.md"), "---\nname: notes\ndescription: one\n---\n1");
+        let s2 = tmp("s2");
+        write(&s2.join("SKILL.md"), "---\nname: notes\ndescription: two\n---\n2");
+        install_skill_dir(&roots, &s1).unwrap();
+        assert!(install_skill_dir(&roots, &s2).unwrap_err().to_string().contains(NAME_TAKEN));
+        assert_eq!(install_skill_dir_with(&roots, &s2, true).unwrap().description, "two");
+    }
+
+    #[test]
+    fn names_in_other_scripts_stay_readable_and_distinct() {
+        assert_eq!(sanitize_plugin_name("مساعد الكتابة"), "مساعد-الكتابة");
+        assert_eq!(sanitize_plugin_name("Yazım Yardımcısı"), "yazım-yardımcısı");
+        assert_eq!(sanitize_plugin_name("My Plugin!"), "my-plugin");
+        // nothing usable: a stable, distinct fallback instead of everything becoming "plugin"
+        let (x, y) = (sanitize_plugin_name("???"), sanitize_plugin_name("!!!"));
+        assert!(x.starts_with("plugin-") && y.starts_with("plugin-") && x != y, "{x} {y}");
+        assert_eq!(sanitize_plugin_name("???"), x);
+        assert_eq!(sanitize_plugin_name("  "), "plugin");
+        assert_eq!(sanitize_plugin_name("CON"), "con-plugin");
+        assert_eq!(sanitize_plugin_name("../../etc"), "etc");
+        assert!(!sanitize_plugin_name("a\u{202E}b").contains('\u{202E}'));
     }
 
     #[test]

@@ -58,8 +58,9 @@ export class RelayError extends Error {
     this.details = details;
     this.retryAfter = retryAfter;
   }
+  /** The relay could not be reached. Local refusals (ABORTED, INSECURE_RELAY) also carry status 0 but are not network errors. */
   get isNetwork(): boolean {
-    return this.status === 0;
+    return this.status === 0 && this.code === "NETWORK";
   }
 }
 

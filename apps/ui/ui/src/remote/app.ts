@@ -3,7 +3,7 @@
 import { enrollPhone, loadPhoneIdentity, type PhoneIdentity } from "./device.ts";
 import { GatewaySession, type GatewayStatus, type HelloInfo } from "./gateway-lite.ts";
 import { IndexedDbKV, KeyStore, MemoryKV, type KV, type PinnedComputer } from "./key-store.ts";
-import { pairPhone, parsePairingLink, takeFragmentFromLocation, type PairProgress, type ParsedLink } from "./pairing.ts";
+import { PairError, pairPhone, parsePairingLink, takeFragmentFromLocation, type PairProgress, type ParsedLink } from "./pairing.ts";
 import { b64u, fromB64u, loadProto, type ProtoModule } from "./proto.ts";
 import type { CloseKind } from "./reconnect.ts";
 import { RelayClient, RelayError, relayWsUrl, type RelayDevice, type StoredSession } from "./relay-client.ts";
@@ -259,10 +259,15 @@ export class App extends EventTarget {
   async pair(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {
     // Enrol (or confirm the enrolment) now: idempotent for this key, and it restarts the relay's "waiting to pair"
     // timer. A phone the relay dropped because it never paired gets a new device id here.
+    // The abort handle exists before the first await, so a cancel during enrolment also stops the pairing.
+    this.pairAbort?.abort();
+    const abort = new AbortController();
+    this.pairAbort = abort;
     this.set({ identity: null });
     const identity = await this.ensureIdentity();
-    this.pairAbort = new AbortController();
-    const c = await pairPhone({ proto: this.proto!, client: this.client, identity, origin: this.origin, input, onProgress, signal: this.pairAbort.signal });
+    if (abort.signal.aborted) throw new PairError("PAIR_ABORTED", "local");
+    const c = await pairPhone({ proto: this.proto!, client: this.client, identity, origin: this.origin, input, onProgress, signal: abort.signal });
+    if (this.pairAbort === abort) this.pairAbort = null;
     await this.keys.pinComputer(this.origin, c);
     await this.log("paired", c.name);
     this.set({ computers: await this.keys.listComputers(this.origin), pendingLink: null });
@@ -288,12 +293,16 @@ export class App extends EventTarget {
   }
 
   async openComputer(id: string): Promise<GatewaySession> {
-    if (this.gateway && this.state.activeComputer === id) return this.gateway;
+    // A session that ended fatally (terms, a refused connect) is not reused: opening the computer again starts a fresh one.
+    if (this.gateway && this.state.activeComputer === id && this.gateway.status !== "fatal") return this.gateway;
     this.stopGateway();
     const comp = this.state.computers.find((c) => c.id === id);
     if (!comp) throw new RelayError(404, "NOT_PAIRED", "this computer is not paired on this phone");
     const identity = await this.ensureIdentity();
     const proto = this.proto ?? (await loadProto());
+    // Two pages may open the same computer while the awaits above ran: keep one session, never leak a second one.
+    if (this.gateway && this.state.activeComputer === id && this.gateway.status !== "fatal") return this.gateway;
+    this.stopGateway();
     const g = new GatewaySession({
       makeSocket: () =>
         new RemoteSocket({

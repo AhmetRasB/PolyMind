@@ -12,6 +12,8 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
   const cards = new Map<string, Card>();
   const notices: Array<{ kind: "ok" | "warn"; text: string }> = [];
   let handledFocus = false;
+  /** the approval lists were read at least once since this page opened (before that, "none" or "gone" would be a guess) */
+  let loaded = false;
   let disposed = false;
   const list = h("div", { class: "r-list", "data-testid": "approval-list" });
   const bannerBox = h("div");
@@ -94,9 +96,9 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     replace(bannerBox, connectionBanner(app, nav, computerId));
     replace(noticeBox, ...notices.slice(0, 3).map((n) => banner(n.kind, n.text)));
     const items = [...cards.values()].sort((a, b) => a.expiresAtMs - b.expiresAtMs);
-    if (!items.length) replace(list, app.state.gateway === "ready" ? h("div", { class: "r-card" }, h("strong", null, tr("approvals.none")), h("div", { class: "r-muted" }, tr("approvals.noneHelp"))) : null);
+    if (!items.length) replace(list, app.state.gateway === "ready" && loaded ? h("div", { class: "r-card" }, h("strong", null, tr("approvals.none")), h("div", { class: "r-muted" }, tr("approvals.noneHelp"))) : null);
     else replace(list, ...items.map(cardEl));
-    if (focus && !handledFocus && app.state.gateway === "ready") {
+    if (focus && !handledFocus && loaded && app.state.gateway === "ready") {
       handledFocus = true;
       if (cards.has(focus)) document.getElementById(`ap-${focus}`)?.scrollIntoView({ block: "center" });
       else {
@@ -114,14 +116,19 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
       const keep = new Map(cards);
       cards.clear();
       for (const [kind, arr] of [["exec", ex], ["plugin", pl]] as const) {
-        for (const p of arr ?? []) {
+        for (const p of Array.isArray(arr) ? arr : []) {
           const v = parseApproval(kind, p);
           if (v) cards.set(v.id, { ...(keep.get(v.id) ?? { phase: "idle" as const, open: false }), ...v });
         }
       }
+      loaded = true;
       draw();
-    } catch {
-      /* reconnect resyncs */
+    } catch (e) {
+      // A dropped connection resyncs on the next ready; a refusal must be visible instead of an empty page.
+      if (disposed || !(e instanceof GatewayRequestError) || ["DISCONNECTED", "STOPPED", "NOT_CONNECTED"].includes(e.code)) return;
+      loaded = true;
+      notices.unshift({ kind: "warn", text: e.methodDenied ? tr("approvals.err.denied") : tr("approvals.loadFailed") });
+      draw();
     }
   };
 

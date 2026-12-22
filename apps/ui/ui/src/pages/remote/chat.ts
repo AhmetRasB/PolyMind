@@ -24,6 +24,8 @@ export function connectionBanner(app: App, nav: Nav, computerId: string): HTMLEl
     const actions: Node[] = [];
     if (k === "revoked" || k === "unauthorized") actions.push(h("button", { class: "r-btn primary block", type: "button", "data-testid": "repair", onclick: async () => (await app.forgetComputer(computerId), nav.go({ name: "pair" })) }, tr("close.repair")));
     if (k === "terms") actions.push(h("a", { class: "r-btn primary block", href: "#/terms" }, tr("close.terms.action")));
+    // Every fatal state without its own fix (a refused connect, a too big message, terms accepted meanwhile) can be retried here.
+    if (k !== "revoked" && k !== "unauthorized" && k !== "account-deleted") actions.push(h("button", { class: "r-btn block", type: "button", "data-testid": "conn-retry", onclick: () => app.restartGateway() }, tr("close.retry")));
     return h("div", { class: "r-banner error", "data-testid": "conn-fatal", role: "alert" }, h("div", null, describeClose(k)), ...actions);
   }
   const k = gatewayDetail.kind;
@@ -32,7 +34,8 @@ export function connectionBanner(app: App, nav: Nav, computerId: string): HTMLEl
 }
 
 export function renderChat(app: App, nav: Nav, computerId: string): Page {
-  const model = new ChatModel("agent:main:main");
+  // The desktop names its main session in hello-ok (agent:<default agent>:main); replaced on ready when it differs.
+  let model = new ChatModel(app.state.hello?.mainSessionKey ?? "agent:main:main");
   let pendingApprovals = 0;
   let disposed = false;
   const status = h("span", { class: "r-pill" }, "");
@@ -82,17 +85,21 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     // Resync after (re)connect: re-read what the screen shows. This is the documented set for any client of this tunnel:
     // chat.history of the open session, sessions.messages.subscribe (events), exec/plugin approval lists.
     try {
+      const main = g.hello?.mainSessionKey;
+      if (main && main !== model.sessionKey) model = new ChatModel(main);
       const key = model.sessionKey;
       await g.request("sessions.messages.subscribe", { key }).catch(() => {});
-      const hist = await g.request<{ messages: Array<Record<string, unknown>> }>("chat.history", { sessionKey: key, limit: 60 });
+      const hist = await g.request<{ messages?: Array<Record<string, unknown>> }>("chat.history", { sessionKey: key, limit: 60 });
       if (disposed) return;
-      model.reset(linesFromHistory(hist.messages as never));
+      model.reset(linesFromHistory((Array.isArray(hist?.messages) ? hist.messages : []) as never));
       const [ex, pl] = await Promise.all([g.request<unknown[]>("exec.approval.list").catch(() => []), g.request<unknown[]>("plugin.approval.list").catch(() => [])]);
       pendingApprovals = (ex?.length ?? 0) + (pl?.length ?? 0);
       drawMsgs();
       drawState();
-    } catch {
-      /* the next reconnect resyncs again */
+    } catch (e) {
+      // A dropped connection resyncs on the next ready; anything else would leave the loading spinner forever.
+      if (disposed || (e instanceof GatewayRequestError && (e.code === "DISCONNECTED" || e.code === "STOPPED" || e.code === "NOT_CONNECTED"))) return;
+      if (!model.lines.length) replace(msgsEl, banner("error", tr("chat.loadFailed")));
     }
   };
 

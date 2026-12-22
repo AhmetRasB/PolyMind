@@ -105,6 +105,8 @@ export async function pairPhone(a: PairArgs): Promise<PinnedComputer> {
   const desktopX = fromB64u(lookup.desktop_x25519_pub);
   const desktopEd = fromB64u(lookup.desktop_ed25519_pub);
   if (a.input.kind === "link" && !equalBytes(desktopX, a.input.link.desktopStaticPub)) throw new PairError("KEY_MISMATCH");
+  // Cancelled while the lookup ran: do not open a pairing session the desktop would then ask its user about.
+  if (a.signal?.aborted) throw new PairError("PAIR_ABORTED", "local");
   a.onProgress?.({ step: "connecting", computerName: lookup.desktop_name });
 
   const conn = await RelayConnection.open({
@@ -117,6 +119,10 @@ export async function pairPhone(a: PairArgs): Promise<PinnedComputer> {
   }).catch((e) => {
     throw e instanceof RelayConnectError ? new PairError("RELAY_" + e.kind.toUpperCase().replace("-", "_"), e.kind) : e;
   });
+  if (a.signal?.aborted) {
+    conn.close(1000, "cancelled");
+    throw new PairError("PAIR_ABORTED", "local");
+  }
   const onAbort = () => conn.close(1000, "cancelled");
   a.signal?.addEventListener("abort", onAbort);
   a.onProgress?.({ step: "handshake", computerName: lookup.desktop_name });

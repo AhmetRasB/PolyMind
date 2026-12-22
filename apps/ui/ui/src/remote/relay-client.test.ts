@@ -174,3 +174,12 @@ describe("device naming", () => {
     expect(defaultDeviceName("Mozilla/5.0 (Linux; Android 14) AppleWebKit Chrome/120 Mobile Safari/537.36")).toBe("Android (Chrome)");
   });
 });
+
+describe("RelayError", () => {
+  it("only a failed fetch is a network error (local refusals also carry status 0)", () => {
+    expect(new RelayError(0, "NETWORK", "x").isNetwork).toBe(true);
+    expect(new RelayError(0, "ABORTED", "x").isNetwork).toBe(false);
+    expect(new RelayError(0, "INSECURE_RELAY", "x").isNetwork).toBe(false);
+    expect(new RelayError(503, "MAIL_UNAVAILABLE", "x").isNetwork).toBe(false);
+  });
+});

@@ -146,6 +146,19 @@ describe("pairPhone", () => {
     expect(stack.desktop.knownPhones.size).toBe(0);
   });
 
+  it("a pairing cancelled while the offer lookup runs never opens a relay connection", async () => {
+    const stack = await makeStack({ pairing: true });
+    const l = link(stack);
+    const abort = new AbortController();
+    const base = fakeClient(stack, l.pairIdHex);
+    const client = { lookupOffer: async () => (abort.abort(), base.lookupOffer({ pair_id: l.pairIdHex })) } as unknown as RelayClient;
+    let opened = 0;
+    const err = await pairPhone({ proto: stack.proto, client, identity: stack.identity, origin: "http://relay.test", input: { kind: "link", link: parsePairingLink(stack.proto, l.url) }, signal: abort.signal, wsFactory: (u) => (opened++, stack.relay.connect(u)) }).catch((e) => e);
+    expect(err).toMatchObject({ code: "PAIR_ABORTED" });
+    expect(opened).toBe(0);
+    expect(stack.desktop.knownPhones.size).toBe(0);
+  });
+
   it("an offer that is gone (single use already spent) fails with a close, not a hang", async () => {
     const stack = await makeStack({ pairing: true });
     const l = link(stack);

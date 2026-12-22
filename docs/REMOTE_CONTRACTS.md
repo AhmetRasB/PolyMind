@@ -60,7 +60,9 @@ WebSocket 1013: the peer resyncs), `7 TIMEOUT`, `8 REPLACED`. Unknown reason byt
   (default 8 MiB): overflow is an error and the session must be closed.
 * Noise: patterns `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` (pairing, psk at position 3, 32 bytes), `Noise_IK_25519_ChaChaPoly_BLAKE2s`
   (reconnect, phone = initiator, desktop static key pinned) and `Noise_XX_25519_ChaChaPoly_BLAKE2s` (short-code pairing, no psk; the
-  6-digit comparison number must be confirmed on the desktop). Prologue for every handshake: the ASCII bytes `polymind-remote/v1`.
+  6-digit comparison number must be confirmed on the desktop). Both pairing modes derive the same 6-digit comparison number from the
+  handshake hash and both sides show it: with a short code comparing it is what protects the pairing, with a QR code (psk) it is an extra
+  check the phone and the desktop word the same way. Prologue for every handshake: the ASCII bytes `polymind-remote/v1`.
   The phone is always the initiator. Handshake payloads are free (may be empty). With XXpsk3 the phone must pin the desktop key from
   the QR and fail if the learned key differs (`NOISE_REMOTE_STATIC_MISMATCH`).
 * Any decrypt failure (tamper, replay, reorder, truncation) or reassembly error kills the session: send CLOSE `PROTOCOL` and reconnect
@@ -113,7 +115,7 @@ Every failure is `{"error":{"code":"<STABLE_CODE>","message":"<human text, Engli
 | 403 | `DEVICE_REVOKED` | That device key was revoked and can never be enrolled again |
 | 403 | `ORIGIN_NOT_ALLOWED` | WebSocket upgrade from a browser origin that is not allowed |
 | 404 | `DEVICE_NOT_FOUND`, `OFFER_INVALID`, `NOT_FOUND` | Unknown id. `OFFER_INVALID` covers unknown, expired, used, destroyed and other-account offers alike |
-| 409 | `LIMIT_REACHED` | 1 desktop and 3 phones per account; `details.kind`, `details.max` |
+| 409 | `LIMIT_REACHED` | 1 desktop and 3 paired phones per account; `details.kind`, `details.max` (section 2.5) |
 | 409 | `TERMS_VERSION_MISMATCH` | `POST /v1/auth/terms` with a version that is not current |
 | 410 | `AUTH_EXPIRED` | Sign-in request expired, burned (5 wrong codes) or already used |
 | 429 | `RATE_LIMITED` | `details.scope` is `ip`, `address`, `mail_budget`, `account` or `offer` |
@@ -177,12 +179,22 @@ fetches the link cannot burn it. The app's poll then completes. The relay logs n
 
 ### 2.5 Devices (bearer, terms accepted)
 
-Device object: `{"id","name","kind":"desktop"|"phone","ed25519_pub","x25519_pub","created_at","last_seen","revoked_at","online"}`. Public keys
-only, 32 bytes each.
+Device object: `{"id","name","kind":"desktop"|"phone","ed25519_pub","x25519_pub","created_at","last_seen","revoked_at","paired_at","online"}`.
+Public keys only, 32 bytes each. `paired_at` is `null` for a phone that enrolled but has not been approved on the desktop yet (always set for a
+desktop, and for devices that existed before migration 0002).
 
 * `POST /v1/devices` `{"kind","name","ed25519_pub","x25519_pub"}` -> `{"device":{...},"created":bool}`. Idempotent for the same
-  Ed25519 key of the same account (`created:false`). `LIMIT_REACHED` at 1 desktop / 3 phones (non-revoked); `DEVICE_REVOKED` for a
-  revoked key. Name: 1 to 64 printable characters. Enrolling a phone sends a best-effort "new device" mail to the account email.
+  Ed25519 key of the same account (`created:false`). `LIMIT_REACHED` at 1 desktop / 3 **paired** phones (non-revoked); `DEVICE_REVOKED`
+  for a revoked key. Name: 1 to 64 printable characters. Enrolling a phone sends a best-effort "new device" mail to the account email.
+  The phone client enrols when pairing starts, not at sign-in.
+* Phones waiting to pair (`paired_at` null) do not count toward the limit. One that is not paired within 15 minutes of its enrolment (or of
+  its last re-enrolment of the same key, which restarts the wait) is deleted (`PM_RELAY_UNPAIRED_PHONE_TTL_SECS`, default 900; checked at
+  every phone enrolment of the account and by the hourly janitor). At most 3 phones of an account may wait at once: enrolling a 4th deletes
+  the oldest waiting one and closes its sockets. A deleted waiting phone that comes back just enrols again with a new id.
+* `POST /v1/devices/{id}/paired` `{}` -> `{"device":{...}}` (desktop session of the same account): marks a phone paired. Called by the
+  desktop when the user approves the phone, before the phone is told. Idempotent; `LIMIT_REACHED` (`details.kind:"phone"`) if 3 other
+  phones are paired already (the desktop then keeps the request waiting so the user can revoke one and approve again); `NOT_FOUND` for an
+  unknown, revoked, desktop or other-account id. Records a `device_paired` event.
 * `GET /v1/devices[?include_revoked=true]` -> `{"devices":[...]}` (`online` = has a live relay socket now).
 * `PATCH /v1/devices/{id}` `{"name"}` -> `{"ok":true}`.
 * `DELETE /v1/devices/{id}` -> `{"revoked":true,"id"}`. Idempotent. Sets `revoked_at`, deletes the device's push tokens, destroys its
@@ -208,7 +220,7 @@ a desktop CLOSE before ACCEPT each count one).
 * `GET /v1/account` -> `{"id","email","github_linked","created_at","terms_version","terms_accepted_at","current_terms_version","terms_required"}`.
 * `GET /v1/account/export` -> `{"format":"polymind-relay-export-v1","exported_at","account","terms_history":[{version,accepted_at}],"devices","security_events"}`.
 * `GET /v1/account/events` -> `{"events":[{kind,detail,ip,at}]}` (latest 200; kinds: `account_created`, `sign_in`, `terms_accepted`,
-  `device_added`, `device_revoked`, `refresh_reuse`, `data_exported`).
+  `device_added`, `device_paired`, `device_revoked`, `refresh_reuse`, `data_exported`).
 * `DELETE /v1/account` -> `{"deleted":true}`. Deletes the account, devices, push tokens, sessions, terms history, offers and events at once
   and closes the account's live sockets (WebSocket close 4010 `ACCOUNT_DELETED`: drop all relay state).
 
@@ -217,7 +229,7 @@ a desktop CLOSE before ACCEPT each count one).
 `GET /healthz` -> `{"status":"ok","version"}` (`503` if the database is unreachable). `GET /metrics` (Prometheus text, counts only) answers
 only to a loopback peer without `CF-Connecting-IP`. `relay healthcheck` (no curl in the image) does the same check on the local listener.
 Retention: security events 90 days; their IP is kept 7 days, then truncated to /24 (IPv4) or /48 (IPv6); expired sign-in requests, offers
-and tokens are purged hourly; revoked devices are deleted after 90 days.
+and tokens are purged hourly; revoked devices are deleted after 90 days; phones that never paired are deleted after 15 minutes (2.5).
 
 ### 2.9 WebSocket `GET /v1/ws?role=desktop|phone` (relay-owned payloads of the frame contract in section 1)
 
@@ -263,7 +275,8 @@ The relay never inspects `OPEN`/`ACCEPT`/`DATA` Noise bytes and stores none of t
 
 `PM_RELAY_LISTEN` (default `0.0.0.0:8080`), `PM_RELAY_DB_PATH` (`/data/relay.db`), `PM_RELAY_PUBLIC_URL`, `PM_RELAY_ALLOWED_ORIGINS`,
 `PM_RELAY_TERMS_VERSION`, `PM_RELAY_GITHUB_CLIENT_ID` (public id only), `PM_RELAY_SMTP_HOST` / `_PORT` (465 implicit TLS, 587 STARTTLS) / `_USER` /
-`_FROM` / `_FROM_NAME` / `_TLS`, `PM_RELAY_SMTP_PASSWORD_FILE` (or `SMTP_PASSWORD_FILE`; a file path, never the value), `PM_RELAY_MAIL_BUDGET_PER_HOUR` (60).
+`_FROM` / `_FROM_NAME` / `_TLS`, `PM_RELAY_SMTP_PASSWORD_FILE` (or `SMTP_PASSWORD_FILE`; a file path, never the value), `PM_RELAY_MAIL_BUDGET_PER_HOUR` (60),
+`PM_RELAY_UNPAIRED_PHONE_TTL_SECS` (900).
 Subcommands: `relay serve`, `relay healthcheck`, `relay send-test-mail <address>`.
 
 ## 3. `polymind.remote.*` methods, `RemoteControl` trait, `UiServer::attach_remote`
@@ -346,7 +359,9 @@ every mutation = `REMOTE_UNAVAILABLE`. `FakeRemote` (`pm_ui_server::FakeRemote`,
 
 `RemoteError` codes (RPC: `error.code` is `UNAVAILABLE` for `REMOTE_UNAVAILABLE` / `REMOTE_RELAY_ERROR`, else `INVALID_REQUEST`; **`error.details.code` is always
 the stable string**; match on it): `REMOTE_UNAVAILABLE`, `REMOTE_NOT_SIGNED_IN`, `REMOTE_TERMS_REQUIRED`, `REMOTE_DEVICE_NOT_FOUND`, `REMOTE_PAIRING_NOT_FOUND`,
-`REMOTE_LIMIT_REACHED`, `REMOTE_BAD_REQUEST`, `REMOTE_RELAY_ERROR` (relay code in the message).
+`REMOTE_LIMIT_REACHED`, `REMOTE_BAD_REQUEST`, `REMOTE_RELAY_ERROR` (relay code in the message). `error.details` is `{code, reason, relayCode?}`:
+`relayCode` is the relay's own code (section 2.1, for example `CODE_INVALID`) when the error came from the relay. `error.message` / `reason` are English
+diagnostics for logs, never for display: the UI maps `relayCode`, then `code`, to its own translated sentences.
 
 ### 3.3 RPC methods (local principal only)
 
@@ -387,12 +402,15 @@ Types (all fields always present; `null` = none):
 * `RemoteDevice {id, name, scope, approveDangerous, createdMs, lastSeenMs, online}`
 * `PairingOffer {pairId, url, shortCode, expiresAtMs, ttlSecs}` (`url` is the QR payload, a secret: do not log it);
   `PairingStatus {pairId, state:"waiting"|"connecting"|"needs_approval"|"approved"|"denied"|"expired"|"cancelled"|"failed", expiresAtMs, candidate:{name,comparisonNumber}|null, device|null}`
+  (`comparisonNumber` is set in both modes, section 1.4). `linkError` is a stable code (`LIMIT_REACHED`, `DEVICE_REVOKED`, `UNAUTHORIZED`, `REPLACED`, ...), shown translated.
+  `lastConnectedMs`: while `link` is `connected`, when this connection came up; otherwise when the link was last up (null = never).
 * `RemoteSettings {enabled, deviceName, relayUrl, closeToTray, keepAwake}`
 * `RemoteAuditEntry {id, tsMs, deviceId, deviceName, event, method, approvalId}`; `event` in: `connected`, `disconnected`, `method_denied`, `rate_limited`,
   `approval_resolved_remote`, `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`, `scope_changed`, `paired`, `revoked`.
   The gateway records the first eight (through `record_audit`); D records `scope_changed`, `paired`, `revoked`.
 * `Confirmation {approvalId, kind:"exec"|"plugin", deviceId, deviceName, decision:"allow-once"|"allow-always", summary, detail, cwd, toolName, agentId, sessionKey,
-  risk:"dangerous", requestedAtMs, expiresAtMs}`
+  risk:"dangerous", requestedAtMs, expiresAtMs}`. `detail` is always a string (empty when the tool has no preview); `summary` falls back to the tool name.
+  Clients still treat a `null` detail as empty.
 
 ### 3.4 Events (local principal only; never sent to a phone)
 
@@ -420,9 +438,11 @@ Types (all fields always present; `null` = none):
 `FakeRemote::new()`: signed in as `demo@example.com` (GitHub), link `connected`, two phones (`Pixel 8` read-only-ish `chat`, `iPhone 15` `approve`; one online), seeded audit entries.
 `FakeRemote::signed_out()`: starts signed out; `signIn.start` (github) returns code `WDJB-MJHT`, `poll` answers `pending`, `pending`, then `approved` and the status becomes signed in.
 `pairing.start` returns an offer with a fake QR link (`https://polymind-app.agotasoft.com/p#...`, not a real secret) and, in `short_code` mode, `ABCDE-FGHJK`; each `pairing.status`
-call advances `waiting` -> `connecting` -> `needs_approval` (candidate `New phone`, comparison number `482915`); `approve` adds the device. Audit rows reported through `record_audit` are
+call advances `waiting` -> `connecting` -> `needs_approval` (candidate `New phone`, comparison number `482915` in both modes); `approve` adds the device. Audit rows reported through `record_audit` are
 appended and readable with `audit.list`, and `FakeRemote::audit_events()` returns them for tests. Mutations emit `polymind.remote.changed` through the bound `RemoteEvents`.
-Ui_dev: `cargo run -p pm-ui-server --example ui_dev -- --demo` attaches `FakeRemote::new()`.
+Ui_dev: `cargo run -p pm-ui-server --example ui_dev -- --demo` attaches `FakeRemote::new()` and a scripted demo phone session (`iPhone 15`, scope `approve`,
+no dangerous approvals): type "Clean the build folder" (or "build klasörünü temizle") in a demo chat; the agent asks for the dangerous no-op tool `demo_cleanup`,
+the demo phone allows it 1.5 s later and the desktop confirmation dialog opens. `PM_DEMO_LANG=tr` gives the demo update Turkish release notes.
 
 ## 4. Scope names and method classification
 

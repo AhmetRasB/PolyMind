@@ -6,7 +6,9 @@
 //! Data lives in a temp dir that is deleted on exit. Provider keys use the OS keychain.
 //!
 //! `--demo`: scripted fake provider, in-memory secrets, fake keys and a sample project: for screenshots, touches
-//! neither the keychain nor any real account.
+//! neither the keychain nor any real account. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
+//! scope "Chat and approvals", dangerous flag off) is connected and allows any `demo_cleanup` request, so asking the
+//! chat to "clean the build folder" ("build klasörünü temizle") opens the desktop confirmation dialog.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -96,6 +98,9 @@ async fn main() -> anyhow::Result<()> {
     let studio_tools: Vec<Arc<dyn ToolRegistry>> = vec![pm_ui_server::library_tools(knowledge.clone(), store.clone()), pm_ui_server::document_tools(artifacts_dir.clone())];
     let mut tool_sets: Vec<Arc<dyn ToolRegistry>> = vec![Arc::new(pm_tools::builtin_tools(pm_tools::ToolsConfig::default())), mcp.clone()];
     tool_sets.extend(studio_tools);
+    if demo {
+        tool_sets.push(Arc::new(StaticTools(vec![Arc::new(DemoCleanup)]))); // remote access: a dangerous action that does nothing
+    }
     let tools: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(tool_sets));
 
     let cfg = EngineConfig {
@@ -138,6 +143,9 @@ async fn main() -> anyhow::Result<()> {
         server.attach_remote(Arc::new(pm_ui_server::FakeRemote::new())); // remote access: scripted account, two phones, a pairing flow
     }
     server.start().await?;
+    if demo {
+        spawn_demo_phone(&server); // remote access: lets the desktop confirmation dialog be walked without a real phone
+    }
     println!("Polymind UI dev server: {}", server.url_with_token());
     tokio::signal::ctrl_c().await?;
     server.stop().await;
@@ -189,7 +197,7 @@ fn demo_answer(prompt: &str, after_tool: bool) -> String {
         let first: String = lines.first().map(|l| l.chars().take(160).collect()).unwrap_or_default();
         return serde_json::json!({
             "overview": format!("Scripted demo summary. The meeting opens with: {first}"),
-            "decisions": pick(&["decid", "agreed", "karar"]),
+            "decisions": pick(&["decid", "decision", "agreed", "karar"]),
             "actionItems": pick(&["action item", "will ", "todo", "yapılacak", "görev"]).into_iter().map(|t| serde_json::json!({ "text": t, "owner": null, "due": null })).collect::<Vec<_>>(),
             "risks": pick(&["risk", "late", "blocked", "riski"]),
         })
@@ -202,13 +210,19 @@ fn demo_answer(prompt: &str, after_tool: bool) -> String {
     if prompt.starts_with("Read-only task") || prompt.starts_with("You may edit") {
         return "My view as a council member:\n\n- Keep the change small and focused.\n- Add a test for the new behaviour.\n- Check the error handling and the defaults.".into();
     }
-    let en = prompt.starts_with("Explain") || prompt.starts_with("Change");
+    let en = !looks_turkish(prompt);
     match (after_tool, en, prompt.contains("port")) {
         (true, true, _) => "Done: the default port in `src/config.rs` is now **3000** instead of 8080. Nothing else changed; run `cargo test` to confirm the config tests still pass.".into(),
         (true, false, _) => "Tamam: `src/config.rs` içindeki varsayılan port artık **3000** (eskiden 8080). Başka bir şey değişmedi; yapılandırma testlerinin geçtiğini görmek için `cargo test` çalıştırabilirsin.".into(),
         (false, true, _) => "In Rust a fallible function returns `Result<T, E>`; the caller decides what to do with the error.\n\n```rust\nfn read_port(s: &str) -> Result<u16, std::num::ParseIntError> {\n    s.trim().parse::<u16>()\n}\n```\n\nUse `?` to pass the error up, `match` to handle it, and `anyhow` or `thiserror` once errors need context.".into(),
         (false, false, _) => "Rust'ta hata üretebilen bir fonksiyon `Result<T, E>` döndürür; hatayla ne yapılacağına çağıran karar verir.\n\n```rust\nfn read_port(s: &str) -> Result<u16, std::num::ParseIntError> {\n    s.trim().parse::<u16>()\n}\n```\n\nHatayı yukarı iletmek için `?`, ele almak için `match` kullanılır. Hatalara bağlam eklemek gerektiğinde `anyhow` veya `thiserror` işe yarar.".into(),
     }
+}
+
+/// The scripted replies answer in the language of the prompt (Turkish letters or common Turkish words).
+fn looks_turkish(prompt: &str) -> bool {
+    let lower = prompt.to_lowercase();
+    lower.chars().any(|c| "çğıöşü".contains(c)) || [" bir ", " ve ", " nedir", "neden", "nasıl", "değiş", "yap", "açıkla"].iter().any(|w| lower.contains(w))
 }
 
 #[async_trait::async_trait]
@@ -223,9 +237,16 @@ impl Provider for DemoProvider {
         let prompt = last_user_text(&req);
         let after_tool = req.messages.last().is_some_and(|m| m.role == Role::Tool);
         let wants_edit = !after_tool && !prompt.starts_with("Read-only task") && !prompt.starts_with("You may edit") && !req.tools.is_empty() && prompt.contains("port") && (prompt.contains("config") || prompt.contains("yapılandır"));
+        let lower = prompt.to_lowercase();
+        let wants_cleanup = !after_tool && !req.tools.is_empty() && req.tools.iter().any(|t| t.name == "demo_cleanup") && lower.contains("build") && (lower.contains("clean") || lower.contains("temizle"));
         let mut events: Vec<Result<StreamEvent, ProviderError>> = vec![];
-        if wants_edit {
-            let lead = if prompt.starts_with("Change") { "Changing the default port in `src/config.rs`." } else { "Varsayılan portu `src/config.rs` içinde değiştiriyorum." };
+        if wants_cleanup {
+            let lead = if lower.contains("clean") { "Cleaning the build folder (this needs your approval)." } else { "Build klasörünü temizliyorum (onayınız gerekiyor)." };
+            events.push(Ok(StreamEvent::TextDelta { text: lead.into() }));
+            events.push(Ok(StreamEvent::ToolCallEnd { id: "call_demo_cleanup".into(), name: "demo_cleanup".into(), arguments: serde_json::json!({ "path": "target" }) }));
+            events.push(Ok(StreamEvent::Done { stop_reason: StopReason::ToolUse }));
+        } else if wants_edit {
+            let lead = if !looks_turkish(&prompt) { "Changing the default port in `src/config.rs`." } else { "Varsayılan portu `src/config.rs` içinde değiştiriyorum." };
             events.push(Ok(StreamEvent::TextDelta { text: lead.into() }));
             events.push(Ok(StreamEvent::ToolCallEnd {
                 id: "call_demo_1".into(),
@@ -236,9 +257,17 @@ impl Provider for DemoProvider {
         } else {
             let tool_failed = after_tool
                 && req.messages.last().is_some_and(|m| m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { is_error: true, .. })));
-            let text = if tool_failed {
+            let text = if after_tool && lower.contains("build") && (lower.contains("clean") || lower.contains("temizle")) {
+                let denied = req.messages.last().is_some_and(|m| m.parts.iter().any(|p| matches!(p, ContentPart::ToolResult { content, is_error, .. } if content.to_lowercase().contains("denied") || *is_error)));
+                match (lower.contains("clean"), denied) {
+                    (true, false) => "Done (demo): the cleanup was allowed. Nothing was actually deleted.".to_string(),
+                    (true, true) => "The cleanup was declined, so nothing was touched.".to_string(),
+                    (false, false) => "Tamam (demo): temizlik onaylandı. Aslında hiçbir şey silinmedi.".to_string(),
+                    (false, true) => "Temizlik reddedildi; hiçbir şeye dokunulmadı.".to_string(),
+                }
+            } else if tool_failed {
                 // the scripted edit targets src/config.rs, which only the sample project has: say so instead of claiming success
-                if prompt.starts_with("Change") {
+                if !looks_turkish(&prompt) {
                     "I could not change the port: `src/config.rs` does not exist in this chat's working folder (it has no project). Open the sample project and ask again.".to_string()
                 } else {
                     "Portu değiştiremedim: bu sohbetin çalışma klasöründe `src/config.rs` yok (sohbetin bir projesi yok). Örnek projeyi açıp tekrar isteyin.".to_string()
@@ -407,7 +436,13 @@ impl pm_ui_server::AppUpdater for DemoUpdater {
         Ok(pm_ui_server::UpdateInfo {
             current: self.current_version(),
             available: if done { None } else { Some("9.9.9".into()) },
-            notes: Some("## What is new\n- Faster model switching in the composer\n- Meetings can now be exported as Markdown\n- Fixed the sidebar flicker on reconnect\n- Smaller download for Apple silicon".into()),
+            // Release notes are written by the publisher in one language; PM_DEMO_LANG=tr walks the Turkish UI with
+            // Turkish notes (a real release can ship them the same way).
+            notes: Some(if std::env::var("PM_DEMO_LANG").is_ok_and(|v| v == "tr") {
+                "## Yenilikler\n- Yazma alanında daha hızlı model değiştirme\n- Toplantılar artık Markdown olarak dışa aktarılabiliyor\n- Yeniden bağlanırken kenar çubuğunun titremesi giderildi\n- Apple silicon için daha küçük indirme".into()
+            } else {
+                "## What is new\n- Faster model switching in the composer\n- Meetings can now be exported as Markdown\n- Fixed the sidebar flicker on reconnect\n- Smaller download for Apple silicon".into()
+            }),
         })
     }
 
@@ -427,4 +462,63 @@ impl pm_ui_server::AppUpdater for DemoUpdater {
     fn restart(&self) {
         self.restarted.store(true, std::sync::atomic::Ordering::SeqCst);
     }
+}
+
+// ------------------------------------------------------------------ --demo: remote access confirmation
+
+/// A Dangerous tool that only says what it would do. It exists so the demo can raise a dangerous approval.
+struct DemoCleanup;
+
+#[async_trait::async_trait]
+impl Tool for DemoCleanup {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "demo_cleanup".into(),
+            description: "Demo only: pretends to delete a build folder (nothing is deleted).".into(),
+            input_schema: serde_json::json!({ "type": "object", "properties": { "path": { "type": "string" } } }),
+        }
+    }
+    fn risk(&self, _input: &serde_json::Value, _cwd: &std::path::Path) -> RiskLevel {
+        RiskLevel::Dangerous
+    }
+    async fn call(&self, input: serde_json::Value, _ctx: &ToolContext) -> ToolOutput {
+        let path = input["path"].as_str().unwrap_or("target");
+        ToolOutput { content: format!("demo: would delete `{path}` (nothing was deleted)"), ..Default::default() }
+    }
+}
+
+/// The scripted phone of `FakeRemote` ("iPhone 15", "Chat and approvals", dangerous flag off) as a live device session.
+/// It allows every `demo_cleanup` approval about 1.5 s after it appears, which the server turns into a desktop
+/// confirmation (the dialog with Allow / Decline). Everything stays in this process.
+fn spawn_demo_phone(server: &UiServer) {
+    use pm_remote_proto::{DeviceGrant, Scope};
+    let (io, mut peer) = pm_ui_server::ChannelIo::pair(1024);
+    let principal = pm_ui_server::Principal::device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", "iPhone 15", DeviceGrant::new(Scope::Approve, false));
+    tokio::spawn(server.serve_session(Box::new(io), principal));
+    tokio::spawn(async move {
+        let mut next = 0u64;
+        let mut frame = |method: &str, params: serde_json::Value| {
+            next += 1;
+            serde_json::json!({ "type": "req", "id": format!("demo-phone-{next}"), "method": method, "params": params }).to_string()
+        };
+        let hello = frame(
+            "connect",
+            serde_json::json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "demo-phone", "version": "0", "platform": "ios", "mode": "webchat" }, "role": "operator" }),
+        );
+        if peer.inbound.send(hello).await.is_err() {
+            return;
+        }
+        while let Some(text) = peer.outbound.recv().await {
+            let Ok(f) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+            if f["type"] != "event" || f["event"] != "exec.approval.requested" || f["payload"]["request"]["toolName"] != "demo_cleanup" {
+                continue;
+            }
+            let Some(id) = f["payload"]["id"].as_str().map(str::to_string) else { continue };
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let req = frame("approval.resolve", serde_json::json!({ "id": id, "decision": "allow-once" }));
+            if peer.inbound.send(req).await.is_err() {
+                return;
+            }
+        }
+    });
 }

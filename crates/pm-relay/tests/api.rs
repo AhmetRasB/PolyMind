@@ -410,6 +410,12 @@ async fn devices_enroll_list_limits_and_revoke() {
     for i in 0..3 {
         phones.push(TestDevice::enroll(&h, &s.access, "phone", &format!("Phone {i}")).await);
     }
+    // only phones a desktop approved count against the limit
+    for p in &phones {
+        let (st, v) = h.post(&format!("/v1/devices/{}/paired", p.id), Some(&s.access), json!({})).await;
+        assert_eq!(st, 200, "{v}");
+        assert!(v["device"]["paired_at"].as_i64().unwrap() > 0);
+    }
     let key = ed25519_dalek::SigningKey::from_bytes(&[10u8; 32]);
     let (st, v) = h.post("/v1/devices", Some(&s.access), json!({"kind": "phone", "name": "4th", "ed25519_pub": pm_relay::util::b64(key.verifying_key().as_bytes()), "x25519_pub": pm_relay::util::b64(&[1u8; 32])})).await;
     assert_eq!((st, code_of(&v)), (409, "LIMIT_REACHED"));
@@ -440,6 +446,91 @@ async fn devices_enroll_list_limits_and_revoke() {
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     let notices = h.mailer.sent().into_iter().filter(|m| matches!(m.template, pm_relay::mailer::MailTemplate::NewDevice { .. })).count();
     assert!(notices >= 3);
+}
+
+fn phone_body(key: &ed25519_dalek::SigningKey, name: &str) -> Value {
+    json!({"kind": "phone", "name": name, "ed25519_pub": pm_relay::util::b64(key.verifying_key().as_bytes()), "x25519_pub": pm_relay::util::b64(&[7u8; 32])})
+}
+
+async fn phone_ids(h: &Harness, token: &str) -> Vec<String> {
+    let (_, v) = h.get("/v1/devices", Some(token)).await;
+    v["devices"].as_array().unwrap().iter().filter(|d| d["kind"] == "phone").map(|d| d["id"].as_str().unwrap().to_string()).collect()
+}
+
+#[tokio::test]
+async fn phones_that_never_pair_do_not_use_up_the_limit() {
+    let h = Harness::start_cfg(|c| c.unpaired_phone_ttl_secs = 60).await;
+    let s = h.sign_in_email("unpaired@example.org").await;
+    TestDevice::enroll(&h, &s.access, "desktop", "PC").await;
+
+    // abandoned sign-ins: three phones enrol and never pair; a fourth still gets in (the oldest waiting one makes room)
+    let mut waiting = vec![];
+    for i in 0..3 {
+        waiting.push(TestDevice::enroll(&h, &s.access, "phone", &format!("Abandoned {i}")).await);
+    }
+    let fourth = TestDevice::enroll(&h, &s.access, "phone", "Fourth").await;
+    let ids = phone_ids(&h, &s.access).await;
+    assert_eq!(ids.len(), 3, "at most 3 phones wait for pairing");
+    assert!(!ids.contains(&waiting[0].id), "the oldest waiting phone was evicted");
+    assert!(ids.contains(&fourth.id));
+    let (_, v) = h.get("/v1/devices", Some(&s.access)).await;
+    assert!(v["devices"].as_array().unwrap().iter().filter(|d| d["kind"] == "phone").all(|d| d["paired_at"].is_null()));
+
+    // pairing: the desktop marks phones paired; idempotent; unknown ids, desktops and other accounts are refused
+    let (st, v) = h.post(&format!("/v1/devices/{}/paired", fourth.id), Some(&s.access), json!({})).await;
+    assert_eq!(st, 200, "{v}");
+    let first = v["device"]["paired_at"].as_i64().unwrap();
+    let (st, v) = h.post(&format!("/v1/devices/{}/paired", fourth.id), Some(&s.access), json!({})).await;
+    assert_eq!((st, v["device"]["paired_at"].as_i64().unwrap()), (200, first));
+    assert_eq!(h.post("/v1/devices/00000000000000000000000000000000/paired", Some(&s.access), json!({})).await.0, 404);
+    let other = h.sign_in_email("other-unpaired@example.org").await;
+    assert_eq!(h.post(&format!("/v1/devices/{}/paired", waiting[1].id), Some(&other.access), json!({})).await.0, 404);
+    for w in &waiting[1..] {
+        assert_eq!(h.post(&format!("/v1/devices/{}/paired", w.id), Some(&s.access), json!({})).await.0, 200);
+    }
+
+    // three paired phones: a new phone is refused at enrolment, and a waiting one cannot be marked paired either
+    let key = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+    let (st, v) = h.post("/v1/devices", Some(&s.access), phone_body(&key, "Too many")).await;
+    assert_eq!((st, code_of(&v)), (409, "LIMIT_REACHED"));
+    h.delete(&format!("/v1/devices/{}", waiting[1].id), Some(&s.access)).await;
+    let late = TestDevice::enroll(&h, &s.access, "phone", "Late").await;
+    let extra = TestDevice::enroll(&h, &s.access, "phone", "Extra").await;
+    assert_eq!(h.post(&format!("/v1/devices/{}/paired", late.id), Some(&s.access), json!({})).await.0, 200);
+    let (st, v) = h.post(&format!("/v1/devices/{}/paired", extra.id), Some(&s.access), json!({})).await;
+    assert_eq!((st, code_of(&v)), (409, "LIMIT_REACHED"));
+
+    // a waiting phone expires after the TTL: at the next enrolment and in the janitor
+    h.delete(&format!("/v1/devices/{}", late.id), Some(&s.access)).await;
+    h.state.clock.advance(61);
+    let key2 = ed25519_dalek::SigningKey::from_bytes(&[22u8; 32]);
+    let (st, v) = h.post("/v1/devices", Some(&s.access), phone_body(&key2, "Fresh")).await;
+    assert_eq!(st, 200, "{v}");
+    let ids = phone_ids(&h, &s.access).await;
+    assert!(!ids.contains(&extra.id), "the stale waiting phone was purged");
+    let fresh = v["device"]["id"].as_str().unwrap().to_string();
+    let now = h.state.clock.now();
+    let rep = h.state.db.call(move |c| Ok(pm_relay::janitor::run_once_with(c, now + 61, 60)?)).await.unwrap();
+    assert_eq!(rep.unpaired_deleted, 1);
+    assert!(!phone_ids(&h, &s.access).await.contains(&fresh));
+    assert!(phone_ids(&h, &s.access).await.contains(&fourth.id), "paired phones are never purged");
+}
+
+#[tokio::test]
+async fn enrolling_again_while_pairing_restarts_the_waiting_time() {
+    let h = Harness::start_cfg(|c| c.unpaired_phone_ttl_secs = 60).await;
+    let s = h.sign_in_email("again@example.org").await;
+    let key = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+    let (_, v) = h.post("/v1/devices", Some(&s.access), phone_body(&key, "Phone")).await;
+    let id = v["device"]["id"].as_str().unwrap().to_string();
+    h.state.clock.advance(40);
+    let (st, v) = h.post("/v1/devices", Some(&s.access), phone_body(&key, "Phone")).await;
+    assert_eq!((st, v["created"].clone(), v["device"]["id"].as_str().unwrap()), (200, json!(false), id.as_str()));
+    h.state.clock.advance(40);
+    let now = h.state.clock.now();
+    let rep = h.state.db.call(move |c| Ok(pm_relay::janitor::run_once_with(c, now, 60)?)).await.unwrap();
+    assert_eq!(rep.unpaired_deleted, 0, "seen 40 s ago, created 80 s ago: kept");
+    assert_eq!(phone_ids(&h, &s.access).await, vec![id]);
 }
 
 #[tokio::test]

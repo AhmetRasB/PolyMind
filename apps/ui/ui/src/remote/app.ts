@@ -1,6 +1,6 @@
 // Application controller for the remote (phone) build: owns relay client, key store, identity, pairing and the live
 // gateway session. Pages in src/pages/remote/* are thin views over this object.
-import { enrollPhone, type PhoneIdentity } from "./device.ts";
+import { enrollPhone, loadPhoneIdentity, type PhoneIdentity } from "./device.ts";
 import { GatewaySession, type GatewayStatus, type HelloInfo } from "./gateway-lite.ts";
 import { IndexedDbKV, KeyStore, MemoryKV, type KV, type PinnedComputer } from "./key-store.ts";
 import { pairPhone, parsePairingLink, takeFragmentFromLocation, type PairProgress, type ParsedLink } from "./pairing.ts";
@@ -194,14 +194,25 @@ export class App extends EventTarget {
     const session = await this.client.currentSession();
     this.set({ session });
     if (session && !session.termsRequired) {
-      try {
-        await this.ensureIdentity();
-        this.set({ identityError: null });
-      } catch (e) {
-        this.set({ identityError: e instanceof RelayError ? e.code : "ERROR" });
-      }
+      // Only what this phone already has: enrolling happens when pairing starts (an unpaired phone takes no slot).
+      const identity = await loadPhoneIdentity({ proto: this.proto ?? (await loadProto()), store: this.keys, origin: this.origin, accountId: session.accountId }).catch(() => null);
+      this.set({ identity, identityError: null });
     }
     this.set({ computers: await this.keys.listComputers(this.origin) });
+  }
+
+  /** The name this phone shows on the computer. Before pairing it is kept here and used when the phone enrols. */
+  async renameThisPhone(raw: string): Promise<string> {
+    const name = raw.trim();
+    if (!name || [...name].length > 64) throw new RelayError(400, "BAD_NAME", "1 to 64 characters");
+    const id = this.state.identity;
+    if (id) {
+      await this.client.renameDevice(id.deviceId, name);
+      await this.keys.setDevice(this.origin, { deviceId: id.deviceId, accountId: id.accountId, name });
+      this.set({ identity: { ...id, name } });
+    }
+    await this.keys.setSetting(`phoneName:${this.origin}`, name);
+    return name;
   }
 
   async ensureIdentity(): Promise<PhoneIdentity> {
@@ -246,6 +257,9 @@ export class App extends EventTarget {
   }
 
   async pair(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {
+    // Enrol (or confirm the enrolment) now: idempotent for this key, and it restarts the relay's "waiting to pair"
+    // timer. A phone the relay dropped because it never paired gets a new device id here.
+    this.set({ identity: null });
     const identity = await this.ensureIdentity();
     this.pairAbort = new AbortController();
     const c = await pairPhone({ proto: this.proto!, client: this.client, identity, origin: this.origin, input, onProgress, signal: this.pairAbort.signal });
@@ -276,9 +290,9 @@ export class App extends EventTarget {
   async openComputer(id: string): Promise<GatewaySession> {
     if (this.gateway && this.state.activeComputer === id) return this.gateway;
     this.stopGateway();
-    const identity = await this.ensureIdentity();
     const comp = this.state.computers.find((c) => c.id === id);
     if (!comp) throw new RelayError(404, "NOT_PAIRED", "this computer is not paired on this phone");
+    const identity = await this.ensureIdentity();
     const proto = this.proto ?? (await loadProto());
     const g = new GatewaySession({
       makeSocket: () =>

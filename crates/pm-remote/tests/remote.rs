@@ -11,7 +11,7 @@ use pm_relay::github::{GithubProfile, TokenPoll};
 use pm_remote_proto::pairing::b64url_decode_exact;
 use pm_remote_proto::{CloseReason, DeviceGrant, Scope};
 use pm_ui_server::{LinkState, PairMode, PairingState, RemoteControl, RemoteSettingsPatch, SignInMethod, SignInStart, SignInState};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const EMAIL: &str = "owner@example.org";
 
@@ -204,10 +204,17 @@ async fn pair_by_qr_then_chat_round_trips_through_the_real_gateway() {
     let mut conn = phone.pair_qr(&offer.url).await;
     wait_pairing(&d, &offer.pair_id, PairingState::NeedsApproval).await;
     let st = d.link.pairing_status(&offer.pair_id).await.unwrap();
-    assert_eq!(st.candidate.unwrap().name, "iPhone de Ahmet");
+    let cand = st.candidate.unwrap();
+    assert_eq!(cand.name, "iPhone de Ahmet");
+    // QR mode shows the comparison number too, the same one the phone shows
+    assert_eq!(cand.comparison_number.as_deref(), Some(format!("{:06}", conn.sas.unwrap()).as_str()));
     assert!(d.link.list_devices().await.unwrap().is_empty(), "nothing is stored before the desktop approves");
+    // the relay does not count the phone as paired yet
+    let at_relay = |list: Vec<Value>| list.into_iter().find(|x| x["id"] == phone.id.as_str()).unwrap();
+    assert!(at_relay(relay.devices(&phone.access).await)["paired_at"].is_null());
 
     let dev = d.link.pairing_approve(&offer.pair_id, chat(), None).await.unwrap();
+    assert!(at_relay(relay.devices(&phone.access).await)["paired_at"].as_i64().unwrap() > 0, "approval marks the phone paired at the relay");
     assert_eq!((dev.scope, dev.approve_dangerous, dev.name.as_str()), (Scope::Chat, false, "iPhone de Ahmet"));
     let res = conn.recv_json().await.unwrap();
     assert_eq!((res["status"].as_str(), res["scope"].as_str()), (Some("approved"), Some("chat")));
@@ -288,6 +295,38 @@ async fn short_code_pairing_shows_the_same_comparison_number_on_both_screens() {
     d.link.pairing_approve(&offer.pair_id, chat(), Some("Kitchen tablet".into())).await.unwrap();
     assert_eq!(conn.recv_json().await.unwrap()["status"], "approved");
     assert_eq!(d.link.list_devices().await.unwrap()[0].name, "Kitchen tablet");
+}
+
+#[tokio::test]
+async fn approving_one_phone_too_many_is_refused_and_the_request_keeps_waiting() {
+    let (relay, d) = ready().await;
+    pair_phone(&relay, &d, "One", chat()).await;
+    let (_, two) = pair_phone(&relay, &d, "Two", chat()).await;
+    // two phones signed in but are not paired yet: they do not count, so both could enrol
+    let three = Phone::new(&relay, EMAIL, "Three").await;
+    let four = Phone::new(&relay, EMAIL, "Four").await;
+    let offer = d.link.pairing_start(PairMode::Qr).await.unwrap();
+    let mut c3 = three.pair_qr(&offer.url).await;
+    wait_pairing(&d, &offer.pair_id, PairingState::NeedsApproval).await;
+    d.link.pairing_approve(&offer.pair_id, chat(), None).await.unwrap();
+    assert_eq!(c3.recv_json().await.unwrap()["status"], "approved");
+
+    let offer = d.link.pairing_start(PairMode::Qr).await.unwrap();
+    let mut c4 = four.pair_qr(&offer.url).await;
+    wait_pairing(&d, &offer.pair_id, PairingState::NeedsApproval).await;
+    let err = d.link.pairing_approve(&offer.pair_id, chat(), None).await.unwrap_err();
+    assert_eq!(err.code, "REMOTE_LIMIT_REACHED");
+    let st = d.link.pairing_status(&offer.pair_id).await.unwrap();
+    assert_eq!(st.state, PairingState::NeedsApproval, "the phone still waits");
+    assert!(st.candidate.is_some());
+    assert_eq!(d.link.list_devices().await.unwrap().len(), 3);
+    // a bad name is refused without losing the request either
+    assert_eq!(d.link.pairing_approve(&offer.pair_id, chat(), Some("x".repeat(65))).await.unwrap_err().code, "REMOTE_BAD_REQUEST");
+    // free a slot, approve again
+    d.link.revoke_device(&two).await.unwrap();
+    d.link.pairing_approve(&offer.pair_id, chat(), None).await.unwrap();
+    assert_eq!(c4.recv_json().await.unwrap()["status"], "approved");
+    assert_eq!(d.link.list_devices().await.unwrap().len(), 3);
 }
 
 #[tokio::test]
@@ -522,10 +561,16 @@ async fn the_link_survives_a_relay_restart_and_local_use_never_stops() {
     let (desktop_id, key) = desktop_of(&relay, &phone).await;
     let (mut p, _) = phone.open_gateway(&desktop_id, &key).await;
     let mut local = d.local().await;
+    let came_up = d.link.status().await.last_connected_ms.expect("connected since");
 
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let before_stop = pm_types::now_ms();
     relay.stop().await;
     assert!(matches!(p.wait_end().await, Ended::Closed(_) | Ended::Socket));
     wait_until(Duration::from_secs(10), || async { d.link.status().await.link != LinkState::Connected }).await;
+    // offline: "last connected" is when the link went down, not when it came up
+    let last = d.link.status().await.last_connected_ms.expect("last connected");
+    assert!(last >= before_stop && last > came_up, "{last} vs {came_up}");
     assert_eq!(d.link.status().await.phones_online, 0);
     // the desktop UI keeps working while the relay is gone
     assert_eq!(local.request("health", json!({})).await["ok"], true);

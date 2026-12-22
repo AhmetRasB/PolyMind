@@ -5,7 +5,7 @@ import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { SettingsEmpty, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
-import { AUDIT_FILTERS, type AuditFilter, filterAudit } from "../access/remote-logic.ts";
+import { AUDIT_FILTERS, type AuditFilter, distinctDeviceNames, filterAudit } from "../access/remote-logic.ts";
 import {
   refreshAll,
   remoteAudit,
@@ -16,7 +16,7 @@ import {
   refreshAudit,
   startRemoteStore,
 } from "../access/remote-store.ts";
-import { auditEventText, dateText, rs, type RemoteStringKey } from "../access/remote-strings.ts";
+import { auditEventText, dateText, dayText, rs, type RemoteStringKey } from "../access/remote-strings.ts";
 import { scopeLabel } from "../access/remote-ui.tsx";
 import "../access/access.css";
 import "../access/remote.css";
@@ -39,7 +39,10 @@ export function RemoteDevices() {
   const [device, setDevice] = createSignal("");
   const shown = createMemo(() => filterAudit(remoteAudit(), filter(), device() || null));
   const visible = () => remoteAvailable() && (remoteStatus()?.signedIn === true || remoteDevices().length > 0 || remoteAudit().length > 0);
-  const nameOf = (id: string | null, fallback: string | null) => fallback ?? remoteDevices().find((d) => d.id === id)?.name ?? rs("devUnknownPhone");
+  // Phones with the same name get their pairing day; a row shows the phone's current name (after a rename too), and the
+  // name stored with the row only when the phone is gone.
+  const names = createMemo(() => distinctDeviceNames(remoteDevices(), dayText));
+  const nameOf = (id: string | null, stored: string | null) => (id ? names().get(id) : undefined) ?? stored ?? rs("devUnknownPhone");
 
   return (
     <Show when={visible()}>
@@ -58,7 +61,7 @@ export function RemoteDevices() {
               {(d) => (
                 <div class="pm-rm-devrow" data-testid="remote-device-row">
                   <div class="pm-rm-phone__head">
-                    <span class="pm-rm-phone__name">{d().name}</span>
+                    <span class="pm-rm-phone__name">{nameOf(d().id, d().name)}</span>
                     <span class="pm-acc-chip" data-testid="remote-via-relay">
                       {rs("devViaRelay")}
                     </span>
@@ -98,7 +101,7 @@ export function RemoteDevices() {
               <select class="input pm-rm-select" aria-label={rs("devFilterDevice")} value={device()} onChange={(e) => setDevice(e.currentTarget.value)}>
                 <option value="">{rs("devFilterAllDevices")}</option>
                 <For each={remoteDevices()} keyed={(d) => d.id}>
-                  {(d) => <option value={d().id}>{d().name}</option>}
+                  {(d) => <option value={d().id}>{nameOf(d().id, d().name)}</option>}
                 </For>
               </select>
             </label>
@@ -114,7 +117,7 @@ export function RemoteDevices() {
                     <time class="pm-rm-audit__time" datetime={new Date(e().tsMs).toISOString()}>
                       {dateText(e().tsMs, "short")}
                     </time>
-                    <span class="pm-rm-audit__what">
+                    <span class="pm-rm-audit__what" title={e().method ?? undefined}>
                       <strong>{nameOf(e().deviceId, e().deviceName)}</strong> {auditEventText(e().event, e().method)}
                     </span>
                   </li>

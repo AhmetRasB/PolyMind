@@ -1,7 +1,7 @@
 import type { App } from "../../remote/app.ts";
 import { capabilities, parseApproval, type ApprovalView } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
-import { tr } from "../../remote/i18n.ts";
+import { countdown as clock, tr } from "../../remote/i18n.ts";
 import { h, replace } from "./dom.ts";
 import { banner, topBar, type Nav, type Page } from "./common.ts";
 import { connectionBanner } from "./chat.ts";
@@ -61,7 +61,7 @@ export function renderApprovals(app: App, nav: Nav, computerId: string, focus?: 
     const left = Math.max(0, Math.round((c.expiresAtMs - Date.now()) / 1000));
     if (!c.expiresAtMs) return "";
     if (left <= 0) return tr("approvals.expired");
-    return tr("approvals.expiresIn", { t: left >= 60 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}` : `${left} s` });
+    return tr("approvals.expiresIn", { t: clock(left) });
   };
 
   const cardEl = (c: Card) => {

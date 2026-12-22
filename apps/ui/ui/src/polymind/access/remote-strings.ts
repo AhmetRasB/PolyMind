@@ -1,6 +1,7 @@
 // POLYMIND: strings (EN + TR) for Remote access: the Access card, the pairing and sign-in dialogs, the Devices additions
 // and the desktop confirmation of a phone's dangerous approval. Read through `rs()`, which follows the UI locale.
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { remoteErrorCode, remoteRelayCode } from "./remote-logic.ts";
 
 type Entry = readonly [en: string, tr: string];
 
@@ -21,6 +22,7 @@ const S = {
   back: ["Back", "Geri"],
   tryAgain: ["Try again", "Yeniden dene"],
   reload: ["Refresh", "Yenile"],
+  loading: ["Loading remote access…", "Uzaktan erişim yükleniyor…"],
 
   // ---------------------------------------------------------------- state 1: signed out
   localOnlyTitle: ["Polymind is local only", "Polymind şu an yalnızca yerel"],
@@ -52,7 +54,8 @@ const S = {
   ],
   siCodeLabel: ["Your code", "Kodunuz"],
   siOpenGithub: ["Open github.com/login/device", "github.com/login/device adresini aç"],
-  siWaiting: ["Waiting for you to approve…", "Onayınız bekleniyor…"],
+  siWaiting: ["Waiting for you to approve on GitHub…", "GitHub'da onaylamanız bekleniyor…"],
+  siWaitingEmail: ["Waiting for the code…", "Kod bekleniyor…"],
   siEmailStep: [
     "If the address can receive mail, a message with an 8-digit code is on its way. Type the code here, or open the link in the message.",
     "Adres posta alabiliyorsa 8 haneli kodlu bir ileti yolda. Kodu buraya yazın ya da iletideki bağlantıyı açın.",
@@ -62,6 +65,7 @@ const S = {
   siVerify: ["Verify", "Doğrula"],
   siVerifying: ["Checking…", "Denetleniyor…"],
   siCodeInvalid: ["The code has 8 digits.", "Kod 8 haneli."],
+  siCodeWrong: ["That code is not right. Check the mail and try again.", "Kod doğru değil. İletiyi kontrol edip yeniden deneyin."],
   siApproved: ["Signed in.", "Giriş yapıldı."],
   siDenied: ["The sign-in was declined.", "Giriş reddedildi."],
   siExpired: ["The code expired. Start again.", "Kodun süresi doldu. Yeniden başlayın."],
@@ -108,11 +112,33 @@ const S = {
     "Açıkken bu bilgisayar aktarıcı üzerinden ulaşılabilir kalır; eşleşmiş bir telefon bağlanabilir.",
   ],
   linkOffDesc: ["Off: no phone can reach this computer.", "Kapalı: hiçbir telefon bu bilgisayara ulaşamaz."],
+  signedInLinkOff: [
+    "Signed in. \"Link to my phones\" is off (signing out turns it off): switch it on so your phones can reach this computer.",
+    "Giriş yapıldı. \"Telefonlarıma bağlantı\" kapalı (çıkış yapınca kapanır): telefonlarınızın bu bilgisayara ulaşması için açın.",
+  ],
   linkOnline: ["Online", "Çevrimiçi"],
   linkConnecting: ["Connecting…", "Bağlanıyor…"],
   linkOffline: ["Off", "Kapalı"],
   linkError: ["Offline", "Çevrimdışı"],
   linkLast: ["Last connected {t}.", "Son bağlantı {t}."],
+  linkSince: ["Connected since {t}.", "{t} tarihinden beri bağlı."],
+  linkErrRetry: ["Cannot reach the relay. Polymind keeps trying.", "Aktarıcıya ulaşılamıyor. Polymind denemeye devam ediyor."],
+  linkErrLimit: [
+    "Another computer is already linked to this account. Only one computer can be linked at a time.",
+    "Bu hesaba zaten başka bir bilgisayar bağlı. Aynı anda yalnızca bir bilgisayar bağlanabilir.",
+  ],
+  linkErrRevoked: [
+    "This computer was removed from the account. Sign out, then sign in again.",
+    "Bu bilgisayar hesaptan kaldırıldı. Çıkış yapıp yeniden giriş yapın.",
+  ],
+  linkErrAuth: [
+    "The relay did not accept this computer's sign-in. Sign out, then sign in again.",
+    "Aktarıcı bu bilgisayarın girişini kabul etmedi. Çıkış yapıp yeniden giriş yapın.",
+  ],
+  linkErrReplaced: [
+    "Another Polymind on this account took over the link. It reconnects by itself.",
+    "Bu hesaptaki başka bir Polymind bağlantıyı devraldı. Kendiliğinden yeniden bağlanır.",
+  ],
   trayTitle: ["Keep running in the tray when I close the window", "Pencereyi kapatınca tepsi alanında çalışmaya devam et"],
   trayDesc: [
     "Closing the window then hides Polymind instead of quitting it, so your phone can still reach it. Quit from the tray menu.",
@@ -145,6 +171,7 @@ const S = {
   phonesCount: ["{online} of {total} online now", "{total} telefondan {online} tanesi şu an çevrimiçi"],
   pairAction: ["Pair a phone", "Telefon eşle"],
   pairNeedsLink: ["Turn the link on to pair a phone.", "Telefon eşlemek için bağlantıyı açın."],
+  pairNeedsOnline: ["Pairing needs the link to be online.", "Eşleme için bağlantının çevrimiçi olması gerekir."],
   phonesNone: [
     "No phone is paired yet. Pair one to chat with Polymind away from this computer.",
     "Henüz eşleşmiş telefon yok. Bilgisayarınızdan uzakken Polymind ile sohbet etmek için bir telefon eşleyin.",
@@ -169,9 +196,17 @@ const S = {
     "Off (recommended): when this phone allows a dangerous command, you confirm it on this computer first.",
     "Kapalı (önerilen): bu telefon tehlikeli bir komuta izin verdiğinde önce bu bilgisayarda siz onaylarsınız.",
   ],
+  dangerousHelpOn: [
+    "On: a dangerous command this phone allows runs without asking you here. Turn it off to confirm each one on this computer.",
+    "Açık: bu telefonun izin verdiği tehlikeli bir komut burada size sorulmadan çalışır. Her birini bu bilgisayarda onaylamak için kapatın.",
+  ],
   dangerousHelpNew: [
     "Off (recommended): a dangerous command allowed from this phone still needs your confirmation on this computer.",
     "Kapalı (önerilen): bu telefondan izin verilen tehlikeli bir komut yine bu bilgisayarda sizin onayınızı ister.",
+  ],
+  dangerousHelpNewOn: [
+    "On: dangerous commands allowed from this phone run without your confirmation on this computer.",
+    "Açık: bu telefondan izin verilen tehlikeli komutlar bu bilgisayarda onayınız olmadan çalışır.",
   ],
   dangerousNeedsApprove: ["Only matters for \"Chat and approvals\" and \"Full\".", "Yalnızca \"Sohbet ve onaylar\" ve \"Tam\" için geçerli."],
   dangerousBadge: ["Approves dangerous actions alone", "Tehlikeli işlemleri tek başına onaylar"],
@@ -187,6 +222,8 @@ const S = {
   renameTitle: ["Rename this phone", "Telefonu yeniden adlandır"],
   renameLabel: ["Phone name", "Telefon adı"],
   renamed: ["Renamed to {name}.", "Adı {name} oldu."],
+  renameTooLong: ["Use at most 64 characters.", "En çok 64 karakter kullanın."],
+  renameInvalid: ["Use 1 to 64 letters, digits or symbols (no line breaks).", "1 ile 64 arasında harf, rakam ya da simge kullanın (satır sonu olmadan)."],
   revoke: ["Revoke…", "Erişimi kaldır…"],
   revokeTitle: ["Revoke {name}?", "{name} erişimi kaldırılsın mı?"],
   revokeBody: [
@@ -206,21 +243,26 @@ const S = {
   ],
   pairQrAlt: ["QR code for pairing a phone", "Telefon eşleştirmek için QR kodu"],
   pairShortStep: [
-    "On your phone open Polymind, choose \"Enter a code\" and type this code. Then compare the number your phone shows with the one here.",
-    "Telefonunuzda Polymind'i açın, \"Kod gir\"i seçip bu kodu yazın. Sonra telefonda görünen sayıyı buradakiyle karşılaştırın.",
+    "On your phone open Polymind, go to \"Type the short code\", type this code and tap \"Pair with code\". Then compare the number your phone shows with the one here.",
+    "Telefonunuzda Polymind'i açın, \"Kısa kodu yazın\" bölümüne bu kodu yazıp \"Kodla eşleştir\"e dokunun. Sonra telefonda görünen sayıyı buradakiyle karşılaştırın.",
   ],
   pairShortCode: ["Pairing code", "Eşleşme kodu"],
   pairUseCode: ["No camera? Use a short code instead", "Kamera yok mu? Bunun yerine kısa kod kullanın"],
   pairUseQr: ["Use the QR code instead", "Bunun yerine QR kodunu kullanın"],
-  pairExpiresIn: ["Valid for {t}", "{t} geçerli"],
+  pairExpiresIn: ["Valid for {t}", "Geçerlilik: {t}"],
   pairExpired: ["This code expired.", "Bu kodun süresi doldu."],
   pairNewCode: ["Get a new code", "Yeni kod al"],
   pairSecret: ["Do not share this code. Anyone who scans it can ask to pair.", "Bu kodu paylaşmayın. Okutan herkes eşleşme isteyebilir."],
+  pairSecretShort: ["Do not share this code. Anyone who types it can ask to pair.", "Bu kodu paylaşmayın. Yazan herkes eşleşme isteyebilir."],
   pairWaiting: ["Waiting for the phone…", "Telefon bekleniyor…"],
   pairConnecting: ["A phone is connecting…", "Bir telefon bağlanıyor…"],
   pairApproveTitle: ["A phone wants to pair", "Bir telefon eşleşmek istiyor"],
   pairCandidate: ["Phone: {name}", "Telefon: {name}"],
   pairCompare: ["Check that your phone shows this number:", "Telefonunuzun şu sayıyı gösterdiğini doğrulayın:"],
+  pairCompareQr: [
+    "It scanned the QR code from this screen. Check that your phone shows this number:",
+    "Bu ekrandaki QR kodunu okuttu. Telefonunuzun şu sayıyı gösterdiğini doğrulayın:",
+  ],
   pairCompareHint: ["If the numbers differ, press Deny.", "Sayılar farklıysa Reddet'e basın."],
   pairQrNote: [
     "It scanned the QR code from this screen. Only approve if you just scanned it yourself.",
@@ -236,6 +278,15 @@ const S = {
   pairFailed: ["Pairing did not work. Try again.", "Eşleşme yapılamadı. Yeniden deneyin."],
   pairStartFailed: ["Could not start pairing: {error}", "Eşleşme başlatılamadı: {error}"],
   pairLimit: ["This account already has the most phones allowed. Revoke one first.", "Bu hesap izin verilen en çok telefona ulaştı. Önce birinin erişimini kaldırın."],
+  pairLimitApprove: [
+    "This account already has 3 paired phones. Deny this phone, revoke one in the list, then pair again.",
+    "Bu hesapta zaten 3 eşleşmiş telefon var. Bu telefonu reddedin, listeden birinin erişimini kaldırın, sonra yeniden eşleyin.",
+  ],
+  pairOffline: [
+    "This computer is not connected to the relay right now. Wait until the link shows Online, then try again.",
+    "Bu bilgisayar şu an aktarıcıya bağlı değil. Bağlantı Çevrimiçi görünene kadar bekleyip yeniden deneyin.",
+  ],
+  pairDangerConfirmTitle: ["Let this phone approve dangerous actions by itself?", "Bu telefon tehlikeli işlemleri tek başına onaylayabilsin mi?"],
 
   // ---------------------------------------------------------------- desktop confirmation dialog
   cfTitle: ["Allow this action from your phone?", "Bu işleme telefondan izin verilsin mi?"],
@@ -266,6 +317,13 @@ const S = {
   cfPill: ["{device} is waiting for your OK to run a dangerous action.", "{device}, tehlikeli bir işlem için onayınızı bekliyor."],
   cfPillMore: ["{n} phone requests are waiting for your OK.", "{n} telefon isteği onayınızı bekliyor."],
   cfPillReview: ["Review", "İncele"],
+  cfPillShort: ["Phone asks: dangerous action", "Telefon soruyor: tehlikeli işlem"],
+  cfPillShortMore: ["{n} phone requests", "{n} telefon isteği"],
+  cfBroken: [
+    "A phone request is waiting, but it could not be shown. Try again, or open the Access page.",
+    "Bir telefon isteği bekliyor ama gösterilemedi. Yeniden deneyin ya da Erişim sayfasını açın.",
+  ],
+  cfBrokenShort: ["Phone request waiting", "Telefon isteği bekliyor"],
   cfCardTitle: ["Waiting for your OK", "Onayınız bekleniyor"],
   cfCardBody: [
     "{device} asked to allow a dangerous action. Open it to read it and decide.",
@@ -300,7 +358,17 @@ const S = {
   devUnknownPhone: ["Unknown phone", "Bilinmeyen telefon"],
   ev_connected: ["connected", "bağlandı"],
   ev_disconnected: ["disconnected", "bağlantıyı kesti"],
-  ev_method_denied: ["request refused: {method}", "istek reddedildi: {method}"],
+  ev_method_denied: ["was refused: {method}", "reddedildi: {method}"],
+  m_chat: ["sending or changing chat messages", "sohbet mesajı gönderme ya da değiştirme"],
+  m_approval: ["answering an approval", "bir onayı yanıtlama"],
+  m_sessions: ["changing a chat", "bir sohbeti değiştirme"],
+  m_files: ["changing a file", "bir dosyayı değiştirme"],
+  m_ide: ["using the code editor", "kod düzenleyiciyi kullanma"],
+  m_settings: ["changing settings", "ayarları değiştirme"],
+  m_remote: ["changing remote access", "uzaktan erişimi değiştirme"],
+  m_agents: ["changing agents", "ajanları değiştirme"],
+  m_run: ["starting or stopping a run", "bir çalıştırmayı başlatma ya da durdurma"],
+  m_other: ["an action this phone may not do", "bu telefonun yapamayacağı bir işlem"],
   ev_method_denied_plain: ["request refused", "istek reddedildi"],
   ev_rate_limited: ["too many requests, slowed down", "çok fazla istek, yavaşlatıldı"],
   ev_approval_resolved_remote: ["answered an approval", "bir onayı yanıtladı"],
@@ -312,6 +380,26 @@ const S = {
   ev_paired: ["paired", "eşleşti"],
   ev_revoked: ["revoked", "erişimi kaldırıldı"],
   ev_other: ["{event}", "{event}"],
+
+  // ---------------------------------------------------------------- errors (by stable code; never the server's English text)
+  errGeneric: ["Something went wrong. Try again.", "Bir şeyler ters gitti. Yeniden deneyin."],
+  errNotConnected: ["Polymind is not connected to its local service yet. Wait a moment and try again.", "Polymind henüz yerel hizmetine bağlı değil. Biraz bekleyip yeniden deneyin."],
+  errUnavailable: [
+    "Remote access cannot reach the relay right now. Check that the link is on and Online, then try again.",
+    "Uzaktan erişim şu an aktarıcıya ulaşamıyor. Bağlantının açık ve Çevrimiçi olduğunu kontrol edip yeniden deneyin.",
+  ],
+  errNotSignedIn: ["You are signed out of remote access. Sign in again.", "Uzaktan erişimden çıkış yapılmış. Yeniden giriş yapın."],
+  errDeviceGone: ["That phone is no longer paired. The list was refreshed.", "Bu telefon artık eşleşmiş değil. Liste yenilendi."],
+  errPairingGone: ["This pairing is no longer active. Get a new code.", "Bu eşleşme artık etkin değil. Yeni kod alın."],
+  errBadRequest: ["That was not accepted. Check what you entered and try again.", "Bu kabul edilmedi. Girdiğinizi kontrol edip yeniden deneyin."],
+  errRelay: ["The relay reported a problem. Try again in a moment.", "Aktarıcı bir sorun bildirdi. Biraz sonra yeniden deneyin."],
+  errRateLimited: ["Too many attempts. Wait a bit and try again.", "Çok fazla deneme. Biraz bekleyip yeniden deneyin."],
+  errMailUnavailable: ["Email sign-in is not available right now. Use GitHub instead.", "E-postayla giriş şu an kullanılamıyor. Bunun yerine GitHub'ı kullanın."],
+  errGithubUnavailable: ["GitHub sign-in is not set up on this relay. Use email instead.", "Bu aktarıcıda GitHub girişi kurulu değil. Bunun yerine e-postayı kullanın."],
+  errUpstream: ["GitHub did not answer. Try again.", "GitHub yanıt vermedi. Yeniden deneyin."],
+  errSuspended: ["This account is suspended.", "Bu hesap askıya alındı."],
+  errDeviceRevoked: ["This computer was removed from the account. Sign out, then sign in again.", "Bu bilgisayar hesaptan kaldırıldı. Çıkış yapıp yeniden giriş yapın."],
+  errStore: ["This computer could not save the change. Try again.", "Bu bilgisayar değişikliği kaydedemedi. Yeniden deneyin."],
 } as const satisfies Record<string, Entry>;
 
 export type RemoteStringKey = keyof typeof S;
@@ -329,6 +417,96 @@ export function rs(key: RemoteStringKey, vars?: Record<string, string | number>)
 
 export const REMOTE_STRINGS: Readonly<Record<RemoteStringKey, Entry>> = S;
 
+const BY_CODE: Record<string, RemoteStringKey> = {
+  REMOTE_UNAVAILABLE: "errUnavailable",
+  REMOTE_NOT_SIGNED_IN: "errNotSignedIn",
+  REMOTE_TERMS_REQUIRED: "siTerms",
+  REMOTE_DEVICE_NOT_FOUND: "errDeviceGone",
+  REMOTE_PAIRING_NOT_FOUND: "errPairingGone",
+  REMOTE_LIMIT_REACHED: "pairLimit",
+  REMOTE_BAD_REQUEST: "errBadRequest",
+  REMOTE_RELAY_ERROR: "errRelay",
+  REMOTE_RATE_LIMITED: "errRateLimited",
+};
+
+/** The relay's own codes (`details.relayCode`), more precise than the `REMOTE_*` code they arrive with. */
+const BY_RELAY_CODE: Record<string, RemoteStringKey> = {
+  CODE_INVALID: "siCodeWrong",
+  CODE_BURNED: "siExpired",
+  AUTH_EXPIRED: "siExpired",
+  AUTH_DENIED: "siDenied",
+  RATE_LIMITED: "errRateLimited",
+  MAIL_UNAVAILABLE: "errMailUnavailable",
+  GITHUB_UNAVAILABLE: "errGithubUnavailable",
+  UPSTREAM_ERROR: "errUpstream",
+  ACCOUNT_SUSPENDED: "errSuspended",
+  TERMS_REQUIRED: "siTerms",
+  TERMS_VERSION_MISMATCH: "siTerms",
+  DEVICE_REVOKED: "errDeviceRevoked",
+  LIMIT_REACHED: "pairLimit",
+  OFFER_INVALID: "errPairingGone",
+};
+
+/**
+ * A failed remote call in the user's language. Only stable codes are read (`details.relayCode`, then `details.code`);
+ * the server's English message never reaches the screen. `overrides` lets a caller say something more specific.
+ */
+export function remoteErrorText(error: unknown, overrides: Partial<Record<string, RemoteStringKey>> = {}): string {
+  const relay = remoteRelayCode(error);
+  const code = remoteErrorCode(error);
+  const key = (relay ? (overrides[relay] ?? BY_RELAY_CODE[relay]) : undefined) ?? overrides[code] ?? BY_CODE[code];
+  if (key) {
+    return rs(key);
+  }
+  if (error instanceof Error && error.message === "not connected") {
+    return rs("errNotConnected");
+  }
+  return rs("errGeneric");
+}
+
+/** The link's last failure (`status.linkError`, a stable code) as a sentence. */
+export function linkErrorText(code: string): string {
+  switch (code) {
+    case "REMOTE_LIMIT_REACHED":
+    case "LIMIT_REACHED":
+      return rs("linkErrLimit");
+    case "DEVICE_REVOKED":
+      return rs("linkErrRevoked");
+    case "UNAUTHORIZED":
+    case "REMOTE_NOT_SIGNED_IN":
+      return rs("linkErrAuth");
+    case "REPLACED":
+      return rs("linkErrReplaced");
+    case "REMOTE_TERMS_REQUIRED":
+    case "TERMS_REQUIRED":
+      return rs("siTerms");
+    default:
+      return rs("linkErrRetry");
+  }
+}
+
+const METHOD_GROUPS: ReadonlyArray<readonly [RegExp, RemoteStringKey]> = [
+  [/^polymind\.remote\./, "m_remote"],
+  [/^polymind\.ide\.file\.|^files?\./, "m_files"],
+  [/^polymind\.ide\./, "m_ide"],
+  [/^(exec|plugin)?\.?approval\./, "m_approval"],
+  [/^chat\./, "m_chat"],
+  [/^sessions?\./, "m_sessions"],
+  [/^agents?\./, "m_agents"],
+  [/^(run|runs|cron|automation)\./, "m_run"],
+  [/^(config|settings|polymind\.(secrets|settings|local|system))\./, "m_settings"],
+];
+
+/** What a refused method was about, in words (the raw id stays available as a tooltip). */
+export function methodLabel(method: string): string {
+  for (const [re, key] of METHOD_GROUPS) {
+    if (re.test(method)) {
+      return rs(key);
+    }
+  }
+  return rs("m_other");
+}
+
 /** Words for an audit event, as a sentence tail: "<phone> <this>". */
 export function auditEventText(event: string, method: string | null): string {
   switch (event) {
@@ -337,7 +515,7 @@ export function auditEventText(event: string, method: string | null): string {
     case "disconnected":
       return rs("ev_disconnected");
     case "method_denied":
-      return method ? rs("ev_method_denied", { method }) : rs("ev_method_denied_plain");
+      return method ? rs("ev_method_denied", { method: methodLabel(method) }) : rs("ev_method_denied_plain");
     case "rate_limited":
       return rs("ev_rate_limited");
     case "approval_resolved_remote":
@@ -358,6 +536,30 @@ export function auditEventText(event: string, method: string | null): string {
       return rs("ev_revoked");
     default:
       return rs("ev_other", { event });
+  }
+}
+
+/** A short day ("22 Dec") in the language of the UI, used to tell phones with the same name apart. */
+export function dayText(ms: number | null | undefined): string {
+  if (!ms) {
+    return "";
+  }
+  try {
+    return new Date(ms).toLocaleDateString(getLocale() === "tr" ? "tr-TR" : undefined, { day: "numeric", month: "short" });
+  } catch {
+    return "";
+  }
+}
+
+/** A time for "connected since": only the clock time when it is today, otherwise the date too. */
+export function sinceText(ms: number, nowMs: number = Date.now()): string {
+  const d = new Date(ms);
+  const today = new Date(nowMs).toDateString() === d.toDateString();
+  try {
+    const locale = getLocale() === "tr" ? "tr-TR" : undefined;
+    return today ? d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : dateText(ms);
+  } catch {
+    return "";
   }
 }
 

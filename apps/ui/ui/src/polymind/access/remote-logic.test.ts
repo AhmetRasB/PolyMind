@@ -6,9 +6,12 @@ import {
   CONFIRMATION_TIMEOUT_MS,
   auditGroup,
   codeDigits,
+  confirmationText,
   countdownText,
   dangerousFlagApplies,
+  deviceNameProblem,
   dialogConfirmation,
+  distinctDeviceNames,
   exportFileName,
   filterAudit,
   isTerminalPairState,
@@ -20,12 +23,13 @@ import {
   nextPollDelayMs,
   remainingShare,
   remoteErrorCode,
+  remoteRelayCode,
   removeConfirmation,
   scopePatch,
   upsertConfirmation,
 } from "./remote-logic.ts";
 import { applyConfirmationEvent } from "./remote-store.ts";
-import { REMOTE_STRINGS, auditEventText } from "./remote-strings.ts";
+import { REMOTE_STRINGS, auditEventText, linkErrorText, methodLabel, remoteErrorText } from "./remote-strings.ts";
 
 const conf = (id: string, requestedAtMs: number, expiresAtMs = requestedAtMs + CONFIRMATION_TIMEOUT_MS): Confirmation => ({
   approvalId: id,
@@ -151,7 +155,9 @@ describe("remote audit list", () => {
     for (const ev of ["connected", "disconnected", "method_denied", "rate_limited", "approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired", "scope_changed", "paired", "revoked"]) {
       expect(auditEventText(ev, "polymind.x")).not.toMatch(/^ev_/);
     }
-    expect(auditEventText("method_denied", "polymind.ide.file.write")).toContain("polymind.ide.file.write");
+    // a readable group in the sentence; the raw method name is only in the row's tooltip
+    expect(auditEventText("method_denied", "polymind.ide.file.write")).not.toContain("polymind.ide.file.write");
+    expect(auditEventText("method_denied", "polymind.ide.file.write")).toContain(methodLabel("polymind.ide.file.write"));
   });
 });
 
@@ -209,5 +215,51 @@ describe("remote strings", () => {
     for (const word of ["price", "billing", "credit card", "invoice", "subscription", "ücret", "fatura", "abonelik"]) {
       expect(text, word).not.toContain(word);
     }
+  });
+});
+
+describe("remote confirmation text (server sends detail: null for some tools)", () => {
+  it("never throws and falls back from detail to summary to tool name", () => {
+    const base = conf("a", 0);
+    expect(confirmationText({ ...base, detail: null })).toBe(base.summary);
+    expect(confirmationText({ ...base, detail: "   " })).toBe(base.summary);
+    expect(confirmationText({ ...base, detail: null, summary: "" })).toBe(base.toolName);
+    expect(confirmationText({ ...base, detail: "rm -rf build" })).toBe("rm -rf build");
+    expect(() => confirmationText({ ...base, detail: undefined as unknown as null })).not.toThrow();
+  });
+});
+
+describe("remote error text: codes never reach the user", () => {
+  it("maps relay and REMOTE_* codes to sentences", () => {
+    const relay = { code: "INVALID_REQUEST", message: "CODE_INVALID: wrong code", details: { code: "REMOTE_BAD_REQUEST", relayCode: "CODE_INVALID" } };
+    expect(remoteRelayCode(relay)).toBe("CODE_INVALID");
+    expect(remoteErrorText(relay)).toBe(REMOTE_STRINGS.siCodeWrong[0]);
+    const unavailable = remoteErrorText({ details: { code: "REMOTE_UNAVAILABLE" }, message: "REMOTE_UNAVAILABLE" });
+    expect(unavailable).not.toContain("REMOTE_");
+    expect(remoteErrorText(new Error("socket hang up"))).toBe(REMOTE_STRINGS.errGeneric[0]);
+    expect(remoteErrorText({ details: { code: "REMOTE_BAD_REQUEST" } }, { REMOTE_BAD_REQUEST: "renameInvalid" })).toBe(REMOTE_STRINGS.renameInvalid[0]);
+    for (const code of ["LIMIT_REACHED", "DEVICE_REVOKED", "UNAUTHORIZED", "REPLACED", "SOMETHING_NEW"]) {
+      expect(linkErrorText(code), code).not.toMatch(/[A-Z]{2,}_[A-Z]/);
+    }
+  });
+});
+
+describe("phone names", () => {
+  it("rejects empty, too long and control characters", () => {
+    expect(deviceNameProblem("  ")).toBe("empty");
+    expect(deviceNameProblem("x".repeat(65))).toBe("long");
+    expect(deviceNameProblem("x".repeat(64))).toBeNull();
+    expect(deviceNameProblem("a\u0007b")).toBe("invalid");
+    expect(deviceNameProblem("Ahmet'in iPhone'u")).toBeNull();
+  });
+  it("tells phones with the same name apart by pairing day, then by id", () => {
+    const day = (ms: number | null | undefined) => (ms ? `d${Math.floor(ms / 86_400_000)}` : "");
+    const dev = (id: string, name: string, createdMs: number) => ({ id, name, createdMs }) as never;
+    const m = distinctDeviceNames([dev("aaaa1", "iPhone", 1), dev("bbbb2", "iPhone", 86_400_000 * 3), dev("cccc3", "Pixel", 0)], day);
+    expect(m.get("cccc3")).toBe("Pixel");
+    expect(m.get("aaaa1")).toBe("iPhone (d0)");
+    expect(m.get("bbbb2")).toBe("iPhone (d3)");
+    const same = distinctDeviceNames([dev("aaaa1", "iPhone", 10), dev("bbbb2", "iPhone", 20)], day);
+    expect(same.get("aaaa1")).not.toBe(same.get("bbbb2"));
   });
 });

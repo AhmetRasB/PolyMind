@@ -96,7 +96,8 @@ export type Confirmation = {
   deviceName: string;
   decision: "allow-once" | "allow-always";
   summary: string;
-  detail: string;
+  /** Older servers (and tool requests without a detail) sent `null`; treat it like "". */
+  detail: string | null;
   cwd: string | null;
   toolName: string | null;
   agentId: string | null;
@@ -159,6 +160,59 @@ export function remoteErrorCode(error: unknown): string {
   return "";
 }
 
+/** The relay's own code of a failed remote call (`error.details.relayCode`, for example `CODE_INVALID`), or "". */
+export function remoteRelayCode(error: unknown): string {
+  if (typeof error === "object" && error !== null) {
+    const details = (error as { details?: unknown }).details;
+    if (typeof details === "object" && details !== null) {
+      const code = (details as { relayCode?: unknown }).relayCode;
+      if (typeof code === "string") {
+        return code;
+      }
+    }
+  }
+  return "";
+}
+
+/** A phone name the user may type: 1 to 64 characters after trimming, no control characters. */
+export function deviceNameProblem(raw: string): "empty" | "long" | "invalid" | null {
+  const name = raw.trim();
+  if (name === "") {
+    return "empty";
+  }
+  if ([...name].length > 64) {
+    return "long";
+  }
+  // eslint-disable-next-line no-control-regex
+  return /[\u0000-\u001f\u007f-\u009f]/.test(name) ? "invalid" : null;
+}
+
+/**
+ * Names to show for a list of phones: a name that two phones share gets the pairing day (and, if that is the same
+ * too, the start of the id) so "Mac (Chrome)" and "Mac (Chrome)" can be told apart.
+ */
+export function distinctDeviceNames(devices: readonly Pick<RemoteDevice, "id" | "name" | "createdMs">[], day: (ms: number) => string): Map<string, string> {
+  const out = new Map<string, string>();
+  const byName = new Map<string, Pick<RemoteDevice, "id" | "name" | "createdMs">[]>();
+  for (const d of devices) {
+    const key = d.name.trim().toLowerCase();
+    byName.set(key, [...(byName.get(key) ?? []), d]);
+  }
+  for (const group of byName.values()) {
+    const days = group.map((d) => day(d.createdMs));
+    for (const d of group) {
+      if (group.length === 1) {
+        out.set(d.id, d.name);
+        continue;
+      }
+      const when = day(d.createdMs);
+      const sameDay = days.filter((x) => x === when).length > 1;
+      out.set(d.id, sameDay ? `${d.name} (${when}, ${d.id.slice(0, 4)})` : `${d.name} (${when})`);
+    }
+  }
+  return out;
+}
+
 /** Only `approve` and `full` can resolve approvals, so the dangerous flag means nothing below them. */
 export function dangerousFlagApplies(scope: RemoteScope): boolean {
   return scope === "approve" || scope === "full";
@@ -217,6 +271,22 @@ export function upsertConfirmation(list: readonly Confirmation[], next: Confirma
 
 export function removeConfirmation(list: readonly Confirmation[], approvalId: string): Confirmation[] {
   return list.filter((c) => c.approvalId !== approvalId);
+}
+
+/**
+ * What the confirmation dialog shows as "it wants to run": the detail when it says more than the summary, otherwise the
+ * summary, otherwise the tool name. Never throws on missing fields (a crash here took down the whole shell once).
+ */
+export function confirmationText(c: Pick<Confirmation, "summary" | "detail" | "toolName">): string {
+  const summary = typeof c.summary === "string" ? c.summary.trim() : "";
+  const detail = typeof c.detail === "string" ? c.detail.trim() : "";
+  if (detail !== "" && detail !== summary) {
+    return detail;
+  }
+  if (summary !== "") {
+    return summary;
+  }
+  return typeof c.toolName === "string" ? c.toolName : "";
 }
 
 /** Drop confirmations whose deadline has passed (the server answers deny at that point). */

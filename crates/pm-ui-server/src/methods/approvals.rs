@@ -167,6 +167,9 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
         ApprovalKind::Exec => (req["command"].as_str().unwrap_or(""), req["detail"].as_str()),
         ApprovalKind::Plugin => (req["title"].as_str().unwrap_or(""), req["detail"].as_str()),
     };
+    // Never an empty dialog: without a command or title the tool name is what the user can judge.
+    let summary = if summary.trim().is_empty() { req["toolName"].as_str().unwrap_or("") } else { summary };
+    let detail = detail.filter(|d| !d.trim().is_empty());
     let timeout = ctx.confirm_timeout_ms.load(std::sync::atomic::Ordering::SeqCst) as i64;
     let t = now();
     let c = Confirmation {

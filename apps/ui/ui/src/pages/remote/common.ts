@@ -18,7 +18,7 @@ export function relayErrorText(e: unknown): string {
     const key = `err.${e.code}`;
     const base = tr(key, {}, null) ?? tr("err.generic");
     if (e.code === "RATE_LIMITED" && e.retryAfter) return `${base} (${e.retryAfter} s)`;
-    if (e.code === "CODE_INVALID" && typeof e.details.attempts_left === "number") return `${base} (${e.details.attempts_left})`;
+    if (e.code === "CODE_INVALID" && typeof e.details.attempts_left === "number") return tr("err.CODE_INVALID.left", { n: e.details.attempts_left });
     return base;
   }
   if (e instanceof PairError) return tr(`pair.err.${e.code}`, {}, null) ?? (e.kind ? tr(`pair.kind.${e.kind}`, {}, null) : null) ?? tr("pair.err.generic");

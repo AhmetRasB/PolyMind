@@ -3,7 +3,7 @@
 import { createEffect, createMemo, createSignal, Show, onSettled } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { QrCode } from "../../components/solid/qr-code.tsx";
-import { errorText } from "./rpc.ts";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
   type PairingOffer,
@@ -23,7 +23,7 @@ import {
   remainingShare,
 } from "./remote-logic.ts";
 import { acquireClock, pairingRevision, refreshAll, refreshDevices, remoteCall, remoteNow } from "./remote-store.ts";
-import { rs } from "./remote-strings.ts";
+import { remoteErrorText, rs } from "./remote-strings.ts";
 import { DangerousToggle, RemoteDialog, ScopeChooser } from "./remote-ui.tsx";
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -60,7 +60,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
       });
     } catch (e) {
       if (mine === run && !disposed) {
-        setStartError(remoteErrorCode(e) === "REMOTE_TERMS_REQUIRED" ? rs("siTerms") : rs("siStartFailed", { error: errorText(e) }));
+        setStartError(remoteErrorCode(e) === "REMOTE_TERMS_REQUIRED" ? rs("siTerms") : rs("siStartFailed", { error: remoteErrorText(e) }));
       }
       return;
     }
@@ -87,7 +87,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
       } catch (e) {
         if (!disposed && mine === run) {
           finished = true;
-          setEnd({ kind: "failed", error: errorText(e) });
+          setEnd({ kind: "failed", error: remoteErrorText(e) });
         }
         return;
       }
@@ -106,7 +106,8 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
         props.onClose(true);
         return;
       }
-      setEnd({ kind: r.status === "terms_required" ? "terms" : r.status, error: r.error });
+      // `error` is a relay code (for example UPSTREAM_ERROR): shown as a sentence, never as the code.
+      setEnd({ kind: r.status === "terms_required" ? "terms" : r.status, error: r.error ? remoteErrorText({ details: { relayCode: r.error } }) : null });
       return;
     }
   }
@@ -122,7 +123,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
     try {
       await remoteCall("polymind.remote.signIn.verify", { requestId, code: digits });
     } catch (e) {
-      setVerifyError(errorText(e));
+      setVerifyError(remoteErrorText(e));
     } finally {
       setVerifying(false);
     }
@@ -185,7 +186,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
               when={p().method === "github"}
               fallback={
                 <div class="pm-rm-stack">
-                  <p class="pm-acc-hint">{p().message ?? rs("siEmailSent", { email: props.email.trim() })}</p>
+                  <p class="pm-acc-hint">{rs("siEmailSent", { email: props.email.trim() })}</p>
                   <p class="pm-acc-hint">{rs("siEmailStep")}</p>
                   <form
                     class="pm-rm-inline"
@@ -234,7 +235,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
         </Show>
         <p class="pm-rm-waiting" role="status" aria-live="polite">
           <span class="pm-rm-spinner" aria-hidden="true" />
-          {rs("siWaiting")}
+          {props.method === "email" ? rs("siWaitingEmail") : rs("siWaiting")}
         </p>
       </Show>
     </RemoteDialog>
@@ -250,6 +251,8 @@ export function PairDialog(props: { onClose: () => void }) {
   const [offer, setOffer] = createSignal<PairingOffer | null>(null);
   const [status, setStatus] = createSignal<PairingStatus | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  /** False when a new code cannot help (phone limit, computer offline): "Get a new code" is not offered then. */
+  const [errorRetry, setErrorRetry] = createSignal(true);
   const [busy, setBusy] = createSignal(false);
   const [name, setName] = createSignal<string | null>(null);
   const [scope, setScope] = createSignal<RemoteScope>("chat");
@@ -282,6 +285,7 @@ export function PairDialog(props: { onClose: () => void }) {
     setOffer(null);
     setStatus(null);
     setError(null);
+    setErrorRetry(true);
     setName(null);
     setScope("chat");
     setDangerous(false);
@@ -298,7 +302,16 @@ export function PairDialog(props: { onClose: () => void }) {
       o = (await remoteCall<{ offer: PairingOffer }>("polymind.remote.pairing.start", { mode: next })).offer;
     } catch (e) {
       if (mine === run && !disposed) {
-        setError(remoteErrorCode(e) === "REMOTE_LIMIT_REACHED" ? rs("pairLimit") : rs("pairStartFailed", { error: errorText(e) }));
+        const code = remoteErrorCode(e);
+        if (code === "REMOTE_LIMIT_REACHED") {
+          setError(rs("pairLimit"));
+          setErrorRetry(false);
+        } else if (code === "REMOTE_UNAVAILABLE" || code === "REMOTE_NOT_SIGNED_IN") {
+          setError(code === "REMOTE_UNAVAILABLE" ? rs("pairOffline") : remoteErrorText(e));
+          setErrorRetry(false);
+        } else {
+          setError(rs("pairStartFailed", { error: remoteErrorText(e) }));
+        }
       }
       return;
     }
@@ -322,7 +335,7 @@ export function PairDialog(props: { onClose: () => void }) {
             terminal = true;
             setExpiredLocal(true);
           } else {
-            setError(errorText(e));
+            setError(remoteErrorText(e));
           }
         }
         return;
@@ -376,7 +389,7 @@ export function PairDialog(props: { onClose: () => void }) {
       showToast({ message: rs("pairApproved", { name: r.device.name }), severity: "success" });
       props.onClose();
     } catch (e) {
-      setError(errorText(e));
+      setError(remoteErrorCode(e) === "REMOTE_LIMIT_REACHED" ? rs("pairLimitApprove") : remoteErrorText(e));
     } finally {
       setBusy(false);
     }
@@ -394,10 +407,26 @@ export function PairDialog(props: { onClose: () => void }) {
       showToast({ message: rs("pairDenied"), severity: "info" });
       props.onClose();
     } catch (e) {
-      setError(errorText(e));
+      setError(remoteErrorText(e));
     } finally {
       setBusy(false);
     }
+  }
+
+  /** Turning the dangerous flag on asks first, the same way the phone list does. */
+  async function changeDangerous(on: boolean): Promise<void> {
+    if (!on) {
+      setDangerous(false);
+      return;
+    }
+    const ok = await showConfirmDialog({
+      title: rs("pairDangerConfirmTitle"),
+      message: rs("dangerousConfirmBody"),
+      confirmLabel: rs("dangerousConfirmAction"),
+      cancelLabel: rs("cancel"),
+      danger: true,
+    });
+    setDangerous(ok === true);
   }
 
   onSettled(() => {
@@ -446,7 +475,7 @@ export function PairDialog(props: { onClose: () => void }) {
           when={needsApproval()}
           fallback={
             <>
-              <Show when={timedOut() || endMessage() !== null || error() !== null}>
+              <Show when={timedOut() || endMessage() !== null || (error() !== null && errorRetry())}>
                 <button type="button" class="btn" onClick={() => void start(mode())}>
                   {rs("pairNewCode")}
                 </button>
@@ -506,7 +535,7 @@ export function PairDialog(props: { onClose: () => void }) {
                     <span class="pm-rm-spinner" aria-hidden="true" />
                     {state() === "connecting" ? rs("pairConnecting") : rs("pairWaiting")}
                   </p>
-                  <p class="pm-acc-hint">{rs("pairSecret")}</p>
+                  <p class="pm-acc-hint">{mode() === "qr" ? rs("pairSecret") : rs("pairSecretShort")}</p>
                   <button type="button" class="btn btn--sm btn--ghost pm-rm-alt" onClick={() => void start(mode() === "qr" ? "short_code" : "qr")}>
                     {mode() === "qr" ? rs("pairUseCode") : rs("pairUseQr")}
                   </button>
@@ -527,7 +556,7 @@ export function PairDialog(props: { onClose: () => void }) {
                 >
                   {(num) => (
                     <div class="pm-rm-compare" role="group" aria-label={rs("pairCompare")}>
-                      <span>{rs("pairCompare")}</span>
+                      <span>{mode() === "qr" ? rs("pairCompareQr") : rs("pairCompare")}</span>
                       <span class="pm-rm-bigcode__value" data-testid="remote-pair-number">
                         {num()}
                       </span>
@@ -563,9 +592,10 @@ export function PairDialog(props: { onClose: () => void }) {
             idPrefix="pm-rm-pair-danger"
             checked={dangerous()}
             scope={scope()}
-            onChange={setDangerous}
+            onChange={(on) => void changeDangerous(on)}
             label={rs("dangerousToggleNew")}
             help={rs("dangerousHelpNew")}
+            helpOn={rs("dangerousHelpNewOn")}
           />
           <div class="pm-rm-countdown">
             <span class="pm-rm-countdown__text">{rs("pairExpiresIn", { t: countdownText(left()) })}</span>

@@ -1,5 +1,5 @@
 //! Retention: security events 90 days, IPs 7 days and then truncated, expired sign-in requests,
-//! offers and tokens purged. `run_once` takes `now` so tests can age data.
+//! offers and tokens purged, phones that enrolled but never paired removed. `run_once` takes `now` so tests can age data.
 
 use std::sync::Arc;
 
@@ -19,9 +19,15 @@ pub struct JanitorReport {
     pub offers_deleted: usize,
     pub tokens_deleted: usize,
     pub devices_deleted: usize,
+    /// Phones that enrolled but were never approved by a desktop (`paired_at` still empty after the TTL).
+    pub unpaired_deleted: usize,
 }
 
 pub fn run_once(conn: &mut Connection, now: i64) -> rusqlite::Result<JanitorReport> {
+    run_once_with(conn, now, crate::devices::UNPAIRED_PHONE_TTL_SECS)
+}
+
+pub fn run_once_with(conn: &mut Connection, now: i64, unpaired_ttl_secs: i64) -> rusqlite::Result<JanitorReport> {
     let tx = conn.transaction()?;
     let events_deleted = tx.execute("DELETE FROM security_events WHERE created_at <= ?1", [now - EVENT_RETENTION_SECS])?;
     let mut rep = JanitorReport { events_deleted, ..Default::default() };
@@ -43,6 +49,7 @@ pub fn run_once(conn: &mut Connection, now: i64) -> rusqlite::Result<JanitorRepo
     tx.execute("DELETE FROM session_families WHERE revoked_at IS NOT NULL AND revoked_at <= ?1", [now - EVENT_RETENTION_SECS])?;
     tx.execute("DELETE FROM email_blocklist WHERE blocked_until <= ?1", [now])?;
     rep.devices_deleted = tx.execute("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at <= ?1", [now - EVENT_RETENTION_SECS])?;
+    rep.unpaired_deleted = crate::devices::purge_unpaired(&tx, None, now - unpaired_ttl_secs)?;
     tx.commit()?;
     Ok(rep)
 }
@@ -57,8 +64,9 @@ pub fn spawn(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
                 _ = tick.tick() => {
                     let now = state.clock.now();
                     state.limiter.gc(now);
-                    match state.db.call(move |c| Ok(run_once(c, now)?)).await {
-                        Ok(r) => tracing::info!(events = r.events_deleted, ips = r.ips_truncated, requests = r.requests_deleted, "janitor run"),
+                    let ttl = state.cfg.unpaired_phone_ttl_secs as i64;
+                    match state.db.call(move |c| Ok(run_once_with(c, now, ttl)?)).await {
+                        Ok(r) => tracing::info!(events = r.events_deleted, ips = r.ips_truncated, requests = r.requests_deleted, unpaired = r.unpaired_deleted, "janitor run"),
                         Err(_) => tracing::warn!("janitor run failed"),
                     }
                 }

@@ -3,6 +3,7 @@ import { currentLang, setLang, tr } from "../../remote/i18n.ts";
 import { h, relTime, replace } from "./dom.ts";
 import { banner, relayErrorText, topBar, type Nav, type Page } from "./common.ts";
 import { installHint } from "./install.ts";
+import { defaultDeviceName } from "../../remote/device.ts";
 
 export function renderActivity(app: App, nav: Nav): Page {
   const local = h("div", { class: "r-list" });
@@ -34,7 +35,13 @@ export function renderActivity(app: App, nav: Nav): Page {
 
 export function renderSettings(app: App, nav: Nav): Page {
   const msg = h("div", { "aria-live": "polite" });
-  const name = h("input", { class: "r-input", id: "dev-name", maxlength: 64, value: app.state.identity?.name ?? "", "data-testid": "device-name" }) as HTMLInputElement;
+  const name = h("input", { class: "r-input", id: "dev-name", maxlength: 64, "aria-describedby": "dev-name-help", value: app.state.identity?.name ?? "", "data-testid": "device-name" }) as HTMLInputElement;
+  if (!app.state.identity) {
+    // not paired yet: the name it will enrol with
+    void app.keys.getSetting<string>(`phoneName:${app.origin}`).then((n) => {
+      if (!name.value) name.value = n || defaultDeviceName();
+    });
+  }
   const langSel = h("select", { class: "r-input", id: "lang" }, h("option", { value: "en" }, "English"), h("option", { value: "tr" }, "Türkçe")) as HTMLSelectElement;
   langSel.value = currentLang();
   langSel.onchange = () => {
@@ -55,11 +62,10 @@ export function renderSettings(app: App, nav: Nav): Page {
         "div",
         { class: "r-card" },
         h("h2", null, tr("settings.thisPhone")),
-        h("div", { class: "r-field" }, h("label", { for: "dev-name" }, tr("settings.deviceName")), name),
+        h("div", { class: "r-field" }, h("label", { for: "dev-name" }, tr("settings.deviceName")), name, h("p", { class: "r-muted", id: "dev-name-help" }, tr("settings.deviceNameHelp"))),
         action(tr("settings.rename"), "", async () => {
-          const id = app.state.identity?.deviceId;
-          if (!id) return;
-          await app.client.renameDevice(id, name.value.trim().slice(0, 64) || "Phone");
+          const saved = await app.renameThisPhone(name.value);
+          name.value = saved;
           replace(msg, banner("ok", tr("settings.saved")));
         }),
         h("p", { class: "r-muted" }, tr("settings.relay", { host: new URL(app.origin).host })),

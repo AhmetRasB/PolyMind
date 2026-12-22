@@ -343,7 +343,7 @@ impl RemoteControl for FakeRemote {
                 _ => PairingState::NeedsApproval,
             };
         }
-        let candidate = (*state == PairingState::NeedsApproval).then(|| PairingCandidate { name: "New phone".into(), comparison_number: offer.short_code.as_ref().map(|_| "482915".to_string()) });
+        let candidate = (*state == PairingState::NeedsApproval).then(|| PairingCandidate { name: "New phone".into(), comparison_number: Some("482915".to_string()) });
         let status = PairingStatus { pair_id: offer.pair_id.clone(), state: *state, expires_at_ms: offer.expires_at_ms, candidate, device: None };
         Ok(status)
     }

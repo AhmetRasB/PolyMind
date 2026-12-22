@@ -360,11 +360,12 @@ impl Inner {
         let changed = {
             let mut l = lk(&self.link);
             let changed = l.state != state || l.error != error;
-            l.state = state;
-            l.error = error;
-            if state == LinkState::Connected {
+            // `last_connected_ms`: while connected, when the link came up; otherwise, when it was last up.
+            if (state == LinkState::Connected) != (l.state == LinkState::Connected) {
                 l.last_connected_ms = Some(now_ms());
             }
+            l.state = state;
+            l.error = error;
             changed
         };
         if changed {

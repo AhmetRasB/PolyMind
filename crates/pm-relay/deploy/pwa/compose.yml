@@ -1,0 +1,28 @@
+# Compose project `polymind-pwa`: the static phone app (apps/ui/dist/remote-ui), separate from the relay
+# (../compose.yml). Cloudflare Tunnel points the app hostname at http://127.0.0.1:8101.
+#
+#   GIT_SHA=<sha> REGISTRY=<registry> docker compose -f compose.yml up -d
+name: polymind-pwa
+
+services:
+  pwa:
+    image: ${REGISTRY:-registry.invalid}/polymind-pwa:${GIT_SHA:?set GIT_SHA to the image tag}
+    user: "101:101"
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=16m,mode=1777"]       # pid file and nginx temp directories
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    cpus: 0.5
+    mem_limit: 64m
+    pids_limit: 64
+    ports: ["127.0.0.1:8101:8080"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }

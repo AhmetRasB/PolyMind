@@ -3,13 +3,14 @@
 // (docs/REMOTE_ACCESS.md section 5). The dialog names the phone and the exact action, counts down 2 minutes (no answer =
 // decline) and calls `polymind.remote.confirmApproval`. "Decide later" hides it: a pill on every page and a row on the
 // Access card bring it back. This never goes through a remote method.
-import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, Errored, For, onSettled, Show } from "solid-js";
 import { useOptionalApplication } from "../../lib/reactive/context.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorText } from "./rpc.ts";
 import {
   type Confirmation,
   CONFIRMATION_TIMEOUT_MS,
+  confirmationText,
   countdownText,
   dialogConfirmation,
   liveConfirmations,
@@ -28,7 +29,7 @@ import {
   showConfirmationAgain,
   startRemoteStore,
 } from "./remote-store.ts";
-import { rs } from "./remote-strings.ts";
+import { remoteErrorText, rs } from "./remote-strings.ts";
 import { RemoteDialog } from "./remote-ui.tsx";
 
 /** Pending confirmations whose time has not run out. Reads the clock, so it re-evaluates every second while any exist. */
@@ -57,15 +58,14 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
       if (code === "REMOTE_BAD_REQUEST" || code === "INVALID_REQUEST" || /not found|no longer|unknown/i.test(errorText(e))) {
         showToast({ message: rs("cfGone"), severity: "warning" });
       } else {
-        setError(rs("cfFailed", { error: errorText(e) }));
+        setError(rs("cfFailed", { error: remoteErrorText(e) }));
       }
     } finally {
       setBusy(null);
     }
   }
 
-  const showDetail = () => c().detail.trim() !== "" && c().detail.trim() !== c().summary.trim();
-  const what = () => (showDetail() ? c().detail : c().summary);
+  const what = () => confirmationText(c());
 
   return (
     <RemoteDialog
@@ -148,8 +148,33 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
   );
 }
 
-/** Mounted from the app shell. Renders the dialog and, while the dialog is hidden, the pill. */
+/**
+ * Mounted from the app shell. Renders the dialog and, while the dialog is hidden, the pill. Its own error boundary: a bad
+ * confirmation must never replace the whole shell (the user could not answer anything then).
+ */
 export function RemoteConfirmHost() {
+  return (
+    <Errored
+      fallback={(error, reset) => {
+        console.error("remote confirmation view failed", error());
+        return (
+          <div class="pm-rm-pill" role="alert" data-testid="remote-confirm-broken">
+            <span class="pm-rm-pill__dot" aria-hidden="true" />
+            <span class="pm-rm-pill__text">{rs("cfBroken")}</span>
+            <span class="pm-rm-pill__short">{rs("cfBrokenShort")}</span>
+            <button type="button" class="pm-rm-pill__btn" onClick={() => reset()}>
+              {rs("tryAgain")}
+            </button>
+          </div>
+        );
+      }}
+    >
+      <ConfirmHostInner />
+    </Errored>
+  );
+}
+
+function ConfirmHostInner() {
   const app = useOptionalApplication();
   onSettled(() => {
     if (app) {
@@ -183,6 +208,7 @@ export function RemoteConfirmHost() {
           <span class="pm-rm-pill__text">
             {live().length === 1 ? rs("cfPill", { device: live()[0]?.deviceName ?? "" }) : rs("cfPillMore", { n: live().length })}
           </span>
+          <span class="pm-rm-pill__short">{live().length === 1 ? rs("cfPillShort") : rs("cfPillShortMore", { n: live().length })}</span>
           <span class="pm-rm-pill__time">{countdownText(msLeft(live()[0]?.expiresAtMs ?? 0, remoteNow()))}</span>
           <button
             type="button"

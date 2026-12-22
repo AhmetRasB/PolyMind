@@ -58,9 +58,21 @@ impl std::error::Error for RemoteError {}
 
 impl From<RemoteError> for RpcError {
     fn from(e: RemoteError) -> Self {
-        let base = if e.code == codes::UNAVAILABLE || e.code == codes::RELAY_ERROR { RpcError::unavailable(e.message) } else { RpcError::invalid(e.message) };
-        base.with_detail_code(&e.code)
+        let base = if e.code == codes::UNAVAILABLE || e.code == codes::RELAY_ERROR { RpcError::unavailable(e.message.clone()) } else { RpcError::invalid(e.message.clone()) };
+        let mut details = json!({ "code": e.code, "reason": e.code });
+        // The relay's own code (`CODE_INVALID: ...`), so the UI can say something precise in the user's language.
+        if let Some(relay) = relay_code(&e.message) {
+            details["relayCode"] = json!(relay);
+        }
+        base.with_details(details)
     }
+}
+
+/// `CODE_INVALID` from `"CODE_INVALID: the code is not correct"`: the prefix when it looks like a stable relay code.
+fn relay_code(message: &str) -> Option<&str> {
+    let (head, _) = message.split_once(": ")?;
+    let ok = head.len() >= 3 && head.chars().all(|c| c.is_ascii_uppercase() || c == '_' || c.is_ascii_digit()) && head.starts_with(|c: char| c.is_ascii_uppercase());
+    ok.then_some(head)
 }
 
 pub type RemoteResult<T> = Result<T, RemoteError>;
@@ -515,7 +527,8 @@ impl Confirmation {
             "deviceName": self.device_name,
             "decision": self.decision,
             "summary": self.summary,
-            "detail": self.detail,
+            // Always a string ("" = nothing beyond the summary): the dialog reads it as text.
+            "detail": self.detail.clone().unwrap_or_default(),
             "cwd": self.cwd,
             "toolName": self.tool,
             "agentId": self.agent_id,
@@ -524,5 +537,42 @@ impl Confirmation {
             "requestedAtMs": self.requested_ms,
             "expiresAtMs": self.expires_ms,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_errors_carry_the_relay_code_when_there_is_one() {
+        let e: RpcError = RemoteError::new(codes::BAD_REQUEST, "CODE_INVALID: the code is not correct").into();
+        let d = e.to_value()["details"].clone();
+        assert_eq!(d["code"], codes::BAD_REQUEST);
+        assert_eq!(d["relayCode"], "CODE_INVALID");
+        let plain: RpcError = RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters").into();
+        assert!(plain.to_value()["details"].get("relayCode").is_none());
+        assert_eq!(relay_code("Relay down: x"), None);
+    }
+
+    #[test]
+    fn a_confirmation_without_detail_sends_an_empty_string() {
+        let c = Confirmation {
+            approval_id: "a".into(),
+            kind: "exec",
+            device_id: "d".into(),
+            device_name: "Phone".into(),
+            decision: "allow-once".into(),
+            note: None,
+            summary: "rm -rf build".into(),
+            detail: None,
+            cwd: None,
+            tool: "bash".into(),
+            agent_id: String::new(),
+            session_key: String::new(),
+            requested_ms: 1,
+            expires_ms: 2,
+        };
+        assert_eq!(c.to_value()["detail"], "");
     }
 }

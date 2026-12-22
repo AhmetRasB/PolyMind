@@ -1,6 +1,6 @@
 // POLYMIND: Remote access card of the Access page. Four states: not signed in, signed in (link on/off, settings), pairing
 // (dialog) and the list of paired phones. All data comes from `polymind.remote.*` through remote-store.ts.
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { showInputDialog } from "../../components/input-dialog.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -8,13 +8,14 @@ import { SettingsRow, SettingsSection, SettingsStatus, SettingsToggleRow } from 
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { showToast } from "../../lib/toast.ts";
-import { errorText } from "./rpc.ts";
 import { ConfirmationsBanner } from "./remote-confirm.tsx";
 import { PairDialog, SignInDialog } from "./remote-dialogs.tsx";
 import {
   type RemoteDevice,
   type RemoteScope,
   TERMS_URL,
+  deviceNameProblem,
+  distinctDeviceNames,
   exportFileName,
   linkTone,
   looksLikeEmail,
@@ -28,7 +29,6 @@ import {
   remoteDevices,
   remoteExport,
   remoteLoadError,
-  remoteLoaded,
   remoteOffered,
   remoteSettings,
   remoteSignOut,
@@ -39,7 +39,7 @@ import {
   setRemoteSettings,
   startRemoteStore,
 } from "./remote-store.ts";
-import { dateText, rs } from "./remote-strings.ts";
+import { dateText, dayText, linkErrorText, remoteErrorText, rs, sinceText } from "./remote-strings.ts";
 import { DangerousToggle, ScopeSelect, scopeLabel } from "./remote-ui.tsx";
 
 type Notice = { tone: "success" | "danger" | "info"; text: string };
@@ -69,7 +69,7 @@ export function RemoteSection() {
   const [notice, setNotice] = createSignal<Notice | null>(null);
   const [signIn, setSignIn] = createSignal<{ method: "github" | "email"; email: string } | null>(null);
   const [pairing, setPairing] = createSignal(false);
-  const fail = (e: unknown) => setNotice({ tone: "danger", text: errorText(e) });
+  const fail = (e: unknown) => setNotice({ tone: "danger", text: remoteErrorText(e) });
 
   return (
     <Show when={remoteOffered()}>
@@ -87,10 +87,27 @@ export function RemoteSection() {
         <Show
           when={remoteStatus()}
           fallback={
-            <SettingsRow
-              title={remoteLoadError() ? rs("loadFailed", { error: remoteLoadError() ?? "" }) : rs("reload")}
-              description={remoteLoaded() ? undefined : "…"}
-            />
+            <Show
+              when={remoteLoadError()}
+              fallback={
+                <p class="pm-rm-waiting" role="status" aria-live="polite" data-testid="remote-loading">
+                  <span class="pm-rm-spinner" aria-hidden="true" />
+                  {rs("loading")}
+                </p>
+              }
+            >
+              {(err) => (
+                <SettingsRow
+                  role="alert"
+                  title={rs("loadFailed", { error: err() })}
+                  control={
+                    <button type="button" class="btn btn--sm" aria-label={`${rs("tryAgain")}: ${rs("title")}`} onClick={() => void refreshAll()}>
+                      {rs("tryAgain")}
+                    </button>
+                  }
+                />
+              )}
+            </Show>
           }
         >
           {(st) => (
@@ -108,9 +125,14 @@ export function RemoteSection() {
             method={s().method}
             email={s().email}
             acceptTerms={true}
-            onClose={() => {
+            onClose={(signedIn) => {
               setSignIn(null);
-              void refreshAll();
+              void refreshAll().then(() => {
+                const st = remoteStatus();
+                if (signedIn && st?.signedIn && !st.enabled) {
+                  setNotice({ tone: "info", text: rs("signedInLinkOff") });
+                }
+              });
             }}
           />
         )}
@@ -374,10 +396,20 @@ function SignedIn(props: {
           <span>
             {linkOn() ? rs("linkOnDesc") : rs("linkOffDesc")}
             <Show when={linkOn() && props.st.link === "error" && props.st.linkError}>
-              {(m) => <span class="pm-rm-error"> {m()}</span>}
+              {(code) => (
+                <span class="pm-rm-error" data-testid="remote-link-error">
+                  {" "}
+                  {linkErrorText(code())}
+                </span>
+              )}
             </Show>
             <Show when={linkOn() && props.st.lastConnectedMs}>
-              {(ms) => <span> {rs("linkLast", { t: formatRelativeTimestamp(ms()) })}</span>}
+              {(ms) => (
+                <span data-testid="remote-link-when">
+                  {" "}
+                  {props.st.link === "connected" ? rs("linkSince", { t: sinceText(ms()) }) : rs("linkLast", { t: formatRelativeTimestamp(ms()) })}
+                </span>
+              )}
             </Show>
           </span>
         }
@@ -432,7 +464,9 @@ function Phones(props: {
   onPair: () => void;
 }) {
   const online = () => remoteDevices().filter((d) => d.online).length;
-  const canPair = () => props.st.enabled;
+  // Pairing needs a live link: without it the dialog could only say "could not start".
+  const canPair = () => props.st.enabled && props.st.link === "connected";
+  const names = createMemo(() => distinctDeviceNames(remoteDevices(), dayText));
   return (
     <>
       <SettingsRow
@@ -440,7 +474,7 @@ function Phones(props: {
         description={
           <span data-testid="remote-phones-count">
             {remoteDevices().length > 0 ? rs("phonesCount", { online: online(), total: remoteDevices().length }) : rs("phonesNone")}
-            <Show when={!canPair()}> {rs("pairNeedsLink")}</Show>
+            <Show when={!canPair()}> {props.st.enabled ? rs("pairNeedsOnline") : rs("pairNeedsLink")}</Show>
           </span>
         }
         control={
@@ -450,13 +484,13 @@ function Phones(props: {
         }
       />
       <For each={remoteDevices()} keyed={(d) => d.id}>
-        {(d) => <PhoneRow device={d()} onFail={props.onFail} />}
+        {(d) => <PhoneRow device={d()} label={names().get(d().id) ?? d().name} onFail={props.onFail} />}
       </For>
     </>
   );
 }
 
-function PhoneRow(props: { device: RemoteDevice; onFail: (e: unknown) => void }) {
+function PhoneRow(props: { device: RemoteDevice; label: string; onFail: (e: unknown) => void }) {
   const [busy, setBusy] = createSignal(false);
   const d = () => props.device;
   const run = async (task: () => Promise<void>) => {
@@ -498,13 +532,35 @@ function PhoneRow(props: { device: RemoteDevice; onFail: (e: unknown) => void })
     });
 
   const rename = async () => {
-    const value = await showInputDialog({ title: rs("renameTitle"), label: rs("renameLabel"), defaultValue: d().name, submitLabel: rs("save"), cancelLabel: rs("cancel"), requireValue: true, requireChange: true });
-    if (value === null) {
-      return;
-    }
-    await run(async () => {
-      const r = await renameRemoteDevice(d().id, value.trim());
-      showToast({ message: rs("renamed", { name: r.name }), severity: "success" });
+    // Checked and saved inside the dialog: a problem is shown next to the field and the typed name is kept.
+    await showInputDialog({
+      title: rs("renameTitle"),
+      label: rs("renameLabel"),
+      defaultValue: d().name,
+      submitLabel: rs("save"),
+      cancelLabel: rs("cancel"),
+      requireValue: true,
+      requireChange: true,
+      maxLength: 64,
+      submit: async (raw) => {
+        const problem = deviceNameProblem(raw);
+        if (problem === "long") {
+          return rs("renameTooLong");
+        }
+        if (problem !== null) {
+          return rs("renameInvalid");
+        }
+        setBusy(true);
+        try {
+          const r = await renameRemoteDevice(d().id, raw.trim());
+          showToast({ message: rs("renamed", { name: r.name }), severity: "success" });
+          return null;
+        } catch (e) {
+          return remoteErrorText(e, { REMOTE_BAD_REQUEST: "renameInvalid" });
+        } finally {
+          setBusy(false);
+        }
+      },
     });
   };
 
@@ -525,7 +581,7 @@ function PhoneRow(props: { device: RemoteDevice; onFail: (e: unknown) => void })
     <div class="pm-rm-phone" data-testid="remote-phone" data-device={d().id} data-online={d().online ? "" : undefined} aria-busy={busy() ? "true" : undefined}>
       <div class="pm-rm-phone__head">
         <span class={["pm-rm-dot", { "pm-rm-dot--on": d().online }]} role="img" aria-label={d().online ? rs("phoneOnline") : seen()} />
-        <span class="pm-rm-phone__name">{d().name}</span>
+        <span class="pm-rm-phone__name">{props.label}</span>
         <span class="pm-acc-chip">{rs("devViaRelay")}</span>
         <Show when={d().approveDangerous}>
           <span class="pm-rm-badge pm-rm-badge--warn" title={rs("dangerousBadge")}>
@@ -558,6 +614,7 @@ function PhoneRow(props: { device: RemoteDevice; onFail: (e: unknown) => void })
         onChange={(on) => void changeDangerous(on)}
         label={rs("dangerousToggle")}
         help={rs("dangerousHelp")}
+        helpOn={rs("dangerousHelpOn")}
       />
     </div>
   );

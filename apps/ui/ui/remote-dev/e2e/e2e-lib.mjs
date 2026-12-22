@@ -27,6 +27,9 @@ export async function waitText(b, t, ms = 15000) {
 }
 export async function clickBtn(b, t) {
   for (let i = 0; i < 25; i++) {
+    // clicks go to screen coordinates: bring the button into the 375 px viewport first
+    await b.eval(`(()=>{const e=[...document.querySelectorAll('button,a,[role=tab],[role=button]')].find(e=>e.offsetParent&&(e.textContent||'').trim().toLowerCase().includes(${JSON.stringify(t.toLowerCase())}));if(e)e.scrollIntoView({block:"center"});return !!e})()`);
+    await sleep(50);
     if (await b.clickText(t)) return;
     await sleep(200);
   }

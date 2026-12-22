@@ -27,6 +27,8 @@ type InputDialogOptions = {
   gateway?: ApplicationGateway;
   requireValue?: boolean;
   requireChange?: boolean;
+  /** Longest value the field accepts (the browser stops typing and pasting beyond it). */
+  maxLength?: number;
   canSubmit?: () => boolean;
   submit?: (value: string) => Promise<string | null>;
 };
@@ -164,6 +166,7 @@ function renderInputDialog(
               autocomplete="off"
               spellcheck="false"
               value={rawValue()}
+              maxlength={options.maxLength}
               disabled={saving()}
               aria-invalid={!saving() && invalid() ? "true" : undefined}
               onInput={(event) => setRawValue(event.currentTarget.value)}

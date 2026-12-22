@@ -240,7 +240,8 @@ async fn finish_msg3(inner: std::sync::Arc<Inner>, sid: Sid, pair: String, sessi
             Some(s) if s.pair_id == pair && s.state == PairingState::Connecting && s.sid == Some(sid) => {
                 s.state = PairingState::NeedsApproval;
                 let mode = s.mode;
-                s.candidate = Some(PairingCandidate { name: phone.name.clone(), comparison_number: (mode == PairMode::ShortCode).then(|| format_comparison_number(sas)) });
+                // Both modes show the number: the phone shows it too, and comparing it also catches a QR code someone else scanned.
+                s.candidate = Some(PairingCandidate { name: phone.name.clone(), comparison_number: Some(format_comparison_number(sas)) });
                 s.pending = Some(Pending { sid, session, out: out.clone(), phone });
                 mode
             }
@@ -348,6 +349,11 @@ pub(crate) fn status(inner: &Inner, pair_id: &str) -> RemoteResult<PairingStatus
 
 pub(crate) async fn approve(inner: &Inner, pair_id: &str, grant: DeviceGrant, name: Option<String>) -> RemoteResult<RemoteDevice> {
     expire_if_due(inner, pair_id);
+    // A bad name is refused before anything changes, so the user can fix it and approve again.
+    let chosen = match name {
+        Some(n) => Some(valid_name(&n).ok_or_else(|| RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters"))?),
+        None => None,
+    };
     let pending = {
         let mut g = lk(&inner.pairing);
         match g.as_mut() {
@@ -361,13 +367,20 @@ pub(crate) async fn approve(inner: &Inner, pair_id: &str, grant: DeviceGrant, na
         }
     };
     let Some(p) = pending else { return Err(RemoteError::new(codes::BAD_REQUEST, "this pairing is not waiting for approval")) };
-    let name = match name {
-        Some(n) => valid_name(&n).ok_or_else(|| RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters"))?,
-        None => p.phone.name.clone(),
-    };
+    let name = chosen.unwrap_or_else(|| p.phone.name.clone());
     let Some(x_bytes) = pm_remote_proto::pairing::b64url_decode_exact::<32>(&p.phone.x25519_pub) else {
         return Err(RemoteError::new(codes::BAD_REQUEST, "bad phone key"));
     };
+    // The relay counts this phone against the account's limit from now on (a phone that never pairs expires there).
+    if let Err(e) = inner.authed(reqwest::Method::POST, &format!("/v1/devices/{}/paired", p.phone.id), Some(json!({}))).await {
+        // Put the phone back: the user can free a slot or deny, the dialog stays where it was.
+        let mut g = lk(&inner.pairing);
+        match g.as_mut() {
+            Some(s) if s.pair_id == pair_id && s.state == PairingState::NeedsApproval && s.pending.is_none() => s.pending = Some(p),
+            _ => p.out.close(p.sid, CloseReason::Normal),
+        }
+        return Err(e);
+    }
     let dev = Dev {
         id: p.phone.id.clone(),
         name,

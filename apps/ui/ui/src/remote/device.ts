@@ -1,4 +1,6 @@
-// Phone identity: generate keys once per relay, enrol the device with the account (idempotent).
+// Phone identity: generate keys once per relay, enrol the device with the account (idempotent). Enrolment happens when
+// pairing starts, not at sign-in: a phone that signs in and never pairs leaves nothing at the relay (and the relay drops a
+// phone that enrolled but did not pair within a few minutes, docs/REMOTE_CONTRACTS.md 2.5).
 import type { KeyStore, DeviceKeyMaterial } from "./key-store.ts";
 import type { ProtoModule } from "./proto.ts";
 import { b64u } from "./proto.ts";
@@ -37,6 +39,15 @@ function generateKeys(proto: ProtoModule): DeviceKeyMaterial {
   return keys;
 }
 
+/** The identity this phone already has for `accountId` on this relay, read locally (no network); null if none. */
+export async function loadPhoneIdentity(args: { proto: ProtoModule; store: KeyStore; origin: string; accountId: string }): Promise<PhoneIdentity | null> {
+  const rec = await args.store.getDevice(args.origin);
+  if (!rec || rec.accountId !== args.accountId) return null;
+  const keys = await args.store.loadDeviceKeys(args.origin);
+  if (!keys) return null;
+  return { deviceId: rec.deviceId, accountId: rec.accountId, name: rec.name, keys, ...derivePublics(args.proto, keys) };
+}
+
 export async function enrollPhone(args: {
   proto: ProtoModule;
   store: KeyStore;
@@ -48,7 +59,8 @@ export async function enrollPhone(args: {
   const { proto, store, client, origin, accountId } = args;
   const rec = await store.getDevice(origin);
   if (rec && rec.accountId !== accountId) await store.wipeIdentity(origin);
-  const name = (args.name ?? (rec && rec.accountId === accountId ? rec.name : defaultDeviceName())).slice(0, 64);
+  const wanted = await store.getSetting<string>(`phoneName:${origin}`);
+  const name = (args.name ?? (rec && rec.accountId === accountId ? rec.name : wanted || defaultDeviceName())).slice(0, 64);
 
   for (let attempt = 0; attempt < 2; attempt++) {
     let keys = await store.loadDeviceKeys(origin);

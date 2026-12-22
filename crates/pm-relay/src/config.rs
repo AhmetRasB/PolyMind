@@ -92,6 +92,8 @@ pub struct Config {
     pub poll_min_interval_secs: u64,
     pub max_desktops_per_account: usize,
     pub max_phones_per_account: usize,
+    /// A phone that enrolled but was never approved by a desktop is removed after this long (seconds).
+    pub unpaired_phone_ttl_secs: usize,
     pub offers_per_account_hour: usize,
     pub janitor_interval: Duration,
     pub ws: WsLimits,
@@ -116,6 +118,7 @@ impl Config {
             poll_min_interval_secs: 5,
             max_desktops_per_account: 1,
             max_phones_per_account: 3,
+            unpaired_phone_ttl_secs: 15 * 60,
             offers_per_account_hour: 10,
             janitor_interval: Duration::from_secs(3600),
             ws: WsLimits::default(),
@@ -161,6 +164,7 @@ impl Config {
         num("PM_RELAY_MAIL_PER_ADDRESS_HOUR", &mut c.mail_per_address_hour)?;
         num("PM_RELAY_MAIL_PER_IP_HOUR", &mut c.mail_per_ip_hour)?;
         num("PM_RELAY_MAX_PHONES", &mut c.max_phones_per_account)?;
+        num("PM_RELAY_UNPAIRED_PHONE_TTL_SECS", &mut c.unpaired_phone_ttl_secs)?;
 
         if let Some(host) = var("PM_RELAY_SMTP_HOST") {
             let port: u16 = match var("PM_RELAY_SMTP_PORT") {

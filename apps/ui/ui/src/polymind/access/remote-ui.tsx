@@ -95,6 +95,8 @@ export function DangerousToggle(props: {
   disabled?: boolean;
   label: string;
   help: string;
+  /** Shown instead of `help` while the box is ticked (what being on means). */
+  helpOn?: string;
   idPrefix: string;
 }) {
   const applies = () => dangerousFlagApplies(props.scope);
@@ -107,12 +109,17 @@ export function DangerousToggle(props: {
           checked={props.checked}
           disabled={props.disabled || !applies()}
           aria-describedby={`${props.idPrefix}-help`}
-          onChange={(e) => props.onChange(e.currentTarget.checked)}
+          onChange={(e) => {
+            // Controlled: the box shows what the owner decides (a cancelled confirmation must leave it unticked).
+            const want = e.currentTarget.checked;
+            e.currentTarget.checked = props.checked;
+            props.onChange(want);
+          }}
         />
         <span>{props.label}</span>
       </label>
       <span id={`${props.idPrefix}-help`} class="pm-rm-danger__help">
-        {applies() ? props.help : rs("dangerousNeedsApprove")}
+        {applies() ? (props.checked && props.helpOn ? props.helpOn : props.help) : rs("dangerousNeedsApprove")}
       </span>
     </div>
   );

@@ -5,6 +5,7 @@ import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
+import { remoteErrorText } from "./remote-strings.ts";
 import {
   type AuditEntry,
   type Confirmation,
@@ -124,7 +125,7 @@ export async function refreshStatus(): Promise<void> {
     setLoadError(null);
     setLoaded(true);
   } catch (e) {
-    setLoadError(e instanceof Error ? e.message : String(e));
+    setLoadError(remoteErrorText(e));
     setLoaded(true);
   }
 }

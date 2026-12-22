@@ -1,12 +1,17 @@
-//! Device registry: enrol (public keys only), list, rename, revoke. Revocation closes live sockets.
+//! Device registry: enrol (public keys only), list, rename, revoke, mark a phone as paired. Revocation closes live sockets.
+//!
+//! Phones: only phones a desktop approved (`paired_at` set through `POST /v1/devices/{id}/paired`) count against the
+//! account's phone limit. A phone that enrolled but never paired (abandoned sign-in, cleared browser data, a second
+//! browser) is removed after [`UNPAIRED_PHONE_TTL_SECS`] and is evicted (oldest first) when too many are waiting, so it
+//! can never lock the account out of pairing.
 
 use std::sync::Arc;
 
 use axum::extract::{Path, Query, State};
-use axum::routing::{get, patch};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey;
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -21,6 +26,21 @@ pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/v1/devices", get(list).post(enroll))
         .route("/v1/devices/{id}", patch(rename).delete(revoke))
+        .route("/v1/devices/{id}/paired", post(mark_paired))
+}
+
+/// A phone that never paired is removed this long after it enrolled (or was last seen).
+pub const UNPAIRED_PHONE_TTL_SECS: i64 = 15 * 60;
+
+const UNPAIRED: &str = "kind = 'phone' AND paired_at IS NULL AND revoked_at IS NULL";
+
+/// Delete never-paired phones whose enrolment (or last sign of life) is at or before `cutoff`; one account or all.
+pub fn purge_unpaired(conn: &Connection, account: Option<&str>, cutoff: i64) -> rusqlite::Result<usize> {
+    let stale = "MAX(created_at, COALESCE(last_seen, 0)) <= ?1";
+    match account {
+        Some(acc) => conn.execute(&format!("DELETE FROM devices WHERE account_id = ?2 AND {UNPAIRED} AND {stale}"), params![cutoff, acc]),
+        None => conn.execute(&format!("DELETE FROM devices WHERE {UNPAIRED} AND {stale}"), params![cutoff]),
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -33,6 +53,8 @@ pub struct DeviceOut {
     pub created_at: i64,
     pub last_seen: Option<i64>,
     pub revoked_at: Option<i64>,
+    /// Phones: when a desktop approved the pairing; `None` while it waits (it does not count against the limit then).
+    pub paired_at: Option<i64>,
     pub online: bool,
 }
 
@@ -79,11 +101,12 @@ pub fn map_device(r: &rusqlite::Row<'_>) -> rusqlite::Result<DeviceOut> {
         created_at: r.get(5)?,
         last_seen: r.get(6)?,
         revoked_at: r.get(7)?,
+        paired_at: r.get(8)?,
         online: false,
     })
 }
 
-pub const DEVICE_COLS: &str = "id, name, kind, ed25519_pub, x25519_pub, created_at, last_seen, revoked_at";
+pub const DEVICE_COLS: &str = "id, name, kind, ed25519_pub, x25519_pub, created_at, last_seen, revoked_at, paired_at";
 
 async fn list(State(st): State<Arc<AppState>>, auth: Authed, Query(q): Query<ListQuery>) -> ApiResult<Json<Value>> {
     auth.require_terms(&st.cfg.terms_version)?;
@@ -117,10 +140,15 @@ async fn enroll(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
     let now = st.clock.now();
     let (acc, kind, ip_s) = (auth.account_id.clone(), req.kind.clone(), ip.to_string());
     let (max_d, max_p) = (st.cfg.max_desktops_per_account as i64, st.cfg.max_phones_per_account as i64);
-    let (dev, created, email) = st
+    let ttl = st.cfg.unpaired_phone_ttl_secs as i64;
+    let (dev, created, email, evicted) = st
         .db
         .call(move |c| {
             let tx = c.transaction()?;
+            let mut evicted: Vec<String> = Vec::new();
+            if kind == "phone" {
+                purge_unpaired(&tx, Some(&acc), now - ttl)?;
+            }
             let existing = tx
                 .query_row(
                     &format!("SELECT {DEVICE_COLS} FROM devices WHERE account_id = ?1 AND ed25519_pub = ?2"),
@@ -132,13 +160,37 @@ async fn enroll(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
                 if d.revoked_at.is_some() {
                     return Err(ApiError::forbidden("DEVICE_REVOKED", "this device key was revoked"));
                 }
-                return Ok((d, false, None));
+                if d.kind == "phone" && d.paired_at.is_none() {
+                    // A phone that is still pairing shows a sign of life: its waiting time starts again.
+                    tx.execute("UPDATE devices SET last_seen = ?2 WHERE id = ?1", params![d.id, now])?;
+                }
+                tx.commit()?;
+                return Ok((d, false, None, evicted));
             }
-            let count: i64 = tx.query_row("SELECT COUNT(*) FROM devices WHERE account_id = ?1 AND kind = ?2 AND revoked_at IS NULL", params![acc, kind], |r| r.get(0))?;
+            // Phones: only paired ones count (unpaired ones are evicted below instead of blocking the account).
+            let filter = if kind == "phone" { "AND paired_at IS NOT NULL" } else { "" };
+            let count: i64 = tx.query_row(
+                &format!("SELECT COUNT(*) FROM devices WHERE account_id = ?1 AND kind = ?2 AND revoked_at IS NULL {filter}"),
+                params![acc, kind],
+                |r| r.get(0),
+            )?;
             let max = if kind == "desktop" { max_d } else { max_p };
             if count >= max {
                 return Err(ApiError::conflict("LIMIT_REACHED", "device limit reached, revoke a device first")
                     .with_details(json!({ "kind": kind, "max": max })));
+            }
+            if kind == "phone" {
+                // At most `max` phones may wait for pairing at once: the oldest waiting one makes room.
+                let waiting: Vec<String> = {
+                    let mut stmt = tx.prepare(&format!("SELECT id FROM devices WHERE account_id = ?1 AND {UNPAIRED} ORDER BY created_at, rowid"))?;
+                    let v = stmt.query_map([&acc], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+                    v
+                };
+                let excess = (waiting.len() as i64 + 1 - max.max(1)).max(0) as usize;
+                for id in waiting.into_iter().take(excess) {
+                    tx.execute("DELETE FROM devices WHERE id = ?1", [&id])?;
+                    evicted.push(id);
+                }
             }
             let id = new_id();
             tx.execute(
@@ -149,9 +201,12 @@ async fn enroll(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
             let email: Option<String> = tx.query_row("SELECT email FROM accounts WHERE id = ?1", [&acc], |r| r.get(0))?;
             let d = tx.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), [&id], map_device)?;
             tx.commit()?;
-            Ok((d, true, email))
+            Ok((d, true, email, evicted))
         })
         .await?;
+    for id in &evicted {
+        st.hub.kick_device(id);
+    }
     if created && dev.kind == "phone" {
         notify_new_device(&st, email, dev.name.clone(), now);
     }
@@ -171,6 +226,42 @@ fn notify_new_device(st: &Arc<AppState>, email: Option<String>, device_name: Str
     tokio::spawn(async move {
         let _ = mailer.send(&email, &MailTemplate::NewDevice { device_name }).await;
     });
+}
+
+/// The desktop approved this phone: from now on it counts against the phone limit and is never purged as unpaired.
+/// Idempotent. `LIMIT_REACHED` when the account already has the most paired phones.
+async fn mark_paired(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: Authed, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    auth.require_terms(&st.cfg.terms_version)?;
+    let now = st.clock.now();
+    let max = st.cfg.max_phones_per_account as i64;
+    let (acc, ip_s) = (auth.account_id.clone(), ip.to_string());
+    let dev = st
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            let d = tx
+                .query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1 AND account_id = ?2 AND kind = 'phone' AND revoked_at IS NULL"), params![id, acc], map_device)
+                .optional()?
+                .ok_or_else(|| ApiError::not_found("DEVICE_NOT_FOUND", "no such phone"))?;
+            if d.paired_at.is_some() {
+                return Ok(d);
+            }
+            let paired: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM devices WHERE account_id = ?1 AND kind = 'phone' AND revoked_at IS NULL AND paired_at IS NOT NULL",
+                [&acc],
+                |r| r.get(0),
+            )?;
+            if paired >= max {
+                return Err(ApiError::conflict("LIMIT_REACHED", "device limit reached, revoke a device first").with_details(json!({ "kind": "phone", "max": max })));
+            }
+            tx.execute("UPDATE devices SET paired_at = ?2 WHERE id = ?1", params![id, now])?;
+            record_event(&tx, &acc, "device_paired", Some("phone"), Some(&ip_s), now)?;
+            let d = tx.query_row(&format!("SELECT {DEVICE_COLS} FROM devices WHERE id = ?1"), [&id], map_device)?;
+            tx.commit()?;
+            Ok(d)
+        })
+        .await?;
+    Ok(Json(json!({ "device": dev })))
 }
 
 async fn rename(State(st): State<Arc<AppState>>, auth: Authed, Path(id): Path<String>, ApiJson(req): ApiJson<RenameReq>) -> ApiResult<Json<Value>> {

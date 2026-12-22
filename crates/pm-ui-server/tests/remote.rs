@@ -453,8 +453,11 @@ async fn a_dangerous_approval_stays_pending_until_the_desktop_confirms() {
     assert_eq!(ev["payload"]["confirmation"]["deviceName"], "Phone t-approve");
     assert_eq!(ev["payload"]["confirmation"]["decision"], "allow-once");
     assert!(ev["payload"]["confirmation"]["summary"].as_str().unwrap().len() > 2);
+    // Regression: a tool request without a `detail` field must still send a string (the dialog calls `.trim()` on it).
+    assert!(ev["payload"]["confirmation"]["detail"].is_string(), "detail must be a string: {ev}");
     let list = local.request("polymind.remote.pendingConfirmations", json!({})).await;
     assert_eq!(list["confirmations"].as_array().unwrap().len(), 1);
+    assert!(list["confirmations"][0]["detail"].is_string(), "detail must be a string in the list too: {list}");
     assert_eq!(local.request("polymind.remote.status", json!({})).await["pendingConfirmations"], 1);
     assert_eq!(local.request("polymind.access.get", json!({})).await["remote"]["pendingConfirmations"], 1);
 

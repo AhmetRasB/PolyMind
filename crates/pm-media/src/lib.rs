@@ -1,7 +1,10 @@
 //! Media Studio backend: image / video / speech / transcription / music generation
 //! with multi-model fan-out (one request -> one job per selected model).
 //!
-//! Depends only on `pm-types`. Providers implement `pm_types::MediaProvider`.
+//! Depends on `pm-types`, and on `pm-router` only for the shared Accounts key-list prefix. Providers implement
+//! `pm_types::MediaProvider`.
+//!
+//! No pricing reaches the UI: `price_hint` is always cleared and job JSON carries no `costUsd` (see `job_json`).
 
 pub mod lang;
 pub mod oneshot;
@@ -41,6 +44,21 @@ pub struct MediaHub {
     sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
     tuning: Tuning,
+}
+
+/// A job as the UI sees it (events, stored copy, RPC answers): the `costUsd` field is left out, the app shows no
+/// pricing. A stored job without it reads back as `cost_usd: None`.
+pub fn job_json(job: &MediaJob) -> serde_json::Value {
+    let mut v = serde_json::to_value(job).unwrap_or(serde_json::Value::Null);
+    if let Some(o) = v.as_object_mut() {
+        o.remove("costUsd");
+    }
+    v
+}
+
+/// Several jobs as a JSON array, each through `job_json`.
+pub fn jobs_json(jobs: &[MediaJob]) -> serde_json::Value {
+    serde_json::Value::Array(jobs.iter().map(job_json).collect())
 }
 
 /// Per-kind job timeout.
@@ -259,10 +277,12 @@ impl MediaHub {
             let id = p.id().to_string();
             let missing = key_info(&id).is_some() && !has_credentials(&self.secrets, &id).await;
             let mut ms = tokio::time::timeout(Duration::from_secs(5), p.models()).await.unwrap_or_default();
-            if key_info(&id).is_some() {
-                for m in &mut ms {
+            for m in &mut ms {
+                if key_info(&id).is_some() {
                     m.needs_key = missing;
                 }
+                // the app shows no pricing, whatever a provider reports
+                m.price_hint = None;
             }
             ms
         }))
@@ -366,7 +386,7 @@ impl MediaHub {
     // ----------------------------------------------------------------- internals
 
     async fn publish(&self, job: &MediaJob) {
-        let v = serde_json::to_value(job).unwrap_or(serde_json::Value::Null);
+        let v = job_json(job);
         if let Err(e) = self.store.kv_set(&format!("{JOB_PREFIX}{}", job.id), &v).await {
             tracing::warn!("cannot persist media job {}: {e}", job.id);
         }

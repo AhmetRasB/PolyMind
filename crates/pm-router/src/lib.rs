@@ -21,6 +21,7 @@ use pm_types::*;
 
 pub use local::LocalRuntime;
 pub use secrets::{KeyringSecrets, MemorySecrets};
+pub use state::KEYS_PREFIX;
 
 use state::*;
 use stats::{StatAcc, StatsBook};
@@ -46,6 +47,15 @@ pub struct Router {
 
 fn invalid(m: impl Into<String>) -> PmError {
     PmError::Invalid(m.into())
+}
+
+/// Ids of catalog entries marked `"mediaOnly": true` (the flag is not part of `ProviderConfig`).
+fn media_only_ids(catalog_json: &str) -> std::collections::HashSet<String> {
+    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(catalog_json) else { return Default::default() };
+    list.iter()
+        .filter(|p| p.get("mediaOnly").and_then(serde_json::Value::as_bool) == Some(true))
+        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
+        .collect()
 }
 
 pub(crate) fn map_health(e: &ProviderError) -> ProviderHealth {
@@ -82,8 +92,9 @@ impl Router {
         for b in &mut builtin {
             b.builtin = true;
         }
+        let media_only = media_only_ids(catalog_json);
 
-        let mut st = State { builtin, ..Default::default() };
+        let mut st = State { builtin, media_only, ..Default::default() };
 
         if let Some(v) = store.kv_get(KV_CUSTOM).await? {
             match serde_json::from_value::<Vec<ProviderConfig>>(v) {
@@ -409,6 +420,14 @@ impl Router {
     /// Check credentials/connectivity of one provider and refresh its model list.
     pub async fn test_provider(&self, provider_id: &str) -> PmResult<ProviderStatus> {
         let cfg = self.require_config(provider_id)?;
+        if self.st.read().unwrap().is_media_only(&cfg) {
+            // a media key holder has no chat endpoint to probe: a stored key is all the router can check
+            let mut st = self.st.write().unwrap();
+            let health = if st.has_key(&cfg) { ProviderHealth::Ok } else { ProviderHealth::NoKey };
+            st.health.insert(cfg.id.clone(), (health, None));
+            drop(st);
+            return Ok(self.status_of(&cfg, now_ms()));
+        }
         if cfg.tier == ProviderTier::Local {
             self.detect_local_runtimes().await;
         }
@@ -757,7 +776,7 @@ impl ModelRouter for Router {
         let now = now_ms();
         let cfgs: Vec<ProviderConfig> = {
             let st = self.st.read().unwrap();
-            st.all_configs().into_iter().filter(|c| st.is_enabled(c)).collect()
+            st.all_configs().into_iter().filter(|c| st.is_enabled(c) && !st.is_media_only(c)).collect()
         };
         let mut jobs = Vec::new();
         for cfg in cfgs {

@@ -222,7 +222,7 @@ async fn catalog_is_valid() {
         if c.auth == AuthMethod::ApiKey {
             assert!(c.api_key_env.is_some() && c.signup_url.is_some() && c.base_url.is_some(), "{}", c.id);
         }
-        if c.tier == ProviderTier::Free {
+        if c.tier == ProviderTier::Free && !MEDIA_ONLY.contains(&c.id.as_str()) {
             assert!(c.default_models.iter().any(|m| m.free), "{} has no free models", c.id);
         }
         for m in &c.default_models {
@@ -984,4 +984,48 @@ async fn a_preset_can_turn_fallbacks_back_on() {
     let (m, s) = r.chat_stream(&RouteTarget::Preset { slug: "loose".into() }, &global, req("x"), CancellationToken::new()).await.unwrap();
     assert_eq!(drain(s).await, "fallback answered");
     assert_eq!(m.provider, "cerebras");
+}
+
+const MEDIA_ONLY: [&str; 4] = ["fal", "replicate", "runway", "elevenlabs"];
+
+/// fal, Replicate, Runway and ElevenLabs are listed so their keys can be added in Accounts (media reads them), but
+/// they have no chat endpoint: never probed, refreshed or routed to, so a media key is never sent to a chat API.
+#[tokio::test]
+async fn media_key_holders_are_listed_but_never_probed_or_routed() {
+    let raw: Vec<serde_json::Value> = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    for id in MEDIA_ONLY {
+        let e = raw.iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("{id} missing from the catalog"));
+        assert_eq!(e["mediaOnly"], true, "{id}");
+        assert_eq!(e["defaultModels"].as_array().map(Vec::len), Some(0), "{id}");
+    }
+    struct Recording(FakeFactory, Mutex<Vec<String>>);
+    impl ProviderFactory for Recording {
+        fn build(&self, cfg: &ProviderConfig, api_key: Option<String>) -> Arc<dyn Provider> {
+            self.1.lock().unwrap().push(cfg.id.clone());
+            self.0.build(cfg, api_key)
+        }
+    }
+    let calls = Arc::new(Calls::default());
+    let factory = Arc::new(Recording(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: calls.clone() }, Mutex::default()));
+    let r = Router::build(Arc::new(MemStore::default()), Arc::new(MemorySecrets::new()), factory.clone(), Router::builtin_catalog(), false).await.unwrap();
+    let listed: Vec<String> = r.list_providers().await.into_iter().map(|p| p.config.id).collect();
+    assert!(MEDIA_ONLY.iter().all(|id| listed.iter().any(|l| l == id)), "{listed:?}");
+    assert_eq!(r.test_provider("fal").await.unwrap().health, ProviderHealth::NoKey);
+    r.add_key("fal", "my studio key", "secret-fal").await.unwrap();
+    // the Accounts key list is where media finds the key
+    let store_keys = r.store.kv_get(&format!("{}fal", crate::KEYS_PREFIX)).await.unwrap().unwrap();
+    assert_eq!(store_keys[0]["label"], "my studio key");
+    let s = r.test_provider("fal").await.unwrap();
+    assert_eq!((s.health, s.model_count), (ProviderHealth::Ok, 0));
+    ModelRouter::refresh(&*r).await.unwrap();
+    assert!(ModelRouter::list_models(&*r).await.iter().all(|m| !MEDIA_ONLY.contains(&m.provider.as_str())));
+    let auto = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &prefs(), req("x"), CancellationToken::new()).await;
+    assert!(auto.is_err() || calls_of(&calls).iter().all(|c| !MEDIA_ONLY.iter().any(|id| c.starts_with(&format!("{id}|")))));
+    calls.log.lock().unwrap().clear();
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&model_target("fal/fal-ai/flux/schnell", &[]), &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(e.to_string().contains("no chat models"), "{e}");
+    assert!(calls_of(&calls).is_empty(), "{:?}", calls_of(&calls));
+    let built = factory.1.lock().unwrap().clone();
+    assert!(built.iter().all(|id| !MEDIA_ONLY.contains(&id.as_str())), "{built:?}");
 }

@@ -4940,5 +4940,69 @@
     "freeTier": {
       "notes": "Those models have undisclosed rate caps and may use prompts for training: do not send confidential data."
     }
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "fal",
+    "displayName": "fal.ai",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "auth": "api_key",
+    "signupUrl": "https://fal.ai/dashboard/keys",
+    "docsUrl": "https://docs.fal.ai",
+    "description": "Image and video models for Studio. No chat models.",
+    "defaultModels": [],
+    "baseUrl": "https://queue.fal.run",
+    "apiKeyEnv": "FAL_KEY",
+    "mediaOnly": true
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "replicate",
+    "displayName": "Replicate",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "auth": "api_key",
+    "signupUrl": "https://replicate.com/account/api-tokens",
+    "docsUrl": "https://replicate.com/docs",
+    "description": "Image, video and music models for Studio. No chat models.",
+    "defaultModels": [],
+    "baseUrl": "https://api.replicate.com/v1",
+    "apiKeyEnv": "REPLICATE_API_TOKEN",
+    "mediaOnly": true
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "runway",
+    "displayName": "Runway",
+    "kind": "openai_compatible",
+    "tier": "paid",
+    "auth": "api_key",
+    "signupUrl": "https://dev.runwayml.com",
+    "docsUrl": "https://docs.dev.runwayml.com",
+    "description": "Video models for Studio. No chat models.",
+    "defaultModels": [],
+    "baseUrl": "https://api.dev.runwayml.com/v1",
+    "apiKeyEnv": "RUNWAYML_API_SECRET",
+    "mediaOnly": true
+  },
+  {
+    "builtin": true,
+    "extraHeaders": {},
+    "id": "elevenlabs",
+    "displayName": "ElevenLabs",
+    "kind": "openai_compatible",
+    "tier": "free",
+    "auth": "api_key",
+    "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
+    "docsUrl": "https://elevenlabs.io/docs",
+    "description": "Speech, transcription and music models for Studio, Talk and Meetings. No chat models.",
+    "defaultModels": [],
+    "baseUrl": "https://api.elevenlabs.io/v1",
+    "apiKeyEnv": "ELEVENLABS_API_KEY",
+    "mediaOnly": true
   }
 ]

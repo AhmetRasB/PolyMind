@@ -72,13 +72,22 @@ export const GUIDES: Record<string, Guide> = {
     rank: 7,
     gets: ["Free GLM Flash models.", "Ücretsiz GLM Flash modelleri."],
   },
-  requesty: {
-    rank: 8,
-    gets: ["A router with a few free models.", "Birkaç ücretsiz modeli olan bir yönlendirici."],
-  },
   opencode: {
     rank: 9,
     gets: ["A rotating set of free models (limited-time promotions).", "Dönüşümlü ücretsiz modeller (süreli kampanyalar)."],
+  },
+  // Requesty has no guide: it is a paid gateway now, so the wizard (free providers only) does not list it.
+  elevenlabs: {
+    rank: 40,
+    gets: [
+      "Speech, transcription and music for Studio, Talk and Meetings. No chat models.",
+      "Studio, Konuşma ve Toplantılar için seslendirme, yazıya dökme ve müzik. Sohbet modeli yok.",
+    ],
+    steps: [
+      ["Open the ElevenLabs API keys page and sign up or sign in.", "ElevenLabs API anahtarları sayfasını açın ve kaydolun ya da giriş yapın."],
+      ["Create an API key and copy it.", "Bir API anahtarı oluşturup kopyalayın."],
+      ["Paste the key here. Studio, Talk and Meetings pick it up; chat does not use it.", "Anahtarı buraya yapıştırın. Studio, Konuşma ve Toplantılar onu kullanır; sohbet kullanmaz."],
+    ],
   },
   cerebras: {
     rank: 20,

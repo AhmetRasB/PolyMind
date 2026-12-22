@@ -661,3 +661,88 @@ async fn keys_added_in_accounts_unlock_media_models() {
     inner.set("fal", "default", "explicit").await.unwrap();
     assert_eq!(view.get("fal", "default").await.as_deref(), Some("explicit"));
 }
+
+/// S1-40: an Accounts key with a label the user picked (not `key-1`, not "default") unlocks the provider's models.
+#[tokio::test]
+async fn accounts_key_with_a_custom_label_unlocks_media_models() {
+    if std::env::var("ELEVENLABS_API_KEY").is_ok() || std::env::var("XI_API_KEY").is_ok() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let inner: Arc<dyn SecretStore> = Arc::new(Secrets::default());
+    let hub = MediaHub::new(store.clone(), inner.clone(), dir.path().into(), EventSink::noop());
+    let eleven = |ms: &[MediaModelInfo]| ms.iter().filter(|m| m.model.provider == "elevenlabs").map(|m| m.needs_key).collect::<Vec<_>>();
+    let before = eleven(&hub.list_models().await);
+    assert!(!before.is_empty() && before.iter().all(|n| *n), "{before:?}");
+    inner.set("elevenlabs", "kişisel hesap", "k").await.unwrap();
+    let list = serde_json::json!([{ "providerId": "elevenlabs", "label": "kişisel hesap", "masked": "x", "priority": 0, "enabled": true }]);
+    store.kv_set(&format!("{}elevenlabs", pm_router::KEYS_PREFIX), &list).await.unwrap();
+    let after = eleven(&hub.list_models().await);
+    assert!(after.iter().all(|n| !*n), "{after:?}");
+}
+
+struct Priced;
+
+#[async_trait::async_trait]
+impl MediaProvider for Priced {
+    fn id(&self) -> &str {
+        "priced"
+    }
+    async fn models(&self) -> Vec<MediaModelInfo> {
+        let mut m = util::model_info("priced", "m1", MediaKind::Image, "Priced", false).done();
+        m.price_hint = Some("0.01 per image".into());
+        vec![m]
+    }
+    async fn generate(&self, _m: &str, _r: &MediaRequest, _o: &Path, _c: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+        Err(ProviderError::other("unused"))
+    }
+}
+
+/// No pricing reaches the UI: model lists carry no price hint, and job events, stored jobs and `jobs_json` carry no
+/// `costUsd`.
+#[tokio::test]
+async fn no_pricing_fields_reach_the_ui() {
+    let dir = tempfile::tempdir().unwrap();
+    let payloads: Arc<Mutex<Vec<serde_json::Value>>> = Arc::default();
+    let p2 = payloads.clone();
+    let events = EventSink::new(move |e| {
+        if let AgentEvent::Status { topic, payload } = e {
+            if topic == "media_job" {
+                p2.lock().unwrap().push(payload);
+            }
+        }
+    });
+    let store = Arc::new(MemStore::default());
+    let hub = MediaHub::build(store.clone(), Arc::new(Secrets::default()), dir.path().into(), events, Tuning { backoff: vec![], timeout: None });
+    hub.register(Arc::new(Priced));
+    hub.register(Fake::new("fake", Mode::Ok));
+    assert!(hub.list_models().await.iter().all(|m| m.price_hint.is_none()));
+    hub.generate(req(&["fake/m1"])).await.unwrap();
+    let jobs = wait_done(&hub, 1).await;
+    let seen = payloads.lock().unwrap().clone();
+    assert!(seen.len() >= 2);
+    assert!(seen.iter().all(|v| v.get("costUsd").is_none() && v.get("id").is_some()), "{seen:?}");
+    let stored = store.kv_list(JOB_PREFIX).await.unwrap();
+    assert!(!stored.is_empty() && stored.iter().all(|(_, v)| v.get("costUsd").is_none()));
+    let arr = jobs_json(&jobs);
+    assert_eq!(arr.as_array().map(Vec::len), Some(1));
+    assert!(arr[0].get("costUsd").is_none() && arr[0]["status"] == "succeeded");
+    // a stored job without the field still reads back
+    assert_eq!(hub.list_jobs(5).await[0].cost_usd, None);
+}
+
+/// Every provider with a model that can be locked behind a key names the key to add (for the "no model ready" note).
+#[tokio::test]
+async fn every_locked_provider_names_its_key() {
+    for p in providers::builtin(Arc::new(Secrets::default())) {
+        let ms = tokio::time::timeout(Duration::from_secs(5), p.models()).await.unwrap_or_default();
+        if p.id() == "local" || ms.is_empty() {
+            continue;
+        }
+        let info = util::setup_info(p.id()).unwrap_or_else(|| panic!("{} has no key setup", p.id()));
+        assert!(info.url.starts_with("https://") && !info.env.is_empty(), "{}", p.id());
+    }
+    assert!(util::key_info("pollinations").is_none(), "keyless Pollinations models must stay usable");
+    assert_eq!(util::setup_info("pollinations").map(|k| k.url), Some("https://enter.pollinations.ai"));
+}

@@ -38,13 +38,22 @@ pub fn key_info(id: &str) -> Option<&'static KeyInfo> {
     KEY_TABLE.iter().find(|k| k.id == id)
 }
 
+/// Pollinations has keyless models too, so it is not in `KEY_TABLE` (that would mark all its models as needing a key).
+/// Its keyed speech and transcription models still need this one.
+static POLLINATIONS_KEY: KeyInfo = KeyInfo { id: "pollinations", name: "Pollinations", env: &["POLLINATIONS_API_KEY"], url: "https://enter.pollinations.ai", extra_labels: &[] };
+
+/// The key to add for a provider's locked models, for the "no model ready" note: `key_info`, plus Pollinations.
+pub fn setup_info(id: &str) -> Option<&'static KeyInfo> {
+    key_info(id).or_else(|| (id == POLLINATIONS_KEY.id).then_some(&POLLINATIONS_KEY))
+}
+
 fn env_first(names: &[&str]) -> Option<String> {
     names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
 }
 
 /// Where the Accounts page (pm-router) lists the key labels of a provider: `router/keys/<provider>` holds a JSON
-/// array of `pm_types::KeyInfo`. Keep in sync with `pm_router::state::KEYS_PREFIX`.
-pub const ACCOUNT_KEYS_PREFIX: &str = "router/keys/";
+/// array of `pm_types::KeyInfo`. The same constant as the router's, so the two cannot drift apart.
+pub use pm_router::KEYS_PREFIX as ACCOUNT_KEYS_PREFIX;
 
 /// A `SecretStore` view that also finds keys added on the Accounts page.
 ///
@@ -549,11 +558,6 @@ pub fn model_info(provider: &str, model: &str, kind: pm_types::MediaKind, name: 
 impl MI {
     pub fn desc(mut self, d: &str) -> Self {
         self.0.description = Some(d.into());
-        self
-    }
-    /// Sets `price_hint`. The built-in providers leave it empty: the app shows no pricing.
-    pub fn price(mut self, d: &str) -> Self {
-        self.0.price_hint = Some(d.into());
         self
     }
     pub fn sizes(mut self, s: &[&str]) -> Self {

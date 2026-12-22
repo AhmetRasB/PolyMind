@@ -733,6 +733,10 @@ impl Router {
                 tried.push(format!("{mref}: unknown provider"));
                 continue;
             };
+            if self.st.read().unwrap().is_media_only(&cfg) {
+                tried.push(format!("{mref}: image, video and speech provider (no chat models)"));
+                continue;
+            }
             let now = now_ms();
             if self.st.read().unwrap().is_gone(&mref.to_string(), now) {
                 tried.push(format!("{mref}: no longer available (the provider answered 404/410)"));

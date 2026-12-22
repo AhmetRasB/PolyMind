@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 
 use pm_types::*;
 
-pub(crate) const KEYS_PREFIX: &str = "router/keys/";
+/// Store key prefix of a provider's key list: `router/keys/<provider>` holds a JSON array of `KeyInfo`.
+/// Media (`pm-media`) reads it too, so keys added on the Accounts page unlock media models.
+pub const KEYS_PREFIX: &str = "router/keys/";
 pub(crate) const KV_CUSTOM: &str = "router/providers/custom";
 pub(crate) const KV_ENABLED: &str = "router/providers/enabled";
 /// Model cache. Version 2: the free flag of gateway and subscription models is computed by the current rules (a
@@ -60,6 +62,9 @@ pub(crate) struct State {
     pub model_gone: HashMap<String, i64>,
     /// Sign-in CLIs: installed / signed in, as last checked.
     pub cli_ready: HashMap<String, CliReadiness>,
+    /// Catalog providers marked `"mediaOnly": true` (fal, Replicate, Runway, ElevenLabs): listed so their keys can be
+    /// added on the Accounts page, but they have no chat models and are never probed or routed to.
+    pub media_only: HashSet<String>,
 }
 
 pub(crate) fn day_number(ms: i64) -> i64 {
@@ -134,13 +139,18 @@ impl State {
         }
     }
 
+    /// A built-in media key holder (no chat models). A custom provider with the same id is a real chat provider.
+    pub fn is_media_only(&self, cfg: &ProviderConfig) -> bool {
+        cfg.builtin && self.media_only.contains(&cfg.id)
+    }
+
     pub fn is_enabled(&self, cfg: &ProviderConfig) -> bool {
         self.enabled.get(&cfg.id).copied().unwrap_or_else(|| self.default_enabled(cfg))
     }
 
     /// Enabled and able to serve a request right now (credentials / runtime present).
     pub fn is_usable(&self, cfg: &ProviderConfig, now: i64) -> bool {
-        if !self.is_enabled(cfg) {
+        if !self.is_enabled(cfg) || self.is_media_only(cfg) {
             return false;
         }
         if self.provider_cooldown.get(&cfg.id).is_some_and(|&t| t > now) {

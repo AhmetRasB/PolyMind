@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 pm-types.workspace = true
+# only for the shared Accounts key-list prefix (`KEYS_PREFIX`)
+pm-router.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 futures.workspace = true

@@ -26,6 +26,7 @@ import {
   TERMINAL_PANEL_DOCK_BOTTOM_EVENT,
 } from "../components/panel-toggle-contract.ts";
 import { focusWithoutTooltip } from "../components/tooltip.ts";
+import { focusWhenInteractive } from "../polymind/shell/focus-restore.ts"; // POLYMIND: shell
 import {
   KEYBOARD_SHORTCUT_COMBOS,
   matchesShortcutCombo,
@@ -287,7 +288,11 @@ export class ShellChromeOwner {
       this.finishNavigationMotion();
     }
     if (drawerWasOpen && options.restoreFocus) {
-      requestAnimationFrame(() => this.restoreFocusTo(trigger));
+      // POLYMIND: shell (the trigger sits in <main>, which stays inert until the closed drawer has rendered)
+      focusWhenInteractive(
+        () => (trigger?.isConnected && trigger.checkVisibility() ? trigger : this.host.contentElement),
+        (el) => focusWithoutTooltip(el),
+      );
     }
   };
 

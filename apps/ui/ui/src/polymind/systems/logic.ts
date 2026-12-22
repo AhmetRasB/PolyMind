@@ -21,11 +21,36 @@ export function mcpStateView(state: unknown): { label: SysKey; kind: StatusKind 
 }
 
 /** Megabytes as gigabytes with one decimal under 10 GB, or null when the value is missing. */
-export function gbText(mb: number | null | undefined): string | null {
+export function gbText(mb: number | null | undefined, lang: "en" | "tr" = "en"): string | null {
   if (mb == null || !Number.isFinite(mb) || mb < 0) {
     return null;
   }
-  return (mb / 1024).toFixed(mb >= 10 * 1024 ? 0 : 1);
+  const text = (mb / 1024).toFixed(mb >= 10 * 1024 ? 0 : 1);
+  return lang === "tr" ? text.replace(".", ",") : text;
+}
+
+const ARCH_NAMES: Record<string, string> = {
+  aarch64: "arm64",
+  arm64: "arm64",
+  x86_64: "x64",
+  amd64: "x64",
+  x86: "x86 (32-bit)",
+  i686: "x86 (32-bit)",
+};
+
+/** Processor architecture as people know it: Apple silicon on a Mac, arm64 / x64 elsewhere (Rust reports "aarch64"). */
+export function archName(arch: unknown, os?: unknown): string {
+  if (typeof arch !== "string" || !arch.trim()) {
+    return "";
+  }
+  const a = arch.trim().toLowerCase();
+  if (os === "macos" && (a === "aarch64" || a === "arm64")) {
+    return "Apple silicon";
+  }
+  if (os === "macos" && a === "x86_64") {
+    return "Intel";
+  }
+  return (Object.hasOwn(ARCH_NAMES, a) ? ARCH_NAMES[a] : undefined) ?? arch.trim();
 }
 
 /** Uptime as a translation key plus its numbers: the two largest units, like the shared formatter, but translatable. */

@@ -58,21 +58,32 @@ export function controlUiAccentStates(
   };
 }
 
-export function controlUiAccentFocus(color: string, surfaces: readonly string[]): string {
-  const backgrounds = [color, ...surfaces].map(luminance);
+/**
+ * Grey focus ring with the best worst-case contrast against the accent fills and link surfaces.
+ * POLYMIND: a11y. The ring is drawn on the page itself, so it must reach 3:1 (WCAG 1.4.11) against every page surface in
+ * `pageSurfaces` first; the best minimum over all surfaces only decides between candidates that do. With a bright accent
+ * on a dark theme the plain minimax landed on a mid-dark grey (about 1.7:1 on the page) and the ring disappeared.
+ */
+export function controlUiAccentFocus(
+  color: string,
+  surfaces: readonly string[],
+  pageSurfaces: readonly string[] = [],
+): string {
+  const ratio = (a: number, b: number) => (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
+  const backgrounds = [color, ...surfaces, ...pageSurfaces].map(luminance);
+  const pages = pageSurfaces.filter((s) => /^#[0-9a-f]{6}$/i.test(s)).map(luminance);
   let best = "#000000";
   let bestContrast = 0;
+  let bestReadable = false;
   for (let channel = 0; channel <= 255; channel++) {
     const candidate = `#${channel.toString(16).padStart(2, "0").repeat(3)}`;
     const value = luminance(candidate);
-    const contrast = Math.min(
-      ...backgrounds.map(
-        (background) => (Math.max(value, background) + 0.05) / (Math.min(value, background) + 0.05),
-      ),
-    );
-    if (contrast > bestContrast) {
+    const contrast = Math.min(...backgrounds.map((background) => ratio(value, background)));
+    const readable = pages.length > 0 && pages.every((page) => ratio(value, page) >= 3);
+    if ((readable && !bestReadable) || (readable === bestReadable && contrast > bestContrast)) {
       best = candidate;
       bestContrast = contrast;
+      bestReadable = readable;
     }
   }
   return best;

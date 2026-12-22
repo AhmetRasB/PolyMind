@@ -2,12 +2,13 @@
 import { makeTranslator, type Entry } from "../common/translate.ts";
 
 const S = {
-  title: ["Systems", "Sistem"],
+  title: ["Systems", "Sistemler"],
   subtitle: ["This computer and the Polymind server: versions, data, tools and services.", "Bu bilgisayar ve Polymind sunucusu: sürümler, veriler, araçlar ve hizmetler."],
-  unavailable: ["System information is not available on this gateway.", "Sistem bilgisi bu ağ geçidinde kullanılamıyor."],
+  unavailable: ["This version of Polymind cannot show system information.", "Polymind'in bu sürümü sistem bilgisini gösteremiyor."],
   loading: ["Reading system information…", "Sistem bilgisi okunuyor…"],
   refresh: ["Refresh", "Yenile"],
   refreshing: ["Refreshing…", "Yenileniyor…"],
+  loadingShort: ["Loading…", "Yükleniyor…"],
   retry: ["Retry", "Yeniden dene"],
   loadFailed: ["Could not read the system information: {e}", "Sistem bilgisi okunamadı: {e}"],
   updatedAt: ["Updated {t}", "Güncellendi: {t}"],
@@ -53,6 +54,7 @@ const S = {
   updSupported: ["This app can update itself.", "Bu uygulama kendini güncelleyebilir."],
   updBrowser: ["Updates come with the desktop app. This browser session has no updater.", "Güncellemeler masaüstü uygulamasıyla gelir. Bu tarayıcı oturumunda güncelleyici yok."],
   updCheck: ["Check for updates", "Güncellemeleri denetle"],
+  updStatus: ["Update status", "Güncelleme durumu"],
   updChecking: ["Checking…", "Denetleniyor…"],
   updUpToDate: ["You are on the latest version ({v}).", "En son sürümdesiniz ({v})."],
   updUpToDateNoVersion: ["You are on the latest version.", "En son sürümdesiniz."],
@@ -84,7 +86,7 @@ const S = {
   // cli
   cliTitle: ["CLI agents", "CLI ajanları"],
   cliDesc: ["Command line tools found on this computer that Polymind can use with their own sign-in.", "Bu bilgisayarda bulunan ve kendi oturumlarıyla kullanılabilen komut satırı araçları."],
-  cliEmpty: ["No CLI agent is known to this gateway.", "Bu ağ geçidinin bildiği bir CLI ajanı yok."],
+  cliEmpty: ["Polymind does not know any CLI agent yet.", "Polymind henüz hiçbir CLI ajanını tanımıyor."],
   cliInstalled: ["Installed", "Kurulu"],
   cliMissing: ["Not installed", "Kurulu değil"],
   cliSignedIn: ["Signed in", "Giriş yapılmış"],

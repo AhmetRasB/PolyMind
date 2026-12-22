@@ -6,3 +6,24 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
+
+/* The message sits in the row's control slot, a no-shrink flex item capped at 60%: let the slot take the full row
+   width and shrink, otherwise a long word sets its min-content width and the text runs out of the card. */
+.settings-row:has(> .settings-row__control > .debug-error-message) {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.settings-row__control:has(> .debug-error-message) {
+  flex: 1 1 auto;
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.settings-row__control > .debug-error-message {
+  display: block;
+  flex: 1 1 auto;
+  word-break: break-word;
+}

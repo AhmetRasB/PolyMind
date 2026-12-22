@@ -1,6 +1,6 @@
 // POLYMIND: Dashboard. An overview built from real data: recent sessions, runs in progress, provider and key health,
 // today's token totals (never costs), council and studio activity, and quick actions.
-import { createEffect, For, onCleanup, Show } from "solid-js";
+import { For, onCleanup, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon, type IconName } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -13,9 +13,10 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
-import { formatCount, localDayStart } from "../common/format.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+import { formatCount as formatCountIn, localDayStart } from "../common/format.ts";
 import { openChatSession } from "../common/open-session.ts";
-import { createLoader, useHubGateway } from "../common/rpc.ts";
+import { createLoader, loadWhenReady, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
 import "./dashboard.css";
 import {
@@ -24,6 +25,7 @@ import {
   createRefreshThrottle,
   healthView,
   jobStatusKind,
+  needsSetupNudge,
   jobTitle,
   kindKey,
   msUntilNextLocalDay,
@@ -69,6 +71,8 @@ const QUICK: { route: string; icon: IconName; label: DashKey }[] = [
   { route: "systems", icon: "monitor", label: "qSystems" },
 ];
 
+const formatCount = (n: number | null | undefined) => formatCountIn(n, getLocale() === "tr" ? "tr" : "en");
+
 function statusLabel(status: string): string {
   const key = statusKey(status);
   return key ? td(key) : status;
@@ -83,14 +87,7 @@ export function DashboardPage() {
   const { app, gw, advertised } = useHubGateway();
   const connected = () => app.gateway.snapshot.phase === "connected";
   const L = createLoader(() => gw.call<Overview>(METHOD, { sinceMs: localDayStart() }));
-  createEffect(
-    () => advertised(METHOD) && connected(),
-    (ok) => {
-      if (ok) {
-        void L.load();
-      }
-    },
-  );
+  loadWhenReady(() => advertised(METHOD) && connected(), L);
   // Events come in bursts (a chat streams one event per token): refresh at most every few seconds, and still while a long
   // answer streams, so "Running now" shows runs that are in progress.
   const throttle = createRefreshThrottle(() => void L.load(true));
@@ -125,7 +122,7 @@ export function DashboardPage() {
         subtitle={td("subtitle")}
         actions={
           <button class="btn btn--sm" type="button" disabled={L.loading()} onClick={() => void L.load()}>
-            <Icon name="repeat" /> {td("refresh")}
+            <Icon name="repeat" /> {L.loading() ? (L.data() ? td("refreshing") : td("loading")) : td("refresh")}
           </button>
         }
       />
@@ -143,7 +140,7 @@ export function DashboardPage() {
               <Show when={L.data()} fallback={<Show when={!L.error()}><SettingsLoadingSkeleton label={td("loading")} rows={4} /></Show>}>
                 {(d) => (
                   <>
-                    <Show when={d().providers.freeModels === 0 && d().sessions.total === 0}>
+                    <Show when={needsSetupNudge(d().providers)}>
                       <InlineAlert tone="info" title={td("noModelsTitle")} action={<button class="btn btn--sm primary" type="button" onClick={() => go("setup")}>{td("setupGuide")}</button>}>
                         {td("noModelsText")}
                       </InlineAlert>
@@ -199,7 +196,7 @@ export function DashboardPage() {
                             {(r) => (
                               <button class="pm-hub-item" type="button" disabled={!r.sessionKey} onClick={() => r.sessionKey && open(r.sessionKey)}>
                                 <span class="pm-hub-item__main">
-                                  <span class="pm-hub-item__title">{r.title || td("untitled")}</span>
+                                  <span class="pm-hub-item__title" title={r.title || undefined}>{r.title || td("untitled")}</span>
                                 </span>
                                 <span class="pm-hub-item__side">
                                   <SettingsStatus kind="running" label={td("runningBadge")} />
@@ -216,7 +213,7 @@ export function DashboardPage() {
                             {(s) => (
                               <button class="pm-hub-item" type="button" onClick={() => open(s.key)}>
                                 <span class="pm-hub-item__main">
-                                  <span class="pm-hub-item__title">{s.title || td("untitled")}</span>
+                                  <span class="pm-hub-item__title" title={s.title || undefined}>{s.title || td("untitled")}</span>
                                   <span class="pm-hub-item__meta">
                                     <span>{formatRelativeTimestamp(s.updatedAt)}</span>
                                     <span class="pm-hub-mono">{s.provider}/{s.model}</span>
@@ -278,7 +275,7 @@ export function DashboardPage() {
                         <Show when={d().council.length > 0} fallback={<SettingsEmpty message={td("councilEmpty")} />}>
                           <For each={d().council}>
                             {(c) => (
-                              <div class="pm-hub-item">
+                              <button class="pm-hub-item" type="button" onClick={() => go("council")}>
                                 <span class="pm-hub-item__main">
                                   <span class="pm-hub-item__title">{c.title || c.project}</span>
                                   <span class="pm-hub-item__meta">
@@ -296,7 +293,7 @@ export function DashboardPage() {
                                     <SettingsStatus kind={councilStatusKind(c.status)} label={statusLabel(c.status)} />
                                   </span>
                                 </Show>
-                              </div>
+                              </button>
                             )}
                           </For>
                         </Show>
@@ -310,7 +307,7 @@ export function DashboardPage() {
                         <Show when={d().studio.length > 0} fallback={<SettingsEmpty message={td("studioEmpty")} />}>
                           <For each={d().studio}>
                             {(j) => (
-                              <div class="pm-hub-item">
+                              <button class="pm-hub-item" type="button" onClick={() => go("studio")}>
                                 <span class="pm-hub-item__main">
                                   <span class="pm-hub-item__title" title={j.prompt || undefined}>{jobTitle(j.kind, j.prompt) ?? kindLabel(j.kind)}</span>
                                   <span class="pm-hub-item__meta">
@@ -322,7 +319,7 @@ export function DashboardPage() {
                                 <span class="pm-hub-item__side">
                                   <SettingsStatus kind={jobStatusKind(j.status)} label={statusLabel(j.status)} />
                                 </span>
-                              </div>
+                              </button>
                             )}
                           </For>
                         </Show>

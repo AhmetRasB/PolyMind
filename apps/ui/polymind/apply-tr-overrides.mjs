@@ -16,11 +16,14 @@ lines.forEach((line, i) => {
 let replaced = 0;
 let appended = 0;
 for (const [key, text, translated] of overrides.rows) {
-  const row = JSON.stringify([key, text, translated, stamp]);
   if (index.has(key)) {
-    lines[index.get(key)] = row;
+    // Keep the row's aliases (columns 5+): other keys with the same English text share this translation.
+    const previous = JSON.parse(lines[index.get(key)]);
+    if (previous[1] === text && previous[2] === translated) continue;
+    lines[index.get(key)] = JSON.stringify([key, text, translated, stamp, ...previous.slice(4)]);
     replaced += 1;
   } else {
+    const row = JSON.stringify([key, text, translated, stamp]);
     while (lines.length && lines[lines.length - 1] === "") lines.pop();
     lines.push(row);
     index.set(key, lines.length - 1);

@@ -40,3 +40,14 @@ describe("formatDuration", () => {
     expect(formatDuration(Number.POSITIVE_INFINITY, "tr")).toBe("-");
   });
 });
+
+describe("Turkish numbers", () => {
+  it("uses a decimal comma and Turkish short units", () => {
+    expect(formatCount(3_000, "tr")).toBe("3,0 B");
+    expect(formatCount(25_000, "tr")).toBe("25 B");
+    expect(formatCount(1_500_000, "tr")).toBe("1,5 Mn");
+    expect(formatCount(999, "tr")).toBe("999");
+    expect(formatBytes(1.9 * 1024 * 1024, "tr")).toBe("1,9 MB");
+    expect(formatBytes(1536)).toBe("1.5 KB");
+  });
+});

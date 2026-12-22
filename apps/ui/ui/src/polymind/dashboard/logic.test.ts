@@ -3,6 +3,7 @@ import {
   councilStatusKind,
   councilWhen,
   createRefreshThrottle,
+  needsSetupNudge,
   healthView,
   jobStatusKind,
   jobTitle,
@@ -114,5 +115,14 @@ describe("dashboard counted texts", () => {
     expect(tdn("tokensN", 1500, { n: "1.5k" })).toBe("1.5k tokens");
     expect(tdn("tileProvidersAttention", 1)).toBe("1 needs attention");
     expect(tdn("tileErrors", 1)).toBe("1 failed");
+  });
+});
+
+describe("setup nudge", () => {
+  it("shows when no model is ready, even when sessions exist", () => {
+    expect(needsSetupNudge({ freeModels: 0, healthy: 0 })).toBe(true);
+    expect(needsSetupNudge({ freeModels: 3, healthy: 1 })).toBe(false);
+    expect(needsSetupNudge({ freeModels: 0, healthy: 2 })).toBe(false);
+    expect(needsSetupNudge(null)).toBe(false);
   });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UpdateState } from "../update/logic.ts";
-import { cpuText, diskText, gbText, mcpStateView, osName, updateLine, updateNeedsCard, uptimeParts } from "./logic.ts";
+import { archName, cpuText, diskText, gbText, mcpStateView, osName, updateLine, updateNeedsCard, uptimeParts } from "./logic.ts";
 import { tsn } from "./strings.ts";
 
 describe("systems helpers", () => {
@@ -84,5 +84,21 @@ describe("systems update line", () => {
     expect(updateNeedsCard({ ...idle, lastChecked: 5 })).toBe(false);
     expect(updateNeedsCard({ ...idle, available: true, version: "1.1.0" })).toBe(true);
     expect(updateNeedsCard({ ...idle, phase: "ready" })).toBe(true);
+  });
+});
+
+describe("architecture and Turkish sizes", () => {
+  it("names the processor architecture the way people know it", () => {
+    expect(archName("aarch64", "macos")).toBe("Apple silicon");
+    expect(archName("x86_64", "macos")).toBe("Intel");
+    expect(archName("x86_64", "windows")).toBe("x64");
+    expect(archName("aarch64", "linux")).toBe("arm64");
+    expect(archName("riscv64", "linux")).toBe("riscv64");
+    expect(archName(null)).toBe("");
+  });
+
+  it("writes gigabytes with a decimal comma in Turkish", () => {
+    expect(gbText(1536, "tr")).toBe("1,5");
+    expect(gbText(1536)).toBe("1.5");
   });
 });

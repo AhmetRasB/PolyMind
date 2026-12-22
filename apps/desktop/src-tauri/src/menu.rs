@@ -53,7 +53,6 @@ pub fn system_lang() -> Lang {
 pub struct Labels {
     pub tray_open: String,
     pub tray_quit: String,
-    pub zoom: &'static str,
     pub zoom_in: &'static str,
     pub zoom_out: &'static str,
     pub zoom_reset: &'static str,
@@ -87,7 +86,6 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
         Lang::En => Labels {
             tray_open: format!("Open {app}"),
             tray_quit: format!("Quit {app}"),
-            zoom: "Zoom",
             zoom_in: "Zoom In",
             zoom_out: "Zoom Out",
             zoom_reset: "Actual Size",
@@ -115,18 +113,18 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             startup_failed: "Polymind could not start. The reason is below; after fixing it, open the app again.",
         },
         Lang::Tr => Labels {
-            tray_open: format!("{app} Uygulamasını Aç"),
-            tray_quit: format!("{app} Uygulamasından Çık"),
-            zoom: "Yakınlaştırma",
+            // macOS wording ("Safari'yi Gizle", "Safari'den Çık"); "Polymind" takes front-vowel suffixes like the UI.
+            tray_open: format!("{app}'i Aç"),
+            tray_quit: format!("{app}'den Çık"),
             zoom_in: "Yakınlaştır",
             zoom_out: "Uzaklaştır",
             zoom_reset: "Gerçek Boyut",
             about: format!("{app} Hakkında"),
-            services: "Servisler",
-            hide: format!("{app} Uygulamasını Gizle"),
+            services: "Hizmetler",
+            hide: format!("{app}'i Gizle"),
             hide_others: "Diğerlerini Gizle",
             show_all: "Tümünü Göster",
-            quit: format!("{app} Uygulamasından Çık"),
+            quit: format!("{app}'den Çık"),
             file: "Dosya",
             close_window: "Pencereyi Kapat",
             edit: "Düzen",
@@ -139,7 +137,7 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             view: "Görüntü",
             fullscreen: "Tam Ekranı Aç/Kapat",
             window: "Pencere",
-            minimize: "Simge Durumuna Küçült",
+            minimize: "Küçült",
             maximize: "Büyüt",
             help: "Yardım",
             startup_failed: "Polymind başlatılamadı. Nedeni aşağıda; sorunu giderdikten sonra uygulamayı yeniden açın.",
@@ -147,7 +145,8 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
     }
 }
 
-/// The standard menu bar (same layout as Tauri's default menu) with translated labels, plus the Zoom menu.
+/// The standard menu bar (same layout as Tauri's default menu) with translated labels. Page zoom lives in the View
+/// menu (as in other Mac apps), not in an extra menu after Help.
 pub fn app_menu<R: Runtime>(app: &AppHandle<R>, l: &Labels) -> tauri::Result<Menu<R>> {
     let pkg = app.package_info();
     let config = app.config();
@@ -182,14 +181,18 @@ pub fn app_menu<R: Runtime>(app: &AppHandle<R>, l: &Labels) -> tauri::Result<Men
             &PredefinedMenuItem::about(app, Some(&l.about), Some(about_metadata.clone()))?,
         ],
     )?;
-    let zoom_menu = Submenu::with_items(
+    let view_menu = Submenu::with_items(
         app,
-        l.zoom,
+        l.view,
         true,
         &[
             &MenuItem::with_id(app, "zoom-in", l.zoom_in, true, Some("CmdOrCtrl+="))?,
             &MenuItem::with_id(app, "zoom-out", l.zoom_out, true, Some("CmdOrCtrl+-"))?,
             &MenuItem::with_id(app, "zoom-reset", l.zoom_reset, true, Some("CmdOrCtrl+0"))?,
+            #[cfg(target_os = "macos")]
+            &PredefinedMenuItem::separator(app)?,
+            #[cfg(target_os = "macos")]
+            &PredefinedMenuItem::fullscreen(app, Some(l.fullscreen))?,
         ],
     )?;
 
@@ -238,11 +241,9 @@ pub fn app_menu<R: Runtime>(app: &AppHandle<R>, l: &Labels) -> tauri::Result<Men
                     &PredefinedMenuItem::select_all(app, Some(l.select_all))?,
                 ],
             )?,
-            #[cfg(target_os = "macos")]
-            &Submenu::with_items(app, l.view, true, &[&PredefinedMenuItem::fullscreen(app, Some(l.fullscreen))?])?,
+            &view_menu,
             &window_menu,
             &help_menu,
-            &zoom_menu,
         ],
     )
 }
@@ -331,6 +332,10 @@ mod tests {
             assert!(!tr.contains(word), "{word} left in Turkish: {tr}");
         }
         assert!(tr.contains("Polymind Hakkında"));
+        // macOS terms, not Windows ones.
+        assert!(tr.contains("Hizmetler") && !tr.contains("Servisler"));
+        assert!(tr.contains("\"Küçült\"") && !tr.contains("Simge Durumuna"));
+        assert!(tr.contains("Polymind'den Çık") && !tr.contains("Uygulamasından"));
     }
 
     #[test]

@@ -17,6 +17,21 @@
   align-items: start;
 }
 
+/* Phones: two stat tiles per row, so the quick actions are reachable without scrolling past five full-width tiles. */
+@media (max-width: 520px) {
+  .pm-hub-grid:not(.pm-hub-grid--wide) {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .pm-hub-grid:not(.pm-hub-grid--wide) .pm-hub-tile {
+    padding: var(--space-3);
+  }
+
+  .pm-hub-grid:not(.pm-hub-grid--wide) .pm-hub-tile__value {
+    font-size: 22px;
+  }
+}
+
 .pm-hub-tile {
   display: grid;
   gap: 2px;

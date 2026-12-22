@@ -28,8 +28,8 @@ const en = {
 };
 
 const tr: Record<keyof typeof en, string> = {
-  "hidden.title": "Bu sayfa Polymind'da yok.",
-  "hidden.description": "Polymind'da böyle bir sayfa bulunmuyor. Çalışmaya devam etmek için sohbete dönün.",
+  "hidden.title": "Bu sayfa Polymind'de yok.",
+  "hidden.description": "Polymind'de böyle bir sayfa bulunmuyor. Çalışmaya devam etmek için sohbete dönün.",
   "hidden.goToChat": "Sohbete dön",
   "attention.addKey.title": "Daha fazla model için bir anahtar ekleyin",
   "attention.addKey.detail": "Ücretsiz modeller anahtarsız çalışır. Daha fazlası için bir anahtar ekleyin.",
@@ -39,13 +39,13 @@ const tr: Record<keyof typeof en, string> = {
     "Bu pencere geçerli bir bağlantı olmadan açıldı; Polymind de bunun size ait olduğunu doğrulayamıyor.",
   "link.wrong.title": "Bu bağlantı çalışan Polymind ile eşleşmiyor",
   "link.wrong.summary":
-    "Erişim anahtarı yanlış ya da önceki bir çalıştırmaya ait. Polymind her başladığında yenisini oluşturur.",
+    "Gizli anahtar yanlış ya da önceki bir çalıştırmaya ait. Polymind her başladığında yenisini oluşturur.",
   "link.step.desktop":
     "Masaüstü uygulaması: Polymind'i kapatıp yeniden açın. Doğru bağlantıyla kendiliğinden açılır.",
   "link.step.browser":
     "Tarayıcıda: Polymind başlarken yazdırdığı adresi, #token= sonrasındaki kısım dahil olduğu gibi açın.",
   "link.step.then":
-    "Sonra bu sayfayı yenileyin. Anahtarı yukarıdaki alana yapıştırıp Bağlan'a da basabilirsiniz.",
+    "Sonra bu sayfayı yenileyin. Gizli anahtarı yukarıdaki alana yapıştırıp Bağlan'a da basabilirsiniz.",
   "link.network.title": "Polymind'e ulaşılamıyor",
   "link.network.summary": "{host} adresinden yanıt gelmedi. Polymind kapatılmış olabilir.",
   "link.network.step.desktop": "Masaüstü uygulaması: Polymind'i yeniden başlatın.",

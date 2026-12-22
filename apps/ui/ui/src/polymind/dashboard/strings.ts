@@ -4,9 +4,10 @@ import { makeTranslator, type Entry } from "../common/translate.ts";
 const S = {
   title: ["Dashboard", "Pano"],
   subtitle: ["What is happening on this computer right now: sessions, models and today's activity.", "Bu bilgisayarda şu an olanlar: oturumlar, modeller ve bugünkü etkinlik."],
-  unavailable: ["The dashboard is not available on this gateway.", "Pano bu ağ geçidinde kullanılamıyor."],
+  unavailable: ["This version of Polymind has no dashboard.", "Polymind'in bu sürümünde pano yok."],
   loading: ["Loading…", "Yükleniyor…"],
   refresh: ["Refresh", "Yenile"],
+  refreshing: ["Refreshing…", "Yenileniyor…"],
   retry: ["Retry", "Yeniden dene"],
   close: ["Close", "Kapat"],
   // setup nudge
@@ -40,7 +41,7 @@ const S = {
   qLocal: ["Local models", "Yerel modeller"],
   qTemplates: ["Templates", "Şablonlar"],
   qWorktrees: ["Worktrees", "Çalışma ağaçları"],
-  qSystems: ["This computer", "Bu bilgisayar"],
+  qSystems: ["Systems", "Sistemler"],
   // running
   runningTitle: ["Running now", "Şu an çalışanlar"],
   runningDesc: ["Chats and agents that are answering right now.", "Şu anda yanıt veren sohbetler ve ajanlar."],

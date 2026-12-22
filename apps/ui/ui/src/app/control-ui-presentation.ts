@@ -274,13 +274,11 @@ export function applyControlUiAccent(userAccent?: string): void {
       }
     }
   }
-  const surfaces = [
-    ...focusSurfaces,
-    ...LINK_SURFACES.map((surface) => resolveThemeColor(computed, surface)).filter((surface) =>
-      /^#[0-9a-f]{6}$/i.test(surface),
-    ),
-  ];
-  root.style.setProperty("--ring", controlUiAccentFocus(accentColor, surfaces));
+  const pageSurfaces = LINK_SURFACES.map((surface) => resolveThemeColor(computed, surface)).filter(
+    (surface) => /^#[0-9a-f]{6}$/i.test(surface),
+  );
+  // POLYMIND: a11y (the ring must stay visible on the page surfaces, see controlUiAccentFocus)
+  root.style.setProperty("--ring", controlUiAccentFocus(accentColor, focusSurfaces, pageSurfaces));
   const mix = (variable: string, amount: number) =>
     "color-mix(in srgb, var(" + variable + ") " + amount + "%, transparent)";
   if (color) {

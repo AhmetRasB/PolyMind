@@ -181,6 +181,81 @@
       "subtitles.automation",
       "Scheduled automations, webhooks and background runs.",
       "Zamanlanmış otomasyonlar, webhook'lar ve arka plan çalıştırmaları."
+    ],
+    [
+      "shortcutsOverlay.labels.closeDialog",
+      "Close dialog or menu",
+      "İletişim kutusunu veya menüyü kapat"
+    ],
+    [
+      "usage.sessions.avgShort",
+      "avg",
+      "ort."
+    ],
+    [
+      "chat.sidePanel.expandPanel",
+      "Expand {panel}",
+      "{panel} bölümünü genişlet"
+    ],
+    [
+      "palette.noResultsStart",
+      "Press {shortcut} to compose a new session.",
+      "Yeni bir oturum başlatmak için {shortcut} tuşuna basın."
+    ],
+    [
+      "sessionsView.customEmojiHint",
+      "Any emoji works. Press {shortcut} for the system emoji picker.",
+      "Herhangi bir emoji kullanılabilir. Sistem emoji seçicisi için {shortcut} kısayoluna basın."
+    ],
+    [
+      "sessionsView.customIconHint",
+      "Paste an emoji or SVG. Press {shortcut} for the system emoji picker.",
+      "Bir emoji veya SVG yapıştırın. Sistem emoji seçicisini açmak için {shortcut} kısayoluna basın."
+    ],
+    [
+      "common.call",
+      "Call",
+      "Çağır"
+    ],
+    [
+      "usage.filters.to",
+      "to",
+      "–"
+    ],
+    [
+      "aboutPage.commit",
+      "Commit",
+      "Commit"
+    ],
+    [
+      "aboutPage.copiedCommit",
+      "Commit hash copied",
+      "Commit karması kopyalandı"
+    ],
+    [
+      "aboutPage.copyCommit",
+      "Copy full commit hash",
+      "Commit karmasının tamamını kopyala"
+    ],
+    [
+      "subtitles.meetings",
+      "Meeting notes and transcripts across this gateway.",
+      "Toplantı notları ve dökümleri."
+    ],
+    [
+      "usage.overview.errors",
+      "Errors",
+      "Hata"
+    ],
+    [
+      "usage.metrics.tokens",
+      "Tokens",
+      "Token"
+    ],
+    [
+      "tabs.worktrees",
+      "Worktrees",
+      "Çalışma ağaçları"
     ]
   ],
   "replacements": [
@@ -215,6 +290,42 @@
     [
       "Ağ Geçidi URL",
       "Gateway URL"
+    ],
+    [
+      "Gizli Bilgiler",
+      "Gizli bilgiler"
+    ],
+    [
+      "Hata Ayıklama",
+      "Hata ayıklama"
+    ],
+    [
+      "İşlem Hızı",
+      "İşlem hızı"
+    ],
+    [
+      "Belirteci yapıştırın veya parolayı yazın",
+      "Gizli anahtarı yapıştırın veya parolayı yazın"
+    ],
+    [
+      "Polymind'ın",
+      "Polymind'in"
+    ],
+    [
+      "Polymind'ı",
+      "Polymind'i"
+    ],
+    [
+      "Polymind'dan",
+      "Polymind'den"
+    ],
+    [
+      "Polymind'da",
+      "Polymind'de"
+    ],
+    [
+      "Polymind'a ",
+      "Polymind'e "
     ]
   ]
 }

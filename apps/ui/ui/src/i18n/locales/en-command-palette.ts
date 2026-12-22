@@ -95,7 +95,7 @@ const enCommandPalette = {
       appearanceSettings: "Open settings",
       startNewSession: "Start new session (from the new-session page)",
       startNewSessionBackground: "Start new session in background (from the new-session page)",
-      closeDialog: "Close dialog or exit settings",
+      closeDialog: "Close dialog or menu", // POLYMIND: Esc no longer exits Settings (see settings-sidebar.tsx)
       sendMessage: "Send message",
       newline: "Insert new line",
       steerImmediately: "Steer active response",

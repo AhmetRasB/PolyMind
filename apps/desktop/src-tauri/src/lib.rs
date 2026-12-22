@@ -235,8 +235,8 @@ pub fn run() {
             if let Err(e) = instance::listen(&data_dir, move || show_main(&show_handle)) {
                 tracing::warn!("could not watch for a second launch: {e}");
             }
-            // Menu bar and tray in the system language. Zoom (Cmd/Ctrl + / - / 0) is an extra menu next to the
-            // standard ones; the level is remembered.
+            // Menu bar and tray in the system language. Zoom (Cmd/Ctrl + / - / 0) is in the View menu; the level is
+            // remembered.
             let labels = menu::labels(menu::system_lang(), &handle.package_info().name);
             app.set_menu(menu::app_menu(&handle, &labels)?)?;
             app.manage(Mutex::new(load_zoom(&handle)));
@@ -307,14 +307,16 @@ pub fn run() {
                 .inner_size(1360.0, 880.0)
                 .min_inner_size(900.0, 600.0)
                 .build()?;
-            // Closing the window hides it (the link to the phones stays up) when the user chose "close to tray" and
-            // remote access is on; otherwise closing quits as before.
+            // Closing the window hides it when the user chose "keep running when I close the window" (agents,
+            // automations and the phone link keep going); otherwise closing quits as before. The switch works on its
+            // own: it used to need the phone link as well, so with the link off the switch showed "on" and closing
+            // still quit.
             if let Some(w) = app.get_webview_window("main") {
                 let hide_handle = w.clone();
                 w.on_window_event(move |event| {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         let s = remote.settings_snapshot();
-                        if can_hide && s.close_to_tray && s.enabled {
+                        if hide_on_close(can_hide, s.close_to_tray) {
                             api.prevent_close();
                             let _ = hide_handle.hide();
                         }
@@ -347,10 +349,23 @@ pub fn run() {
     });
 }
 
+/// Whether closing the main window only hides it. Needs a way back to the window (a tray icon, or the Dock on macOS).
+fn hide_on_close(can_hide: bool, close_to_tray: bool) -> bool {
+    can_hide && close_to_tray
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{is_in_document, is_internal, is_same_app, next_zoom, DownloadPaths};
+    use super::{hide_on_close, is_in_document, is_internal, is_same_app, next_zoom, DownloadPaths};
     use std::path::PathBuf;
+
+    #[test]
+    fn close_to_tray_does_not_depend_on_the_phone_link() {
+        assert!(hide_on_close(true, true));
+        assert!(!hide_on_close(true, false));
+        // Without a tray (and not on macOS) a hidden window could not be brought back.
+        assert!(!hide_on_close(false, true));
+    }
 
     #[test]
     fn zoom_steps_are_clamped_and_do_not_drift() {

@@ -23,6 +23,15 @@ export function healthView(health: unknown): { label: DashKey; kind: StatusKind 
 
 const STATUS_KEYS = new Set<string>(["completed", "failed", "cancelled", "queued", "running", "succeeded"]);
 
+/**
+ * Whether the "No model is ready yet" setup hint shows. It used to need zero sessions as well, so it never appeared once
+ * any session existed (the main session always does), even with every provider off.
+ */
+export function needsSetupNudge(providers: { freeModels?: unknown; healthy?: unknown } | null | undefined): boolean {
+  const n = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  return Boolean(providers) && n(providers?.freeModels) === 0 && n(providers?.healthy) === 0;
+}
+
 /** Translation key for a council or studio status, or null when the status has no translation (shown as sent). */
 export function statusKey(status: unknown): DashKey | null {
   return typeof status === "string" && STATUS_KEYS.has(status) ? (`st_${status}` as DashKey) : null;

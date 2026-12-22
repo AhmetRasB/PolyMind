@@ -15,6 +15,13 @@ use tauri_plugin_dialog::DialogExt;
 
 /// Port tried first so the webview origin (and with it the UI's localStorage) stays stable between runs.
 const PREFERRED_PORT: u16 = 17890;
+/// How many fixed ports after the preferred one are tried before a random one.
+const FIXED_FALLBACKS: u16 = 9;
+
+/// The preferred port, then the fixed fallbacks, in order.
+fn fallback_ports() -> impl Iterator<Item = u16> {
+    PREFERRED_PORT..=PREFERRED_PORT + FIXED_FALLBACKS
+}
 
 pub struct Core {
     pub server: Arc<UiServer>,
@@ -236,12 +243,30 @@ pub async fn start(app: AppHandle, data_dir: &Path, static_dir: PathBuf) -> anyh
     let deps = UiDeps { engine, router: router.clone(), store, mcp: mcp.clone(), gateway: Some(gateway.clone()), tools: Some(tools), gate: gate.clone(), hub, extras };
 
     let base = UiConfig { static_dir: Some(static_dir), data_dir: Some(data_dir.to_path_buf()), ..Default::default() };
-    let mut server = UiServer::new(deps.clone(), UiConfig { port: PREFERRED_PORT, ..base.clone() });
-    if server.start().await.is_err() {
-        // Port taken (second instance, other program): fall back to any free port.
-        server = UiServer::new(deps, UiConfig { port: 0, ..base });
-        server.start().await?;
+    // The window's storage (language, text size, theme, setup state) belongs to its origin, so the port must stay
+    // the same from run to run. When the preferred port is taken by another program, the next few fixed ports keep
+    // the origin stable (the same fallback is picked every time); only when all of them are busy does a random port
+    // (a fresh, empty storage) get used.
+    let mut started = None;
+    for port in fallback_ports() {
+        let server = UiServer::new(deps.clone(), UiConfig { port, ..base.clone() });
+        if server.start().await.is_ok() {
+            if port != PREFERRED_PORT {
+                tracing::warn!("port {PREFERRED_PORT} is busy; Polymind uses port {port}");
+            }
+            started = Some(server);
+            break;
+        }
     }
+    let server = match started {
+        Some(server) => server,
+        None => {
+            tracing::warn!("ports {PREFERRED_PORT}-{} are busy; using a random port (UI settings start empty)", PREFERRED_PORT + FIXED_FALLBACKS);
+            let server = UiServer::new(deps, UiConfig { port: 0, ..base });
+            server.start().await?;
+            server
+        }
+    };
 
     let server = Arc::new(server);
 
@@ -283,5 +308,19 @@ impl Core {
     pub async fn shutdown(&self) {
         self.shutdown_services().await;
         self.server.stop().await;
+    }
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::{fallback_ports, FIXED_FALLBACKS, PREFERRED_PORT};
+
+    #[test]
+    fn preferred_port_first_then_the_same_fixed_fallbacks() {
+        let ports: Vec<u16> = fallback_ports().collect();
+        assert_eq!(ports.first(), Some(&PREFERRED_PORT));
+        assert_eq!(ports.len(), usize::from(FIXED_FALLBACKS) + 1);
+        assert!(ports.windows(2).all(|w| w[1] == w[0] + 1));
+        assert_eq!(ports, fallback_ports().collect::<Vec<_>>());
     }
 }

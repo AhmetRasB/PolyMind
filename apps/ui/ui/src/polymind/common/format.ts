@@ -1,5 +1,14 @@
 // POLYMIND: number and size formatting shared by the hub pages (no money, ever).
-export function formatBytes(n: number | null | undefined): string {
+// `lang` "tr" writes Turkish numbers: a decimal comma ("1,5 MB") and Turkish short units ("3,0 B" = bin, "1,2 Mn").
+
+export type NumLang = "en" | "tr";
+
+/** Decimal comma for Turkish. */
+export function localDecimal(text: string, lang: NumLang = "en"): string {
+  return lang === "tr" ? text.replace(".", ",") : text;
+}
+
+export function formatBytes(n: number | null | undefined, lang: NumLang = "en"): string {
   if (n == null || !Number.isFinite(n)) {
     return "-";
   }
@@ -14,22 +23,24 @@ export function formatBytes(n: number | null | undefined): string {
     v /= 1024;
     i += 1;
   }
-  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  return `${localDecimal(v >= 100 ? String(Math.round(v)) : v.toFixed(1), lang)} ${units[i]}`;
 }
 
-export function formatCount(n: number | null | undefined): string {
+export function formatCount(n: number | null | undefined, lang: NumLang = "en"): string {
   if (n == null || !Number.isFinite(n)) {
     return "-";
   }
   // Thresholds compare the rounded value, so 999 999 reads "1.0M" (not "1000k") and 9 960 reads "10k" (not "10.0k").
+  const k = lang === "tr" ? " B" : "k";
+  const m = lang === "tr" ? " Mn" : "M";
   if (Math.round(n / 1000) >= 1000) {
-    return `${(n / 1_000_000).toFixed(n >= 9_950_000 ? 0 : 1)}M`;
+    return `${localDecimal((n / 1_000_000).toFixed(n >= 9_950_000 ? 0 : 1), lang)}${m}`;
   }
   if (n >= 9_950) {
-    return `${Math.round(n / 1000)}k`;
+    return `${Math.round(n / 1000)}${k}`;
   }
   if (n >= 999.5) {
-    return `${(n / 1000).toFixed(1)}k`;
+    return `${localDecimal((n / 1000).toFixed(1), lang)}${k}`;
   }
   return String(Math.round(n));
 }

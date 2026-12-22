@@ -45,6 +45,7 @@ import { FloatingUpdateCard } from "./navigation-surface-view.tsx";
 import { UpdateToast } from "../polymind/update/update-toast.tsx"; // POLYMIND: update
 import { RecordingIndicator } from "../polymind/meetings/record-global.tsx"; // POLYMIND: meetings (global recording banner)
 import { RemoteConfirmHost } from "../polymind/access/remote-confirm.tsx"; // POLYMIND: remote access (desktop confirmation of a phone's dangerous approval)
+import { skipToTarget } from "../polymind/shell/skip-link.ts"; // POLYMIND: shell (skip link moves focus, keeps the URL)
 import { floatingSidebarAttentionVisible } from "./navigation-surface.ts";
 import { RouterOutlet } from "./router-outlet.tsx";
 import { NAV_WIDTH_MAX, NAV_WIDTH_MIN, patchSettings } from "./settings.ts";
@@ -281,7 +282,12 @@ export function ApplicationShell(props: {
           "--shell-nav-rail-width": `${view().railWidth}px`,
         }}
       >
-        <a class="shell-skip-link" href="#control-ui-main" inert={view().navDrawerOpen}>
+        <a
+          class="shell-skip-link"
+          href="#control-ui-main"
+          inert={view().navDrawerOpen}
+          onClick={(event) => skipToTarget(event, content)}
+        >
           {t("common.skipToMainContent")}
         </a>
         <Show when={view().nativeWebChrome && !view().onboarding}>

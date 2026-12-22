@@ -1,6 +1,6 @@
 // POLYMIND: Systems. This computer and the Polymind server: versions, data folder and database sizes, MCP servers,
 // CLI agents found on the machine, local model services and the updater, with a refresh button.
-import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
+import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -16,12 +16,13 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
-import { formatBytes } from "../common/format.ts";
-import { createLoader, useHubGateway } from "../common/rpc.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+import { formatBytes, type NumLang } from "../common/format.ts";
+import { createLoader, loadWhenReady, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
 import { checkNow, startUpdateWatcher, updateBusy, updateCallError, updateState } from "../update/store.ts";
 import { errorWords } from "../update/strings.ts";
-import { cpuText, diskText, gbText, mcpStateView, osName, updateLine, updateNeedsCard, uptimeParts } from "./logic.ts";
+import { archName, cpuText, diskText, gbText, mcpStateView, osName, updateLine, updateNeedsCard, uptimeParts } from "./logic.ts";
 import { ts, tsn } from "./strings.ts";
 
 type Info = {
@@ -36,13 +37,18 @@ type Info = {
 };
 
 const METHOD = "polymind.system.info";
+/** Last answer of this app session (module level, so it survives leaving and reopening the page). */
+let lastInfo: Info | null = null;
+
+const lang = (): NumLang => (getLocale() === "tr" ? "tr" : "en");
+const bytes = (n: number | null | undefined) => formatBytes(n, lang());
 
 function ramText(totalMb: number | null, freeMb: number | null): string {
-  const total = gbText(totalMb);
+  const total = gbText(totalMb, lang());
   if (!total || !totalMb) {
     return ts("unknown");
   }
-  const free = gbText(freeMb);
+  const free = gbText(freeMb, lang());
   return free ? ts("ramValue", { total, free }) : ts("ramValueTotal", { total });
 }
 
@@ -58,15 +64,19 @@ function uptimeText(ms: number): string {
 export function SystemsPage() {
   const { app, gw, advertised } = useHubGateway();
   const connected = () => app.gateway.snapshot.phase === "connected";
-  const L = createLoader(() => gw.call<Info>(METHOD, {}));
-  createEffect(
-    () => advertised(METHOD) && connected(),
-    (ok) => {
-      if (ok) {
-        void L.load();
-      }
-    },
+  // system.info takes seconds (it asks every CLI for its version): show the last answer at once on a revisit, with its
+  // "Updated ..." time, and refresh it in the background.
+  const L = createLoader(() =>
+    gw.call<Info>(METHOD, {}).then((info) => {
+      lastInfo = info;
+      return info;
+    }),
   );
+  if (lastInfo) {
+    const cached = lastInfo;
+    L.setData(() => cached);
+  }
+  loadWhenReady(() => advertised(METHOD) && connected(), L);
   const [copied, setCopied] = createSignal<"idle" | "copied" | "failed">("idle");
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
   // "Updated 2 minutes ago" is computed from the clock: re-read it every 30 s so it does not stay at "just now".
@@ -110,7 +120,7 @@ export function SystemsPage() {
         subtitle={ts("subtitle")}
         actions={
           <button class="btn btn--sm" type="button" disabled={L.loading()} onClick={() => void L.load()}>
-            <Icon name="repeat" /> {L.loading() ? ts("refreshing") : ts("refresh")}
+            <Icon name="repeat" /> {L.loading() ? (L.data() ? ts("refreshing") : ts("loadingShort")) : ts("refresh")}
           </button>
         }
       />
@@ -130,7 +140,7 @@ export function SystemsPage() {
                   <>
                     <p class="pm-hub-muted">{updatedText(d().ts)}</p>
                     <SettingsSection title={ts("pcTitle")} description={ts("pcDesc")}>
-                      <SettingsRow title={ts("os")} control={<SettingsValue value={[osName(d().app.os), d().app.arch].filter(Boolean).join(" · ") || ts("unknown")} />} />
+                      <SettingsRow title={ts("os")} control={<SettingsValue value={[osName(d().app.os), archName(d().app.arch, d().app.os)].filter(Boolean).join(" · ") || ts("unknown")} />} />
                       <Show when={d().hardware} fallback={<SettingsRow title={ts("hwUnavailable")} />}>
                         {(h) => (
                           <>
@@ -172,11 +182,11 @@ export function SystemsPage() {
                       <Show when={d().data}>
                         {(f) => (
                           <>
-                            <SettingsRow title={ts("dbSize")} control={<SettingsValue value={formatBytes(f().dbBytes)} />} />
-                            <SettingsRow title={ts("libSize")} control={<SettingsValue value={formatBytes(f().knowledgeBytes)} />} />
+                            <SettingsRow title={ts("dbSize")} control={<SettingsValue value={bytes(f().dbBytes)} />} />
+                            <SettingsRow title={ts("libSize")} control={<SettingsValue value={bytes(f().knowledgeBytes)} />} />
                             <SettingsRow
                               title={ts("totalSize")}
-                              control={<SettingsValue value={f().totalTruncated ? ts("totalTrunc", { size: formatBytes(f().totalBytes) }) : formatBytes(f().totalBytes)} />}
+                              control={<SettingsValue value={f().totalTruncated ? ts("totalTrunc", { size: bytes(f().totalBytes) }) : bytes(f().totalBytes)} />}
                             />
                           </>
                         )}
@@ -186,7 +196,7 @@ export function SystemsPage() {
                     <SettingsSection title={ts("updTitle")} description={d().updater.supported ? ts("updSupported") : ts("updBrowser")}>
                       <Show when={d().updater.supported}>
                         <SettingsRow
-                          title={ts("updCheck")}
+                          title={ts("updStatus")}
                           description={updText()}
                           control={
                             <span class="pm-hub-actions">

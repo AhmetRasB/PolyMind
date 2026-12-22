@@ -98,6 +98,52 @@ fn requested_rel(root: &Path, raw: &str) -> Option<String> {
     real.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned())
 }
 
+/// The session a phone's file call (or new child session) works in: the methods whose folder is a session's folder.
+/// `None` for every other method, and for calls that name a project instead (a `projectId` is looked up in the list of
+/// registered projects, so it cannot point anywhere else).
+fn device_session_key<'a>(method: &str, p: &'a Value) -> Option<&'a str> {
+    match method {
+        m if m.starts_with("polymind.ide.") || m.starts_with("sessions.files.") => p_str(p, "sessionKey"),
+        // a child session inherits its parent's folder (pm-engine `create_session`), a fork copies it
+        "sessions.create" => p_str(p, "parentSessionKey"),
+        "sessions.fork" => p_str(p, "sessionKey"),
+        _ => None,
+    }
+}
+
+/// Whether `folder` is a registered project folder or lies inside one. Both sides are compared canonicalised (so
+/// `/tmp` and `/private/tmp`, or a symlink, cannot tell a different story) and by path components (`<root>-old` is not
+/// inside `<root>`). A folder that does not exist any more is outside: nothing can be read there anyway.
+pub(crate) fn inside_registered(folder: &Path, projects: &[PathBuf]) -> bool {
+    let Ok(real) = std::fs::canonicalize(folder) else { return false };
+    projects.iter().filter_map(|p| std::fs::canonicalize(p).ok()).any(|root| real.starts_with(&root))
+}
+
+/// A phone reaches files only inside registered projects (docs/REMOTE_ACCESS.md section 5). The method policy already
+/// keeps a phone from naming a free folder (`sessions.create` with `cwd`, `projects.register`, `fs.listDir`); this
+/// closes the way through an existing session: a desktop chat that runs in some other folder of this computer cannot
+/// be read, listed or searched from a phone, and a phone cannot start a child session or a fork of it (the child would
+/// inherit that folder and its "read in the project" approvals). Sessions without a folder of their own pass: their
+/// folder is their registered project, or none.
+pub(crate) async fn device_folder_guard(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Result<(), RpcError> {
+    let Some(key) = device_session_key(method, p) else { return Ok(()) };
+    // an unknown session is reported by the method itself, with its usual error
+    let Ok(meta) = ctx.resolve_session(key, p_str(p, "agentId"), false).await else { return Ok(()) };
+    let Some(cwd) = meta.cwd.clone() else { return Ok(()) };
+    let projects: Vec<PathBuf> = ctx.deps.store.list_projects().await?.into_iter().map(|x| x.path).collect();
+    let inside = tokio::task::spawn_blocking(move || inside_registered(&cwd, &projects)).await.unwrap_or(false);
+    if inside {
+        return Ok(());
+    }
+    let tr = crate::translate::prefers_turkish(ctx);
+    let message = if tr {
+        "Bu sohbetin klasörü kayıtlı bir proje değil: telefondan yalnızca kayıtlı projelerdeki dosyalara erişilebilir"
+    } else {
+        "this chat's folder is not a registered project: a phone can only reach files in registered projects"
+    };
+    Err(RpcError::new(crate::remote::codes::METHOD_DENIED, message).with_details(json!({ "code": crate::remote::codes::METHOD_DENIED, "reason": "outside_project", "method": method })))
+}
+
 fn not_found(tr: bool, what: &str) -> RpcError {
     RpcError::invalid(match (what, tr) {
         ("folder", true) => "Bu oturumun klasöründe böyle bir klasör yok",
@@ -352,6 +398,36 @@ mod tests {
         assert_eq!(requested_rel(&root, &format!("{}-old/x", root.display())), None);
         #[cfg(unix)]
         assert_eq!(requested_rel(&root, "/etc/passwd"), None);
+    }
+
+    #[test]
+    fn only_registered_project_folders_count_for_a_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let proj = base.join("proj");
+        std::fs::create_dir_all(proj.join("src")).unwrap();
+        std::fs::create_dir_all(base.join("proj-old")).unwrap();
+        std::fs::create_dir_all(base.join("home")).unwrap();
+        let projects = vec![proj.clone()];
+        assert!(inside_registered(&proj, &projects));
+        assert!(inside_registered(&proj.join("src"), &projects));
+        assert!(!inside_registered(&base.join("proj-old"), &projects), "a sibling with the same prefix is outside");
+        assert!(!inside_registered(&base.join("home"), &projects));
+        assert!(!inside_registered(&base, &projects), "the parent of a project is outside");
+        assert!(!inside_registered(&base.join("gone"), &projects), "a missing folder is outside");
+        assert!(!inside_registered(&proj.join("src").join(".."), &[]), "no projects: nothing is inside");
+        #[cfg(unix)]
+        {
+            // a link inside the project that points out of it is judged by where it leads
+            std::os::unix::fs::symlink(base.join("home"), proj.join("escape")).unwrap();
+            assert!(!inside_registered(&proj.join("escape"), &projects));
+        }
+        assert_eq!(device_session_key("polymind.ide.file.read", &json!({ "sessionKey": "k" })), Some("k"));
+        assert_eq!(device_session_key("sessions.files.list", &json!({ "sessionKey": "k" })), Some("k"));
+        assert_eq!(device_session_key("sessions.create", &json!({ "parentSessionKey": "k" })), Some("k"));
+        assert_eq!(device_session_key("sessions.fork", &json!({ "sessionKey": "k" })), Some("k"));
+        assert_eq!(device_session_key("polymind.ide.tree", &json!({ "projectId": "p" })), None);
+        assert_eq!(device_session_key("chat.history", &json!({ "sessionKey": "k" })), None);
     }
 
     #[test]

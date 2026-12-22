@@ -185,6 +185,9 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         "polymind.remote.devices.revoke" => {
             let id = need(p, "id")?;
             r.revoke_device(id).await?;
+            // the phone's live session on this server ends now, whichever service is behind it (the real link also
+            // closes its tunnel; the demo service has none)
+            crate::clients::kick_device(&ctx.boot_id, id);
             decline_confirmations_of(ctx, Some(id)).await;
             changed(ctx, "devices");
             changed(ctx, "audit");

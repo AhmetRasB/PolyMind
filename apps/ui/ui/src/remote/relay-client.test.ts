@@ -29,6 +29,27 @@ const session = (n: number, over: Record<string, unknown> = {}) => ({
 });
 
 describe("RelayClient", () => {
+  it("logout ends the session here in any case and says whether the relay was told (S2-145)", async () => {
+    const told = fakeRelay(() => ({ json: { ok: true } }));
+    const a = new RelayClient({ baseUrl: "http://127.0.0.1:8100", store: new MemorySessionStore(), fetchImpl: told.fetchImpl, now: () => 0 });
+    await a.adopt(session(1) as never);
+    expect(await a.logout()).toBe(true);
+    expect(await a.currentSession()).toBeNull();
+    // offline: signed out here, but the relay session stays until it expires, so the page must say so
+    const offline = (async () => {
+      throw new TypeError("Failed to fetch");
+    }) as unknown as typeof fetch;
+    const b = new RelayClient({ baseUrl: "http://127.0.0.1:8100", store: new MemorySessionStore(), fetchImpl: offline, now: () => 0 });
+    await b.adopt(session(2) as never);
+    expect(await b.logout()).toBe(false);
+    expect(await b.currentSession()).toBeNull();
+    // a session the relay no longer knows counts as told
+    const gone = fakeRelay(() => ({ status: 401, json: { error: { code: "UNAUTHORIZED", message: "x" } } }));
+    const c = new RelayClient({ baseUrl: "http://127.0.0.1:8100", store: new MemorySessionStore(), fetchImpl: gone.fetchImpl, now: () => 0 });
+    await c.adopt(session(3) as never);
+    expect(await c.logout()).toBe(true);
+  });
+
   it("refuses a plain-http relay except on loopback and never puts tokens in the URL", async () => {
     expect(() => new RelayClient({ baseUrl: "http://relay.example.org", store: new MemorySessionStore() })).toThrow();
     expect(isLocalHost("127.0.0.1:8100")).toBe(true);

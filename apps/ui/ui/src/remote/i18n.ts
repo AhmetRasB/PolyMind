@@ -192,6 +192,7 @@ const en: Record<string, string> = {
   "settings.notificationsHelp": "Push notifications are not available in this build yet. Open the app to see waiting approvals.",
   "settings.account": "Account",
   "settings.signOut": "Sign out",
+  "settings.signedOutOffline": "Signed out on this phone. The relay could not be reached, so your sign-in there stays valid until it expires.",
   "settings.removePhone": "Remove this phone from my account",
   "settings.removePhoneConfirm": "Remove this phone from your account and delete its keys? You would have to pair it again.",
 
@@ -420,6 +421,7 @@ const tr_: Record<string, string> = {
   "settings.notificationsHelp": "Anlık bildirimler bu sürümde henüz yok. Bekleyen onayları görmek için uygulamayı açın.",
   "settings.account": "Hesap",
   "settings.signOut": "Çıkış yap",
+  "settings.signedOutOffline": "Bu telefonda çıkış yapıldı. Aktarıcıya ulaşılamadı; oradaki oturumunuz süresi dolana kadar geçerli kalır.",
   "settings.removePhone": "Bu telefonu hesabımdan kaldır",
   "settings.removePhoneConfirm": "Bu telefon hesabınızdan kaldırılsın ve anahtarları silinsin mi? Yeniden eşleştirmeniz gerekir.",
 

@@ -157,6 +157,42 @@ impl Drop for ConnGuard {
     }
 }
 
+impl ConnGuard {
+    /// Take one of the `cap` slots of the counter, or `None` when they are all used.
+    fn take(ctx: &Arc<UiCtx>, is_device: bool) -> Option<ConnGuard> {
+        let (counter, cap) = if is_device { (&ctx.remote_conns, MAX_REMOTE_SESSIONS) } else { (&ctx.conns, MAX_CONNECTIONS) };
+        if counter.fetch_add(1, Ordering::SeqCst) >= cap {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(ConnGuard(ctx.clone(), is_device))
+    }
+}
+
+/// Local sockets that have not proved the token yet, over all servers of this process. They do not count against
+/// [`MAX_CONNECTIONS`] (S2-75: idle sockets of another program must not lock the real window out), so they have a cap of
+/// their own; each one is also closed after [`HANDSHAKE_TIMEOUT`].
+static PRE_AUTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(crate) const MAX_PRE_AUTH: usize = 256;
+/// Largest `connect` frame read before the token is checked (a real one is a few hundred bytes).
+pub(crate) const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
+
+struct PreAuthGuard;
+impl PreAuthGuard {
+    fn take() -> Option<PreAuthGuard> {
+        if PRE_AUTH.fetch_add(1, Ordering::SeqCst) >= MAX_PRE_AUTH {
+            PRE_AUTH.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(PreAuthGuard)
+    }
+}
+impl Drop for PreAuthGuard {
+    fn drop(&mut self) {
+        PRE_AUTH.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The grant the remote-access service holds for this device right now (a scope change applies at once); the one the
 /// session started with when it has no opinion.
 fn effective_principal(ctx: &UiCtx, principal: &Principal) -> Principal {
@@ -196,13 +232,23 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         return;
     }
     let is_device = principal.is_device();
-    let (counter, cap) = if is_device { (&ctx.remote_conns, MAX_REMOTE_SESSIONS) } else { (&ctx.conns, MAX_CONNECTIONS) };
-    if counter.fetch_add(1, Ordering::SeqCst) >= cap {
-        counter.fetch_sub(1, Ordering::SeqCst);
-        close(io, 1013, "too many connections").await;
-        return;
+    // A phone proved who it is in the Noise handshake and takes its slot now; a local socket only once it proved the
+    // token (below), until then it holds a pre-auth slot.
+    let mut _guard = None;
+    let mut pre_auth = None;
+    if is_device {
+        let Some(g) = ConnGuard::take(&ctx, true) else {
+            close(io, 1013, "too many connections").await;
+            return;
+        };
+        _guard = Some(g);
+    } else {
+        let Some(g) = PreAuthGuard::take() else {
+            close(io, 1013, "too many connections").await;
+            return;
+        };
+        pre_auth = Some(g);
     }
-    let _guard = ConnGuard(ctx.clone(), is_device);
     let conn_id = uuid::Uuid::new_v4().to_string();
     // Subscribe before hello so no event is missed between hello-ok and the first loop iteration.
     let mut events = ctx.deps.hub.subscribe();
@@ -227,6 +273,10 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         close(io, 1008, "handshake timeout").await;
         return;
     };
+    if !is_device && text.len() > MAX_HANDSHAKE_FRAME {
+        close(io, 1009, "handshake too big").await;
+        return;
+    }
     let Some((id, method, params)) = parse_req(&text) else {
         close(io, 1008, "invalid handshake").await;
         return;
@@ -245,6 +295,14 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         let _ = send_text(io, res_err(&id, &e)).await;
         close(io, 1008, "unauthorized").await;
         return;
+    }
+    if !is_device {
+        drop(pre_auth.take());
+        let Some(g) = ConnGuard::take(&ctx, false) else {
+            close(io, 1013, "too many connections").await;
+            return;
+        };
+        _guard = Some(g);
     }
     let min = params.get("minProtocol").and_then(Value::as_u64).unwrap_or(PROTOCOL);
     let max = params.get("maxProtocol").and_then(Value::as_u64).unwrap_or(PROTOCOL);
@@ -384,6 +442,13 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                 }
             }
             _ = client.kicked() => {
+                // a phone removed in Remote access (S2-83) closes as revoked, like the relay link's own close
+                if let Principal::Device { id: device_id, .. } = &principal {
+                    if ctx.remote().device_revoked(device_id) {
+                        close(io, 1008, "device revoked").await;
+                        break;
+                    }
+                }
                 // POLYMIND: devices (removed on the Devices page)
                 close(io, 1000, "removed on the Devices page").await;
                 break;

@@ -28,6 +28,7 @@ import {
   isModelPickerOptionSelected,
   type ChatModelPickerOption,
 } from "./chat-model-picker-options.ts";
+import { polymindOptionFields } from "./chat-model-picker-labels.ts";
 import { ChatModelPicker, type ChatModelPickerParams } from "./chat-model-picker.tsx";
 
 registerEnglishCatalog(registerModelControlsEnglish);
@@ -206,6 +207,7 @@ function createChatModelControls(props: ModelControlsViewProps): Accessor<{
           resolveModelRuntimeRoute(catalogEntry?.provider ?? "", agentRuntime.id))
           ? agentRuntime.id.trim()
           : undefined;
+      const polymind = polymindOptionFields(catalogEntry);
       const pickerOption: ChatModelPickerOption = {
         ...(catalogEntry?.runtimeChoices?.length && !runtimeSelectionLocked
           ? { agentRuntime: agentRuntime?.id ?? null, agentRuntimeId: agentRuntime?.id }
@@ -221,9 +223,10 @@ function createChatModelControls(props: ModelControlsViewProps): Accessor<{
         contextWindow: catalogEntry?.contextWindow,
         supportsTools: catalogEntry?.supportsTools,
         recommended: catalogEntry?.recommended,
-        disabled: option.disabled,
+        disabled: option.disabled || Boolean(polymind.blockReason),
         unavailableReason: option.disabled ? option.unavailableReason : undefined,
         unavailableUntil: catalogEntry?.unavailableUntil,
+        ...polymind,
         provider: catalog.provider(
           option.value,
           isDefault
@@ -263,9 +266,10 @@ function createChatModelControls(props: ModelControlsViewProps): Accessor<{
           contextTokens: choice.contextTokens,
           contextWindow: choice.contextWindow,
           supportsTools: choice.supportsTools,
-          disabled: choice.available === false,
+          disabled: choice.available === false || Boolean(polymind.blockReason),
           unavailableReason: choice.unavailableReason,
           unavailableUntil: choice.unavailableUntil,
+          ...polymind,
           recommended: pickerOption.recommended,
         });
       }
@@ -296,12 +300,14 @@ function createChatModelControls(props: ModelControlsViewProps): Accessor<{
       modelOptions.length > 0 &&
       !modelOptions.some((option) => option.value === currentOverride)
     ) {
+      const polymind = polymindOptionFields(currentCatalogEntry);
       modelOptions.push({
+        ...polymind,
         commitValue: currentOverride,
         contextTokens: currentCatalogEntry?.contextTokens,
         contextWindow: currentCatalogEntry?.contextWindow,
         supportsTools: currentCatalogEntry?.supportsTools,
-        disabled: currentCatalogEntry?.available === false,
+        disabled: currentCatalogEntry?.available === false || Boolean(polymind.blockReason),
         unavailableReason:
           currentCatalogEntry?.available === false
             ? currentCatalogEntry.unavailableReason

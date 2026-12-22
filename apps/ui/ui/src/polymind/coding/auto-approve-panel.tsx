@@ -5,6 +5,7 @@ import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsRow, SettingsSection, SettingsSegmented } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
+import { refreshesGrants } from "./change-events.ts";
 import { CodingDialog } from "./dialog.tsx";
 import { pt, type CodingKey } from "./i18n.ts";
 import { errorText, type CodingGateway } from "./rpc.ts";
@@ -97,6 +98,14 @@ export function AutoApprovePanel(props: {
   onSettled(() => {
     void load();
   });
+  // a grant added or revoked in another window or tab shows here without a reload (S2-10)
+  onSettled(() =>
+    props.gateway.onEvent((event) => {
+      if (refreshesGrants(event)) {
+        void load();
+      }
+    }),
+  );
 
   const grants = (): Grant[] => (props.sessionKey ? (data()?.sessionGrants ?? []) : []);
   async function revokeGrant(grant: Grant) {

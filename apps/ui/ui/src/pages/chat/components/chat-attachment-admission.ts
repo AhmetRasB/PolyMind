@@ -7,6 +7,7 @@ import { showToast } from "../../../lib/toast.ts";
 import { getChatAttachmentDataUrl } from "../attachment-payload-store.ts";
 import { isPastedTextAttachment } from "../pasted-text-card.ts";
 import { canResizeChatAttachment } from "./chat-attachment-image.ts";
+import { attachmentCountRejection, tooLargeText } from "../../../polymind/chat/attachment-checks.ts"; // POLYMIND
 
 registerChatComposerEnglish();
 
@@ -77,9 +78,10 @@ export function admitAttachmentFiles(
   }
   if (options.notify !== false && (oversized.length > 0 || empty.length > 0)) {
     showToast({
-      message: t(
-        oversized.length ? "chat.attachments.tooLargeToast" : "chat.attachments.emptyFile",
-      ),
+      // POLYMIND: name the files that are too large (S2-153)
+      message: oversized.length
+        ? tooLargeText(oversized.map((file) => file.name))
+        : t("chat.attachments.emptyFile"),
       placement: "top-center",
       severity: "error",
     });
@@ -121,6 +123,11 @@ export function attachmentBatchRejection(
   attachments: readonly ChatAttachment[],
   policy: ChatAttachmentHelloPolicy | undefined,
 ): string | undefined {
+  // POLYMIND: the server's file count limit, checked before sending (S2-153)
+  const tooMany = attachmentCountRejection(attachments, policy, isPastedTextAttachment);
+  if (tooMany) {
+    return tooMany;
+  }
   const limits = resolveChatAttachmentLimits(policy);
   if (!limits) {
     return undefined;

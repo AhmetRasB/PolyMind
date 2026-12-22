@@ -36,8 +36,9 @@ import {
   MobileExecApprovalBody,
   renderPluginBody,
 } from "./exec-approval-content.tsx";
+import { approvalDecisionOrder, approvalStillOpen, execRequestTitle } from "./exec-approval-gate.ts"; // POLYMIND
 import { PluginApprovalArguments } from "./plugin-approval-arguments.tsx";
-import { inboxDecisionLabel, inboxDecisionOrder } from "./sidebar-approval-decisions.ts";
+import { inboxDecisionLabel } from "./sidebar-approval-decisions.ts";
 import { sidebarAttentionFocusRef } from "./sidebar-attention-focus.ts";
 import { IconButton } from "./solid/icon-button.tsx";
 import { Icon } from "./solid/icon.tsx";
@@ -58,11 +59,6 @@ const DEFAULT_EXEC_APPROVAL_DECISIONS = [
   "allow-once",
   "allow-always",
   "deny",
-] as const satisfies readonly ExecApprovalDecision[];
-const MODAL_DECISION_ORDER = [
-  "deny",
-  "allow-always",
-  "allow-once",
 ] as const satisfies readonly ExecApprovalDecision[];
 
 export type ExecApprovalCardProps = {
@@ -180,7 +176,9 @@ export function resolveApprovalDecisions(
 
 export function approvalTitle(active: ExecApprovalRequest): string {
   return active.kind === "exec"
-    ? (active.request.streamProposal?.name ?? t("execApproval.execApprovalNeeded"))
+    ? (execRequestTitle(active) ??
+        active.request.streamProposal?.name ??
+        t("execApproval.execApprovalNeeded"))
     : (active.pluginTitle ?? t("execApproval.pluginApprovalNeeded"));
 }
 
@@ -276,7 +274,7 @@ export function SidebarApprovalRow(props: SidebarApprovalRowProps) {
             role="group"
             aria-label={t("approvalPage.actionsLabel")}
           >
-            <For each={inboxDecisionOrder(resolveApprovalDecisions(approval()))}>
+            <For each={approvalDecisionOrder(resolveApprovalDecisions(approval()))}>
               {(decision) => {
                 const label = createMemo(() => approvalDecisionLabel(decision, approval()));
                 return (
@@ -357,7 +355,9 @@ function ExecApprovalCardContent(
   const mobile = createMemo(
     () => props.presentation === "mobile" && props.variant === "inline" && active().kind === "exec",
   );
-  const busy = () => props.deciding() || props.busy;
+  // POLYMIND: an expired request cannot be decided from any variant of the card
+  const expired = createMemo(() => !approvalStillOpen(active(), readApprovalTime(active().expiresAtMs)));
+  const busy = () => props.deciding() || props.busy || expired();
   let noteControl: HTMLElement | undefined;
   const bindNoteControl = (element: HTMLElement) => {
     noteControl = element;
@@ -366,12 +366,8 @@ function ExecApprovalCardContent(
     props.setNote(props.note === undefined ? "" : undefined);
     onSettled(() => noteControl?.focus({ preventScroll: true }));
   };
-  const decisions = createMemo(() => {
-    const eligible = resolveApprovalDecisions(active());
-    const order =
-      props.variant === "modal" || active().kind === "exec" ? MODAL_DECISION_ORDER : undefined;
-    return order ? order.filter((item) => eligible.includes(item)) : eligible;
-  });
+  // POLYMIND: one button order on every card, row and dialog (S2-39)
+  const decisions = createMemo(() => approvalDecisionOrder(resolveApprovalDecisions(active())));
   const reviewOnlyMessage = () => t("execApproval.reviewOnly");
   const grantError = () => !canGrant() && props.error === reviewOnlyMessage();
   const offlineError = () =>
@@ -391,7 +387,8 @@ function ExecApprovalCardContent(
     return id === "polymind" ? null : id;
   };
   const agentId = () => active().request.agentId?.trim();
-  const commandAgent = () => active().kind === "exec" && agentId();
+  // POLYMIND: a titled request (a local install) shows its title, not "<agent> wants to run a command"
+  const commandAgent = () => active().kind === "exec" && !execRequestTitle(active()) && agentId();
   const agentLabel = createApprovalAgentLabel();
   const activeAgentName = () => agentLabel(agentId() ?? "");
   const sessionSuffix = createMemo(() => {
@@ -802,6 +799,10 @@ export const ExecApprovalCard = defineSolidBridge<{ props?: ExecApprovalCardProp
     });
     const decide: ExecApprovalCardProps["onDecision"] = (id, decision) => {
       const approval = props.props?.approval;
+      // POLYMIND: buttons and shortcuts of an expired request send nothing
+      if (approval?.id === id && !approvalStillOpen(approval)) {
+        return undefined;
+      }
       if (approval?.id === id && approval.kind === "system-agent" && decision !== "deny") {
         window.location.assign(approvalReviewPath(approval, application?.basePath));
         return undefined;

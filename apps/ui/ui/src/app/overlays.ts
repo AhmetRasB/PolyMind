@@ -33,6 +33,7 @@ import {
   type ApplicationUpdateOverlayHooks,
 } from "./overlays-updates.ts";
 import { retryControlUiImport } from "./stale-chunk-reload.ts";
+import { approvalStillOpen } from "../components/exec-approval-gate.ts"; // POLYMIND
 
 export function createApplicationOverlays(
   gateway: ApplicationGateway,
@@ -398,6 +399,10 @@ export function createApplicationOverlays(
         return;
       }
       const isProjectedApproval = active === projectedApproval;
+      // POLYMIND: an expired request is closed on the server; no button, row or shortcut may answer it (S2-40)
+      if (!approvalStillOpen(active)) {
+        return;
+      }
       if (!client || gateway.snapshot.phase !== "connected") {
         promptState.execApprovalErrors.set(active.id, t("sessionsView.actionRequiresConnection"));
         publish();

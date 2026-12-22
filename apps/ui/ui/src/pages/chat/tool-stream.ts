@@ -606,8 +606,15 @@ export function handleAgentEvent(
           )
         : resultDetails;
   }
-  // POLYMIND: the server says why it did not run the tool ("denied" / "plan-blocked").
-  if (isResult && (data.outcome === "denied" || data.outcome === "plan-blocked")) {
+  // POLYMIND: the server says why it did not run the tool ("denied", "plan-blocked", or "stopped" / "timed-out" when
+  // nobody answered its approval).
+  if (
+    isResult &&
+    (data.outcome === "denied" ||
+      data.outcome === "plan-blocked" ||
+      data.outcome === "stopped" ||
+      data.outcome === "timed-out")
+  ) {
     entry.details = { ...(readRecord(entry.details) ?? {}), polymindOutcome: data.outcome };
   }
   if (phase === "widget_preview") {

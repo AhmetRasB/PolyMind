@@ -17,6 +17,7 @@ import {
   type ChatAttachmentLimits,
 } from "./chat-attachment-admission.ts";
 import { resizeChatAttachmentImage } from "./chat-attachment-image.ts";
+import { claimsImageButIsNot, notAnImageText, tooLargeText } from "../../../polymind/chat/attachment-checks.ts"; // POLYMIND
 
 registerChatComposerEnglish();
 
@@ -271,6 +272,7 @@ export function readChatAttachmentFile(
     outcome: "ready" | "error" | "aborted",
     failureMessage = "chat.attachments.readFailed",
     retryCompression?: () => void,
+    failureText?: string,
   ) => {
     if (settled) {
       return;
@@ -285,6 +287,20 @@ export function readChatAttachmentFile(
       if (reads.fail(entry)) {
         showToast({
           message: uploadsDisabledMessage(),
+          placement: "top-center",
+          severity: "error",
+        });
+      }
+    } else if (
+      outcome === "ready" &&
+      typeof reader.result === "string" &&
+      !signal.aborted &&
+      claimsImageButIsNot(entry.attachment.mimeType, reader.result)
+    ) {
+      // POLYMIND: a file that only claims to be an image is refused, naming it (S2-153)
+      if (reads.fail(entry)) {
+        showToast({
+          message: notAnImageText(preparedFile.name),
           placement: "top-center",
           severity: "error",
         });
@@ -309,7 +325,11 @@ export function readChatAttachmentFile(
     } else if (retryCompression) {
       reads.failCompression(entry, failureMessage, retryCompression);
     } else if (reads.fail(entry)) {
-      showToast({ message: t(failureMessage), placement: "top-center", severity: "error" });
+      showToast({
+        message: failureText ?? t(failureMessage),
+        placement: "top-center",
+        severity: "error",
+      });
     }
     entry.destination.onPendingReadsChange?.(-1);
     onSettled?.(entry.state === "ready" ? entry.attachment : undefined);
@@ -350,6 +370,7 @@ export function readChatAttachmentFile(
       prepared.size > (entry.reservedBytes ?? Infinity) ||
       admitAttachmentFiles([prepared], props.attachmentLimits, 0, { notify: false }).length === 0
     ) {
+      const tooLarge = prepared.size > 0 && !file.type.startsWith("video/");
       finish(
         "error",
         prepared.size === 0
@@ -357,6 +378,9 @@ export function readChatAttachmentFile(
           : file.type.startsWith("video/")
             ? "chat.attachments.compressionTooLarge"
             : "chat.attachments.tooLargeToast",
+        undefined,
+        // POLYMIND: name the file (S2-153)
+        tooLarge ? tooLargeText([file.name]) : undefined,
       );
       return;
     }

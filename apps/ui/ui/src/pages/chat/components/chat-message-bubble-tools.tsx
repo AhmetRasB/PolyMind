@@ -6,8 +6,8 @@ import { unwrapToolCallForDisplay } from "../../../../../src/agents/tool-display
 import { Icon } from "../../../components/solid/icon.tsx";
 import { registerChatToolContentEnglish } from "../../../i18n/locales/en-chat-tool-content.ts";
 import type { ToolCard } from "../../../lib/chat/chat-types.ts";
-import { isRoutineWidgetReceipt, readPolymindToolOutcome } from "../../../lib/chat/tool-cards.ts";
-import { ct } from "../../../polymind/chat/i18n.ts";
+import { isRoutineWidgetReceipt } from "../../../lib/chat/tool-cards.ts";
+import { polymindToolOutcome, toolOutcomeText } from "../../../polymind/chat/tool-outcome.ts";
 import { resolveToolDisplayIdentity } from "../../../lib/chat/tool-display-identity.ts";
 import { registerEnglishCatalog, t } from "../../../lib/reactive/i18n.ts";
 import { PluginSurface } from "../../../plugins/control-ui-view.solid.tsx";
@@ -137,11 +137,9 @@ export function BubbleToolCards(props: ContentProps) {
       <Show when={props.state().isStandaloneToolMessage && props.state().failedToolCard}>
         <openclaw-chat-tool-outcome style={{ display: "contents" }}>
           <div class="chat-tool-card__outcome">
-            {readPolymindToolOutcome(props.state().failedToolCard!) === "denied"
-              ? ct("tool.denied")
-              : readPolymindToolOutcome(props.state().failedToolCard!) === "plan-blocked"
-                ? ct("tool.planBlocked")
-                : props.state().failedToolCard!.exitCode !== undefined &&
+            {polymindToolOutcome(props.state().failedToolCard!)
+              ? toolOutcomeText(polymindToolOutcome(props.state().failedToolCard!)!)
+              : props.state().failedToolCard!.exitCode !== undefined &&
                     props.state().failedToolCard!.exitCode !== 0
                   ? t("chat.toolCards.exitCode", {
                       code: String(props.state().failedToolCard!.exitCode),

@@ -19,6 +19,7 @@ const CODES: [code: string, message: string][] = [
   ["malformed_request", 'malformed request: a request needs type "req", an id and a method'],
   ["device_revoked", "this device was removed on the computer"],
   ["message_empty", "message is empty"],
+  ["main_session_protected", "The Main session cannot be archived."],
 ];
 
 describe("chat server codes", () => {

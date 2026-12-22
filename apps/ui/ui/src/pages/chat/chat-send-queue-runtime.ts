@@ -42,6 +42,7 @@ import {
 } from "./outbox-payloads.ts";
 import { isQueuedMessageBeingEdited } from "./queued-message-edit.ts";
 import { ct } from "../../polymind/chat/i18n.ts"; // POLYMIND: Turkish notices
+import { sendFailedBeforeTransport, sendLostConnection } from "../../polymind/chat/send-transport.ts"; // POLYMIND
 
 export function settleQueuedChatSendFailure(
   host: ChatHost,
@@ -111,15 +112,12 @@ export function settleQueuedChatSendFailure(
     scheduleRetry(CHAT_OUTBOX_RETRY_DEFAULT_MS);
     return "pending";
   }
+  // POLYMIND: by the transport error's code; `error` is already the translated display text (S2-133)
   const recoverable =
     !activeLeafChanged &&
-    (err instanceof GatewayRequestError
-      ? err.retryable
-      : /gateway (?:not connected|closed)|websocket|disconnected/i.test(error));
+    (err instanceof GatewayRequestError ? err.retryable : sendLostConnection(err));
   const failedBeforeTransport =
-    err instanceof Error &&
-    !(err instanceof GatewayRequestError) &&
-    err.message === "gateway not connected";
+    !(err instanceof GatewayRequestError) && sendFailedBeforeTransport(err);
   const retryDelayMs = retryableGatewayDelayMs(err);
   const safelyRejected = failedBeforeTransport || retryDelayMs !== null;
   const rejectedRetry =

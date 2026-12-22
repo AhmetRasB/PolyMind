@@ -7,6 +7,7 @@ import {
   isPending,
   onSettled,
 } from "solid-js";
+import { approvalShortcutAllowed } from "./exec-approval-gate.ts"; // POLYMIND
 import type { GatewaySessionRow } from "../api/types.ts";
 import {
   canDecideApproval,
@@ -209,14 +210,19 @@ export const ExecApproval = defineSolidBridge<{ props?: ExecApprovalProps }, Met
     const handleKeydown = (event: KeyboardEvent) => {
       const props = bridgeProps.props;
       const request = active();
+      // POLYMIND: an expired request takes no decision from the keyboard either
       if (
         !request ||
-        event.defaultPrevented ||
-        event.repeat ||
-        props?.busy ||
-        deciding() ||
-        !props?.connected ||
-        !canDecideApproval(request, props.canGrant)
+        !props ||
+        !approvalShortcutAllowed({
+          approval: request,
+          defaultPrevented: event.defaultPrevented,
+          repeat: event.repeat,
+          busy: Boolean(props.busy),
+          deciding: deciding(),
+          connected: Boolean(props.connected),
+          canDecide: canDecideApproval(request, props.canGrant),
+        })
       ) {
         return;
       }

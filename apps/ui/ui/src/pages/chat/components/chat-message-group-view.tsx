@@ -28,7 +28,7 @@ import type { GroupedMessageOptions } from "./chat-message-bubble-options.ts";
 import { GroupedMessage } from "./chat-message-bubble-view.tsx";
 import { RewindButton } from "./chat-message-confirmation-view.tsx";
 import { ResendButtons } from "../../../polymind/chat/resend-buttons.tsx"; // POLYMIND
-import { RouteNote } from "../../../polymind/chat/route-note.tsx"; // POLYMIND
+import { AnswerStatsNote, RouteNote } from "../../../polymind/chat/route-note.tsx"; // POLYMIND
 import {
   type GroupMessage,
   type MessageGroupFrame,
@@ -599,9 +599,10 @@ function FramedMessageGroup(props: {
                   />
                 ) : undefined}
                 <SenderIdentity frame={frame()} />
-                {/* POLYMIND: which model answered when the requested one was skipped */}
+                {/* POLYMIND: which model answered (and why, when the requested one was skipped), its tokens and speed */}
                 <Show when={frame().normalizedRole === "assistant"}>
                   <RouteNote messages={props.group.messages} />
+                  <AnswerStatsNote messages={props.group.messages} />
                 </Show>
                 <Show
                   when={frame().sendStatus?.id}

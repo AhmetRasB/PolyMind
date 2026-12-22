@@ -17,7 +17,6 @@ import { ChatModelCatalogState } from "./chat-model-catalog-state.tsx";
 import {
   FAVORITES_GROUP,
   hasModelPickerOptions,
-  isModelGoneOption,
   isModelPickerOptionSelected,
   modelPickerOptionKey,
   modelRowKey,
@@ -28,7 +27,7 @@ import {
   modelProviderId,
 } from "./chat-model-picker-options.ts";
 import { ChatModelSearchContext, type ChatModelSearchRow } from "./chat-model-picker-search.ts";
-import { ct } from "../../../polymind/chat/i18n.ts"; // POLYMIND
+import { pickerLabel, polymindBlockText } from "./chat-model-picker-labels.ts"; // POLYMIND
 import type { createModelPickerWindow } from "./chat-model-picker-window.tsx";
 import type { ChatModelPickerParams } from "./chat-model-picker.tsx";
 
@@ -132,9 +131,12 @@ function optionBlocksSelection(entry: ModelPresentationProps["entry"]) {
     entry.disabled &&
     (entry.unavailableReason === "missing-auth" ||
       entry.unavailableReason === "auth-failed" ||
-      entry.unavailableReason === "cooldown")
+      entry.unavailableReason === "cooldown" ||
+      // POLYMIND: no longer offered, or the signed-in CLI has a problem
+      Boolean(entry.blockReason))
   );
 }
+
 
 
 function optionPresentation(options: ModelPresentationProps) {
@@ -149,11 +151,13 @@ function optionPresentation(options: ModelPresentationProps) {
   const routeDetail = runtime?.detail ?? "";
   const chatOnlyHelp =
     options.entry.supportsTools === false ? t("chat.modelControls.chatOnlyHelp") : "";
-  const detail = [routeDetail, chatOnlyHelp].filter(Boolean).join(" ");
+  const badgeDetail = (options.entry.badges ?? []).map((b) => pickerLabel(`${b}.help`)).join(" ");
+  const detail = [routeDetail, chatOnlyHelp, badgeDetail].filter(Boolean).join(" ");
   const resetsPin = options.entry.isDefault && options.sessionModelPinned;
   const blocked = optionBlocksSelection(options.entry);
-  const coolingDown = blocked && options.entry.unavailableReason === "cooldown";
-  const needsAuth = blocked && !coolingDown;
+  const polymindBlock = polymindBlockText(options.entry);
+  const coolingDown = blocked && !polymindBlock && options.entry.unavailableReason === "cooldown";
+  const needsAuth = blocked && !coolingDown && !polymindBlock;
   const cooldownUntil =
     coolingDown && !options.hideCooldown ? options.entry.unavailableUntil : undefined;
   const context =
@@ -161,14 +165,14 @@ function optionPresentation(options: ModelPresentationProps) {
       ? options.contextWindow
       : undefined;
   const contextOption = context?.options.find((option) => option.id === context.selected);
-  const gone = isModelGoneOption(options.entry);
-  const modelMeta = gone
-    ? ct("model.gone")
+  const modelMeta = polymindBlock
+    ? polymindBlock
     : blocked
       ? ""
       : (contextOption?.label ?? formatModelContextMeta(options.entry));
-  const accessibleStatus = gone
-    ? ct("model.gone")
+  const badges = (options.entry.badges ?? []).map((b) => ({ id: b, label: pickerLabel(b) }));
+  const accessibleStatus = polymindBlock
+    ? polymindBlock
     : coolingDown
     ? t("chat.modelControls.cooldownStatus")
     : needsAuth
@@ -190,6 +194,7 @@ function optionPresentation(options: ModelPresentationProps) {
     cooldownUntil,
     modelMeta,
     accessibleStatus,
+    badges,
   };
 }
 
@@ -406,6 +411,7 @@ function ModelOptionButton(
         props.presentation.modelLabel,
         props.presentation.runtimeLabel,
         props.presentation.accessibleStatus,
+        ...props.presentation.badges.map((b) => b.label),
         props.presentation.chatOnlyHelp,
       ]
         .filter(Boolean)
@@ -454,6 +460,17 @@ function ModelOptionButton(
               {defaultLabel()}
             </span>
           </Show>
+          <For each={props.presentation.badges}>
+            {(badge) => (
+              <span
+                class={`chat-controls__model-state-label chat-controls__model-state-label--${badge.id}`}
+                data-chat-model-badge={badge.id}
+                aria-hidden="true"
+              >
+                {badge.label}
+              </span>
+            )}
+          </For>
           <Show when={props.entry.supportsTools === false}>
             <span class="chat-controls__model-chat-only-info" aria-hidden="true">
               <Icon name="info" />

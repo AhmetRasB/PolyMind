@@ -55,6 +55,8 @@ export function chatServerCodeText(code: string | null | undefined, message = ""
       return ct("code.deviceRevoked");
     case "message_empty":
       return ct("code.messageEmpty");
+    case "main_session_protected":
+      return ct("code.mainSessionProtected");
     default:
       return null;
   }

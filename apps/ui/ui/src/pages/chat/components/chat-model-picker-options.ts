@@ -2,6 +2,7 @@ import type { ModelCatalogEntry } from "../../../api/types.ts";
 import type { ProviderPresentation } from "../../../components/provider-icon-data.ts";
 import { compactModelName } from "../../../lib/model-compact-name.ts";
 import type { ChatContextWindowControlParams } from "./chat-context-window-control.tsx";
+import type { PolymindBlockReason, PolymindModelBadge } from "./chat-model-picker-labels.ts";
 
 export type ChatModelPickerOption = {
   catalogBacked?: true;
@@ -18,6 +19,12 @@ export type ChatModelPickerOption = {
   disabled?: boolean;
   unavailableReason?: ModelCatalogEntry["unavailableReason"];
   unavailableUntil?: number;
+  /** POLYMIND: labels from the router (subscription, trial, experimental, best effort, unverified). */
+  badges?: PolymindModelBadge[];
+  /** POLYMIND: date a free model was last checked. */
+  verified?: string;
+  /** POLYMIND: why it cannot be picked (no longer offered, CLI sign-in problem); set together with `disabled`. */
+  blockReason?: PolymindBlockReason;
   isDefault: boolean;
   label: string;
   provider: string;
@@ -119,6 +126,13 @@ export function compactModelOptionName(option: ChatModelPickerOption, label: str
  * POLYMIND: a model the provider no longer offers (the router stores it as unavailable after a 404 or 410). The server
  * sends it with `available: false` and `unavailableReason: "model-gone"`; it is shown marked and cannot be picked.
  */
-export function isModelGoneOption(entry: { disabled?: boolean; unavailableReason?: unknown }): boolean {
-  return Boolean(entry.disabled) && entry.unavailableReason === "model-gone";
+export function isModelGoneOption(entry: {
+  disabled?: boolean;
+  unavailableReason?: unknown;
+  blockReason?: unknown;
+}): boolean {
+  return (
+    Boolean(entry.disabled) &&
+    (entry.unavailableReason === "model-gone" || entry.blockReason === "model-gone")
+  );
 }

@@ -446,6 +446,7 @@ function MeetingFormDialog(props: {
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal<string | null>(null);
   let fileInput: HTMLInputElement | undefined;
+  let titleInput: HTMLInputElement | undefined;
 
   async function importFile(file: File | undefined) {
     if (!file) {
@@ -523,6 +524,7 @@ function MeetingFormDialog(props: {
     <StudioDialog
       label={editing ? pm("form.editTitle") : pm("form.newTitle")}
       width={560}
+      initialFocus={() => titleInput ?? null}
       busy={busy()}
       onClose={() => void close()}
       footer={
@@ -542,6 +544,7 @@ function MeetingFormDialog(props: {
           class="settings-input"
           type="text"
           maxlength={200}
+          ref={titleInput}
           placeholder={pm("form.titlePlaceholder")}
           value={title()}
           onInput={(e) => setTitle(e.currentTarget.value)}
@@ -1085,6 +1088,7 @@ function SummaryEditDialog(props: {
   const [busy, setBusy] = createSignal(false);
   const [err, setErr] = createSignal<string | null>(null);
   let saving = false;
+  let overviewInput: HTMLTextAreaElement | undefined;
   async function save() {
     if (saving) {
       return;
@@ -1106,6 +1110,7 @@ function SummaryEditDialog(props: {
     <StudioDialog
       label={pm("summary.editTitle")}
       width={600}
+      initialFocus={() => overviewInput ?? null}
       busy={busy()}
       onClose={props.onClose}
       footer={
@@ -1127,6 +1132,7 @@ function SummaryEditDialog(props: {
       <ErrorNote message={err()} />
       <Field label={pm("summary.overviewField")}>
         <textarea
+          ref={overviewInput}
           class="settings-input studio-textarea"
           rows={4}
           value={overview()}
@@ -1522,10 +1528,12 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
   const [busy, setBusy] = createSignal(false);
   let saving = false;
   let fileInput: HTMLInputElement | undefined;
+  let textInput: HTMLTextAreaElement | undefined;
   return (
     <StudioDialog
       label={pm("transcript.editTitle")}
       width={720}
+      initialFocus={() => textInput ?? null}
       busy={busy()}
       onClose={props.onClose}
       footer={
@@ -1558,6 +1566,7 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
     >
       <Field label={pm("transcript.field")} hint={pm("transcript.editHint")}>
         <textarea
+          ref={textInput}
           class="settings-input studio-textarea meetings-bigtext"
           rows={14}
           value={text()}

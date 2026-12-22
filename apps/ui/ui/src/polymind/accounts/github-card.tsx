@@ -54,10 +54,13 @@ export function GithubCard(props: { app: ApplicationContext }) {
   });
   onCleanup(off);
 
+  // Plain flag, not the signal: two clicks in one tick must send one request.
+  let running = false;
   const run = (method: string) => async () => {
-    if (busy()) {
+    if (running) {
       return;
     }
+    running = true;
     setBusy(true);
     setError(null);
     try {
@@ -66,6 +69,7 @@ export function GithubCard(props: { app: ApplicationContext }) {
     } catch (e) {
       setError(formatUiError(e));
     } finally {
+      running = false;
       setBusy(false);
     }
   };

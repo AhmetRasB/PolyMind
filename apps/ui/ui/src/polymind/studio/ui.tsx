@@ -17,10 +17,13 @@ export function StudioDialog(props: {
   onClose: () => void;
   children?: JSX.Element;
   footer?: JSX.Element;
+  /** The element that gets focus when the dialog opens (the dialog itself otherwise). */
+  initialFocus?: () => HTMLElement | null;
 }) {
   return (
     <openclaw-modal-dialog
       label={props.label}
+      prop:initialFocus={() => props.initialFocus?.() ?? null}
       style={{ "--openclaw-modal-width": `${props.width ?? 560}px` }}
       onModal-cancel={(event: Event) => {
         event.preventDefault();

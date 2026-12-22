@@ -177,3 +177,18 @@
     justify-content: flex-start;
   }
 }
+
+/* A background run's summary is Markdown: rendered, kept short, and scrollable when long. */
+.pm-acc-summary {
+  display: block;
+  max-height: 10em;
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.pm-acc-summary :is(p, ul, ol, pre, h1, h2, h3, h4) {
+  margin: 0 0 var(--space-1, 4px);
+}
+.pm-acc-summary pre {
+  overflow: auto;
+  max-height: 8em;
+}

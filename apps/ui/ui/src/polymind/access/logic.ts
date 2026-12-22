@@ -167,3 +167,41 @@ export function parsePort(text: string): number | null {
 export function mimeFor(format: string): string {
   return format === "html" ? "text/html;charset=utf-8" : "text/markdown;charset=utf-8";
 }
+
+/** What `focusWhenConnected` needs of an element: enough for a test to fake it. */
+export type Focusable = { readonly isConnected: boolean; focus: (options?: FocusOptions) => void };
+
+/**
+ * Focuses `el` as soon as it is in the document. A ref runs before Solid inserts the element, and one microtask is
+ * not always enough, so this waits up to `frames` animation frames. Returns a function that cancels the wait.
+ */
+export function focusWhenConnected(
+  el: Focusable,
+  frames = 10,
+  schedule: (cb: () => void) => void = (cb) => {
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => cb());
+    } else {
+      setTimeout(cb, 16);
+    }
+  },
+): () => void {
+  let cancelled = false;
+  let left = frames;
+  const attempt = () => {
+    if (cancelled) {
+      return;
+    }
+    if (el.isConnected) {
+      el.focus({ preventScroll: true });
+      return;
+    }
+    if (left-- > 0) {
+      schedule(attempt);
+    }
+  };
+  queueMicrotask(attempt);
+  return () => {
+    cancelled = true;
+  };
+}

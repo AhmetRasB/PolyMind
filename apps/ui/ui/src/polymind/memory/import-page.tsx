@@ -139,12 +139,18 @@ export function MemoryImportPage() {
     }
   }
 
+  // Plain flag, not the signal: two clicks in one tick must import the list once, not twice.
+  let importing = false;
   async function run() {
     const list = chosen();
+    if (importing) {
+      return;
+    }
     if (list.length === 0) {
       setError(mt("impNothing"));
       return;
     }
+    importing = true;
     setBusy("import");
     try {
       const res = await gw.call<{ imported: number; duplicates: number; failed: unknown[] }>(M.importRun, {
@@ -161,6 +167,7 @@ export function MemoryImportPage() {
     } catch (e) {
       setError(errText(e));
     } finally {
+      importing = false;
       setBusy(null);
     }
   }

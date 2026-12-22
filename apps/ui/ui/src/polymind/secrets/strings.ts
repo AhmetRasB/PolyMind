@@ -14,7 +14,7 @@ const S = {
   close: ["Close", "Kapat"],
   cancel: ["Cancel", "Vazgeç"],
   loadFailed: ["Could not load the secrets: {e}", "Gizli bilgiler yüklenemedi: {e}"],
-  offline: ["Not connected to Polymind. Wait for the connection to come back, then try again.", "Polymind'a bağlı değil. Bağlantı geri gelince yeniden deneyin."],
+  offline: ["Not connected to Polymind. Wait for the connection to come back, then try again.", "Polymind'e bağlı değil. Bağlantı geri gelince yeniden deneyin."],
   keyGone: ["This key no longer exists. It was probably deleted in another window.", "Bu anahtar artık yok. Büyük olasılıkla başka bir pencerede silindi."],
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   addSecret: ["Add a key", "Anahtar ekle"],

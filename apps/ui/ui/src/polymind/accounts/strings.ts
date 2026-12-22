@@ -6,9 +6,10 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 type Entry = readonly [en: string, tr: string];
 
 const S = {
-  unavailable: ["Accounts and models are not available on this gateway.", "Hesaplar ve modeller bu ağ geçidinde kullanılamıyor."],
+  unavailable: ["Accounts and models are not available in this version of Polymind.", "Hesaplar ve modeller Polymind'in bu sürümünde yok."],
+  reconnecting: ["Connecting to Polymind… Accounts and models show again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince hesaplar ve modeller yeniden görünür."],
   loading: ["Loading…", "Yükleniyor…"],
-  notConnected: ["Not connected to Polymind. Wait a moment and try again.", "Polymind'a bağlı değil. Biraz bekleyip yeniden deneyin."],
+  notConnected: ["Not connected to Polymind. Wait a moment and try again.", "Polymind'e bağlı değil. Biraz bekleyip yeniden deneyin."],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   save: ["Save", "Kaydet"],
@@ -20,6 +21,9 @@ const S = {
   add: ["Add", "Ekle"],
   close: ["Close", "Kapat"],
   showAllNotes: ["Show all release notes", "Tüm sürüm notlarını göster"],
+  showAllNotesShort: ["Show all", "Tümünü göster"],
+  showFewerNotes: ["Show less", "Daha az göster"],
+  updCheckedNow: ["Checked just now.", "Az önce denetlendi."],
   yes: ["Yes", "Evet"],
   no: ["No", "Hayır"],
   // tabs
@@ -233,7 +237,7 @@ const S = {
   defaultSaved: ["Default model saved.", "Varsayılan model kaydedildi."],
   // routing
   routingTitle: ["Routing", "Yönlendirme"],
-  routingDesc: ["How Polymind picks a model and provider when a chat uses Auto, a tag alias or a fallback.", "Bir sohbet Otomatik, etiketli takma ad veya yedek kullandığında Polymind'ın model ve sağlayıcıyı nasıl seçtiği."],
+  routingDesc: ["How Polymind picks a model and provider when a chat uses Auto, a tag alias or a fallback.", "Bir sohbet Otomatik, etiketli takma ad veya yedek kullandığında Polymind'in model ve sağlayıcıyı nasıl seçtiği."],
   sort: ["Prefer", "Tercih"],
   sortFreeFirst: ["Free first", "Önce ücretsiz"],
   sortPrice: ["Lowest rate first", "Önce en düşük oran"],

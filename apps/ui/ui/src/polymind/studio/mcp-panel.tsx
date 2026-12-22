@@ -16,7 +16,7 @@ import { Switch } from "../../components/solid/switch.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
-import { categoryLabel, entryDescription, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
+import { categoryLabel, entryDescription, entryName, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
 import { ps, type StudioKey } from "./i18n.ts";
 import {
   firstCommandWord,
@@ -254,6 +254,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
         (!q ||
           [
             e.name,
+            entryName(e.name, uiLang()),
             e.id,
             e.description,
             entryDescription(e, uiLang()),
@@ -642,7 +643,7 @@ function MarketRow(props: { entry: CatalogEntry; onInstall: () => void }) {
       stackedOnNarrow
       title={
         <>
-          {e().name}
+          {entryName(e().name, uiLang())}
           <span class="studio-badges">
             <Show when={e().license}>
               <Badge title={ps("mcp.license", { license: e().license ?? "" })}>{e().license}</Badge>
@@ -724,11 +725,14 @@ function InstallDialog(props: {
   if (e().params.length === 0) {
     void review();
   }
+  // Plain flag, not the signal: two clicks in one tick must install once.
+  let installing = false;
   async function install() {
     const p = preview();
-    if (!p) {
+    if (!p || installing) {
       return;
     }
+    installing = true;
     setWorking(true);
     setError(null);
     try {
@@ -741,6 +745,7 @@ function InstallDialog(props: {
       props.onInstalled(res.server?.name ?? e().id);
     } catch (err) {
       setError(errorMessage(err));
+      installing = false;
       setWorking(false);
     }
   }
@@ -754,7 +759,7 @@ function InstallDialog(props: {
 
   return (
     <StudioDialog
-      label={ps("mcp.installTitle", { name: e().name })}
+      label={ps("mcp.installTitle", { name: entryName(e().name, uiLang()) })}
       description={
         preview()
           ? preview()?.transport === "stdio"
@@ -918,7 +923,13 @@ function ImportDialog(props: {
   }
   const chosen = () => (entries() ?? []).filter((s) => selected()[s.name]);
   const chosenCommands = () => chosen().filter((s) => s.transport === "stdio");
+  // Plain flag, not the signal: two clicks in one tick must import once.
+  let importing = false;
   async function confirm() {
+    if (importing) {
+      return;
+    }
+    importing = true;
     setWorking(true);
     setError(null);
     try {
@@ -931,6 +942,7 @@ function ImportDialog(props: {
       props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0));
     } catch (err) {
       setError(errorMessage(err));
+      importing = false;
       setWorking(false);
     }
   }

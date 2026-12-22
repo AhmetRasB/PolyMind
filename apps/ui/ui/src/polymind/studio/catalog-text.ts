@@ -52,7 +52,7 @@ export const ENTRY_TR: Record<string, string> = {
   time: "Geçerli saat ve saat dilimi dönüştürme.",
   arxiv: "arXiv'deki makaleleri arar ve okur.",
   huggingface: "Hugging Face Hub'da model, veri kümesi ve Space arar (barındırılan).",
-  "polymind-self": "Polymind'ın model havuzunu başka araçlardan kullanın: list_models, ask_model, council. Önce ağ geçidi MCP sunucusunu açın.",
+  "polymind-self": "Polymind'in model havuzunu başka araçlardan kullanın: list_models, ask_model, council. Önce ağ geçidi MCP sunucusunu açın.",
   "windows-mcp": "Windows masaüstünü yönetir: arayüz durumunu görür, tıklar, yazar, PowerShell çalıştırır, uygulama açar. Yalnızca Windows.",
   linear: "Linear issue'ları, projeleri ve yorumları (barındırılan, resmi).",
   "microsoft-learn": "Resmi Microsoft ve Azure belgelerinde arar, sayfaları getirir (barındırılan, anahtarsız).",
@@ -104,6 +104,23 @@ export function replacesLabel(text: string, lang: Lang): string {
     .split(" / ")
     .map((part) => REPLACES_TR[part.trim()] ?? part)
     .join(" / ");
+}
+
+/** English notes in brackets after catalog names ("Freefall (computer use)"), in Turkish. */
+const NAME_NOTE_TR: Record<string, string> = {
+  "test server": "test sunucusu",
+  "computer use": "bilgisayar kullanımı",
+};
+
+/** The name shown for a catalog entry: the product name stays, a known note in brackets is translated. */
+export function entryName(name: string, lang: Lang): string {
+  if (lang !== "tr") {
+    return name;
+  }
+  return name.replace(/\(([^()]+)\)\s*$/, (whole, note: string) => {
+    const tr = NAME_NOTE_TR[note.trim().toLowerCase()];
+    return tr ? `(${tr})` : whole;
+  });
 }
 
 /** The description shown for a catalog entry: Turkish one-liner when there is one, else the catalog text. */

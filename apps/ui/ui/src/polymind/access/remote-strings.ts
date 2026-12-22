@@ -142,8 +142,8 @@ const S = {
   ],
   trayTitle: ["Keep running in the tray when I close the window", "Pencereyi kapatınca tepsi alanında çalışmaya devam et"],
   trayDesc: [
-    "Closing the window then hides Polymind instead of quitting it, so your phone can still reach it. Quit from the tray menu.",
-    "Pencereyi kapatmak Polymind'i kapatmaz, gizler; telefonunuz yine ulaşabilir. Kapatmak için tepsi menüsünü kullanın.",
+    "Closing the window then hides Polymind instead of quitting it. Automations and background runs keep going, and so does the phone link when it is on. This works with the phone link on or off. Quit from the tray menu.",
+    "Pencereyi kapatmak Polymind'i kapatmaz, gizler. Otomasyonlar ve arka plan çalıştırmaları sürer; telefon bağlantısı açıksa o da sürer. Bu ayar telefon bağlantısı açık da kapalı da çalışır. Kapatmak için tepsi menüsünü kullanın.",
   ],
   awakeTitle: ["Keep this computer awake while the link is on", "Bağlantı açıkken bu bilgisayarı uyanık tut"],
   awakeDesc: [

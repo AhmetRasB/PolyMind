@@ -381,10 +381,14 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
   const [desc, setDesc] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
+  let nameInput: HTMLInputElement | undefined;
+  // A plain flag, not the signal: two Enter presses in one tick must create one collection.
+  let creating = false;
   async function submit() {
-    if (busy() || !name().trim()) {
+    if (creating || !name().trim()) {
       return;
     }
+    creating = true;
     setBusy(true);
     setError(null);
     try {
@@ -395,6 +399,7 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
       props.onCreated(res.collection.id);
     } catch (e) {
       setError(errorMessage(e));
+      creating = false;
       setBusy(false);
     }
   }
@@ -409,6 +414,7 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
     <StudioDialog
       label={ps("lib.newCollection")}
       width={460}
+      initialFocus={() => nameInput ?? null}
       busy={busy()}
       onClose={props.onClose}
       footer={
@@ -427,7 +433,7 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
         <input
           class="settings-input"
           type="text"
-          autofocus
+          ref={nameInput}
           value={name()}
           onInput={(e) => setName(e.currentTarget.value)}
           onKeyDown={submitOnEnter}
@@ -644,11 +650,14 @@ function MemorySection(props: { gateway: StudioGateway }) {
         .catch(() => setProjects([]));
     },
   );
+  // Plain flag, not the signal: two Enter presses in one tick must save one memory.
+  let writing = false;
   async function add() {
     const v = text().trim();
-    if (!v || saving()) {
+    if (!v || writing) {
       return;
     }
+    writing = true;
     setSaving(true);
     try {
       await gw.call("polymind.memory.add", { content: v, ...scopeParams() });
@@ -657,14 +666,16 @@ function MemorySection(props: { gateway: StudioGateway }) {
     } catch (e) {
       setError(errorMessage(e));
     } finally {
+      writing = false;
       setSaving(false);
     }
   }
   async function saveEdit(id: string) {
     const v = editText().trim();
-    if (!v || saving()) {
+    if (!v || writing) {
       return;
     }
+    writing = true;
     setSaving(true);
     try {
       await gw.call("polymind.memory.update", { id, content: v });
@@ -673,6 +684,7 @@ function MemorySection(props: { gateway: StudioGateway }) {
     } catch (e) {
       setError(errorMessage(e));
     } finally {
+      writing = false;
       setSaving(false);
     }
   }

@@ -20,6 +20,12 @@ export function advertised(method: string): boolean {
   return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
 }
 
+/** True while the window is connected to the server. Re-evaluates on every gateway change, like `advertised`. */
+export function gatewayConnected(): boolean {
+  gatewayRevision();
+  return appRef?.gateway.snapshot.phase === "connected";
+}
+
 export function call<T>(method: string, params: unknown = {}): Promise<T> {
   const client = appRef?.gateway.snapshot.client;
   if (!client) {

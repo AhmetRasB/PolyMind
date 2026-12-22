@@ -1,6 +1,8 @@
 // POLYMIND: Background runs (route `cloud-workers`). Polymind has no remote machines; what exists locally is agent runs
 // without a window (automations, channel replies, webhooks, local API) and council runs. List them, stop them.
 import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { toSanitizedMarkdownHtml } from "../../components/markdown.ts";
+import { SanitizedHtml } from "../../components/solid/sanitized-html.tsx";
 import { SettingsRow, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
@@ -10,7 +12,18 @@ import { advertised, call, createNotice, loadOnce } from "./rpc.ts";
 import { ta, type AccessStringKey } from "./strings.ts";
 import { ConfirmButton, PageShell, when } from "./ui.tsx";
 
-type Running = { kind: "run" | "council"; id: string; title: string | null; sessionId?: string | null; sessionKey?: string | null; depth?: number; startedAt: number | null; waitingApproval?: boolean | null };
+type Running = {
+  kind: "run" | "council";
+  id: string;
+  title: string | null;
+  sessionId?: string | null;
+  sessionKey?: string | null;
+  depth?: number;
+  startedAt: number | null;
+  waitingApproval?: boolean | null;
+  /** Set when the run was started by an automation; the title is then the automation's name. */
+  automationId?: string | null;
+};
 type Recent = {
   kind: "automation" | "council";
   id: string;
@@ -59,6 +72,9 @@ export function WorkersPage() {
     await o.reload(true);
   };
 
+  /** A run an automation started is named as one, so it reads the same as its row in Automations. */
+  const runningLabel = (r: Running): string => (r.kind === "council" ? ta("wrkCouncil") : r.automationId ? ta("wrkAutomation") : ta("wrkRun"));
+
   const statusLabel = (r: Recent): { kind: "ok" | "danger" | "muted"; label: string } => {
     const s = r.status ?? "";
     if (s === "ok" || s === "success" || s === "completed") {
@@ -99,8 +115,8 @@ export function WorkersPage() {
                     <SettingsRow
                       title={
                         <span class="pm-acc-title">
-                          {r().title || (r().kind === "council" ? ta("wrkCouncil") : ta("wrkRun"))}
-                          <SettingsStatus kind="running" label={r().kind === "council" ? ta("wrkCouncil") : ta("wrkRun")} />
+                          {r().title || runningLabel(r())}
+                          <SettingsStatus kind="running" label={runningLabel(r())} />
                         </span>
                       }
                       description={
@@ -121,6 +137,11 @@ export function WorkersPage() {
                           <Show when={r().kind === "council"}>
                             <button type="button" class="btn btn--sm btn--ghost" onClick={() => app.navigate("council")}>
                               {ta("wrkOpenCouncil")}
+                            </button>
+                          </Show>
+                          <Show when={r().kind === "run" && r().automationId}>
+                            <button type="button" class="btn btn--sm btn--ghost" onClick={() => app.navigate("cron")}>
+                              {ta("wrkOpenAutomations")}
                             </button>
                           </Show>
                           <Show when={r().kind === "run" && r().sessionKey}>
@@ -188,8 +209,13 @@ export function WorkersPage() {
                           <Show when={r().error}>
                             <span class="pm-acc-meta pm-acc-meta--error">{r().error}</span>
                           </Show>
-                          <Show when={r().summary && !r().error}>
-                            <span>{r().summary}</span>
+                          <Show when={!r().error && r().summary}>
+                            {(s) => (
+                              <SanitizedHtml
+                                class="pm-acc-summary sidebar-markdown"
+                                html={toSanitizedMarkdownHtml(s(), { codeBlockChrome: "none" })}
+                              />
+                            )}
                           </Show>
                         </>
                       }

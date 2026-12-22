@@ -12,7 +12,8 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { getLocale, registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
-import { advertised, bindApp, type Notice } from "./rpc.ts";
+import { focusWhenConnected } from "./logic.ts";
+import { advertised, bindApp, gatewayConnected, type Notice } from "./rpc.ts";
 import { ta } from "./strings.ts";
 import "./access.css";
 
@@ -41,7 +42,11 @@ export function PageShell(props: {
     <div class="pm-acc-page">
       <SettingsPageHeader title={t(`tabs.${props.name}`)} subtitle={props.top ? undefined : t(`subtitles.${props.name}`)} actions={props.actions} />
       <SettingsWorkspace>
-        <Show when={advertised(props.method)} fallback={<SettingsUnavailable message={ta("unavailable")} />}>
+        {/* While the connection is down nothing is advertised: say "connecting", not "not available". */}
+        <Show
+          when={advertised(props.method)}
+          fallback={<SettingsUnavailable message={gatewayConnected() ? ta("unavailable") : ta("reconnecting")} />}
+        >
           <div class="pm-acc-stack">
             <Show when={props.intro}>
               <p class="pm-acc-hint">{props.intro}</p>
@@ -84,11 +89,15 @@ export function ConfirmButton(props: {
   const [busy, setBusy] = createSignal(false);
   /** Keyboard users keep their place: the question takes the focus, Esc cancels, and the button gets it back. */
   let returnFocus = false;
+  // Plain flag, not the signal: a double click on the confirm button must run the action once.
+  let running = false;
   const close = (refocus: boolean) => {
     returnFocus = refocus;
     setOpen(false);
   };
-  const focusSoon = (el: HTMLElement) => queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
+  // The ref runs before the element is in the page, so wait until it is (a plain microtask was too early).
+  // An element that never arrives (the confirm closed at once) just stops the wait after a few frames.
+  const focusSoon = (el: HTMLElement) => void focusWhenConnected(el);
   return (
     <span class="pm-acc-confirm">
       <Show
@@ -115,7 +124,7 @@ export function ConfirmButton(props: {
           role="group"
           aria-label={props.message}
           onKeyDown={(e) => {
-            if (e.key === "Escape" && !busy()) {
+            if (e.key === "Escape" && !running) {
               e.preventDefault();
               e.stopPropagation();
               close(true);
@@ -133,10 +142,15 @@ export function ConfirmButton(props: {
               }
             }}
             onClick={async () => {
+              if (running) {
+                return;
+              }
+              running = true;
               setBusy(true);
               try {
                 await props.onConfirm();
               } finally {
+                running = false;
                 setBusy(false);
                 close(false);
               }

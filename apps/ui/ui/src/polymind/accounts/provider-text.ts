@@ -34,7 +34,7 @@ const TR: Record<string, Pair> = {
   moonshot: ["Moonshot Kimi modelleri. Moonshot'tan API anahtarı."],
   qwen: ["Alibaba Model Studio üzerinde Qwen modelleri (Singapur bölgesi).", "Kullanım sınırları Model Studio'da model başına belirlenir."],
   zhipu: ["Zhipu AI'ın GLM modelleri.", "Flash modellerinin eşzamanlılık sınırları belgelenmemiştir."],
-  minimax: ["MiniMax M serisi modeller. MiniMax'ten API anahtarı."],
+  minimax: ["MiniMax M serisi modeller. MiniMax'tan API anahtarı."],
   perplexity: ["Birkaç model üreticisi arasında Perplexity yönlendiricisi. Perplexity'den API anahtarı."],
   azure: ["Kendi Azure kaynağınızda çalışan modeller.", "Kendi Azure kaynağınız gerekir. Adresteki {resource} yerine kaynağınızın adını yazın."],
   vercel: ["Vercel AI Gateway üzerinden birçok sağlayıcı için tek anahtar.", "İstekler hız sınırlıdır; sınırlar için Vercel panelinize bakın."],

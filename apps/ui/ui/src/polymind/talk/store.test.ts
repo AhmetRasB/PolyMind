@@ -350,3 +350,60 @@ describe("speech with a model", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("error texts", () => {
+  it("shows transport and known server errors in plain words, not raw gateway English", async () => {
+    const store = await loadStore();
+    expect(store.errorText(new Error("gateway not connected"))).not.toMatch(/gateway/i);
+    expect(store.errorText(new Error("gateway not connected"))).toMatch(/Polymind/);
+    // a text nobody maps stays as it is
+    expect(store.errorText(new Error("The speech model is busy."))).toBe("The speech model is busy.");
+  });
+
+  it("a failed state read shows the mapped text", async () => {
+    const store = await loadStore();
+    handler = async () => {
+      throw new Error("gateway not connected");
+    };
+    await store.loadState();
+    await flush();
+    expect(store.loadError()).not.toMatch(/gateway not connected/);
+  });
+});
+
+describe("voice test", () => {
+  it("a second click in the same tick stops the test instead of starting another", async () => {
+    const spoken: string[] = [];
+    class Utterance {
+      lang = "";
+      rate = 1;
+      voice: unknown = null;
+      onend: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor(readonly text: string) {}
+    }
+    const box: { current: Utterance | null } = { current: null };
+    vi.stubGlobal("SpeechSynthesisUtterance", Utterance);
+    vi.stubGlobal("speechSynthesis", {
+      getVoices: () => [],
+      cancel: () => queueMicrotask(() => box.current?.onerror?.()),
+      addEventListener: () => undefined,
+      speak: (u: Utterance) => {
+        box.current = u;
+        spoken.push(u.text);
+      },
+    });
+    const store = await loadStore();
+    await store.loadState();
+    await flush();
+    const a = store.testVoice();
+    const b = store.testVoice();
+    await b;
+    await flush(20);
+    box.current?.onend?.();
+    await a;
+    expect(spoken.length).toBeLessThanOrEqual(1);
+    expect(store.testing()).toBe(false);
+    vi.unstubAllGlobals();
+  });
+});

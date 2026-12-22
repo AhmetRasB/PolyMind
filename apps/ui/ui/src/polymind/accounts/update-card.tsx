@@ -1,14 +1,16 @@
 // POLYMIND: Settings > Accounts & models > Updates. Current version, last check, "Check now", release notes, download progress,
 // "Install and restart", failures in plain words with a retry, the automatic-check switch. Shares its state with the corner popup
 // (polymind/update). Hidden in a plain browser: only the desktop app has an updater behind the gateway.
-import { createSignal, For, onSettled, Show } from "solid-js";
+import { createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
+import { toSanitizedMarkdownHtml } from "../../components/markdown.ts";
+import { SanitizedHtml } from "../../components/solid/sanitized-html.tsx";
 import { notesPreview } from "../update/logic.ts";
 import {
   checkNow, installAndRestart, restartNow, retryInstall, setAutoCheck, skipVersion, startUpdateWatcher, updateBusy,
   updateCallError, updatesAvailable, updateState,
 } from "../update/store.ts";
-import { errorWords, percentText, tu, whenText } from "../update/strings.ts";
+import { errorWords, percentText, sizeText, tu, whenText } from "../update/strings.ts";
 import { UpdateProgressBar } from "../update/update-toast.tsx";
 import { ta } from "./strings.ts";
 
@@ -20,10 +22,24 @@ export function UpdateCard(props: { app: ApplicationContext }) {
   const s = updateState;
   const [showAllNotes, setShowAllNotes] = createSignal(false);
   const working = () => s()?.phase === "downloading" || s()?.phase === "restarting" || updateBusy() === "install" || updateBusy() === "restart";
-  const noteLines = () => (showAllNotes() ? (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()) : notesPreview(s()?.notes, 6, 200));
-  // Until the first check has ended we do not know yet: say so instead of "latest version".
-  const firstCheckPending = () => !s()?.lastChecked && !s()?.checkError && s()?.autoCheck !== false;
+  // The short preview is plain lines; the full notes are Markdown, rendered (and sanitized) instead of shown raw.
+  const noteLines = () => notesPreview(s()?.notes, 6, 200);
   const allLines = () => (s()?.notes ?? "").split(/\r?\n/).filter((l) => l.trim()).length;
+  // "Checking…" only while a check really runs; before the first automatic check it is simply "not checked yet".
+  const checkingNow = () => updateBusy() === "check";
+  // A check that changes nothing on screen (same minute, same answer) still says it ran.
+  const [checkedNote, setCheckedNote] = createSignal(false);
+  let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  onCleanup(() => clearTimeout(noteTimer));
+  const check = async () => {
+    setCheckedNote(false);
+    await checkNow(false);
+    if (!updateCallError() && !s()?.checkError) {
+      setCheckedNote(true);
+      clearTimeout(noteTimer);
+      noteTimer = setTimeout(() => setCheckedNote(false), 5000);
+    }
+  };
 
   return (
     <Show when={updatesAvailable() && s()}>
@@ -46,12 +62,15 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             </Show>
           </h3>
           <div class="pm-acc-github-row">
-            <button class="btn btn--sm" type="button" disabled={updateBusy() !== null || working()} onClick={() => void checkNow(false)}>
-              {updateBusy() === "check" ? tu("checking") : st().checkError ? tu("retry") : tu("checkNow")}
+            <button class="btn btn--sm" type="button" disabled={updateBusy() !== null || working()} onClick={() => void check()}>
+              {checkingNow() ? tu("checking") : st().checkError ? tu("retry") : tu("checkNow")}
             </button>
             <span class="muted">{tu("currentVersion")}: {st().current}</span>
             <span class="muted">
-              {tu("lastChecked")}: {st().lastChecked ? whenText(st().lastChecked as number) : firstCheckPending() ? tu("checking") : tu("neverChecked")}
+              {tu("lastChecked")}: {checkingNow() ? tu("checking") : st().lastChecked ? whenText(st().lastChecked as number) : tu("neverChecked")}
+            </span>
+            <span class="muted" role="status">
+              <Show when={checkedNote() && !checkingNow()}>{ta("updCheckedNow")}</Show>
             </span>
           </div>
 
@@ -78,7 +97,8 @@ export function UpdateCard(props: { app: ApplicationContext }) {
                 <span class="muted">{tu("readyHint")}</span>
               </p>
             </Show>
-            <Show when={st().phase !== "ready"}>
+            {/* while restarting the version is already installed: only "Restarting Polymind…" is said below */}
+            <Show when={st().phase !== "ready" && st().phase !== "restarting"}>
               <p>
                 <strong>{tu("availableLine", { version: st().installVersion ?? st().version ?? "" })}</strong>
                 <Show when={st().skippedVersion && st().skippedVersion === st().version}>
@@ -96,12 +116,27 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             <Show when={noteLines().length > 0}>
               <div class="pm-upd-card__notes">
                 <div class="muted">{tu("notes")}</div>
-                <ul class="pm-upd__notes">
-                  <For each={noteLines()}>{(l) => <li>{l}</li>}</For>
-                </ul>
-                <Show when={!showAllNotes() && allLines() > 6}>
-                  <button class="btn btn--sm pm-upd__link" type="button" aria-label={ta("showAllNotes")} title={ta("showAllNotes")} onClick={() => setShowAllNotes(true)}>
-                    …
+                <Show
+                  when={showAllNotes()}
+                  fallback={
+                    <ul class="pm-upd__notes">
+                      <For each={noteLines()}>{(l) => <li>{l}</li>}</For>
+                    </ul>
+                  }
+                >
+                  <SanitizedHtml class="pm-upd-card__markdown sidebar-markdown" html={toSanitizedMarkdownHtml(st().notes ?? "", { codeBlockChrome: "none" })} />
+                </Show>
+                <Show when={allLines() > 6}>
+                  <button
+                    class="btn btn--sm pm-upd__link"
+                    type="button"
+                    aria-expanded={showAllNotes() ? "true" : "false"}
+                    title={showAllNotes() ? undefined : ta("showAllNotes")}
+                    onClick={() => {
+                      setShowAllNotes((v) => !v);
+                    }}
+                  >
+                    {showAllNotes() ? ta("showFewerNotes") : ta("showAllNotesShort")}
                   </button>
                 </Show>
               </div>
@@ -109,12 +144,38 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             <Show when={st().phase === "downloading"}>
               <UpdateProgressBar percent={st().progress?.percent ?? null} label={tu("progressLabel")} />
               {/* an unknown size (no percent yet) shows the moving bar only, not a misleading "0%" */}
-              <Show when={knownPercent(st().progress?.percent) !== null}>
-                <p class="muted">{percentText(knownPercent(st().progress?.percent) ?? 0)}</p>
+              <Show
+                when={knownPercent(st().progress?.percent) !== null}
+                fallback={
+                  <Show when={st().progress?.downloaded}>
+                    {(d) => <p class="muted">{sizeText(d())}</p>}
+                  </Show>
+                }
+              >
+                <p class="muted">
+                  {percentText(knownPercent(st().progress?.percent) ?? 0)}
+                  <Show when={st().progress?.total}>
+                    {(t) => (
+                      <>
+                        {" · "}
+                        {sizeText(st().progress?.downloaded ?? 0)} / {sizeText(t())}
+                      </>
+                    )}
+                  </Show>
+                </p>
               </Show>
             </Show>
             <Show when={st().phase === "restarting"}>
               <p class="muted">{tu("restarting")}</p>
+            </Show>
+            {/* a failed install explains itself before its "Try again" button */}
+            <Show when={st().phase === "failed"}>
+              <p class="pm-acc-github-error" role="alert">
+                {tu("failedTitle")}. {errorWords(st().error?.code)}
+                <Show when={st().error?.code === "other" && st().error?.detail}>
+                  <span class="muted"> {tu("details", { detail: st().error?.detail ?? "" })}</span>
+                </Show>
+              </p>
             </Show>
             <Show when={st().phase !== "downloading" && st().phase !== "restarting"}>
               <div class="pm-acc-github-row">
@@ -126,16 +187,19 @@ export function UpdateCard(props: { app: ApplicationContext }) {
                 >
                   {st().phase === "failed" ? tu("retry") : st().phase === "ready" ? tu("restart") : tu("installRestart")}
                 </button>
+                {/* Skip lives in the popup too, but the popup is hidden while the reminder is snoozed */}
+                <Show when={st().phase !== "ready" && st().version && st().skippedVersion !== st().version}>
+                  <button class="btn btn--sm btn--ghost" type="button" disabled={updateBusy() !== null} onClick={() => void skipVersion(st().version ?? "", true)}>
+                    {tu("skip")}
+                  </button>
+                </Show>
               </div>
             </Show>
           </Show>
-
-          <Show when={st().phase === "failed"}>
+          {/* a failure with no version left to offer still says what went wrong */}
+          <Show when={st().phase === "failed" && !st().available}>
             <p class="pm-acc-github-error" role="alert">
               {tu("failedTitle")}. {errorWords(st().error?.code)}
-              <Show when={st().error?.code === "other" && st().error?.detail}>
-                <span class="muted"> {tu("details", { detail: st().error?.detail ?? "" })}</span>
-              </Show>
             </p>
           </Show>
           <Show when={updateCallError()}>

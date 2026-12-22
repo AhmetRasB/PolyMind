@@ -7,7 +7,8 @@ type Entry = readonly [en: string, tr: string];
 
 const S = {
   // ---------------------------------------------------------------- shared
-  unavailable: ["This part is not available on this gateway.", "Bu bölüm bu ağ geçidinde kullanılamıyor."],
+  unavailable: ["This part is not available in this version of Polymind.", "Bu bölüm Polymind'in bu sürümünde yok."],
+  reconnecting: ["Connecting to Polymind… This part shows again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince bu bölüm yeniden görünür."],
   loading: ["Loading…", "Yükleniyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
@@ -38,7 +39,7 @@ const S = {
   accWindows: ["Open windows", "Açık pencereler"],
   accWindowsValue: ["{n} connected now", "Şu an {n} bağlı"],
   accWindowsDesc: ["Every app window or browser tab connected right now. To see and disconnect them one by one, open Devices.", "Şu an bağlı her uygulama penceresi ya da tarayıcı sekmesi. Tek tek görmek ve bağlantısını kesmek için Cihazlar'ı açın."],
-  accOpenDevices: ["Open Devices", "Cihazlar'ı aç"],
+  accOpenDevices: ["Open Devices", "Cihazları aç"],
   accToken: ["Access token", "Erişim anahtarı"],
   accTokenDesc: ["Proves that a window belongs to you. Never share it: anyone with it can use your agents and files.", "Bir pencerenin size ait olduğunu kanıtlar. Kimseyle paylaşmayın: elinde olan, ajanlarınızı ve dosyalarınızı kullanabilir."],
   accTokenReveal: ["Copy token…", "Anahtarı kopyala…"],
@@ -164,7 +165,7 @@ const S = {
   appState_signedout: ["Not signed in", "Oturum açılmamış"],
   appConfigure_studio: ["Open Studio", "Stüdyo'yu aç"],
   appConfigure_accounts: ["Open Accounts & models", "Hesaplar ve modeller'i aç"],
-  appConfigure_channels: ["Open Channels", "Kanallar'ı aç"],
+  appConfigure_channels: ["Open Channels", "Kanalları aç"],
   appConfigure_access: ["Open Access", "Erişim'i aç"],
   appConfigure_local_models: ["Open Local models", "Yerel modeller'i aç"],
   appSummary: ["{ok} of {n} working", "{n} içinden {ok} çalışıyor"],
@@ -338,7 +339,7 @@ const S = {
   wrkNoRecent: ["Nothing has run in the background yet.", "Arka planda henüz bir şey çalışmadı."],
   wrkAutomation: ["Automation", "Otomasyon"],
   wrkTrigger_schedule: ["on schedule", "zamanlanmış"],
-  wrkTrigger_manual: ["started by you", "sizin başlattığınız"],
+  wrkTrigger_manual: ["started by you", "elle"],
   wrkTrigger_webhook: ["by webhook", "webhook ile"],
   wrkOk: ["finished", "bitti"],
   wrkError: ["failed", "başarısız"],
@@ -346,7 +347,7 @@ const S = {
   wrkDuration: ["took {d}", "{d} sürdü"],
   wrkOpenSession: ["Open chat", "Sohbeti aç"],
   wrkOpenCouncil: ["Open Council", "Konseyi aç"],
-  wrkOpenAutomations: ["Open Automations", "Otomasyonlar'ı aç"],
+  wrkOpenAutomations: ["Open Automations", "Otomasyonları aç"],
   wrkRemote: ["Remote cloud machines", "Uzak bulut makineleri"],
   wrkRemoteDesc: ["Polymind does not rent or start remote machines. Your agents use this computer, your own API keys and the free models you connect.", "Polymind uzak makine kiralamaz ya da başlatmaz. Ajanlarınız bu bilgisayarı, kendi API anahtarlarınızı ve bağladığınız ücretsiz modelleri kullanır."],
 } as const satisfies Record<string, Entry>;

@@ -118,8 +118,10 @@ function AliasesSection() {
     setDrafts([...current(), { key: ++draftKey, handle: "", kind: "model", target: "", fallbacks: "", tags: "", resolved: null }]);
     setDirty(true);
   };
+  // Plain flag, not the signal: two clicks in one tick must save once (reset shares it).
+  let working = false;
   const save = async () => {
-    if (busy()) {
+    if (working) {
       return;
     }
     const list: AliasInput[] = current().map((d) => ({ handle: d.handle.trim().replace(/^@/, ""), kind: d.kind, target: d.target.trim(), fallbacks: split(d.fallbacks), tags: split(d.tags) }));
@@ -129,6 +131,7 @@ function AliasesSection() {
       setError(ta(problem.key, problem));
       return;
     }
+    working = true;
     setBusy(true);
     setError(null);
     try {
@@ -139,19 +142,28 @@ function AliasesSection() {
     } catch (e) {
       setError(formatUiError(e));
     } finally {
+      working = false;
       setBusy(false);
     }
   };
   const reset = async () => {
-    if (!(await askConfirm(ta("aliasResetConfirm"), ta("aliasReset")))) {
+    if (working) {
       return;
     }
+    working = true;
     try {
+      if (!(await askConfirm(ta("aliasResetConfirm"), ta("aliasReset")))) {
+        return;
+      }
+      setBusy(true);
       await resetAliases();
       setDirty(false);
       setDrafts(null);
     } catch (e) {
       fail(e);
+    } finally {
+      working = false;
+      setBusy(false);
     }
   };
   return (

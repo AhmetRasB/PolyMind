@@ -10,11 +10,11 @@ type Rule = readonly [RegExp, string | ((m: RegExpExecArray) => string)];
 const HINTS: ReadonlyArray<readonly [string, string]> = [
   [
     'Open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Polymind under "System Audio Recording Only", then press Check again (restart Polymind if macOS asks).',
-    "Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı'nı aç, \"Yalnızca Sistem Sesi Kaydı\" altında Polymind'ı aç, sonra Yeniden denetle'ye bas (macOS isterse Polymind'ı yeniden başlat).",
+    "Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı'nı aç, \"Yalnızca Sistem Sesi Kaydı\" altında Polymind'i aç, sonra Yeniden denetle'ye bas (macOS isterse Polymind'i yeniden başlat).",
   ],
   [
     "Open System Settings > Privacy & Security > Microphone, turn on Polymind, then press Check again.",
-    "Sistem Ayarları > Gizlilik ve Güvenlik > Mikrofon'u aç, Polymind'ı aç, sonra Yeniden denetle'ye bas.",
+    "Sistem Ayarları > Gizlilik ve Güvenlik > Mikrofon'u aç, Polymind'i aç, sonra Yeniden denetle'ye bas.",
   ],
   [
     "macOS will ask for the microphone the first time you record. Press Allow when it does.",
@@ -22,7 +22,7 @@ const HINTS: ReadonlyArray<readonly [string, string]> = [
   ],
   [
     "macOS asks for System Audio Recording the first time meeting audio is captured. If you pressed Don't Allow, open System Settings > Privacy & Security > Screen & System Audio Recording and turn Polymind on.",
-    "macOS, toplantı sesi ilk kez kaydedilirken Sistem Sesi Kaydı için izin ister. İzin Verme'ye bastıysan Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı'nı aç ve Polymind'ı aç.",
+    "macOS, toplantı sesi ilk kez kaydedilirken Sistem Sesi Kaydı için izin ister. İzin Verme'ye bastıysan Sistem Ayarları > Gizlilik ve Güvenlik > Ekran ve Sistem Sesi Kaydı'nı aç ve Polymind'i aç.",
   ],
   [
     "If no sound is recorded, open Settings > Privacy & security > Microphone and allow desktop apps to use the microphone.",
@@ -72,7 +72,7 @@ const EXACT: Record<string, string> = {
   "this file is not audio or video": "Bu dosya ses ya da video değil.",
   "no speech was heard": "Hiç konuşma duyulmadı.",
   // connection to the app (the gateway client's own texts)
-  "gateway not connected": "Polymind'a bağlı değil.",
+  "gateway not connected": "Polymind'e bağlı değil.",
   // recording
   "choose at least one audio source (microphone or meeting app audio)": "Kaydetmek için en az bir kaynak seç: mikrofonun veya toplantı uygulamasının sesi.",
   "source must be mic or system": "Kaynak mikrofon ya da toplantı sesi olmalı.",
@@ -176,14 +176,14 @@ const RULES: readonly Rule[] = [
   [/^([\s\S]+) is running and the microphone is in use$/u, "$1 çalışıyor ve mikrofon kullanımda"],
   [
     /^macOS blocked Polymind from reading the tabs of ([\s\S]+?)\. Open System Settings > Privacy & Security > Automation, turn on [\s\S]+ under Polymind, then try again\.$/u,
-    "macOS, Polymind'ın $1 sekmelerini okumasını engelledi. Sistem Ayarları > Gizlilik ve Güvenlik > Otomasyon'u aç, Polymind altında $1 seçeneğini aç, sonra tekrar dene.",
+    "macOS, Polymind'in $1 sekmelerini okumasını engelledi. Sistem Ayarları > Gizlilik ve Güvenlik > Otomasyon'u aç, Polymind altında $1 seçeneğini aç, sonra tekrar dene.",
   ],
   [/^could not read the tabs of ([\s\S]+)$/u, "$1 tarayıcısının sekmeleri okunamadı."],
   [/^([\s\S]+) did not answer in time$/u, "$1 zamanında yanıt vermedi."],
   [/^this calendar is already added as "([\s\S]*)"$/u, "Bu takvim zaten \"$1\" adıyla ekli."],
   [/^the server refused the link \((\d+)\); it may have been reset or revoked$/u, "Sunucu bağlantıyı reddetti ($1); bağlantı sıfırlanmış veya iptal edilmiş olabilir."],
   [/^the server answered (\d+)$/u, "Sunucu $1 koduyla yanıt verdi."],
-  [/^the calendar tool needs a value for "([\s\S]*)" that Polymind does not know$/u, "Takvim aracı Polymind'ın bilmediği bir \"$1\" değeri istiyor."],
+  [/^the calendar tool needs a value for "([\s\S]*)" that Polymind does not know$/u, "Takvim aracı Polymind'in bilmediği bir \"$1\" değeri istiyor."],
   [/^the server is not running: ([\s\S]*)$/u, "Sunucu çalışmıyor: $1"],
   [/^sign-in needed: ([\s\S]*)$/u, "Oturum açman gerekiyor: $1"],
 ];

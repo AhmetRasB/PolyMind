@@ -74,7 +74,7 @@ const S = {
   deleted: ["Template deleted.", "Şablon silindi."],
   // import / export
   impTitle: ["Import templates", "Şablonları içe aktar"],
-  impDesc: ["Choose a JSON file exported from Polymind, or paste its contents.", "Polymind'dan dışa aktarılmış bir JSON dosyası seçin ya da içeriğini yapıştırın."],
+  impDesc: ["Choose a JSON file exported from Polymind, or paste its contents.", "Polymind'den dışa aktarılmış bir JSON dosyası seçin ya da içeriğini yapıştırın."],
   impFile: ["Choose a file…", "Dosya seçin…"],
   impPaste: ["JSON", "JSON"],
   impRun: ["Import", "İçe aktar"],

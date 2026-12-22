@@ -166,11 +166,11 @@ const S = {
 } as const satisfies Record<string, Entry>;
 
 const REASONS_TR: Record<string, string> = {
-  whatsapp: "WhatsApp için bağlı bir telefon oturumu gerekir; Polymind'da WhatsApp bağlayıcısı yok.",
-  signal: "Polymind'da Signal bağlayıcısı yok (signal-cli hizmeti gerekir).",
-  imessage: "Polymind'da iMessage bağlayıcısı yok.",
-  matrix: "Polymind'da Matrix bağlayıcısı henüz yok.",
-  msteams: "Polymind'da Microsoft Teams bağlayıcısı henüz yok.",
+  whatsapp: "WhatsApp için bağlı bir telefon oturumu gerekir; Polymind'de WhatsApp bağlayıcısı yok.",
+  signal: "Polymind'de Signal bağlayıcısı yok (signal-cli hizmeti gerekir).",
+  imessage: "Polymind'de iMessage bağlayıcısı yok.",
+  matrix: "Polymind'de Matrix bağlayıcısı henüz yok.",
+  msteams: "Polymind'de Microsoft Teams bağlayıcısı henüz yok.",
 };
 
 /** The reason a connector is unavailable (the server sends English; Turkish is looked up by connector id). */

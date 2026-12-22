@@ -42,7 +42,7 @@ const S = {
   impHooks: ["Hooks in this plugin are ignored; Polymind never runs them.", "Bu eklentideki kancalar (hooks) yok sayılır, Polymind bunları hiç çalıştırmaz."],
   // confirm before installing
   cfTitle: ["Install {name}?", "{name} kurulsun mu?"],
-  cfLead: ["This copies the plugin into Polymind. Nothing in it runs during installation.", "Eklenti Polymind'a kopyalanır. Kurulum sırasında içindeki hiçbir şey çalıştırılmaz."],
+  cfLead: ["This copies the plugin into Polymind. Nothing in it runs during installation.", "Eklenti Polymind'e kopyalanır. Kurulum sırasında içindeki hiçbir şey çalıştırılmaz."],
   cfName: ["Name", "Ad"],
   cfSource: ["Source", "Kaynak"],
   cfSourceGit: ["downloaded from {url}", "{url} adresinden indirilir"],
@@ -146,7 +146,7 @@ const S = {
   errGitFailed: ["Could not download the repository. Check the address and your internet connection.", "Depo indirilemedi. Adresi ve internet bağlantınızı kontrol edin."],
   errGitTimeout: ["Downloading the repository took too long. Try again later.", "Depoyu indirmek çok uzun sürdü. Daha sonra yeniden deneyin."],
   errNoContent: ["No skills (SKILL.md), commands or MCP servers were found in this folder.", "Bu klasörde beceri (SKILL.md), komut ya da MCP sunucusu bulunamadı."],
-  errBusy: ["A file Polymind needed was missing. If another install was running, wait for it to finish and try again.", "Polymind'ın ihtiyaç duyduğu bir dosya eksikti. Başka bir kurulum sürüyorsa bitmesini bekleyip yeniden deneyin."],
+  errBusy: ["A file Polymind needed was missing. If another install was running, wait for it to finish and try again.", "Polymind'in ihtiyaç duyduğu bir dosya eksikti. Başka bir kurulum sürüyorsa bitmesini bekleyip yeniden deneyin."],
   errOther: ["Failed: {message}", "Başarısız: {message}"],
 } as const satisfies Record<string, Entry>;
 

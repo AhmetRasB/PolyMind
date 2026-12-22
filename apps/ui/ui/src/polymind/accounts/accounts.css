@@ -271,3 +271,11 @@
 @media (prefers-reduced-motion: reduce) {
   .pm-acc-spinner { animation: none; }
 }
+
+/* Full release notes on the Updates card are rendered Markdown. */
+.pm-upd-card__markdown :is(p, ul, ol, pre, h1, h2, h3, h4) {
+  margin: 0 0 var(--space-1, 4px);
+}
+.pm-upd-card__markdown :is(h1, h2, h3, h4) {
+  font-size: inherit;
+}

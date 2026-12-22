@@ -1,8 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   appStateKind,
   checkStatusKind,
   fixKey,
+  focusWhenConnected,
   formatBytes,
   formatDuration,
   parsePort,
@@ -131,5 +132,64 @@ describe("access logic, second pass", () => {
 
   it("has the new string in both languages", () => {
     expect(ACCESS_STRINGS.rolToolGone[1]).not.toBe("");
+  });
+});
+
+describe("focusWhenConnected (the Stop confirm takes the focus, so Esc works)", () => {
+  it("waits until the element is in the page, then focuses it once", async () => {
+    const queue: (() => void)[] = [];
+    const el = { isConnected: false, focus: vi.fn() };
+    focusWhenConnected(el, 10, (cb) => queue.push(cb));
+    await Promise.resolve();
+    expect(el.focus).not.toHaveBeenCalled();
+    // a frame later Solid has inserted it
+    el.isConnected = true;
+    queue.shift()?.();
+    expect(el.focus).toHaveBeenCalledTimes(1);
+    expect(queue).toHaveLength(0);
+  });
+
+  it("gives up after the given frames when the element never arrives", async () => {
+    const queue: (() => void)[] = [];
+    const el = { isConnected: false, focus: vi.fn() };
+    focusWhenConnected(el, 3, (cb) => queue.push(cb));
+    await Promise.resolve();
+    let frames = 0;
+    while (queue.length > 0) {
+      queue.shift()?.();
+      frames += 1;
+    }
+    expect(frames).toBe(3);
+    expect(el.focus).not.toHaveBeenCalled();
+  });
+
+  it("can be cancelled", async () => {
+    const queue: (() => void)[] = [];
+    const el = { isConnected: false, focus: vi.fn() };
+    const cancel = focusWhenConnected(el, 10, (cb) => queue.push(cb));
+    await Promise.resolve();
+    cancel();
+    el.isConnected = true;
+    queue.shift()?.();
+    expect(el.focus).not.toHaveBeenCalled();
+  });
+});
+
+describe("wave 2 wording", () => {
+  it("the tray switch no longer depends on the phone link, in both languages", () => {
+    const en = rs("trayDesc");
+    expect(en).toMatch(/phone link on or off/);
+    expect(en).toMatch(/Automations/);
+  });
+
+  it("offline pages say connecting, and nothing says gateway", () => {
+    expect(ta("reconnecting")).toMatch(/Connecting/);
+    expect(ta("unavailable")).not.toMatch(/gateway/i);
+  });
+
+  it("Turkish page names take no apostrophe before the case ending", () => {
+    for (const key of ["accOpenDevices", "appConfigure_channels", "wrkOpenAutomations"] as const) {
+      expect(ACCESS_STRINGS[key][1]).not.toMatch(/'/);
+    }
   });
 });

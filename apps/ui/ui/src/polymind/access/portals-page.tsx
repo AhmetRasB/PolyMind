@@ -42,11 +42,14 @@ export function PortalsPage() {
   };
   const chosen = () => (options().some((o) => o.value === pick()) ? pick() : (options()[0]?.value ?? ""));
 
+  // Plain flag, not the signal: two clicks in one tick must write one file.
+  let exporting = false;
   const doExport = async () => {
     const id = chosen();
-    if (!id) {
+    if (!id || exporting) {
       return;
     }
+    exporting = true;
     setBusy(true);
     try {
       const r = await call<{ name: string }>("polymind.portals.export", kind() === "session" ? { kind: "session", id, format: format() } : { kind: "council", fileName: id, format: format() });
@@ -55,6 +58,7 @@ export function PortalsPage() {
     } catch (e) {
       n.fail(e);
     } finally {
+      exporting = false;
       setBusy(false);
     }
   };

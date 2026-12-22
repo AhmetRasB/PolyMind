@@ -118,9 +118,11 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
     setD({ ...d(), ...p });
     setError(null);
   };
+  // Plain flag, not the signal: two submits in one tick must save once.
+  let saving = false;
   const save = async (event: Event) => {
     event.preventDefault();
-    if (busy()) {
+    if (saving) {
       return;
     }
     const v = d();
@@ -139,6 +141,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
       setError(ta(problem.key, problem));
       return;
     }
+    saving = true;
     setBusy(true);
     setError(null);
     try {
@@ -157,6 +160,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
     } catch (e) {
       setError(formatUiError(e));
     } finally {
+      saving = false;
       setBusy(false);
     }
   };
@@ -225,12 +229,18 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
 function PresetsSection() {
   const [editing, setEditing] = createSignal<PresetDraft | null>(null);
   const [deleting, setDeleting] = createSignal<string | null>(null);
+  // Plain flag, not the signal: two clicks in one tick must ask once and delete once.
+  let deleteRunning = false;
   const del = async (p: PresetView) => {
-    if (deleting() !== null || !(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
+    if (deleteRunning) {
       return;
     }
-    setDeleting(p.slug);
+    deleteRunning = true;
     try {
+      if (!(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
+        return;
+      }
+      setDeleting(p.slug);
       await deletePreset(p.slug);
       // The editor of a deleted preset would save it back under the old slug: close it.
       if (editing()?.slug === p.slug && !editing()?.isNew) {
@@ -239,6 +249,7 @@ function PresetsSection() {
     } catch (e) {
       fail(e);
     } finally {
+      deleteRunning = false;
       setDeleting(null);
     }
   };

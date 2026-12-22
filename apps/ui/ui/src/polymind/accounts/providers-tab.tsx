@@ -129,14 +129,21 @@ function CopyLine(props: { text: string }) {
 
 function CliPanel(props: { p: ProviderView; cli: CliView | undefined }) {
   const [busy, setBusy] = createSignal(false);
+  // Plain flag, not the signal: two clicks in one tick must start one check.
+  let checking = false;
   const steps = () => props.cli?.loginSteps ?? props.p.cli?.loginSteps ?? [];
   const recheck = async () => {
+    if (checking) {
+      return;
+    }
+    checking = true;
     setBusy(true);
     try {
       await loadClis();
     } catch (e) {
       fail(e);
     } finally {
+      checking = false;
       setBusy(false);
     }
   };
@@ -217,11 +224,13 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
   const [visible, setVisible] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // One key action at a time. A plain flag, not the signal: two clicks in one tick must send one request.
+  let working = false;
 
   const submit = async (event: Event) => {
     event.preventDefault();
     const key = value().trim();
-    if (!key || busy()) {
+    if (!key || working) {
       return;
     }
     // Checked here first, so the message is translated and "Add" never silently replaces a key with the same name.
@@ -230,6 +239,7 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
       setError(ta(problem, { name: label().trim() }));
       return;
     }
+    working = true;
     setBusy(true);
     setError(null);
     try {
@@ -241,6 +251,7 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
     } catch (e) {
       setError(formatUiError(e));
     } finally {
+      working = false;
       setBusy(false);
     }
   };
@@ -248,29 +259,36 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
   const movable = createMemo(() => props.p.keys.filter((k) => !k.fromEnv).map((k) => k.label));
   const move = async (label: string, dir: -1 | 1) => {
     const order = movedKeyOrder(props.p.keys, label, dir);
-    if (!order) {
+    if (!order || working) {
       return;
     }
+    working = true;
     setBusy(true);
     try {
       await reorderKeys(props.p.id, order);
     } catch (e) {
       fail(e);
     } finally {
+      working = false;
       setBusy(false);
     }
   };
   const remove = async (k: KeyView) => {
-    if (!(await askConfirm(ta("removeKeyConfirm", { name: k.label }), ta("removeKey")))) {
+    if (working) {
       return;
     }
-    setBusy(true);
+    working = true;
     try {
+      if (!(await askConfirm(ta("removeKeyConfirm", { name: k.label }), ta("removeKey")))) {
+        return;
+      }
+      setBusy(true);
       await removeKey(props.p.id, k.label);
       say("success", ta("keyRemoved"));
     } catch (e) {
       fail(e);
     } finally {
+      working = false;
       setBusy(false);
     }
   };
@@ -362,7 +380,14 @@ function ProviderRow(props: { p: ProviderView }) {
   const description = createMemo(() => providerDescription(props.p.id, props.p.description, sanitizeDescription));
   const freeNote = createMemo(() => providerFreeNote(props.p.id, props.p.freeTier?.notes, cleanFreeTierNote));
 
+  // Plain flags, not the signals: two clicks in one tick must send one request.
+  let testRunning = false;
+  let deleteRunning = false;
   const test = async () => {
+    if (testRunning) {
+      return;
+    }
+    testRunning = true;
     setTesting(true);
     setResult(null);
     try {
@@ -371,19 +396,25 @@ function ProviderRow(props: { p: ProviderView }) {
     } catch (e) {
       setResult({ ok: false, text: ta("testFail", { error: testFailureText(formatUiError(e), ta("testFailGeneric")) }) });
     } finally {
+      testRunning = false;
       setTesting(false);
     }
   };
   const del = async () => {
-    if (deleting() || !(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
+    if (deleteRunning) {
       return;
     }
-    setDeleting(true);
+    deleteRunning = true;
     try {
+      if (!(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
+        return;
+      }
+      setDeleting(true);
       await deleteCustom(props.p.id);
     } catch (e) {
       fail(e);
     } finally {
+      deleteRunning = false;
       setDeleting(false);
     }
   };
@@ -492,9 +523,11 @@ function CustomEndpoint() {
   const [modelIds, setModelIds] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
+  // Plain flag, not the signal: two submits in one tick must save once.
+  let saving = false;
   const submit = async (event: Event) => {
     event.preventDefault();
-    if (busy()) {
+    if (saving) {
       return;
     }
     // The server would quietly replace an endpoint saved under the same id; built-in ids are refused there in English.
@@ -503,6 +536,7 @@ function CustomEndpoint() {
       setError(ta(problem, { id: id().trim().toLowerCase() }));
       return;
     }
+    saving = true;
     setBusy(true);
     setError(null);
     try {
@@ -523,6 +557,7 @@ function CustomEndpoint() {
     } catch (e) {
       setError(formatUiError(e));
     } finally {
+      saving = false;
       setBusy(false);
     }
   };

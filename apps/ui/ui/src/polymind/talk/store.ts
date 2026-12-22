@@ -4,9 +4,11 @@
 //
 //   listen (MediaRecorder) -> polymind.talk.transcribe -> chat.send (the chat session answers) -> talk.speak
 //   (speech model) or the browser's SpeechSynthesis -> listen again (continuous) or stop (push to talk)
+import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
 import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
+import { localizeErrorValue, localizeServerError } from "../common/server-errors.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { CaptureError, startCapture, type Capture } from "./capture.ts";
@@ -161,12 +163,20 @@ function call<T>(method: string, params: unknown = {}, signal?: AbortSignal): Pr
   return client().request<T>(method, params, signal ? { signal } : undefined);
 }
 
+/** Error text for the page: transport errors and known server texts in plain words, Turkish in a Turkish UI. */
+export function errorText(e: unknown): string {
+  if (gatewayTransportErrorCode(e)) {
+    return localizeErrorValue(e);
+  }
+  return localizeServerError(formatUiError(e) || String(e));
+}
+
 function say(tone: Notice["tone"], text: string) {
   setNotice({ tone, text });
 }
 
 function fail(e: unknown, key: "actionFailed" | "heardFailed" | "replyFailed" | "speechFailed" = "actionFailed") {
-  say("danger", tt(key, { e: formatUiError(e) }));
+  say("danger", tt(key, { e: errorText(e) }));
 }
 
 // ------------------------------------------------------------------ state and settings
@@ -187,7 +197,7 @@ export function loadState(refresh = false): Promise<void> {
       setState(withPending(await call<TalkState>(METHOD.state, { refresh: r, uiLanguage: getLocale() })));
       setLoadError(null);
     } catch (e) {
-      setLoadError(formatUiError(e));
+      setLoadError(errorText(e));
     }
   };
   inFlight = (async () => {
@@ -279,7 +289,7 @@ function captureMessage(e: unknown): string {
   if (e instanceof CaptureError) {
     return e.code === "denied" ? tt("micDenied") : e.code === "missing" ? tt("micMissing") : e.code === "unsupported" ? tt("micUnsupported") : tt("micFailed", { e: e.message });
   }
-  return formatUiError(e);
+  return errorText(e);
 }
 
 /** An interrupted request: the browser's AbortError, or the gateway client's own "request aborted" error. */
@@ -745,14 +755,18 @@ export function stopVoiceTest(): void {
 }
 
 /** Speaks the sample sentence with the selected voice (also checks that the speech model works). */
+// Plain flag, not the signal: a second click in the same tick must stop the test, not start a second one.
+let testRunning = false;
+
 export async function testVoice(): Promise<void> {
-  if (testing()) {
+  if (testRunning) {
     stopVoiceTest();
     return;
   }
   if (run) {
     return; // the microphone would hear the sample and answer it
   }
+  testRunning = true;
   setTesting(true);
   setNotice(null);
   testAbort = new AbortController();
@@ -763,6 +777,7 @@ export async function testVoice(): Promise<void> {
       fail(e, "speechFailed");
     }
   } finally {
+    testRunning = false;
     setTesting(false);
     testAbort = undefined;
   }

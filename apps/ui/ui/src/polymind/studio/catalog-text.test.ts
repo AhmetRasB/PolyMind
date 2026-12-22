@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { categoryLabel, ENTRY_TR, entryDescription, paramHint, paramLabel, replacesLabel } from "./catalog-text.ts";
+import { categoryLabel, ENTRY_TR, entryDescription, entryName, paramHint, paramLabel, replacesLabel } from "./catalog-text.ts";
 
 type Entry = { id: string; description: string; category: string; params: Record<string, string>; replaces: string | null };
 const catalog: Entry[] = JSON.parse(
@@ -70,5 +70,14 @@ describe("marketplace texts", () => {
       }
       expect(text, file).not.toMatch(/"priceHint"/u);
     }
+  });
+});
+
+describe("entryName", () => {
+  it("translates the note in brackets in Turkish and keeps the product name", () => {
+    expect(entryName("Freefall (computer use)", "tr")).toBe("Freefall (bilgisayar kullanımı)");
+    expect(entryName("Everything (test server)", "tr")).toBe("Everything (test sunucusu)");
+    expect(entryName("Freefall (computer use)", "en")).toBe("Freefall (computer use)");
+    expect(entryName("Brave (Search)", "tr")).toBe("Brave (Search)");
   });
 });

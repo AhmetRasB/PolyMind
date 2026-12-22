@@ -75,11 +75,14 @@ export function RolesPage() {
       tools: r?.tools ? [...r.tools] : [],
     });
 
+  // Plain flag, not the signal: two clicks in one tick must save one role, not two copies.
+  let saving = false;
   const save = async () => {
     const d = draft();
-    if (!d || !d.name.trim()) {
+    if (!d || !d.name.trim() || saving) {
       return;
     }
+    saving = true;
     setBusy(true);
     try {
       await call("polymind.roles.save", {
@@ -95,6 +98,7 @@ export function RolesPage() {
     } catch (e) {
       n.fail(e);
     } finally {
+      saving = false;
       setBusy(false);
     }
   };

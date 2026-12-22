@@ -540,6 +540,23 @@ export function sessionRouteNamespaceFromPath(pathname: string, basePath = ""): 
   return catalogShare ? "chat" : null;
 }
 
+/**
+ * POLYMIND: a bare `/dashboard` (no session after it) is the URL people guess for the Dashboard page, which lives at
+ * `/dashboards`. Session dashboards always carry a path (`/dashboard/<agent>/...`, bridged into the search), so only
+ * the bare path moves.
+ */
+export function bareDashboardLocation(location: RouteLocation, basePath = ""): RouteLocation | undefined {
+  const normalizedBasePath = normalizeBasePath(basePath);
+  const routePath = normalizePath(location.pathname).slice(normalizedBasePath.length).toLowerCase();
+  if (routePath !== "/dashboard") {
+    return undefined;
+  }
+  if (new URLSearchParams(location.search).has(INTERNAL_SESSION_PATH_PARAM)) {
+    return undefined;
+  }
+  return { pathname: pathForRoute("dashboards", basePath), search: "", hash: location.hash };
+}
+
 export function pathForTerminalSession(sessionId: string, basePath = ""): string {
   return `${pathForRoute("terminal", basePath)}/${encodeURIComponent(sessionId)}`;
 }

@@ -24,7 +24,7 @@ const S = {
   memTitle: ["Memory", "Bellek"],
   memSubtitle: [
     "What Polymind remembers about you and your projects. Everything stays on this computer and you can read, change or delete all of it.",
-    "Polymind'ın sizin ve projeleriniz hakkında hatırladıkları. Her şey bu bilgisayarda kalır; hepsini görebilir, değiştirebilir veya silebilirsiniz.",
+    "Polymind'in sizin ve projeleriniz hakkında hatırladıkları. Her şey bu bilgisayarda kalır; hepsini görebilir, değiştirebilir veya silebilirsiniz.",
   ],
   memIntro: [
     "Memories are short facts given to the model at the start of a chat. Say \"remember that ...\" in any chat and it shows up here. Turn a memory, or a whole project, off to keep it saved without using it.",

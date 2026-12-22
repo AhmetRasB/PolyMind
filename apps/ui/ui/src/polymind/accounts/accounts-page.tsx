@@ -8,6 +8,7 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { gatewayRevision } from "../shell/gateway-revision.ts";
 import { GithubCard } from "./github-card.tsx";
 import { UpdateCard } from "./update-card.tsx";
 import { ModelsTab } from "./models-tab.tsx";
@@ -30,7 +31,8 @@ export function AccountsPage() {
     setNotice(null);
   });
   const [tab, setTab] = createSignal<Tab>("providers");
-  const connected = () => app.gateway.snapshot.phase === "connected";
+  // The snapshot is a plain value: reading the revision makes this follow every connect and disconnect.
+  const connected = () => (gatewayRevision(), app.gateway.snapshot.phase === "connected");
 // Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
   createEffect(
     () => advertised(METHOD.providers),
@@ -47,7 +49,8 @@ export function AccountsPage() {
     <div class="pm-acc-page">
       <SettingsPageHeader title={t("tabs.accounts")} subtitle={t("subtitles.accounts")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.providers)} fallback={<SettingsUnavailable message={ta("unavailable")} />}>
+        {/* While the connection is down nothing is advertised (an update restart looks like this): say "connecting". */}
+        <Show when={advertised(METHOD.providers)} fallback={<SettingsUnavailable message={connected() ? ta("unavailable") : ta("reconnecting")} />}>
           <p class="pm-acc-setup-link">
             <button class="btn btn--sm" type="button" onClick={() => app.navigate("setup")}>
               {ta("setupGuide")}

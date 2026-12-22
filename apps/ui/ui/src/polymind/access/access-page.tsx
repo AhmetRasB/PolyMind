@@ -74,7 +74,13 @@ export function AccessPage() {
     }
   };
 
+  // Plain flag, not the signal: two clicks in one tick must create one key.
+  let creating = false;
   const createKey = async () => {
+    if (creating) {
+      return;
+    }
+    creating = true;
     setBusy(true);
     try {
       const r = await call<{ key: string; api: Api }>("polymind.access.api.keys.create");
@@ -86,6 +92,7 @@ export function AccessPage() {
     } catch (e) {
       n.fail(e);
     } finally {
+      creating = false;
       setBusy(false);
     }
   };

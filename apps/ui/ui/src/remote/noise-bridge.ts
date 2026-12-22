@@ -56,7 +56,9 @@ export async function runInitiatorHandshake(a: HandshakeArgs): Promise<Establish
       if (state === "done") return;
       state = "done";
       clearTimeout(timer);
-      conn.onFrame = () => {};
+      // On success, frames behind ACCEPT keep going into `early` until the caller installs its handler; a close in that gap
+      // stays readable as `conn.closed` / `conn.closeInfo`.
+      conn.onFrame = err ? () => {} : (g) => early.push(g);
       conn.onClose = () => {};
       if (err) {
         try {
@@ -86,8 +88,6 @@ export async function runInitiatorHandshake(a: HandshakeArgs): Promise<Establish
         const remoteStatic = hs.remoteStatic();
         if (!remoteStatic) throw new Error("NOISE_HANDSHAKE");
         const session = hs.intoSession();
-        // frames after ACCEPT keep flowing into `early` until the caller installs its handler
-        conn.onFrame = (g) => early.push(g);
         settle(null, { session, sid, remoteStatic, sas, early });
       } catch (e) {
         try {

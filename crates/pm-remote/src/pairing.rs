@@ -41,7 +41,7 @@ pub(crate) struct PairSlot {
 
 fn is_loopback(authority: &str) -> bool {
     let h = authority.rsplit_once(':').map_or(authority, |(h, _)| h);
-    matches!(h, "localhost" | "127.0.0.1")
+    matches!(h, "localhost" | "127.0.0.1" | "[::1]")
 }
 
 /// Host of the phone web app for the QR link.
@@ -104,8 +104,7 @@ pub(crate) async fn start(inner: &Inner, mode: PairMode) -> RemoteResult<PublicO
     };
     let mut offer = offer;
     offer.pair_id = raw;
-    let ttl = v["ttl_secs"].as_u64().unwrap_or(300);
-    let expires_ms = v["expires_at"].as_i64().map(|s| s * 1000).unwrap_or(now_ms() + ttl as i64 * 1000);
+    let (ttl, expires_ms) = offer_expiry(&v, now_ms());
     let url = match mode {
         PairMode::Qr => offer.to_url(&app_host(inner)).map(|u| u.to_string()).map_err(|e| RemoteError::new(codes::BAD_REQUEST, e.code().to_string()))?,
         // A short-code offer is answered with plain XX (the comparison number protects it); a QR link with the psk
@@ -144,6 +143,17 @@ pub(crate) async fn start(inner: &Inner, mode: PairMode) -> RemoteResult<PublicO
     });
     inner.emit_with("pairing", json!({ "pairId": pair_id }));
     Ok(PublicOffer { pair_id, url, short_code, expires_at_ms: expires_ms, ttl_secs: ttl })
+}
+
+/// Lifetime of an offer on this computer's clock. The relative `ttl_secs` wins over the relay's absolute `expires_at`:
+/// a computer clock that is a few minutes off would otherwise expire the code at once (or keep a dead one up).
+fn offer_expiry(v: &Value, now: i64) -> (u64, i64) {
+    let ttl = match v["ttl_secs"].as_u64() {
+        Some(t) => t,
+        None => v["expires_at"].as_i64().map(|at| (at - now / 1000).max(0) as u64).unwrap_or(300),
+    }
+    .clamp(1, 3600);
+    (ttl, now + ttl as i64 * 1000)
 }
 
 fn expire_if_due(inner: &Inner, pair_id: &str) {
@@ -386,6 +396,24 @@ pub(crate) async fn approve(inner: &Inner, pair_id: &str, grant: DeviceGrant, na
         }
         return Err(e);
     }
+    // The user may have denied or cancelled while the relay call ran, or the offer expired, the phone left or the link
+    // dropped. Then that answer stands: the phone is told so and the relay forgets the pairing again.
+    let ended = {
+        let g = lk(&inner.pairing);
+        match g.as_ref() {
+            Some(s) if s.pair_id == pair_id && s.state == PairingState::NeedsApproval => None,
+            Some(s) if s.pair_id == pair_id => Some(s.state),
+            _ => Some(PairingState::Cancelled),
+        }
+    };
+    if let Some(state) = ended {
+        // The phone app knows `denied` and `cancelled` (anything else would read as approved).
+        let word = if state == PairingState::Denied { "denied" } else { "cancelled" };
+        let phone_id = p.phone.id.clone();
+        tokio::spawn(reply_and_close(p, json!({ "polymind": "pairing", "status": word })));
+        let _ = inner.authed(reqwest::Method::DELETE, &format!("/v1/devices/{phone_id}"), None).await;
+        return Err(RemoteError::new(codes::BAD_REQUEST, "this pairing ended while it was being approved"));
+    }
     let dev = Dev {
         id: p.phone.id.clone(),
         name,
@@ -473,4 +501,38 @@ async fn finish_without_device(inner: &Inner, pair_id: &str, to: PairingState, w
     }
     inner.emit_with("pairing", json!({ "pairId": pair_id }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offer_expiry_follows_the_local_clock() {
+        let now = 1_000_000_000_000;
+        // the relay's clock is an hour ahead: the relative ttl still gives five minutes from now
+        let v = json!({ "ttl_secs": 300, "expires_at": now / 1000 + 3600 + 300 });
+        assert_eq!(offer_expiry(&v, now), (300, now + 300_000));
+        // only an absolute time: what is left of it
+        assert_eq!(offer_expiry(&json!({ "expires_at": now / 1000 + 120 }), now), (120, now + 120_000));
+        // nothing, nonsense or already past: sane bounds
+        assert_eq!(offer_expiry(&json!({}), now).0, 300);
+        assert_eq!(offer_expiry(&json!({ "ttl_secs": 0 }), now).0, 1);
+        assert_eq!(offer_expiry(&json!({ "ttl_secs": u64::MAX }), now).0, 3600);
+        assert_eq!(offer_expiry(&json!({ "expires_at": 5 }), now).0, 1);
+    }
+
+    #[test]
+    fn names_and_hosts() {
+        assert_eq!(valid_name("  Kitchen tablet "), Some("Kitchen tablet".to_string()));
+        assert_eq!(valid_name(&"ş".repeat(64)), Some("ş".repeat(64)), "64 letters, not 64 bytes");
+        assert_eq!(valid_name(&"ş".repeat(65)), None);
+        assert_eq!(valid_name("a\nb"), None);
+        assert_eq!(valid_name("   "), None);
+        assert_eq!(sanitize_name("\u{7}Pixel\u{1b} 8"), "Pixel 8");
+        assert_eq!(sanitize_name(""), "Phone");
+        assert_eq!(sanitize_name(&"é".repeat(100)).chars().count(), 64);
+        assert!(is_loopback("127.0.0.1:8100") && is_loopback("localhost") && is_loopback("[::1]:9"));
+        assert!(!is_loopback("polymind-relay.example.org"));
+    }
 }

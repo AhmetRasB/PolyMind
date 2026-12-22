@@ -1,6 +1,8 @@
 # Polymind phone app (static PWA) image. The app is built on the host first (see README.md), then copied in:
 #
-#   cd apps/ui && pnpm install --frozen-lockfile && pnpm build:remote      # -> apps/ui/dist/remote-ui
+#   cd apps/ui && pnpm install --frozen-lockfile
+#   (cd ui && REMOTE_RELAY_ORIGIN=https://polymind-relay.agotasoft.com pnpm build:remote)   # -> apps/ui/dist/remote-ui
+#   cd ../..
 #   docker build -f crates/pm-relay/deploy/pwa/Dockerfile \
 #     --build-arg RELAY_ORIGIN=https://polymind-relay.agotasoft.com \
 #     -t polymind-pwa:$(git rev-parse --short HEAD) .

@@ -92,13 +92,23 @@ export class KeyStore {
     private readonly random: (n: number) => Uint8Array = (n) => globalThis.crypto.getRandomValues(new Uint8Array(n)),
   ) {}
 
-  private async wrapKey(): Promise<CryptoKey> {
-    if (!this.subtle) throw new Error("WEBCRYPTO_UNAVAILABLE");
-    const existing = await this.kv.get<CryptoKey>(WRAP_KEY);
-    if (existing) return existing;
-    const key = await this.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-    await this.kv.set(WRAP_KEY, key);
-    return key;
+  private wrapKeyP: Promise<CryptoKey> | null = null;
+
+  /** One wrap key per store. Concurrent first calls share one promise: two generated keys would leave keys sealed with the
+   *  overwritten one undecryptable. A failed attempt is not cached, so the next call tries again. */
+  private wrapKey(): Promise<CryptoKey> {
+    this.wrapKeyP ??= (async () => {
+      if (!this.subtle) throw new Error("WEBCRYPTO_UNAVAILABLE");
+      const existing = await this.kv.get<CryptoKey>(WRAP_KEY);
+      if (existing) return existing;
+      const key = await this.subtle.generateKey({ name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+      await this.kv.set(WRAP_KEY, key);
+      return key;
+    })().catch((e) => {
+      this.wrapKeyP = null;
+      throw e;
+    });
+    return this.wrapKeyP;
   }
 
   private async seal(plain: Uint8Array): Promise<{ iv: Uint8Array; ct: Uint8Array }> {
@@ -177,9 +187,10 @@ export class KeyStore {
     };
   }
 
-  /** Remove everything for one relay (sign-out everywhere on this phone, "forget this phone"). Keeps the wrap key. */
+  /** Remove everything for one relay (sign-out everywhere on this phone, "forget this phone"), including the local activity
+   *  log and the chosen phone name. Keeps the wrap key. */
   async wipeRelay(origin: string): Promise<void> {
-    for (const p of ["keys", "device", "computers", "session"]) await this.kv.del(`${p}:${origin}`);
+    for (const p of ["keys", "device", "computers", "session", "setting:activity", "setting:phoneName"]) await this.kv.del(`${p}:${origin}`);
   }
 
   /** Drop the device identity and pinned computers but keep the signed-in session (account changed or key revoked). */

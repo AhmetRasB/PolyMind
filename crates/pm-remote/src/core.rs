@@ -187,6 +187,8 @@ pub(crate) struct Inner {
     pub events: RwLock<Option<RemoteEvents>>,
     pub serve: RwLock<Option<ServeFn>>,
     pub settings: Mutex<RemoteSettings>,
+    /// Serializes read-modify-write of the settings (two quick toggles must not undo each other).
+    pub settings_lock: tokio::sync::Mutex<()>,
     pub settings_tx: watch::Sender<RemoteSettings>,
     pub kv: Mutex<HashMap<String, String>>,
     pub acct: Mutex<Acct>,
@@ -272,6 +274,7 @@ impl Inner {
             events: RwLock::new(None),
             serve: RwLock::new(None),
             settings: Mutex::new(settings),
+            settings_lock: tokio::sync::Mutex::new(()),
             settings_tx,
             kv: Mutex::new(kv),
             acct: Mutex::new(acct),
@@ -537,10 +540,13 @@ impl Inner {
         for k in [K_ACCOUNT_ID, K_ACCOUNT_LABEL, K_ACCOUNT_PROVIDER, K_TERMS_VERSION, K_DESKTOP_ID] {
             self.kv_del(k).await;
         }
-        let mut s = self.settings();
-        if s.enabled {
-            s.enabled = false;
-            self.save_settings(&s).await;
+        {
+            let _g = self.settings_lock.lock().await;
+            let mut s = self.settings();
+            if s.enabled {
+                s.enabled = false;
+                self.save_settings(&s).await;
+            }
         }
         lk(&self.signins).clear();
         self.stop_link().await;
@@ -652,6 +658,7 @@ impl Inner {
         let _ = self.store.remote_audit_clear().await;
         self.kv_del(K_PENDING_REVOKES).await;
         self.kv_del(K_LAST_ACCOUNT).await;
+        lk(&self.push_last).clear();
         identity::wipe(self.secrets.as_ref()).await;
         *self.identity.lock().await = None;
         self.emit("devices");

@@ -36,11 +36,28 @@ const UNPAIRED: &str = "kind = 'phone' AND paired_at IS NULL AND revoked_at IS N
 
 /// Delete never-paired phones whose enrolment (or last sign of life) is at or before `cutoff`; one account or all.
 pub fn purge_unpaired(conn: &Connection, account: Option<&str>, cutoff: i64) -> rusqlite::Result<usize> {
+    Ok(purge_unpaired_ids(conn, account, cutoff)?.len())
+}
+
+/// [`purge_unpaired`], returning the removed device ids so their live sockets can be closed (`Hub::kick_device`).
+pub fn purge_unpaired_ids(conn: &Connection, account: Option<&str>, cutoff: i64) -> rusqlite::Result<Vec<String>> {
     let stale = "MAX(created_at, COALESCE(last_seen, 0)) <= ?1";
-    match account {
-        Some(acc) => conn.execute(&format!("DELETE FROM devices WHERE account_id = ?2 AND {UNPAIRED} AND {stale}"), params![cutoff, acc]),
-        None => conn.execute(&format!("DELETE FROM devices WHERE {UNPAIRED} AND {stale}"), params![cutoff]),
+    let ids: Vec<String> = match account {
+        Some(acc) => {
+            let mut stmt = conn.prepare(&format!("SELECT id FROM devices WHERE account_id = ?2 AND {UNPAIRED} AND {stale}"))?;
+            let v = stmt.query_map(params![cutoff, acc], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            v
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!("SELECT id FROM devices WHERE {UNPAIRED} AND {stale}"))?;
+            let v = stmt.query_map(params![cutoff], |r| r.get(0))?.collect::<Result<Vec<String>, _>>()?;
+            v
+        }
+    };
+    for id in &ids {
+        conn.execute("DELETE FROM devices WHERE id = ?1", [id])?;
     }
+    Ok(ids)
 }
 
 #[derive(Debug, Serialize)]
@@ -78,7 +95,10 @@ struct ListQuery {
 
 fn clean_name(name: &str) -> ApiResult<String> {
     let n = name.trim();
-    if n.is_empty() || n.chars().count() > 64 || n.chars().any(|c| c.is_control()) {
+    // Bidi overrides and isolates are refused too: they could make the name in the "new device" mail and in
+    // the device list read as something else (emoji joiners and other format characters stay allowed).
+    let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
+    if n.is_empty() || n.chars().count() > 64 || n.chars().any(|c| c.is_control() || bidi(c)) {
         return Err(ApiError::bad_request("device name must be 1 to 64 printable characters"));
     }
     Ok(n.to_string())
@@ -145,10 +165,8 @@ async fn enroll(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
         .db
         .call(move |c| {
             let tx = c.transaction()?;
-            let mut evicted: Vec<String> = Vec::new();
-            if kind == "phone" {
-                purge_unpaired(&tx, Some(&acc), now - ttl)?;
-            }
+            // Stale waiting phones are removed here too; their sockets are closed with the evicted ones below.
+            let mut evicted: Vec<String> = if kind == "phone" { purge_unpaired_ids(&tx, Some(&acc), now - ttl)? } else { Vec::new() };
             let existing = tx
                 .query_row(
                     &format!("SELECT {DEVICE_COLS} FROM devices WHERE account_id = ?1 AND ed25519_pub = ?2"),

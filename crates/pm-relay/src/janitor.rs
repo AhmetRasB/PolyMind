@@ -21,6 +21,8 @@ pub struct JanitorReport {
     pub devices_deleted: usize,
     /// Phones that enrolled but were never approved by a desktop (`paired_at` still empty after the TTL).
     pub unpaired_deleted: usize,
+    /// Ids of those phones: [`run`] closes any socket they still hold.
+    pub unpaired_ids: Vec<String>,
 }
 
 pub fn run_once(conn: &mut Connection, now: i64) -> rusqlite::Result<JanitorReport> {
@@ -49,8 +51,21 @@ pub fn run_once_with(conn: &mut Connection, now: i64, unpaired_ttl_secs: i64) ->
     tx.execute("DELETE FROM session_families WHERE revoked_at IS NOT NULL AND revoked_at <= ?1", [now - EVENT_RETENTION_SECS])?;
     tx.execute("DELETE FROM email_blocklist WHERE blocked_until <= ?1", [now])?;
     rep.devices_deleted = tx.execute("DELETE FROM devices WHERE revoked_at IS NOT NULL AND revoked_at <= ?1", [now - EVENT_RETENTION_SECS])?;
-    rep.unpaired_deleted = crate::devices::purge_unpaired(&tx, None, now - unpaired_ttl_secs)?;
+    rep.unpaired_ids = crate::devices::purge_unpaired_ids(&tx, None, now - unpaired_ttl_secs)?;
+    rep.unpaired_deleted = rep.unpaired_ids.len();
     tx.commit()?;
+    Ok(rep)
+}
+
+/// One janitor pass on the live state: rate-limiter cleanup, [`run_once_with`], then the sockets of the removed
+/// never-paired phones are closed (a deleted device must not keep routing through a socket it opened earlier).
+pub async fn run(state: &Arc<AppState>, now: i64) -> Result<JanitorReport, crate::error::ApiError> {
+    state.limiter.gc(now);
+    let ttl = state.cfg.unpaired_phone_ttl_secs as i64;
+    let rep = state.db.call(move |c| Ok(run_once_with(c, now, ttl)?)).await?;
+    for id in &rep.unpaired_ids {
+        state.hub.kick_device(id);
+    }
     Ok(rep)
 }
 
@@ -62,10 +77,7 @@ pub fn spawn(state: Arc<AppState>) -> tokio::task::JoinHandle<()> {
             tokio::select! {
                 _ = state.shutdown.cancelled() => break,
                 _ = tick.tick() => {
-                    let now = state.clock.now();
-                    state.limiter.gc(now);
-                    let ttl = state.cfg.unpaired_phone_ttl_secs as i64;
-                    match state.db.call(move |c| Ok(run_once_with(c, now, ttl)?)).await {
+                    match run(&state, state.clock.now()).await {
                         Ok(r) => tracing::info!(events = r.events_deleted, ips = r.ips_truncated, requests = r.requests_deleted, unpaired = r.unpaired_deleted, "janitor run"),
                         Err(_) => tracing::warn!("janitor run failed"),
                     }

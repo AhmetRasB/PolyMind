@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 use crate::api::ws_url;
-use crate::core::{lk, hex_to_16, Inner, K_DESKTOP_ID, K_PENDING_REVOKES};
+use crate::core::{lk, hex_to_16, Inner, K_ACCOUNT_LABEL, K_DESKTOP_ID, K_PENDING_REVOKES};
 use crate::identity::Identity;
 
 /// One encoded relay frame on its way to the socket, with the per-session queue counter to release when it is written.
@@ -141,6 +141,14 @@ async fn enroll(inner: &Arc<Inner>, ident: &Identity) -> Result<String, Outcome>
             lk(&inner.acct).desktop_device_id = Some(id.clone());
             inner.kv_put(K_DESKTOP_ID, &id).await;
             Ok(id)
+        }
+        Err(e) if e.code == codes::RELAY_ERROR && e.message.starts_with("DEVICE_REVOKED") => {
+            // This computer's key was removed from the account (account page). The relay never takes a revoked key back,
+            // so the advice "sign out, then sign in again" only works with new keys: make them and enroll on the next try.
+            // Phones paired with the old key have to pair again.
+            crate::identity::wipe(inner.secrets.as_ref()).await;
+            *inner.identity.lock().await = None;
+            Err(Outcome::Retry("DEVICE_REVOKED".into()))
         }
         Err(e) => Err(remote_error_outcome(&e)),
     }
@@ -378,23 +386,56 @@ fn on_close(cs: &mut ConnState, f: Frame) {
 async fn sync_after_connect(inner: &Arc<Inner>) {
     retry_pending_revokes(inner).await;
     sync_revoked_from_relay(inner).await;
+    fill_missing_account_label(inner).await;
 }
 
 async fn retry_pending_revokes(inner: &Arc<Inner>) {
     let Some(list) = inner.kv_get(K_PENDING_REVOKES) else { return };
-    let mut left = Vec::new();
+    let mut done = Vec::new();
     for id in list.split(',').filter(|s| !s.is_empty()) {
         match inner.authed(reqwest::Method::DELETE, &format!("/v1/devices/{id}"), None).await {
-            Ok(_) => {}
-            Err(e) if e.code == codes::DEVICE_NOT_FOUND => {}
-            Err(_) => left.push(id.to_string()),
+            Ok(_) => done.push(id.to_string()),
+            Err(e) if e.code == codes::DEVICE_NOT_FOUND => done.push(id.to_string()),
+            Err(_) => {}
         }
     }
+    // Re-read the list: a phone revoked while these calls ran was added meanwhile and must stay queued.
+    let left = pending_without(&inner.kv_get(K_PENDING_REVOKES).unwrap_or_default(), &done);
     if left.is_empty() {
         inner.kv_del(K_PENDING_REVOKES).await;
     } else {
-        inner.kv_put(K_PENDING_REVOKES, &left.join(",")).await;
+        inner.kv_put(K_PENDING_REVOKES, &left).await;
     }
+}
+
+/// The comma list `list` without the ids in `done`.
+fn pending_without(list: &str, done: &[String]) -> String {
+    list.split(',').filter(|s| !s.is_empty() && !done.iter().any(|d| d == s)).collect::<Vec<_>>().join(",")
+}
+
+/// The account label stays empty when the relay could not be asked right after sign-in: ask again once connected.
+async fn fill_missing_account_label(inner: &Arc<Inner>) {
+    let missing = {
+        let a = lk(&inner.acct);
+        a.signed_in && a.label.is_empty()
+    };
+    if !missing {
+        return;
+    }
+    let Ok(v) = inner.authed(reqwest::Method::GET, "/v1/account", None).await else { return };
+    let label = match v["email"].as_str().filter(|e| !e.is_empty()) {
+        Some(e) => e.to_string(),
+        None => "GitHub account".to_string(),
+    };
+    {
+        let mut a = lk(&inner.acct);
+        if !a.signed_in || !a.label.is_empty() {
+            return;
+        }
+        a.label = label.clone();
+    }
+    inner.kv_put(K_ACCOUNT_LABEL, &label).await;
+    inner.emit("status");
 }
 
 /// Marks every local phone that the relay lists as revoked as revoked here too.
@@ -409,5 +450,37 @@ pub(crate) async fn sync_revoked_from_relay(inner: &Arc<Inner>) {
         if inner.find_device(id).is_some_and(|x| x.revoked_ms.is_none()) {
             crate::control::revoke_local(inner, id, "revoked").await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_revokes_keep_ids_added_meanwhile() {
+        let done = vec!["a".to_string(), "c".to_string()];
+        assert_eq!(pending_without("a,b,c,d", &done), "b,d");
+        assert_eq!(pending_without("a,c", &done), "");
+        assert_eq!(pending_without("", &done), "");
+        assert_eq!(pending_without(",a,,e,", &done), "e");
+    }
+
+    #[test]
+    fn close_codes_map_to_outcomes() {
+        assert!(matches!(close_outcome(Some(4003)), Outcome::TermsRequired));
+        assert!(matches!(close_outcome(Some(4004)), Outcome::Fatal(c) if c == "DEVICE_REVOKED"));
+        assert!(matches!(close_outcome(Some(4010)), Outcome::AccountDeleted));
+        assert!(matches!(close_outcome(Some(4009)), Outcome::Retry(c) if c == "REPLACED"));
+        assert!(matches!(close_outcome(None), Outcome::Retry(c) if c == "LINK_LOST"));
+    }
+
+    #[test]
+    fn jitter_stays_within_half_and_full() {
+        for _ in 0..200 {
+            let j = jitter(Duration::from_millis(1000));
+            assert!(j >= Duration::from_millis(500) && j <= Duration::from_millis(1000), "{j:?}");
+        }
+        assert_eq!(jitter(Duration::ZERO), Duration::from_millis(1));
     }
 }

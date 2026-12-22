@@ -38,6 +38,8 @@ export type GatewayStatus = "idle" | "connecting" | "handshaking" | "ready" | "b
 
 export type HelloInfo = { authMethod: string; scopes: string[]; mainSessionKey: string; defaultAgentId: string; serverVersion: string; raw: unknown };
 
+export const GATEWAY_HANDSHAKE_TIMEOUT_MS = 30_000;
+
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 
 export type GatewaySessionOptions = {
@@ -45,6 +47,8 @@ export type GatewaySessionOptions = {
   client?: { id: string; version: string; platform: string; mode: string };
   scopes?: string[];
   requestTimeoutMs?: number;
+  /** from relay socket open to hello-ok (connect.challenge + connect); default GATEWAY_HANDSHAKE_TIMEOUT_MS */
+  handshakeTimeoutMs?: number;
   onStatus?: (s: GatewayStatus, detail: { kind?: CloseKind; delayMs?: number; attempt?: number }) => void;
   onEvent?: (event: string, payload: unknown) => void;
   /** after every (re)connect once hello-ok arrived: re-read what the screens show (history, sessions, approvals) */
@@ -58,6 +62,7 @@ export class GatewaySession {
   private pending = new Map<string, Pending>();
   private seq = 0;
   private everReady = false;
+  private handshakeTimer: ReturnType<typeof setTimeout> | undefined;
   readonly driver: ConnectionDriver;
   private visHandlers: Array<() => void> = [];
 
@@ -76,6 +81,7 @@ export class GatewaySession {
   }
 
   stop(): void {
+    clearTimeout(this.handshakeTimer);
     this.driver.dispatch({ type: "stop" });
     this.rejectAll("STOPPED");
     for (const off of this.visHandlers) off();
@@ -123,6 +129,12 @@ export class GatewaySession {
       if (this.socket !== socket) return;
       this.driver.dispatch({ type: "opened" });
       this.setStatus("handshaking", {});
+      // A desktop that never sends connect.challenge (or never answers connect) must not leave the phone on
+      // "connecting" forever: close as a timeout, which the reconnect policy retries with backoff.
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = setTimeout(() => {
+        if (this.socket === socket && this.status !== "ready") socket.close(4002, "gateway handshake timed out");
+      }, this.o.handshakeTimeoutMs ?? GATEWAY_HANDSHAKE_TIMEOUT_MS);
     });
     socket.addEventListener("message", (ev) => {
       if (this.socket !== socket) return;
@@ -132,6 +144,7 @@ export class GatewaySession {
       if (finished) return;
       finished = true;
       if (this.socket !== socket) return;
+      clearTimeout(this.handshakeTimer);
       this.socket = null;
       this.hello = null;
       this.rejectAll("DISCONNECTED");
@@ -175,6 +188,8 @@ export class GatewaySession {
       auth: {},
     }).then(
       (payload) => {
+        if (this.socket !== socket) return; // stopped or replaced while connect was in flight
+        clearTimeout(this.handshakeTimer);
         const p = payload as { auth?: { method?: string; scopes?: string[] }; snapshot?: { sessionDefaults?: { mainSessionKey?: string; defaultAgentId?: string } }; server?: { version?: string } };
         this.hello = {
           authMethod: p.auth?.method ?? "",
@@ -189,7 +204,8 @@ export class GatewaySession {
         this.everReady = true;
         this.o.onReady?.(this.hello, reconnect);
       },
-      () => socket.close(4401, "connect refused"),
+      // A refused connect is final until the user retries; a connect that only timed out is retried automatically.
+      (e) => socket.close(e instanceof GatewayRequestError && e.code === "TIMEOUT" ? 4002 : 4401, "connect refused"),
     );
   }
 

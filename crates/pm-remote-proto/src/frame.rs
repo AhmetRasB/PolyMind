@@ -309,6 +309,26 @@ mod tests {
     }
 
     #[test]
+    fn ping_pong_payload_cap_and_debug_redaction() {
+        for ty in [FrameType::Ping, FrameType::Pong] {
+            assert!(Frame::new(ty, Sid::ZERO, vec![1; PING_MAX_PAYLOAD]).encode().is_ok());
+            assert_eq!(Frame::new(ty, Sid::ZERO, vec![1; PING_MAX_PAYLOAD + 1]).encode(), Err(ProtoError::FrameBadPayload));
+            let mut raw = vec![1u8, ty.as_u8()];
+            raw.extend_from_slice(&[0; 16]);
+            raw.extend_from_slice(&[9; PING_MAX_PAYLOAD + 1]);
+            assert_eq!(Frame::decode(&raw), Err(ProtoError::FrameBadPayload));
+        }
+        // encode applies the same payload rules as decode
+        assert_eq!(Frame::new(FrameType::Data, sid(), vec![]).encode(), Err(ProtoError::FrameBadPayload));
+        assert_eq!(Frame::new(FrameType::Close, sid(), vec![99]).encode(), Err(ProtoError::FrameBadPayload));
+        assert_eq!(Frame::new(FrameType::Data, sid(), vec![1]).close_reason(), Err(ProtoError::FrameBadPayload));
+        let secret = Frame::new(FrameType::Auth, Sid([0xab; 16]), b"token-abcdef".to_vec());
+        let d = format!("{secret:?}");
+        assert!(!d.contains("token") && d.contains("payload_len: 12"), "{d}");
+        assert!(!d.contains("abababababababab"), "{d}"); // sid is shortened
+    }
+
+    #[test]
     fn random_bytes_never_panic() {
         let mut seed = 0x1234_5678_9abc_def0u64;
         let mut next = || {

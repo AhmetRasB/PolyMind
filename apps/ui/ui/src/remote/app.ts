@@ -160,6 +160,11 @@ export class App extends EventTarget {
     this.stopGateway();
     this.origin = o;
     this.client = this.makeClient(o);
+    // The activity log is kept per relay: do not carry the old relay's entries over (and later save them under the new one).
+    this.activity.length = 0;
+    void this.keys.getSetting<ActivityEntry[]>(`activity:${o}`).then((saved) => {
+      if (saved && this.origin === o && !this.activity.length) this.activity.push(...saved);
+    });
     this.set({ session: null, identity: null, computers: [], devices: [] });
   }
 
@@ -238,6 +243,7 @@ export class App extends EventTarget {
 
   async forgetEverything(): Promise<void> {
     this.stopGateway();
+    this.activity.length = 0;
     await this.keys.wipeRelay(this.origin);
     this.set({ session: null, identity: null, computers: [], devices: [] });
   }
@@ -251,9 +257,14 @@ export class App extends EventTarget {
   // ---- pairing
   /** Leaves the pairing screen: stops a running pairing and drops a pending link, otherwise the route guard sends the user back to it. */
   cancelPairing(): void {
+    this.abortPairing();
+    if (this.state.pendingLink) this.set({ pendingLink: null });
+  }
+
+  /** Stops a running pairing but keeps a pending link (the pairing page went away, for example after a sign-out). */
+  abortPairing(): void {
     this.pairAbort?.abort();
     this.pairAbort = null;
-    if (this.state.pendingLink) this.set({ pendingLink: null });
   }
 
   async pair(input: { kind: "link"; link: ParsedLink } | { kind: "code"; code: string }, onProgress: (p: PairProgress) => void): Promise<PinnedComputer> {

@@ -748,3 +748,30 @@ fn smtp_password_comes_from_a_file_only() {
     assert!(pm_relay::mailer::SmtpMailer::from_config(&ok).is_err(), "an empty file is refused");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn device_names_refuse_bidi_overrides_but_keep_unicode() {
+    let h = Harness::start().await;
+    let s = h.sign_in_email("names@example.org").await;
+    let body = |name: &str, seed: u8| {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        json!({"kind": "desktop", "name": name, "ed25519_pub": pm_relay::util::b64(key.verifying_key().as_bytes()), "x25519_pub": pm_relay::util::b64(&[1u8; 32])})
+    };
+    for bad in ["PC\u{202E}gpj.exe", "a\u{2066}b", "x\u{200F}", "line\nbreak", "   "] {
+        let (st, v) = h.post("/v1/devices", Some(&s.access), body(bad, 41)).await;
+        assert_eq!((st, code_of(&v)), (400, "BAD_REQUEST"), "{bad:?}");
+    }
+    let (st, v) = h.post("/v1/devices", Some(&s.access), body("  Çalışma Masası 👩\u{200D}💻  ", 42)).await;
+    assert_eq!(st, 200, "{v}");
+    assert_eq!(v["device"]["name"], "Çalışma Masası 👩\u{200D}💻");
+    let id = v["device"]["id"].as_str().unwrap().to_string();
+    let r = h
+        .http
+        .patch(format!("{}/v1/devices/{id}", h.base))
+        .bearer_auth(&s.access)
+        .json(&json!({"name": "Ofis\u{202E}"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 400, "rename uses the same rule");
+}

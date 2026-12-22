@@ -181,9 +181,12 @@ export async function pairPhone(a: PairArgs): Promise<PinnedComputer> {
           done(); // approved, or a gateway frame from an older desktop
         }
       };
+      const onClose = (info: { kind: CloseKind }) => done(new PairError(info.kind === "revoked" ? "PAIR_DENIED" : "PAIR_FAILED_" + info.kind.toUpperCase().replace("-", "_"), info.kind));
       for (const f of est.early) handle(f);
       conn.onFrame = handle;
-      conn.onClose = (info) => done(new PairError(info.kind === "revoked" ? "PAIR_DENIED" : "PAIR_FAILED_" + info.kind.toUpperCase().replace("-", "_"), info.kind));
+      conn.onClose = onClose;
+      // The relay socket may have closed between the handshake and here (done() is a no-op once a frame above settled it).
+      if (conn.closed) onClose(conn.closeInfo ?? { kind: "network" });
     });
     void approved;
     a.onProgress?.({ step: "approved", computerName: lookup.desktop_name });

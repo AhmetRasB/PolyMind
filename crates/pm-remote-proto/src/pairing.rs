@@ -18,9 +18,10 @@ pub fn b64url(bytes: &[u8]) -> String {
 }
 
 /// Strict decode: unpadded, URL-safe alphabet, canonical trailing bits, exact length.
+/// The intermediate buffer is wiped: this decodes the psk too.
 pub fn b64url_decode_exact<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let v = URL_SAFE_NO_PAD.decode(s.as_bytes()).ok()?;
-    <[u8; N]>::try_from(v).ok()
+    let v = Zeroizing::new(URL_SAFE_NO_PAD.decode(s.as_bytes()).ok()?);
+    <[u8; N]>::try_from(&v[..]).ok()
 }
 
 /// Maximum length of a whole pairing URL we accept.
@@ -117,7 +118,8 @@ impl PairingOffer {
             return Err(ProtoError::BadPairingUrl("app host"));
         }
         let scheme = if is_loopback_host(app_host) { "http" } else { "https" };
-        Ok(Zeroizing::new(format!("{scheme}://{app_host}/p#{}", self.fragment()?)))
+        let fragment = Zeroizing::new(self.fragment()?);
+        Ok(Zeroizing::new(format!("{scheme}://{app_host}/p#{}", fragment.as_str())))
     }
 
     /// Strict parse of the fragment (with or without a leading `#`).
@@ -204,9 +206,16 @@ pub fn generate_short_code() -> Result<String> {
     Ok(out)
 }
 
+/// Longest raw input [`normalize_short_code`] looks at (generous room for spaces and dashes).
+const MAX_SHORT_CODE_INPUT: usize = 64;
+
 /// User-typed code to canonical form: uppercase, spaces and dashes removed. `None` if the result is
 /// not exactly 10 alphabet symbols.
 pub fn normalize_short_code(input: &str) -> Option<String> {
+    // The input can come from a network request: refuse absurd lengths before allocating.
+    if input.len() > MAX_SHORT_CODE_INPUT {
+        return None;
+    }
     let s: String = input.chars().filter(|c| !c.is_whitespace() && *c != '-').map(|c| c.to_ascii_uppercase()).collect();
     (s.len() == SHORT_CODE_LEN && s.bytes().all(|b| SHORT_CODE_ALPHABET.contains(&b))).then_some(s)
 }
@@ -356,6 +365,42 @@ mod tests {
         }
         assert!(normalize_short_code("ABC").is_none());
         assert!(normalize_short_code("0123456789").is_none());
+    }
+
+    #[test]
+    fn normalize_short_code_user_input_variants() {
+        let want = Some("ABCDEFGHJK".to_string());
+        for input in [
+            "ABCDE-FGHJK",
+            "abcde-fghjk",
+            " abcde fghjk\n",
+            "ABCDE\tFGHJK",
+            "ABCDE\u{00A0}FGHJK", // no-break space from a copy/paste
+            "AB-CD-EF-GH-JK",
+        ] {
+            assert_eq!(normalize_short_code(input), want, "{input:?}");
+        }
+        // Turkish dotless/dotted i and other non-ASCII letters never map into the alphabet
+        assert!(normalize_short_code("ABCDEFGHJı").is_none());
+        assert!(normalize_short_code("ABCDEFGHJİ").is_none());
+        assert!(normalize_short_code("ABCDEFGHJ_").is_none());
+        // 11 symbols, or the right symbols buried in a huge input, are refused
+        assert!(normalize_short_code("ABCDEFGHJKM").is_none());
+        let huge = format!("{}ABCDEFGHJK", " ".repeat(10_000));
+        assert!(normalize_short_code(&huge).is_none());
+    }
+
+    #[test]
+    fn to_url_matches_fragment_and_parses_back() {
+        let o = offer();
+        let url = o.to_url("app.example.com").unwrap();
+        assert_eq!(url.as_str(), format!("https://app.example.com/p#{}", o.fragment().unwrap()));
+        assert!(o.to_url("bad host").is_err());
+        assert!(o.to_url("").is_err());
+        let mut bad = offer();
+        bad.relay = "relay..example.com".into();
+        assert!(bad.fragment().is_err());
+        assert!(bad.to_url("app.example.com").is_err());
     }
 
     #[test]

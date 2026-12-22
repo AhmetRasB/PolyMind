@@ -253,6 +253,11 @@ impl RemoteControl for RemoteLink {
         if !matches!(lk(&self.inner.signins).get(request_id), Some(SignInKind::Email)) {
             return Err(RemoteError::new(codes::BAD_REQUEST, "unknown sign-in request"));
         }
+        // Codes are often pasted with a space or a line break around them.
+        let code = code.trim();
+        if code.is_empty() || code.len() > 64 {
+            return Err(RemoteError::new(codes::BAD_REQUEST, "enter the code from the e-mail"));
+        }
         match self.inner.api().post("/v1/auth/email/verify", None, &json!({ "request_id": request_id, "code": code })).await {
             Ok(_) => Ok(()),
             // A new account that did not accept the terms: the relay already failed the request, the next poll says
@@ -336,6 +341,8 @@ impl RemoteControl for RemoteLink {
 
     async fn update_settings(&self, patch: RemoteSettingsPatch) -> RemoteResult<RemoteSettings> {
         let inner = &self.inner;
+        // Read, change and save under one lock: two quick patches (two switches flipped in a row) must not undo each other.
+        let settings_guard = inner.settings_lock.lock().await;
         let mut s = inner.settings();
         let (signed_in, terms_required) = {
             let a = lk(&inner.acct);
@@ -369,6 +376,7 @@ impl RemoteControl for RemoteLink {
             s.enabled = e;
         }
         inner.save_settings(&s).await;
+        drop(settings_guard);
         inner.reconcile().await;
         if renamed && signed_in && s.enabled {
             if let Some(id) = lk(&inner.acct).desktop_device_id.clone() {
@@ -520,6 +528,13 @@ impl RemoteControl for RemoteLink {
     }
 
     fn live_grant(&self, device_id: &str) -> Option<DeviceGrant> {
-        self.inner.devices.read().unwrap_or_else(|e| e.into_inner()).iter().find(|d| d.id == device_id && d.revoked_ms.is_none()).map(|d| d.grant())
+        // A phone that is revoked or no longer known (account switched, account deleted) gets the lowest grant, never the
+        // one its session started with: its session is being closed, and a request that slips in before the close must not
+        // run with the old rights.
+        let g = self.inner.devices.read().unwrap_or_else(|e| e.into_inner());
+        Some(match g.iter().find(|d| d.id == device_id && d.revoked_ms.is_none()) {
+            Some(d) => d.grant(),
+            None => DeviceGrant::new(pm_remote_proto::Scope::Read, false),
+        })
     }
 }

@@ -273,6 +273,8 @@ impl Handshake {
 
     /// Consume the peer's handshake message; returns its payload.
     pub fn read_message(&mut self, msg: &[u8]) -> Result<Vec<u8>> {
+        // A dead handshake reports SessionDead for every later input, oversized or not.
+        self.st()?;
         if msg.len() > NOISE_MAX_MESSAGE {
             return self.kill(ProtoError::NoiseMessageTooLarge);
         }
@@ -419,10 +421,20 @@ impl Session {
     /// Chunk a gateway message and encrypt every chunk. Each returned buffer is the payload of one
     /// relay DATA frame, in order.
     pub fn seal(&mut self, message: &[u8]) -> Result<Vec<Vec<u8>>> {
+        if self.dead {
+            return Err(ProtoError::SessionDead);
+        }
         if message.len() > self.send_limit {
             return Err(ProtoError::TunnelOverflow);
         }
-        chunk_message(message).iter().map(|rec| self.encrypt_record(rec)).collect()
+        // The records are plaintext copies of the message: wipe each one once it is encrypted.
+        chunk_message(message)
+            .into_iter()
+            .map(|rec| {
+                let rec = Zeroizing::new(rec);
+                self.encrypt_record(&rec)
+            })
+            .collect()
     }
 
     /// Decrypt one DATA payload and feed the reassembler; `Some(message)` when a message completed.
@@ -573,6 +585,64 @@ mod tests {
         assert_eq!(r2.open(&[1, 2, 3]), Err(ProtoError::SessionDead));
         assert_eq!(r2.open(&ct), Err(ProtoError::SessionDead));
         assert_eq!(r2.seal(b"x"), Err(ProtoError::SessionDead));
+        // also when the input would fail a size check first
+        assert_eq!(r2.seal(&vec![0u8; REMOTE_MAX_MESSAGE + 1]), Err(ProtoError::SessionDead));
+        assert_eq!(r2.open(&vec![0u8; NOISE_MAX_MESSAGE + 1]), Err(ProtoError::SessionDead));
+    }
+
+    #[test]
+    fn dead_handshake_reports_session_dead_for_any_input() {
+        let (a, b) = (kp(), kp());
+        let mut r = Handshake::responder(Pattern::IK, &b, None).unwrap();
+        assert!(r.read_message(&[0u8; 5]).is_err());
+        assert!(r.is_dead());
+        assert!(!r.is_my_turn() && !r.is_finished());
+        assert_eq!(r.read_message(&vec![0u8; NOISE_MAX_MESSAGE + 1]), Err(ProtoError::SessionDead));
+        assert_eq!(r.read_message(&[]), Err(ProtoError::SessionDead));
+        assert_eq!(r.write_message(b""), Err(ProtoError::SessionDead));
+        assert_eq!(r.comparison_number(), Err(ProtoError::HandshakeNotFinished));
+        assert!(matches!(r.into_session(), Err(ProtoError::HandshakeNotFinished)));
+        // an oversized first message kills a live handshake with its own code
+        let mut r = Handshake::responder(Pattern::IK, &b, None).unwrap();
+        assert_eq!(r.read_message(&vec![0u8; NOISE_MAX_MESSAGE + 1]), Err(ProtoError::NoiseMessageTooLarge));
+        assert!(r.is_dead());
+        let _ = a;
+    }
+
+    #[test]
+    fn premature_into_session_and_wrong_turn() {
+        let (a, b) = (kp(), kp());
+        let mut i = Handshake::initiator(Pattern::XX, &a, None, None).unwrap();
+        let mut r = Handshake::responder(Pattern::XX, &b, None).unwrap();
+        assert!(i.is_my_turn() && !r.is_my_turn());
+        assert_eq!(i.comparison_number(), Err(ProtoError::HandshakeNotFinished));
+        // writing out of turn is a misuse: it errors and kills that handshake
+        assert!(r.write_message(b"").is_err());
+        assert!(r.is_dead());
+        let m1 = i.write_message(b"").unwrap();
+        assert_eq!(r.read_message(&m1), Err(ProtoError::SessionDead));
+        assert!(matches!(i.into_session(), Err(ProtoError::HandshakeNotFinished)));
+    }
+
+    #[test]
+    fn many_messages_both_directions_interleaved() {
+        let (a, b) = (kp(), kp());
+        let (mut i, mut r) = run(Pattern::XX, &a, &b, None);
+        for n in 0..500u32 {
+            let m = format!("{{\"id\":{n},\"text\":\"merhaba dünya ğüşıöç {n}\"}}");
+            for ct in i.seal(m.as_bytes()).unwrap() {
+                if let Some(got) = r.open(&ct).unwrap() {
+                    assert_eq!(got, m.as_bytes());
+                }
+            }
+            let back = vec![(n % 251) as u8; (n as usize * 997) % (3 * TUNNEL_CHUNK)];
+            let mut got = None;
+            for ct in r.seal(&back).unwrap() {
+                got = i.open(&ct).unwrap();
+            }
+            assert_eq!(got.unwrap(), back);
+        }
+        assert!(!i.is_dead() && !r.is_dead());
     }
 
     #[test]

@@ -47,7 +47,7 @@ self.addEventListener("fetch", (event) => {
 const KINDS = ["approval", "run_done", "council_done", "automation_failed"];
 const TEXT = {
   en: { title: "Polymind", approval: "An approval is waiting", other: "Something needs your attention" },
-  tr: { title: "Polymind", approval: "Bir onay bekliyor", other: "Dikkatini bekleyen bir şey var" },
+  tr: { title: "Polymind", approval: "Bir onay bekliyor", other: "Dikkatinizi bekleyen bir şey var" },
 };
 
 self.addEventListener("push", (event) => {

@@ -750,3 +750,84 @@ async fn push_hints_are_valid_for_the_relay_and_never_carry_content() {
     assert_eq!(d.link.status().await.link, LinkState::Connected);
     assert_eq!(relay.state.metrics.render(0).lines().filter(|l| l.contains("push_hints_dropped_total") && !l.starts_with('#')).count(), 1);
 }
+
+// ------------------------------------------------------------------------------------------------ second pass
+
+#[tokio::test]
+async fn a_deny_while_the_approval_is_on_its_way_wins_and_leaves_no_phone() {
+    let (relay, d) = ready().await;
+    let phone = Phone::new(&relay, EMAIL, "Pixel").await;
+    let offer = d.link.pairing_start(PairMode::Qr).await.unwrap();
+    let mut conn = phone.pair_qr(&offer.url).await;
+    wait_pairing(&d, &offer.pair_id, PairingState::NeedsApproval).await;
+    // `join!` polls the approval first: it takes the request and waits for the relay; the deny lands meanwhile
+    let (approved, denied) = tokio::join!(d.link.pairing_approve(&offer.pair_id, chat(), None), d.link.pairing_deny(&offer.pair_id));
+    denied.unwrap();
+    assert_eq!(approved.unwrap_err().code, "REMOTE_BAD_REQUEST");
+    assert_eq!(d.link.pairing_status(&offer.pair_id).await.unwrap().state, PairingState::Denied);
+    assert_eq!(conn.recv_json().await.unwrap()["status"], "denied");
+    assert!(d.link.list_devices().await.unwrap().is_empty());
+    // the relay does not keep counting the phone as paired
+    let tok = relay.sign_in_email(EMAIL).await;
+    let at_relay = relay.devices(&tok).await.into_iter().find(|x| x["id"] == phone.id.as_str());
+    assert!(at_relay.as_ref().is_none_or(|x| x["revoked_at"].is_i64() || x["paired_at"].is_null()), "{at_relay:?}");
+}
+
+#[tokio::test]
+async fn a_revoked_or_forgotten_phone_gets_only_the_lowest_grant() {
+    let (relay, d) = ready().await;
+    let (_, dev_id) = pair_phone(&relay, &d, "Pixel", DeviceGrant::new(Scope::Full, true)).await;
+    assert_eq!(d.link.live_grant(&dev_id), Some(DeviceGrant::new(Scope::Full, true)));
+    d.link.revoke_device(&dev_id).await.unwrap();
+    assert_eq!(d.link.live_grant(&dev_id), Some(DeviceGrant::new(Scope::Read, false)));
+    assert_eq!(d.link.live_grant("0123456789abcdef0123456789abcdef"), Some(DeviceGrant::new(Scope::Read, false)));
+}
+
+#[tokio::test]
+async fn two_settings_changes_at_once_both_stick() {
+    let relay = Relay::start().await;
+    let d = Desktop::new(&relay.url()).await;
+    let (a, b) = tokio::join!(
+        d.link.update_settings(RemoteSettingsPatch { close_to_tray: Some(true), ..Default::default() }),
+        d.link.update_settings(RemoteSettingsPatch { keep_awake: Some(true), ..Default::default() }),
+    );
+    a.unwrap();
+    b.unwrap();
+    let s = d.link.settings().await.unwrap();
+    assert!(s.close_to_tray && s.keep_awake, "{s:?}");
+    let d2 = Desktop::with_store(&relay.url(), fast_opts(), d.store.clone(), d.secrets.clone()).await;
+    let s = d2.link.settings().await.unwrap();
+    assert!(s.close_to_tray && s.keep_awake, "persisted: {s:?}");
+}
+
+#[tokio::test]
+async fn a_computer_removed_at_the_relay_links_again_after_sign_out_and_sign_in() {
+    let (relay, d) = ready().await;
+    let old_id = d.link.status().await.desktop_device_id.unwrap();
+    use pm_types::SecretStore;
+    let old_seed = d.secrets.get("polymind-remote", "device_ed25519_seed").await.unwrap();
+    let tok = relay.sign_in_email(EMAIL).await;
+    let (s, v) = relay.call(reqwest::Method::DELETE, &format!("/v1/devices/{old_id}"), Some(&tok), None).await;
+    assert_eq!(s, 200, "{v}");
+    wait_until(Duration::from_secs(10), || async { d.link.status().await.link != LinkState::Connected }).await;
+    // what the Access page then advises: sign out, sign in again, switch on
+    d.link.sign_out().await.unwrap();
+    d.sign_in(&relay, EMAIL).await;
+    d.enable().await;
+    let st = d.link.status().await;
+    assert_ne!(st.desktop_device_id.as_deref(), Some(old_id.as_str()), "enrolled as a new computer");
+    assert!(st.link_error.is_none());
+    assert_ne!(d.secrets.get("polymind-remote", "device_ed25519_seed").await.as_deref(), Some(old_seed.as_str()), "new device keys");
+}
+
+#[tokio::test]
+async fn an_e_mail_code_with_spaces_around_it_is_accepted_and_an_empty_one_is_refused() {
+    let relay = Relay::start().await;
+    let d = Desktop::new(&relay.url()).await;
+    let p = d.link.sign_in_start(SignInStart { method: SignInMethod::Email, email: Some(EMAIL.into()), accept_terms: true }).await.unwrap();
+    assert_eq!(d.link.sign_in_verify(&p.request_id, "   ").await.unwrap_err().code, "REMOTE_BAD_REQUEST");
+    let (code, _) = relay.mailer.last_sign_in(EMAIL).unwrap();
+    d.link.sign_in_verify(&p.request_id, &format!(" {code}\n")).await.unwrap();
+    wait_until(Duration::from_secs(5), || async { d.link.sign_in_poll(&p.request_id).await.map(|r| r.status == SignInState::Approved).unwrap_or(false) }).await;
+    assert!(d.link.status().await.signed_in);
+}

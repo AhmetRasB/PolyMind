@@ -21,6 +21,7 @@ const en: Record<string, string> = {
   "login.email.spam": "Check your spam folder. Type the 8-digit code below, or open the link in the mail.",
   "login.email.code": "8-digit code",
   "login.email.verify": "Verify code",
+  "login.email.invalid": "Enter a valid email address.",
   "login.waiting": "Waiting for you to finish sign-in…",
 
   "terms.title": "Terms of use",
@@ -90,6 +91,11 @@ const en: Record<string, string> = {
   "pair.kind.unauthorized": "The computer's key does not match. Pairing was stopped for your safety.",
   "pair.kind.revoked": "This phone was removed from the account.",
   "pair.kind.network": "The relay could not be reached.",
+  "pair.kind.terms": "The terms changed. Accept the new version, then pair again.",
+  "pair.kind.account-deleted": "The account was deleted. Sign in again to continue.",
+  "pair.kind.overloaded": "The relay is busy. Wait a moment and try again.",
+  "pair.kind.going-away": "The relay is restarting. Wait a moment and try again.",
+  "pair.kind.replaced": "Another connection of this phone took over. Try again.",
 
   "conn.online": "Online",
   "conn.offline": "Offline",
@@ -194,6 +200,7 @@ const en: Record<string, string> = {
   "install.ios": "To install: tap Share, then Add to Home Screen.",
   "update.available": "A new version is ready.",
   "update.reload": "Update",
+  "update.later": "Later",
 
   "err.generic": "Something went wrong. Try again.",
   "err.NETWORK": "The relay could not be reached. Check your connection.",
@@ -242,6 +249,7 @@ const tr_: Record<string, string> = {
   "login.email.spam": "Gereksiz klasörüne de bakın. Aşağıya 8 haneli kodu yazın ya da iletideki bağlantıyı açın.",
   "login.email.code": "8 haneli kod",
   "login.email.verify": "Kodu doğrula",
+  "login.email.invalid": "Geçerli bir e-posta adresi girin.",
   "login.waiting": "Girişi tamamlamanız bekleniyor…",
 
   "terms.title": "Kullanım koşulları",
@@ -311,6 +319,11 @@ const tr_: Record<string, string> = {
   "pair.kind.unauthorized": "Bilgisayarın anahtarı uyuşmuyor. Güvenliğiniz için eşleştirme durduruldu.",
   "pair.kind.revoked": "Bu telefon hesaptan kaldırıldı.",
   "pair.kind.network": "Aktarıcıya ulaşılamadı.",
+  "pair.kind.terms": "Koşullar değişti. Yeni sürümü kabul edip yeniden eşleştirin.",
+  "pair.kind.account-deleted": "Hesap silindi. Devam etmek için yeniden giriş yapın.",
+  "pair.kind.overloaded": "Aktarıcı meşgul. Biraz bekleyip yeniden deneyin.",
+  "pair.kind.going-away": "Aktarıcı yeniden başlıyor. Biraz bekleyip yeniden deneyin.",
+  "pair.kind.replaced": "Bu telefonun başka bir bağlantısı devraldı. Yeniden deneyin.",
 
   "conn.online": "Çevrimiçi",
   "conn.offline": "Çevrimdışı",
@@ -415,6 +428,7 @@ const tr_: Record<string, string> = {
   "install.ios": "Yüklemek için Paylaş'a, sonra Ana Ekrana Ekle'ye dokunun.",
   "update.available": "Yeni sürüm hazır.",
   "update.reload": "Güncelle",
+  "update.later": "Sonra",
 
   "err.generic": "Bir şeyler ters gitti. Yeniden deneyin.",
   "err.NETWORK": "Aktarıcıya ulaşılamadı. Bağlantınızı kontrol edin.",

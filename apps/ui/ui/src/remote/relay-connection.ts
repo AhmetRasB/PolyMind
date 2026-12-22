@@ -49,6 +49,8 @@ export class RelayConnection {
   onClose: (info: { kind: CloseKind; code: number; reason: string }) => void = () => {};
   lastRx: number;
   closed = false;
+  /** Why it closed. Kept so an owner that installs its handlers after the close happened can still learn about it. */
+  closeInfo: { kind: CloseKind; code: number; reason: string } | null = null;
   private idleTimer: ReturnType<typeof setTimeout> | undefined;
   private pongTimer: ReturnType<typeof setTimeout> | undefined;
   private pongWaiters: Array<(ok: boolean) => void> = [];
@@ -213,6 +215,7 @@ export class RelayConnection {
   private finish(kind: CloseKind, code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;
+    this.closeInfo = { kind, code, reason };
     clearTimeout(this.idleTimer);
     clearTimeout(this.pongTimer);
     for (const w of this.pongWaiters) w(false);

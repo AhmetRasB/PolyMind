@@ -602,3 +602,26 @@ async fn open_on_the_control_sid_is_refused() {
     assert!(tokio::time::timeout(Duration::from_millis(150), desk.next()).await.is_err(), "the desktop is not bothered");
     assert_eq!(h.state.hub.session_count(), 0);
 }
+
+#[tokio::test]
+async fn purged_waiting_phones_lose_their_socket() {
+    let h = Harness::start_cfg(|c| c.unpaired_phone_ttl_secs = 60).await;
+    let s = setup_pair(&h, "purge@example.org").await;
+    let mut phone = ws_login(&h, &s.phone).await.unwrap();
+    // let the connect-time `last_seen` write land before the clock moves
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.clock.advance(61);
+    // the janitor removes the never-paired phone and closes its live socket
+    let rep = pm_relay::janitor::run(&h.state, h.state.clock.now()).await.unwrap();
+    assert_eq!(rep.unpaired_ids, vec![s.phone.id.clone()]);
+    assert_eq!(close_code(&mut phone).await, 4004);
+    assert_eq!(ws_login(&h, &s.phone).await.err().flatten().unwrap().0, 4001, "the device no longer exists");
+
+    // same at enrolment: a stale waiting phone purged there is kicked too
+    let waiting = TestDevice::enroll(&h, &s.session.access, "phone", "Waiting").await;
+    let mut ws = ws_login(&h, &waiting).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.state.clock.advance(61);
+    let _fresh = TestDevice::enroll(&h, &s.session.access, "phone", "Fresh").await;
+    assert_eq!(close_code(&mut ws).await, 4004);
+}

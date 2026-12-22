@@ -624,11 +624,13 @@ async fn run(st: Arc<AppState>, socket: WebSocket, role: Role, guard: UnauthGuar
     finish_unauth(tx, writer, kill).await
 }
 
-async fn finish_unauth(tx: mpsc::Sender<Out>, writer: tokio::task::JoinHandle<()>, kill: Kill) {
+async fn finish_unauth(tx: mpsc::Sender<Out>, mut writer: tokio::task::JoinHandle<()>, kill: Kill) {
     let _ = tokio::time::timeout(Duration::from_secs(2), tx.send(Out::Close(kill))).await;
     drop(tx);
-    if tokio::time::timeout(Duration::from_secs(3), writer).await.is_err() {
-        // writer is stuck on a dead peer; it is dropped with the task
+    if tokio::time::timeout(Duration::from_secs(3), &mut writer).await.is_err() {
+        // The writer is stuck on a peer that stopped reading. Dropping a JoinHandle only detaches the task, which
+        // would keep the socket and up to `out_channel_capacity` queued frames alive: stop it for real.
+        writer.abort();
     }
 }
 

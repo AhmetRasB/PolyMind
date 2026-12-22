@@ -142,6 +142,12 @@ export class RemoteSocket extends EventTarget {
       const conn = this.conn!;
       conn.onFrame = (f) => this.onFrame(f);
       conn.onClose = (info) => this.finish(info.code >= 1000 ? info.code : 4400, info.reason, info.kind);
+      if (conn.closed) {
+        // The relay socket died between the handshake and here: report it like any other close (the owner reconnects).
+        const info = conn.closeInfo ?? { kind: "network" as const, code: 4400, reason: "relay closed" };
+        this.finish(info.code >= 1000 ? info.code : 4400, info.reason, info.kind);
+        return;
+      }
       this.readyState = OPEN;
       this.fire(new Event("open"));
       for (const f of early) this.onFrame(f);
@@ -250,11 +256,12 @@ export class RemoteSocket extends EventTarget {
     if (this.readyState === CLOSED) return;
     this.readyState = CLOSING;
     try {
-      this.conn?.send(FrameType.CLOSE, this.sid, new Uint8Array([code === 1013 ? 6 : code === 1000 ? 0 : 5]));
+      this.conn?.send(FrameType.CLOSE, this.sid, new Uint8Array([code === 1013 ? 6 : code === 1000 ? 0 : code === 4002 ? 7 : 5]));
     } catch {
       /* gone */
     }
-    this.finish(code, reason, code === 1013 ? "overloaded" : "local");
+    // 4002 (the gateway handshake never finished) is retried like a relay timeout; "local" closes are final.
+    this.finish(code, reason, code === 1013 ? "overloaded" : code === 4002 ? "timeout" : "local");
   }
 
   private teardown(code: number, reason: string, kind: CloseKind, notify: boolean): void {

@@ -94,7 +94,11 @@ fn has_proxy_headers(headers: &HeaderMap) -> bool {
 fn presented_key(headers: &HeaderMap) -> Option<String> {
     if let Some(v) = headers.get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()) {
         let v = v.trim();
-        let k = v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")).unwrap_or(v);
+        // the auth scheme is case-insensitive (RFC 9110): `Bearer`, `bearer` and `BEARER` all work
+        let k = match v.split_once(' ') {
+            Some((scheme, rest)) if scheme.eq_ignore_ascii_case("bearer") => rest,
+            _ => v,
+        };
         return Some(k.trim().to_string());
     }
     headers.get("x-api-key").and_then(|v| v.to_str().ok()).map(|s| s.trim().to_string())
@@ -407,6 +411,8 @@ async fn automation_hook(
     if q.wait.as_deref().map(|w| w == "1" || w == "true").unwrap_or(false) {
         return match gw.run_automation(a, Some(payload), true).await {
             Ok(sid) => Json(json!({"ok": true, "sessionId": sid})).into_response(),
+            // the only `Invalid` here is "already running": a conflict the caller can retry, not a server fault
+            Err(PmError::Invalid(m)) => err_response(StatusCode::CONFLICT, &m),
             Err(e) => err_response(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
         };
     }
@@ -483,6 +489,22 @@ mod tests {
         assert!(!hook_secret_ok(None, Some("s")));
         assert!(!hook_secret_ok(Some(""), Some("")));
         assert!(!hook_secret_ok(None, None));
+    }
+
+    #[test]
+    fn bearer_scheme_is_case_insensitive() {
+        let h = |v: &str| {
+            let mut m = HeaderMap::new();
+            m.insert(header::AUTHORIZATION, HeaderValue::from_str(v).unwrap());
+            m
+        };
+        for v in ["Bearer sk-1", "bearer sk-1", "BEARER  sk-1 ", "sk-1"] {
+            assert_eq!(presented_key(&h(v)).as_deref(), Some("sk-1"), "{v}");
+        }
+        let mut m = HeaderMap::new();
+        m.insert("x-api-key", HeaderValue::from_static(" sk-2 "));
+        assert_eq!(presented_key(&m).as_deref(), Some("sk-2"));
+        assert_eq!(presented_key(&HeaderMap::new()), None);
     }
 
     #[test]

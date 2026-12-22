@@ -124,6 +124,8 @@ pub struct EchoRunner {
     pub reply: Mutex<Option<String>>,
     /// Permission profiles passed by `run_with_policy` (one entry per automation run).
     pub policies: Mutex<Vec<Option<AutoApprove>>>,
+    /// A test that takes the write half holds every run (after it was recorded in `calls`) until it lets go.
+    pub hold: Arc<tokio::sync::RwLock<()>>,
 }
 
 #[async_trait]
@@ -137,6 +139,7 @@ impl HeadlessRunner for EchoRunner {
         session_id: Option<String>,
     ) -> PmResult<(String, String)> {
         self.calls.lock().unwrap().push((prompt.to_string(), session_id.clone()));
+        let _ = self.hold.read().await;
         let sid = session_id.unwrap_or_else(|| "sess-1".into());
         let reply = self.reply.lock().unwrap().clone().unwrap_or_else(|| format!("echo: {prompt}"));
         Ok((sid, reply))

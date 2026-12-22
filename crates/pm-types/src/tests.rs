@@ -192,3 +192,125 @@ fn ids_are_unique_and_simple() {
     assert_ne!(a, new_id());
     assert!(now_ms() > 1_600_000_000_000);
 }
+
+#[test]
+fn model_ref_trims_and_refuses_hidden_characters() {
+    let m: ModelRef = " groq/llama-3.3-70b\n".parse().unwrap();
+    assert_eq!(m, ModelRef::new("groq", "llama-3.3-70b"));
+    let back: ModelRef = serde_json::from_value(json!("\tollama/qwen2.5:7b ")).unwrap();
+    assert_eq!(back.to_string(), "ollama/qwen2.5:7b");
+    // Non-ASCII model ids are kept as they are.
+    let u: ModelRef = "local/modèle-ğüşİ".parse().unwrap();
+    assert_eq!(u.model, "modèle-ğüşİ");
+    for bad in ["   ", "my provider/x", "groq /x", "gr\u{0}oq/x", "groq/lla\nma", "groq/x\u{7}", "\u{a0}/x"] {
+        assert!(bad.parse::<ModelRef>().is_err(), "{bad:?} should be rejected");
+    }
+    // The error names the input with control characters escaped.
+    let e = "groq/a\u{1b}b".parse::<ModelRef>().unwrap_err();
+    assert!(e.contains("\\u{1b}"), "{e}");
+}
+
+#[test]
+fn usage_partial_json_reads_missing_counts_as_zero() {
+    let u: Usage = serde_json::from_value(json!({ "outputTokens": 9 })).unwrap();
+    assert_eq!(u, Usage { output_tokens: 9, ..Usage::default() });
+    let full = Usage { input_tokens: 1, output_tokens: 2, cached_input_tokens: 3, reasoning_tokens: 4 };
+    assert_eq!(
+        serde_json::to_value(full).unwrap(),
+        json!({ "inputTokens": 1, "outputTokens": 2, "cachedInputTokens": 3, "reasoningTokens": 4 })
+    );
+}
+
+/// `polymind.autoApprove.set` stores `serde_json::to_value(AutoApprove)` and patches it by these exact keys;
+/// both must keep working.
+#[test]
+fn auto_approve_wire_keys_round_trip() {
+    let a = AutoApprove {
+        read_all: true,
+        execute_safe: true,
+        mcp_tool_allowlist: vec!["mcp__fs__read".into()],
+        notify: false,
+        ..AutoApprove::default()
+    };
+    let v = serde_json::to_value(&a).unwrap();
+    let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec![
+            "browser", "editAll", "editProject", "executeAll", "executeSafe", "mcp", "mcpToolAllowlist", "network",
+            "notify", "readAll", "readProject", "yolo"
+        ]
+    );
+    assert_eq!(serde_json::from_value::<AutoApprove>(v).unwrap(), a);
+    assert!(!AutoApprove::default().network, "built-in default must not auto-approve network");
+}
+
+#[test]
+fn provider_error_every_variant_round_trips_and_is_classified() {
+    let all = vec![
+        (ProviderError::Auth { message: "m".into() }, true, false),
+        (ProviderError::RateLimited { retry_after_ms: None, message: "m".into() }, true, true),
+        (ProviderError::QuotaExhausted { message: "m".into() }, true, false),
+        (ProviderError::ContextTooLong { message: "m".into() }, false, false),
+        (ProviderError::BadRequest { message: "m".into() }, false, false),
+        (ProviderError::ModelNotFound { message: "m".into() }, true, false),
+        (ProviderError::Network { message: "m".into() }, true, true),
+        (ProviderError::Server { status: 503, message: "m".into() }, true, true),
+        (ProviderError::Unsupported { message: "m".into() }, true, false),
+        (ProviderError::Cancelled, false, false),
+        (ProviderError::Other { message: "m".into() }, false, false),
+    ];
+    for (e, fallback, retry) in all {
+        assert_eq!(e.should_fallback(), fallback, "{e:?}");
+        assert_eq!(e.is_retryable(), retry, "{e:?}");
+        let back: ProviderError = serde_json::from_value(serde_json::to_value(&e).unwrap()).unwrap();
+        assert_eq!(back, e);
+    }
+    assert_eq!(ProviderError::Server { status: 502, message: "bad gw".into() }.to_string(), "server error (502): bad gw");
+    // Wrapped in PmError the message is unchanged (transparent).
+    assert_eq!(PmError::from(ProviderError::other("boom")).to_string(), "boom");
+}
+
+#[test]
+fn permission_decision_and_stream_event_wire_shape() {
+    let d: PermissionDecision = serde_json::from_value(json!({ "type": "deny" })).unwrap();
+    assert_eq!(d, PermissionDecision::Deny { reason: None });
+    assert_eq!(serde_json::to_value(PermissionDecision::AllowSession).unwrap(), json!({ "type": "allow_session" }));
+    let e = StreamEvent::ToolCallEnd { id: "c".into(), name: "bash".into(), arguments: json!({}) };
+    assert_eq!(serde_json::to_value(&e).unwrap(), json!({ "type": "tool_call_end", "id": "c", "name": "bash", "arguments": {} }));
+    let t: StreamEvent = serde_json::from_value(json!({ "type": "thinking_delta", "text": "hm" })).unwrap();
+    assert_eq!(t, StreamEvent::ThinkingDelta { text: "hm".into(), signature: None });
+    let f = AgentEvent::RunFinished {
+        run_id: "r".into(),
+        session_id: "s".into(),
+        stop_reason: StopReason::MaxTokens,
+        error: None,
+        usage: None,
+    };
+    let v = serde_json::to_value(&f).unwrap();
+    assert_eq!(v["type"], "run_finished");
+    assert_eq!(v["stopReason"], "max_tokens");
+    assert_eq!(v["sessionId"], "s");
+}
+
+#[tokio::test]
+async fn usage_scope_is_seen_by_concurrent_futures_in_the_same_task() {
+    use crate::usage_ctx::{current, scope, UsageCtx};
+    let ctx = UsageCtx { session_id: Some("s2".into()), source: "automation".into() };
+    let (a, b) = scope(ctx.clone(), async {
+        tokio::join!(async { current() }, async {
+            tokio::task::yield_now().await;
+            current()
+        })
+    })
+    .await;
+    assert_eq!(a, Some(ctx.clone()));
+    assert_eq!(b, Some(ctx));
+    // A different task does not inherit it: spawned work must open its own scope.
+    let spawned = scope(UsageCtx { session_id: None, source: "chat".into() }, async {
+        tokio::spawn(async { current() }).await.unwrap()
+    })
+    .await;
+    assert!(spawned.is_none());
+}

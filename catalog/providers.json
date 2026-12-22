@@ -4126,7 +4126,33 @@
     "signupUrl": "https://antigravity.google/cli",
     "docsUrl": "https://codelabs.developers.google.com/antigravity-cli-hands-on",
     "description": "Use your own installed Antigravity CLI (the successor to the Gemini CLI).",
-    "defaultModels": [],
+    "defaultModels": [
+      {
+        "id": "default",
+        "provider": "antigravity-cli",
+        "displayName": "Antigravity (CLI default)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": false
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      }
+    ],
     "cliCommand": "agy"
   },
   {
@@ -4140,7 +4166,33 @@
     "signupUrl": "https://grok.com",
     "docsUrl": "https://docs.grok.com/build/cli/headless-scripting",
     "description": "Use your own installed Grok CLI. Sign in inside the CLI with your xAI account.",
-    "defaultModels": [],
+    "defaultModels": [
+      {
+        "id": "default",
+        "provider": "grok-cli",
+        "displayName": "Grok (CLI default)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": false
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      }
+    ],
     "cliCommand": "grok"
   },
   {
@@ -4154,7 +4206,33 @@
     "signupUrl": "https://github.com/QwenLM/qwen-code",
     "docsUrl": "https://qwenlm.github.io/qwen-code-docs/en/users/features/headless/",
     "description": "Use your own installed Qwen Code CLI. Sign in inside the CLI with your Qwen account or a provider key.",
-    "defaultModels": [],
+    "defaultModels": [
+      {
+        "id": "default",
+        "provider": "qwen-code",
+        "displayName": "Qwen Code (CLI default)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": false
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      }
+    ],
     "cliCommand": "qwen"
   },
   {
@@ -4168,7 +4246,33 @@
     "signupUrl": "https://github.com/github/copilot-cli",
     "docsUrl": "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference",
     "description": "Use your own installed GitHub Copilot CLI. Needs Copilot access on your GitHub account.",
-    "defaultModels": [],
+    "defaultModels": [
+      {
+        "id": "default",
+        "provider": "copilot-cli",
+        "displayName": "Copilot (CLI default)",
+        "capabilities": {
+          "tools": true,
+          "vision": false,
+          "reasoning": false,
+          "streaming": true,
+          "jsonMode": false
+        },
+        "inputModalities": [
+          "text"
+        ],
+        "outputModalities": [
+          "text"
+        ],
+        "pricing": {
+          "type": "subscription"
+        },
+        "free": true,
+        "tags": [
+          "coding"
+        ]
+      }
+    ],
     "cliCommand": "copilot"
   },
   {

@@ -281,6 +281,37 @@ impl OpenAiDecoder {
     }
 }
 
+/// Text of a typed content chunk value: a string, `{text}`, or a list of those.
+fn chunk_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(chunk_text).collect(),
+        Value::Object(o) => o.get("text").map(chunk_text).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+fn content_chunks(chunks: &[Value], out: &mut Vec<StreamEvent>) {
+    for c in chunks {
+        let ty = c.get("type").and_then(|t| t.as_str()).unwrap_or("text");
+        match ty {
+            "thinking" | "reasoning" => {
+                let t = c.get("thinking").or_else(|| c.get("reasoning")).or_else(|| c.get("text")).map(chunk_text).unwrap_or_default();
+                if !t.is_empty() {
+                    out.push(StreamEvent::ThinkingDelta { text: t, signature: None });
+                }
+            }
+            "text" | "output_text" => {
+                let t = c.get("text").map(chunk_text).unwrap_or_default();
+                if !t.is_empty() {
+                    out.push(StreamEvent::TextDelta { text: t });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 fn u64_at(v: &Value, ptr: &str) -> u64 {
     v.pointer(ptr).and_then(|x| x.as_u64()).unwrap_or(0)
 }
@@ -331,8 +362,12 @@ impl Decoder for OpenAiDecoder {
             if let Some(r) = d.get("reasoning_content").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).or_else(|| d.get("reasoning").and_then(|x| x.as_str()).filter(|s| !s.is_empty())) {
                 out.push(StreamEvent::ThinkingDelta { text: r.to_string(), signature: None });
             }
-            if let Some(t) = d.get("content").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
-                out.push(StreamEvent::TextDelta { text: t.to_string() });
+            match d.get("content") {
+                Some(Value::String(t)) if !t.is_empty() => out.push(StreamEvent::TextDelta { text: t.clone() }),
+                // Mistral reasoning models stream `content` as typed chunks:
+                // `[{"type":"thinking","thinking":[{"type":"text","text":".."}]}, {"type":"text","text":".."}]`
+                Some(Value::Array(chunks)) => content_chunks(chunks, &mut out),
+                _ => {}
             }
             if let Some(tcs) = d.get("tool_calls").and_then(|x| x.as_array()) {
                 for (pos, tc) in tcs.iter().enumerate() {
@@ -551,6 +586,12 @@ pub fn parse_models(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
 
 // ---------------------------------------------------------------- Provider impl
 
+/// Does a 400/422 message complain about the reasoning option we sent?
+fn rejects_reasoning(message: &str) -> bool {
+    let l = message.to_ascii_lowercase();
+    l.contains("reasoning_effort") || l.contains("reasoning effort") || (l.contains("reasoning") && (l.contains("not support") || l.contains("unsupported") || l.contains("unrecognized") || l.contains("extra")))
+}
+
 #[async_trait::async_trait]
 impl Provider for OpenAiCompatProvider {
     fn config(&self) -> &ProviderConfig {
@@ -582,7 +623,7 @@ impl Provider for OpenAiCompatProvider {
         }
     }
 
-    async fn chat_stream(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, ProviderError> {
+    async fn chat_stream(&self, mut req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, ProviderError> {
         let url = format!("{}/chat/completions", self.base());
         let mut include_usage = true;
         loop {
@@ -593,6 +634,11 @@ impl Provider for OpenAiCompatProvider {
                 Ok(Some(resp)) => return Ok(drive(resp, Framing::Sse, OpenAiDecoder::new(), cancel)),
                 Err(ProviderError::BadRequest { message }) if include_usage && (message.contains("stream_options") || message.contains("include_usage")) => {
                     include_usage = false;
+                }
+                // A model without a reasoning switch (a router fallback, a plain chat model) rejects
+                // `reasoning_effort`: answer without it instead of failing the turn.
+                Err(ProviderError::BadRequest { message }) if req.reasoning.is_some() && rejects_reasoning(&message) => {
+                    req.reasoning = None;
                 }
                 Err(e) => return Err(e),
             }
@@ -785,6 +831,46 @@ data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arg
         let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, 1000).unwrap();
         let ends: Vec<_> = evs.iter().filter(|e| matches!(e, StreamEvent::ToolCallEnd { .. })).collect();
         assert_eq!(ends, vec![&StreamEvent::ToolCallEnd { id: "a".into(), name: "read".into(), arguments: json!({"p": 1}) }]);
+    }
+
+    #[test]
+    fn typed_content_chunks() {
+        let fx = "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"let me\"}]}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"Answer\"}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"content\":\" done\"},\"finish_reason\":\"stop\"}]}\n\n\
+data: [DONE]\n\n";
+        let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, 6).unwrap();
+        assert_eq!(evs[0], StreamEvent::ThinkingDelta { text: "let me".into(), signature: None });
+        assert_eq!(evs[1], StreamEvent::TextDelta { text: "Answer".into() });
+        assert_eq!(evs[2], StreamEvent::TextDelta { text: " done".into() });
+        assert_eq!(evs[3], StreamEvent::Done { stop_reason: StopReason::EndTurn });
+    }
+
+    #[test]
+    fn unicode_split_inside_a_character() {
+        let fx = "data: {\"choices\":[{\"delta\":{\"content\":\"Merhaba dünya, ışık 🌍\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        for chunk in [1, 2, 3, 5] {
+            let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, chunk).unwrap();
+            assert_eq!(evs[0], StreamEvent::TextDelta { text: "Merhaba dünya, ışık 🌍".into() });
+        }
+    }
+
+    #[test]
+    fn stream_cut_before_done_still_closes_tool_calls() {
+        let fx = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}}]}}]}\n\n";
+        let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, 4).unwrap();
+        assert!(evs.contains(&StreamEvent::ToolCallEnd { id: "a".into(), name: "read".into(), arguments: json!({"p": 1}) }));
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::ToolUse }));
+        assert_eq!(evs.iter().filter(|e| matches!(e, StreamEvent::Done { .. })).count(), 1);
+    }
+
+    #[test]
+    fn reasoning_rejection_is_recognised() {
+        assert!(rejects_reasoning("HTTP 400: reasoning_effort is not supported with this model"));
+        assert!(rejects_reasoning("HTTP 422: body.reasoning_effort: Extra inputs are not permitted"));
+        assert!(rejects_reasoning("HTTP 400: This model does not support reasoning"));
+        assert!(!rejects_reasoning("HTTP 400: messages: field required"));
+        assert!(!rejects_reasoning("HTTP 400: stream_options is not supported"));
     }
 
     #[test]

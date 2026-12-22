@@ -338,6 +338,22 @@ impl Router {
         }
     }
 
+    /// When a provider whose keys are all parked becomes usable again: the provider-level cooldown if one
+    /// is running, else the earliest enabled key that leaves its cooldown.
+    fn provider_wake(&self, provider_id: &str, now: i64) -> Option<i64> {
+        let st = self.st.read().unwrap();
+        if let Some(&t) = st.provider_cooldown.get(provider_id).filter(|&&t| t > now) {
+            return Some(t);
+        }
+        st.keys
+            .get(provider_id)?
+            .iter()
+            .filter(|k| k.enabled)
+            .filter_map(|k| k.cooldown_until)
+            .filter(|&t| t > now)
+            .min()
+    }
+
     pub(crate) async fn resolve_cred(
         &self,
         cfg: &ProviderConfig,
@@ -684,6 +700,8 @@ impl Router {
         let mut attempts = 0usize;
         let mut last_err: Option<ProviderError> = None;
         let mut prev_failed: Option<(ModelRef, String)> = None;
+        // Earliest moment one of the candidates skipped as "cooling down" frees up (not some unrelated provider).
+        let mut wake: Option<i64> = None;
         let mut extended = !(explicit && prefs.allow_fallbacks && primary.is_some());
 
         'outer: loop {
@@ -708,7 +726,9 @@ impl Router {
                 continue;
             };
             let now = now_ms();
-            if self.st.read().unwrap().model_cooldown.get(&mref.to_string()).is_some_and(|&t| t > now) {
+            let model_cd = self.st.read().unwrap().model_cooldown.get(&mref.to_string()).copied().filter(|&t| t > now);
+            if let Some(t) = model_cd {
+                wake = Some(wake.map_or(t, |w| w.min(t)));
                 tried.push(format!("{mref}: cooling down after a rate limit"));
                 continue;
             }
@@ -717,6 +737,11 @@ impl Router {
                 // Keys that exist but are parked after a rate limit are a "wait", not a "add a key": the
                 // final error (and the UI) must tell the two apart.
                 let cooling = !self.key_plan(&cfg, now, false).is_empty();
+                if cooling {
+                    if let Some(t) = self.provider_wake(&cfg.id, now) {
+                        wake = Some(wake.map_or(t, |w| w.min(t)));
+                    }
+                }
                 tried.push(if cooling {
                     format!("{mref}: key(s) cooling down after an earlier error")
                 } else {
@@ -840,19 +865,7 @@ impl Router {
             None if tried.iter().any(|t| t.contains("cooling down")) => {
                 // tell the user WHEN something frees up instead of "retry shortly"
                 let now = now_ms();
-                let wake = {
-                    let st = self.st.read().unwrap();
-                    st.keys
-                        .values()
-                        .flatten()
-                        .filter(|k| k.enabled)
-                        .filter_map(|k| k.cooldown_until)
-                        .chain(st.model_cooldown.values().copied())
-                        .chain(st.provider_cooldown.values().copied())
-                        .filter(|&t| t > now)
-                        .min()
-                };
-                let (retry_after_ms, when) = match wake {
+                let (retry_after_ms, when) = match wake.filter(|&t| t > now) {
                     Some(t) => (Some((t - now) as u64), format!("the first one is usable again in about {}", human_wait((t - now) as u64))),
                     None => (None, "retry shortly".to_string()),
                 };

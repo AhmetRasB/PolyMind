@@ -26,10 +26,20 @@ impl fmt::Display for ModelRef {
 
 impl FromStr for ModelRef {
     type Err = String;
+    /// Surrounding whitespace is ignored (a pasted " groq/llama\n" is `groq/llama`). Provider ids never contain
+    /// whitespace or control characters, and model ids never contain control characters, so those are refused.
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.split_once('/') {
-            Some((p, m)) if !p.is_empty() && !m.is_empty() => Ok(Self::new(p, m)),
-            _ => Err(format!("invalid model ref '{s}', expected provider/model")),
+        let t = s.trim();
+        match t.split_once('/') {
+            Some((p, m))
+                if !p.is_empty()
+                    && !m.is_empty()
+                    && !p.chars().any(|c| c.is_whitespace() || c.is_control())
+                    && !m.chars().any(char::is_control) =>
+            {
+                Ok(Self::new(p, m))
+            }
+            _ => Err(format!("invalid model ref '{}', expected provider/model", t.escape_debug())),
         }
     }
 }

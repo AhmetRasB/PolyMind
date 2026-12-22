@@ -79,7 +79,7 @@ pub fn base_info(provider: &str, id: &str) -> ModelInfo {
 
 pub fn looks_like_reasoning(id: &str) -> bool {
     let l = id.to_ascii_lowercase();
-    ["r1", "o1", "o3", "o4", "reasoner", "thinking", "qwq", "gpt-oss", "magistral", "deepseek-v3.1", "-think"].iter().any(|k| l.contains(k))
+    ["r1", "o1", "o3", "o4", "reasoner", "reasoning", "thinking", "qwq", "gpt-oss", "magistral", "deepseek-v3.1", "-think"].iter().any(|k| l.contains(k))
 }
 
 pub fn looks_non_chat(id: &str) -> bool {

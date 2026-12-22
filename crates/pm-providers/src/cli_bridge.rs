@@ -11,7 +11,9 @@
 //! lines such as `⚙ Read(src/main.rs)`.
 //!
 //! Codex uses the structured `codex app-server` JSON-RPC mode as the primary path
-//! (see `codex_app`), falling back to `codex exec --json`.
+//! (see `codex_app`), falling back to `codex exec --json`. Qwen Code (a Gemini CLI
+//! fork) is driven like the Gemini CLI. The Antigravity (`agy`), Grok and Copilot
+//! CLIs get the prompt with `-p` and their plain-text answer is streamed line by line.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -197,8 +199,26 @@ fn make_command(program: &Path, args: &[String], cwd: Option<&Path>) -> Command 
     c
 }
 
+/// A CLI that prints nothing for this long is treated as hung (its own tools time out sooner).
+const CLI_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Bytes of stderr kept for the error message (the reason a CLI failed is printed last).
+const STDERR_KEEP: usize = 16_384;
+
+/// What a CLI prints on stdout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CliOutput {
+    /// One JSON event per line.
+    JsonLines,
+    /// The answer as plain text. Blank lines are kept (paragraphs), and a non-zero exit
+    /// with only a short answer is an error: these CLIs print "not signed in" and similar
+    /// failures on stdout.
+    PlainText,
+}
+
 /// Spawn a CLI, feed `stdin_text`, stream stdout lines through `decoder`.
-fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>, stdin_text: String, decoder: D, cancel: CancellationToken) -> ChatStream {
+fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>, stdin_text: String, decoder: D, cancel: CancellationToken, output: CliOutput) -> ChatStream {
+    let strict_exit = output == CliOutput::PlainText;
+    let framing = if strict_exit { Framing::Lines } else { Framing::Ndjson };
     let s = async_stream::stream! {
         let mut child = match make_command(&program, &args, cwd.as_deref()).spawn() {
             Ok(c) => c,
@@ -216,8 +236,8 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
                 let _ = si.shutdown().await;
             }
         });
-        let stderr_buf = Arc::new(std::sync::Mutex::new(String::new()));
-        {
+        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_task = {
             let buf = stderr_buf.clone();
             tokio::spawn(async move {
                 if let Some(mut e) = stderr {
@@ -225,18 +245,25 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
                     while let Ok(n) = e.read(&mut tmp).await {
                         if n == 0 { break; }
                         if let Ok(mut b) = buf.lock() {
-                            if b.len() < 16_384 { b.push_str(&String::from_utf8_lossy(&tmp[..n])); }
+                            // keep the newest bytes (bytes, not text: a chunk may end inside a character)
+                            b.extend_from_slice(&tmp[..n]);
+                            if b.len() > STDERR_KEEP * 2 {
+                                let cut = b.len() - STDERR_KEEP;
+                                b.drain(..cut);
+                            }
                         }
                     }
                 }
-            });
-        }
+            })
+        };
         let Some(mut out) = stdout.take() else {
             yield Err(ProviderError::other("no stdout from CLI"));
             return;
         };
-        let mut pipe = Pipeline::new(Framing::Ndjson, decoder);
+        let mut pipe = Pipeline::new(framing, decoder);
         let mut any_text = false;
+        // the start of the answer, for `strict_exit`
+        let mut shown = String::new();
         let mut tmp = vec![0u8; 8192];
         loop {
             let n = tokio::select! {
@@ -245,13 +272,24 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
                     yield Ok(StreamEvent::Done { stop_reason: StopReason::Cancelled });
                     return;
                 }
-                r = out.read(&mut tmp) => match r { Ok(n) => n, Err(_) => 0 },
+                r = tokio::time::timeout(CLI_IDLE_TIMEOUT, out.read(&mut tmp)) => match r {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(_)) => 0,
+                    Err(_) => {
+                        let _ = child.start_kill();
+                        yield Err(ProviderError::network(format!("{} printed nothing for 15 minutes; stopped it", program.display())));
+                        return;
+                    }
+                },
             };
             if n == 0 { break; }
             match pipe.push(&tmp[..n]) {
                 Ok(evs) => {
                     for ev in evs {
-                        if matches!(ev, StreamEvent::TextDelta { .. }) { any_text = true; }
+                        if let StreamEvent::TextDelta { text } = &ev {
+                            any_text = true;
+                            if shown.len() < 2048 { shown.push_str(text); }
+                        }
                         yield Ok(ev);
                     }
                     if pipe.is_done() {
@@ -264,13 +302,12 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
         }
         let status = tokio::time::timeout(Duration::from_secs(10), child.wait()).await.ok().and_then(|r| r.ok());
         let ok = status.map(|s| s.success()).unwrap_or(true);
-        if !ok && !any_text {
-            let err = stderr_buf.lock().map(|b| b.clone()).unwrap_or_default();
-            // give the stderr task a moment to flush
-            let err = if err.is_empty() {
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                stderr_buf.lock().map(|b| b.clone()).unwrap_or_default()
-            } else { err };
+        let short_answer = shown.trim().chars().count() < 600;
+        if !ok && (!any_text || (strict_exit && short_answer)) {
+            // let the stderr reader drain what the CLI printed last (bounded: a grandchild may hold the pipe)
+            let _ = tokio::time::timeout(Duration::from_secs(2), stderr_task).await;
+            let err = stderr_buf.lock().map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            let err = if any_text { format!("{}\n{}", shown.trim(), err.trim()) } else { err };
             yield Err(classify_stderr(&err, status.and_then(|s| s.code())));
             return;
         }
@@ -280,6 +317,95 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
         }
     };
     Box::pin(s)
+}
+
+/// Drop terminal escape sequences (`ESC [ ... final`, `ESC ] ... BEL`) a CLI may print
+/// even when its output is not a terminal.
+pub fn strip_ansi(s: &str) -> String {
+    if !s.contains('\u{1b}') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match it.peek() {
+            Some('[') => {
+                it.next();
+                for d in it.by_ref() {
+                    if ('@'..='~').contains(&d) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                it.next();
+                while let Some(d) = it.next() {
+                    if d == '\u{7}' {
+                        break;
+                    }
+                    if d == '\u{1b}' && it.peek() == Some(&'\\') {
+                        it.next();
+                        break;
+                    }
+                }
+            }
+            Some(_) => {
+                it.next();
+            }
+            None => {}
+        }
+    }
+    out
+}
+
+/// Plain-text CLI output: every line is answer text.
+#[derive(Default)]
+pub struct PlainDecoder {
+    started: bool,
+}
+
+impl Decoder for PlainDecoder {
+    fn frame(&mut self, f: Frame) -> Result<Vec<StreamEvent>, ProviderError> {
+        let line = strip_ansi(f.data.trim_end());
+        if line.trim().is_empty() && !self.started {
+            return Ok(vec![]);
+        }
+        let text = if self.started { format!("\n{line}") } else { line };
+        self.started = true;
+        Ok(vec![StreamEvent::TextDelta { text }])
+    }
+
+    fn finish(&mut self) -> Vec<StreamEvent> {
+        vec![StreamEvent::Done { stop_reason: StopReason::EndTurn }]
+    }
+}
+
+/// Longest prompt passed as one command-line argument (Linux caps a single argument at
+/// 128 KiB, Windows a whole command line at 32 767 characters).
+const MAX_ARG_PROMPT: usize = if cfg!(windows) { 30_000 } else { 120_000 };
+
+/// Arguments for the CLIs that take the prompt with `-p` and answer in plain text.
+pub fn plain_cli_args(kind: &str, model_args: Vec<String>, prompt: &str) -> Result<Vec<String>, ProviderError> {
+    if prompt.len() > MAX_ARG_PROMPT {
+        return Err(ProviderError::ContextTooLong {
+            message: format!("the conversation is too long to pass to the {kind} CLI ({} bytes, at most {MAX_ARG_PROMPT})", prompt.len()),
+        });
+    }
+    // a prompt that starts with '-' would be read as an option
+    let p = if prompt.starts_with('-') { format!(" {prompt}") } else { prompt.to_string() };
+    let mut args = model_args;
+    args.push("-p".into());
+    args.push(p);
+    if kind == "grok" {
+        // no approval prompts in a non-interactive run: actions that need one are refused
+        args.push("--permission-mode".into());
+        args.push("dontAsk".into());
+    }
+    Ok(args)
 }
 
 fn non_json_line(data: &str) -> Vec<StreamEvent> {
@@ -600,7 +726,7 @@ impl CliBridgeProvider {
         args.extend(self.model_args("-m", &req.model));
         args.push("-".into());
         let prompt = render_transcript(opts.system.as_deref(), &req.messages);
-        run_cli(program, args, opts.cwd.clone(), prompt, CodexExecDecoder::default(), cancel)
+        run_cli(program, args, opts.cwd.clone(), prompt, CodexExecDecoder::default(), cancel, CliOutput::JsonLines)
     }
 }
 
@@ -644,7 +770,7 @@ impl Provider for CliBridgeProvider {
                     ["-p", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--no-session-persistence"].iter().map(|s| s.to_string()).collect();
                 args.extend(self.model_args("--model", &req.model));
                 let prompt = render_transcript(opts.system.as_deref(), &req.messages);
-                Ok(run_cli(program, args, opts.cwd.clone(), prompt, ClaudeDecoder::default(), cancel))
+                Ok(run_cli(program, args, opts.cwd.clone(), prompt, ClaudeDecoder::default(), cancel, CliOutput::JsonLines))
             }
             "codex" => {
                 if let Some(rt) = &self.codex {
@@ -667,7 +793,8 @@ impl Provider for CliBridgeProvider {
                 }
                 Ok(self.codex_exec(program, &req, &opts, cancel).await)
             }
-            "gemini" => {
+            // Qwen Code is a Gemini CLI fork with the same headless flags
+            "gemini" | "qwen" => {
                 let json_ok = *self
                     .gemini_json
                     .get_or_init(|| async {
@@ -689,11 +816,16 @@ impl Provider for CliBridgeProvider {
                 }
                 args.extend(self.model_args("-m", &req.model));
                 let prompt = render_transcript(opts.system.as_deref(), &req.messages);
-                Ok(run_cli(program, args, opts.cwd.clone(), prompt, GeminiCliDecoder::default(), cancel))
+                Ok(run_cli(program, args, opts.cwd.clone(), prompt, GeminiCliDecoder::default(), cancel, CliOutput::JsonLines))
             }
-            other => {
-                Err(ProviderError::unsupported(format!("unknown CLI '{other}' (expected claude, codex or gemini)")))
+            kind @ ("agy" | "grok" | "copilot") => {
+                let prompt = render_transcript(opts.system.as_deref(), &req.messages);
+                let args = plain_cli_args(kind, self.model_args("--model", &req.model), &prompt)?;
+                Ok(run_cli(program, args, opts.cwd.clone(), String::new(), PlainDecoder::default(), cancel, CliOutput::PlainText))
             }
+            other => Err(ProviderError::unsupported(format!(
+                "unknown CLI '{other}' (supported: claude, codex, gemini, qwen, agy, grok, copilot)"
+            ))),
         }
     }
 
@@ -932,6 +1064,93 @@ mod tests {
         let text: String = evs.iter().filter_map(|e| if let StreamEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
         assert_eq!(text, "Hel\n⚙ read_file(x)\nlo");
         assert!(matches!(evs.last(), Some(StreamEvent::Done { .. })));
+    }
+
+    #[test]
+    fn ansi_is_stripped() {
+        assert_eq!(strip_ansi("\u{1b}[1;32mok\u{1b}[0m done"), "ok done");
+        assert_eq!(strip_ansi("\u{1b}]0;title\u{7}text"), "text");
+        assert_eq!(strip_ansi("plain ışık"), "plain ışık");
+        assert_eq!(strip_ansi("cut \u{1b}["), "cut ");
+    }
+
+    #[test]
+    fn plain_output_streams_lines() {
+        let evs = replay(Framing::Lines, PlainDecoder::default(), "\n\u{1b}[2mHello\u{1b}[0m\r\n\n{\"a\":1}\n  - item\nbye", 3).unwrap();
+        let text: String = evs.iter().filter_map(|e| if let StreamEvent::TextDelta { text } = e { Some(text.as_str()) } else { None }).collect();
+        // JSON-looking answer lines stay text; paragraph breaks and indentation are kept
+        assert_eq!(text, "Hello\n\n{\"a\":1}\n  - item\nbye");
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::EndTurn }));
+    }
+
+    #[test]
+    fn plain_cli_arguments() {
+        let a = plain_cli_args("grok", vec!["--model".into(), "m".into()], "hi").unwrap();
+        assert_eq!(a, ["--model", "m", "-p", "hi", "--permission-mode", "dontAsk"]);
+        let a = plain_cli_args("agy", vec![], "-v please").unwrap();
+        assert_eq!(a, ["-p", " -v please"]);
+        let a = plain_cli_args("copilot", vec![], "x").unwrap();
+        assert_eq!(a, ["-p", "x"]);
+        let e = plain_cli_args("agy", vec![], &"x".repeat(MAX_ARG_PROMPT + 1)).unwrap_err();
+        assert!(matches!(e, ProviderError::ContextTooLong { .. }));
+    }
+
+    #[cfg(unix)]
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join(name);
+        std::fs::write(&p, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        p
+    }
+
+    #[cfg(unix)]
+    async fn collect(s: ChatStream) -> Vec<Result<StreamEvent, ProviderError>> {
+        use futures::StreamExt;
+        s.collect().await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plain_cli_failure_on_stdout_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = script(dir.path(), "agy", "echo 'Error: not signed in. Please log in.'\nexit 1");
+        let out = collect(run_cli(p, vec![], None, String::new(), PlainDecoder::default(), CancellationToken::new(), CliOutput::PlainText)).await;
+        assert!(matches!(out.last(), Some(Err(ProviderError::Auth { .. }))), "{out:?}");
+        // a successful plain answer
+        let p = script(dir.path(), "agy2", "echo 'line one'\necho 'line two'");
+        let out = collect(run_cli(p, vec![], None, String::new(), PlainDecoder::default(), CancellationToken::new(), CliOutput::PlainText)).await;
+        let text: String = out.iter().filter_map(|e| if let Ok(StreamEvent::TextDelta { text }) = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(text, "line one\nline two");
+        assert!(matches!(out.last(), Some(Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn }))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stderr_tail_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        // 40 KB of noise on stderr, then the real reason, then a failing exit
+        let p = script(dir.path(), "noisy", "i=0; while [ $i -lt 800 ]; do echo 'warning: something unimportant happened here....' >&2; i=$((i+1)); done; echo 'rate limit reached, try later' >&2; exit 3");
+        let out = collect(run_cli(p, vec![], None, String::new(), ClaudeDecoder::default(), CancellationToken::new(), CliOutput::JsonLines)).await;
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(matches!(&out[0], Err(ProviderError::RateLimited { .. })), "{out:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_stops_a_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = script(dir.path(), "slow", "echo start\nsleep 30\necho never");
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            c2.cancel();
+        });
+        let t = std::time::Instant::now();
+        let out = collect(run_cli(p, vec![], None, String::new(), PlainDecoder::default(), cancel, CliOutput::PlainText)).await;
+        assert!(t.elapsed() < Duration::from_secs(10));
+        assert!(matches!(out.last(), Some(Ok(StreamEvent::Done { stop_reason: StopReason::Cancelled }))), "{out:?}");
     }
 
     #[test]

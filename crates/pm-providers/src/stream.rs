@@ -27,7 +27,10 @@ pub trait Decoder: Send + 'static {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Framing {
     Sse,
+    /// One JSON value per line; blank lines are skipped.
     Ndjson,
+    /// Plain text lines; blank lines are kept.
+    Lines,
 }
 
 /// Synchronous pipeline, also used by unit tests to replay fixtures.
@@ -41,7 +44,8 @@ pub struct Pipeline<D: Decoder> {
 
 impl<D: Decoder> Pipeline<D> {
     pub fn new(framing: Framing, decoder: D) -> Self {
-        Self { framing, sse: SseParser::new(), lines: LineBuffer::new(), decoder, done: false }
+        let lines = if framing == Framing::Lines { LineBuffer::keeping_blank() } else { LineBuffer::new() };
+        Self { framing, sse: SseParser::new(), lines, decoder, done: false }
     }
 
     pub fn is_done(&self) -> bool {
@@ -73,7 +77,7 @@ impl<D: Decoder> Pipeline<D> {
         }
         let frames: Vec<Frame> = match self.framing {
             Framing::Sse => self.sse.push(chunk).into_iter().map(|e| Frame { event: e.event, data: e.data }).collect(),
-            Framing::Ndjson => self.lines.push(chunk).into_iter().map(|l| Frame { event: None, data: l }).collect(),
+            Framing::Ndjson | Framing::Lines => self.lines.push(chunk).into_iter().map(|l| Frame { event: None, data: l }).collect(),
         };
         self.handle(frames)
     }
@@ -84,7 +88,7 @@ impl<D: Decoder> Pipeline<D> {
         }
         let frames: Vec<Frame> = match self.framing {
             Framing::Sse => self.sse.finish().into_iter().map(|e| Frame { event: e.event, data: e.data }).collect(),
-            Framing::Ndjson => self.lines.finish().into_iter().map(|l| Frame { event: None, data: l }).collect(),
+            Framing::Ndjson | Framing::Lines => self.lines.finish().into_iter().map(|l| Frame { event: None, data: l }).collect(),
         };
         let mut out = self.handle(frames)?;
         if !self.done {

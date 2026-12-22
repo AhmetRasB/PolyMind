@@ -109,8 +109,9 @@ fn local_model_info(provider: &str, name: &str) -> ModelInfo {
 
 /// Model names from a runtime's listing; `None` when the answer does not look like that runtime's
 /// API at all (another web server on the same port answering 200 with HTML or unrelated JSON).
-fn parse_models(id: &str, v: &serde_json::Value) -> Option<Vec<String>> {
-    let (field, name_keys): (&str, &[&str]) = if id == "ollama" { ("models", &["name", "model"]) } else { ("data", &["id"]) };
+/// `ollama`: the runtime speaks Ollama's native API (`/api/tags`), else the OpenAI-style `/models`.
+fn parse_models(ollama: bool, v: &serde_json::Value) -> Option<Vec<String>> {
+    let (field, name_keys): (&str, &[&str]) = if ollama { ("models", &["name", "model"]) } else { ("data", &["id"]) };
     let a = v.get(field)?.as_array()?;
     Some(
         a.iter()
@@ -121,15 +122,68 @@ fn parse_models(id: &str, v: &serde_json::Value) -> Option<Vec<String>> {
     )
 }
 
-async fn probe(client: &reqwest::Client, id: &str, base: &str) -> Option<Vec<String>> {
-    let base = base.trim_end_matches('/');
-    let url = if id == "ollama" { format!("{base}/api/tags") } else { format!("{base}/models") };
+async fn probe(client: &reqwest::Client, ollama: bool, base: &str) -> Option<Vec<String>> {
+    let base = base.trim().trim_end_matches('/');
+    let url = if ollama { format!("{base}/api/tags") } else { format!("{base}/models") };
     let resp = client.get(url).send().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
     let v: serde_json::Value = resp.json().await.ok()?;
-    parse_models(id, &v)
+    parse_models(ollama, &v)
+}
+
+/// One endpoint to probe: a well-known runtime ([`SPECS`]) or any other keyless local-tier provider
+/// (catalog entries such as LocalAI, Docker Model Runner, Lemonade, or the user's own).
+struct Target {
+    id: String,
+    name: String,
+    base: String,
+    ollama: bool,
+    install_url: String,
+    /// Known runtime: has an install check.
+    known: bool,
+}
+
+/// Probe list: every [`SPECS`] runtime (its configured base URL, else the default), then each other
+/// keyless local provider that has a base URL. Without the second part those providers could never be
+/// seen as running, so they stayed "not installed" and unusable whatever the user started.
+fn targets(configs: &[ProviderConfig]) -> Vec<Target> {
+    let mut out: Vec<Target> = SPECS
+        .iter()
+        .map(|s| {
+            let cfg = configs.iter().find(|c| c.id == s.id);
+            Target {
+                id: s.id.to_string(),
+                name: s.name.to_string(),
+                base: cfg
+                    .and_then(|c| c.base_url.clone())
+                    .filter(|b| !b.trim().is_empty())
+                    .unwrap_or_else(|| s.default_base.to_string()),
+                ollama: s.id == "ollama" || cfg.is_some_and(|c| c.kind == ProviderKind::Ollama),
+                install_url: s.install_url.to_string(),
+                known: true,
+            }
+        })
+        .collect();
+    for c in configs {
+        if c.tier != ProviderTier::Local || c.auth != AuthMethod::None || SPECS.iter().any(|s| s.id == c.id) {
+            continue;
+        }
+        if !matches!(c.kind, ProviderKind::OpenaiCompatible | ProviderKind::Ollama) {
+            continue;
+        }
+        let Some(base) = c.base_url.clone().filter(|b| !b.trim().is_empty()) else { continue };
+        out.push(Target {
+            id: c.id.clone(),
+            name: if c.display_name.trim().is_empty() { c.id.clone() } else { c.display_name.clone() },
+            base,
+            ollama: c.kind == ProviderKind::Ollama,
+            install_url: c.signup_url.clone().or_else(|| c.docs_url.clone()).unwrap_or_default(),
+            known: false,
+        });
+    }
+    out
 }
 
 impl Router {
@@ -140,37 +194,27 @@ impl Router {
             Ok(c) => c,
             Err(_) => return Vec::new(),
         };
-        let bases: Vec<(&'static Spec, String)> = {
-            let st = self.st.read().unwrap();
-            SPECS
-                .iter()
-                .map(|s| {
-                    let base = st
-                        .config(s.id)
-                        .and_then(|c| c.base_url)
-                        .filter(|b| !b.trim().is_empty())
-                        .unwrap_or_else(|| s.default_base.to_string());
-                    (s, base)
-                })
-                .collect()
-        };
-        let futs = bases.into_iter().map(|(spec, base)| {
+        let targets = targets(&self.st.read().unwrap().all_configs());
+        let futs = targets.into_iter().map(|t| {
             let client = client.clone();
             async move {
-                let models = probe(&client, spec.id, &base).await;
-                let id = spec.id;
+                let models = probe(&client, t.ollama, &t.base).await;
                 let installed = match &models {
                     Some(_) => true,
-                    None => tokio::task::spawn_blocking(move || is_installed(id)).await.unwrap_or(false),
+                    None if t.known => {
+                        let id = t.id.clone();
+                        tokio::task::spawn_blocking(move || is_installed(&id)).await.unwrap_or(false)
+                    }
+                    None => false,
                 };
                 LocalRuntime {
-                    id: spec.id.to_string(),
-                    name: spec.name.to_string(),
-                    base_url: base,
+                    id: t.id,
+                    name: t.name,
+                    base_url: t.base,
                     running: models.is_some(),
                     installed,
                     models: models.unwrap_or_default(),
-                    install_url: spec.install_url.to_string(),
+                    install_url: t.install_url,
                 }
             }
         });
@@ -208,19 +252,50 @@ mod tests {
     #[test]
     fn parses_runtime_listings() {
         let o = json!({"models": [{"name": "llama3.2:3b"}, {"model": "qwen3:8b"}, {"name": ""}]});
-        assert_eq!(parse_models("ollama", &o), Some(vec!["llama3.2:3b".to_string(), "qwen3:8b".to_string()]));
+        assert_eq!(parse_models(true, &o), Some(vec!["llama3.2:3b".to_string(), "qwen3:8b".to_string()]));
         let oa = json!({"object": "list", "data": [{"id": "gemma-3"}, {"object": "model"}]});
-        assert_eq!(parse_models("lmstudio", &oa), Some(vec!["gemma-3".to_string()]));
+        assert_eq!(parse_models(false, &oa), Some(vec!["gemma-3".to_string()]));
         // running but empty is still a runtime
-        assert_eq!(parse_models("vllm", &json!({"data": []})), Some(vec![]));
+        assert_eq!(parse_models(false, &json!({"data": []})), Some(vec![]));
     }
 
     #[test]
     fn unrelated_servers_are_not_runtimes() {
         // a dev server on :8000 / :8080 answering 200 with other JSON must not show up as vLLM / llama.cpp
-        assert_eq!(parse_models("vllm", &json!({"status": "ok"})), None);
-        assert_eq!(parse_models("llamacpp", &json!({"data": "x"})), None);
-        assert_eq!(parse_models("ollama", &json!({"data": []})), None);
-        assert_eq!(parse_models("jan", &serde_json::Value::Null), None);
+        assert_eq!(parse_models(false, &json!({"status": "ok"})), None);
+        assert_eq!(parse_models(false, &json!({"data": "x"})), None);
+        assert_eq!(parse_models(true, &json!({"data": []})), None);
+        assert_eq!(parse_models(false, &serde_json::Value::Null), None);
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::targets;
+    use pm_types::*;
+
+    #[test]
+    fn every_keyless_local_provider_is_probed() {
+        let mut cfgs: Vec<ProviderConfig> = serde_json::from_str(crate::Router::builtin_catalog()).unwrap();
+        let mut mine = cfgs.iter().find(|c| c.id == "ollama").unwrap().clone();
+        mine.id = "ollama-lan".into();
+        mine.base_url = Some("http://192.168.1.20:11434/".into());
+        cfgs.push(mine);
+        let t = targets(&cfgs);
+        let base = |id: &str| t.iter().find(|x| x.id == id).map(|x| (x.base.clone(), x.ollama));
+        // catalog entries outside the well-known list used to stay "not installed" forever
+        assert_eq!(base("localai"), Some(("http://localhost:8080/v1".into(), false)));
+        assert_eq!(base("docker-model-runner"), Some(("http://localhost:12434/engines/v1".into(), false)));
+        assert_eq!(base("lemonade"), Some(("http://localhost:13305/api/v1".into(), false)));
+        // configured base URL wins over the built-in default
+        assert_eq!(base("llamacpp"), Some(("http://localhost:9931/v1".into(), false)));
+        assert_eq!(base("ollama-lan"), Some(("http://192.168.1.20:11434/".into(), true)));
+        // hosted providers are never probed, and nothing twice
+        assert!(base("groq").is_none() && base("ovh").is_none());
+        let mut ids: Vec<&str> = t.iter().map(|x| x.id.as_str()).collect();
+        let n = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), n);
     }
 }

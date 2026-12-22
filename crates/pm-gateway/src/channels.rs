@@ -24,6 +24,10 @@ fn chrono_now_ms() -> i64 {
 }
 
 const CH_PREFIX: &str = "gateway/channels/";
+/// Per-channel polling state (`<prefix><channel id>/...`), e.g. the Telegram update offset.
+const CH_STATE_PREFIX: &str = "gateway/channel_state/";
+/// Above this many per-chat locks, idle ones are dropped (webhook callers can name any number of chats).
+const MAX_IDLE_CHAT_LOCKS: usize = 256;
 
 const HELP: &str = "Polymind agent. Send a message to chat.\n/new - start a fresh session\n/model <provider/model> - switch model (e.g. groq/llama-3.3-70b-versatile, polymind/auto, polymind/free)\n/model - show the current model";
 
@@ -308,7 +312,12 @@ impl ChanCtx {
     }
 
     fn lock_for(&self, chat: &str) -> Arc<tokio::sync::Mutex<()>> {
-        self.locks.lock().unwrap().entry(chat.to_string()).or_default().clone()
+        let mut m = self.locks.lock().unwrap();
+        if m.len() > MAX_IDLE_CHAT_LOCKS {
+            // only the map holds an idle lock; a lock someone holds or waits on has more references
+            m.retain(|_, l| Arc::strong_count(l) > 1);
+        }
+        m.entry(chat.to_string()).or_default().clone()
     }
 
     fn session_key(&self, chat: &str) -> String {
@@ -327,7 +336,11 @@ impl ChanCtx {
         let cfg = self.cfg();
         let target = override_model.as_deref().and_then(parse_single).or(cfg.target.clone());
         let (sid, reply) = self.gw.runner.run(text, target, cfg.agent_profile_id.as_deref(), None, sid).await?;
-        self.gw.store.kv_set(&self.session_key(chat), &json!(sid)).await?;
+        // a channel deleted while the agent was running must not get its session row back (its saved config row
+        // is removed before its sessions are, and survives an edit of the channel)
+        if self.gw.store.kv_get(&format!("{CH_PREFIX}{}", self.id)).await?.is_some() {
+            self.gw.store.kv_set(&self.session_key(chat), &json!(sid)).await?;
+        }
         self.handled.fetch_add(1, Ordering::Relaxed);
         self.last_at.store(chrono_now_ms(), Ordering::Relaxed);
         Ok((sid, reply))
@@ -360,6 +373,9 @@ impl ChanCtx {
             let args = args.trim();
             match cmd.as_str() {
                 "new" | "reset" => {
+                    // wait for a reply still running in this chat, or it would save its session back afterwards
+                    let lock = self.lock_for(inc.chat);
+                    let _g = lock.lock().await;
                     let _ = self.gw.store.kv_delete(&self.session_key(inc.chat)).await;
                     return Reply::Text("Started a new session.".into());
                 }
@@ -490,7 +506,13 @@ impl ChanCtx {
         let bot_id = me.get("id").and_then(|u| u.as_i64()).unwrap_or(0);
         self.set_error(None);
         self.set_connected(true);
-        let mut offset: i64 = 0;
+        // Resume after the last update we already took. Starting at 0 again (after a network error, an edit of the
+        // channel or an app restart) would make Telegram resend the last batch and the agent answer it twice.
+        let state_key = self.tg_offset_key();
+        let mut offset: i64 = match self.gw.store.kv_get(&state_key).await {
+            Ok(Some(v)) if v.get("botId").and_then(|b| b.as_i64()) == Some(bot_id) => v.get("offset").and_then(|o| o.as_i64()).unwrap_or(0),
+            _ => 0, // none saved, or saved for another bot token (update ids are per bot)
+        };
         loop {
             let body = json!({"offset": offset, "timeout": 30, "allowed_updates": ["message"]});
             let updates = tokio::select! {
@@ -498,6 +520,7 @@ impl ChanCtx {
                 r = self.tg_call(&token, "getUpdates", &body, Duration::from_secs(45)) => r?,
             };
             *backoff = 1;
+            let before = offset;
             for u in updates.as_array().cloned().unwrap_or_default() {
                 if let Some(id) = u.get("update_id").and_then(|i| i.as_i64()) {
                     offset = offset.max(id + 1);
@@ -508,7 +531,14 @@ impl ChanCtx {
                 let username = username.clone();
                 tokio::spawn(async move { me2.tg_handle(&token, &username, bot_id, msg).await });
             }
+            if offset != before {
+                let _ = self.gw.store.kv_set(&state_key, &json!({"botId": bot_id, "offset": offset})).await;
+            }
         }
+    }
+
+    fn tg_offset_key(&self) -> String {
+        format!("{CH_STATE_PREFIX}{}/telegram_offset", self.id)
     }
 
     async fn tg_handle(self: &Arc<Self>, token: &str, username: &str, bot_id: i64, msg: Value) {
@@ -1004,6 +1034,9 @@ impl Gateway {
         for (k, _) in self.store.kv_list(&format!("gateway/channel_models/{id}/")).await.unwrap_or_default() {
             let _ = self.store.kv_delete(&k).await;
         }
+        for (k, _) in self.store.kv_list(&format!("{CH_STATE_PREFIX}{id}/")).await.unwrap_or_default() {
+            let _ = self.store.kv_delete(&k).await;
+        }
         let _ = self.secrets.delete(&format!("channel:{id}"), "token").await;
         let _ = self.secrets.delete(&format!("channel:{id}"), "app_token").await;
         Ok(())
@@ -1082,6 +1115,38 @@ mod tests {
         assert_eq!(target_label(&RouteTarget::Preset { slug: "c".into() }), "@preset/c");
         let m = parse_single("groq/llama").unwrap();
         assert_eq!(parse_single(&target_label(&m)), Some(m));
+    }
+
+    #[tokio::test]
+    async fn idle_chat_locks_are_dropped() {
+        use crate::tests_support::*;
+        let gw = Gateway::new(
+            FakeRouter::new(vec![]),
+            Arc::new(MemStore::default()),
+            Arc::new(MemSecrets::default()),
+            EventSink::noop(),
+            Arc::new(EchoRunner::default()),
+        );
+        let cfg = ChannelConfig {
+            id: "c".into(),
+            kind: ChannelKind::Webhook,
+            name: "c".into(),
+            enabled: true,
+            agent_profile_id: None,
+            target: None,
+            allow_from: vec![],
+            require_mention: false,
+            settings: Default::default(),
+        };
+        let ctx = ChanCtx::new(gw, cfg, vec![], 0);
+        let held = ctx.lock_for("busy");
+        for i in 0..1000 {
+            drop(ctx.lock_for(&format!("chat-{i}")));
+        }
+        let n = ctx.locks.lock().unwrap().len();
+        assert!(n <= MAX_IDLE_CHAT_LOCKS + 1, "{n}");
+        // a lock still in use is never dropped: the same chat gets the same lock
+        assert!(Arc::ptr_eq(&held, &ctx.lock_for("busy")));
     }
 
     #[test]

@@ -37,6 +37,9 @@ pub struct Router {
     pub(crate) stats: Mutex<StatsBook>,
     pub(crate) rr: AtomicUsize,
     pub(crate) me: Weak<Router>,
+    /// Serialises "snapshot state, then write it to the store": without it a slow write of an older
+    /// snapshot (refresh, a failing request) can land after a newer one and win after a restart.
+    pub(crate) persist_lock: tokio::sync::Mutex<()>,
 }
 
 fn invalid(m: impl Into<String>) -> PmError {
@@ -135,6 +138,7 @@ impl Router {
             stats: Mutex::new(book),
             rr: AtomicUsize::new(0),
             me: me.clone(),
+            persist_lock: tokio::sync::Mutex::new(()),
         });
 
         if background {
@@ -161,7 +165,8 @@ impl Router {
     // ---------------------------------------------------------------- persistence
 
     pub(crate) async fn persist_keys(&self, provider_id: &str) {
-        let list = self.st.read().unwrap().keys.get(provider_id).cloned().unwrap_or_default();
+        let _g = self.persist_lock.lock().await;
+        let list =self.st.read().unwrap().keys.get(provider_id).cloned().unwrap_or_default();
         let key = format!("{KEYS_PREFIX}{provider_id}");
         let res = match serde_json::to_value(&list) {
             Ok(v) => self.store.kv_set(&key, &v).await,
@@ -173,16 +178,19 @@ impl Router {
     }
 
     async fn persist_enabled(&self) -> PmResult<()> {
-        let m = self.st.read().unwrap().enabled.clone();
+        let _g = self.persist_lock.lock().await;
+        let m =self.st.read().unwrap().enabled.clone();
         self.store.kv_set(KV_ENABLED, &serde_json::to_value(m)?).await
     }
 
     async fn persist_custom(&self) -> PmResult<()> {
-        let c = self.st.read().unwrap().custom.clone();
+        let _g = self.persist_lock.lock().await;
+        let c =self.st.read().unwrap().custom.clone();
         self.store.kv_set(KV_CUSTOM, &serde_json::to_value(c)?).await
     }
 
     pub(crate) async fn persist_models(&self) {
+        let _g = self.persist_lock.lock().await;
         let all: Vec<ModelInfo> = self.st.read().unwrap().models.values().flatten().cloned().collect();
         if let Ok(v) = serde_json::to_value(all) {
             if let Err(e) = self.store.kv_set(KV_MODELS, &v).await {
@@ -193,6 +201,7 @@ impl Router {
 
     /// Keyless model/provider cooldowns survive process restarts (CLI runs, app relaunch).
     pub(crate) async fn persist_cooldowns(&self) {
+        let _g = self.persist_lock.lock().await;
         let now = now_ms();
         let c = {
             let st = self.st.read().unwrap();
@@ -209,6 +218,7 @@ impl Router {
     }
 
     pub(crate) async fn flush_stats(&self) {
+        let _g = self.persist_lock.lock().await;
         let v = {
             let mut b = self.stats.lock().unwrap();
             b.dirty = false;
@@ -342,22 +352,31 @@ impl Router {
     }
 
     pub async fn remove_key(&self, provider_id: &str, label: &str) -> PmResult<()> {
+        // Labels are stored trimmed (`add_key`), so a label with stray spaces must still match.
+        let label = label.trim();
+        let not_found = || PmError::NotFound(format!("key '{label}' of '{provider_id}'"));
+        if !self.st.read().unwrap().keys.get(provider_id).is_some_and(|l| l.iter().any(|k| k.label == label)) {
+            return Err(not_found());
+        }
+        // Secret first: if the keychain refuses, nothing changed and the key stays listed (and usable),
+        // instead of vanishing from the list now and coming back after a restart.
+        self.secrets.delete(provider_id, label).await.map_err(PmError::Other)?;
         {
             let mut st = self.st.write().unwrap();
-            let list = st.keys.get_mut(provider_id).ok_or_else(|| PmError::NotFound(format!("key '{label}' of '{provider_id}'")))?;
+            let list = st.keys.get_mut(provider_id).ok_or_else(not_found)?;
             let before = list.len();
             list.retain(|k| k.label != label);
             if list.len() == before {
-                return Err(PmError::NotFound(format!("key '{label}' of '{provider_id}'")));
+                return Err(not_found());
             }
             st.health.remove(provider_id);
         }
-        self.secrets.delete(provider_id, label).await.map_err(PmError::Other)?;
         self.persist_keys(provider_id).await;
         Ok(())
     }
 
     pub async fn set_key_priority(&self, provider_id: &str, label: &str, priority: i32) -> PmResult<()> {
+        let label = label.trim();
         {
             let mut st = self.st.write().unwrap();
             let k = st
@@ -378,12 +397,25 @@ impl Router {
             self.detect_local_runtimes().await;
         }
         let now = now_ms();
-        let plan = self.key_plan(&cfg, now, false);
+        let need_key = cfg.auth == AuthMethod::ApiKey;
+        let mut plan = self.key_plan(&cfg, now, false);
+        if plan.is_empty() && need_key {
+            // Every stored key was switched off after an auth error. A manual test is how one comes back
+            // (the provider re-activated it): test the first of them instead of reporting "no key".
+            let parked = {
+                let st = self.st.read().unwrap();
+                let mut l: Vec<KeyInfo> = st.keys.get(&cfg.id).map(|l| l.iter().filter(|k| !k.enabled).cloned().collect()).unwrap_or_default();
+                l.sort_by(|a, b| a.priority.cmp(&b.priority).then(a.label.cmp(&b.label)));
+                l.into_iter().next().map(|k| k.label)
+            };
+            if let Some(label) = parked {
+                plan.push(routing::PlanItem { label: Some(label), env_secret: None });
+            }
+        }
         let first = match plan.into_iter().next() {
             Some(p) => Some(self.resolve_cred(&cfg, p, &mut HashMap::new()).await),
             None => None,
         };
-        let need_key = cfg.auth == AuthMethod::ApiKey;
         match first {
             None if need_key => {
                 self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::NoKey, None));
@@ -409,6 +441,7 @@ impl Router {
                             if let Some(label) = &cred.label {
                                 if let Some(k) = st.keys.get_mut(&cfg.id).and_then(|l| l.iter_mut().find(|k| &k.label == label)) {
                                     k.last_error = None;
+                                    k.enabled = true;
                                 }
                             }
                         }
@@ -449,12 +482,24 @@ impl Router {
         for m in &mut cfg.default_models {
             m.provider = cfg.id.clone();
         }
-        {
+        let endpoint_changed = {
             let mut st = self.st.write().unwrap();
+            let changed = st.config(&cfg.id).is_some_and(|old| old.kind != cfg.kind || old.base_url != cfg.base_url);
+            if changed {
+                // Models and health came from the old endpoint: drop them so pickers and the status card do
+                // not show another server's list until the next test/refresh.
+                st.models.remove(&cfg.id);
+                st.health.remove(&cfg.id);
+            }
             st.custom.retain(|c| c.id != cfg.id);
             st.custom.push(cfg);
+            changed
+        };
+        self.persist_custom().await?;
+        if endpoint_changed {
+            self.persist_models().await;
         }
-        self.persist_custom().await
+        Ok(())
     }
 
     /// Deletes a custom provider (or reverts a built-in override), its keys and cached models.
@@ -527,7 +572,7 @@ impl Router {
     }
 
     pub async fn delete_preset(&self, slug: &str) -> PmResult<()> {
-        self.store.kv_delete(&format!("{PRESET_PREFIX}{slug}")).await
+        self.store.kv_delete(&format!("{PRESET_PREFIX}{}", slug.trim())).await
     }
 
     // ---------------------------------------------------------------- stats

@@ -138,7 +138,105 @@ pub fn parse_duration_ms(s: &str) -> Option<u64> {
     Some(total as u64)
 }
 
+/// Days since 1970-01-01 of a proleptic Gregorian date (Howard Hinnant's `days_from_civil`).
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * ((m as i64 + 9) % 12) + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[allow(clippy::too_many_arguments)]
+fn epoch_ms_of(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32, frac_ms: u32, offset_min: i64) -> Option<u64> {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let secs = days_from_civil(y, mo, d) * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64 - offset_min * 60;
+    let ms = secs.checked_mul(1000)?.checked_add(frac_ms as i64)?;
+    u64::try_from(ms).ok()
+}
+
+/// RFC 3339 / ISO 8601 timestamp (`2025-01-02T03:04:05.678Z`, `...+02:00`) to Unix ms.
+/// A timestamp without a zone is read as UTC.
+fn parse_rfc3339_ms(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (date, rest) = s.split_once(['T', 't', ' '])?;
+    let mut dp = date.splitn(3, '-');
+    let y: i64 = dp.next()?.parse().ok()?;
+    let mo: u32 = dp.next()?.parse().ok()?;
+    let d: u32 = dp.next()?.parse().ok()?;
+    let zone_at = rest.find(['Z', 'z', '+', '-']).unwrap_or(rest.len());
+    let (time, zone) = rest.split_at(zone_at);
+    let (hms, frac) = time.split_once('.').unwrap_or((time, ""));
+    let mut tp = hms.splitn(3, ':');
+    let h: u32 = tp.next()?.parse().ok()?;
+    let mi: u32 = tp.next()?.parse().ok()?;
+    let sec: u32 = tp.next().map(|x| x.parse().ok()).unwrap_or(Some(0))?;
+    let frac_ms: u32 = if frac.is_empty() {
+        0
+    } else {
+        if !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        format!("{:0<3}", &frac[..frac.len().min(3)]).parse().ok()?
+    };
+    let offset_min: i64 = match zone {
+        "" | "Z" | "z" => 0,
+        z => {
+            let sign = if z.starts_with('-') { -1 } else { 1 };
+            let digits: String = z[1..].chars().filter(|c| *c != ':').collect();
+            if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let hh: i64 = digits[..2].parse().ok()?;
+            let mm: i64 = digits[2..].parse().ok()?;
+            sign * (hh * 60 + mm)
+        }
+    };
+    epoch_ms_of(y, mo, d, h, mi, sec, frac_ms, offset_min)
+}
+
+/// HTTP date (`Wed, 21 Oct 2015 07:28:00 GMT`, RFC 9110 IMF-fixdate) to Unix ms.
+fn parse_http_date_ms(s: &str) -> Option<u64> {
+    let rest = s.trim().split_once(',').map(|(_, r)| r).unwrap_or(s).trim();
+    let mut it = rest.split_whitespace();
+    let d: u32 = it.next()?.parse().ok()?;
+    let mon = it.next()?.to_ascii_lowercase();
+    let mo = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"].iter().position(|m| mon.starts_with(m))? as u32 + 1;
+    let y: i64 = it.next()?.parse().ok()?;
+    let mut tp = it.next()?.splitn(3, ':');
+    let h: u32 = tp.next()?.parse().ok()?;
+    let mi: u32 = tp.next()?.parse().ok()?;
+    let sec: u32 = tp.next()?.parse().ok()?;
+    match it.next().map(|z| z.to_ascii_uppercase()) {
+        None => {}
+        Some(z) if z == "GMT" || z == "UTC" || z == "+0000" => {}
+        Some(_) => return None,
+    }
+    epoch_ms_of(y, mo, d, h, mi, sec, 0, 0)
+}
+
+/// Delay until an absolute time given as a date (HTTP date or RFC 3339).
+fn delay_until_date_ms(s: &str) -> Option<u64> {
+    let at = parse_http_date_ms(s).or_else(|| parse_rfc3339_ms(s))?;
+    Some(at.saturating_sub(pm_types::now_ms().max(0) as u64))
+}
+
+/// `ms` came from a plain number read as seconds. Values this large are absolute Unix
+/// timestamps, not delays: seconds (already multiplied by 1000), or, when larger still,
+/// milliseconds (OpenRouter's `X-RateLimit-Reset`).
+fn delay_from_number_ms(ms: u64) -> u64 {
+    if ms <= 4_000_000_000 {
+        return ms;
+    }
+    let at = if ms >= 100_000_000_000_000 { ms / 1000 } else { ms };
+    at.saturating_sub(pm_types::now_ms().max(0) as u64)
+}
+
 /// Extract a retry delay from headers (`retry-after`, `x-ratelimit-reset*`) or a Gemini style body.
+/// Delays, Unix timestamps (seconds or milliseconds), HTTP dates and RFC 3339 times are understood.
 pub fn retry_after_ms(headers: &HeaderMap, body: &str) -> Option<u64> {
     let get = |n: &str| headers.get(n).and_then(|v| v.to_str().ok());
     if let Some(v) = get("retry-after-ms") {
@@ -148,6 +246,9 @@ pub fn retry_after_ms(headers: &HeaderMap, body: &str) -> Option<u64> {
     }
     if let Some(v) = get("retry-after") {
         if let Some(ms) = parse_duration_ms(v) {
+            return Some(delay_from_number_ms(ms));
+        }
+        if let Some(ms) = delay_until_date_ms(v) {
             return Some(ms);
         }
     }
@@ -156,14 +257,13 @@ pub fn retry_after_ms(headers: &HeaderMap, body: &str) -> Option<u64> {
         "x-ratelimit-reset-tokens",
         "x-ratelimit-reset",
         "anthropic-ratelimit-requests-reset",
+        "anthropic-ratelimit-tokens-reset",
     ] {
         if let Some(v) = get(h) {
             if let Some(ms) = parse_duration_ms(v) {
-                // Some servers send an epoch timestamp instead of a delta.
-                if ms > 4_000_000_000 {
-                    let now = pm_types::now_ms() as u64;
-                    return Some(ms.saturating_sub(now));
-                }
+                return Some(delay_from_number_ms(ms));
+            }
+            if let Some(ms) = delay_until_date_ms(v) {
                 return Some(ms);
             }
         }
@@ -192,12 +292,18 @@ pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderE
         402 => ProviderError::QuotaExhausted { message },
         404 => ProviderError::ModelNotFound { message },
         413 => ProviderError::ContextTooLong { message },
+        // Anthropic answers an empty prepaid balance with a plain 400
+        400 if lower.contains("credit balance is too low") => ProviderError::QuotaExhausted { message },
         _ if mentions_context_limit(&lower) && status != 429 && status < 500 => ProviderError::ContextTooLong { message },
         429 => {
-            if lower.contains("insufficient_quota") || lower.contains("exceeded your current quota") || lower.contains("billing") {
+            // Gemini answers its per-minute limits with "You exceeded your current quota, please
+            // check your plan and billing details" plus a short `retryDelay`: a delay the server
+            // names wins over the wording, so such a key cools down for seconds, not an hour.
+            let retry = retry_after_ms(headers, body);
+            if lower.contains("insufficient_quota") || (retry.is_none() && (lower.contains("exceeded your current quota") || lower.contains("billing"))) {
                 ProviderError::QuotaExhausted { message }
             } else {
-                ProviderError::RateLimited { retry_after_ms: retry_after_ms(headers, body), message }
+                ProviderError::RateLimited { retry_after_ms: retry, message }
             }
         }
         408 | 504 => ProviderError::Network { message },
@@ -295,6 +401,66 @@ mod tests {
         assert_eq!(parse_duration_ms("1m30.5s"), Some(90_500));
         let body = r#"{"error":{"details":[{"retryDelay":"34s"}]}}"#;
         assert_eq!(retry_after_ms(&HeaderMap::new(), body), Some(34_000));
+    }
+
+    #[test]
+    fn retry_after_absolute_times() {
+        let now = pm_types::now_ms() as u64;
+        // OpenRouter: Unix time in milliseconds, 30 s ahead
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-reset", (now + 30_000).to_string().parse().unwrap());
+        let d = retry_after_ms(&h, "").unwrap();
+        assert!((25_000..=30_000).contains(&d), "{d}");
+        // Unix time in seconds
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-reset", (now / 1000 + 60).to_string().parse().unwrap());
+        let d = retry_after_ms(&h, "").unwrap();
+        assert!((55_000..=60_000).contains(&d), "{d}");
+        // a time already in the past means "retry now", not a huge delay
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-reset", (now - 5_000).to_string().parse().unwrap());
+        assert_eq!(retry_after_ms(&h, ""), Some(0));
+        // HTTP date in the past
+        let mut h = HeaderMap::new();
+        h.insert("retry-after", "Wed, 21 Oct 2015 07:28:00 GMT".parse().unwrap());
+        assert_eq!(retry_after_ms(&h, ""), Some(0));
+    }
+
+    #[test]
+    fn date_parsing_handles_zones() {
+        assert_eq!(parse_http_date_ms("Wed, 21 Oct 2015 07:28:00 GMT"), Some(1_445_412_480_000));
+        assert_eq!(parse_rfc3339_ms("2015-10-21T07:28:00Z"), Some(1_445_412_480_000));
+        assert_eq!(parse_rfc3339_ms("2015-10-21T09:28:00+02:00"), Some(1_445_412_480_000));
+        assert_eq!(parse_rfc3339_ms("2015-10-21T03:58:00.250-03:30"), Some(1_445_412_480_250));
+        assert_eq!(parse_rfc3339_ms("2000-02-29T00:00:00Z"), Some(951_782_400_000));
+        assert_eq!(parse_rfc3339_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(parse_rfc3339_ms("2015-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_ms("not a date"), None);
+        assert_eq!(parse_http_date_ms("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+        assert_eq!(parse_http_date_ms("Wed, 21 Oct 2015 07:28:00 PST"), None);
+        // an RFC 3339 reset header far in the future gives a positive delay
+        let mut h = HeaderMap::new();
+        h.insert("anthropic-ratelimit-requests-reset", "2999-01-01T00:00:00Z".parse().unwrap());
+        assert!(retry_after_ms(&h, "").unwrap() > 1_000_000_000);
+    }
+
+    #[test]
+    fn empty_balance_is_quota() {
+        let e = map_http_error(400, &HeaderMap::new(), r#"{"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API."}}"#);
+        assert!(matches!(e, ProviderError::QuotaExhausted { .. }));
+        assert!(matches!(map_http_error(400, &HeaderMap::new(), "{}"), ProviderError::BadRequest { .. }));
+    }
+
+    #[test]
+    fn gemini_per_minute_429_is_a_rate_limit() {
+        let body = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details.","status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":"GenerateRequestsPerMinutePerProjectPerModel-FreeTier"}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"34s"}]}}"#;
+        match map_http_error(429, &HeaderMap::new(), body) {
+            ProviderError::RateLimited { retry_after_ms, .. } => assert_eq!(retry_after_ms, Some(34_000)),
+            e => panic!("{e:?}"),
+        }
+        // the same wording without any delay stays a quota error
+        let body = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details."}}"#;
+        assert!(matches!(map_http_error(429, &HeaderMap::new(), body), ProviderError::QuotaExhausted { .. }));
     }
 
     #[test]

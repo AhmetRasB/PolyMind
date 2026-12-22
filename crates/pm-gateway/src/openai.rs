@@ -317,7 +317,9 @@ impl Encoder for ChunkEncoder {
                         None,
                         None,
                     ));
-                } else if !self.tools[idx].got_args && !arguments.is_null() {
+                } else if !self.tools[idx].got_args {
+                    // started earlier but no argument deltas: send the final arguments (`{}` when there are none),
+                    // so clients never see an empty `arguments` string they cannot parse
                     self.tools[idx].got_args = true;
                     out.push(self.chunk(json!({"tool_calls":[{"index":idx,"function":{"arguments":args}}]}), None, None));
                 }
@@ -504,6 +506,15 @@ mod tests {
         assert_eq!(last["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
         let p = parse_chat_request(&json!({"messages":[{"role":"user","content":"x"}],"max_tokens": 10_000_000_000u64})).unwrap();
         assert_eq!(p.req.max_tokens, Some(u32::MAX));
+        // started, no deltas, ended without arguments: still gets a parsable `{}`
+        let mut e = enc();
+        e.push(&StreamEvent::ToolCallStart { id: "s".into(), name: "n".into() });
+        let items = e.push(&StreamEvent::ToolCallEnd { id: "s".into(), name: "n".into(), arguments: Value::Null });
+        assert_eq!(items.len(), 1);
+        let v: Value = serde_json::from_str(&items[0].data).unwrap();
+        assert_eq!(v["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
+        // a second End for the same call adds nothing
+        assert!(e.push(&StreamEvent::ToolCallEnd { id: "s".into(), name: "n".into(), arguments: Value::Null }).is_empty());
     }
 
     #[test]

@@ -83,6 +83,9 @@ pub struct Gateway {
     pub(crate) running_auto: Mutex<HashSet<String>>,
     /// When each currently running automation started (unix ms).
     pub(crate) auto_started: Mutex<std::collections::HashMap<String, i64>>,
+    /// Serialises automation map changes with their store writes, so the saved row always matches the latest
+    /// in-memory state (a run finishing while the user saves or deletes cannot write back an older copy).
+    pub(crate) auto_persist: tokio::sync::Mutex<()>,
 }
 
 const CFG_KEY: &str = "gateway/config";
@@ -121,6 +124,7 @@ impl Gateway {
             sched: Mutex::new(None),
             running_auto: Mutex::new(HashSet::new()),
             auto_started: Mutex::new(Default::default()),
+            auto_persist: tokio::sync::Mutex::new(()),
         })
     }
 

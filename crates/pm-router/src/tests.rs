@@ -683,3 +683,111 @@ async fn reverting_a_builtin_override_keeps_its_keys_across_restart() {
     assert!(st.config.builtin);
     assert_eq!(st.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), vec!["a"]);
 }
+
+#[tokio::test]
+async fn remove_key_trims_the_label_and_keeps_the_key_when_the_keychain_refuses() {
+    /// Keychain that refuses deletes (locked keychain, denied access).
+    #[derive(Default)]
+    struct NoDelete(MemorySecrets);
+    #[async_trait]
+    impl SecretStore for NoDelete {
+        async fn get(&self, p: &str, l: &str) -> Option<String> {
+            self.0.get(p, l).await
+        }
+        async fn set(&self, p: &str, l: &str, s: &str) -> Result<(), String> {
+            self.0.set(p, l, s).await
+        }
+        async fn delete(&self, _: &str, _: &str) -> Result<(), String> {
+            Err("keychain locked".into())
+        }
+    }
+
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "  work ", "gsk_abcdefghijklmnop1234").await.unwrap();
+    r.set_key_priority("groq", " work", 5).await.unwrap();
+    r.remove_key("groq", "work  ").await.unwrap();
+    assert!(r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap().keys.is_empty());
+
+    let store = Arc::new(MemStore::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let r = Router::build(store.clone(), Arc::new(NoDelete::default()), factory, Router::builtin_catalog(), false).await.unwrap();
+    r.add_key("groq", "a", "gsk_abcdefghijklmnop").await.unwrap();
+    assert!(r.remove_key("groq", "a").await.is_err());
+    // Nothing changed: still listed and still persisted.
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    assert_eq!(st.keys.len(), 1);
+    let saved = store.kv_get("router/keys/groq").await.unwrap().unwrap();
+    assert_eq!(saved.as_array().map(|a| a.len()), Some(1));
+}
+
+#[tokio::test]
+async fn testing_a_provider_brings_back_a_key_parked_after_an_auth_error() {
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let f = fail.clone();
+    let (r, _c) = setup(move |_, _, _| {
+        if f.load(std::sync::atomic::Ordering::SeqCst) {
+            Behavior::Err(ProviderError::Auth { message: "invalid key".into() })
+        } else {
+            Behavior::Ok("ok")
+        }
+    })
+    .await;
+    r.add_key("groq", "a", "gsk_abcdefghijklmnop").await.unwrap();
+    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    assert!(r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.is_err());
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    assert!(!st.keys[0].enabled);
+
+    // The provider accepts the key again: "Test" must re-check it, not report "no key".
+    fail.store(false, std::sync::atomic::Ordering::SeqCst);
+    let s = r.test_provider("groq").await.unwrap();
+    assert_eq!(s.health, ProviderHealth::Ok);
+    assert!(s.keys[0].enabled && s.keys[0].last_error.is_none(), "{:?}", s.keys);
+    let (_, s) = r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "ok");
+}
+
+#[tokio::test]
+async fn changing_a_providers_endpoint_drops_its_cached_models() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.test_provider("groq").await.unwrap();
+    {
+        let mut st = r.st.write().unwrap();
+        let mut m = st.models.get("groq").unwrap()[0].clone();
+        m.id = "only-on-the-old-server".into();
+        st.models.get_mut("groq").unwrap().push(m);
+    }
+    let mut cfg = r.require_config("groq").unwrap();
+    // same endpoint: cache kept
+    r.save_custom_provider(cfg.clone()).await.unwrap();
+    assert!(r.get_model(&ModelRef::new("groq", "only-on-the-old-server")).await.is_some());
+    cfg.base_url = Some("http://localhost:9/v1".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    assert!(r.get_model(&ModelRef::new("groq", "only-on-the-old-server")).await.is_none());
+}
+
+#[tokio::test]
+async fn cooling_estimate_only_counts_the_requested_providers() {
+    let (r, _c) = setup(|_, _, _| Behavior::Err(rate_limited(Some(120_000)))).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    // groq's key cools for 2 minutes
+    let g = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let _ = r.chat_stream(&g, &p, req("x"), CancellationToken::new()).await;
+    // an unrelated provider whose key frees up in 5 seconds must not shorten groq's estimate
+    {
+        let mut st = r.st.write().unwrap();
+        st.keys.get_mut("cerebras").unwrap()[0].cooldown_until = Some(now_ms() + 5_000);
+    }
+    let e = r.chat_stream(&g, &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    match e {
+        ProviderError::RateLimited { retry_after_ms: Some(ms), ref message } => {
+            assert!(ms > 60_000, "{ms} {message}");
+            assert!(message.contains("2 minutes"), "{message}");
+        }
+        e => panic!("unexpected {e:?}"),
+    }
+}

@@ -52,7 +52,12 @@ pub fn map_messages(system: Option<&str>, messages: &[Message]) -> Vec<Value> {
     }
     for m in messages {
         match m.role {
-            Role::System => out.push(json!({"role": "system", "content": m.text()})),
+            Role::System => {
+                let t = m.text();
+                if !t.trim().is_empty() {
+                    out.push(json!({"role": "system", "content": t}));
+                }
+            }
             Role::Assistant => {
                 let mut calls = Vec::new();
                 for p in &m.parts {
@@ -237,15 +242,23 @@ pub fn parse_tags(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
                 m.input_modalities.push(Modality::Image);
             }
             m.capabilities.reasoning = looks_like_reasoning(id);
-            m.pricing = Pricing::Local;
-            m.free = true;
+            // Ollama's API also serves hosted models (ollama.com): only a local server's
+            // models run on this computer and may carry the `local` tag, which the
+            // `polymind/local` route trusts to keep prompts on the machine.
+            let local = cfg.tier == ProviderTier::Local;
+            if local {
+                m.pricing = Pricing::Local;
+                m.free = true;
+            }
             if let (Some(p), Some(q)) = (
                 e.pointer("/details/parameter_size").and_then(|x| x.as_str()),
                 e.pointer("/details/quantization_level").and_then(|x| x.as_str()),
             ) {
                 m.description = Some(format!("{p} {q}"));
             }
-            push_tag(&mut m.tags, "local");
+            if local {
+                push_tag(&mut m.tags, "local");
+            }
             derive_tags(&mut m);
             Some(m)
         })
@@ -278,12 +291,19 @@ impl Provider for OllamaProvider {
         Ok(listed)
     }
 
-    async fn chat_stream(&self, req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, ProviderError> {
+    async fn chat_stream(&self, mut req: ChatRequest, cancel: CancellationToken) -> Result<ChatStream, ProviderError> {
         let url = format!("{}/api/chat", root(&self.cfg));
-        let rb = self.auth(self.client.post(url)).json(&build_body(&self.cfg, &req));
-        match send_checked(rb, &cancel).await? {
-            None => Ok(cancelled_stream()),
-            Some(resp) => Ok(drive(resp, Framing::Ndjson, OllamaDecoder::new(), cancel)),
+        loop {
+            let rb = self.auth(self.client.post(&url)).json(&build_body(&self.cfg, &req));
+            match send_checked(rb, &cancel).await {
+                Ok(None) => return Ok(cancelled_stream()),
+                Ok(Some(resp)) => return Ok(drive(resp, Framing::Ndjson, OllamaDecoder::new(), cancel)),
+                // "<model> does not support thinking": answer without `think` instead of failing
+                Err(ProviderError::BadRequest { message }) if req.reasoning.is_some() && message.to_ascii_lowercase().contains("does not support thinking") => {
+                    req.reasoning = None;
+                }
+                Err(e) => return Err(e),
+            }
         }
     }
 }
@@ -424,6 +444,34 @@ mod tests {
         );
         assert_eq!(ms.len(), 1);
         assert!(ms[0].free && ms[0].pricing == Pricing::Local);
+    }
+
+    #[test]
+    fn hosted_ollama_models_are_not_local() {
+        let mut c = cfg();
+        c.id = "ollama-cloud".into();
+        c.tier = ProviderTier::Paid;
+        let ms = parse_tags(&c, &json!({"models":[{"name":"gpt-oss:120b","model":"gpt-oss:120b"}]}));
+        assert_eq!(ms.len(), 1);
+        assert!(!ms[0].tags.iter().any(|t| t == "local"), "{:?}", ms[0].tags);
+        assert!(!ms[0].free && ms[0].pricing != Pricing::Local);
+        let ms = parse_tags(&cfg(), &json!({"models":[{"name":"gpt-oss:20b","model":"gpt-oss:20b"}]}));
+        assert!(ms[0].tags.iter().any(|t| t == "local"));
+    }
+
+    #[test]
+    fn empty_system_messages_are_skipped() {
+        let msgs = vec![Message::new(Role::System, vec![ContentPart::text("  ")]), Message::user_text("hi")];
+        let m = map_messages(Some(""), &msgs);
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[0]["role"], "user");
+    }
+
+    #[test]
+    fn stream_without_done_line_ends_once() {
+        let fx = "{\"message\":{\"role\":\"assistant\",\"content\":\"partial\"},\"done\":false}";
+        let evs = replay(Framing::Ndjson, OllamaDecoder::new(), fx, 7).unwrap();
+        assert_eq!(evs, vec![StreamEvent::TextDelta { text: "partial".into() }, StreamEvent::Done { stop_reason: StopReason::EndTurn }]);
     }
 
     #[test]

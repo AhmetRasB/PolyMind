@@ -1,8 +1,8 @@
 //! Polymind shared contract.
 //!
 //! Every crate in the workspace talks to every other crate ONLY through the
-//! types and traits in this crate. The desktop UI mirrors these types in
-//! `apps/desktop/src/lib/types.ts` (camelCase JSON).
+//! types and traits in this crate. The web UI (`apps/ui/ui`) reads these
+//! types as camelCase JSON through `pm-ui-server`.
 //!
 //! JSON conventions (keep in sync with TS):
 //! - structs: `#[serde(rename_all = "camelCase")]`

@@ -348,6 +348,15 @@ async fn automations_run_now_silent_and_one_shot() {
     assert_eq!(sid, "sess-1");
     let after = gw.list_automations().await.into_iter().find(|x| x.id == a.id).unwrap();
     assert_eq!(after.last_result.as_deref(), Some("NO_REPLY"));
+    // "Run now" before the planned time does not use up the one-shot: it still runs at its time
+    assert!(after.enabled);
+    assert_eq!(after.next_run_at, a.next_run_at);
+    let saved: Automation = serde_json::from_value(store.kv.lock().unwrap()[&format!("gateway/automations/{}", a.id)].clone()).unwrap();
+    assert!(saved.enabled && saved.next_run_at == a.next_run_at, "a restart keeps it armed too");
+    // a manual run after the planned time counts as its run
+    let late = gw.save_automation(Automation { schedule: Schedule::At { at_ms: now_ms() - 1_000 }, ..after.clone() }).await.unwrap();
+    gw.run_automation_now(&late.id).await.unwrap();
+    let after = gw.get_automation(&a.id).unwrap();
     assert!(!after.enabled);
     assert_eq!(after.next_run_at, None);
     assert!(!runner.calls.lock().unwrap()[0].0.contains("{{now}}"));
@@ -394,6 +403,15 @@ async fn scheduler_fires_due_automation() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(runner.calls.lock().unwrap().len(), 1);
+    // the scheduled run uses the one-shot up
+    for _ in 0..40 {
+        if gw.get_automation("due").is_some_and(|a| !a.enabled) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let a = gw.get_automation("due").unwrap();
+    assert!(!a.enabled && a.next_run_at.is_none());
     gw.shutdown().await;
 }
 
@@ -593,5 +611,205 @@ async fn automation_ids_with_slash_are_refused_and_deleted_runs_leave_no_history
     assert_eq!(gw.list_automation_runs(Some("foo")).await.len(), 1);
     gw.delete_automation("foo").await.unwrap();
     assert!(gw.list_automation_runs(Some("foo")).await.is_empty());
+    gw.shutdown().await;
+}
+
+async fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+    for _ in 0..100 {
+        if f() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
+    false
+}
+
+/// Deleting an automation while it runs: the finishing run must not save the row (or a history row) back.
+#[tokio::test]
+async fn automation_deleted_while_running_stays_deleted() {
+    let (gw, _, store, runner) = mk(vec![]);
+    gw.init().await.unwrap();
+    let a = gw
+        .save_automation(Automation {
+            id: "slow".into(),
+            name: "slow".into(),
+            enabled: false,
+            schedule: Schedule::Every { minutes: 5 },
+            prompt: "p".into(),
+            agent_profile_id: None,
+            target: None,
+            cwd: None,
+            delivery: Delivery::None,
+            active_hours: None,
+            allow_silent: false,
+            last_run_at: None,
+            next_run_at: None,
+            last_result: None,
+            permissions: None,
+            webhook_secret: None,
+        })
+        .await
+        .unwrap();
+    let hold = runner.hold.clone().write_owned().await;
+    gw.start_automation_now(&a.id).unwrap();
+    assert!(wait_until(|| !runner.calls.lock().unwrap().is_empty()).await);
+    assert!(gw.running_automations().contains_key("slow"));
+    gw.delete_automation("slow").await.unwrap();
+    drop(hold);
+    assert!(wait_until(|| !gw.running_automations().contains_key("slow")).await);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    {
+        let kv = store.kv.lock().unwrap();
+        assert!(!kv.contains_key("gateway/automations/slow"), "deleted automation came back");
+        assert!(!kv.keys().any(|k| k.starts_with("gateway/automation_runs/slow/")));
+    }
+    assert!(gw.get_automation("slow").is_none());
+    gw.shutdown().await;
+}
+
+/// A webhook run that is already in progress answers 409, not 500.
+#[tokio::test]
+async fn webhook_automation_already_running_is_a_conflict() {
+    let (gw, _, _, runner) = mk(vec![]);
+    gw.init().await.unwrap();
+    let a = gw
+        .save_automation(Automation {
+            id: "h".into(),
+            name: "h".into(),
+            enabled: true,
+            schedule: Schedule::Webhook,
+            prompt: "{{payload}}".into(),
+            agent_profile_id: None,
+            target: None,
+            cwd: None,
+            delivery: Delivery::None,
+            active_hours: None,
+            allow_silent: false,
+            last_run_at: None,
+            next_run_at: None,
+            last_result: None,
+            permissions: None,
+            webhook_secret: None,
+        })
+        .await
+        .unwrap();
+    let secret = a.webhook_secret.clone().unwrap();
+    let base = serve(&gw, vec![]).await;
+    let hold = runner.hold.clone().write_owned().await;
+    let c = reqwest::Client::new();
+    assert_eq!(c.post(format!("{base}/hooks/h")).header("x-polymind-hook-secret", &secret).body("1").send().await.unwrap().status(), 202);
+    assert!(wait_until(|| gw.running_automations().contains_key("h")).await);
+    let st = c.post(format!("{base}/hooks/h?wait=1")).header("x-polymind-hook-secret", &secret).body("2").send().await.unwrap().status();
+    assert_eq!(st, 409);
+    drop(hold);
+    assert!(wait_until(|| !gw.running_automations().contains_key("h")).await);
+    gw.shutdown().await;
+}
+
+/// A channel deleted while the agent answers does not get its session row back.
+#[tokio::test]
+async fn channel_deleted_while_running_leaves_no_session() {
+    let (gw, _, store, runner) = mk(vec![]);
+    let ch = gw
+        .save_channel(
+            ChannelConfig {
+                id: "w".into(),
+                kind: ChannelKind::Webhook,
+                name: "w".into(),
+                enabled: true,
+                agent_profile_id: None,
+                target: None,
+                allow_from: vec![],
+                require_mention: false,
+                settings: Default::default(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let secret = ch.config.settings.get("generated_secret").cloned().unwrap();
+    let base = serve(&gw, vec![]).await;
+    let hold = runner.hold.clone().write_owned().await;
+    let req = tokio::spawn(async move {
+        reqwest::Client::new().post(format!("{base}/channels/webhook/w")).header("x-polymind-hook-secret", &secret).json(&json!({"text": "hi", "chat": "c1"})).send().await.unwrap().status()
+    });
+    assert!(wait_until(|| !runner.calls.lock().unwrap().is_empty()).await);
+    gw.delete_channel("w").await.unwrap();
+    drop(hold);
+    assert_eq!(req.await.unwrap(), 200);
+    assert!(!store.kv.lock().unwrap().keys().any(|k| k.starts_with("gateway/channel_sessions/w/")));
+    gw.shutdown().await;
+}
+
+/// Telegram polling resumes after the last update it took (across reconnects, channel edits and restarts), and
+/// ignores a saved offset that belongs to another bot token.
+#[tokio::test]
+async fn telegram_offset_is_kept_across_restarts() {
+    use axum::extract::{Path, State};
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeTg {
+        offsets: Mutex<Vec<i64>>,
+        sent: Mutex<Vec<Value>>,
+    }
+    async fn handler(State(s): State<Arc<FakeTg>>, Path((_bot, method)): Path<(String, String)>, axum::Json(body): axum::Json<Value>) -> axum::Json<Value> {
+        match method.as_str() {
+            "getMe" => axum::Json(json!({"ok": true, "result": {"id": 42, "username": "pm_bot"}})),
+            "getUpdates" => {
+                let first = {
+                    let mut o = s.offsets.lock().unwrap();
+                    o.push(body["offset"].as_i64().unwrap_or(-1));
+                    o.len() == 1
+                };
+                if first {
+                    axum::Json(json!({"ok": true, "result": [{"update_id": 20, "message": {"message_id": 1, "chat": {"id": 7, "type": "private"}, "from": {"id": 7, "username": "u"}, "text": "hi"}}]}))
+                } else {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    axum::Json(json!({"ok": true, "result": []}))
+                }
+            }
+            _ => {
+                s.sent.lock().unwrap().push(body);
+                axum::Json(json!({"ok": true, "result": {}}))
+            }
+        }
+    }
+    let fake = Arc::new(FakeTg::default());
+    let app = axum::Router::new().route("/{bot}/{method}", axum::routing::post(handler)).with_state(fake.clone());
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+    let (gw, _, store, runner) = mk(vec![]);
+    // an offset saved for another bot must not be used (update ids are per bot)
+    store.kv.lock().unwrap().insert("gateway/channel_state/tg/telegram_offset".into(), json!({"botId": 99, "offset": 500}));
+    let mut cfg = ChannelConfig {
+        id: "tg".into(),
+        kind: ChannelKind::Telegram,
+        name: "tg".into(),
+        enabled: true,
+        agent_profile_id: None,
+        target: None,
+        allow_from: vec!["7".into()],
+        require_mention: false,
+        settings: Default::default(),
+    };
+    cfg.settings.insert("api_base".into(), format!("http://{addr}"));
+    gw.save_channel(cfg.clone(), Some("123:fake".into())).await.unwrap();
+    assert!(wait_until(|| fake.offsets.lock().unwrap().len() >= 2).await);
+    assert_eq!(fake.offsets.lock().unwrap()[..2], [0, 21]);
+    assert!(wait_until(|| !fake.sent.lock().unwrap().is_empty()).await);
+    assert_eq!(store.kv.lock().unwrap()["gateway/channel_state/tg/telegram_offset"], json!({"botId": 42, "offset": 21}));
+
+    // editing the channel restarts polling: it resumes at 21, so update 20 is not answered twice
+    gw.save_channel(cfg.clone(), None).await.unwrap();
+    let n = fake.offsets.lock().unwrap().len();
+    assert!(wait_until(|| fake.offsets.lock().unwrap().len() > n + 1).await);
+    assert!(fake.offsets.lock().unwrap()[2..].iter().all(|o| *o == 21), "{:?}", fake.offsets.lock().unwrap());
+    assert_eq!(runner.calls.lock().unwrap().iter().filter(|c| c.0 == "hi").count(), 1);
+
+    gw.delete_channel("tg").await.unwrap();
+    assert!(!store.kv.lock().unwrap().keys().any(|k| k.starts_with("gateway/channel_state/tg/")));
     gw.shutdown().await;
 }

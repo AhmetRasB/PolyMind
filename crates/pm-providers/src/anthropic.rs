@@ -207,8 +207,12 @@ impl AnthropicDecoder {
         self.done = true;
         let reason = match self.stop.as_deref() {
             Some("tool_use") => StopReason::ToolUse,
-            Some("max_tokens") => StopReason::MaxTokens,
+            // the window filled up before `max_tokens`: the answer is cut off the same way
+            Some("max_tokens" | "model_context_window_exceeded") => StopReason::MaxTokens,
             Some("stop_sequence") => StopReason::StopSequence,
+            // the model declined (streaming classifiers): not a normal end of turn, same as
+            // OpenAI `content_filter` and Gemini `SAFETY`
+            Some("refusal") => StopReason::Error,
             _ => StopReason::EndTurn,
         };
         let mut out = Vec::new();
@@ -491,6 +495,42 @@ mod tests {
         assert_eq!(m[2]["content"][0]["is_error"], true);
         assert_eq!(m[2]["content"][1]["text"], "more");
         assert!(b["max_tokens"].as_u64().unwrap() > 8000);
+    }
+
+    #[test]
+    fn stop_reasons() {
+        for (wire, want) in [
+            ("end_turn", StopReason::EndTurn),
+            ("max_tokens", StopReason::MaxTokens),
+            ("model_context_window_exceeded", StopReason::MaxTokens),
+            ("stop_sequence", StopReason::StopSequence),
+            ("refusal", StopReason::Error),
+            ("pause_turn", StopReason::EndTurn),
+        ] {
+            let fx = [
+                ev("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}})),
+                ev("message_delta", json!({"type":"message_delta","delta":{"stop_reason": wire},"usage":{"output_tokens":2}})),
+                ev("message_stop", json!({"type":"message_stop"})),
+            ]
+            .concat();
+            let evs = replay(Framing::Sse, AnthropicDecoder::new(), &fx, 11).unwrap();
+            assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: want }), "{wire}");
+        }
+    }
+
+    #[test]
+    fn cut_stream_closes_open_tool_call_once() {
+        let fx = [
+            ev("message_start", json!({"type":"message_start","message":{"usage":{"input_tokens":3,"output_tokens":1}}})),
+            ev("content_block_start", json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"ls","input":{}}})),
+            ev("content_block_delta", json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"d\":1}"}})),
+        ]
+        .concat();
+        let evs = replay(Framing::Sse, AnthropicDecoder::new(), &fx, 5).unwrap();
+        let ends = evs.iter().filter(|e| matches!(e, StreamEvent::ToolCallEnd { .. })).count();
+        assert_eq!(ends, 1);
+        assert!(evs.contains(&StreamEvent::ToolCallEnd { id: "t".into(), name: "ls".into(), arguments: json!({"d": 1}) }));
+        assert_eq!(evs.iter().filter(|e| matches!(e, StreamEvent::Done { .. })).count(), 1);
     }
 
     #[test]

@@ -148,9 +148,8 @@ impl Gateway {
             if let Ok(mut a) = serde_json::from_value::<Automation>(v) {
                 if a.enabled {
                     let stale = a.next_run_at.map(|n| n < now - 120_000).unwrap_or(true);
-                    if stale && !matches!(a.schedule, Schedule::At { .. }) {
-                        a.next_run_at = compute_next(&a.schedule, now, a.last_run_at);
-                    } else if a.next_run_at.is_none() {
+                    // a stale slot is recomputed, except a missed one-shot, which keeps its time and runs now
+                    if (stale && !matches!(a.schedule, Schedule::At { .. })) || a.next_run_at.is_none() {
                         a.next_run_at = compute_next(&a.schedule, now, a.last_run_at);
                     }
                 }
@@ -190,6 +189,16 @@ impl Gateway {
 
     async fn persist_automation(&self, a: &Automation) -> PmResult<()> {
         self.store.kv_set(&format!("{AUTO_PREFIX}{}", a.id), &serde_json::to_value(a)?).await
+    }
+
+    /// Save the current in-memory copy of one automation (nothing when it was deleted meanwhile).
+    async fn persist_current(&self, id: &str) -> PmResult<()> {
+        let _g = self.auto_persist.lock().await;
+        let cur = self.automations.lock().unwrap().get(id).cloned();
+        match cur {
+            Some(a) => self.persist_automation(&a).await,
+            None => Ok(()),
+        }
     }
 
     fn emit_automation(&self, a: &Automation) {
@@ -234,8 +243,11 @@ impl Gateway {
             }
         }
         a.webhook_secret = None; // never persisted / broadcast
-        self.persist_automation(&a).await?;
-        self.automations.lock().unwrap().insert(a.id.clone(), a.clone());
+        {
+            let _g = self.auto_persist.lock().await;
+            self.persist_automation(&a).await?;
+            self.automations.lock().unwrap().insert(a.id.clone(), a.clone());
+        }
         self.sched_notify.notify_one();
         self.emit_automation(&a);
         a.webhook_secret = shown;
@@ -243,12 +255,16 @@ impl Gateway {
     }
 
     pub(crate) async fn delete_automation_impl(&self, id: &str) -> PmResult<()> {
-        self.automations.lock().unwrap().remove(id);
-        self.store.kv_delete(&format!("{AUTO_PREFIX}{id}")).await?;
-        let _ = self.secrets.delete(&hook_secret_scope(id), HOOK_SECRET_LABEL).await;
-        for (k, _) in self.store.kv_list(&format!("{RUN_PREFIX}{id}/")).await.unwrap_or_default() {
-            let _ = self.store.kv_delete(&k).await;
+        {
+            // Under the persist lock: a run finishing right now can neither re-save the row nor add a history row.
+            let _g = self.auto_persist.lock().await;
+            self.automations.lock().unwrap().remove(id);
+            self.store.kv_delete(&format!("{AUTO_PREFIX}{id}")).await?;
+            for (k, _) in self.store.kv_list(&format!("{RUN_PREFIX}{id}/")).await.unwrap_or_default() {
+                let _ = self.store.kv_delete(&k).await;
+            }
         }
+        let _ = self.secrets.delete(&hook_secret_scope(id), HOOK_SECRET_LABEL).await;
         self.sched_notify.notify_one();
         self.events.emit(AgentEvent::Status { topic: "automation_deleted".into(), payload: json!({"id": id}) });
         Ok(())
@@ -270,7 +286,7 @@ impl Gateway {
             let now = now_ms();
             let local_time = Local::now().time();
             let mut due: Vec<Automation> = vec![];
-            let mut changed: Vec<Automation> = vec![];
+            let mut changed: Vec<String> = vec![];
             let mut earliest: Option<i64> = None;
             {
                 let mut map = self.automations.lock().unwrap();
@@ -291,7 +307,7 @@ impl Gateway {
                                 Schedule::At { .. } => Some(now + 15 * 60_000),
                                 _ => compute_next(&a.schedule, now, a.last_run_at),
                             };
-                            changed.push(a.clone());
+                            changed.push(a.id.clone());
                         }
                     }
                     if let Some(n2) = a.next_run_at {
@@ -299,8 +315,8 @@ impl Gateway {
                     }
                 }
             }
-            for a in changed {
-                let _ = self.persist_automation(&a).await;
+            for id in changed {
+                let _ = self.persist_current(&id).await;
             }
             for a in due {
                 let gw = self.clone();
@@ -340,10 +356,8 @@ impl Gateway {
         } else {
             "manual"
         };
-        let res = self.run_inner(&a, payload).await;
+        let res = self.run_inner(&a, payload, manual).await;
         let finished = now_ms();
-        self.running_auto.lock().unwrap().remove(&a.id);
-        self.auto_started.lock().unwrap().remove(&a.id);
         // Run history (status, duration, tokens, error): one row per execution.
         let (status, error, summary, sid) = match &res.outcome {
             Ok((sid, text)) => ("ok", None, Some(truncate(text.trim(), 2000)).filter(|t| !t.is_empty()), Some(sid.clone())),
@@ -368,9 +382,18 @@ impl Gateway {
         };
         // The automation (next/last run, running flag) changed: let listeners refresh. An automation deleted while it
         // was running gets no history row (its history was deleted with it).
-        let cur = self.automations.lock().unwrap().get(&a.id).cloned();
+        let cur = {
+            let _g = self.auto_persist.lock().await;
+            let cur = self.automations.lock().unwrap().get(&a.id).cloned();
+            if cur.is_some() {
+                let _ = self.record_run(&run).await;
+            }
+            cur
+        };
+        // Cleared only after the history row exists, so a listener that sees "not running" also finds the run.
+        self.running_auto.lock().unwrap().remove(&a.id);
+        self.auto_started.lock().unwrap().remove(&a.id);
         if let Some(cur) = cur {
-            let _ = self.record_run(&run).await;
             self.emit_automation(&cur);
         }
         match res.outcome {
@@ -459,7 +482,7 @@ impl Gateway {
         out
     }
 
-    async fn run_inner(self: &Arc<Self>, a: &Automation, payload: Option<Value>) -> RunOutcome {
+    async fn run_inner(self: &Arc<Self>, a: &Automation, payload: Option<Value>, manual: bool) -> RunOutcome {
         let now_str = Local::now().format("%Y-%m-%d %H:%M %Z").to_string();
         let prompt = render_prompt(&a.prompt, &now_str, payload.as_ref());
         let cwd = a.cwd.as_ref().filter(|c| !c.trim().is_empty()).map(PathBuf::from);
@@ -492,7 +515,8 @@ impl Gateway {
                 });
             }
         }
-        // update stored automation
+        // update stored automation (map change and store write under the persist lock, see `auto_persist`)
+        let persist_guard = self.auto_persist.lock().await;
         let updated = {
             let mut map = self.automations.lock().unwrap();
             map.get_mut(&a.id).map(|cur| {
@@ -503,15 +527,22 @@ impl Gateway {
                         *session_id = Some(sid.clone());
                     }
                 }
-                if matches!(cur.schedule, Schedule::At { .. }) {
-                    cur.enabled = false;
-                    cur.next_run_at = None;
+                // A one-shot is used up by its scheduled run. A manual "Run now" before the planned time keeps it
+                // armed; one that finishes after the planned time counts as that run (its slot has passed).
+                if let Schedule::At { at_ms } = cur.schedule {
+                    if !manual || at_ms <= finished {
+                        cur.enabled = false;
+                        cur.next_run_at = None;
+                    }
                 }
                 cur.clone()
             })
         };
         if let Some(u) = &updated {
             let _ = self.persist_automation(u).await;
+        }
+        drop(persist_guard);
+        if let Some(u) = &updated {
             self.emit_automation(u);
         }
         if let Some(e) = err {

@@ -73,11 +73,13 @@ pub fn sanitize_schema(schema: &Value) -> Value {
         }
         let Some(obj) = v.as_object() else { return json!({"type": "string"}) };
 
-        // $ref (local only)
+        // $ref (local only). Each expansion costs several levels, so a self-referencing
+        // schema with many recursive members (trees, ASTs) stops after a few expansions
+        // instead of growing exponentially.
         if let Some(r) = obj.get("$ref").and_then(|r| r.as_str()) {
             if let Some(path) = r.strip_prefix('#') {
                 if let Some(target) = root.pointer(path) {
-                    return walk(target, root, depth + 1);
+                    return walk(target, root, depth + 6);
                 }
             }
             return json!({"type": "string"});
@@ -176,8 +178,11 @@ pub fn sanitize_schema(schema: &Value) -> Value {
             }
         }
 
-        if let Some(c) = obj.get("const") {
-            out.insert("enum".into(), json!([c]));
+        // Gemini only takes `enum` on strings: a numeric / boolean `const` is dropped
+        if let Some(c) = obj.get("const").and_then(|c| c.as_str()) {
+            if ty.as_deref() == Some("string") {
+                out.insert("enum".into(), json!([c]));
+            }
         }
 
         for (k, val) in obj {
@@ -381,7 +386,10 @@ impl GeminiDecoder {
             match self.finish.as_deref() {
                 Some("MAX_TOKENS") => StopReason::MaxTokens,
                 // the answer was withheld or cut by Gemini's filters: not a normal end of turn
-                Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "MALFORMED_FUNCTION_CALL") => StopReason::Error,
+                Some(
+                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "MALFORMED_FUNCTION_CALL" | "UNEXPECTED_TOOL_CALL"
+                    | "TOO_MANY_TOOL_CALLS" | "LANGUAGE",
+                ) => StopReason::Error,
                 _ => StopReason::EndTurn,
             }
         };
@@ -673,6 +681,44 @@ data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCa
         let fx = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
         let evs = replay(Framing::Sse, GeminiDecoder::new(), fx, 7).unwrap();
         assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::EndTurn }));
+    }
+
+    #[test]
+    fn const_only_kept_for_strings() {
+        let s = json!({"type":"object","properties":{
+            "kind": {"const": "file"},
+            "version": {"type": "integer", "const": 2},
+            "flag": {"type": "boolean", "const": true}
+        }});
+        let o = sanitize_schema(&s);
+        assert_eq!(o["properties"]["kind"]["enum"], json!(["file"]));
+        assert_eq!(o["properties"]["kind"]["type"], "string");
+        assert!(o["properties"]["version"].get("enum").is_none());
+        assert_eq!(o["properties"]["version"]["type"], "integer");
+        assert!(o["properties"]["flag"].get("enum").is_none());
+    }
+
+    #[test]
+    fn recursive_ref_terminates() {
+        let s = json!({"type":"object","properties":{"node":{"$ref":"#/$defs/Node"}},
+            "$defs":{"Node":{"type":"object","properties":{"child":{"$ref":"#/$defs/Node"},"name":{"type":"string"}}}}});
+        let o = sanitize_schema(&s);
+        assert_eq!(o["properties"]["node"]["properties"]["name"]["type"], "string");
+    }
+
+    #[test]
+    fn many_recursive_members_stay_small() {
+        let props: serde_json::Map<String, Value> = (0..8).map(|i| (format!("c{i}"), json!({"$ref": "#/$defs/T"}))).collect();
+        let s = json!({"$ref": "#/$defs/T", "$defs": {"T": {"type": "object", "properties": props}}});
+        let o = sanitize_schema(&s);
+        assert!(o.to_string().len() < 5_000_000, "{}", o.to_string().len());
+    }
+
+    #[test]
+    fn unexpected_tool_call_is_not_a_normal_end() {
+        let fx = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[]},\"finishReason\":\"UNEXPECTED_TOOL_CALL\"}]}\n\n";
+        let evs = replay(Framing::Sse, GeminiDecoder::new(), fx, 9).unwrap();
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::Error }));
     }
 
     #[test]

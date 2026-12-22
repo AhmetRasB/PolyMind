@@ -42,10 +42,13 @@ pub struct ChatRequest {
     pub json_mode: bool,
 }
 
+/// Missing counts read as 0, so a partial usage object (older rows, a provider that only reports output) loads.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Usage {
+    #[serde(default)]
     pub input_tokens: u64,
+    #[serde(default)]
     pub output_tokens: u64,
     #[serde(default)]
     pub cached_input_tokens: u64,

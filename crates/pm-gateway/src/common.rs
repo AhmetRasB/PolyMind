@@ -102,16 +102,27 @@ impl Aggregate {
     }
 }
 
-/// Split text into chunks of at most `max` chars, preferring newline/space boundaries.
+/// Split text into chunks of at most `max` UTF-16 code units, preferring newline/space boundaries.
+/// Telegram and Discord count message length in UTF-16 units: for most text that is the char count, but an emoji
+/// or other astral char counts 2, so a char-based split could still exceed the platform limit and be refused.
 pub fn split_message(text: &str, max: usize) -> Vec<String> {
+    let max = max.max(2); // a surrogate pair must always fit, or no progress is possible
     let mut out = Vec::new();
     let mut rest = text.trim();
-    if rest.is_empty() {
-        return vec![];
-    }
-    while rest.chars().count() > max {
-        // byte index of the max-th char
-        let hard = rest.char_indices().nth(max).map(|(i, _)| i).unwrap_or(rest.len());
+    while !rest.is_empty() {
+        // byte index where `max` UTF-16 units end (one pass over the chunk, so long texts stay linear)
+        let mut units = 0;
+        let mut hard = rest.len();
+        for (i, c) in rest.char_indices() {
+            if units + c.len_utf16() > max {
+                hard = i;
+                break;
+            }
+            units += c.len_utf16();
+        }
+        if hard == rest.len() {
+            break;
+        }
         let window = &rest[..hard];
         let cut = window
             .rfind('\n')
@@ -169,6 +180,19 @@ mod tests {
         let p = split_message(&long, 10);
         assert_eq!(p.len(), 3);
         assert!(p.iter().all(|s| s.chars().count() <= 10));
+    }
+
+    #[test]
+    fn splits_by_utf16_units_for_emoji() {
+        let t = "\u{1F600}".repeat(5000); // 10000 UTF-16 units, 5000 chars
+        let p = split_message(&t, 4096);
+        assert_eq!(p.len(), 3);
+        assert!(p.iter().all(|s| s.encode_utf16().count() <= 4096), "{:?}", p.iter().map(|s| s.encode_utf16().count()).collect::<Vec<_>>());
+        assert_eq!(p.concat(), t);
+        // a limit below one surrogate pair still makes progress
+        assert_eq!(split_message("\u{1F600}\u{1F600}", 1).len(), 2);
+        // exactly at the limit: one part
+        assert_eq!(split_message(&"a".repeat(10), 10).len(), 1);
     }
 
     #[test]

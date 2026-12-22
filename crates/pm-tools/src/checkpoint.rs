@@ -24,6 +24,12 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 const GIT_LONG_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_FILE_DIFF: usize = 100_000;
 const MAX_DIFF_FILES: usize = 500;
+/// Untracked files larger than this are left out of snapshots (model weights, datasets, disk images, videos):
+/// copying them into the shadow repository took minutes and gigabytes, and the 180 s timeout then left the
+/// snapshot half done. Such files are neither shown in checkpoint diffs nor touched by a restore.
+const MAX_SNAPSHOT_FILE: u64 = 50 * 1024 * 1024;
+/// An `index.lock` older than this was left by a git process that died (app crash, kill on timeout).
+const STALE_LOCK_AGE: Duration = Duration::from_secs(10 * 60);
 
 pub struct GitCheckpointer {
     data_dir: PathBuf,
@@ -78,6 +84,10 @@ impl GitCheckpointer {
                 "-c", "core.quotepath=off", "-c", "core.autocrlf=false", "-c", "core.safecrlf=false", "-c", "core.longpaths=true",
                 "-c", "gc.auto=0", "-c", "core.fsmonitor=false",
             ])
+            // A global `core.hooksPath` would run the user's post-checkout / post-commit / reference-transaction
+            // hooks against the shadow repository (`--no-verify` only skips pre-commit and commit-msg).
+            .arg("-c")
+            .arg(format!("core.hooksPath={}", shadow.join("polymind-no-hooks").display()))
             .args(args)
             .current_dir(work)
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -98,10 +108,15 @@ impl GitCheckpointer {
         }
         #[cfg(windows)]
         c.creation_flags(0x0800_0000);
-        let out = tokio::time::timeout(timeout, c.output())
-            .await
-            .map_err(|_| PmError::other(format!("git {} timed out", args.first().unwrap_or(&""))))?
-            .map_err(|e| PmError::other(format!("cannot run git: {e}")))?;
+        let out = match tokio::time::timeout(timeout, c.output()).await {
+            Ok(r) => r.map_err(|e| PmError::other(format!("cannot run git: {e}")))?,
+            Err(_) => {
+                // The killed git process cannot remove its `index.lock`; every later `git add` would fail on it and
+                // snapshots would silently stop. Callers hold the per-repository lock, so no other git runs here.
+                let _ = tokio::fs::remove_file(shadow.join("index.lock")).await;
+                return Err(PmError::other(format!("git {} timed out", args.first().unwrap_or(&""))));
+            }
+        };
         Ok(GitOut {
             ok: out.status.success(),
             stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -142,6 +157,50 @@ impl GitCheckpointer {
         Ok(())
     }
 
+    /// Remove an `index.lock` left behind by a git process that died (the app was killed mid-snapshot).
+    /// Called with the per-repository lock held.
+    async fn clear_stale_lock(shadow: &Path) {
+        let lock = shadow.join("index.lock");
+        let old = tokio::fs::metadata(&lock)
+            .await
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > STALE_LOCK_AGE);
+        if old {
+            let _ = tokio::fs::remove_file(&lock).await;
+        }
+    }
+
+    /// Rewrite `info/exclude`: the fixed list plus every untracked file over [`MAX_SNAPSHOT_FILE`], so the
+    /// following `git add -A` skips them. Best effort: on any failure only the fixed list applies.
+    async fn refresh_excludes(&self, shadow: &Path, work: &Path) {
+        let info = shadow.join("info");
+        let _ = tokio::fs::create_dir_all(&info).await;
+        let base = EXCLUDES.join("\n") + "\n";
+        if tokio::fs::write(info.join("exclude"), &base).await.is_err() {
+            return;
+        }
+        let Ok(o) = self.git(shadow, work, &["ls-files", "-z", "--others", "--exclude-standard"], GIT_LONG_TIMEOUT).await else { return };
+        if !o.ok {
+            return;
+        }
+        let work = work.to_path_buf();
+        let big = tokio::task::spawn_blocking(move || {
+            o.stdout
+                .split('\0')
+                .filter(|n| !n.is_empty())
+                .filter(|n| std::fs::symlink_metadata(work.join(n)).is_ok_and(|m| m.is_file() && m.len() > MAX_SNAPSHOT_FILE))
+                .filter_map(literal_exclude)
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if !big.is_empty() {
+            let _ = tokio::fs::write(info.join("exclude"), base + &big.join("\n") + "\n").await;
+        }
+    }
+
     async fn has_head(&self, shadow: &Path, work: &Path) -> bool {
         self.git(shadow, work, &["rev-parse", "--verify", "-q", "HEAD"], GIT_TIMEOUT).await.map(|o| o.ok).unwrap_or(false)
     }
@@ -163,6 +222,24 @@ impl GitCheckpointer {
     }
 }
 
+/// Anchored gitignore pattern that matches exactly the file `name` (a path relative to the work tree, `/`
+/// separated): every glob or otherwise special character is backslash-escaped. `None` for names a pattern
+/// line cannot hold (line breaks).
+fn literal_exclude(name: &str) -> Option<String> {
+    if name.contains(['\n', '\r']) {
+        return None;
+    }
+    let mut p = String::with_capacity(name.len() + 8);
+    p.push('/');
+    for ch in name.chars() {
+        if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '!' | '#' | ' ') {
+            p.push('\\');
+        }
+        p.push(ch);
+    }
+    Some(p)
+}
+
 #[async_trait::async_trait]
 impl Checkpointer for GitCheckpointer {
     async fn snapshot(&self, project_root: &Path, session_id: &str, message_id: &str, label: Option<String>) -> PmResult<Option<Checkpoint>> {
@@ -174,6 +251,8 @@ impl Checkpointer for GitCheckpointer {
         let lock = self.lock_for(&shadow);
         let _g = lock.lock().await;
         self.ensure_repo(&shadow, &work).await?;
+        Self::clear_stale_lock(&shadow).await;
+        self.refresh_excludes(&shadow, &work).await;
         self.git_ok(&shadow, &work, &["add", "-A", "--ignore-errors"], GIT_LONG_TIMEOUT).await.ok();
         let first = !self.has_head(&shadow, &work).await;
         let names = self
@@ -213,6 +292,8 @@ impl Checkpointer for GitCheckpointer {
         }
         let lock = self.lock_for(&shadow);
         let _g = lock.lock().await;
+        Self::clear_stale_lock(&shadow).await;
+        self.refresh_excludes(&shadow, &work).await;
         self.git_ok(&shadow, &work, &["add", "-A", "--ignore-errors"], GIT_LONG_TIMEOUT).await.ok();
         let ns = self
             .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "-z", "--no-renames", &cp.commit], GIT_TIMEOUT)
@@ -250,6 +331,8 @@ impl Checkpointer for GitCheckpointer {
         }
         let lock = self.lock_for(&shadow);
         let _g = lock.lock().await;
+        Self::clear_stale_lock(&shadow).await;
+        self.refresh_excludes(&shadow, &work).await;
         self.git_ok(&shadow, &work, &["add", "-A", "--ignore-errors"], GIT_LONG_TIMEOUT).await.ok();
         let ns = self
             .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "-z", "--no-renames", &cp.commit], GIT_TIMEOUT)
@@ -321,6 +404,48 @@ mod tests {
             }
         }
         assert_eq!(hits, 0);
+    }
+
+    #[test]
+    fn literal_exclude_escapes_globs() {
+        assert_eq!(literal_exclude("a/b.bin").as_deref(), Some("/a/b.bin"));
+        assert_eq!(literal_exclude("#x [1]*?! .bin").as_deref(), Some("/\\#x\\ \\[1\\]\\*\\?\\!\\ .bin"));
+        assert_eq!(literal_exclude("tail "), Some("/tail\\ ".to_string()));
+        assert!(literal_exclude("new\nline").is_none());
+    }
+
+    /// Huge untracked files stay out of the shadow repository, and a stale `index.lock` (git killed mid-add)
+    /// no longer stops every later snapshot.
+    #[tokio::test]
+    async fn big_files_skipped_and_stale_lock_cleared() {
+        if !GitCheckpointer::available().await {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let p = proj.path();
+        std::fs::write(p.join("a.txt"), "one\n").unwrap();
+        for n in ["model.gguf", "we ird [1]*.bin"] {
+            // sparse: instant to create, but git would still read and compress every byte
+            std::fs::File::create(p.join(n)).unwrap().set_len(MAX_SNAPSHOT_FILE + 1).unwrap();
+        }
+        std::fs::write(p.join("[1].bin"), "small, must not be caught by the escaped pattern\n").unwrap();
+        let cp = GitCheckpointer::new(data.path().to_path_buf());
+        let c1 = cp.snapshot(p, "s", "m1", None).await.unwrap().expect("snapshot");
+        assert_eq!(c1.files_changed, 2, "only a.txt and [1].bin are tracked");
+        let shadow = cp.shadow_dir(&best_canonical(p));
+        let lock = shadow.join("index.lock");
+        std::fs::write(&lock, "").unwrap();
+        let old = std::time::SystemTime::now() - STALE_LOCK_AGE - Duration::from_secs(60);
+        std::fs::File::options().write(true).open(&lock).unwrap().set_modified(old).unwrap();
+        std::fs::write(p.join("a.txt"), "two\n").unwrap();
+        let c2 = cp.snapshot(p, "s", "m2", None).await.unwrap().expect("snapshot after a stale lock");
+        assert_eq!(c2.files_changed, 1);
+        let d = cp.diff(p, &c1).await.unwrap();
+        assert_eq!(d.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["a.txt"]);
+        cp.restore(p, &c1).await.unwrap();
+        assert_eq!(std::fs::read_to_string(p.join("a.txt")).unwrap(), "one\n");
+        assert_eq!(std::fs::metadata(p.join("model.gguf")).unwrap().len(), MAX_SNAPSHOT_FILE + 1, "restore leaves big files alone");
     }
 
     #[test]

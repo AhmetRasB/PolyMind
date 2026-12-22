@@ -623,7 +623,9 @@ impl Engine {
                 slash::Slash::NotCommand => {}
                 slash::Slash::Replace(t) => text = t,
                 slash::Slash::Note(level, note) => {
-                    self.emit_instant_run(&run_id, &session, Some((level, note)));
+                    // `/plan` and `/act` changed the stored mode: the run reports the mode the chat is in now
+                    let fresh = self.load_session(&session.id).await.unwrap_or(session);
+                    self.emit_instant_run(&run_id, &fresh, Some((level, note)));
                     return Ok(run_id);
                 }
                 slash::Slash::Action(a) => action = Some(a),
@@ -783,6 +785,14 @@ impl Engine {
         Ok(self.launch(&session, rp))
     }
 
+    /// Waits (bounded) until no run of the session is registered any more.
+    pub(crate) async fn wait_session_idle(&self, session_id: &str, max: std::time::Duration) {
+        let until = std::time::Instant::now() + max;
+        while lock(&self.runs).values().any(|r| r.session_id == session_id) && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     fn ensure_idle(&self, session_id: &str) -> PmResult<()> {
         if lock(&self.runs).values().any(|r| r.session_id == session_id) {
             return Err(PmError::Invalid("a run is still active in this session; cancel it first".into()));
@@ -808,6 +818,9 @@ impl Engine {
         }
         if matches!(mode, RestoreMode::Task | RestoreMode::FilesAndTask) {
             self.cancel_session(session_id);
+            // A cancelled run still stores its partial answer on the way out; truncating before it has left would
+            // leave that answer after the restored point.
+            self.wait_session_idle(session_id, std::time::Duration::from_secs(5)).await;
             self.deps.store.truncate_after(session_id, &cp.message_id).await?;
             let _ = compact::clear_summary(&self.deps.store, session_id).await;
         }

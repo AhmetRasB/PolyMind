@@ -708,3 +708,45 @@ async fn closing_message_does_not_claim_tests_that_never_ran() {
     assert!(out.message.contains("Tests: Not run (no test runner found)"), "{}", out.message);
     assert!(!out.message.contains("Tests: Passed") && !out.message.contains("verified in your project"), "{}", out.message);
 }
+
+#[tokio::test]
+async fn stop_while_the_developer_fixes_failing_tests_is_a_stop_not_a_partial_run() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("go.mod"), "").unwrap();
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let r = runner(move |m, p| {
+        if p.contains("Independent Code Reviewer") {
+            Ok("STATUS: APPROVED".into())
+        } else if p.starts_with("Tests failed with the following output:") {
+            t2.cancel();
+            Err("cancelled".into())
+        } else {
+            Ok(format!("done by {m}"))
+        }
+    });
+    // a huge failing test log: only its end goes back to the agents
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 1) });
+    struct LoudShell(Arc<FakeShell>);
+    #[async_trait]
+    impl ShellRunner for LoudShell {
+        async fn run(&self, command: &str, cwd: &Path, t: Duration, c: &CancellationToken) -> Result<ProcOutput, ProcError> {
+            let mut o = self.0.run(command, cwd, t, c).await?;
+            o.stdout = format!("{}\nLAST ERROR LINE", "noise line\n".repeat(100_000));
+            Ok(o)
+        }
+    }
+    let mut env = (*env_with(r.clone(), None, d.path())).clone();
+    env.shell = Arc::new(LoudShell(shell.clone()));
+    let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(Arc::new(env), gate, exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &token).await;
+    assert!(out.cancelled && !out.success && out.status == "cancelled", "{out:?}");
+    assert_eq!(events_of(&got, "finished")[0]["status"], "cancelled");
+    assert!(events_of(&got, "deployResult").is_empty());
+    let calls = r.calls.lock().unwrap().clone();
+    let fix = calls.iter().find(|c| c.prompt.starts_with("Tests failed with the following output:")).expect("fix prompt");
+    assert!(fix.prompt.contains("LAST ERROR LINE") && fix.prompt.chars().count() < 13_000, "{}", fix.prompt.len());
+    assert!(calls.iter().filter(|c| c.model == "fake/tester").all(|c| c.prompt.chars().count() < 20_000));
+}

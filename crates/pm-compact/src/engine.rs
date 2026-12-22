@@ -19,6 +19,14 @@ use crate::tokens::estimate_tokens;
 /// Prefix of the one-line footer appended to every compacted output.
 pub const FOOTER_PREFIX: &str = "[compact:";
 
+/// Largest body (bytes) sent before the footer. The engine clips every tool output at 100 000 bytes;
+/// a longer body would lose its footer, and with it the handle that makes the cut part recoverable.
+/// Larger bodies are cut here at a line boundary instead, with a note and the footer kept.
+pub const MAX_BODY_BYTES: usize = 96_000;
+
+/// Mirrored originals older than this are deleted when a compactor is built from a config.
+pub const PERSIST_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30 * 24 * 60 * 60);
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum ContentKind {
@@ -106,6 +114,58 @@ fn detect(tool: &str, text: &str) -> ContentKind {
     }
 }
 
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    i = i.min(s.len());
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+fn ceil_boundary(s: &str, mut i: usize) -> usize {
+    while i < s.len() && !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
+/// Cut a body longer than [`MAX_BODY_BYTES`] to its head (about two thirds) and tail, at line breaks
+/// where possible, with a note in between. `exact` = the body is the original itself, so the note can
+/// name the original lines that were left out. `None` when the body already fits.
+pub(crate) fn cut_body(body: &str, exact: bool) -> Option<String> {
+    if body.len() <= MAX_BODY_BYTES {
+        return None;
+    }
+    let room = MAX_BODY_BYTES - 240; // the note
+    let head_max = room * 2 / 3;
+    let tail_max = room - head_max;
+    let mut h = floor_boundary(body, head_max);
+    if let Some(nl) = body[..h].rfind('\n') {
+        if nl >= h / 2 {
+            h = nl;
+        }
+    }
+    let mut t = ceil_boundary(body, body.len() - tail_max);
+    if let Some(nl) = body[t..].find('\n') {
+        if nl < tail_max / 2 {
+            t += nl + 1;
+        }
+    }
+    let (head, tail) = (&body[..h], &body[t..]);
+    let left_out = t - h;
+    let note = if exact {
+        let head_aligned = body.as_bytes().get(h) == Some(&b'\n');
+        let tail_aligned = body.as_bytes()[t - 1] == b'\n';
+        let a = head.matches('\n').count() + 1 + usize::from(head_aligned);
+        let first_tail = body[..t].matches('\n').count() + 1;
+        let b = if tail_aligned { first_tail - 1 } else { first_tail };
+        format!("… original lines {a}-{b} not shown ({left_out} bytes); recover_output start={a} end={b} …")
+    } else {
+        format!("… {left_out} bytes not shown here; the full original is kept: recover_output with grep, or start/end …")
+    };
+    Some(format!("{head}\n{note}\n{tail}"))
+}
+
 pub struct Compactor {
     pub(crate) store: Arc<OriginalStore>,
     pub(crate) meter: Arc<SavingsMeter>,
@@ -116,9 +176,15 @@ impl Compactor {
         Arc::new(Self { store, meter: Arc::new(SavingsMeter::default()) })
     }
 
-    /// Memory-only store sized from the config (and mirrored to `persistDir` when set).
+    /// Memory-only store sized from the config (and mirrored to `persistDir` when set). Mirrored
+    /// originals older than [`PERSIST_MAX_AGE`] are pruned on a background thread, so the directory
+    /// does not grow without bound.
     pub fn from_config(cfg: &CompactConfig) -> Arc<Self> {
-        Self::new(OriginalStore::new(cfg.store_max_bytes, cfg.persist_dir.as_ref().map(std::path::PathBuf::from)))
+        let dir = cfg.persist_dir.as_ref().map(std::path::PathBuf::from);
+        if let Some(d) = dir.clone() {
+            let _ = std::thread::Builder::new().name("pm-compact-prune".into()).spawn(move || OriginalStore::prune_dir(&d, PERSIST_MAX_AGE));
+        }
+        Self::new(OriginalStore::new(cfg.store_max_bytes, dir))
     }
 
     pub fn store(&self) -> &Arc<OriginalStore> {
@@ -173,14 +239,19 @@ impl Compactor {
         let body = match kind {
             ContentKind::Verbatim => {
                 if !full {
-                    return pass(kind);
-                }
+                    // lite never edits file contents; only a body the engine would clip anyway is cut (below)
+                    if text.len() <= MAX_BODY_BYTES {
+                        return pass(kind);
+                    }
+                    text.to_string()
+                } else {
                 let items: Vec<Item> = text
                     .split('\n')
                     .enumerate()
                     .map(|(i, l)| Item { no: i + 1, to: i + 1, text: l.to_string(), marker: false })
                     .collect();
                 lines::render(&lines::budget(items, max_tokens.saturating_mul(2), Profile::TEXT))
+                }
             }
             ContentKind::Json => match jsonc::parse(text) {
                 Some(v) => jsonc::compact(text, &v, full, max_tokens),
@@ -206,11 +277,18 @@ impl Compactor {
         } else {
             body
         };
+        // a body over the engine's clip limit is cut here, keeping the footer (and so the handle)
+        let (body, cut) = match cut_body(&body, body == text) {
+            Some(b) => (b, true),
+            None => (body, false),
+        };
         let body_tokens = estimate_tokens(&body);
         let footer_est = 28;
         let after = body_tokens + footer_est;
         let saved = before.saturating_sub(after);
-        if after >= before || saved < cfg.min_savings_tokens || (saved as f32) < cfg.min_savings_ratio * before as f32 || body == text {
+        // a cut body skips the savings thresholds: sending it as it was would lose the end without a handle
+        let too_small = saved < cfg.min_savings_tokens || (saved as f32) < cfg.min_savings_ratio * before as f32;
+        if after >= before || (too_small && !cut) || body == text {
             return pass(kind);
         }
         let id = self.store.put(text);

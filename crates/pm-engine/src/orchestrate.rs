@@ -269,6 +269,14 @@ impl Engine {
             LoopOutcome { text: ok.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n\n"), stop: StopReason::EndTurn, error: None, usage: Usage::default() }
         };
         self.finish_run(&rp, &outcome);
+        // A new chat that starts with "@a @b ..." gets a title like any other chat.
+        if outcome.stop == StopReason::EndTurn {
+            let e = self.clone();
+            let sid = session.id.clone();
+            tokio::spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(45), e.maybe_title(&sid)).await;
+            });
+        }
     }
 
     async fn fanout_one(

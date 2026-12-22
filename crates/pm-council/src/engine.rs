@@ -56,6 +56,10 @@ fn command_missing(o: &ProcOutput) -> bool {
     o.code == 127 || o.code == 9009 || text.contains("command not found") || text.contains("is not recognized as an internal or external command")
 }
 
+/// Characters of test / build output handed back to an agent as feedback: the end, where the errors are. Full logs
+/// can run to megabytes, which no agent prompt (or command line) takes.
+const FEEDBACK_CHARS: usize = 12_000;
+
 fn head(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -948,7 +952,7 @@ impl PlanExecutor {
                                     format!("✗ Testler Başarısız Oldu (Çıkış Kodu: {})\n\n{}", run.code, tail(&test_output, 2000)),
                                 ),
                             );
-                            test_feedback = test_output;
+                            test_feedback = tail(&test_output, FEEDBACK_CHARS);
                             test_attempt += 1;
                         }
                     }
@@ -983,11 +987,19 @@ impl PlanExecutor {
         if !test_approved {
             out.tests_passed = Some(false);
             let fb = head(&test_feedback, 200);
-            if self.coder_pool.candidates.len() > 1 {
+            let swapped = self.coder_pool.candidates.len() > 1;
+            if swapped {
                 coder = self.coder_pool.swap_to_next(&t(lang, format!("Tests failed after 3 attempts: {fb}"), format!("Testler 3 denemede geçmedi: {fb}")), lang, events);
             }
             let cn = coder.name();
-            events.message("warn", t(lang, format!("New Coder ({cn}) is stepping in to resolve test failures..."), format!("Yeni Coder ({cn}) test hatalarını çözmek için devreye giriyor...")));
+            events.message(
+                "warn",
+                if swapped {
+                    t(lang, format!("New Coder ({cn}) is stepping in to resolve test failures..."), format!("Yeni Coder ({cn}) test hatalarını çözmek için devreye giriyor..."))
+                } else {
+                    t(lang, format!("{cn} is stepping in to resolve test failures..."), format!("{cn} test hatalarını çözmek için devreye giriyor..."))
+                },
+            );
             events.emit(CouncilEvent::PhaseStarted {
                 phase: 3,
                 name: t(lang, "Test fix", "Test düzeltme"),
@@ -1012,7 +1024,15 @@ impl PlanExecutor {
                     cancel,
                 )
                 .await;
+            let mut fix_resp = fix_resp;
+            if cancel.is_cancelled() && !fix_resp.usable() {
+                fix_resp.cancelled = true;
+            }
+            let stopped = fix_resp.cancelled;
             events.emit(agent_output(3, fix_resp));
+            if stopped {
+                return self.cancelled(events, out, lang);
+            }
         }
 
         // ============ STAGE 4: UI / FRONTEND BUILD CHECK (max 3 retries) ============
@@ -1130,8 +1150,8 @@ impl PlanExecutor {
                                     &coder,
                                     &t(
                                         lang,
-                                        format!("UI / build check failed with the following error:\n{ui_output}\nPlease fix the files."),
-                                        format!("UI / build testi şu hatayla başarısız oldu:\n{ui_output}\nLütfen dosyaları açarak düzelt."),
+                                        format!("UI / build check failed with the following error:\n{}\nPlease fix the files.", tail(&ui_output, FEEDBACK_CHARS)),
+                                        format!("UI / build testi şu hatayla başarısız oldu:\n{}\nLütfen dosyaları açarak düzelt.", tail(&ui_output, FEEDBACK_CHARS)),
                                     ),
                                     path,
                                     true,
@@ -1164,6 +1184,11 @@ impl PlanExecutor {
                     "Bu projede özel bir UI/Frontend build komutu bulunamadı; ekran testi aşaması tamamlandı.",
                 ),
             );
+        }
+
+        // Stopped while a developer was fixing the last test / build failure: that is a stop, not a "partial" result.
+        if cancel.is_cancelled() {
+            return self.cancelled(events, out, lang);
         }
 
         // A run whose tests or build failed (or could not run) is not a success, and nothing unverified is deployed.

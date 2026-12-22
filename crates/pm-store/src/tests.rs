@@ -389,7 +389,7 @@ async fn kv_list_prefix_is_case_sensitive_and_literal() {
     assert_eq!(keys(s.kv_list("ch/a%").await.unwrap()), vec!["ch/a%c/1"]);
     assert_eq!(keys(s.kv_list("ch/a\\").await.unwrap()), vec!["ch/a\\c/1"]);
     assert_eq!(keys(s.kv_list("ch/ğü").await.unwrap()), vec!["ch/ğüş/1"]);
-    assert_eq!(s.kv_list("").await.unwrap().len(), 6); // includes the seed marker
+    assert_eq!(s.kv_list("").await.unwrap().len(), 7); // includes the two seed markers
 }
 
 #[tokio::test]
@@ -434,4 +434,139 @@ async fn concurrent_first_open_of_one_file() {
     assert_eq!(s.list_agents().await.unwrap().len(), 6);
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The desktop app and the CLI open the same file. A write that reads first (append_message, truncate_after,
+/// delete_session) must wait for the other process's write instead of failing with "database is locked".
+#[tokio::test(flavor = "multi_thread")]
+async fn write_waits_for_a_writer_in_another_connection() {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    let path = dir.join("db.sqlite");
+    let s = SqliteStore::open(&path).unwrap();
+    s.upsert_session(&session("a", None, None, 1)).await.unwrap();
+    s.append_message("a", &msg("m0", "zero")).await.unwrap();
+    let mut other = Connection::open(&path).unwrap();
+    other.busy_timeout(std::time::Duration::from_secs(5)).unwrap();
+    let tx = other.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).unwrap();
+    tx.execute("INSERT INTO kv(key, json) VALUES ('other', '1')", []).unwrap();
+    let s2 = s.clone();
+    let append = tokio::spawn(async move { s2.append_message("a", &msg("m1", "one")).await });
+    let s3 = s.clone();
+    let truncate = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        s3.truncate_after("a", "m0").await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    tx.commit().unwrap();
+    append.await.unwrap().unwrap();
+    truncate.await.unwrap().unwrap();
+    assert_eq!(s.kv_get("other").await.unwrap(), Some(serde_json::json!(1)));
+    drop(s);
+    drop(other);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn temp_db() -> (PathBuf, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    let path = dir.join("db.sqlite");
+    (dir, path)
+}
+
+#[tokio::test]
+async fn builtin_added_by_a_later_build_reaches_an_existing_database() {
+    let (dir, path) = temp_db();
+    {
+        // pretend this database was seeded by a build that did not have "docs" yet
+        let s = SqliteStore::open(&path).unwrap();
+        s.delete_agent("builtin:docs").await.unwrap();
+        s.delete_agent("builtin:coder").await.unwrap(); // the user removed this one
+        let ids: Vec<&str> = vec!["builtin:planner", "builtin:coder", "builtin:reviewer", "builtin:researcher", "builtin:tester"];
+        s.kv_set("store/agents_seeded_ids", &serde_json::json!(ids)).await.unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    let ids: Vec<String> = s.list_agents().await.unwrap().into_iter().map(|a| a.id).collect();
+    assert!(ids.contains(&"builtin:docs".to_string()), "new built-in not added: {ids:?}");
+    assert!(!ids.contains(&"builtin:coder".to_string()), "deleted built-in came back: {ids:?}");
+    let seeded = s.kv_get("store/agents_seeded_ids").await.unwrap().unwrap();
+    assert_eq!(seeded.as_array().unwrap().len(), 6);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn database_with_only_the_old_seed_marker_keeps_deleted_builtins_deleted() {
+    let (dir, path) = temp_db();
+    {
+        let s = SqliteStore::open(&path).unwrap();
+        s.delete_agent("builtin:coder").await.unwrap();
+        s.kv_delete("store/agents_seeded_ids").await.unwrap(); // as written by an older build
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(s.list_agents().await.unwrap().len(), 5);
+    assert_eq!(s.kv_get("store/agents_seeded_ids").await.unwrap().unwrap().as_array().unwrap().len(), 6);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn database_from_a_newer_build_still_opens() {
+    let (dir, path) = temp_db();
+    {
+        let s = SqliteStore::open(&path).unwrap();
+        s.kv_set("k", &serde_json::json!("v")).await.unwrap();
+        s.conn.lock().unwrap().execute("INSERT INTO schema_migrations(version, applied_at) VALUES (99, 0)", []).unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(s.kv_get("k").await.unwrap(), Some(serde_json::json!("v")));
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn search_skips_unreadable_rows_and_handles_turkish() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("a", None, None, 1)).await.unwrap();
+    s.append_message("a", &msg("m1", "İstanbul'da güzel bir gün")).await.unwrap();
+    s.append_message("a", &msg("m2", "Çalışma planı hazır")).await.unwrap();
+    assert_eq!(s.search_messages("istanbul", 10).await.unwrap().len(), 1);
+    assert_eq!(s.search_messages("GÜZEL", 10).await.unwrap().len(), 1);
+    assert_eq!(s.search_messages("calisma", 10).await.unwrap().len(), 0); // dotless ı is a letter of its own
+    assert_eq!(s.search_messages("çalış", 10).await.unwrap().len(), 1);
+    // a damaged message row must not make the whole search fail
+    s.conn.lock().unwrap().execute("UPDATE messages SET json='{}' WHERE id='m1'", []).unwrap();
+    s.append_message("a", &msg("m3", "İstanbul yine")).await.unwrap();
+    let r = s.search_messages("istanbul", 10).await.unwrap();
+    assert_eq!(r.iter().map(|(_, m)| m.id.as_str()).collect::<Vec<_>>(), vec!["m3"]);
+}
+
+#[tokio::test]
+async fn recent_usage_skips_an_unreadable_row() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.record_usage(&usage("u1", "p", "m", true, 1, "chat")).await.unwrap();
+    s.record_usage(&usage("u2", "p", "m", true, 2, "chat")).await.unwrap();
+    s.conn.lock().unwrap().execute("UPDATE usage SET json='{}' WHERE id='u2'", []).unwrap();
+    let l = s.recent_usage(10).await.unwrap();
+    assert_eq!(l.iter().map(|u| u.id.as_str()).collect::<Vec<_>>(), vec!["u1"]);
+}
+
+#[tokio::test]
+async fn messages_keep_order_on_reappend_and_truncate_cleans_search() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("a", None, None, 1)).await.unwrap();
+    for (id, t) in [("m1", "alpha"), ("m2", "beta"), ("m3", "gamma")] {
+        s.append_message("a", &msg(id, t)).await.unwrap();
+    }
+    // re-appending an existing id updates it in place (streaming), it does not move to the end
+    s.append_message("a", &msg("m1", "alpha edited")).await.unwrap();
+    let ids = |l: Vec<Message>| l.into_iter().map(|m| m.id).collect::<Vec<_>>();
+    assert_eq!(ids(s.list_messages("a").await.unwrap()), vec!["m1", "m2", "m3"]);
+    assert_eq!(s.search_messages("edited", 10).await.unwrap().len(), 1);
+    assert_eq!(s.search_messages("alpha", 10).await.unwrap().len(), 1);
+    s.truncate_after("a", "m1").await.unwrap();
+    assert!(s.search_messages("gamma", 10).await.unwrap().is_empty());
+    // new messages after a truncate continue after the kept one
+    s.append_message("a", &msg("m4", "delta")).await.unwrap();
+    assert_eq!(ids(s.list_messages("a").await.unwrap()), vec!["m1", "m4"]);
+    assert!(matches!(s.truncate_after("a", "nope").await, Err(PmError::NotFound(_))));
+    assert!(matches!(s.update_message("a", &msg("nope", "x")).await, Err(PmError::NotFound(_))));
 }

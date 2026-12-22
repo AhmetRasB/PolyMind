@@ -71,22 +71,27 @@ impl OriginalStore {
                     continue;
                 }
                 None => {
-                    g.bytes += content.len() as u64;
-                    g.map.insert(id.clone(), Arc::from(content));
-                    g.order.push_back(id.clone());
-                    while g.bytes > self.max_bytes && g.order.len() > 1 {
-                        if let Some(old) = g.order.pop_front() {
-                            if let Some(v) = g.map.remove(&old) {
-                                g.bytes = g.bytes.saturating_sub(v.len() as u64);
-                            }
-                        }
-                    }
+                    self.insert_locked(&mut g, id.clone(), Arc::from(content));
                     break id;
                 }
             }
         };
         self.persist(&id, content);
         id
+    }
+
+    /// Insert under the lock, then evict the oldest entries beyond the byte cap (the newest always stays).
+    fn insert_locked(&self, g: &mut Inner, id: String, content: Arc<str>) {
+        g.bytes += content.len() as u64;
+        g.map.insert(id.clone(), content);
+        g.order.push_back(id);
+        while g.bytes > self.max_bytes && g.order.len() > 1 {
+            if let Some(old) = g.order.pop_front() {
+                if let Some(v) = g.map.remove(&old) {
+                    g.bytes = g.bytes.saturating_sub(v.len() as u64);
+                }
+            }
+        }
     }
 
     fn path_for(&self, id: &str) -> Option<PathBuf> {
@@ -101,8 +106,12 @@ impl OriginalStore {
             return;
         }
         let content = content.to_string();
+        // a per-write temp name: two compactors (the settings screen builds a new one) may store the same
+        // output at once, and a shared `<id>.tmp` would let one rename the other's half-written file
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path.with_extension(format!("{}-{seq}.tmp", std::process::id()));
         let write = move || {
-            let tmp = path.with_extension("tmp");
             if std::fs::write(&tmp, content.as_bytes()).is_ok() && std::fs::rename(&tmp, &path).is_err() {
                 let _ = std::fs::remove_file(&tmp);
             }
@@ -119,6 +128,22 @@ impl OriginalStore {
     pub fn get(&self, id: &str) -> Option<Arc<str>> {
         let id = parse_handle(id)?;
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).map.get(&id).cloned()
+    }
+
+    /// Memory, then disk, read on the calling thread; a disk hit is cached in memory so it is read once.
+    /// Used while a request's history is prepared, where old handles from before a restart (or evicted
+    /// from memory) must still resolve. Files are small and local, so the blocking read is brief.
+    pub fn get_or_load(&self, id: &str) -> Option<Arc<str>> {
+        let id = parse_handle(id)?;
+        if let Some(v) = self.get(&id) {
+            return Some(v);
+        }
+        let text: Arc<str> = Arc::from(std::fs::read_to_string(self.path_for(&id)?).ok()?);
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !g.map.contains_key(&id) {
+            self.insert_locked(&mut g, id, text.clone());
+        }
+        Some(text)
     }
 
     /// Memory, then disk (read on a blocking thread when called inside a runtime).
@@ -186,6 +211,40 @@ mod tests {
         let c = s.put(&format!("{big}3"));
         assert!(s.get(&a).is_none());
         assert!(s.get(&b).is_some() || s.get(&c).is_some());
+    }
+
+    #[test]
+    fn prune_removes_only_old_mirror_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = OriginalStore::new(1 << 20, Some(dir.path().to_path_buf()));
+        let id = s.put("fresh original"); // no runtime: written synchronously
+        let fresh = dir.path().join(format!("{id}.txt"));
+        let old = dir.path().join("00000000deadbeef.txt");
+        let stale_tmp = dir.path().join("00000000deadbeef.1-0.tmp");
+        let other = dir.path().join("notes.md");
+        for p in [&old, &stale_tmp, &other] {
+            std::fs::write(p, "x").unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            f.set_modified(SystemTime::now() - Duration::from_secs(40 * 24 * 3600)).unwrap();
+        }
+        assert_eq!(OriginalStore::prune_dir(dir.path(), Duration::from_secs(30 * 24 * 3600)), 2);
+        assert!(fresh.exists() && other.exists() && !old.exists() && !stale_tmp.exists());
+        // nothing left behind by the write itself
+        assert!(std::fs::read_dir(dir.path()).unwrap().flatten().all(|e| e.path().extension().map(|x| x != "tmp").unwrap_or(true)));
+    }
+
+    #[test]
+    fn get_or_load_reads_disk_once_and_caches() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = OriginalStore::new(1 << 20, Some(dir.path().to_path_buf()));
+        let id = s1.put("from before a restart");
+        let s2 = OriginalStore::new(1 << 20, Some(dir.path().to_path_buf()));
+        assert!(s2.get(&id).is_none());
+        assert_eq!(&*s2.get_or_load(&handle_for(&id)).unwrap(), "from before a restart");
+        std::fs::remove_file(dir.path().join(format!("{id}.txt"))).unwrap();
+        assert_eq!(&*s2.get(&id).unwrap(), "from before a restart");
+        assert!(s2.get_or_load("0123456789abcdef").is_none());
+        assert!(OriginalStore::memory_only().get_or_load(&id).is_none());
     }
 
     #[tokio::test]

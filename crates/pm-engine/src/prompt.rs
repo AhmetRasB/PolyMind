@@ -29,6 +29,16 @@ fn target_label(t: &RouteTarget) -> String {
     }
 }
 
+/// `UTC`, `UTC+03:00`, `UTC-05:30`.
+pub(crate) fn utc_offset_label(offset_s: i32) -> String {
+    if offset_s == 0 {
+        return "UTC".into();
+    }
+    let sign = if offset_s < 0 { '-' } else { '+' };
+    let a = offset_s.unsigned_abs();
+    format!("UTC{sign}{:02}:{:02}", a / 3600, (a % 3600) / 60)
+}
+
 pub(crate) fn build_system_prompt(i: &PromptInput<'_>) -> String {
     let mut s = String::new();
     s.push_str(
@@ -39,14 +49,17 @@ prefer doing the work with tools over describing it. Never invent file contents 
     if !i.model_label.is_empty() {
         s.push_str(&format!("You are currently running as model: {}.\n", i.model_label));
     }
-    let (y, m, d) = ymd(now_ms());
+    // The user's calendar date, not UTC: at 01:30 in Istanbul (UTC+3) UTC still says yesterday. The offset is
+    // stated so "today"/"tomorrow" in a request are read the same way the user means them.
+    let offset_s = chrono::Local::now().offset().local_minus_utc();
+    let (y, m, d) = ymd(now_ms() + offset_s as i64 * 1000);
     s.push_str("\n# Environment\n");
     s.push_str(&format!("- OS: {} ({})\n", std::env::consts::OS, std::env::consts::ARCH));
     match i.cwd {
         Some(c) => s.push_str(&format!("- Working directory: {}\ncwd: {}\n", c.display(), c.display())),
         None => s.push_str("- Working directory: none (no project folder is open; file tools are unavailable or limited)\n"),
     }
-    s.push_str(&format!("- Date: {y:04}-{m:02}-{d:02}\n"));
+    s.push_str(&format!("- Date: {y:04}-{m:02}-{d:02} ({})\n", utc_offset_label(offset_s)));
     if let Some(b) = &i.disk.git_branch {
         s.push_str(&format!("- Git branch: {b}\n"));
     }

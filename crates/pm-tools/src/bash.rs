@@ -167,30 +167,60 @@ const MAX_FG_BUFFER: usize = 2_000_000;
 /// A line longer than this (or output without newlines) is flushed in pieces.
 const MAX_LINE_BYTES: usize = 64 * 1024;
 
+/// Live progress is batched: at most one event per interval per stream. One event per line made a chatty
+/// build send hundreds of thousands of frames, each carrying the whole visible tail, to the UI.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+/// Progress text waiting for the next event; older lines are dropped first (the UI shows a tail anyway).
+const MAX_PENDING_PROGRESS: usize = 16 * 1024;
+
+type Progress = (EventSink, String, String, String);
+
+fn emit_progress(progress: &Option<Progress>, pending: &mut String, last: &mut Option<tokio::time::Instant>) {
+    if pending.is_empty() {
+        return;
+    }
+    let text = std::mem::take(pending);
+    *last = Some(tokio::time::Instant::now());
+    if let Some((sink, run, session, call)) = progress {
+        sink.emit(AgentEvent::ToolCallProgress { run_id: run.clone(), session_id: session.clone(), call_id: call.clone(), text });
+    }
+}
+
 fn pump<R: AsyncRead + Unpin + Send + 'static>(
     r: R,
     buf: Buffer,
-    progress: Option<(EventSink, String, String, String)>,
+    progress: Option<Progress>,
     cap: usize,
     keep_head: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rd = BufReader::new(r);
         let mut line: Vec<u8> = Vec::new();
+        let mut pending = String::new();
+        let mut last_emit: Option<tokio::time::Instant> = None;
         loop {
-            let (consumed, complete, eof) = match rd.fill_buf().await {
-                Err(_) => (0, true, true),
-                Ok([]) => (0, true, true),
-                Ok(avail) => match avail.iter().position(|b| *b == b'\n') {
-                    Some(i) => {
-                        line.extend_from_slice(&avail[..=i]);
-                        (i + 1, true, false)
-                    }
-                    None => {
-                        line.extend_from_slice(avail);
-                        (avail.len(), line.len() >= MAX_LINE_BYTES, false)
-                    }
-                },
+            let due = last_emit.map(|t| t + PROGRESS_INTERVAL);
+            let step = tokio::select! {
+                r = rd.fill_buf() => Some(match r {
+                    Err(_) => (0, true, true),
+                    Ok([]) => (0, true, true),
+                    Ok(avail) => match avail.iter().position(|b| *b == b'\n') {
+                        Some(i) => {
+                            line.extend_from_slice(&avail[..=i]);
+                            (i + 1, true, false)
+                        }
+                        None => {
+                            line.extend_from_slice(avail);
+                            (avail.len(), line.len() >= MAX_LINE_BYTES, false)
+                        }
+                    },
+                }),
+                // Quiet stream with batched text waiting: send it once the interval is over.
+                _ = tokio::time::sleep_until(due.unwrap_or_else(tokio::time::Instant::now)), if due.is_some() && !pending.is_empty() => None,
+            };
+            let Some((consumed, complete, eof)) = step else {
+                emit_progress(&progress, &mut pending, &mut last_emit);
+                continue;
             };
             rd.consume(consumed);
             if complete && !line.is_empty() {
@@ -209,16 +239,25 @@ fn pump<R: AsyncRead + Unpin + Send + 'static>(
                 if let Ok(mut b) = buf.lock() {
                     b.push(&s, cap, keep_head);
                 }
-                if let Some((sink, run, session, call)) = &progress {
-                    sink.emit(AgentEvent::ToolCallProgress {
-                        run_id: run.clone(),
-                        session_id: session.clone(),
-                        call_id: call.clone(),
-                        text: s.trim_end_matches(['\r', '\n']).chars().take(2000).collect(),
-                    });
+                if progress.is_some() {
+                    if !pending.is_empty() {
+                        pending.push('\n');
+                    }
+                    pending.extend(s.trim_end_matches(['\r', '\n']).chars().take(2000));
+                    if pending.len() > MAX_PENDING_PROGRESS {
+                        let mut cut = pending.len() - MAX_PENDING_PROGRESS;
+                        while !pending.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        pending.drain(..cut);
+                    }
+                    if last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL) {
+                        emit_progress(&progress, &mut pending, &mut last_emit);
+                    }
                 }
             }
             if eof {
+                emit_progress(&progress, &mut pending, &mut last_emit);
                 break;
             }
         }
@@ -255,9 +294,26 @@ pub struct JobTable {
     jobs: Mutex<HashMap<String, Arc<Job>>>,
 }
 
+/// Finished background jobs kept for `bash_output` (each holds up to `MAX_BG_BUFFER` of output). Older
+/// finished jobs are forgotten when a new job starts; running jobs are never dropped.
+const MAX_FINISHED_JOBS: usize = 16;
+
 impl JobTable {
     fn get(&self, id: &str) -> Option<Arc<Job>> {
         self.jobs.lock().ok()?.get(id).cloned()
+    }
+
+    fn insert(&self, id: String, job: Arc<Job>) {
+        let mut t = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let mut finished: Vec<(Instant, String)> =
+            t.iter().filter(|(_, j)| j.done.load(Ordering::SeqCst)).map(|(k, j)| (j.started, k.clone())).collect();
+        if finished.len() >= MAX_FINISHED_JOBS {
+            finished.sort();
+            for (_, k) in finished.iter().take(finished.len() + 1 - MAX_FINISHED_JOBS) {
+                t.remove(k);
+            }
+        }
+        t.insert(id, job);
     }
 }
 
@@ -382,9 +438,7 @@ impl Tool for Bash {
                 command: inp.command.clone(),
                 started: Instant::now(),
             });
-            if let Ok(mut t) = self.jobs.jobs.lock() {
-                t.insert(id.clone(), job.clone());
-            }
+            self.jobs.insert(id.clone(), job.clone());
             let readers: Vec<_> = [stdout.map(|s| pump(s, buf.clone(), None, MAX_BG_BUFFER, false)), stderr.map(|s| pump(s, buf.clone(), None, MAX_BG_BUFFER, false))]
                 .into_iter()
                 .flatten()
@@ -489,7 +543,7 @@ impl Tool for BashOutput {
             Err(e) => return e,
         };
         let Some(job) = self.jobs.get(&inp.job_id) else {
-            return ToolOutput::err(format!("No such job: {}", inp.job_id));
+            return ToolOutput::err(format!("No such job: {} (finished jobs are forgotten once newer jobs start).", inp.job_id));
         };
         let (buf, dropped) = job.buf.lock().map(|b| (b.text.clone(), b.dropped)).unwrap_or_default();
         let mut pos = job.read_pos.lock().unwrap_or_else(|e| e.into_inner());
@@ -545,7 +599,7 @@ impl Tool for KillJob {
             Err(e) => return e,
         };
         let Some(job) = self.jobs.get(&inp.job_id) else {
-            return ToolOutput::err(format!("No such job: {}", inp.job_id));
+            return ToolOutput::err(format!("No such job: {} (finished jobs are forgotten once newer jobs start).", inp.job_id));
         };
         if job.done.load(Ordering::SeqCst) {
             return ToolOutput::ok(format!("Job {} already exited.", inp.job_id));
@@ -653,6 +707,56 @@ mod tests {
         let r = b.call(json!({"command":"head -c 200000 /dev/zero | tr '\\0' 'a'; printf END"}), &ctx(d.path())).await;
         assert!(!r.is_error, "{}", r.content);
         assert!(r.content.starts_with("aaaa") && r.content.ends_with("END"), "{}", &r.content[r.content.len().saturating_sub(100)..]);
+    }
+
+    /// A command printing many lines sends a handful of batched progress events, not one per line, and
+    /// nothing is lost: the last line still arrives.
+    #[tokio::test]
+    async fn progress_is_batched() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Bash::new(ToolsConfig::default(), Arc::new(JobTable::default()));
+        if !matches!(b.shell.kind, ShellKind::Posix) {
+            return;
+        }
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let s2 = seen.clone();
+        let mut c = ctx(d.path());
+        c.events = EventSink::new(move |e| {
+            if let AgentEvent::ToolCallProgress { text, .. } = e {
+                s2.lock().unwrap().push(text);
+            }
+        });
+        let r = b.call(json!({"command":"i=0; while [ $i -lt 20000 ]; do echo line$i; i=$((i+1)); done; sleep 0.4; echo tail-after-pause"}), &c).await;
+        assert!(!r.is_error, "{}", r.content);
+        let ev = seen.lock().unwrap().clone();
+        assert!(ev.len() < 2000, "{} progress events for 20001 lines", ev.len());
+        assert!(ev.iter().any(|t| t.contains("line0")), "first line missing");
+        assert!(ev.last().is_some_and(|t| t.ends_with("tail-after-pause")), "{:?}", ev.last());
+        assert!(ev.iter().all(|t| t.len() <= MAX_PENDING_PROGRESS + 2000));
+    }
+
+    #[test]
+    fn finished_jobs_are_pruned() {
+        let t = JobTable::default();
+        let mk = |done: bool| {
+            Arc::new(Job {
+                buf: Arc::default(),
+                read_pos: Mutex::new(0),
+                exit: AtomicI64::new(0),
+                done: AtomicBool::new(done),
+                kill: CancellationToken::new(),
+                command: "x".into(),
+                started: Instant::now(),
+            })
+        };
+        t.insert("running".into(), mk(false));
+        for i in 0..40 {
+            t.insert(format!("done{i}"), mk(true));
+        }
+        let n = t.jobs.lock().unwrap().len();
+        assert!(n <= MAX_FINISHED_JOBS + 1, "{n}");
+        assert!(t.get("running").is_some(), "running jobs are never pruned");
+        assert!(t.get("done39").is_some(), "the newest job is kept");
     }
 
     #[tokio::test]

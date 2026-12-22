@@ -276,3 +276,125 @@ fn html_markers_do_not_cite_wrong_line_numbers() {
     assert!(r.changed());
     assert!(!r.text.contains("original lines"), "{}", r.text);
 }
+
+#[tokio::test]
+async fn huge_lite_file_read_keeps_footer_and_exact_cut_range() {
+    // lite never edits file contents, but a file over the engine's clip limit would lose its end with no
+    // handle: it is cut here instead, naming the exact original lines left out
+    let cfg = CompactConfig::gentle();
+    let c = Compactor::from_config(&cfg);
+    let src: String = (0..6000).map(|i| format!("    let value_{i} = compute(\"ğüş\", {i}); // satır {i}\r\n")).collect();
+    assert!(src.len() > MAX_BODY_BYTES);
+    let r = c.compact_text(&cfg, "read_file", &src);
+    assert!(r.changed());
+    assert!(r.text.len() < 100_000, "{}", r.text.len());
+    let footer = r.text.lines().last().unwrap();
+    assert!(footer.starts_with(FOOTER_PREFIX), "{footer}");
+    let re = regex::Regex::new(r"original lines (\d+)-(\d+) not shown").unwrap();
+    let cap = re.captures(&r.text).expect("exact cut note");
+    let (a, b): (usize, usize) = (cap[1].parse().unwrap(), cap[2].parse().unwrap());
+    let orig: Vec<&str> = src.split('\n').collect();
+    // the lines around the note are verbatim original lines a-1 and b+1
+    let body: Vec<&str> = r.text.split('\n').collect();
+    let note_at = body.iter().position(|l| l.starts_with("… original lines")).unwrap();
+    assert_eq!(body[note_at - 1], orig[a - 2]);
+    assert_eq!(body[note_at + 1], orig[b]);
+    let tool = c.recover_tool();
+    let part = tool.call(json!({"id": r.handle.clone().unwrap(), "start": a, "end": b, "maxChars": 1_000_000}), &ctx()).await;
+    assert_eq!(part.content, orig[a - 1..b].join("\n"));
+    // small files in lite mode stay untouched
+    let small: String = src.split_inclusive('\n').take(300).collect();
+    assert!(!c.compact_text(&cfg, "read_file", &small).changed());
+}
+
+#[test]
+fn huge_lite_log_keeps_head_tail_and_handle() {
+    let cfg = CompactConfig::gentle();
+    let c = Compactor::from_config(&cfg);
+    let mut log = String::from("BUILD START\n");
+    for i in 0..5000 {
+        log.push_str(&format!("step {i}: compiled module_{i} in {}ms\n", i % 97));
+    }
+    log.push_str("error: linking failed at the very end\n");
+    let r = c.compact_text(&cfg, "bash", &log);
+    assert!(r.changed());
+    assert!(r.text.len() < 100_000);
+    assert!(r.text.starts_with("BUILD START"));
+    assert!(r.text.contains("linking failed at the very end"), "the tail with the final error survives");
+    assert!(r.text.contains("bytes not shown here"));
+    assert!(r.text.lines().last().unwrap().starts_with(FOOTER_PREFIX));
+    assert_eq!(&*c.store().get(r.handle.as_ref().unwrap()).unwrap(), log.as_str());
+}
+
+#[tokio::test]
+async fn history_re_derives_old_outputs_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = CompactConfig { history_keep_recent_turns: 1, persist_dir: Some(dir.path().to_string_lossy().into_owned()), ..free() };
+    let log = fixtures::cargo_test_log();
+    // first run: the output is compacted at creation time and that text is what the session keeps
+    let c1 = Compactor::from_config(&cfg);
+    let first = c1.compact_text(&cfg, "bash", &log);
+    let id = first.handle.clone().unwrap();
+    let file = dir.path().join(format!("{}.txt", parse_handle(&id).unwrap()));
+    for _ in 0..100 {
+        if file.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(file.exists());
+    // restart: a new compactor with an empty memory store
+    let c2 = Compactor::from_config(&cfg);
+    assert!(c2.store().get(&id).is_none());
+    let h = vec![
+        msg(Role::User, vec![ContentPart::text("run tests")]),
+        msg(Role::Assistant, vec![ContentPart::ToolCall { id: "c0".into(), name: "bash".into(), arguments: json!({}) }]),
+        msg(Role::Tool, vec![ContentPart::ToolResult { call_id: "c0".into(), name: "bash".into(), content: first.text.clone(), is_error: false }]),
+        msg(Role::Assistant, vec![ContentPart::text("x")]),
+        msg(Role::User, vec![ContentPart::text("more")]),
+        msg(Role::Assistant, vec![ContentPart::text("y")]),
+    ];
+    let out = c2.prepare_history(&cfg, h);
+    let ContentPart::ToolResult { content, .. } = &out[2].parts[0] else { panic!() };
+    assert!(estimate_tokens(content) < first.tokens_after, "old output shrank to the history budget after a restart");
+    assert!(content.contains(&id), "same handle: {content}");
+    assert!(c2.store().get(&id).is_some(), "the disk hit is cached in memory");
+}
+
+#[test]
+fn terse_only_config_still_counts_requests() {
+    let cfg = CompactConfig { tool_compaction: ToolCompaction::Off, history_compaction: false, ..free() };
+    let c = Compactor::from_config(&cfg);
+    let h = vec![msg(Role::User, vec![ContentPart::text("hi")])];
+    let _ = c.prepare_request_history(&cfg, h.clone(), None);
+    let _ = c.prepare_history(&cfg, h);
+    assert_eq!(c.report().requests, 2);
+}
+
+#[tokio::test]
+async fn recover_names_a_single_line_longer_than_max_chars() {
+    let cfg = free();
+    let c = Compactor::from_config(&cfg);
+    let tool = c.recover_tool();
+    let id = handle_for(&c.store().put(&format!("short\n{}\nend", "ç".repeat(5000))));
+    let out = tool.call(json!({"id": id, "start": 2, "maxChars": 1000}), &ctx()).await;
+    assert!(out.content.contains("line 2 is longer than that"), "{}", out.content);
+    assert!(out.content.contains("continue with start=3"));
+}
+
+#[test]
+fn timestamped_logs_still_surface_real_errors() {
+    let cfg = free();
+    let c = Compactor::from_config(&cfg);
+    let mut log = String::new();
+    for i in 0..1500 {
+        log.push_str(&format!("2026-12-22 10:{:02}:{:02} INFO request {i} served in 3ms\n", (i / 60) % 60, i % 60));
+        if i == 700 {
+            log.push_str("2026-12-22 10:11:40 ERROR database connection refused (db1)\n");
+        }
+    }
+    let r = c.compact_text(&cfg, "bash", &log);
+    assert!(r.changed());
+    assert!(r.text.contains("database connection refused"), "the one error must survive the budget");
+    assert!(r.tokens_after < 3000, "{}", r.tokens_after);
+}

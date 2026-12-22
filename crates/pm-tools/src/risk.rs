@@ -579,10 +579,13 @@ const SAFE_SIMPLE: &[&str] = &[
 
 /// Programs that are safe only when called with exactly a version flag. Everything else they do
 /// runs project code (build scripts, plugins, config files that are programs) -> `Execute`.
-const VERSION_ONLY: &[&str] = &[
-    "node", "python", "python3", "py", "ruby", "rustc", "java", "deno", "dotnet", "php", "eslint", "ruff", "prettier", "biome", "tsc",
-    "pytest", "mypy", "go", "npx", "rustup",
-];
+/// Not listed, because even their version flag can run code chosen by the project:
+/// `rustc` / `rustup` / `cargo` (a `rust-toolchain.toml` `path` key selects a toolchain inside the repository),
+/// `pytest` (loads `conftest.py` before handling `--version`), `dotnet` (`global.json` `sdk.paths` selects an
+/// SDK inside the repository), `yarn` (`yarnPath` / `yarn-path` in `.yarnrc(.yml)` runs a repository script)
+/// and `pnpm` (switches to the `packageManager` version, downloaded from the registry in the project `.npmrc`).
+const VERSION_ONLY: &[&str] =
+    &["node", "python", "python3", "py", "ruby", "java", "deno", "php", "eslint", "ruff", "prettier", "biome", "tsc", "mypy", "go", "npx"];
 
 fn is_version_flag(a: &str) -> bool {
     matches!(a, "--version" | "-v" | "-V" | "version" | "-version" | "--info")
@@ -819,24 +822,15 @@ fn classify_simple(name: &str, args: &[String]) -> RiskLevel {
             }
         }
         "git" => classify_git(args),
-        "cargo" => {
-            let mut a = args.iter().filter(|a| !a.starts_with('+'));
-            match a.next().map(String::as_str) {
-                Some("--version" | "-V" | "version" | "locate-project") => ExecuteSafe,
-                // `fmt` is an external subcommand, so a repository `.cargo/config.toml` alias named `fmt` can
-                // replace it with `run` and execute project code: not safe.
-                _ => Execute,
-            }
-        }
-        "npm" | "pnpm" | "yarn" | "bun" => {
+        // Every cargo invocation goes through rustup, and a repository `rust-toolchain.toml` can point it at a
+        // toolchain inside the repository (`path = "..."`); `fmt` can also be replaced by a `.cargo/config.toml`
+        // alias. Not safe, not even `--version`.
+        "cargo" | "rustc" | "rustup" | "yarn" | "pnpm" | "pytest" | "dotnet" => Execute,
+        "npm" | "bun" => {
             let a: Vec<&String> = args.iter().filter(|x| !x.starts_with('-') || is_version_flag(x)).collect();
-            // `yarn <name>` / `bun <name>` run a package.json script of that name unless it is a built-in
-            // command, so only sub-commands that are built-in for every version of the tool are listed.
-            let builtin_read = |sub: &str| match name {
-                "npm" | "pnpm" => matches!(sub, "ls" | "list" | "why"),
-                "yarn" => sub == "why",
-                _ => false,
-            };
+            // `bun <name>` runs a package.json script of that name unless it is a built-in command, so only
+            // sub-commands that are built-in for every version of the tool are listed.
+            let builtin_read = |sub: &str| name == "npm" && matches!(sub, "ls" | "list" | "why");
             match a.first().map(|s| s.as_str()) {
                 Some("--version" | "-v") => ExecuteSafe,
                 Some(sub) if builtin_read(sub) => ExecuteSafe,
@@ -1067,14 +1061,22 @@ mod tests {
             ("cargo check", Execute),
             ("cargo test -p foo", Execute),
             ("cargo clippy --all", Execute),
-            ("cargo --version", ExecuteSafe),
+            ("cargo --version", Execute),
+            ("rustc --version", Execute),
+            ("rustup --version", Execute),
+            ("pytest --version", Execute),
+            ("dotnet --version", Execute),
+            ("yarn --version", Execute),
+            ("pnpm --version", Execute),
+            ("npm --version", ExecuteSafe),
+            ("npm why left-pad", ExecuteSafe),
             ("cargo fmt --check", Execute),
             ("yarn ls", Execute),
             ("yarn list", Execute),
-            ("yarn why left-pad", ExecuteSafe),
+            ("yarn why left-pad", Execute),
             ("bun ls", Execute),
             ("bun --version", ExecuteSafe),
-            ("pnpm why x", ExecuteSafe),
+            ("pnpm why x", Execute),
             ("cargo fmt", Execute),
             ("cargo run", Execute),
             ("npm test", Execute),

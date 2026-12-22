@@ -18,7 +18,7 @@ fn re_important() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(error|errors|fatal|panic|panicked|exception|traceback|fail|failed|failure|failures|warn|warning|critical|denied|refused|timeout|timed out|cannot|unresolved|undefined|segfault|hata|uyar[ıi]|ba[şs]ar[ıi]s[ıi]z)\b|^\s+at\s|^\s+File \x22|\.go:\d+|:\d+:\d+|caused by|exit (status|code):? [1-9]|npm err!|error\[E\d+\]|✗|✖|^(test result|tests?:|finished|added \d+ packages|summary|total|ran \d+)",
+            r"(?i)\b(error|errors|fatal|panic|panicked|exception|traceback|fail|failed|failure|failures|warn|warning|critical|denied|refused|timeout|timed out|cannot|unresolved|undefined|segfault|hata|uyar[ıi]|ba[şs]ar[ıi]s[ıi]z)\b|^\s+at\s|^\s+File \x22|\.go:\d+|[^\d\s:]:\d+:\d+|caused by|exit (status|code):? [1-9]|npm err!|error\[E\d+\]|✗|✖|^(test result|tests?:|finished|added \d+ packages|summary|total|ran \d+)",
         )
         .unwrap()
     })
@@ -137,9 +137,7 @@ pub(crate) fn tidy(items: Vec<Item>, numbered: bool) -> Vec<Item> {
             let r = if numbered { format!(", lines {}-{}", a[i + 1].no, last) } else { String::new() };
             out.push(Item::marker(a[i].to + 1, last, format!("(line above repeated {} more times{r})", run - 1)));
         } else {
-            for k in i + 1..j {
-                out.push(a[k].clone());
-            }
+            out.extend(a[i + 1..j].iter().cloned());
         }
         i = j;
     }
@@ -377,6 +375,15 @@ fn clip_long_lines(items: Vec<Item>, max_tokens: u64, numbered: bool) -> Vec<Ite
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn timestamps_are_not_error_locations() {
+        assert!(!is_important("2026-12-22 10:22:33 INFO started worker"));
+        assert!(!is_important("2026-12-22T10:22:33Z served /api in 3ms"));
+        assert!(is_important("  --> src/main.rs:3:5"));
+        assert!(is_important("app/models.py:120:4: E501 line too long"));
+        assert!(is_important("2026-12-22 10:22:33 ERROR boom"));
+    }
 
     #[test]
     fn ansi_cr_and_blank_cleanup() {

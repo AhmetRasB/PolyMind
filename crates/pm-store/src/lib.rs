@@ -133,20 +133,38 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
+/// Start a write transaction that takes the write lock up front (BEGIN IMMEDIATE). The desktop app and the CLI
+/// share one database file: a deferred transaction that reads first and then writes fails at once with
+/// "database is locked" when the other process wrote in between, while IMMEDIATE waits (busy_timeout) instead.
+fn write_tx(c: &mut Connection) -> PmResult<rusqlite::Transaction<'_>> {
+    c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db)
+}
+
+fn schema_version(conn: &Connection) -> PmResult<i64> {
+    conn.query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0)).map_err(db)
+}
+
 fn migrate(conn: &mut Connection) -> PmResult<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
     )
     .map_err(db)?;
+    let known = MIGRATIONS.len() as i64;
+    let current = schema_version(conn)?;
+    if current > known {
+        // Written by a newer build. Older tables are kept by later migrations, so keep working, but say so.
+        eprintln!("pm-store: database schema v{current} is newer than this build knows (v{known}); some data may not show");
+    }
+    if current >= known {
+        // Up to date: no write lock needed, so start-up does not wait behind another process's long write.
+        return Ok(());
+    }
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let v = i as i64 + 1;
         // IMMEDIATE takes the write lock before the version is read, so two processes opening the same
         // database at once (desktop app and CLI) cannot both apply one migration ("table already exists").
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db)?;
-        let current: i64 = tx
-            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
-            .map_err(db)?;
-        if v <= current {
+        let tx = write_tx(conn)?;
+        if v <= schema_version(&tx)? {
             continue;
         }
         tx.execute_batch(sql).map_err(db)?;
@@ -181,7 +199,7 @@ impl SqliteStore {
         }
         conn.pragma_update(None, "foreign_keys", "ON").map_err(db)?;
         migrate(&mut conn)?;
-        seed::seed_agents(&conn)?;
+        seed::seed_agents(&mut conn)?;
         Ok(Arc::new(Self { conn: Arc::new(Mutex::new(conn)) }))
     }
 
@@ -316,7 +334,7 @@ impl Store for SqliteStore {
     async fn delete_project(&self, id: &str) -> PmResult<()> {
         let id = id.to_string();
         self.run(move |c| {
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             // Keep chats, detach them from the removed project.
             tx.execute(
                 "UPDATE sessions SET project_id = NULL, json = json_remove(json, '$.projectId') WHERE project_id = ?1",
@@ -380,7 +398,7 @@ impl Store for SqliteStore {
     async fn delete_session(&self, id: &str) -> PmResult<()> {
         let id = id.to_string();
         self.run(move |c| {
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             let ids = collect_strings(
                 &tx,
                 "WITH RECURSIVE tree(id) AS (
@@ -429,7 +447,7 @@ impl Store for SqliteStore {
         let sid = session_id.to_string();
         let m = m.clone();
         self.run(move |c| {
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             let exists: bool = tx
                 .query_row("SELECT 1 FROM messages WHERE session_id=?1 AND id=?2", params![sid, m.id], |_| Ok(()))
                 .optional()
@@ -463,7 +481,7 @@ impl Store for SqliteStore {
         let sid = session_id.to_string();
         let m = m.clone();
         self.run(move |c| {
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             let n = tx
                 .execute(
                     "UPDATE messages SET json=?3, created_at=?4 WHERE session_id=?1 AND id=?2",
@@ -488,7 +506,7 @@ impl Store for SqliteStore {
         let sid = session_id.to_string();
         let mid = message_id.to_string();
         self.run(move |c| {
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             let seq: Option<i64> = tx
                 .query_row("SELECT seq FROM messages WHERE session_id=?1 AND id=?2", params![sid, mid], |r| r.get(0))
                 .optional()
@@ -527,7 +545,11 @@ impl Store for SqliteStore {
             let mut out = Vec::new();
             for r in rows {
                 let (s, m) = r.map_err(db)?;
-                out.push((from_json(&s)?, from_json(&m)?));
+                // One unreadable chat or message must not make every search fail; skip it like the lists do.
+                match (from_json::<SessionMeta>(&s), from_json::<Message>(&m)) {
+                    (Ok(s), Ok(m)) => out.push((s, m)),
+                    (Err(e), _) | (_, Err(e)) => eprintln!("pm-store: skipping unreadable search hit: {e}"),
+                }
             }
             Ok(out)
         })
@@ -687,7 +709,7 @@ impl Store for SqliteStore {
     async fn recent_usage(&self, limit: usize) -> PmResult<Vec<UsageRecord>> {
         self.run(move |c| {
             let rows = collect_strings(c, "SELECT json FROM usage ORDER BY created_at DESC, rowid DESC LIMIT ?1", params![limit as i64])?;
-            rows.iter().map(|j| from_json(j)).collect()
+            Ok(decode_list(rows, "usage"))
         })
         .await
     }

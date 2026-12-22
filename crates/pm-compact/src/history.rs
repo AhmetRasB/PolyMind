@@ -32,9 +32,7 @@ impl Compactor {
 
     fn prepare_history_inner(&self, cfg: &CompactConfig, history: Vec<Message>, terse_tokens: u64) -> Vec<Message> {
         if cfg.tool_compaction == ToolCompaction::Off && !cfg.history_compaction {
-            if terse_tokens > 0 {
-                self.meter.record_request(terse_tokens);
-            }
+            self.meter.record_request(terse_tokens); // still one request prepared (terse-only config)
             return history;
         }
         // boundary: index of the first message of the recent window
@@ -65,7 +63,7 @@ impl Compactor {
             for p in m.parts.iter_mut() {
                 let ContentPart::ToolResult { call_id, name, content, .. } = p else { continue };
                 let tool = if name.is_empty() { names.get(call_id.as_str()).cloned().unwrap_or_default() } else { name.clone() };
-                if cfg.skip_tools.iter().any(|t| *t == tool) {
+                if cfg.skip_tools.contains(&tool) {
                     continue;
                 }
                 let before = estimate_tokens(content);
@@ -89,8 +87,9 @@ impl Compactor {
                 if mode == ToolCompaction::Off {
                     continue;
                 }
-                // an output that already carries a footer is re-derived from its stored original
-                let original: Option<String> = footer_id(content).and_then(|id| self.store.get(&id)).map(|s| s.to_string());
+                // an output that already carries a footer is re-derived from its stored original (memory, or
+                // the mirror on disk for handles from before a restart)
+                let original: Option<String> = footer_id(content).and_then(|id| self.store.get_or_load(&id)).map(|s| s.to_string());
                 let src: &str = match &original {
                     Some(o) => o,
                     None if footer_id(content).is_some() => continue, // original gone: leave as is

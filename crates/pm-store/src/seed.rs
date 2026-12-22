@@ -1,7 +1,9 @@
 //! Default agent profiles, inserted once on first open.
 
+use std::collections::BTreeSet;
+
 use pm_types::*;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const SEED_KEY: &str = "store/agents_seeded";
 
@@ -96,25 +98,47 @@ pub fn builtin_agents() -> Vec<AgentProfile> {
     ]
 }
 
-pub fn seed_agents(conn: &Connection) -> PmResult<()> {
-    let done: Option<String> = conn
-        .query_row("SELECT json FROM kv WHERE key = ?1", params![SEED_KEY], |r| r.get(0))
-        .optional()
-        .map_err(|e| PmError::other(e))?;
-    if done.is_some() {
+/// Ids of the built-in agents already offered once (JSON array). A built-in the user deleted stays deleted; a
+/// built-in added by a later build is still inserted into an existing database.
+const SEEDED_IDS_KEY: &str = "store/agents_seeded_ids";
+
+fn kv_json(conn: &Connection, key: &str) -> PmResult<Option<String>> {
+    conn.query_row("SELECT json FROM kv WHERE key = ?1", params![key], |r| r.get(0)).optional().map_err(PmError::other)
+}
+
+/// Built-ins not offered yet. Databases from before `SEEDED_IDS_KEY` existed only have the old marker: every
+/// current built-in counts as offered there, so ones the user deleted are not brought back.
+fn missing_builtins(conn: &Connection) -> PmResult<(Vec<AgentProfile>, BTreeSet<String>)> {
+    let all = builtin_agents();
+    let seeded: BTreeSet<String> = match kv_json(conn, SEEDED_IDS_KEY)? {
+        Some(j) => serde_json::from_str::<Vec<String>>(&j).unwrap_or_default().into_iter().collect(),
+        None if kv_json(conn, SEED_KEY)?.is_some() => all.iter().map(|a| a.id.clone()).collect(),
+        None => BTreeSet::new(),
+    };
+    let missing = all.into_iter().filter(|a| !seeded.contains(&a.id)).collect();
+    Ok((missing, seeded))
+}
+
+pub fn seed_agents(conn: &mut Connection) -> PmResult<()> {
+    let (missing, _) = missing_builtins(conn)?;
+    if missing.is_empty() && kv_json(conn, SEEDED_IDS_KEY)?.is_some() {
         return Ok(());
     }
-    // One transaction: a crash half way must not leave a partial set marked as seeded.
-    let tx = conn.unchecked_transaction().map_err(|e| PmError::other(e))?;
-    for a in builtin_agents() {
-        tx.execute(
-            "INSERT OR IGNORE INTO agents(id, json) VALUES (?1, ?2)",
-            params![a.id, serde_json::to_string(&a)?],
-        )
-        .map_err(|e| PmError::other(e))?;
+    // One IMMEDIATE transaction, re-reading inside it: a crash half way must not leave a partial set marked as
+    // seeded, and another process opening the same database at once must not seed (or skip) the same ids.
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(PmError::other)?;
+    let (missing, mut seeded) = missing_builtins(&tx)?;
+    for a in missing {
+        tx.execute("INSERT OR IGNORE INTO agents(id, json) VALUES (?1, ?2)", params![a.id, serde_json::to_string(&a)?])
+            .map_err(PmError::other)?;
+        seeded.insert(a.id);
     }
-    // OR IGNORE: another process opening the same database may have seeded it in the meantime.
-    tx.execute("INSERT OR IGNORE INTO kv(key, json) VALUES (?1, 'true')", params![SEED_KEY]).map_err(|e| PmError::other(e))?;
-    tx.commit().map_err(|e| PmError::other(e))?;
+    tx.execute("INSERT OR IGNORE INTO kv(key, json) VALUES (?1, 'true')", params![SEED_KEY]).map_err(PmError::other)?;
+    tx.execute(
+        "INSERT INTO kv(key, json) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET json=excluded.json",
+        params![SEEDED_IDS_KEY, serde_json::to_string(&seeded)?],
+    )
+    .map_err(PmError::other)?;
+    tx.commit().map_err(PmError::other)?;
     Ok(())
 }

@@ -4,7 +4,7 @@
 use pm_types::PmResult;
 use rusqlite::{params, OptionalExtension};
 
-use crate::{db, SqliteStore};
+use crate::{db, write_tx, SqliteStore};
 
 /// A paired phone (public keys only).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -65,7 +65,7 @@ impl SqliteStore {
         let d = d.clone();
         self.run(move |c| {
             // A device re-paired with the same phone key replaces the old row.
-            let tx = c.transaction().map_err(db)?;
+            let tx = write_tx(c)?;
             tx.execute("DELETE FROM remote_devices WHERE x25519_pub = ?1 AND id <> ?2", params![d.x25519_pub, d.id]).map_err(db)?;
             tx.execute(
                 &format!(

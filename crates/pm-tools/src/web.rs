@@ -78,6 +78,44 @@ pub fn html_to_text(bytes: &[u8]) -> String {
     html2text::from_read(bytes, 100).unwrap_or_else(|_| String::from_utf8_lossy(bytes).into_owned())
 }
 
+/// `charset` parameter of a (lower-cased) Content-Type header.
+fn charset_param(ctype: &str) -> Option<&str> {
+    ctype.split(';').skip(1).find_map(|p| p.trim().strip_prefix("charset=")).map(|v| v.trim().trim_matches(['"', '\'']))
+}
+
+/// Encoding declared by `<meta charset=...>` or `<meta http-equiv="Content-Type" content="...; charset=...">`
+/// in the start of an HTML document.
+fn meta_charset(head: &[u8]) -> Option<&'static encoding_rs::Encoding> {
+    let h = String::from_utf8_lossy(head).to_ascii_lowercase();
+    let mut from = 0;
+    while let Some(i) = h[from..].find("<meta") {
+        let tag_start = from + i;
+        let tag = &h[tag_start..h[tag_start..].find('>').map(|j| tag_start + j).unwrap_or(h.len())];
+        if let Some(k) = tag.find("charset") {
+            let v = tag[k + "charset".len()..].trim_start().strip_prefix('=').unwrap_or("").trim_start().trim_start_matches(['"', '\'']);
+            let label: String = v.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.')).collect();
+            if let Some(e) = encoding_rs::Encoding::for_label(label.as_bytes()) {
+                // A UTF-16 declaration in a document that was readable as ASCII is wrong (HTML spec: use UTF-8).
+                return Some(if e == encoding_rs::UTF_16LE || e == encoding_rs::UTF_16BE { encoding_rs::UTF_8 } else { e });
+            }
+        }
+        from = tag_start + 5;
+    }
+    None
+}
+
+/// Decode a response body: byte-order mark first, then the Content-Type charset, then (HTML only) a meta
+/// declaration in the first 1024 bytes; UTF-8 otherwise. Pages in windows-1254 / ISO-8859-9 / Shift_JIS ...
+/// were shown with U+FFFD in place of every non-ASCII letter before.
+pub fn decode_body(ctype: &str, body: &[u8], html: bool) -> String {
+    let enc = encoding_rs::Encoding::for_bom(body)
+        .map(|(e, _)| e)
+        .or_else(|| charset_param(ctype).and_then(|c| encoding_rs::Encoding::for_label(c.as_bytes())))
+        .or_else(|| if html { meta_charset(&body[..body.len().min(1024)]) } else { None })
+        .unwrap_or(encoding_rs::UTF_8);
+    enc.decode(body).0.into_owned()
+}
+
 #[async_trait::async_trait]
 impl Tool for WebFetch {
     fn spec(&self) -> ToolSpec {
@@ -132,42 +170,50 @@ impl Tool for WebFetch {
             let status = resp.status();
             let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_lowercase();
             let mut body: Vec<u8> = Vec::new();
+            let mut cut = false;
             while let Some(chunk) = resp.chunk().await.map_err(|e| format!("Read failed: {e}"))? {
                 body.extend_from_slice(&chunk);
                 if body.len() > MAX_BODY_BYTES {
+                    body.truncate(MAX_BODY_BYTES);
+                    cut = true;
                     break;
                 }
             }
-            Ok::<_, String>((status, ctype, body))
+            Ok::<_, String>((status, ctype, body, cut))
         };
         let result = tokio::select! {
             r = work => r,
             _ = ctx.cancel.cancelled() => return ToolOutput::err("Cancelled"),
         };
-        let (status, ctype, body) = match result {
+        let (status, ctype, body, cut) = match result {
             Ok(r) => r,
             Err(e) => return ToolOutput::err(e),
         };
         let looks_html = ctype.contains("html") || (ctype.is_empty() && body.trim_ascii_start().starts_with(b"<"));
+        // UTF-16 text contains NUL bytes, so only a body without a UTF-16 byte-order mark counts as binary.
+        let utf16 = matches!(encoding_rs::Encoding::for_bom(&body), Some((e, _)) if e != encoding_rs::UTF_8);
         let text = if ctype.contains("json") {
-            match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_default(),
-                Err(_) => String::from_utf8_lossy(&body).into_owned(),
+            let raw = decode_body(&ctype, &body, false);
+            match serde_json::from_str::<serde_json::Value>(&raw) {
+                Ok(v) => serde_json::to_string_pretty(&v).unwrap_or(raw),
+                Err(_) => raw,
             }
         } else if looks_html {
-            let b = body.clone();
-            tokio::task::spawn_blocking(move || html_to_text(&b)).await.unwrap_or_default()
+            let ct = ctype.clone();
+            tokio::task::spawn_blocking(move || html_to_text(decode_body(&ct, &body, true).as_bytes())).await.unwrap_or_default()
         } else if ctype.starts_with("text/") || ctype.contains("xml") || ctype.contains("javascript") || ctype.is_empty() {
-            if looks_binary(&body) {
+            if looks_binary(&body) && !utf16 {
                 return ToolOutput::err(format!("Binary content ({ctype}, {} bytes) cannot be shown as text.", body.len()));
             }
-            String::from_utf8_lossy(&body).into_owned()
+            decode_body(&ctype, &body, false)
         } else {
             return ToolOutput::err(format!("Unsupported content type `{ctype}` ({} bytes).", body.len()));
         };
         let (text, truncated) = truncate_end(text.trim(), max);
         let mut out = format!("URL: {url}\nStatus: {}\n\n{text}", status.as_u16());
-        if truncated {
+        if cut {
+            out.push_str(&format!("\n\n... [the response is larger than {} MB; only its start was read]", MAX_BODY_BYTES / (1024 * 1024)));
+        } else if truncated {
             out.push_str(&format!("\n\n... [truncated to {max} characters]"));
         }
         let mut o = if status.is_success() { ToolOutput::ok(out) } else { ToolOutput::err(out) };
@@ -546,6 +592,26 @@ mod tests {
         }
         tokio::time::sleep(Duration::from_millis(150)).await;
         assert_eq!(target_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn non_utf8_pages_are_decoded() {
+        // windows-1254 (Turkish): "dünya" with 0xFC, "ş" with 0xFE
+        assert_eq!(decode_body("text/plain; charset=windows-1254", b"d\xfcnya \xfe", false), "dünya ş");
+        assert_eq!(decode_body("text/plain; charset=\"ISO-8859-9\"", b"\xdd", false), "İ");
+        // HTML meta declarations, both forms
+        let html = b"<html><head><meta charset=\"iso-8859-9\"></head><body>\xdd\xfe</body></html>";
+        assert!(decode_body("text/html", html, true).contains("İş"));
+        let html = b"<meta http-equiv='Content-Type' content='text/html; charset=windows-1254'><p>\xe7</p>";
+        assert!(decode_body("text/html", html, true).contains("<p>ç</p>"));
+        // the header wins over the meta tag, a BOM wins over both
+        assert!(decode_body("text/html; charset=utf-8", "<meta charset=windows-1254>ç".as_bytes(), true).ends_with('ç'));
+        assert_eq!(decode_body("text/plain; charset=windows-1254", b"\xef\xbb\xbf\xc3\xa7", false), "ç");
+        // UTF-16 meta in an ASCII-compatible document means UTF-8; unknown labels fall back to UTF-8
+        assert!(decode_body("", "<meta charset=utf-16>ç".as_bytes(), true).ends_with('ç'));
+        assert_eq!(decode_body("text/plain; charset=no-such-thing", "ç".as_bytes(), false), "ç");
+        assert_eq!(charset_param("text/html; charset=utf-8"), Some("utf-8"));
+        assert_eq!(charset_param("text/html"), None);
     }
 
     #[test]

@@ -97,21 +97,132 @@ fn base_command(program: &Path, args: &[String], cwd: &Path) -> Command {
     c
 }
 
+/// Bytes kept per output stream. Longer output keeps its end (where test and build errors are) behind a marker, so
+/// a command that prints without end cannot exhaust memory.
+const OUTPUT_CAP: usize = 8 * 1024 * 1024;
+
+/// Read a pipe to its end, keeping at most the last `cap` bytes.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(mut r: R, cap: usize) -> Vec<u8> {
+    use tokio::io::AsyncReadExt;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut dropped = false;
+    loop {
+        match r.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.len() > cap.saturating_mul(2) {
+                    buf.drain(..buf.len() - cap);
+                    dropped = true;
+                }
+            }
+        }
+    }
+    if buf.len() > cap {
+        buf.drain(..buf.len() - cap);
+        dropped = true;
+    }
+    if !dropped {
+        return buf;
+    }
+    // never start in the middle of a UTF-8 character
+    let skip = buf.iter().take(3).take_while(|b| (**b & 0xC0) == 0x80).count();
+    let mut out = b"[... earlier output left out ...]\n".to_vec();
+    out.extend_from_slice(&buf[skip..]);
+    out
+}
+
+/// Kills a spawned command together with everything it started (`npm test` -> node, `sh -c` -> its children)
+/// unless disarmed. Runs on drop too, so a run whose future is dropped leaves no processes behind.
+struct TreeKill {
+    pid: Option<u32>,
+}
+
+impl TreeKill {
+    fn kill(&mut self) {
+        let Some(pid) = self.pid.take() else { return };
+        #[cfg(unix)]
+        {
+            // the child leads its own process group (`process_group(0)`): signal the whole group
+            if let Ok(pgid) = i32::try_from(pid) {
+                if pgid > 1 {
+                    // SAFETY: plain syscall with a negative pid (= process group); no memory is touched.
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", &pid.to_string(), "/T", "/F"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x0800_0000)
+                .status();
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = pid;
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for TreeKill {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
 async fn collect(mut cmd: Command, timeout: Duration, cancel: &CancellationToken) -> Result<ProcOutput, ProcError> {
-    let child = cmd.spawn().map_err(|e| ProcError::Spawn(e.to_string()))?;
-    let fut = child.wait_with_output();
-    tokio::select! {
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| ProcError::Spawn(e.to_string()))?;
+    let pid = child.id();
+    let (out_pipe, err_pipe) = (child.stdout.take(), child.stderr.take());
+    let fut = async move {
+        let so = async {
+            match out_pipe {
+                Some(p) => read_capped(p, OUTPUT_CAP).await,
+                None => vec![],
+            }
+        };
+        let se = async {
+            match err_pipe {
+                Some(p) => read_capped(p, OUTPUT_CAP).await,
+                None => vec![],
+            }
+        };
+        let (so, se, status) = tokio::join!(so, se, child.wait());
+        status.map(|s| (so, se, s))
+    };
+    tokio::pin!(fut);
+    // declared after `fut`: dropped first, so the tree is killed while its leader still exists
+    let mut tree = TreeKill { pid };
+    let r = tokio::select! {
         _ = cancel.cancelled() => Err(ProcError::Cancelled),
-        r = tokio::time::timeout(timeout, fut) => match r {
+        r = tokio::time::timeout(timeout, &mut fut) => match r {
             Err(_) => Err(ProcError::Timeout),
             Ok(Err(e)) => Err(ProcError::Spawn(e.to_string())),
-            Ok(Ok(o)) => Ok(ProcOutput {
-                stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
-                code: o.status.code().unwrap_or(-1),
+            Ok(Ok((so, se, status))) => Ok(ProcOutput {
+                stdout: String::from_utf8_lossy(&so).into_owned(),
+                stderr: String::from_utf8_lossy(&se).into_owned(),
+                code: status.code().unwrap_or(-1),
             }),
         },
+    };
+    match &r {
+        // finished on its own: whatever it left running on purpose (closed output) is not ours to stop
+        Ok(_) => tree.disarm(),
+        Err(_) => tree.kill(),
     }
+    r
 }
 
 /// Run `program args...` in `cwd` (stdin null, captured output).
@@ -144,6 +255,57 @@ mod tests {
     fn env_is_allowlisted() {
         assert!(env_allowed("PATH") && env_allowed("ANTHROPIC_API_KEY") && env_allowed("LC_CTYPE"));
         assert!(!env_allowed("AWS_SECRET_ACCESS_KEY") && !env_allowed("GITHUB_TOKEN") && !env_allowed("NPM_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn long_output_keeps_its_end_and_whole_characters() {
+        let text = "ğ".repeat(40) + "END";
+        let r = read_capped(text.as_bytes(), 20).await;
+        let s = String::from_utf8(r).expect("valid UTF-8 after the cut");
+        assert!(s.starts_with("[... earlier output left out ...]\n") && s.ends_with("ğğEND"), "{s}");
+        assert_eq!(read_capped(&b"short"[..], 20).await, b"short");
+    }
+
+    /// `true` while a process with this pid exists (zombies included).
+    #[cfg(unix)]
+    fn alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only checks for existence.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[cfg(unix)]
+    async fn grandchild_is_gone(pidfile: &Path) -> bool {
+        let pid: i32 = std::fs::read_to_string(pidfile).expect("pid file").trim().parse().expect("pid");
+        for _ in 0..60 {
+            if !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        false
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_and_stop_kill_what_the_command_started() {
+        let d = tempfile::tempdir().unwrap();
+        // the background sleep keeps the output pipe open: without the group kill it would outlive the run
+        let r = run_shell_line("sleep 30 & echo $! > pid1; wait", d.path(), Duration::from_millis(400), &CancellationToken::new()).await;
+        assert_eq!(r.unwrap_err(), ProcError::Timeout);
+        assert!(grandchild_is_gone(&d.path().join("pid1")).await, "a timed-out command left its children running");
+
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            c2.cancel();
+        });
+        let r = run_shell_line("sleep 30 & echo $! > pid2; wait", d.path(), Duration::from_secs(30), &cancel).await;
+        assert_eq!(r.unwrap_err(), ProcError::Cancelled);
+        assert!(grandchild_is_gone(&d.path().join("pid2")).await, "a stopped command left its children running");
+
+        let ok = run_shell_line("printf 'hi'; printf 'err' >&2; exit 3", d.path(), Duration::from_secs(10), &CancellationToken::new()).await.unwrap();
+        assert_eq!((ok.stdout.as_str(), ok.stderr.as_str(), ok.code), ("hi", "err", 3));
     }
 
     #[test]

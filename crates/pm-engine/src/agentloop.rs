@@ -954,7 +954,13 @@ impl Drop for RunGuard<'_> {
 /// Terse-reply prompt fragment and old-tool-output trimming for one request. Never touches user messages.
 fn apply_token_saver(c: &pm_compact::Compactor, cfg: &pm_compact::CompactConfig, system: String, history: Vec<Message>) -> (String, Vec<Message>) {
     let sample = history.iter().rev().find(|m| m.role == Role::User).map(|m| m.text()).unwrap_or_default();
-    (c.system_with_terse(cfg, &system, &sample), c.prepare_history(cfg, history))
+    // the terse fragment's own token cost is recorded with the request so the usage page can net it out
+    let terse = c.terse_fragment(cfg, &sample);
+    let system = match terse {
+        Some(f) => format!("{system}\n\n{f}"),
+        None => system,
+    };
+    (system, c.prepare_request_history(cfg, history, terse))
 }
 
 /// `recover_output` is only useful once something in the conversation was compacted (its footer is in the history);

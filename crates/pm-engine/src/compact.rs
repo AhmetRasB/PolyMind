@@ -14,6 +14,9 @@ use crate::context::clip;
 use crate::Engine;
 
 const KEEP_TURNS: usize = 4;
+/// Most transcript text one summary request carries (~60k tokens). A larger older part is summarised in steps:
+/// the earliest turns now, the rest at the next compaction.
+const MAX_TRANSCRIPT_CHARS: usize = 240_000;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Summary {
@@ -139,6 +142,27 @@ fn render_transcript(messages: &[Message]) -> String {
     s
 }
 
+/// The end (exclusive) of the part to summarise: the latest turn start in `bounds` whose transcript from `start`
+/// stays within `budget` characters, else the first turn start after `start`.
+pub(crate) fn summary_cut(messages: &[Message], start: usize, bounds: &[usize], budget: usize) -> usize {
+    let bounds: Vec<usize> = bounds.iter().copied().filter(|&b| b > start).collect();
+    let Some(&first) = bounds.first() else { return start };
+    let mut size = 0usize;
+    let mut at = start;
+    let mut best = first;
+    for &b in &bounds {
+        while at < b {
+            size += render_transcript(std::slice::from_ref(&messages[at])).len();
+            at += 1;
+        }
+        if size > budget {
+            break;
+        }
+        best = b;
+    }
+    best
+}
+
 impl Engine {
     /// Summarise older turns. Returns true if a new summary was stored.
     pub(crate) async fn compact(&self, session_id: &str, target: &RouteTarget, force: bool, cancel: &CancellationToken) -> PmResult<bool> {
@@ -158,17 +182,25 @@ impl Engine {
         if keep == 0 {
             return Ok(false);
         }
-        let cut = users[users.len() - keep];
-        if cut <= start {
+        let last_cut = users[users.len() - keep];
+        if last_cut <= start {
             return Ok(false);
         }
+        // The summary request itself must fit the model: with a very long older part, cut at the latest turn start
+        // that keeps the transcript within budget (at least the first turn, clipped if it alone is too big).
+        let window = match target {
+            RouteTarget::Model { model, .. } => self.deps.router.get_model(model).await.and_then(|i| i.context_window),
+            _ => None,
+        };
+        let budget = window.map(|w| w as usize * 2).unwrap_or(MAX_TRANSCRIPT_CHARS).clamp(8_000, MAX_TRANSCRIPT_CHARS);
+        let cut = summary_cut(&messages, start, &users[..=users.len() - keep], budget);
         let older = &messages[start..cut];
         let mut prompt = String::new();
         if let Some(p) = &prev {
             prompt.push_str(&format!("Existing summary of even earlier conversation:\n{}\n\n", p.text));
         }
         prompt.push_str("Conversation to summarise:\n\n");
-        prompt.push_str(&render_transcript(older));
+        prompt.push_str(&clip(&render_transcript(older), budget));
         prompt.push_str(
             "\nWrite a dense summary preserving: the user's goals and constraints, decisions made, files created/edited (with paths), \
 commands run and their outcomes, errors and fixes, open questions and the current state of the work. Use bullet points. \

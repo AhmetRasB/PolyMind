@@ -1429,3 +1429,288 @@ async fn huge_attachment_is_read_bounded_and_clipped() {
     let t = file_text.expect("file part");
     assert!(t.len() < 100_100 && t.ends_with("[truncated]"));
 }
+
+// ------------------------------------------------------------------ sweep 2 (2026-12-22)
+
+/// The terse fragment appended to the system prompt is an input-token cost: it must be booked with each request
+/// so the usage page can net it out of the savings.
+#[tokio::test]
+async fn token_saver_books_terse_cost_per_request() {
+    let h = big_log_h(true);
+    let _ = run_big_log(&h).await;
+    let main_requests = h.router.recorded().iter().filter(|(_, r)| !is_title(r)).count() as u64;
+    let report = h.engine.compaction_report().unwrap();
+    assert_eq!(report.requests, main_requests, "one booking per model request");
+    assert!(report.terse_prompt_tokens > 0, "terse fragment cost not recorded: {report:?}");
+}
+
+#[test]
+fn rules_under_home_are_read_once() {
+    let home = tmpdir();
+    std::fs::create_dir_all(home.join(".polymind/rules")).unwrap();
+    std::fs::write(home.join(".polymind/rules/style.md"), "Use tabs.").unwrap();
+    let cwd = home.join("Projects/app");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(cwd.join("AGENTS.md"), "Run cargo test.").unwrap();
+    let rules = crate::context::collect_rules(&cwd, Some(&home));
+    assert_eq!(rules.iter().filter(|r| r.content == "Use tabs.").count(), 1, "{rules:?}");
+    assert!(rules.iter().any(|r| r.content == "Run cargo test."));
+}
+
+#[test]
+fn huge_rules_file_is_read_bounded_and_utf8_safe() {
+    let dir = tmpdir();
+    // multi-byte characters across the read limit must not make the file unreadable
+    std::fs::write(dir.join("AGENTS.md"), "ş".repeat(200_000)).unwrap();
+    let rules = crate::context::collect_rules(&dir, None);
+    let r = rules.iter().find(|r| r.label.ends_with("AGENTS.md")).expect("rules file read");
+    assert!(r.content.len() < 20_100 && r.content.ends_with("[truncated]"), "{}", r.content.len());
+    // not UTF-8 at all: skipped, as before
+    std::fs::write(dir.join("CLAUDE.md"), [0xffu8, 0xfe, 0x00, 0x41]).unwrap();
+    assert!(!crate::context::collect_rules(&dir, None).iter().any(|r| r.label.ends_with("CLAUDE.md")));
+}
+
+#[test]
+fn local_date_label() {
+    use crate::prompt::utc_offset_label;
+    assert_eq!(utc_offset_label(0), "UTC");
+    assert_eq!(utc_offset_label(3 * 3600), "UTC+03:00");
+    assert_eq!(utc_offset_label(-(5 * 3600 + 1800)), "UTC-05:30");
+    // 2025-12-21 22:30 UTC is already the 22nd in Istanbul
+    let ms = 1_766_275_200_000 + 22 * 3_600_000 + 30 * 60_000;
+    assert_eq!(crate::context::ymd(ms), (2025, 12, 21));
+    assert_eq!(crate::context::ymd(ms + 3 * 3_600_000), (2025, 12, 22));
+}
+
+#[tokio::test]
+async fn system_prompt_date_states_the_offset() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let sys = h.router.recorded()[0].1.system.clone().unwrap();
+    let line = sys.lines().find(|l| l.starts_with("- Date: ")).expect("date line");
+    assert!(line.contains("(UTC"), "{line}");
+}
+
+#[test]
+fn summary_cut_respects_the_transcript_budget() {
+    let user = |n: usize| Message::user_text("u".repeat(n));
+    let asst = |n: usize| Message::assistant_text("a".repeat(n));
+    let m = vec![user(1000), asst(1000), user(1000), asst(1000), user(1000), asst(1000), user(10)];
+    let bounds = [0usize, 2, 4, 6];
+    // everything before the last turn fits
+    assert_eq!(crate::compact::summary_cut(&m, 0, &bounds, 100_000), 6);
+    // only the first two turns fit
+    assert_eq!(crate::compact::summary_cut(&m, 0, &bounds, 4_500), 4);
+    // not even the first turn fits: still make progress with it (it is clipped later)
+    assert_eq!(crate::compact::summary_cut(&m, 0, &bounds, 100), 2);
+}
+
+#[tokio::test]
+async fn compaction_request_fits_a_small_window() {
+    let summary_prompts = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let sp = summary_prompts.clone();
+    let h = setup(
+        move |_, req, _| {
+            if req.system.clone().unwrap_or_default().contains("compress long agent conversations") {
+                sp.lock().unwrap().push(req.messages.iter().map(|m| m.text().len()).sum());
+                text_events("SUM")
+            } else {
+                text_events("ok")
+            }
+        },
+        PermissionDecision::Allow,
+        |_| {},
+        false,
+        2_000,
+        true,
+    );
+    let s = new_session(&h).await;
+    for i in 0..40 {
+        h.store.append_message(&s.id, &Message::user_text(format!("q{i} {}", "x".repeat(1500)))).await.unwrap();
+        h.store.append_message(&s.id, &Message::assistant_text(format!("a{i} {}", "y".repeat(1500)))).await.unwrap();
+    }
+    let run = h.engine.send(SendArgs::text(&s.id, "/compact")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let sizes = summary_prompts.lock().unwrap().clone();
+    assert!(!sizes.is_empty(), "a summary was requested");
+    // 2 000-token window: the transcript is held to the 8 000-char floor (plus the fixed instructions)
+    assert!(sizes.iter().all(|&n| n < 9_000), "summary prompt too large: {sizes:?}");
+    let kv = h.store.kv_get(&format!("engine:summary:{}", s.id)).await.unwrap().expect("summary stored");
+    let upto = kv["uptoMessageId"].as_str().unwrap().to_string();
+    let all = msgs(&h, &s.id).await;
+    let pos = all.iter().position(|m| m.id == upto).unwrap();
+    assert!(pos < 20, "only the earliest turns are summarised in this step (cut after {pos})");
+    assert_eq!(all[pos + 1].role, Role::User, "the cut is at a turn start");
+}
+
+/// A router whose stream sends some text and then hangs until cancelled.
+struct PartialThenHang;
+
+#[async_trait::async_trait]
+impl ModelRouter for PartialThenHang {
+    async fn chat_stream(&self, _: &RouteTarget, _: &RoutingPrefs, _: ChatRequest, _: CancellationToken) -> Result<(ModelRef, ChatStream), ProviderError> {
+        let head = futures::stream::iter(vec![Ok(StreamEvent::TextDelta { text: "partial answer".into() })]);
+        Ok((mref("anthropic/claude"), Box::pin(futures::StreamExt::chain(head, futures::stream::pending()))))
+    }
+    async fn list_models(&self) -> Vec<ModelInfo> {
+        vec![info("anthropic/claude", 128_000, true)]
+    }
+    async fn get_model(&self, _: &ModelRef) -> Option<ModelInfo> {
+        Some(info("anthropic/claude", 128_000, true))
+    }
+    async fn refresh(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+struct FakeCp {
+    n: std::sync::atomic::AtomicI64,
+    restored: Mutex<Vec<Checkpoint>>,
+}
+
+#[async_trait::async_trait]
+impl Checkpointer for FakeCp {
+    async fn snapshot(&self, _root: &std::path::Path, session_id: &str, message_id: &str, label: Option<String>) -> PmResult<Option<Checkpoint>> {
+        let n = self.n.fetch_add(1, Ordering::SeqCst) + 1;
+        Ok(Some(Checkpoint { id: format!("cp{n}"), session_id: session_id.into(), message_id: message_id.into(), commit: format!("c{n}"), created_at: n, files_changed: 1, label }))
+    }
+    async fn diff(&self, _root: &std::path::Path, _cp: &Checkpoint) -> PmResult<CheckpointDiff> {
+        Ok(CheckpointDiff::default())
+    }
+    async fn restore(&self, _root: &std::path::Path, cp: &Checkpoint) -> PmResult<()> {
+        self.restored.lock().unwrap().push(cp.clone());
+        Ok(())
+    }
+}
+
+fn engine_with(router: Arc<dyn ModelRouter>, cp: Option<Arc<FakeCp>>, store: Arc<MemStore>, events: Arc<Mutex<Vec<AgentEvent>>>) -> Arc<Engine> {
+    let ev2 = events.clone();
+    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![Arc::new(FakeTool { name: "write_file", risk: RiskLevel::Write, calls: Arc::new(Mutex::new(vec![])) })]));
+    let mut cfg = EngineConfig::default();
+    cfg.default_target = model_target("anthropic/claude");
+    cfg.checkpoints_enabled = cp.is_some();
+    let engine = Engine::new(
+        EngineDeps {
+            router,
+            tools,
+            store,
+            checkpointer: cp.map(|c| c as Arc<dyn Checkpointer>),
+            permission: Arc::new(ScriptGate { decision: PermissionDecision::Allow, asked: AtomicUsize::new(0) }),
+            events: EventSink::new(move |e| ev2.lock().unwrap().push(e)),
+        },
+        cfg,
+    );
+    engine.set_home_dir(Some(tmpdir()));
+    engine
+}
+
+/// Restoring the conversation while a run is still streaming: the cancelled run stores its partial answer on the
+/// way out, and that answer must not end up after the restored point.
+#[tokio::test]
+async fn task_restore_waits_for_the_cancelled_run() {
+    let store = Arc::new(MemStore::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine_with(Arc::new(PartialThenHang), None, store.clone(), events.clone());
+    let s = engine.create_session(CreateSessionArgs::default()).await.unwrap();
+    let run = engine.send(SendArgs::text(&s.id, "first")).await.unwrap();
+    for _ in 0..200 {
+        if events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let user_id = store.list_messages(&s.id).await.unwrap()[0].id.clone();
+    store
+        .add_checkpoint(&Checkpoint { id: "cp".into(), session_id: s.id.clone(), message_id: user_id.clone(), commit: "c".into(), created_at: 1, files_changed: 0, label: None })
+        .await
+        .unwrap();
+    engine.restore_checkpoint("cp", &s.id, RestoreMode::Task).await.unwrap();
+    assert!(engine.active_runs().is_empty());
+    let after = store.list_messages(&s.id).await.unwrap();
+    assert_eq!(after.len(), 1, "partial answer kept after restore: {after:?}");
+    assert_eq!(after[0].id, user_id);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id, stop_reason: StopReason::Cancelled, .. } if *run_id == run)));
+}
+
+/// Editing the first message of a chat restores the files to the "before <tool>" snapshot of the first change
+/// (there is no snapshot from before the edited message).
+#[tokio::test]
+async fn edit_first_message_restores_the_baseline_snapshot() {
+    let store = Arc::new(MemStore::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cp = Arc::new(FakeCp::default());
+    let router = Arc::new(FakeRouter {
+        script: Box::new(|_, req, _| {
+            if is_title(req) {
+                text_events("t")
+            } else if last_is_tool(req) {
+                text_events("written")
+            } else {
+                call_events("w1", "write_file", json!({"path": "a.txt"}))
+            }
+        }),
+        calls: Mutex::new(vec![]),
+        models: vec![info("anthropic/claude", 128_000, true)],
+        hang: false,
+    });
+    let engine = engine_with(router, Some(cp.clone()), store.clone(), events.clone());
+    let dir = tmpdir();
+    let s = engine.create_session(CreateSessionArgs { cwd: Some(dir.display().to_string()), ..Default::default() }).await.unwrap();
+    let run = engine.send(SendArgs::text(&s.id, "make a file")).await.unwrap();
+    for _ in 0..500 {
+        if events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id, .. } if *run_id == run)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let cps = store.list_checkpoints(&s.id).await.unwrap();
+    let labels: Vec<_> = cps.iter().map(|c| c.label.clone().unwrap_or_default()).collect();
+    assert_eq!(labels, vec!["before write_file".to_string(), "write_file".to_string()]);
+    let first = store.list_messages(&s.id).await.unwrap()[0].id.clone();
+    engine.edit_and_resend(&s.id, &first, "make two files").await.unwrap();
+    let restored = cp.restored.lock().unwrap().clone();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].label.as_deref(), Some("before write_file"));
+    assert!(!events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::Notice { level: NoticeLevel::Warn, .. })));
+}
+
+#[test]
+fn concurrent_skill_installs_and_state_saves_do_not_collide() {
+    use crate::skills::*;
+    let home = tmpdir();
+    let roots = Roots { cwd: None, home: Some(home.clone()), bundled: None };
+    let srcs: Vec<PathBuf> = (0..6)
+        .map(|i| {
+            let d = tmpdir().join(format!("s{i}"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join("SKILL.md"), format!("---\nname: skill-{}\ndescription: d\n---\nbody", i % 2)).unwrap();
+            d
+        })
+        .collect();
+    std::thread::scope(|sc| {
+        for s in &srcs {
+            let r = roots.clone();
+            sc.spawn(move || install_skill_dir(&r, s).expect("install"));
+        }
+        for i in 0..8 {
+            let r = roots.clone();
+            sc.spawn(move || {
+                let mut st = SkillsState::default();
+                st.disabled_skills.insert(format!("x{i}"));
+                save_state(&r, &st).expect("save");
+            });
+        }
+    });
+    for name in ["skill-0", "skill-1"] {
+        assert!(home.join(".polymind/skills").join(name).join("SKILL.md").is_file(), "{name} missing");
+    }
+    // one of the writers won; the file is never lost or half-written
+    assert_eq!(load_state(&roots).disabled_skills.len(), 1);
+    let leftovers: Vec<_> = std::fs::read_dir(home.join(".polymind/skills")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.starts_with('.')).collect();
+    assert!(leftovers.is_empty(), "staging/backup folders left: {leftovers:?}");
+    let tmp_files: Vec<_> = std::fs::read_dir(home.join(".polymind")).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp")).collect();
+    assert!(tmp_files.is_empty(), "{tmp_files:?}");
+}

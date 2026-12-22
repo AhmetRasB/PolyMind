@@ -84,6 +84,9 @@ impl Tool for ReadFile {
         if meta.is_dir() {
             return ToolOutput::err(format!("{} is a directory; use list_dir instead.", path.display()));
         }
+        if let Some(e) = not_regular(&path, &meta) {
+            return e;
+        }
         if let Some(mt) = image_media_type(&path) {
             if meta.len() > MAX_IMAGE_BYTES {
                 return ToolOutput::err(format!("Image is too large ({} bytes, max {MAX_IMAGE_BYTES}).", meta.len()));
@@ -182,7 +185,22 @@ pub fn unified_diff(path: &str, old: &str, new: &str) -> (String, usize, usize) 
     (text, added, removed)
 }
 
+/// Refuse devices, FIFOs and sockets: reading `/dev/zero` never ends (memory grows until the app dies) and
+/// opening a FIFO blocks until some other process writes to it.
+fn not_regular(path: &Path, meta: &std::fs::Metadata) -> Option<ToolOutput> {
+    if meta.is_file() {
+        None
+    } else {
+        Some(ToolOutput::err(format!("{} is not a regular file (device, FIFO or socket); it cannot be read or edited.", path.display())))
+    }
+}
+
+/// Current text of a regular file of reasonable size (used for diffs and previews); `None` otherwise.
 async fn read_text_if_exists(path: &Path) -> Option<String> {
+    let meta = tokio::fs::metadata(path).await.ok()?;
+    if !meta.is_file() || meta.len() > MAX_READ_BYTES {
+        return None;
+    }
     let b = tokio::fs::read(path).await.ok()?;
     if looks_binary(&b) {
         return None;
@@ -251,6 +269,12 @@ impl Tool for WriteFile {
         let path = resolve(&ctx.cwd, &inp.path);
         if path.is_dir() {
             return ToolOutput::err(format!("{} is a directory.", path.display()));
+        }
+        if let Ok(meta) = tokio::fs::metadata(&path).await {
+            // Writing to a FIFO blocks until a reader appears; writing to a device is never what was meant.
+            if let Some(e) = not_regular(&path, &meta) {
+                return e;
+            }
         }
         let existed = path.exists();
         let old = read_text_if_exists(&path).await.unwrap_or_default();
@@ -424,6 +448,19 @@ impl Tool for EditFile {
             return e;
         }
         let path = resolve(&ctx.cwd, &inp.path);
+        let meta = match tokio::fs::metadata(&path).await {
+            Ok(m) => m,
+            Err(e) => return ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
+        };
+        if meta.is_dir() {
+            return ToolOutput::err(format!("{} is a directory.", path.display()));
+        }
+        if let Some(e) = not_regular(&path, &meta) {
+            return e;
+        }
+        if meta.len() > MAX_READ_BYTES {
+            return ToolOutput::err(format!("{} is too large to edit ({} bytes).", path.display(), meta.len()));
+        }
         let bytes = match tokio::fs::read(&path).await {
             Ok(b) => b,
             Err(e) => return ToolOutput::err(format!("Cannot read {}: {e}", path.display())),
@@ -553,5 +590,41 @@ mod tests {
         assert!(!r.is_error);
         let r = ReadFile.call(json!({"path":"sub/b.txt"}), &ctx).await;
         assert!(r.content.contains("     1\thi"));
+    }
+
+    /// Devices and FIFOs are refused instead of reading forever (`/dev/zero`) or blocking (FIFO), also in the
+    /// approval preview, which runs before the user has said anything.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn non_regular_files_are_refused() {
+        use pm_types::{AllowAll, EventSink};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            call_id: "c".into(),
+            cwd: dir.path().to_path_buf(),
+            cancel: Default::default(),
+            events: EventSink::noop(),
+            permission: Arc::new(AllowAll),
+            read_only: false,
+        };
+        let t = std::time::Duration::from_secs(5);
+        let r = tokio::time::timeout(t, ReadFile.call(json!({"path":"/dev/zero"}), &ctx)).await.expect("read_file hung");
+        assert!(r.is_error && r.content.contains("not a regular file"), "{}", r.content);
+        let r = tokio::time::timeout(t, EditFile.call(json!({"path":"/dev/zero","old_string":"a","new_string":"b"}), &ctx)).await.expect("edit hung");
+        assert!(r.is_error && r.content.contains("not a regular file"), "{}", r.content);
+        let p = tokio::time::timeout(t, WriteFile.preview(&json!({"path":"/dev/zero","content":"x"}), dir.path())).await.expect("preview hung");
+        assert!(p.is_some());
+        let fifo = dir.path().join("pipe");
+        if std::process::Command::new("mkfifo").arg(&fifo).status().map(|s| s.success()).unwrap_or(false) {
+            let r = tokio::time::timeout(t, ReadFile.call(json!({"path":"pipe"}), &ctx)).await.expect("fifo read hung");
+            assert!(r.is_error, "{}", r.content);
+            let r = tokio::time::timeout(t, WriteFile.call(json!({"path":"pipe","content":"x"}), &ctx)).await.expect("fifo write hung");
+            assert!(r.is_error, "{}", r.content);
+            let p = tokio::time::timeout(t, EditFile.preview(&json!({"path":"pipe","old_string":"a","new_string":"b"}), dir.path())).await.expect("preview hung");
+            assert!(p.is_none());
+        }
     }
 }

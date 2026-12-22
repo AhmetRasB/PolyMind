@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use crate::i18n::{t, Lang};
-use crate::process::{run_process, ProcError};
+use crate::process::{resolve_invocation, run_process, ProcError};
 
 /// `TIMEOUT_SECONDS`
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
@@ -275,6 +275,55 @@ pub fn resolve_model(id: &str, configured: &HashMap<String, String>, lookup: imp
         .or_else(|| lookup(&format!("AGENT_COUNCIL_MODEL_{}", id.to_uppercase())).filter(|s| !s.is_empty()))
 }
 
+/// Command-line cost of `c`: bytes on Unix (Linux caps one argument at 128 KiB); UTF-16 units plus the escaping of
+/// quotes and backslashes on Windows (the whole command line is capped at 32767 units, 8191 through `cmd.exe`).
+fn arg_char_cost(c: char) -> usize {
+    if cfg!(windows) {
+        c.len_utf16() + usize::from(c == '"' || c == '\\')
+    } else {
+        c.len_utf8()
+    }
+}
+
+fn arg_cost(s: &str) -> usize {
+    s.chars().map(arg_char_cost).sum()
+}
+
+/// Fit `prompt` into `budget` (see [`arg_char_cost`]) by leaving out its middle: the role, project and task at the
+/// top and the instructions at the bottom stay. A prompt that already fits is returned unchanged.
+pub fn fit_prompt(prompt: &str, budget: usize) -> std::borrow::Cow<'_, str> {
+    if arg_cost(prompt) <= budget {
+        return std::borrow::Cow::Borrowed(prompt);
+    }
+    let total = prompt.chars().count();
+    let marker = |n: usize| format!("\n\n[... {n} characters left out here: the text was too long to pass to the agent ...]\n\n");
+    let room = budget.saturating_sub(arg_cost(&marker(total)));
+    let (head_room, tail_room) = (room * 2 / 5, room - room * 2 / 5);
+    let mut head_len = 0usize;
+    let mut used = 0usize;
+    for c in prompt.chars() {
+        let k = arg_char_cost(c);
+        if used + k > head_room {
+            break;
+        }
+        used += k;
+        head_len += c.len_utf8();
+    }
+    let mut tail_start = prompt.len();
+    used = 0;
+    for (i, c) in prompt.char_indices().rev() {
+        let k = arg_char_cost(c);
+        if used + k > tail_room || i < head_len {
+            break;
+        }
+        used += k;
+        tail_start = i;
+    }
+    let (head, tail) = (&prompt[..head_len], &prompt[tail_start..]);
+    let left_out = total - head.chars().count() - tail.chars().count();
+    std::borrow::Cow::Owned(format!("{head}{}{tail}", marker(left_out)))
+}
+
 /// One of the 8 AgentCouncil CLI agents.
 #[derive(Debug, Clone)]
 pub struct CliAgent {
@@ -371,6 +420,23 @@ impl CliAgent {
             }
         }
         c
+    }
+
+    /// Room left for the prompt on the command line (see [`arg_char_cost`]), after the program and the other arguments.
+    pub fn prompt_budget(&self, write_mode: bool) -> usize {
+        let cmd = self.build_command("", write_mode);
+        let (prog, args) = resolve_invocation(Path::new(&cmd[0]), &cmd[1..]);
+        let ext = prog.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        let limit: usize = if !cfg!(windows) {
+            128 * 1024
+        } else if ext == "cmd" || ext == "bat" {
+            8191
+        } else {
+            32767
+        };
+        let used = arg_cost(&prog.to_string_lossy()) + args.iter().map(|a| arg_cost(a) + 3).sum::<usize>();
+        // margin for quoting and, on Unix, the terminating NUL
+        limit.saturating_sub(used + 256).max(1024)
     }
 
     /// `parse_output(stdout, stderr, returncode)`, plus: a short "not signed in" / error message printed on stdout is
@@ -518,7 +584,9 @@ impl CliAgent {
 
     /// `execute(prompt, project_dir, timeout, write_mode)`.
     pub async fn execute(&self, prompt: &str, project_dir: &Path, timeout: Duration, write_mode: bool, lang: Lang, cancel: &CancellationToken) -> AgentResponse {
-        let cmd = self.build_command(prompt, write_mode);
+        // The prompt is a command-line argument: one that is too long would not even start (E2BIG / os error 206).
+        let prompt = fit_prompt(prompt, self.prompt_budget(write_mode));
+        let cmd = self.build_command(&prompt, write_mode);
         let start = Instant::now();
         let mk = |success: bool, content: String, error: Option<String>, is_limited: bool| AgentResponse {
             agent_id: self.meta.id.to_string(),
@@ -666,6 +734,22 @@ mod tests {
         assert_eq!(cmd[1], "exec");
         assert_eq!(cmd[2..4], ["-m", "gpt-6-astra"]);
         assert_eq!(cmd[4..], ["--skip-git-repo-check", "--sandbox", "read-only", "merhaba"]);
+    }
+
+    #[test]
+    fn too_long_prompts_keep_their_top_and_bottom() {
+        assert!(matches!(fit_prompt("short ğ", 100), std::borrow::Cow::Borrowed("short ğ")));
+        let prompt = format!("ROLE AND TASK ş\n{}\nINSTRUCTION: write STATUS", "çğ\"\\ x".repeat(50_000));
+        let fitted = fit_prompt(&prompt, 4_000);
+        assert!(arg_cost(&fitted) <= 4_000, "{}", arg_cost(&fitted));
+        assert!(fitted.starts_with("ROLE AND TASK ş\n") && fitted.ends_with("INSTRUCTION: write STATUS"));
+        assert!(fitted.contains("characters left out here"));
+        // the agent's own budget leaves room for the program and the other arguments, and a fitted prompt fits it
+        let a = agent("claude", Some("m"));
+        let budget = a.prompt_budget(true);
+        let limit = if cfg!(windows) { 32767 } else { 128 * 1024 };
+        assert!((1024..limit).contains(&budget), "{budget}");
+        assert!(arg_cost(&fit_prompt(&prompt, budget)) <= budget);
     }
 
     #[test]

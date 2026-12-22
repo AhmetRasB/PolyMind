@@ -244,12 +244,57 @@ pub fn save_state(roots: &Roots, st: &SkillsState) -> PmResult<()> {
     if let Some(d) = p.parent() {
         fs::create_dir_all(d)?;
     }
-    let tmp = p.with_extension("json.tmp");
+    // own temp name per write: two saves at once must not rename each other's file away (the fallback below
+    // would then delete the state file and every switched-off skill would come back on)
+    let tmp = p.with_extension(format!("json.{}.tmp", unique_suffix()));
     fs::write(&tmp, serde_json::to_vec_pretty(st)?)?;
-    fs::rename(&tmp, &p).or_else(|_| {
+    let r = fs::rename(&tmp, &p).or_else(|e| {
+        if !tmp.exists() {
+            return Err(e);
+        }
         let _ = fs::remove_file(&p);
         fs::rename(&tmp, &p)
-    })?;
+    });
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r?;
+    Ok(())
+}
+
+/// Unique within this machine: process id + a per-process counter + clock nanos.
+fn unique_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.subsec_nanos()).unwrap_or(0);
+    format!("{}-{}-{nanos}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Puts the finished `staging` folder in place of `target`. The previous `target` is moved aside first and only
+/// deleted once the new one is in place; if the swap fails it is put back, so a failed reinstall never loses the
+/// installed copy.
+fn replace_dir(staging: &Path, target: &Path) -> PmResult<()> {
+    // two installs of the same name in this process swap one after the other (the last one wins)
+    static SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _swap = SWAP.lock().unwrap_or_else(|e| e.into_inner());
+    let backup = target.with_file_name(format!(".old-{}", unique_suffix()));
+    let had_old = target.exists();
+    if had_old {
+        if let Err(e) = fs::rename(target, &backup) {
+            let _ = fs::remove_dir_all(staging);
+            return Err(PmError::Io(e));
+        }
+    }
+    if let Err(e) = fs::rename(staging, target) {
+        let _ = fs::remove_dir_all(staging);
+        if had_old {
+            let _ = fs::rename(&backup, target);
+        }
+        return Err(PmError::Io(e));
+    }
+    if had_old {
+        let _ = fs::remove_dir_all(&backup);
+    }
     Ok(())
 }
 
@@ -799,7 +844,7 @@ pub fn install_plugin_dir(roots: &Roots, src: &Path, name_hint: Option<&str>, so
     }
     let target = plugins_dir.join(&info.name);
     fs::create_dir_all(&plugins_dir)?;
-    let staging = plugins_dir.join(format!(".staging-{}", std::process::id()));
+    let staging = plugins_dir.join(format!(".staging-{}", unique_suffix()));
     let _ = fs::remove_dir_all(&staging);
     let (mut files, mut bytes) = (0usize, 0u64);
     if let Err(e) = copy_tree(src, &staging, &mut files, &mut bytes) {
@@ -809,14 +854,11 @@ pub fn install_plugin_dir(roots: &Roots, src: &Path, name_hint: Option<&str>, so
     let meta = InstallMeta { source: source.to_string(), installed_at: pm_types::now_ms() as u64, version: info.version.clone(), mcp_imported: vec![] };
     // keep what was already imported when reinstalling
     let prev = read_install_meta(&target);
-    write_install_meta(&staging, &InstallMeta { mcp_imported: prev.map(|p| p.mcp_imported).unwrap_or_default(), ..meta })?;
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    fs::rename(&staging, &target).map_err(|e| {
+    if let Err(e) = write_install_meta(&staging, &InstallMeta { mcp_imported: prev.map(|p| p.mcp_imported).unwrap_or_default(), ..meta }) {
         let _ = fs::remove_dir_all(&staging);
-        PmError::Io(e)
-    })?;
+        return Err(e);
+    }
+    replace_dir(&staging, &target)?;
     read_plugin(&target)
 }
 
@@ -839,20 +881,14 @@ pub fn install_skill_dir(roots: &Roots, src: &Path) -> PmResult<SkillRecord> {
     fs::create_dir_all(&dest_root)?;
     // Copy first, replace after: reinstalling from the installed folder itself (or a failed copy) must not
     // delete the only copy of the skill.
-    let staging = dest_root.join(format!(".staging-{}", std::process::id()));
+    let staging = dest_root.join(format!(".staging-{}", unique_suffix()));
     let _ = fs::remove_dir_all(&staging);
     let (mut f, mut b) = (0, 0);
     if let Err(e) = copy_tree(src, &staging, &mut f, &mut b) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    if target.exists() {
-        fs::remove_dir_all(&target)?;
-    }
-    fs::rename(&staging, &target).map_err(|e| {
-        let _ = fs::remove_dir_all(&staging);
-        PmError::Io(e)
-    })?;
+    replace_dir(&staging, &target)?;
     read_skill_dir(&target, SkillSource::User, None).ok_or_else(|| PmError::other("install failed"))
 }
 

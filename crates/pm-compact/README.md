@@ -17,7 +17,14 @@ Safety rules (same spirit as caveman): the user's messages are never rewritten; 
 reformatted (lite leaves them alone; full only elides the middle of huge files and keeps the rest byte-exact);
 anything that is not clearly smaller (`minSavingsTokens`, `minSavingsRatio`) is sent unchanged; the output is
 deterministic so provider prompt caches keep matching; originals are content-hash addressed (`compact:<16 hex>`),
-bounded in memory (`storeMaxBytes`) and optionally mirrored to `persistDir`.
+bounded in memory (`storeMaxBytes`) and optionally mirrored to `persistDir`. Mirrored files older than 30 days
+(`PERSIST_MAX_AGE`) are pruned on a background thread by `Compactor::from_config`; history preparation reads a
+handle from the mirror when memory no longer has it (after a restart), so old outputs still shrink.
+
+Huge outputs: the engine clips every tool output at 100 000 bytes. A body longer than `MAX_BODY_BYTES` (96 000) is
+cut here instead, keeping its head and tail with a note in between, so the footer and its handle survive and the
+cut part stays recoverable. This also applies in lite mode (file reads included: the note then names the exact
+original lines left out, e.g. `recover_output start=1201 end=4800`).
 
 ## Terse mode and Turkish
 
@@ -42,17 +49,17 @@ Free tier (`CompactConfig::free_tier()`, full):
 | cargo build log (180 crates, 1 error) | 2793 | 481 | 83% |
 | npm install log (360 lines) | 11061 | 1214 | 89% |
 | cargo test log (520 tests, 1 fail) | 9524 | 350 | 96% |
-| ANSI progress + health log | 5566 | 1131 | 80% |
+| ANSI progress + health log | 5566 | 636 | 89% |
 | grep results (400 hits, 40 files) | 21200 | 1566 | 93% |
 | pretty JSON API (250 items) | 18533 | 308 | 98% |
 | minified JSON log (600 rows) | 17403 | 225 | 99% |
 | HTML docs page | 5723 | 461 | 92% |
 | file listing (830 paths) | 16250 | 341 | 98% |
 | source file read (400 fns) | 35200 | 2091 | 94% |
-| **total** | 143253 | 8168 | 94% |
+| **total** | 143253 | 7673 | 95% |
 
 Lite (`CompactConfig::gentle()`, paid/local): build/npm/test logs 0% (no elision in lite; only ANSI, CR, blank
-runs, exact repeats), ANSI log 42%, grep 26%, pretty JSON 27% (minify), minified JSON 0%, HTML 92%, listing 95%, file read 0%.
+runs, exact repeats), ANSI log 42%, grep 26%, pretty JSON 27% (minify), minified JSON 0%, HTML 92%, listing 69% (lite only folds the shared directory prefix; every name stays), file read 0%.
 
 ## Wiring into pm-engine
 

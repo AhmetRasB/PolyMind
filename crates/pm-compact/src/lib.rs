@@ -29,7 +29,7 @@ pub mod terse;
 mod tokens;
 
 pub use config::{CompactConfig, CompactSettings, TerseLang, TerseLevel, ToolCompaction};
-pub use engine::{Compacted, Compactor, ContentKind, FOOTER_PREFIX};
+pub use engine::{Compacted, Compactor, ContentKind, FOOTER_PREFIX, MAX_BODY_BYTES, PERSIST_MAX_AGE};
 pub use recover::{slice_lines, RecoverOutputTool, RECOVER_TOOL_NAME};
 pub use report::{KindSavings, SavingsMeter, SavingsReport};
 pub use store::{handle_for, parse_handle, OriginalStore, HANDLE_PREFIX};

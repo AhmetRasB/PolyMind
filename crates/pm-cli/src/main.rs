@@ -178,6 +178,50 @@ fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
 
+/// Error text for "the reader of stdout went away" (`polymind models | head`). `main` exits quietly on it.
+const STDOUT_CLOSED: &str = "stdout closed";
+
+/// Writes and flushes without panicking: `println!` panics on a broken pipe, this reports it as
+/// `STDOUT_CLOSED` so the caller can stop (and cancel a running model) cleanly.
+fn write_to(w: &mut impl Write, args: std::fmt::Arguments) -> Result<(), String> {
+    w.write_fmt(args).and_then(|_| w.flush()).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            STDOUT_CLOSED.to_string()
+        } else {
+            format!("writing output: {e}")
+        }
+    })
+}
+
+fn out(args: std::fmt::Arguments) -> Result<(), String> {
+    write_to(&mut std::io::stdout().lock(), args)
+}
+
+macro_rules! outln {
+    () => { out(format_args!("\n")) };
+    ($($t:tt)*) => { out(format_args!("{}\n", format_args!($($t)*))) };
+}
+
+/// Router / engine side notes worth showing on stderr in every mode (key failover, model fallback).
+fn side_note(ev: &AgentEvent) -> Option<String> {
+    match ev {
+        AgentEvent::ModelFallback { from, to, reason, .. } => Some(format!("[fallback {from} -> {to}: {}]", one_line(reason, 100))),
+        AgentEvent::Notice { level, message } => Some(format!("[{level:?}] {message}")),
+        _ => None,
+    }
+}
+
+/// Maps the end of a run to the command result: an error message wins; a cancelled or failed run
+/// without one is still a failure (exit code 1), not a silent success.
+fn run_outcome(stop: StopReason, error: Option<String>) -> Result<(), String> {
+    match (error, stop) {
+        (Some(e), _) if !e.trim().is_empty() => Err(e),
+        (_, StopReason::Cancelled) => Err("run was cancelled".into()),
+        (_, StopReason::Error) => Err("run failed (no error message)".into()),
+        _ => Ok(()),
+    }
+}
+
 /// Joins positional words into the prompt; refuses an empty / whitespace-only prompt instead of
 /// sending a blank turn to the model.
 fn require_text(words: &[String], what: &str) -> Result<String, String> {
@@ -218,21 +262,21 @@ async fn cmd_models(app: &App, free: bool, offline: bool) -> Result<(), String> 
     }
     models.sort_by(|a, b| (&a.provider, &a.id).cmp(&(&b.provider, &b.id)));
     for m in &models {
-        println!(
+        outln!(
             "{}/{}\t{}{}{}",
             m.provider,
             m.id,
             if m.capabilities.tools { "tools " } else { "" },
             if m.capabilities.vision { "vision " } else { "" },
             if m.free { "free" } else { "" }
-        );
+        )?;
     }
     eprintln!("{} model(s)", models.len());
     Ok(())
 }
 
 /// Stream one request through the router and print text deltas. Returns (model, text).
-async fn stream_to_stdout(app: &App, target: &RouteTarget, prompt: &str) -> Result<(), String> {
+async fn stream_to_stdout(app: &mut App, target: &RouteTarget, prompt: &str) -> Result<(), String> {
     let model = match target {
         RouteTarget::Model { model, .. } => model.model.clone(),
         _ => String::new(),
@@ -245,42 +289,112 @@ async fn stream_to_stdout(app: &App, target: &RouteTarget, prompt: &str) -> Resu
         .await
         .map_err(|e| format!("{e}"))?;
     eprintln!("[model: {used}]");
-    let mut out = std::io::stdout();
-    let mut err: Option<String> = None;
+    let mut result: Result<(), String> = Ok(());
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     loop {
         let item = tokio::select! {
             _ = &mut interrupt => {
                 cancel.cancel();
-                err = Some("interrupted".into());
+                result = Err("interrupted".into());
                 break;
+            }
+            // Key failover / fallback notices from the router (the branch switches off if the channel closes).
+            Some(ev) = app.rx.recv() => {
+                if let Some(note) = side_note(&ev) {
+                    eprintln!("{note}");
+                }
+                continue;
             }
             item = stream.next() => match item { Some(i) => i, None => break },
         };
         match item {
             Ok(StreamEvent::TextDelta { text }) => {
-                let _ = write!(out, "{text}");
-                let _ = out.flush();
+                if let Err(e) = out(format_args!("{text}")) {
+                    cancel.cancel();
+                    return Err(e);
+                }
             }
             Ok(StreamEvent::Usage { usage }) => eprintln!("\n[usage: in {} out {}]", usage.input_tokens, usage.output_tokens),
+            Ok(StreamEvent::Done { stop_reason: StopReason::MaxTokens }) => eprintln!("\n[stopped: output length limit reached]"),
             Ok(_) => {}
             Err(e) => {
-                err = Some(e.to_string());
+                result = Err(format!("stream error: {e}"));
                 break;
             }
         }
     }
-    println!();
-    match err {
-        Some(e) => Err(format!("stream error: {e}")),
-        None => Ok(()),
+    let newline = outln!();
+    result.and(newline)
+}
+
+/// How long `run` waits, after cancelling, for the engine to stop and save the session.
+const CANCEL_GRACE: Duration = Duration::from_secs(10);
+
+/// Cancels `run_id` and waits (bounded) for its `RunFinished`, so the engine can finish writing the
+/// partial turn to the store instead of being killed mid-save. A second Ctrl-C exits at once.
+async fn cancel_and_wait(app: &mut App, run_id: &str) {
+    app.engine.cancel(run_id);
+    let grace = tokio::time::sleep(CANCEL_GRACE);
+    tokio::pin!(grace);
+    let again = tokio::signal::ctrl_c();
+    tokio::pin!(again);
+    loop {
+        tokio::select! {
+            _ = &mut grace => {
+                eprintln!("[run did not stop within {}s, exiting anyway]", CANCEL_GRACE.as_secs());
+                return;
+            }
+            _ = &mut again => return,
+            ev = app.rx.recv() => match ev {
+                Some(AgentEvent::RunFinished { run_id: r, .. }) if r == run_id => return,
+                Some(_) => {}
+                None => return,
+            },
+        }
     }
+}
+
+/// Prints one engine event of `run_id`. `Ok(Some(outcome))` when the run has finished; `Err` when
+/// stdout can no longer be written.
+fn show_event(ev: AgentEvent, run_id: &str) -> Result<Option<Result<(), String>>, String> {
+    if let Some(note) = side_note(&ev) {
+        eprintln!("{note}");
+        return Ok(None);
+    }
+    match ev {
+        AgentEvent::RunStarted { model, run_id: r, parent_run_id, .. } => {
+            let tag = if parent_run_id.is_some() { "sub-run" } else { "run" };
+            eprintln!("[{tag} {} model={}]", short_id(&r), model.map(|m| m.to_string()).unwrap_or_else(|| "auto".into()));
+        }
+        AgentEvent::TextDelta { text, .. } => out(format_args!("{text}"))?,
+        AgentEvent::ToolCallStarted { name, summary, input, .. } => {
+            outln!("\n> {name}: {}", one_line(&summary, 120))?;
+            if summary == name {
+                outln!("  input: {}", one_line(&input.to_string(), 160))?;
+            }
+        }
+        AgentEvent::ToolCallFinished { output, is_error, .. } => {
+            outln!("  {} {}", if is_error { "ERR" } else { "ok " }, one_line(&output, 200))?;
+        }
+        AgentEvent::SubAgentSpawned { agent, task, .. } => eprintln!("[sub-agent {agent}: {}]", one_line(&task, 80)),
+        AgentEvent::PermissionRequested { request } => eprintln!("[permission asked: {} {:?}]", request.tool, request.risk),
+        AgentEvent::RunFinished { run_id: r, stop_reason, error, usage, .. } if r == run_id => {
+            let newline = outln!();
+            eprintln!("[finished: {stop_reason:?}{}]", usage.map(|u| format!(", tokens in {} out {}", u.input_tokens, u.output_tokens)).unwrap_or_default());
+            return Ok(Some(run_outcome(stop_reason, error).and(newline)));
+        }
+        _ => {}
+    }
+    Ok(None)
 }
 
 async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, task: &str) -> Result<(), String> {
     let cwd = std::fs::canonicalize(cwd).map_err(|e| format!("cwd {}: {e}", cwd.display()))?;
     let cwd = PathBuf::from(cwd.display().to_string().trim_start_matches(r"\\?\"));
+    if !cwd.is_dir() {
+        return Err(format!("cwd {} is not a folder", cwd.display()));
+    }
     let cfg = app.engine.config();
     let target = parse_target(model, &cfg.aliases)?;
     let session = app
@@ -297,54 +411,38 @@ async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, tas
     args.mode = Some(if plan { AgentMode::Plan } else { AgentMode::Act });
     let run_id = app.engine.send(args).await.map_err(|e| e.to_string())?;
 
-    let mut out = std::io::stdout();
-    let mut failure: Option<String> = None;
+    enum Step {
+        Event(AgentEvent),
+        Closed,
+        Stop(&'static str),
+    }
     let deadline = tokio::time::sleep(Duration::from_secs(900));
     tokio::pin!(deadline);
     let interrupt = tokio::signal::ctrl_c();
     tokio::pin!(interrupt);
     loop {
-        let ev = tokio::select! {
-            _ = &mut deadline => { app.engine.cancel(&run_id); return Err("timed out after 15 minutes".into()); }
-            _ = &mut interrupt => { app.engine.cancel(&run_id); return Err("interrupted".into()); }
-            e = app.rx.recv() => match e { Some(e) => e, None => break },
+        let step = tokio::select! {
+            _ = &mut deadline => Step::Stop("timed out after 15 minutes"),
+            _ = &mut interrupt => Step::Stop("interrupted"),
+            e = app.rx.recv() => match e { Some(e) => Step::Event(e), None => Step::Closed },
         };
-        match ev {
-            AgentEvent::RunStarted { model, run_id: r, parent_run_id, .. } => {
-                let tag = if parent_run_id.is_some() { "sub-run" } else { "run" };
-                eprintln!("[{tag} {} model={}]", short_id(&r),model.map(|m| m.to_string()).unwrap_or_else(|| "auto".into()));
+        let ev = match step {
+            Step::Event(ev) => ev,
+            Step::Closed => return Err("engine event stream closed before the run finished".into()),
+            Step::Stop(why) => {
+                cancel_and_wait(app, &run_id).await;
+                return Err(why.into());
             }
-            AgentEvent::TextDelta { text, .. } => {
-                let _ = write!(out, "{text}");
-                let _ = out.flush();
+        };
+        match show_event(ev, &run_id) {
+            Ok(None) => {}
+            Ok(Some(outcome)) => return outcome,
+            Err(e) => {
+                // Nobody reads the output any more: stop the agent instead of letting it keep working.
+                cancel_and_wait(app, &run_id).await;
+                return Err(e);
             }
-            AgentEvent::ToolCallStarted { name, summary, input, .. } => {
-                println!("\n> {name}: {}", one_line(&summary, 120));
-                if summary == name {
-                    println!("  input: {}", one_line(&input.to_string(), 160));
-                }
-            }
-            AgentEvent::ToolCallFinished { output, is_error, .. } => {
-                println!("  {} {}", if is_error { "ERR" } else { "ok " }, one_line(&output, 200));
-            }
-            AgentEvent::ModelFallback { from, to, reason, .. } => eprintln!("[fallback {from} -> {to}: {}]", one_line(&reason, 100)),
-            AgentEvent::SubAgentSpawned { agent, task, .. } => eprintln!("[sub-agent {agent}: {}]", one_line(&task, 80)),
-            AgentEvent::Notice { level, message } => eprintln!("[{level:?}] {message}"),
-            AgentEvent::PermissionRequested { request } => eprintln!("[permission asked: {} {:?}]", request.tool, request.risk),
-            AgentEvent::RunFinished { run_id: r, stop_reason, error, usage, .. } => {
-                if r == run_id {
-                    println!();
-                    eprintln!("[finished: {stop_reason:?}{}]", usage.map(|u| format!(", tokens in {} out {}", u.input_tokens, u.output_tokens)).unwrap_or_default());
-                    failure = error;
-                    break;
-                }
-            }
-            _ => {}
         }
-    }
-    match failure {
-        Some(e) => Err(e),
-        None => Ok(()),
     }
 }
 
@@ -366,7 +464,7 @@ fn read_secret(provider: &str) -> Result<String, String> {
 
 async fn cmd_providers(app: &App) -> Result<(), String> {
     let list = app.router.list_providers().await;
-    println!("{:<18} {:<13} {:<8} {:<16} {}", "ID", "TIER", "ENABLED", "KEYS", "SIGNUP");
+    outln!("{:<18} {:<13} {:<8} {:<16} {}", "ID", "TIER", "ENABLED", "KEYS", "SIGNUP")?;
     for p in &list {
         let c = &p.config;
         let tier = format!("{:?}", c.tier).to_lowercase();
@@ -379,46 +477,60 @@ async fn cmd_providers(app: &App) -> Result<(), String> {
             }
             AuthMethod::CliLogin => "cli login".to_string(),
         };
-        println!(
+        outln!(
             "{:<18} {:<13} {:<8} {:<16} {}",
             c.id,
             tier,
             if p.enabled { "yes" } else { "no" },
             keys,
             c.signup_url.as_deref().unwrap_or("-")
-        );
+        )?;
     }
     eprintln!("{} provider(s)", list.len());
     Ok(())
 }
 
-async fn ensure_provider(app: &App, provider: &str) -> Result<(), String> {
+/// Resolves a provider id typed by the user to the configured id (see `check_provider`).
+async fn ensure_provider(app: &App, provider: &str) -> Result<String, String> {
     let ids: Vec<String> = app.router.list_providers().await.into_iter().map(|p| p.config.id).collect();
     check_provider(provider, &ids)
 }
 
-fn check_provider(provider: &str, ids: &[String]) -> Result<(), String> {
-    if ids.iter().any(|id| id == provider) {
-        Ok(())
+/// Returns the configured id matching `provider`: exact first, then ignoring case and surrounding
+/// spaces (`Groq` -> `groq`), so keys are never stored under a provider id the router does not know.
+fn check_provider(provider: &str, ids: &[String]) -> Result<String, String> {
+    let want = provider.trim();
+    if let Some(id) = ids.iter().find(|id| id.as_str() == want).or_else(|| ids.iter().find(|id| id.eq_ignore_ascii_case(want))) {
+        Ok(id.clone())
     } else {
         Err(format!("unknown provider '{provider}'. Known: {}", ids.join(", ")))
     }
 }
 
+/// Key labels are stored trimmed (`Router::add_key`); refuse an empty one before asking for the key.
+fn check_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("key label must not be empty".into());
+    }
+    Ok(label.to_string())
+}
+
 async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
     match cmd {
         KeysCmd::Add { provider, label } => {
-            // Check the provider before asking for the secret, so a typo does not waste a paste.
-            ensure_provider(app, &provider).await?;
+            // Check provider and label before asking for the secret, so a typo does not waste a paste.
+            let provider = ensure_provider(app, &provider).await?;
+            let label = check_label(&label)?;
             let key = read_secret(&provider)?;
             let info = app.router.add_key(&provider, &label, &key).await.map_err(|e| e.to_string())?;
-            println!("stored key '{}' for {provider}: {}", info.label, info.masked);
-            Ok(())
+            outln!("stored key '{}' for {provider}: {}", info.label, info.masked)
         }
         KeysCmd::List { provider } => {
-            if let Some(p) = provider.as_deref() {
-                ensure_provider(app, p).await?;
-            }
+            let provider = match provider.as_deref() {
+                Some(p) => Some(ensure_provider(app, p).await?),
+                None => None,
+            };
             let mut n = 0;
             for p in app.router.list_providers().await {
                 if provider.as_deref().is_some_and(|w| w != p.config.id) {
@@ -426,25 +538,25 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
                 }
                 for k in &p.keys {
                     n += 1;
-                    println!(
+                    outln!(
                         "{}\t{}\t{}\t{}{}",
                         p.config.id,
                         k.label,
                         k.masked,
                         if k.enabled { "enabled" } else { "disabled" },
                         k.last_error.as_deref().map(|e| format!("\tlast error: {}", one_line(e, 80))).unwrap_or_default()
-                    );
+                    )?;
                 }
             }
             eprintln!("{n} key(s)");
             Ok(())
         }
         KeysCmd::Rm { provider, label } => {
-            // `keys add` stores the label trimmed; match that here.
-            let label = label.trim().to_string();
+            // `keys add` stores provider and label normalised; match that here.
+            let provider = ensure_provider(app, &provider).await?;
+            let label = check_label(&label)?;
             app.router.remove_key(&provider, &label).await.map_err(|e| e.to_string())?;
-            println!("removed key '{label}' of {provider}");
-            Ok(())
+            outln!("removed key '{label}' of {provider}")
         }
     }
 }
@@ -458,7 +570,7 @@ async fn real_main() -> Result<(), String> {
         Cmd::Chat { model, prompt } => {
             let prompt = require_text(&prompt, "prompt")?;
             let target = parse_target(model.as_deref(), &aliases)?;
-            stream_to_stdout(&app, &target, &prompt).await
+            stream_to_stdout(&mut app, &target, &prompt).await
         }
         Cmd::Ask { alias, prompt } => {
             let prompt = require_text(&prompt, "prompt")?;
@@ -468,7 +580,7 @@ async fn real_main() -> Result<(), String> {
                 return Err(format!("unknown alias '{alias}'. Known: {}", known.join(", ")));
             }
             let target = parse_target(Some(h), &aliases)?;
-            stream_to_stdout(&app, &target, &prompt).await
+            stream_to_stdout(&mut app, &target, &prompt).await
         }
         Cmd::Providers => cmd_providers(&app).await,
         Cmd::Keys { cmd } => cmd_keys(&app, cmd).await,
@@ -483,6 +595,8 @@ async fn real_main() -> Result<(), String> {
 async fn main() -> ExitCode {
     match real_main().await {
         Ok(()) => ExitCode::SUCCESS,
+        // The reader closed the pipe (`polymind models | head`): stop quietly like other CLI tools.
+        Err(e) if e == STDOUT_CLOSED => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
@@ -543,9 +657,79 @@ mod tests {
     #[test]
     fn check_provider_lists_known_ids() {
         let ids = words(&["groq", "openai"]);
-        assert!(check_provider("groq", &ids).is_ok());
+        assert_eq!(check_provider("groq", &ids).unwrap(), "groq");
         let e = check_provider("gorq", &ids).unwrap_err();
         assert!(e.contains("gorq") && e.contains("groq, openai"), "{e}");
+    }
+
+    #[test]
+    fn check_provider_resolves_case_and_spaces_to_the_configured_id() {
+        let ids = words(&["groq", "openai"]);
+        assert_eq!(check_provider(" Groq ", &ids).unwrap(), "groq");
+        assert_eq!(check_provider("OPENAI", &ids).unwrap(), "openai");
+        assert!(check_provider("", &ids).is_err());
+        assert!(check_provider("groq", &[]).is_err());
+    }
+
+    #[test]
+    fn check_label_trims_and_refuses_blank() {
+        assert_eq!(check_label("  work ").unwrap(), "work");
+        assert_eq!(check_label("iş anahtarı").unwrap(), "iş anahtarı");
+        assert!(check_label("   ").is_err());
+        assert!(check_label("").is_err());
+    }
+
+    struct ClosedPipe;
+    impl Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_to_reports_a_closed_pipe_instead_of_panicking() {
+        assert_eq!(write_to(&mut ClosedPipe, format_args!("x\n")).unwrap_err(), STDOUT_CLOSED);
+        let mut buf = Vec::new();
+        write_to(&mut buf, format_args!("ğ {}\n", 1)).unwrap();
+        assert_eq!(buf, "ğ 1\n".as_bytes());
+    }
+
+    #[test]
+    fn run_outcome_never_reports_a_failed_run_as_success() {
+        assert!(run_outcome(StopReason::EndTurn, None).is_ok());
+        assert!(run_outcome(StopReason::MaxTokens, None).is_ok());
+        assert_eq!(run_outcome(StopReason::EndTurn, Some("boom".into())).unwrap_err(), "boom");
+        assert_eq!(run_outcome(StopReason::Error, Some("rate limited".into())).unwrap_err(), "rate limited");
+        assert!(run_outcome(StopReason::Error, None).is_err());
+        assert!(run_outcome(StopReason::Error, Some("  ".into())).is_err());
+        assert!(run_outcome(StopReason::Cancelled, None).is_err());
+    }
+
+    fn finished(run_id: &str, stop_reason: StopReason, error: Option<&str>) -> AgentEvent {
+        AgentEvent::RunFinished {
+            run_id: run_id.into(),
+            session_id: "s".into(),
+            stop_reason,
+            error: error.map(Into::into),
+            usage: None,
+        }
+    }
+
+    #[test]
+    fn show_event_ends_only_on_its_own_run() {
+        // A sub-run finishing must not end the parent's command.
+        assert!(matches!(show_event(finished("sub", StopReason::EndTurn, None), "main"), Ok(None)));
+        assert!(matches!(show_event(finished("main", StopReason::EndTurn, None), "main"), Ok(Some(Ok(())))));
+        match show_event(finished("main", StopReason::Error, Some("quota")), "main") {
+            Ok(Some(Err(e))) => assert_eq!(e, "quota"),
+            _ => panic!("expected a failed outcome"),
+        }
+        let note = AgentEvent::Notice { level: NoticeLevel::Warn, message: "key cooling down".into() };
+        assert!(side_note(&note).is_some_and(|n| n.contains("key cooling down")));
+        assert!(matches!(show_event(note, "main"), Ok(None)));
     }
 
     #[test]

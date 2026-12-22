@@ -25,6 +25,7 @@ open = "5.4.5"
 scraper = "0.29.0"
 xcap = { version = "0.10.2", optional = true }
 lopdf = "0.48.0"
+encoding_rs = "0.8"
 
 [features]
 default = ["screenshot"]

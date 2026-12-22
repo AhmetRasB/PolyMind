@@ -28,7 +28,8 @@ pub(crate) fn parse_hits(s: &str) -> Option<(Vec<String>, Vec<Hit>)> {
     let mut other = Vec::new();
     for l in &lines {
         match re_hit().captures(l) {
-            Some(c) if c[1].contains(['/', '\\', '.']) && !c[1].starts_with(char::is_whitespace) && !c[1].contains('\u{1b}') => hits.push(Hit { file: c[1].to_string(), line: c[2].to_string(), sep: c[3].chars().next().unwrap_or(':'), text: c[4].to_string() }),
+            // a dotted part with a space is a timestamp (`12.03.2024 10:22:33 ...`), not a file name
+            Some(c) if (c[1].contains(['/', '\\']) || (c[1].contains('.') && !c[1].contains(' '))) && !c[1].starts_with(char::is_whitespace) && !c[1].contains('\u{1b}') => hits.push(Hit { file: c[1].to_string(), line: c[2].to_string(), sep: c[3].chars().next().unwrap_or(':'), text: c[4].to_string() }),
             _ => other.push((*l).to_string()),
         }
     }
@@ -135,7 +136,8 @@ pub(crate) fn compact_listing(s: &str, full: bool) -> String {
         }
         by.entry(d).or_default().push(n.to_string());
     }
-    let cap = if full { 12 } else { 40 };
+    // lite promises lossless-ish clean-up: it only folds the repeated directory prefix, every name stays
+    let cap = if full { 12 } else { usize::MAX };
     let mut out = String::new();
     for d in &order {
         let names = &by[d];
@@ -192,6 +194,19 @@ mod tests {
         assert!(out.contains("src/components/: Widget0.tsx"));
         assert!(out.contains("+68 more (80 files: .tsx×80)"));
         assert!(out.contains("docs/: page0.md, page1.md"));
+    }
+
+    #[test]
+    fn dotted_timestamps_are_not_file_hits() {
+        let s: String = (0..20).map(|i| format!("12.03.2026 10:{i:02}:33 worker started job {i}\n")).collect();
+        assert!(parse_hits(&s).is_none());
+    }
+
+    #[test]
+    fn lite_listing_keeps_every_name() {
+        let s: String = (0..80).map(|i| format!("src/components/Widget{i}.tsx\n")).collect();
+        let out = compact_listing(&s, false);
+        assert!(out.contains("Widget79.tsx") && !out.contains("more ("), "{out}");
     }
 
     #[test]

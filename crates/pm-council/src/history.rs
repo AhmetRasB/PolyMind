@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::agents::agent_role;
 use crate::i18n::{t, Lang};
@@ -32,8 +33,25 @@ pub fn session_status(turns: &[CouncilTurn]) -> &'static str {
     }
 }
 
-/// `safe_name` of the original: non alphanumeric characters (except `-` and `_`) become `_`.
+/// Longest project part of a report file name, in bytes (file names are capped at 255 bytes; the timestamp, a
+/// de-duplication suffix and the extension need the rest).
+const MAX_SAFE_NAME_BYTES: usize = 200;
+
+/// `safe_name` of the original: non alphanumeric characters (except `-` and `_`) become `_`. The name is NFC-normalised
+/// first (a macOS folder name in decomposed form would otherwise turn `é` into `e_`) and capped in length.
 pub fn safe_project_name(project_name: &str) -> String {
+    let mut out = String::new();
+    for c in project_name.nfc().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }) {
+        if out.len() + c.len_utf8() > MAX_SAFE_NAME_BYTES {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// The name rule before NFC normalisation and the length cap: reports saved under it still match their project.
+fn legacy_safe_project_name(project_name: &str) -> String {
     project_name.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect()
 }
 
@@ -107,12 +125,19 @@ pub async fn save_session(history_dir: &Path, project_name: &str, project_path: 
     let timestamp = now.format("%Y-%m-%d_%H-%M-%S").to_string();
     let safe = safe_project_name(project_name);
     let stem = format!("{timestamp}_{safe}");
+    // create_new: two sessions of one project saved in the same second never overwrite each other
     let mut md_path = history_dir.join(format!("{stem}.md"));
     let mut n = 1;
-    while tokio::fs::try_exists(&md_path).await.unwrap_or(false) {
-        md_path = history_dir.join(format!("{stem}-{n}.md"));
-        n += 1;
-    }
+    let mut md_file = loop {
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(&md_path).await {
+            Ok(f) => break f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                md_path = history_dir.join(format!("{stem}-{n}.md"));
+                n += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
     let json_path = md_path.with_extension("json");
     let report = render_report(project_name, project_path, turns, lang, &now.format("%Y-%m-%d %H:%M:%S").to_string());
     let title = turns.first().map(|t| task_title(&t.user_prompt)).unwrap_or_default();
@@ -129,7 +154,12 @@ pub async fn save_session(history_dir: &Path, project_name: &str, project_path: 
         "plan": plan,
         "turns": turns,
     });
-    tokio::fs::write(&md_path, report).await?;
+    {
+        use tokio::io::AsyncWriteExt;
+        md_file.write_all(report.as_bytes()).await?;
+        md_file.flush().await?;
+    }
+    drop(md_file);
     tokio::fs::write(&json_path, serde_json::to_vec_pretty(&json).unwrap_or_default()).await?;
     Ok(SavedHistory { markdown_path: md_path, json_path })
 }
@@ -153,13 +183,33 @@ pub struct HistoryEntry {
     pub rounds: usize,
 }
 
+/// The few fields of a saved session's JSON the list needs; the (possibly large) responses are skipped, not built.
+#[derive(Deserialize)]
+struct JsonHead {
+    #[serde(default)]
+    title: Option<serde_json::Value>,
+    #[serde(default)]
+    status: Option<serde_json::Value>,
+    #[serde(default)]
+    rounds: Option<serde_json::Value>,
+    #[serde(default)]
+    turns: Option<Vec<TurnHead>>,
+}
+
+#[derive(Deserialize)]
+struct TurnHead {
+    #[serde(default, rename = "userPrompt")]
+    user_prompt: Option<serde_json::Value>,
+}
+
 /// List saved sessions (newest first), optionally only for `project`.
 pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<HistoryEntry> {
     let dir = history_dir.to_path_buf();
-    let want = project.map(safe_project_name);
+    let want: Option<Vec<String>> = project.map(|p| vec![safe_project_name(p), legacy_safe_project_name(p)]);
     tokio::task::spawn_blocking(move || {
-        let mut out = vec![];
-        let Ok(rd) = std::fs::read_dir(&dir) else { return out };
+        // (entry, de-duplication number: "-2" was saved after "-1", which was saved after the plain name)
+        let mut out: Vec<(HistoryEntry, u32)> = vec![];
+        let Ok(rd) = std::fs::read_dir(&dir) else { return vec![] };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().and_then(|x| x.to_str()) != Some("md") {
@@ -172,19 +222,21 @@ pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<Hist
             }
             let timestamp: String = chars[..19].iter().collect();
             let mut proj: String = chars[20..].iter().collect();
+            let mut dup = 0u32;
             // strip the de-duplication suffix "-N" we may have added
             if let Some((base, suffix)) = proj.rsplit_once('-') {
                 if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) && p.with_file_name(format!("{timestamp}_{base}.md")).exists() {
+                    dup = suffix.parse().unwrap_or(0);
                     proj = base.to_string();
                 }
             }
             if let Some(w) = &want {
-                if &proj != w {
+                if !w.contains(&proj) {
                     continue;
                 }
             }
             let json = p.with_extension("json");
-            out.push(HistoryEntry {
+            out.push((HistoryEntry {
                 title: String::new(),
                 status: String::new(),
                 rounds: 0,
@@ -194,18 +246,19 @@ pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<Hist
                 path: p,
                 project: proj,
                 timestamp,
-            });
+            }, dup));
         }
-        out.sort_by(|a, b| b.file_name.cmp(&a.file_name));
+        out.sort_by(|(a, an), (b, bn)| b.timestamp.cmp(&a.timestamp).then(bn.cmp(an)).then_with(|| b.file_name.cmp(&a.file_name)));
+        let mut out: Vec<HistoryEntry> = out.into_iter().map(|(e, _)| e).collect();
         // Title / status / rounds of the newest 300 sessions (after sorting, so the newest are never left blank).
         for entry in out.iter_mut().take(300) {
             let Some(json) = &entry.json_path else { continue };
             let Ok(bytes) = std::fs::read(json) else { continue };
-            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
-            let first_prompt = v["turns"][0]["userPrompt"].as_str().unwrap_or("");
-            entry.title = v["title"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| task_title(first_prompt));
-            entry.status = v["status"].as_str().unwrap_or("").to_string();
-            entry.rounds = v["rounds"].as_u64().map(|n| n as usize).or_else(|| v["turns"].as_array().map(Vec::len)).unwrap_or(0);
+            let Ok(v) = serde_json::from_slice::<JsonHead>(&bytes) else { continue };
+            let first_prompt = v.turns.as_ref().and_then(|t| t.first()).and_then(|t| t.user_prompt.as_ref()).and_then(|p| p.as_str()).unwrap_or("");
+            entry.title = v.title.as_ref().and_then(|t| t.as_str()).map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| task_title(first_prompt));
+            entry.status = v.status.as_ref().and_then(|s| s.as_str()).unwrap_or("").to_string();
+            entry.rounds = v.rounds.as_ref().and_then(|r| r.as_u64()).map(|n| n as usize).or_else(|| v.turns.as_ref().map(Vec::len)).unwrap_or(0);
         }
         out
     })
@@ -273,6 +326,32 @@ mod tests {
         assert_eq!(list.len(), 305);
         assert_eq!(list[0].title, "task 304");
         assert!(list[..300].iter().all(|e| !e.title.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn decomposed_long_and_same_second_names() {
+        let d = tempfile::tempdir().unwrap();
+        let turns = |p: &str| vec![CouncilTurn { user_prompt: p.into(), responses: vec![resp("claude", "Claude Code", true, false)] }];
+        // macOS hands folder names over decomposed: "Café" must still be one project, saved as "Café"
+        let nfd = "Cafe\u{301}";
+        assert_eq!(safe_project_name(nfd), "Café");
+        let a = save_session_history(d.path(), nfd, "/x", &turns("first"), Lang::En).await.unwrap();
+        let b = save_session_history(d.path(), "Café", "/x", &turns("second"), Lang::En).await.unwrap();
+        assert_ne!(a.markdown_path, b.markdown_path);
+        let list = list_history(d.path(), Some(nfd)).await;
+        assert_eq!(list.len(), 2);
+        // a report saved under the old rule ("e" + "_" for the accent) still belongs to the project
+        std::fs::write(d.path().join("2020-01-01_00-00-00_Cafe_.md"), "x").unwrap();
+        assert_eq!(list_history(d.path(), Some(nfd)).await.len(), 3);
+        // when both were saved in the same second, the later one ("-1") is listed first
+        if list[0].timestamp == list[1].timestamp {
+            assert_eq!(list[0].title, "second", "{list:?}");
+        }
+        // a very long (multi-byte) project name still makes a valid file name
+        let long = "ş".repeat(300);
+        let s = save_session_history(d.path(), &long, "/x", &turns("t"), Lang::En).await.unwrap();
+        assert!(s.markdown_path.file_name().unwrap().len() <= 255 && s.json_path.exists());
+        assert_eq!(list_history(d.path(), Some(&long)).await.len(), 1);
     }
 
     #[tokio::test]

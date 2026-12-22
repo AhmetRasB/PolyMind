@@ -9,8 +9,28 @@ use serde_json::json;
 
 use crate::util::*;
 
+/// Latest todo list per session, with a write counter so the least recently updated sessions can be dropped.
+/// Session id -> (write counter at the last update, todo list).
+type TodoMap = HashMap<String, (u64, Vec<Todo>)>;
+
 #[derive(Clone, Default)]
-pub struct TodoStore(Arc<Mutex<HashMap<String, Vec<Todo>>>>);
+pub struct TodoStore(Arc<Mutex<(u64, TodoMap)>>);
+
+/// Sessions whose todo list is kept in memory; the least recently updated ones are forgotten first.
+const MAX_TODO_SESSIONS: usize = 256;
+
+impl TodoStore {
+    fn put(&self, session: &str, todos: Vec<Todo>) {
+        let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let (seq, map) = &mut *g;
+        *seq += 1;
+        map.insert(session.to_string(), (*seq, todos));
+        while map.len() > MAX_TODO_SESSIONS {
+            let Some(oldest) = map.iter().min_by_key(|(_, (n, _))| *n).map(|(k, _)| k.clone()) else { break };
+            map.remove(&oldest);
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Todo {
@@ -78,9 +98,7 @@ impl Tool for TodoWrite {
             Ok(i) => i,
             Err(e) => return e,
         };
-        if let Ok(mut m) = self.store.0.lock() {
-            m.insert(ctx.session_id.clone(), inp.todos.clone());
-        }
+        self.store.put(&ctx.session_id, inp.todos.clone());
         ctx.events.emit(AgentEvent::Status {
             topic: "todos".into(),
             payload: json!({"sessionId": ctx.session_id, "todos": inp.todos}),
@@ -151,4 +169,27 @@ async fn capture() -> ToolOutput {
 #[cfg(not(feature = "screenshot"))]
 async fn capture() -> ToolOutput {
     ToolOutput::err("Screenshots are not available in this build (compiled without the `screenshot` feature).")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn todo_store_is_bounded_and_keeps_recent_sessions() {
+        let st = TodoStore::default();
+        let t = vec![Todo { content: "a".into(), status: TodoStatus::Pending }];
+        st.put("keep", t.clone());
+        for i in 0..(MAX_TODO_SESSIONS * 2) {
+            st.put(&format!("s{i}"), t.clone());
+            if i % 10 == 0 {
+                st.put("keep", t.clone()); // recently updated: survives
+            }
+        }
+        let g = st.0.lock().unwrap();
+        assert_eq!(g.1.len(), MAX_TODO_SESSIONS);
+        assert!(g.1.contains_key("keep"));
+        assert!(g.1.contains_key(&format!("s{}", MAX_TODO_SESSIONS * 2 - 1)));
+        assert!(!g.1.contains_key("s0"));
+    }
 }

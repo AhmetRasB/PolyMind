@@ -38,8 +38,26 @@ pub(crate) fn parse_frontmatter(s: &str) -> (HashMap<String, String>, String) {
     (fm.map, body)
 }
 
+/// Reads at most `cap` bytes of text (plus a little, so `clip` still marks the cut). A huge rules or memory file
+/// is never loaded whole; a file that is not UTF-8 is skipped (a multi-byte character cut at the end is dropped).
+fn read_prefix(p: &Path, cap: usize) -> Option<String> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    fs::File::open(p).ok()?.take(cap as u64 + 8).read_to_end(&mut buf).ok()?;
+    match String::from_utf8(buf) {
+        Ok(s) => Some(s),
+        Err(e) if e.utf8_error().error_len().is_none() => {
+            let n = e.utf8_error().valid_up_to();
+            let mut b = e.into_bytes();
+            b.truncate(n);
+            String::from_utf8(b).ok()
+        }
+        Err(_) => None,
+    }
+}
+
 fn read_capped(p: &Path, cap: usize) -> Option<String> {
-    let s = fs::read_to_string(p).ok()?;
+    let s = read_prefix(p, cap)?;
     let s = s.trim();
     if s.is_empty() {
         None
@@ -77,10 +95,13 @@ pub(crate) struct RuleFile {
 pub(crate) fn collect_rules(cwd: &Path, home: Option<&Path>) -> Vec<RuleFile> {
     let mut out = Vec::new();
     let mut total = 0usize;
+    // A project inside the home folder reaches `~/.polymind/rules` as an ancestor too: each file goes in once.
+    let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut push = |label: String, content: String, out: &mut Vec<RuleFile>| {
-        if total >= MAX_RULES_TOTAL {
+        if total >= MAX_RULES_TOTAL || !seen.insert(PathBuf::from(&label)) {
             return;
         }
+        let content = clip(&content, MAX_RULES_TOTAL - total);
         total += content.len();
         out.push(RuleFile { label, content });
     };

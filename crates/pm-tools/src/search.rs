@@ -137,7 +137,9 @@ pub fn glob_files(root: &Path, pattern: &str, cancel: &tokio_util::sync::Cancell
     let mut ob = OverrideBuilder::new(root);
     ob.add(pattern).map_err(|e| format!("Invalid glob pattern: {e}"))?;
     let ov = ob.build().map_err(|e| format!("Invalid glob pattern: {e}"))?;
+    let newest_first = |a: &(PathBuf, SystemTime), b: &(PathBuf, SystemTime)| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0));
     let mut found: Vec<(PathBuf, SystemTime)> = Vec::new();
+    let mut total = 0usize;
     for e in walker(root).overrides(ov).build().flatten() {
         if cancel.is_cancelled() {
             break;
@@ -145,12 +147,17 @@ pub fn glob_files(root: &Path, pattern: &str, cancel: &tokio_util::sync::Cancell
         if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
             let mt = e.metadata().ok().and_then(|m| m.modified().ok()).unwrap_or(SystemTime::UNIX_EPOCH);
             found.push((e.into_path(), mt));
+            total += 1;
+            // `**/*` over a huge tree must not hold every path in memory: keep only the newest candidates.
+            if found.len() >= GLOB_MAX * 8 {
+                found.sort_by(newest_first);
+                found.truncate(GLOB_MAX);
+            }
         }
     }
-    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    let truncated = found.len() > GLOB_MAX;
+    found.sort_by(newest_first);
     found.truncate(GLOB_MAX);
-    Ok((found, truncated))
+    Ok((found, total > GLOB_MAX))
 }
 
 #[async_trait::async_trait]
@@ -511,6 +518,18 @@ mod tests {
         assert!(!r.content.contains("ignored"));
         let r = Glob.call(json!({"pattern":"*.txt","path":"src"}), &c).await;
         assert_eq!(r.content.trim(), "b.txt");
+        // more matches than the cap: the newest files are kept, the result says it was truncated
+        for i in 0..(GLOB_MAX * 10) {
+            std::fs::write(d.path().join(format!("src/gen{i}.log")), "x").unwrap();
+        }
+        let newest = d.path().join("src/zz-newest.log");
+        std::fs::write(&newest, "x").unwrap();
+        let later = SystemTime::now() + std::time::Duration::from_secs(3600);
+        std::fs::File::options().write(true).open(&newest).unwrap().set_modified(later).unwrap();
+        let r = Glob.call(json!({"pattern":"**/*.log"}), &c).await;
+        assert_eq!(r.content.lines().count(), GLOB_MAX + 1, "{}", r.content);
+        assert!(r.content.starts_with("src/zz-newest.log"), "{}", &r.content[..200]);
+        assert!(r.content.contains("truncated"));
         let r = ListDir.call(json!({}), &c).await;
         assert!(r.content.contains("src/") && r.content.contains("a.rs"), "{}", r.content);
         assert!(!r.content.contains("c.rs"));

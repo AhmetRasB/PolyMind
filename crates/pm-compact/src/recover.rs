@@ -96,9 +96,7 @@ impl Tool for RecoverOutputTool {
             for i in lo.saturating_sub(1)..hi {
                 if is_match(lines[i]) {
                     hits += 1;
-                    for k in i.saturating_sub(ctx)..=(i + ctx).min(lines.len() - 1) {
-                        keep[k] = true;
-                    }
+                    keep[i.saturating_sub(ctx)..=(i + ctx).min(lines.len() - 1)].iter_mut().for_each(|k| *k = true);
                 }
             }
             let mut out = String::new();
@@ -129,9 +127,13 @@ impl Tool for RecoverOutputTool {
                 cut -= 1;
             }
             // cut at a line boundary so `start` can resume exactly
-            if let Some(nl) = text[..cut].rfind('\n') {
-                cut = nl;
-            }
+            let whole_lines = match text[..cut].rfind('\n') {
+                Some(nl) => {
+                    cut = nl;
+                    true
+                }
+                None => false, // one line longer than maxChars: it is shown cut
+            };
             let shown = text[..cut].matches('\n').count() + 1;
             text.truncate(cut);
             truncated = true;
@@ -146,7 +148,14 @@ impl Tool for RecoverOutputTool {
                 meta.get("start").and_then(Value::as_u64).unwrap_or(1) as usize + shown
             };
             let same_grep = if meta.get("grep").is_some() { " and the same grep" } else { "" };
-            text.push_str(&format!("\n[truncated at {max_chars} chars: {shown} lines shown; continue with start={next}{same_grep}]"));
+            if whole_lines {
+                text.push_str(&format!("\n[truncated at {max_chars} chars: {shown} lines shown; continue with start={next}{same_grep}]"));
+            } else {
+                let line = next.saturating_sub(1).max(1);
+                text.push_str(&format!(
+                    "\n[truncated at {max_chars} chars: line {line} is longer than that and is shown cut; raise maxChars (up to {HARD_MAX_CHARS}) to see it whole, or continue with start={next}{same_grep}]"
+                ));
+            }
         }
         self.compactor.meter.record_recovery(estimate_tokens(&text));
         let mut meta = meta;

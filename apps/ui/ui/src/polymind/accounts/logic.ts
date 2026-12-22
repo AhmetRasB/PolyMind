@@ -161,6 +161,10 @@ export type RoutingLike = {
   maxPriceInput: number | null;
   maxPriceOutput: number | null;
   freeOnly: boolean;
+  /** Auto may use signed-in subscription CLIs (older servers do not send it: off). */
+  autoSubscriptions?: boolean;
+  /** Auto may use trial allowances (older servers do not send it: off). */
+  autoTrial?: boolean;
 };
 
 export function sameRouting(a: RoutingLike | null | undefined, b: RoutingLike | null | undefined): boolean {
@@ -173,6 +177,8 @@ export function sameRouting(a: RoutingLike | null | undefined, b: RoutingLike | 
     a.allowFallbacks === b.allowFallbacks &&
     a.requireCapabilities === b.requireCapabilities &&
     a.freeOnly === b.freeOnly &&
+    Boolean(a.autoSubscriptions) === Boolean(b.autoSubscriptions) &&
+    Boolean(a.autoTrial) === Boolean(b.autoTrial) &&
     a.maxPriceInput === b.maxPriceInput &&
     a.maxPriceOutput === b.maxPriceOutput &&
     list(a.order, b.order) &&
@@ -415,4 +421,44 @@ export function presetProblem(input: {
     return { key: "presetMaxTokensBad" };
   }
   return null;
+}
+
+/** Labels the router puts in a model's tags (pm_types::model_label), in display order. */
+export type ModelLabel = "trial" | "experimental" | "best-effort" | "unverified";
+const MODEL_LABELS: readonly ModelLabel[] = ["trial", "experimental", "best-effort", "unverified"];
+
+export function modelLabels(m: { tags?: readonly string[] | null }): ModelLabel[] {
+  const tags = m.tags ?? [];
+  return MODEL_LABELS.filter((l) => tags.includes(l));
+}
+
+/** The date a free model was last checked (`verified:YYYY-MM-DD` tag), if any. */
+export function verifiedDate(m: { tags?: readonly string[] | null }): string | null {
+  const tag = (m.tags ?? []).find((t) => /^verified:\d{4}-\d{2}-\d{2}$/.test(t));
+  return tag ? tag.slice("verified:".length) : null;
+}
+
+/**
+ * A provider's allowance: what the server says (`allowance`, or a `tier` of "trial"), else whether its models carry
+ * the "trial" label. Older servers send neither: then it follows the tier.
+ */
+export function providerAllowance(
+  p: { id: string; tier: string; allowance?: string | null },
+  models: readonly { provider: string; tags?: readonly string[] | null }[] | null | undefined,
+): "free" | "trial" | "paid" | null {
+  if (p.allowance === "free" || p.allowance === "trial" || p.allowance === "paid") {
+    return p.allowance;
+  }
+  if (p.tier === "trial" || (models ?? []).some((m) => m.provider === p.id && (m.tags ?? []).includes("trial"))) {
+    return "trial";
+  }
+  return p.tier === "free" ? "free" : p.tier === "paid" ? "paid" : null;
+}
+
+/** An experimental CLI bridge: the server says so, or its models carry the "experimental" label. */
+export function providerExperimental(
+  p: { id: string; experimental?: boolean | null },
+  models: readonly { provider: string; tags?: readonly string[] | null }[] | null | undefined,
+): boolean {
+  return p.experimental === true || (models ?? []).some((m) => m.provider === p.id && (m.tags ?? []).includes("experimental"));
 }

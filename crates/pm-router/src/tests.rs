@@ -546,6 +546,11 @@ async fn test_provider_and_refresh_cache_models() {
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
 }
 
+/// Routing prefs that let Auto use signed-in subscription CLIs (off by default, S1-02).
+fn subs() -> RoutingPrefs {
+    RoutingPrefs { auto_subscriptions: true, ..prefs() }
+}
+
 /// NOTE: `RoutingPrefs::default()` (derive) has `allow_fallbacks == false`; the serde default is `true`.
 fn prefs() -> RoutingPrefs {
     serde_json::from_str("{}").unwrap()
@@ -950,10 +955,10 @@ async fn a_signed_out_cli_is_not_ready_and_not_routed() {
     assert_eq!(st.health, ProviderHealth::AuthError);
     assert!(!ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "test-cli" && m.free));
     // not offered by Auto any more
-    assert!(!r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    assert!(!r.auto_candidates(&[], &subs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
     // the Accounts check finds it signed in again: ready
     r.set_cli_readiness("test-cli", Some(true), Some(true));
-    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    assert!(r.auto_candidates(&[], &subs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
     // a check that finds it not installed: not ready, shown as such
     r.set_cli_readiness("test-cli", Some(false), None);
     let st = r.list_providers().await.into_iter().find(|p| p.config.id == "test-cli").unwrap();
@@ -1121,21 +1126,21 @@ async fn an_expired_cli_login_stays_not_ready_until_the_user_signs_in_again() {
     r.set_provider_enabled("test-cli", true).await.unwrap();
     let old_file = now_ms() - 60_000;
     r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(old_file));
-    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    assert!(r.auto_candidates(&[], &subs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
     let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
     assert!(r.chat_stream(&model_target("test-cli/opus", &[]), &p, req("x"), CancellationToken::new()).await.is_err());
     assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
     // the Accounts check still finds the old sign-in file: not ready, not offered
     r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(old_file));
     assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
-    assert!(!r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    assert!(!r.auto_candidates(&[], &subs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
     // a check that did not finish learns nothing
     r.note_cli_detection("test-cli", None, None, None, None);
     assert_eq!(r.cli_problem("test-cli"), Some(CLI_SIGN_IN_AGAIN));
     // the user signed in again: a newer file
     r.note_cli_detection("test-cli", Some(true), Some(true), None, Some(now_ms() + 1));
     assert_eq!(r.cli_problem("test-cli"), None);
-    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    assert!(r.auto_candidates(&[], &subs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
     // an account the service does not serve
     assert!(r.chat_stream(&model_target("test-cli/tier", &[]), &p, req("x"), CancellationToken::new()).await.is_err());
     assert_eq!(r.cli_problem("test-cli"), Some(CLI_NOT_ELIGIBLE));
@@ -1255,4 +1260,232 @@ async fn a_generic_400_shows_the_upstream_detail_and_parks_the_model_briefly() {
     assert!(!parked.is_empty());
     assert!(parked.iter().all(|t| *t <= now_ms() + crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS), "{parked:?}");
     assert!(crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS <= 5 * 60_000);
+}
+
+// ---------------------------------------------------------------- catalog honesty and picker labels (S1-02, S1-03, S1-08, S1-12, S1-22, S1-26)
+
+/// The builtin catalog with some entries changed (`edit` gets each provider entry).
+fn catalog_with(edit: impl Fn(&mut serde_json::Value)) -> String {
+    let mut v: serde_json::Value = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    for p in v.as_array_mut().unwrap() {
+        edit(p);
+    }
+    v.to_string()
+}
+
+async fn setup_catalog(catalog: &str) -> Arc<Router> {
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let r = Router::build(Arc::new(MemStore::default()), Arc::new(MemorySecrets::new()), factory, catalog, false).await.unwrap();
+    for id in ["claude-cli", "codex-cli", "gemini-cli", "antigravity-cli", "grok-cli", "qwen-code", "copilot-cli"] {
+        r.set_provider_enabled(id, false).await.unwrap();
+    }
+    r
+}
+
+fn models_of(r: &Router, provider: &str) -> Vec<ModelInfo> {
+    let st = r.st.read().unwrap();
+    let cfg = st.config(provider).unwrap();
+    st.provider_models(&cfg)
+}
+
+fn tagged(m: &ModelInfo, t: &str) -> bool {
+    m.tags.iter().any(|x| x == t)
+}
+
+#[tokio::test]
+async fn subscription_cli_models_are_labelled_and_never_free() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    for id in ["claude-cli", "codex-cli", "gemini-cli"] {
+        let ms = models_of(&r, id);
+        assert!(!ms.is_empty(), "{id}");
+        assert!(ms.iter().all(|m| tagged(m, model_label::SUBSCRIPTION) && !m.free), "{id}");
+        assert!(ms.iter().all(|m| !tagged(m, model_label::UNVERIFIED)), "only free models carry a verified label");
+    }
+    assert!(models_of(&r, "groq").iter().all(|m| !tagged(m, model_label::SUBSCRIPTION)));
+}
+
+/// S1-02: Auto (free first, no tags) skips a signed-in subscription CLI unless the user allows it for Auto.
+#[cfg(unix)]
+#[tokio::test]
+async fn auto_skips_subscription_clis_unless_the_user_allows_them() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let mut cfg = r.require_config("claude-cli").unwrap();
+    cfg.id = "test-cli".into();
+    cfg.cli_command = Some("sh".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.set_provider_enabled("test-cli", true).await.unwrap();
+    r.set_cli_readiness("test-cli", Some(true), Some(true));
+    let needs = crate::routing::Needs::default();
+    let is_cli = |m: &ModelRef| m.provider == "test-cli";
+    assert!(!r.auto_candidates(&[], &prefs(), &needs).iter().any(is_cli), "off by default");
+    assert!(r.auto_candidates(&[], &subs(), &needs).iter().any(is_cli), "allowed for Auto");
+    assert!(r.auto_candidates(&["subscription".into()], &prefs(), &needs).iter().any(is_cli), "asked for by tag");
+    // still never in a free-only route, and a pick by hand works without the opt-in
+    assert!(!r.auto_candidates(&["free".into()], &subs(), &needs).iter().any(is_cli));
+    let (m, _s) = r.chat_stream(&model_target("test-cli/opus", &[]), &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(m.provider, "test-cli");
+    // with only the CLI usable, Auto says how to allow it
+    let p = RoutingPrefs { only: vec!["test-cli".into()], ..prefs() };
+    let e = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(e.to_string().contains("allow them under Routing"), "{e}");
+}
+
+/// S1-03: a provider can be free, trial or paid; Auto (free first) never uses a trial unless the user allows it.
+#[tokio::test]
+async fn a_trial_provider_is_not_free_and_auto_uses_it_only_when_allowed() {
+    let catalog = catalog_with(|p| {
+        if p["id"] == "cerebras" {
+            p["allowance"] = serde_json::json!("trial");
+        }
+    });
+    let r = setup_catalog(&catalog).await;
+    for id in ["groq", "cerebras", "openai"] {
+        r.add_key(id, "a", "k").await.unwrap();
+    }
+    let st_allowance = |id: &str| {
+        let st = r.st.read().unwrap();
+        st.allowance(&st.config(id).unwrap())
+    };
+    assert_eq!(st_allowance("groq"), Allowance::Free);
+    assert_eq!(st_allowance("cerebras"), Allowance::Trial);
+    assert_eq!(st_allowance("openai"), Allowance::Paid);
+    // trial models are labelled and never free; free and paid ones keep their flags
+    assert!(models_of(&r, "cerebras").iter().all(|m| tagged(m, model_label::TRIAL) && !m.free));
+    assert!(models_of(&r, "groq").iter().any(|m| m.free && !tagged(m, model_label::TRIAL)));
+    assert!(models_of(&r, "openai").iter().all(|m| !m.free && !tagged(m, model_label::TRIAL)));
+    let needs = crate::routing::Needs::default();
+    let providers = |v: Vec<ModelRef>| v.into_iter().map(|m| m.provider).collect::<Vec<_>>();
+    let auto = providers(r.auto_candidates(&[], &prefs(), &needs));
+    assert!(!auto.contains(&"cerebras".to_string()), "{auto:?}");
+    assert!(auto.contains(&"groq".to_string()) && auto.contains(&"openai".to_string()), "{auto:?}");
+    // free-only and the free tag never use a trial, even when allowed
+    let allowed = RoutingPrefs { auto_trial: true, ..prefs() };
+    assert!(!providers(r.auto_candidates(&["free".into()], &allowed, &needs)).contains(&"cerebras".to_string()));
+    assert!(!providers(r.auto_candidates(&[], &RoutingPrefs { free_only: true, ..allowed.clone() }, &needs)).contains(&"cerebras".to_string()));
+    // allowed: after the free models, before the paid ones
+    let auto = providers(r.auto_candidates(&[], &allowed, &needs));
+    let first = |id: &str| auto.iter().position(|p| p == id).unwrap();
+    let last = |id: &str| auto.iter().rposition(|p| p == id).unwrap();
+    assert!(last("groq") < first("cerebras") && last("cerebras") < first("openai"), "{auto:?}");
+    // asked for by tag
+    assert!(providers(r.auto_candidates(&["trial".into()], &prefs(), &needs)).iter().all(|p| p == "cerebras"));
+}
+
+/// S1-26: CLI bridges other than claude, codex and gemini are experimental: labelled, never used by Auto.
+#[cfg(unix)]
+#[tokio::test]
+async fn experimental_cli_bridges_are_labelled_and_never_used_by_auto() {
+    let catalog = catalog_with(|p| {
+        if p["id"] == "copilot-cli" || p["id"] == "claude-cli" {
+            p["cliCommand"] = serde_json::json!("sh");
+        }
+    });
+    let r = setup_catalog(&catalog).await;
+    for id in ["copilot-cli", "claude-cli"] {
+        r.set_provider_enabled(id, true).await.unwrap();
+        r.set_cli_readiness(id, Some(true), Some(true));
+    }
+    {
+        let st = r.st.read().unwrap();
+        for id in ["copilot-cli", "grok-cli", "antigravity-cli", "qwen-code"] {
+            assert!(st.is_experimental(&st.config(id).unwrap()), "{id}");
+        }
+        for id in ["claude-cli", "codex-cli", "gemini-cli", "groq"] {
+            assert!(!st.is_experimental(&st.config(id).unwrap()), "{id}");
+        }
+    }
+    assert!(models_of(&r, "copilot-cli").iter().all(|m| tagged(m, model_label::EXPERIMENTAL)));
+    let needs = crate::routing::Needs::default();
+    for tags in [vec![], vec!["subscription".to_string()], vec!["experimental".to_string()]] {
+        let c = r.auto_candidates(&tags, &subs(), &needs);
+        assert!(!c.iter().any(|m| m.provider == "copilot-cli"), "{tags:?} {c:?}");
+    }
+    assert!(r.auto_candidates(&[], &subs(), &needs).iter().any(|m| m.provider == "claude-cli"));
+}
+
+/// S1-12: keyless hosted models are labelled best effort and come after keyed free models, whatever the sort.
+#[tokio::test]
+async fn keyless_models_are_best_effort_and_ranked_after_keyed_free_models() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    assert!(models_of(&r, "pollinations").iter().all(|m| tagged(m, model_label::BEST_EFFORT)));
+    assert!(models_of(&r, "groq").iter().all(|m| !tagged(m, model_label::BEST_EFFORT)));
+    let keyless = |m: &ModelRef| ["pollinations", "llm7", "ovh", "kilo"].contains(&m.provider.as_str());
+    let needs = crate::routing::Needs::default();
+    for sort in [RouteSort::FreeFirst, RouteSort::Price, RouteSort::Throughput, RouteSort::Latency, RouteSort::Quality] {
+        let c = r.auto_candidates(&["free".into()], &RoutingPrefs { sort, ..prefs() }, &needs);
+        let first_keyless = c.iter().position(keyless).expect("keyless models are still candidates");
+        assert!(c[..first_keyless].iter().any(|m| m.provider == "groq"), "{sort:?} {c:?}");
+        assert!(c[first_keyless..].iter().all(keyless), "{sort:?} {c:?}");
+    }
+    // a key on a provider that also works without one: no longer best effort
+    r.add_key("ovh", "a", "o").await.unwrap();
+    assert!(models_of(&r, "ovh").iter().all(|m| !tagged(m, model_label::BEST_EFFORT)));
+}
+
+/// S1-08: a free model shows the date it was checked, or "unverified"; Auto prefers checked ones.
+#[tokio::test]
+async fn free_models_carry_a_verified_date_or_unverified_and_auto_prefers_verified() {
+    let catalog = catalog_with(|p| {
+        if p["id"] == "cerebras" {
+            p["defaultModels"][0]["verified"] = serde_json::json!("2026-12-20");
+        }
+    });
+    let r = setup_catalog(&catalog).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let verified_id = models_of(&r, "cerebras")[0].id.clone();
+    for m in models_of(&r, "groq").iter().chain(models_of(&r, "cerebras").iter()).filter(|m| m.free) {
+        let dated = m.tags.iter().any(|t| t == "verified:2026-12-20");
+        assert_eq!(dated, m.provider == "cerebras" && m.id == verified_id, "{m:?}");
+        assert_eq!(tagged(m, model_label::UNVERIFIED), !dated, "{m:?}");
+    }
+    let c = r.auto_candidates(&["free".into()], &prefs(), &crate::routing::Needs::default());
+    assert_eq!(c[0], ModelRef::new("cerebras", &verified_id), "{c:?}");
+}
+
+/// S1-22: a new key lists the provider's models; a model the listing stops showing is flagged.
+#[tokio::test]
+async fn a_new_key_lists_models_and_removed_models_are_flagged() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.list_on_key_add.store(true, std::sync::atomic::Ordering::Relaxed);
+    assert!(!r.st.read().unwrap().models.contains_key("groq"));
+    r.add_key("groq", "a", "g").await.unwrap();
+    let mut listed = false;
+    for _ in 0..100 {
+        if r.st.read().unwrap().models.get("groq").is_some_and(|m| !m.is_empty()) {
+            listed = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(listed, "adding a key lists the models");
+    // the cache knew a model the provider no longer lists (fake listing = the catalog defaults)
+    {
+        let mut st = r.st.write().unwrap();
+        let cfg = st.config("groq").unwrap();
+        let mut old = cfg.default_models[0].clone();
+        old.id = "retired-model".into();
+        st.models.get_mut("groq").unwrap().push(crate::state::enrich_model(&cfg, old));
+    }
+    let diff = r.refresh_provider("groq").await.unwrap();
+    assert_eq!(diff.removed, vec!["retired-model".to_string()]);
+    assert!(diff.added.is_empty() && diff.catalog_missing.is_empty() && diff.not_in_catalog == 0, "{diff:?}");
+    assert_eq!(r.delisted_models().into_iter().map(|x| x.0).collect::<Vec<_>>(), vec!["groq/retired-model".to_string()]);
+    assert!(!models_of(&r, "groq").iter().any(|m| m.id == "retired-model"));
+    // listed again: the flag goes away
+    {
+        let mut st = r.st.write().unwrap();
+        let cfg = st.config("groq").unwrap();
+        st.builtin.iter_mut().find(|c| c.id == "groq").unwrap().default_models.push({
+            let mut m = cfg.default_models[0].clone();
+            m.id = "retired-model".into();
+            m
+        });
+    }
+    let diff = r.refresh_provider("groq").await.unwrap();
+    assert_eq!(diff.added, vec!["retired-model".to_string()]);
+    assert!(r.delisted_models().is_empty());
+    // no key: nothing is listed
+    assert!(r.refresh_provider("openai").await.is_err());
 }

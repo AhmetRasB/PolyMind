@@ -314,3 +314,39 @@ async fn usage_scope_is_seen_by_concurrent_futures_in_the_same_task() {
     .await;
     assert!(spawned.is_none());
 }
+
+#[test]
+fn a_provider_can_be_free_trial_or_paid() {
+    let catalog = json!([
+        { "id": "a", "tier": "free" },
+        { "id": "b", "tier": "paid", "allowance": "trial", "defaultModels": [
+            { "id": "m1", "verified": "2026-12-20" }, { "id": "m2", "verified": "soon" }, { "id": "m3" }
+        ] },
+        { "id": "c", "tier": "paid", "allowance": "paid", "experimental": true, "mediaOnly": true },
+        { "id": "d", "tier": "free", "allowance": "bogus" }
+    ])
+    .to_string();
+    let x = catalog_extras(&catalog);
+    assert_eq!(x["a"].allowance, None);
+    assert_eq!(x["b"].allowance, Some(Allowance::Trial));
+    assert_eq!(x["c"].allowance, Some(Allowance::Paid));
+    assert_eq!(x["d"].allowance, None, "an unknown value falls back to the tier");
+    assert!(x["c"].experimental && x["c"].media_only && !x["a"].experimental);
+    // only a real date counts as verified
+    assert_eq!(x["b"].verified.get("m1").map(String::as_str), Some("2026-12-20"));
+    assert!(!x["b"].verified.contains_key("m2") && !x["b"].verified.contains_key("m3"));
+    assert_eq!(Allowance::of_tier(ProviderTier::Free), Allowance::Free);
+    assert_eq!(Allowance::of_tier(ProviderTier::Local), Allowance::Free);
+    assert_eq!(Allowance::of_tier(ProviderTier::Paid), Allowance::Paid);
+    assert_eq!(Allowance::of_tier(ProviderTier::Subscription), Allowance::Paid);
+    assert!(catalog_extras("not json").is_empty());
+}
+
+#[test]
+fn auto_opt_ins_are_off_by_default_and_read_from_json() {
+    let p: RoutingPrefs = serde_json::from_value(json!({})).unwrap();
+    assert!(!p.auto_subscriptions && !p.auto_trial);
+    assert_eq!(p, RoutingPrefs::default());
+    let p: RoutingPrefs = serde_json::from_value(json!({ "autoSubscriptions": true, "autoTrial": true })).unwrap();
+    assert!(p.auto_subscriptions && p.auto_trial);
+}

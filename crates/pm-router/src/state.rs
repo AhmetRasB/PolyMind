@@ -1,6 +1,6 @@
 //! In-memory router state (guarded by one `RwLock`) and its pure helpers.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use pm_types::*;
 
@@ -15,6 +15,8 @@ pub(crate) const KV_MODELS: &str = "router/models.v2";
 pub(crate) const KV_MODELS_V1: &str = "router/models";
 pub(crate) const KV_STATS: &str = "router/stats";
 pub(crate) const KV_COOLDOWNS: &str = "router/cooldowns";
+/// `provider/model` -> unix ms: models a live listing no longer shows.
+pub(crate) const KV_DELISTED: &str = "router/delisted";
 pub(crate) const PRESET_PREFIX: &str = "router/presets/";
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -69,6 +71,10 @@ pub(crate) struct State {
     /// Catalog providers marked `"mediaOnly": true` (fal, Replicate, Runway, ElevenLabs): listed so their keys can be
     /// added on the Accounts page, but they have no chat models and are never probed or routed to.
     pub media_only: HashSet<String>,
+    /// Catalog fields that are not part of `ProviderConfig` (allowance, experimental, verified dates), per builtin id.
+    pub extras: BTreeMap<String, CatalogExtras>,
+    /// `provider/model` -> when a live listing stopped showing it (it was listed before, or is a catalog default).
+    pub delisted: HashMap<String, i64>,
 }
 
 pub(crate) fn day_number(ms: i64) -> i64 {
@@ -177,20 +183,78 @@ impl State {
         self.model_gone.get(mref).is_some_and(|&t| t > now)
     }
 
-    /// Models of one provider: cache, else the catalog defaults.
+    /// Models of one provider: cache, else the catalog defaults. Labelled (see `label_model`).
     pub fn provider_models(&self, cfg: &ProviderConfig) -> Vec<ModelInfo> {
         let cached: Vec<ModelInfo> = self.models.get(&cfg.id).map(|m| m.iter().filter(|m| is_chat_model(m)).cloned().collect()).unwrap_or_default();
-        if !cached.is_empty() {
-            return cached;
+        let list = if !cached.is_empty() {
+            cached
+        } else {
+            cfg.default_models
+                .iter()
+                .cloned()
+                .map(|mut m| {
+                    m.provider = cfg.id.clone();
+                    m
+                })
+                .collect()
+        };
+        list.into_iter().map(|m| self.label_model(cfg, m)).collect()
+    }
+
+    /// Catalog extras of a builtin provider (a custom provider with the same id has none).
+    pub fn extras_of(&self, cfg: &ProviderConfig) -> Option<&CatalogExtras> {
+        if cfg.builtin {
+            self.extras.get(&cfg.id)
+        } else {
+            None
         }
-        cfg.default_models
-            .iter()
-            .cloned()
-            .map(|mut m| {
-                m.provider = cfg.id.clone();
-                m
-            })
-            .collect()
+    }
+
+    /// The provider's allowance: what the catalog states, else what its tier implies.
+    pub fn allowance(&self, cfg: &ProviderConfig) -> Allowance {
+        self.extras_of(cfg).and_then(|x| x.allowance).unwrap_or_else(|| Allowance::of_tier(cfg.tier))
+    }
+
+    /// Used without a key right now: a keyless hosted provider the user added no key for.
+    pub fn is_anonymous(&self, cfg: &ProviderConfig) -> bool {
+        is_keyless_hosted(cfg) && !self.has_key(cfg)
+    }
+
+    /// An experimental CLI bridge (catalog `"experimental": true`): labelled, never used by Auto.
+    pub fn is_experimental(&self, cfg: &ProviderConfig) -> bool {
+        self.extras_of(cfg).is_some_and(|x| x.experimental)
+    }
+
+    /// Adds the picker labels (`pm_types::model_label`) and applies the allowance: a trial model is never `free`.
+    pub fn label_model(&self, cfg: &ProviderConfig, mut m: ModelInfo) -> ModelInfo {
+        let mut add = |t: String| {
+            if !m.tags.contains(&t) {
+                m.tags.push(t);
+            }
+        };
+        if cfg.tier == ProviderTier::Subscription {
+            add(model_label::SUBSCRIPTION.into());
+        }
+        if self.is_experimental(cfg) {
+            add(model_label::EXPERIMENTAL.into());
+        }
+        if self.is_anonymous(cfg) {
+            add(model_label::BEST_EFFORT.into());
+        }
+        if self.allowance(cfg) == Allowance::Trial {
+            add(model_label::TRIAL.into());
+            m.free = false;
+            if m.pricing == Pricing::Free {
+                m.pricing = Pricing::Unknown;
+            }
+        }
+        if m.free && cfg.tier != ProviderTier::Local {
+            match self.extras_of(cfg).and_then(|x| x.verified.get(&m.id)) {
+                Some(date) => add(format!("{}{date}", model_label::VERIFIED_PREFIX)),
+                None => add(model_label::UNVERIFIED.into()),
+            }
+        }
+        m
     }
 
     /// Models of all enabled providers.
@@ -223,6 +287,11 @@ impl State {
             _ => (0, 0),
         }
     }
+}
+
+/// A hosted provider that works without a key (Pollinations, LLM7, OVH, Kilo): best effort, ranked last by Auto.
+pub(crate) fn is_keyless_hosted(cfg: &ProviderConfig) -> bool {
+    cfg.auth == AuthMethod::None && cfg.tier != ProviderTier::Local
 }
 
 /// Fill in catalog knowledge (tags, caps, free flag) on a model coming from a live listing.

@@ -31,6 +31,8 @@ function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs
         control={<SettingsSelect aria-label={ta("sort")} disabled={props.disabled} value={props.value.sort} options={SORT_OPTIONS(props.value.sort)} onChange={(e) => set({ sort: e.currentTarget.value as RoutingPrefs["sort"] })} />}
       />
       <SettingsToggleRow title={ta("freeOnly")} description={ta("freeOnlyDesc")} checked={props.value.freeOnly} disabled={props.disabled} onChange={(v) => set({ freeOnly: v })} />
+      <SettingsToggleRow title={ta("autoSubscriptions")} description={ta("autoSubscriptionsDesc")} checked={Boolean(props.value.autoSubscriptions)} disabled={props.disabled} onChange={(v) => set({ autoSubscriptions: v })} />
+      <SettingsToggleRow title={ta("autoTrial")} description={ta("autoTrialDesc")} checked={Boolean(props.value.autoTrial)} disabled={props.disabled} onChange={(v) => set({ autoTrial: v })} />
       <SettingsToggleRow title={ta("allowFallbacks")} description={ta("allowFallbacksDesc")} checked={props.value.allowFallbacks} disabled={props.disabled} onChange={(v) => set({ allowFallbacks: v })} />
       <SettingsToggleRow title={ta("requireCaps")} description={ta("requireCapsDesc")} checked={props.value.requireCapabilities} disabled={props.disabled} onChange={(v) => set({ requireCapabilities: v })} />
       <SettingsRow
@@ -101,7 +103,7 @@ function GlobalRouting() {
 type PresetDraft = { isNew: boolean; slug: string; name: string; description: string; models: string; systemPrompt: string; temperature: string; maxTokens: string; routing: RoutingPrefs };
 
 function blankPrefs(): RoutingPrefs {
-  return { sort: "free_first", order: [], only: [], ignore: [], allowFallbacks: true, requireCapabilities: true, maxPriceInput: null, maxPriceOutput: null, freeOnly: false };
+  return { sort: "free_first", order: [], only: [], ignore: [], allowFallbacks: true, requireCapabilities: true, maxPriceInput: null, maxPriceOutput: null, freeOnly: false, autoSubscriptions: false, autoTrial: false };
 }
 
 function draftOf(p: PresetView | null): PresetDraft {

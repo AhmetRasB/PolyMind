@@ -49,6 +49,14 @@ pub struct RoutingPrefs {
     /// Only use zero-cost candidates.
     #[serde(default)]
     pub free_only: bool,
+    /// Auto may also use models of signed-in subscription CLIs (Claude, Codex, Gemini). Off by default: they run on
+    /// a paid plan, so Auto only uses them when the user turns this on (or asks for the `subscription` tag).
+    #[serde(default)]
+    pub auto_subscriptions: bool,
+    /// Auto may also use providers with a trial allowance (one-time or time-limited; it may need a payment method at
+    /// the provider). Off by default.
+    #[serde(default)]
+    pub auto_trial: bool,
 }
 
 fn yes() -> bool {
@@ -67,6 +75,8 @@ impl Default for RoutingPrefs {
             max_price_input: None,
             max_price_output: None,
             free_only: false,
+            auto_subscriptions: false,
+            auto_trial: false,
         }
     }
 }

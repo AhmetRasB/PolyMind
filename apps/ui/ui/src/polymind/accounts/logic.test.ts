@@ -7,6 +7,7 @@ import {
   foldSearch,
   isModelRef,
   keyFormProblem,
+  modelLabels,
   modelPickable,
   movedKeyOrder,
   needsKey,
@@ -14,11 +15,14 @@ import {
   notReadyReason,
   parseDecimal,
   presetProblem,
+  providerAllowance,
+  providerExperimental,
   providerStatus,
   sameRouting,
   sanitizeDescription,
   searchMatches,
   testFailureText,
+  verifiedDate,
 } from "./logic.ts";
 
 const base = { enabled: true, health: "unknown", auth: "api_key" as const, keys: [] };
@@ -270,5 +274,38 @@ describe("notReadyReason", () => {
     // a signed-out CLI
     expect(notReadyReason({ usable: true, provider: "claude-cli", kind: "subscription", providerEnabled: true }, clis)).toBe("cliNotReady");
     expect(notReadyReason({ usable: true, provider: "gemini-cli", kind: "subscription", providerEnabled: true }, clis)).toBeNull();
+  });
+});
+
+describe("catalog honesty labels (S1-03, S1-08, S1-12, S1-26)", () => {
+  const models = [
+    { provider: "cerebras", tags: ["fast", "trial"] },
+    { provider: "copilot-cli", tags: ["subscription", "experimental"] },
+    { provider: "groq", tags: ["unverified"] },
+  ];
+  it("tells free, trial and paid providers apart, from the server or from the model labels", () => {
+    expect(providerAllowance({ id: "groq", tier: "free" }, models)).toBe("free");
+    expect(providerAllowance({ id: "cerebras", tier: "free" }, models)).toBe("trial");
+    expect(providerAllowance({ id: "x", tier: "paid", allowance: "trial" }, null)).toBe("trial");
+    expect(providerAllowance({ id: "x", tier: "trial" }, [])).toBe("trial");
+    expect(providerAllowance({ id: "openai", tier: "paid" }, models)).toBe("paid");
+    expect(providerAllowance({ id: "ollama", tier: "local" }, models)).toBeNull();
+  });
+  it("marks experimental bridges", () => {
+    expect(providerExperimental({ id: "copilot-cli" }, models)).toBe(true);
+    expect(providerExperimental({ id: "claude-cli" }, models)).toBe(false);
+    expect(providerExperimental({ id: "x", experimental: true }, null)).toBe(true);
+  });
+  it("reads the model labels and the verified date", () => {
+    expect(modelLabels({ tags: ["unverified", "fast", "best-effort", "trial", "experimental"] })).toEqual(["trial", "experimental", "best-effort", "unverified"]);
+    expect(modelLabels({})).toEqual([]);
+    expect(verifiedDate({ tags: ["verified:2026-12-20"] })).toBe("2026-12-20");
+    expect(verifiedDate({ tags: ["verified:soon", "unverified"] })).toBeNull();
+  });
+  it("counts the Auto opt-ins as routing changes; a missing one is off", () => {
+    const a = { sort: "free_first", order: [], only: [], ignore: [], allowFallbacks: true, requireCapabilities: true, maxPriceInput: null, maxPriceOutput: null, freeOnly: false };
+    expect(sameRouting(a, { ...a, autoSubscriptions: false, autoTrial: false })).toBe(true);
+    expect(sameRouting(a, { ...a, autoSubscriptions: true })).toBe(false);
+    expect(sameRouting(a, { ...a, autoTrial: true })).toBe(false);
   });
 });

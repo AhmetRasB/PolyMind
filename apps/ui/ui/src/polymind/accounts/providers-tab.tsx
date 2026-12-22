@@ -17,6 +17,7 @@ import {
   formatCount,
   loadClis,
   METHOD,
+  models,
   providers,
   removeKey,
   reorderKeys,
@@ -37,6 +38,8 @@ import {
   movedKeyOrder,
   needsKey,
   nextCooldownEnd,
+  providerAllowance,
+  providerExperimental,
   providerStatus,
   sanitizeDescription,
   searchMatches,
@@ -47,12 +50,19 @@ import { localizeName, providerDescription, providerFreeNote } from "./provider-
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
-const GROUPS: { tier: Tier; title: "groupFree" | "groupLocal" | "groupSubscription" | "groupPaid"; desc: "groupFreeDesc" | "groupLocalDesc" | "groupSubscriptionDesc" | "groupPaidDesc" }[] = [
+type Group = Tier | "trial";
+const GROUPS: { tier: Group; title: "groupFree" | "groupLocal" | "groupSubscription" | "groupTrial" | "groupPaid"; desc: "groupFreeDesc" | "groupLocalDesc" | "groupSubscriptionDesc" | "groupTrialDesc" | "groupPaidDesc" }[] = [
   { tier: "free", title: "groupFree", desc: "groupFreeDesc" },
   { tier: "local", title: "groupLocal", desc: "groupLocalDesc" },
   { tier: "subscription", title: "groupSubscription", desc: "groupSubscriptionDesc" },
+  { tier: "trial", title: "groupTrial", desc: "groupTrialDesc" },
   { tier: "paid", title: "groupPaid", desc: "groupPaidDesc" },
 ];
+
+/** A trial allowance is its own group: it is not a lasting free tier. */
+function groupOf(p: ProviderView): Group {
+  return providerAllowance(p, models()) === "trial" ? "trial" : p.tier;
+}
 
 function timeLabel(ms: number): string {
   return new Date(ms).toLocaleTimeString(getLocale() === "tr" ? "tr-TR" : "en-US", { hour: "2-digit", minute: "2-digit" });
@@ -453,8 +463,23 @@ function ProviderRow(props: { p: ProviderView }) {
             <Show when={!props.p.builtin}>
               <span class="pm-acc-badge">{ta("customBadge")}</span>
             </Show>
+            <Show when={providerAllowance(props.p, models()) === "trial"}>
+              <span class="pm-acc-badge pm-acc-badge--trial" title={ta("trialNote")}>{ta("badgeTrial")}</span>
+            </Show>
+            <Show when={providerExperimental(props.p, models())}>
+              <span class="pm-acc-badge pm-acc-badge--experimental" title={ta("experimentalNote")}>{ta("badgeExperimental")}</span>
+            </Show>
+            <Show when={props.p.auth === "none" && props.p.tier !== "local" && props.p.keys.length === 0}>
+              <span class="pm-acc-badge pm-acc-badge--best-effort" title={ta("bestEffortNote")}>{ta("badgeBestEffort")}</span>
+            </Show>
           </span>
           <Show when={description()}>{(d) => <span class="settings-row__desc">{d()}</span>}</Show>
+          <Show when={providerAllowance(props.p, models()) === "trial"}>
+            <span class="settings-row__desc">{ta("trialNote")}</span>
+          </Show>
+          <Show when={providerExperimental(props.p, models())}>
+            <span class="settings-row__desc">{ta("experimentalNote")}</span>
+          </Show>
           <span class="settings-row__desc pm-acc-meta">
             <Show when={usesKeys()}>
               <span>{props.p.keys.length === 0 ? ta("keysNone") : props.p.keys.length === 1 ? ta("keyOne") : ta("keysCount", { n: props.p.keys.length })}</span>
@@ -658,7 +683,7 @@ export function ProvidersTab() {
       ),
     );
   });
-  const grouped = createMemo(() => GROUPS.map((g) => ({ ...g, items: filtered().filter((p) => p.tier === g.tier) })).filter((g) => g.items.length > 0));
+  const grouped = createMemo(() => GROUPS.map((g) => ({ ...g, items: filtered().filter((p) => groupOf(p) === g.tier) })).filter((g) => g.items.length > 0));
   return (
     <div class="pm-acc-stack">
       <p class="pm-acc-hint">{ta("providersIntro")}</p>

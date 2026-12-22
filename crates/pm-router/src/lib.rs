@@ -43,19 +43,30 @@ pub struct Router {
     /// Serialises "snapshot state, then write it to the store": without it a slow write of an older
     /// snapshot (refresh, a failing request) can land after a newer one and win after a restart.
     pub(crate) persist_lock: tokio::sync::Mutex<()>,
+    /// List a provider's models in the background after a key is added (on when background work is allowed).
+    pub(crate) list_on_key_add: std::sync::atomic::AtomicBool,
 }
 
 fn invalid(m: impl Into<String>) -> PmError {
     PmError::Invalid(m.into())
 }
 
-/// Ids of catalog entries marked `"mediaOnly": true` (the flag is not part of `ProviderConfig`).
-fn media_only_ids(catalog_json: &str) -> std::collections::HashSet<String> {
-    let Ok(serde_json::Value::Array(list)) = serde_json::from_str::<serde_json::Value>(catalog_json) else { return Default::default() };
-    list.iter()
-        .filter(|p| p.get("mediaOnly").and_then(serde_json::Value::as_bool) == Some(true))
-        .filter_map(|p| p.get("id").and_then(serde_json::Value::as_str).map(str::to_string))
-        .collect()
+/// How often the background task lists every enabled provider's models again.
+const RELIST_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+/// A "no longer listed" flag is forgotten after this long.
+const DELISTED_KEEP_MS: i64 = 30 * 86_400_000;
+
+/// What one live listing changed, compared with the previous list and with the catalog defaults.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListingDiff {
+    /// Listed now, not before.
+    pub added: Vec<String>,
+    /// Listed (or a catalog default) before, not now: flagged in `delisted_models`.
+    pub removed: Vec<String>,
+    /// Catalog defaults the listing does not show.
+    pub catalog_missing: Vec<String>,
+    /// Listed models the catalog does not describe.
+    pub not_in_catalog: usize,
 }
 
 pub(crate) fn map_health(e: &ProviderError) -> ProviderHealth {
@@ -92,9 +103,10 @@ impl Router {
         for b in &mut builtin {
             b.builtin = true;
         }
-        let media_only = media_only_ids(catalog_json);
+        let extras = catalog_extras(catalog_json);
+        let media_only = extras.iter().filter(|(_, x)| x.media_only).map(|(id, _)| id.clone()).collect();
 
-        let mut st = State { builtin, media_only, ..Default::default() };
+        let mut st = State { builtin, media_only, extras, ..Default::default() };
 
         if let Some(v) = store.kv_get(KV_CUSTOM).await? {
             match serde_json::from_value::<Vec<ProviderConfig>>(v) {
@@ -145,6 +157,12 @@ impl Router {
                 st.model_gone = c.gone.into_iter().filter(|(_, t)| *t > now).collect();
             }
         }
+        if let Some(v) = store.kv_get(KV_DELISTED).await? {
+            let cutoff = now_ms() - DELISTED_KEEP_MS;
+            if let Ok(m) = serde_json::from_value::<HashMap<String, i64>>(v) {
+                st.delisted = m.into_iter().filter(|(_, t)| *t > cutoff).collect();
+            }
+        }
         let mut book = StatsBook::default();
         if let Some(v) = store.kv_get(KV_STATS).await? {
             if let Ok(m) = serde_json::from_value::<HashMap<String, StatAcc>>(v) {
@@ -162,6 +180,7 @@ impl Router {
             rr: AtomicUsize::new(0),
             me: me.clone(),
             persist_lock: tokio::sync::Mutex::new(()),
+            list_on_key_add: std::sync::atomic::AtomicBool::new(background),
         });
 
         if background {
@@ -169,6 +188,15 @@ impl Router {
             tokio::spawn(async move {
                 r.detect_local_runtimes().await;
                 let _ = <Router as ModelRouter>::refresh(&r).await;
+            });
+            // list the models again once a day, so retired and new models show up without a restart
+            let weak = Arc::downgrade(&router);
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(RELIST_EVERY).await;
+                    let Some(r) = weak.upgrade() else { break };
+                    let _ = <Router as ModelRouter>::refresh(&r).await;
+                }
             });
         }
         Ok(router)
@@ -375,7 +403,102 @@ impl Router {
         };
         self.persist_keys(provider_id).await;
         self.persist_enabled().await?;
+        if self.list_on_key_add.load(std::sync::atomic::Ordering::Relaxed) {
+            // a new key: list what this account can use now (in the background, the call returns at once)
+            if let Some(r) = self.me.upgrade() {
+                let id = provider_id.to_string();
+                tokio::spawn(async move {
+                    if let Err(e) = r.refresh_provider(&id).await {
+                        tracing::info!(provider = %id, "listing models after a key was added failed: {}", scrub_account_ids(&e.to_string()));
+                    }
+                });
+            }
+        }
         Ok(info)
+    }
+
+    /// Lists one provider's models now (after a key is added; also used by the daily refresh through `refresh`).
+    pub async fn refresh_provider(&self, provider_id: &str) -> Result<ListingDiff, ProviderError> {
+        let cfg = self.require_config(provider_id).map_err(|e| ProviderError::other(e.to_string()))?;
+        let now = now_ms();
+        let plan = self.key_plan(&cfg, now, false);
+        let cred = match plan.into_iter().next() {
+            Some(p) => self.resolve_cred(&cfg, p, &mut HashMap::new()).await,
+            None => None,
+        };
+        if cfg.auth == AuthMethod::ApiKey && cred.is_none() {
+            return Err(ProviderError::Auth { message: "no key".into() });
+        }
+        let provider = self.factory.build(&cfg, cred.as_ref().and_then(|c| c.secret.clone()));
+        let models = match tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await {
+            Ok(r) => r?,
+            Err(_) => return Err(ProviderError::network("timed out after 10s")),
+        };
+        let diff = self.apply_listing(&cfg, models);
+        self.persist_models().await;
+        self.persist_delisted().await;
+        self.emit(AgentEvent::Status { topic: "router.models".into(), payload: serde_json::json!({}) });
+        Ok(diff)
+    }
+
+    /// Stores a provider's live listing, flags models it no longer shows and logs the change against the catalog.
+    pub(crate) fn apply_listing(&self, cfg: &ProviderConfig, models: Vec<ModelInfo>) -> ListingDiff {
+        let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(cfg, m)).collect();
+        if models.is_empty() {
+            return ListingDiff::default();
+        }
+        let now = now_ms();
+        let ids: std::collections::BTreeSet<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        let catalog: Vec<&str> = cfg.default_models.iter().map(|m| m.id.as_str()).collect();
+        let mut st = self.st.write().unwrap();
+        let before: Vec<String> = match st.models.get(&cfg.id) {
+            Some(old) if !old.is_empty() => old.iter().map(|m| m.id.clone()).collect(),
+            _ => catalog.iter().map(|s| s.to_string()).collect(),
+        };
+        let mut diff = ListingDiff {
+            added: ids.iter().filter(|id| !before.iter().any(|b| b == *id)).map(|s| s.to_string()).collect(),
+            removed: before.iter().filter(|b| !ids.contains(b.as_str())).cloned().collect(),
+            catalog_missing: catalog.iter().filter(|c| !ids.contains(*c)).map(|s| s.to_string()).collect(),
+            not_in_catalog: ids.iter().filter(|id| !catalog.contains(id)).count(),
+        };
+        diff.removed.sort();
+        for id in &diff.removed {
+            st.delisted.insert(format!("{}/{id}", cfg.id), now);
+        }
+        for id in &ids {
+            st.delisted.remove(&format!("{}/{id}", cfg.id));
+        }
+        st.models.insert(cfg.id.clone(), models);
+        drop(st);
+        if !diff.added.is_empty() || !diff.removed.is_empty() || !diff.catalog_missing.is_empty() {
+            tracing::info!(
+                provider = %cfg.id,
+                added = ?diff.added,
+                removed = ?diff.removed,
+                catalog_missing = ?diff.catalog_missing,
+                not_in_catalog = diff.not_in_catalog,
+                "model listing differs from the previous list or the catalog"
+            );
+        }
+        diff
+    }
+
+    /// Models a live listing stopped showing (`provider/model`, since when, unix ms), newest first.
+    pub fn delisted_models(&self) -> Vec<(String, i64)> {
+        let st = self.st.read().unwrap();
+        let mut v: Vec<(String, i64)> = st.delisted.iter().map(|(k, t)| (k.clone(), *t)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        v
+    }
+
+    pub(crate) async fn persist_delisted(&self) {
+        let _g = self.persist_lock.lock().await;
+        let m = self.st.read().unwrap().delisted.clone();
+        if let Ok(v) = serde_json::to_value(m) {
+            if let Err(e) = self.store.kv_set(KV_DELISTED, &v).await {
+                tracing::warn!("persisting delisted models failed: {e}");
+            }
+        }
     }
 
     pub async fn remove_key(&self, provider_id: &str, label: &str) -> PmResult<()> {
@@ -473,12 +596,9 @@ impl Router {
                 let res = tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await;
                 match res {
                     Ok(Ok(models)) => {
-                        let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(&cfg, m)).collect();
+                        self.apply_listing(&cfg, models);
                         {
                             let mut st = self.st.write().unwrap();
-                            if !models.is_empty() {
-                                st.models.insert(cfg.id.clone(), models);
-                            }
                             // a CLI lists its models even when signed out: keep the sign-in state its check found
                             if !st.cli_ready.get(&cfg.id).is_some_and(|r| r.known_not_ready()) {
                                 st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
@@ -491,6 +611,7 @@ impl Router {
                             }
                         }
                         self.persist_models().await;
+                        self.persist_delisted().await;
                     }
                     Ok(Err(e)) => self.note_probe_error(&cfg.id, &cred, &e),
                     Err(_) => {
@@ -838,11 +959,8 @@ impl ModelRouter for Router {
             }
             match res {
                 Ok(Ok(models)) => {
-                    let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(&cfg, m)).collect();
+                    self.apply_listing(&cfg, models);
                     let mut st = self.st.write().unwrap();
-                    if !models.is_empty() {
-                        st.models.insert(cfg.id.clone(), models);
-                    }
                     if !st.cli_ready.get(&cfg.id).is_some_and(|r| r.known_not_ready()) {
                         st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
                     }
@@ -865,6 +983,7 @@ impl ModelRouter for Router {
             }
         }
         self.persist_models().await;
+        self.persist_delisted().await;
         let ids: Vec<String> = self.st.read().unwrap().keys.keys().cloned().collect();
         for id in ids {
             self.persist_keys(&id).await;

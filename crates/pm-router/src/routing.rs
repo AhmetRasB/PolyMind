@@ -161,6 +161,32 @@ fn passes(m: &ModelInfo, prefs: &RoutingPrefs, needs: &Needs) -> bool {
     true
 }
 
+fn has_tag(m: &ModelInfo, tag: &str) -> bool {
+    m.tags.iter().any(|t| t == tag)
+}
+
+/// May Auto (or an automatic fallback) pick this model? Experimental CLI bridges never; subscription CLIs and trial
+/// allowances only when the user allowed them for Auto or asked for that tag (`tags` of an Auto target).
+pub(crate) fn auto_allowed(m: &ModelInfo, tier: ProviderTier, prefs: &RoutingPrefs, tags: &[String]) -> bool {
+    let asked = |t: &str| tags.iter().any(|x| x == t);
+    if has_tag(m, model_label::EXPERIMENTAL) {
+        return false;
+    }
+    if tier == ProviderTier::Subscription && !prefs.auto_subscriptions && !asked(model_label::SUBSCRIPTION) {
+        return false;
+    }
+    if has_tag(m, model_label::TRIAL) && !prefs.auto_trial && !asked(model_label::TRIAL) {
+        return false;
+    }
+    true
+}
+
+/// A tag the router adds for the picker (`pm_types::model_label`), not one that describes what the model is good at.
+fn is_label_tag(t: &str) -> bool {
+    [model_label::SUBSCRIPTION, model_label::TRIAL, model_label::EXPERIMENTAL, model_label::BEST_EFFORT, model_label::UNVERIFIED].contains(&t)
+        || t.starts_with(model_label::VERIFIED_PREFIX)
+}
+
 fn quality(m: &ModelInfo, tier: ProviderTier) -> f64 {
     let has = |t: &str| m.tags.iter().any(|x| x == t);
     let mut q = 0.0;
@@ -193,6 +219,8 @@ struct Scored {
     free_rank: u8,
     /// Keyless hosted gateway (tiny per-IP limits, may log prompts): after providers the user added a key for.
     anonymous: bool,
+    /// A free model nobody has checked yet: after verified ones.
+    unverified: bool,
     small: bool,
     price: f64,
     err_bucket: u32,
@@ -219,6 +247,7 @@ fn cmp_scored(sort: RouteSort, a: &Scored, b: &Scored) -> Ordering {
             .free_rank
             .cmp(&b.free_rank)
             .then(a.anonymous.cmp(&b.anonymous))
+            .then(a.unverified.cmp(&b.unverified))
             .then(a.small.cmp(&b.small))
             .then_with(|| by_stats(a, b)),
         RouteSort::Price => cmp_f(a.price, b.price).then_with(|| by_stats(a, b)),
@@ -226,7 +255,8 @@ fn cmp_scored(sort: RouteSort, a: &Scored, b: &Scored) -> Ordering {
         RouteSort::Latency => cmp_f(a.ttft, b.ttft).then(a.free_rank.cmp(&b.free_rank)).then(cmp_f(b.quality, a.quality)),
         RouteSort::Quality => cmp_f(b.quality, a.quality).then(a.free_rank.cmp(&b.free_rank)).then(a.err_bucket.cmp(&b.err_bucket)),
     };
-    a.demoted.cmp(&b.demoted).then(ord).then_with(|| a.mref.cmp(&b.mref))
+    // a keyless (best effort) model only when no keyed model is healthy, whatever the sort
+    a.demoted.cmp(&b.demoted).then(a.anonymous.cmp(&b.anonymous)).then(ord).then_with(|| a.mref.cmp(&b.mref))
 }
 
 /// Observes a stream to record TTFT / throughput / errors when it ends or is dropped.
@@ -440,10 +470,16 @@ impl Router {
             Pricing::PerMillion { input, output } => input + output,
             _ => 1e9,
         };
+        let anonymous = {
+            let st = self.st.read().unwrap();
+            st.config(&m.provider).is_some_and(|c| st.is_anonymous(&c))
+        };
         Scored {
             demoted: recent >= crate::stats::DEMOTE_AFTER_FAILURES,
-            free_rank: if m.free { 0 } else { 1 },
-            anonymous: tier == ProviderTier::Free && self.st.read().unwrap().config(&m.provider).is_some_and(|c| c.auth == AuthMethod::None),
+            // free, then a trial allowance (only here when allowed), then paid
+            free_rank: if m.free { 0 } else if has_tag(m, model_label::TRIAL) { 1 } else { 2 },
+            anonymous,
+            unverified: has_tag(m, model_label::UNVERIFIED),
             small: m.tags.iter().any(|t| t == "small"),
             price,
             err_bucket: (err_rate * 10.0).floor() as u32,
@@ -461,7 +497,10 @@ impl Router {
             .usable_models(now)
             .iter()
             .filter(|(m, tier)| {
-                passes(m, prefs, needs) && tags.iter().all(|t| model_has_tag(m, Some(*tier), t)) && self.tpm_too_small(m, needs).is_none()
+                auto_allowed(m, *tier, prefs, tags)
+                    && passes(m, prefs, needs)
+                    && tags.iter().all(|t| model_has_tag(m, Some(*tier), t))
+                    && self.tpm_too_small(m, needs).is_none()
             })
             .map(|(m, tier)| self.score(m, *tier))
             .collect();
@@ -479,6 +518,19 @@ impl Router {
         out
     }
 
+    /// When Auto found nothing but a usable subscription CLI or trial model was left out: say how to allow it.
+    fn auto_left_out_hint(&self, tags: &[String], prefs: &RoutingPrefs) -> &'static str {
+        let models = self.usable_models(now_ms());
+        let left_out = |t: &str| models.iter().any(|(m, tier)| has_tag(m, t) && !has_tag(m, model_label::EXPERIMENTAL) && !auto_allowed(m, *tier, prefs, tags));
+        if left_out(model_label::SUBSCRIPTION) {
+            " Signed-in subscription apps are used by Auto only when you allow them under Routing, or pick one of their models."
+        } else if left_out(model_label::TRIAL) {
+            " Trial providers are used by Auto only when you allow them under Routing, or pick one of their models."
+        } else {
+            ""
+        }
+    }
+
     /// Similar models (same capability needs, shared tags, prefer free) to try after the
     /// explicitly requested ones failed.
     fn equivalents(&self, primary: &ModelRef, prefs: &RoutingPrefs, needs: &Needs, exclude: &HashSet<ModelRef>) -> Vec<ModelRef> {
@@ -486,13 +538,20 @@ impl Router {
         let info = self.st.read().unwrap().find_model(primary);
         let ptags: Vec<String> = info
             .as_ref()
-            .map(|i| i.tags.iter().filter(|t| *t != "general").cloned().collect())
+            .map(|i| i.tags.iter().filter(|t| *t != "general" && !is_label_tag(t)).cloned().collect())
             .unwrap_or_default();
+        // a fallback stays in the primary's own kind: a picked subscription or trial model may fall back to another
+        let allowed_by_primary: Vec<String> = info.as_ref().map(|i| i.tags.clone()).unwrap_or_default();
         let pctx = info.as_ref().and_then(|i| i.context_window).unwrap_or(0) as i64;
         let mut cands: Vec<(Scored, usize, i64)> = self
             .usable_models(now)
             .iter()
-            .filter(|(m, _)| !exclude.contains(&m.model_ref()) && passes(m, prefs, needs) && self.tpm_too_small(m, needs).is_none())
+            .filter(|(m, tier)| {
+                !exclude.contains(&m.model_ref())
+                    && auto_allowed(m, *tier, prefs, &allowed_by_primary)
+                    && passes(m, prefs, needs)
+                    && self.tpm_too_small(m, needs).is_none()
+            })
             .filter_map(|(m, tier)| {
                 let overlap = m.tags.iter().filter(|t| ptags.contains(t)).count();
                 if !ptags.is_empty() && overlap == 0 {
@@ -757,9 +816,10 @@ impl Router {
         if list.is_empty() {
             let why = match target {
                 RouteTarget::Auto { tags } => format!(
-                    "no usable model matches tags {tags:?}{}{}. Enable a provider and add a key (or start a local runtime) in Settings.",
+                    "no usable model matches tags {tags:?}{}{}. Enable a provider and add a key (or start a local runtime) in Settings.{}",
                     if needs.tools { " + tool support" } else { "" },
-                    if needs.vision { " + vision" } else { "" }
+                    if needs.vision { " + vision" } else { "" },
+                    self.auto_left_out_hint(tags, &prefs)
                 ),
                 _ => "none of the requested models passed the routing filters (only/ignore/free-only/capabilities)".to_string(),
             };

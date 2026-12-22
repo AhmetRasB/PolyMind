@@ -20,7 +20,7 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { aliasProblem, modelPickable, notReadyReason, searchMatches, usableResolved } from "./logic.ts";
+import { aliasProblem, modelLabels, modelPickable, notReadyReason, searchMatches, usableResolved, verifiedDate, type ModelLabel } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -261,6 +261,12 @@ const FILTERS: { id: Filter; label: Parameters<typeof ta>[0] }[] = [
   { id: "vision", label: "filterVision" },
 ];
 const BADGE_LABEL = { free: "badgeFree", local: "badgeLocal", subscription: "badgeSub", paid: "badgePaid", custom: "customBadge" } as const;
+const LABEL_BADGE: Record<ModelLabel, { label: "badgeTrial" | "badgeExperimental" | "badgeBestEffort" | "badgeUnverified"; note?: "trialNote" | "experimentalNote" | "bestEffortNote" }> = {
+  trial: { label: "badgeTrial", note: "trialNote" },
+  experimental: { label: "badgeExperimental", note: "experimentalNote" },
+  "best-effort": { label: "badgeBestEffort", note: "bestEffortNote" },
+  unverified: { label: "badgeUnverified" },
+};
 const PAGE = 60;
 
 function matches(m: ModelView, f: Filter): boolean {
@@ -298,7 +304,17 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
           <span class="settings-row__title pm-acc-title">
             {localizeName(props.m.name)}
             <span class="pm-acc-badges">
-              <span class={`pm-acc-badge pm-acc-badge--${props.m.kind}`}>{ta(BADGE_LABEL[props.m.kind])}</span>
+              <Show when={!modelLabels(props.m).includes("trial")}>
+                <span class={`pm-acc-badge pm-acc-badge--${props.m.kind}`}>{ta(BADGE_LABEL[props.m.kind])}</span>
+              </Show>
+              <For each={modelLabels(props.m)}>
+                {(l) => (
+                  <span class={`pm-acc-badge pm-acc-badge--${l}`} title={LABEL_BADGE[l].note ? ta(LABEL_BADGE[l].note!) : undefined}>
+                    {ta(LABEL_BADGE[l].label)}
+                  </span>
+                )}
+              </For>
+              <Show when={verifiedDate(props.m)}>{(d) => <span class="pm-acc-badge">{ta("badgeVerified", { date: d() })}</span>}</Show>
               <Show when={props.m.tools}>
                 <span class="pm-acc-badge">{ta("badgeTools")}</span>
               </Show>

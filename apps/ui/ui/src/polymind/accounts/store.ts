@@ -25,6 +25,10 @@ export type ProviderView = {
   displayName: string;
   kind: string;
   tier: Tier;
+  /** "trial": a one-time or time-limited allowance. Sent by newer servers only; see logic.providerAllowance. */
+  allowance?: "free" | "trial" | "paid" | null;
+  /** An experimental CLI bridge. Sent by newer servers only; see logic.providerExperimental. */
+  experimental?: boolean;
   auth: "api_key" | "none" | "cli_login";
   baseUrl: string | null;
   signupUrl: string | null;
@@ -107,6 +111,10 @@ export type RoutingPrefs = {
   maxPriceInput: number | null;
   maxPriceOutput: number | null;
   freeOnly: boolean;
+  /** Auto may use signed-in subscription CLIs. Absent on older servers (off). */
+  autoSubscriptions?: boolean;
+  /** Auto may use trial allowances. Absent on older servers (off). */
+  autoTrial?: boolean;
 };
 
 export type PresetView = {

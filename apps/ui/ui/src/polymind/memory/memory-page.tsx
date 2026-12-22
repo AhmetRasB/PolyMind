@@ -439,7 +439,10 @@ export function MemoryPage() {
         }
       />
       <SettingsWorkspace>
-        <Show when={gw.advertised(M.overview)} fallback={<SettingsUnavailable message={mt("unavailable")} />}>
+        <Show
+          when={gw.advertised(M.overview)}
+          fallback={<SettingsUnavailable message={gw.connected() ? mt("unavailable") : mt("connecting")} />}
+        >
           <div class="pm-memory-stack">
             <p class="pm-memory-hint">{mt("memIntro")}</p>
             <Show when={error()}>

@@ -664,7 +664,8 @@ function MemorySection(props: { gateway: StudioGateway }) {
       setText("");
       await load();
     } catch (e) {
-      setError(errorMessage(e));
+      const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+      setError(code === "unknown_project" ? ps("lib.unknownProject") : errorMessage(e));
     } finally {
       writing = false;
       setSaving(false);

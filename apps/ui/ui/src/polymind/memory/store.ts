@@ -40,6 +40,9 @@ export function useMemoryGateway() {
 export type MemoryGateway = ReturnType<typeof useMemoryGateway>;
 
 export function errText(e: unknown): string {
+  if (errCode(e) === "unknown_project") {
+    return mt("unknownProject");
+  }
   const text = formatUiError(e);
   // the gateway client's own English text when the socket is gone
   return /gateway not connected|not connected to the gateway/i.test(text) ? mt("notConnected") : text;

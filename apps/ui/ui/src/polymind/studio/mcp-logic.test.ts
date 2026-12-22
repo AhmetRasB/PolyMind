@@ -1,5 +1,17 @@
 import { describe, expect, it } from "vitest";
-import { firstCommandWord, foldSearch, isDestructiveTool, newToolNames, parseMcpImport, serverDomId, toolWords } from "./mcp-logic.ts";
+import {
+  addPending,
+  endPending,
+  firstCommandWord,
+  foldSearch,
+  isDestructiveTool,
+  mcpErrorHeadline,
+  newToolNames,
+  parseMcpImport,
+  serverDomId,
+  switchBlocked,
+  toolWords,
+} from "./mcp-logic.ts";
 
 describe("parseMcpImport", () => {
   it("accepts valid entries and lists the invalid ones with a reason", () => {
@@ -115,5 +127,33 @@ describe("foldSearch", () => {
     expect(foldSearch("YÖNETİR")).toBe(foldSearch("yönetir"));
     expect(foldSearch("İŞLER")).toBe(foldSearch("işler"));
     expect(foldSearch("Kubernetes kümelerini inceler").includes(foldSearch("İNCELER"))).toBe(true);
+  });
+});
+
+describe("switching a server while a call is in flight", () => {
+  it("keeps the switch usable for a server that is still starting", () => {
+    expect(switchBlocked(true, { enabled: true, state: "starting" })).toBe(false);
+    expect(switchBlocked(true, { enabled: false, state: "disabled" })).toBe(true);
+    expect(switchBlocked(true, { enabled: true, state: "running" })).toBe(true);
+    expect(switchBlocked(false, { enabled: true, state: "running" })).toBe(false);
+  });
+  it("counts overlapping calls per server", () => {
+    let busy = addPending(new Map(), "fs");
+    busy = addPending(busy, "fs");
+    busy = endPending(busy, "fs");
+    expect(busy.has("fs")).toBe(true);
+    busy = endPending(busy, "fs");
+    expect(busy.has("fs")).toBe(false);
+  });
+});
+
+describe("mcpErrorHeadline", () => {
+  it("gives raw manager errors a translated headline", () => {
+    expect(mcpErrorHeadline("cannot start 'uvx': No such file or directory (os error 2)")).toBe("start");
+    expect(mcpErrorHeadline("cannot start SSE bridge (needs Node/npx): boom")).toBe("bridge");
+    expect(mcpErrorHeadline("initialize failed: Transport closed (retrying)")).toBe("handshake");
+    expect(mcpErrorHeadline("tools/list failed: timeout")).toBe("tools");
+    expect(mcpErrorHeadline("connection closed (Cancelled); last stderr: x")).toBe("closed");
+    expect(mcpErrorHeadline("something new")).toBe("other");
   });
 });

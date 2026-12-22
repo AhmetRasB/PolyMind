@@ -233,3 +233,56 @@ export function serverDomId(name: string): string {
 export function foldSearch(text: string): string {
   return text.toLocaleLowerCase("tr").replace(/ı/g, "i").normalize("NFKD").replace(/\u0307/g, "");
 }
+
+/**
+ * Whether the on/off switch is blocked while a call for this server is in flight. A server that is on and still
+ * starting can always be switched off: a start that hangs must not hold the switch for the whole wait.
+ */
+export function switchBlocked(busy: boolean, server: { enabled: boolean; state: string }): boolean {
+  return busy && !(server.enabled && server.state === "starting");
+}
+
+/** Adds one pending call for `name` (several calls for one server can overlap, e.g. "on" then "off" while starting). */
+export function addPending(prev: ReadonlyMap<string, number>, name: string): Map<string, number> {
+  const next = new Map(prev);
+  next.set(name, (next.get(name) ?? 0) + 1);
+  return next;
+}
+
+/** Ends one pending call for `name`; the server is free again when none is left. */
+export function endPending(prev: ReadonlyMap<string, number>, name: string): Map<string, number> {
+  const next = new Map(prev);
+  const left = (next.get(name) ?? 0) - 1;
+  if (left > 0) {
+    next.set(name, left);
+  } else {
+    next.delete(name);
+  }
+  return next;
+}
+
+export type McpErrorHeadline = "start" | "bridge" | "handshake" | "tools" | "closed" | "other";
+
+/**
+ * The kind of a server's last error, read from the English text the MCP manager stores. The page shows a translated
+ * headline for it and keeps the raw text (often long rmcp output) folded under "Details".
+ */
+export function mcpErrorHeadline(error: string): McpErrorHeadline {
+  const e = error.trim();
+  if (e.startsWith("cannot start SSE bridge")) {
+    return "bridge";
+  }
+  if (e.startsWith("cannot start ")) {
+    return "start";
+  }
+  if (e.startsWith("initialize failed")) {
+    return "handshake";
+  }
+  if (e.startsWith("tools/list failed")) {
+    return "tools";
+  }
+  if (e.startsWith("connection closed")) {
+    return "closed";
+  }
+  return "other";
+}

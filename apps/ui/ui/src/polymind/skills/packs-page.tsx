@@ -112,7 +112,10 @@ export function SkillPacksPage() {
     <div class="pm-skills-page">
       <SettingsPageHeader title={t("tabs.skillPacks")} subtitle={t("subtitles.skillPacks")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={tl("unavailable")} />}>
+        <Show
+          when={advertised(METHOD.list)}
+          fallback={<SettingsUnavailable message={connected() ? tl("unavailable") : tl("connecting")} />}
+        >
           <div class="pm-skills-stack">
             <p class="pm-skills-hint">{tl("intro")}</p>
             <div ref={(el) => (noticeBox = el)} aria-live="polite">

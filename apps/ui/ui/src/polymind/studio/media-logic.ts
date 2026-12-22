@@ -167,3 +167,108 @@ export function jobErrorReason(error: string | null | undefined): JobErrorReason
   }
   return null;
 }
+
+// ------------------------------------------------------------------ per-type prompts
+
+/** Types that take a written prompt (a transcription takes a file instead). */
+const promptKinds = <K extends string>(kinds: readonly K[]) => kinds.filter((k) => k !== "transcription");
+
+/** The prompt shown in the box: the one of the first selected type that takes a prompt. */
+export function promptFor<K extends string>(prompts: Partial<Record<K, string>>, kinds: readonly K[]): string {
+  const lead = promptKinds(kinds)[0];
+  return lead === undefined ? "" : (prompts[lead] ?? "");
+}
+
+/**
+ * Typing in the box sets the prompt of every selected type that takes one; the other types keep their own, so
+ * switching from Image to Speech does not carry the picture description over as the text to read.
+ */
+export function withPrompt<K extends string>(
+  prompts: Partial<Record<K, string>>,
+  kinds: readonly K[],
+  value: string,
+): Partial<Record<K, string>> {
+  const next = { ...prompts };
+  for (const k of promptKinds(kinds)) {
+    next[k] = value;
+  }
+  return next;
+}
+
+// ------------------------------------------------------------------ generate plan
+
+/**
+ * Which selected types start now. A type with no model that can run (it needs a key) or with nothing picked is
+ * left out and named, but it does not stop the others.
+ */
+export function generatePlan<K extends string>(
+  kinds: readonly K[],
+  picked: Partial<Record<K, readonly string[]>>,
+  models: readonly RunnableModel[],
+): { run: K[]; blocked: K[]; unpicked: K[] } {
+  const run: K[] = [];
+  const blocked: K[] = [];
+  const unpicked: K[] = [];
+  for (const k of kinds) {
+    if (!models.some((m) => m.kind === k && !m.needsKey)) {
+      blocked.push(k);
+    } else if (runnablePicks(picked[k] ?? [], models, k).length === 0) {
+      unpicked.push(k);
+    } else {
+      run.push(k);
+    }
+  }
+  return { run, blocked, unpicked };
+}
+
+// ------------------------------------------------------------------ languages
+
+/** Languages offered for "any language" models, in this order (Turkish first). */
+const COMMON_LANGUAGES = ["tr", "en", "de", "fr", "es", "it", "pt", "nl", "ru", "ar", "fa", "ja", "zh", "ko", "hi"];
+
+/**
+ * Language codes the picked models can be told to use. A model with `"*"` or no list (unknown) adds the common
+ * languages; a model with a list adds its own codes. Turkish and English come first.
+ */
+export function languageOptions(models: readonly { languages?: readonly string[] | null }[]): string[] {
+  const out = new Set<string>();
+  for (const m of models) {
+    const list = m.languages;
+    if (!list || list.includes("*")) {
+      COMMON_LANGUAGES.forEach((c) => out.add(c));
+    } else {
+      list.forEach((c) => out.add(c.toLowerCase()));
+    }
+  }
+  const order = (c: string) => {
+    const i = COMMON_LANGUAGES.indexOf(c);
+    return i < 0 ? COMMON_LANGUAGES.length : i;
+  };
+  return [...out].sort((a, b) => order(a) - order(b) || a.localeCompare(b));
+}
+
+/** "tr" -> "Türkçe" in a Turkish UI, "Turkish" in an English one; the code itself when the name is not known. */
+export function languageName(code: string, locale: string): string {
+  try {
+    const name = new Intl.DisplayNames([locale], { type: "language" }).of(code);
+    return name && name !== code ? name.charAt(0).toLocaleUpperCase(locale) + name.slice(1) : code;
+  } catch {
+    return code;
+  }
+}
+
+// ------------------------------------------------------------------ retry
+
+type RetryJob = { kind: string; model: string; prompt: string };
+
+/** The generate call that runs a finished or failed job again with the same type, model and prompt (or file). */
+export function retryParams(job: RetryJob): Record<string, unknown> {
+  return job.kind === "transcription"
+    ? { kind: job.kind, models: [job.model], prompt: "", inputPath: job.prompt }
+    : { kind: job.kind, models: [job.model], prompt: job.prompt };
+}
+
+/** A `polymind.media.job` event that says the job was deleted (in this window or another one). */
+export function isDeletedJobEvent(payload: Record<string, unknown>): boolean {
+  return payload.deleted === true && typeof payload.id === "string";
+}

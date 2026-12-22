@@ -383,6 +383,43 @@ impl MediaHub {
         }
     }
 
+    /// Delete a finished job and its files. Returns `Ok(false)` for an unknown job. A queued or running job is
+    /// refused (cancel it first). Only files inside the media folder are removed. Other windows learn about it from a
+    /// `media_job` event that carries `"deleted": true`.
+    pub async fn delete_job(&self, job_id: &str) -> PmResult<bool> {
+        if self.cancels.lock().unwrap_or_else(|e| e.into_inner()).contains_key(job_id) {
+            return Err(PmError::Invalid("the job is still running: cancel it first".into()));
+        }
+        let key = format!("{JOB_PREFIX}{job_id}");
+        let Some(v) = self.store.kv_get(&key).await? else {
+            return Ok(false);
+        };
+        let job: Option<MediaJob> = serde_json::from_value(v.clone()).ok();
+        if let Some(job) = &job {
+            let root = self.out_dir.clone();
+            let paths: Vec<PathBuf> = job.assets.iter().filter(|a| !a.path.is_empty()).map(|a| PathBuf::from(&a.path)).collect();
+            let _ = tokio::task::spawn_blocking(move || {
+                let Ok(root) = std::fs::canonicalize(&root) else { return };
+                for p in paths {
+                    if let Ok(c) = std::fs::canonicalize(&p) {
+                        if c.starts_with(&root) && c.is_file() {
+                            let _ = std::fs::remove_file(&c);
+                        }
+                    }
+                }
+            })
+            .await;
+        }
+        self.store.kv_delete(&key).await?;
+        let mut ev = v;
+        if let Some(o) = ev.as_object_mut() {
+            o.remove("costUsd");
+            o.insert("deleted".into(), serde_json::Value::Bool(true));
+        }
+        self.events.emit(AgentEvent::Status { topic: "media_job".into(), payload: ev });
+        Ok(true)
+    }
+
     // ----------------------------------------------------------------- internals
 
     async fn publish(&self, job: &MediaJob) {

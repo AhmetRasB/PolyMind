@@ -97,6 +97,27 @@ const S = {
   activeHoursBadge: ["Runs {start}–{end}", "{start}–{end} arası çalışır"],
   stopped: ["Stopped", "Durduruldu"],
   ranOnce: ["Ran once · {when}", "Bir kez çalıştı · {when}"],
+  everyDay: ["Every day", "Her gün"],
+  weekdays: ["Weekdays", "Hafta içi"],
+  weekends: ["Weekends", "Hafta sonu"],
+  cronAt: ["{days} at {time}", "{days}, {time}"],
+  cronHourly: ["{days}, every hour", "{days}, saat başı"],
+  cronHourlyBetween: ["{days}, every hour {from}–{until}", "{days}, {from}–{until} arası saat başı"],
+  cronMonthly: ["Day {day} of each month at {time}", "Her ayın {day}. günü, {time}"],
+  deliveryFailed: ["Not delivered", "Teslim edilemedi"],
+  moreHidden: ["{n} older runs are not shown here. See them in the run history.", "{n} eski çalışma burada gösterilmiyor. Çalışma geçmişinde görebilirsiniz."],
+  deliveryFailedText: [
+    "The run finished, but its answer could not be delivered.",
+    "Çalışma bitti ama yanıtı teslim edilemedi.",
+  ],
+  runNowPausedTitle: [
+    "Paused: this runs it once now. The schedule stays paused.",
+    "Duraklatıldı: şimdi bir kez çalışır. Zamanlama duraklatılmış kalır.",
+  ],
+  runStartedPaused: [
+    "Run started once. The automation stays paused; turn it on to run on its schedule.",
+    "Bir kez çalıştırıldı. Otomasyon duraklatılmış kalır; zamanlamasına göre çalışması için açın.",
+  ],
   // editor: the time between runs
   everyWholeMinutes: [
     "Automations run on whole minutes. Enter a time such as 2 minutes or 1.5 hours.",

@@ -12,13 +12,21 @@ const S = {
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
-  cancel: ["Cancel", "İptal"],
+  cancel: ["Cancel", "Vazgeç"],
   save: ["Save", "Kaydet"],
   edit: ["Edit", "Düzenle"],
   delete: ["Delete", "Sil"],
   back: ["Back", "Geri"],
   failed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
-  notConnected: ["Not connected to the gateway.", "Ağ geçidine bağlı değil."],
+  notConnected: ["Connecting to Polymind…", "Polymind'e bağlanılıyor…"],
+  unknownProject: [
+    "This project is not registered any more. Pick another place to save and try again.",
+    "Bu proje artık kayıtlı değil. Kaydedilecek başka bir yer seçip yeniden deneyin.",
+  ],
+  connecting: [
+    "Connecting to Polymind… Memory shows again when the connection is back.",
+    "Polymind'e bağlanılıyor… Bağlantı gelince bellek yeniden görünür.",
+  ],
 
   // memory page
   memTitle: ["Memory", "Bellek"],

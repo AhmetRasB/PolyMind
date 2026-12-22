@@ -203,7 +203,10 @@ export function MemoryImportPage() {
         }
       />
       <SettingsWorkspace>
-        <Show when={gw.advertised(M.importPreview)} fallback={<SettingsUnavailable message={mt("unavailable")} />}>
+        <Show
+          when={gw.advertised(M.importPreview)}
+          fallback={<SettingsUnavailable message={gw.connected() ? mt("unavailable") : mt("connecting")} />}
+        >
           <div class="pm-memory-stack">
             <Show when={error()}>
               {(e) => (

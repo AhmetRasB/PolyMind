@@ -3,13 +3,20 @@ import {
   clampDuration,
   effectiveOption,
   fillDefaultPicks,
+  generatePlan,
+  isDeletedJobEvent,
   isInterruptedJobError,
   jobErrorReason,
+  languageName,
+  languageOptions,
   mediaRequestErrorCode,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
+  promptFor,
+  retryParams,
   runnablePicks,
+  withPrompt,
 } from "./media-logic.ts";
 
 const models = [
@@ -122,5 +129,62 @@ describe("media error texts", () => {
     expect(jobErrorReason("bad request: nope")).toBe("refused");
     expect(jobErrorReason("something new")).toBeNull();
     expect(jobErrorReason(null)).toBeNull();
+  });
+});
+
+describe("per-type prompts", () => {
+  it("keeps each type's own prompt when the selection changes", () => {
+    type K = "image" | "speech" | "transcription" | "music";
+    let prompts = withPrompt<K>({}, ["image"], "a red fox");
+    expect(promptFor(prompts, ["speech"])).toBe("");
+    prompts = withPrompt(prompts, ["speech"], "Merhaba");
+    expect(promptFor(prompts, ["image"])).toBe("a red fox");
+    expect(promptFor(prompts, ["speech"])).toBe("Merhaba");
+    // several types at once share what is typed; a transcription takes no prompt
+    prompts = withPrompt(prompts, ["transcription", "image", "music"], "rain");
+    expect(prompts).toEqual({ image: "rain", speech: "Merhaba", music: "rain" });
+    expect(promptFor(prompts, ["transcription", "speech"])).toBe("Merhaba");
+    expect(promptFor(prompts, ["transcription"])).toBe("");
+  });
+});
+
+describe("generatePlan", () => {
+  it("starts the types that can run and names the others without blocking them", () => {
+    const list = [...models, { id: "fal/video", kind: "video", needsKey: true }];
+    const plan = generatePlan(["image", "video", "speech"], { image: ["pollinations/sana"], video: [], speech: [] }, list);
+    expect(plan).toEqual({ run: ["image"], blocked: ["video"], unpicked: ["speech"] });
+  });
+});
+
+describe("languages", () => {
+  it("offers the common languages for any-language models and a model's own list otherwise", () => {
+    expect(languageOptions([{ languages: ["*"] }]).slice(0, 2)).toEqual(["tr", "en"]);
+    expect(languageOptions([{ languages: null }])).toContain("de");
+    expect(languageOptions([{ languages: ["EN", "sw"] }])).toEqual(["en", "sw"]);
+    expect(languageOptions([])).toEqual([]);
+  });
+  it("names a language in the UI language", () => {
+    expect(languageName("tr", "tr")).toBe("Türkçe");
+    expect(languageName("tr", "en")).toBe("Turkish");
+  });
+});
+
+describe("retry and delete", () => {
+  it("runs a job again with its own type, model and prompt or file", () => {
+    expect(retryParams({ kind: "image", model: "pollinations/sana", prompt: "a cat" })).toEqual({
+      kind: "image",
+      models: ["pollinations/sana"],
+      prompt: "a cat",
+    });
+    expect(retryParams({ kind: "transcription", model: "groq/whisper", prompt: "/tmp/a.mp3" })).toEqual({
+      kind: "transcription",
+      models: ["groq/whisper"],
+      prompt: "",
+      inputPath: "/tmp/a.mp3",
+    });
+  });
+  it("tells a deleted-job event from a normal one", () => {
+    expect(isDeletedJobEvent({ id: "j1", deleted: true })).toBe(true);
+    expect(isDeletedJobEvent({ id: "j1", status: "succeeded" })).toBe(false);
   });
 });

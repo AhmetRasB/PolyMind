@@ -1,6 +1,7 @@
 // POLYMIND: Studio > Media. Multi-type generation (image / video / speech / transcription / music) with a model
 // picker, job queue with progress + cancel, and a gallery of results.
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { Icon, type IconName } from "../../components/solid/icon.tsx";
 import { SettingsEmpty, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
@@ -17,12 +18,19 @@ import {
   clampDuration,
   effectiveOption,
   fillDefaultPicks,
+  generatePlan,
+  isDeletedJobEvent,
   jobErrorReason,
+  languageName,
+  languageOptions,
   mediaRequestErrorCode,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
+  promptFor,
+  retryParams,
   runnablePicks,
+  withPrompt,
 } from "./media-logic.ts";
 import { Badge, ErrorNote, Field } from "./ui.tsx";
 
@@ -123,7 +131,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     transcription: [],
     music: [],
   });
-  const [prompt, setPrompt] = createSignal("");
+  // each type keeps its own prompt: switching Image -> Speech does not reuse the picture description
+  const [prompts, setPrompts] = createSignal<Partial<Record<Kind, string>>>({});
+  const prompt = () => promptFor(prompts(), types());
+  const setPrompt = (value: string) => setPrompts((prev) => withPrompt(prev, types(), value));
   const [inputPath, setInputPath] = createSignal("");
   const [size, setSize] = createSignal<Record<string, string>>({});
   const [count, setCount] = createSignal(1);
@@ -170,6 +181,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     if (event !== "polymind.media.job" || typeof payload.id !== "string") {
       return;
     }
+    if (isDeletedJobEvent(payload)) {
+      setJobs((prev) => prev.filter((j) => j.id !== payload.id));
+      return;
+    }
     const job = payload as unknown as Job;
     setJobs((prev) => {
       const i = prev.findIndex((j) => j.id === job.id);
@@ -205,8 +220,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       setPicked((prev) => fillDefaultPicks(prev, [k], models() ?? [], defaultImageModel));
     }
   };
-  /** Selected types that have no model which can run: Generate waits for a key. */
+  /** Selected types that have no model which can run: they wait for a key, the other types still start. */
   const blockedKinds = () => (models() ? types().filter((k) => usable(k).length === 0) : []);
+  /** Every selected type waits for a key: nothing can start. */
+  const allBlocked = () => types().length > 0 && blockedKinds().length === types().length;
   const toggleModel = (k: Kind, id: string) =>
     setPicked((prev) => ({
       ...prev,
@@ -223,6 +240,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const onlySpeech = () => types().length === 1 && types()[0] === "speech";
   const needsPrompt = () => types().some((k) => k !== "transcription");
   const needsFile = () => types().includes("transcription");
+  const transcriptionLanguages = () => languageOptions(selectedModels("transcription"));
 
   // A plain flag, not the `starting` signal: a second click in the same tick still reads the old signal value.
   let inFlight = false;
@@ -244,26 +262,32 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       setFormError(ps("media.needFile"));
       return;
     }
-    for (const k of ks) {
-      if (usable(k).length === 0) {
-        setFormError(ps("media.generateBlocked", { type: kindLabel(k) }));
-        return;
-      }
-      // a picked model that lost its key or left the list since it was ticked must not be sent
-      if (runnablePicks(picked()[k], models() ?? [], k).length === 0) {
-        setFormError(ps("media.pickModel", { type: kindLabel(k) }));
-        return;
-      }
+    // a type that waits for a key, or has no model ticked, is named but does not stop the other types
+    const plan = generatePlan(ks, picked(), models() ?? []);
+    if (plan.run.length === 0) {
+      setFormError(
+        plan.unpicked.length > 0
+          ? ps("media.pickModel", { type: plan.unpicked.map(kindLabel).join(", ") })
+          : ps("media.generateBlocked", { type: plan.blocked.map(kindLabel).join(", ") }),
+      );
+      return;
+    }
+    // each type keeps its own prompt: one that was never written for this type is named, not sent empty
+    const noPrompt = plan.run.filter((k) => k !== "transcription" && !(prompts()[k] ?? "").trim());
+    if (noPrompt.length > 0) {
+      setFormError(ps("media.needPromptFor", { type: noPrompt.map(kindLabel).join(", ") }));
+      return;
     }
     inFlight = true;
     setStarting(true);
     let started = 0;
+    const failures: string[] = [];
     try {
-      for (const k of ks) {
+      for (const k of plan.run) {
         const params: Record<string, unknown> = {
           kind: k,
           models: runnablePicks(picked()[k], models() ?? [], k),
-          prompt: prompt(),
+          prompt: prompts()[k] ?? "",
         };
         if (k === "image") {
           params.count = count();
@@ -284,22 +308,34 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         }
         if (k === "transcription") {
           params.inputPath = inputPath().trim();
-          if (language().trim()) {
-            params.language = language().trim();
+          if (language() && transcriptionLanguages().includes(language())) {
+            params.language = language();
           }
           params.prompt = "";
         }
-        const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", params);
-        started += res.jobs.length;
-        // a job that already failed or finished (its event came first) must not fall back to "queued"
-        setJobs((prev) => prependJobs(prev, res.jobs));
+        try {
+          const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", params);
+          started += res.jobs.length;
+          // a job that already failed or finished (its event came first) must not fall back to "queued"
+          setJobs((prev) => prependJobs(prev, res.jobs));
+        } catch (e) {
+          // one type's refusal does not stop the next type
+          failures.push(`${kindLabel(k)}: ${requestErrorText(e)}`);
+        }
       }
-      showToast({ message: (started === 1 ? ps("media.startedOne") : ps("media.started", { n: started })), severity: "success" });
-    } catch (e) {
-      setFormError(requestErrorText(e));
-      // the types before the failing one did start: say so, they are already in the queue
+      const skipped = [...plan.blocked, ...plan.unpicked];
+      const notes = [
+        ...failures,
+        ...(skipped.length > 0 ? [ps("media.skipped", { type: skipped.map(kindLabel).join(", ") })] : []),
+      ];
+      if (notes.length > 0) {
+        setFormError(notes.join(" "));
+      }
       if (started > 0) {
-        showToast({ message: started === 1 ? ps("media.startedOne") : ps("media.started", { n: started }), severity: "info" });
+        showToast({
+          message: started === 1 ? ps("media.startedOne") : ps("media.started", { n: started }),
+          severity: notes.length > 0 ? "info" : "success",
+        });
       }
     } finally {
       inFlight = false;
@@ -314,6 +350,54 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       await gw.call("polymind.media.cancel", { jobId: id });
     } catch (e) {
       showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
+    }
+  };
+  // plain sets, not signals: a second click in the same tick must see the first one
+  const retrying = new Set<string>();
+  const retry = async (job: Job) => {
+    if (retrying.has(job.id)) {
+      return;
+    }
+    retrying.add(job.id);
+    try {
+      const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", retryParams(job));
+      setJobs((prev) => prependJobs(prev, res.jobs));
+      showToast({ message: ps("media.startedOne"), severity: "success" });
+    } catch (e) {
+      showToast({ message: requestErrorText(e), severity: "error" });
+    } finally {
+      retrying.delete(job.id);
+    }
+  };
+  const deleting = new Set<string>();
+  const remove = async (job: Job) => {
+    if (deleting.has(job.id)) {
+      return;
+    }
+    deleting.add(job.id);
+    try {
+      const hasFiles = job.assets.some((a) => a.path);
+      if (hasFiles) {
+        const ok = await showConfirmDialog({
+          title: ps("media.deleteTitle"),
+          message: ps("media.deleteMessage"),
+          confirmLabel: ps("common.delete"),
+          danger: true,
+        });
+        if (!ok) {
+          return;
+        }
+      }
+      await gw.call("polymind.media.delete", { jobId: job.id });
+      setJobs((prev) => prev.filter((j) => j.id !== job.id));
+    } catch (e) {
+      const running = (e as { details?: { code?: unknown } } | null)?.details?.code === "job_running";
+      showToast({
+        message: running ? ps("media.deleteRunning") : ps("media.deleteFailed", { message: errorMessage(e) }),
+        severity: "error",
+      });
+    } finally {
+      deleting.delete(job.id);
     }
   };
 
@@ -506,14 +590,17 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                     </Field>
                   </Show>
                   <Show when={k === "transcription"}>
-                    <Field label={ps("media.language")}>
-                      <input
-                        class="settings-input"
-                        type="text"
-                        placeholder={ps("media.languageAuto")}
-                        value={language()}
-                        onInput={(event) => setLanguage(event.currentTarget.value)}
-                      />
+                    <Field label={ps("media.language")} hint={ps("media.languageHint")}>
+                      <select
+                        class="settings-select settings-input"
+                        value={transcriptionLanguages().includes(language()) ? language() : ""}
+                        onChange={(event) => setLanguage(event.currentTarget.value)}
+                      >
+                        <option value="">{ps("media.languageAuto")}</option>
+                        <For each={transcriptionLanguages()}>
+                          {(code) => <option value={code}>{languageName(code, getLocale())}</option>}
+                        </For>
+                      </select>
                     </Field>
                   </Show>
                 </div>
@@ -523,11 +610,15 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
 
           <ErrorNote message={formError()} />
           <div>
-            <button type="submit" class="btn primary" disabled={starting() || !gw.connected() || blockedKinds().length > 0}>
+            <button type="submit" class="btn primary" disabled={starting() || !gw.connected() || allBlocked()}>
               {starting() ? ps("media.generating") : ps("media.generate")}
             </button>
             <Show when={blockedKinds().length > 0}>
-              <p class="studio-note">{ps("media.generateBlocked", { type: blockedKinds().map(kindLabel).join(", ") })}</p>
+              <p class="studio-note">
+                {allBlocked()
+                  ? ps("media.generateBlocked", { type: blockedKinds().map(kindLabel).join(", ") })
+                  : ps("media.skipped", { type: blockedKinds().map(kindLabel).join(", ") })}
+              </p>
             </Show>
           </div>
         </form>
@@ -540,7 +631,15 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
             >
               <div class="studio-jobs">
                 <For each={queue()} keyed={(j) => j.id}>
-                  {(job) => <JobRow job={job()} models={models() ?? []} onCancel={() => void cancel(job().id)} />}
+                  {(job) => (
+                    <JobRow
+                      job={job()}
+                      models={models() ?? []}
+                      onCancel={() => void cancel(job().id)}
+                      onRetry={() => void retry(job())}
+                      onDelete={() => void remove(job())}
+                    />
+                  )}
                 </For>
               </div>
             </Show>
@@ -554,7 +653,16 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                 <For each={results()} keyed={(j) => j.id}>
                   {(job) => (
                     <For each={job().assets} keyed={(a) => a.path || job().id}>
-                      {(asset) => <Tile gateway={gw} job={job()} asset={asset()} models={models() ?? []} />}
+                      {(asset) => (
+                        <Tile
+                          gateway={gw}
+                          job={job()}
+                          asset={asset()}
+                          models={models() ?? []}
+                          onRetry={() => void retry(job())}
+                          onDelete={() => void remove(job())}
+                        />
+                      )}
                     </For>
                   )}
                 </For>
@@ -640,7 +748,7 @@ function modelName(models: MediaModel[], id: string) {
   return hit ? cleanName(hit.displayName) : id;
 }
 
-function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void }) {
+function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; onRetry: () => void; onDelete: () => void }) {
   const j = () => props.job;
   const active = () => j().status === "queued" || j().status === "running";
   const kind = () =>
@@ -657,7 +765,25 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void })
           </span>
         </span>
         <SettingsStatus kind={kind()} label={ps(`media.status.${j().status}` as StudioKey)} />
-        <Show when={active()}>
+        <Show
+          when={active()}
+          fallback={
+            <>
+              <button type="button" class="btn btn--sm" onClick={() => props.onRetry()}>
+                {ps("media.retry")}
+              </button>
+              <button
+                type="button"
+                class="btn btn--sm btn--ghost"
+                aria-label={ps("media.removeJob")}
+                title={ps("media.removeJob")}
+                onClick={() => props.onDelete()}
+              >
+                <Icon name="x" />
+              </button>
+            </>
+          }
+        >
           <button type="button" class="btn btn--sm" onClick={() => props.onCancel()}>
             {ps("media.cancel")}
           </button>
@@ -685,7 +811,14 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void })
   );
 }
 
-function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: MediaModel[] }) {
+function Tile(props: {
+  gateway: StudioGateway;
+  job: Job;
+  asset: Asset;
+  models: MediaModel[];
+  onRetry: () => void;
+  onDelete: () => void;
+}) {
   const gw = props.gateway;
   const a = () => props.asset;
   const isImage = () => a().mime.startsWith("image/");
@@ -782,6 +915,14 @@ function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: M
             {ps("media.copyText")}
           </button>
         </Show>
+        <button type="button" class="btn btn--sm btn--ghost" onClick={() => props.onRetry()}>
+          <Icon name="refresh" />
+          {ps("media.again")}
+        </button>
+        <button type="button" class="btn btn--sm btn--ghost" onClick={() => props.onDelete()}>
+          <Icon name="trash" />
+          {ps("common.delete")}
+        </button>
       </div>
     </figure>
   );

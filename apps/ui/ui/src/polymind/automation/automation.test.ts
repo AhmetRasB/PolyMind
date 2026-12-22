@@ -6,7 +6,18 @@ import { parseCronDurationMs } from "../../lib/cron/decimal.ts";
 import { jobToForm, validateCronForm } from "../../lib/cron/form.ts";
 import { cronRunNotStartedMessage, isCronRunNotStartedNotice } from "../../lib/cron/run-feedback.ts";
 import { scheduleKindPatch } from "../../pages/cron/schedule-sentence.ts";
-import { countText, durationText, formatWhen, runRefusal, scheduleSummary, utcOffsetAt } from "./board-logic.ts";
+import {
+  countText,
+  cronText,
+  durationText,
+  formatWhen,
+  hiddenCards,
+  runRefusal,
+  scheduleSummary,
+  utcOffsetAt,
+  withDeliveryFailures,
+} from "./board-logic.ts";
+import { automationRunMatcher } from "../../pages/cron/run-session-titles.ts";
 import { seededCardText, ta } from "./strings.ts";
 
 function job(extra: Record<string, unknown> = {}): CronJob {
@@ -70,7 +81,9 @@ describe("workboard helpers", () => {
     expect(scheduleSummary({ schedule: { kind: "every", everyMs: 30_000 } })).toBe(ta("everySeconds", { n: 30 }));
     expect(scheduleSummary({ schedule: { kind: "every", everyMs: 5 * 60_000 } })).toBe(ta("everyMinutes", { n: 5 }));
     expect(scheduleSummary({ schedule: { kind: "every", everyMs: 2 * 3_600_000 } })).toBe(ta("everyHours", { n: 2 }));
-    expect(scheduleSummary({ schedule: { kind: "cron", expr: "0 9 * * *" } })).toBe("0 9 * * *");
+    expect(scheduleSummary({ schedule: { kind: "cron", expr: "0 9 * * *" } })).toBe(ta("cronAt", { days: ta("everyDay"), time: "09:00" }));
+    // a shape the sentence reader does not know stays as the expression
+    expect(scheduleSummary({ schedule: { kind: "cron", expr: "*/7 3 * 2 *" } })).toBe("*/7 3 * 2 *");
     expect(scheduleSummary({ schedule: null })).toBe("");
   });
   it("does not leave a dangling separator for a one-shot without a time", () => {
@@ -162,5 +175,64 @@ describe("QA re6: automation fixes", () => {
 
   it("lists every agent's automations by default", () => {
     expect(DEFAULT_AUTOMATIONS_FILTER.agentId).toBeNull();
+  });
+});
+
+describe("workboard leftovers", () => {
+  it("writes simple cron schedules in words", () => {
+    expect(cronText("30 8 * * 1-5")).toBe(ta("cronAt", { days: ta("weekdays"), time: "08:30" }));
+    expect(cronText("0 * * * 0,6")).toBe(ta("cronHourly", { days: ta("weekends") }));
+    expect(cronText("0 9-17 * * *")).toBe(ta("cronHourlyBetween", { days: ta("everyDay"), from: "09:00", until: "17:00" }));
+    expect(cronText("15 6 1 * *")).toBe(ta("cronMonthly", { day: 1, time: "06:15" }));
+    expect(cronText("0 7 * * 1")).toMatch(/07:00/);
+    expect(cronText("not cron")).toBeNull();
+  });
+  it("adds the year to dates outside the current year", () => {
+    const now = Date.parse("2030-06-15T12:00:00");
+    expect(formatWhen(Date.parse("2030-03-01T09:00:00"), now)).not.toMatch(/2030/);
+    expect(formatWhen(Date.parse("2031-03-01T09:00:00"), now)).toMatch(/2031/);
+    expect(formatWhen(Date.parse("2029-12-31T09:00:00"), now)).toMatch(/2029/);
+  });
+  it("moves a run whose answer was not delivered to the failed column", () => {
+    const ok = { kind: "run", id: "r1", deliveryStatus: "delivered" };
+    const lost = { kind: "run", id: "r2", deliveryStatus: "not-delivered" };
+    const quiet = { kind: "run", id: "r3", deliveryStatus: "not-requested" };
+    const failed = { kind: "run", id: "r4" };
+    const board = withDeliveryFailures({
+      columns: { scheduled: [], running: [], done: [ok, lost, quiet], failed: [failed] },
+      counts: { done: 3, failed: 1 },
+    });
+    expect(board.columns.done.map((c) => c.id)).toEqual(["r1", "r3"]);
+    expect(board.columns.failed.map((c) => c.id)).toEqual(["r2", "r4"]);
+    expect(board.counts).toEqual({ done: 2, failed: 2 });
+  });
+});
+
+describe("workboard caps", () => {
+  it("says how many cards a capped column leaves out", () => {
+    expect(hiddenCards(42, 30)).toBe(12);
+    expect(hiddenCards(30, 30)).toBe(0);
+    expect(hiddenCards(undefined, 30)).toBe(0);
+  });
+});
+
+describe("Runs in: automation run chats", () => {
+  it("hides chats that are runs of an automation, also when the prompt has templates", () => {
+    const isRun = automationRunMatcher([
+      "Proactive check ({{now}}). Look at the current workspace",
+      "Summarise the repository.",
+      "{{payload}}",
+      "Hi {{now}}",
+    ]);
+    expect(isRun("Proactive check (2030-01-02 09:00). Look at the current wo")).toBe(true);
+    expect(isRun("Summarise the repository.")).toBe(true);
+    expect(isRun("  Summarise the repository. ")).toBe(true);
+    // a prompt that is only a template, or too short before it, hides nothing
+    expect(isRun("Hi there, about the release")).toBe(false);
+    expect(isRun("My own chat")).toBe(false);
+  });
+  it("cuts long prompts at 60 characters like the server", () => {
+    const long = "x".repeat(80);
+    expect(automationRunMatcher([long])("x".repeat(60))).toBe(true);
   });
 });

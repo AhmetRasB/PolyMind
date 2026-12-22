@@ -746,3 +746,36 @@ async fn every_locked_provider_names_its_key() {
     assert!(util::key_info("pollinations").is_none(), "keyless Pollinations models must stay usable");
     assert_eq!(util::setup_info("pollinations").map(|k| k.url), Some("https://enter.pollinations.ai"));
 }
+
+#[tokio::test]
+async fn delete_job_removes_record_and_files_but_not_running_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, seen) = hub_with(Fake::new("a", Mode::Ok), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    let files: Vec<PathBuf> = done[0].assets.iter().map(|a| PathBuf::from(&a.path)).collect();
+    assert!(files.iter().all(|f| f.is_file()));
+    // a file outside the media folder named by a stored job is never removed
+    let outside = tempfile::tempdir().unwrap();
+    let foreign = outside.path().join("keep.png");
+    std::fs::write(&foreign, b"x").unwrap();
+    let mut forged = done[0].clone();
+    forged.id = "forged".into();
+    forged.assets[0].path = foreign.to_string_lossy().into_owned();
+    hub.store.kv_set("media/jobs/forged", &job_json(&forged)).await.unwrap();
+
+    assert!(hub.delete_job(&jobs[0].id).await.unwrap());
+    assert!(files.iter().all(|f| !f.exists()));
+    assert!(hub.list_jobs(10).await.iter().all(|j| j.id != jobs[0].id));
+    assert!(!hub.delete_job(&jobs[0].id).await.unwrap(), "unknown job");
+    assert!(hub.delete_job("forged").await.unwrap());
+    assert!(foreign.is_file());
+    // the event tells other windows; it carries no price field either
+    assert!(seen.lock().unwrap().iter().any(|j| j.id == jobs[0].id));
+
+    // a running job is refused
+    let (hub, _) = hub_with(Fake::new("h", Mode::Hang), dir.path(), None);
+    let running = hub.generate(req(&["h/m1"])).await.unwrap();
+    assert!(hub.delete_job(&running[0].id).await.is_err());
+    hub.cancel(&running[0].id);
+}

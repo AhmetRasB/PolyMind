@@ -11,7 +11,11 @@ const S = {
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
-  notConnected: ["Not connected to the gateway.", "Ağ geçidine bağlı değil."],
+  notConnected: ["Connecting to Polymind…", "Polymind'e bağlanılıyor…"],
+  connecting: [
+    "Connecting to Polymind… Skills and plugins show again when the connection is back.",
+    "Polymind'e bağlanılıyor… Bağlantı gelince beceriler ve eklentiler yeniden görünür.",
+  ],
   intro: [
     "Skills are folders with a SKILL.md that teach the agent a task; plugins bundle skills, slash commands and MCP servers. Only a skill's name and description are sent to the model: the full text is loaded when it is needed. Nothing in a plugin is ever run when you install it.",
     "Beceriler, ajana bir işi öğreten ve SKILL.md içeren klasörlerdir; eklentiler beceri, slash komutu ve MCP sunucularını bir arada getirir. Modele yalnızca becerinin adı ve açıklaması gönderilir, tam metin gerektiğinde yüklenir. Bir eklentideki hiçbir şey kurulurken çalıştırılmaz.",

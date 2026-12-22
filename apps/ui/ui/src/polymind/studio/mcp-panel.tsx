@@ -25,6 +25,10 @@ import {
   newToolNames,
   parseMcpImport,
   serverDomId,
+  addPending,
+  endPending,
+  mcpErrorHeadline,
+  switchBlocked,
   type ParsedImport,
 } from "./mcp-logic.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
@@ -133,7 +137,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   const [categories, setCategories] = createSignal<string[]>([]);
   const [open, setOpen] = createSignal<string | null>(null);
   // several servers can be busy at once (restart one while another is switching on)
-  const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
+  const [busy, setBusy] = createSignal<ReadonlyMap<string, number>>(new Map());
   const [installing, setInstalling] = createSignal<CatalogEntry | null>(null);
   const [importing, setImporting] = createSignal(false);
   const [query, setQuery] = createSignal("");
@@ -182,7 +186,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   onSettled(() => () => clearTimeout(timer));
 
   async function run(name: string, label: string, fn: () => Promise<unknown>) {
-    setBusy((prev) => new Set(prev).add(name));
+    setBusy((prev) => addPending(prev, name));
     try {
       await fn();
       await reload();
@@ -192,11 +196,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
       // removed or changed in another tab: show the list as it is now
       void reload();
     } finally {
-      setBusy((prev) => {
-        const next = new Set(prev);
-        next.delete(name);
-        return next;
-      });
+      setBusy((prev) => endPending(prev, name));
     }
     void label;
   }
@@ -504,7 +504,7 @@ function ServerRow(props: {
         <Switch
           ariaLabel={s().name}
           checked={s().enabled}
-          saving={props.busy}
+          saving={switchBlocked(props.busy, s())}
           onChange={(enabled) => {
             props.onToggle(enabled);
             return false;
@@ -518,7 +518,14 @@ function ServerRow(props: {
             {(message) => (
               <div>
                 <p class="mcp-server-row__label">{ps("mcp.lastError")}</p>
-                <Code>{message()}</Code>
+                <p class="settings-row__desc">
+                  {ps(`mcp.errHead.${mcpErrorHeadline(message())}` as StudioKey)}
+                  <Show when={/\(retrying\)\s*$/u.test(message())}> {ps("mcp.errHead.retrying")}</Show>
+                </p>
+                <details class="studio-logs-details">
+                  <summary class="mcp-server-row__label">{ps("mcp.errDetails")}</summary>
+                  <Code>{message()}</Code>
+                </details>
               </div>
             )}
           </Show>
@@ -618,6 +625,13 @@ function ServerRow(props: {
               <button type="button" class="btn btn--sm" disabled={props.busy} onClick={() => props.onRestart()}>
                 <Icon name="refresh" />
                 {props.busy ? ps("mcp.restarting") : ps("mcp.restart")}
+              </button>
+            </Show>
+            {/* a start that hangs can always be stopped */}
+            <Show when={s().enabled && s().state === "starting"}>
+              <button type="button" class="btn btn--sm" onClick={() => props.onToggle(false)}>
+                <Icon name="square" />
+                {ps("mcp.stopStarting")}
               </button>
             </Show>
             <CopyButton text={s().commandLine} idleLabel={ps("common.copy")} iconFeedback />

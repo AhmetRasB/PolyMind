@@ -1123,6 +1123,42 @@ mod tests {
         assert!(m.list_tools_empty());
     }
 
+    /// A server that accepts the connection but never answers stays "starting"; switching it off must not wait for
+    /// that start, and the abandoned start must not turn it back on (S2-116).
+    #[tokio::test]
+    async fn a_hanging_server_can_be_switched_off_while_starting() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let h2 = held.clone();
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                h2.lock().unwrap().push(sock);
+            }
+        });
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        let name = m
+            .upsert(McpServerConfig {
+                name: "hang".into(),
+                transport: McpTransport::StreamableHttp { url: format!("http://{addr}/mcp"), headers: Default::default() },
+                enabled: true,
+                auto_approve: vec![],
+                timeout_secs: None,
+                catalog_id: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(m.status_of(&name).unwrap().state, McpServerState::Starting);
+        let t = Instant::now();
+        m.set_enabled(&name, false).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(2), "switching off waited for the start");
+        assert_eq!(m.status_of(&name).unwrap().state, McpServerState::Disabled);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(m.status_of(&name).unwrap().state, McpServerState::Disabled);
+        assert!(!m.status_of(&name).unwrap().config.enabled);
+    }
+
     impl McpManager {
         fn list_tools_empty(&self) -> bool {
             ToolRegistry::list(self).is_empty()

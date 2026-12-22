@@ -8,6 +8,7 @@ import {
   SESSIONS_PAGE_DEFAULT_LIMIT,
 } from "../../lib/sessions/session-requests.ts";
 import { hasExplicitFormDelivery } from "./delivery-conversations.ts";
+import { automationRunMatcher } from "./run-session-titles.ts";
 import { CronSelect, FieldRow, errorIdForField, inputIdForField } from "./view-fields.tsx";
 import type { CronPanelMode, CronProps } from "./view-types.ts";
 
@@ -59,18 +60,18 @@ export function ConversationFields(props: CronProps & { mode: CronPanelMode }) {
   const target = createMemo(() => form().sessionTarget);
   const executionKey = createMemo(() => (target().startsWith("session:") ? target().slice(8) : ""));
   const linkedKey = createMemo(() => form().sessionKey);
-  // POLYMIND: automation (a run of an automation is a session titled with the start of its prompt; those are not
-  // chats the user would pick as a target)
-  const automationRunTitles = createMemo(() => {
-    const titles = new Set<string>();
+  // POLYMIND: automation (a run of an automation is a session titled with the start of its rendered prompt; those
+  // are not chats the user would pick as a target)
+  const isAutomationRun = createMemo(() => {
+    const prompts: string[] = [];
     for (const job of props.jobs ?? []) {
       const payload = job.payload as { message?: unknown; text?: unknown } | undefined;
       const text = typeof payload?.message === "string" ? payload.message : payload?.text;
       if (typeof text === "string" && text.trim()) {
-        titles.add(text.trim().slice(0, 60));
+        prompts.push(text);
       }
     }
-    return titles;
+    return automationRunMatcher(prompts);
   });
   const conversations = createMemo(() =>
     (directory()?.result?.sessions ?? [])
@@ -82,7 +83,7 @@ export function ConversationFields(props: CronProps & { mode: CronPanelMode }) {
         (row) =>
           row.value === executionKey() ||
           row.value === linkedKey() ||
-          !automationRunTitles().has(row.label.trim()),
+          !isAutomationRun()(row.label),
       )
       .map(({ value, label }) => ({ value, label })),
   );

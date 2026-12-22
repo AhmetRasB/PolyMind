@@ -12,7 +12,16 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { openChatSession } from "../common/open-session.ts";
-import { countText, durationText, formatWhen, runRefusal, scheduleSummary } from "./board-logic.ts";
+import {
+  countText,
+  deliveryFailed,
+  durationText,
+  formatWhen,
+  hiddenCards,
+  runRefusal,
+  scheduleSummary,
+  withDeliveryFailures,
+} from "./board-logic.ts";
 import { seededCardText, ta, type AutomationStringKey } from "./strings.ts";
 import "./workboard.css";
 
@@ -45,6 +54,9 @@ export type BoardCard = {
   trigger?: string;
   usage?: { total_tokens?: number };
   sessionKey?: string;
+  /** "delivered", "not-delivered" or "not-requested". */
+  deliveryStatus?: string;
+  deliveryError?: string;
 };
 
 export type Board = {
@@ -89,7 +101,8 @@ export function WorkboardPage() {
     try {
       const next = await client.request<Board>("polymind.automation.board", {});
       if (seq === loadSeq) {
-        setBoard(next);
+        // a run whose answer was not delivered counts as failed
+        setBoard(withDeliveryFailures(next));
         setError(null);
       }
     } catch (e) {
@@ -125,7 +138,7 @@ export function WorkboardPage() {
     };
   });
 
-  const run = async (jobId: string | undefined) => {
+  const run = async (jobId: string | undefined, paused = false) => {
     const client = app.gateway.snapshot.client;
     if (!client || !jobId) {
       return;
@@ -141,7 +154,9 @@ export function WorkboardPage() {
         mode: "force",
       });
       const next =
-        res?.ran === false ? ({ tone: "danger", text: runRefusal(res.reason, res.activeHours) } as const) : ({ tone: "success", text: ta("runStarted") } as const);
+        res?.ran === false
+          ? ({ tone: "danger", text: runRefusal(res.reason, res.activeHours) } as const)
+          : ({ tone: "success", text: paused ? ta("runStartedPaused") : ta("runStarted") } as const);
       setNotice(next);
       if (next.tone === "success") {
         // a success note goes away on its own; a newer note stays
@@ -226,8 +241,9 @@ export function WorkboardPage() {
                                         type="button"
                                         class="btn btn--sm"
                                         aria-label={ta("runNowFor", { name: seededCardText(card().title, "title") })}
+                                        title={card().enabled === false ? ta("runNowPausedTitle") : undefined}
                                         disabled={isBusy(card().jobId)}
-                                        onClick={() => void run(card().jobId)}
+                                        onClick={() => void run(card().jobId, card().enabled === false)}
                                       >
                                         {ta("runNow")}
                                       </button>
@@ -271,6 +287,9 @@ export function WorkboardPage() {
                                 </article>
                               )}
                             </For>
+                          </Show>
+                          <Show when={hiddenCards(b().counts?.[col.id], b().columns[col.id].length)}>
+                            {(n) => <p class="workboard__empty">{ta("moreHidden", { n: countText(n()) })}</p>}
                           </Show>
                         </div>
                       </section>
@@ -333,12 +352,20 @@ function CardBody(props: { card: BoardCard; column: string }) {
           <Show when={c().stopped}>
             <span class="workboard__badge">{ta("stopped")}</span>
           </Show>
+          <Show when={deliveryFailed(c())}>
+            <span class="workboard__badge">{ta("deliveryFailed")}</span>
+          </Show>
           <Show when={c().trigger}>
             <span class="workboard__badge">{c().trigger === "manual" ? ta("manualRun") : c().trigger === "webhook" ? ta("webhookRun") : ta("scheduleRun")}</span>
           </Show>
         </div>
         <Show when={c().error}>
           <p class="workboard__text workboard__text--error">{c().error}</p>
+        </Show>
+        <Show when={!c().error && deliveryFailed(c())}>
+          <p class="workboard__text workboard__text--error" title={c().deliveryError}>
+            {ta("deliveryFailedText")}
+          </p>
         </Show>
         <Show when={!c().error && c().summary}>
           <SanitizedHtml class="workboard__text workboard__markdown sidebar-markdown" html={toSanitizedMarkdownHtml(c().summary ?? "", { codeBlockChrome: "none" })} />

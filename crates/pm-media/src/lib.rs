@@ -210,9 +210,10 @@ impl MediaHub {
                 finished_at: None,
                 cost_usd: None,
             };
-            self.publish(&job).await;
+            // Register the job as active before it becomes visible, so `list_jobs` never reports a fresh job as interrupted.
             let token = CancellationToken::new();
             self.cancels.lock().unwrap_or_else(|e| e.into_inner()).insert(job.id.clone(), token.clone());
+            self.publish(&job).await;
             let this = self.clone();
             let (j, r, d) = (job.clone(), req.clone(), day.clone());
             tokio::spawn(async move { this.run_job(j, r, p, d, token).await });
@@ -295,8 +296,10 @@ impl MediaHub {
             }
         }
         job.finished_at = Some(now_ms());
-        self.cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.id);
+        // Persist the final state first: while the job is still registered as active, a concurrent `list_jobs`
+        // shows its stored (running) state instead of reporting it as interrupted.
         self.publish(&job).await;
+        self.cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.id);
     }
 
     async fn run_job_inner(&self, job: &mut MediaJob, req: &MediaRequest, provider: Arc<dyn MediaProvider>, day_dir: &Path, cancel: &CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
@@ -371,15 +374,14 @@ pub async fn finalize_assets(assets: Vec<MediaAsset>, day_dir: &Path, job_id: &s
             let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("bin").to_string();
             let name = format!("{job_id}-{}.{ext}", i + 1);
             let dst = day_dir.join(name);
-            let keep_tmp_name = src.file_name().and_then(|n| n.to_str()).map(|n| !is_app_data_name(n)).unwrap_or(false);
+            let is_scratch = src.file_name().and_then(|n| n.to_str()).map(is_app_data_name).unwrap_or(false);
             if src != dst {
                 tokio::fs::create_dir_all(day_dir).await.map_err(|e| ProviderError::other(format!("cannot create output dir: {e}")))?;
                 let moved = tokio::fs::rename(&src, &dst).await;
                 if moved.is_err() {
                     tokio::fs::copy(&src, &dst).await.map_err(|e| ProviderError::other(format!("cannot save output: {e}")))?;
-                    if !keep_tmp_name {
-                        // provider-owned file outside our scratch naming: keep the original too
-                    } else {
+                    // Our own scratch file (`.pmtmp-*`) is removed once copied; a provider-owned file is kept.
+                    if is_scratch {
                         let _ = tokio::fs::remove_file(&src).await;
                     }
                 }

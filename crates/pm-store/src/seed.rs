@@ -104,13 +104,17 @@ pub fn seed_agents(conn: &Connection) -> PmResult<()> {
     if done.is_some() {
         return Ok(());
     }
+    // One transaction: a crash half way must not leave a partial set marked as seeded.
+    let tx = conn.unchecked_transaction().map_err(|e| PmError::other(e))?;
     for a in builtin_agents() {
-        conn.execute(
+        tx.execute(
             "INSERT OR IGNORE INTO agents(id, json) VALUES (?1, ?2)",
             params![a.id, serde_json::to_string(&a)?],
         )
         .map_err(|e| PmError::other(e))?;
     }
-    conn.execute("INSERT INTO kv(key, json) VALUES (?1, 'true')", params![SEED_KEY]).map_err(|e| PmError::other(e))?;
+    // OR IGNORE: another process opening the same database may have seeded it in the meantime.
+    tx.execute("INSERT OR IGNORE INTO kv(key, json) VALUES (?1, 'true')", params![SEED_KEY]).map_err(|e| PmError::other(e))?;
+    tx.commit().map_err(|e| PmError::other(e))?;
     Ok(())
 }

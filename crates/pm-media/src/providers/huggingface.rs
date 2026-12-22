@@ -65,7 +65,7 @@ impl MediaProvider for HuggingFace {
                 let size = req.size.as_deref().and_then(parse_size);
                 let mut out = vec![];
                 for i in 0..count(req) {
-                    let body = image_body(&req.prompt, req.negative_prompt.as_deref(), size, req.seed.map(|s| s + i as u64));
+                    let body = image_body(&req.prompt, req.negative_prompt.as_deref(), size, req.seed.map(|s| s.wrapping_add(i as u64)));
                     let mut hh = h.to_vec();
                     hh.push(("Accept", "image/png".into()));
                     let r = post_json(&url, &hh, &body, &cancel).await?;

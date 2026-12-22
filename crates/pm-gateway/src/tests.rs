@@ -564,3 +564,34 @@ async fn channel_admin_reject_hints_and_test() {
     assert!(gw.test_channel("missing").await.is_err());
     gw.shutdown().await;
 }
+
+#[tokio::test]
+async fn automation_ids_with_slash_are_refused_and_deleted_runs_leave_no_history() {
+    let (gw, _, _, _) = mk(vec![]);
+    gw.init().await.unwrap();
+    let mk_auto = |id: &str| Automation {
+        id: id.into(),
+        name: "a".into(),
+        enabled: false,
+        schedule: Schedule::Every { minutes: 5 },
+        prompt: "p".into(),
+        agent_profile_id: None,
+        target: None,
+        cwd: None,
+        delivery: Delivery::None,
+        active_hours: None,
+        allow_silent: false,
+        last_run_at: None,
+        next_run_at: None,
+        last_result: None,
+        permissions: None,
+        webhook_secret: None,
+    };
+    assert!(gw.save_automation(mk_auto("foo/bar")).await.is_err());
+    let a = gw.save_automation(mk_auto("foo")).await.unwrap();
+    gw.run_automation_now(&a.id).await.unwrap();
+    assert_eq!(gw.list_automation_runs(Some("foo")).await.len(), 1);
+    gw.delete_automation("foo").await.unwrap();
+    assert!(gw.list_automation_runs(Some("foo")).await.is_empty());
+    gw.shutdown().await;
+}

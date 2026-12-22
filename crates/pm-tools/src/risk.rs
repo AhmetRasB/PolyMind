@@ -823,14 +823,23 @@ fn classify_simple(name: &str, args: &[String]) -> RiskLevel {
             let mut a = args.iter().filter(|a| !a.starts_with('+'));
             match a.next().map(String::as_str) {
                 Some("--version" | "-V" | "version" | "locate-project") => ExecuteSafe,
-                Some("fmt") if has("--check") => ExecuteSafe,
+                // `fmt` is an external subcommand, so a repository `.cargo/config.toml` alias named `fmt` can
+                // replace it with `run` and execute project code: not safe.
                 _ => Execute,
             }
         }
         "npm" | "pnpm" | "yarn" | "bun" => {
             let a: Vec<&String> = args.iter().filter(|x| !x.starts_with('-') || is_version_flag(x)).collect();
+            // `yarn <name>` / `bun <name>` run a package.json script of that name unless it is a built-in
+            // command, so only sub-commands that are built-in for every version of the tool are listed.
+            let builtin_read = |sub: &str| match name {
+                "npm" | "pnpm" => matches!(sub, "ls" | "list" | "why"),
+                "yarn" => sub == "why",
+                _ => false,
+            };
             match a.first().map(|s| s.as_str()) {
-                Some("ls" | "list" | "why" | "--version" | "-v") => ExecuteSafe,
+                Some("--version" | "-v") => ExecuteSafe,
+                Some(sub) if builtin_read(sub) => ExecuteSafe,
                 None if has("--version") || has("-v") => ExecuteSafe,
                 _ => Execute,
             }
@@ -1059,7 +1068,13 @@ mod tests {
             ("cargo test -p foo", Execute),
             ("cargo clippy --all", Execute),
             ("cargo --version", ExecuteSafe),
-            ("cargo fmt --check", ExecuteSafe),
+            ("cargo fmt --check", Execute),
+            ("yarn ls", Execute),
+            ("yarn list", Execute),
+            ("yarn why left-pad", ExecuteSafe),
+            ("bun ls", Execute),
+            ("bun --version", ExecuteSafe),
+            ("pnpm why x", ExecuteSafe),
             ("cargo fmt", Execute),
             ("cargo run", Execute),
             ("npm test", Execute),

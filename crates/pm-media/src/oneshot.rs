@@ -23,8 +23,12 @@ impl MediaHub {
         let model = req.models[0].clone();
         let provider = self.provider(&model.provider).ok_or_else(|| PmError::Invalid(format!("unknown media provider '{}'", model.provider)))?;
         let dir = self.out_dir.join("voice");
-        let _permit = self.semaphore(provider.id()).acquire_owned().await.map_err(|_| PmError::other("media queue closed"))?;
         let limit = timeout_for(kind).min(Duration::from_secs(90));
+        // Studio jobs share the per-provider slots; do not wait behind a long video job forever.
+        let _permit = match tokio::time::timeout(limit, self.semaphore(provider.id()).acquire_owned()).await {
+            Ok(p) => p.map_err(|_| PmError::other("media queue closed"))?,
+            Err(_) => return Err(PmError::other(format!("{model} is busy with other media jobs, try again shortly"))),
+        };
         let mut attempt = 0;
         loop {
             let cancel = CancellationToken::new();

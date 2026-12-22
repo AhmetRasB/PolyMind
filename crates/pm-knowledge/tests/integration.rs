@@ -437,3 +437,60 @@ async fn disabled_memories_and_switched_off_scopes_are_kept_but_not_used() {
     assert!(s.disabled_memory_ids().await.unwrap().is_empty());
     assert!(s.set_memory_disabled("deadbeef", true).await.is_err());
 }
+
+#[tokio::test]
+async fn clearing_a_scope_drops_its_disabled_flags() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    let m = s.remember(Some("p9"), "Temporary fact", &[]).await.unwrap();
+    s.set_memory_disabled(&m.id, true).await.unwrap();
+    assert_eq!(s.clear_memories(Some("p9")).await.unwrap(), 1);
+    assert!(s.disabled_memory_ids().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forget_tool_cannot_reach_other_projects() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(KnowledgeStore::open_in_memory().unwrap());
+    let other = store.remember(Some("other"), "Secret of another project", &[]).await.unwrap();
+    let mine = store.remember(Some("proj"), "Mine to forget", &[]).await.unwrap();
+    let tools = knowledge_tools(store.clone(), KnowledgeScope { project_id: Some("proj".into()), collections: vec![] });
+    let forget = tools.iter().find(|t| t.spec().name == "forget").unwrap().clone();
+    let c = ctx(dir.path());
+    let out = forget.call(serde_json::json!({"id": &other.id[..8]}), &c).await;
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(store.list_memories(Some("other"), false).await.unwrap().len(), 1);
+    let out = forget.call(serde_json::json!({"id": format!("id:{}", &mine.id[..8])}), &c).await;
+    assert!(!out.is_error, "{}", out.content);
+    assert!(store.list_memories(Some("proj"), false).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn file_limit_does_not_prune_unvisited_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..4 {
+        write(&dir.path().join(format!("f{i}.md")), &format!("note number {i} about gardening"));
+    }
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    s.create_collection("kb", "").await.unwrap();
+    let r = s.ingest_path("kb", dir.path(), &IngestOptions::default()).await.unwrap();
+    assert_eq!(r.added, 4);
+    let limited = IngestOptions { max_files: 2, ..Default::default() };
+    let r = s.ingest_path("kb", dir.path(), &limited).await.unwrap();
+    assert_eq!(r.removed, 0, "documents beyond the limit were not visited, not deleted");
+    assert!(r.skipped.iter().any(|k| k.reason.contains("file limit")));
+    assert_eq!(s.list_documents("kb").await.unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn ingest_text_rejects_empty_name_and_replaces_same_name() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    s.create_collection("kb", "").await.unwrap();
+    assert!(s.ingest_text("kb", "  ", "hello", &IngestOptions::default()).await.is_err());
+    let r = s.ingest_text("kb", "n", "first version about tulips", &IngestOptions::default()).await.unwrap();
+    assert_eq!(r.added, 1);
+    let r = s.ingest_text("kb", "n", "second version about roses", &IngestOptions::default()).await.unwrap();
+    assert_eq!(r.updated, 1);
+    assert_eq!(s.list_documents("kb").await.unwrap().len(), 1);
+    assert!(s.search("tulips", &SearchOptions::default()).await.unwrap().is_empty());
+    assert_eq!(s.search("roses", &SearchOptions::default()).await.unwrap().len(), 1);
+}

@@ -247,15 +247,20 @@ impl Drop for Tracker {
         let tokens = if self.out_tokens > 0 { self.out_tokens } else { self.chars / 4 };
         let gen = self.last_at.duration_since(self.first_at).as_secs_f64();
         let tps = if tokens >= 8 && gen > 0.05 { Some(tokens as f64 / gen) } else { None };
-        let flush = {
-            let mut b = router.stats.lock().unwrap();
-            b.record_ok(&self.mref, self.ttft_ms, tps, now);
-            if self.error.is_some() {
-                b.record_mid_error(&self.mref, now);
+        // Never panic in Drop (a poisoned lock while unwinding would abort the process).
+        let flush = match router.stats.lock() {
+            Ok(mut b) => {
+                b.record_ok(&self.mref, self.ttft_ms, tps, now);
+                if self.error.is_some() {
+                    b.record_mid_error(&self.mref, now);
+                }
+                b.dirty && now - b.last_flush > STATS_FLUSH_MS
             }
-            b.dirty && now - b.last_flush > STATS_FLUSH_MS
+            Err(_) => false,
         };
-        router.st.write().unwrap().bump_usage(&self.mref.provider, tokens, now);
+        if let Ok(mut st) = router.st.write() {
+            st.bump_usage(&self.mref.provider, tokens, now);
+        }
         let rec = UsageRecord {
             id: new_id(),
             session_id: self.ctx.as_ref().and_then(|c| c.session_id.clone()),
@@ -709,7 +714,14 @@ impl Router {
             }
             let plan = self.key_plan_rot(&cfg, now, true, rot);
             if plan.is_empty() {
-                tried.push(format!("{mref}: no usable key (missing, disabled or cooling down)"));
+                // Keys that exist but are parked after a rate limit are a "wait", not a "add a key": the
+                // final error (and the UI) must tell the two apart.
+                let cooling = !self.key_plan(&cfg, now, false).is_empty();
+                tried.push(if cooling {
+                    format!("{mref}: key(s) cooling down after an earlier error")
+                } else {
+                    format!("{mref}: no usable key (missing or disabled)")
+                });
                 continue;
             }
             for item in plan {
@@ -799,7 +811,17 @@ impl Router {
                         } else if !e.should_fallback() {
                             return Err(e);
                         }
-                        if matches!(e, ProviderError::ModelNotFound { .. } | ProviderError::Unsupported { .. }) {
+                        // Errors that are about the model or the endpoint, not the key: another key of the same
+                        // model would fail the same way (and a first-token timeout would cost minutes per key).
+                        if auto_bad_request
+                            || matches!(
+                                e,
+                                ProviderError::ModelNotFound { .. }
+                                    | ProviderError::Unsupported { .. }
+                                    | ProviderError::Network { .. }
+                                    | ProviderError::Server { .. }
+                            )
+                        {
                             skip.insert((mref.provider.clone(), mref.model.clone()));
                         }
                         prev_failed = Some((mref.clone(), e.to_string()));
@@ -826,6 +848,7 @@ impl Router {
                         .filter(|k| k.enabled)
                         .filter_map(|k| k.cooldown_until)
                         .chain(st.model_cooldown.values().copied())
+                        .chain(st.provider_cooldown.values().copied())
                         .filter(|&t| t > now)
                         .min()
                 };
@@ -850,7 +873,7 @@ impl Router {
 /// walk 30+ models; listing each one buries the useful line.
 fn summarize_attempts(attempts: usize, tried: &[String]) -> String {
     const SKIP_REASONS: &[(&str, &str)] = &[
-        ("no usable key", "no usable key (missing, disabled or cooling down)"),
+        ("no usable key", "no usable key (missing or disabled)"),
         ("cooling down", "cooling down"),
         ("stored key secret missing", "key secret missing"),
         ("unknown provider", "unknown provider"),

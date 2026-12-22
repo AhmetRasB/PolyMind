@@ -82,7 +82,15 @@ impl Fonts {
                 continue;
             }
             let g = self.gid(style, c);
-            self.faces[style].used.entry(g).or_insert(if c == '\t' { ' ' } else { c });
+            // ToUnicode: a glyph maps back to the first char drawn with it. Chars the font lacks
+            // fall back to the `?` glyph, which must extract as `?`, not as that missing char.
+            let shown = match c {
+                '\t' | '\u{00A0}' | '\u{2007}' | '\u{202F}' => ' ',
+                '\u{2011}' => '-',
+                c if self.faces[style].face.glyph_index(c).is_none() => '?',
+                c => c,
+            };
+            self.faces[style].used.entry(g).or_insert(shown);
             out.push(g);
         }
         out

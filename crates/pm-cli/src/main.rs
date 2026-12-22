@@ -101,13 +101,16 @@ struct FolderGate;
 #[async_trait::async_trait]
 impl PermissionGate for FolderGate {
     async fn request(&self, req: PermissionRequest) -> PermissionDecision {
-        match req.risk {
-            RiskLevel::ReadOnly | RiskLevel::Write | RiskLevel::ExecuteSafe | RiskLevel::Execute | RiskLevel::Network | RiskLevel::Mcp => {
-                PermissionDecision::Allow
-            }
-            other => PermissionDecision::Deny { reason: Some(format!("CLI smoke runner refuses {other:?} actions outside the folder")) },
+        if is_allowed(req.risk) {
+            PermissionDecision::Allow
+        } else {
+            PermissionDecision::Deny { reason: Some(format!("CLI smoke runner refuses {:?} actions outside the folder", req.risk)) }
         }
     }
+}
+
+fn is_allowed(risk: RiskLevel) -> bool {
+    matches!(risk, RiskLevel::ReadOnly | RiskLevel::Write | RiskLevel::ExecuteSafe | RiskLevel::Execute | RiskLevel::Network | RiskLevel::Mcp)
 }
 
 struct App {
@@ -170,6 +173,21 @@ fn one_line(s: &str, n: usize) -> String {
     }
 }
 
+/// First 8 characters of an id (char-safe: never slices inside a multi-byte character).
+fn short_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+/// Joins positional words into the prompt; refuses an empty / whitespace-only prompt instead of
+/// sending a blank turn to the model.
+fn require_text(words: &[String], what: &str) -> Result<String, String> {
+    let text = join(words);
+    if text.trim().is_empty() {
+        return Err(format!("{what} is empty"));
+    }
+    Ok(text)
+}
+
 fn parse_target(s: Option<&str>, aliases: &[ModelAlias]) -> Result<RouteTarget, String> {
     let Some(raw) = s else { return Ok(RouteTarget::Auto { tags: vec!["free".into()] }) };
     let h = raw.trim().trim_start_matches('@');
@@ -187,8 +205,11 @@ fn parse_target(s: Option<&str>, aliases: &[ModelAlias]) -> Result<RouteTarget, 
 
 async fn cmd_models(app: &App, free: bool, offline: bool) -> Result<(), String> {
     if !offline {
-        if let Err(e) = tokio::time::timeout(Duration::from_secs(40), app.router.refresh()).await.map_err(|_| "timeout".to_string())? {
-            eprintln!("warning: refresh failed: {e}");
+        // A slow or failing refresh must not hide the catalog defaults: warn and list what we have.
+        match tokio::time::timeout(Duration::from_secs(40), app.router.refresh()).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => eprintln!("warning: refresh failed: {e}"),
+            Err(_) => eprintln!("warning: refresh timed out after 40s, showing cached / catalog models"),
         }
     }
     let mut models = app.router.list_models().await;
@@ -220,13 +241,23 @@ async fn stream_to_stdout(app: &App, target: &RouteTarget, prompt: &str) -> Resu
     let router: Arc<dyn ModelRouter> = app.router.clone();
     let cancel = CancellationToken::new();
     let (used, mut stream) = router
-        .chat_stream(target, &RoutingPrefs::default(), req, cancel)
+        .chat_stream(target, &RoutingPrefs::default(), req, cancel.clone())
         .await
         .map_err(|e| format!("{e}"))?;
     eprintln!("[model: {used}]");
     let mut out = std::io::stdout();
     let mut err: Option<String> = None;
-    while let Some(item) = stream.next().await {
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        let item = tokio::select! {
+            _ = &mut interrupt => {
+                cancel.cancel();
+                err = Some("interrupted".into());
+                break;
+            }
+            item = stream.next() => match item { Some(i) => i, None => break },
+        };
         match item {
             Ok(StreamEvent::TextDelta { text }) => {
                 let _ = write!(out, "{text}");
@@ -270,15 +301,18 @@ async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, tas
     let mut failure: Option<String> = None;
     let deadline = tokio::time::sleep(Duration::from_secs(900));
     tokio::pin!(deadline);
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
     loop {
         let ev = tokio::select! {
             _ = &mut deadline => { app.engine.cancel(&run_id); return Err("timed out after 15 minutes".into()); }
+            _ = &mut interrupt => { app.engine.cancel(&run_id); return Err("interrupted".into()); }
             e = app.rx.recv() => match e { Some(e) => e, None => break },
         };
         match ev {
             AgentEvent::RunStarted { model, run_id: r, parent_run_id, .. } => {
                 let tag = if parent_run_id.is_some() { "sub-run" } else { "run" };
-                eprintln!("[{tag} {} model={}]", &r[..r.len().min(8)], model.map(|m| m.to_string()).unwrap_or_else(|| "auto".into()));
+                eprintln!("[{tag} {} model={}]", short_id(&r),model.map(|m| m.to_string()).unwrap_or_else(|| "auto".into()));
             }
             AgentEvent::TextDelta { text, .. } => {
                 let _ = write!(out, "{text}");
@@ -358,15 +392,33 @@ async fn cmd_providers(app: &App) -> Result<(), String> {
     Ok(())
 }
 
+async fn ensure_provider(app: &App, provider: &str) -> Result<(), String> {
+    let ids: Vec<String> = app.router.list_providers().await.into_iter().map(|p| p.config.id).collect();
+    check_provider(provider, &ids)
+}
+
+fn check_provider(provider: &str, ids: &[String]) -> Result<(), String> {
+    if ids.iter().any(|id| id == provider) {
+        Ok(())
+    } else {
+        Err(format!("unknown provider '{provider}'. Known: {}", ids.join(", ")))
+    }
+}
+
 async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
     match cmd {
         KeysCmd::Add { provider, label } => {
+            // Check the provider before asking for the secret, so a typo does not waste a paste.
+            ensure_provider(app, &provider).await?;
             let key = read_secret(&provider)?;
             let info = app.router.add_key(&provider, &label, &key).await.map_err(|e| e.to_string())?;
             println!("stored key '{}' for {provider}: {}", info.label, info.masked);
             Ok(())
         }
         KeysCmd::List { provider } => {
+            if let Some(p) = provider.as_deref() {
+                ensure_provider(app, p).await?;
+            }
             let mut n = 0;
             for p in app.router.list_providers().await {
                 if provider.as_deref().is_some_and(|w| w != p.config.id) {
@@ -388,6 +440,8 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
             Ok(())
         }
         KeysCmd::Rm { provider, label } => {
+            // `keys add` stores the label trimmed; match that here.
+            let label = label.trim().to_string();
             app.router.remove_key(&provider, &label).await.map_err(|e| e.to_string())?;
             println!("removed key '{label}' of {provider}");
             Ok(())
@@ -402,21 +456,26 @@ async fn real_main() -> Result<(), String> {
     match cli.cmd {
         Cmd::Models { free, offline } => cmd_models(&app, free, offline).await,
         Cmd::Chat { model, prompt } => {
+            let prompt = require_text(&prompt, "prompt")?;
             let target = parse_target(model.as_deref(), &aliases)?;
-            stream_to_stdout(&app, &target, &join(&prompt)).await
+            stream_to_stdout(&app, &target, &prompt).await
         }
         Cmd::Ask { alias, prompt } => {
-            let h = alias.trim_start_matches('@');
+            let prompt = require_text(&prompt, "prompt")?;
+            let h = alias.trim().trim_start_matches('@');
             if !aliases.iter().any(|a| a.handle.trim_start_matches('@').eq_ignore_ascii_case(h)) {
                 let known: Vec<_> = aliases.iter().map(|a| a.handle.clone()).collect();
                 return Err(format!("unknown alias '{alias}'. Known: {}", known.join(", ")));
             }
             let target = parse_target(Some(h), &aliases)?;
-            stream_to_stdout(&app, &target, &join(&prompt)).await
+            stream_to_stdout(&app, &target, &prompt).await
         }
         Cmd::Providers => cmd_providers(&app).await,
         Cmd::Keys { cmd } => cmd_keys(&app, cmd).await,
-        Cmd::Run { cwd, model, plan, task } => cmd_run(&mut app, &cwd, model.as_deref(), plan, &join(&task)).await,
+        Cmd::Run { cwd, model, plan, task } => {
+            let task = require_text(&task, "task")?;
+            cmd_run(&mut app, &cwd, model.as_deref(), plan, &task).await
+        }
     }
 }
 
@@ -427,6 +486,75 @@ async fn main() -> ExitCode {
         Err(e) => {
             eprintln!("error: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(s: &[&str]) -> Vec<String> {
+        s.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn short_id_is_char_safe() {
+        assert_eq!(short_id("abcdefghijkl"), "abcdefgh");
+        assert_eq!(short_id("abc"), "abc");
+        assert_eq!(short_id("ççççççççç"), "çççççççç");
+        assert_eq!(short_id(""), "");
+    }
+
+    #[test]
+    fn one_line_flattens_and_truncates_on_chars() {
+        assert_eq!(one_line("a\n  b\tc", 10), "a b c");
+        assert_eq!(one_line("ğğğğ", 2), "ğğ...");
+        assert_eq!(one_line("abc", 3), "abc");
+    }
+
+    #[test]
+    fn require_text_rejects_blank_prompts() {
+        assert!(require_text(&[], "prompt").is_err());
+        assert!(require_text(&words(&["  ", ""]), "prompt").is_err());
+        assert_eq!(require_text(&words(&["hello", "world"]), "prompt").unwrap(), "hello world");
+    }
+
+    #[test]
+    fn parse_target_handles_defaults_keywords_aliases_and_models() {
+        let aliases = Router::default_aliases();
+        assert!(matches!(parse_target(None, &aliases).unwrap(), RouteTarget::Auto { tags } if tags == vec!["free".to_string()]));
+        assert!(matches!(parse_target(Some("AUTO"), &aliases).unwrap(), RouteTarget::Auto { tags } if tags.is_empty()));
+        assert!(matches!(parse_target(Some(" free "), &aliases).unwrap(), RouteTarget::Auto { tags } if tags == vec!["free".to_string()]));
+        if let Some(a) = aliases.first() {
+            let h = format!("@{}", a.handle.trim_start_matches('@').to_uppercase());
+            assert_eq!(format!("{:?}", parse_target(Some(&h), &aliases).unwrap()), format!("{:?}", a.target));
+        }
+        match parse_target(Some("openrouter/some-model"), &[]).unwrap() {
+            RouteTarget::Model { model, fallbacks } => {
+                assert_eq!(model.model, "some-model");
+                assert!(fallbacks.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_target(Some(""), &[]).is_err());
+    }
+
+    #[test]
+    fn check_provider_lists_known_ids() {
+        let ids = words(&["groq", "openai"]);
+        assert!(check_provider("groq", &ids).is_ok());
+        let e = check_provider("gorq", &ids).unwrap_err();
+        assert!(e.contains("gorq") && e.contains("groq, openai"), "{e}");
+    }
+
+    #[test]
+    fn folder_gate_refuses_external_and_dangerous() {
+        for risk in [RiskLevel::ReadExternal, RiskLevel::WriteExternal, RiskLevel::Browser, RiskLevel::Dangerous] {
+            assert!(!is_allowed(risk));
+        }
+        for risk in [RiskLevel::ReadOnly, RiskLevel::Write, RiskLevel::ExecuteSafe, RiskLevel::Execute] {
+            assert!(is_allowed(risk));
         }
     }
 }

@@ -139,12 +139,19 @@ fn extract_pptx(bytes: &[u8]) -> Result<String, String> {
         })
         .collect();
     slides.sort();
+    const PPTX_TOTAL_CAP: u64 = 256 * 1024 * 1024;
+    let mut total = 0u64;
     let mut out = String::new();
     for (i, (_, name)) in slides.iter().enumerate() {
         if i > 0 {
             out.push('\x0c');
         }
         let xml = read_zip_entry(&mut z, name)?;
+        // each entry is capped, but thousands of slides could still add up (zip bomb)
+        total += xml.len() as u64;
+        if total > PPTX_TOTAL_CAP {
+            return Err("pptx: decompressed slides too large".into());
+        }
         out.push_str(ooxml_text(&xml).trim());
     }
     Ok(out)

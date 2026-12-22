@@ -135,8 +135,18 @@ impl Tool for RecoverOutputTool {
             let shown = text[..cut].matches('\n').count() + 1;
             text.truncate(cut);
             truncated = true;
-            let first = meta.get("start").and_then(Value::as_u64).unwrap_or(1) as usize;
-            text.push_str(&format!("\n[truncated at {max_chars} chars: {shown} lines shown; continue with start={}]", first + shown));
+            let next = if meta.get("grep").is_some() {
+                // grep output is `N: line` rows with gaps: resume after the last original line shown
+                text.lines()
+                    .rev()
+                    .find_map(|l| l.split_once(": ").and_then(|(n, _)| n.parse::<usize>().ok()))
+                    .map(|n| n + 1)
+                    .unwrap_or_else(|| meta.get("start").and_then(Value::as_u64).unwrap_or(1) as usize)
+            } else {
+                meta.get("start").and_then(Value::as_u64).unwrap_or(1) as usize + shown
+            };
+            let same_grep = if meta.get("grep").is_some() { " and the same grep" } else { "" };
+            text.push_str(&format!("\n[truncated at {max_chars} chars: {shown} lines shown; continue with start={next}{same_grep}]"));
         }
         self.compactor.meter.record_recovery(estimate_tokens(&text));
         let mut meta = meta;

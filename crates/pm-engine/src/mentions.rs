@@ -102,10 +102,20 @@ pub(crate) fn parse(text: &str, aliases: &[ModelAlias], agents: &[AgentProfile])
 }
 
 /// Does the text ask one model to consult others (so the leading mentions should NOT fan out)?
+/// Whole words only: "task", "sort" or "sorry" must not read as "ask" / Turkish "sor".
 pub(crate) fn asks_to_consult(rest: &str) -> bool {
     let l = rest.to_lowercase();
-    ["ask ", "consult", "delegate", "tell ", " sor", "sorsun", "danış", "danis", "ask the", "check with"]
-        .iter()
-        .any(|k| l.contains(k))
-        && !l.contains("compare")
+    let words: Vec<&str> = l.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    if words.iter().any(|w| w.starts_with("compare") || w.starts_with("karşılaştır") || w.starts_with("karsilastir")) {
+        return false;
+    }
+    let consult_word = |w: &str| {
+        matches!(w, "ask" | "asks" | "tell" | "delegate")
+            || w.starts_with("consult")
+            || w.starts_with("danış")
+            || w.starts_with("danis")
+            // Turkish "sor" (ask) and its forms: sor, sorsun, sorar, sorabilir, sorup...; not "sort", "sorry"
+            || (w.starts_with("sor") && !w.starts_with("sort") && !w.starts_with("sorr") && !w.starts_with("soru"))
+    };
+    words.iter().any(|w| consult_word(w)) || words.windows(2).any(|p| p == ["check", "with"])
 }

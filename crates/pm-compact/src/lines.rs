@@ -84,15 +84,33 @@ pub(crate) struct Profile {
     /// Share of the token budget given to the start / end of the output.
     pub head_frac: f32,
     pub tail_frac: f32,
+    /// Markers name the line numbers they stand for. Only true when the lines being compacted ARE the
+    /// lines of the stored original (so `recover_output` start/end fetch exactly them); extracted HTML
+    /// text and already-rewritten bodies use plain markers instead of misleading numbers.
+    pub numbered: bool,
 }
 
 impl Profile {
-    pub const LOG: Profile = Profile { important: true, fold_prefix: true, head_frac: 0.15, tail_frac: 0.30 };
-    pub const TEXT: Profile = Profile { important: false, fold_prefix: false, head_frac: 0.55, tail_frac: 0.30 };
+    pub const LOG: Profile = Profile { important: true, fold_prefix: true, head_frac: 0.15, tail_frac: 0.30, numbered: true };
+    pub const TEXT: Profile = Profile { important: false, fold_prefix: false, head_frac: 0.55, tail_frac: 0.30, numbered: true };
+
+    /// Same profile, but markers do not cite line numbers (the lines are not the original's).
+    pub const fn unnumbered(self) -> Profile {
+        Profile { numbered: false, ..self }
+    }
+}
+
+/// ` (lines a-b)`-style suffix, or nothing when the numbers would not match the stored original.
+fn range(numbered: bool, label: &str, a: usize, b: usize) -> String {
+    if numbered {
+        format!(" ({label}{a}-{b})")
+    } else {
+        String::new()
+    }
 }
 
 /// Lossless-ish clean-up: blank runs and exactly repeated lines.
-pub(crate) fn tidy(items: Vec<Item>) -> Vec<Item> {
+pub(crate) fn tidy(items: Vec<Item>, numbered: bool) -> Vec<Item> {
     // 1. blank runs -> one blank; no leading blanks
     let mut a: Vec<Item> = Vec::with_capacity(items.len());
     for it in items {
@@ -116,7 +134,8 @@ pub(crate) fn tidy(items: Vec<Item>) -> Vec<Item> {
         out.push(a[i].clone());
         if run >= 3 {
             let last = a[j - 1].to;
-            out.push(Item::marker(a[i].to + 1, last, format!("(line above repeated {} more times, lines {}-{})", run - 1, a[i + 1].no, last)));
+            let r = if numbered { format!(", lines {}-{}", a[i + 1].no, last) } else { String::new() };
+            out.push(Item::marker(a[i].to + 1, last, format!("(line above repeated {} more times{r})", run - 1)));
         } else {
             for k in i + 1..j {
                 out.push(a[k].clone());
@@ -146,7 +165,7 @@ fn first_word(s: &str) -> Option<&str> {
 }
 
 /// Fold runs (>= 6) of non-important lines sharing a foldable first word into first + marker + last.
-pub(crate) fn fold_prefixes(items: Vec<Item>) -> Vec<Item> {
+pub(crate) fn fold_prefixes(items: Vec<Item>, numbered: bool) -> Vec<Item> {
     let mut out: Vec<Item> = Vec::with_capacity(items.len());
     let mut i = 0;
     while i < items.len() {
@@ -177,7 +196,7 @@ pub(crate) fn fold_prefixes(items: Vec<Item>) -> Vec<Item> {
                 format!(" [{}{}]", names.join(", "), if more > 0 { format!(", +{more}") } else { String::new() })
             };
             out.push(items[i].clone());
-            out.push(Item::marker(items[i + 1].no, items[j - 2].to, format!("… {} more \"{}\" lines{} (lines {}-{}) …", run - 2, key, list, items[i + 1].no, items[j - 2].to)));
+            out.push(Item::marker(items[i + 1].no, items[j - 2].to, format!("… {} more \"{}\" lines{}{} …", run - 2, key, list, range(numbered, "lines ", items[i + 1].no, items[j - 2].to))));
             out.push(items[j - 1].clone());
         } else {
             out.extend(items[i..j].iter().cloned());
@@ -290,7 +309,7 @@ pub(crate) fn budget(items: Vec<Item>, max_tokens: u64, p: Profile) -> Vec<Item>
         }
         let (a, b) = (items[s].no, items[m - 1].to);
         let dropped_lines = items[s..m].iter().map(|x| x.to - x.no + 1).sum::<usize>();
-        out.push(Item::marker(a, b, format!("… {} lines elided (original lines {}-{}) …", dropped_lines, a, b)));
+        out.push(Item::marker(a, b, format!("… {} lines elided{} …", dropped_lines, range(p.numbered, "original lines ", a, b))));
     }
     out
 }
@@ -308,14 +327,51 @@ pub(crate) fn render(items: &[Item]) -> String {
 
 /// Full pipeline for line-based content.
 pub(crate) fn compact_lines(original: &str, full: bool, max_tokens: u64, p: Profile) -> String {
-    let mut items = tidy(prep(original));
+    let mut items = tidy(prep(original), p.numbered);
     if full {
         if p.fold_prefix {
-            items = fold_prefixes(items);
+            items = fold_prefixes(items, p.numbered);
         }
+        items = clip_long_lines(items, max_tokens, p.numbered);
         items = budget(items, max_tokens, p);
+        // scattered important lines each bring their own marker; if that still blows the budget,
+        // elide again (markers keep their original ranges, so numbers stay exact)
+        if items.iter().map(Item::tokens).sum::<u64>() > max_tokens.saturating_mul(2) {
+            items = budget(items, max_tokens / 2, p);
+        }
     }
     render(&items)
+}
+
+/// Over-budget output with huge single lines (minified bundles, one-line dumps) cannot be helped by
+/// line elision alone: clip each such line to head + tail. Only used for logs and text, never for
+/// file contents that must stay byte-exact.
+fn clip_long_lines(items: Vec<Item>, max_tokens: u64, numbered: bool) -> Vec<Item> {
+    let total: u64 = items.iter().map(Item::tokens).sum();
+    if total <= max_tokens {
+        return items;
+    }
+    let cap_tokens = (max_tokens / 3).max(80);
+    // ~3 chars per token keeps the clipped line safely inside the cap
+    let keep_chars = (cap_tokens as usize).saturating_mul(3);
+    items
+        .into_iter()
+        .map(|it| {
+            if it.marker || it.tokens() <= cap_tokens {
+                return it;
+            }
+            let count = it.text.chars().count();
+            if count <= keep_chars + 40 {
+                return it;
+            }
+            let head_n = keep_chars * 2 / 3;
+            let tail_n = keep_chars - head_n;
+            let head: String = it.text.chars().take(head_n).collect();
+            let tail: String = it.text.chars().skip(count - tail_n).collect();
+            let hint = if numbered && it.no == it.to { format!("; full line: recover_output start={0} end={0}", it.no) } else { String::new() };
+            Item { text: format!("{head} …(+{} chars{hint})… {tail}", count - head_n - tail_n), ..it }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -372,5 +428,53 @@ mod tests {
         assert!(out.contains("connection refused") && out.contains("db.js:10:5"));
         assert!(out.contains("elided") || out.contains("more \"INFO\" lines"), "{out}");
         assert!(estimate_tokens(&out) < 800);
+    }
+
+    #[test]
+    fn unnumbered_markers_cite_no_lines() {
+        let raw: String = (0..400).map(|i| format!("paragraph {i} of extracted page text goes here\n")).collect();
+        let out = compact_lines(&raw, true, 300, Profile::TEXT.unnumbered());
+        assert!(out.contains("lines elided"), "{out}");
+        assert!(!out.contains("original lines"), "{out}");
+        let rep = compact_lines("a\nx\nx\nx\nx\nb", false, 0, Profile::TEXT.unnumbered());
+        assert!(rep.contains("repeated 3 more times)") && !rep.contains("lines 3-5"), "{rep}");
+    }
+
+    #[test]
+    fn huge_single_lines_are_clipped_in_full_mode() {
+        let line = "abcdefgh ".repeat(20_000);
+        let raw = format!("start\n{line}\nend\n");
+        let out = compact_lines(&raw, true, 600, Profile::TEXT);
+        assert!(estimate_tokens(&out) < 1200, "{}", estimate_tokens(&out));
+        assert!(out.contains("recover_output start=2 end=2") && out.starts_with("start") && out.ends_with("end"), "{}", &out[..200]);
+        // lite mode never clips
+        assert!(!compact_lines(&raw, false, 600, Profile::TEXT).contains("chars; full line"));
+    }
+
+    #[test]
+    fn scattered_errors_still_fit_and_keep_exact_ranges() {
+        let mut raw = String::new();
+        for i in 0..3000 {
+            if i % 7 == 3 {
+                raw.push_str(&format!("ERROR job {i} failed\n"));
+            } else {
+                raw.push_str(&format!("routine line {i} nothing to see\n"));
+            }
+        }
+        let out = compact_lines(&raw, true, 600, Profile::LOG);
+        assert!(estimate_tokens(&out) <= 1300, "{}", estimate_tokens(&out));
+        // every cited range must map back to the original lines
+        let orig: Vec<&str> = raw.split('\n').collect();
+        let re = Regex::new(r"original lines (\d+)-(\d+)").unwrap();
+        let mut n = 0;
+        for c in re.captures_iter(&out) {
+            let (a, b): (usize, usize) = (c[1].parse().unwrap(), c[2].parse().unwrap());
+            assert!(a >= 1 && a <= b && b <= orig.len());
+            n += 1;
+        }
+        assert!(n > 0);
+        for l in out.lines().filter(|l| !l.starts_with('…')) {
+            assert!(orig.contains(&l), "kept line not verbatim: {l}");
+        }
     }
 }

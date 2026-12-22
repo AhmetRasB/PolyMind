@@ -75,7 +75,7 @@ impl MediaProvider for Cloudflare {
                 let size = req.size.as_deref().and_then(parse_size);
                 let mut out = vec![];
                 for i in 0..count(req) {
-                    let body = image_body(model, &req.prompt, req.negative_prompt.as_deref(), size, req.seed.map(|s| s + i as u64));
+                    let body = image_body(model, &req.prompt, req.negative_prompt.as_deref(), size, req.seed.map(|s| s.wrapping_add(i as u64)));
                     let r = post_json(&url, &h, &body, &cancel).await?;
                     let is_json = r.headers().get("content-type").and_then(|v| v.to_str().ok()).map(|c| c.contains("json")).unwrap_or(false);
                     let bytes = read_bytes(r, &cancel).await?;

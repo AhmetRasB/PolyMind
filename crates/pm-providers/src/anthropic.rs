@@ -149,10 +149,11 @@ pub fn build_body(req: &ChatRequest) -> Value {
     if let Some(b) = thinking {
         body["thinking"] = json!({"type": "enabled", "budget_tokens": b});
     } else {
+        // Current Claude models reject requests that set both `temperature` and `top_p`;
+        // temperature is the more common knob, so it wins when both are given.
         if let Some(t) = req.temperature {
             body["temperature"] = json!(t);
-        }
-        if let Some(t) = req.top_p {
+        } else if let Some(t) = req.top_p {
             body["top_p"] = json!(t);
         }
     }
@@ -490,5 +491,15 @@ mod tests {
         assert_eq!(m[2]["content"][0]["is_error"], true);
         assert_eq!(m[2]["content"][1]["text"], "more");
         assert!(b["max_tokens"].as_u64().unwrap() > 8000);
+    }
+
+    #[test]
+    fn temperature_and_top_p_are_not_sent_together() {
+        let req = ChatRequest { model: "claude".into(), messages: vec![Message::user_text("hi")], temperature: Some(0.3), top_p: Some(0.9), ..Default::default() };
+        let b = build_body(&req);
+        assert!(b["temperature"].is_number());
+        assert!(b.get("top_p").is_none());
+        let req = ChatRequest { model: "claude".into(), messages: vec![Message::user_text("hi")], top_p: Some(0.9), ..Default::default() };
+        assert!(build_body(&req).get("top_p").is_some());
     }
 }

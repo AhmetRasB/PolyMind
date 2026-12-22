@@ -113,6 +113,8 @@ fn pipeline(source: Source, rx: Receiver<Msg>, out: UnboundedSender<SpeechChunk>
     let mut paused = false;
     let mut last_flush = Instant::now();
     let mut wav_failed = false;
+    // What was saved before a write error (disk full, drive removed): still worth keeping for re-transcription.
+    let mut partial: Option<RecordedFile> = None;
     let send = |cs: Vec<SpeechChunk>| {
         for c in cs {
             let _ = out.send(c);
@@ -153,8 +155,13 @@ fn pipeline(source: Source, rx: Receiver<Msg>, out: UnboundedSender<SpeechChunk>
                 if let Some(w) = wav.as_mut() {
                     if let Err(e) = w.write(&out16) {
                         tracing::warn!("recording write failed: {e}");
-                        wav = None;
                         wav_failed = true;
+                        if let Some(w) = wav.take() {
+                            let samples = w.samples_written();
+                            if let Ok(path) = w.finish() {
+                                partial = Some(RecordedFile { source, path, duration_ms: samples * 1000 / TARGET_RATE as u64 });
+                            }
+                        }
                     } else if last_flush.elapsed() >= flush_every {
                         let _ = w.flush();
                         last_flush = Instant::now();
@@ -185,7 +192,7 @@ fn pipeline(source: Source, rx: Receiver<Msg>, out: UnboundedSender<SpeechChunk>
     if let Some(c) = chunker.as_mut() {
         send(c.finish());
     }
-    let w = wav?;
+    let Some(w) = wav else { return partial };
     let samples = w.samples_written();
     let path = w.finish().ok()?;
     Some(RecordedFile { source, path, duration_ms: samples * 1000 / TARGET_RATE as u64 })

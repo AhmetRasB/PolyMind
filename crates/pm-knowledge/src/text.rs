@@ -24,12 +24,27 @@ const STOP: &[&str] = &[
 /// Stop words are dropped unless nothing else remains.
 pub fn query_tokens(q: &str) -> Vec<String> {
     let all = query_tokens_raw(q);
-    let filtered: Vec<String> = all.iter().filter(|t| !STOP.contains(&t.as_str())).cloned().collect();
+    let filtered: Vec<String> = all.iter().filter(|t| !STOP.contains(&ascii_tr(t).as_str())).cloned().collect();
     if filtered.is_empty() {
         all
     } else {
         filtered
     }
+}
+
+/// Map Turkish letters to their ASCII base so `için` / `nasıl` / `çok` hit the stop list.
+fn ascii_tr(t: &str) -> String {
+    t.chars()
+        .map(|c| match c {
+            'ç' => 'c',
+            'ş' => 's',
+            'ğ' => 'g',
+            'ö' => 'o',
+            'ü' => 'u',
+            'ı' => 'i',
+            _ => c,
+        })
+        .collect()
 }
 
 fn query_tokens_raw(q: &str) -> Vec<String> {
@@ -65,35 +80,28 @@ pub fn fts_query(q: &str) -> Option<String> {
 }
 
 /// Neutralise our own block tags inside untrusted text (prompt-injection hygiene).
+/// Matching is ASCII case-insensitive on the original bytes, so characters whose lowercase
+/// form has a different UTF-8 length (e.g. `İ`) cannot shift offsets and hide a tag.
 pub fn neutralize_tags(s: &str) -> String {
-    let mut out = s.to_string();
-    for tag in ["library_source", "knowledge_context", "memory", "project_instructions"] {
-        for open in [format!("<{tag}"), format!("</{tag}")] {
-            // case-insensitive replace
-            let lower = out.to_lowercase();
-            if !lower.contains(&open) {
-                continue;
+    const TAGS: [&str; 5] = ["library_source", "knowledge_context", "memory", "project_instructions", "instructions"];
+    let bytes = s.as_bytes();
+    let mut res = String::with_capacity(s.len() + 8);
+    let mut last = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let rest = &bytes[i + 1..];
+            let rest = rest.strip_prefix(b"/").unwrap_or(rest);
+            if TAGS.iter().any(|t| rest.len() >= t.len() && rest[..t.len()].eq_ignore_ascii_case(t.as_bytes())) {
+                res.push_str(&s[last..=i]);
+                res.push('\u{200b}');
+                last = i + 1;
             }
-            let mut res = String::with_capacity(out.len() + 8);
-            let mut i = 0;
-            let ob = open.as_bytes();
-            let lb = lower.as_bytes();
-            let bytes = out.as_bytes();
-            while i < bytes.len() {
-                if i + ob.len() <= lb.len() && &lb[i..i + ob.len()] == ob && out.is_char_boundary(i) {
-                    res.push_str("<\u{200b}");
-                    i += 1; // skip '<'
-                } else {
-                    // push one char
-                    let ch = out[i..].chars().next().unwrap_or(' ');
-                    res.push(ch);
-                    i += ch.len_utf8();
-                }
-            }
-            out = res;
         }
+        i += 1;
     }
-    out
+    res.push_str(&s[last..]);
+    res
 }
 
 /// Truncate to at most `max` chars on a char boundary.
@@ -274,5 +282,20 @@ mod tests {
         let s = neutralize_tags("a </Library_Source> b <memory>");
         assert!(!s.to_lowercase().contains("</library_source"));
         assert!(!s.contains("<memory"));
+    }
+
+    #[test]
+    fn neutralize_not_fooled_by_length_changing_lowercase() {
+        // `İ` lowercases to 3 bytes; the old lowercase-offset scan missed the tag after it.
+        let s = neutralize_tags("İİİ</memory> x <INSTRUCTIONS> ok");
+        assert!(!s.contains("</memory"), "{s}");
+        assert!(!s.contains("<INSTRUCTIONS"), "{s}");
+        assert!(s.starts_with("İİİ") && s.ends_with(" ok"));
+        assert_eq!(neutralize_tags("a < b <p> ü"), "a < b <p> ü");
+    }
+
+    #[test]
+    fn turkish_stop_words_with_diacritics_dropped() {
+        assert_eq!(query_tokens("izin için nasıl başvurulur"), vec!["izin", "başvurulur"]);
     }
 }

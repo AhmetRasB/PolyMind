@@ -30,7 +30,7 @@ const VOICE_IDS: &[(&str, &str)] = &[
 
 /// Map a friendly voice name to its id; unknown 20-char strings are treated as ids.
 pub fn voice_id(v: Option<&str>) -> String {
-    let v = v.unwrap_or("Rachel");
+    let v = v.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("Rachel");
     VOICE_IDS.iter().find(|(n, _)| n.eq_ignore_ascii_case(v)).map(|(_, id)| id.to_string()).unwrap_or_else(|| v.to_string())
 }
 
@@ -101,6 +101,8 @@ mod tests {
     fn ids() {
         assert_eq!(voice_id(Some("rachel")), "21m00Tcm4TlvDq8ikWAM");
         assert_eq!(voice_id(Some("abcDEF")), "abcDEF");
+        assert_eq!(voice_id(Some("")), "21m00Tcm4TlvDq8ikWAM");
+        assert_eq!(voice_id(None), "21m00Tcm4TlvDq8ikWAM");
         assert!(tts_url("v").starts_with("https://api.elevenlabs.io/v1/text-to-speech/v?"));
     }
 }

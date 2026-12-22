@@ -163,7 +163,7 @@ pub fn parse_messages_request(v: &Value) -> Result<ParsedMessages, String> {
         tools,
         temperature: obj.get("temperature").and_then(|x| x.as_f64()).map(|x| x as f32),
         top_p: obj.get("top_p").and_then(|x| x.as_f64()).map(|x| x as f32),
-        max_tokens: obj.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x as u32),
+        max_tokens: obj.get("max_tokens").and_then(|x| x.as_u64()).map(|x| x.min(u64::from(u32::MAX)) as u32),
         reasoning,
         stop: obj
             .get("stop_sequences")
@@ -347,7 +347,8 @@ impl Encoder for EventEncoder {
                         self.tool_ids.push(id.clone());
                         self.tool_got_args.push(true);
                         self.open_block(Open::Tool, json!({"type":"tool_use","id":id,"name":name,"input":{}}), &mut out);
-                        out.push(self.delta(json!({"type":"input_json_delta","partial_json":arguments.to_string()})));
+                        let args = if arguments.is_null() { "{}".to_string() } else { arguments.to_string() };
+                        out.push(self.delta(json!({"type":"input_json_delta","partial_json":args})));
                     }
                 }
                 self.close(&mut out);

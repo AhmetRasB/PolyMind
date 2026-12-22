@@ -50,6 +50,8 @@ struct Conv {
     image_dest: Option<String>,
     image_alt: String,
     pending_images: Vec<Block>,
+    // a list item's paragraph ended: the next text in the same item starts on a new line
+    item_para_break: bool,
 }
 
 impl Conv {
@@ -60,6 +62,9 @@ impl Conv {
         if self.image_dest.is_some() {
             self.image_alt.push_str(t);
             return;
+        }
+        if std::mem::take(&mut self.item_para_break) && self.list_depth > 0 && self.runs.iter().any(|r| !r.text.trim().is_empty()) {
+            self.runs.push(Run { text: "\n".into(), ..Default::default() });
         }
         self.runs.push(Run {
             text: t.to_string(),
@@ -76,7 +81,14 @@ impl Conv {
         Inlines::Runs(runs.into_iter().map(Inline::Run).collect())
     }
 
+    /// Images collected inside headings, list items, tables or quotes go after that block.
+    fn flush_images(&mut self) {
+        let imgs = std::mem::take(&mut self.pending_images);
+        self.blocks.extend(imgs);
+    }
+
     fn flush_item(&mut self) {
+        self.item_para_break = false;
         if self.runs.iter().any(|r| !r.text.trim().is_empty()) {
             let text = self.take_inlines();
             self.items.push(ListItem::Item { text, level: (self.list_depth.saturating_sub(1)) as u8 });
@@ -145,6 +157,7 @@ impl Conv {
                     let level = self.heading.take().unwrap_or(1);
                     let text = self.take_inlines();
                     self.blocks.push(Block::Heading { level, text });
+                    self.flush_images();
                 }
                 TagEnd::Paragraph => {
                     if self.list_depth == 0 && !self.in_table {
@@ -154,8 +167,9 @@ impl Conv {
                         } else {
                             self.runs.clear();
                         }
-                        let imgs = std::mem::take(&mut self.pending_images);
-                        self.blocks.extend(imgs);
+                        self.flush_images();
+                    } else if self.list_depth > 0 {
+                        self.item_para_break = true;
                     }
                 }
                 TagEnd::BlockQuote(_) => self.quote = self.quote.saturating_sub(1),
@@ -169,6 +183,7 @@ impl Conv {
                     self.list_depth = self.list_depth.saturating_sub(1);
                     if self.list_depth == 0 {
                         self.flush_list();
+                        self.flush_images();
                     }
                 }
                 TagEnd::Item => self.flush_item(),
@@ -220,6 +235,7 @@ impl Conv {
                     self.in_table = false;
                     let t = std::mem::take(&mut self.table);
                     self.blocks.push(Block::Table(t));
+                    self.flush_images();
                 }
                 _ => {}
             },
@@ -246,6 +262,7 @@ impl Conv {
             self.blocks.push(Block::Paragraph { text, align: Align::Left });
         }
         self.flush_list();
+        self.flush_images();
         self.blocks
     }
 }

@@ -187,15 +187,42 @@ fn push_stderr(buf: &StderrBuf, line: String) {
     }
 }
 
+/// The token of a `Bearer <token>` value (scheme matched case-insensitively), else None.
+fn bearer_token(value: &str) -> Option<&str> {
+    let v = value.trim();
+    let (scheme, rest) = v.split_once(char::is_whitespace)?;
+    let token = rest.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
+}
+
+/// The pinned `mcp-remote` bridge used for legacy SSE servers (same version as the marketplace entries).
+const MCP_REMOTE_PKG: &str = "mcp-remote@0.19.0";
+
+/// Arguments and environment for the `mcp-remote` SSE bridge. Header values travel in environment variables
+/// (`mcp-remote` expands `${VAR}` in `--header` values) so credentials never show up in the process list.
+fn sse_bridge(url: &str, headers: &BTreeMap<String, String>) -> (Vec<String>, BTreeMap<String, String>) {
+    let mut args = vec!["-y".to_string(), MCP_REMOTE_PKG.to_string(), url.to_string(), "--transport".into(), "sse-only".into()];
+    let mut env = BTreeMap::new();
+    for (i, (k, v)) in headers.iter().enumerate() {
+        let var = format!("PM_MCP_HEADER_{i}");
+        args.push("--header".into());
+        args.push(format!("{k}:${{{var}}}"));
+        env.insert(var, v.clone());
+    }
+    (args, env)
+}
+
 fn http_config(url: &str, headers: &BTreeMap<String, String>) -> PmResult<StreamableHttpClientTransportConfig> {
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.to_string());
     let mut custom: HashMap<http::HeaderName, http::HeaderValue> = HashMap::new();
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("authorization") {
-            let token = v.trim();
-            let token = token.strip_prefix("Bearer ").or_else(|| token.strip_prefix("bearer ")).unwrap_or(token);
-            cfg = cfg.auth_header(token.to_string());
-            continue;
+            // Only a bearer token goes through the SDK's auth slot (it always prefixes `Bearer `); any other scheme
+            // (`Basic ...`, `Token ...`, a bare API key) is sent verbatim, exactly as the user configured it.
+            if let Some(token) = bearer_token(v) {
+                cfg = cfg.auth_header(token.to_string());
+                continue;
+            }
         }
         let name = http::HeaderName::from_bytes(k.as_bytes())
             .map_err(|e| PmError::Invalid(format!("invalid header name '{k}': {e}")))?;
@@ -239,12 +266,8 @@ pub async fn connect(cfg: &McpServerConfig, stderr: StderrBuf) -> PmResult<Conne
             }
             McpTransport::Sse { url, headers } => {
                 // rmcp 3.x dropped the legacy SSE client transport: bridge through `mcp-remote`.
-                let mut args = vec!["-y".to_string(), "mcp-remote".to_string(), url.clone(), "--transport".into(), "sse-only".into()];
-                for (k, v) in headers {
-                    args.push("--header".into());
-                    args.push(format!("{k}:{v}"));
-                }
-                let wrap = build_command("npx", &args, &BTreeMap::new());
+                let (args, env) = sse_bridge(url, headers);
+                let wrap = build_command("npx", &args, &env);
                 let (proc, err) = TokioChildProcess::builder(wrap)
                     .stderr(Stdio::piped())
                     .spawn()
@@ -292,9 +315,30 @@ mod tests {
         let c = http_config("http://localhost:1/mcp", &h).unwrap();
         assert_eq!(c.auth_header.as_deref(), Some("abc"));
         assert_eq!(c.custom_headers.len(), 1);
+        // lower-case scheme, extra spaces
+        let mut h = BTreeMap::new();
+        h.insert("authorization".to_string(), "  bearer   xyz ".to_string());
+        assert_eq!(http_config("http://x", &h).unwrap().auth_header.as_deref(), Some("xyz"));
+        // any other scheme is passed through untouched instead of becoming `Bearer Basic ...`
+        let mut h = BTreeMap::new();
+        h.insert("Authorization".to_string(), "Basic dXNlcjpwYXNz".to_string());
+        let c = http_config("http://x", &h).unwrap();
+        assert!(c.auth_header.is_none());
+        assert_eq!(c.custom_headers.get(&http::header::AUTHORIZATION).unwrap(), "Basic dXNlcjpwYXNz");
         let mut bad = BTreeMap::new();
         bad.insert("bad name".to_string(), "x".to_string());
         assert!(http_config("http://x", &bad).is_err());
+    }
+
+    #[test]
+    fn sse_bridge_is_pinned_and_keeps_headers_off_the_command_line() {
+        let mut h = BTreeMap::new();
+        h.insert("Authorization".to_string(), "Bearer fake-value".to_string());
+        let (args, env) = sse_bridge("http://localhost:1/sse", &h);
+        assert_eq!(args[1], MCP_REMOTE_PKG);
+        assert!(args.iter().all(|a| !a.contains("fake-value")), "{args:?}");
+        assert!(args.contains(&"Authorization:${PM_MCP_HEADER_0}".to_string()));
+        assert_eq!(env["PM_MCP_HEADER_0"], "Bearer fake-value");
     }
 
     #[test]

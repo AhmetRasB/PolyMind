@@ -331,6 +331,52 @@ fn civil_dates() {
     assert_eq!(util::civil(1_798_761_600_000).6, 5);
 }
 
+#[tokio::test]
+async fn empty_transcript_is_text_not_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = util::save_transcript(dir.path(), "  \n".into()).await.unwrap();
+    assert_eq!(a.text.as_deref(), Some(""));
+    assert!(a.path.is_empty());
+    // the hub accepts such a text-only asset as a finished job
+    let out = finalize_assets(vec![a], dir.path(), "job").await.unwrap();
+    assert_eq!(out[0].text.as_deref(), Some(""));
+    let b = util::save_transcript(dir.path(), "Merhaba".into()).await.unwrap();
+    assert_eq!(b.text.as_deref(), Some("Merhaba"));
+    assert!(PathBuf::from(&b.path).is_file());
+}
+
+#[test]
+fn base64_with_line_breaks() {
+    assert_eq!(util::b64_decode("aGVs\r\nbG8=\n").unwrap(), b"hello");
+    assert_eq!(util::b64_decode("data:image/png;base64,aGVs bG8=").unwrap(), b"hello");
+}
+
+#[tokio::test]
+async fn finalize_moves_scratch_files_and_names_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = util::save_bytes(dir.path(), vec![0x89, b'P', b'N', b'G', 0], "png").await.unwrap();
+    let src = PathBuf::from(&a.path);
+    let day = dir.path().join("day");
+    let out = finalize_assets(vec![a], &day, "j1").await.unwrap();
+    assert_eq!(PathBuf::from(&out[0].path), day.join("j1-1.png"));
+    assert!(!src.exists(), "scratch file must not be left behind");
+    assert!(finalize_assets(vec![], &day, "j2").await.is_err());
+}
+
+#[tokio::test]
+async fn running_job_is_never_reported_interrupted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Slow), dir.path(), None);
+    hub.generate(req(&["a/m1"])).await.unwrap();
+    for _ in 0..20 {
+        for j in hub.list_jobs(10).await {
+            assert!(j.error.as_deref().map(|e| !e.contains("interrupted")).unwrap_or(true), "{j:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    wait_done(&hub, 1).await;
+}
+
 /// Live smoke test (network). Run with `cargo test -p pm-media -- --ignored --nocapture`.
 #[tokio::test]
 #[ignore]

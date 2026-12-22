@@ -294,7 +294,7 @@ pub fn format_pull_progress(v: &Value) -> Option<String> {
     let total = v.get("total").and_then(|t| t.as_u64());
     let done = v.get("completed").and_then(|t| t.as_u64());
     Some(match (done, total) {
-        (Some(d), Some(t)) if t > 0 => format!("{status} {}%", d * 100 / t),
+        (Some(d), Some(t)) if t > 0 => format!("{status} {}%", (d.min(t) as u128 * 100 / t as u128)),
         _ => status.to_string(),
     })
 }
@@ -317,7 +317,7 @@ pub async fn ollama_pull(
     };
     let mut body = resp.bytes_stream();
     let mut lines = crate::sse::LineBuffer::new();
-    let mut last = String::new();
+    let mut tracker = PullTracker::default();
     loop {
         let next = tokio::select! {
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -330,19 +330,49 @@ pub async fn ollama_pull(
             Ok(Some(Ok(c))) => c,
         };
         for line in lines.push(chunk.as_ref()) {
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
-            if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-                return Err(ProviderError::other(e.to_string()));
-            }
-            if let Some(msg) = format_pull_progress(&v) {
-                if msg != last {
-                    last = msg.clone();
-                    progress(msg);
-                }
-            }
+            tracker.line(&line, &progress)?;
         }
     }
-    Ok(())
+    // the last line may come without a trailing newline
+    for line in lines.finish() {
+        tracker.line(&line, &progress)?;
+    }
+    tracker.result()
+}
+
+/// Folds /api/pull progress lines: reports changes, surfaces `error`, and remembers
+/// whether the server confirmed the pull with `status: success`.
+#[derive(Default)]
+struct PullTracker {
+    last: String,
+    success: bool,
+}
+
+impl PullTracker {
+    fn line(&mut self, line: &str, progress: &impl Fn(String)) -> Result<(), ProviderError> {
+        let Ok(v) = serde_json::from_str::<Value>(line) else { return Ok(()) };
+        if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
+            return Err(ProviderError::other(e.to_string()));
+        }
+        if v.get("status").and_then(|s| s.as_str()) == Some("success") {
+            self.success = true;
+        }
+        if let Some(msg) = format_pull_progress(&v) {
+            if msg != self.last {
+                self.last = msg.clone();
+                progress(msg);
+            }
+        }
+        Ok(())
+    }
+
+    fn result(&self) -> Result<(), ProviderError> {
+        if self.success {
+            Ok(())
+        } else {
+            Err(ProviderError::network("model download ended before Ollama reported success"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -400,5 +430,22 @@ mod tests {
     fn pull_progress() {
         assert_eq!(format_pull_progress(&json!({"status":"pulling abc","total":200,"completed":50})).unwrap(), "pulling abc 25%");
         assert_eq!(format_pull_progress(&json!({"status":"success"})).unwrap(), "success");
+        assert_eq!(format_pull_progress(&json!({"status":"pulling abc","total":100,"completed":150})).unwrap(), "pulling abc 100%");
+    }
+
+    #[test]
+    fn pull_tracker_needs_success_and_surfaces_errors() {
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let s2 = seen.clone();
+        let progress = move |m: String| s2.lock().unwrap().push(m);
+        let mut t = PullTracker::default();
+        t.line("{\"status\":\"pulling manifest\"}", &progress).unwrap();
+        t.line("{\"status\":\"pulling manifest\"}", &progress).unwrap();
+        assert!(t.result().is_err(), "a cut-off pull is not a success");
+        t.line("{\"status\":\"success\"}", &progress).unwrap();
+        assert!(t.result().is_ok());
+        assert_eq!(*seen.lock().unwrap(), vec!["pulling manifest".to_string(), "success".to_string()]);
+        let mut t = PullTracker::default();
+        assert!(t.line("{\"error\":\"pull model manifest: file does not exist\"}", &progress).is_err());
     }
 }

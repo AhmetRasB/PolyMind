@@ -138,15 +138,17 @@ fn migrate(conn: &mut Connection) -> PmResult<()> {
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
     )
     .map_err(db)?;
-    let current: i64 = conn
-        .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
-        .map_err(db)?;
     for (i, sql) in MIGRATIONS.iter().enumerate() {
         let v = i as i64 + 1;
+        // IMMEDIATE takes the write lock before the version is read, so two processes opening the same
+        // database at once (desktop app and CLI) cannot both apply one migration ("table already exists").
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(db)?;
+        let current: i64 = tx
+            .query_row("SELECT COALESCE(MAX(version), 0) FROM schema_migrations", [], |r| r.get(0))
+            .map_err(db)?;
         if v <= current {
             continue;
         }
-        let tx = conn.transaction().map_err(db)?;
         tx.execute_batch(sql).map_err(db)?;
         tx.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)", params![v, now_ms()])
             .map_err(db)?;
@@ -201,7 +203,9 @@ impl SqliteStore {
     {
         let conn = self.conn.clone();
         tokio::task::spawn_blocking(move || {
-            let mut guard = conn.lock().map_err(|_| PmError::other("database lock poisoned"))?;
+            // A panic in an earlier closure poisons the mutex; the connection itself is still usable (an open
+            // transaction was rolled back when it was dropped), so recover instead of failing every call forever.
+            let mut guard = conn.lock().unwrap_or_else(|e| e.into_inner());
             f(&mut guard)
         })
         .await
@@ -256,7 +260,21 @@ fn fts_query(q: &str) -> Option<String> {
 }
 
 fn sessions_from_rows(rows: Vec<String>) -> PmResult<Vec<SessionMeta>> {
-    rows.iter().map(|j| from_json(j)).collect()
+    Ok(decode_list(rows, "session"))
+}
+
+/// Decode a list of independent rows, skipping (and logging) a row that no longer parses, so one damaged or
+/// outdated row cannot make the whole sidebar / agent list / project list fail to load.
+fn decode_list<T: serde::de::DeserializeOwned>(rows: Vec<String>, what: &str) -> Vec<T> {
+    rows.iter()
+        .filter_map(|j| match from_json::<T>(j) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                eprintln!("pm-store: skipping unreadable {what} row: {e}");
+                None
+            }
+        })
+        .collect()
 }
 
 fn collect_strings(conn: &Connection, sql: &str, p: impl rusqlite::Params) -> PmResult<Vec<String>> {
@@ -275,7 +293,7 @@ impl Store for SqliteStore {
                 "SELECT json FROM projects ORDER BY COALESCE(last_opened_at, created_at) DESC, name",
                 [],
             )?;
-            rows.iter().map(|j| from_json(j)).collect()
+            Ok(decode_list(rows, "project"))
         })
         .await
     }
@@ -520,7 +538,7 @@ impl Store for SqliteStore {
     async fn list_agents(&self) -> PmResult<Vec<AgentProfile>> {
         self.run(|c| {
             let rows = collect_strings(c, "SELECT json FROM agents ORDER BY json_extract(json,'$.builtin') DESC, json_extract(json,'$.name')", [])?;
-            rows.iter().map(|j| from_json(j)).collect()
+            Ok(decode_list(rows, "agent"))
         })
         .await
     }
@@ -711,13 +729,12 @@ impl Store for SqliteStore {
     async fn kv_list(&self, prefix: &str) -> PmResult<Vec<(String, serde_json::Value)>> {
         let prefix = prefix.to_string();
         self.run(move |c| {
-            // Escape LIKE wildcards in the prefix.
-            let esc = prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            // Exact, case-sensitive prefix match (LIKE is case-insensitive for ASCII, so "a/" would also list "A/").
             let mut stmt = c
-                .prepare("SELECT key, json FROM kv WHERE key LIKE ?1 ESCAPE '\\' ORDER BY key")
+                .prepare("SELECT key, json FROM kv WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key")
                 .map_err(db)?;
             let rows = stmt
-                .query_map(params![format!("{esc}%")], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .query_map(params![prefix], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
                 .map_err(db)?;
             let mut out = Vec::new();
             for r in rows {

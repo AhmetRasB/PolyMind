@@ -144,6 +144,17 @@ pub fn to_utc_ms(n: NaiveDateTime, zone: Zone) -> i64 {
     }
 }
 
+/// UTC ms -> local wall-clock time in `zone` (the inverse of [`to_utc_ms`] outside daylight-saving gaps).
+pub fn from_utc_ms(ms: i64, zone: Zone) -> Option<NaiveDateTime> {
+    let utc = chrono::DateTime::from_timestamp_millis(ms)?;
+    Some(match zone {
+        Zone::Iana(z) => utc.with_timezone(&z).naive_local(),
+        Zone::Utc => utc.naive_utc(),
+        Zone::Fixed(o) => utc.naive_utc().checked_add_signed(chrono::Duration::seconds(i64::from(o)))?,
+        Zone::Floating => utc.with_timezone(&Local).naive_local(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,5 +176,7 @@ mod tests {
         let summer = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap().and_hms_opt(9, 0, 0).unwrap();
         assert_eq!(to_utc_ms(winter, z), winter.and_utc().timestamp_millis() - 3_600_000);
         assert_eq!(to_utc_ms(summer, z), summer.and_utc().timestamp_millis() - 7_200_000);
+        assert_eq!(from_utc_ms(to_utc_ms(summer, z), z), Some(summer));
+        assert_eq!(from_utc_ms(to_utc_ms(winter, Zone::Fixed(10_800)), Zone::Fixed(10_800)), Some(winter));
     }
 }

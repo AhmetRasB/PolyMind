@@ -8,7 +8,7 @@ use pm_types::{RiskLevel, Tool, ToolContext, ToolOutput, ToolRegistry, ToolSpec}
 use serde::de::DeserializeOwned;
 
 use crate::spec::*;
-use crate::util::{sanitize_filename, unique_path};
+use crate::util::{sanitize_filename, write_unique};
 use crate::{ArtifactError, RenderOptions, Rendered, Result};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -237,14 +237,19 @@ impl Tool for ArtifactTool {
         let dir = self.resolve_dir(&ctx.cwd);
         let kind = self.kind;
         let cwd = ctx.cwd.clone();
+        let cancel = ctx.cancel.clone();
         let fut = tokio::task::spawn_blocking(move || -> Result<(PathBuf, Rendered)> {
             let opts = RenderOptions::with_base(&cwd);
             let (rendered, hint, title) = render(kind, input, opts)?;
+            // The caller stops waiting on cancel, but this blocking task runs on: do not leave a
+            // file behind for a call that was reported as cancelled.
+            if cancel.is_cancelled() {
+                return Err(ArtifactError::Render("cancelled".into()));
+            }
             std::fs::create_dir_all(&dir).map_err(|e| ArtifactError::Io(format!("{}: {e}", dir.display())))?;
             let fallback = if title.trim().is_empty() { kind.label().to_string() } else { title };
             let name = sanitize_filename(hint.as_deref().unwrap_or(&fallback), &fallback, rendered.ext);
-            let path = unique_path(&dir, &name);
-            std::fs::write(&path, &rendered.bytes).map_err(|e| ArtifactError::Io(format!("{}: {e}", path.display())))?;
+            let path = write_unique(&dir, &name, &rendered.bytes)?;
             Ok((path, rendered))
         });
         let res = tokio::select! {
@@ -271,7 +276,5 @@ impl Tool for ArtifactTool {
 /// Convenience for tests / callers without the tool layer.
 pub fn write_rendered(dir: &Path, name_hint: &str, r: &Rendered) -> Result<PathBuf> {
     std::fs::create_dir_all(dir).map_err(|e| ArtifactError::Io(e.to_string()))?;
-    let path = unique_path(dir, &sanitize_filename(name_hint, "artifact", r.ext));
-    std::fs::write(&path, &r.bytes).map_err(|e| ArtifactError::Io(e.to_string()))?;
-    Ok(path)
+    write_unique(dir, &sanitize_filename(name_hint, "artifact", r.ext), &r.bytes)
 }

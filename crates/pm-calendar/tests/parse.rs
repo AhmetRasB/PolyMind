@@ -74,3 +74,54 @@ fn window_limits_results_and_garbage_is_refused() {
     assert!(evs.iter().all(|e| e.start_ms < ms(2026, 1, 22, 0, 0)));
     assert!(parse_events("<html>Sign in</html>", 0, DAY).is_err());
 }
+
+fn cal(body: &str) -> String {
+    format!("BEGIN:VCALENDAR\nVERSION:2.0\n{body}END:VCALENDAR\n")
+}
+
+#[test]
+fn long_running_daily_series_still_reaches_the_window() {
+    // started in 2019: more occurrences before the window than the per-series cap
+    let feed = cal("BEGIN:VEVENT\nUID:daily@x\nDTSTART:20190101T090000Z\nDTEND:20190101T091500Z\nRRULE:FREQ=DAILY\nSUMMARY:Standup\nEND:VEVENT\n");
+    let evs = parse_events(&feed, ms(2026, 1, 1, 0, 0), ms(2026, 1, 8, 0, 0)).unwrap();
+    assert_eq!(evs.len(), 7);
+    assert_eq!(evs[0].start_ms, ms(2026, 1, 1, 9, 0));
+    // COUNT still counts from DTSTART
+    let feed = cal("BEGIN:VEVENT\nUID:c@x\nDTSTART:20251229T090000Z\nRRULE:FREQ=DAILY;COUNT=5\nSUMMARY:c\nEND:VEVENT\n");
+    let evs = parse_events(&feed, ms(2026, 1, 1, 0, 0), ms(2026, 2, 1, 0, 0)).unwrap();
+    assert_eq!(evs.iter().map(|e| e.start_ms).collect::<Vec<_>>(), vec![ms(2026, 1, 1, 9, 0), ms(2026, 1, 2, 9, 0)]);
+}
+
+#[test]
+fn exdate_without_zone_or_as_date_and_rdate_in_another_zone() {
+    let feed = cal(
+        "BEGIN:VEVENT\nUID:w@x\nDTSTART;TZID=Europe/Berlin:20260105T090000\nDTEND;TZID=Europe/Berlin:20260105T100000\nRRULE:FREQ=WEEKLY;COUNT=4\n\
+EXDATE:20260112T090000\nEXDATE;VALUE=DATE:20260119\nRDATE:20260107T120000Z\nRDATE;VALUE=PERIOD:20260108T120000Z/PT1H\nSUMMARY:w\nEND:VEVENT\n",
+    );
+    let evs = parse_events(&feed, ms(2026, 1, 1, 0, 0), ms(2026, 2, 1, 0, 0)).unwrap();
+    let starts: Vec<i64> = evs.iter().map(|e| e.start_ms).collect();
+    // 5th and 26th from the rule (12th and 19th excluded), plus the two RDATEs at 12:00 UTC
+    assert_eq!(starts, vec![ms(2026, 1, 5, 8, 0), ms(2026, 1, 7, 12, 0), ms(2026, 1, 8, 12, 0), ms(2026, 1, 26, 8, 0)]);
+}
+
+#[test]
+fn all_day_series_exdate() {
+    let feed = cal("BEGIN:VEVENT\nUID:a@x\nDTSTART;VALUE=DATE:20260105\nRRULE:FREQ=DAILY;COUNT=3\nEXDATE;VALUE=DATE:20260106\nSUMMARY:a\nEND:VEVENT\n");
+    let evs = parse_events(&feed, ms(2026, 1, 1, 0, 0), ms(2026, 2, 1, 0, 0)).unwrap();
+    assert_eq!(evs.iter().map(|e| e.start_date.clone().unwrap()).collect::<Vec<_>>(), vec!["2026-01-05", "2026-01-07"]);
+}
+
+#[test]
+fn hostile_values_do_not_panic() {
+    let feed = cal(
+        "BEGIN:VTIMEZONE\nTZID:Odd\nBEGIN:STANDARD\nTZOFFSETTO:+\u{e7}\u{e7}00\nEND:STANDARD\nEND:VTIMEZONE\n\
+BEGIN:VEVENT\nUID:1@x\nDTSTART;VALUE=DATE:2026\u{e7}\u{e7}\u{e7}\u{e7}\nSUMMARY:a\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:2@x\nDTSTART:20260105T090000Z\nDURATION:P99999999999999999W\nSUMMARY:b\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:3@x\nDTSTART:20260105T090000Z\nDURATION:PT9223372036854775S\nSUMMARY:c\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:4@x\nDTSTART;VALUE=DATE:20260105\nDURATION:P99999999999D\nSUMMARY:d\nEND:VEVENT\n\
+BEGIN:VEVENT\nUID:5@x\nDTSTART;TZID=Odd:20260105T090000\nRRULE:FREQ=WEEKLY;INTERVAL=4294967295\nSUMMARY:e\nEND:VEVENT\n",
+    );
+    let evs = parse_events(&feed, ms(2026, 1, 1, 0, 0), ms(2026, 2, 1, 0, 0)).unwrap();
+    assert!(evs.iter().any(|e| e.uid == "4@x" && e.all_day));
+    assert!(evs.iter().any(|e| e.uid == "5@x"));
+}

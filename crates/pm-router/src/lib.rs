@@ -459,7 +459,7 @@ impl Router {
 
     /// Deletes a custom provider (or reverts a built-in override), its keys and cached models.
     pub async fn delete_custom_provider(&self, provider_id: &str) -> PmResult<()> {
-        let labels: Vec<String> = {
+        let (labels, overrides_builtin): (Vec<String>, bool) = {
             let mut st = self.st.write().unwrap();
             let before = st.custom.len();
             st.custom.retain(|c| c.id != provider_id);
@@ -470,15 +470,18 @@ impl Router {
             st.health.remove(provider_id);
             if !st.builtin.iter().any(|b| b.id == provider_id) {
                 st.enabled.remove(provider_id);
-                st.keys.remove(provider_id).map(|l| l.into_iter().map(|k| k.label).collect()).unwrap_or_default()
+                (st.keys.remove(provider_id).map(|l| l.into_iter().map(|k| k.label).collect()).unwrap_or_default(), false)
             } else {
-                Vec::new()
+                (Vec::new(), true)
             }
         };
         for l in labels {
             let _ = self.secrets.delete(provider_id, &l).await;
         }
-        let _ = self.store.kv_delete(&format!("{KEYS_PREFIX}{provider_id}")).await;
+        // Reverting a built-in override keeps the built-in's keys: their persisted list must survive a restart.
+        if !overrides_builtin {
+            let _ = self.store.kv_delete(&format!("{KEYS_PREFIX}{provider_id}")).await;
+        }
         self.persist_custom().await?;
         self.persist_enabled().await?;
         self.persist_models().await;

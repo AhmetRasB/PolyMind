@@ -110,7 +110,7 @@ pub fn guide(os: &str, has_brew: bool, model: &WhisperModel) -> Vec<Step> {
     let download = if os == "windows" {
         format!("New-Item -ItemType Directory -Force \"$HOME\\.polymind\\models\\whisper\" | Out-Null; Invoke-WebRequest -Uri {} -OutFile \"{path}\"", model.url)
     } else {
-        format!("mkdir -p \"$HOME/.polymind/models/whisper\" && curl -L -o \"{path}\" {}", model.url)
+        format!("mkdir -p \"$HOME/.polymind/models/whisper\" && curl -fL -o \"{path}\" {}", model.url)
     };
     steps.push(Step { id: "download", title: format!("Download the {} model (about {} MB)", model.id, model.size_mb), command: Some(download), note: Some("From the official ggerganov/whisper.cpp repository on Hugging Face.".into()) });
     let bin = if os == "windows" { ".\\whisper-server.exe" } else if os == "macos" { "whisper-server" } else { "./build/bin/whisper-server" };
@@ -147,7 +147,7 @@ mod tests {
         let model = models().remove(0);
         let mac = guide("macos", true, &model);
         assert_eq!(mac[0].command.as_deref(), Some("brew install whisper-cpp"));
-        assert!(mac[1].command.as_ref().unwrap().contains("curl -L -o"));
+        assert!(mac[1].command.as_ref().unwrap().contains("curl -fL -o"));
         assert!(mac[2].command.as_ref().unwrap().contains("--port 8080"));
         assert_eq!(mac.iter().map(|s| s.id).collect::<Vec<_>>(), ["install", "download", "start"]);
         let win = guide("windows", false, &model);

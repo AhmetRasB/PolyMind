@@ -47,12 +47,22 @@ pub(crate) fn start(sink: Sink) -> Result<BackendHandle, CaptureError> {
             let _ = child.kill();
             return;
         };
+        // parec exits at once when no PulseAudio/PipeWire server answers: report that instead of a silent source.
+        let t = std::time::Instant::now();
+        while t.elapsed() < Duration::from_millis(300) {
+            if let Ok(Some(status)) = child.try_wait() {
+                ready(Err(CaptureError::Device(format!("parec stopped right away ({status}); is PulseAudio or PipeWire running?"))));
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
         ready(Ok(()));
         let reader = std::thread::spawn(move || {
             let mut buf = vec![0u8; 4800 * 8];
             let mut rest: Vec<u8> = Vec::new();
             loop {
                 match out.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         rest.extend_from_slice(&buf[..n]);

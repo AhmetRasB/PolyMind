@@ -295,6 +295,7 @@ fn non_json_line(data: &str) -> Vec<StreamEvent> {
 #[derive(Default)]
 pub struct ClaudeDecoder {
     partial_text: bool,
+    partial_thinking: bool,
     emitted: bool,
     done: bool,
 }
@@ -318,6 +319,7 @@ impl Decoder for ClaudeDecoder {
                         }
                         Some("thinking_delta") => {
                             if let Some(t) = ev.pointer("/delta/thinking").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
+                                self.partial_thinking = true;
                                 out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
                             }
                         }
@@ -340,7 +342,8 @@ impl Decoder for ClaudeDecoder {
                                     out.push(StreamEvent::TextDelta { text: t.to_string() });
                                 }
                             }
-                            "thinking" if !self.partial_text => {
+                            // already streamed as `thinking_delta` partials: do not repeat it
+                            "thinking" if !self.partial_thinking => {
                                 if let Some(t) = b.get("thinking").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
                                     out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
                                 }
@@ -354,6 +357,7 @@ impl Decoder for ClaudeDecoder {
                     }
                 }
                 self.partial_text = false;
+                self.partial_thinking = false;
             }
             "result" => {
                 let is_error = v.get("is_error").and_then(|e| e.as_bool()).unwrap_or(false)
@@ -865,6 +869,23 @@ mod tests {
         assert_eq!(text, "Let me look.\n⚙ Read(a.rs)\nDone.");
         assert!(evs.iter().any(|e| matches!(e, StreamEvent::Usage { usage } if usage.input_tokens == 15 && usage.output_tokens == 9)));
         assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::EndTurn }));
+    }
+
+    #[test]
+    fn claude_streamed_thinking_is_not_repeated() {
+        let fx = [
+            json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"plan"}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash","input":{"command":"ls"}}]}}),
+            json!({"type":"assistant","message":{"content":[{"type":"thinking","thinking":"unstreamed"}]}}),
+            json!({"type":"result","subtype":"success","is_error":false,"result":""}),
+        ]
+        .iter()
+        .map(|v| v.to_string() + "\n")
+        .collect::<String>();
+        let evs = replay(Framing::Ndjson, ClaudeDecoder::default(), &fx, 1000).unwrap();
+        let thinking: Vec<&str> = evs.iter().filter_map(|e| if let StreamEvent::ThinkingDelta { text, .. } = e { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(thinking, vec!["plan", "unstreamed"]);
     }
 
     #[test]

@@ -26,6 +26,8 @@ use pm_types::*;
 use serde::{Deserialize, Serialize};
 
 pub(crate) const MAX_AGENT_DEPTH: u32 = 3;
+/// Attachments are clipped to 100 000 bytes; reading a little more keeps the "[truncated]" marker accurate.
+const MAX_ATTACHMENT_READ: u64 = 400_000;
 
 /// Default permission profile of headless runs (channels, webhooks, automations, gateway): read inside the
 /// project only. No network, no edits, no commands, no MCP, never YOLO. An automation may opt in to more
@@ -568,7 +570,13 @@ impl Engine {
         let mut parts = vec![ContentPart::text(text)];
         for path in &args.attachments {
             let p = path.clone();
-            let content = tokio::task::spawn_blocking(move || std::fs::read(&p).map(|b| String::from_utf8_lossy(&b).into_owned()))
+            // Read a bounded prefix only: a huge attachment (a log, a disk image) must not be loaded whole just to be clipped.
+            let content = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                std::fs::File::open(&p)?.take(MAX_ATTACHMENT_READ).read_to_end(&mut buf)?;
+                Ok::<_, std::io::Error>(String::from_utf8_lossy(&buf).into_owned())
+            })
                 .await
                 .ok()
                 .and_then(|r| r.ok());
@@ -726,11 +734,28 @@ impl Engine {
             let before: HashSet<&str> = msgs[..idx].iter().map(|m| m.id.as_str()).collect();
             let cps = self.deps.store.list_checkpoints(session_id).await.unwrap_or_default();
             if cps.iter().any(|c| !before.contains(c.message_id.as_str())) {
-                if let Some(prev) = cps.iter().filter(|c| before.contains(c.message_id.as_str())).max_by_key(|c| c.created_at) {
-                    if let Err(e) = cp.restore(cwd, prev).await {
-                        self.notice(NoticeLevel::Warn, format!("Could not restore files before edit: {e}"));
+                // The state to go back to: the last snapshot before the edited message, else the "before <tool>"
+                // baseline taken right before the first change after it (the first edit of a chat has no earlier one).
+                let prev = cps.iter().filter(|c| before.contains(c.message_id.as_str())).max_by_key(|c| c.created_at).or_else(|| {
+                    cps.iter()
+                        .filter(|c| !before.contains(c.message_id.as_str()))
+                        .min_by_key(|c| c.created_at)
+                        .filter(|c| c.label.as_deref().is_some_and(|l| l.starts_with("before ")))
+                });
+                match prev {
+                    Some(prev) => {
+                        if let Err(e) = cp.restore(cwd, prev).await {
+                            self.notice(NoticeLevel::Warn, format!("Could not restore files before edit: {e}"));
+                        }
                     }
+                    None => self.notice(NoticeLevel::Warn, "Files changed after this message were not restored: no checkpoint from before them exists."),
                 }
+            }
+        }
+        // A summary that covers messages about to be dropped would bring them back into the model's context.
+        if let Some(sum) = compact::load_summary(&self.deps.store, session_id).await {
+            if !msgs[..idx].iter().any(|m| m.id == sum.upto) {
+                let _ = compact::clear_summary(&self.deps.store, session_id).await;
             }
         }
         self.deps.store.truncate_after(session_id, message_id).await?;

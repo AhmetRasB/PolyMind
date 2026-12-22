@@ -374,3 +374,64 @@ async fn migration_v3_upgrades_a_v2_database() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn kv_list_prefix_is_case_sensitive_and_literal() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.kv_set("ch/abc/1", &serde_json::json!(1)).await.unwrap();
+    s.kv_set("ch/ABC/1", &serde_json::json!(2)).await.unwrap();
+    s.kv_set("ch/a%c/1", &serde_json::json!(3)).await.unwrap();
+    s.kv_set("ch/a\\c/1", &serde_json::json!(4)).await.unwrap();
+    s.kv_set("ch/ğüş/1", &serde_json::json!(5)).await.unwrap();
+    let keys = |l: Vec<(String, serde_json::Value)>| l.into_iter().map(|(k, _)| k).collect::<Vec<_>>();
+    assert_eq!(keys(s.kv_list("ch/abc/").await.unwrap()), vec!["ch/abc/1"]);
+    assert_eq!(keys(s.kv_list("ch/ABC/").await.unwrap()), vec!["ch/ABC/1"]);
+    assert_eq!(keys(s.kv_list("ch/a%").await.unwrap()), vec!["ch/a%c/1"]);
+    assert_eq!(keys(s.kv_list("ch/a\\").await.unwrap()), vec!["ch/a\\c/1"]);
+    assert_eq!(keys(s.kv_list("ch/ğü").await.unwrap()), vec!["ch/ğüş/1"]);
+    assert_eq!(s.kv_list("").await.unwrap().len(), 6); // includes the seed marker
+}
+
+#[tokio::test]
+async fn one_bad_row_does_not_break_lists() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    s.upsert_session(&session("ok", None, None, 1)).await.unwrap();
+    {
+        let c = s.conn.lock().unwrap();
+        c.execute("INSERT INTO sessions(id, updated_at, json) VALUES ('bad', 2, '{\"id\":\"bad\"}')", []).unwrap();
+        c.execute("INSERT INTO agents(id, json) VALUES ('bad', '{\"id\":\"bad\"}')", []).unwrap();
+        c.execute("INSERT INTO projects(id, path, name, created_at, json) VALUES ('bad', '/x', 'x', 1, '{}')", []).unwrap();
+    }
+    let l = s.list_sessions(None, true).await.unwrap();
+    assert_eq!(l.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), vec!["ok"]);
+    assert_eq!(s.list_agents().await.unwrap().len(), 6);
+    assert!(s.list_projects().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn store_survives_a_panic_inside_a_db_call() {
+    let s = SqliteStore::open_in_memory().unwrap();
+    let r = s.run(|_c| -> PmResult<()> { panic!("boom") }).await;
+    assert!(r.is_err());
+    s.kv_set("after", &serde_json::json!(1)).await.unwrap();
+    assert_eq!(s.kv_get("after").await.unwrap(), Some(serde_json::json!(1)));
+}
+
+#[tokio::test]
+async fn concurrent_first_open_of_one_file() {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    let path = dir.join("db.sqlite");
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let p = path.clone();
+            std::thread::spawn(move || SqliteStore::open(&p).map(|_| ()))
+        })
+        .collect();
+    for h in handles {
+        h.join().unwrap().unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(s.list_agents().await.unwrap().len(), 6);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

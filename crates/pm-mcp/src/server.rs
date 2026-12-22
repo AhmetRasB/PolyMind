@@ -190,6 +190,23 @@ fn diverse_free(models: &[ModelInfo], n: usize) -> Vec<String> {
     out
 }
 
+/// Most models one `council` call fans out to: a client must not be able to start hundreds of parallel requests.
+const MAX_COUNCIL_MODELS: usize = 8;
+
+/// The `models` argument of `council`: trimmed, non-empty, de-duplicated, at most [`MAX_COUNCIL_MODELS`].
+fn council_models(v: Option<&Value>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for m in v.and_then(|v| v.as_array()).into_iter().flatten().filter_map(|x| x.as_str()).map(str::trim) {
+        if out.len() >= MAX_COUNCIL_MODELS {
+            break;
+        }
+        if !m.is_empty() && !out.iter().any(|o| o == m) {
+            out.push(m.to_string());
+        }
+    }
+    out
+}
+
 fn text_result(s: impl Into<String>) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(s)])
 }
@@ -227,11 +244,7 @@ impl PolymindServer {
                     return error_result("`prompt` is required");
                 };
                 let synthesize = args.get("synthesize").and_then(|v| v.as_bool()).unwrap_or(false);
-                let mut models: Vec<String> = args
-                    .get("models")
-                    .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-                    .unwrap_or_default();
+                let mut models = council_models(args.get("models"));
                 if models.is_empty() {
                     models = diverse_free(&self.router.list_models().await, 3);
                 }
@@ -268,7 +281,8 @@ impl PolymindServer {
                     for (m, a) in &ok_answers {
                         p.push_str(&format!("### {m}\n{a}\n\n"));
                     }
-                    let first = models.first().cloned();
+                    // the first member that actually answered merges (a failed first member would just fail again)
+                    let first = ok_answers.first().map(|(m, _)| m.clone());
                     match ask(&self.router, first.as_deref(), Some("You synthesize answers from several AI models."), &p, cancel).await {
                         Ok((used, t)) => out.push_str(&format!("## Synthesis ({used})\n{t}\n")),
                         Err(e) => out.push_str(&format!("## Synthesis\n(failed: {e})\n")),
@@ -361,6 +375,16 @@ mod tests {
         assert!(!picked.iter().any(|p| p.starts_with("openai")));
         let provs: std::collections::HashSet<_> = picked.iter().map(|p| p.split('/').next().unwrap()).collect();
         assert_eq!(provs.len(), 3);
+    }
+
+    #[test]
+    fn council_models_are_cleaned_and_capped() {
+        let v = json!(["groq/a", " groq/a ", "", 3, "nim/b"]);
+        assert_eq!(council_models(Some(&v)), vec!["groq/a", "nim/b"]);
+        let many: Vec<String> = (0..50).map(|i| format!("p/m{i}")).collect();
+        assert_eq!(council_models(Some(&json!(many))).len(), MAX_COUNCIL_MODELS);
+        assert!(council_models(None).is_empty());
+        assert!(council_models(Some(&json!("groq/a"))).is_empty());
     }
 
     #[test]

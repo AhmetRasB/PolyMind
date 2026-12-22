@@ -184,21 +184,10 @@ pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<Hist
                 }
             }
             let json = p.with_extension("json");
-            let (mut title, mut status, mut rounds) = (String::new(), String::new(), 0usize);
-            if out.len() < 300 && json.exists() {
-                if let Ok(bytes) = std::fs::read(&json) {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        let first_prompt = v["turns"][0]["userPrompt"].as_str().unwrap_or("");
-                        title = v["title"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| task_title(first_prompt));
-                        status = v["status"].as_str().unwrap_or("").to_string();
-                        rounds = v["rounds"].as_u64().map(|n| n as usize).or_else(|| v["turns"].as_array().map(Vec::len)).unwrap_or(0);
-                    }
-                }
-            }
             out.push(HistoryEntry {
-                title,
-                status,
-                rounds,
+                title: String::new(),
+                status: String::new(),
+                rounds: 0,
                 file_name: p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
                 size_bytes: e.metadata().map(|m| m.len()).unwrap_or(0),
                 json_path: json.exists().then_some(json),
@@ -208,6 +197,16 @@ pub async fn list_history(history_dir: &Path, project: Option<&str>) -> Vec<Hist
             });
         }
         out.sort_by(|a, b| b.file_name.cmp(&a.file_name));
+        // Title / status / rounds of the newest 300 sessions (after sorting, so the newest are never left blank).
+        for entry in out.iter_mut().take(300) {
+            let Some(json) = &entry.json_path else { continue };
+            let Ok(bytes) = std::fs::read(json) else { continue };
+            let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { continue };
+            let first_prompt = v["turns"][0]["userPrompt"].as_str().unwrap_or("");
+            entry.title = v["title"].as_str().map(str::to_string).filter(|s| !s.is_empty()).unwrap_or_else(|| task_title(first_prompt));
+            entry.status = v["status"].as_str().unwrap_or("").to_string();
+            entry.rounds = v["rounds"].as_u64().map(|n| n as usize).or_else(|| v["turns"].as_array().map(Vec::len)).unwrap_or(0);
+        }
         out
     })
     .await
@@ -260,6 +259,20 @@ mod tests {
         assert_eq!(json["roles"]["coder"], "codex");
         assert!(json["plan"].as_str().unwrap().contains("BODY"));
         assert_eq!(task_title(&"x".repeat(200)).chars().count(), 80);
+    }
+
+    #[tokio::test]
+    async fn the_newest_sessions_always_carry_their_title() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..305 {
+            let stem = format!("2026-01-01_00-{:02}-{:02}_p", i / 60, i % 60);
+            std::fs::write(d.path().join(format!("{stem}.md")), "x").unwrap();
+            std::fs::write(d.path().join(format!("{stem}.json")), format!(r#"{{"title":"task {i}","status":"completed","rounds":1}}"#)).unwrap();
+        }
+        let list = list_history(d.path(), None).await;
+        assert_eq!(list.len(), 305);
+        assert_eq!(list[0].title, "task 304");
+        assert!(list[..300].iter().all(|e| !e.title.is_empty()));
     }
 
     #[tokio::test]

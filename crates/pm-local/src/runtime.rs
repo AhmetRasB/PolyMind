@@ -29,10 +29,26 @@ impl Default for Endpoints {
     }
 }
 
-/// `http://host:11434/api` or `.../` -> `http://host:11434`.
+/// `http://host:11434/api`, `http://host:11434/v1` (OpenAI-compatible URL) or `.../` -> `http://host:11434`.
 pub fn ollama_root(base: &str) -> String {
     let b = base.trim().trim_end_matches('/');
-    b.strip_suffix("/api").unwrap_or(b).trim_end_matches('/').to_string()
+    b.strip_suffix("/api").or_else(|| b.strip_suffix("/v1")).unwrap_or(b).trim_end_matches('/').to_string()
+}
+
+/// The `OLLAMA_HOST` value that makes `ollama serve` listen where `root` points.
+/// `Ok(None)` when the root cannot be parsed (keep Ollama's default), `Err(host)` when it is another machine.
+pub fn ollama_serve_host(root: &str) -> Result<Option<String>, String> {
+    let Ok(u) = reqwest::Url::parse(root) else { return Ok(None) };
+    let Some(host) = u.host_str() else { return Ok(None) };
+    let port = u.port_or_known_default().unwrap_or(11434);
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    match h.as_str() {
+        "localhost" | "127.0.0.1" => Ok(Some(format!("127.0.0.1:{port}"))),
+        "::1" => Ok(Some(format!("[::1]:{port}"))),
+        "0.0.0.0" => Ok(Some(format!("0.0.0.0:{port}"))),
+        _ if h.starts_with("127.") => Ok(Some(format!("{h}:{port}"))),
+        _ => Err(host.to_string()),
+    }
 }
 
 /// `http://host:1234/v1` -> `http://host:1234`.
@@ -200,8 +216,9 @@ pub fn parse_lms_status(out: &str) -> (bool, Option<u16>) {
     for l in clean.lines() {
         let low = l.to_ascii_lowercase();
         if low.contains("server") {
-            let on = low.contains(": on") || low.contains(" on ") || low.contains("running");
-            let off = low.contains(": off") || low.contains("not running") || low.contains("stopped");
+            let words: Vec<&str> = low.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect();
+            let on = words.contains(&"on") || words.contains(&"running");
+            let off = words.contains(&"off") || low.contains("not running") || words.contains(&"stopped");
             let port = low.split("port").nth(1).and_then(|r| r.chars().skip_while(|c| !c.is_ascii_digit()).take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok());
             return (on && !off, port);
         }
@@ -302,21 +319,42 @@ pub async fn start_runtime(id: &str, ep: &Endpoints) -> Result<(), LocalError> {
             if probe_ollama(&c, &root).await.is_some() {
                 return Ok(());
             }
+            // Listen where the configured endpoint points (a custom port would otherwise never answer).
+            let bind = ollama_serve_host(&root).map_err(|h| LocalError::Unsupported(format!("Ollama at {h} runs on another machine; start it there")))?;
             let bin = tokio::task::spawn_blocking(ollama_binary).await.ok().flatten().ok_or_else(|| LocalError::Failed("Ollama is not installed".into()))?;
             let mut cmd = std::process::Command::new(bin);
             cmd.arg("serve").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            if let Some(b) = bind {
+                cmd.env("OLLAMA_HOST", b);
+            }
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
                 cmd.creation_flags(crate::proc::CREATE_NO_WINDOW | crate::proc::DETACHED_PROCESS);
             }
-            cmd.spawn().map_err(|e| LocalError::Failed(format!("cannot start ollama: {e}")))?;
+            let mut child = cmd.spawn().map_err(|e| LocalError::Failed(format!("cannot start ollama: {e}")))?;
             for _ in 0..50 {
                 tokio::time::sleep(Duration::from_millis(500)).await;
                 if probe_ollama(&c, &root).await.is_some() {
+                    // The server keeps running on its own; reap it when it ends so no zombie is left behind.
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
                     return Ok(());
                 }
+                // `ollama serve` quit (port taken, broken install): say so now instead of waiting 25 s.
+                if let Ok(Some(st)) = child.try_wait() {
+                    // Another server (the desktop app) may have taken the port meanwhile: that is a success.
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                    if probe_ollama(&c, &root).await.is_some() {
+                        return Ok(());
+                    }
+                    return Err(LocalError::Failed(format!("ollama serve exited early ({st})")));
+                }
             }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
             Err(LocalError::Failed("Ollama did not answer within 25 s".into()))
         }
         LMSTUDIO => {
@@ -506,6 +544,9 @@ mod tests {
         assert_eq!(parse_lms_version("\u{1b}[1mlms\u{1b}[0m - LM Studio CLI - v0.0.47").as_deref(), Some("0.0.47"));
         assert_eq!(parse_lms_status("Server:  ON (port: 1234)\n"), (true, Some(1234)));
         assert_eq!(parse_lms_status("Server:  OFF\n"), (false, None));
+        assert!(parse_lms_status("Server:  ON").0); // no port, no trailing text
+        assert_eq!(parse_lms_status("The server is running on port 1234.\n"), (true, Some(1234)));
+        assert!(!parse_lms_status("The server is not running.\n").0);
         assert_eq!(parse_lms_status("nothing"), (false, None));
     }
 
@@ -514,6 +555,17 @@ mod tests {
         assert_eq!(ollama_root("http://localhost:11434/"), "http://localhost:11434");
         assert_eq!(ollama_root("http://h:1/api"), "http://h:1");
         assert_eq!(lmstudio_root("http://localhost:1234/v1/"), "http://localhost:1234");
+        assert_eq!(ollama_root("http://localhost:11434/v1"), "http://localhost:11434");
+    }
+
+    #[test]
+    fn serve_host_follows_endpoint() {
+        assert_eq!(ollama_serve_host("http://localhost:11500"), Ok(Some("127.0.0.1:11500".into())));
+        assert_eq!(ollama_serve_host("http://127.0.0.1:11434"), Ok(Some("127.0.0.1:11434".into())));
+        assert_eq!(ollama_serve_host("http://[::1]:9000"), Ok(Some("[::1]:9000".into())));
+        assert_eq!(ollama_serve_host("http://localhost"), Ok(Some("127.0.0.1:80".into())));
+        assert_eq!(ollama_serve_host("http://192.168.1.20:11434"), Err("192.168.1.20".into()));
+        assert_eq!(ollama_serve_host("not a url"), Ok(None));
     }
 
     #[test]

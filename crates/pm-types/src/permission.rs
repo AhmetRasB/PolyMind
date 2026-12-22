@@ -25,9 +25,10 @@ pub enum RiskLevel {
     Dangerous,
 }
 
-/// Auto-approve toggles (Cline parity + extras).
+/// Auto-approve toggles (Cline parity + extras). Missing fields take the conservative `Default` values, so a
+/// partial profile (older settings, an automation's `permissions`) loads instead of failing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AutoApprove {
     pub read_project: bool,
     pub read_all: bool,

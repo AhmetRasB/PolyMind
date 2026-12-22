@@ -619,3 +619,67 @@ async fn keyless_auth_error_skips_model_not_provider() {
     drain(s).await;
     assert_eq!(calls_of(&calls), vec!["kilo||kilo-auto/free"]);
 }
+
+#[tokio::test]
+async fn missing_key_is_reported_as_missing_not_cooling() {
+    let (r, calls) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let t = model_target("openai/gpt-6.3-astra", &[]);
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::Auth { .. }), "{e:?}");
+    let s = e.to_string();
+    assert!(s.contains("no usable key (missing or disabled)") && !s.contains("cooling"), "{s}");
+    assert!(calls_of(&calls).is_empty());
+}
+
+#[tokio::test]
+async fn endpoint_errors_do_not_burn_every_key_of_the_same_model() {
+    let (r, calls) = setup(|p, _, _| match p {
+        "groq" => Behavior::Err(ProviderError::network("connection reset")),
+        _ => Behavior::Ok("cerebras"),
+    })
+    .await;
+    r.add_key("groq", "a", "g1").await.unwrap();
+    r.add_key("groq", "b", "g2").await.unwrap();
+    r.add_key("groq", "c", "g3").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "cerebras");
+    assert_eq!(m.provider, "cerebras");
+    let log = calls_of(&calls);
+    assert_eq!(log.iter().filter(|c| c.starts_with("groq|")).count(), 1, "{log:?}");
+}
+
+#[tokio::test]
+async fn auto_bad_request_moves_to_the_next_model_not_the_next_key() {
+    let (r, calls) = setup(|p, _, _| if p == "groq" { Behavior::Err(ProviderError::bad_request("Provider returned error")) } else { Behavior::Ok("ok") }).await;
+    r.add_key("groq", "a", "g1").await.unwrap();
+    r.add_key("groq", "b", "g2").await.unwrap();
+    let p = RoutingPrefs { only: vec!["groq".into()], ..prefs() };
+    let _ = r.chat_stream(&RouteTarget::Auto { tags: vec![] }, &p, req("x"), CancellationToken::new()).await;
+    let log = calls_of(&calls);
+    let mut models: Vec<&str> = log.iter().map(|c| c.rsplit('|').next().unwrap()).collect();
+    let n = models.len();
+    models.dedup();
+    assert_eq!(models.len(), n, "same model retried with another key: {log:?}");
+}
+
+#[tokio::test]
+async fn reverting_a_builtin_override_keeps_its_keys_across_restart() {
+    let store = Arc::new(MemStore::default());
+    let secrets = Arc::new(MemorySecrets::new());
+    let calls = Arc::new(Calls::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls });
+    let r = Router::build(store.clone(), secrets.clone(), factory.clone(), Router::builtin_catalog(), false).await.unwrap();
+    r.add_key("groq", "a", "gsk_abcdefghijklmnop").await.unwrap();
+    let mut cfg = r.require_config("groq").unwrap();
+    cfg.base_url = Some("http://localhost:9/v1".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.delete_custom_provider("groq").await.unwrap();
+
+    let r2 = Router::build(store, secrets, factory, Router::builtin_catalog(), false).await.unwrap();
+    let st = r2.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    assert!(st.config.builtin);
+    assert_eq!(st.keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), vec!["a"]);
+}

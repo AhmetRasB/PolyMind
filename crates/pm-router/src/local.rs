@@ -107,24 +107,18 @@ fn local_model_info(provider: &str, name: &str) -> ModelInfo {
     }
 }
 
-fn parse_models(id: &str, v: &serde_json::Value) -> Vec<String> {
-    let mut out = Vec::new();
-    if id == "ollama" {
-        if let Some(a) = v.get("models").and_then(|m| m.as_array()) {
-            for m in a {
-                if let Some(n) = m.get("name").or_else(|| m.get("model")).and_then(|n| n.as_str()) {
-                    out.push(n.to_string());
-                }
-            }
-        }
-    } else if let Some(a) = v.get("data").and_then(|m| m.as_array()) {
-        for m in a {
-            if let Some(n) = m.get("id").and_then(|n| n.as_str()) {
-                out.push(n.to_string());
-            }
-        }
-    }
-    out
+/// Model names from a runtime's listing; `None` when the answer does not look like that runtime's
+/// API at all (another web server on the same port answering 200 with HTML or unrelated JSON).
+fn parse_models(id: &str, v: &serde_json::Value) -> Option<Vec<String>> {
+    let (field, name_keys): (&str, &[&str]) = if id == "ollama" { ("models", &["name", "model"]) } else { ("data", &["id"]) };
+    let a = v.get(field)?.as_array()?;
+    Some(
+        a.iter()
+            .filter_map(|m| name_keys.iter().find_map(|k| m.get(*k).and_then(|n| n.as_str())))
+            .filter(|n| !n.trim().is_empty())
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 async fn probe(client: &reqwest::Client, id: &str, base: &str) -> Option<Vec<String>> {
@@ -134,8 +128,8 @@ async fn probe(client: &reqwest::Client, id: &str, base: &str) -> Option<Vec<Str
     if !resp.status().is_success() {
         return None;
     }
-    let v: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
-    Some(parse_models(id, &v))
+    let v: serde_json::Value = resp.json().await.ok()?;
+    parse_models(id, &v)
 }
 
 impl Router {
@@ -187,7 +181,10 @@ impl Router {
             for r in &runtimes {
                 if r.running {
                     st.local_running.insert(r.id.clone());
-                    if !r.models.is_empty() {
+                    if r.models.is_empty() {
+                        // runtime up but nothing loaded/pulled: drop models cached from an earlier run
+                        st.models.remove(&r.id);
+                    } else {
                         let infos = r.models.iter().map(|m| local_model_info(&r.id, m)).collect();
                         st.models.insert(r.id.clone(), infos);
                     }
@@ -200,5 +197,30 @@ impl Router {
             }
         }
         runtimes
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_models;
+    use serde_json::json;
+
+    #[test]
+    fn parses_runtime_listings() {
+        let o = json!({"models": [{"name": "llama3.2:3b"}, {"model": "qwen3:8b"}, {"name": ""}]});
+        assert_eq!(parse_models("ollama", &o), Some(vec!["llama3.2:3b".to_string(), "qwen3:8b".to_string()]));
+        let oa = json!({"object": "list", "data": [{"id": "gemma-3"}, {"object": "model"}]});
+        assert_eq!(parse_models("lmstudio", &oa), Some(vec!["gemma-3".to_string()]));
+        // running but empty is still a runtime
+        assert_eq!(parse_models("vllm", &json!({"data": []})), Some(vec![]));
+    }
+
+    #[test]
+    fn unrelated_servers_are_not_runtimes() {
+        // a dev server on :8000 / :8080 answering 200 with other JSON must not show up as vLLM / llama.cpp
+        assert_eq!(parse_models("vllm", &json!({"status": "ok"})), None);
+        assert_eq!(parse_models("llamacpp", &json!({"data": "x"})), None);
+        assert_eq!(parse_models("ollama", &json!({"data": []})), None);
+        assert_eq!(parse_models("jan", &serde_json::Value::Null), None);
     }
 }

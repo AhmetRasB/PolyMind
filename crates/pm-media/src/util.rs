@@ -213,8 +213,10 @@ pub async fn sleep_cancel(d: Duration, cancel: &CancellationToken) -> PResult<()
 pub fn b64_decode(s: &str) -> PResult<Vec<u8>> {
     let s = s.trim();
     let s = s.split_once(";base64,").map(|(_, r)| r).unwrap_or(s);
+    // Some APIs wrap long base64 payloads in lines; the decoder rejects whitespace.
+    let clean: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     base64::engine::general_purpose::STANDARD
-        .decode(s.as_bytes())
+        .decode(&clean)
         .map_err(|e| ProviderError::other(format!("invalid base64 data: {e}")))
 }
 
@@ -367,8 +369,12 @@ pub fn text_asset(text: String) -> MediaAsset {
     MediaAsset { path: String::new(), mime: "text/plain".into(), width: None, height: None, duration_secs: None, text: Some(text) }
 }
 
-/// Save a transcript as a `.txt` file and attach the text.
+/// Save a transcript as a `.txt` file and attach the text. An empty transcript (no speech in the audio) is a
+/// text-only asset with empty text, not an error: callers treat empty text as "nothing was said".
 pub async fn save_transcript(out_dir: &Path, text: String) -> PResult<MediaAsset> {
+    if text.trim().is_empty() {
+        return Ok(text_asset(String::new()));
+    }
     let mut a = save_bytes(out_dir, text.clone().into_bytes(), "txt").await?;
     a.mime = "text/plain".into();
     a.text = Some(text);

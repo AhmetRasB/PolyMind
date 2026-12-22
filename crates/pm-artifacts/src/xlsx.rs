@@ -72,11 +72,16 @@ pub fn unique_sheet_name(raw: &str, idx: usize, used: &[String]) -> String {
         s = format!("Sheet{}", idx + 1);
     }
     let trunc = |s: &str, n: usize| -> String { s.chars().take(n).collect() };
-    let mut name = trunc(&s, 31);
+    // Truncation can expose a trailing apostrophe / space, which Excel rejects.
+    let tidy = |s: String| -> String { s.trim_end().trim_end_matches('\'').trim_end().to_string() };
+    let mut name = tidy(trunc(&s, 31));
+    if name.is_empty() {
+        name = format!("Sheet{}", idx + 1);
+    }
     let mut k = 2;
     while used.iter().any(|u| u.to_lowercase() == name.to_lowercase()) || name.eq_ignore_ascii_case("history") {
         let suffix = format!(" ({k})");
-        name = format!("{}{}", trunc(&s, 31 - suffix.chars().count()), suffix);
+        name = format!("{}{}", tidy(trunc(&s, 31 - suffix.chars().count())), suffix);
         k += 1;
     }
     name
@@ -124,7 +129,9 @@ fn write_sheet(ws: &mut Worksheet, sh: &SheetSpec) -> Result<(usize, usize)> {
         ws.set_column_width(c as u16, w).map_err(xe)?;
     }
     if sh.freeze_rows > 0 || sh.freeze_cols > 0 {
-        ws.set_freeze_panes(sh.freeze_rows, sh.freeze_cols as u16).map_err(xe)?;
+        let rows = sh.freeze_rows.min(1_048_575);
+        let cols = sh.freeze_cols.min(16_383) as u16;
+        ws.set_freeze_panes(rows, cols).map_err(xe)?;
     } else if sh.header && sh.rows.len() > 1 {
         ws.set_freeze_panes(1, 0).map_err(xe)?;
     }
@@ -133,18 +140,22 @@ fn write_sheet(ws: &mut Worksheet, sh: &SheetSpec) -> Result<(usize, usize)> {
     }
     for m in &sh.merges {
         let (a, b) = m.split_once(':').ok_or_else(|| ArtifactError::Invalid(format!("bad merge range `{m}`")))?;
-        let (r1, c1) = parse_cell(a).ok_or_else(|| ArtifactError::Invalid(format!("bad merge range `{m}`")))?;
-        let (r2, c2) = parse_cell(b).ok_or_else(|| ArtifactError::Invalid(format!("bad merge range `{m}`")))?;
-        // keep the existing content of the top-left cell
-        let existing = sh.rows.get(r1 as usize).and_then(|r| r.get(c1 as usize));
-        let text = match existing {
-            Some(Cell::Text(t)) => t.clone(),
-            Some(Cell::Object(o)) => o.text.clone().or_else(|| o.value.as_ref().and_then(|v| v.as_str().map(String::from))).unwrap_or_default(),
-            Some(Cell::Number(n)) => n.to_string(),
-            _ => String::new(),
-        };
+        let (ra, ca) = parse_cell(a).ok_or_else(|| ArtifactError::Invalid(format!("bad merge range `{m}`")))?;
+        let (rb, cb) = parse_cell(b).ok_or_else(|| ArtifactError::Invalid(format!("bad merge range `{m}`")))?;
+        // accept reversed corners (`C3:A1`)
+        let (r1, c1, r2, c2) = (ra.min(rb), ca.min(cb), ra.max(rb), ca.max(cb));
+        if r1 == r2 && c1 == c2 {
+            return Err(ArtifactError::Invalid(format!("merge range `{m}` must span more than one cell")));
+        }
+        // Merge empty, then rewrite the top-left cell with its own type (number, date, formula,
+        // bool, text): merging with a string would turn numbers into text and drop formulas.
         let fmt = Format::new().set_align(FormatAlign::Center).set_bold();
-        ws.merge_range(r1, c1, r2, c2, &text, &fmt).map_err(xe)?;
+        ws.merge_range(r1, c1, r2, c2, "", &fmt).map_err(xe)?;
+        if let Some(cell) = sh.rows.get(r1 as usize).and_then(|r| r.get(c1 as usize)) {
+            if !matches!(cell, Cell::Null(())) {
+                write_cell_with(ws, r1, c1, cell, fmt, false)?;
+            }
+        }
     }
     Ok((n_cells, n_formulas))
 }
@@ -159,6 +170,11 @@ fn write_cell(ws: &mut Worksheet, r: u32, c: u16, cell: &Cell, header: bool) -> 
             .set_border(FormatBorder::Thin)
             .set_text_wrap();
     }
+    write_cell_with(ws, r, c, cell, base, header)
+}
+
+/// Write one cell on top of `base`; a null cell is written as a styled blank only if `header`.
+fn write_cell_with(ws: &mut Worksheet, r: u32, c: u16, cell: &Cell, base: Format, header: bool) -> Result<(f64, bool)> {
     match cell {
         Cell::Null(()) => {
             if header {

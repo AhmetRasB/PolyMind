@@ -54,6 +54,11 @@ pub fn comfy_workflow(ckpt: &str, prompt: &str, negative: &str, w: u32, h: u32, 
     })
 }
 
+/// ComfyUI latent side: a multiple of 8 between 64 and 4096.
+pub fn comfy_dim(x: u32) -> u32 {
+    ((x / 8) * 8).clamp(64, 4096)
+}
+
 async fn probe(url: &str) -> bool {
     matches!(
         tokio::time::timeout(Duration::from_millis(600), client().get(url).send()).await,
@@ -117,7 +122,7 @@ impl MediaProvider for Local {
                 Ok(vec![save_transcript(out_dir, v.get("text").and_then(|t| t.as_str()).unwrap_or("").trim().to_string()).await?])
             }
             Some(MediaKind::Speech) => {
-                let body = json!({ "model": "kokoro", "input": req.prompt, "voice": req.voice.clone().unwrap_or_else(|| "af_heart".into()), "response_format": "mp3" });
+                let body = json!({ "model": "kokoro", "input": req.prompt, "voice": req.voice.as_deref().filter(|v| !v.trim().is_empty()).unwrap_or("af_heart"), "response_format": "mp3" });
                 let r = post_json(&format!("{}/v1/audio/speech", self.kokoro), &[], &body, &cancel)
                     .await
                     .map_err(|e| if matches!(e, ProviderError::Network { .. }) { down("Kokoro-FastAPI", &self.kokoro) } else { e })?;
@@ -125,7 +130,9 @@ impl MediaProvider for Local {
             }
             Some(MediaKind::Image) => {
                 let ckpt = model.strip_prefix("comfyui/").unwrap_or(model);
+                // Latent sizes must be multiples of 8.
                 let (w, h) = size_or(req, (512, 512));
+                let (w, h) = (comfy_dim(w), comfy_dim(h));
                 let seed = req.seed.unwrap_or_else(|| (now_ms() as u64) % 1_000_000_000);
                 let wf = comfy_workflow(ckpt, &req.prompt, req.negative_prompt.as_deref().unwrap_or(""), w, h, seed, count(req));
                 let body = json!({ "prompt": wf, "client_id": new_id() });
@@ -146,7 +153,7 @@ impl MediaProvider for Local {
                         let f = im.get("filename").and_then(|x| x.as_str()).unwrap_or("");
                         let sub = im.get("subfolder").and_then(|x| x.as_str()).unwrap_or("");
                         let ty = im.get("type").and_then(|x| x.as_str()).unwrap_or("output");
-                        let url = format!("{}/view?filename={}&subfolder={}&type={}", self.comfy, urlencoding::encode(f), urlencoding::encode(sub), ty);
+                        let url = format!("{}/view?filename={}&subfolder={}&type={}", self.comfy, urlencoding::encode(f), urlencoding::encode(sub), urlencoding::encode(ty));
                         out.push(save_bytes(out_dir, download(&url, &[], &cancel).await?, "png").await?);
                     }
                     return Ok(out);
@@ -192,5 +199,8 @@ mod tests {
         assert_eq!(w["4"]["inputs"]["ckpt_name"], "sd.safetensors");
         assert_eq!(w["5"]["inputs"]["height"], 768);
         assert_eq!(w["3"]["inputs"]["seed"], 5);
+        assert_eq!(comfy_dim(1023), 1016);
+        assert_eq!(comfy_dim(10), 64);
+        assert_eq!(comfy_dim(100_000), 4096);
     }
 }

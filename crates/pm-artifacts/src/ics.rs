@@ -101,7 +101,8 @@ enum When {
 fn parse_when(s: &str, all_day: bool) -> Result<When> {
     let s = s.trim();
     if all_day {
-        let d = NaiveDate::parse_from_str(&s[..s.len().min(10)], "%Y-%m-%d")
+        // `get` instead of slicing: a multi-byte character around byte 10 must not panic.
+        let d = NaiveDate::parse_from_str(s.get(..10).unwrap_or(s), "%Y-%m-%d")
             .map_err(|_| ArtifactError::Invalid(format!("all-day date must be YYYY-MM-DD, got `{s}`")))?;
         return Ok(When::Date(d));
     }

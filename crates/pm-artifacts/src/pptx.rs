@@ -39,8 +39,18 @@ pub fn render_pptx(spec: &PresentationSpec, opts: &RenderOptions) -> Result<Rend
         return Err(ArtifactError::Invalid("too many slides (max 500)".into()));
     }
     let accent = spec.accent_color.as_deref().and_then(valid_hex_color).unwrap_or_else(|| "1F4E79".into());
-    let lang = spec.language.clone().unwrap_or_else(|| "en-US".into());
-    let lang = xml_escape(&lang);
+    // `lang` lands in `lang="..."` attributes typed as BCP-47 tags; anything else (spaces,
+    // underscores, quotes) makes PowerPoint offer to repair the file.
+    let lang = spec
+        .language
+        .as_deref()
+        .map(|l| l.trim().replace('_', "-"))
+        .filter(|l| {
+            !l.is_empty()
+                && l.len() <= 35
+                && l.split('-').all(|p| !p.is_empty() && p.len() <= 8 && p.chars().all(|c| c.is_ascii_alphanumeric()))
+        })
+        .unwrap_or_else(|| "en-US".into());
 
     let mut media: Vec<(String, Vec<u8>, ImgFormat)> = Vec::new();
     let mut slides: Vec<SlideOut> = Vec::new();

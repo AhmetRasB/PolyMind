@@ -87,6 +87,8 @@ impl OllamaPullTracker {
                     });
                     self.window = Some((now_ms, sum_done));
                 }
+                // A layer restarted (Ollama retries a part): start a new window instead of freezing the speed.
+                Some((_, c0)) if sum_done < c0 => self.window = Some((now_ms, sum_done)),
                 _ => {}
             }
         }
@@ -118,6 +120,19 @@ impl OllamaPullTracker {
 /// Model names are passed to the runtime as data (JSON body / one argv entry); still keep them boring.
 pub fn valid_model_name(m: &str) -> bool {
     !m.is_empty() && m.len() <= 200 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '+'))
+}
+
+fn feed_ndjson_line(tracker: &mut OllamaPullTracker, line: &[u8], now_ms: u64, saw_success: &mut bool, on: &mut impl FnMut(PullProgress)) -> Result<(), LocalError> {
+    let Ok(v) = serde_json::from_slice::<Value>(line) else { return Ok(()) };
+    match tracker.feed(&v, now_ms) {
+        Err(e) => Err(LocalError::Failed(e)),
+        Ok(Some(p)) => {
+            *saw_success |= p.phase == "done";
+            on(p);
+            Ok(())
+        }
+        Ok(None) => Ok(()),
+    }
 }
 
 /// Pull from Ollama; `on` receives progress updates.
@@ -157,16 +172,12 @@ pub async fn ollama_pull(base: &str, model: &str, cancel: CancellationToken, mut
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
-            let Ok(v) = serde_json::from_slice::<Value>(&line) else { continue };
-            match tracker.feed(&v, started.elapsed().as_millis() as u64) {
-                Err(e) => return Err(LocalError::Failed(e)),
-                Ok(Some(p)) => {
-                    saw_success |= p.phase == "done";
-                    on(p)
-                }
-                Ok(None) => {}
-            }
+            feed_ndjson_line(&mut tracker, &line, started.elapsed().as_millis() as u64, &mut saw_success, &mut on)?;
         }
+    }
+    // The last object may arrive without a trailing newline.
+    if !buf.is_empty() {
+        feed_ndjson_line(&mut tracker, &buf, started.elapsed().as_millis() as u64, &mut saw_success, &mut on)?;
     }
     if saw_success {
         Ok(())
@@ -232,18 +243,19 @@ pub fn parse_lms_progress(line: &str) -> Option<PullProgress> {
 }
 
 /// Splits raw process output into lines on `\n` and `\r` (progress bars redraw with `\r`).
+/// Works on bytes so a multi-byte UTF-8 character (progress bar blocks) split across two reads stays intact.
 #[derive(Default)]
 pub struct SegmentSplitter {
-    buf: String,
+    buf: Vec<u8>,
 }
 
 impl SegmentSplitter {
     pub fn push(&mut self, chunk: &[u8]) -> Vec<String> {
-        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
-        while let Some(pos) = self.buf.find(['\n', '\r']) {
-            let seg: String = self.buf.drain(..=pos).collect();
-            let seg = strip_ansi(seg.trim_end_matches(['\n', '\r']));
+        while let Some(pos) = self.buf.iter().position(|b| *b == b'\n' || *b == b'\r') {
+            let seg: Vec<u8> = self.buf.drain(..=pos).collect();
+            let seg = strip_ansi(String::from_utf8_lossy(&seg).trim_end_matches(['\n', '\r']));
             if !seg.trim().is_empty() {
                 out.push(seg);
             }
@@ -251,7 +263,7 @@ impl SegmentSplitter {
         out
     }
     pub fn finish(&mut self) -> Option<String> {
-        let s = strip_ansi(self.buf.trim());
+        let s = strip_ansi(String::from_utf8_lossy(&self.buf).trim());
         self.buf.clear();
         (!s.is_empty()).then_some(s)
     }
@@ -263,21 +275,24 @@ pub async fn run_streaming(program: &str, args: &[String], cancel: &Cancellation
     let mut c = command(program);
     c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = c.spawn().map_err(|e| LocalError::Failed(format!("cannot start {program}: {e}")))?;
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    for stream in [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)].into_iter().flatten() {
+    // (stream index, bytes): stdout and stderr get their own splitter so a partial line of one is never glued to the other.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Vec<u8>)>();
+    let streams = [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)];
+    for (idx, stream) in streams.into_iter().enumerate() {
+        let Some(stream) = stream else { continue };
         let tx = tx.clone();
         tokio::spawn(async move {
             let mut s = stream;
             let mut b = vec![0u8; 4096];
             while let Ok(n) = s.read(&mut b).await {
-                if n == 0 || tx.send(b[..n].to_vec()).is_err() {
+                if n == 0 || tx.send((idx, b[..n].to_vec())).is_err() {
                     break;
                 }
             }
         });
     }
     drop(tx);
-    let mut split = SegmentSplitter::default();
+    let mut split = [SegmentSplitter::default(), SegmentSplitter::default()];
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
@@ -285,13 +300,15 @@ pub async fn run_streaming(program: &str, args: &[String], cancel: &Cancellation
                 return Err(LocalError::Cancelled);
             }
             chunk = rx.recv() => match chunk {
-                Some(c) => for l in split.push(&c) { on_line(l) },
+                Some((idx, c)) => for l in split[idx].push(&c) { on_line(l) },
                 None => break,
             },
         }
     }
-    if let Some(l) = split.finish() {
-        on_line(l);
+    for s in split.iter_mut() {
+        if let Some(l) = s.finish() {
+            on_line(l);
+        }
     }
     let st = tokio::select! {
         _ = cancel.cancelled() => { let _ = child.kill().await; return Err(LocalError::Cancelled) }
@@ -389,6 +406,49 @@ mod tests {
         v.extend(s.push(b"0%\nlast"));
         assert_eq!(v, vec!["10%", "20%", "30%"]);
         assert_eq!(s.finish().as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn splitter_keeps_utf8_split_across_reads() {
+        let mut s = SegmentSplitter::default();
+        let bytes = "██ 50%\n".as_bytes();
+        // cut inside the first 3-byte block character
+        let mut v = s.push(&bytes[..1]);
+        v.extend(s.push(&bytes[1..]));
+        assert_eq!(v, vec!["██ 50%"]);
+    }
+
+    #[test]
+    fn speed_recovers_after_layer_restart() {
+        let mut t = OllamaPullTracker::new();
+        feed(&mut t, json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000,"completed":500}), 0);
+        // the layer restarts from 0: the window must reset, not freeze
+        feed(&mut t, json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000,"completed":0}), 100);
+        let p = feed(&mut t, json!({"status":"pulling aaa","digest":"sha256:aaa","total":1000,"completed":400}), 1100);
+        assert_eq!(p.speed_bps, Some(400));
+    }
+
+    #[test]
+    fn ndjson_line_without_newline_counts() {
+        let mut t = OllamaPullTracker::new();
+        let mut ok = false;
+        let mut seen = vec![];
+        feed_ndjson_line(&mut t, br#"{"status":"success"}"#, 0, &mut ok, &mut |p| seen.push(p)).unwrap();
+        assert!(ok);
+        assert_eq!(seen.len(), 1);
+        feed_ndjson_line(&mut t, b"garbage", 0, &mut ok, &mut |_| {}).unwrap();
+        assert!(feed_ndjson_line(&mut t, br#"{"error":"boom"}"#, 0, &mut ok, &mut |_| {}).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_keeps_stdout_and_stderr_lines_apart() {
+        let args = vec!["-c".to_string(), "printf 'out-a'; printf 'err-line\\n' 1>&2; sleep 0.1; printf 'out-b\\n'; exit 3".to_string()];
+        let mut lines = vec![];
+        let code = run_streaming("sh", &args, &CancellationToken::new(), |l| lines.push(l)).await.unwrap();
+        assert_eq!(code, 3);
+        lines.sort();
+        assert_eq!(lines, vec!["err-line", "out-aout-b"]);
     }
 
     #[test]

@@ -47,7 +47,8 @@ fn is_local_origin(origin: &str) -> bool {
     let host = rest.split('/').next().unwrap_or("");
     let host = host.rsplit_once(':').map(|(h, p)| if p.chars().all(|c| c.is_ascii_digit()) { h } else { host }).unwrap_or(host);
     let host = host.trim_start_matches('[').trim_end_matches(']');
-    matches!(host, "localhost" | "127.0.0.1" | "::1" | "tauri.localhost") || o.starts_with("tauri://localhost")
+    // exact host match only: a prefix test would also accept `tauri://localhost.evil.example`
+    matches!(host, "localhost" | "127.0.0.1" | "::1" | "tauri.localhost")
 }
 
 /// Constant-time string comparison (no early exit on the first differing byte).
@@ -465,6 +466,9 @@ mod tests {
         assert!(is_local_origin("http://[::1]:8080"));
         assert!(!is_local_origin("https://evil.example.com"));
         assert!(!is_local_origin("https://localhost.evil.com"));
+        assert!(!is_local_origin("tauri://localhost.evil.com"));
+        assert!(is_local_origin("https://tauri.localhost"));
+        assert!(!is_local_origin("null"));
     }
 
     #[test]

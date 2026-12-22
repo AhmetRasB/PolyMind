@@ -235,3 +235,44 @@ fn lite_benchmark_table() {
         }
     }
 }
+
+#[test]
+fn request_history_counts_one_request_with_terse_cost() {
+    let cfg = free();
+    let c = Compactor::from_config(&cfg);
+    let h = vec![msg(Role::User, vec![ContentPart::text("hi")])];
+    let _ = c.prepare_request_history(&cfg, h.clone(), Some("terse rules here"));
+    let r = c.report();
+    assert_eq!(r.requests, 1, "one request must be counted once");
+    assert!(r.terse_prompt_tokens > 0);
+    let off = CompactConfig::off();
+    let _ = c.prepare_request_history(&off, h, Some("terse rules here"));
+    assert_eq!(c.report().requests, 2);
+}
+
+#[tokio::test]
+async fn recover_grep_truncation_resumes_after_last_shown_line() {
+    let cfg = free();
+    let c = Compactor::from_config(&cfg);
+    let tool = c.recover_tool();
+    let log = fixtures::cargo_test_log();
+    let r = c.compact_text(&cfg, "bash", &log);
+    let h = r.handle.unwrap();
+    let g = tool.call(json!({"id": h, "grep": "test ", "maxChars": 1000}), &ctx()).await;
+    let re = regex::Regex::new(r"continue with start=(\d+) and the same grep").unwrap();
+    let next: usize = re.captures(&g.content).expect(&g.content)[1].parse().unwrap();
+    let last_shown: usize = g.content.lines().rev().find_map(|l| l.split_once(": ").and_then(|(n, _)| n.parse().ok())).unwrap();
+    assert_eq!(next, last_shown + 1);
+    let more = tool.call(json!({"id": h, "grep": "test ", "start": next, "maxChars": 1000}), &ctx()).await;
+    let first_more: usize = more.content.lines().find_map(|l| l.split_once(": ").and_then(|(n, _)| n.parse().ok())).unwrap();
+    assert!(first_more >= next);
+}
+
+#[test]
+fn html_markers_do_not_cite_wrong_line_numbers() {
+    let cfg = free();
+    let c = Compactor::from_config(&cfg);
+    let r = c.compact_text(&cfg, "web_fetch", &fixtures::html_page());
+    assert!(r.changed());
+    assert!(!r.text.contains("original lines"), "{}", r.text);
+}

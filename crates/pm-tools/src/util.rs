@@ -130,7 +130,9 @@ pub fn path_risk(cwd: &Path, target: &Path, write: bool) -> RiskLevel {
     if write && inside {
         let t = normalize(&if target.is_absolute() { target.to_path_buf() } else { cwd.join(target) });
         let c = normalize(cwd);
-        if touches_git_dir(t.strip_prefix(&c).unwrap_or(&t)) {
+        // Also judge the resolved path: a symlink inside the project can point into `.git`.
+        let (tc, cc) = (best_canonical(&t), best_canonical(&c));
+        if touches_git_dir(t.strip_prefix(&c).unwrap_or(&t)) || touches_git_dir(tc.strip_prefix(&cc).unwrap_or(&tc)) {
             inside = false;
         }
     }
@@ -206,4 +208,24 @@ pub fn rel_display(cwd: &Path, p: &Path) -> String {
 
 pub fn looks_binary(bytes: &[u8]) -> bool {
     bytes.iter().take(8000).any(|b| *b == 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn git_dir_writes_are_external() {
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path();
+        std::fs::create_dir_all(cwd.join(".git/hooks")).unwrap();
+        assert_eq!(path_risk(cwd, Path::new(".git/hooks/pre-commit"), true), RiskLevel::WriteExternal);
+        assert_eq!(path_risk(cwd, Path::new(".git/config"), false), RiskLevel::ReadOnly);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(cwd.join(".git"), cwd.join("innocent")).unwrap();
+            assert_eq!(path_risk(cwd, Path::new("innocent/hooks/pre-commit"), true), RiskLevel::WriteExternal);
+        }
+        assert_eq!(path_risk(cwd, Path::new("src/main.rs"), true), RiskLevel::Write);
+    }
 }

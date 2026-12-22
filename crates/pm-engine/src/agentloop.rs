@@ -103,10 +103,15 @@ pub(crate) fn auto_model_ref() -> ModelRef {
 
 impl Engine {
     pub(crate) async fn run_agent(self: &Arc<Self>, rp: RunParams) -> LoopOutcome {
+        // A run whose future is dropped (a sub-agent whose tool task was aborted on cancel, a headless caller that
+        // gave up) must still leave `runs` and report its end; otherwise the chat stays "busy" forever.
+        let mut guard = RunGuard { engine: self, rp: &rp, done: false };
         let out = match self.agent_loop(&rp).await {
             Ok(o) => o,
             Err(e) => LoopOutcome::error(e.to_string()),
         };
+        guard.done = true;
+        drop(guard);
         self.finish_run(&rp, &out);
         if rp.depth == 0 && out.error.is_none() && out.stop != StopReason::Cancelled {
             let e = self.clone();
@@ -923,6 +928,26 @@ impl Engine {
         if self.deps.store.upsert_session(&s).await.is_ok() {
             self.emit(AgentEvent::SessionUpdated { session: s });
         }
+    }
+}
+
+/// Ends a run whose future was dropped before it finished: cancels its token (tool tasks it spawned stop), forgets
+/// its headless policy and emits `RunFinished { Cancelled }`.
+struct RunGuard<'a> {
+    engine: &'a Engine,
+    rp: &'a RunParams,
+    done: bool,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        if self.done {
+            return;
+        }
+        self.rp.cancel.cancel();
+        lock(&self.engine.headless_policy).remove(&self.rp.run_id);
+        let out = LoopOutcome { text: String::new(), stop: StopReason::Cancelled, error: None, usage: Usage::default() };
+        self.engine.finish_run(self.rp, &out);
     }
 }
 

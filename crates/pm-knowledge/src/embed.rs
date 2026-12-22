@@ -96,6 +96,10 @@ pub(crate) fn parse_embeddings(body: &str, expected: usize) -> PmResult<Vec<Vec<
     if items.len() != expected {
         return Err(PmError::other(format!("embeddings count mismatch: got {}, expected {expected}", items.len())));
     }
+    // indexes must be exactly 0..expected, otherwise vectors would be attached to the wrong texts
+    if items.iter().enumerate().any(|(pos, (idx, _))| pos != *idx) {
+        return Err(PmError::other("embeddings response has duplicate or out-of-range indexes"));
+    }
     Ok(items.into_iter().map(|(_, e)| e).collect())
 }
 
@@ -152,6 +156,10 @@ mod tests {
         assert_eq!(v[0], vec![1.0, 0.0]);
         assert!(parse_embeddings(body, 3).is_err());
         assert!(parse_embeddings("{}", 1).is_err());
+        let dup = r#"{"data":[{"index":0,"embedding":[0,1]},{"index":0,"embedding":[1,0]}]}"#;
+        assert!(parse_embeddings(dup, 2).is_err());
+        let gap = r#"{"data":[{"index":0,"embedding":[0,1]},{"index":5,"embedding":[1,0]}]}"#;
+        assert!(parse_embeddings(gap, 2).is_err());
     }
 
     #[test]

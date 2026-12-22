@@ -186,7 +186,8 @@ impl Compactor {
                 Some(v) => jsonc::compact(text, &v, full, max_tokens),
                 None => return pass(kind),
             },
-            ContentKind::Html => lines::compact_lines(&html::to_text(text), full, max_tokens, Profile::TEXT),
+            // extracted text lines are not the original's lines: markers must not cite numbers
+            ContentKind::Html => lines::compact_lines(&html::to_text(text), full, max_tokens, Profile::TEXT.unnumbered()),
             ContentKind::SearchResults => match search::parse_hits(text) {
                 Some((other, hits)) => search::compact_hits(&other, &hits, full, max_tokens),
                 None => return pass(kind),
@@ -195,9 +196,13 @@ impl Compactor {
             ContentKind::Log => lines::compact_lines(text, full, max_tokens, Profile::LOG),
             ContentKind::Text => lines::compact_lines(text, full, max_tokens, Profile::TEXT),
         };
-        // second pass: a search/listing/html rewrite can still exceed the budget
-        let body = if full && estimate_tokens(&body) > max_tokens.saturating_mul(2) && !matches!(kind, ContentKind::Json) {
-            lines::compact_lines(&body, true, max_tokens, if kind == ContentKind::Log { Profile::LOG } else { Profile::TEXT })
+        // second pass: a search/listing/html rewrite can still exceed the budget. Logs and text already
+        // enforce the budget with exact line numbers, file contents must stay byte-exact and JSON must
+        // stay valid, so only the regrouped kinds get it, with plain (unnumbered) markers since the
+        // body's lines are not the original's.
+        let regrouped = matches!(kind, ContentKind::Html | ContentKind::SearchResults | ContentKind::Listing);
+        let body = if full && regrouped && estimate_tokens(&body) > max_tokens.saturating_mul(2) {
+            lines::compact_lines(&body, true, max_tokens, Profile::TEXT.unnumbered())
         } else {
             body
         };

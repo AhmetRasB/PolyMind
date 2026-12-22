@@ -44,7 +44,8 @@ fn person_json(v: &Value) -> Person {
         name: ea.get("name").or_else(|| ea.get("displayName")).or_else(|| v.get("displayName")).and_then(s),
         email: ea.get("address").or_else(|| ea.get("email")).and_then(s),
         status: v.pointer("/status/response").or_else(|| v.get("responseStatus")).and_then(s).map(|x| match x.as_str() {
-            "accepted" => "ACCEPTED".to_string(),
+            // Graph reports the organizer's own answer as "organizer"
+            "accepted" | "organizer" => "ACCEPTED".to_string(),
             "declined" => "DECLINED".to_string(),
             "tentativelyAccepted" | "tentative" => "TENTATIVE".to_string(),
             _ => "NEEDS-ACTION".to_string(),

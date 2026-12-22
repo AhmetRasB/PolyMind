@@ -122,54 +122,124 @@ async fn kill_tree(pid: Option<u32>, child: &mut Child) {
     let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
 }
 
-type Buffer = Arc<Mutex<String>>;
+/// Captured output of a command. Only the most recent `cap` bytes are kept; `dropped` counts the bytes
+/// discarded from the front so readers can keep absolute positions, and `head` keeps the start of the
+/// output (foreground commands) so the final result still shows how the command began.
+#[derive(Default)]
+struct OutBuf {
+    text: String,
+    dropped: usize,
+    head: Option<String>,
+}
+
+impl OutBuf {
+    fn push(&mut self, s: &str, cap: usize, keep_head: bool) {
+        self.text.push_str(s);
+        if self.text.len() > cap {
+            if keep_head && self.head.is_none() {
+                self.head = Some(self.text.chars().take(MAX_OUTPUT_CHARS / 2).collect());
+            }
+            let mut cut = self.text.len() - cap;
+            while !self.text.is_char_boundary(cut) {
+                cut += 1;
+            }
+            self.text.drain(..cut);
+            self.dropped += cut;
+        }
+    }
+
+    /// Final, size-limited text for a tool result.
+    fn finish(&self) -> String {
+        match &self.head {
+            Some(head) => {
+                let tail = truncate_middle(self.text.trim_end(), MAX_OUTPUT_CHARS / 2);
+                format!("{head}\n\n... [output truncated: {} bytes omitted] ...\n\n{tail}", self.dropped)
+            }
+            None => finish_output(&self.text),
+        }
+    }
+}
+
+type Buffer = Arc<Mutex<OutBuf>>;
+
+/// Memory cap for the output of a foreground command (head and tail are kept, see [`OutBuf`]).
+const MAX_FG_BUFFER: usize = 2_000_000;
+/// A line longer than this (or output without newlines) is flushed in pieces.
+const MAX_LINE_BYTES: usize = 64 * 1024;
 
 fn pump<R: AsyncRead + Unpin + Send + 'static>(
     r: R,
     buf: Buffer,
     progress: Option<(EventSink, String, String, String)>,
-    cap: Option<usize>,
+    cap: usize,
+    keep_head: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rd = BufReader::new(r);
-        let mut line = Vec::new();
+        let mut line: Vec<u8> = Vec::new();
         loop {
-            line.clear();
-            match rd.read_until(b'\n', &mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {
-                    let s = String::from_utf8_lossy(&line).into_owned();
-                    if let Ok(mut b) = buf.lock() {
-                        b.push_str(&s);
-                        if let Some(cap) = cap {
-                            if b.len() > cap {
-                                let mut cut = b.len() - cap;
-                                while !b.is_char_boundary(cut) {
-                                    cut += 1;
-                                }
-                                b.drain(..cut);
-                            }
-                        }
+            let (consumed, complete, eof) = match rd.fill_buf().await {
+                Err(_) => (0, true, true),
+                Ok([]) => (0, true, true),
+                Ok(avail) => match avail.iter().position(|b| *b == b'\n') {
+                    Some(i) => {
+                        line.extend_from_slice(&avail[..=i]);
+                        (i + 1, true, false)
                     }
-                    if let Some((sink, run, session, call)) = &progress {
-                        sink.emit(AgentEvent::ToolCallProgress {
-                            run_id: run.clone(),
-                            session_id: session.clone(),
-                            call_id: call.clone(),
-                            text: s.trim_end_matches(['\r', '\n']).chars().take(2000).collect(),
-                        });
+                    None => {
+                        line.extend_from_slice(avail);
+                        (avail.len(), line.len() >= MAX_LINE_BYTES, false)
                     }
+                },
+            };
+            rd.consume(consumed);
+            if complete && !line.is_empty() {
+                // Do not split a UTF-8 sequence across two flushes of an over-long line.
+                let keep_from = if eof {
+                    line.len()
+                } else {
+                    match std::str::from_utf8(&line) {
+                        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+                        _ => line.len(),
+                    }
+                };
+                let rest = line.split_off(keep_from);
+                let s = String::from_utf8_lossy(&line).into_owned();
+                line = rest;
+                if let Ok(mut b) = buf.lock() {
+                    b.push(&s, cap, keep_head);
                 }
+                if let Some((sink, run, session, call)) = &progress {
+                    sink.emit(AgentEvent::ToolCallProgress {
+                        run_id: run.clone(),
+                        session_id: session.clone(),
+                        call_id: call.clone(),
+                        text: s.trim_end_matches(['\r', '\n']).chars().take(2000).collect(),
+                    });
+                }
+            }
+            if eof {
+                break;
             }
         }
     })
+}
+
+/// Wait briefly for the output readers to drain, then stop them: a grandchild that inherited the pipes
+/// (e.g. `server &`) must not keep a reader task alive and growing after the command has finished.
+async fn drain_readers(readers: Vec<tokio::task::JoinHandle<()>>) {
+    for mut r in readers {
+        if tokio::time::timeout(Duration::from_secs(2), &mut r).await.is_err() {
+            r.abort();
+        }
+    }
 }
 
 // ------------------------------------------------------------------ jobs
 
 pub struct Job {
     buf: Buffer,
-    /// Bytes of `buf` already returned by bash_output.
+    /// Absolute output position (bytes, counting those dropped from the buffer) already returned by bash_output.
     read_pos: Mutex<usize>,
     exit: AtomicI64,
     done: AtomicBool,
@@ -297,7 +367,7 @@ impl Tool for Bash {
             Err(e) => return ToolOutput::err(format!("Failed to start shell {}: {e}", self.shell.path.display())),
         };
         let pid = child.id();
-        let buf: Buffer = Arc::new(Mutex::new(String::new()));
+        let buf: Buffer = Arc::new(Mutex::new(OutBuf::default()));
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
 
@@ -315,7 +385,7 @@ impl Tool for Bash {
             if let Ok(mut t) = self.jobs.jobs.lock() {
                 t.insert(id.clone(), job.clone());
             }
-            let readers: Vec<_> = [stdout.map(|s| pump(s, buf.clone(), None, Some(MAX_BG_BUFFER))), stderr.map(|s| pump(s, buf.clone(), None, Some(MAX_BG_BUFFER)))]
+            let readers: Vec<_> = [stdout.map(|s| pump(s, buf.clone(), None, MAX_BG_BUFFER, false)), stderr.map(|s| pump(s, buf.clone(), None, MAX_BG_BUFFER, false))]
                 .into_iter()
                 .flatten()
                 .collect();
@@ -328,9 +398,7 @@ impl Tool for Bash {
                         -9
                     }
                 };
-                for r in readers {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), r).await;
-                }
+                drain_readers(readers).await;
                 j2.exit.store(code, Ordering::SeqCst);
                 j2.done.store(true, Ordering::SeqCst);
             });
@@ -342,8 +410,8 @@ impl Tool for Bash {
 
         let progress = Some((ctx.events.clone(), ctx.run_id.clone(), ctx.session_id.clone(), ctx.call_id.clone()));
         let readers: Vec<_> = [
-            stdout.map(|s| pump(s, buf.clone(), progress.clone(), None)),
-            stderr.map(|s| pump(s, buf.clone(), progress.clone(), None)),
+            stdout.map(|s| pump(s, buf.clone(), progress.clone(), MAX_FG_BUFFER, true)),
+            stderr.map(|s| pump(s, buf.clone(), progress.clone(), MAX_FG_BUFFER, true)),
         ]
         .into_iter()
         .flatten()
@@ -363,11 +431,9 @@ impl Tool for Bash {
         if !matches!(end, End::Exit(_)) {
             kill_tree(pid, &mut child).await;
         }
-        for r in readers {
-            let _ = tokio::time::timeout(Duration::from_secs(2), r).await;
-        }
+        drain_readers(readers).await;
         let dur = started.elapsed().as_millis() as u64;
-        let out = finish_output(&buf.lock().map(|b| b.clone()).unwrap_or_default());
+        let out = buf.lock().map(|b| b.finish()).unwrap_or_default();
         match end {
             End::Exit(code) => {
                 let code = code.unwrap_or(-1);
@@ -425,20 +491,25 @@ impl Tool for BashOutput {
         let Some(job) = self.jobs.get(&inp.job_id) else {
             return ToolOutput::err(format!("No such job: {}", inp.job_id));
         };
-        let buf = job.buf.lock().map(|b| b.clone()).unwrap_or_default();
+        let (buf, dropped) = job.buf.lock().map(|b| (b.text.clone(), b.dropped)).unwrap_or_default();
         let mut pos = job.read_pos.lock().unwrap_or_else(|e| e.into_inner());
-        let mut start = (*pos).min(buf.len());
+        // Output older than the buffer window was discarded before it could be read.
+        let lost = dropped.saturating_sub(*pos);
+        let mut start = (*pos).saturating_sub(dropped).min(buf.len());
         while !buf.is_char_boundary(start) {
             start += 1;
         }
         let new = &buf[start..];
-        *pos = buf.len();
+        *pos = dropped + buf.len();
         let status = if job.done.load(Ordering::SeqCst) {
             format!("exited with code {}", job.exit.load(Ordering::SeqCst))
         } else {
             "running".to_string()
         };
-        let body = if new.is_empty() { "(no new output)".to_string() } else { finish_output(new) };
+        let mut body = if new.is_empty() { "(no new output)".to_string() } else { finish_output(new) };
+        if lost > 0 {
+            body = format!("... [{lost} bytes of earlier output were discarded before they were read] ...\n{body}");
+        }
         ToolOutput::ok(format!("[{}: {} | {}s | {}]\n{body}", inp.job_id, status, job.started.elapsed().as_secs(), job.command.chars().take(80).collect::<String>()))
             .with_meta(json!({"running": !job.done.load(Ordering::SeqCst)}))
     }
@@ -523,6 +594,65 @@ mod tests {
         let r = b.call(json!({"command":sleep,"timeout_secs":1}), &ctx(d.path())).await;
         assert!(r.is_error && r.content.contains("timed out"), "{}", r.content);
         assert!(t.elapsed() < Duration::from_secs(15));
+    }
+
+    #[test]
+    fn outbuf_tracks_dropped_bytes_and_keeps_head() {
+        let mut b = OutBuf::default();
+        b.push("0123456789", 8, false);
+        assert_eq!(b.text, "23456789");
+        assert_eq!(b.dropped, 2);
+        b.push("ab", 8, false);
+        assert_eq!((b.text.as_str(), b.dropped), ("456789ab", 4));
+        let mut f = OutBuf::default();
+        f.push("START\n", 10, true);
+        f.push("middle-middle\nEND\n", 10, true);
+        let out = f.finish();
+        assert!(out.starts_with("START"), "{out}");
+        assert!(out.contains("END") && out.contains("omitted"), "{out}");
+        // multi-byte characters are never split
+        let mut u = OutBuf::default();
+        u.push("ğğğğ", 5, false);
+        assert!(u.text.chars().all(|c| c == 'ğ'));
+    }
+
+    /// bash_output keeps returning new output after the background buffer cap was hit.
+    #[tokio::test]
+    async fn bash_output_after_buffer_overflow() {
+        let jobs = Arc::new(JobTable::default());
+        let mut ob = OutBuf::default();
+        ob.push(&"x".repeat(100), 50, false);
+        let job = Arc::new(Job {
+            buf: Arc::new(Mutex::new(ob)),
+            read_pos: Mutex::new(0),
+            exit: AtomicI64::new(NOT_EXITED),
+            done: AtomicBool::new(false),
+            kill: CancellationToken::new(),
+            command: "x".into(),
+            started: Instant::now(),
+        });
+        jobs.jobs.lock().unwrap().insert("j".into(), job.clone());
+        let d = tempfile::tempdir().unwrap();
+        let tool = BashOutput { jobs: jobs.clone() };
+        let r = tool.call(json!({"job_id": "j"}), &ctx(d.path())).await;
+        assert!(r.content.contains("50 bytes of earlier output were discarded"), "{}", r.content);
+        job.buf.lock().unwrap().push("NEW-LINE\n", 50, false);
+        let r = tool.call(json!({"job_id": "j"}), &ctx(d.path())).await;
+        assert!(r.content.contains("NEW-LINE") && !r.content.contains("discarded"), "{}", r.content);
+        let r = tool.call(json!({"job_id": "j"}), &ctx(d.path())).await;
+        assert!(r.content.contains("(no new output)"), "{}", r.content);
+    }
+
+    #[tokio::test]
+    async fn long_line_without_newline_is_captured() {
+        let d = tempfile::tempdir().unwrap();
+        let b = Bash::new(ToolsConfig::default(), Arc::new(JobTable::default()));
+        if !matches!(b.shell.kind, ShellKind::Posix) {
+            return;
+        }
+        let r = b.call(json!({"command":"head -c 200000 /dev/zero | tr '\\0' 'a'; printf END"}), &ctx(d.path())).await;
+        assert!(!r.is_error, "{}", r.content);
+        assert!(r.content.starts_with("aaaa") && r.content.ends_with("END"), "{}", &r.content[r.content.len().saturating_sub(100)..]);
     }
 
     #[tokio::test]

@@ -25,6 +25,9 @@ pub mod store;
 pub mod tool;
 pub mod usage_ctx;
 
+#[cfg(test)]
+mod tests;
+
 pub use error::*;
 pub use event::*;
 pub use gateway::*;

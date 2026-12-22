@@ -112,7 +112,7 @@ impl MediaProvider for Pollinations {
                 // Without a seed the service answers every identical prompt with the same (cached) image.
                 let base_seed = req.seed.unwrap_or_else(|| now_ms() as u64 % 1_000_000);
                 for i in 0..count(req) {
-                    let seed = Some(base_seed + i as u64);
+                    let seed = Some(base_seed.wrapping_add(i as u64));
                     let url = legacy_image_url(&req.prompt, w, h, seed);
                     // The anonymous tier allows one image per 45 s per network: wait and retry.
                     let mut tries = 0;
@@ -138,7 +138,7 @@ impl MediaProvider for Pollinations {
                 let n = count(req);
                 let mut out = vec![];
                 for i in 0..n {
-                    let seed = req.seed.map(|s| s + i as u64).or_else(|| (n > 1).then(|| 1000 + i as u64));
+                    let seed = req.seed.map(|s| s.wrapping_add(i as u64)).or_else(|| (n > 1).then(|| 1000 + i as u64));
                     let url = image_url(&req.prompt, model, w, h, seed, req.negative_prompt.as_deref());
                     let bytes = download(&url, &headers, &cancel).await?;
                     out.push(save_bytes(out_dir, bytes, "jpg").await?);
@@ -175,7 +175,11 @@ impl MediaProvider for Pollinations {
 }
 
 async fn api_key_opt(s: &Arc<dyn SecretStore>) -> Option<String> {
-    s.get("pollinations", "default").await.filter(|k| !k.trim().is_empty()).or_else(|| std::env::var("POLLINATIONS_API_KEY").ok())
+    s.get("pollinations", "default")
+        .await
+        .or_else(|| std::env::var("POLLINATIONS_API_KEY").ok())
+        .map(|k| k.trim().to_string())
+        .filter(|k| !k.is_empty())
 }
 
 #[cfg(test)]

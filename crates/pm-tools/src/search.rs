@@ -381,7 +381,7 @@ impl Tool for Grep {
                         if let Ok(mut g) = hits.lock() {
                             g.push(h);
                         }
-                        if t > max * 2 {
+                        if t > max.saturating_mul(2) {
                             stop.store(true, Ordering::Relaxed);
                             return WalkState::Quit;
                         }

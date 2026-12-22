@@ -1349,3 +1349,83 @@ async fn token_saver_overhead_on_a_plain_turn_stays_small() {
     let overhead = sizes[1].saturating_sub(sizes[0]);
     assert!(overhead <= 1_000, "token saver adds {overhead} chars (~{} tokens) to a plain request", overhead / 4);
 }
+
+// ------------------------------------------------------------------ sweep 2026-12-22
+
+/// A headless caller that gives up (timeout, dropped request) must not leave its run registered forever: the
+/// session would stay "busy" (edit/regenerate refused) and the UI would show a run that never ends.
+#[tokio::test]
+async fn dropped_run_is_unregistered_and_reported_cancelled() {
+    let h = setup(|_, _, _| vec![], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let r = tokio::time::timeout(Duration::from_millis(100), h.engine.run_headless("hang", None, None, None, None)).await;
+    assert!(r.is_err(), "the fake router hangs, so the call must time out");
+    assert!(h.engine.active_runs().is_empty());
+    assert!(h.engine.headless_runs().is_empty());
+    assert!(lock(&h.engine.headless_policy).is_empty());
+    let evs = h.events.lock().unwrap();
+    let started = evs.iter().find_map(|e| match e {
+        AgentEvent::RunStarted { run_id, .. } => Some(run_id.clone()),
+        _ => None,
+    });
+    let run_id = started.expect("run started");
+    assert!(evs.iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id: r, stop_reason: StopReason::Cancelled, .. } if *r == run_id)));
+}
+
+/// Editing a message that a compaction summary already covers must drop that summary: it describes messages
+/// that no longer exist.
+#[tokio::test]
+async fn edit_before_summary_cut_clears_summary() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("reply") });
+    let s = new_session(&h).await;
+    for t in ["one", "two", "three"] {
+        let run = h.engine.send(SendArgs::text(&s.id, t)).await.unwrap();
+        wait_finished(&h, &run).await;
+    }
+    let m = msgs(&h, &s.id).await;
+    assert_eq!(m.len(), 6);
+    let key = format!("engine:summary:{}", s.id);
+    // summary up to the first answer: editing the third message keeps it
+    h.store.kv_set(&key, &json!({"summary": "S", "uptoMessageId": m[1].id})).await.unwrap();
+    let run = h.engine.edit_and_resend(&s.id, &m[4].id, "three (edited)").await.unwrap();
+    wait_finished(&h, &run).await;
+    assert!(h.store.kv_get(&key).await.unwrap().is_some());
+    // editing the first message drops it
+    let run = h.engine.edit_and_resend(&s.id, &m[0].id, "one (edited)").await.unwrap();
+    wait_finished(&h, &run).await;
+    assert!(h.store.kv_get(&key).await.unwrap().is_none());
+}
+
+#[test]
+fn consult_detection_uses_whole_words() {
+    use crate::mentions::asks_to_consult;
+    assert!(asks_to_consult("ask @gpt about it"));
+    assert!(asks_to_consult("please consult the others"));
+    assert!(asks_to_consult("gpt'ye de sor"));
+    assert!(asks_to_consult("ona sorsun"));
+    assert!(asks_to_consult("check with gemini first"));
+    assert!(!asks_to_consult("this task is hard"));
+    assert!(!asks_to_consult("sort this list"));
+    assert!(!asks_to_consult("sorry, write a poem"));
+    assert!(!asks_to_consult("ask both and compare"));
+    assert!(!asks_to_consult("ikisine sor ve karşılaştır"));
+}
+
+#[tokio::test]
+async fn huge_attachment_is_read_bounded_and_clipped() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") });
+    let s = new_session(&h).await;
+    let dir = tmpdir();
+    let f = dir.join("big.log");
+    std::fs::write(&f, "x".repeat(3_000_000)).unwrap();
+    let mut args = SendArgs::text(&s.id, "look");
+    args.attachments = vec![f.display().to_string()];
+    let run = h.engine.send(args).await.unwrap();
+    wait_finished(&h, &run).await;
+    let m = msgs(&h, &s.id).await;
+    let file_text = m[0].parts.iter().find_map(|p| match p {
+        ContentPart::File { text, .. } => Some(text.clone()),
+        _ => None,
+    });
+    let t = file_text.expect("file part");
+    assert!(t.len() < 100_100 && t.ends_with("[truncated]"));
+}

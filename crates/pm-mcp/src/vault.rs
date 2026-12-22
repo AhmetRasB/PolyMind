@@ -2,8 +2,10 @@
 //!
 //! The saved server list (SQLite kv `mcp/servers`) only holds the placeholder [`SENTINEL`] for those values; the real value
 //! lives in the secret store under provider id `mcp:<server>` and label `env:<NAME>` / `header:<NAME>`. If the keychain
-//! refuses a write the value stays in the saved list (nothing is lost, nothing crashes); if it cannot be read back the
-//! value is left empty and the server reports its own auth error.
+//! refuses a write the value stays in the saved list (nothing is lost, nothing crashes); if it cannot be read back (a
+//! locked keychain at startup) the in-memory config keeps the sentinel, so the reference is never overwritten with an
+//! empty value: every start of the server tries the keychain again ([`resolve_for_start`]) and, if it still fails, the
+//! server is started with an empty value and reports its own auth error.
 
 use std::sync::Arc;
 
@@ -56,7 +58,7 @@ pub(crate) async fn seal(secrets: &Arc<dyn SecretStore>, cfg: &McpServerConfig) 
     (out, changed)
 }
 
-/// Replace every sentinel in `cfg` with the stored secret.
+/// Replace every sentinel in `cfg` with the stored secret. A sentinel whose secret cannot be read stays in place.
 pub(crate) async fn unseal(secrets: &Arc<dyn SecretStore>, cfg: &mut McpServerConfig) {
     let server = provider(&cfg.name);
     for (label, value) in secret_slots(cfg) {
@@ -65,10 +67,20 @@ pub(crate) async fn unseal(secrets: &Arc<dyn SecretStore>, cfg: &mut McpServerCo
         }
         match secrets.get(&server, &label).await {
             Some(v) => *value = v,
-            None => {
-                tracing::warn!("mcp: no keychain entry for {server}/{label}");
-                value.clear();
-            }
+            None => tracing::warn!("mcp: no keychain entry for {server}/{label}"),
+        }
+    }
+}
+
+/// The config a server is actually started with: sentinels resolved from the keychain (retried on every start), and any
+/// still unresolved ones emptied so the literal sentinel never reaches the server.
+pub(crate) async fn resolve_for_start(secrets: Option<&Arc<dyn SecretStore>>, cfg: &mut McpServerConfig) {
+    if let Some(sec) = secrets {
+        unseal(sec, cfg).await;
+    }
+    for (_, value) in secret_slots(cfg) {
+        if value.as_str() == SENTINEL {
+            value.clear();
         }
     }
 }

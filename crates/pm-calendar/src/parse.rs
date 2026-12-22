@@ -6,11 +6,14 @@ use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::links::detect_link;
 use crate::rrule::{expand, parse_rule};
-use crate::tz::{resolve, to_utc_ms, Zone};
+use crate::tz::{from_utc_ms, resolve, to_utc_ms, Zone};
 use crate::{Event, Person};
 
 const MAX_EVENTS: usize = 5000;
 const MAX_PER_SERIES: usize = 1500;
+const DAY_MS: i64 = 86_400_000;
+/// Longest all-day span honoured (about ten years); longer ones are clipped instead of overflowing.
+const MAX_ALL_DAY_SPAN: i64 = 3660;
 
 #[derive(Debug, Clone)]
 struct Prop {
@@ -113,7 +116,7 @@ fn parse_dt_value(v: &str, p: Option<&Prop>, cx: &Cx) -> Option<Dt> {
     let v = v.trim();
     let date_only = p.and_then(|p| p.param("VALUE")).is_some_and(|x| x.eq_ignore_ascii_case("DATE")) || (v.len() == 8 && !v.contains('T'));
     if date_only {
-        return NaiveDate::parse_from_str(&v[..v.len().min(8)], "%Y%m%d").ok().map(Dt::Date);
+        return NaiveDate::parse_from_str(v.get(..v.len().min(8))?, "%Y%m%d").ok().map(Dt::Date);
     }
     let utc = v.ends_with('Z') || v.ends_with('z');
     let core = v.trim_end_matches(['Z', 'z']);
@@ -160,18 +163,20 @@ fn parse_duration(v: &str) -> Option<i64> {
             _ => {
                 let n: i64 = num.parse().ok()?;
                 num.clear();
-                total += match (c, in_time) {
-                    ('W', _) => n * 7 * 86_400,
-                    ('D', _) => n * 86_400,
-                    ('H', true) => n * 3600,
-                    ('M', true) => n * 60,
-                    ('S', true) => n,
+                let unit: i64 = match (c, in_time) {
+                    ('W', _) => 7 * 86_400,
+                    ('D', _) => 86_400,
+                    ('H', true) => 3600,
+                    ('M', true) => 60,
+                    ('S', true) => 1,
                     _ => return None,
                 };
+                total = total.checked_add(n.checked_mul(unit)?)?;
             }
         }
     }
-    Some(if neg { -total * 1000 } else { total * 1000 })
+    let ms = total.checked_mul(1000)?;
+    Some(if neg { -ms } else { ms })
 }
 
 fn person(p: &Prop) -> Person {
@@ -307,7 +312,8 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         let all_day = matches!(start, Dt::Date(_));
         let start_ms = dt_ms(start);
         // length of the event
-        let dur_ms: i64 = match (e.get("DTEND").and_then(|p| parse_dt(p, &cx)), e.get("DURATION").and_then(|p| parse_duration(&p.value))) {
+        let end_dt = e.get("DTEND").and_then(|p| parse_dt(p, &cx));
+        let dur_ms: i64 = match (end_dt, e.get("DURATION").and_then(|p| parse_duration(&p.value))) {
             (Some(end), _) => (dt_ms(end) - start_ms).max(0),
             (None, Some(d)) => d.max(0),
             (None, None) => {
@@ -318,7 +324,17 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
                 }
             }
         };
-        let day_span = if all_day { (dur_ms / 86_400_000).max(1) } else { 0 };
+        // Whole days of an all-day event. From the dates when both ends are dates: a span over a daylight-saving
+        // change in the computer's zone is 23 or 25 hours long and must not lose a day.
+        let day_span = if all_day {
+            let days = match (start, end_dt) {
+                (Dt::Date(s), Some(Dt::Date(en))) => (en - s).num_days(),
+                _ => (dur_ms + DAY_MS / 2) / DAY_MS,
+            };
+            days.clamp(1, MAX_ALL_DAY_SPAN)
+        } else {
+            0
+        };
 
         let organizer = e.get("ORGANIZER").map(person);
         let attendees: Vec<Person> = e.all("ATTENDEE").map(person).collect();
@@ -338,7 +354,7 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
                 let last = sd + Duration::days(day_span - 1);
                 (to_utc_ms(midnight(sd + Duration::days(day_span)), Zone::Floating), Some(sd.to_string()), Some(last.to_string()))
             } else {
-                (s_ms + dur_ms, None, None)
+                (s_ms.saturating_add(dur_ms), None, None)
             };
             Event {
                 id: if recurring { format!("{uid}@{key_ms}") } else { uid.clone() },
@@ -391,23 +407,46 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
                 Dt::Time(n, z) => to_utc_ms(n, if u.ends_with('Z') || u.ends_with('z') { Zone::Utc } else if matches!(z, Zone::Floating) { zone } else { z }),
             })
         });
+        // A date-time without TZID or "Z" in EXDATE / RDATE is in the zone of DTSTART (RFC 5545 3.8.5).
+        let explicit_zone = |p: &Prop, v: &str| p.param("TZID").is_some() || v.trim().ends_with(['Z', 'z']);
+        // Excluded instants, and excluded days (a date-only EXDATE, or any EXDATE of an all-day series).
         let mut ex: HashSet<i64> = HashSet::new();
+        let mut ex_days: HashSet<NaiveDate> = HashSet::new();
         for p in e.all("EXDATE") {
             for v in p.value.split(',') {
-                if let Some(d) = parse_dt_value(v, Some(p), &cx) {
-                    ex.insert(dt_ms(d));
+                match parse_dt_value(v, Some(p), &cx) {
+                    Some(Dt::Date(d)) => {
+                        ex_days.insert(d);
+                    }
+                    Some(Dt::Time(n, _)) if all_day => {
+                        ex_days.insert(n.date());
+                    }
+                    Some(Dt::Time(n, z)) => {
+                        ex.insert(to_utc_ms(n, if explicit_zone(p, v) { z } else { zone }));
+                    }
+                    None => {}
                 }
             }
         }
-        // instances can start up to their length before the window ends and still overlap
         let horizon = to_ms;
         let past_end = |n: NaiveDateTime| ms_of(n) >= horizon;
         let after_until = |n: NaiveDateTime| until_ms.is_some_and(|u| ms_of(n) > u);
-        let mut starts: Vec<NaiveDateTime> = expand(&rule, naive0, &past_end, &after_until, MAX_PER_SERIES);
+        // Occurrences that end well before the window are skipped (they still count toward COUNT); the margin
+        // covers daylight-saving shifts, the exact test is `overlaps` below.
+        let span_ms = if all_day { day_span * DAY_MS } else { dur_ms };
+        let too_early = |n: NaiveDateTime| ms_of(n).saturating_add(span_ms) < from_ms.saturating_sub(2 * DAY_MS);
+        let mut starts: Vec<NaiveDateTime> = expand(&rule, naive0, &past_end, &after_until, &too_early, MAX_PER_SERIES);
         for p in e.all("RDATE") {
             for v in p.value.split(',') {
+                // a PERIOD value ("start/end" or "start/duration") contributes its start
+                let v = v.split('/').next().unwrap_or(v);
                 match parse_dt_value(v, Some(p), &cx) {
-                    Some(Dt::Date(d)) => starts.push(midnight(d)),
+                    Some(Dt::Date(d)) => starts.push(d.and_time(naive0.time())),
+                    Some(Dt::Time(n, z)) if explicit_zone(p, v) && z != zone => {
+                        if let Some(local) = from_utc_ms(to_utc_ms(n, z), zone) {
+                            starts.push(local);
+                        }
+                    }
                     Some(Dt::Time(n, _)) => starts.push(n),
                     None => {}
                 }
@@ -417,7 +456,7 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         starts.dedup();
         for n in starts {
             let key = ms_of(n);
-            if ex.contains(&key) || overridden.contains(&(uid.clone(), key)) {
+            if ex.contains(&key) || ex_days.contains(&n.date()) || overridden.contains(&(uid.clone(), key)) {
                 continue;
             }
             let ev = make(key, key, true, all_day.then(|| n.date()));
@@ -438,11 +477,8 @@ fn offset_secs(v: &str) -> Option<i32> {
         '+' => (1, &v[1..]),
         _ => (1, v),
     };
-    if rest.len() < 4 {
-        return None;
-    }
-    let h: i32 = rest[..2].parse().ok()?;
-    let m: i32 = rest[2..4].parse().ok()?;
+    let h: i32 = rest.get(..2)?.parse().ok()?;
+    let m: i32 = rest.get(2..4)?.parse().ok()?;
     let s: i32 = rest.get(4..6).and_then(|x| x.parse().ok()).unwrap_or(0);
     Some(sign * (h * 3600 + m * 60 + s))
 }

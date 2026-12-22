@@ -132,7 +132,7 @@ impl Tool for ReadFile {
         if start >= total {
             return ToolOutput::err(format!("offset {} is beyond the end of the file ({total} lines).", start + 1));
         }
-        let end = (start + limit).min(total);
+        let end = start.saturating_add(limit).min(total);
         let mut out = String::new();
         for (i, line) in all[start..end].iter().enumerate() {
             let n = start + i + 1;
@@ -310,14 +310,24 @@ fn collect_ops(inp: &EditInput) -> Result<Vec<EditOp>, String> {
 }
 
 /// Apply all edits sequentially to `content`; fails (without partial result) on any problem.
-/// CRLF line endings of the original are preserved.
+/// CRLF line endings of the original are preserved. A file with mixed endings is edited as is (only the
+/// replaced text changes), trying the edit text with LF and then with CRLF line breaks.
 pub fn apply_edits(content: &str, ops: &[EditOp]) -> Result<String, String> {
-    let crlf = content.contains("\r\n");
+    let has_crlf = content.contains("\r\n");
+    let has_lf = content.replace("\r\n", "").contains('\n');
+    let crlf = has_crlf && !has_lf;
+    let mixed = has_crlf && has_lf;
     let mut text = if crlf { content.replace("\r\n", "\n") } else { content.to_string() };
     for (i, op) in ops.iter().enumerate() {
         let label = if ops.len() > 1 { format!("Edit #{}: ", i + 1) } else { String::new() };
-        let old = op.old_string.replace("\r\n", "\n");
-        let new = op.new_string.replace("\r\n", "\n");
+        let mut old = op.old_string.replace("\r\n", "\n");
+        let mut new = op.new_string.replace("\r\n", "\n");
+        if mixed && !text.contains(&old) {
+            let (o, n) = (old.replace('\n', "\r\n"), new.replace('\n', "\r\n"));
+            if text.contains(&o) {
+                (old, new) = (o, n);
+            }
+        }
         if old.is_empty() {
             return Err(format!("{label}old_string must not be empty."));
         }
@@ -421,7 +431,16 @@ impl Tool for EditFile {
         if looks_binary(&bytes) {
             return ToolOutput::err(format!("{} is a binary file and cannot be edited as text.", path.display()));
         }
-        let old = String::from_utf8_lossy(&bytes).into_owned();
+        // Lossy decoding would silently replace every non-UTF-8 byte (Latin-1 / Windows-1254 text) with U+FFFD on write.
+        let old = match String::from_utf8(bytes) {
+            Ok(s) => s,
+            Err(_) => {
+                return ToolOutput::err(format!(
+                    "{} is not UTF-8 encoded; edit_file would corrupt it. Convert it to UTF-8 first or rewrite it with write_file.",
+                    path.display()
+                ))
+            }
+        };
         let new = match apply_edits(&old, &ops) {
             Ok(n) => n,
             Err(e) => return ToolOutput::err(e),
@@ -471,6 +490,39 @@ mod tests {
         assert_eq!(apply_edits(src, &[op("one", "1", false), op("two", "2", false)]).unwrap(), "1\n2\n");
         // later edits see earlier results
         assert_eq!(apply_edits(src, &[op("one", "uno", false), op("uno", "ein", false)]).unwrap(), "ein\ntwo\n");
+    }
+
+    #[test]
+    fn mixed_line_endings_are_not_normalised() {
+        let src = "a\r\nb\nc\r\n";
+        assert_eq!(apply_edits(src, &[op("b", "B", false)]).unwrap(), "a\r\nB\nc\r\n");
+        assert_eq!(apply_edits(src, &[op("a\nb", "x\ny", false)]).unwrap(), "x\r\ny\nc\r\n");
+        assert!(apply_edits(src, &[op("zz\nb", "x", false)]).unwrap_err().contains("not found"));
+        assert_eq!(apply_edits("a\r\nb\r\nc\n", &[op("a\nb", "x\ny", false)]).unwrap(), "x\r\ny\r\nc\n");
+    }
+
+    #[tokio::test]
+    async fn read_file_huge_limit_and_non_utf8_edit() {
+        use pm_types::{AllowAll, EventSink};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "one\ntwo\n").unwrap();
+        std::fs::write(dir.path().join("latin.txt"), b"caf\xe9 x\n").unwrap();
+        let ctx = ToolContext {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            call_id: "c".into(),
+            cwd: dir.path().to_path_buf(),
+            cancel: Default::default(),
+            events: EventSink::noop(),
+            permission: Arc::new(AllowAll),
+            read_only: false,
+        };
+        let r = ReadFile.call(json!({"path":"a.txt","offset":2,"limit":u64::MAX}), &ctx).await;
+        assert!(!r.is_error && r.content.contains("     2\ttwo"), "{}", r.content);
+        let r = EditFile.call(json!({"path":"latin.txt","old_string":"x","new_string":"y"}), &ctx).await;
+        assert!(r.is_error && r.content.contains("UTF-8"), "{}", r.content);
+        assert_eq!(std::fs::read(dir.path().join("latin.txt")).unwrap(), b"caf\xe9 x\n");
     }
 
     #[tokio::test]

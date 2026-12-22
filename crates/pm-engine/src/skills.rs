@@ -104,7 +104,9 @@ pub fn parse_skill_md(text: &str) -> (Frontmatter, String) {
         let value = if v.starts_with('>') || v.starts_with('|') {
             let folded = v.starts_with('>');
             let base = cont.iter().find(|l| !l.trim().is_empty()).map(|l| indent_of(l)).unwrap_or(0);
-            let rows: Vec<String> = cont.iter().map(|l| if l.len() >= base { l[base.min(l.len())..].trim_end().to_string() } else { String::new() }).collect();
+            // strip at most `base` columns of (ASCII) indentation: slicing at `base` bytes could land inside a
+            // multi-byte character of a less indented line and panic
+            let rows: Vec<String> = cont.iter().map(|l| l[indent_of(l).min(base)..].trim_end().to_string()).collect();
             let mut out = String::new();
             if folded {
                 let mut prev_blank = true;
@@ -835,11 +837,22 @@ pub fn install_skill_dir(roots: &Roots, src: &Path) -> PmResult<SkillRecord> {
     let dest_root = roots.user_skills_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
     let target = dest_root.join(sanitize_plugin_name(&rec.name));
     fs::create_dir_all(&dest_root)?;
+    // Copy first, replace after: reinstalling from the installed folder itself (or a failed copy) must not
+    // delete the only copy of the skill.
+    let staging = dest_root.join(format!(".staging-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&staging);
+    let (mut f, mut b) = (0, 0);
+    if let Err(e) = copy_tree(src, &staging, &mut f, &mut b) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     if target.exists() {
         fs::remove_dir_all(&target)?;
     }
-    let (mut f, mut b) = (0, 0);
-    copy_tree(src, &target, &mut f, &mut b)?;
+    fs::rename(&staging, &target).map_err(|e| {
+        let _ = fs::remove_dir_all(&staging);
+        PmError::Io(e)
+    })?;
     read_skill_dir(&target, SkillSource::User, None).ok_or_else(|| PmError::other("install failed"))
 }
 
@@ -1168,5 +1181,29 @@ mod tests {
         let info = install_plugin_dir(&roots, &src, Some("solo"), "folder").unwrap();
         assert!(!info.dir.join(".git").exists());
         assert_eq!(info.skill_dirs.len(), 1);
+    }
+
+    #[test]
+    fn block_scalar_with_less_indented_multibyte_line_does_not_panic() {
+        // base indent 4; the second line has 3 spaces then "é" (2 bytes): byte 4 is inside the character
+        let (fm, _) = parse_skill_md("---\ndescription: |\n    first line\n   é second\n---\nbody");
+        assert_eq!(fm.get("description"), Some("first line\né second"));
+        let (fm, _) = parse_skill_md("---\ndescription: >\n    şu an\n  ğüç\n---\n");
+        assert_eq!(fm.get("description"), Some("şu an ğüç"));
+    }
+
+    #[test]
+    fn reinstalling_a_skill_from_its_installed_folder_keeps_it() {
+        let home = tmp("h4");
+        let roots = Roots { cwd: None, home: Some(home), bundled: None };
+        let src = tmp("loose");
+        write(&src.join("SKILL.md"), "---\nname: keepme\ndescription: d\n---\nbody");
+        write(&src.join("ref/a.md"), "ref");
+        let rec = install_skill_dir(&roots, &src).unwrap();
+        // reinstall from the installed copy itself: must not delete it before copying
+        let again = install_skill_dir(&roots, &rec.dir).unwrap();
+        assert_eq!(again.name, "keepme");
+        assert!(again.dir.join("ref/a.md").is_file());
+        assert!(!fs::read_dir(roots.user_skills_dir().unwrap()).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".staging")));
     }
 }

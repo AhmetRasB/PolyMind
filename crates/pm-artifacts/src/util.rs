@@ -36,6 +36,9 @@ impl ImgFormat {
 }
 
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+/// Decoded-size guard: a tiny PNG can declare huge dimensions (decompression bomb). The PDF
+/// renderer decodes to RGBA, so cap the pixel count (about 400 MB of RGBA at the limit).
+const MAX_IMAGE_PIXELS: u64 = 100_000_000;
 
 pub fn load_image(src: &ImageSource, opts: &RenderOptions) -> Result<LoadedImage> {
     let bytes = match (&src.base64, &src.path) {
@@ -58,6 +61,9 @@ pub fn load_image(src: &ImageSource, opts: &RenderOptions) -> Result<LoadedImage
         .map_err(|e| ArtifactError::Invalid(format!("image: {e}")))?;
     if width == 0 || height == 0 {
         return Err(ArtifactError::Invalid("empty image".into()));
+    }
+    if width as u64 * height as u64 > MAX_IMAGE_PIXELS {
+        return Err(ArtifactError::Invalid(format!("image too large ({width}x{height} pixels)")));
     }
     Ok(LoadedImage { bytes, width, height, format })
 }
@@ -107,10 +113,13 @@ pub fn sanitize_filename(raw: &str, fallback: &str, ext: &str) -> String {
 
 fn sanitize_stem(raw: &str, fallback: &str, ext: &str) -> String {
     let mut stem = raw.trim().to_string();
-    // strip a known extension the model may have added
-    let lower = stem.to_lowercase();
+    // strip a known extension the model may have added (byte-wise ASCII compare: lowercasing
+    // non-ASCII text can change its byte length, so never index the original with it)
     let dot = format!(".{ext}");
-    if lower.ends_with(&dot) {
+    if stem.len() >= dot.len()
+        && stem.is_char_boundary(stem.len() - dot.len())
+        && stem[stem.len() - dot.len()..].eq_ignore_ascii_case(&dot)
+    {
         stem.truncate(stem.len() - dot.len());
     }
     let mut out: String = stem
@@ -153,6 +162,29 @@ pub fn unique_path(dir: &Path, file: &str) -> PathBuf {
         }
     }
     dir.join(format!("{stem}-{}{ext}", uuid::Uuid::new_v4().simple()))
+}
+
+/// Write `bytes` to a fresh file named `file` (or `name (2).ext` ...) inside `dir`, never
+/// overwriting: the file is created with `create_new`, so two concurrent renders with the same
+/// name cannot clobber each other between the existence check and the write.
+pub fn write_unique(dir: &Path, file: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write;
+    for _ in 0..64 {
+        let path = unique_path(dir, file);
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(bytes).and_then(|_| f.sync_all()) {
+                    drop(f);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(ArtifactError::Io(format!("{}: {e}", path.display())));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(ArtifactError::Io(format!("{}: {e}", path.display()))),
+        }
+    }
+    Err(ArtifactError::Io(format!("{}: could not find a free file name", dir.join(file).display())))
 }
 
 pub fn xml_escape(s: &str) -> String {

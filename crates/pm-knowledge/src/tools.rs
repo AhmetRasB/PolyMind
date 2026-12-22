@@ -108,15 +108,27 @@ impl Tool for Forget {
         format!("Forget memory {}", str_arg(i, "id").or(str_arg(i, "query")).unwrap_or("?"))
     }
     async fn call(&self, input: Value, ctx: &ToolContext) -> ToolOutput {
+        let pid = project_key(&self.scope, ctx);
         if let Some(id) = str_arg(&input, "id") {
-            return match self.store.forget(id).await {
-                Ok(true) => ToolOutput::ok(format!("Forgot memory {id}.")),
-                Ok(false) => ToolOutput::err(format!("No memory with id `{id}`.")),
-                Err(e) => ToolOutput::err(e.to_string()),
+            // Resolve only among memories this conversation can see (personal + this project),
+            // so a short id prefix can never delete another project's memory.
+            let prefix = id.trim_start_matches("id:").trim();
+            let visible = match self.store.list_memories(Some(&pid), true).await {
+                Ok(m) => m,
+                Err(e) => return ToolOutput::err(e.to_string()),
+            };
+            let matches: Vec<_> = visible.iter().filter(|m| !prefix.is_empty() && m.id.starts_with(prefix)).collect();
+            return match matches.as_slice() {
+                [] => ToolOutput::err(format!("No memory with id `{id}`.")),
+                [m] => match self.store.forget(&m.id).await {
+                    Ok(true) => ToolOutput::ok(format!("Forgot memory {id}.")),
+                    Ok(false) => ToolOutput::err(format!("No memory with id `{id}`.")),
+                    Err(e) => ToolOutput::err(e.to_string()),
+                },
+                _ => ToolOutput::err(format!("Memory id prefix `{id}` is ambiguous; use more characters.")),
             };
         }
         let Some(q) = str_arg(&input, "query") else { return ToolOutput::err("give `id` or `query`") };
-        let pid = project_key(&self.scope, ctx);
         let hits = match self.store.search_memories(Some(&pid), q, 5).await {
             Ok(h) => h,
             Err(e) => return ToolOutput::err(e.to_string()),

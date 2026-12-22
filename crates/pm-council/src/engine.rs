@@ -69,6 +69,29 @@ fn tail(s: &str, n: usize) -> String {
     }
 }
 
+/// Reviewer verdict: the first `STATUS: APPROVED` / `STATUS: REJECTED` line wins (markdown such as `**STATUS:**` is
+/// fine). Without one, a bare `APPROVED` word near the top counts, but never `NOT APPROVED`, `UNAPPROVED` or
+/// `DISAPPROVED`; anything else is a rejection (the text goes back to the developer as feedback).
+pub fn review_approved(review: &str) -> bool {
+    static STATUS: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static WORD: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let upper = review.to_uppercase();
+    let status = STATUS.get_or_init(|| regex::Regex::new(r"STATUS[\s*_`:]*(NOT\s+APPROVED|APPROVED|REJECTED)").expect("status regex"));
+    if let Some(c) = status.captures(&upper) {
+        return &c[1] == "APPROVED";
+    }
+    let top = head(&upper, 100);
+    let word = WORD.get_or_init(|| regex::Regex::new(r"(^|[^A-Z])(NOT\s+)?APPROVED\b").expect("approved regex"));
+    let mut approved = false;
+    for c in word.captures_iter(&top) {
+        if c.get(2).is_some() {
+            return false;
+        }
+        approved = true;
+    }
+    approved && !top.contains("REJECTED")
+}
+
 /// `CoderPool`: current coder + automatic LLM swap on repeated failures.
 pub struct CoderPool {
     pub candidates: Vec<Member>,
@@ -147,13 +170,27 @@ pub async fn get_git_diff_summary(project_path: &Path, lang: Lang) -> (String, S
     (status, diff)
 }
 
+/// `package.json` in `dir` defines a real `scripts.<name>` (npm's `"no test specified"` placeholder does not count).
+fn npm_script(dir: &Path, name: &str) -> bool {
+    let Ok(bytes) = std::fs::read(dir.join("package.json")) else { return false };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return false };
+    v["scripts"][name].as_str().map(str::trim).is_some_and(|s| !s.is_empty() && !s.contains("no test specified"))
+}
+
+/// `tests/` or `test/` holds Python test files (a Rust / JS project also has a `tests/` folder: that is not pytest).
+fn has_python_tests(p: &Path) -> bool {
+    ["tests", "test"].iter().any(|d| {
+        std::fs::read_dir(p.join(d)).is_ok_and(|rd| rd.flatten().any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("py")))
+    })
+}
+
 /// Auto-detect the test runner command for the project.
 pub fn detect_test_command(project_path: &Path) -> Option<String> {
     let p = project_path;
-    if p.join("pytest.ini").exists() || p.join("tests").exists() || p.join("test").exists() || p.join("conftest.py").exists() {
+    if p.join("pytest.ini").exists() || p.join("conftest.py").exists() || has_python_tests(p) {
         return Some("pytest".into());
     }
-    if p.join("package.json").exists() {
+    if npm_script(p, "test") {
         return Some("npm test".into());
     }
     if p.join("Cargo.toml").exists() {
@@ -171,13 +208,13 @@ pub fn detect_test_command(project_path: &Path) -> Option<String> {
 /// Auto-detect frontend / UI build verification command.
 pub fn detect_ui_build_command(project_path: &Path) -> Option<String> {
     let p = project_path;
-    if p.join("portal").join("frontend").join("package.json").exists() {
+    if npm_script(&p.join("portal").join("frontend"), "build") {
         return Some("npm --prefix portal/frontend run build".into());
     }
-    if p.join("frontend").join("package.json").exists() {
+    if npm_script(&p.join("frontend"), "build") {
         return Some("npm --prefix frontend run build".into());
     }
-    if p.join("package.json").exists() {
+    if npm_script(p, "build") {
         return Some("npm run build".into());
     }
     if p.join("scripts").join("capture_portal_screenshots.py").exists() {
@@ -203,6 +240,30 @@ pub fn detect_deploy_command(project_path: &Path) -> Option<String> {
 /// Plan text handed to the executor (`main.py`): successful responses as `### name (role):\ncontent`.
 pub fn plan_from_responses(responses: &[AgentResponse]) -> String {
     responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, crate::roles::localized_role(&r.role, Lang::En), r.content)).collect::<Vec<_>>().join("\n\n")
+}
+
+/// Bullet list of what each verification stage really did (used by the closing messages).
+fn stage_report(lang: Lang, review_skipped: bool, tests_passed: bool, tests_denied: bool, ui_passed: bool, ui_denied: bool) -> String {
+    let review = if review_skipped { t(lang, "Skipped (no reviewer was available)", "Atlandı (kullanılabilir inceleyici yoktu)") } else { t(lang, "Approved", "Onaylandı") };
+    let tests = if tests_passed {
+        t(lang, "Passed", "Geçti")
+    } else if tests_denied {
+        t(lang, "Not run (not confirmed)", "Çalıştırılmadı (onaylanmadı)")
+    } else {
+        t(lang, "Not run (no test runner found)", "Çalıştırılmadı (test komutu bulunamadı)")
+    };
+    let ui = if ui_passed {
+        t(lang, "Passed", "Geçti")
+    } else if ui_denied {
+        t(lang, "Not run (not confirmed)", "Çalıştırılmadı (onaylanmadı)")
+    } else {
+        t(lang, "Not run (no UI build script found)", "Çalıştırılmadı (UI build komutu bulunamadı)")
+    };
+    t(
+        lang,
+        format!("• Implementation: Complete\n• Code Review: {review}\n• Tests: {tests}\n• UI Build: {ui}"),
+        format!("• Kod Yazımı: Tamamlandı\n• Code Review: {review}\n• Testler: {tests}\n• Ekran Testi: {ui}"),
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -673,9 +734,7 @@ impl PlanExecutor {
                 };
                 let rn = reviewer.name();
 
-                let review_content = review_resp.content.to_uppercase();
-                let rejected = review_content.contains("STATUS: REJECTED") || head(&review_content, 100).contains("NOT APPROVED");
-                let approved = !rejected && (review_content.contains("STATUS: APPROVED") || head(&review_content, 100).contains("APPROVED"));
+                let approved = review_approved(&review_resp.content);
                 events.emit(CouncilEvent::ReviewResult {
                     approved,
                     feedback: if approved { String::new() } else { review_resp.content.clone() },
@@ -742,6 +801,8 @@ impl PlanExecutor {
         let mut test_attempt: u32 = 1;
         let max_test_attempts: u32 = 3;
         let mut test_feedback = String::new();
+        let mut tests_denied = false;
+        let mut ui_denied = false;
         let test_engineer = self.roster.get_or(&cfg.tester, "agy");
         let ten = test_engineer.name();
         let secs = self.env.test_timeout.as_secs();
@@ -789,8 +850,16 @@ impl PlanExecutor {
                 agent_name: ten.clone(),
                 message: t(lang, format!("🧪 {ten} is writing/updating test cases..."), format!("🧪 {ten} test kodlarını yazıyor/güncelliyor...")),
             });
-            let test_write_resp = self.exec(&test_engineer, &test_prompt, path, true, "tester", lang, cancel).await;
+            let mut test_write_resp = self.exec(&test_engineer, &test_prompt, path, true, "tester", lang, cancel).await;
+            if cancel.is_cancelled() && !test_write_resp.usable() {
+                test_write_resp.cancelled = true;
+            }
+            let stopped = test_write_resp.cancelled;
             events.emit(agent_output(3, test_write_resp));
+            if stopped {
+                // stopped while the tests were being written: do not ask to run them
+                return self.cancelled(events, out, lang);
+            }
 
             if let Some(cmd) = &test_cmd {
                 events.message("info", t(lang, format!("⚙️ Running Tests: {cmd}"), format!("⚙️ Test Koşuluyor: {cmd}")));
@@ -807,6 +876,7 @@ impl PlanExecutor {
                             not_available: false,
                         });
                         events.message("warn", t(lang, "Test run was not confirmed; test stage skipped.", "Test koşumu onaylanmadı; test aşaması atlandı."));
+                        tests_denied = true;
                         test_approved = true;
                         break;
                     }
@@ -885,6 +955,8 @@ impl PlanExecutor {
                     Gated::Done(Err(e)) => {
                         let et = proc_err_text(&e, cmd, secs);
                         events.message("warn", t(lang, format!("Exception while running tests: {et}"), format!("Test çalıştırılırken istisna oluştu: {et}")));
+                        // the next tester / the fixing developer must see why the run failed (not an empty block)
+                        test_feedback = et;
                         test_attempt += 1;
                     }
                 }
@@ -982,6 +1054,7 @@ impl PlanExecutor {
                             not_available: false,
                         });
                         events.message("warn", t(lang, "UI build was not confirmed; UI stage skipped.", "UI build onaylanmadı; ekran testi aşaması atlandı."));
+                        ui_denied = true;
                         ui_approved = true;
                     }
                     Gated::Done(Err(ProcError::Cancelled)) => return self.cancelled(events, out, lang),
@@ -1128,14 +1201,17 @@ impl PlanExecutor {
         // ============ STAGE 5: DEPLOYMENT (always behind the confirmation gate) ============
         events.message("info", t(lang, "═══ [5/5] DEPLOYMENT STAGE ═══", "═══ [5/5] DEPLOY (CANLIYA DAĞITIM) AŞAMASI ═══"));
         let deploy_cmd = detect_deploy_command(path);
+        // What really happened in each stage (a skipped review or test run is never reported as passed).
+        let stages = stage_report(lang, out.review_skipped, out.tests_passed == Some(true), tests_denied, out.ui_build_passed == Some(true), ui_denied);
+        let fully_verified = !out.review_skipped && out.tests_passed == Some(true) && out.ui_build_passed != Some(false) && !ui_denied;
 
         if let Some(deploy_cmd) = deploy_cmd {
             events.message(
                 "success",
                 t(
                     lang,
-                    format!("✓ All Verification Stages Passed!\n• Implementation: Complete\n• Code Review: Approved\n• Tests: Passed\n• UI Build: Passed\n\nDeploy Command: `{deploy_cmd}`\n\nStarting deployment..."),
-                    format!("✓ Tüm Aşamalar Başarıyla Geçildi!\n• Kod Yazımı: Tamamlandı\n• Code Review: Onaylandı\n• Testler: Geçti\n• Ekran Testi: Geçti\n\nDeploy Komutu: `{deploy_cmd}`\n\nDeploy işlemi başlatılıyor..."),
+                    format!("✓ Verification stages finished.\n{stages}\n\nDeploy Command: `{deploy_cmd}`\n\nStarting deployment..."),
+                    format!("✓ Doğrulama aşamaları tamamlandı.\n{stages}\n\nDeploy Komutu: `{deploy_cmd}`\n\nDeploy işlemi başlatılıyor..."),
                 ),
             );
             events.emit(CouncilEvent::PhaseStarted {
@@ -1152,11 +1228,19 @@ impl PlanExecutor {
                     events.emit(CouncilEvent::DeployResult { success: false, skipped: true, command: Some(deploy_cmd.clone()), exit_code: None, output_tail: String::new() });
                     out.success = true;
                     out.deploy_skipped = true;
-                    let msg = t(
-                        lang,
-                        "Deployment was not confirmed and has been skipped. All changes are saved and verified locally.",
-                        "Deploy onaylanmadı ve atlandı. Değişiklikler yerel olarak kayıtlı ve doğrulanmış durumdadır.",
-                    );
+                    let msg = if fully_verified {
+                        t(
+                            lang,
+                            "Deployment was not confirmed and has been skipped. All changes are saved and verified locally.",
+                            "Deploy onaylanmadı ve atlandı. Değişiklikler yerel olarak kayıtlı ve doğrulanmış durumdadır.",
+                        )
+                    } else {
+                        t(
+                            lang,
+                            format!("Deployment was not confirmed and has been skipped. The changes are saved in the project.\n{stages}"),
+                            format!("Deploy onaylanmadı ve atlandı. Değişiklikler projede kayıtlı.\n{stages}"),
+                        )
+                    };
                     events.message("warn", msg.clone());
                     self.finish(events, out, msg)
                 }
@@ -1188,11 +1272,19 @@ impl PlanExecutor {
                 }
             }
         } else {
-            let msg = t(
-                lang,
-                "🎉 ALL IMPLEMENTATION, REVIEW, AND TEST STAGES COMPLETED!\n\n• Coding: Succeeded\n• Code Review: Approved\n• Tests: Verified\n• Status: All changes are saved and verified in your project workspace.\n(No deploy.sh found in project root; finalized with local verification.)",
-                "🎉 TÜM GELİŞTİRME, REVIEW VE TEST SÜREÇLERİ TAMAMLANDI!\n\n• Kodlama: Başarılı\n• Review: Onaylandı\n• Testler: Doğrulandı\n• Durum: Değişiklikler projenizde kayıtlı ve doğrulanmış durumdadır.\n(Projede deploy.sh bulunmadığı için canlı dağıtım adımı yerel onay ile sonuçlandırıldı.)",
-            );
+            let msg = if fully_verified {
+                t(
+                    lang,
+                    format!("🎉 ALL IMPLEMENTATION, REVIEW, AND TEST STAGES COMPLETED!\n\n{stages}\n• Status: All changes are saved and verified in your project workspace.\n(No deploy.sh found in project root; finalized with local verification.)"),
+                    format!("🎉 TÜM GELİŞTİRME, REVIEW VE TEST SÜREÇLERİ TAMAMLANDI!\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı ve doğrulanmış durumdadır.\n(Projede deploy.sh bulunmadığı için canlı dağıtım adımı yerel onay ile sonuçlandırıldı.)"),
+                )
+            } else {
+                t(
+                    lang,
+                    format!("Implementation finished.\n\n{stages}\n• Status: The changes are saved in your project workspace; the stages marked above were not verified.\n(No deploy.sh found in project root.)"),
+                    format!("Uygulama tamamlandı.\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı; yukarıda belirtilen aşamalar doğrulanmadı.\n(Projede deploy.sh bulunmadı.)"),
+                )
+            };
             events.message("success", msg.clone());
             out.success = true;
             self.finish(events, out, msg)
@@ -1215,16 +1307,31 @@ mod tests {
         assert_eq!(detect_test_command(p).as_deref(), Some("go test ./..."));
         std::fs::write(p.join("Cargo.toml"), "").unwrap();
         assert_eq!(detect_test_command(p).as_deref(), Some("cargo test"));
+        // a package.json without scripts (or with npm's placeholder test script) has nothing to run
         std::fs::write(p.join("package.json"), "{}").unwrap();
+        assert_eq!(detect_test_command(p).as_deref(), Some("cargo test"));
+        assert_eq!(detect_ui_build_command(p), None);
+        std::fs::write(p.join("package.json"), r#"{"scripts":{"test":"echo \"Error: no test specified\" && exit 1"}}"#).unwrap();
+        assert_eq!(detect_test_command(p).as_deref(), Some("cargo test"));
+        std::fs::write(p.join("package.json"), "not json").unwrap();
+        assert_eq!(detect_test_command(p).as_deref(), Some("cargo test"));
+        std::fs::write(p.join("package.json"), r#"{"scripts":{"test":"vitest run","build":"vite build"}}"#).unwrap();
         assert_eq!(detect_test_command(p).as_deref(), Some("npm test"));
         assert_eq!(detect_ui_build_command(p).as_deref(), Some("npm run build"));
+        // a Rust / JS style tests/ folder is not a pytest project ...
         std::fs::create_dir(p.join("tests")).unwrap();
+        std::fs::write(p.join("tests/flows.rs"), "").unwrap();
+        assert_eq!(detect_test_command(p).as_deref(), Some("npm test"));
+        // ... Python test files are
+        std::fs::write(p.join("tests/test_app.py"), "").unwrap();
         assert_eq!(detect_test_command(p).as_deref(), Some("pytest"));
         std::fs::create_dir_all(p.join("frontend")).unwrap();
         std::fs::write(p.join("frontend/package.json"), "{}").unwrap();
+        assert_eq!(detect_ui_build_command(p).as_deref(), Some("npm run build"), "frontend/ without a build script is skipped");
+        std::fs::write(p.join("frontend/package.json"), r#"{"scripts":{"build":"vite build"}}"#).unwrap();
         assert_eq!(detect_ui_build_command(p).as_deref(), Some("npm --prefix frontend run build"));
         std::fs::create_dir_all(p.join("portal/frontend")).unwrap();
-        std::fs::write(p.join("portal/frontend/package.json"), "{}").unwrap();
+        std::fs::write(p.join("portal/frontend/package.json"), r#"{"scripts":{"build":"vite build"}}"#).unwrap();
         assert_eq!(detect_ui_build_command(p).as_deref(), Some("npm --prefix portal/frontend run build"));
         std::fs::write(p.join("deploy.sh"), "echo hi").unwrap();
         assert_eq!(detect_deploy_command(p).as_deref(), Some("./deploy.sh"));
@@ -1296,6 +1403,34 @@ mod tests {
         for id in ["claude", "codex", "cursor", "agy", "grok", "qwen", "muse", "hermes"] {
             assert_ne!(ex.get_reviewer(&roster.resolve(id).unwrap()).id(), id);
         }
+    }
+
+    #[test]
+    fn review_verdicts() {
+        assert!(review_approved("STATUS: APPROVED\nlooks good"));
+        assert!(review_approved("**STATUS:** APPROVED"));
+        assert!(review_approved("Status: approved"));
+        assert!(!review_approved("STATUS: REJECTED\n1. fix it"));
+        assert!(!review_approved("STATUS: NOT APPROVED"));
+        // the first status line wins, later quotes do not flip it
+        assert!(review_approved("STATUS: APPROVED\nEarlier this was STATUS: REJECTED, now fixed."));
+        assert!(!review_approved("STATUS: REJECTED\nOnce fixed it will be STATUS: APPROVED."));
+        // no status line: a bare verdict word near the top
+        assert!(review_approved("Approved. Nice work."));
+        assert!(!review_approved("Not approved: missing tests"));
+        assert!(!review_approved("Disapproved: the plan was ignored"));
+        assert!(!review_approved("Unapproved changes found"));
+        assert!(!review_approved("Looks mostly fine but needs work"));
+        assert!(!review_approved(""));
+    }
+
+    #[test]
+    fn stage_report_never_claims_skipped_stages_passed() {
+        let r = stage_report(Lang::En, true, false, true, false, false);
+        assert!(r.contains("Code Review: Skipped") && r.contains("Tests: Not run (not confirmed)") && r.contains("UI Build: Not run (no UI build script"), "{r}");
+        assert!(!r.contains("Passed") && !r.contains("Approved"));
+        let ok = stage_report(Lang::Tr, false, true, false, true, false);
+        assert!(ok.contains("Code Review: Onaylandı") && ok.contains("Testler: Geçti") && ok.contains("Ekran Testi: Geçti"), "{ok}");
     }
 
     #[test]

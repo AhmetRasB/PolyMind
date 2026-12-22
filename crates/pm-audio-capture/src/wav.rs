@@ -227,6 +227,21 @@ mod tests {
     }
 
     #[test]
+    fn streaming_read_matches_whole_read() {
+        let dir = std::env::temp_dir().join(format!("pm-wavblk-{}", std::process::id()));
+        let path = dir.join("s.wav");
+        let mut w = WavWriter::create(&path, 16_000).unwrap();
+        let src: Vec<f32> = (0..200_001).map(|i| ((i % 2000) as f32 / 2000.0) - 0.5).collect();
+        w.write(&src).unwrap();
+        w.finish().unwrap();
+        let mut streamed = vec![];
+        assert_eq!(for_each_block(&path, |b| streamed.extend_from_slice(b)).unwrap(), 16_000);
+        assert_eq!(streamed, read_mono16(&path).unwrap().0);
+        assert_eq!(streamed.len(), src.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn encode_roundtrips() {
         let b = encode(&[0.0, 1.0, -1.0], 16_000);
         assert_eq!(b.len(), 44 + 6);

@@ -257,8 +257,8 @@ impl MediaProvider for Gemini {
             model_info(ID, "gemini-3.8-flash", MediaKind::Transcription, "Gemini 3.8 Flash (audio in)", true).desc("Free tier with an AI Studio key; excellent Turkish.").price("free tier available").done(),
             model_info(ID, "gemini-3.5-flash-lite", MediaKind::Transcription, "Gemini 3.5 Flash-Lite (audio in)", true).desc("Free tier with an AI Studio key; fast.").price("free tier available").done(),
             model_info(ID, "gemini-omni-1.2-flash", MediaKind::Video, "Gemini Omni 1.2 Flash (video + audio)", false).sizes(&["1280x720", "720x1280"]).desc("3-15 s videos with native audio").price("paid").done(),
-            model_info(ID, "lyria-4", MediaKind::Music, "Lyria 4", false).desc("Full songs, 48 kHz stereo").price("paid (~$0.10 per song)").done(),
-            model_info(ID, "lyria-3-clip-preview", MediaKind::Music, "Lyria 3 Clip (preview)", false).desc("30 s clips").price("paid (~$0.04 per clip)").done(),
+            model_info(ID, "lyria-4", MediaKind::Music, "Lyria 4", false).desc("Full songs, 48 kHz stereo").price("paid").done(),
+            model_info(ID, "lyria-3-clip-preview", MediaKind::Music, "Lyria 3 Clip (preview)", false).desc("30 s clips").price("paid").done(),
         ]
     }
 

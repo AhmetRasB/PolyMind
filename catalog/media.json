@@ -9,7 +9,6 @@
   "local": true,
   "voices": [],
   "sizes": [],
-  "priceHint": "local",
   "signupUrl": null,
   "keyNote": "No key (local servers)",
   "default": false
@@ -26,7 +25,6 @@
   "sizes": [
    "1024x1024"
   ],
-  "priceHint": "free daily allowance",
   "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
   "keyNote": "API token + account id (secret label account_id)",
   "default": false
@@ -41,7 +39,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free daily allowance",
   "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
   "keyNote": "API token + account id (secret label account_id)",
   "default": false,
@@ -59,9 +56,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier",
   "signupUrl": "https://console.groq.com/keys",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": true,
   "languages": [
    "*"
@@ -77,9 +73,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier",
   "signupUrl": "https://console.groq.com/keys",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -95,7 +90,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -110,7 +104,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -125,7 +118,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://replicate.com/account/api-tokens",
   "keyNote": "API token",
   "default": false
@@ -140,7 +132,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://replicate.com/account/api-tokens",
   "keyNote": "API token",
   "default": false
@@ -155,7 +146,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://replicate.com/account/api-tokens",
   "keyNote": "API token",
   "default": false
@@ -173,7 +163,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://dev.runwayml.com",
   "keyNote": "API secret",
   "default": false
@@ -192,9 +181,8 @@
    "768x768",
    "1024x1024"
   ],
-  "priceHint": "free, no key (rate limited)",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": true
  },
  {
@@ -214,9 +202,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -236,9 +223,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -258,9 +244,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -280,9 +265,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -302,9 +286,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -324,9 +307,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -346,9 +328,8 @@
    "720x1280",
    "1536x1024"
   ],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -368,9 +349,8 @@
    "shimmer"
   ],
   "sizes": [],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false,
   "languages": [
    "*"
@@ -393,9 +373,8 @@
    "shimmer"
   ],
   "sizes": [],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false,
   "languages": [
    "*"
@@ -416,9 +395,8 @@
    "de-DE-Grant"
   ],
   "sizes": [],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -431,9 +409,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false,
   "languages": [
    "*"
@@ -449,9 +426,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free key from enter.pollinations.ai",
   "signupUrl": "https://enter.pollinations.ai",
-  "keyNote": "Free key from enter.pollinations.ai (keyless: Sana only)",
+  "keyNote": "Key from enter.pollinations.ai (keyless: Sana only)",
   "default": false
  },
  {
@@ -464,7 +440,6 @@
   "local": true,
   "voices": [],
   "sizes": [],
-  "priceHint": "local",
   "signupUrl": null,
   "keyNote": "No key (local servers)",
   "default": false,
@@ -487,7 +462,6 @@
    "bf_emma"
   ],
   "sizes": [],
-  "priceHint": "local",
   "signupUrl": null,
   "keyNote": "No key (local servers)",
   "default": false,
@@ -516,9 +490,8 @@
    "768x768",
    "1024x1024"
   ],
-  "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
-  "keyNote": "Access token with purchased credits or PRO",
+  "keyNote": "Access token with Inference Providers access",
   "default": false
  },
  {
@@ -536,9 +509,8 @@
    "bf_emma"
   ],
   "sizes": [],
-  "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
-  "keyNote": "Access token with purchased credits or PRO",
+  "keyNote": "Access token with Inference Providers access",
   "default": false,
   "languages": [
    "en",
@@ -561,9 +533,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
-  "keyNote": "Access token with purchased credits or PRO",
+  "keyNote": "Access token with Inference Providers access",
   "default": false,
   "languages": [
    "*"
@@ -579,9 +550,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "needs HF credits / PRO",
   "signupUrl": "https://huggingface.co/settings/tokens",
-  "keyNote": "Access token with purchased credits or PRO",
+  "keyNote": "Access token with Inference Providers access",
   "default": false,
   "languages": [
    "*"
@@ -610,7 +580,6 @@
    "stella"
   ],
   "sizes": [],
-  "priceHint": "free daily allowance",
   "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
   "keyNote": "API token + account id (secret label account_id)",
   "default": false,
@@ -635,9 +604,8 @@
    "troy"
   ],
   "sizes": [],
-  "priceHint": "free tier (limited)",
   "signupUrl": "https://console.groq.com/keys",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "en"
@@ -660,9 +628,8 @@
    "aisha"
   ],
   "sizes": [],
-  "priceHint": "free tier (limited)",
   "signupUrl": "https://console.groq.com/keys",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "ar"
@@ -682,9 +649,8 @@
    "1344x768",
    "768x1344"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -701,9 +667,8 @@
    "1344x768",
    "768x1344"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -718,9 +683,8 @@
   "sizes": [
    "1024x1024"
   ],
-  "priceHint": "paid (cheapest)",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -737,9 +701,8 @@
    "1344x768",
    "768x1344"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -756,9 +719,8 @@
    "1344x768",
    "768x1344"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -802,9 +764,8 @@
    "Sulafat"
   ],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": true,
   "languages": [
    "*"
@@ -851,9 +812,8 @@
    "Sulafat"
   ],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": false,
   "languages": [
    "*"
@@ -900,9 +860,8 @@
    "Sulafat"
   ],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": false,
   "languages": [
    "*"
@@ -918,9 +877,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": false,
   "languages": [
    "*"
@@ -936,9 +894,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": false,
   "languages": [
    "*"
@@ -954,9 +911,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier available",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free tier with an AI Studio key; excellent Turkish",
+  "keyNote": "AI Studio key; excellent Turkish",
   "default": false,
   "languages": [
    "*"
@@ -975,9 +931,8 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": true
  },
  {
@@ -990,9 +945,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid (~$0.10 per song)",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -1005,9 +959,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid (~$0.04 per clip)",
   "signupUrl": "https://aistudio.google.com/apikey",
-  "keyNote": "Free API key",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -1026,9 +979,8 @@
    "Josh"
   ],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false
  },
  {
@@ -1047,9 +999,8 @@
    "Josh"
   ],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -1071,9 +1022,8 @@
    "Josh"
   ],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -1095,9 +1045,8 @@
    "Josh"
   ],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -1113,9 +1062,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -1131,9 +1079,8 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free tier (monthly credits)",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": false,
   "languages": [
    "*"
@@ -1143,28 +1090,26 @@
   "model": "elevenlabs/music_v2_5",
   "kind": "music",
   "displayName": "Eleven Music v2.5",
-  "description": "Up to 10 minutes; API needs a paid plan",
+  "description": "Up to 10 minutes; the music API is not enabled on every account",
   "free": false,
   "needsKey": true,
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid plans",
   "signupUrl": "https://elevenlabs.io/app/settings/api-keys",
-  "keyNote": "API key (free tier)",
+  "keyNote": "API key",
   "default": true
  },
  {
   "model": "openrouter/fish-audio/s3-pro:free",
   "kind": "speech",
-  "displayName": "Fish Audio S3 Pro (free)",
+  "displayName": "Fish Audio S3 Pro",
   "description": null,
   "free": true,
   "needsKey": true,
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free model (daily request cap)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1172,14 +1117,13 @@
  {
   "model": "openrouter/fish-audio/s2.1-pro-free:free",
   "kind": "speech",
-  "displayName": "Fish Audio S2.1 Pro (free)",
+  "displayName": "Fish Audio S2.1 Pro",
   "description": null,
   "free": true,
   "needsKey": true,
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "free model (daily request cap)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1194,7 +1138,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use (very cheap)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1209,7 +1152,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1227,7 +1169,6 @@
    "en_paul_happy"
   ],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1249,7 +1190,6 @@
    "bf_emma"
   ],
   "sizes": [],
-  "priceHint": "pay per use (very cheap)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false,
@@ -1274,7 +1214,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false,
@@ -1292,7 +1231,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false,
@@ -1313,7 +1251,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1331,7 +1268,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1349,7 +1285,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use (cheapest Veo)",
   "signupUrl": "https://openrouter.ai/keys",
   "keyNote": "API key",
   "default": false
@@ -1369,7 +1304,6 @@
    "bf_emma"
   ],
   "sizes": [],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://api.together.ai/settings/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1394,7 +1328,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://api.together.ai/settings/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1416,7 +1349,6 @@
    "1536x1024",
    "1024x1536"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false
@@ -1435,7 +1367,6 @@
    "1536x1024",
    "1024x1536"
   ],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false
@@ -1464,7 +1395,6 @@
    "cedar"
   ],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1482,7 +1412,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1500,7 +1429,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1518,7 +1446,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
   "default": false,
@@ -1536,7 +1463,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://console.x.ai",
   "keyNote": "API key",
   "default": false
@@ -1551,7 +1477,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://console.x.ai",
   "keyNote": "API key",
   "default": false
@@ -1566,7 +1491,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid (cheapest)",
   "signupUrl": "https://console.x.ai",
   "keyNote": "API key",
   "default": false
@@ -1581,7 +1505,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "paid",
   "signupUrl": "https://console.x.ai",
   "keyNote": "API key",
   "default": false
@@ -1600,7 +1523,6 @@
    "1344x768",
    "768x1344"
   ],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1618,7 +1540,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1636,7 +1557,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1654,7 +1574,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1672,7 +1591,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use (cheap)",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1690,7 +1608,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use (premium)",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1708,7 +1625,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://fal.ai/dashboard/keys",
   "keyNote": "API key",
   "default": false
@@ -1726,7 +1642,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://replicate.com/account/api-tokens",
   "keyNote": "API token",
   "default": false
@@ -1741,7 +1656,6 @@
   "local": false,
   "voices": [],
   "sizes": [],
-  "priceHint": "pay per use",
   "signupUrl": "https://replicate.com/account/api-tokens",
   "keyNote": "API token",
   "default": false
@@ -1759,7 +1673,6 @@
    "1280x720",
    "720x1280"
   ],
-  "priceHint": "pay per use",
   "signupUrl": "https://dev.runwayml.com",
   "keyNote": "API secret",
   "default": false

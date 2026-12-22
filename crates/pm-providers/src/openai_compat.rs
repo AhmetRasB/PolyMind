@@ -221,7 +221,9 @@ impl OpenAiDecoder {
         let idx = tc.get("index").and_then(|i| i.as_i64());
         let id = tc.get("id").and_then(|i| i.as_str()).unwrap_or("");
         if let Some(i) = idx {
-            if let Some(p) = self.calls.iter().position(|a| a.provider_index == Some(i)) {
+            // newest call with this index: a provider that reuses an index for a second call
+            // keeps streaming that second call's argument pieces under the same index
+            if let Some(p) = self.calls.iter().rposition(|a| a.provider_index == Some(i)) {
                 // same index but a brand new id => a new call from a sloppy provider
                 if !id.is_empty() && !self.calls[p].id.is_empty() && self.calls[p].id != id {
                     // fallthrough to create
@@ -308,7 +310,8 @@ impl Decoder for OpenAiDecoder {
         };
         if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
             let msg = err.get("message").and_then(|m| m.as_str()).map(String::from).unwrap_or_else(|| err.to_string());
-            let code = err.get("code").and_then(|c| c.as_u64()).or_else(|| err.get("status").and_then(|c| c.as_u64())).unwrap_or(0);
+            let num = |k: &str| err.get(k).and_then(|c| c.as_u64().or_else(|| c.as_str().and_then(|s| s.trim().parse::<u64>().ok())));
+            let code = num("code").or_else(|| num("status")).unwrap_or(0);
             let body = json!({"error": {"message": msg}}).to_string();
             return Err(if (400..600).contains(&code) {
                 crate::http::map_http_error(code as u16, &Default::default(), &body)
@@ -371,7 +374,7 @@ impl Decoder for OpenAiDecoder {
                 }
             }
         }
-        if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()) {
+        if let Some(fr) = choice.get("finish_reason").and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
             self.finish_reason = Some(fr.to_string());
             self.end_calls(&mut out);
         }
@@ -423,11 +426,21 @@ pub fn parse_models(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
         if looks_non_chat(id) {
             continue;
         }
-        // Together style `type`
+        // Together style `type` ("chat", "language", "code", "image", "embedding", ...). Other
+        // providers use the field differently (Mistral: "base" / "fine-tuned"), so only
+        // known non-chat kinds are skipped.
         if let Some(t) = e.get("type").and_then(|t| t.as_str()) {
-            if !matches!(t, "chat" | "language" | "code" | "text" | "model") {
+            let t = t.to_ascii_lowercase();
+            if matches!(
+                t.as_str(),
+                "image" | "embedding" | "embeddings" | "moderation" | "rerank" | "audio" | "video" | "transcribe" | "transcription" | "tts" | "speech"
+            ) {
                 continue;
             }
+        }
+        // Mistral style `capabilities: {completion_chat: false}` (OCR, embedding, moderation models)
+        if e.pointer("/capabilities/completion_chat").and_then(|c| c.as_bool()) == Some(false) {
+            continue;
         }
         // Explicit type fields (LLM7 `model_type`, others `object`/`task`): anything not chat-like is skipped.
         for key in ["model_type", "task"] {
@@ -492,6 +505,16 @@ pub fn parse_models(cfg: &ProviderConfig, v: &Value) -> Vec<ModelInfo> {
             m.capabilities.tools = has("tools");
             m.capabilities.reasoning = has("reasoning") || has("include_reasoning");
             m.capabilities.json_mode = has("response_format") || has("structured_outputs");
+        }
+        // Mistral style `capabilities` object
+        if let Some(c) = e.get("capabilities").filter(|c| c.is_object()) {
+            if let Some(t) = c.get("function_calling").and_then(|x| x.as_bool()) {
+                m.capabilities.tools = t;
+            }
+            if c.get("vision").and_then(|x| x.as_bool()) == Some(true) && !m.capabilities.vision {
+                m.capabilities.vision = true;
+                m.input_modalities.push(Modality::Image);
+            }
         }
         if !m.capabilities.reasoning && looks_like_reasoning(id) {
             m.capabilities.reasoning = true;
@@ -724,5 +747,50 @@ data: [DONE]\n\n";
         ]});
         let ids: Vec<_> = parse_models(&cfg(), &v).into_iter().map(|m| m.id).collect();
         assert_eq!(ids, vec!["gpt-oss-20b", "Meta-Llama-3_3-70B-Instruct"]);
+    }
+
+    #[test]
+    fn mistral_style_models_are_kept() {
+        let v = json!({"object":"list","data":[
+            {"id":"mistral-medium-2505","object":"model","type":"base","max_context_length":131072,
+             "capabilities":{"completion_chat":true,"function_calling":true,"vision":true}},
+            {"id":"mistral-ocr-2505","object":"model","type":"base","capabilities":{"completion_chat":false,"function_calling":false,"vision":true}},
+            {"id":"ft:open-mistral-7b:abc","object":"model","type":"fine-tuned","capabilities":{"completion_chat":true,"function_calling":false}},
+            {"id":"together-img","type":"image"}
+        ]});
+        let ms = parse_models(&cfg(), &v);
+        let ids: Vec<_> = ms.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["mistral-medium-2505", "ft:open-mistral-7b:abc"]);
+        assert!(ms[0].capabilities.vision && ms[0].capabilities.tools && ms[0].input_modalities.contains(&Modality::Image));
+        assert_eq!(ms[0].context_window, Some(131072));
+        assert!(!ms[1].capabilities.tools);
+    }
+
+    #[test]
+    fn reused_index_with_new_id_keeps_arguments_apart() {
+        let fx = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\\\":1}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"function\":{\"name\":\"ls\",\"arguments\":\"{\\\"d\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\":2}\"}}]}}]}\n\n\
+data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n\
+data: [DONE]\n\n";
+        let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, 9).unwrap();
+        assert!(evs.contains(&StreamEvent::ToolCallEnd { id: "a".into(), name: "read".into(), arguments: json!({"p": 1}) }));
+        assert!(evs.contains(&StreamEvent::ToolCallEnd { id: "b".into(), name: "ls".into(), arguments: json!({"d": 2}) }));
+    }
+
+    #[test]
+    fn empty_finish_reason_does_not_end_calls() {
+        let fx = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"p\"}}]},\"finish_reason\":\"\"}]}\n\n\
+data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n";
+        let evs = replay(Framing::Sse, OpenAiDecoder::new(), fx, 1000).unwrap();
+        let ends: Vec<_> = evs.iter().filter(|e| matches!(e, StreamEvent::ToolCallEnd { .. })).collect();
+        assert_eq!(ends, vec![&StreamEvent::ToolCallEnd { id: "a".into(), name: "read".into(), arguments: json!({"p": 1}) }]);
+    }
+
+    #[test]
+    fn mid_stream_error_with_string_code() {
+        let fx = "data: {\"error\":{\"message\":\"upstream overloaded\",\"code\":\"503\"}}\n\n";
+        let e = replay(Framing::Sse, OpenAiDecoder::new(), fx, 100).unwrap_err();
+        assert!(matches!(e, ProviderError::Server { status: 503, .. }));
     }
 }

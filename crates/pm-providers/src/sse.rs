@@ -52,7 +52,12 @@ impl SseParser {
     pub fn finish(&mut self) -> Vec<SseEvent> {
         let mut out = Vec::new();
         if !self.buf.is_empty() {
-            let line = std::mem::take(&mut self.buf);
+            // `push` holds back a trailing lone '\r' (possible first half of CRLF): at the end of
+            // the stream it is just a line terminator and must not end up in the field value.
+            let mut line = std::mem::take(&mut self.buf);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
             self.line(&line, &mut out);
         }
         self.dispatch(&mut out);
@@ -167,6 +172,15 @@ mod tests {
         let mut p = SseParser::new();
         assert!(p.push(b"data: x").is_empty());
         let evs = p.finish();
+        assert_eq!(evs[0].data, "x");
+    }
+
+    #[test]
+    fn finish_drops_trailing_cr() {
+        let mut p = SseParser::new();
+        assert!(p.push(b"data: x\r").is_empty());
+        let evs = p.finish();
+        assert_eq!(evs.len(), 1);
         assert_eq!(evs[0].data, "x");
     }
 

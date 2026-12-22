@@ -666,3 +666,45 @@ async fn a_denied_write_is_status_denied_and_members_show_their_display_name() {
     assert_eq!(outs[0]["response"]["name"], "Fake · Coder 1");
     assert_eq!(outs[0]["response"]["agentId"], "model:fake/coder");
 }
+
+#[tokio::test]
+async fn stop_while_tests_are_written_never_asks_to_run_them() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("Cargo.toml"), "").unwrap();
+    let token = CancellationToken::new();
+    let t2 = token.clone();
+    let r = runner(move |m, p| {
+        if p.contains("Independent Code Reviewer") {
+            Ok("STATUS: APPROVED".into())
+        } else if m == "fake/tester" {
+            t2.cancel();
+            Err("cancelled".into())
+        } else {
+            Ok(format!("done by {m}"))
+        }
+    });
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
+    let env = env_with(r, Some(shell.clone()), d.path());
+    let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &token).await;
+    assert!(out.cancelled && !out.success && out.status == "cancelled", "{out:?}");
+    assert!(shell.calls.lock().unwrap().is_empty());
+    assert!(gate.commands().is_empty(), "no run_tests card after a stop: {:?}", gate.commands());
+    assert_eq!(events_of(&got, "finished")[0]["status"], "cancelled");
+}
+
+#[tokio::test]
+async fn closing_message_does_not_claim_tests_that_never_ran() {
+    let d = tempfile::tempdir().unwrap();
+    // no test runner and no UI build script in this folder
+    let r = runner(approving_script());
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
+    let env = env_with(r, Some(shell), d.path());
+    let mut ex = PlanExecutor::new(env, Arc::new(AllowAllGate), exec_roles());
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &CouncilEvents::noop(), &CancellationToken::new()).await;
+    assert!(out.success && out.tests_passed.is_none());
+    assert!(out.message.contains("Tests: Not run (no test runner found)"), "{}", out.message);
+    assert!(!out.message.contains("Tests: Passed") && !out.message.contains("verified in your project"), "{}", out.message);
+}

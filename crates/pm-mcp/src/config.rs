@@ -28,11 +28,26 @@ pub fn builtin_catalog_json() -> &'static str {
 
 // ------------------------------------------------------------ placeholders
 
+/// Replace every declared `{PARAM}` in one pass: a value that itself contains `{OTHER}` is inserted literally and never
+/// expanded again. Braces that do not name a declared param stay as they are.
 fn subst(s: &str, params: &BTreeMap<String, String>) -> String {
-    let mut out = s.to_string();
-    for (k, v) in params {
-        out = out.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        match tail[1..].find('}').map(|j| &tail[1..1 + j]).and_then(|k| params.get(k).map(|v| (k, v))) {
+            Some((k, v)) => {
+                out.push_str(v);
+                rest = &tail[k.len() + 2..];
+            }
+            None => {
+                out.push('{');
+                rest = &tail[1..];
+            }
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -178,8 +193,8 @@ fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
             McpTransport::StreamableHttp { url, headers: str_map(obj.get("headers")) }
         }
         (Some(other), Some(command), _) if other != "sse" => {
-            // unknown type but a command is present: treat as stdio
-            McpTransport::Stdio { command, args: std::mem::take(&mut args), env: str_map(obj.get("env")) }
+            // unknown type (opencode `local`, ...) but a command is present: treat as stdio
+            McpTransport::Stdio { command, args: std::mem::take(&mut args), env: str_map(obj.get("env").or_else(|| obj.get("environment"))) }
         }
         (Some(_), None, Some(url)) => McpTransport::StreamableHttp { url, headers: str_map(obj.get("headers")) },
         _ => {
@@ -291,6 +306,34 @@ mod tests {
         // cursor: same as claude desktop with url only
         let c = parse_import(r#"{"mcpServers":{"x":{"url":"http://127.0.0.1:9/mcp"}}}"#).unwrap();
         assert_eq!(c.len(), 1);
+    }
+
+    #[test]
+    fn opencode_format() {
+        let j = r#"{"mcp":{"loc":{"type":"local","command":["npx","-y","pkg"],"environment":{"K":"v"},"enabled":false},
+                    "rem":{"type":"remote","url":"https://example.com/mcp","headers":{"X":"1"}}}}"#;
+        let v = parse_import(j).unwrap();
+        let loc = v.iter().find(|c| c.name == "loc").unwrap();
+        assert!(!loc.enabled);
+        match &loc.transport {
+            McpTransport::Stdio { command, args, env } => {
+                assert_eq!(command, "npx");
+                assert_eq!(args, &vec!["-y".to_string(), "pkg".to_string()]);
+                assert_eq!(env["K"], "v");
+            }
+            _ => panic!("stdio expected"),
+        }
+        assert!(matches!(v.iter().find(|c| c.name == "rem").unwrap().transport, McpTransport::StreamableHttp { .. }));
+    }
+
+    #[test]
+    fn substitution_is_single_pass() {
+        let mut p = BTreeMap::new();
+        p.insert("A".to_string(), "{B}".to_string());
+        p.insert("B".to_string(), "secret".to_string());
+        assert_eq!(subst("x={A} y={B} z={C} {", &p), "x={B} y=secret z={C} {");
+        assert_eq!(subst("{A}{B}", &p), "{B}secret");
+        assert_eq!(subst("ü{B}ü", &p), "üsecretü");
     }
 
     #[test]

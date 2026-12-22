@@ -93,10 +93,12 @@ struct DcState {
     bot_id: String,
 }
 
+/// Remove every ASCII-case-insensitive occurrence of `needle`. ASCII-only folding keeps byte offsets identical
+/// (full Unicode lowercasing can grow one char and shrink another, which would slice `hay` mid-char and panic).
 fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
-    let (lh, ln) = (hay.to_lowercase(), needle.to_lowercase());
-    if lh.len() != hay.len() {
-        return hay.to_string(); // non-ascii case folding changed byte offsets
+    let (lh, ln) = (hay.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    if ln.is_empty() {
+        return hay.to_string();
     }
     let mut out = String::new();
     let mut i = 0;
@@ -107,6 +109,26 @@ fn replace_ci(hay: &str, needle: &str, with: &str) -> String {
     }
     out.push_str(&hay[i..]);
     out
+}
+
+/// Is `text` a Telegram bot command meant for this bot? `/cmd` and `/cmd@ourbot` are; `/cmd@otherbot` is not.
+fn tg_command_for_us(text: &str, username: &str) -> bool {
+    let Some(rest) = text.strip_prefix('/') else { return false };
+    let cmd = rest.split(char::is_whitespace).next().unwrap_or("");
+    match cmd.split_once('@') {
+        Some((_, target)) => !username.is_empty() && target.eq_ignore_ascii_case(username),
+        None => true,
+    }
+}
+
+/// How a route target is written in chat commands (`/model`): the same syntax `parse_single` accepts.
+fn target_label(t: &RouteTarget) -> String {
+    match t {
+        RouteTarget::Model { model, .. } => model.to_string(),
+        RouteTarget::Auto { tags } if tags.iter().any(|t| t == "free") => "polymind/free".into(),
+        RouteTarget::Auto { .. } => "polymind/auto".into(),
+        RouteTarget::Preset { slug } => format!("@preset/{slug}"),
+    }
 }
 
 impl ChanCtx {
@@ -344,7 +366,7 @@ impl ChanCtx {
                 "model" => {
                     if args.is_empty() {
                         let cur = self.gw.store.kv_get(&self.model_key(inc.chat)).await.ok().flatten().and_then(|v| v.as_str().map(String::from));
-                        let shown = cur.or_else(|| cfg.target.as_ref().map(|t| format!("{t:?}"))).unwrap_or_else(|| "polymind/auto".into());
+                        let shown = cur.or_else(|| cfg.target.as_ref().map(target_label)).unwrap_or_else(|| "polymind/auto".into());
                         return Reply::Text(format!("Current model: {shown}"));
                     }
                     if args == "default" || args == "reset" {
@@ -393,7 +415,8 @@ impl ChanCtx {
             }
             ChannelKind::Webhook => {
                 let url = self.setting("url").ok_or_else(|| PmError::Invalid("webhook channel has no outgoing `url` setting".into()))?;
-                self.gw
+                let resp = self
+                    .gw
                     .http
                     .post(url)
                     .timeout(Duration::from_secs(20))
@@ -401,6 +424,9 @@ impl ChanCtx {
                     .send()
                     .await
                     .map_err(|e| PmError::other(e.without_url()))?;
+                if !resp.status().is_success() {
+                    return Err(PmError::Other(format!("webhook returned {}", resp.status())));
+                }
                 Ok(())
             }
         }
@@ -491,10 +517,13 @@ impl ChanCtx {
         let is_dm = msg.pointer("/chat/type").and_then(|t| t.as_str()) == Some("private");
         let sender = msg.pointer("/from/id").and_then(|i| i.as_i64()).map(|i| i.to_string()).unwrap_or_default();
         let sender_name = msg.pointer("/from/username").and_then(|n| n.as_str()).map(String::from);
-        let lower = text.to_lowercase();
+        let lower = text.to_ascii_lowercase();
         let at = format!("@{username}");
         let replied_to_bot = msg.pointer("/reply_to_message/from/id").and_then(|i| i.as_i64()) == Some(bot_id);
-        let mentioned = (!username.is_empty() && lower.contains(&at)) || replied_to_bot || text.starts_with('/');
+        let mentioned = (!username.is_empty() && lower.contains(&at)) || replied_to_bot || tg_command_for_us(text, username);
+        if text.starts_with('/') && !tg_command_for_us(text, username) {
+            return; // "/cmd@otherbot" in a group is addressed to another bot
+        }
         let clean = if username.is_empty() { text.to_string() } else { replace_ci(text, &at, "").trim().to_string() };
         let typing = {
             let (me, token, cid) = (self.clone(), token.to_string(), chat_id.clone());
@@ -1026,6 +1055,33 @@ mod tests {
     #[test]
     fn replace_case_insensitive() {
         assert_eq!(replace_ci("Hi @MyBot do it @mybot", "@mybot", ""), "Hi  do it ");
+    }
+
+    #[test]
+    fn replace_case_insensitive_survives_unicode_folding() {
+        // 'İ' lowercases to 3 bytes and 'Ω' (ohm sign) to 2: full Unicode folding would misalign offsets.
+        let hay = "İΩ @MyBot ğü @mybot";
+        assert_eq!(replace_ci(hay, "@mybot", ""), "İΩ  ğü ");
+        assert_eq!(replace_ci("İİ x ΩΩΩ", "@mybot", ""), "İİ x ΩΩΩ");
+        assert_eq!(replace_ci("abc", "", "z"), "abc");
+    }
+
+    #[test]
+    fn telegram_commands_addressed_to_other_bots_are_not_ours() {
+        assert!(tg_command_for_us("/help", "mybot"));
+        assert!(tg_command_for_us("/model@MyBot groq/x", "mybot"));
+        assert!(!tg_command_for_us("/start@otherbot", "mybot"));
+        assert!(!tg_command_for_us("hello", "mybot"));
+        assert!(!tg_command_for_us("/x@mybot", ""));
+    }
+
+    #[test]
+    fn model_labels_use_command_syntax() {
+        assert_eq!(target_label(&RouteTarget::Auto { tags: vec![] }), "polymind/auto");
+        assert_eq!(target_label(&RouteTarget::Auto { tags: vec!["free".into()] }), "polymind/free");
+        assert_eq!(target_label(&RouteTarget::Preset { slug: "c".into() }), "@preset/c");
+        let m = parse_single("groq/llama").unwrap();
+        assert_eq!(parse_single(&target_label(&m)), Some(m));
     }
 
     #[test]

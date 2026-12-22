@@ -147,7 +147,7 @@ pub fn find_urls(v: &Value) -> Vec<String> {
                 }
             }
             Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
-            Value::String(s) if s.starts_with("http") => out.push(s.clone()),
+            Value::String(s) if s.starts_with("http") || s.starts_with("data:") => out.push(s.clone()),
             _ => {}
         }
     }
@@ -421,7 +421,7 @@ impl MediaProvider for Runway {
     async fn generate(&self, model: &str, req: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         let key = require_key(&self.secrets, "runway").await?;
         if req.input_path.is_none() {
-            return Err(ProviderError::bad_request("Runway Gen-4 Turbo needs an input image (image-to-video)"));
+            return Err(ProviderError::bad_request("Runway models need an input image (image-to-video)"));
         }
         let (b, n) = read_input(req).await?;
         let h = [bearer(&key), ("X-Runway-Version", RUNWAY_VERSION.to_string())];

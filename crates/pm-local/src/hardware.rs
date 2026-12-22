@@ -209,11 +209,13 @@ pub fn parse_system_profiler(json: &str, ram_mb: u64, apple_silicon: bool) -> Ve
     out
 }
 
-/// "8 GB", "1536 MB", "16 GB" -> MiB.
+/// "8 GB", "1536 MB", "16 GB", "8GB" -> MiB.
 pub fn parse_size_mb(s: &str) -> u64 {
-    let mut it = s.split_whitespace();
-    let n: f64 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0.0);
-    match it.next().map(|u| u.to_ascii_uppercase()).as_deref() {
+    let s = s.trim();
+    let split = s.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(s.len());
+    let n: f64 = s[..split].parse().unwrap_or(0.0);
+    let unit = s[split..].split_whitespace().next().map(|u| u.to_ascii_uppercase());
+    match unit.as_deref() {
         Some("GB") | Some("GIB") => (n * 1024.0) as u64,
         Some("MB") | Some("MIB") => n as u64,
         _ => 0,
@@ -298,15 +300,21 @@ async fn detect_linux_gpus() -> Vec<GpuInfo> {
     .await
     .unwrap_or_default();
     if let Some(o) = run_capture("lspci", &[], Duration::from_secs(5)).await {
-        let names = parse_lspci(&o.stdout);
-        let mut it = names.into_iter();
-        for g in v.iter_mut() {
-            if let Some(n) = it.next() {
-                g.name = n;
-            }
-        }
+        assign_lspci_names(&mut v, parse_lspci(&o.stdout));
     }
     v
+}
+
+/// Give sysfs GPUs their `lspci` names, matched by vendor (lspci also lists adapters sysfs skipped, e.g. a server's
+/// BMC display chip, and its order need not match the DRM card order).
+pub fn assign_lspci_names(gpus: &mut [GpuInfo], names: Vec<String>) {
+    let mut names: Vec<Option<String>> = names.into_iter().map(Some).collect();
+    for g in gpus.iter_mut() {
+        let slot = names.iter_mut().find(|n| n.as_deref().is_some_and(|n| GpuVendor::from_name(n) == g.vendor));
+        if let Some(n) = slot.and_then(Option::take) {
+            g.name = n;
+        }
+    }
 }
 
 fn default_models_dir() -> Option<PathBuf> {
@@ -455,9 +463,25 @@ mod tests {
         assert_eq!((s.vendor, s.vram_mb), (GpuVendor::Amd, 16368));
         assert!(gpu_from_sysfs("0x1234", 1).is_none());
         assert_eq!(parse_size_mb("1536 MB"), 1536);
+        assert_eq!(parse_size_mb("8GB"), 8192);
+        assert_eq!(parse_size_mb(""), 0);
+        assert_eq!(parse_size_mb("lots"), 0);
         let l = parse_lspci("0a:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 21 [Radeon RX 6800 XT]\n00:1f.3 Audio device: Intel\n");
         assert_eq!(l.len(), 1);
         assert!(l[0].contains("Radeon RX 6800"));
+    }
+
+    #[test]
+    fn lspci_names_match_by_vendor() {
+        let mut g = vec![gpu_from_sysfs("0x1002", 17163091968).unwrap(), gpu_from_sysfs("0x8086", 0).unwrap()];
+        let names = parse_lspci(
+            "02:00.0 VGA compatible controller: ASPEED Technology, Inc. ASPEED Graphics Family (rev 41)\n\
+             00:02.0 VGA compatible controller: Intel Corporation Raptor Lake-S GT1 [UHD Graphics 770]\n\
+             0a:00.0 VGA compatible controller: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [Radeon RX 7900 XTX]\n",
+        );
+        assign_lspci_names(&mut g, names);
+        assert!(g[0].name.contains("Radeon RX 7900"), "{}", g[0].name);
+        assert!(g[1].name.contains("UHD Graphics 770"), "{}", g[1].name);
     }
 
     #[test]

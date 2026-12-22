@@ -72,22 +72,28 @@ impl Resampler16k {
     }
 }
 
+/// Streaming linear interpolation. Positions are relative to the current block; `last` is the previous block's
+/// final sample (position -1), so `frac` lies in [-1, 0) between blocks and no output sample ever needs a sample
+/// that has not arrived yet.
 fn linear(input: &[f32], rate: u32, frac: &mut f64, last: &mut f32) -> Vec<f32> {
+    if input.is_empty() {
+        return Vec::new();
+    }
     let step = rate as f64 / TARGET_RATE as f64;
-    let mut out = Vec::with_capacity((input.len() as f64 / step) as usize + 1);
+    let n = input.len();
+    let at = |k: isize| if k < 0 { *last } else { input[k as usize] };
+    let mut out = Vec::with_capacity((n as f64 / step) as usize + 2);
     let mut pos = *frac;
-    while pos < input.len() as f64 {
-        let i = pos.floor() as usize;
-        let t = (pos - i as f64) as f32;
-        let a = if i == 0 && pos < 1.0 { *last } else { input[i.saturating_sub(0)] };
-        let b = input.get(i + 1).copied().unwrap_or(a);
+    while pos < (n - 1) as f64 {
+        let i = pos.floor();
+        let t = (pos - i) as f32;
+        let a = at(i as isize);
+        let b = at(i as isize + 1);
         out.push(a + (b - a) * t);
         pos += step;
     }
-    *frac = pos - input.len() as f64;
-    if let Some(l) = input.last() {
-        *last = *l;
-    }
+    *frac = pos - n as f64;
+    *last = input[n - 1];
     out
 }
 
@@ -138,6 +144,23 @@ mod tests {
         let (mut f, mut l) = (0.0, 0.0);
         let out = linear(&sine(48_000, 200.0, 1.0), 48_000, &mut f, &mut l);
         assert!((out.len() as i64 - 16_000).abs() < 3);
+    }
+
+    #[test]
+    fn linear_fallback_is_continuous_across_blocks() {
+        // A ramp fed in odd-sized blocks must come out as a ramp: no jumps at block edges, no lost samples.
+        let ramp: Vec<f32> = (0..48_000).map(|i| i as f32 / 48_000.0).collect();
+        let (mut f, mut l) = (0.0, 0.0);
+        let mut out = vec![];
+        for b in ramp.chunks(1_001) {
+            out.extend(linear(b, 48_000, &mut f, &mut l));
+        }
+        assert!((out.len() as i64 - 16_000).abs() <= 1, "{}", out.len());
+        for (k, v) in out.iter().enumerate() {
+            let want = (k * 3) as f32 / 48_000.0;
+            assert!((v - want).abs() < 1e-4, "sample {k}: {v} vs {want}");
+        }
+        assert!(linear(&[], 48_000, &mut f, &mut l).is_empty());
     }
 
     #[test]

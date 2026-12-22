@@ -44,7 +44,7 @@ fn looks_important(v: &Value) -> bool {
     ["error", "exception", "failed", "failure", "fatal", "panic", "denied", "timeout", "critical"].iter().any(|k| s.contains(k))
 }
 
-fn shrink(v: &Value, head: usize, tail: usize, max_str: usize) -> Value {
+fn shrink(v: &Value, head: usize, tail: usize, max_str: usize, max_keys: usize) -> Value {
     match v {
         Value::String(s) if s.chars().count() > max_str => {
             let cut: String = s.chars().take(max_str).collect();
@@ -52,7 +52,7 @@ fn shrink(v: &Value, head: usize, tail: usize, max_str: usize) -> Value {
         }
         Value::Array(a) => {
             if a.len() <= head + tail + 2 {
-                return Value::Array(a.iter().map(|x| shrink(x, head, tail, max_str)).collect());
+                return Value::Array(a.iter().map(|x| shrink(x, head, tail, max_str, max_keys)).collect());
             }
             let mut idx: Vec<usize> = (0..head).collect();
             idx.extend(a.len() - tail..a.len());
@@ -73,7 +73,7 @@ fn shrink(v: &Value, head: usize, tail: usize, max_str: usize) -> Value {
                 if gap > 0 {
                     out.push(Value::String(format!("… {gap} items elided …")));
                 }
-                out.push(shrink(&a[i], head, tail, max_str));
+                out.push(shrink(&a[i], head, tail, max_str, max_keys));
                 prev = Some(i);
             }
             let after = a.len() - prev.map(|p| p + 1).unwrap_or(0);
@@ -82,7 +82,24 @@ fn shrink(v: &Value, head: usize, tail: usize, max_str: usize) -> Value {
             }
             Value::Array(out)
         }
-        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), shrink(x, head, tail, max_str))).collect()),
+        Value::Object(m) if m.len() > max_keys => {
+            // huge maps (id -> record dumps) would otherwise ignore the budget entirely
+            let mut out = serde_json::Map::new();
+            let mut extra = 0;
+            for (i, (k, x)) in m.iter().enumerate() {
+                let important = extra < 5 && looks_important(x);
+                if i < max_keys || important {
+                    if i >= max_keys {
+                        extra += 1;
+                    }
+                    out.insert(k.clone(), shrink(x, head, tail, max_str, max_keys));
+                }
+            }
+            let elided = m.len() - out.len();
+            out.insert(format!("… {elided} keys elided …"), Value::Null);
+            Value::Object(out)
+        }
+        Value::Object(m) => Value::Object(m.iter().map(|(k, x)| (k.clone(), shrink(x, head, tail, max_str, max_keys))).collect()),
         other => other.clone(),
     }
 }
@@ -94,8 +111,9 @@ pub(crate) fn compact(original: &str, v: &Value, full: bool, max_tokens: u64) ->
         return lossless;
     }
     let mut best = lossless;
-    for (h, t, s) in [(3, 1, 240), (2, 1, 120), (1, 1, 60), (1, 0, 32)] {
-        let shrunk = shrink(v, h, t, s).to_string();
+    // keys are only elided in the last passes: ordinary records keep all their fields when possible
+    for (h, t, s, k) in [(3, 1, 240, usize::MAX), (2, 1, 120, usize::MAX), (1, 1, 60, 40), (1, 0, 32, 12)] {
+        let shrunk = shrink(v, h, t, s, k).to_string();
         best = shrunk;
         if estimate_tokens(&best) <= max_tokens {
             break;
@@ -125,5 +143,20 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&out).is_ok());
         assert!(out.contains("disk failure") && out.contains("items elided"));
         assert!(estimate_tokens(&out) < estimate_tokens(&pretty) / 5);
+    }
+
+    #[test]
+    fn huge_objects_are_elided_and_keep_errors() {
+        let mut m = serde_json::Map::new();
+        for i in 0..2000 {
+            m.insert(format!("key{i:05}"), serde_json::json!({"state": "ok", "n": i}));
+        }
+        m.insert("key01000".into(), serde_json::json!({"state": "error", "why": "disk failure"}));
+        let doc = Value::Object(m);
+        let pretty = serde_json::to_string_pretty(&doc).unwrap();
+        let out = compact(&pretty, &doc, true, 600);
+        assert!(serde_json::from_str::<Value>(&out).is_ok());
+        assert!(out.contains("keys elided") && out.contains("disk failure"), "{out}");
+        assert!(estimate_tokens(&out) < 1200, "{}", estimate_tokens(&out));
     }
 }

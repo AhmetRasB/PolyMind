@@ -29,8 +29,10 @@ fn pct_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+            // byte-wise: slicing the &str here would panic when a multi-byte character follows the '%'
+            let hex = |c: u8| (c as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push((h * 16 + l) as u8);
                 i += 3;
                 continue;
             }
@@ -98,5 +100,12 @@ mod tests {
         assert_eq!(detect_link(&[s]).unwrap().provider, "teams");
         assert_eq!(detect_link(&["no link", "https://zoom.us/j/1", "https://meet.google.com/aaa-bbbb-ccc"]).unwrap().provider, "zoom");
         assert!(detect_link(&["https://example.com/j/1"]).is_none());
+    }
+
+    #[test]
+    fn percent_before_multibyte_text_does_not_panic() {
+        assert_eq!(pct_decode("a%\u{e7}\u{e7}b%41"), "a%\u{e7}\u{e7}bA");
+        let s = "https://eur01.safelinks.protection.outlook.com/?url=%\u{fc}\u{fc}&data=1";
+        assert!(detect_link(&[s]).is_none());
     }
 }

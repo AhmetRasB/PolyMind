@@ -202,7 +202,7 @@ pub fn parse_chat_request(v: &Value) -> Result<ParsedChat, String> {
             .get("max_completion_tokens")
             .or_else(|| obj.get("max_tokens"))
             .and_then(|x| x.as_u64())
-            .map(|x| x as u32),
+            .map(|x| x.min(u64::from(u32::MAX)) as u32),
         reasoning,
         stop,
         json_mode,
@@ -310,7 +310,7 @@ impl Encoder for ChunkEncoder {
             StreamEvent::ToolCallEnd { id, name, arguments } => {
                 let known = self.tools.iter().any(|t| &t.id == id);
                 let idx = self.slot(id);
-                let args = arguments.to_string();
+                let args = if arguments.is_null() { "{}".to_string() } else { arguments.to_string() };
                 if !known {
                     out.push(self.chunk(
                         json!({"tool_calls":[{"index":idx,"id":id,"type":"function","function":{"name":name,"arguments":args}}]}),
@@ -494,6 +494,16 @@ mod tests {
         assert_eq!(data[4]["choices"][0]["delta"]["tool_calls"][0]["function"]["name"], "cat");
         assert_eq!(data[5]["choices"][0]["finish_reason"], "tool_calls");
         assert!(data[5]["usage"].is_object());
+    }
+
+    #[test]
+    fn null_tool_arguments_become_an_empty_object() {
+        let mut e = enc();
+        let items = e.push(&StreamEvent::ToolCallEnd { id: "z".into(), name: "n".into(), arguments: Value::Null });
+        let last: Value = serde_json::from_str(&items.last().unwrap().data).unwrap();
+        assert_eq!(last["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{}");
+        let p = parse_chat_request(&json!({"messages":[{"role":"user","content":"x"}],"max_tokens": 10_000_000_000u64})).unwrap();
+        assert_eq!(p.req.max_tokens, Some(u32::MAX));
     }
 
     #[test]

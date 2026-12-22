@@ -27,7 +27,14 @@ impl Compactor {
     /// assistant turns get the normal per-output budget, older ones the smaller `historyOutputTokens`
     /// budget, and identical old outputs are folded into a back-reference.
     pub fn prepare_history(&self, cfg: &CompactConfig, history: Vec<Message>) -> Vec<Message> {
+        self.prepare_history_inner(cfg, history, 0)
+    }
+
+    fn prepare_history_inner(&self, cfg: &CompactConfig, history: Vec<Message>, terse_tokens: u64) -> Vec<Message> {
         if cfg.tool_compaction == ToolCompaction::Off && !cfg.history_compaction {
+            if terse_tokens > 0 {
+                self.meter.record_request(terse_tokens);
+            }
             return history;
         }
         // boundary: index of the first message of the recent window
@@ -97,17 +104,14 @@ impl Compactor {
             }
             out.push(m);
         }
-        self.meter.record_request(0);
+        self.meter.record_request(terse_tokens);
         out
     }
 
     /// Like [`prepare_history`] but also reports the per-request terse overhead so the usage page can
     /// net it out. `terse` is the fragment that was appended to the system prompt, if any.
     pub fn prepare_request_history(&self, cfg: &CompactConfig, history: Vec<Message>, terse: Option<&str>) -> Vec<Message> {
-        let out = self.prepare_history(cfg, history);
-        if let Some(t) = terse {
-            self.meter.record_request(estimate_tokens(t));
-        }
-        out
+        // one request = one `record_request` (the terse cost rides along with it)
+        self.prepare_history_inner(cfg, history, terse.map(estimate_tokens).unwrap_or(0))
     }
 }

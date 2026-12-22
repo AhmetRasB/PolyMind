@@ -85,9 +85,9 @@ fn days_in_month(y: i32, m: u32) -> u32 {
     NaiveDate::from_ymd_opt(ny, nm, 1).and_then(|d| d.pred_opt()).map(|d| d.day()).unwrap_or(30)
 }
 
-fn add_months(y: i32, m: u32, k: i64) -> (i32, u32) {
-    let total = i64::from(y) * 12 + i64::from(m) - 1 + k;
-    ((total.div_euclid(12)) as i32, (total.rem_euclid(12)) as u32 + 1)
+fn add_months(y: i32, m: u32, k: i64) -> Option<(i32, u32)> {
+    let total = (i64::from(y) * 12 + i64::from(m) - 1).checked_add(k)?;
+    Some((i32::try_from(total.div_euclid(12)).ok()?, (total.rem_euclid(12)) as u32 + 1))
 }
 
 /// Dates of one month selected by BYMONTHDAY / BYDAY (or `default_day` when neither is given).
@@ -159,11 +159,11 @@ fn setpos(mut v: Vec<NaiveDate>, pos: &[i32]) -> Vec<NaiveDate> {
 
 /// Dates of the `k`-th period of the rule (sorted), before filtering by DTSTART / COUNT / UNTIL.
 fn period_dates(r: &Rule, start: NaiveDate, k: i64) -> Option<(NaiveDate, Vec<NaiveDate>)> {
-    let step = i64::from(r.interval) * k;
+    let step = i64::from(r.interval).checked_mul(k)?;
     let month_ok = |d: &NaiveDate| r.by_month.is_empty() || r.by_month.contains(&d.month());
     match r.freq {
         Freq::Daily => {
-            let d = start.checked_add_signed(Duration::days(step))?;
+            let d = start.checked_add_signed(Duration::try_days(step)?)?;
             let md_ok = r.by_monthday.is_empty() || {
                 let dim = days_in_month(d.year(), d.month()) as i32;
                 r.by_monthday.iter().any(|x| if *x < 0 { dim + 1 + *x == d.day() as i32 } else { *x == d.day() as i32 })
@@ -172,7 +172,7 @@ fn period_dates(r: &Rule, start: NaiveDate, k: i64) -> Option<(NaiveDate, Vec<Na
             Some((d, if month_ok(&d) && md_ok && wd_ok { vec![d] } else { vec![] }))
         }
         Freq::Weekly => {
-            let ws = week_start(start, r.wkst).checked_add_signed(Duration::weeks(step))?;
+            let ws = week_start(start, r.wkst).checked_add_signed(Duration::try_weeks(step)?)?;
             let wds: Vec<Weekday> = if r.by_day.is_empty() { vec![start.weekday()] } else { r.by_day.iter().map(|(_, w)| *w).collect() };
             let mut v: Vec<NaiveDate> = wds
                 .iter()
@@ -184,7 +184,7 @@ fn period_dates(r: &Rule, start: NaiveDate, k: i64) -> Option<(NaiveDate, Vec<Na
             Some((ws, setpos(v, &r.by_setpos)))
         }
         Freq::Monthly => {
-            let (y, m) = add_months(start.year(), start.month(), step);
+            let (y, m) = add_months(start.year(), start.month(), step)?;
             let first = NaiveDate::from_ymd_opt(y, m, 1)?;
             let v = if r.by_month.is_empty() || r.by_month.contains(&m) { month_dates(y, m, r, start.day()) } else { vec![] };
             Some((first, setpos(v, &r.by_setpos)))
@@ -203,9 +203,18 @@ fn period_dates(r: &Rule, start: NaiveDate, k: i64) -> Option<(NaiveDate, Vec<Na
     }
 }
 
-/// Occurrence start times (wall clock) from `dtstart` on, until `stop(dt)` says an occurrence is past the
-/// end (UNTIL or the window). `until_ok(dt)` rejects occurrences after UNTIL. At most `cap` are returned.
-pub fn expand(r: &Rule, dtstart: NaiveDateTime, past_end: &dyn Fn(NaiveDateTime) -> bool, after_until: &dyn Fn(NaiveDateTime) -> bool, cap: usize) -> Vec<NaiveDateTime> {
+/// Occurrence start times (wall clock) from `dtstart` on, until `past_end(dt)` says an occurrence is past the
+/// end of the window. `after_until(dt)` stops at UNTIL. Occurrences for which `too_early(dt)` holds still count
+/// toward COUNT but are not returned (they end before the window), so a long-running series is not cut off by
+/// `cap` before it reaches the window. At most `cap` are returned.
+pub fn expand(
+    r: &Rule,
+    dtstart: NaiveDateTime,
+    past_end: &dyn Fn(NaiveDateTime) -> bool,
+    after_until: &dyn Fn(NaiveDateTime) -> bool,
+    too_early: &dyn Fn(NaiveDateTime) -> bool,
+    cap: usize,
+) -> Vec<NaiveDateTime> {
     let start_date = dtstart.date();
     let time = dtstart.time();
     let mut out = vec![];
@@ -231,6 +240,9 @@ pub fn expand(r: &Rule, dtstart: NaiveDateTime, past_end: &dyn Fn(NaiveDateTime)
             if past_end(dt) {
                 return out;
             }
+            if too_early(dt) {
+                continue;
+            }
             out.push(dt);
             if out.len() >= cap {
                 return out;
@@ -249,7 +261,28 @@ mod tests {
     }
     fn run(rule: &str, start: NaiveDateTime, end: NaiveDateTime) -> Vec<NaiveDateTime> {
         let r = parse_rule(rule).unwrap();
-        expand(&r, start, &|d| d > end, &|_| false, 1000)
+        expand(&r, start, &|d| d > end, &|_| false, &|_| false, 1000)
+    }
+
+    #[test]
+    fn early_occurrences_do_not_use_up_the_cap_but_count_toward_count() {
+        // a daily series that started ~5 years before the window: the window must still get its occurrences
+        let r = parse_rule("FREQ=DAILY").unwrap();
+        let from = dt(2026, 1, 1, 0);
+        let v = expand(&r, dt(2021, 1, 1, 9), &|d| d >= dt(2026, 1, 8, 0), &|_| false, &|d| d < from, 100);
+        assert_eq!(v.len(), 7);
+        assert_eq!(v[0], dt(2026, 1, 1, 9));
+        // COUNT is counted from DTSTART, skipped occurrences included
+        let r = parse_rule("FREQ=DAILY;COUNT=5").unwrap();
+        let v = expand(&r, dt(2025, 12, 29, 9), &|d| d >= dt(2026, 2, 1, 0), &|_| false, &|d| d < from, 100);
+        assert_eq!(v, vec![dt(2026, 1, 1, 9), dt(2026, 1, 2, 9)]);
+    }
+
+    #[test]
+    fn huge_interval_and_odd_values_do_not_panic() {
+        for rule in ["FREQ=WEEKLY;INTERVAL=4294967295", "FREQ=MONTHLY;INTERVAL=4294967295;BYDAY=-2147483648MO", "FREQ=YEARLY;INTERVAL=4294967295;BYSETPOS=-2147483648", "FREQ=DAILY;BYMONTHDAY=-2147483648"] {
+            let _ = run(rule, dt(2026, 1, 1, 9), dt(2027, 1, 1, 0));
+        }
     }
 
     #[test]

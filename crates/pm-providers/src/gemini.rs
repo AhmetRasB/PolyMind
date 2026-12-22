@@ -380,6 +380,8 @@ impl GeminiDecoder {
         } else {
             match self.finish.as_deref() {
                 Some("MAX_TOKENS") => StopReason::MaxTokens,
+                // the answer was withheld or cut by Gemini's filters: not a normal end of turn
+                Some("SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" | "IMAGE_SAFETY" | "MALFORMED_FUNCTION_CALL") => StopReason::Error,
                 _ => StopReason::EndTurn,
             }
         };
@@ -491,11 +493,19 @@ impl Provider for GeminiProvider {
         let mut token: Option<String> = None;
         let mut result: Result<(), ProviderError> = Ok(());
         for _ in 0..5 {
-            let mut url = format!("{}/v1beta/models?pageSize=200", self.root());
+            let base = format!("{}/v1beta/models", self.root());
+            // the page token is percent-encoded (tokens are base64 and may hold '+', '/', '=')
+            let mut params = vec![("pageSize", "200")];
             if let Some(t) = &token {
-                url.push_str("&pageToken=");
-                url.push_str(t);
+                params.push(("pageToken", t.as_str()));
             }
+            let url = match reqwest::Url::parse_with_params(&base, &params) {
+                Ok(u) => u,
+                Err(e) => {
+                    result = Err(ProviderError::bad_request(format!("invalid Gemini base URL: {e}")));
+                    break;
+                }
+            };
             match get_json(self.auth(self.client.get(url))).await {
                 Ok(v) => {
                     all.extend(parse_models(&self.cfg, &v));
@@ -653,6 +663,16 @@ data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"functionCa
         assert_eq!(ms.len(), 1);
         assert_eq!(ms[0].id, "gemini-2.5-flash");
         assert!(ms[0].capabilities.reasoning && ms[0].tags.contains(&"large-context".to_string()));
+    }
+
+    #[test]
+    fn safety_finish_is_not_a_normal_end() {
+        let fx = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"Par\"}]},\"finishReason\":\"SAFETY\"}]}\n\n";
+        let evs = replay(Framing::Sse, GeminiDecoder::new(), fx, 7).unwrap();
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::Error }));
+        let fx = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n";
+        let evs = replay(Framing::Sse, GeminiDecoder::new(), fx, 7).unwrap();
+        assert_eq!(evs.last(), Some(&StreamEvent::Done { stop_reason: StopReason::EndTurn }));
     }
 
     #[test]

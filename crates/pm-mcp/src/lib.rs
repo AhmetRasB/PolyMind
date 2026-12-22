@@ -563,13 +563,14 @@ impl McpManager {
     async fn run(self: Arc<Self>, name: String, generation: u64) {
         let mut attempt: u32 = 0;
         loop {
-            let (cfg, stderr) = {
+            let (mut cfg, stderr) = {
                 let g = self.lock();
                 match g.iter().find(|e| e.cfg.name == name && e.generation == generation) {
                     Some(e) => (e.cfg.clone(), e.stderr.clone()),
                     None => return,
                 }
             };
+            vault::resolve_for_start(self.secrets.as_ref(), &mut cfg).await;
             let is_stdio = matches!(cfg.transport, McpTransport::Stdio { .. });
             let connection = match conn::connect(&cfg, stderr).await {
                 Ok(c) => c,
@@ -906,6 +907,35 @@ mod tests {
         m2.delete("gh").await.unwrap();
         assert!(vault.get("mcp:gh", "env:GITHUB_TOKEN").await.is_none());
         assert!(vault.get("mcp:web", "header:Authorization").await.is_some());
+    }
+
+    /// A keychain that cannot be read at startup (locked, user clicked Deny) must not make the next save overwrite the
+    /// stored reference with an empty value: the credential has to come back once the keychain answers again.
+    #[tokio::test]
+    async fn an_unreadable_keychain_does_not_lose_the_credential_reference() {
+        let store = Arc::new(MemStore::default());
+        let vault = Arc::new(Vault::default());
+        let m = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        m.import_json(r#"{"mcpServers":{"gh":{"command":"nonexistent-cmd","disabled":true,"env":{"GITHUB_TOKEN":"ghp_fake_value"}}}}"#)
+            .await
+            .unwrap();
+        // the keychain is locked on the next launch
+        let saved = vault.0.lock().unwrap().drain().collect::<Vec<_>>();
+        let m2 = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        // an unrelated change persists the list again
+        m2.import_json(r#"{"mcpServers":{"other":{"command":"nonexistent-cmd","disabled":true}}}"#).await.unwrap();
+        let raw = store.kv_get("mcp/servers").await.unwrap().unwrap().to_string();
+        assert!(raw.contains("@keychain"), "{raw}");
+        // what the server would be started with never carries the sentinel
+        let mut cfg = m2.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.clone();
+        let sec: Arc<dyn SecretStore> = vault.clone();
+        vault::resolve_for_start(Some(&sec), &mut cfg).await;
+        assert!(matches!(&cfg.transport, McpTransport::Stdio { env, .. } if env["GITHUB_TOKEN"].is_empty()));
+        // the keychain answers again: the credential is back
+        vault.0.lock().unwrap().extend(saved);
+        let m3 = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        let cfg = m3.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.clone();
+        assert!(matches!(&cfg.transport, McpTransport::Stdio { env, .. } if env["GITHUB_TOKEN"] == "ghp_fake_value"));
     }
 
     #[tokio::test]

@@ -82,10 +82,20 @@ impl GitCheckpointer {
             .current_dir(work)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_OPTIONAL_LOCKS", "0")
+            // File names are passed as pathspecs: `*`, `?`, `[` and `:(...)` in a name must match only that file.
+            .env("GIT_LITERAL_PATHSPECS", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        // Variables inherited from a parent git process (e.g. the app started from a hook) would point the
+        // commands at the user's real repository / index instead of the shadow one.
+        for v in [
+            "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR",
+            "GIT_NAMESPACE", "GIT_CEILING_DIRECTORIES", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+        ] {
+            c.env_remove(v);
+        }
         #[cfg(windows)]
         c.creation_flags(0x0800_0000);
         let out = tokio::time::timeout(timeout, c.output())
@@ -136,16 +146,20 @@ impl GitCheckpointer {
         self.git(shadow, work, &["rev-parse", "--verify", "-q", "HEAD"], GIT_TIMEOUT).await.map(|o| o.ok).unwrap_or(false)
     }
 
-    /// Parse `diff --name-status` output into (status char, path).
+    /// Parse `diff --name-status -z` output (`STATUS\0path\0...`, renames disabled) into (status char, path).
+    /// NUL separation keeps names with spaces, quotes, tabs, newlines or non-ASCII characters intact
+    /// (the line format C-quotes such names).
     fn parse_name_status(s: &str) -> Vec<(char, String)> {
-        s.lines()
-            .filter_map(|l| {
-                let mut it = l.splitn(2, '\t');
-                let st = it.next()?.chars().next()?;
-                let p = it.next()?.trim().to_string();
-                Some((st, p))
-            })
-            .collect()
+        let mut out = Vec::new();
+        let mut it = s.split('\0');
+        while let (Some(st), Some(p)) = (it.next(), it.next()) {
+            let Some(st) = st.trim_start_matches(['\n', '\r']).chars().next() else { break };
+            if p.is_empty() {
+                break;
+            }
+            out.push((st, p.to_string()));
+        }
+        out
     }
 }
 
@@ -201,7 +215,7 @@ impl Checkpointer for GitCheckpointer {
         let _g = lock.lock().await;
         self.git_ok(&shadow, &work, &["add", "-A", "--ignore-errors"], GIT_LONG_TIMEOUT).await.ok();
         let ns = self
-            .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "--no-renames", &cp.commit], GIT_TIMEOUT)
+            .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "-z", "--no-renames", &cp.commit], GIT_TIMEOUT)
             .await?;
         let mut files = Vec::new();
         for (st, path) in Self::parse_name_status(&ns).into_iter().take(MAX_DIFF_FILES) {
@@ -238,7 +252,7 @@ impl Checkpointer for GitCheckpointer {
         let _g = lock.lock().await;
         self.git_ok(&shadow, &work, &["add", "-A", "--ignore-errors"], GIT_LONG_TIMEOUT).await.ok();
         let ns = self
-            .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "--no-renames", &cp.commit], GIT_TIMEOUT)
+            .git_ok(&shadow, &work, &["diff", "--cached", "--name-status", "-z", "--no-renames", &cp.commit], GIT_TIMEOUT)
             .await?;
         let mut to_checkout: Vec<String> = Vec::new();
         for (st, path) in Self::parse_name_status(&ns) {
@@ -307,6 +321,50 @@ mod tests {
             }
         }
         assert_eq!(hits, 0);
+    }
+
+    #[test]
+    fn name_status_z_parsing() {
+        let v = GitCheckpointer::parse_name_status("M\0a b.txt\0A\0 lead\ttab\0D\0q\"uote\nnl.txt\0");
+        assert_eq!(
+            v,
+            vec![('M', "a b.txt".to_string()), ('A', " lead\ttab".to_string()), ('D', "q\"uote\nnl.txt".to_string())]
+        );
+        assert!(GitCheckpointer::parse_name_status("").is_empty());
+    }
+
+    /// Names that git would C-quote, and names that look like pathspec globs, round-trip through restore.
+    #[tokio::test]
+    async fn restore_handles_special_file_names() {
+        if !GitCheckpointer::available().await {
+            return;
+        }
+        let data = tempfile::tempdir().unwrap();
+        let proj = tempfile::tempdir().unwrap();
+        let p = proj.path();
+        let names = ["sp ace.txt", "q\"uote.txt", "ünï.txt", "*.txt", "[a].txt", "a.txt"];
+        for n in names {
+            std::fs::write(p.join(n), "v1\n").unwrap();
+        }
+        let cp = GitCheckpointer::new(data.path().to_path_buf());
+        let c1 = cp.snapshot(p, "s", "m1", None).await.unwrap().expect("snapshot");
+        std::fs::write(p.join("*.txt"), "v2\n").unwrap();
+        std::fs::write(p.join("q\"uote.txt"), "v2\n").unwrap();
+        std::fs::write(p.join("ünï.txt"), "v2\n").unwrap();
+        std::fs::write(p.join("new \"file\".txt"), "x\n").unwrap();
+        let d = cp.diff(p, &c1).await.unwrap();
+        let mut paths: Vec<_> = d.files.iter().map(|f| f.path.clone()).collect();
+        paths.sort();
+        assert_eq!(paths, vec!["*.txt", "new \"file\".txt", "q\"uote.txt", "ünï.txt"]);
+        assert!(d.files.iter().all(|f| !f.diff.is_empty()), "every file has a diff");
+        // `*.txt` is a literal name, not a glob: its diff shows only that file
+        let star = d.files.iter().find(|f| f.path == "*.txt").unwrap();
+        assert!(!star.diff.contains("uote") && !star.diff.contains("new "), "{}", star.diff);
+        cp.restore(p, &c1).await.unwrap();
+        for n in ["*.txt", "q\"uote.txt", "ünï.txt", "sp ace.txt", "[a].txt"] {
+            assert_eq!(std::fs::read_to_string(p.join(n)).unwrap(), "v1\n", "{n}");
+        }
+        assert!(!p.join("new \"file\".txt").exists());
     }
 
     #[tokio::test]

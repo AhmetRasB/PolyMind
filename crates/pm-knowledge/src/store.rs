@@ -125,7 +125,9 @@ impl KnowledgeStore {
     ) -> PmResult<T> {
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || {
-            let mut g = db.lock().map_err(|_| PmError::other("knowledge db lock poisoned"))?;
+            // A panic in an earlier closure poisons the mutex; every write here runs in a
+            // transaction that rolls back on drop, so the connection is still consistent.
+            let mut g = db.lock().unwrap_or_else(|p| p.into_inner());
             f(&mut g)
         })
         .await
@@ -245,6 +247,11 @@ impl KnowledgeStore {
             let tx = c.transaction().map_err(dberr)?;
             tx.execute(
                 "DELETE FROM memories_fts WHERE rowid IN (SELECT rowid FROM memories WHERE project_id IS ?1)",
+                params![pid],
+            )
+            .map_err(dberr)?;
+            tx.execute(
+                "DELETE FROM memory_disabled WHERE id IN (SELECT id FROM memories WHERE project_id IS ?1)",
                 params![pid],
             )
             .map_err(dberr)?;
@@ -543,6 +550,9 @@ impl KnowledgeStore {
         text: &str,
         opts: &IngestOptions,
     ) -> PmResult<IngestReport> {
+        if name.trim().is_empty() {
+            return Err(PmError::Invalid("document name is empty".into()));
+        }
         let ck = collection.to_string();
         let cid = self.with_db(move |c| resolve_collection(c, &ck)).await?;
         let path = format!("text:{}", name.trim());
@@ -587,7 +597,7 @@ impl KnowledgeStore {
         let is_dir = root.is_dir();
         let mut report = IngestReport { collection: collection.to_string(), ..Default::default() };
 
-        let (files, mut skipped) = {
+        let (files, mut skipped, complete) = {
             let root = root.clone();
             let o = opts.clone();
             tokio::task::spawn_blocking(move || collect_files(&root, &o)).await.map_err(PmError::other)?
@@ -605,7 +615,9 @@ impl KnowledgeStore {
             let out = self.index_file(&cid, f, opts).await;
             apply_outcome(&mut report, f, out);
         }
-        if is_dir && !report.cancelled {
+        // Only prune after a full walk: when the file limit cut the walk short, unseen
+        // documents were simply not visited, not deleted.
+        if is_dir && !report.cancelled && complete {
             let (cid2, root2) = (cid.clone(), root.clone());
             report.removed += self.with_db(move |c| prune(c, &cid2, &root2, &seen)).await? as u32;
         }
@@ -749,6 +761,11 @@ impl KnowledgeStore {
         let n = chunks.len();
         self.with_db(move |c| {
             let tx = c.transaction().map_err(dberr)?;
+            // a concurrent ingest of the same path may have created the row meanwhile
+            let existing_id = match existing_id {
+                Some(id) => Some(id),
+                None => doc_row(&tx, &cid, &path)?.map(|r| r.id),
+            };
             let doc_id = match existing_id {
                 Some(id) => {
                     clear_chunks(&tx, &id)?;
@@ -982,7 +999,8 @@ fn canonical(p: &Path) -> std::io::Result<PathBuf> {
     Ok(c)
 }
 
-fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<SkippedFile>) {
+/// Returns the files to index, the skipped ones, and whether the walk visited everything.
+fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<SkippedFile>, bool) {
     let mut files = Vec::new();
     let mut skipped = Vec::new();
     if root.is_file() {
@@ -994,8 +1012,9 @@ fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<Skippe
                 reason: "unsupported file type".into(),
             });
         }
-        return (files, skipped);
+        return (files, skipped, true);
     }
+    let mut complete = true;
     let mut wb = ignore::WalkBuilder::new(root);
     wb.follow_links(false).max_filesize(Some(opts.max_file_bytes));
     if !opts.respect_ignore {
@@ -1018,12 +1037,13 @@ fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<Skippe
                 path: root.to_string_lossy().to_string(),
                 reason: format!("file limit {} reached", opts.max_files),
             });
+            complete = false;
             break;
         }
         files.push(ent.path().to_path_buf());
     }
     files.sort();
-    (files, skipped)
+    (files, skipped, complete)
 }
 
 struct DocRow {

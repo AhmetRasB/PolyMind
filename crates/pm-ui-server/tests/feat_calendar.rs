@@ -259,6 +259,31 @@ async fn meeting_record_from_an_event_is_linked_once() {
 }
 
 #[tokio::test]
+async fn many_clicks_from_many_windows_make_one_meeting() {
+    let (ics, d0) = feed();
+    let port = feed_server(ics).await;
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.request("polymind.calendar.sources.add", json!({ "url": format!("http://127.0.0.1:{port}/cal.ics") })).await;
+    let ev = c.request("polymind.calendar.events", json!({ "fromMs": d0 - DAY, "toMs": d0 + 10 * DAY })).await;
+    let rows = ev["events"].as_array().unwrap();
+    let a = rows.iter().find(|e| e["uid"] == "series@t").unwrap()["id"].clone();
+    let b = rows.iter().find(|e| e["uid"] == "zoom@t").unwrap()["id"].clone();
+    let mut tasks = Vec::new();
+    for i in 0..6 {
+        let id = if i % 2 == 0 { a.clone() } else { b.clone() };
+        let mut w = Client::open(&h).await;
+        tasks.push(tokio::spawn(async move { w.request("polymind.calendar.createMeeting", json!({ "eventId": id })).await }));
+    }
+    let mut ids = std::collections::HashSet::new();
+    for t in tasks {
+        ids.insert(t.await.unwrap()["meeting"]["id"].as_str().unwrap().to_string());
+    }
+    assert_eq!(ids.len(), 2, "one meeting per event: {ids:?}");
+    assert_eq!(c.request("polymind.meetings.list", json!({})).await["meetings"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn private_networks_odd_schemes_html_and_big_files_are_refused() {
     let (ics, _) = feed();
     let port = feed_server(ics).await;
@@ -306,6 +331,25 @@ async fn ics_file_import_settings_and_connectors() {
     let ev = c.request("polymind.calendar.events", json!({ "fromMs": d0 - DAY, "toMs": d0 + 7 * DAY })).await;
     assert!(ev["events"].as_array().unwrap().iter().any(|e| e["provider"] == "zoom"));
     assert_eq!(c.request_raw("polymind.calendar.import", json!({ "text": "hello" })).await["ok"], false);
+    // the calendar's own name wins over the file name the page sends
+    assert_eq!(r["source"]["name"], "Work");
+    // the same file again (other line endings) is refused instead of listing every event twice
+    let again = c.request_raw("polymind.calendar.import", json!({ "text": ics.replace("\r\n", "\n"), "name": "Invite.ics" })).await;
+    assert_eq!(again["error"]["details"]["code"], "ALREADY_ADDED", "{again}");
+    // a calendar with no events in the window is not imported as an empty source
+    let empty = c.request_raw("polymind.calendar.import", json!({ "text": "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n", "name": "empty.ics" })).await;
+    assert_eq!(empty["error"]["details"]["code"], "NO_EVENTS", "{empty}");
+    // without a calendar name, the file name loses its extension
+    let unnamed = ics.lines().filter(|l| !l.starts_with("X-WR-CALNAME")).collect::<Vec<_>>().join("\r\n");
+    let r2 = c.request("polymind.calendar.import", json!({ "text": unnamed, "name": "Team plan.ics" })).await;
+    assert_eq!(r2["source"]["name"], "Team plan");
+    assert_eq!(c.request("polymind.calendar.sources.list", json!({})).await["sources"].as_array().unwrap().len(), 2);
+    // a limit below the number of events says so
+    let capped = c.request("polymind.calendar.events", json!({ "fromMs": d0 - DAY, "toMs": d0 + 30 * DAY, "limit": 1 })).await;
+    assert_eq!(capped["events"].as_array().unwrap().len(), 1);
+    assert_eq!(capped["truncated"], true, "{capped}");
+    assert!(capped["total"].as_u64().unwrap() > 1);
+    assert_eq!(ev["truncated"], false);
 
     // settings: defaults, clamps, validation
     let s = c.request("polymind.calendar.settings.get", json!({})).await;

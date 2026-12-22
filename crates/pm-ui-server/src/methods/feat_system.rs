@@ -70,7 +70,10 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
 }
 
 fn req_str<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
-    p_str(p, k).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid(format!("{k} required")))
+    p_str(p, k)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::invalid(format!("{k} required")).with_details(json!({ "code": "required", "field": k })))
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -305,6 +308,17 @@ async fn system_info(ctx: &Arc<UiCtx>) -> RpcResult {
         }
     };
     let local = async {
+        // The demo server fakes local runtimes: ask the Local models module, which answers with its scripted ones
+        // instead of probing this machine's Ollama / LM Studio.
+        if std::env::var(super::polymind_local::FAKE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")) {
+            let rt = match super::polymind_local::dispatch(ctx, "polymind.local.runtimes", &json!({})).await {
+                Some(Ok(v)) => v["runtimes"].as_array().cloned().unwrap_or_default(),
+                _ => vec![],
+            };
+            let keep = ["id", "name", "installed", "running", "version", "modelCount", "baseUrl", "path"];
+            let rows: Vec<Value> = rt.iter().map(|r| Value::Object(keep.iter().map(|k| (k.to_string(), r[*k].clone())).collect())).collect();
+            return json!({ "runtimes": rows });
+        }
         let ep = local_endpoints(ctx).await;
         match tokio::time::timeout(Duration::from_secs(12), pm_local::detect_runtimes(&ep)).await {
             Ok(rt) => json!({ "runtimes": rt.iter().map(|r| json!({
@@ -407,6 +421,15 @@ async fn secrets_list(ctx: &Arc<UiCtx>) -> RpcResult {
 
 async fn secrets_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = req_str(p, "provider")?.to_string();
+    // `replace: true` (the page's Replace): the key must still exist, so a window that missed a delete made in another
+    // one cannot bring the deleted key back under its old name.
+    if p_bool(p, "replace") == Some(true) {
+        let label = req_str(p, "label")?;
+        let exists = ctx.deps.router.list_providers().await.iter().any(|s| s.config.id == provider && s.keys.iter().any(|k| k.label == label));
+        if !exists {
+            return Err(RpcError::invalid("This key no longer exists.").with_detail_code("not_found"));
+        }
+    }
     let r = super::polymind_accounts::dispatch(ctx, "polymind.keys.add", p).await.unwrap_or_else(|| Err(RpcError::unavailable("keys are not available")))?;
     let label = r["key"]["label"].as_str().unwrap_or("key-1").to_string();
     let _ = ctx.deps.store.kv_set(&secret_at_key(&provider, &label), &json!(now())).await;
@@ -437,6 +460,7 @@ async fn secrets_test(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[derive(Debug)]
 enum GitErr {
     Missing,
+    Timeout,
     Failed(String),
 }
 
@@ -444,9 +468,44 @@ impl GitErr {
     fn text(&self) -> String {
         match self {
             GitErr::Missing => "git is not installed or not on the PATH".into(),
+            GitErr::Timeout => "git took too long".into(),
             GitErr::Failed(s) => s.clone(),
         }
     }
+}
+
+/// git's raw output as a fixed sentence and a code (git's own text is English, may hold hints and paths, and is
+/// never shown as it is). The known cases keep a sentence the page already recognises.
+fn git_failure(raw: &str) -> (String, &'static str) {
+    let low = raw.to_ascii_lowercase();
+    let quoted = |after: &str| -> Option<String> {
+        let i = low.find(after)? + after.len();
+        let rest = &raw[i..];
+        let end = rest.find('\'')?;
+        Some(rest[..end].to_string())
+    };
+    if low.contains("not fully merged") {
+        return ("The branch is not fully merged, so it was kept.".into(), "BRANCH_NOT_MERGED");
+    }
+    if low.contains("already exists") {
+        if let Some(b) = quoted("a branch named '") {
+            return (format!("A branch named '{}' already exists.", clip(&b, 200)), "BRANCH_EXISTS");
+        }
+        return ("That folder or branch already exists.".into(), "EXISTS");
+    }
+    if low.contains("is already checked out") || low.contains("is already used by worktree") {
+        return ("That branch is already checked out in another folder.".into(), "BRANCH_IN_USE");
+    }
+    if low.contains("invalid reference") || low.contains("not a valid") || low.contains("unknown revision") {
+        return ("git does not know that branch or commit.".into(), "UNKNOWN_REF");
+    }
+    if low.contains("permission denied") || low.contains("read-only file system") {
+        return ("git could not write there: permission denied.".into(), "PERMISSION");
+    }
+    if low.contains("index.lock") || (low.contains("unable to create") && low.contains(".lock")) {
+        return ("Another git command is running in this repository. Try again in a moment.".into(), "GIT_BUSY");
+    }
+    ("git could not do this.".into(), "GIT_FAILED")
 }
 
 async fn git(dir: &Path, args: &[&str]) -> Result<String, GitErr> {
@@ -464,7 +523,7 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, GitErr> {
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000);
     match tokio::time::timeout(Duration::from_secs(40), cmd.output()).await {
-        Err(_) => Err(GitErr::Failed("git took too long".into())),
+        Err(_) => Err(GitErr::Timeout),
         Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => Err(GitErr::Missing),
         Ok(Err(e)) => Err(GitErr::Failed(e.to_string())),
         Ok(Ok(o)) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
@@ -479,12 +538,13 @@ async fn git(dir: &Path, args: &[&str]) -> Result<String, GitErr> {
 enum RepoState {
     Git(PathBuf),
     NotGit,
-    Unavailable(String),
+    /// A fixed English sentence and its code (`folder_gone`, `git_missing`, `git_timeout`, `git_failed`).
+    Unavailable(String, &'static str),
 }
 
 async fn repo_state(path: &Path) -> RepoState {
     if !path.is_dir() {
-        return RepoState::Unavailable("The folder does not exist any more.".into());
+        return RepoState::Unavailable("The folder does not exist any more.".into(), "folder_gone");
     }
     match git(path, &["rev-parse", "--show-toplevel"]).await {
         Ok(out) => {
@@ -495,9 +555,10 @@ async fn repo_state(path: &Path) -> RepoState {
                 RepoState::Git(PathBuf::from(root))
             }
         }
-        Err(GitErr::Missing) => RepoState::Unavailable(GitErr::Missing.text()),
+        Err(GitErr::Missing) => RepoState::Unavailable(GitErr::Missing.text(), "git_missing"),
+        Err(GitErr::Timeout) => RepoState::Unavailable(GitErr::Timeout.text(), "git_timeout"),
         Err(GitErr::Failed(m)) if m.to_ascii_lowercase().contains("not a git repository") => RepoState::NotGit,
-        Err(e) => RepoState::Unavailable(e.text()),
+        Err(GitErr::Failed(m)) => RepoState::Unavailable(git_failure(&m).0, "git_failed"),
     }
 }
 
@@ -561,7 +622,11 @@ fn not_git_error(msg: &str) -> RpcError {
 fn git_error(e: GitErr) -> RpcError {
     match e {
         GitErr::Missing => RpcError::invalid(e.text()).with_detail_code("GIT_MISSING"),
-        GitErr::Failed(m) => RpcError::invalid(m),
+        GitErr::Timeout => RpcError::invalid(e.text()).with_detail_code("GIT_TIMEOUT"),
+        GitErr::Failed(m) => {
+            let (text, code) = git_failure(&m);
+            RpcError::invalid(text).with_detail_code(code)
+        }
     }
 }
 
@@ -583,7 +648,7 @@ async fn project_repo(ctx: &Arc<UiCtx>, p: &Value) -> Result<(Option<Project>, P
     match repo_state(&path).await {
         RepoState::Git(root) => Ok((proj, root)),
         RepoState::NotGit => Err(not_git_error("This folder is not a git repository, so it has no worktrees. Run `git init` in it first.")),
-        RepoState::Unavailable(m) => Err(RpcError::invalid(m).with_detail_code("GIT_UNAVAILABLE")),
+        RepoState::Unavailable(m, code) => Err(RpcError::invalid(m).with_details(json!({ "code": "GIT_UNAVAILABLE", "reason": code }))),
     }
 }
 
@@ -599,8 +664,46 @@ fn valid_dir_name(n: &str) -> bool {
     !n.is_empty() && n.len() <= 64 && !n.starts_with('.') && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
+/// Names `git check-ref-format --branch` lets through but that are not a plain branch name: `@` (git's alias for
+/// HEAD), `@{-1}` (expands to the previous branch), `HEAD`, and full ref paths (`refs/heads/x` would become
+/// `refs/heads/refs/heads/x`).
+fn plain_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && !name.starts_with('-')
+        && name != "@"
+        && !name.contains("@{")
+        && name != "HEAD"
+        && !name.starts_with("refs/")
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 async fn valid_branch_name(root: &Path, name: &str) -> bool {
-    !name.is_empty() && name.len() <= 200 && !name.starts_with('-') && git(root, &["check-ref-format", "--branch", name]).await.is_ok()
+    plain_branch_name(name) && git(root, &["check-ref-format", "--branch", name]).await.is_ok()
+}
+
+/// The folders `create_dir_all(dir)` would create, deepest first, so a failed create can take them away again.
+fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() || d.exists() {
+            break;
+        }
+        out.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    out
+}
+
+/// Removes the folders a failed create made, deepest first. `remove_dir` only removes empty folders, so nothing a
+/// user or git put there is ever lost.
+fn remove_new_dirs(dirs: &[PathBuf]) {
+    for d in dirs {
+        if std::fs::remove_dir(d).is_err() {
+            break;
+        }
+    }
 }
 
 // =============================================================== worktrees
@@ -709,7 +812,12 @@ async fn worktrees_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                             worktrees.extend(rows);
                         }
                         Err(e) => {
-                            out_projects.push(json!({ "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "unavailable", "message": e.text() }));
+                            let (message, code) = match &e {
+                                GitErr::Missing => (e.text(), "git_missing"),
+                                GitErr::Timeout => (e.text(), "git_timeout"),
+                                GitErr::Failed(m) => (git_failure(m).0, "git_failed"),
+                            };
+                            out_projects.push(json!({ "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "unavailable", "code": code, "message": message }));
                             continue;
                         }
                     }
@@ -724,11 +832,10 @@ async fn worktrees_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 // A code, not a sentence: the page words it in the language of the UI.
                 "code": "not_git",
             })),
-            RepoState::Unavailable(m) => {
-                if m == GitErr::Missing.text() {
+            RepoState::Unavailable(m, code) => {
+                if code == "git_missing" {
                     git_ok = false;
                 }
-                let code = if m == GitErr::Missing.text() { "git_missing" } else { "git_failed" };
                 out_projects.push(json!({ "id": proj.id, "name": proj.name, "path": proj.path.display().to_string(), "status": "unavailable", "code": code, "message": m }));
             }
         }
@@ -744,7 +851,7 @@ async fn worktrees_branches(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let root = match repo_state(&path).await {
         RepoState::Git(r) => r,
         RepoState::NotGit => return Ok(json!({ "branches": [], "repositoryStatus": "not_git", "branchesUnavailable": true })),
-        RepoState::Unavailable(m) => return Ok(json!({ "branches": [], "repositoryStatus": "unavailable", "branchesUnavailable": true, "message": m })),
+        RepoState::Unavailable(m, code) => return Ok(json!({ "branches": [], "repositoryStatus": "unavailable", "branchesUnavailable": true, "message": m, "code": code })),
     };
     let refs = git(&root, &["for-each-ref", "--format=%(refname)", "refs/heads", "refs/remotes"]).await.map_err(git_error)?;
     let used: HashMap<String, String> = raw_worktrees(&root)
@@ -786,13 +893,13 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (proj, root) = project_repo(ctx, p).await?;
     let name = req_str(p, "name")?;
     if !valid_dir_name(name) {
-        return Err(RpcError::invalid("The folder name may only use letters, digits, '-', '_' and '.' (max 64) and must not start with a dot."));
+        return Err(RpcError::invalid("The folder name may only use letters, digits, '-', '_' and '.' (max 64) and must not start with a dot.").with_detail_code("BAD_FOLDER"));
     }
     let existing = p_str(p, "branch").map(str::trim).filter(|b| !b.is_empty());
     let new_branch = p_str(p, "newBranch").map(str::trim).filter(|b| !b.is_empty());
     let base = p_str(p, "baseRef").map(str::trim).filter(|b| !b.is_empty()).unwrap_or("HEAD");
     if existing.is_some() == new_branch.is_some() {
-        return Err(RpcError::invalid("Pick either an existing branch to check out or a new branch name."));
+        return Err(RpcError::invalid("Pick either an existing branch to check out or a new branch name.").with_detail_code("PICK_BRANCH"));
     }
     let path: PathBuf = match p_str(p, "path").map(str::trim).filter(|s| !s.is_empty()) {
         Some(custom) => {
@@ -809,39 +916,56 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     };
     if path.exists() && std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(true) {
-        return Err(RpcError::invalid(format!("{} already exists and is not empty.", path.display())));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| RpcError::invalid(format!("Cannot create {}: {e}", parent.display())))?;
+        return Err(RpcError::invalid(format!("{} already exists and is not empty.", path.display())).with_detail_code("EXISTS_NOT_EMPTY"));
     }
     let path_s = path.display().to_string();
     let used: Vec<RawWorktree> = raw_worktrees(&root).await.map_err(git_error)?;
-    if let Some(b) = existing {
-        if !valid_branch_name(&root, b).await && !b.contains('/') {
-            return Err(RpcError::invalid(format!("'{b}' is not a valid branch name.")));
+    // Every check runs before anything is written to disk; only then is the parent folder made.
+    let add_args: Vec<String> = if let Some(b) = existing {
+        if b.starts_with('-') || b.chars().any(|c| c.is_control()) || (!valid_branch_name(&root, b).await && !b.contains('/')) {
+            return Err(RpcError::invalid(format!("'{b}' is not a valid branch name.")).with_detail_code("BAD_BRANCH"));
         }
         if let Some(w) = used.iter().find(|w| w.branch.as_deref() == Some(b)) {
-            return Err(RpcError::invalid(format!("Branch '{b}' is already checked out in {}. Pick another branch or create a new one.", w.path)));
+            return Err(RpcError::invalid(format!("Branch '{b}' is already checked out in {}. Pick another branch or create a new one.", w.path)).with_detail_code("BRANCH_IN_USE"));
         }
         let is_local = git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{b}")]).await.is_ok();
         if is_local {
-            git(&root, &["worktree", "add", "--", &path_s, b]).await.map_err(git_error)?;
+            vec!["worktree".into(), "add".into(), "--".into(), path_s.clone(), b.into()]
         } else {
             // remote branch "origin/x": make a local tracking branch "x"
             let local = b.split_once('/').map(|(_, rest)| rest).unwrap_or(b);
-            if !valid_branch_name(&root, local).await {
-                return Err(RpcError::invalid(format!("'{b}' is not a known branch.")));
+            let remote_ok = git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/remotes/{b}")]).await.is_ok();
+            if !remote_ok || !valid_branch_name(&root, local).await {
+                return Err(RpcError::invalid(format!("'{b}' is not a known branch.")).with_detail_code("UNKNOWN_BRANCH"));
             }
-            git(&root, &["worktree", "add", "--track", "-b", local, "--", &path_s, b]).await.map_err(git_error)?;
+            vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(), local.into(), "--".into(), path_s.clone(), b.into()]
         }
     } else if let Some(nb) = new_branch {
         if !valid_branch_name(&root, nb).await {
-            return Err(RpcError::invalid(format!("'{nb}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.")));
+            return Err(RpcError::invalid(format!("'{nb}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.")).with_detail_code("BAD_BRANCH"));
+        }
+        if git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{nb}")]).await.is_ok() {
+            return Err(RpcError::invalid(format!("A branch named '{nb}' already exists.")).with_detail_code("BRANCH_EXISTS"));
         }
         if base.starts_with('-') || git(&root, &["rev-parse", "--verify", "--quiet", &format!("{base}^{{commit}}")]).await.is_err() {
-            return Err(RpcError::invalid(format!("'{base}' is not a known commit or branch.")));
+            let code = if base == "HEAD" { "NO_COMMITS" } else { "UNKNOWN_BASE" };
+            return Err(RpcError::invalid(format!("'{base}' is not a known commit or branch.")).with_detail_code(code));
         }
-        git(&root, &["worktree", "add", "-b", nb, "--", &path_s, base]).await.map_err(git_error)?;
+        vec!["worktree".into(), "add".into(), "-b".into(), nb.into(), "--".into(), path_s.clone(), base.into()]
+    } else {
+        return Err(RpcError::invalid("Pick either an existing branch to check out or a new branch name."));
+    };
+    let made = path.parent().map(missing_dirs).unwrap_or_default();
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            remove_new_dirs(&made);
+            return Err(RpcError::invalid(format!("Cannot create the folder {}.", parent.display())).with_detail_code("CANNOT_CREATE"));
+        }
+    }
+    let args: Vec<&str> = add_args.iter().map(String::as_str).collect();
+    if let Err(e) = git(&root, &args).await {
+        remove_new_dirs(&made);
+        return Err(git_error(e));
     }
     let sessions = ctx.deps.store.list_sessions(None, false).await.unwrap_or_default();
     let agents = ctx.load_agents().await;
@@ -856,10 +980,10 @@ async fn worktrees_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let force = p_bool(p, "force").unwrap_or(false);
     let raw = raw_worktrees(&root).await.map_err(git_error)?;
     let Some((idx, w)) = raw.iter().enumerate().find(|(_, w)| same_path(&w.path, target)) else {
-        return Err(RpcError::invalid("That folder is not a worktree of this repository."));
+        return Err(RpcError::invalid("That folder is not a worktree of this repository.").with_detail_code("NOT_WORKTREE"));
     };
     if idx == 0 {
-        return Err(RpcError::invalid("The main checkout of a repository cannot be removed here."));
+        return Err(RpcError::invalid("The main checkout of a repository cannot be removed here.").with_detail_code("MAIN_CHECKOUT"));
     }
     // Refuse while a run works inside it.
     let sessions = ctx.deps.store.list_sessions(None, true).await.unwrap_or_default();
@@ -891,7 +1015,15 @@ async fn worktrees_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if let Some(b) = branch.filter(|b| !b.starts_with('-')) {
             match git(&root, &["branch", "-d", "--", &b]).await {
                 Ok(_) => out["branchDeleted"] = json!(b),
-                Err(e) => out["branchError"] = json!(e.text()),
+                Err(e) => {
+                    let (text, code) = match &e {
+                        GitErr::Failed(m) => git_failure(m),
+                        GitErr::Missing => (e.text(), "GIT_MISSING"),
+                        GitErr::Timeout => (e.text(), "GIT_TIMEOUT"),
+                    };
+                    out["branchError"] = json!(text);
+                    out["branchErrorCode"] = json!(code);
+                }
             }
         }
     }
@@ -912,14 +1044,50 @@ const KV_TEMPLATES: &str = "polymind/templates/";
 const MAX_TEMPLATES: usize = 200;
 /// How many per-item problems `templates.import` reports (a huge file does not grow the answer without bound).
 const MAX_IMPORT_PROBLEMS: usize = 10;
+/// Longest template name, in characters.
+const MAX_TEMPLATE_NAME: usize = 80;
+
+/// `name`, or `name (2)`, `name (3)`, ... when another template already uses it (case-insensitive). The base is
+/// shortened so the result still fits in the name limit.
+fn unique_name(name: &str, taken: &HashSet<String>) -> String {
+    if name.is_empty() || !taken.contains(&name.to_lowercase()) {
+        return name.to_string();
+    }
+    // at most MAX_TEMPLATES names exist, so one of these numbers is always free
+    for n in 2..=MAX_TEMPLATES + 2 {
+        let suffix = format!(" ({n})");
+        let room = MAX_TEMPLATE_NAME.saturating_sub(suffix.chars().count());
+        let base: String = name.chars().take(room).collect();
+        let cand = format!("{}{suffix}", base.trim_end());
+        if !taken.contains(&cand.to_lowercase()) {
+            return cand;
+        }
+    }
+    name.to_string()
+}
+
+/// Newest first; ties (a whole import shares one millisecond) keep creation order, then the name, then the id, so
+/// the list never comes back in a random order.
+fn sort_templates(v: &mut [Value]) {
+    v.sort_by(|a, b| {
+        let num = |t: &Value, k: &str| t[k].as_i64().unwrap_or(0);
+        let text = |t: &Value, k: &str| t[k].as_str().unwrap_or("").to_lowercase();
+        num(b, "updatedAt")
+            .cmp(&num(a, "updatedAt"))
+            .then_with(|| num(b, "createdAt").cmp(&num(a, "createdAt")))
+            .then_with(|| text(a, "name").cmp(&text(b, "name")))
+            .then_with(|| text(a, "id").cmp(&text(b, "id")))
+    });
+}
 
 fn str_field(p: &Value, k: &str, max: usize) -> String {
     p_str(p, k).unwrap_or("").trim().chars().take(max).collect()
 }
 
 fn template_from(p: &Value, id: &str, created: i64) -> Result<Value, RpcError> {
-    let name = str_field(p, "name", 80);
-    let prompt = p_str(p, "prompt").unwrap_or("").trim().chars().take(20_000).collect::<String>();
+    let name = str_field(p, "name", MAX_TEMPLATE_NAME);
+    // trimmed before and after the cut, so a prompt clipped at the limit does not end in spaces
+    let prompt = p_str(p, "prompt").unwrap_or("").trim().chars().take(20_000).collect::<String>().trim_end().to_string();
     if name.is_empty() {
         return Err(RpcError::invalid("A template needs a name.").with_detail_code("name_required"));
     }
@@ -949,7 +1117,7 @@ fn template_from(p: &Value, id: &str, created: i64) -> Result<Value, RpcError> {
 
 async fn load_templates(ctx: &Arc<UiCtx>) -> Result<Vec<Value>, RpcError> {
     let mut v: Vec<Value> = ctx.deps.store.kv_list(KV_TEMPLATES).await?.into_iter().map(|(_, v)| v).filter(|v| v.is_object()).collect();
-    v.sort_by_key(|t| std::cmp::Reverse(t["updatedAt"].as_i64().unwrap_or(0)));
+    sort_templates(&mut v);
     Ok(v)
 }
 
@@ -972,18 +1140,25 @@ async fn templates_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (id, created, prev) = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {
             let Some(prev) = store.kv_get(&format!("{KV_TEMPLATES}{id}")).await? else {
-                return Err(RpcError::invalid("That template no longer exists."));
+                return Err(RpcError::invalid("That template no longer exists.").with_detail_code("not_found"));
             };
             (id.to_string(), prev["createdAt"].as_i64().unwrap_or_else(now), Some(prev))
         }
         None => {
             if load_templates(ctx).await?.len() >= MAX_TEMPLATES {
-                return Err(RpcError::invalid(format!("At most {MAX_TEMPLATES} templates can be kept. Delete some first.")));
+                return Err(RpcError::invalid(format!("At most {MAX_TEMPLATES} templates can be kept. Delete some first.")).with_details(json!({ "code": "limit", "limit": MAX_TEMPLATES })));
             }
             (new_id(), now(), None)
         }
     };
     let mut t = template_from(p, &id, created)?;
+    // A new template whose name was cut at the limit (a copy of an 80-character name: "… (copy)") would get the
+    // very same name as the one it came from: number it instead.
+    let raw_name_len = p_str(p, "name").unwrap_or("").trim().chars().count();
+    if prev.is_none() && raw_name_len > MAX_TEMPLATE_NAME {
+        let taken: HashSet<String> = load_templates(ctx).await?.iter().filter_map(|t| t["name"].as_str().map(str::to_lowercase)).collect();
+        t["name"] = json!(unique_name(t["name"].as_str().unwrap_or(""), &taken));
+    }
     if let Some(prev) = prev {
         for k in ["lastUsedAt", "useCount"] {
             if !prev[k].is_null() {
@@ -1004,7 +1179,7 @@ async fn templates_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn templates_used(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?;
     let key = format!("{KV_TEMPLATES}{id}");
-    let Some(mut t) = ctx.deps.store.kv_get(&key).await? else { return Err(RpcError::invalid("That template no longer exists.")) };
+    let Some(mut t) = ctx.deps.store.kv_get(&key).await? else { return Err(RpcError::invalid("That template no longer exists.").with_detail_code("not_found")) };
     t["lastUsedAt"] = json!(now());
     t["useCount"] = json!(t["useCount"].as_u64().unwrap_or(0) + 1);
     ctx.deps.store.kv_set(&key, &t).await?;
@@ -1053,6 +1228,8 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let existing = load_templates(ctx).await?;
     let mut names: HashSet<String> = existing.iter().filter_map(|t| t["name"].as_str().map(|s| s.to_lowercase())).collect();
     let mut room = MAX_TEMPLATES.saturating_sub(existing.len());
+    // One time stamp per import, stepping down by a millisecond per item, so the list shows the file's order.
+    let batch_at = now();
     let (mut imported, mut skipped) = (0usize, 0usize);
     let mut errors: Vec<String> = Vec::new();
     // The same problems as codes (`limit`, `name_required`, `prompt_required`, `bad_model`, `invalid`) with the 1-based
@@ -1081,16 +1258,12 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         // projects travel by name
         let pid = it.get("project").and_then(Value::as_str).and_then(|n| projects.iter().find(|p| p.name == n)).map(|p| p.id.clone());
         item["projectId"] = json!(pid);
-        let mut name = str_field(&item, "name", 80);
-        let base = name.clone();
-        let mut n = 2;
-        while !name.is_empty() && names.contains(&name.to_lowercase()) {
-            name = format!("{} ({n})", clip(&base, 72));
-            n += 1;
-        }
+        let name = unique_name(&str_field(&item, "name", MAX_TEMPLATE_NAME), &names);
         item["name"] = json!(name);
-        match template_from(&item, &new_id(), now()) {
-            Ok(t) => {
+        let at = batch_at - imported as i64;
+        match template_from(&item, &new_id(), at) {
+            Ok(mut t) => {
+                t["updatedAt"] = json!(at);
                 names.insert(name.to_lowercase());
                 store.kv_set(&format!("{KV_TEMPLATES}{}", t["id"].as_str().unwrap_or_default()), &t).await?;
                 imported += 1;
@@ -1142,6 +1315,74 @@ mod tests {
         assert_eq!(t["mode"], "plan");
         let t = template_from(&json!({ "name": "n", "prompt": "p", "mode": "weird" }), "i", 1).unwrap();
         assert_eq!(t["mode"], "act");
+    }
+
+    #[test]
+    fn branch_names_git_would_misread_are_refused() {
+        for ok in ["feature/a", "fix-1", "özellik/çğış", "a@b"] {
+            assert!(plain_branch_name(ok), "{ok}");
+        }
+        for bad in ["", "@", "@{-1}", "x@{1}", "HEAD", "refs/heads/x", "-x", "a b", "a\tb", &"b".repeat(201)] {
+            assert!(!plain_branch_name(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn git_text_becomes_a_fixed_sentence_and_code() {
+        let (t, c) = git_failure("error: the branch 'qa/t5' is not fully merged\nhint: If you are sure you want to delete it, run 'git branch -D qa/t5'");
+        assert_eq!(c, "BRANCH_NOT_MERGED");
+        assert!(!t.contains("hint") && t.contains("not fully merged"), "{t}");
+        let (t, c) = git_failure("fatal: a branch named 'feature/a' already exists");
+        assert_eq!((t.as_str(), c), ("A branch named 'feature/a' already exists.", "BRANCH_EXISTS"));
+        let (t, c) = git_failure("fatal: something odd at /Users/someone/secret/path");
+        assert_eq!(c, "GIT_FAILED");
+        assert!(!t.contains("/Users"), "{t}");
+    }
+
+    #[test]
+    fn missing_dirs_lists_only_new_folders_deepest_first() {
+        let base = std::env::temp_dir().join(format!("pm-fs-missing-{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        let deep = base.join("a").join("b");
+        let made = missing_dirs(&deep);
+        assert_eq!(made, vec![deep.clone(), base.join("a")]);
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(base.join("a").join("keep.txt"), "x").unwrap();
+        remove_new_dirs(&made);
+        // "b" was empty and goes; "a" holds a file and stays
+        assert!(!deep.exists() && base.join("a").join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unique_names_fit_the_limit() {
+        let long = "n".repeat(MAX_TEMPLATE_NAME);
+        let taken: HashSet<String> = [long.clone(), "review".into(), "review (2)".into()].into_iter().collect();
+        let u = unique_name(&long, &taken);
+        assert_ne!(u, long);
+        assert!(u.ends_with(" (2)") && u.chars().count() == MAX_TEMPLATE_NAME, "{u}");
+        assert_eq!(unique_name("Review", &taken), "Review (3)");
+        assert_eq!(unique_name("Other", &taken), "Other");
+    }
+
+    #[test]
+    fn templates_with_the_same_time_keep_a_stable_order() {
+        let mut v = vec![
+            json!({ "id": "c", "name": "B", "updatedAt": 5, "createdAt": 5 }),
+            json!({ "id": "a", "name": "a", "updatedAt": 5, "createdAt": 5 }),
+            json!({ "id": "z", "name": "new", "updatedAt": 9, "createdAt": 1 }),
+            json!({ "id": "b", "name": "x", "updatedAt": 5, "createdAt": 6 }),
+        ];
+        sort_templates(&mut v);
+        let ids: Vec<&str> = v.iter().map(|t| t["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["z", "b", "a", "c"]);
+    }
+
+    #[test]
+    fn prompts_are_trimmed_after_the_cut() {
+        let long = format!("{}   tail", "p".repeat(19_998));
+        let t = template_from(&json!({ "name": "n", "prompt": long }), "i", 1).unwrap();
+        assert!(!t["prompt"].as_str().unwrap().ends_with(' '));
     }
 
     #[test]

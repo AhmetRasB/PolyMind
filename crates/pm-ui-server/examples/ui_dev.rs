@@ -10,6 +10,9 @@
 //! runtime or downloading a model only plays a fake progress, nothing is run or fetched. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
 //! scope "Chat and approvals", dangerous flag off) is connected and allows any `demo_cleanup` request, so asking the
 //! chat to "clean the build folder" ("build klasörünü temizle") opens the desktop confirmation dialog.
+//! The demo never runs the host's own tools: its PATH holds only the system folders plus `git` and `rg`, so signed-in
+//! CLI agents (`claude`, `codex`, `gemini`, ...) are not found and never run, and "Show in folder" / "Open" (`open`,
+//! `xdg-open`) do nothing. `PM_DEMO_LANG=tr` gives the demo voice models and release notes Turkish names.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -73,7 +76,10 @@ async fn main() -> anyhow::Result<()> {
             // Local models: scripted runtimes, installs and downloads. Never runs brew / winget, never pulls a model,
             // never starts or probes Ollama / LM Studio on this machine.
             std::env::set_var("POLYMIND_FAKE_LOCAL", "1");
+            // IDE "Open in …": answer what would be started instead of starting another app on this machine.
+            std::env::set_var("POLYMIND_IDE_OPEN_DRY_RUN", "1");
         }
+        seal_path(tmp.path())?;
     }
     let secrets: Arc<dyn SecretStore> = if demo { Arc::new(pm_router::MemorySecrets::new()) } else { Arc::new(KeyringSecrets::new()) };
     let factory: Arc<dyn ProviderFactory> = if demo { Arc::new(DemoFactory) } else { Arc::new(pm_providers::DefaultProviderFactory) };
@@ -301,6 +307,67 @@ impl ProviderFactory for DemoFactory {
     }
 }
 
+// ------------------------------------------------------------------ --demo: host tools
+
+/// Tools the demo still needs from this machine: git (worktrees, checkpoints, skills) and ripgrep (IDE search).
+const DEMO_HOST_TOOLS: &[&str] = &["git", "rg"];
+/// Commands that would open another app or a Finder window: in the demo they do nothing (exit 0).
+const DEMO_NO_OP: &[&str] = &["open", "xdg-open"];
+
+/// The first `name` on `path` that is a file (with Windows extensions).
+fn find_on_path(path: &std::ffi::OsStr, name: &str) -> Option<PathBuf> {
+    let exts: &[&str] = if cfg!(windows) { &[".exe", ".cmd", ".bat", ""] } else { &[""] };
+    std::env::split_paths(path).filter(|d| d.is_absolute()).find_map(|d| exts.iter().map(|e| d.join(format!("{name}{e}"))).find(|p| p.is_file()))
+}
+
+/// Replaces PATH for the demo: the system folders, plus a private folder with links to the few host tools the demo
+/// needs and no-op stand-ins for `open` / `xdg-open`. Signed-in CLI agents and any other host program are then not
+/// found, so the demo never runs them (the Accounts page shows them as not installed).
+fn seal_path(tmp: &std::path::Path) -> anyhow::Result<()> {
+    let original = std::env::var_os("PATH").unwrap_or_default();
+    let bin = tmp.join("demo-bin");
+    std::fs::create_dir_all(&bin)?;
+    let mut dirs: Vec<PathBuf> = vec![bin.clone()];
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for tool in DEMO_HOST_TOOLS {
+            if let Some(real) = find_on_path(&original, tool) {
+                std::os::unix::fs::symlink(&real, bin.join(tool))?;
+            }
+        }
+        for name in DEMO_NO_OP {
+            let p = bin.join(name);
+            std::fs::write(&p, "#!/bin/sh\n# Polymind demo: opening other apps is switched off.\nexit 0\n")?;
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))?;
+        }
+        dirs.extend(["/usr/bin", "/bin", "/usr/sbin", "/sbin"].map(PathBuf::from));
+    }
+    #[cfg(windows)]
+    {
+        // No links without extra rights: the folders of git and rg are kept instead, plus the Windows folders.
+        for tool in DEMO_HOST_TOOLS {
+            if let Some(dir) = find_on_path(&original, tool).and_then(|p| p.parent().map(PathBuf::from)) {
+                dirs.push(dir);
+            }
+        }
+        if let Some(root) = std::env::var_os("SystemRoot").map(PathBuf::from) {
+            dirs.extend([root.join("System32"), root.clone(), root.join("System32").join("WindowsPowerShell").join("v1.0")]);
+        }
+    }
+    let sealed = std::env::join_paths(dirs)?;
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::env::set_var("PATH", sealed);
+    }
+    Ok(())
+}
+
+/// Demo voice names in the language `PM_DEMO_LANG` asks for (English by default).
+fn demo_turkish() -> bool {
+    std::env::var("PM_DEMO_LANG").is_ok_and(|v| v == "tr")
+}
+
 // POLYMIND: talk. Demo voice backend: the scripted counterpart of a transcription and a speech model, so the whole
 // voice conversation can be exercised without a microphone, a key or the network. Transcription answers a fixed
 // question (English or Turkish, by the requested language); speech returns a short generated tone as a WAV file.
@@ -313,9 +380,15 @@ impl MediaProvider for DemoVoice {
     }
     async fn models(&self) -> Vec<MediaModelInfo> {
         use pm_media::util::model_info;
+        // Voice ids are pitches, which read the same in every language.
+        let (stt, stt_desc, tts, tts_desc) = if demo_turkish() {
+            ("Demo yazıya dökme (hazır metin)", "Yalnızca demo: hep aynı soruyu duyar", "Demo konuşma (ses tonu)", "Yalnızca demo: kısa bir ses tonu çalar")
+        } else {
+            ("Demo transcription (scripted)", "Demo only: always hears the same question", "Demo speech (tone)", "Demo only: plays a short tone")
+        };
         vec![
-            model_info("demo", "scripted-stt", MediaKind::Transcription, "Demo transcription (scripted)", true).desc("Demo only: always hears the same question").done(),
-            model_info("demo", "scripted-tts", MediaKind::Speech, "Demo speech (tone)", true).voices(&["tone-low", "tone-high"]).desc("Demo only: plays a short tone").done(),
+            model_info("demo", "scripted-stt", MediaKind::Transcription, stt, true).desc(stt_desc).done(),
+            model_info("demo", "scripted-tts", MediaKind::Speech, tts, true).voices(&["330 Hz", "660 Hz"]).desc(tts_desc).done(),
         ]
     }
     async fn generate(&self, _model: &str, req: &MediaRequest, out_dir: &std::path::Path, _cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
@@ -325,7 +398,7 @@ impl MediaProvider for DemoVoice {
                 Ok(vec![pm_media::util::save_transcript(out_dir, text.to_string()).await?])
             }
             Some(MediaKind::Speech) => {
-                let hz = if req.voice.as_deref() == Some("tone-high") { 660.0f32 } else { 330.0 };
+                let hz = if matches!(req.voice.as_deref(), Some("660 Hz" | "tone-high")) { 660.0f32 } else { 330.0 };
                 let rate = 16_000u32;
                 let mut pcm = Vec::new();
                 for i in 0..(rate as usize * 7 / 10) {
@@ -442,7 +515,7 @@ impl pm_ui_server::AppUpdater for DemoUpdater {
             available: if done { None } else { Some("9.9.9".into()) },
             // Release notes are written by the publisher in one language; PM_DEMO_LANG=tr walks the Turkish UI with
             // Turkish notes (a real release can ship them the same way).
-            notes: Some(if std::env::var("PM_DEMO_LANG").is_ok_and(|v| v == "tr") {
+            notes: Some(if demo_turkish() {
                 "## Yenilikler\n- Yazma alanında daha hızlı model değiştirme\n- Toplantılar artık Markdown olarak dışa aktarılabiliyor\n- Yeniden bağlanırken kenar çubuğunun titremesi giderildi\n- Apple silicon için daha küçük indirme".into()
             } else {
                 "## What is new\n- Faster model switching in the composer\n- Meetings can now be exported as Markdown\n- Fixed the sidebar flicker on reconnect\n- Smaller download for Apple silicon".into()
@@ -525,4 +598,37 @@ fn spawn_demo_phone(server: &UiServer) {
             }
         }
     });
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_demo_path_hides_host_clis_and_keeps_git() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        // a fake signed-in CLI on the original PATH
+        let tools = tmp.path().join("tools");
+        std::fs::create_dir_all(&tools).unwrap();
+        let cli = tools.join("claude");
+        std::fs::write(&cli, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let before = std::env::var_os("PATH").unwrap_or_default();
+        let mut with_cli = vec![tools.clone()];
+        with_cli.extend(std::env::split_paths(&before));
+        unsafe { std::env::set_var("PATH", std::env::join_paths(with_cli).unwrap()) };
+        assert!(find_on_path(&std::env::var_os("PATH").unwrap(), "claude").is_some());
+        let had_git = find_on_path(&before, "git").is_some();
+
+        seal_path(tmp.path()).unwrap();
+        let sealed = std::env::var_os("PATH").unwrap();
+        unsafe { std::env::set_var("PATH", &before) };
+        assert!(find_on_path(&sealed, "claude").is_none(), "a host CLI is still reachable");
+        let open = find_on_path(&sealed, "open").unwrap();
+        assert!(open.starts_with(tmp.path().join("demo-bin")), "`open` must be the demo's no-op: {}", open.display());
+        if had_git {
+            assert!(find_on_path(&sealed, "git").unwrap().starts_with(tmp.path().join("demo-bin")));
+        }
+    }
 }

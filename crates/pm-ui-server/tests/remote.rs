@@ -489,10 +489,12 @@ async fn a_dangerous_approval_stays_pending_until_the_desktop_confirms() {
         assert!(audit.contains(&ev.to_string()), "{audit:?}");
     }
     assert!(h.remote.audit_rows().iter().any(|a| a.event == "approval_confirmed" && a.approval_id.as_deref() == Some(id.as_str())));
-    // the history row says a phone decided and the computer confirmed
+    // the history row names the phone in the shape the UI's closed history schema accepts (kind device + its id);
+    // that the computer confirmed it is in the audit row above
     let hist = local.request("approval.history", json!({})).await;
-    assert_eq!(hist["items"][0]["resolver"]["kind"], "remote");
-    assert_eq!(hist["items"][0]["resolver"]["confirmedAtComputer"], true);
+    assert_eq!(hist["items"][0]["resolver"]["kind"], "device");
+    assert!(hist["items"][0]["resolver"]["id"].as_str().is_some_and(|i| !i.is_empty()), "{}", hist["items"][0]);
+    assert!(hist["items"][0]["resolver"].get("confirmedAtComputer").is_none());
 }
 
 #[tokio::test]

@@ -80,6 +80,8 @@ struct Source {
     last_ok: Option<bool>,
     last_error: Option<String>,
     event_count: u32,
+    /// For an imported file: a hash of its text, so the same file is not imported twice.
+    content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -208,6 +210,8 @@ fn error_code(msg: &str) -> &'static str {
         ("the link is missing from the keychain", "LINK_MISSING"),
         ("the keychain refused to store the link", "KEYCHAIN_FAILED"),
         ("this calendar is already added", "ALREADY_ADDED"),
+        ("this file is already imported", "ALREADY_ADDED"),
+        ("this calendar has no events", "NO_EVENTS"),
         ("the server is not installed", "CONNECTOR_NOT_INSTALLED"),
         ("the server is not running", "CONNECTOR_NOT_RUNNING"),
         ("the server has no calendar tool", "CONNECTOR_NO_TOOL"),
@@ -442,6 +446,12 @@ async fn fetch_events(link: &str, from: i64, to: i64) -> Result<(Vec<Event>, Opt
     };
     let events = parse_events(&text, from, to).map_err(|_| "the link did not return a calendar (.ics); for Google use \"Secret address in iCal format\"".to_string())?;
     Ok((events, calendar_name(&text)))
+}
+
+/// Whether a stored link is the same calendar as `url`: `webcal://`, `webcals://` and `https://` name the same
+/// calendar, and so do differences in host case, a default port or surrounding spaces.
+fn same_link(stored: &str, url: &reqwest::Url) -> bool {
+    normalize_url(stored).is_ok_and(|u| u == *url)
 }
 
 fn url_hint(link: &str) -> String {
@@ -785,7 +795,7 @@ async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let url = normalize_url(&link).map_err(invalid)?;
     let store = secrets(ctx);
     for s in all_sources(ctx).await.into_iter().filter(|s| s.kind == "ics-url") {
-        if store.get(SECRET_PROVIDER, &s.id).await.is_some_and(|x| x.trim() == link) {
+        if store.get(SECRET_PROVIDER, &s.id).await.is_some_and(|x| same_link(&x, &url)) {
             return Err(invalid(format!("this calendar is already added as \"{}\"", s.name)));
         }
     }
@@ -864,14 +874,43 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let from = now() - 30 * DAY_MS;
     let events = parse_events(text, from, from + 210 * DAY_MS).map_err(|_| invalid("this file is not a calendar (.ics)"))?;
+    if events.is_empty() {
+        return Err(invalid("this calendar has no events from the last 30 days or the next 6 months"));
+    }
+    // The same file twice would list every event twice.
+    let hash = content_hash(text);
+    if let Some(s) = all_sources(ctx).await.into_iter().find(|s| s.kind == "ics-file" && s.content_hash.as_deref() == Some(hash.as_str())) {
+        return Err(invalid(format!("this file is already imported as \"{}\"", s.name)));
+    }
     let id = new_id();
-    let name = p_str(p, "name").map(|n| clip(n, 80)).or(calendar_name(text).map(|n| clip(&n, 80))).unwrap_or_else(|| "Imported calendar".into());
+    // The calendar's own name first: the page sends the file name ("work.ics") only as a fallback.
+    let given = p_str(p, "name").map(file_stem).filter(|n| !n.is_empty());
+    let tr = p_str(p, "language").map(|l| l.to_ascii_lowercase().starts_with("tr")).unwrap_or_else(|| crate::translate::prefers_turkish(ctx));
+    let name = calendar_name(text)
+        .or(given)
+        .map(|n| clip(&n, 80))
+        .unwrap_or_else(|| if tr { "İçe aktarılan takvim".into() } else { "Imported calendar".into() });
     let t = now();
-    let src = Source { id: id.clone(), kind: "ics-file".into(), name, enabled: true, created_at: t, last_sync_at: Some(t), last_attempt_at: Some(t), last_ok: Some(true), event_count: events.len() as u32, ..Default::default() };
+    let src = Source { id: id.clone(), kind: "ics-file".into(), name, enabled: true, created_at: t, last_sync_at: Some(t), last_attempt_at: Some(t), last_ok: Some(true), event_count: events.len() as u32, content_hash: Some(hash), ..Default::default() };
     save_source(ctx, &src).await?;
     save_cache(ctx, &id, &events).await;
     changed(ctx, Some(&id));
     Ok(json!({ "source": source_view(&src), "count": events.len() }))
+}
+
+/// A hash of a calendar file's text that ignores line-ending and outer whitespace differences.
+fn content_hash(text: &str) -> String {
+    let norm = text.trim().replace("\r\n", "\n");
+    hex(&Sha256::digest(norm.as_bytes()))[..32].to_string()
+}
+
+/// "Work.ics" -> "Work"; anything else stays as it is (trimmed).
+fn file_stem(name: &str) -> String {
+    let n = name.trim();
+    match n.len().checked_sub(4).and_then(|i| n.get(i..)) {
+        Some(ext) if ext.eq_ignore_ascii_case(".ics") => n[..n.len() - 4].trim().to_string(),
+        _ => n.to_string(),
+    }
 }
 
 async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -943,6 +982,10 @@ async fn events(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     out.sort_by(|a, b| a.0.start_ms.cmp(&b.0.start_ms).then_with(|| a.0.title.cmp(&b.0.title)));
+    // More events than the limit: the answer says so (and how many there are), so the page can say later ones are
+    // not shown instead of letting them vanish.
+    let total = out.len();
+    let truncated = total > limit;
     out.truncate(limit);
     let mut rows = vec![];
     for (e, sid, sname) in out {
@@ -955,7 +998,7 @@ async fn events(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         rows.push(v);
     }
-    Ok(json!({ "events": rows, "now": now(), "settings": settings_view(&st) }))
+    Ok(json!({ "events": rows, "now": now(), "settings": settings_view(&st), "total": total, "limit": limit, "truncated": truncated }))
 }
 
 // ------------------------------------------------------------------ meeting records
@@ -980,11 +1023,38 @@ async fn find_event(ctx: &UiCtx, event_id: &str) -> Option<Event> {
     None
 }
 
+type EventLocks = std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>;
+
+fn event_locks() -> &'static Mutex<EventLocks> {
+    static L: OnceLock<Mutex<EventLocks>> = OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// The lock of one calendar event (made on first use).
+fn event_lock(event_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = event_locks().lock().unwrap_or_else(|e| e.into_inner());
+    map.entry(event_id.to_string()).or_default().clone()
+}
+
+/// Drops an event's lock entry when nobody else holds or waits for it, so the map does not grow without bound.
+struct EventLockCleanup(String);
+impl Drop for EventLockCleanup {
+    fn drop(&mut self) {
+        let mut map = event_locks().lock().unwrap_or_else(|e| e.into_inner());
+        // 2 = the map's own copy plus the guard's owner still in scope
+        if map.get(&self.0).is_some_and(|l| Arc::strong_count(l) <= 2) {
+            map.remove(&self.0);
+        }
+    }
+}
+
 async fn create_meeting(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let event_id = p_str(p, "eventId").ok_or_else(|| RpcError::invalid("eventId is required"))?;
-    // One at a time: a double click (or the banner and the panel at once) must not make two meetings for one event.
-    static CREATING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _one = CREATING.lock().await;
+    // One at a time per event: a double click (or the banner and the panel at once, or two windows) must not make two
+    // meetings for one event. Different events do not wait for each other.
+    let lock = event_lock(event_id);
+    let _one = lock.lock().await;
+    let _cleanup = EventLockCleanup(event_id.to_string());
     if let Some(mid) = linked_meeting(ctx, event_id).await {
         let got = super::feat_meetings::dispatch(ctx, "polymind.meetings.get", &json!({ "id": mid })).await.unwrap_or_else(|| Err(RpcError::unavailable("meetings are not available")))?;
         return Ok(json!({ "meeting": got["meeting"], "existing": true, "eventId": event_id }));
@@ -999,8 +1069,9 @@ async fn create_meeting(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     people.truncate(60);
-    // Labels in the page language (`language`: "tr" or "en"), as the user reads and edits these notes.
-    let tr = p_str(p, "language").is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+    // Labels in the page language (`language`: "tr" or "en", else the language of the open window), as the user reads
+    // and edits these notes.
+    let tr = p_str(p, "language").map(|l| l.to_ascii_lowercase().starts_with("tr")).unwrap_or_else(|| crate::translate::prefers_turkish(ctx));
     let (join, place, untitled) = if tr { ("Katıl", "Konum", "Takvim toplantısı") } else { ("Join", "Location", "Calendar meeting") };
     let mut notes = String::new();
     if let Some(u) = &e.join_url {
@@ -1117,6 +1188,41 @@ mod tests {
         let v = source_view(&Source { last_error: Some("the server answered 500".into()), ..Default::default() });
         assert_eq!(v["lastErrorCode"], "HTTP_ERROR");
         assert!(source_view(&Source::default())["lastErrorCode"].is_null());
+    }
+
+    #[test]
+    fn webcal_and_https_are_the_same_calendar() {
+        let u = normalize_url("https://Calendar.Example.com/private-abc/basic.ics").unwrap();
+        assert!(same_link("webcal://calendar.example.com/private-abc/basic.ics", &u));
+        assert!(same_link("webcals://calendar.example.com:443/private-abc/basic.ics ", &u));
+        assert!(!same_link("https://calendar.example.com/private-xyz/basic.ics", &u));
+        assert!(!same_link("not a link", &u));
+    }
+
+    #[test]
+    fn file_names_and_hashes() {
+        assert_eq!(file_stem(" Work.ICS "), "Work");
+        assert_eq!(file_stem("plan"), "plan");
+        assert_eq!(file_stem(".ics"), "");
+        assert_eq!(file_stem("ç.ics"), "ç");
+        assert_eq!(content_hash("A\r\nB\r\n"), content_hash("A\nB"));
+        assert_ne!(content_hash("A"), content_hash("B"));
+    }
+
+    #[test]
+    fn event_locks_are_per_event_and_cleaned_up() {
+        let a = event_lock("lock-test-a");
+        let b = event_lock("lock-test-b");
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert!(Arc::ptr_eq(&a, &event_lock("lock-test-a")));
+        // a second caller waits on "b": its entry stays
+        let waiter = event_lock("lock-test-b");
+        drop(EventLockCleanup("lock-test-b".into()));
+        assert!(event_locks().lock().unwrap().contains_key("lock-test-b"), "a waiter still needs it");
+        drop(waiter);
+        drop(EventLockCleanup("lock-test-b".into()));
+        assert!(!event_locks().lock().unwrap().contains_key("lock-test-b"), "the last holder removes it");
+        drop((a, b));
     }
 
     #[test]

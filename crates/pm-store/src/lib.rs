@@ -135,7 +135,77 @@ const MIGRATIONS: &[&str] = &[
         PRIMARY KEY (session_id, grant_key)
     );
     "#,
+    // v4: no schema change. Error texts stored before providers' account ids were removed get the same redactor
+    // (`pm_types::scrub_account_ids`); the rows are rewritten in Rust by `scrub_stored_errors`, inside this migration.
+    "-- v4: scrub account ids from stored error texts",
 ];
+
+/// The migration whose step also runs `scrub_stored_errors`.
+const SCRUB_MIGRATION: i64 = 4;
+
+/// kv prefix of the router's stored keys (each key keeps its `last_error`). Matches `pm_router::KEYS_PREFIX`.
+const ROUTER_KEYS_PREFIX: &str = "router/keys/";
+
+/// Runs every string under a field named `error`, `last_error` or `lastError` (at any depth) through the redactor.
+/// Returns whether anything changed.
+fn scrub_error_fields(v: &mut serde_json::Value) -> bool {
+    let mut changed = false;
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, field) in map.iter_mut() {
+                if matches!(k.as_str(), "error" | "last_error" | "lastError") {
+                    if let serde_json::Value::String(text) = field {
+                        let clean = pm_types::scrub_account_ids(text);
+                        if clean != *text {
+                            *text = clean;
+                            changed = true;
+                        }
+                        continue;
+                    }
+                }
+                changed |= scrub_error_fields(field);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                changed |= scrub_error_fields(item);
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Rewrites stored usage rows and the router's stored key rows whose error text still holds account, organisation or
+/// project ids or e-mail addresses. Rows that cannot be read are left as they are.
+fn scrub_stored_errors(c: &Connection) -> PmResult<usize> {
+    let mut fixed = 0usize;
+    let rows: Vec<(String, String)> = {
+        let mut st = c.prepare("SELECT id, json FROM usage WHERE json LIKE '%\"error\":\"%'").map_err(db)?;
+        let it = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
+        it.filter_map(Result::ok).collect()
+    };
+    for (id, text) in rows {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if scrub_error_fields(&mut v) {
+            c.execute("UPDATE usage SET json=?1 WHERE id=?2", params![v.to_string(), id]).map_err(db)?;
+            fixed += 1;
+        }
+    }
+    let rows: Vec<(String, String)> = {
+        let mut st = c.prepare("SELECT key, json FROM kv WHERE substr(key, 1, length(?1)) = ?1").map_err(db)?;
+        let it = st.query_map(params![ROUTER_KEYS_PREFIX], |r| Ok((r.get(0)?, r.get(1)?))).map_err(db)?;
+        it.filter_map(Result::ok).collect()
+    };
+    for (key, text) in rows {
+        let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if scrub_error_fields(&mut v) {
+            c.execute("UPDATE kv SET json=?1 WHERE key=?2", params![v.to_string(), key]).map_err(db)?;
+            fixed += 1;
+        }
+    }
+    Ok(fixed)
+}
 
 /// Start a write transaction that takes the write lock up front (BEGIN IMMEDIATE). The desktop app and the CLI
 /// share one database file: a deferred transaction that reads first and then writes fails at once with
@@ -172,6 +242,9 @@ fn migrate(conn: &mut Connection) -> PmResult<()> {
             continue;
         }
         tx.execute_batch(sql).map_err(db)?;
+        if v == SCRUB_MIGRATION {
+            scrub_stored_errors(&tx)?;
+        }
         tx.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?1, ?2)", params![v, now_ms()])
             .map_err(db)?;
         tx.commit().map_err(db)?;

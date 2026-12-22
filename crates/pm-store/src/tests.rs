@@ -575,3 +575,54 @@ async fn messages_keep_order_on_reappend_and_truncate_cleans_search() {
     assert!(matches!(s.truncate_after("a", "nope").await, Err(PmError::NotFound(_))));
     assert!(matches!(s.update_message("a", &msg("nope", "x")).await, Err(PmError::NotFound(_))));
 }
+
+#[tokio::test]
+async fn migration_v4_scrubs_account_ids_from_stored_errors() {
+    let (dir, path) = temp_db();
+    std::fs::create_dir_all(&dir).unwrap();
+    let leaky = "Rate limit reached for model `m` in organization `org_01abcdefghjkmnpqrstvwxyz2` on tokens per minute: Limit 8000. Signed in as someone@example.com";
+    {
+        // a database written by a build that knew migrations v1 to v3, with error texts stored before the redactor
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);").unwrap();
+        let tx = c.transaction().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(3).enumerate() {
+            tx.execute_batch(sql).unwrap();
+            tx.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)", params![i as i64 + 1]).unwrap();
+        }
+        let mut bad = usage("u1", "groq", "m", false, 5, "chat");
+        bad.error = Some(leaky.into());
+        let good = usage("u2", "groq", "m", true, 6, "chat");
+        for u in [&bad, &good] {
+            tx.execute(
+                "INSERT INTO usage(id, session_id, provider, model, source, input_tokens, output_tokens, cost_usd, ok, created_at, json) VALUES (?1,NULL,'groq','m','chat',1,1,0,?2,?3,?4)",
+                params![u.id, u.ok as i64, u.created_at, serde_json::to_string(u).unwrap()],
+            )
+            .unwrap();
+        }
+        tx.execute("INSERT INTO usage(id, session_id, provider, model, source, input_tokens, output_tokens, cost_usd, ok, created_at, json) VALUES ('broken',NULL,'p','m','chat',1,1,0,0,7,'{\"error\":\"not json')", []).unwrap();
+        let keys = serde_json::json!([{ "label": "key-1", "last_error": leaky, "nested": { "lastError": leaky } }]);
+        tx.execute("INSERT INTO kv(key, json) VALUES ('router/keys/groq', ?1)", params![keys.to_string()]).unwrap();
+        tx.execute("INSERT INTO kv(key, json) VALUES ('other/thing', ?1)", params![serde_json::json!({ "error": leaky }).to_string()]).unwrap();
+        tx.commit().unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    let rows = s.recent_usage(10).await.unwrap();
+    let u1 = rows.iter().find(|u| u.id == "u1").unwrap();
+    let e = u1.error.as_deref().unwrap();
+    assert!(!e.contains("org_01") && !e.contains("example.com"), "{e}");
+    assert!(e.contains("Limit 8000") && e.contains("model `m`"), "the rest of the text stays: {e}");
+    assert!(rows.iter().find(|u| u.id == "u2").unwrap().error.is_none());
+    let keys = s.kv_get("router/keys/groq").await.unwrap().unwrap().to_string();
+    assert!(!keys.contains("org_01") && !keys.contains("example.com"), "{keys}");
+    // only the router's own rows are touched in kv
+    assert!(s.kv_get("other/thing").await.unwrap().unwrap().to_string().contains("org_01"));
+    let v: i64 = s.conn.lock().unwrap().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, MIGRATIONS.len() as i64);
+    drop(s);
+    // opening again does not run the step again (and does not fail)
+    let s = SqliteStore::open(&path).unwrap();
+    assert_eq!(s.recent_usage(10).await.unwrap().iter().find(|u| u.id == "u1").unwrap().error.as_deref(), Some(e));
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

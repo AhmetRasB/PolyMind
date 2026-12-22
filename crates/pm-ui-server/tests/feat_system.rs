@@ -181,8 +181,13 @@ async fn secrets_never_return_values() {
     assert!(!t.to_string().contains(secret));
     let r = c.request_raw("polymind.secrets.set", json!({ "provider": provider_id, "label": "work", "apiKey": "" })).await;
     assert_eq!(r["ok"], false, "empty key must be rejected");
+    // Replace of a key that still exists works; once it is deleted, Replace is refused instead of re-creating it
+    let rep = c.request_raw("polymind.secrets.set", json!({ "provider": provider_id, "label": "work", "apiKey": "sk-test-OTHER-0123456789", "replace": true })).await;
+    assert_eq!(rep["ok"], true, "{rep}");
     let rm = c.request("polymind.secrets.remove", json!({ "provider": provider_id, "label": "work" })).await;
     assert!(rm.to_string().contains("true"));
+    let stale = c.request_raw("polymind.secrets.set", json!({ "provider": provider_id, "label": "work", "apiKey": "sk-test-OTHER-0123456789", "replace": true })).await;
+    assert_eq!(stale["error"]["details"]["code"], "not_found", "{stale}");
     let list = c.request("polymind.secrets.list", json!({})).await;
     let p = list["providers"].as_array().unwrap().iter().find(|p| p["provider"] == provider_id.as_str());
     assert!(p.map(|p| p["keys"].as_array().map(|k| k.is_empty()).unwrap_or(true)).unwrap_or(true));
@@ -302,4 +307,90 @@ async fn worktrees_follow_real_git() {
     let _ = std::fs::remove_dir_all(&repo);
     let _ = std::fs::remove_dir_all(&plain);
     let _ = std::fs::remove_dir_all(repo.with_file_name(format!("{}-worktrees", repo.file_name().unwrap().to_string_lossy())));
+}
+
+#[tokio::test]
+async fn worktree_create_checks_names_before_touching_the_disk() {
+    if !git_ok() {
+        eprintln!("git not installed, skipping");
+        return;
+    }
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let repo = temp_dir("checks");
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    let id = c.request("projects.register", json!({ "path": repo.to_string_lossy() })).await["id"].as_str().unwrap().to_string();
+    let wt_dir = repo.with_file_name(format!("{}-worktrees", repo.file_name().unwrap().to_string_lossy()));
+
+    // No commit yet: refused with a code, and no empty "<repo>-worktrees" folder is left behind.
+    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "b" })).await;
+    assert_eq!(r["error"]["details"]["code"], "NO_COMMITS", "{r}");
+    assert!(!wt_dir.exists(), "a failed create left {} behind", wt_dir.display());
+
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "first"]);
+    // git's check-ref-format lets these through; they are not plain branch names.
+    for bad in ["@", "@{-1}", "refs/heads/x", "HEAD"] {
+        let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "BAD_BRANCH", "{bad}: {r}");
+    }
+    assert!(!wt_dir.exists());
+    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "main" })).await;
+    assert_eq!(r["error"]["details"]["code"], "BRANCH_EXISTS", "{r}");
+    assert!(!wt_dir.exists());
+
+    // A branch that is not merged is kept, with a fixed sentence and a code instead of git's hint text.
+    let made = c.request("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "qa/t5" })).await;
+    let path = made["path"].as_str().unwrap().to_string();
+    std::fs::write(std::path::Path::new(&path).join("b.txt"), "b").unwrap();
+    run_git(std::path::Path::new(&path), &["add", "."]);
+    run_git(std::path::Path::new(&path), &["commit", "-q", "-m", "second"]);
+    let gone = c.request("worktrees.remove", json!({ "projectId": id, "path": path, "deleteBranch": true })).await;
+    assert_eq!(gone["branchErrorCode"], "BRANCH_NOT_MERGED", "{gone}");
+    assert!(!gone["branchError"].as_str().unwrap().contains("hint"), "{gone}");
+
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&wt_dir);
+}
+
+#[tokio::test]
+async fn templates_copy_long_names_and_keep_import_order() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let long = "L".repeat(80);
+    c.request("polymind.templates.save", json!({ "name": long, "prompt": "p" })).await;
+    // the page's copy is "<name> (copy)", which the 80-character limit cuts back to the same name
+    let copy = c.request("polymind.templates.save", json!({ "name": format!("{long} (copy)"), "prompt": "p" })).await;
+    let name = copy["name"].as_str().unwrap();
+    assert_ne!(name, long);
+    assert!(name.chars().count() <= 80, "{name}");
+    let gone = c.request_raw("polymind.templates.used", json!({ "id": "nope" })).await;
+    assert_eq!(gone["error"]["details"]["code"], "not_found");
+
+    let items: Vec<Value> = (0..12).map(|i| json!({ "name": format!("Bulk {i}"), "prompt": "p" })).collect();
+    c.request("polymind.templates.import", json!({ "json": items })).await;
+    let list = c.request("polymind.templates.list", json!({})).await;
+    let bulk: Vec<&str> = list["templates"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).filter(|n| n.starts_with("Bulk")).collect();
+    let want: Vec<String> = (0..12).map(|i| format!("Bulk {i}")).collect();
+    assert_eq!(bulk, want);
+}
+
+#[tokio::test]
+async fn demo_system_info_uses_the_scripted_local_runtimes() {
+    // the demo server sets this; nothing on this machine is probed then
+    #[allow(unused_unsafe)]
+    unsafe {
+        std::env::set_var("POLYMIND_FAKE_LOCAL", "1");
+    }
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let s = c.request("polymind.system.info", json!({})).await;
+    let rt = s["local"]["runtimes"].as_array().unwrap();
+    let ids: Vec<&str> = rt.iter().filter_map(|r| r["id"].as_str()).collect();
+    assert_eq!(ids, ["ollama", "lmstudio"], "{s}");
+    for r in rt {
+        assert!(r["path"].is_null() || r["path"].as_str().is_some_and(|p| p.starts_with("demo/")), "a real path leaked: {r}");
+        assert!(r.get("modelCount").is_some() && r.get("baseUrl").is_some());
+    }
 }

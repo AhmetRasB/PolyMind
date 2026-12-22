@@ -27,6 +27,8 @@ impl Provider for NoProvider {
         Ok(self.cfg.default_models.clone())
     }
     async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        // a little latency, so a second send can arrive while a run is still going
+        tokio::time::sleep(Duration::from_millis(60)).await;
         let events: Vec<Result<StreamEvent, ProviderError>> = vec![Ok(StreamEvent::TextDelta { text: "ok".into() }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })];
         Ok(Box::pin(futures::stream::iter(events)))
     }
@@ -444,4 +446,73 @@ async fn a_stopped_answer_comes_back_stopped_and_a_fallback_names_both_models() 
     // deleting the chat drops its facts too
     c.request("sessions.delete", json!({ "key": key })).await;
     assert!(pm_engine::msgmeta::load_session(&*h.store, &sid).await.is_empty());
+}
+
+/// Wait until the session has no active run and nothing queued (bounded).
+async fn wait_idle(c: &mut Client, key: &str) {
+    for _ in 0..200 {
+        let d = c.request("sessions.describe", json!({ "key": key })).await;
+        if d["session"]["hasActiveRun"] != true {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            let d = c.request("sessions.describe", json!({ "key": key })).await;
+            if d["session"]["hasActiveRun"] != true {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the session never became idle");
+}
+
+#[tokio::test]
+async fn quick_sends_run_one_after_another_and_one_key_makes_one_run() {
+    let h = harness().await;
+    let mut clients = Vec::new();
+    for _ in 0..5 {
+        clients.push(Client::open(&h).await);
+    }
+    let s = clients[0].request("sessions.create", json!({ "label": "Burst" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let sid = session_id_titled(&h.store, "Burst").await;
+
+    // five windows send at the same moment: one run starts, the rest wait their turn
+    let futs = clients.iter_mut().enumerate().map(|(i, c)| {
+        let key = key.clone();
+        async move { c.request("chat.send", json!({ "sessionKey": key, "message": format!("message {i}"), "idempotencyKey": format!("burst-{i}") })).await }
+    });
+    let replies = futures::future::join_all(futs).await;
+    assert!(replies.iter().all(|r| r["status"] == "started"), "{replies:?}");
+    wait_idle(&mut clients[0], &key).await;
+    let roles: Vec<Role> = h.store.list_messages(&sid).await.unwrap().iter().map(|m| m.role).collect();
+    assert_eq!(roles.len(), 10, "five questions, five answers: {roles:?}");
+    for pair in roles.chunks(2) {
+        assert_eq!(pair, [Role::User, Role::Assistant], "no two runs at once mixed the transcript: {roles:?}");
+    }
+
+    // the same key sent twice at once makes one run
+    let p = json!({ "sessionKey": key, "message": "once", "idempotencyKey": "same-key" });
+    let (a, b) = clients.split_at_mut(1);
+    let (ra, rb) = tokio::join!(a[0].request("chat.send", p.clone()), b[0].request("chat.send", p.clone()));
+    let statuses = [ra["status"].as_str().unwrap().to_string(), rb["status"].as_str().unwrap().to_string()];
+    assert!(statuses.contains(&"started".to_string()), "{statuses:?}");
+    wait_idle(&mut clients[0], &key).await;
+    let users = h.store.list_messages(&sid).await.unwrap().iter().filter(|m| m.role == Role::User && m.text() == "once").count();
+    assert_eq!(users, 1, "one message for one key");
+    // and again after it finished: still nothing new
+    let again = clients[0].request("chat.send", p).await;
+    assert_eq!(again["status"], "ok", "{again}");
+}
+
+#[tokio::test]
+async fn too_many_or_too_big_attachments_are_refused_with_a_code() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "Files" })).await;
+    let att = json!({ "mimeType": "text/plain", "fileName": "a.txt", "content": "aGk=" });
+    let many: Vec<Value> = (0..12).map(|_| att.clone()).collect();
+    let r = c.request_raw("chat.send", json!({ "sessionKey": s["key"], "message": "x", "idempotencyKey": "f1", "attachments": many })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["details"]["code"], "attachment_too_many", "{r}");
+    let sid = session_id_titled(&h.store, "Files").await;
+    assert!(h.store.list_messages(&sid).await.unwrap().is_empty(), "nothing was sent");
 }

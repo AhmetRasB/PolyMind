@@ -5,6 +5,7 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { pmr } from "./record-i18n.ts";
 import { detectionToast, type Detected } from "./record-logic.ts";
+import { serverError, serverText } from "./server-i18n.ts";
 
 const EVENT = "polymind.meetings.event";
 
@@ -17,7 +18,7 @@ export function installMeetingDetect(app: ApplicationContext): void {
     shown.add(d.id);
     showToast({
       message: pmr("detect.toast", { app: d.app }),
-      description: d.reason,
+      description: serverText(d.reason),
       severity: "info",
       dedupeKey: `meeting-detected:${d.id}`,
       durationMs: 30_000,
@@ -50,7 +51,7 @@ export function installMeetingDetect(app: ApplicationContext): void {
       if (code === "CONSENT_REQUIRED") {
         app.navigate("meetings", { search: "" });
       }
-      showToast({ message: pmr("toast.failed", { message: e instanceof Error ? e.message : String(e) }), severity: "error" });
+      showToast({ message: pmr("toast.failed", { message: serverError(e) }), severity: "error" });
     }
   }
 

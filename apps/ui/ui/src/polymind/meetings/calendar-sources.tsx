@@ -6,11 +6,12 @@ import { Icon } from "../../components/solid/icon.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
-import { errorMessage, type StudioGateway } from "../studio/api.ts";
+import type { StudioGateway } from "../studio/api.ts";
 import { Badge, ErrorNote, Field, StudioDialog } from "../studio/ui.tsx";
 import { cal } from "./calendar-i18n.ts";
-import { agoParts, connectorBadge, connectorSteps, linkProblem, timeRange, type CalConnector, type CalSettings, type CalSource } from "./calendar-logic.ts";
+import { agoParts, connectorBadge, connectorSteps, linkProblem, meetingDayText, timeRange, type CalConnector, type CalSettings, type CalSource } from "./calendar-logic.ts";
 import type { CalendarData } from "./calendar-panel.tsx";
+import { serverError, serverText } from "./server-i18n.ts";
 
 type TestResult = { ok: boolean; count?: number; error?: string; next?: Array<{ title: string; startMs: number; endMs: number; allDay: boolean; provider?: string | null }> };
 
@@ -49,10 +50,11 @@ export function CalendarSourcesDialog(props: {
     try {
       return await fn();
     } catch (e) {
-      setErr(errorMessage(e));
+      setErr(serverError(e));
       return undefined;
     } finally {
-      setBusy(null);
+      // Another row's action may have started meanwhile: only clear our own mark.
+      setBusy((cur) => (cur === key ? null : cur));
     }
   }
 
@@ -121,7 +123,7 @@ export function CalendarSourcesDialog(props: {
   async function refresh(id: string) {
     const r = await run(id, () => gw.call<{ results: Array<{ ok: boolean; error?: string }> }>("polymind.calendar.sources.refresh", { id }));
     if (r?.results?.[0] && !r.results[0].ok) {
-      setErr(r.results[0].error ?? null);
+      setErr(r.results[0].error ? serverText(r.results[0].error) : null);
     }
     props.onChanged();
   }
@@ -168,7 +170,7 @@ export function CalendarSourcesDialog(props: {
                       <input
                         class="settings-input"
                         type="text"
-                        maxLength={80}
+                        maxlength={80}
                         aria-label={cal("links.rename")}
                         placeholder={cal("links.renamePrompt")}
                         value={draft()}
@@ -177,6 +179,9 @@ export function CalendarSourcesDialog(props: {
                           if (e.key === "Enter") {
                             void rename(s());
                           } else if (e.key === "Escape") {
+                            // Cancels the rename only: without preventDefault the dialog would close too.
+                            e.preventDefault();
+                            e.stopPropagation();
                             setEditing(null);
                           }
                         }}
@@ -187,7 +192,7 @@ export function CalendarSourcesDialog(props: {
                         <span class="calsrc__host">{s().urlHint}</span>
                         {" · "}
                       </Show>
-                      {s().lastOk === false ? cal("links.error", { message: s().lastError ?? "" }) : s().lastSyncAt ? cal("links.synced", { n: s().eventCount, time: ago(s().lastSyncAt, props.now) }) : cal("links.never")}
+                      {s().lastOk === false ? cal("links.error", { message: serverText(s().lastError) }) : s().lastSyncAt ? cal("links.synced", { n: s().eventCount, time: ago(s().lastSyncAt, props.now) }) : cal("links.never")}
                     </span>
                   </div>
                   <div class="calsrc__actions">
@@ -242,7 +247,7 @@ export function CalendarSourcesDialog(props: {
             />
           </Field>
           <Field label={cal("links.name")}>
-            <input class="settings-input" type="text" maxLength={80} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
+            <input class="settings-input" type="text" maxlength={80} value={name()} onInput={(e) => setName(e.currentTarget.value)} />
           </Field>
           <div class="calset__buttons">
             <button type="button" class="btn" disabled={busy() !== null || !url().trim()} onClick={() => void doTest()}>
@@ -254,7 +259,7 @@ export function CalendarSourcesDialog(props: {
           </div>
           <Show when={test()}>
             <div class={["caltest", { "caltest--bad": test()!.ok === false }]} role="status">
-              <Show when={test()!.ok} fallback={<span>{cal("links.testFail", { message: test()!.error ?? "" })}</span>}>
+              <Show when={test()!.ok} fallback={<span>{cal("links.testFail", { message: serverText(test()!.error) })}</span>}>
                 <strong>{cal("links.testOk", { n: test()!.count ?? 0 })}</strong>
                 <Show when={(test()!.next ?? []).length > 0}>
                   <span class="caltest__label">{cal("links.testNext")}</span>
@@ -262,8 +267,8 @@ export function CalendarSourcesDialog(props: {
                     <For each={test()!.next ?? []} keyed={(n) => `${n.startMs}-${n.title}`}>
                       {(n) => (
                         <li>
-                          {new Intl.DateTimeFormat(lang() === "tr" ? "tr-TR" : undefined, { weekday: "short", day: "numeric", month: "short" }).format(n().startMs)}{" "}
-                          {n().allDay ? cal("row.allDay") : timeRange({ startMs: n().startMs, endMs: n().endMs } as never, lang())} {n().title || cal("row.noTitle")}
+                          {meetingDayText(n().startMs, lang())}{" "}
+                          {n().allDay ? cal("row.allDay") : timeRange(n(), lang())} {n().title || cal("row.noTitle")}
                         </li>
                       )}
                     </For>
@@ -402,7 +407,7 @@ function ConnectorRow(props: {
       </Show>
       <Show when={c().enabled && (c().lastOk === false || c().lastSyncAt)}>
         <p class={["calsrc__state", { "calsrc__state--bad": c().lastOk === false }]}>
-          {c().lastOk === false ? cal("conn.lastError", { message: c().lastError ?? "" }) : cal("conn.lastOk", { n: c().eventCount, time: ago(c().lastSyncAt, props.now) })}
+          {c().lastOk === false ? cal("conn.lastError", { message: serverText(c().lastError) }) : cal("conn.lastOk", { n: c().eventCount, time: ago(c().lastSyncAt, props.now) })}
         </p>
       </Show>
       <div class="calset__buttons">

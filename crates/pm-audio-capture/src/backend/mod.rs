@@ -77,7 +77,15 @@ where
             let _ = join.join();
             Err(e)
         }
-        Err(_) => Err(CaptureError::Device("the audio device did not answer within 15 seconds".into())),
+        Err(e) => Err(not_ready(e)),
+    }
+}
+
+/// The capture thread neither started nor reported an error: it hung (timeout) or crashed (disconnected).
+fn not_ready(e: mpsc::RecvTimeoutError) -> CaptureError {
+    match e {
+        mpsc::RecvTimeoutError::Timeout => CaptureError::Device("the audio device did not answer within 15 seconds".into()),
+        mpsc::RecvTimeoutError::Disconnected => CaptureError::Device("the audio capture stopped unexpectedly while starting".into()),
     }
 }
 
@@ -111,9 +119,58 @@ where
             let _ = join.join();
             Err(e)
         }
-        Err(_) => {
+        Err(e) => {
             flag.store(true, Ordering::Relaxed);
-            Err(CaptureError::Device("the audio device did not answer within 15 seconds".into()))
+            Err(not_ready(e))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn spawn_reports_init_errors_and_crashes() {
+        let e = spawn("t-err", || Err(CaptureError::Permission("blocked".into()))).err().unwrap();
+        assert_eq!(e.kind(), "permission");
+        let e = spawn("t-panic", || -> Result<Box<dyn Any>, CaptureError> { panic!("driver crashed") }).err().unwrap();
+        assert!(e.to_string().contains("stopped unexpectedly"), "{e}");
+    }
+
+    #[test]
+    fn spawn_keeps_the_guard_until_dropped() {
+        struct G(Arc<AtomicBool>);
+        impl Drop for G {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let d2 = dropped.clone();
+        let h = spawn("t-ok", move || Ok(Box::new(G(d2)) as Box<dyn Any>)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(h);
+        assert!(dropped.load(Ordering::SeqCst), "dropping the handle stops the capture and joins its thread");
+    }
+
+    #[test]
+    fn spawn_run_without_ready_is_an_error_and_stop_ends_the_loop() {
+        let e = spawn_run("t-noready", |_ready, _stop| {}).err().unwrap();
+        assert!(e.to_string().contains("stopped unexpectedly"), "{e}");
+        let ended = Arc::new(AtomicBool::new(false));
+        let e2 = ended.clone();
+        let h = spawn_run("t-loop", move |ready, stop| {
+            ready(Ok(()));
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            e2.store(true, Ordering::SeqCst);
+        })
+        .unwrap();
+        drop(h);
+        assert!(ended.load(Ordering::SeqCst));
     }
 }

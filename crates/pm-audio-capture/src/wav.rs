@@ -11,6 +11,8 @@ pub struct WavWriter {
     rate: u32,
     data_bytes: u64,
     buf: Vec<u8>,
+    /// Set once the file was closed on purpose; otherwise `Drop` saves what is buffered (a panicking pipeline).
+    done: bool,
 }
 
 fn header(rate: u32, data_bytes: u64) -> [u8; 44] {
@@ -43,7 +45,7 @@ impl WavWriter {
         let mut file = File::create(path)?;
         file.write_all(&header(rate, 0))?;
         file.sync_data().ok();
-        Ok(Self { file, path: path.to_path_buf(), rate, data_bytes: 0, buf: Vec::with_capacity(64 * 1024) })
+        Ok(Self { file, path: path.to_path_buf(), rate, data_bytes: 0, buf: Vec::with_capacity(64 * 1024), done: false })
     }
 
     pub fn path(&self) -> &Path {
@@ -80,9 +82,47 @@ impl WavWriter {
     }
 
     pub fn finish(mut self) -> std::io::Result<PathBuf> {
+        self.done = true;
         self.flush()?;
         Ok(self.path.clone())
     }
+
+    /// Closes the file even when the last write fails (disk full, drive removed): the buffered tail is dropped, the
+    /// file is cut back to the last complete flush and its header patched, so what was saved stays playable.
+    /// Returns the path and the number of samples the file holds.
+    pub fn finish_saved(mut self) -> std::io::Result<(PathBuf, u64)> {
+        self.done = true;
+        if self.flush().is_ok() {
+            return Ok((self.path.clone(), self.data_bytes / 2));
+        }
+        self.buf.clear();
+        // A failed flush may have left part of a block after the last good one: cut it off.
+        let _ = self.file.set_len(44 + self.data_bytes);
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&header(self.rate, self.data_bytes))?;
+        self.file.flush()?;
+        let _ = self.file.sync_data();
+        Ok((self.path.clone(), self.data_bytes / 2))
+    }
+}
+
+impl Drop for WavWriter {
+    fn drop(&mut self) {
+        if !self.done {
+            let _ = self.flush();
+        }
+    }
+}
+
+fn open_track(p: &Path) -> std::io::Result<File> {
+    use std::io::Read;
+    let mut f = File::open(p)?;
+    let mut head = [0u8; 44];
+    f.read_exact(&mut head)?;
+    if &head[0..4] != b"RIFF" {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a WAV file"));
+    }
+    Ok(f)
 }
 
 /// A whole WAV (16-bit mono) in memory, for sending one chunk to a transcription model.
@@ -132,7 +172,7 @@ pub fn for_each_block(path: &Path, mut f: impl FnMut(&[f32])) -> std::io::Result
         if total % 2 == 1 {
             carry = Some(buf[total - 1]);
         }
-        let block: Vec<f32> = buf[..even].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let block: Vec<f32> = buf[..even].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
         if !block.is_empty() {
             f(&block);
         }
@@ -142,17 +182,23 @@ pub fn for_each_block(path: &Path, mut f: impl FnMut(&[f32])) -> std::io::Result
 
 /// Mixes several 16 kHz mono WAV files (the "You" and "Others" tracks) into one, streaming so that a multi-hour
 /// recording never has to fit in memory. Samples are summed and clamped. Returns the length in samples.
+/// A track that cannot be read (a file cut short by a crash before its header was written) is left out, so the other
+/// track is still saved; it fails only when no input is usable.
 pub fn mix_files(inputs: &[PathBuf], out: &Path) -> std::io::Result<u64> {
     use std::io::Read;
     let mut readers: Vec<File> = vec![];
+    let mut last_err: Option<std::io::Error> = None;
     for p in inputs {
-        let mut f = File::open(p)?;
-        let mut head = [0u8; 44];
-        f.read_exact(&mut head)?;
-        if &head[0..4] != b"RIFF" {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a WAV file"));
+        match open_track(p) {
+            Ok(f) => readers.push(f),
+            Err(e) => {
+                tracing::warn!("leaving {} out of the mix: {e}", p.display());
+                last_err = Some(e);
+            }
         }
-        readers.push(f);
+    }
+    if readers.is_empty() {
+        return Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no recording to mix")));
     }
     let mut w = WavWriter::create(out, crate::TARGET_RATE)?;
     let mut bufs: Vec<Vec<u8>> = readers.iter().map(|_| vec![0u8; 64 * 1024]).collect();
@@ -238,6 +284,43 @@ mod tests {
         assert_eq!(for_each_block(&path, |b| streamed.extend_from_slice(b)).unwrap(), 16_000);
         assert_eq!(streamed, read_mono16(&path).unwrap().0);
         assert_eq!(streamed.len(), src.len());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dropped_writer_keeps_buffered_audio() {
+        let dir = std::env::temp_dir().join(format!("pm-wavdrop-{}", std::process::id()));
+        let path = dir.join("d.wav");
+        let mut w = WavWriter::create(&path, 16_000).unwrap();
+        w.write(&vec![0.25; 4000]).unwrap();
+        drop(w); // e.g. the pipeline thread panicked before `finish`
+        assert_eq!(read_mono16(&path).unwrap().0.len(), 4000);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn finish_saved_reports_what_is_on_disk() {
+        let dir = std::env::temp_dir().join(format!("pm-wavsaved-{}", std::process::id()));
+        let path = dir.join("f.wav");
+        let mut w = WavWriter::create(&path, 16_000).unwrap();
+        w.write(&vec![0.1; 1234]).unwrap();
+        let (p, n) = w.finish_saved().unwrap();
+        assert_eq!(n, 1234);
+        assert_eq!(read_mono16(&p).unwrap().0.len(), 1234);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mixing_skips_a_broken_track() {
+        let dir = std::env::temp_dir().join(format!("pm-mixbad-{}", std::process::id()));
+        let (a, bad, missing, out) = (dir.join("a.wav"), dir.join("bad.wav"), dir.join("none.wav"), dir.join("m.wav"));
+        let mut wa = WavWriter::create(&a, 16_000).unwrap();
+        wa.write(&vec![0.25; 2000]).unwrap();
+        wa.finish().unwrap();
+        std::fs::write(&bad, b"RIFF").unwrap(); // a crash right after the file was created
+        assert_eq!(mix_files(&[bad.clone(), a, missing.clone()], &out).unwrap(), 2000);
+        assert!(mix_files(&[bad, missing], &out).is_err());
+        assert!(mix_files(&[], &out).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }
 

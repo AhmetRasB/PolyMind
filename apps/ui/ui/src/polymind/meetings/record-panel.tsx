@@ -8,8 +8,9 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, useStudioGateway } from "../studio/api.ts";
 import { Badge, ErrorNote, StudioDialog } from "../studio/ui.tsx";
-import { clock, type Meeting } from "./logic.ts";
+import { clock, speakerKey, type Meeting } from "./logic.ts";
 import { pmr } from "./record-i18n.ts";
+import { serverError, serverText } from "./server-i18n.ts";
 import {
   applySegmentEvent,
   isBusyElsewhere,
@@ -17,6 +18,7 @@ import {
   isThisMeeting,
   levelPercent,
   permissionProblems,
+  sentence,
   stageKey,
   systemUsable,
   type Level,
@@ -99,7 +101,7 @@ export function RecordPanel(props: {
         showToast({ message: pmr("perm.checked"), severity: "info" });
       }
     } catch (e) {
-      setError(errorMessage(e));
+      setError(serverError(e));
     }
   }
   async function loadAll() {
@@ -124,7 +126,7 @@ export function RecordPanel(props: {
         .then((r) => setBrowserNote(r.browserNote ?? null))
         .catch(() => undefined);
     } catch (e) {
-      setError(errorMessage(e));
+      setError(serverError(e));
     }
   }
 
@@ -187,7 +189,7 @@ export function RecordPanel(props: {
         }
       }
     } else if (kind === "warning" && payload.meetingId === props.meeting.id) {
-      showToast({ message: pmr("toast.warning", { message: String(payload.message ?? "") }), severity: "warning" });
+      showToast({ message: pmr("toast.warning", { message: serverText(String(payload.message ?? "")) }), severity: "warning" });
     }
   });
 
@@ -213,7 +215,7 @@ export function RecordPanel(props: {
       if (code === "CONSENT_REQUIRED" || message.includes("recording notice")) {
         setConsentOpen(true);
       } else {
-        setError(message);
+        setError(serverText(message));
         if (code === "PERMISSION" || /permission|blocked|System Settings/i.test(message)) {
           setPermOpen(true);
           void refreshPermission();
@@ -237,18 +239,33 @@ export function RecordPanel(props: {
   }
 
   async function confirmConsent() {
+    // A double click on the confirm button must not send two notices and two starts.
+    if (starting()) {
+      return;
+    }
+    setStarting(true);
     try {
       await gw.call("polymind.meetings.record.consent", { confirm: true });
       setConsentOpen(false);
       await refreshStatus();
-      await doStart();
     } catch (e) {
-      setError(errorMessage(e));
+      setStarting(false);
+      // The error shows in the panel, which the open dialog would hide.
+      setConsentOpen(false);
+      setError(serverError(e));
+      return;
     }
+    await doStart();
   }
 
+  // One pause/resume/stop at a time: a second click on Stop while the first runs would only report "already finishing".
+  const [controlling, setControlling] = createSignal(false);
   async function control(method: "pause" | "resume" | "stop") {
+    if (controlling()) {
+      return;
+    }
     setError(null);
+    setControlling(true);
     try {
       await gw.call(`polymind.meetings.record.${method}`);
       await refreshStatus();
@@ -256,7 +273,9 @@ export function RecordPanel(props: {
         void reloadMeeting();
       }
     } catch (e) {
-      setError(errorMessage(e));
+      setError(serverError(e));
+    } finally {
+      setControlling(false);
     }
   }
 
@@ -264,14 +283,14 @@ export function RecordPanel(props: {
     try {
       setPerm(await gw.call<PermReport>("polymind.meetings.record.requestPermission", { source }));
     } catch (e) {
-      setError(errorMessage(e));
+      setError(serverError(e));
     }
   }
   async function openSettings(target: "mic" | "system") {
     try {
       await gw.call("polymind.meetings.record.openSettings", { target });
     } catch (e) {
-      setError(errorMessage(e));
+      setError(serverError(e));
     }
   }
 
@@ -284,7 +303,7 @@ export function RecordPanel(props: {
         .then((d) => setBrowserNote(d.browserNote ?? null))
         .catch(() => undefined);
     } catch (e) {
-      showToast({ message: pmr("toast.failed", { message: errorMessage(e) }), severity: "error" });
+      showToast({ message: pmr("toast.failed", { message: serverError(e) }), severity: "error" });
     }
   }
 
@@ -384,7 +403,7 @@ export function RecordPanel(props: {
           </div>
           <Show when={devices() && !systemOk()}>
             <p class="studio-note" role="note">
-              {pmr("src.unsupported", { reason: devices()?.system.reason ?? "" })}
+              {pmr("src.unsupported", { reason: sentence(serverText(devices()?.system.reason)) || pmr("src.systemUnknown") })}
             </p>
           </Show>
         </Show>
@@ -414,19 +433,19 @@ export function RecordPanel(props: {
             }
           >
             <Show when={state() === "recording"}>
-              <button type="button" class="btn" onClick={() => void control("pause")}>
+              <button type="button" class="btn" disabled={controlling()} onClick={() => void control("pause")}>
                 <Icon name="pause" />
                 {pmr("btn.pause")}
               </button>
             </Show>
             <Show when={state() === "paused"}>
-              <button type="button" class="btn" onClick={() => void control("resume")}>
+              <button type="button" class="btn" disabled={controlling()} onClick={() => void control("resume")}>
                 <Icon name="play" />
                 {pmr("btn.resume")}
               </button>
             </Show>
             <Show when={state() !== "finalizing"}>
-              <button type="button" class="btn danger" onClick={() => void control("stop")}>
+              <button type="button" class="btn danger" disabled={controlling()} onClick={() => void control("stop")}>
                 <Icon name="square" />
                 {pmr("btn.stop")}
               </button>
@@ -449,7 +468,7 @@ export function RecordPanel(props: {
           <p class="studio-note">{modelLine()}</p>
         </Show>
         <Show when={active() && (status()?.failed ?? 0) > 0}>
-          <p class="studio-note recpanel__warn">{pmr("failed", { n: status()?.failed ?? 0, message: status()?.lastError ?? "" })}</p>
+          <p class="studio-note recpanel__warn">{pmr("failed", { n: status()?.failed ?? 0, message: serverText(status()?.lastError) })}</p>
         </Show>
         <Show when={!active() && noModel()}>
           <p class="studio-note">{pmr("model.none")}</p>
@@ -457,7 +476,7 @@ export function RecordPanel(props: {
         <Show when={active() ? (status()?.problems ?? []) : []}>
           {(list) => (
             <For each={list()}>
-              {(p) => <p class="studio-note recpanel__warn">{p.message}</p>}
+              {(p) => <p class="studio-note recpanel__warn">{serverText(p.message)}</p>}
             </For>
           )}
         </Show>
@@ -501,7 +520,7 @@ export function RecordPanel(props: {
             <Show when={isWin()}>
               <p class="studio-note">{pmr("perm.winSteps")}</p>
             </Show>
-            <For each={problems()}>{(p) => <Show when={p.hint}><p class="studio-note recpanel__warn">{p.hint}</p></Show>}</For>
+            <For each={problems()}>{(p) => <Show when={p.hint}><p class="studio-note recpanel__warn">{serverText(p.hint)}</p></Show>}</For>
             <div class="recperm__actions">
               <button type="button" class="btn btn--sm" onClick={() => void refreshPermission(true)}>
                 <Icon name="repeat" />
@@ -516,12 +535,12 @@ export function RecordPanel(props: {
             <div class="reclive__head">{pmr("live.title")}</div>
             <div class="reclive__box" ref={liveBox} role="log" aria-live="polite">
               <Show when={props.meeting.segments.length > 0} fallback={<p class="studio-note">{pmr("live.empty")}</p>}>
-                <For each={props.meeting.segments} keyed={(s) => `${s.startMs ?? 0}-${s.speaker ?? ""}-${s.text.slice(0, 24)}`}>
+                <For each={props.meeting.segments} keyed={(s) => s.seq}>
                   {(s) => (
                     <div class="reclive__line">
                       <span class="reclive__time">{s().startMs == null ? "" : clock(s().startMs ?? 0)}</span>
-                      <span class="reclive__who" data-who={s().speaker === "You" ? "you" : "others"}>
-                        {s().speaker === "You" ? pmr("live.you") : s().speaker === "Others" ? pmr("live.others") : (s().speaker ?? "")}
+                      <span class="reclive__who" data-who={speakerKey(s().speaker) === "you" ? "you" : "others"}>
+                        {speakerKey(s().speaker) === "you" ? pmr("live.you") : speakerKey(s().speaker) === "others" ? pmr("live.others") : (s().speaker ?? "")}
                       </span>
                       <span class="reclive__text">{s().text}</span>
                     </div>
@@ -555,7 +574,7 @@ export function RecordPanel(props: {
                     <span class="recsource__title">{pmr("settings.detectBrowsers")}</span>
                     <span class="studio-note">{isMac() ? pmr("settings.detectBrowsersHint") : pmr("settings.detectBrowsersOff")}</span>
                     <Show when={s().detectBrowsers && browserNote()}>
-                      <span class="studio-note recpanel__warn">{pmr("detect.browserNote", { note: browserNote() ?? "" })}</span>
+                      <span class="studio-note recpanel__warn">{pmr("detect.browserNote", { note: serverText(browserNote()) })}</span>
                     </Show>
                   </span>
                 </label>
@@ -606,7 +625,7 @@ export function RecordPanel(props: {
                 <button type="button" class="btn" onClick={() => setConsentOpen(false)}>
                   {pmr("consent.cancel")}
                 </button>
-                <button type="button" class="btn primary" onClick={() => void confirmConsent()}>
+                <button type="button" class="btn primary" disabled={starting()} onClick={() => void confirmConsent()}>
                   {pmr("consent.confirm")}
                 </button>
               </>

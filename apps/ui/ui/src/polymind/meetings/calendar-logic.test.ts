@@ -8,9 +8,11 @@ import {
   icsFileProblem,
   isAdvertised,
   linkProblem,
+  meetingDayText,
   minutesUntil,
   peopleCount,
   startingSoon,
+  timeRange,
   type CalEvent,
 } from "./calendar-logic.ts";
 
@@ -43,6 +45,35 @@ describe("groupEvents", () => {
     const g = groupEvents([ev("holiday", start, 24 * 60, { allDay: true, startDate: "2026-01-14", endDate: "2026-01-14" })], NOW);
     expect(g).toHaveLength(1);
     expect(g[0]!.key).toBe("today");
+  });
+
+  it("puts an all-day event on its own dates even when the server's midnight is another zone's", () => {
+    // The server sent midnight of 15 Jan in a zone 14 hours away: on this clock that instant is on the 14th.
+    const shifted = new Date(2026, 0, 14, 10).getTime();
+    const holiday = ev("holiday", shifted, 24 * 60, { allDay: true, startDate: "2026-01-15", endDate: "2026-01-15" });
+    const g = groupEvents([holiday], NOW);
+    expect(g.map((x) => x.key)).toEqual(["tomorrow"]);
+  });
+
+  it("keeps a multi-day all-day event until its last day is over", () => {
+    const trip = ev("trip", new Date(2026, 0, 12).getTime(), 0, { allDay: true, startDate: "2026-01-12", endDate: "2026-01-14", endMs: 0 });
+    expect(groupEvents([trip], NOW).map((x) => x.key)).toEqual(["today"]);
+    const over = new Date(2026, 0, 15, 0, 0, 1).getTime();
+    expect(groupEvents([trip], over)).toEqual([]);
+  });
+
+  it("skips events with a damaged start instead of failing", () => {
+    expect(groupEvents([ev("bad", Number.NaN), ev("ok", NOW + HOUR)], NOW).flatMap((x) => x.events.map((e) => e.id))).toEqual(["ok"]);
+    expect(startingSoon([ev("bad", Number.NaN)], NOW, 5, new Set())).toEqual([]);
+  });
+});
+
+describe("formatting", () => {
+  it("never throws on damaged times", () => {
+    expect(timeRange({ startMs: Number.NaN, endMs: Number.NaN }, "tr")).toBe("");
+    expect(meetingDayText(9e15, "en")).toBe("");
+    expect(meetingDayText(NOW, "tr")).not.toBe("");
+    expect(timeRange({ startMs: NOW, endMs: NOW + HOUR }, "tr")).toBe("10:00 - 11:00");
   });
 });
 

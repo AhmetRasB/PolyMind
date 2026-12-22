@@ -101,6 +101,10 @@ pub(crate) fn start(device: Option<String>, sink: Sink) -> Result<BackendHandle,
             SampleFormat::I16 => build::<i16>(&dev, &cfg, sink, |s| s as f32 / 32768.0)?,
             SampleFormat::U16 => build::<u16>(&dev, &cfg, sink, |s| (s as f32 - 32768.0) / 32768.0)?,
             SampleFormat::I32 => build::<i32>(&dev, &cfg, sink, |s| s as f32 / 2_147_483_648.0)?,
+            SampleFormat::F64 => build::<f64>(&dev, &cfg, sink, |s| s as f32)?,
+            SampleFormat::I8 => build::<i8>(&dev, &cfg, sink, |s| s as f32 / 128.0)?,
+            SampleFormat::U8 => build::<u8>(&dev, &cfg, sink, |s| (s as f32 - 128.0) / 128.0)?,
+            SampleFormat::U32 => build::<u32>(&dev, &cfg, sink, |s| ((s as f64 - 2_147_483_648.0) / 2_147_483_648.0) as f32)?,
             other => return Err(CaptureError::Device(format!("unsupported microphone sample format {other:?}"))),
         };
         stream.play().map_err(|e| CaptureError::Device(format!("cannot start the microphone: {e}")))?;

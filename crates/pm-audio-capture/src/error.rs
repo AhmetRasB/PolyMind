@@ -29,7 +29,26 @@ impl From<std::io::Error> for CaptureError {
     }
 }
 
-/// Every requested source failed to start.
+/// Every requested source failed to start (an empty list: no source was requested).
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("no audio source could be started: {}", .0.iter().map(|(s, e)| format!("{}: {e}", s.as_str())).collect::<Vec<_>>().join("; "))]
+#[error("{}", start_message(.0))]
 pub struct StartError(pub Vec<(Source, CaptureError)>);
+
+fn start_message(list: &[(Source, CaptureError)]) -> String {
+    if list.is_empty() {
+        return "no audio source was selected: choose the microphone, the meeting audio or both".into();
+    }
+    format!("no audio source could be started: {}", list.iter().map(|(s, e)| format!("{}: {e}", s.as_str())).collect::<Vec<_>>().join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_error_names_each_source() {
+        let e = StartError(vec![(Source::Mic, CaptureError::Permission("blocked".into())), (Source::System, CaptureError::Unsupported("old OS".into()))]);
+        assert_eq!(e.to_string(), "no audio source could be started: mic: blocked; system: old OS");
+        assert!(StartError(vec![]).to_string().contains("no audio source was selected"));
+    }
+}

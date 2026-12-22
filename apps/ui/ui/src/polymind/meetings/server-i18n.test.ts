@@ -1,0 +1,65 @@
+import { describe, expect, it } from "vitest";
+import { localizeServerText } from "./server-i18n.ts";
+
+const tr = (s: string | null | undefined) => localizeServerText(s, "tr");
+
+describe("localizeServerText", () => {
+  it("leaves English untouched and handles empty values", () => {
+    expect(localizeServerText("meeting not found", "en")).toBe("meeting not found");
+    expect(localizeServerText("meeting not found", "de")).toBe("meeting not found");
+    expect(tr(null)).toBe("");
+    expect(tr(undefined)).toBe("");
+    expect(tr("   ")).toBe("   ");
+  });
+
+  it("translates exact server errors, also with surrounding space", () => {
+    expect(tr("meeting not found")).toBe("Toplantı bulunamadı.");
+    expect(tr("  this meeting is being recorded; stop the recording before deleting it\n")).toBe("Bu toplantı kaydediliyor; silmeden önce kaydı durdur.");
+    expect(tr("paste the calendar link first")).toBe("Önce takvim bağlantısını yapıştır.");
+  });
+
+  it("keeps the detail of patterned errors, unicode and newlines included", () => {
+    expect(tr("the model failed: 429 Too Many Requests")).toBe("Model hata verdi: 429 Too Many Requests");
+    expect(tr("A speech chunk could not be transcribed: bağlantı koptu\nretry")).toBe("Bir konuşma parçası yazıya dökülemedi: bağlantı koptu\nretry");
+    expect(tr('this calendar is already added as "İş Takvimi"')).toBe('Bu takvim zaten "İş Takvimi" adıyla ekli.');
+    expect(tr("the server refused the link (403); it may have been reset or revoked")).toContain("(403)");
+    expect(tr("capturing the audio of other apps needs macOS 14.2 or newer (this Mac runs 13.6)")).toBe(
+      "Diğer uygulamaların sesini kaydetmek için macOS 14.2 veya üstü gerekir (bu Mac'te 13.6 var).",
+    );
+    // `$` sequences in the detail are copied as they are
+    expect(tr("the model failed: cost $1 and $&")).toBe("Model hata verdi: cost $1 and $&");
+    // a known text inside the detail is translated too
+    expect(tr("A speech chunk could not be transcribed: no transcription model is usable: add a Groq key")).toBe(
+      "Bir konuşma parçası yazıya dökülemedi: Kullanılabilir bir yazıya dökme modeli yok: Hesaplar ve modeller'de bir Groq anahtarı ekle ya da yerel bir whisper sunucusu başlat.",
+    );
+  });
+
+  it("translates the no-model notice even if its advice is reworded", () => {
+    const now =
+      "No transcription model is usable, so no live transcript will appear. The audio is still recorded and can be transcribed afterwards: add a free Groq key in Accounts & models or start a local whisper server.";
+    expect(tr(now)).toContain("canlı döküm görünmez");
+    expect(tr(now)).not.toMatch(/ücretsiz/u);
+    expect(tr(now.replace("a free Groq key", "a Groq key"))).toBe(tr(now));
+    expect(tr("no transcription model is usable: add a Groq key in Accounts & models, or start a local whisper server")).toContain("Groq");
+  });
+
+  it("translates permission hints and the detection reasons", () => {
+    expect(tr("Open System Settings > Privacy & Security > Microphone, turn on Polymind, then press Check again.")).toContain("Mikrofon");
+    expect(tr("Zoom has a meeting open")).toBe("Zoom uygulamasında bir toplantı açık");
+    expect(tr("Microsoft Teams is running and the microphone is in use")).toBe("Microsoft Teams çalışıyor ve mikrofon kullanımda");
+    expect(tr("Safari did not answer in time")).toBe("Safari zamanında yanıt vermedi.");
+  });
+
+  it("translates per-source start errors and the hint inside them", () => {
+    const hint =
+      'Open System Settings > Privacy & Security > Screen & System Audio Recording, turn on Polymind under "System Audio Recording Only", then press Check again (restart Polymind if macOS asks).';
+    const out = tr(`You: the microphone is blocked (denied) | Others: could not create the tap (-1). ${hint}`);
+    expect(out.startsWith("Sen: Mikrofon engellendi (denied). | Diğerleri: could not create the tap (-1). Sistem Ayarları")).toBe(true);
+    expect(out).not.toContain("Open System Settings");
+  });
+
+  it("leaves unknown texts as they are", () => {
+    expect(tr("upstream exploded")).toBe("upstream exploded");
+    expect(tr("You: something | random")).toBe("You: something | random");
+  });
+});

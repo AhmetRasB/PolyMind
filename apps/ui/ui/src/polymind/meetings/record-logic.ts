@@ -120,6 +120,15 @@ export function stageKey(stage: string | undefined): "stopping" | "transcribing"
   }
 }
 
+/** A server reason as a sentence inside a longer note: trimmed, with a closing full stop when it has none. */
+export function sentence(text: string | null | undefined): string {
+  const t = String(text ?? "").trim();
+  if (!t) {
+    return "";
+  }
+  return /[.!?…]$/u.test(t) ? t : `${t}.`;
+}
+
 /** Whether a source's meter should read as "no sound yet" (it is on, data flows, but it is silent). */
 export function isSilent(level: Level | null | undefined): boolean {
   return !!level && level.live && level.peak < 0.002;

@@ -1,12 +1,18 @@
 import { describe, expect, it } from "vitest";
+import { MEETINGS_STRING_KEYS, MEETINGS_TR_KEYS, pm } from "./i18n.ts";
+import { pmr, RECORD_STRING_KEYS } from "./record-i18n.ts";
+import { cal, CALENDAR_EN_KEYS } from "./calendar-i18n.ts";
 import {
   clock,
   extensionForMime,
+  foldText,
   fromLocalInput,
   linesOf,
+  meetingDateText,
   modelOptions,
   parseParticipants,
   segmentsToText,
+  speakerKey,
   statusKey,
   toLocalInput,
 } from "./logic.ts";
@@ -21,6 +27,8 @@ describe("meetings logic", () => {
     expect(clock(5_000)).toBe("00:05");
     expect(clock(3_903_000)).toBe("1:05:03");
     expect(clock(-5)).toBe("00:00");
+    expect(clock(Number.NaN)).toBe("00:00");
+    expect(clock(Number.POSITIVE_INFINITY)).toBe("00:00");
   });
 
   it("writes the timeline text format the server parses back", () => {
@@ -37,6 +45,32 @@ describe("meetings logic", () => {
     expect(fromLocalInput("2026-12-21T09:30")).toBe(ms);
     expect(fromLocalInput("")).toBeNull();
     expect(fromLocalInput("nonsense")).toBeNull();
+    // a damaged date falls back to a valid input value instead of "NaN-NaN-..."
+    expect(toLocalInput(Number.NaN)).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/u);
+  });
+
+  it("formats meeting dates without throwing on damaged values", () => {
+    const ms = new Date(2026, 11, 21, 9, 30).getTime();
+    expect(meetingDateText(ms, "tr")).toContain("2026");
+    expect(meetingDateText(ms, "en")).toContain("2026");
+    expect(meetingDateText(Number.NaN, "tr")).toBe("");
+    expect(meetingDateText(9e15, "en")).toBe("");
+    expect(meetingDateText(undefined, "en")).toBe("");
+  });
+
+  it("folds text for transcript search", () => {
+    expect(foldText("İSTANBUL")).toBe("istanbul");
+    expect(foldText("Ayşe Işık")).toBe("ayse isik");
+    expect(foldText("ÇĞÖÜ")).toBe("cgou");
+    expect(foldText("Crème Brûlée")).toBe("creme brulee");
+    expect(foldText("İstanbul").includes(foldText("istan"))).toBe(true);
+  });
+
+  it("knows the live recording speakers", () => {
+    expect(speakerKey("You")).toBe("you");
+    expect(speakerKey("Others")).toBe("others");
+    expect(speakerKey("Ayşe")).toBeNull();
+    expect(speakerKey(null)).toBeNull();
   });
 
   it("reads one entry per line, dropping bullets", () => {
@@ -72,5 +106,46 @@ describe("meetings logic", () => {
     expect(extensionForMime("audio/webm;codecs=opus")).toBe("webm");
     expect(extensionForMime("audio/mp4")).toBe("m4a");
     expect(extensionForMime("audio/ogg")).toBe("ogg");
+  });
+});
+
+describe("meetings strings", () => {
+  it("has a Turkish string for every English key", () => {
+    expect([...MEETINGS_TR_KEYS].sort()).toEqual([...MEETINGS_STRING_KEYS].sort());
+  });
+
+  it("has no pricing words and every placeholder survives translation", () => {
+    const g = globalThis as { __locale?: string };
+    const words = /\b(free|price|pricing|paid|billing|credit|plan)\b|ücretsiz|fiyat|ödeme|kredi/iu;
+    const before = g.__locale;
+    try {
+      for (const locale of ["en", "tr"]) {
+        g.__locale = locale;
+        for (const k of MEETINGS_STRING_KEYS) {
+          expect(pm(k), k).not.toMatch(words);
+        }
+        for (const k of RECORD_STRING_KEYS) {
+          expect(pmr(k), k).not.toMatch(words);
+        }
+        for (const k of CALENDAR_EN_KEYS) {
+          expect(cal(k), k).not.toMatch(words);
+        }
+      }
+      const holes = (t: string) => [...t.matchAll(/\{(\w+)\}/gu)].map((m) => m[1]).sort();
+      for (const k of MEETINGS_STRING_KEYS) {
+        g.__locale = "en";
+        const en = holes(pm(k));
+        g.__locale = "tr";
+        expect(holes(pm(k)), k).toEqual(en);
+      }
+      for (const k of RECORD_STRING_KEYS) {
+        g.__locale = "en";
+        const en = holes(pmr(k));
+        g.__locale = "tr";
+        expect(holes(pmr(k)), k).toEqual(en);
+      }
+    } finally {
+      g.__locale = before;
+    }
   });
 });

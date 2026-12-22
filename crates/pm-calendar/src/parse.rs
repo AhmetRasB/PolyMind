@@ -6,7 +6,7 @@ use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 
 use crate::links::detect_link;
 use crate::rrule::{expand, parse_rule};
-use crate::tz::{from_utc_ms, resolve, to_utc_ms, Zone};
+use crate::tz::{from_utc_ms, resolve, to_utc_ms, vtimezone_zone, TzPart, Zone};
 use crate::{Event, Person};
 
 const MAX_EVENTS: usize = 5000;
@@ -26,6 +26,28 @@ impl Prop {
     fn param(&self, k: &str) -> Option<&str> {
         self.params.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str())
     }
+}
+
+/// Bytes of an `.ics` file -> text. Folded lines are joined before decoding: RFC 5545 folds by octets, so a fold
+/// may split a multi-byte UTF-8 character (a Turkish letter, an emoji), which decoding first would turn into two
+/// replacement characters.
+pub fn decode_ics(bytes: &[u8]) -> String {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let nl = match (bytes[i], bytes.get(i + 1)) {
+            (b'\r', Some(b'\n')) => 2,
+            (b'\n', _) => 1,
+            _ => 0,
+        };
+        if nl > 0 && matches!(bytes.get(i + nl), Some(b' ' | b'\t')) {
+            i += nl + 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn unfold(text: &str) -> Vec<String> {
@@ -54,7 +76,8 @@ fn parse_line(line: &str) -> Option<Prop> {
             _ => {}
         }
     }
-    let colon = colon?;
+    // an unbalanced quote in a parameter (`CN=O"Brien`) would otherwise hide every colon: fall back to the first
+    let colon = colon.or_else(|| line.find(':'))?;
     let (head, value) = (&line[..colon], &line[colon + 1..]);
     let mut parts: Vec<String> = vec![];
     let mut cur = String::new();
@@ -108,7 +131,8 @@ enum Dt {
 }
 
 struct Cx {
-    tz_offsets: HashMap<String, i32>,
+    /// Zones described by the feed's own `VTIMEZONE` blocks, by `TZID`.
+    tz_zones: HashMap<String, Zone>,
     default_zone: Zone,
 }
 
@@ -124,7 +148,7 @@ fn parse_dt_value(v: &str, p: Option<&Prop>, cx: &Cx) -> Option<Dt> {
     let zone = if utc {
         Zone::Utc
     } else if let Some(t) = p.and_then(|p| p.param("TZID")) {
-        resolve(t, cx.tz_offsets.get(t).copied())
+        resolve(t, cx.tz_zones.get(t.trim()).copied())
     } else {
         cx.default_zone
     };
@@ -133,6 +157,12 @@ fn parse_dt_value(v: &str, p: Option<&Prop>, cx: &Cx) -> Option<Dt> {
 
 fn parse_dt(p: &Prop, cx: &Cx) -> Option<Dt> {
     parse_dt_value(&p.value, Some(p), cx)
+}
+
+/// A date-time with its own zone (`TZID` or "Z"). One without is in the zone of the series' DTSTART
+/// (RFC 5545 3.8.5, 3.8.4.4).
+fn has_zone(p: &Prop, v: &str) -> bool {
+    p.param("TZID").is_some() || v.trim().ends_with(['Z', 'z'])
 }
 
 fn midnight(d: NaiveDate) -> NaiveDateTime {
@@ -181,25 +211,47 @@ fn parse_duration(v: &str) -> Option<i64> {
 
 fn person(p: &Prop) -> Person {
     let v = p.value.trim();
-    let email = v.get(..7).filter(|h| h.eq_ignore_ascii_case("mailto:")).map(|_| v[7..].trim().to_string()).or_else(|| v.contains('@').then(|| v.to_string())).filter(|e| !e.is_empty());
+    let email = v
+        .get(..7)
+        .filter(|h| h.eq_ignore_ascii_case("mailto:"))
+        .map(|_| v[7..].trim().to_string())
+        .or_else(|| v.contains('@').then(|| v.to_string()))
+        .filter(|e| !e.is_empty())
+        // Exchange and others: `ATTENDEE;EMAIL=a@b.com:urn:uuid:...`
+        .or_else(|| p.param("EMAIL").map(|e| e.trim().to_string()).filter(|e| e.contains('@')));
     Person { name: p.param("CN").map(unescape).filter(|n| !n.trim().is_empty()), email, status: p.param("PARTSTAT").map(|s| s.to_ascii_uppercase()) }
 }
 
 fn strip_html(s: &str) -> String {
     let mut out = String::new();
     let mut in_tag = false;
+    let mut tag = String::new();
     for c in s.chars() {
         match c {
-            '<' => in_tag = true,
-            '>' if in_tag => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
+            '<' => {
+                in_tag = true;
+                tag.clear();
+            }
+            '>' if in_tag => {
+                in_tag = false;
+                // line breaks and block ends become new lines, so "a<br>b" does not read "ab"
+                let name: String = tag.trim_start_matches('/').chars().take_while(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_lowercase();
+                if matches!(name.as_str(), "br" | "p" | "div" | "li" | "tr" | "h1" | "h2" | "h3") {
+                    out.push('\n');
+                }
+            }
+            _ if in_tag => {
+                if tag.len() < 16 {
+                    tag.push(c);
+                }
+            }
+            _ => out.push(c),
         }
     }
     out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
 }
 
-fn clean_description(raw: &str) -> Option<String> {
+pub(crate) fn clean_description(raw: &str) -> Option<String> {
     let t = if raw.contains("</") || raw.contains("<br") { strip_html(raw) } else { raw.to_string() };
     let lines: Vec<&str> = t.lines().map(str::trim).collect();
     let mut out = String::new();
@@ -249,23 +301,34 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
     let mut stack: Vec<String> = vec![];
     let mut events: Vec<Raw> = vec![];
     let mut cal_props: Vec<Prop> = vec![];
-    let mut tz_offsets: HashMap<String, i32> = HashMap::new();
+    let mut tz_zones: HashMap<String, Zone> = HashMap::new();
     let mut cur_tz: Option<String> = None;
-    let mut std_seen: HashSet<String> = HashSet::new();
+    let mut tz_parts: Vec<TzPart> = vec![];
     for line in &lines {
         let Some(p) = parse_line(line) else { continue };
         match p.name.as_str() {
             "BEGIN" => {
                 let n = p.value.trim().to_ascii_uppercase();
-                if n == "VEVENT" {
-                    events.push(Raw::default());
+                match n.as_str() {
+                    "VEVENT" => events.push(Raw::default()),
+                    "VTIMEZONE" => {
+                        cur_tz = None;
+                        tz_parts.clear();
+                    }
+                    "STANDARD" | "DAYLIGHT" if stack.last().map(String::as_str) == Some("VTIMEZONE") => {
+                        tz_parts.push(TzPart { daylight: n == "DAYLIGHT", ..TzPart::default() });
+                    }
+                    _ => {}
                 }
                 stack.push(n);
             }
             "END" => {
                 let n = p.value.trim().to_ascii_uppercase();
                 if n == "VTIMEZONE" {
-                    cur_tz = None;
+                    if let (Some(t), Some(z)) = (cur_tz.take(), vtimezone_zone(&tz_parts)) {
+                        tz_zones.insert(t, z);
+                    }
+                    tz_parts.clear();
                 }
                 if stack.last() == Some(&n) {
                     stack.pop();
@@ -274,12 +337,14 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
             _ => match stack.last().map(String::as_str) {
                 Some("VEVENT") => events.last_mut().unwrap().props.push(p),
                 Some("VCALENDAR") => cal_props.push(p),
-                Some("VTIMEZONE") if p.name == "TZID" => cur_tz = Some(p.value.trim().to_string()),
-                Some("STANDARD") | Some("DAYLIGHT") if p.name == "TZOFFSETTO" => {
-                    if let (Some(t), Some(o)) = (cur_tz.clone(), offset_secs(&p.value)) {
-                        let is_std = stack.last().map(String::as_str) == Some("STANDARD");
-                        if is_std && std_seen.insert(t.clone()) || !tz_offsets.contains_key(&t) {
-                            tz_offsets.insert(t, o);
+                Some("VTIMEZONE") if p.name == "TZID" => cur_tz = Some(p.value.trim().trim_matches('"').to_string()),
+                Some("STANDARD") | Some("DAYLIGHT") => {
+                    if let Some(part) = tz_parts.last_mut() {
+                        match p.name.as_str() {
+                            "TZOFFSETTO" => part.offset_to = offset_secs(&p.value),
+                            "DTSTART" => part.start = NaiveDateTime::parse_from_str(p.value.trim(), "%Y%m%dT%H%M%S").ok(),
+                            "RRULE" => part.rrule = Some(p.value.trim().to_string()),
+                            _ => {}
                         }
                     }
                 }
@@ -288,13 +353,28 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         }
     }
     let default_zone = cal_props.iter().find(|p| p.name == "X-WR-TIMEZONE").map(|p| resolve(&p.value, None)).unwrap_or(Zone::Floating);
-    let cx = Cx { tz_offsets, default_zone };
+    let cx = Cx { tz_zones, default_zone };
+
+    // Zone of each series' DTSTART, for RECURRENCE-ID values written without a zone.
+    let mut series_zone: HashMap<String, Zone> = HashMap::new();
+    for e in events.iter().filter(|e| e.get("RECURRENCE-ID").is_none()) {
+        if let (Some(uid), Some(Dt::Time(_, z))) = (e.text("UID"), e.get("DTSTART").and_then(|p| parse_dt(p, &cx))) {
+            series_zone.entry(uid).or_insert(z);
+        }
+    }
+    let rid_ms = |e: &Raw| -> Option<i64> {
+        let p = e.get("RECURRENCE-ID")?;
+        Some(match parse_dt(p, &cx)? {
+            Dt::Time(n, z) if !has_zone(p, &p.value) => to_utc_ms(n, e.text("UID").and_then(|u| series_zone.get(&u).copied()).unwrap_or(z)),
+            d => dt_ms(d),
+        })
+    };
 
     // Changed single occurrences: they replace the instance of their series that starts at RECURRENCE-ID.
     let mut overridden: HashSet<(String, i64)> = HashSet::new();
     for e in &events {
-        if let (Some(uid), Some(rid)) = (e.text("UID"), e.get("RECURRENCE-ID").and_then(|p| parse_dt(p, &cx))) {
-            overridden.insert((uid, dt_ms(rid)));
+        if let (Some(uid), Some(rid)) = (e.text("UID"), rid_ms(e)) {
+            overridden.insert((uid, rid));
         }
     }
 
@@ -351,8 +431,10 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         let make = |key_ms: i64, s_ms: i64, recurring: bool, all_day_start: Option<NaiveDate>| -> Event {
             let (e_ms, sd, ed) = if all_day {
                 let sd = all_day_start.unwrap_or_else(|| NaiveDate::from_ymd_opt(1970, 1, 1).unwrap());
-                let last = sd + Duration::days(day_span - 1);
-                (to_utc_ms(midnight(sd + Duration::days(day_span)), Zone::Floating), Some(sd.to_string()), Some(last.to_string()))
+                // checked: a series expanded towards the end of the calendar must not overflow the date
+                let last = sd.checked_add_signed(Duration::days(day_span - 1)).unwrap_or(sd);
+                let after = last.succ_opt().unwrap_or(last);
+                (to_utc_ms(midnight(after), Zone::Floating), Some(sd.to_string()), Some(last.to_string()))
             } else {
                 (s_ms.saturating_add(dur_ms), None, None)
             };
@@ -377,8 +459,8 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         let overlaps = |s: i64, e: i64| s < to_ms && (e > from_ms || (e == s && s >= from_ms));
 
         // RECURRENCE-ID: one changed occurrence of a series.
-        if let Some(rid) = e.get("RECURRENCE-ID").and_then(|p| parse_dt(p, &cx)) {
-            let ev = make(dt_ms(rid), start_ms, true, if let Dt::Date(d) = start { Some(d) } else { None });
+        if let Some(rid) = rid_ms(e) {
+            let ev = make(rid, start_ms, true, if let Dt::Date(d) = start { Some(d) } else { None });
             if overlaps(ev.start_ms, ev.end_ms) {
                 out.push(ev);
             }
@@ -404,11 +486,10 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
             let dt = parse_dt_value(u, None, &cx)?;
             Some(match dt {
                 Dt::Date(d) => ms_of(midnight(d) + Duration::days(1)) - 1,
-                Dt::Time(n, z) => to_utc_ms(n, if u.ends_with('Z') || u.ends_with('z') { Zone::Utc } else if matches!(z, Zone::Floating) { zone } else { z }),
+                // a local UNTIL is in the zone of DTSTART, whatever the calendar's default zone is
+                Dt::Time(n, _) => to_utc_ms(n, if u.ends_with('Z') || u.ends_with('z') { Zone::Utc } else { zone }),
             })
         });
-        // A date-time without TZID or "Z" in EXDATE / RDATE is in the zone of DTSTART (RFC 5545 3.8.5).
-        let explicit_zone = |p: &Prop, v: &str| p.param("TZID").is_some() || v.trim().ends_with(['Z', 'z']);
         // Excluded instants, and excluded days (a date-only EXDATE, or any EXDATE of an all-day series).
         let mut ex: HashSet<i64> = HashSet::new();
         let mut ex_days: HashSet<NaiveDate> = HashSet::new();
@@ -422,7 +503,7 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
                         ex_days.insert(n.date());
                     }
                     Some(Dt::Time(n, z)) => {
-                        ex.insert(to_utc_ms(n, if explicit_zone(p, v) { z } else { zone }));
+                        ex.insert(to_utc_ms(n, if has_zone(p, v) { z } else { zone }));
                     }
                     None => {}
                 }
@@ -442,7 +523,7 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
                 let v = v.split('/').next().unwrap_or(v);
                 match parse_dt_value(v, Some(p), &cx) {
                     Some(Dt::Date(d)) => starts.push(d.and_time(naive0.time())),
-                    Some(Dt::Time(n, z)) if explicit_zone(p, v) && z != zone => {
+                    Some(Dt::Time(n, z)) if has_zone(p, v) && z != zone => {
                         if let Some(local) = from_utc_ms(to_utc_ms(n, z), zone) {
                             starts.push(local);
                         }
@@ -466,6 +547,23 @@ pub fn parse_events(text: &str, from_ms: i64, to_ms: i64) -> Result<Vec<Event>, 
         }
     }
     out.sort_by(|a, b| a.start_ms.cmp(&b.start_ms).then_with(|| a.title.cmp(&b.title)));
+    // Ids must be unique (the UI keys rows by them): an event listed twice is dropped, and different events that
+    // share a UID (some exporters write each instance of a series as its own VEVENT) get their start added.
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+    let mut ids: HashSet<String> = HashSet::new();
+    let mut out: Vec<Event> = out
+        .into_iter()
+        .filter(|ev| seen.insert((ev.id.clone(), ev.start_ms)))
+        .filter_map(|mut ev| {
+            if !ids.insert(ev.id.clone()) {
+                ev.id = format!("{}@{}", ev.id, ev.start_ms);
+                if !ids.insert(ev.id.clone()) {
+                    return None;
+                }
+            }
+            Some(ev)
+        })
+        .collect();
     out.truncate(MAX_EVENTS);
     Ok(out)
 }

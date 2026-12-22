@@ -16,8 +16,9 @@ fn res() -> &'static [(Regex, &'static str)] {
     R.get_or_init(|| {
         let mk = |p: &str| Regex::new(&format!("(?i){p}")).expect("link regex");
         vec![
-            (mk(r#"https://meet\.google\.com/[a-z0-9_\-?=&%.]+"#), "meet"),
-            (mk(r#"https://teams\.(?:microsoft|live)\.com/(?:l/meetup-join|meet)/[^\s<>"'\\)\]]+"#), "teams"),
+            (mk(r#"https://meet\.google\.com/[a-z0-9_\-?=&%./]+"#), "meet"),
+            // government clouds: gov.teams.microsoft.us, dod.teams.microsoft.us
+            (mk(r#"https://(?:[a-z0-9-]+\.)?teams\.(?:microsoft\.com|live\.com|microsoft\.us)/(?:l/meetup-join|meet)/[^\s<>"'\\)\]]+"#), "teams"),
             (mk(r#"https://(?:[a-z0-9-]+\.)*(?:zoom\.us|zoomgov\.com)/(?:j|my|s|w|wc/join)/[^\s<>"'\\)\]]+"#), "zoom"),
         ]
     })
@@ -91,6 +92,9 @@ mod tests {
         assert_eq!(t.provider, "teams");
         assert!(t.url.ends_with("%7d") && !t.url.ends_with('>'));
         assert_eq!(detect_link(&["https://teams.live.com/meet/9876?p=abc"]).unwrap().provider, "teams");
+        assert_eq!(detect_link(&["https://gov.teams.microsoft.us/l/meetup-join/19%3ameeting_x/0"]).unwrap().provider, "teams");
+        assert_eq!(detect_link(&["https://meet.google.com/lookup/abcdef?authuser=1"]).unwrap().url, "https://meet.google.com/lookup/abcdef?authuser=1");
+        assert!(detect_link(&["https://teams.microsoft.com.evil.example/l/meetup-join/x"]).is_none());
         assert_eq!(detect_link(&["Zoom: https://us02web.zoom.us/j/123456789?pwd=abc."]).unwrap().url, "https://us02web.zoom.us/j/123456789?pwd=abc");
     }
 

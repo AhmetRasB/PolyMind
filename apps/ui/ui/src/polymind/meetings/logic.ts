@@ -59,7 +59,7 @@ export function parseParticipants(text: string): string[] {
 
 /** ms -> `mm:ss` or `h:mm:ss`. */
 export function clock(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000));
+  const total = Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 1000)) : 0;
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
@@ -78,9 +78,10 @@ export function segmentsToText(segments: readonly Segment[]): string {
     .join("\n\n");
 }
 
-/** `datetime-local` input value (local time) for a timestamp. */
+/** `datetime-local` input value (local time) for a timestamp; an invalid one gives the current time. */
 export function toLocalInput(ms: number): string {
-  const d = new Date(ms);
+  const parsed = new Date(ms);
+  const d = Number.isFinite(parsed.getTime()) ? parsed : new Date();
   const two = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${two(d.getMonth() + 1)}-${two(d.getDate())}T${two(d.getHours())}:${two(d.getMinutes())}`;
 }
@@ -92,6 +93,40 @@ export function fromLocalInput(value: string): number | null {
   }
   const ms = new Date(value).getTime();
   return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Date and time of a meeting for the list and the header. A missing or out-of-range value (an old or damaged record)
+ * gives "" instead of throwing, which would take the whole page down.
+ */
+export function meetingDateText(ms: number | null | undefined, lang: string): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms)) {
+    return "";
+  }
+  try {
+    return new Intl.DateTimeFormat(lang === "tr" ? "tr-TR" : undefined, { dateStyle: "medium", timeStyle: "short" }).format(new Date(ms));
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Text folded for "find in transcript": case, accents and the Turkish dotted/dotless i do not matter, so "ayse"
+ * finds "Ayşe" and "istanbul" finds "İSTANBUL".
+ */
+export function foldText(text: string): string {
+  return text
+    .replace(/İ/gu, "i")
+    .replace(/I/gu, "i")
+    .replace(/ı/gu, "i")
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/gu, "")
+    .toLowerCase();
+}
+
+/** Live recordings label lines "You" (the microphone) and "Others" (the meeting app audio): shown in the UI language. */
+export function speakerKey(speaker: string | null | undefined): "you" | "others" | null {
+  return speaker === "You" ? "you" : speaker === "Others" ? "others" : null;
 }
 
 /** One non-empty trimmed entry per line, bullets dropped. */

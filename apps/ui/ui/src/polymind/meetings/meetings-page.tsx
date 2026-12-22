@@ -15,18 +15,23 @@ import { Badge, ErrorNote, Field, SearchField, StudioDialog } from "../studio/ui
 import { CalendarPanel } from "./calendar-panel.tsx";
 import { RecordPanel } from "./record-panel.tsx";
 import { pm } from "./i18n.ts";
+import { pmr } from "./record-i18n.ts";
+import { serverError, serverText } from "./server-i18n.ts";
 import { plainTitle } from "../chat/titles.ts";
 import {
   clock,
   downloadText,
   extensionForMime,
+  foldText,
   fromLocalInput,
   linesOf,
+  meetingDateText,
   modelOptions,
   parseParticipants,
   readAsBase64,
   recorderMime,
   segmentsToText,
+  speakerKey,
   statusKey,
   toLocalInput,
   type ActionItem,
@@ -46,10 +51,12 @@ type TxModel = { ref: string; name: string; free: boolean; needsKey: boolean; lo
 type Capabilities = { transcription: { available: boolean; models: TxModel[] } };
 type SessionRow = { key: string; title: string };
 
-const dateText = (ms: number) =>
-  new Intl.DateTimeFormat(getLocale() === "tr" ? "tr-TR" : undefined, { dateStyle: "medium", timeStyle: "short" }).format(
-    new Date(ms),
-  );
+const dateText = (ms: number) => meetingDateText(ms, getLocale());
+
+function speakerLabel(speaker: string | null | undefined): string {
+  const key = speakerKey(speaker);
+  return key ? pmr(key === "you" ? "live.you" : "live.others") : (speaker ?? "");
+}
 
 function statusBadgeKind(key: ReturnType<typeof statusKey>): "ok" | "warn" | "muted" {
   if (key === "summarized") {
@@ -83,7 +90,7 @@ export function MeetingsPage(props: { search?: string }) {
   const [models, setModels] = createSignal<ModelOption[]>([]);
   const [form, setForm] = createSignal<"new" | "edit" | null>(null);
 
-  const fail = (e: unknown) => showToast({ message: pm("common.failed", { message: errorMessage(e) }), severity: "error" });
+  const fail = (e: unknown) => showToast({ message: pm("common.failed", { message: serverError(e) }), severity: "error" });
 
   // Searches and refreshes overlap: only the newest list request may publish (a slow older search must not win).
   let listSeq = 0;
@@ -100,7 +107,7 @@ export function MeetingsPage(props: { search?: string }) {
       if (seq !== listSeq) {
         return;
       }
-      setError(errorMessage(e));
+      setError(serverError(e));
       setRows((p) => p ?? []);
     }
   }
@@ -121,7 +128,7 @@ export function MeetingsPage(props: { search?: string }) {
         }
       }
       if (!quiet) {
-        setError(errorMessage(e));
+        setError(serverError(e));
       }
     }
   }
@@ -391,7 +398,8 @@ function MeetingFormDialog(props: {
     try {
       const params: Record<string, unknown> = {
         title: title().trim(),
-        date: fromLocalInput(date()) ?? Date.now(),
+        // A cleared date field keeps the meeting's date (a new meeting gets "now").
+        date: fromLocalInput(date()) ?? editing?.date ?? Date.now(),
         participants: parseParticipants(people()),
         projectId: projectId() || null,
       };
@@ -406,7 +414,7 @@ function MeetingFormDialog(props: {
         props.onSaved(res.meeting, true);
       }
     } catch (e) {
-      setErr(errorMessage(e));
+      setErr(serverError(e));
     } finally {
       setBusy(false);
     }
@@ -433,7 +441,7 @@ function MeetingFormDialog(props: {
         <input
           class="settings-input"
           type="text"
-          maxLength={200}
+          maxlength={200}
           placeholder={pm("form.titlePlaceholder")}
           value={title()}
           onInput={(e) => setTitle(e.currentTarget.value)}
@@ -499,6 +507,35 @@ function MeetingDetail(props: {
   const gw = props.gateway;
   const m = () => props.meeting;
   const [exportOpen, setExportOpen] = createSignal(false);
+  let menuBox: HTMLSpanElement | undefined;
+  let menuButton: HTMLButtonElement | undefined;
+  // The export menu closes on Escape (focus back on its button) and on a click anywhere outside it.
+  createEffect(
+    () => exportOpen(),
+    (open) => {
+      if (!open) {
+        return undefined;
+      }
+      const onDown = (e: PointerEvent) => {
+        if (menuBox && e.target instanceof Node && !menuBox.contains(e.target)) {
+          setExportOpen(false);
+        }
+      };
+      const onKey = (e: KeyboardEvent) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          setExportOpen(false);
+          menuButton?.focus();
+        }
+      };
+      document.addEventListener("pointerdown", onDown, true);
+      document.addEventListener("keydown", onKey, true);
+      return () => {
+        document.removeEventListener("pointerdown", onDown, true);
+        document.removeEventListener("keydown", onKey, true);
+      };
+    },
+  );
 
   async function patch(params: Record<string, unknown>): Promise<boolean> {
     try {
@@ -568,12 +605,13 @@ function MeetingDetail(props: {
             <Icon name="pencil" />
             {pm("detail.edit")}
           </button>
-          <span class="meetings-menu">
+          <span class="meetings-menu" ref={menuBox}>
             <button
+              ref={menuButton}
               type="button"
               class="btn btn--sm"
               aria-haspopup="menu"
-              aria-expanded={exportOpen()}
+              aria-expanded={exportOpen() ? "true" : "false"}
               onClick={() => setExportOpen(!exportOpen())}
             >
               <Icon name="download" />
@@ -659,21 +697,34 @@ function SummarySection(props: {
       });
       props.onChange(res.meeting);
     } catch (e) {
-      setFailure(pm("summary.failed", { message: errorMessage(e) }));
+      setFailure(pm("summary.failed", { message: serverError(e) }));
     } finally {
       setBusy(false);
     }
   }
   const items = () => s()?.actionItems ?? [];
-  const saveItems = (next: ActionItem[]) => void props.patch({ summary: { actionItems: next } });
-  const toggle = (id: string) => saveItems(items().map((a) => (a.id === id ? { ...a, done: !a.done } : a)));
-  const removeItem = (id: string) => saveItems(items().filter((a) => a.id !== id));
+  // Each change sends the whole list, built from the list on screen. Two quick clicks before the first answer would
+  // build the second list from the stale one and undo the first change, so the list is locked while a save runs.
+  const [itemsBusy, setItemsBusy] = createSignal(false);
+  async function saveItems(next: Array<ActionItem | { text: string }>): Promise<boolean> {
+    if (itemsBusy()) {
+      return false;
+    }
+    setItemsBusy(true);
+    try {
+      return await props.patch({ summary: { actionItems: next } });
+    } finally {
+      setItemsBusy(false);
+    }
+  }
+  const toggle = (id: string) => void saveItems(items().map((a) => (a.id === id ? { ...a, done: !a.done } : a)));
+  const removeItem = (id: string) => void saveItems(items().filter((a) => a.id !== id));
   async function addItem() {
     const text = newItem().trim();
     if (!text) {
       return;
     }
-    if (await props.patch({ summary: { actionItems: [...items(), { text }] } })) {
+    if (await saveItems([...items(), { text }])) {
       setNewItem("");
     }
   }
@@ -781,7 +832,7 @@ function SummarySection(props: {
                 {(a) => (
                   <li class="meetings-action">
                     <label class="meetings-action__main">
-                      <input type="checkbox" checked={a().done} onChange={() => toggle(a().id)} />
+                      <input type="checkbox" checked={a().done} disabled={itemsBusy()} onChange={() => toggle(a().id)} />
                       <span class={{ "meetings-action__done": a().done }}>{a().text}</span>
                     </label>
                     <span class="meetings-action__chips">
@@ -797,6 +848,7 @@ function SummarySection(props: {
                       class="btn btn--sm btn--ghost"
                       title={pm("actions.remove")}
                       aria-label={pm("actions.remove")}
+                      disabled={itemsBusy()}
                       onClick={() => removeItem(a().id)}
                     >
                       <Icon name="x" />
@@ -821,7 +873,7 @@ function SummarySection(props: {
               value={newItem()}
               onInput={(e) => setNewItem(e.currentTarget.value)}
             />
-            <button type="submit" class="btn btn--sm" disabled={!newItem().trim()}>
+            <button type="submit" class="btn btn--sm" disabled={!newItem().trim() || itemsBusy()}>
               <Icon name="plus" />
               {pm("actions.add")}
             </button>
@@ -955,8 +1007,8 @@ function TranscriptSection(props: {
   const m = () => props.meeting;
   const transcribing = () => m().status === "transcribing";
   const visible = createMemo(() => {
-    const q = find().trim().toLowerCase();
-    return q ? m().segments.filter((s) => s.text.toLowerCase().includes(q) || (s.speaker ?? "").toLowerCase().includes(q)) : m().segments;
+    const q = foldText(find().trim());
+    return q ? m().segments.filter((s) => foldText(s.text).includes(q) || foldText(speakerLabel(s.speaker)).includes(q)) : m().segments;
   });
 
   async function transcribeBlob(file: Blob, name: string) {
@@ -1090,7 +1142,7 @@ function TranscriptSection(props: {
                   <For each={usable()}>
                     {(x) => (
                       <option value={x.ref}>
-                        {`${x.name}${x.free ? ` · ${pm("audio.free")}` : ""}${x.local ? ` · ${pm("audio.local")}` : ""}`}
+                        {`${x.name}${x.local ? ` · ${pm("audio.local")}` : ""}`}
                       </option>
                     )}
                   </For>
@@ -1122,7 +1174,7 @@ function TranscriptSection(props: {
             </div>
           </Show>
           <Show when={m().status === "failed" && m().error}>
-            <ErrorNote message={pm("audio.failed", { message: m().error ?? "" })} />
+            <ErrorNote message={pm("audio.failed", { message: serverText(m().error) })} />
           </Show>
           <Show when={transcribing() ? null : m().audio}>
             {(a) => <p class="studio-note">{pm("audio.file", { name: a().name, size: formatBytes(a().size) })}</p>}
@@ -1209,7 +1261,7 @@ function TranscriptSection(props: {
                     <span class="meetings-seg__time">{s().startMs == null ? `#${s().seq + 1}` : clock(s().startMs ?? 0)}</span>
                     <span class="meetings-seg__body">
                       <Show when={s().speaker}>
-                        <strong class="meetings-seg__who">{s().speaker}</strong>{" "}
+                        <strong class="meetings-seg__who">{speakerLabel(s().speaker)}</strong>{" "}
                       </Show>
                       {s().text}
                     </span>
@@ -1305,18 +1357,24 @@ function NotesSection(props: { meeting: Meeting; patch: (params: Record<string, 
   // Another meeting was opened: show its notes.
   createEffect(
     () => props.meeting.id,
-    () => setText(props.meeting.notes),
+    () => {
+      setText(props.meeting.notes);
+    },
   );
   const dirty = () => text() !== props.meeting.notes;
   async function save() {
-    if (!dirty()) {
+    // Clicking Save also blurs the text box: without the saving check both would send the same notes.
+    if (!dirty() || saving()) {
       return;
     }
     setSaving(true);
-    if (await props.patch({ notes: text() })) {
-      showToast({ message: pm("notes.saved"), severity: "success" });
+    try {
+      if (await props.patch({ notes: text() })) {
+        showToast({ message: pm("notes.saved"), severity: "success" });
+      }
+    } finally {
+      setSaving(false);
     }
-    setSaving(false);
   }
   return (
     <SettingsSection

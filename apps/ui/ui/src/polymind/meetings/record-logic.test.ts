@@ -8,6 +8,7 @@ import {
   levelPercent,
   permissionProblems,
   permissionsReady,
+  sentence,
   stageKey,
   type PermReport,
   type RecStatus,
@@ -100,5 +101,14 @@ describe("status helpers", () => {
 describe("strings", () => {
   it("has a Turkish string for every English key and vice versa", () => {
     expect([...RECORD_TR_KEYS].sort()).toEqual([...RECORD_STRING_KEYS].sort());
+  });
+});
+
+describe("sentence", () => {
+  it("closes a reason with a full stop only when it has none", () => {
+    expect(sentence("needs macOS 14.2 or newer (this Mac runs 13.6)")).toBe("needs macOS 14.2 or newer (this Mac runs 13.6).");
+    expect(sentence("Bu Mac'te 13.6 var.")).toBe("Bu Mac'te 13.6 var.");
+    expect(sentence("  ")).toBe("");
+    expect(sentence(null)).toBe("");
   });
 });

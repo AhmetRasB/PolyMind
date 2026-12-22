@@ -6,8 +6,9 @@ license.workspace = true
 description = "Throwaway probe for the meetings feature: lists audio input/output devices with the same crates anarlog uses (cpal for mic, wasapi for loopback-capable render endpoints). No recording."
 publish = false
 
-[dependencies]
+# Only the `list_devices` example uses these; the library itself is empty.
+[dev-dependencies]
 cpal = "0.17"
 
-[target.'cfg(target_os = "windows")'.dependencies]
+[target.'cfg(target_os = "windows")'.dev-dependencies]
 wasapi = "0.23"

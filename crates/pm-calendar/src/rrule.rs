@@ -1,6 +1,6 @@
 //! Recurrence rule (RFC 5545 `RRULE`) expansion on wall-clock dates.
 
-use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, Weekday};
+use chrono::{Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, Weekday};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Freq {
@@ -60,10 +60,8 @@ pub fn parse_rule(text: &str) -> Option<Rule> {
             "BYDAY" => {
                 for d in v.split(',') {
                     let d = d.trim();
-                    if d.len() < 2 {
-                        continue;
-                    }
-                    let (ord, wd) = d.split_at(d.len() - 2);
+                    // the weekday is the last two characters; `get`, not `split_at`, so a non-ASCII value cannot panic
+                    let Some((ord, wd)) = d.len().checked_sub(2).and_then(|i| Some((d.get(..i)?, d.get(i..)?))) else { continue };
                     let ord = if ord.is_empty() { 0 } else { ord.parse::<i32>().unwrap_or(0) };
                     if let Some(w) = weekday(wd) {
                         r.by_day.push((ord, w));
@@ -203,6 +201,43 @@ fn period_dates(r: &Rule, start: NaiveDate, k: i64) -> Option<(NaiveDate, Vec<Na
     }
 }
 
+/// Index of the first period that may hold an occurrence which is not `too_early`. Every date of period `k` is
+/// before the start of period `k + 1`, so when that start is already too early the whole period is. Without COUNT
+/// those periods need not be walked one by one: a daily series begun decades ago (thousands of feeds' worth of
+/// work per refresh) jumps straight to the window. With COUNT every occurrence must be counted, so it starts at 0.
+fn first_useful_period(r: &Rule, start: NaiveDate, too_early: &dyn Fn(NaiveDateTime) -> bool) -> i64 {
+    if r.count.is_some() {
+        return 0;
+    }
+    let all_early = |k: i64| -> bool {
+        match k.checked_add(1).and_then(|k1| period_dates(r, start, k1)) {
+            Some((next_start, _)) => too_early(next_start.and_time(NaiveTime::MIN)),
+            None => false,
+        }
+    };
+    // largest k with all_early(k): all_early is true for a prefix of k (period starts only grow)
+    if !all_early(0) {
+        return 0;
+    }
+    let (mut lo, mut hi) = (0i64, 1i64);
+    while all_early(hi) {
+        lo = hi;
+        hi = match hi.checked_mul(2) {
+            Some(h) if h <= 1 << 40 => h,
+            _ => return lo + 1,
+        };
+    }
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if all_early(mid) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    lo + 1
+}
+
 /// Occurrence start times (wall clock) from `dtstart` on, until `past_end(dt)` says an occurrence is past the
 /// end of the window. `after_until(dt)` stops at UNTIL. Occurrences for which `too_early(dt)` holds still count
 /// toward COUNT but are not returned (they end before the window), so a long-running series is not cut off by
@@ -219,7 +254,8 @@ pub fn expand(
     let time = dtstart.time();
     let mut out = vec![];
     let mut n: u32 = 0;
-    for k in 0..200_000i64 {
+    let first = first_useful_period(r, start_date, too_early);
+    for k in first..first.saturating_add(200_000) {
         let Some((period_start, dates)) = period_dates(r, start_date, k) else { break };
         // every date of a period is on or after its start, so a period that starts past the end is the last one
         if past_end(period_start.and_hms_opt(0, 0, 0).unwrap_or(dtstart)) {
@@ -276,6 +312,44 @@ mod tests {
         let r = parse_rule("FREQ=DAILY;COUNT=5").unwrap();
         let v = expand(&r, dt(2025, 12, 29, 9), &|d| d >= dt(2026, 2, 1, 0), &|_| false, &|d| d < from, 100);
         assert_eq!(v, vec![dt(2026, 1, 1, 9), dt(2026, 1, 2, 9)]);
+    }
+
+    #[test]
+    fn skipping_early_periods_changes_nothing() {
+        let from = dt(2026, 3, 10, 0);
+        let to = dt(2026, 9, 1, 0);
+        for rule in [
+            "FREQ=DAILY",
+            "FREQ=DAILY;INTERVAL=3;BYDAY=MO,TU",
+            "FREQ=WEEKLY;INTERVAL=3;BYDAY=MO,FR;WKST=SU",
+            "FREQ=MONTHLY;BYDAY=-1FR",
+            "FREQ=MONTHLY;INTERVAL=5;BYMONTHDAY=31",
+            "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=29",
+            "FREQ=DAILY;UNTIL=20260401T000000Z",
+        ] {
+            let r = parse_rule(rule).unwrap();
+            for start in [dt(1990, 1, 31, 9), dt(2025, 12, 30, 23), dt(2026, 3, 9, 8), dt(2026, 6, 1, 9)] {
+                let all = expand(&r, start, &|d| d >= to, &|_| false, &|_| false, 100_000);
+                let want: Vec<_> = all.into_iter().filter(|d| *d >= from).collect();
+                let got = expand(&r, start, &|d| d >= to, &|_| false, &|d| d < from, 100_000);
+                assert_eq!(got, want, "{rule} from {start}");
+            }
+        }
+    }
+
+    #[test]
+    fn very_old_series_still_reaches_the_window() {
+        // more than 200 000 days before the window: walking day by day would give up first
+        let r = parse_rule("FREQ=DAILY").unwrap();
+        let from = dt(2026, 1, 1, 0);
+        let v = expand(&r, dt(1400, 1, 1, 9), &|d| d >= dt(2026, 1, 3, 0), &|_| false, &|d| d < from, 100);
+        assert_eq!(v, vec![dt(2026, 1, 1, 9), dt(2026, 1, 2, 9)]);
+    }
+
+    #[test]
+    fn non_ascii_byday_is_ignored_not_a_panic() {
+        let r = parse_rule("FREQ=WEEKLY;BYDAY=\u{c7}a,\u{e7},-1\u{15f}U,MO").unwrap();
+        assert_eq!(r.by_day, vec![(0, Weekday::Mon)]);
     }
 
     #[test]

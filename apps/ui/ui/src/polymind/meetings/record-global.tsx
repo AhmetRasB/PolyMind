@@ -8,6 +8,7 @@ import { showToast } from "../../lib/toast.ts";
 import { clock } from "./logic.ts";
 import { pmr } from "./record-i18n.ts";
 import type { RecStatus } from "./record-logic.ts";
+import { serverError } from "./server-i18n.ts";
 import "./record-global.css";
 
 const STATUS = "polymind.meetings.record.status";
@@ -126,7 +127,7 @@ export function RecordingIndicator() {
     try {
       await app?.gateway.snapshot.client?.request("polymind.meetings.record.stop", {});
     } catch (e) {
-      showToast({ message: pmr("global.stopFailed", { message: e instanceof Error ? e.message : String(e) }), severity: "error" });
+      showToast({ message: pmr("global.stopFailed", { message: serverError(e) }), severity: "error" });
     }
     void refresh();
   }

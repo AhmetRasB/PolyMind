@@ -68,8 +68,36 @@ function startOfDay(ms: number): number {
   return d.getTime();
 }
 
+/** Local midnight of a `YYYY-MM-DD` date, or null when it is not one. */
+function localDay(date: string | null | undefined): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/u.exec(date ?? "");
+  if (!m) {
+    return null;
+  }
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return Number.isFinite(d.getTime()) ? d.getTime() : null;
+}
+
+/**
+ * Start of the event on this screen's clock. An all-day event is a set of calendar days, not instants: its
+ * `startMs` is midnight in the server's time zone, so a window in another zone (a browser elsewhere) would put
+ * the day under the wrong heading. Its dates are used when the server sent them.
+ */
+function startOf(e: CalEvent): number {
+  return (e.allDay ? localDay(e.startDate) : null) ?? e.startMs;
+}
+
 /** Last instant that still belongs to the event (all-day events end at the start of the day after their last day). */
 function endOf(e: CalEvent): number {
+  if (e.allDay) {
+    const last = localDay(e.endDate ?? e.startDate);
+    if (last !== null) {
+      // The day after the last day, through the calendar so a daylight-saving day is not cut short.
+      const d = new Date(last);
+      d.setDate(d.getDate() + 1);
+      return d.getTime();
+    }
+  }
   return e.endMs > e.startMs ? e.endMs : e.startMs + (e.allDay ? DAY : 0);
 }
 
@@ -83,18 +111,21 @@ export function groupEvents(events: CalEvent[], nowMs: number): EventGroup[] {
   const dayAfter = startOfDay(tomorrow + DAY + 3_600_000);
   const weekEnd = startOfDay(today + 7 * DAY + 3_600_000);
   const buckets: Record<GroupKey, CalEvent[]> = { now: [], today: [], tomorrow: [], week: [], later: [] };
-  const sorted = [...events].sort((a, b) => a.startMs - b.startMs || a.title.localeCompare(b.title));
+  const sorted = [...events]
+    .filter((e) => Number.isFinite(e.startMs))
+    .sort((a, b) => startOf(a) - startOf(b) || (a.title ?? "").localeCompare(b.title ?? ""));
   for (const e of sorted) {
+    const start = startOf(e);
     if (endOf(e) <= nowMs) {
       continue;
     }
-    if (!e.allDay && e.startMs <= nowMs) {
+    if (!e.allDay && start <= nowMs) {
       buckets.now.push(e);
-    } else if (e.startMs < tomorrow) {
+    } else if (start < tomorrow) {
       buckets.today.push(e);
-    } else if (e.startMs < dayAfter) {
+    } else if (start < dayAfter) {
       buckets.tomorrow.push(e);
-    } else if (e.startMs < weekEnd) {
+    } else if (start < weekEnd) {
       buckets.week.push(e);
     } else {
       buckets.later.push(e);
@@ -106,7 +137,7 @@ export function groupEvents(events: CalEvent[], nowMs: number): EventGroup[] {
 /** Events that start within `leadMin` minutes (or began less than 5 minutes ago) and have not been dismissed. */
 export function startingSoon(events: CalEvent[], nowMs: number, leadMin: number, dismissed: ReadonlySet<string>): CalEvent[] {
   return events
-    .filter((e) => !e.allDay && !dismissed.has(e.id) && e.startMs - nowMs <= leadMin * 60_000 && nowMs - e.startMs < 5 * 60_000)
+    .filter((e) => !e.allDay && Number.isFinite(e.startMs) && !dismissed.has(e.id) && e.startMs - nowMs <= leadMin * 60_000 && nowMs - e.startMs < 5 * 60_000)
     .sort((a, b) => a.startMs - b.startMs);
 }
 
@@ -130,17 +161,34 @@ function localeTag(lang: string): string | undefined {
   return lang === "tr" ? "tr-TR" : undefined;
 }
 
-export function timeRange(e: CalEvent, lang: string): string {
-  const f = new Intl.DateTimeFormat(localeTag(lang), { hour: "2-digit", minute: "2-digit" });
-  if (e.endMs > e.startMs) {
-    return `${f.format(e.startMs)} - ${f.format(e.endMs)}`;
+/** Intl formatting that never throws: a damaged time (NaN, out of range) gives "". */
+function fmt(ms: number, lang: string, options: Intl.DateTimeFormatOptions): string {
+  if (!Number.isFinite(ms)) {
+    return "";
   }
-  return f.format(e.startMs);
+  try {
+    return new Intl.DateTimeFormat(localeTag(lang), options).format(ms);
+  } catch {
+    return "";
+  }
+}
+
+export function timeRange(e: Pick<CalEvent, "startMs" | "endMs">, lang: string): string {
+  const opts: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+  if (e.endMs > e.startMs) {
+    return `${fmt(e.startMs, lang, opts)} - ${fmt(e.endMs, lang, opts)}`;
+  }
+  return fmt(e.startMs, lang, opts);
+}
+
+/** "Tue 22 Dec" for a time. */
+export function meetingDayText(ms: number, lang: string): string {
+  return fmt(ms, lang, { weekday: "short", day: "numeric", month: "short" });
 }
 
 export function dayLabel(e: CalEvent, lang: string): string {
-  const d = e.allDay && e.startDate ? new Date(`${e.startDate}T12:00:00`) : new Date(e.startMs);
-  return new Intl.DateTimeFormat(localeTag(lang), { weekday: "short", day: "numeric", month: "short" }).format(d);
+  const day = e.allDay ? localDay(e.startDate) : null;
+  return meetingDayText(day === null ? e.startMs : day + 12 * 3_600_000, lang);
 }
 
 /** "x minutes ago" as a key + number for the i18n dictionary. */

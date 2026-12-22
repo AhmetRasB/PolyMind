@@ -10,14 +10,30 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::links::detect_link;
+use crate::parse::clean_description;
 use crate::tz::{resolve, to_utc_ms, Zone};
 use crate::{Event, Person};
 
 /// `2026-01-05T09:00:00.0000000` (+ optional zone name) or an RFC 3339 time -> ms.
 pub fn wall_time_ms(text: &str, tzid: Option<&str>) -> Option<i64> {
     let t = text.trim();
+    // "2026-01-05 09:00:00" -> "2026-01-05T09:00:00"
+    let spaced;
+    let t = match (t.get(..10), t.get(10..11), t.get(11..)) {
+        (Some(d), Some(" "), Some(rest)) if !rest.is_empty() => {
+            spaced = format!("{d}T{}", rest.trim_start());
+            spaced.as_str()
+        }
+        _ => t,
+    };
     if let Ok(d) = DateTime::parse_from_rfc3339(t) {
         return Some(d.timestamp_millis());
+    }
+    // offsets without a colon ("+0100"), or without seconds
+    for f in ["%Y-%m-%dT%H:%M:%S%.f%z", "%Y-%m-%dT%H:%M%z"] {
+        if let Ok(d) = DateTime::parse_from_str(t, f) {
+            return Some(d.timestamp_millis());
+        }
     }
     let core = t.trim_end_matches(['Z', 'z']);
     let core = core.split('.').next().unwrap_or(core);
@@ -124,7 +140,8 @@ fn events_from_json(root: &Value) -> Option<Vec<Event>> {
             organizer,
             attendees,
             location,
-            description: body.map(|b| b.chars().take(600).collect()),
+            // Google's description may be HTML
+            description: body.as_deref().and_then(clean_description),
             join_url: link.as_ref().map(|l| l.url.clone()),
             provider: link.map(|l| l.provider.to_string()),
             recurring: false,
@@ -169,7 +186,14 @@ fn events_from_text(text: &str) -> Vec<Event> {
             (wall_time_ms(b, None).unwrap_or(start_ms), None)
         };
         let tail = format!("{}\n{}", &c[4], rest);
-        let id = tail.split("ID:").nth(1).map(|x| x.split(['|', '\n']).next().unwrap_or("").trim().to_string()).filter(|x| !x.is_empty()).unwrap_or_else(|| format!("{start_ms}"));
+        // the ID is on the header line (or a line of its own); a "Meeting ID:" inside the description is not it
+        let id = c[4]
+            .split("ID:")
+            .nth(1)
+            .or_else(|| rest.lines().find_map(|l| l.trim().strip_prefix("ID:")))
+            .map(|x| x.split(['|', '\n']).next().unwrap_or("").trim().to_string())
+            .filter(|x| !x.is_empty())
+            .unwrap_or_else(|| format!("{start_ms}"));
         let field = |name: &str| -> Option<String> {
             tail.lines().find_map(|l| l.trim().strip_prefix(name).map(|v| v.trim().to_string())).filter(|v| !v.is_empty() && v != "No location" && v != "None")
         };
@@ -188,7 +212,7 @@ fn events_from_text(text: &str) -> Vec<Event> {
             organizer: None,
             attendees,
             location,
-            description: field("Description:").map(|d| d.chars().take(600).collect()),
+            description: field("Description:").as_deref().and_then(clean_description),
             join_url: link.as_ref().map(|l| l.url.clone()),
             provider: link.map(|l| l.provider.to_string()),
             recurring: false,

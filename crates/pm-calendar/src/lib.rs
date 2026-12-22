@@ -2,7 +2,8 @@
 //!
 //! * recurrence rules (`RRULE`, `EXDATE`, `RDATE`, changed single occurrences via `RECURRENCE-ID`) are expanded
 //!   inside a time window, in the time zone of the event (so a 09:00 meeting stays at 09:00 across daylight saving);
-//! * `TZID` is resolved from IANA names, Windows names (Outlook), or the fixed offset of the feed's `VTIMEZONE`;
+//! * `TZID` is resolved from IANA names, Windows names (Outlook), or the feed's own `VTIMEZONE` (its yearly
+//!   daylight-saving rules, or its fixed offset);
 //! * all-day events are reported by date;
 //! * the meeting link (Google Meet, Microsoft Teams, Zoom) is looked for in the vendor properties, `URL`,
 //!   `LOCATION` and `DESCRIPTION`.
@@ -17,7 +18,7 @@ mod tz;
 
 pub use links::{detect_link, JoinLink};
 pub use mcp::{events_from_tool_output, wall_time_ms};
-pub use parse::parse_events;
+pub use parse::{decode_ics, parse_events};
 
 use serde::{Deserialize, Serialize};
 

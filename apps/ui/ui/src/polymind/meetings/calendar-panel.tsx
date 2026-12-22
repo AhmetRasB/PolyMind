@@ -6,7 +6,7 @@ import { Icon } from "../../components/solid/icon.tsx";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
-import { errorMessage, useStudioGateway, type StudioGateway } from "../studio/api.ts";
+import { useStudioGateway, type StudioGateway } from "../studio/api.ts";
 import { CalendarBanner } from "./calendar-banner.tsx";
 import { cal } from "./calendar-i18n.ts";
 import {
@@ -24,6 +24,7 @@ import {
   type CalSource,
 } from "./calendar-logic.ts";
 import { CalendarSourcesDialog } from "./calendar-sources.tsx";
+import { serverError } from "./server-i18n.ts";
 import "./calendar.css";
 
 const RECORD_METHOD = "polymind.meetings.record.start";
@@ -93,7 +94,7 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
   const toasted = new Set<string>();
 
   const lang = () => (getLocale() === "tr" ? "tr" : "en");
-  const fail = (e: unknown) => showToast({ message: cal("toast.failed", { message: errorMessage(e) }), severity: "error" });
+  const fail = (e: unknown) => showToast({ message: cal("toast.failed", { message: serverError(e) }), severity: "error" });
 
   // Loads overlap (reconnect, update events, the dialog's own changes): only the newest one may publish.
   let loadSeq = 0;
@@ -113,7 +114,7 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
       setError(null);
     } catch (e) {
       if (seq === loadSeq) {
-        setError(errorMessage(e));
+        setError(serverError(e));
       }
     } finally {
       if (seq === loadSeq) {
@@ -217,7 +218,7 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
         await gw.call(RECORD_METHOD, { meetingId: id });
         showToast({ message: cal("toast.recordStarted"), severity: "success" });
       } catch (err) {
-        showToast({ message: cal("toast.recordFailed", { message: errorMessage(err) }), severity: "error" });
+        showToast({ message: cal("toast.recordFailed", { message: serverError(err) }), severity: "error" });
       }
       props.onOpenMeeting?.(id);
     } catch (err) {

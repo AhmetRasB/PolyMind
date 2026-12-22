@@ -157,8 +157,9 @@ export function peopleCount(e: CalEvent): number {
   return seen.size;
 }
 
-function localeTag(lang: string): string | undefined {
-  return lang === "tr" ? "tr-TR" : undefined;
+/** The app language, not the browser's: an English page shows English dates on a Turkish system too. */
+function localeTag(lang: string): string {
+  return lang === "tr" ? "tr-TR" : "en-US";
 }
 
 /** Intl formatting that never throws: a damaged time (NaN, out of range) gives "". */
@@ -174,16 +175,19 @@ function fmt(ms: number, lang: string, options: Intl.DateTimeFormatOptions): str
 }
 
 export function timeRange(e: Pick<CalEvent, "startMs" | "endMs">, lang: string): string {
-  const opts: Intl.DateTimeFormatOptions = { hour: "2-digit", minute: "2-digit" };
+  // 24 h "16:42" in Turkish, "4:42 PM" (no leading zero) in English.
+  const opts: Intl.DateTimeFormatOptions = { hour: lang === "tr" ? "2-digit" : "numeric", minute: "2-digit" };
   if (e.endMs > e.startMs) {
-    return `${fmt(e.startMs, lang, opts)} - ${fmt(e.endMs, lang, opts)}`;
+    return `${fmt(e.startMs, lang, opts)} \u2013 ${fmt(e.endMs, lang, opts)}`;
   }
   return fmt(e.startMs, lang, opts);
 }
 
-/** "Tue 22 Dec" for a time. */
+/** "Tue, Dec 22" / "Sal, 22 Ara" for a time: the weekday first, as people say it. */
 export function meetingDayText(ms: number, lang: string): string {
-  return fmt(ms, lang, { weekday: "short", day: "numeric", month: "short" });
+  const weekday = fmt(ms, lang, { weekday: "short" });
+  const day = fmt(ms, lang, { day: "numeric", month: "short" });
+  return weekday && day ? `${weekday}, ${day}` : "";
 }
 
 export function dayLabel(e: CalEvent, lang: string): string {

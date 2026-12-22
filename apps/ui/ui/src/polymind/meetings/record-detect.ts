@@ -4,7 +4,9 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { pmr } from "./record-i18n.ts";
+import { recordingStatus } from "./record-global.tsx";
 import { detectionToast, type Detected } from "./record-logic.ts";
+import { startRecordingWithNotice } from "./record-start.ts";
 import { serverError, serverText } from "./server-i18n.ts";
 
 const EVENT = "polymind.meetings.event";
@@ -16,6 +18,11 @@ export function installMeetingDetect(app: ApplicationContext): void {
 
   function toast(d: Detected) {
     shown.add(d.id);
+    // A recording already runs: "Record?" could only fail.
+    const st = recordingStatus();
+    if (st && st.state !== "idle") {
+      return;
+    }
     showToast({
       message: pmr("detect.toast", { app: d.app }),
       description: serverText(d.reason),
@@ -39,18 +46,16 @@ export function installMeetingDetect(app: ApplicationContext): void {
       return;
     }
     try {
-      const r = await client.request<{ meetingId: string }>("polymind.meetings.record.start", {
+      const r = await startRecordingWithNotice<{ meetingId: string }>((method, params) => client.request(method, params ?? {}), {
         title: `${d.app} ${new Date().toLocaleString(getLocale() === "tr" ? "tr-TR" : undefined, { dateStyle: "medium", timeStyle: "short" })}`,
         summaryLanguage: getLocale() === "tr" ? "tr" : "en",
       });
+      if (!r) {
+        return;
+      }
       showToast({ message: pmr("detect.started"), severity: "success" });
       app.navigate("meetings", { search: `?id=${encodeURIComponent(r.meetingId)}` });
     } catch (e) {
-      const code = (e as { code?: string; gatewayCode?: string })?.code ?? (e as { gatewayCode?: string })?.gatewayCode;
-      // The one-time recording notice is confirmed on the Meetings page: take the user there.
-      if (code === "CONSENT_REQUIRED") {
-        app.navigate("meetings", { search: "" });
-      }
       showToast({ message: pmr("toast.failed", { message: serverError(e) }), severity: "error" });
     }
   }

@@ -15,8 +15,10 @@ import { Badge, ErrorNote, Field, SearchField, StudioDialog } from "../studio/ui
 import { CalendarPanel } from "./calendar-panel.tsx";
 import { RecordPanel } from "./record-panel.tsx";
 import { pm } from "./i18n.ts";
+import { recordingStatus } from "./record-global.tsx";
 import { pmr } from "./record-i18n.ts";
-import { serverError, serverText } from "./server-i18n.ts";
+import { isThisMeeting } from "./record-logic.ts";
+import { serverCode, serverError, serverText } from "./server-i18n.ts";
 import { plainTitle } from "../chat/titles.ts";
 import {
   clock,
@@ -24,6 +26,7 @@ import {
   extensionForMime,
   foldText,
   fromLocalInput,
+  isDuplicateItem,
   linesOf,
   meetingDateText,
   modelOptions,
@@ -33,6 +36,7 @@ import {
   segmentsToText,
   speakerKey,
   statusKey,
+  summaryIsStale,
   toLocalInput,
   type ActionItem,
   type Meeting,
@@ -45,6 +49,23 @@ import "../studio/studio.css";
 import "./meetings.css";
 
 const MAX_UPLOAD = 64 * 1024 * 1024;
+const MAX_TRANSCRIPT_CHARS = 2_000_000;
+
+/** Language and time zone for exports and messages the server writes: the UI language and this computer's date. */
+function exportLocale(): { language: string; tzOffsetMinutes: number } {
+  return { language: getLocale() === "tr" ? "tr" : "en", tzOffsetMinutes: -new Date().getTimezoneOffset() };
+}
+
+/** Whether a recording of this meeting runs right now (the recorder's own state, read on every page). */
+function recordingNow(m: Meeting): boolean {
+  return m.status === "recording" || isThisMeeting(recordingStatus(), m.id);
+}
+
+/** Whether any meeting is being recorded. */
+function anyRecording(): boolean {
+  const st = recordingStatus();
+  return !!st && st.state !== "idle";
+}
 
 type Project = { id: string; name: string };
 type TxModel = { ref: string; name: string; free: boolean; needsKey: boolean; local: boolean };
@@ -85,12 +106,23 @@ export function MeetingsPage(props: { search?: string }) {
   const [selected, setSelected] = createSignal(initialId());
   const [detail, setDetail] = createSignal<Meeting | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  // "This meeting no longer exists": kept apart from `error`, which every list refresh clears.
+  const [gone, setGone] = createSignal(false);
   const [projects, setProjects] = createSignal<Project[]>([]);
   const [caps, setCaps] = createSignal<Capabilities | null>(null);
   const [models, setModels] = createSignal<ModelOption[]>([]);
   const [form, setForm] = createSignal<"new" | "edit" | null>(null);
 
-  const fail = (e: unknown) => showToast({ message: pm("common.failed", { message: serverError(e) }), severity: "error" });
+  const fail = (e: unknown) => {
+    // Deleted in another window: leave it instead of failing every action on a record that is gone.
+    if (serverCode(e) === "MEETING_NOT_FOUND") {
+      select("");
+      setGone(true);
+      void loadList();
+      return;
+    }
+    showToast({ message: pm("common.failed", { message: serverError(e) }), severity: "error" });
+  };
 
   // Searches and refreshes overlap: only the newest list request may publish (a slow older search must not win).
   let listSeq = 0;
@@ -121,13 +153,17 @@ export function MeetingsPage(props: { search?: string }) {
         setError(null);
       }
     } catch (e) {
+      const missing = serverCode(e) === "MEETING_NOT_FOUND";
       if (selected() === id) {
         setDetail(null);
-        if (!quiet) {
+        if (!quiet || missing) {
           select("");
         }
       }
-      if (!quiet) {
+      if (missing) {
+        setGone(true);
+        void loadList();
+      } else if (!quiet) {
         setError(serverError(e));
       }
     }
@@ -135,6 +171,9 @@ export function MeetingsPage(props: { search?: string }) {
   function select(id: string) {
     setSelected(id);
     setDetail(null);
+    if (id) {
+      setGone(false);
+    }
     try {
       const url = new URL(window.location.href);
       if (id) {
@@ -209,6 +248,28 @@ export function MeetingsPage(props: { search?: string }) {
     },
   );
 
+  // Back to this tab or window: what another tab changed meanwhile is shown (the server merges each change, so
+  // nothing is overwritten, but the screen would be stale).
+  createEffect(
+    () => true,
+    () => {
+      const onVisible = () => {
+        if (document.visibilityState === "visible" && gw.connected()) {
+          void loadList();
+          if (selected()) {
+            void loadDetail(selected(), true);
+          }
+        }
+      };
+      document.addEventListener("visibilitychange", onVisible);
+      window.addEventListener("focus", onVisible);
+      return () => {
+        document.removeEventListener("visibilitychange", onVisible);
+        window.removeEventListener("focus", onVisible);
+      };
+    },
+  );
+
   // A link to another meeting while the page is open (banner "Open meeting", detected-meeting toast).
   createEffect(
     () => idFromSearch(props.search ?? ""),
@@ -253,6 +314,11 @@ export function MeetingsPage(props: { search?: string }) {
             }
           >
             <ErrorNote message={error()} onRetry={() => void loadList()} />
+            <Show when={gone()}>
+              <p class="studio-note meetings-gone" role="status">
+                {pm("detail.notFound")}
+              </p>
+            </Show>
             <CalendarPanel onOpenMeeting={select} onMeetingsChanged={() => void loadList()} />
             <div class="meetings-layout">
               <aside class="meetings-list" aria-label={pm("list.aria")}>
@@ -278,7 +344,13 @@ export function MeetingsPage(props: { search?: string }) {
                                   type="button"
                                   class={["meetings-row", { "meetings-row--active": selected() === r().id }]}
                                   aria-current={selected() === r().id ? "true" : undefined}
-                                  onClick={() => select(r().id)}
+                                  onClick={() => {
+                                    select(r().id);
+                                    // Narrow screens stack the list above the detail: show the meeting that opened.
+                                    if (window.matchMedia?.("(max-width: 960px)").matches) {
+                                      requestAnimationFrame(() => document.querySelector(".meetings-detail")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+                                    }
+                                  }}
                                 >
                                   <span class="meetings-row__title">{r().title}</span>
                                   <span class="meetings-row__meta">
@@ -388,11 +460,21 @@ function MeetingFormDialog(props: {
       setErr(errorMessage(e));
     }
   }
+  // A plain flag: Enter and a click in the same tick would both see the busy signal still false.
+  let submitting = false;
   async function submit() {
+    if (submitting) {
+      return;
+    }
     if (!title().trim()) {
       setErr(pm("form.needTitle"));
       return;
     }
+    if (!editing && transcript().length > MAX_TRANSCRIPT_CHARS) {
+      setErr(serverText("the transcript is too long"));
+      return;
+    }
+    submitting = true;
     setBusy(true);
     setErr(null);
     try {
@@ -416,18 +498,36 @@ function MeetingFormDialog(props: {
     } catch (e) {
       setErr(serverError(e));
     } finally {
+      submitting = false;
       setBusy(false);
     }
+  }
+  // Escape or Cancel on a new meeting with typed text asks first: the text would be lost.
+  async function close() {
+    const typed = !editing && (title().trim() !== "" || transcript().trim() !== "" || people().trim() !== "");
+    if (typed) {
+      const ok = await showConfirmDialog({
+        title: pm("form.confirmDiscard"),
+        message: pm("form.confirmDiscardMessage"),
+        confirmLabel: pm("form.discard"),
+        cancelLabel: pm("common.cancel"),
+        danger: true,
+      });
+      if (!ok) {
+        return;
+      }
+    }
+    props.onClose();
   }
   return (
     <StudioDialog
       label={editing ? pm("form.editTitle") : pm("form.newTitle")}
       width={560}
       busy={busy()}
-      onClose={props.onClose}
+      onClose={() => void close()}
       footer={
         <>
-          <button type="button" class="btn" disabled={busy()} onClick={props.onClose}>
+          <button type="button" class="btn" disabled={busy()} onClick={() => void close()}>
             {pm("common.cancel")}
           </button>
           <button type="button" class="btn primary" disabled={busy()} onClick={() => void submit()}>
@@ -445,6 +545,12 @@ function MeetingFormDialog(props: {
           placeholder={pm("form.titlePlaceholder")}
           value={title()}
           onInput={(e) => setTitle(e.currentTarget.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && !e.isComposing) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
         />
       </Field>
       <div class="meetings-grid2">
@@ -482,7 +588,7 @@ function MeetingFormDialog(props: {
             }}
           />
           <button type="button" class="btn btn--sm" onClick={() => fileInput?.click()}>
-            <Icon name="download" />
+            <Icon name="fileText" />
             {pm("form.importFile")}
           </button>
         </div>
@@ -553,6 +659,7 @@ function MeetingDetail(props: {
       const res = await gw.call<{ filename: string; mimeType: string; text: string }>("polymind.meetings.export", {
         id: m().id,
         format,
+        ...exportLocale(),
       });
       downloadText(res.filename, res.mimeType, res.text);
       showToast({ message: pm("detail.exported", { name: res.filename }), severity: "success" });
@@ -565,6 +672,7 @@ function MeetingDetail(props: {
       title: pm("detail.deleteTitle", { name: m().title }),
       message: pm("detail.deleteMessage"),
       confirmLabel: pm("common.delete"),
+      cancelLabel: pm("common.cancel"),
       danger: true,
     });
     if (!ok) {
@@ -631,7 +739,13 @@ function MeetingDetail(props: {
               </div>
             </Show>
           </span>
-          <button type="button" class="btn btn--sm btn--ghost danger" onClick={() => void remove()}>
+          <button
+            type="button"
+            class="btn btn--sm btn--ghost danger"
+            disabled={recordingNow(m())}
+            title={recordingNow(m()) ? pm("detail.deleteRecording") : undefined}
+            onClick={() => void remove()}
+          >
             <Icon name="trash" />
             {pm("common.delete")}
           </button>
@@ -686,7 +800,13 @@ function SummarySection(props: {
     },
   );
 
+  // Plain flags guard the actions: a double click lands twice in one tick, before a signal read would see the change.
+  let generating = false;
   async function generate() {
+    if (generating) {
+      return;
+    }
+    generating = true;
     setBusy(true);
     setFailure(null);
     try {
@@ -697,43 +817,58 @@ function SummarySection(props: {
       });
       props.onChange(res.meeting);
     } catch (e) {
-      setFailure(pm("summary.failed", { message: serverError(e) }));
+      if (serverCode(e) === "MEETING_NOT_FOUND") {
+        props.fail(e);
+      } else {
+        setFailure(pm("summary.failed", { message: serverError(e) }));
+      }
     } finally {
+      generating = false;
       setBusy(false);
     }
   }
   const items = () => s()?.actionItems ?? [];
-  // Each change sends the whole list, built from the list on screen. Two quick clicks before the first answer would
-  // build the second list from the stale one and undo the first change, so the list is locked while a save runs.
-  const [itemsBusy, setItemsBusy] = createSignal(false);
-  async function saveItems(next: Array<ActionItem | { text: string }>): Promise<boolean> {
-    if (itemsBusy()) {
-      return false;
-    }
-    setItemsBusy(true);
-    try {
-      return await props.patch({ summary: { actionItems: next } });
-    } finally {
-      setItemsBusy(false);
-    }
-  }
-  const toggle = (id: string) => void saveItems(items().map((a) => (a.id === id ? { ...a, done: !a.done } : a)));
-  const removeItem = (id: string) => void saveItems(items().filter((a) => a.id !== id));
+  // Each change is one operation on one item, applied by the server to the list as stored now: quick clicks and other
+  // tabs change their own item and never undo each other (a whole list built from the screen would).
+  const [adding, setAdding] = createSignal(false);
+  let addInFlight = false;
+  const itemOp = (op: Record<string, unknown>) => props.patch({ actionItem: op });
+  const toggle = (a: ActionItem) => void itemOp({ op: "set", id: a.id, done: !a.done });
+  const removeItem = (id: string) => void itemOp({ op: "remove", id });
+  const [itemError, setItemError] = createSignal<string | null>(null);
   async function addItem() {
     const text = newItem().trim();
-    if (!text) {
+    if (!text || addInFlight) {
       return;
     }
-    if (await saveItems([...items(), { text }])) {
-      setNewItem("");
+    if (isDuplicateItem(items(), text)) {
+      setItemError(pm("actions.duplicate"));
+      return;
+    }
+    addInFlight = true;
+    setAdding(true);
+    setItemError(null);
+    try {
+      if (await itemOp({ op: "add", text })) {
+        setNewItem("");
+      }
+    } finally {
+      addInFlight = false;
+      setAdding(false);
     }
   }
+  let sendInFlight = false;
   async function send() {
+    if (sendInFlight) {
+      return;
+    }
+    sendInFlight = true;
     setSending(true);
     try {
       const res = await gw.call<{ sent: number; sessionKey: string }>("polymind.meetings.sendActionItems", {
         id: props.meeting.id,
         sessionKey: session(),
+        ...exportLocale(),
       });
       showToast({
         message: pm("actions.sent", { n: res.sent }),
@@ -744,6 +879,7 @@ function SummarySection(props: {
     } catch (e) {
       props.fail(e);
     } finally {
+      sendInFlight = false;
       setSending(false);
     }
   }
@@ -758,7 +894,9 @@ function SummarySection(props: {
               <span>{pm("summary.model")}</span>
               <select class="settings-select settings-input" value={model()} onChange={(e) => setModel(e.currentTarget.value)}>
                 <option value="">{pm("summary.modelAuto")}</option>
-                <For each={props.models}>{(o) => <option value={o.ref}>{`${o.providerName} · ${o.name}`}</option>}</For>
+                <For each={props.models}>
+                  {(o) => <option value={o.ref}>{`${o.providerName} · ${o.name}${o.free ? ` · ${pm("summary.free")}` : ""}`}</option>}
+                </For>
               </select>
             </label>
             <label class="meetings-inline">
@@ -797,25 +935,31 @@ function SummarySection(props: {
                     {pm("summary.heuristic")}
                   </p>
                 </Show>
+                <Show when={summaryIsStale(props.meeting)}>
+                  <p class="studio-note meetings-stale" role="note">
+                    {pm("summary.stale")}
+                  </p>
+                </Show>
                 <h3 class="meetings-h3">{pm("summary.overview")}</h3>
                 <p class="meetings-overview">{sum().overview}</p>
                 <h3 class="meetings-h3">{pm("summary.decisions")}</h3>
                 <Show when={sum().decisions.length > 0} fallback={<p class="studio-note">{pm("summary.noDecisions")}</p>}>
                   <ul class="meetings-bullets">
-                    <For each={sum().decisions}>{(d) => <li>{d}</li>}</For>
+                    <For each={sum().decisions}>{(d) => <li dir="auto">{d}</li>}</For>
                   </ul>
                 </Show>
                 <h3 class="meetings-h3">{pm("summary.risks")}</h3>
                 <Show when={sum().risks.length > 0} fallback={<p class="studio-note">{pm("summary.noRisks")}</p>}>
                   <ul class="meetings-bullets">
-                    <For each={sum().risks}>{(d) => <li>{d}</li>}</For>
+                    <For each={sum().risks}>{(d) => <li dir="auto">{d}</li>}</For>
                   </ul>
                 </Show>
-                <Show when={sum().model}>
+                <Show when={sum().model} fallback={<Show when={sum().edited}><p class="studio-note">{pm("summary.edited")}</p></Show>}>
                   {(name) => {
                     // POLYMIND: the catalog name ("Claude Code · Haiku"), not the raw ref
                     const known = () => props.models.find((o) => o.ref === name());
-                    return <p class="studio-note">{pm("summary.byModel", { model: known() ? `${known()!.providerName} · ${known()!.name}` : name() })}</p>;
+                    const label = () => (known() ? `${known()!.providerName} · ${known()!.name}` : name());
+                    return <p class="studio-note">{pm(sum().edited ? "summary.editedBy" : "summary.byModel", { model: label() })}</p>;
                   }}
                 </Show>
               </div>
@@ -832,8 +976,10 @@ function SummarySection(props: {
                 {(a) => (
                   <li class="meetings-action">
                     <label class="meetings-action__main">
-                      <input type="checkbox" checked={a().done} disabled={itemsBusy()} onChange={() => toggle(a().id)} />
-                      <span class={{ "meetings-action__done": a().done }}>{a().text}</span>
+                      <input type="checkbox" checked={a().done} onChange={() => toggle(a())} />
+                      <span class={["meetings-action__text", { "meetings-action__done": a().done }]} dir="auto">
+                        {a().text}
+                      </span>
                     </label>
                     <span class="meetings-action__chips">
                       <Show when={a().owner}>
@@ -848,7 +994,6 @@ function SummarySection(props: {
                       class="btn btn--sm btn--ghost"
                       title={pm("actions.remove")}
                       aria-label={pm("actions.remove")}
-                      disabled={itemsBusy()}
                       onClick={() => removeItem(a().id)}
                     >
                       <Icon name="x" />
@@ -870,14 +1015,23 @@ function SummarySection(props: {
               type="text"
               placeholder={pm("actions.addPlaceholder")}
               aria-label={pm("actions.addPlaceholder")}
+              maxlength={500}
               value={newItem()}
-              onInput={(e) => setNewItem(e.currentTarget.value)}
+              onInput={(e) => {
+                setNewItem(e.currentTarget.value);
+                setItemError(null);
+              }}
             />
-            <button type="submit" class="btn btn--sm" disabled={!newItem().trim() || itemsBusy()}>
+            <button type="submit" class="btn btn--sm" disabled={!newItem().trim() || adding()}>
               <Icon name="plus" />
               {pm("actions.add")}
             </button>
           </form>
+          <Show when={itemError()}>
+            <p class="studio-note meetings-warn" role="alert">
+              {itemError()}
+            </p>
+          </Show>
           <Show when={items().length > 0}>
             <div class="meetings-send">
               <div>
@@ -929,6 +1083,25 @@ function SummaryEditDialog(props: {
   const [decisions, setDecisions] = createSignal(props.decisions.join("\n"));
   const [risks, setRisks] = createSignal(props.risks.join("\n"));
   const [busy, setBusy] = createSignal(false);
+  const [err, setErr] = createSignal<string | null>(null);
+  let saving = false;
+  async function save() {
+    if (saving) {
+      return;
+    }
+    if (!overview().trim()) {
+      setErr(pm("summary.needOverview"));
+      return;
+    }
+    saving = true;
+    setBusy(true);
+    try {
+      await props.onSave({ overview: overview(), decisions: linesOf(decisions()), risks: linesOf(risks()) });
+    } finally {
+      saving = false;
+      setBusy(false);
+    }
+  }
   return (
     <StudioDialog
       label={pm("summary.editTitle")}
@@ -944,19 +1117,24 @@ function SummaryEditDialog(props: {
             type="button"
             class="btn primary"
             disabled={busy()}
-            onClick={async () => {
-              setBusy(true);
-              await props.onSave({ overview: overview(), decisions: linesOf(decisions()), risks: linesOf(risks()) });
-              setBusy(false);
-            }}
+            onClick={() => void save()}
           >
             {pm("common.save")}
           </button>
         </>
       }
     >
+      <ErrorNote message={err()} />
       <Field label={pm("summary.overviewField")}>
-        <textarea class="settings-input studio-textarea" rows={4} value={overview()} onInput={(e) => setOverview(e.currentTarget.value)} />
+        <textarea
+          class="settings-input studio-textarea"
+          rows={4}
+          value={overview()}
+          onInput={(e) => {
+            setOverview(e.currentTarget.value);
+            setErr(null);
+          }}
+        />
       </Field>
       <Field label={pm("summary.decisionsField")}>
         <textarea class="settings-input studio-textarea" rows={4} value={decisions()} onInput={(e) => setDecisions(e.currentTarget.value)} />
@@ -1045,6 +1223,35 @@ function TranscriptSection(props: {
       props.fail(e);
     }
   }
+  // The audio Polymind kept (a recording cut short by a crash, or one whose live transcript failed).
+  let savedInFlight = false;
+  async function transcribeSaved() {
+    if (savedInFlight || !txModel()) {
+      if (!txModel()) {
+        showToast({ message: pm("audio.pickModelFirst"), severity: "error" });
+      }
+      return;
+    }
+    savedInFlight = true;
+    try {
+      const res = await gw.call<{ meeting: Meeting }>("polymind.meetings.transcribe", {
+        id: m().id,
+        models: [txModel()],
+        existingAudio: true,
+        language: spoken() || undefined,
+      });
+      props.onChange(res.meeting);
+      showToast({ message: pm("audio.started"), severity: "success" });
+    } catch (e) {
+      props.fail(e);
+    } finally {
+      savedInFlight = false;
+    }
+  }
+  const savedAudioNote = () => {
+    const code = m().errorCode ?? "";
+    return !!m().audio && !!m().error && m().status !== "failed" && (code === "RECORDING_INTERRUPTED" || code === "LIVE_TRANSCRIPTION_FAILED");
+  };
   async function cancel() {
     try {
       const res = await gw.call<{ meeting: Meeting }>("polymind.meetings.cancelTranscription", { id: m().id });
@@ -1176,6 +1383,16 @@ function TranscriptSection(props: {
           <Show when={m().status === "failed" && m().error}>
             <ErrorNote message={pm("audio.failed", { message: serverText(m().error) })} />
           </Show>
+          <Show when={savedAudioNote()}>
+            <div class="meetings-progress" role="note">
+              <div class="meetings-progress__text">
+                <span class="studio-note">{serverText(m().error)}</span>
+              </div>
+              <button type="button" class="btn btn--sm" disabled={transcribing() || usable().length === 0 || recordingNow(m())} onClick={() => void transcribeSaved()}>
+                {pm("audio.transcribeSaved")}
+              </button>
+            </div>
+          </Show>
           <Show when={transcribing() ? null : m().audio}>
             {(a) => <p class="studio-note">{pm("audio.file", { name: a().name, size: formatBytes(a().size) })}</p>}
           </Show>
@@ -1208,7 +1425,8 @@ function TranscriptSection(props: {
                 <button
                   type="button"
                   class="btn"
-                  disabled={transcribing() || usable().length === 0 || starting() || m().status === "recording"}
+                  disabled={transcribing() || usable().length === 0 || starting() || anyRecording()}
+                  title={anyRecording() ? pm("record.otherRunning") : undefined}
                   onClick={() => void startRecording()}
                 >
                   <Icon name="mic" />
@@ -1238,7 +1456,13 @@ function TranscriptSection(props: {
         description={pm("transcript.hint")}
         count={m().segments.length || undefined}
         actions={
-          <button type="button" class="btn btn--sm" disabled={transcribing()} onClick={() => setEditing(true)}>
+          <button
+            type="button"
+            class="btn btn--sm"
+            disabled={transcribing() || recordingNow(m())}
+            title={recordingNow(m()) ? pm("transcript.recordingLocked") : undefined}
+            onClick={() => setEditing(true)}
+          >
             <Icon name="pencil" />
             {pm("transcript.editText")}
           </button>
@@ -1254,12 +1478,17 @@ function TranscriptSection(props: {
               value={find()}
               onInput={(e) => setFind(e.currentTarget.value)}
             />
+            <Show when={find().trim() && visible().length === 0}>
+              <p class="studio-note" role="status">
+                {pm("transcript.noMatch")}
+              </p>
+            </Show>
             <ol class="meetings-timeline">
               <For each={visible()} keyed={(s) => s.seq}>
                 {(s) => (
                   <li class="meetings-seg">
                     <span class="meetings-seg__time">{s().startMs == null ? `#${s().seq + 1}` : clock(s().startMs ?? 0)}</span>
-                    <span class="meetings-seg__body">
+                    <span class="meetings-seg__body" dir="auto">
                       <Show when={s().speaker}>
                         <strong class="meetings-seg__who">{speakerLabel(s().speaker)}</strong>{" "}
                       </Show>
@@ -1291,6 +1520,7 @@ function TranscriptSection(props: {
 function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave: (text: string) => Promise<void> }) {
   const [text, setText] = createSignal(props.text);
   const [busy, setBusy] = createSignal(false);
+  let saving = false;
   let fileInput: HTMLInputElement | undefined;
   return (
     <StudioDialog
@@ -1308,9 +1538,17 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
             class="btn primary"
             disabled={busy()}
             onClick={async () => {
+              if (saving) {
+                return;
+              }
+              saving = true;
               setBusy(true);
-              await props.onSave(text());
-              setBusy(false);
+              try {
+                await props.onSave(text());
+              } finally {
+                saving = false;
+                setBusy(false);
+              }
             }}
           >
             {pm("common.save")}
@@ -1318,7 +1556,7 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
         </>
       }
     >
-      <Field label={pm("transcript.editTitle")} hint={pm("transcript.editHint")}>
+      <Field label={pm("transcript.field")} hint={pm("transcript.editHint")}>
         <textarea
           class="settings-input studio-textarea meetings-bigtext"
           rows={14}
@@ -1341,7 +1579,7 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
           }}
         />
         <button type="button" class="btn btn--sm" onClick={() => fileInput?.click()}>
-          <Icon name="download" />
+          <Icon name="fileText" />
           {pm("form.importFile")}
         </button>
       </div>
@@ -1354,28 +1592,60 @@ function TranscriptEditDialog(props: { text: string; onClose: () => void; onSave
 function NotesSection(props: { meeting: Meeting; patch: (params: Record<string, unknown>) => Promise<boolean> }) {
   const [text, setText] = createSignal(props.meeting.notes);
   const [saving, setSaving] = createSignal(false);
+  // The text last sent for this meeting: a plain value, so a blur and a timer in the same tick do not both send it.
+  let sentFor = { id: props.meeting.id, text: props.meeting.notes };
+  let timer: ReturnType<typeof setTimeout> | undefined;
   // Another meeting was opened: show its notes.
   createEffect(
     () => props.meeting.id,
     () => {
+      clearTimeout(timer);
+      sentFor = { id: props.meeting.id, text: props.meeting.notes };
       setText(props.meeting.notes);
     },
   );
   const dirty = () => text() !== props.meeting.notes;
-  async function save() {
-    // Clicking Save also blurs the text box: without the saving check both would send the same notes.
-    if (!dirty() || saving()) {
+  async function save(quiet = false) {
+    clearTimeout(timer);
+    const id = props.meeting.id;
+    const value = text();
+    if (value === props.meeting.notes || (sentFor.id === id && sentFor.text === value)) {
       return;
     }
+    sentFor = { id, text: value };
     setSaving(true);
     try {
-      if (await props.patch({ notes: text() })) {
+      if ((await props.patch({ notes: value })) && !quiet) {
         showToast({ message: pm("notes.saved"), severity: "success" });
       }
     } finally {
       setSaving(false);
     }
   }
+  // Typing saves on its own after a short pause, so a reload or a closed window loses nothing.
+  function typed(value: string) {
+    setText(value);
+    clearTimeout(timer);
+    timer = setTimeout(() => void save(true), 1500);
+  }
+  createEffect(
+    () => true,
+    () => {
+      const warn = (e: BeforeUnloadEvent) => {
+        if (dirty()) {
+          void save(true);
+          e.preventDefault();
+        }
+      };
+      window.addEventListener("beforeunload", warn);
+      return () => {
+        window.removeEventListener("beforeunload", warn);
+        // Leaving the meeting: the blur of the text box already sent the notes; a timer must not fire for a meeting
+        // that is no longer shown.
+        clearTimeout(timer);
+      };
+    },
+  );
   return (
     <SettingsSection
       title={pm("notes.title")}
@@ -1393,7 +1663,7 @@ function NotesSection(props: { meeting: Meeting; patch: (params: Record<string, 
           aria-label={pm("notes.title")}
           placeholder={pm("notes.placeholder")}
           value={text()}
-          onInput={(e) => setText(e.currentTarget.value)}
+          onInput={(e) => typed(e.currentTarget.value)}
           onBlur={() => void save()}
         />
       </div>

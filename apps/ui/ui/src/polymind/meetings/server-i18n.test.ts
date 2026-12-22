@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { localizeServerText } from "./server-i18n.ts";
+import { localizeServerText, serverCode } from "./server-i18n.ts";
 
 const tr = (s: string | null | undefined) => localizeServerText(s, "tr");
 
@@ -61,5 +61,18 @@ describe("localizeServerText", () => {
   it("leaves unknown texts as they are", () => {
     expect(tr("upstream exploded")).toBe("upstream exploded");
     expect(tr("You: something | random")).toBe("You: something | random");
+  });
+});
+
+describe("serverCode", () => {
+  it("reads the detail code, then the gateway code, then the message", () => {
+    expect(serverCode({ details: { code: "MEETING_NOT_FOUND" }, gatewayCode: "INVALID_REQUEST" })).toBe("MEETING_NOT_FOUND");
+    expect(serverCode({ gatewayCode: "UNAVAILABLE" })).toBe("UNAVAILABLE");
+    expect(serverCode(new Error("x"))).toBe("");
+    expect(serverCode(null)).toBe("");
+  });
+  it("the new server texts read in Turkish", () => {
+    expect(tr("gateway request aborted")).not.toBe("gateway request aborted");
+    expect(tr("this file is not audio or video")).not.toBe("this file is not audio or video");
   });
 });

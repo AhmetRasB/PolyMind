@@ -10,7 +10,8 @@ import { errorMessage, useStudioGateway } from "../studio/api.ts";
 import { Badge, ErrorNote, StudioDialog } from "../studio/ui.tsx";
 import { clock, speakerKey, type Meeting } from "./logic.ts";
 import { pmr } from "./record-i18n.ts";
-import { serverError, serverText } from "./server-i18n.ts";
+import { serverCode, serverError, serverText } from "./server-i18n.ts";
+import { stopAlreadyDone } from "./record-global.tsx";
 import {
   applySegmentEvent,
   isBusyElsewhere,
@@ -32,7 +33,8 @@ import "./record.css";
 const START = "polymind.meetings.record.start";
 
 function Meter(props: { label: string; level: Level | null | undefined; off?: boolean }) {
-  const pct = () => (props.off ? 0 : levelPercent(props.level?.peak ?? props.level?.rms));
+  // A source that stopped sending (or a paused recording) shows no level, not the last one it had.
+  const pct = () => (props.off || props.level?.live === false ? 0 : levelPercent(props.level?.peak ?? props.level?.rms));
   return (
     <div class="recmeter" data-off={props.off ? "true" : undefined}>
       <span class="recmeter__label">{props.label}</span>
@@ -72,6 +74,8 @@ export function RecordPanel(props: {
   const [error, setError] = createSignal<string | null>(null);
   const [permOpen, setPermOpen] = createSignal(false);
   const [browserNote, setBrowserNote] = createSignal<string | null>(null);
+  // Between "stopped" and "done" the summary is being written: say so, or the panel looks finished and idle.
+  const [summarizing, setSummarizing] = createSignal(false);
 
   const lang = () => (getLocale() === "tr" ? "tr" : "en");
   const advertised = createMemo(() => {
@@ -178,6 +182,9 @@ export function RecordPanel(props: {
     } else if (kind === "state") {
       void refreshStatus();
       if (payload.meetingId === props.meeting.id) {
+        // A new state replaces an error of the step before it (a stop that "failed" while the recording was finishing).
+        setError(null);
+        setSummarizing(payload.state === "summarizing");
         if (payload.state === "stopped" || payload.state === "done" || payload.state === "recording") {
           void reloadMeeting();
         }
@@ -193,7 +200,13 @@ export function RecordPanel(props: {
     }
   });
 
+  // Plain flags: a double click lands twice in one tick, before a signal read would see the first click.
+  let startInFlight = false;
   async function doStart() {
+    if (startInFlight) {
+      return;
+    }
+    startInFlight = true;
     setError(null);
     setStarting(true);
     try {
@@ -207,10 +220,14 @@ export function RecordPanel(props: {
       });
       props.onChange(r.meeting);
       props.onListChange?.();
+      // The sources picked here are the next recording's default.
+      if (sources.length > 0 && JSON.stringify(sources) !== JSON.stringify(s?.sources ?? [])) {
+        void saveSettings({ sources }, true);
+      }
       showToast({ message: pmr("toast.started"), severity: "success" });
       await refreshStatus();
     } catch (e) {
-      const code = (e as { code?: string })?.code ?? (e as { gatewayCode?: string })?.gatewayCode;
+      const code = serverCode(e);
       const message = errorMessage(e);
       if (code === "CONSENT_REQUIRED" || message.includes("recording notice")) {
         setConsentOpen(true);
@@ -222,6 +239,7 @@ export function RecordPanel(props: {
         }
       }
     } finally {
+      startInFlight = false;
       setStarting(false);
     }
   }
@@ -238,32 +256,39 @@ export function RecordPanel(props: {
     await doStart();
   }
 
+  let consentInFlight = false;
   async function confirmConsent() {
     // A double click on the confirm button must not send two notices and two starts.
-    if (starting()) {
+    if (consentInFlight || startInFlight) {
       return;
     }
+    consentInFlight = true;
     setStarting(true);
     try {
       await gw.call("polymind.meetings.record.consent", { confirm: true });
       setConsentOpen(false);
       await refreshStatus();
     } catch (e) {
+      consentInFlight = false;
       setStarting(false);
       // The error shows in the panel, which the open dialog would hide.
       setConsentOpen(false);
       setError(serverError(e));
       return;
     }
+    consentInFlight = false;
+    setStarting(false);
     await doStart();
   }
 
   // One pause/resume/stop at a time: a second click on Stop while the first runs would only report "already finishing".
   const [controlling, setControlling] = createSignal(false);
+  let controlInFlight = false;
   async function control(method: "pause" | "resume" | "stop") {
-    if (controlling()) {
+    if (controlInFlight) {
       return;
     }
+    controlInFlight = true;
     setError(null);
     setControlling(true);
     try {
@@ -273,8 +298,14 @@ export function RecordPanel(props: {
         void reloadMeeting();
       }
     } catch (e) {
-      setError(serverError(e));
+      // Stopped from the banner or another tab a moment earlier: the recording is ending, which is what was asked.
+      if (method === "stop" && stopAlreadyDone(e)) {
+        await refreshStatus();
+      } else {
+        setError(serverError(e));
+      }
     } finally {
+      controlInFlight = false;
       setControlling(false);
     }
   }
@@ -294,7 +325,7 @@ export function RecordPanel(props: {
     }
   }
 
-  async function saveSettings(patch: Partial<RecSettings>) {
+  async function saveSettings(patch: Partial<RecSettings>, quiet = false) {
     try {
       const r = await gw.call<{ settings: RecSettings }>("polymind.meetings.record.setSettings", patch);
       setSettings(r.settings);
@@ -303,7 +334,9 @@ export function RecordPanel(props: {
         .then((d) => setBrowserNote(d.browserNote ?? null))
         .catch(() => undefined);
     } catch (e) {
-      showToast({ message: pmr("toast.failed", { message: serverError(e) }), severity: "error" });
+      if (!quiet) {
+        showToast({ message: pmr("toast.failed", { message: serverError(e) }), severity: "error" });
+      }
     }
   }
 
@@ -346,9 +379,9 @@ export function RecordPanel(props: {
     <Show when={advertised()}>
       <div class="recpanel" data-state={state()}>
         <Show when={active()}>
-          <div class="recbanner" data-kind={state()} role="status" aria-live="polite">
+          <div class="recbanner" data-kind={state()}>
             <span class="recbanner__dot" aria-hidden="true" />
-            <span class="recbanner__text">
+            <span class="recbanner__text" role="status" aria-live="polite">
               {state() === "recording"
                 ? pmr("banner.recording")
                 : state() === "paused"
@@ -359,6 +392,12 @@ export function RecordPanel(props: {
               <span class="recbanner__time">{pmr("timer", { time: clock(status()?.elapsedMs ?? 0) })}</span>
             </Show>
           </div>
+        </Show>
+
+        <Show when={summarizing() && !active()}>
+          <p class="studio-note" role="status">
+            {pmr("summarizing")}
+          </p>
         </Show>
 
         <div class="recpanel__head">
@@ -410,10 +449,10 @@ export function RecordPanel(props: {
 
         <div class="recmeters">
           <Show when={active() ? status()?.sources?.includes("mic") !== false : wantMic()}>
-            <Meter label={pmr("meter.you")} level={active() ? status()?.levels?.mic : null} off={!active()} />
+            <Meter label={pmr("meter.you")} level={active() ? status()?.levels?.mic : null} off={state() !== "recording"} />
           </Show>
           <Show when={active() ? status()?.sources?.includes("system") === true : wantSystem() && systemOk()}>
-            <Meter label={pmr("meter.others")} level={active() ? status()?.levels?.system : null} off={!active()} />
+            <Meter label={pmr("meter.others")} level={active() ? status()?.levels?.system : null} off={state() !== "recording"} />
           </Show>
         </div>
 
@@ -424,7 +463,7 @@ export function RecordPanel(props: {
               <button
                 type="button"
                 class="btn primary"
-                disabled={starting() || elsewhere() || props.blocked || (!wantMic() && !(wantSystem() && systemOk()))}
+                disabled={starting() || elsewhere() || props.blocked}
                 onClick={() => void startClicked()}
               >
                 <Icon name="radio" />

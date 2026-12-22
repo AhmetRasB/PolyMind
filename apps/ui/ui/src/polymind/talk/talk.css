@@ -115,6 +115,8 @@
 
 .pm-talk-log {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   gap: var(--space-3);
   max-height: 380px;
   overflow-y: auto;

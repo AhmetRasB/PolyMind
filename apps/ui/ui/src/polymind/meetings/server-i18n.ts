@@ -59,7 +59,20 @@ const EXACT: Record<string, string> = {
   "the transcription returned no text": "Yazıya dökme hiç metin döndürmedi.",
   "the recording was interrupted (the app closed); the audio up to the last few seconds was saved, add it for transcription":
     "Kayıt yarıda kesildi (uygulama kapandı); son birkaç saniyeye kadarki ses kaydedildi, yazıya dökmek için ekle.",
+  "the recording was interrupted (the app closed); the audio up to the last few seconds was saved and can be transcribed":
+    "Kayıt yarıda kesildi (uygulama kapandı); son birkaç saniyeye kadarki ses kaydedildi ve yazıya dökülebilir.",
   "the recording was interrupted before any audio was saved": "Kayıt, hiç ses kaydedilmeden yarıda kesildi.",
+  "no model is ready for an automatic summary (models of signed-in apps are only used when you pick one); add a key in Accounts & models or choose a model":
+    "Otomatik özet için hazır bir model yok (oturum açılmış uygulamaların modelleri yalnızca sen seçersen kullanılır); Hesaplar ve modeller'de bir anahtar ekle ya da bir model seç.",
+  "the action item is empty": "Yapılacak boş.",
+  "this action item is already on the list": "Bu yapılacak zaten listede.",
+  "this action item was removed meanwhile": "Bu yapılacak bu arada silindi.",
+  "this meeting has too many action items (100)": "Bu toplantının çok fazla yapılacağı var (en fazla 100).",
+  "this meeting has no saved audio to transcribe": "Bu toplantının yazıya dökülecek kayıtlı sesi yok.",
+  "this file is not audio or video": "Bu dosya ses ya da video değil.",
+  "no speech was heard": "Hiç konuşma duyulmadı.",
+  // connection to the app (the gateway client's own texts)
+  "gateway not connected": "Polymind'a bağlı değil.",
   // recording
   "choose at least one audio source (microphone or meeting app audio)": "Kaydetmek için en az bir kaynak seç: mikrofonun veya toplantı uygulamasının sesi.",
   "source must be mic or system": "Kaynak mikrofon ya da toplantı sesi olmalı.",
@@ -131,6 +144,13 @@ const RULES: readonly Rule[] = [
     "Kullanılabilir bir yazıya dökme modeli yok: Hesaplar ve modeller'de bir Groq anahtarı ekle ya da yerel bir whisper sunucusu başlat.",
   ],
   [/^meeting record is damaged: ([\s\S]*)$/u, "Toplantı kaydı bozuk: $1"],
+  [/^unknown action item change: ([\s\S]*)$/u, "Bilinmeyen yapılacak değişikliği: $1"],
+  [/^gateway closed \(\d+\)[\s\S]*$/u, "Polymind ile bağlantı koptu."],
+  [/^gateway request aborted[\s\S]*$/u, "İstek durduruldu."],
+  [
+    /^nothing could be transcribed live \(([\s\S]*)\); the audio was saved, you can transcribe the recording file$/u,
+    "Canlı olarak hiçbir şey yazıya dökülemedi ($1); ses kaydedildi, kayıt dosyasını yazıya dökebilirsin.",
+  ],
   [/^([A-Za-z]+) is required$/u, "$1 gerekli."],
   [/^([A-Za-z]+) is too long$/u, "$1 çok uzun."],
   [/^the model could not be reached: ([\s\S]*)$/u, "Modele ulaşılamadı: $1"],
@@ -254,4 +274,15 @@ export function serverError(error: unknown): string {
     message = String(error);
   }
   return serverText(message);
+}
+
+/** The stable code of a failed gateway call (`details.code` from the server, else the gateway's own code). */
+export function serverCode(error: unknown): string {
+  const o = (error ?? {}) as { details?: { code?: unknown }; gatewayCode?: unknown; code?: unknown; message?: unknown };
+  const code = o.details?.code ?? o.gatewayCode ?? o.code;
+  if (typeof code === "string" && code) {
+    return code;
+  }
+  // Older error objects carry only the text.
+  return /recording notice/u.test(String(o.message ?? "")) ? "CONSENT_REQUIRED" : "";
 }

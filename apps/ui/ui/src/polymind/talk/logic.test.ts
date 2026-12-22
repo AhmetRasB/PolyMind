@@ -131,6 +131,15 @@ describe("browser voices", () => {
     expect(voiceQuality(voices[2]!)).toBe(2);
     expect(voiceQuality(voices[1]!)).toBe(0);
   });
+  it("never picks a macOS novelty voice on its own", () => {
+    const pool = [
+      { name: "Bad News", lang: "en-US", localService: true },
+      { name: "Whisper", lang: "en-US", localService: true },
+      { name: "Samantha", lang: "en-US", localService: true },
+    ];
+    expect(voiceQuality(pool[0]!)).toBe(-1);
+    expect(pickBrowserVoice(pool, "en")?.name).toBe("Samantha");
+  });
   it("picks the premium Turkish voice, never another language", () => {
     expect(pickBrowserVoice(voices, "tr", "", "tr-TR")?.name).toBe("Yelda (Premium)");
     expect(pickBrowserVoice(voices.slice(0, 2), "tr")?.name).toBe("Yelda");

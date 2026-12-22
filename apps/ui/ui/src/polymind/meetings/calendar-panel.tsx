@@ -24,6 +24,7 @@ import {
   type CalSource,
 } from "./calendar-logic.ts";
 import { CalendarSourcesDialog } from "./calendar-sources.tsx";
+import { startRecordingWithNotice } from "./record-start.ts";
 import { serverError } from "./server-i18n.ts";
 import "./calendar.css";
 
@@ -79,6 +80,9 @@ export function ProviderIcon(props: { provider?: string | null }) {
   );
 }
 
+const dismissedReminders = new Set<string>();
+const toastedReminders = new Set<string>();
+
 export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onMeetingsChanged?: () => void }) {
   const gw = useStudioGateway();
   const [data, setData] = createSignal<CalendarData | null>(null);
@@ -87,11 +91,13 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
   const [error, setError] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
   const [dialog, setDialog] = createSignal(false);
-  const [dismissed, setDismissed] = createSignal<ReadonlySet<string>>(new Set());
+  // Remembered for this app session (not per page visit): a dismissed reminder stays dismissed when the user comes
+  // back to Meetings, and its toast is not shown again.
+  const [dismissed, setDismissed] = createSignal<ReadonlySet<string>>(new Set(dismissedReminders));
   const [busy, setBusy] = createSignal<string | null>(null);
   const [dragging, setDragging] = createSignal(false);
   const [refreshing, setRefreshing] = createSignal(false);
-  const toasted = new Set<string>();
+  const toasted = toastedReminders;
 
   const lang = () => (getLocale() === "tr" ? "tr" : "en");
   const fail = (e: unknown) => showToast({ message: cal("toast.failed", { message: serverError(e) }), severity: "error" });
@@ -215,8 +221,11 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
         return;
       }
       try {
-        await gw.call(RECORD_METHOD, { meetingId: id });
-        showToast({ message: cal("toast.recordStarted"), severity: "success" });
+        // The first recording asks for the recording notice here, as the recorder on the meeting page does.
+        const started = await startRecordingWithNotice((method, params) => gw.call(method, params), { meetingId: id, summaryLanguage: lang() });
+        if (started) {
+          showToast({ message: cal("toast.recordStarted"), severity: "success" });
+        }
       } catch (err) {
         showToast({ message: cal("toast.recordFailed", { message: serverError(err) }), severity: "error" });
       }
@@ -231,9 +240,10 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
   async function refreshAll() {
     setRefreshing(true);
     try {
-      await gw.call("polymind.calendar.sources.refresh", {});
+      const r = await gw.call<{ results?: Array<{ ok?: boolean }> }>("polymind.calendar.sources.refresh", {});
       await load();
-      showToast({ message: cal("toast.refreshed"), severity: "success" });
+      const bad = (r?.results ?? []).filter((x) => x.ok === false).length;
+      showToast(bad > 0 ? { message: cal("toast.refreshedSome", { n: bad }), severity: "warning" } : { message: cal("toast.refreshed"), severity: "success" });
     } catch (e) {
       fail(e);
     } finally {
@@ -288,7 +298,13 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
           setDragging(true);
         }
       }}
-      onDragLeave={() => setDragging(false)}
+      onDragLeave={(e) => {
+        // Moving over a child row also fires dragleave: only leaving the panel itself hides the overlay.
+        const to = e.relatedTarget;
+        if (!(to instanceof Node) || !e.currentTarget.contains(to)) {
+          setDragging(false);
+        }
+      }}
       onDrop={(e) => {
         setDragging(false);
         const files = Array.from(e.dataTransfer?.files ?? []);
@@ -336,7 +352,10 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
         busy={busy()}
         onJoin={(e) => void openExternal(gw, e.joinUrl!)}
         onRecord={(e) => void record(e)}
-        onDismiss={(e) => setDismissed((s) => new Set([...s, e.id]))}
+        onDismiss={(e) => {
+          dismissedReminders.add(e.id);
+          setDismissed((s) => new Set([...s, e.id]));
+        }}
       />
 
       <Show when={loaded()} fallback={<p class="studio-note">{cal("loading")}</p>}>
@@ -352,7 +371,7 @@ export function CalendarPanel(props: { onOpenMeeting?: (id: string) => void; onM
             </div>
           }
         >
-          <Show when={groups().length > 0} fallback={<p class="studio-note">{cal("empty.none")}</p>}>
+          <Show when={groups().length > 0} fallback={<p class="studio-note">{calendarCount() === 0 ? cal("empty.allOff") : cal("empty.none")}</p>}>
             <For each={groups()} keyed={(g) => g.key}>
               {(g) => (
                 <div class="calgroup">

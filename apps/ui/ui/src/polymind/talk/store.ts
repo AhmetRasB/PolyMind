@@ -282,7 +282,9 @@ function captureMessage(e: unknown): string {
   return formatUiError(e);
 }
 
-const isAbort = (e: unknown) => (e instanceof DOMException && e.name === "AbortError") || (e instanceof Error && e.name === "AbortError");
+/** An interrupted request: the browser's AbortError, or the gateway client's own "request aborted" error. */
+export const isAbort = (e: unknown) =>
+  (e instanceof DOMException && e.name === "AbortError") || (e instanceof Error && (e.name === "AbortError" || /^gateway request aborted/i.test(e.message)));
 
 /** Starts a conversation. Continuous: listens, answers and listens again. Push to talk: one turn, then idle. */
 export function startConversation(mode?: TalkMode): void {

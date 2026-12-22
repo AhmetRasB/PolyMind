@@ -94,9 +94,9 @@ function reasonFor(group: ModelGroup, chosen: string): string {
 
 const TR_REASONS: Record<string, string> = {
   "whisper-large-v3 / turbo runs on this computer and knows Turkish well": "whisper-large-v3 / turbo bu bilgisayarda çalışır ve Türkçeyi iyi bilir",
-  "Free with a Google AI Studio key, very good Turkish": "Google AI Studio anahtarıyla ücretsiz, çok iyi Türkçe",
-  "Free tier, Whisper large v3 handles Turkish well": "Ücretsiz katman, Whisper large v3 Türkçeyi iyi çözer",
-  "Free with a Google AI Studio key, natural Turkish voices (language is detected from the text)": "Google AI Studio anahtarıyla ücretsiz, doğal Türkçe sesler (dil metinden anlaşılır)",
+  "Works with a Google AI Studio key, very good Turkish": "Google AI Studio anahtarıyla çalışır, çok iyi Türkçe",
+  "Whisper large v3 handles Turkish well": "Whisper large v3 Türkçeyi iyi çözer",
+  "Works with a Google AI Studio key, natural Turkish voices (language is detected from the text)": "Google AI Studio anahtarıyla çalışır, doğal Türkçe sesler (dil metinden anlaşılır)",
 };
 
 function trReason(en: string): string {
@@ -241,7 +241,7 @@ function ConversationSection() {
               class="pm-talk-orb"
               data-active={active() ? "true" : "false"}
               data-talk-orb="true"
-              disabled={noStt()}
+              disabled={noStt() || (!active() && !connected())}
               aria-pressed={active() ? "true" : "false"}
               aria-label={active() ? tt("stop") : tt("start")}
               title={active() ? tt("stop") : tt("start")}
@@ -256,7 +256,7 @@ function ConversationSection() {
             class="pm-talk-orb"
             data-active={holding() ? "true" : "false"}
             data-talk-orb="true"
-            disabled={noStt() || (active() && !holding())}
+            disabled={noStt() || !connected() || (active() && !holding())}
             aria-label={holding() ? tt("holdActive") : tt("hold")}
             title={tt("holdHint")}
             onPointerDown={(e) => {
@@ -624,7 +624,7 @@ function VoiceSection() {
                 void saveSettings({ speed });
               }}
             />
-            <span class="pm-talk-value">{shownSpeed().toFixed(2)}x</span>
+            <span class="pm-talk-value">{`${new Intl.NumberFormat(getLocale() === "tr" ? "tr-TR" : "en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(shownSpeed())}x`}</span>
           </span>
         }
       />

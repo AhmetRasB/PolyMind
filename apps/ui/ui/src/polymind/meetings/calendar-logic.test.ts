@@ -73,7 +73,10 @@ describe("formatting", () => {
     expect(timeRange({ startMs: Number.NaN, endMs: Number.NaN }, "tr")).toBe("");
     expect(meetingDayText(9e15, "en")).toBe("");
     expect(meetingDayText(NOW, "tr")).not.toBe("");
-    expect(timeRange({ startMs: NOW, endMs: NOW + HOUR }, "tr")).toBe("10:00 - 11:00");
+    expect(timeRange({ startMs: NOW, endMs: NOW + HOUR }, "tr")).toBe("10:00 \u2013 11:00");
+    // English: no leading zero on the hour, weekday first in day labels
+    expect(timeRange({ startMs: NOW, endMs: NOW + HOUR }, "en")).not.toMatch(/^0/u);
+    expect(meetingDayText(NOW, "tr")).toMatch(/^\S+, /u);
   });
 });
 

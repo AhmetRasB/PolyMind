@@ -7,6 +7,8 @@ import {
   extensionForMime,
   foldText,
   fromLocalInput,
+  isDuplicateItem,
+  summaryIsStale,
   linesOf,
   meetingDateText,
   modelOptions,
@@ -147,5 +149,34 @@ describe("meetings strings", () => {
     } finally {
       g.__locale = before;
     }
+  });
+});
+
+describe("meeting summary state", () => {
+  it("a transcript changed after the summary marks it stale; a hand-written one never is", () => {
+    const summary = { overview: "o", decisions: [], actionItems: [], risks: [], generatedAt: 100, source: "model" as const };
+    expect(summaryIsStale({ summary, transcriptUpdatedAt: 200 })).toBe(true);
+    expect(summaryIsStale({ summary, transcriptUpdatedAt: 50 })).toBe(false);
+    expect(summaryIsStale({ summary, transcriptUpdatedAt: undefined })).toBe(false);
+    expect(summaryIsStale({ summary: { ...summary, source: "manual" as const }, transcriptUpdatedAt: 200 })).toBe(false);
+  });
+  it("the same action item typed again is found, whatever its case, punctuation or owner prefix", () => {
+    const items = [{ text: "Book the venue" }, { text: "Deniz: Send the deck." }];
+    expect(isDuplicateItem(items, "book the venue!")).toBe(true);
+    expect(isDuplicateItem(items, "send the deck")).toBe(true);
+    expect(isDuplicateItem(items, "Ali: Book the venue")).toBe(true);
+    expect(isDuplicateItem(items, "Book the room")).toBe(false);
+    expect(isDuplicateItem(items, "   ")).toBe(false);
+  });
+  it("only free API models are marked free; a signed-in subscription never is", () => {
+    const opts = modelOptions({
+      models: [
+        { id: "llama", name: "Llama", provider: "groq", available: true, tags: ["free"] },
+        { id: "opus", name: "Opus", provider: "claude-cli", available: true, tags: ["free"] },
+        { id: "gpt", name: "GPT", provider: "openai", available: true, tags: ["subscription", "free"] },
+      ],
+    });
+    const free = Object.fromEntries(opts.map((o) => [o.name, o.free]));
+    expect(free).toEqual({ Llama: true, Opus: false, GPT: false });
   });
 });

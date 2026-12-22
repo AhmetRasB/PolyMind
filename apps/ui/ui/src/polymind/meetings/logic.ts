@@ -11,6 +11,8 @@ export type Summary = {
   source: string;
   generatedAt: number;
   language?: string | null;
+  /** The overview, decisions or risks were changed by hand after the model wrote them. */
+  edited?: boolean;
 };
 export type Meeting = {
   id: string;
@@ -23,10 +25,13 @@ export type Meeting = {
   source: string;
   status: "empty" | "transcribing" | "recording" | "ready" | "failed";
   error?: string | null;
+  errorCode?: string | null;
   segments: Segment[];
   audio?: { name: string; size: number } | null;
   job?: { jobIds: string[]; models: string[]; startedAt: number } | null;
   summary?: Summary | null;
+  /** When the transcript last changed (a summary written before it is stale). */
+  transcriptUpdatedAt?: number | null;
   createdAt: number;
   updatedAt: number;
 };
@@ -161,14 +166,42 @@ export function modelOptions(
     if (!m.id || !provider || provider === "polymind" || provider === "preset" || m.available === false) {
       continue;
     }
+    // A model of a signed-in subscription (Claude Code, Codex, Gemini CLI) is not marked free: it has its own limits.
+    const subscription = m.tags?.includes("subscription") === true || provider.endsWith("-cli");
     out.push({
       ref: `${provider}/${m.id}`,
       name: m.name || m.id,
       providerName: m.providerName || provider,
-      free: m.tags?.includes("free") === true,
+      free: m.tags?.includes("free") === true && !subscription,
     });
   }
   return out;
+}
+
+/** True when the summary was written before the transcript last changed. */
+export function summaryIsStale(m: Pick<Meeting, "summary" | "transcriptUpdatedAt">): boolean {
+  const s = m.summary;
+  return !!s && typeof m.transcriptUpdatedAt === "number" && typeof s.generatedAt === "number" && s.source !== "manual" && m.transcriptUpdatedAt > s.generatedAt;
+}
+
+/** Comparable form of an action item: case, spacing, punctuation and a leading "Name:" do not matter. */
+function itemKey(text: string): string {
+  let t = text.trim().toLocaleLowerCase();
+  const colon = t.indexOf(": ");
+  if (colon > 0 && t.slice(0, colon).split(/\s+/u).length <= 3) {
+    t = t.slice(colon + 2);
+  }
+  return t
+    .replace(/[^\p{L}\p{N}\s]/gu, "")
+    .split(/\s+/u)
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** Whether an action item with the same meaning is already on the list. */
+export function isDuplicateItem(items: readonly Pick<ActionItem, "text">[], text: string): boolean {
+  const k = itemKey(text);
+  return !!k && items.some((a) => itemKey(a.text) === k);
 }
 
 /** Status of a meeting for the list chip. */

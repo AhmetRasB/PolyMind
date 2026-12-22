@@ -1,6 +1,6 @@
 // POLYMIND: calendar settings dialog: private calendar links (add with a test, rename, refresh, remove), .ics import,
 // Google / Microsoft 365 connectors with the shortest setup steps, reminder and refresh settings.
-import { createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
@@ -43,6 +43,17 @@ export function CalendarSourcesDialog(props: {
   const [email, setEmail] = createSignal(props.data.settings.googleEmail);
 
   const settings = (): CalSettings => props.data.settings;
+  // Errors from any section show at the top of the dialog: bring them into view, the user may be far below.
+  let errBox: HTMLDivElement | undefined;
+  createEffect(
+    () => err(),
+    (message) => {
+      if (message && errBox) {
+        errBox.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      }
+    },
+  );
+  let fileInput: HTMLInputElement | undefined;
 
   async function run<T>(key: string, fn: () => Promise<T>): Promise<T | undefined> {
     setBusy(key);
@@ -94,6 +105,7 @@ export function CalendarSourcesDialog(props: {
   async function saveSettings(patch: Record<string, unknown>) {
     const r = await run("settings", () => gw.call("polymind.calendar.settings.set", patch));
     if (r) {
+      showToast({ message: cal("settings.saved"), severity: "success" });
       props.onChanged();
     }
   }
@@ -145,7 +157,9 @@ export function CalendarSourcesDialog(props: {
         </button>
       }
     >
-      <ErrorNote message={err()} />
+      <div ref={errBox}>
+        <ErrorNote message={err()} />
+      </div>
 
       <section class="calset">
         <h3 class="calset__title">{cal("links.title")}</h3>
@@ -174,6 +188,7 @@ export function CalendarSourcesDialog(props: {
                         aria-label={cal("links.rename")}
                         placeholder={cal("links.renamePrompt")}
                         value={draft()}
+                        ref={(el) => queueMicrotask(() => el.focus())}
                         onInput={(e) => setDraft(e.currentTarget.value)}
                         onKeyDown={(e) => {
                           if (e.key === "Enter") {
@@ -244,6 +259,13 @@ export function CalendarSourcesDialog(props: {
                 setUrl(e.currentTarget.value);
                 setTest(null);
               }}
+              onKeyDown={(e) => {
+                // Enter tests the link (nothing is stored until Add).
+                if (e.key === "Enter" && !e.isComposing && busy() === null && url().trim()) {
+                  e.preventDefault();
+                  void doTest();
+                }
+              }}
             />
           </Field>
           <Field label={cal("links.name")}>
@@ -288,21 +310,23 @@ export function CalendarSourcesDialog(props: {
       <section class="calset">
         <h3 class="calset__title">{cal("import.title")}</h3>
         <p class="calset__hint">{cal("import.hint")}</p>
-        <label class="btn calset__file">
+        {/* A real button (a label around a hidden input is never reached with Tab). */}
+        <input
+          ref={fileInput}
+          type="file"
+          accept=".ics,text/calendar"
+          hidden
+          onChange={(e) => {
+            const f = e.currentTarget.files?.[0];
+            e.currentTarget.value = "";
+            if (f) {
+              props.onImportFile(f);
+            }
+          }}
+        />
+        <button type="button" class="btn calset__file" onClick={() => fileInput?.click()}>
           <Icon name="plus" /> {cal("import.choose")}
-          <input
-            type="file"
-            accept=".ics,text/calendar"
-            hidden
-            onChange={(e) => {
-              const f = e.currentTarget.files?.[0];
-              e.currentTarget.value = "";
-              if (f) {
-                props.onImportFile(f);
-              }
-            }}
-          />
-        </label>
+        </button>
       </section>
 
       <section class="calset">
@@ -375,7 +399,9 @@ function ConnectorRow(props: {
 }) {
   const c = () => props.c;
   const steps = () => connectorSteps(c());
-  const canToggle = () => c().installed && c().state !== "noTool" && c().state !== "stopped" && c().state !== "error" && c().state !== "starting";
+  // A source that is on can always be switched off, even when its server stopped or fails: otherwise its error
+  // would stay forever.
+  const canToggle = () => c().enabled || (c().installed && c().state !== "noTool" && c().state !== "stopped" && c().state !== "error" && c().state !== "starting");
   return (
     <div class="calconn">
       <div class="calconn__head">

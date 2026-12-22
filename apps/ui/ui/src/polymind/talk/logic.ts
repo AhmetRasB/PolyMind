@@ -232,8 +232,14 @@ export function effectiveLanguage(chosen: string, pageLocale: string): string {
 }
 
 /** 0 = basic, 1 = on this device, 2 = natural / neural / enhanced, 3 = premium. From the name the system gives the voice. */
+/** macOS joke voices ("Bad News", "Bubbles", "Whisper"...): never picked on their own. */
+const NOVELTY_VOICE = /^(albert|bad news|bahh|bells|boing|bubbles|cellos|good news|jester|organ|superstar|trinoids|whisper|wobble|zarvox|fred|junior|kathy|ralph)\b/i;
+
 export function voiceQuality(v: BrowserVoice): number {
   const n = v.name.toLowerCase();
+  if (NOVELTY_VOICE.test(n)) {
+    return -1;
+  }
   if (/premium|siri|studio/.test(n)) {
     return 3;
   }

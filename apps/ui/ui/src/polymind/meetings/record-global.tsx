@@ -16,16 +16,41 @@ const [status, setStatus] = createSignal<RecStatus | null>(null);
 const [fetchedAt, setFetchedAt] = createSignal(0);
 const [now, setNow] = createSignal(Date.now());
 const [onMeetings, setOnMeetings] = createSignal(false);
+// When the link to the server dropped (0 = connected). The last status is then only a memory: the timer stops and
+// the banner says the state is unknown instead of pretending the recording runs.
+const [lostAt, setLostAt] = createSignal(0);
+const [stopping, setStopping] = createSignal(false);
+let stopInFlight = false;
 let started = false;
 let app: ApplicationContext | null = null;
 
-/** Elapsed recording time: the server value plus the time since it was read (frozen while paused). */
-export function liveElapsed(s: RecStatus | null, readAt: number, at: number): number {
+/** The last recording status read from the server (null before the first read), for other Meetings parts. */
+export const recordingStatus = status;
+
+/**
+ * Elapsed recording time: the server value plus the time since it was read (frozen while paused, and from the moment
+ * the connection was lost when `lost` is set).
+ */
+export function liveElapsed(s: RecStatus | null, readAt: number, at: number, lost = 0): number {
   if (!s || s.state === "idle") {
     return 0;
   }
   const base = s.elapsedMs ?? 0;
-  return s.state === "recording" ? base + Math.max(0, at - readAt) : base;
+  const until = lost > 0 ? Math.min(at, lost) : at;
+  return s.state === "recording" ? base + Math.max(0, until - readAt) : base;
+}
+
+/** An error that says the stop was already done (or is under way): the user's wish is met, nothing to report. */
+export function stopAlreadyDone(e: unknown): boolean {
+  const o = (e ?? {}) as { code?: string; gatewayCode?: string; details?: { code?: string }; message?: string };
+  const code = o.details?.code ?? o.code ?? o.gatewayCode ?? "";
+  return code === "RECORDING_FINISHING" || code === "NOT_RECORDING" || /already finishing|nothing is being recorded/u.test(String(o.message ?? ""));
+}
+
+/** A failure of the connection itself (closed socket, timeout), not an answer from the server. */
+export function isLinkError(e: unknown): boolean {
+  const m = String((e as { message?: string })?.message ?? e ?? "");
+  return /gateway (closed|not connected|request (aborted|timed out))|socket|network/iu.test(m);
 }
 
 export function bannerVisible(s: RecStatus | null, onMeetingsPage: boolean): boolean {
@@ -54,6 +79,7 @@ async function refresh(): Promise<void> {
     const s = await client.request<RecStatus>(STATUS, {});
     setStatus(s);
     setFetchedAt(Date.now());
+    setLostAt(0);
     syncDocument();
   } catch {
     // the next poll tries again
@@ -69,7 +95,13 @@ function start(application: ApplicationContext): void {
   application.gateway.subscribe(() => {
     const snap = application.gateway.snapshot;
     const methods = snap.hello?.features?.methods;
-    if (snap.phase === "connected" && Array.isArray(methods) && methods.includes(STATUS)) {
+    if (snap.phase !== "connected") {
+      if (!lostAt()) {
+        setLostAt(Date.now());
+      }
+      return;
+    }
+    if (Array.isArray(methods) && methods.includes(STATUS)) {
       void refresh();
     }
   });
@@ -78,7 +110,7 @@ function start(application: ApplicationContext): void {
       return;
     }
     const kind = ((frame.payload ?? {}) as { kind?: string }).kind;
-    if (kind === "state") {
+    if (kind === "state" || kind === "title") {
       void refresh();
     }
   });
@@ -115,19 +147,37 @@ export function RecordingIndicator() {
     },
   );
   const title = () => status()?.title || "";
+  const lost = () => lostAt() > 0;
   const text = () => {
     const s = status()?.state;
-    return s === "paused"
-      ? pmr("global.paused", { title: title() })
-      : s === "finalizing"
-        ? pmr("global.finalizing", { title: title() })
-        : pmr("global.recording", { title: title() });
+    return lost()
+      ? pmr("global.lost", { title: title() })
+      : s === "paused"
+        ? pmr("global.paused", { title: title() })
+        : s === "finalizing"
+          ? pmr("global.finalizing", { title: title() })
+          : pmr("global.recording", { title: title() });
   };
   async function stop() {
+    // A plain flag, not the signal: two clicks in one tick would both read the signal before it updates.
+    if (stopInFlight) {
+      return;
+    }
+    stopInFlight = true;
+    setStopping(true);
     try {
       await app?.gateway.snapshot.client?.request("polymind.meetings.record.stop", {});
+      showToast({ message: pmr("global.stopped"), severity: "success" });
     } catch (e) {
-      showToast({ message: pmr("global.stopFailed", { message: serverError(e) }), severity: "error" });
+      if (isLinkError(e)) {
+        // The stop may well have gone through: the next status read tells.
+        showToast({ message: pmr("global.stopUnknown"), severity: "warning" });
+      } else if (!stopAlreadyDone(e)) {
+        showToast({ message: pmr("global.stopFailed", { message: serverError(e) }), severity: "error" });
+      }
+    } finally {
+      stopInFlight = false;
+      setStopping(false);
     }
     void refresh();
   }
@@ -137,18 +187,21 @@ export function RecordingIndicator() {
   }
   return (
     <Show when={bannerVisible(status(), onMeetings())}>
-      <div class="recglobal" data-kind={status()?.state} role="status" aria-live="polite" data-testid="recording-global">
+      <div class="recglobal" data-kind={lost() ? "lost" : status()?.state} data-testid="recording-global">
         <span class="recglobal__dot" aria-hidden="true" />
-        <span class="recglobal__text">{text()}</span>
+        {/* Only the sentence is a live region: a timer inside it would be read out every second. */}
+        <span class="recglobal__text" role="status" aria-live="polite" title={text()}>
+          {text()}
+        </span>
         <Show when={status()?.state !== "finalizing"}>
-          <span class="recglobal__time">{clock(liveElapsed(status(), fetchedAt(), now()))}</span>
+          <span class="recglobal__time">{clock(liveElapsed(status(), fetchedAt(), now(), lostAt()))}</span>
         </Show>
         <button type="button" class="recglobal__btn" onClick={open}>
           {pmr("global.open")}
         </button>
-        <Show when={status()?.state !== "finalizing"}>
-          <button type="button" class="recglobal__btn recglobal__btn--stop" onClick={() => void stop()}>
-            {pmr("global.stop")}
+        <Show when={status()?.state !== "finalizing" && !lost()}>
+          <button type="button" class="recglobal__btn recglobal__btn--stop" disabled={stopping()} onClick={() => void stop()}>
+            {stopping() ? pmr("global.stopping") : pmr("global.stop")}
           </button>
         </Show>
       </div>

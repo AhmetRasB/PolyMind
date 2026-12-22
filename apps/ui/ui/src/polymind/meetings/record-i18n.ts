@@ -91,6 +91,11 @@ const en = {
   "toast.warning": "{message}",
   "loading": "Loading...",
   "src.systemUnknown": "This computer cannot capture the audio of other apps.",
+  "global.lost": "Connection to Polymind lost: the state of the recording of {title} is unknown.",
+  "global.stopping": "Stopping...",
+  "global.stopped": "Recording stopped. Polymind is finishing the transcript.",
+  "global.stopUnknown": "The connection dropped while stopping. Checking the recording again.",
+  "summarizing": "Writing the summary...",
 } as const;
 
 type Key = keyof typeof en;
@@ -121,7 +126,7 @@ const tr: Record<Key, string> = {
   "meter.others": "Diğerleri",
   "meter.silent": "henüz ses yok",
   "meter.off": "kapalı",
-  "timer": "Kaydedilen {time}",
+  "timer": "Kayıt süresi {time}",
   "global.recording": "Kayıt sürüyor: {title}",
   "global.paused": "Kayıt duraklatıldı: {title}",
   "global.finalizing": "Kayıt tamamlanıyor: {title}",
@@ -185,6 +190,11 @@ const tr: Record<Key, string> = {
   "toast.warning": "{message}",
   "loading": "Yükleniyor...",
   "src.systemUnknown": "Bu bilgisayar diğer uygulamaların sesini kaydedemiyor.",
+  "global.lost": "Polymind ile bağlantı koptu: {title} kaydının durumu bilinmiyor.",
+  "global.stopping": "Durduruluyor...",
+  "global.stopped": "Kayıt durduruldu. Polymind dökümü tamamlıyor.",
+  "global.stopUnknown": "Durdururken bağlantı koptu. Kayıt yeniden denetleniyor.",
+  "summarizing": "Özet yazılıyor...",
 };
 
 export type RecordKey = Key;

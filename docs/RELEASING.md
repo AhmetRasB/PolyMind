@@ -1,10 +1,21 @@
 # Releasing Polymind
 
-Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a tag `vX.Y.Z` is pushed.
+Releases are built by GitHub Actions (`.github/workflows/release.yml`) when a tag `vX.Y.Z` is pushed. The workflow never
+publishes anything: it fills a **draft** release, and a maintainer publishes it by hand.
 
-1. Bump the version in `Cargo.toml` (`[workspace.package]`) and `apps/desktop/src-tauri/tauri.conf.json` (they must equal the tag).
-2. `git tag vX.Y.Z && git push origin vX.Y.Z`. Use `vX.Y.Z-beta.N` for pre-releases (these are not offered to the in-app updater).
-3. The workflow builds installers for macOS (Apple silicon and Intel), Windows and Linux and publishes a GitHub Release with `latest.json`.
+1. Bump the version in `Cargo.toml` (`[workspace.package]`) and `apps/desktop/src-tauri/tauri.conf.json`. Both must equal
+   the tag without the `v`. Check before tagging: `sh scripts/check-release-version.sh vX.Y.Z`. CI runs the same script on
+   every push to `main` and every pull request (both files must carry the same version), and the release workflow runs it first and stops on a mismatch.
+2. `git tag vX.Y.Z && git push origin vX.Y.Z`. Use `vX.Y.Z-beta.N` for pre-releases: the draft is then marked as a
+   pre-release, which the in-app updater never offers.
+3. The workflow creates one draft release for the tag (a re-run reuses it; a tag whose release is already published is
+   refused) and builds in parallel: macOS Apple silicon (`aarch64`), macOS Intel (`x64`), Windows (x64) and Linux (x64,
+   built on Ubuntu 24.04). Each build uploads its installers and signed update bundle into the draft and adds its entry
+   to `latest.json`.
+4. A last job checks the draft: `latest.json` must have an entry for `darwin-aarch64`, `darwin-x86_64`,
+   `windows-x86_64` and `linux-x86_64`, each signed and pointing at the tag. If a build failed, re-run that job.
+5. Open the draft on GitHub, replace the release text with notes for users (see "Release notes" below), and press
+   **Publish release**. Only now can users and the in-app updater see it.
 
 ## Updater key
 
@@ -20,9 +31,9 @@ or removing the quarantine flag when macOS calls the app damaged) is in the READ
 
 ## How an update reaches users
 
-1. You push a tag `vX.Y.Z` (see above). The release workflow builds the installers, signs the update bundles with the updater key
-   and uploads them to a GitHub Release together with `latest.json` (version, release notes, one download URL and one signature per
-   platform).
+1. You push a tag `vX.Y.Z` and publish the draft (see above). The release workflow has built the installers, signed the update
+   bundles with the updater key and uploaded them together with `latest.json` (version, release notes, one download URL and one
+   signature per platform).
 2. The endpoint in `tauri.conf.json` (`https://github.com/AhmetRasB/PolyMind/releases/latest/download/latest.json`) always points at
    the newest stable release (`vX.Y.Z-beta.N` pre-releases are never "latest", so they are not offered).
 3. The desktop app looks at that file by itself: about 15 seconds after start and then every 6 hours (the user can switch this off in
@@ -35,9 +46,12 @@ or removing the quarantine flag when macOS calls the app damaged) is in the READ
    "Updating will stop N running tasks" with Cancel / Update anyway. Nothing is ever installed without that click.
 6. After the restart the app shows "Updated to X.Y.Z" once, with the notes.
 
-The release notes shown to users are the GitHub Release body. Today the workflow sets a fixed `releaseBody` (a text about installers and
-signing), so every update popup would show that same text. To show real notes, change `releaseBody` in the workflow (for example
-to generated notes) or edit the release text after the workflow ran and before users open the app; write them for users (short lines).
+### Release notes
+
+The update popup shows the notes from `latest.json`, which the workflow fills from `RELEASE_BODY` at the top of
+`release.yml`. Today that is a fixed text about installers and signing, so every update would show the same words. Before
+publishing, write real notes for users (short lines): edit `RELEASE_BODY` for the next tag, or edit the draft's text and,
+if the popup should show the same notes, the `notes` field of the draft's `latest.json`.
 
 ### Testing it
 

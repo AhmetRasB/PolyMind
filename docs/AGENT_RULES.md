@@ -2,7 +2,8 @@
 
 You are one of 10 engineers building Polymind in parallel, in
 the repository root (Windows 11, Git Bash + PowerShell available).
-Rust: in bash run `export PATH="$HOME/.cargo/bin:$PATH"` first. Node 24 + pnpm in `apps/desktop`.
+Rust: in bash run `export PATH="$HOME/.cargo/bin:$PATH"` first. Node 24 + pnpm: the UI is in `apps/ui` (SolidJS),
+`apps/desktop` only holds the Tauri CLI. How to build and test today: `CONTRIBUTING.md`.
 
 1. Read `ARCHITECTURE.md` and every file in `crates/pm-types/src/` first. That is the binding contract.
 2. Only create/edit files inside YOUR area. Others edit other areas at the same time.
@@ -21,7 +22,7 @@ Rust: in bash run `export PATH="$HOME/.cargo/bin:$PATH"` first. Node 24 + pnpm i
 7. Open source, no billing: no credits/pricing/subscription system. Providers/tools only link to their own
    signup / API-key pages.
 8. Library versions may be newer than your training data (Dec 2026: reqwest 0.13, rmcp 3.x, axum 0.8,
-   Tauri 2.13, React 19, Tailwind 4, TypeScript 7, Vite 8). If an API does not compile, read the crate source
+   Tauri 2.13, SolidJS 2, Vite 8). If an API does not compile, read the crate source
    under `~/.cargo/registry/src/*/<crate>-<version>/` or node_modules instead of guessing.
 9. Keep going until your area is complete and compiles cleanly (no warnings you introduced, if feasible).
 10. Final report (concise): what you built, exact public API signatures, what is incomplete, contract changes needed.

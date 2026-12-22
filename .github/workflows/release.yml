@@ -1,31 +1,88 @@
-# Push a tag like v0.2.0 (or v0.2.0-beta.1 for a pre-release) to build installers for macOS, Windows and Linux and
-# publish them as a GitHub Release. The updater inside the app reads `latest.json` from the latest stable release and
-# verifies every download against the public key in apps/desktop/src-tauri/tauri.conf.json.
+# Push a tag like v0.2.0 (or v0.2.0-beta.1 for a pre-release) to build installers for macOS, Windows and Linux.
+# Nothing else starts this workflow: no branch push, no schedule, no manual button.
 #
-# Needs one repository secret: TAURI_SIGNING_PRIVATE_KEY (the updater signing key, never committed).
+# The workflow never publishes anything by itself. It collects the installers, the signed update bundles and `latest.json`
+# in a DRAFT GitHub Release, which only repository maintainers can see. Users and the in-app updater see the release only
+# after a maintainer has checked the draft and pressed "Publish release" (see docs/RELEASING.md).
+#
+# The updater inside the app reads `latest.json` from the latest published stable release and verifies every download
+# against the public key in apps/desktop/src-tauri/tauri.conf.json. Signing the update bundles needs the existing repository
+# secret TAURI_SIGNING_PRIVATE_KEY (the updater signing key, never committed).
 name: Release
 
 on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+# A second push of the same tag waits for the first run instead of racing it on the same draft.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Text of the draft release and the notes in latest.json (what the in-app update prompt shows).
+  RELEASE_BODY: "Installers for macOS, Windows and Linux. The apps are not code-signed yet: macOS and Windows may show a warning on first launch. In-app updates are verified with Polymind's own signing key."
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v4
       - name: Tag must match the app version
-        run: |
-          tag="${GITHUB_REF_NAME#v}"
-          crate=$(grep -m1 '^version' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
-          conf=$(grep -m1 '"version"' apps/desktop/src-tauri/tauri.conf.json | sed 's/.*: *"\(.*\)".*/\1/')
-          echo "tag=$tag Cargo.toml=$crate tauri.conf.json=$conf"
-          [ "$tag" = "$crate" ] && [ "$tag" = "$conf" ]
-  build:
+        run: sh scripts/check-release-version.sh "$GITHUB_REF_NAME"
+
+  # One draft per tag, made before the builds start, so the four parallel build jobs upload into the same draft instead of
+  # each creating their own. A re-run reuses the draft of the same tag; a tag whose release is already published is refused.
+  create-draft:
     needs: check-version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    outputs:
+      id: ${{ steps.draft.outputs.id }}
+    steps:
+      - id: draft
+        uses: actions/github-script@v8
+        with:
+          script: |
+            const tag = context.ref.replace(/^refs\/tags\//, "");
+            const { owner, repo } = context.repo;
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 });
+            const same = releases.filter((r) => r.tag_name === tag);
+            const published = same.find((r) => !r.draft);
+            if (published) {
+              core.setFailed(`A published release already exists for ${tag} (${published.html_url}). Push a new tag instead.`);
+              return;
+            }
+            let draft = same[0];
+            if (draft) {
+              core.info(`Reusing draft ${draft.id} for ${tag}.`);
+            } else {
+              ({ data: draft } = await github.rest.repos.createRelease({
+                owner,
+                repo,
+                tag_name: tag,
+                name: `Polymind ${tag}`,
+                body: process.env.RELEASE_BODY,
+                draft: true,
+                prerelease: tag.includes("-"),
+              }));
+              core.info(`Created draft ${draft.id} for ${tag}.`);
+            }
+            core.setOutput("id", String(draft.id));
+
+  build:
+    needs: create-draft
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -43,6 +100,7 @@ jobs:
             args: ""
             target: ""
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
       - name: Linux libraries
@@ -56,12 +114,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+          cache: pnpm
+          # The desktop shell installs the Tauri CLI; its beforeBuildCommand installs and builds the UI in apps/ui.
+          cache-dependency-path: |
+            apps/desktop/pnpm-lock.yaml
+            apps/ui/pnpm-lock.yaml
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.os }}-${{ matrix.target }}
+          # Caches saved on a tag can only be read by that same tag, so saving them would only push the CI cache of main
+          # out of the repository's cache space.
+          save-if: false
       - run: pnpm install --frozen-lockfile
         working-directory: apps/desktop
       - uses: tauri-apps/tauri-action@v0
@@ -73,9 +139,67 @@ jobs:
           projectPath: apps/desktop
           tauriScript: pnpm tauri
           args: ${{ matrix.args }}
+          # Upload into the draft made above; tauri-action does not publish it. tagName makes the download links in
+          # latest.json point at the tag instead of the draft's temporary "untagged-..." address.
+          releaseId: ${{ needs.create-draft.outputs.id }}
           tagName: ${{ github.ref_name }}
-          releaseName: "Polymind ${{ github.ref_name }}"
-          releaseBody: "Installers for macOS, Windows and Linux. The apps are not code-signed yet: macOS and Windows may show a warning on first launch. In-app updates are verified with Polymind's own signing key."
-          releaseDraft: false
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          releaseBody: ${{ env.RELEASE_BODY }}
           includeUpdaterJson: true
+
+  # The four build jobs merge their entries into one latest.json in parallel. Check that the draft ended up with an entry for
+  # every platform, so a maintainer does not publish a release the updater cannot offer to some users.
+  check-draft:
+    needs: [create-draft, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      # Draft releases are only visible with write access.
+      contents: write
+    steps:
+      - uses: actions/github-script@v8
+        env:
+          RELEASE_ID: ${{ needs.create-draft.outputs.id }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const release_id = Number(process.env.RELEASE_ID);
+            const { data: release } = await github.rest.repos.getRelease({ owner, repo, release_id });
+            if (!release.draft) {
+              core.setFailed(`Release ${release_id} is no longer a draft; this workflow must not publish releases.`);
+              return;
+            }
+            const assets = await github.paginate(github.rest.repos.listReleaseAssets, { owner, repo, release_id, per_page: 100 });
+            core.info(`Draft ${release.name}: ${assets.length} files`);
+            for (const a of assets) core.info(`  ${a.name} (${a.size} bytes)`);
+            const json = assets.find((a) => a.name === "latest.json");
+            if (!json) {
+              core.setFailed("The draft has no latest.json. Re-run the failed build jobs before publishing.");
+              return;
+            }
+            const { data } = await github.rest.repos.getReleaseAsset({
+              owner,
+              repo,
+              asset_id: json.id,
+              headers: { accept: "application/octet-stream" },
+            });
+            const raw = typeof data === "string" || data instanceof ArrayBuffer || ArrayBuffer.isView(data)
+              ? JSON.parse(Buffer.from(data).toString("utf8"))
+              : data;
+            const platforms = Object.keys(raw.platforms || {});
+            core.info(`latest.json version ${raw.version}, platforms: ${platforms.join(", ")}`);
+            const want = ["darwin-aarch64", "darwin-x86_64", "windows-x86_64", "linux-x86_64"];
+            const missing = want.filter((p) => !platforms.includes(p));
+            if (missing.length > 0) {
+              core.setFailed(`latest.json in the draft has no entry for: ${missing.join(", ")}. Re-run that build job before publishing.`);
+              return;
+            }
+            const tag = context.ref.replace(/^refs\/tags\//, "");
+            const wrong = platforms.filter((p) => {
+              const url = String((raw.platforms[p] || {}).url || "");
+              return !url.includes(`/releases/download/${tag}/`) || !raw.platforms[p].signature;
+            });
+            if (wrong.length > 0) {
+              core.setFailed(`latest.json entries without a signature or not pointing at tag ${tag}: ${wrong.join(", ")}`);
+              return;
+            }
+            core.notice(`Draft ${release.name} is complete. Check it and press "Publish release" on GitHub: ${release.html_url}`);

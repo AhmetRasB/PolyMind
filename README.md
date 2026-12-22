@@ -80,9 +80,11 @@ cargo run -p polymind-desktop                           # the desktop app from t
 cd apps/desktop && pnpm install && pnpm tauri build     # a local .app / .dmg under target/release/bundle
 ```
 
-UI development in a browser without touching your real keys:
+UI development in a browser without touching your real keys (after the UI build above):
 `cargo run -p pm-ui-server --example ui_dev -- --demo --port 18999` (fake provider, in-memory secrets; prints a local
 URL with a token). Without `--demo` it uses the real OS keychain.
+
+How to test a change, the Turkish text workflow and the rules for contributions: [CONTRIBUTING.md](CONTRIBUTING.md).
 
 CLI: `cargo run -p pm-cli -- models --free`, `... chat "hello"`, `... keys add groq` (hidden input).
 
@@ -97,6 +99,7 @@ CLI: `cargo run -p pm-cli -- models --free`, `... chat "hello"`, `... keys add g
 | `crates/pm-audio-capture`, `pm-calendar` | Meeting audio capture and calendar (iCalendar) parsing. |
 | `crates/pm-remote`, `pm-remote-proto`, `pm-relay` | Remote access: desktop link, shared protocol, relay server. |
 | `crates/pm-cli` | `polymind` command-line tool (chat, run, models, keys). |
+| `crates/pm-meet-probe` | Developer probe: an example that lists audio input/output devices. Records nothing, not part of the app. |
 | `apps/ui` | The UI: a rebranded fork of the MIT-licensed OpenClaw Control UI (SolidJS), plus the phone client. |
 | `apps/desktop` | Tauri desktop shell. |
 | `catalog/` | Provider, MCP and media catalogs (JSON). |
@@ -104,5 +107,5 @@ CLI: `cargo run -p pm-cli -- models --free`, `... chat "hello"`, `... keys add g
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Bundled and adapted third-party code is listed in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+MIT, see [LICENSE](LICENSE). Bundled and adapted third-party code, fonts and artwork, and the licences of every
+dependency are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

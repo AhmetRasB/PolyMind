@@ -517,6 +517,16 @@ async fn profile_and_project_names_are_cleaned() {
         b.request("projects.register", json!({ "path": path.clone() })),
     );
     assert_eq!(r1["id"], r2["id"], "one folder, one project");
+    // the same folder in other letter case (case-insensitive disks: macOS, Windows) is still one project (S2-70)
+    let upper = dir.path().join("CaseTest");
+    std::fs::create_dir_all(&upper).unwrap();
+    let lower = dir.path().join("casetest");
+    if lower.is_dir() {
+        let a = c.request("projects.register", json!({ "path": upper.to_string_lossy() })).await;
+        let b2 = c.request("projects.register", json!({ "path": lower.to_string_lossy() })).await;
+        assert_eq!(a["id"], b2["id"], "same folder, other case");
+        c.request("projects.remove", json!({ "id": a["id"] })).await;
+    }
     let list = c.request("projects.list", json!({})).await;
     assert_eq!(list["projects"].as_array().unwrap().len(), 1);
     assert_eq!(c.request_raw("projects.rename", json!({ "projectId": r1["id"], "name": "   " })).await["ok"], false);
@@ -542,6 +552,112 @@ async fn a_model_the_provider_retired_is_listed_as_unavailable() {
     let ok = list.iter().find(|m| m["ref"] == "groq/openai/gpt-oss-120b").expect("listed");
     assert_eq!(ok["unavailable"], false);
     assert_eq!(ok["usable"], true);
+}
+
+#[tokio::test]
+async fn keys_with_invisible_characters_are_refused_with_their_own_codes() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    for (key, code) in [
+        ("gsk_test_0123\u{200B}456789abcdef", "key_invisible_chars"),
+        ("\u{FEFF}gsk_test_0123456789abcdef", "key_invisible_chars"),
+        ("gsk_test_0123\u{2060}456789abcdef", "key_invisible_chars"),
+        ("gsk test 0123456789abcdef", "key_has_spaces"),
+    ] {
+        for method in ["polymind.keys.add", "models.authSetApiKey"] {
+            let r = c.request_raw(method, json!({ "provider": "groq", "apiKey": key, "label": "main" })).await;
+            assert_eq!(r["ok"], false, "{method} {key:?}");
+            assert_eq!(r["error"]["details"]["code"], code, "{method} {key:?}: {r}");
+        }
+    }
+    let long = "k".repeat(5000);
+    let r = c.request_raw("polymind.keys.add", json!({ "provider": "groq", "apiKey": long, "label": "main" })).await;
+    assert_eq!(r["error"]["details"]["code"], "key_too_long", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("4096"));
+    let status = c.request("polymind.providers.list", json!({})).await;
+    assert!(!status.to_string().contains("gsk_test"), "nothing was stored");
+}
+
+#[tokio::test]
+async fn adding_a_key_label_or_custom_id_twice_says_it_already_exists() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let add = json!({ "provider": "groq", "apiKey": "gsk_test_0123456789abcdef", "label": "main", "isNew": true });
+    assert_eq!(c.request_raw("polymind.keys.add", add.clone()).await["ok"], true);
+    let again = c.request_raw("polymind.keys.add", add).await;
+    assert_eq!(again["error"]["details"]["code"], "key_exists", "{again}");
+    assert!(again["error"]["message"].as_str().unwrap().contains("already exists"));
+    // "replace" (no isNew) still updates the saved key
+    let replace = json!({ "provider": "groq", "apiKey": "gsk_test_9999999999abcdef", "label": "main" });
+    assert_eq!(c.request_raw("polymind.keys.add", replace).await["ok"], true);
+
+    let custom = json!({ "id": "my-lab", "baseUrl": "http://localhost:5555/v1", "models": ["qwen-7b"], "isNew": true });
+    assert_eq!(c.request_raw("polymind.providers.saveCustom", custom.clone()).await["ok"], true);
+    let again = c.request_raw("polymind.providers.saveCustom", custom).await;
+    assert_eq!(again["error"]["details"]["code"], "provider_exists", "{again}");
+    let edit = json!({ "id": "my-lab", "baseUrl": "http://localhost:5556/v1", "models": ["qwen-7b"] });
+    assert_eq!(c.request_raw("polymind.providers.saveCustom", edit).await["ok"], true);
+}
+
+#[tokio::test]
+async fn unknown_model_refs_are_refused_when_saved() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let cases = [
+        ("polymind.models.defaults.set", json!({ "model": "groq/no-such-model" })),
+        ("polymind.models.defaults.set", json!({ "model": "groq/openai/gpt-oss-120b", "fallbacks": ["ghost/model"] })),
+        ("polymind.models.defaults.set", json!({ "planModel": "preset/ghost" })),
+        ("polymind.aliases.set", json!({ "aliases": [{ "handle": "x", "target": "groq/typo-model" }] })),
+        ("polymind.routing.presets.save", json!({ "slug": "p1", "models": ["groq/openai/gpt-oss-120b", "nosuch/provider-model"] })),
+    ];
+    for (method, params) in cases {
+        let r = c.request_raw(method, params.clone()).await;
+        assert_eq!(r["error"]["details"]["code"], "unknown_model", "{method} {params}: {r}");
+        assert!(r["error"]["details"]["refs"].as_array().is_some_and(|a| a.len() == 1), "{r}");
+    }
+    // the built-in aliases are all known, so saving the list back unchanged works
+    let aliases: Vec<Value> = Router::default_aliases()
+        .iter()
+        .map(|a| match &a.target {
+            RouteTarget::Model { model, fallbacks } => json!({ "handle": a.handle, "kind": "model", "target": model.to_string(), "fallbacks": fallbacks.iter().map(|f| f.to_string()).collect::<Vec<_>>() }),
+            RouteTarget::Preset { slug } => json!({ "handle": a.handle, "kind": "preset", "target": slug }),
+            RouteTarget::Auto { tags } => json!({ "handle": a.handle, "kind": "auto", "tags": tags }),
+        })
+        .collect();
+    let r = c.request_raw("polymind.aliases.set", json!({ "aliases": aliases })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    // known refs still save
+    c.request("polymind.models.defaults.set", json!({ "model": "groq/openai/gpt-oss-120b" })).await;
+    c.request("polymind.routing.presets.save", json!({ "slug": "p2", "models": ["groq/openai/gpt-oss-120b"] })).await;
+    c.request("polymind.models.defaults.set", json!({ "planModel": "preset/p2" })).await;
+}
+
+#[tokio::test]
+async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_test_0123456789abcdef", "label": "main" })).await;
+    let t = RouteTarget::Model { model: "groq/openai/gpt-oss-20b".parse().unwrap(), fallbacks: vec![] };
+    let prefs = RoutingPrefs { allow_fallbacks: false, ..serde_json::from_str("{}").unwrap() };
+    let req = ChatRequest { messages: vec![], ..Default::default() };
+    assert!(h.router.chat_stream(&t, &prefs, req, CancellationToken::new()).await.is_err());
+    h.router.note_cli_detection("claude-cli", Some(true), Some(false), Some("sign_in_again"), None);
+    h.router.note_cli_detection("codex-cli", Some(true), Some(false), Some("not_eligible"), None);
+    let models = c.request("models.list", json!({})).await;
+    let list = models["models"].as_array().unwrap();
+    let find = |p: &str, id: &str| list.iter().find(|m| m["provider"] == p && m["id"] == id).unwrap_or_else(|| panic!("{p}/{id} not listed")).clone();
+    let gone = find("groq", "openai/gpt-oss-20b");
+    assert_eq!((gone["available"].as_bool(), gone["unavailableReason"].as_str()), (Some(false), Some("model-gone")), "{gone}");
+    assert!(gone["unavailableUntil"].as_i64().unwrap() > 0);
+    let ok = find("groq", "openai/gpt-oss-120b");
+    assert_eq!(ok["available"], true, "{ok}");
+    assert!(ok.get("unavailableReason").is_none());
+    let signed_out = find("claude-cli", "sonnet");
+    assert_eq!((signed_out["available"].as_bool(), signed_out["unavailableReason"].as_str()), (Some(false), Some("auth-failed")), "{signed_out}");
+    assert_eq!(signed_out["cliProblem"], "sign_in_again");
+    let ineligible = list.iter().find(|m| m["provider"] == "codex-cli").expect("codex listed");
+    assert_eq!((ineligible["available"].as_bool(), ineligible["unavailableReason"].as_str()), (Some(false), Some("not-eligible")), "{ineligible}");
+    assert_eq!(ineligible["cliProblem"], "not_eligible");
 }
 
 #[tokio::test]

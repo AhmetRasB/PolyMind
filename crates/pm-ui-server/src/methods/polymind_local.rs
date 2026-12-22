@@ -311,7 +311,10 @@ fn jobs_json() -> Vec<Value> {
 
 /// Re-probe the runtimes so the router (and every model picker) sees new / removed local models.
 async fn refresh_router(ctx: &Arc<UiCtx>) {
-    let _ = ctx.deps.router.detect_local_runtimes().await;
+    // the demo sandbox probes nothing on this machine: its runtimes exist only in the script
+    if !fake() {
+        let _ = ctx.deps.router.detect_local_runtimes().await;
+    }
     ctx.emit_event("polymind.accounts.changed", json!({ "scope": "local", "ts": ts() }));
     ctx.emit_event("polymind.accounts.changed", json!({ "scope": "models", "ts": ts() }));
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));

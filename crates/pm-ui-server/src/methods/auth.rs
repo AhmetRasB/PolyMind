@@ -101,9 +101,48 @@ pub(crate) fn valid_label(l: &str) -> bool {
     !l.is_empty() && !l.eq_ignore_ascii_case(ENV_LABEL) && l.len() <= 40 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
 }
 
-/// An API key as pasted: one token, no spaces, line breaks or control characters (shared with `polymind.keys.*`).
-pub(crate) fn valid_key(k: &str) -> bool {
-    !k.is_empty() && k.len() <= 4096 && !k.chars().any(|c| c.is_whitespace() || c.is_control())
+/// An API key as pasted: one token, no spaces, line breaks, control or invisible characters.
+#[cfg(test)]
+fn valid_key(k: &str) -> bool {
+    key_problem(k).is_none()
+}
+
+/// Characters that cannot be seen but end up in a pasted key: zero-width space / joiners (U+200B to U+200D), word
+/// joiner (U+2060), byte-order mark (U+FEFF), soft hyphen, and the text-direction marks.
+fn invisible_char(c: char) -> bool {
+    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Why a pasted key is refused, as a stable code: `key_empty`, `key_too_long`, `key_has_spaces` (spaces, line breaks,
+/// control characters) or `key_invisible_chars`.
+pub(crate) fn key_problem(k: &str) -> Option<&'static str> {
+    if k.is_empty() {
+        Some("key_empty")
+    } else if k.len() > 4096 {
+        Some("key_too_long")
+    } else if k.chars().any(invisible_char) {
+        Some("key_invisible_chars")
+    } else if k.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        Some("key_has_spaces")
+    } else {
+        None
+    }
+}
+
+/// The error for a refused key, with its code in `details.code`. The spaces text stays the one the pages already
+/// translate; the newer cases are worded in the UI language here.
+pub(crate) fn key_error(ctx: &UiCtx, k: &str) -> Option<RpcError> {
+    let code = key_problem(k)?;
+    let tr = crate::translate::prefers_turkish(ctx);
+    let msg = match code {
+        "key_too_long" if tr => "Bu bir API anahtarına benzemiyor: en çok 4096 karakter olabilir.",
+        "key_too_long" => "that does not look like an API key (at most 4096 characters)",
+        "key_invisible_chars" if tr => "Bu anahtarda görünmeyen karakterler var (ör. sıfır genişlikli boşluk); anahtarı sağlayıcının sayfasından yeniden kopyalayın.",
+        "key_invisible_chars" => "that key contains invisible characters (such as a zero-width space); copy it again from the provider's page",
+        "key_empty" => "apiKey required",
+        _ => "that does not look like an API key (no spaces or line breaks allowed)",
+    };
+    Some(RpcError::invalid(msg).with_detail_code(code))
 }
 
 /// Every label must name a saved key of the provider, once: checked before anything changes, so a stale list from
@@ -137,8 +176,8 @@ fn keys_changed(ctx: &Arc<UiCtx>) {
 pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if !valid_key(key) {
-        return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
+    if let Some(e) = key_error(ctx, key) {
+        return Err(e);
     }
     let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
     if st.config.auth == AuthMethod::CliLogin {
@@ -253,6 +292,21 @@ mod tests {
         for bad in ["", "a b", "a\tb", "a\u{0}b", "a\u{7f}b", "a\u{a0}b", &"k".repeat(4097)] {
             assert!(!valid_key(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn invisible_characters_and_long_keys_get_their_own_codes() {
+        for c in ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'] {
+            let k = format!("sk-abc{c}def");
+            assert!(!valid_key(&k), "{k:?}");
+            assert_eq!(key_problem(&k), Some("key_invisible_chars"), "{:?}", c);
+        }
+        assert_eq!(key_problem("\u{FEFF}sk-abc"), Some("key_invisible_chars"));
+        assert_eq!(key_problem(&"k".repeat(4097)), Some("key_too_long"));
+        assert_eq!(key_problem("sk abc"), Some("key_has_spaces"));
+        assert_eq!(key_problem("sk\nabc"), Some("key_has_spaces"));
+        assert_eq!(key_problem(""), Some("key_empty"));
+        assert_eq!(key_problem(&"k".repeat(4096)), None);
     }
 
     #[test]

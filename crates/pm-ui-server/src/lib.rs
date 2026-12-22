@@ -3,6 +3,7 @@
 //! `UiServer` serves the vendored OpenClaw Control UI and speaks its WebSocket protocol on top of
 //! the Polymind engine, router, store and MCP manager. See `README.md` for composition.
 
+mod changes; // grants, templates, worktrees change events (S2-10)
 mod clients; // POLYMIND: devices
 mod conn;
 mod convert;

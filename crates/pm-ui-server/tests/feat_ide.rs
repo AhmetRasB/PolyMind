@@ -739,3 +739,43 @@ async fn a_bad_plan_model_leaves_the_mode_unchanged() {
     assert_eq!(c.request("polymind.mode.set", json!({ "sessionKey": key, "mode": "plan" })).await["mode"], "plan");
     h.server.stop().await;
 }
+
+/// Sends `n` copies of a request at once (the server answers them in parallel) and returns the answers.
+async fn burst(c: &mut Client, method: &str, params: Value, n: usize) -> Vec<Value> {
+    let mut ids = vec![];
+    for _ in 0..n {
+        c.next_id += 1;
+        let id = format!("b{}", c.next_id);
+        let mut p = params.clone();
+        p["sessionKey"] = json!(c.key);
+        c.ws.send(WsMsg::Text(json!({ "type": "req", "id": id, "method": method, "params": p }).to_string().into())).await.unwrap();
+        ids.push(id);
+    }
+    let mut out = vec![];
+    while out.len() < n {
+        let f = c.read().await;
+        if f["type"] == "res" && ids.iter().any(|i| f["id"] == i.as_str()) {
+            out.push(f);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn parallel_writes_with_one_expected_hash_and_parallel_creates_let_only_one_win() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    std::fs::write(dir.join("race.txt"), b"start\n").unwrap();
+    let hash = c.ide("polymind.ide.file.read", json!({ "path": "race.txt" })).await["hash"].as_str().unwrap().to_string();
+    let answers = burst(&mut c, "polymind.ide.file.write", json!({ "path": "race.txt", "content": "mine\n", "expectedHash": hash }), 20).await;
+    let ok = answers.iter().filter(|a| a["ok"] == true).count();
+    let conflicts = answers.iter().filter(|a| a["error"]["code"] == "CONFLICT").count();
+    assert_eq!((ok, conflicts), (1, 19), "{answers:?}");
+
+    let answers = burst(&mut c, "polymind.ide.file.create", json!({ "path": "new.txt", "kind": "file", "content": "x" }), 20).await;
+    let ok = answers.iter().filter(|a| a["ok"] == true).count();
+    let exists = answers.iter().filter(|a| a["error"]["details"]["code"] == "EXISTS").count();
+    assert_eq!((ok, exists), (1, 19), "{answers:?}");
+    h.server.stop().await;
+}

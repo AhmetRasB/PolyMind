@@ -200,6 +200,13 @@ async fn check_snooze_skip_and_auto_toggle() {
     // the choices survive a fresh status call (they are stored, not held by the page)
     let s = c.request("polymind.update.status", json!({})).await;
     assert_eq!(s["notify"], false);
+    // "Later" can be undone: the popup may show again at once (S2-136)
+    let s = c.request("polymind.update.snooze", json!({ "version": "2.0.0", "snooze": false })).await;
+    assert_eq!(s["notify"], true, "{s}");
+    assert!(s["snoozedUntil"].is_null());
+    let s = c.request("polymind.update.status", json!({})).await;
+    assert_eq!(s["notify"], true);
+    c.request("polymind.update.snooze", json!({ "version": "2.0.0" })).await;
 
     let s = c.request("polymind.update.skip", json!({ "version": "2.0.0" })).await;
     assert_eq!((s["skippedVersion"].clone(), s["notify"].clone()), (json!("2.0.0"), json!(false)));

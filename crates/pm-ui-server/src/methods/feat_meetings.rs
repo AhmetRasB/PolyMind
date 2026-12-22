@@ -1067,12 +1067,12 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     m.updated_at = now();
     save(ctx, &m).await?;
-    Ok(json!({ "meeting": full_view(&m), "jobs": serde_json::to_value(jobs)? }))
+    Ok(json!({ "meeting": full_view(&m), "jobs": pm_media::jobs_json(&jobs) }))
 }
 
 /// Folders a meeting recording may be picked from by path: the user's home folder, the temp folder and removable
 /// drives. System folders, other users' folders and app internals are not on the list.
-fn user_file_roots() -> Vec<PathBuf> {
+pub(crate) fn user_file_roots() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = ["HOME", "USERPROFILE"].iter().filter_map(std::env::var_os).map(PathBuf::from).collect();
     v.push(std::env::temp_dir());
     if cfg!(target_os = "macos") {
@@ -1083,11 +1083,9 @@ fn user_file_roots() -> Vec<PathBuf> {
     v
 }
 
-/// The real path of a recording picked by path, or `None` when it must not be used: missing, not a regular file,
-/// outside `roots` (compared after resolving `..` and symlinks), inside a hidden folder such as `~/.ssh`, or not audio
-/// or video by its first bytes.
-fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<PathBuf> {
-    use std::io::Read as _;
+/// The real path of a user file, or `None` when it must not be touched: not absolute, missing, not a regular file,
+/// outside `roots` (compared after resolving `..` and symlinks) or inside a hidden folder such as `~/.ssh`.
+pub(crate) fn allowed_user_file(path: &std::path::Path, roots: &[PathBuf]) -> Option<PathBuf> {
     if !path.is_absolute() {
         return None;
     }
@@ -1100,6 +1098,15 @@ fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<Pat
     if rel.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.')) {
         return None;
     }
+    Some(real)
+}
+
+/// The real path of a recording picked by path, or `None` when it must not be used: missing, not a regular file,
+/// outside `roots` (compared after resolving `..` and symlinks), inside a hidden folder such as `~/.ssh`, or not audio
+/// or video by its first bytes.
+fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<PathBuf> {
+    use std::io::Read as _;
+    let real = allowed_user_file(path, roots)?;
     let mut head = [0u8; 64];
     let n = std::fs::File::open(&real).ok()?.read(&mut head).ok()?;
     looks_like_media(&head[..n]).then_some(real)

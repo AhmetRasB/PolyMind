@@ -562,10 +562,19 @@ struct Written {
     op: &'static str,
 }
 
+/// Held from the hash check (or the "does it exist" check) to the rename, so two writes that both expected the same
+/// hash cannot both succeed, and two creates of one name cannot both succeed. Writes run on blocking threads and are
+/// short (at most 8 MB), so one lock for all of them is enough.
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, create: bool) -> Result<Written, RpcError> {
     if content.len() > MAX_WRITE {
         return Err(RpcError::invalid("content is larger than 8 MB"));
     }
+    let _w = write_lock();
     let comps = components(rel)?;
     refuse_git(&comps)?;
     let (real, op, eol, bom) = match resolve_existing(root, rel) {
@@ -644,8 +653,9 @@ async fn file_create_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let root = sc.root.clone();
     let path = blocking(move || {
         let full = resolve_new(&root, &rel, true)?;
+        let _w = write_lock();
         if std::fs::symlink_metadata(&full).is_ok() {
-            return Err(RpcError::invalid("already exists"));
+            return Err(RpcError::invalid("already exists").with_detail_code("EXISTS"));
         }
         match kind.as_str() {
             "directory" => std::fs::create_dir(&full).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}")))?,

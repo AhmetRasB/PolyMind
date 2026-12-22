@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
-use super::auth::{check_order, valid_key, valid_label, ENV_LABEL};
+use super::auth::{check_order, key_error, valid_label, ENV_LABEL};
 use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -219,14 +219,18 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if existing.as_ref().is_some_and(|s| s.config.builtin) {
         return Err(RpcError::invalid(format!("'{id}' is a built-in provider id; pick another id")));
     }
+    // "Add a server" (`isNew: true`) must not silently replace a saved custom server with the same id.
+    if existing.is_some() && p_bool(p, "isNew") == Some(true) {
+        return Err(RpcError::invalid(format!("a provider with the id '{id}' already exists")).with_detail_code("provider_exists"));
+    }
     let base = req_str(p, "baseUrl")?.trim().trim_end_matches('/').to_string();
     if !(base.starts_with("http://") || base.starts_with("https://")) || base.len() < 10 || base.len() > 2048 || base.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
     }
     let name = p_str(p, "displayName").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&id).chars().filter(|c| !c.is_control()).take(80).collect::<String>();
     let api_key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    if api_key.as_deref().is_some_and(|k| !valid_key(k)) {
-        return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
+    if let Some(e) = api_key.as_deref().and_then(|k| key_error(ctx, k)) {
+        return Err(e);
     }
     let Some(host) = url_host(&base) else {
         return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
@@ -308,8 +312,8 @@ fn refresh_models_later(ctx: &Arc<UiCtx>) {
 async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "provider")?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if !valid_key(key) {
-        return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
+    if let Some(e) = key_error(ctx, key) {
+        return Err(e);
     }
     let st = status_of(ctx, id).await?;
     if st.config.auth == AuthMethod::CliLogin {
@@ -319,6 +323,10 @@ async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some(l) => {
             if !valid_label(l) {
                 return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
+            }
+            // An "add" form (`isNew: true`) must not silently replace a saved key; "replace" leaves the flag out.
+            if p_bool(p, "isNew") == Some(true) && st.keys.iter().any(|k| k.label == l) {
+                return Err(RpcError::invalid(format!("a key named '{l}' already exists")).with_detail_code("key_exists"));
             }
             l.to_string()
         }
@@ -373,9 +381,12 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
     // `which`-level answer from the router: used when the full check does not finish in time
     let clis: Vec<(ProviderConfig, bool)> =
         list.into_iter().filter(|s| s.config.auth == AuthMethod::CliLogin).map(|s| (s.config, s.health != ProviderHealth::NotInstalled)).collect();
+    // The demo server runs no host program: every CLI reads as not installed, and nothing is checked.
+    let demo = super::polymind_studio::demo_no_spawn();
     let futs = clis.into_iter().map(|(c, on_path)| async move {
         let cmd = c.cli_command.clone().unwrap_or_else(|| c.id.clone());
-        let info = tokio::time::timeout(Duration::from_secs(20), pm_providers::detect_cli(&cmd, &cmd)).await.ok();
+        let on_path = on_path && !demo;
+        let info = if demo { None } else { tokio::time::timeout(Duration::from_secs(20), pm_providers::detect_cli(&cmd, &cmd)).await.ok() };
         // Routing must agree with this page: a CLI found not installed or signed out is not offered.
         match &info {
             Some(i) => ctx.deps.router.note_cli_detection(
@@ -402,7 +413,7 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
             // "sign_in_again" (expired login) / "not_eligible" (this account's tier is not served) / null
             "problem": problem,
             // the check did not finish in time: the UI says "couldn't check", not "not installed" / "signed out"
-            "checkTimedOut": info.as_ref().is_none_or(|i| i.timed_out) && problem.is_none() && logged_in.is_none(),
+            "checkTimedOut": !demo && info.as_ref().is_none_or(|i| i.timed_out) && problem.is_none() && logged_in.is_none(),
             "version": info.as_ref().and_then(|i| i.version.clone()),
             "loginSteps": steps,
             "interactiveLogin": interactive,
@@ -411,7 +422,7 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
         })
     });
     let clis = futures::future::join_all(futs).await;
-    Ok(json!({ "ts": now(), "clis": clis }))
+    Ok(json!({ "ts": now(), "clis": clis, "demo": demo }))
 }
 
 // ------------------------------------------------------------------ models
@@ -530,6 +541,54 @@ fn defaults_value(ctx: &Arc<UiCtx>) -> Value {
     })
 }
 
+/// Whether Polymind knows `provider/model`: the provider exists and lists the model (live listing or catalog).
+pub(crate) fn ref_is_known(r: &ModelRef, providers: &[ProviderStatus], listed: &[ModelInfo]) -> bool {
+    providers.iter().filter(|s| s.config.id == r.provider).any(|s| s.config.default_models.iter().any(|m| m.id == r.model))
+        || listed.iter().any(|m| m.provider == r.provider && m.id == r.model)
+}
+
+/// Refuses a route target that names a model or preset Polymind does not know (S2-94): checked when it is saved, so
+/// a typo shows at once instead of as "no usable model" in the next chat. `field` names the setting in the message.
+pub(crate) async fn check_target_known(ctx: &Arc<UiCtx>, t: &RouteTarget, field: &str) -> Result<(), RpcError> {
+    let unknown: Vec<String> = match t {
+        RouteTarget::Model { model, fallbacks } => {
+            let providers = ctx.deps.router.list_providers().await;
+            let listed = ctx.deps.router.list_models().await;
+            // Refs Polymind itself ships or already uses stay valid even when no listing has them yet (an OpenRouter
+            // model before its key is added): the built-in aliases and what the current settings name.
+            let cfg = ctx.deps.engine.config();
+            let mut in_use: Vec<ModelRef> = vec![];
+            let mut add = |t: &RouteTarget| {
+                if let RouteTarget::Model { model, fallbacks } = t {
+                    in_use.push(model.clone());
+                    in_use.extend(fallbacks.iter().cloned());
+                }
+            };
+            for a in pm_router::Router::default_aliases().iter().chain(cfg.aliases.iter()) {
+                add(&a.target);
+            }
+            add(&cfg.default_target);
+            if let Some(t) = &cfg.default_plan_target {
+                add(t);
+            }
+            std::iter::once(model)
+                .chain(fallbacks.iter())
+                .filter(|r| !in_use.contains(r) && !ref_is_known(r, &providers, &listed))
+                .map(|r| r.to_string())
+                .collect()
+        }
+        RouteTarget::Preset { slug } => {
+            let presets = ctx.deps.router.list_presets().await.unwrap_or_default();
+            if presets.iter().any(|p| &p.slug == slug) { vec![] } else { vec![format!("preset/{slug}")] }
+        }
+        _ => vec![],
+    };
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    Err(RpcError::invalid(format!("{field}: unknown model {}", unknown.join(", "))).with_details(json!({ "code": "unknown_model", "reason": "unknown_model", "refs": unknown })))
+}
+
 fn parse_target_param(v: &Value, field: &str) -> Result<RouteTarget, RpcError> {
     match v {
         Value::String(s) => parse_target(s).ok_or_else(|| RpcError::invalid(format!("{field}: '{s}' is not provider/model, auto or preset/<slug>"))),
@@ -566,6 +625,7 @@ async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if let (RouteTarget::Model { fallbacks, .. }, Some(fb)) = (&mut t, p.get("fallbacks").and_then(Value::as_array)) {
             *fallbacks = fb.iter().filter_map(Value::as_str).filter_map(|s| s.parse::<ModelRef>().ok()).collect();
         }
+        check_target_known(ctx, &t, "model").await?;
         cfg.default_target = t;
     }
     if p_has(p, "planModel") {
@@ -574,6 +634,9 @@ async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Some(Value::String(s)) if s.trim().is_empty() => None,
             Some(v) => Some(parse_target_param(v, "planModel")?),
         };
+        if let Some(t) = &cfg.default_plan_target {
+            check_target_known(ctx, t, "planModel").await?;
+        }
     }
     ctx.deps.engine.update_config(cfg);
     persist_engine_settings(ctx, &["defaultTarget", "defaultPlanTarget"]).await?;
@@ -654,6 +717,7 @@ async fn aliases_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if list.iter().any(|x| x.handle == a.handle) {
             return Err(RpcError::invalid(format!("duplicate alias @{}", a.handle)));
         }
+        check_target_known(ctx, &a.target, &format!("alias @{}", a.handle)).await?;
         list.push(a);
     }
     apply_aliases(ctx, list).await
@@ -721,6 +785,10 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .iter()
         .map(|s| s.trim().parse::<ModelRef>().map_err(|e| RpcError::invalid(e)))
         .collect::<Result<_, _>>()?;
+    if !models.is_empty() {
+        let t = RouteTarget::Model { model: models[0].clone(), fallbacks: models[1..].to_vec() };
+        check_target_known(ctx, &t, "models").await?;
+    }
     let routing = match p.get("routing") {
         Some(v) if !v.is_null() => prefs_from(v)?,
         // the documented defaults (free first, fallbacks on), not the all-off `Default`

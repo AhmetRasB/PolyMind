@@ -9,8 +9,9 @@
 //! * Secrets (MCP env values / headers) never leave the server: lists return key names only.
 //! * Installing from the catalog and importing JSON need an explicit confirmation; install must echo back the exact
 //!   command line the preview showed, otherwise it is refused.
-//! * File access (`media.read`, `files.reveal`, `files.open`) is limited to files the studio produced: assets of
-//!   known media jobs and files inside the artifacts dir. `files.open` additionally allows document types only.
+//! * `media.read` is limited to files the studio produced: assets of known media jobs and files inside the artifacts
+//!   dir. `files.reveal` and `files.open` also take files in the user's own folders (never system or hidden folders,
+//!   one answer for "missing" and "not allowed"); `files.open` additionally allows document types only (no html).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1033,24 +1034,46 @@ async fn artifacts_list(ctx: &UiCtx) -> RpcResult {
 }
 
 const OPENABLE_EXT: &[&str] = &[
-    "docx", "xlsx", "pptx", "pdf", "ics", "eml", "md", "txt", "csv", "json", "html", "png", "jpg", "jpeg", "webp", "gif", "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov",
+    "docx", "xlsx", "pptx", "pdf", "ics", "eml", "md", "txt", "csv", "json", "png", "jpg", "jpeg", "webp", "gif", "mp3", "wav", "ogg", "m4a", "flac", "mp4", "webm", "mov",
 ];
 
 fn openable(p: &Path) -> bool {
     p.extension().map(|e| OPENABLE_EXT.contains(&e.to_string_lossy().to_lowercase().as_str())).unwrap_or(false)
 }
 
-/// Files of chat tool results (artifact cards): inside the configured artifacts dir, or any existing document the
-/// tool reported. Reveal never executes anything, so it accepts any existing file; open needs a document type.
-async fn resolve_for_files(ctx: &UiCtx, p: &Value, require_known: bool) -> Result<PathBuf, RpcError> {
-    let raw = need(p, "path")?;
-    if let Some(t) = is_studio_file(ctx, Path::new(raw)).await {
+/// Files of chat tool results (artifact cards): files the studio produced (artifacts dir, media job assets), or an
+/// existing file in the user's own folders (home, temp, removable drives; not inside a hidden folder). System files,
+/// missing files and files in hidden folders all get the same FILE_NOT_ALLOWED answer, so the call cannot be used to
+/// probe which files exist.
+async fn resolve_for_files(ctx: &UiCtx, p: &Value) -> Result<PathBuf, RpcError> {
+    let raw = need(p, "path")?.trim().to_string();
+    if let Some(t) = is_studio_file(ctx, Path::new(&raw)).await {
         return Ok(t);
     }
-    if require_known {
-        return Err(RpcError::invalid("not a file produced by Polymind"));
-    }
-    canon(Path::new(raw)).filter(|t| t.is_file()).ok_or_else(|| RpcError::invalid(format!("file not found: {raw}")))
+    let path = PathBuf::from(raw);
+    tokio::task::spawn_blocking(move || super::feat_meetings::allowed_user_file(&path, &super::feat_meetings::user_file_roots()))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| file_not_allowed(ctx))
+}
+
+fn file_not_allowed(ctx: &UiCtx) -> RpcError {
+    let msg = if crate::translate::prefers_turkish(ctx) {
+        "Bu dosya kullanılamaz: yalnızca kendi klasörlerinizdeki dosyalar açılabilir ya da gösterilebilir"
+    } else {
+        "this file cannot be used: only files in your own folders can be opened or shown"
+    };
+    RpcError::invalid(msg).with_detail_code("FILE_NOT_ALLOWED")
+}
+
+fn not_openable(ctx: &UiCtx) -> RpcError {
+    let msg = if crate::translate::prefers_turkish(ctx) {
+        "Buradan yalnızca belge, görsel, ses ve video açılabilir; \"Klasörde göster\"i kullanın"
+    } else {
+        "only documents, images, audio and video can be opened from here; use 'show in folder'"
+    };
+    RpcError::invalid(msg).with_detail_code("FILE_TYPE_NOT_OPENABLE")
 }
 
 fn spawn_detached(mut cmd: std::process::Command) -> Result<(), RpcError> {
@@ -1059,7 +1082,11 @@ fn spawn_detached(mut cmd: std::process::Command) -> Result<(), RpcError> {
 }
 
 async fn files_reveal(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let target = resolve_for_files(ctx, p, false).await?;
+    let target = resolve_for_files(ctx, p).await?;
+    // demo mode opens no other program
+    if demo_no_spawn() {
+        return Ok(json!({ "ok": true, "demo": true }));
+    }
     #[cfg(windows)]
     {
         let mut c = std::process::Command::new("explorer.exe");
@@ -1082,9 +1109,17 @@ async fn files_reveal(ctx: &UiCtx, p: &Value) -> RpcResult {
 }
 
 async fn files_open(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let target = resolve_for_files(ctx, p, false).await?;
+    // The type is checked on the given name first (no file access, so no hint whether it exists), then on the real
+    // file (a `.pdf` link to a program).
+    if !openable(Path::new(need(p, "path")?.trim())) {
+        return Err(not_openable(ctx));
+    }
+    let target = resolve_for_files(ctx, p).await?;
     if !openable(&target) {
-        return Err(RpcError::invalid("only documents, images, audio and video can be opened from here; use 'show in folder'"));
+        return Err(not_openable(ctx));
+    }
+    if demo_no_spawn() {
+        return Ok(json!({ "ok": true, "demo": true }));
     }
     #[cfg(windows)]
     {

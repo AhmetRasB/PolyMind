@@ -134,6 +134,8 @@ pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
         AUTO_PROVIDER: { "providerName": "Polymind" },
         "preset": { "providerName": "Presets" },
     });
+    // models that answered 404 / 410 (retired, unknown id), until when they are not offered
+    let gone: HashMap<String, i64> = ctx.deps.router.unavailable_models().into_iter().collect();
     for m in &models {
         let st = by_id.get(m.provider.as_str());
         if st.is_some_and(|s| !s.enabled) {
@@ -147,6 +149,16 @@ pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
             Some(ProviderHealth::Down) if local => (false, Some("unsupported-runtime")),
             _ => (true, None),
         };
+        // A sign-in CLI whose login expired or whose account may not use it: shown with the reason, not pickable.
+        // (the router only keeps a problem for an installed CLI; it is more precise than a generic sign-in failure)
+        let cli_problem = if reason == Some("unsupported-runtime") { None } else { ctx.deps.router.cli_problem(&m.provider) };
+        let (available, reason) = match cli_problem {
+            Some("sign_in_again") => (false, Some("auth-failed")),
+            Some(_) => (false, Some("not-eligible")),
+            None => (available, reason),
+        };
+        let gone_until = if available { gone.get(&m.model_ref().to_string()).copied() } else { None };
+        let (available, reason) = if gone_until.is_some() { (false, Some("model-gone")) } else { (available, reason) };
         let mut tags: Vec<String> = m.tags.clone();
         let mut add = |t: &str| {
             if !tags.iter().any(|x| x == t) {
@@ -177,6 +189,12 @@ pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
         });
         if let Some(r) = reason {
             v["unavailableReason"] = json!(r);
+        }
+        if let Some(p) = cli_problem {
+            v["cliProblem"] = json!(p);
+        }
+        if let Some(t) = gone_until {
+            v["unavailableUntil"] = json!(t);
         }
         if let Some(c) = m.context_window {
             v["contextWindow"] = json!(c);

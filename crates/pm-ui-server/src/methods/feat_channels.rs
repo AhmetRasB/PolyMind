@@ -101,6 +101,8 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("An allowed sender is not valid: at most 128 characters, without control or text-direction characters.", "İzinli gönderenlerden biri geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
     ("At most {} allowed senders.", "En fazla {} izinli gönderen eklenebilir."),
     ("The outgoing address must start with http:// or https:// and name a host.", "Giden adres http:// veya https:// ile başlamalı ve bir sunucu adı içermeli."),
+    ("That model is not known to Polymind. Pick one from the list.", "Bu model Polymind'da tanımlı değil. Listeden bir model seçin."),
+    ("The outgoing address must be on the public internet, not this computer or a private network.", "Giden adres bu bilgisayarda ya da özel bir ağda değil, genel internette olmalı."),
     ("The default destination is not valid: at most 128 characters, without control or text-direction characters.", "Varsayılan hedef geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
     ("That token is too long: at most 4096 characters.", "Bu anahtar çok uzun: en fazla 4096 karakter olabilir."),
     ("That app token is too long: at most 4096 characters.", "Bu uygulama anahtarı çok uzun: en fazla 4096 karakter olabilir."),
@@ -441,6 +443,59 @@ fn http_url(s: &str) -> bool {
     (l.starts_with("http://") || l.starts_with("https://")) && !host.is_empty() && !l.contains(char::is_whitespace) && s.len() <= 2048
 }
 
+/// Whether an outgoing address points into this computer or a private network: loopback, private, link-local (cloud
+/// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, and names
+/// like `localhost`, `*.local` and `*.internal`. Read with the same parser the sender uses, so `http://2852039166/`
+/// and `http://0xa9fea9fe/` count as 169.254.169.254. An address that does not parse counts as private (refused).
+fn private_network_url(s: &str) -> bool {
+    use std::net::{IpAddr, Ipv4Addr};
+    let Ok(u) = reqwest::Url::parse(s) else { return true };
+    let Some(host) = u.host_str() else { return true };
+    let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
+    let v4_private = |ip: Ipv4Addr| {
+        let o = ip.octets();
+        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation()
+            || o[0] == 0
+            || (o[0] == 100 && (o[1] & 0xC0) == 64)
+            || (o[0] == 198 && (o[1] & 0xFE) == 18)
+    };
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => v4_private(ip),
+        Ok(IpAddr::V6(ip)) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return v4_private(v4);
+            }
+            let first = ip.segments()[0];
+            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80
+        }
+        Err(_) => {
+            host == "localhost"
+                || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|suf| host.ends_with(suf))
+                || !host.contains('.')
+        }
+    }
+}
+
+/// A channel's model must be one Polymind knows: a provider/model from a listing or the catalog, or a saved preset.
+async fn check_target_known(ctx: &Arc<UiCtx>, t: &RouteTarget) -> Result<(), RpcError> {
+    super::polymind_accounts::check_target_known(ctx, t, "model")
+        .await
+        .map_err(|_| RpcError::invalid("That model is not known to Polymind. Pick one from the list.").with_detail_code("unknown_model"))
+}
+
+/// Warnings for a saved channel the page shows next to it (not errors): a subscription CLI model on a bot that anyone
+/// can write to spends the owner's own subscription on strangers.
+async fn save_warnings(ctx: &Arc<UiCtx>, cfg: &ChannelConfig) -> Vec<&'static str> {
+    let mut v = vec![];
+    if let Some(RouteTarget::Model { model, .. }) = &cfg.target {
+        let subscription = ctx.deps.router.list_providers().await.iter().any(|s| s.config.id == model.provider && s.config.tier == ProviderTier::Subscription);
+        if subscription && cfg.allow_from.is_empty() {
+            v.push("subscription_model_public");
+        }
+    }
+    v
+}
+
 async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Result<SaveArgs, RpcError> {
     let mut cfg = match existing {
         Some(r) => r.cfg.clone(),
@@ -487,6 +542,9 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
     if p_has(p, "model") {
         let m = p_str(p, "model").unwrap_or("").trim();
         cfg.target = if m.is_empty() { None } else { Some(parse_target(m).ok_or_else(|| RpcError::invalid("The model must look like provider/model, polymind/auto or polymind/free."))?) };
+        if let Some(t) = &cfg.target {
+            check_target_known(ctx, t).await?;
+        }
     }
     if p_has(p, "allowFrom") {
         let mut list: Vec<String> = vec![];
@@ -516,6 +574,9 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                 } else {
                     if k == "url" && !http_url(v) {
                         return Err(RpcError::invalid("The outgoing address must start with http:// or https:// and name a host."));
+                    }
+                    if k == "url" && private_network_url(v) {
+                        return Err(RpcError::invalid("The outgoing address must be on the public internet, not this computer or a private network.").with_detail_code("private_network_url"));
                     }
                     if k == "default_to" && (v.chars().count() > 128 || v.chars().any(unsafe_text_char)) {
                         return Err(RpcError::invalid("The default destination is not valid: at most 128 characters, without control or text-direction characters."));
@@ -588,9 +649,10 @@ async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         None => None,
     };
     let args = build_cfg(ctx, p, existing.as_ref()).await?;
+    let warnings = save_warnings(ctx, &args.cfg).await;
     let (row, generated) = persist(ctx, args).await?;
     let (base, _) = gateway_base(ctx).await;
-    Ok(json!({ "channel": row_json(ctx, &row, base.as_deref()), "generatedSecret": generated, "created": existing.is_none() }))
+    Ok(json!({ "channel": row_json(ctx, &row, base.as_deref()), "generatedSecret": generated, "created": existing.is_none(), "warnings": warnings }))
 }
 
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -845,6 +907,36 @@ mod tests {
     }
 
     #[test]
+    fn private_network_addresses_are_refused() {
+        for bad in [
+            "http://169.254.169.254/latest/meta-data",
+            "http://2852039166/",
+            "http://0xa9fea9fe/",
+            "http://127.0.0.1:8080/hook",
+            "http://localhost/hook",
+            "http://api.localhost/",
+            "http://10.0.0.5/",
+            "http://192.168.1.10/",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+            "http://0.0.0.0/",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://[fd00::1]/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://printer.local/",
+            "http://metadata.google.internal/",
+            "http://intranet/",
+            "http://user@10.1.1.1/",
+        ] {
+            assert!(private_network_url(bad), "{bad}");
+        }
+        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/"] {
+            assert!(!private_network_url(ok), "{ok}");
+        }
+    }
+
+    #[test]
     fn turkish_errors() {
         assert_eq!(tr_message("That channel no longer exists."), "Bu kanal artık yok.");
         assert_eq!(tr_message("At most 200 allowed senders."), "En fazla 200 izinli gönderen eklenebilir.");
@@ -853,6 +945,7 @@ mod tests {
         let e = parse_kind("whatsapp").unwrap_err();
         assert!(tr_message(&e.message).starts_with("WhatsApp kullanılamıyor"), "{}", tr_message(&e.message));
         assert_eq!(tr_message("gateway exploded"), "gateway exploded");
+        assert!(tr_message("The outgoing address must be on the public internet, not this computer or a private network.").starts_with("Giden adres"));
         // fixed results of a real connection test
         assert_eq!(tr_message("Telegram accepted the bot token."), "Telegram bot anahtarını kabul etti.");
         assert_eq!(tr_message("no token is stored for this channel"), "Bu kanal için kayıtlı bir anahtar yok.");

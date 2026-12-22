@@ -394,3 +394,43 @@ async fn documents_listing_and_open_policy() {
     assert_eq!(c.request_raw("polymind.files.reveal", json!({ "path": h.docs.join("missing.pdf").to_string_lossy() })).await["ok"], false);
     h.server.stop().await;
 }
+
+#[tokio::test]
+async fn open_and_reveal_refuse_system_files_without_saying_whether_they_exist() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (system, missing) = if cfg!(windows) {
+        (r"C:\Windows\win.ini", r"C:\Windows\no-such-file-pm.ini")
+    } else {
+        ("/etc/hosts", "/etc/no-such-file-pm.conf")
+    };
+    let hidden_dir = h.tmp.path().join(".private");
+    std::fs::create_dir_all(&hidden_dir).unwrap();
+    std::fs::write(hidden_dir.join("key.txt"), "x").unwrap();
+    let hidden = hidden_dir.join("key.txt").to_string_lossy().to_string();
+    let mut messages = vec![];
+    for method in ["polymind.files.reveal", "polymind.files.open"] {
+        for path in [system, missing, hidden.as_str(), "relative/report.pdf"] {
+            let r = c.request_raw(method, json!({ "path": path })).await;
+            assert_eq!(r["ok"], false, "{method} {path}: {r}");
+            // `/etc/hosts` has no openable type, so open refuses it by type before looking at the disk
+            let code = r["error"]["details"]["code"].as_str().unwrap_or_default().to_string();
+            if method == "polymind.files.open" && !path.ends_with(".pdf") && !path.ends_with(".txt") {
+                assert_eq!(code, "FILE_TYPE_NOT_OPENABLE", "{method} {path}: {r}");
+            } else {
+                assert_eq!(code, "FILE_NOT_ALLOWED", "{method} {path}: {r}");
+                messages.push(r["error"]["message"].clone());
+            }
+        }
+    }
+    // the same words for an existing system file, a missing one and a hidden one
+    messages.dedup();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    // html is not opened from here (it could run scripts in the browser)
+    std::fs::write(h.docs.join("page.html"), "<p>x</p>").unwrap();
+    let r = c.request_raw("polymind.files.open", json!({ "path": h.docs.join("page.html").to_string_lossy() })).await;
+    assert_eq!(r["error"]["details"]["code"], "FILE_TYPE_NOT_OPENABLE", "{r}");
+    let l = c.request("polymind.artifacts.list", json!({})).await;
+    assert_eq!(l["files"].as_array().unwrap().iter().find(|f| f["name"] == "page.html").unwrap()["openable"], false);
+    h.server.stop().await;
+}

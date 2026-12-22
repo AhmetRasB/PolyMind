@@ -162,6 +162,23 @@ fn runtime<'a>(rt: &'a Value, id: &str) -> &'a Value {
 #[tokio::test]
 async fn demo_install_pull_tune_delete_are_scripted() {
     demo_mode();
+    // Programs an install could run are replaced by ones that leave a marker: the marker must never appear (S2-12).
+    let fake_bin = tempfile::tempdir().unwrap();
+    let marker = fake_bin.path().join("ran-marker");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for name in ["brew", "ollama", "curl", "winget", "llama-server", "whisper-server"] {
+            let p = fake_bin.path().join(name);
+            std::fs::write(&p, format!("#!/bin/sh\necho \"$0 $@\" >> '{}'\n", marker.display())).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!("{}:{}", fake_bin.path().display(), std::env::var("PATH").unwrap_or_default());
+        #[allow(unused_unsafe)]
+        unsafe {
+            std::env::set_var("PATH", path);
+        }
+    }
     let h = harness(Duration::from_secs(3600)).await;
     let (mut c, _) = Client::open(&h).await;
 
@@ -211,6 +228,7 @@ async fn demo_install_pull_tune_delete_are_scripted() {
     let ids: Vec<String> = c.request("polymind.local.models", json!({})).await["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
     assert_eq!(ids, ["qwen3-8b-pm"]);
     assert_eq!(c.request_raw("polymind.local.delete", json!({ "runtime": "ollama", "model": "qwen3:8b" })).await["ok"], false);
+    assert!(!marker.exists(), "a program ran in demo mode: {:?}", std::fs::read_to_string(&marker));
 }
 
 /// An unanswered install request ends when the approval card says it does (the gate's TTL), and says it expired.

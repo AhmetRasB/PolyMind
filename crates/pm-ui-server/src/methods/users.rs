@@ -171,6 +171,29 @@ pub(crate) async fn projects_list(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "projects": projects.iter().map(project_record).collect::<Vec<_>>(), "recents": recents }))
 }
 
+/// Whether two paths name the same folder on disk. Equal text is the same folder; otherwise both must exist and be
+/// one directory (same device and inode on Unix, same resolved path ignoring letter case on Windows).
+fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        match (std::fs::metadata(a), std::fs::metadata(b)) {
+            (Ok(x), Ok(y)) => x.is_dir() && y.is_dir() && x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
+}
+
 pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = p_str(p, "path").map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("path required"))?.to_string();
     let given_name = project_name(p_str(p, "name"))?;
@@ -183,7 +206,14 @@ pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult 
     }
     let _g = register_lock().lock().await;
     let existing = ctx.deps.store.list_projects().await?;
-    if let Some(mut e) = existing.into_iter().find(|x| x.path == canon) {
+    // The same folder written another way (letter case on macOS / Windows, a symlink, a stored path from an older
+    // build) is the same project: compared by the folder itself, not by the text of the path.
+    let found = {
+        let canon = canon.clone();
+        let stored: Vec<(usize, PathBuf)> = existing.iter().enumerate().map(|(i, x)| (i, x.path.clone())).collect();
+        tokio::task::spawn_blocking(move || stored.into_iter().find(|(_, p)| same_folder(p, &canon)).map(|(i, _)| i)).await.ok().flatten()
+    };
+    if let Some(mut e) = found.and_then(|i| existing.into_iter().nth(i)) {
         e.last_opened_at = Some(now());
         if let Some(n) = given_name {
             e.name = n;
@@ -225,6 +255,22 @@ pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_folder_written_two_ways_is_the_same_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("proj");
+        std::fs::create_dir_all(a.join("sub")).unwrap();
+        assert!(same_folder(&a, &a.join("sub").join("..")));
+        assert!(!same_folder(&a, &a.join("sub")));
+        assert!(!same_folder(&a, &dir.path().join("missing")));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&a, &link).unwrap();
+            assert!(same_folder(&a, &link));
+        }
+    }
 
     #[test]
     fn project_names_are_trimmed_and_checked() {

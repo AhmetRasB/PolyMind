@@ -25,6 +25,9 @@ struct State {
     /// Ids handed to paired phones so far: never reused, not even after a revoke.
     next_device: u32,
     next_offer: u32,
+    /// Like the real service: a device id this service never handed out is treated as removed (every call refused).
+    /// Off in [`FakeRemote::new`], where tests drive sessions with ids of their own; on in [`FakeRemote::demo`].
+    known_devices_only: bool,
 }
 
 /// Scripted remote-access service.
@@ -88,6 +91,7 @@ impl FakeRemote {
             notified: 0,
             next_device: 3,
             next_offer: 0,
+            known_devices_only: false,
         };
         for (ago, dev, name, ev, method, approval) in [
             (9 * 86_400_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "paired", None, None),
@@ -103,6 +107,19 @@ impl FakeRemote {
             st.audit.push(RemoteAuditEntry { id, ts_ms: t - ago, device_id: dev.map(String::from), device_name: name.map(String::from), event: ev.into(), method: method.map(String::from), approval_id: approval.map(String::from) });
         }
         Self { s: Mutex::new(st) }
+    }
+
+    /// The service `ui_dev --demo` runs: [`FakeRemote::new`], but a call from a device id it never handed out (or one
+    /// it revoked) is refused, the way the real service refuses a phone it does not know.
+    pub fn demo() -> Self {
+        let f = Self::new();
+        f.st().known_devices_only = true;
+        f
+    }
+
+    /// Whether this id is a device the service handed out and has not revoked.
+    fn known_live(s: &State, device_id: &str) -> bool {
+        !s.revoked.iter().any(|r| r == device_id) && s.devices.iter().any(|d| d.id == device_id)
     }
 
     /// Starts signed out (and switched off): the sign-in script runs first.
@@ -528,15 +545,20 @@ impl RemoteControl for FakeRemote {
         // Like the real service, a revoked phone gets the lowest grant, never the one its session started with: the fake
         // cannot close that session, and a request from it must not keep its old rights. An id the fake never handed out
         // (a test's own principal) keeps "no opinion".
+        // In demo mode an unknown id gets the lowest grant too (and `device_revoked` refuses its calls).
         let s = self.st();
-        if s.revoked.iter().any(|r| r == device_id) {
+        if s.revoked.iter().any(|r| r == device_id) || (s.known_devices_only && !Self::known_live(&s, device_id)) {
             return Some(DeviceGrant::new(Scope::Read, false));
         }
         s.devices.iter().find(|d| d.id == device_id).map(RemoteDevice::grant)
     }
 
     fn device_revoked(&self, device_id: &str) -> bool {
-        self.st().revoked.iter().any(|r| r == device_id)
+        let s = self.st();
+        if s.known_devices_only {
+            return !Self::known_live(&s, device_id);
+        }
+        s.revoked.iter().any(|r| r == device_id)
     }
 }
 
@@ -568,6 +590,25 @@ mod tests {
         assert_eq!(ids.len(), uniq.len());
         assert_eq!(f.live_grant(&a.id), Some(DeviceGrant::new(Scope::Read, false)), "a revoked phone keeps no rights");
         assert_eq!(f.live_grant("never-handed-out"), None);
+    }
+
+    #[tokio::test]
+    async fn the_demo_service_refuses_device_ids_it_never_handed_out() {
+        let f = FakeRemote::demo();
+        let known = f.list_devices().await.unwrap()[0].id.clone();
+        assert!(!f.device_revoked(&known), "a phone it handed out is served");
+        assert_eq!(f.live_grant(&known), f.st().devices.iter().find(|d| d.id == known).map(RemoteDevice::grant));
+        for unknown in ["never-handed-out", "ffffffffffffffffffffffffffffffff", ""] {
+            assert!(f.device_revoked(unknown), "{unknown:?} is refused");
+            assert_eq!(f.live_grant(unknown), Some(DeviceGrant::new(Scope::Read, false)), "{unknown:?} keeps no rights");
+        }
+        // A phone paired during the demo is known from then on; revoking it makes it unknown again.
+        let paired = pair(&f, Some("Tablet")).await.unwrap();
+        assert!(!f.device_revoked(&paired.id));
+        f.revoke_device(&paired.id).await.unwrap();
+        assert!(f.device_revoked(&paired.id));
+        // The test service keeps "no opinion" for ids of a test's own.
+        assert!(!FakeRemote::new().device_revoked("never-handed-out"));
     }
 
     #[tokio::test]

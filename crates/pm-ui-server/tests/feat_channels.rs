@@ -149,6 +149,24 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     let slack_no_app = c.request_raw("polymind.channels.save", json!({ "kind": "slack", "name": "S", "enabled": true, "token": "xoxb-1111-2222" })).await;
     assert_eq!(slack_no_app["ok"], false, "Slack needs the app token");
     assert_eq!(c.request_raw("polymind.channels.save", json!({ "kind": "webhook", "name": "H", "settings": { "url": "file:///etc/passwd" } })).await["ok"], false);
+    // a model ref nobody lists, or a preset nobody saved, is refused (S2-151)
+    for bad in ["groq/no-such-model-xyz", "nosuchprovider/model", "preset/ghost"] {
+        let r = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "model": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "unknown_model", "{bad}: {r}");
+    }
+    // a subscription CLI model on a bot anyone can write to is saved with a warning
+    let w = c.request("polymind.channels.save", json!({ "kind": "telegram", "name": "Public", "enabled": false, "model": "claude-cli/sonnet" })).await;
+    assert_eq!(w["warnings"], json!(["subscription_model_public"]), "{w}");
+    let w2 = c.request("polymind.channels.save", json!({ "kind": "telegram", "name": "Private", "enabled": false, "model": "claude-cli/sonnet", "allowFrom": ["alice"] })).await;
+    assert_eq!(w2["warnings"], json!([]));
+    for id in [&w["channel"]["id"], &w2["channel"]["id"]] {
+        c.request("polymind.channels.delete", json!({ "id": id })).await;
+    }
+    // a link-local (cloud metadata) or loopback outgoing address is refused with a code
+    for url in ["http://169.254.169.254/latest/meta-data", "http://127.0.0.1:9/hook"] {
+        let r = c.request_raw("polymind.channels.save", json!({ "kind": "webhook", "name": "H", "settings": { "url": url } })).await;
+        assert_eq!(r["error"]["details"]["code"], "private_network_url", "{url}: {r}");
+    }
     let spaced = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "token": "bad token" })).await;
     let text = spaced.to_string();
     assert!(text.contains("spaces or line breaks") && !text.contains("token is not a valid token"), "{text}");

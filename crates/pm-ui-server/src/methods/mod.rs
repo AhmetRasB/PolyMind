@@ -197,6 +197,19 @@ pub const EVENTS: &[&str] = &[
     "polymind.knowledge.ingest", // POLYMIND: studio
     "polymind.remote.changed", // remote access (local principal only)
     "polymind.remote.confirmation",
+    "polymind.channels.changed", // POLYMIND: channels
+    "polymind.calendar.updated", // POLYMIND: calendar
+    "polymind.ide.file.changed", // POLYMIND: ide
+    "polymind.ide.terminal.data",
+    "polymind.ide.terminal.exit",
+    "polymind.meetings.event", // POLYMIND: meetings
+    "polymind.update.progress", // POLYMIND: updates
+    "talk.event", // POLYMIND: talk
+    "cron", // automation runs
+    "cron.inventory.changed", // automation jobs added, changed or removed
+    "polymind.grants.changed", // changes.rs: standing grants (local windows only)
+    "polymind.templates.changed",
+    "polymind.worktrees.changed",
 ];
 
 /// Successful reply plus an optional hold key to release once the `res` frame was written.

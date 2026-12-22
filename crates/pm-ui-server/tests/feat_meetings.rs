@@ -250,6 +250,10 @@ async fn audio_goes_through_media_transcription_and_fills_the_timeline() {
     assert_eq!(t["meeting"]["status"], "transcribing");
     assert_eq!(t["meeting"]["audio"]["name"], "call one.wav");
     assert!(t["meeting"]["audio"].get("path").is_none(), "paths stay on the server");
+    // the answer carries no cost field (S2-162)
+    let jobs = t["jobs"].as_array().expect("jobs array");
+    assert!(!jobs.is_empty());
+    assert!(jobs.iter().all(|j| j.get("costUsd").is_none()), "{t}");
     // a second start while running is refused
     assert_eq!(c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": b64, "fileName": "x.wav" })).await["ok"], false);
 

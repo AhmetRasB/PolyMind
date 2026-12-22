@@ -268,7 +268,7 @@ fn sink_for(ctx: &Arc<UiCtx>, run_id: &str) -> EventSink {
 fn register_run(rec: RunRec) -> Result<(), RpcError> {
     let mut s = st();
     if s.runs.contains_key(&rec.run_id) {
-        return Err(RpcError::invalid("runId already used"));
+        return Err(RpcError::invalid("runId already used").with_detail_code("COUNCIL_RUN_ID_USED"));
     }
     let key = project_key(&rec.project_path);
     if let Some(b) = s.runs.values().find(|r| r.finished_at.is_none() && project_key(&r.project_path) == key) {
@@ -364,11 +364,11 @@ fn history_dir(ctx: &UiCtx) -> PathBuf {
 
 fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
     if path.is_empty() {
-        return Err(RpcError::invalid("projectPath required"));
+        return Err(RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"));
     }
     let p = PathBuf::from(path);
     if !p.is_dir() {
-        return Err(RpcError::invalid(format!("project folder not found: {path}")));
+        return Err(RpcError::invalid(format!("project folder not found: {path}")).with_detail_code("COUNCIL_PROJECT_NOT_FOUND"));
     }
     Ok(p)
 }
@@ -815,11 +815,11 @@ async fn agents(ctx: &Arc<UiCtx>, _p: &Value) -> RpcResult {
 }
 
 async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let id = p_str(p, "agentId").ok_or_else(|| RpcError::invalid("agentId required"))?;
-    agent_meta(id).ok_or_else(|| RpcError::invalid(format!("unknown agent: {id}")))?;
+    let id = p_str(p, "agentId").ok_or_else(|| RpcError::invalid("agentId required").with_detail_code("COUNCIL_AGENT_REQUIRED"))?;
+    agent_meta(id).ok_or_else(|| RpcError::invalid(format!("unknown agent: {id}")).with_detail_code("COUNCIL_UNKNOWN_AGENT"))?;
     let model = p.get("model").and_then(Value::as_str).map(str::trim).unwrap_or("");
     if model.len() > 200 || model.chars().any(char::is_whitespace) {
-        return Err(RpcError::invalid("invalid model slug"));
+        return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL"));
     }
     let mut pins = load_pins(ctx).await;
     if model.is_empty() {
@@ -875,14 +875,14 @@ async fn roles_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let roles = p.get("roles").ok_or_else(|| RpcError::invalid("roles required"))?;
+    let roles = p.get("roles").ok_or_else(|| RpcError::invalid("roles required").with_detail_code("COUNCIL_ROLES_REQUIRED"))?;
     let path = p_str(p, "projectPath");
     let (base, _) = load_roles(ctx, path).await;
-    let cfg = roles_from_value(roles, &base).map_err(RpcError::invalid)?;
+    let cfg = roles_from_value(roles, &base).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
     let env = env_snapshot(ctx).await;
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
-            validate_member(&env, id).map_err(RpcError::invalid)?;
+            validate_member(&env, id).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_MEMBER_UNAVAILABLE"))?;
         }
     }
     let key = match path {
@@ -902,9 +902,25 @@ async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         },
     };
     if !dir.is_dir() {
-        return Err(RpcError::invalid(format!("folder not found: {}", dir.display())));
+        return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
     }
-    let projects = scan_projects(&dir).await;
+    let mut projects = scan_projects(&dir).await;
+    // Polymind's own data folders (meetings, media, checkpoints, ...) are never projects, even when the scan is
+    // pointed at the data directory.
+    if let Some(data) = ctx.cfg.data_dir.clone() {
+        let paths: Vec<PathBuf> = projects.iter().map(|pr| pr.path.clone()).collect();
+        let keep: Vec<bool> = tokio::task::spawn_blocking(move || {
+            let data = std::fs::canonicalize(&data).unwrap_or(data);
+            paths.iter().map(|p| !std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).starts_with(&data)).collect()
+        })
+        .await
+        .unwrap_or_default();
+        let mut it = keep.into_iter();
+        projects.retain(|_| it.next().unwrap_or(true));
+        for (i, pr) in projects.iter_mut().enumerate() {
+            pr.index = i + 1;
+        }
+    }
     let _ = ctx.deps.store.kv_set(KV_SOURCE_DIR, &json!(dir.display().to_string())).await;
     // The same folder reached through an alias (`/var` vs `/private/var`) or a symlink is one project: registered
     // projects that the scan already lists (or that repeat) are left out.
@@ -1002,11 +1018,11 @@ fn pick_run_id(p: &Value) -> Result<String, RpcError> {
     match p_str(p, "runId") {
         Some(id) if valid_id(id) => {
             if st().runs.contains_key(id) {
-                return Err(RpcError::invalid("runId already used"));
+                return Err(RpcError::invalid("runId already used").with_detail_code("COUNCIL_RUN_ID_USED"));
             }
             Ok(id.to_string())
         }
-        Some(_) => Err(RpcError::invalid("invalid runId")),
+        Some(_) => Err(RpcError::invalid("invalid runId").with_detail_code("COUNCIL_INVALID_RUN_ID")),
         None => Ok(new_id()),
     }
 }
@@ -1024,11 +1040,11 @@ fn env_with_min(env: Arc<CouncilEnv>, p: &Value) -> Arc<CouncilEnv> {
 }
 
 async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required"))?;
+    let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"))?;
     let path = check_project_dir(path_s)?;
-    let prompt = p_str(p, "prompt").ok_or_else(|| RpcError::invalid("prompt required"))?.to_string();
+    let prompt = p_str(p, "prompt").ok_or_else(|| RpcError::invalid("prompt required").with_detail_code("COUNCIL_PROMPT_REQUIRED"))?.to_string();
     if prompt.chars().count() > MAX_PROMPT_CHARS {
-        return Err(RpcError::invalid("prompt too long"));
+        return Err(RpcError::invalid("prompt too long").with_detail_code("COUNCIL_PROMPT_TOO_LONG"));
     }
     let lang = lang_of(p);
     let name = project_name_of(&path, p_str(p, "projectName"));
@@ -1038,12 +1054,12 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
-        cfg = roles_from_value(r, &cfg).map_err(RpcError::invalid)?;
+        cfg = roles_from_value(r, &cfg).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
     }
     let env = env_with_min(build_env(ctx).await, p);
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
-            validate_member(&env, id).map_err(RpcError::invalid)?;
+            validate_member(&env, id).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_MEMBER_UNAVAILABLE"))?;
         }
     }
     // Preflight: every active role must be able to run, otherwise nothing starts.
@@ -1058,9 +1074,9 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let session_id = match p_str(p, "sessionId") {
         Some(id) => {
             let s = st();
-            let rec = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session"))?;
+            let rec = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
             if project_key(&rec.project_path) != project_key(path_s) {
-                return Err(RpcError::invalid("session belongs to another project"));
+                return Err(RpcError::invalid("session belongs to another project").with_detail_code("COUNCIL_SESSION_OTHER_PROJECT"));
             }
             id.to_string()
         }
@@ -1174,7 +1190,7 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
 }
 
 async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required"))?;
+    let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"))?;
     let path = check_project_dir(path_s)?;
     let lang = lang_of(p);
     let name = project_name_of(&path, p_str(p, "projectName"));
@@ -1185,14 +1201,14 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         // A plan discussed for one project must never be carried out in another one.
         if let Some(sess) = st().sessions.get(id) {
             if project_key(&sess.project_path) != project_key(path_s) {
-                return Err(RpcError::invalid("session belongs to another project"));
+                return Err(RpcError::invalid("session belongs to another project").with_detail_code("COUNCIL_SESSION_OTHER_PROJECT"));
             }
         }
     }
     if plan.is_none() {
         if let Some(id) = &session_id {
             let s = st();
-            let sess = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session"))?;
+            let sess = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
             if let Some(last) = sess.turns.last() {
                 if !is_ready(&last.responses, env.min_stages) {
                     return Err(RpcError::invalid("The last discussion did not get enough answers to build a plan from. Run it again first.").with_detail_code("COUNCIL_NOT_READY"));
@@ -1210,11 +1226,11 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
-        cfg = roles_from_value(r, &cfg).map_err(RpcError::invalid)?;
+        cfg = roles_from_value(r, &cfg).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
     }
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
-            validate_member(&env, id).map_err(RpcError::invalid)?;
+            validate_member(&env, id).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_MEMBER_UNAVAILABLE"))?;
         }
     }
     // Preflight: the developer must be able to run. A reviewer or tester that cannot is reported as a warning (the
@@ -1282,7 +1298,7 @@ async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(id) = p_str(p, "runId") {
         let (token, running) = {
             let s = st();
-            let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run"))?;
+            let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run").with_detail_code("COUNCIL_UNKNOWN_RUN"))?;
             (r.cancel.clone(), r.finished_at.is_none())
         };
         if running {
@@ -1290,7 +1306,7 @@ async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         return Ok(json!({ "runId": id, "aborted": running, "runIds": if running { vec![id.to_string()] } else { vec![] } }));
     }
-    let path = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("runId or projectPath required"))?;
+    let path = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("runId or projectPath required").with_detail_code("COUNCIL_RUN_OR_PROJECT_REQUIRED"))?;
     let bl = blockers(path);
     for b in &bl {
         cancel_run_rec(ctx, &b.run_id, &b.token);
@@ -1307,17 +1323,17 @@ fn runs(p: &Value) -> RpcResult {
 }
 
 fn run_get(p: &Value) -> RpcResult {
-    let id = p_str(p, "runId").ok_or_else(|| RpcError::invalid("runId required"))?;
+    let id = p_str(p, "runId").ok_or_else(|| RpcError::invalid("runId required").with_detail_code("COUNCIL_RUN_ID_REQUIRED"))?;
     let s = st();
-    let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run"))?;
+    let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run").with_detail_code("COUNCIL_UNKNOWN_RUN"))?;
     let after = p_u64(p, "after").unwrap_or(0) as usize;
     Ok(json!({ "run": run_summary(r), "events": r.events.iter().skip(after).collect::<Vec<_>>(), "total": r.events.len(), "outcome": r.outcome }))
 }
 
 fn session_get(p: &Value) -> RpcResult {
-    let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("sessionId required"))?;
+    let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("sessionId required").with_detail_code("COUNCIL_SESSION_ID_REQUIRED"))?;
     let s = st();
-    let r = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session"))?;
+    let r = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
     let ready = r.turns.last().is_some_and(|t| is_ready(&t.responses, r.min_stages));
     let plan = r.turns.last().map(|t| if ready { plan_from_responses(&t.responses) } else { String::new() });
     Ok(json!({ "sessionId": r.id, "projectName": r.project_name, "projectPath": r.project_path, "lang": r.lang, "turns": r.turns, "plan": plan, "ready": ready, "roles": r.roles }))
@@ -1330,12 +1346,12 @@ async fn history_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 /// Reads a saved report: `(file name, markdown, json twin)`.
 async fn read_history(ctx: &Arc<UiCtx>, p: &Value) -> Result<(String, String, Value, PathBuf), RpcError> {
-    let name = p_str(p, "fileName").ok_or_else(|| RpcError::invalid("fileName required"))?;
+    let name = p_str(p, "fileName").ok_or_else(|| RpcError::invalid("fileName required").with_detail_code("COUNCIL_FILE_NAME_REQUIRED"))?;
     if name.contains(['/', '\\']) || name.contains("..") || !name.ends_with(".md") {
-        return Err(RpcError::invalid("invalid fileName"));
+        return Err(RpcError::invalid("invalid fileName").with_detail_code("COUNCIL_INVALID_FILE_NAME"));
     }
     let dir = history_dir(ctx);
-    let md = tokio::fs::read_to_string(dir.join(name)).await.map_err(|_| RpcError::invalid("history entry not found"))?;
+    let md = tokio::fs::read_to_string(dir.join(name)).await.map_err(|_| RpcError::invalid("history entry not found").with_detail_code("COUNCIL_HISTORY_NOT_FOUND"))?;
     let json_path = dir.join(name.trim_end_matches(".md")).with_extension("json");
     let data: Value = match tokio::fs::read(&json_path).await {
         Ok(b) => serde_json::from_slice(&b).unwrap_or(Value::Null),

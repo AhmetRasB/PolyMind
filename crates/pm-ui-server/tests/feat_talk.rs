@@ -253,6 +253,12 @@ async fn speak_returns_audio_strips_markdown_and_picks_the_saved_voice() {
     let r = c.request("talk.speak", json!({ "text": "Hi", "voiceId": "nope" })).await;
     let bytes = base64_decode(r["audioBase64"].as_str().unwrap());
     assert!(String::from_utf8_lossy(&bytes[bytes.len() - 7..]).ends_with("Hi|deep") || String::from_utf8_lossy(&bytes[bytes.len() - 7..]).contains("Hi|"));
+    assert_eq!(r["truncated"], false);
+    // Text over 4,000 characters is cut, and the answer says so (S2-66).
+    let long = "Günaydın dünya. ".repeat(400);
+    let r = c.request("tts.speak", json!({ "text": long })).await;
+    assert_eq!((r["truncated"].as_bool(), r["spokenChars"].as_u64()), (Some(true), Some(4000)), "{}", r["totalChars"]);
+    assert!(r["totalChars"].as_u64().unwrap() > 4000);
     // Only code: nothing to say.
     let bad = c.request_raw("tts.speak", json!({ "text": "```\ncode\n```" })).await;
     assert_eq!(bad["ok"], false);

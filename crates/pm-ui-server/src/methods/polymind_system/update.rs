@@ -6,7 +6,7 @@
 //! * `check`: ask the update server; never an RPC error, a failed check is reported in `checkError`.
 //! * `install`: download + verify + install (progress as `polymind.update.progress` events). Never restarts.
 //! * `restart`: restart into the installed version; refused with `blocked:true` while tasks run unless `force`.
-//! * `skip` / `snooze` / `setAuto` / `ackUpdated`: the user's choices.
+//! * `skip` / `snooze` / `setAuto` / `ackUpdated`: the user's choices (`skip: false` / `snooze: false` undo them).
 //!
 //! Nothing here installs without a call from the user's click: checks only look.
 
@@ -57,6 +57,11 @@ impl Persist {
     pub fn snooze(&mut self, version: &str, now: i64) {
         self.snoozed.retain(|_, until| *until > now);
         self.snoozed.insert(version.to_string(), now + SNOOZE_MS);
+    }
+
+    /// Undo "Later" for `version`: the popup may show again at once.
+    pub fn unsnooze(&mut self, version: &str) {
+        self.snoozed.remove(version);
     }
 
     pub fn skip(&mut self, version: &str, skip: bool) {
@@ -340,7 +345,12 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
             {
                 let _g = persist_lock().lock().await;
                 let mut st = load(ctx).await;
-                st.snooze(&v, now());
+                // `snooze: false` undoes "Later" (as `skip: false` undoes a skip)
+                if p_bool(p, "snooze").unwrap_or(true) {
+                    st.snooze(&v, now());
+                } else {
+                    st.unsnooze(&v);
+                }
                 save(ctx, &st).await;
             }
             Ok(snapshot(ctx, u).await)

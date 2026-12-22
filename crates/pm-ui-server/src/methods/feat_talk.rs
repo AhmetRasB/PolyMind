@@ -546,7 +546,11 @@ fn clean_for_speech(text: &str) -> String {
 
 async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let raw = p.get("text").and_then(Value::as_str).unwrap_or("");
-    let text: String = clean_for_speech(raw).chars().take(MAX_SPEECH_CHARS).collect();
+    let cleaned = clean_for_speech(raw);
+    // Longer text is cut at MAX_SPEECH_CHARS; the answer says so (`truncated`, `totalChars`) so the page can tell.
+    let total_chars = cleaned.chars().count();
+    let truncated = total_chars > MAX_SPEECH_CHARS;
+    let text: String = cleaned.chars().take(MAX_SPEECH_CHARS).collect();
     if text.trim().is_empty() {
         return Err(RpcError::invalid("there is nothing to say once code and formatting are removed").with_detail_code("NOTHING_TO_SAY"));
     }
@@ -597,6 +601,7 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 return Ok(json!({
                     "audioBase64": base64::engine::general_purpose::STANDARD.encode(&bytes),
                     "provider": m.model.provider, "outputFormat": ext, "mimeType": mime, "fileExtension": ext, "model": m.model.to_string(),
+                    "truncated": truncated, "spokenChars": total_chars.min(MAX_SPEECH_CHARS), "totalChars": total_chars,
                 }));
             }
             Err(e) => last_err = format!("{}: {e}", m.model),

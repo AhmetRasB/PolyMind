@@ -107,7 +107,8 @@ async fn harness_full(reject_reviews: bool, block: bool, fail: &[&str], cli_off:
     let extras = UiExtras { council: Some(Arc::new(env)), council_history_dir: Some(history.path().to_path_buf()), ..Default::default() };
     let engine_h = engine.clone();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
-    let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
+    // the history folder doubles as the data directory (its own folders must not be listed as projects)
+    let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, data_dir: Some(history.path().to_path_buf()), ..Default::default() });
     let addr = server.start().await.unwrap();
     Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), server, runner, shell, history, engine: engine_h, _store: store }
 }
@@ -317,6 +318,26 @@ async fn projects_scan_lists_candidate_folders() {
     assert!(names.contains(&"demo-app") && names.contains(&"other-lib"), "{names:?}");
     let missing = c.request_raw("polymind.council.projects.scan", json!({ "sourceDir": root.path().join("nope").display().to_string() })).await;
     assert_eq!(missing["ok"], false);
+    // council errors carry stable codes the page matches on (S2-142)
+    assert_eq!(missing["error"]["details"]["code"], "COUNCIL_FOLDER_NOT_FOUND", "{missing}");
+    for (method, params, code) in [
+        ("polymind.council.discuss", json!({}), "COUNCIL_PROJECT_REQUIRED"),
+        ("polymind.council.discuss", json!({ "projectPath": root.path().join("nope").display().to_string(), "prompt": "x" }), "COUNCIL_PROJECT_NOT_FOUND"),
+        ("polymind.council.run.get", json!({ "runId": "ghost" }), "COUNCIL_UNKNOWN_RUN"),
+        ("polymind.council.session.get", json!({}), "COUNCIL_SESSION_ID_REQUIRED"),
+        ("polymind.council.history.get", json!({ "fileName": "../x.md" }), "COUNCIL_INVALID_FILE_NAME"),
+        ("polymind.council.agents.pin", json!({ "agentId": "nope" }), "COUNCIL_UNKNOWN_AGENT"),
+    ] {
+        let r = c.request_raw(method, params.clone()).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{method} {params}: {r}");
+    }
+    // pointed at Polymind's data directory, its own folders are not offered as projects (S2-46)
+    for d in ["meetings", "media"] {
+        std::fs::create_dir_all(h.history.path().join(d)).unwrap();
+    }
+    let res = c.request("polymind.council.projects.scan", json!({ "sourceDir": h.history.path().display().to_string() })).await;
+    let names: Vec<&str> = res["projects"].as_array().unwrap().iter().filter_map(|p| p["name"].as_str()).collect();
+    assert!(!names.contains(&"meetings") && !names.contains(&"media"), "{names:?}");
 }
 
 #[tokio::test]

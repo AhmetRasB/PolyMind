@@ -149,3 +149,13 @@ describe("channels store, fresh module", () => {
     expect(store.errorText(new Error("That channel no longer exists."))).toBe("That channel no longer exists.");
   });
 });
+
+describe("channels.save refusals (S2-172)", () => {
+  it("are worded by code, not by the server's text", async () => {
+    const { errorText } = await import("./store.ts");
+    const { tc } = await import("./strings.ts");
+    const coded = (code: string, message: string) => Object.assign(new Error(message), { details: { code } });
+    expect(errorText(coded("private_network_url", "Giden adres..."))).toBe(tc("errPrivateUrl"));
+    expect(errorText(coded("unknown_model", "That model is not known"))).toBe(tc("errUnknownModel"));
+  });
+});

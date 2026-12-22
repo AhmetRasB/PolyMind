@@ -93,6 +93,30 @@ export function validateSecretForm(input: SecretFormInput): SecretFormError | nu
 export type ServerErrorKey = SecretFormError | "dlgCliProvider" | "offline" | "keyGone";
 
 /**
+ * Maps the stable detail codes of `polymind.secrets.set` / `polymind.keys.add` (auth.rs key_problem,
+ * polymind_accounts.rs) to the page's own (translated) message keys. Preferred over `knownServerError`: a code does not
+ * depend on the language the server wrote its text in.
+ */
+export function knownServerCode(code: string | null, mode: "add" | "replace" | null = null): ServerErrorKey | null {
+  switch (code) {
+    case "key_exists":
+      return "dlgLabelTaken";
+    case "key_empty":
+      return "dlgValuePh";
+    case "key_has_spaces":
+      return "dlgValueSpace";
+    case "key_too_long":
+      return "dlgValueLong";
+    case "key_invisible_chars":
+      return "dlgValueChars";
+    case "not_found":
+      return mode === "replace" ? "dlgReplaceGone" : "keyGone";
+    default:
+      return null;
+  }
+}
+
+/**
  * Maps the English refusals of `polymind.keys.add` / `.remove` and of the connection to the page's own (translated)
  * message keys, so a refusal the local checks could not foresee still reads in the reader's language. Unknown text
  * returns null and is shown as is.
@@ -135,4 +159,19 @@ export function hasKey(listing: { providers: { provider: string; keys: { label: 
     return true; // nothing loaded yet: no evidence that it is gone
   }
   return listing.providers.some((p) => p.provider === provider && p.keys.some((k) => k.label === label));
+}
+
+/**
+ * Params of `polymind.secrets.set`. "Add" sends `isNew: true`, so the server refuses a name that is already taken
+ * (key_exists) instead of silently replacing that key; "Replace" sends `replace: true`, so a key deleted in another
+ * window is not brought back (not_found).
+ */
+export function secretSetParams(mode: "add" | "replace", provider: string, label: string, apiKey: string) {
+  const name = label.trim();
+  return {
+    provider,
+    apiKey,
+    ...(name ? { label: name } : {}),
+    ...(mode === "add" ? { isNew: true } : name ? { replace: true } : {}),
+  };
 }

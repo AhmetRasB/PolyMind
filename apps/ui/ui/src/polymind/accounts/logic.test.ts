@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   aliasProblem,
+  presetUsers,
   cleanFreeTierNote,
   coolingUntil,
   customEndpointProblem,
@@ -307,5 +308,19 @@ describe("catalog honesty labels (S1-03, S1-08, S1-12, S1-26)", () => {
     expect(sameRouting(a, { ...a, autoSubscriptions: false, autoTrial: false })).toBe(true);
     expect(sameRouting(a, { ...a, autoSubscriptions: true })).toBe(false);
     expect(sameRouting(a, { ...a, autoTrial: true })).toBe(false);
+  });
+});
+
+describe("presetUsers (S2-95)", () => {
+  it("finds the aliases and default models that still use a preset", () => {
+    const aliases = [
+      { handle: "fast", target: "preset/speedy", fallbacks: [] },
+      { handle: "backup", target: "groq/llama", fallbacks: ["preset/speedy"] },
+      { handle: "other", target: "preset/speedy-2", fallbacks: [] },
+    ];
+    const defaults = { model: { ref: "preset/speedy" }, planModel: null };
+    expect(presetUsers("speedy", aliases, defaults)).toEqual({ aliases: ["@fast", "@backup"], defaultModel: true, planModel: false });
+    expect(presetUsers("unused", aliases, defaults)).toEqual({ aliases: [], defaultModel: false, planModel: false });
+    expect(presetUsers("speedy", null, null)).toEqual({ aliases: [], defaultModel: false, planModel: false });
   });
 });

@@ -2,12 +2,11 @@
 // (`polymind.local.progress`) while the user looks at another page.
 import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
-import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { activeJobIds, formatEtaUnits, formatNumber, mergeServerJobs } from "./logic.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
-import { localError, tl } from "./strings.ts";
+import { localErrorOf, tl } from "./strings.ts";
 
 export type Fit = "gpu" | "offload" | "cpu" | "too_big";
 export type Speed = "fast" | "ok" | "slow";
@@ -205,7 +204,7 @@ export function say(tone: Notice["tone"], text: string) {
 }
 
 export function fail(e: unknown) {
-  say("danger", localError(formatUiError(e)));
+  say("danger", localErrorOf(e));
 }
 
 const TERMINAL: JobStatus[] = ["done", "error", "cancelled", "denied"];
@@ -287,7 +286,7 @@ export async function load(quiet = false, refresh = false) {
   } catch (e) {
     // A quiet reload that replaced the first visible load must still explain an empty page.
     if (gen === loadGen && (!quiet || data() === null)) {
-      setLoadError(localError(formatUiError(e)));
+      setLoadError(localErrorOf(e));
     }
   } finally {
     if (gen === loadGen) {
@@ -338,10 +337,12 @@ export async function providerList(): Promise<{ id: string; builtin?: boolean }[
   return r.providers ?? [];
 }
 
-export async function saveCustomEndpoint(input: { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] }) {
+/** `isNew`: the form did not find a server with this id, so the server must refuse one saved meanwhile (provider_exists)
+ * instead of replacing it without the confirmation the form asks for. */
+export async function saveCustomEndpoint(input: { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] }, isNew = false) {
   // A server the user runs (this machine or another one on the network) is local, never a paid cloud provider: the
   // gateway would otherwise class every non-loopback address as paid.
-  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined, tier: "local" });
+  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined, tier: "local", ...(isNew ? { isNew: true } : {}) });
 }
 
 // ----------------------------------------------------------------- formatting

@@ -59,6 +59,7 @@ const S = {
   snoozedNote: ["Reminder hidden until {when}.", "Hatırlatma {when} tarihine kadar gizli."],
   skippedNote: ["You skipped this version.", "Bu sürümü atladınız."],
   stopSkipping: ["Stop skipping", "Atlamayı bırak"],
+  showReminder: ["Remind me again", "Yeniden hatırlat"],
   autoLabel: ["Check for updates automatically", "Güncellemeleri otomatik denetle"],
   autoHint: ["Looks for a new version a few seconds after start and then every 6 hours. It never installs anything by itself.", "Açılıştan birkaç saniye sonra, ardından her 6 saatte bir yeni sürüm arar. Hiçbir şeyi kendiliğinden kurmaz."],
   // plain-words failures

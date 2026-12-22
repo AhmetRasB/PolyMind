@@ -253,6 +253,15 @@ export async function snoozeVersion(version: string): Promise<void> {
   }
 }
 
+/** Undo "Later" for `version` (`snooze: false`): the reminder may show again at once. */
+export async function unsnoozeVersion(version: string): Promise<void> {
+  try {
+    apply(await call<UpdateState>(M.snooze, { version, snooze: false }));
+  } catch (e) {
+    setCallError(formatUiError(e));
+  }
+}
+
 export async function skipVersion(version: string, skip = true): Promise<void> {
   try {
     apply(await call<UpdateState>(M.skip, { version, skip }));

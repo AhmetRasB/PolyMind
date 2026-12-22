@@ -69,23 +69,40 @@ export function isCancelledText(raw: string | null | undefined): boolean {
 /** Longest task the server takes (characters, `MAX_PROMPT_CHARS` there). */
 export const MAX_TASK_CHARS = 60_000;
 
-/** The server's fixed English refusals of a council request, by the start of their text. */
-const SERVER_ERRORS: readonly [RegExp, CouncilStringKey][] = [
-  [/^unknown run\b/iu, "errUnknownRun"],
-  [/^prompt too long\b/iu, "errPromptTooLong"],
-  [/^(?:project )?folder not found\b/iu, "errFolderMissing"],
-  [/^at least one step must stay active\b/iu, "errNoActiveStep"],
-  [/^not a folder\b/iu, "errFolderMissing"],
-];
+/**
+ * Council refusals by their stable `details.code` (polymind_council.rs, tests/council.rs). The server's text is only
+ * shown for codes not listed here.
+ */
+const SERVER_CODES: Readonly<Record<string, CouncilStringKey>> = {
+  COUNCIL_UNKNOWN_RUN: "errUnknownRun",
+  COUNCIL_PROMPT_TOO_LONG: "errPromptTooLong",
+  COUNCIL_PROMPT_REQUIRED: "errPromptRequired",
+  COUNCIL_FOLDER_NOT_FOUND: "errFolderMissing",
+  COUNCIL_PROJECT_NOT_FOUND: "errFolderMissing",
+  COUNCIL_PROJECT_REQUIRED: "errFolderMissing",
+  // The page always sends `roles` as an object, so the one refusal it can meet is "no step left active".
+  COUNCIL_INVALID_ROLES: "errNoActiveStep",
+  COUNCIL_BUSY: "errBusy",
+  COUNCIL_UNKNOWN_SESSION: "errUnknownSession",
+  COUNCIL_SESSION_OTHER_PROJECT: "errSessionOtherProject",
+  COUNCIL_NO_PLAN: "errNoPlan",
+  COUNCIL_NOT_READY: "errNotReady",
+  COUNCIL_HISTORY_NOT_FOUND: "errHistoryNotFound",
+  COUNCIL_HISTORY_EMPTY: "historyNoData",
+  COUNCIL_UNKNOWN_AGENT: "errNotFound",
+};
 
-/** A failed council request in the UI language: known server refusals get a sentence with what to do. */
+/** The council string key of a failed request's `details.code`, or null when the code is not one the page words. */
+export function councilErrorKey(e: unknown): CouncilStringKey | null {
+  const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+  return typeof code === "string" ? (SERVER_CODES[code] ?? null) : null;
+}
+
+/** A failed council request in the UI language: known server refusals (by code) get a sentence with what to do. */
 export function councilErrorText(e: unknown): string {
-  const raw = formatUiError(e);
-  const text = raw.trim();
-  for (const [re, key] of SERVER_ERRORS) {
-    if (re.test(text)) {
-      return tc(key, { max: MAX_TASK_CHARS.toLocaleString() });
-    }
+  const key = councilErrorKey(e);
+  if (key) {
+    return tc(key, { max: MAX_TASK_CHARS.toLocaleString() });
   }
-  return raw;
+  return formatUiError(e);
 }

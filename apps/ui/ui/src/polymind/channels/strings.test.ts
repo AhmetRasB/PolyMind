@@ -24,3 +24,16 @@ describe("channel strings (S2-135)", () => {
     expect(tc("cancel")).toBe("Vazgeç");
   });
 });
+
+describe("channel warning and code texts (S2-151, S2-172)", () => {
+  it("exist in English and Turkish", () => {
+    for (const key of ["fSubscriptionPublic", "savedSubscriptionPublic", "errUnknownModel", "errPrivateUrl"] as const) {
+      locale.value = "en";
+      const en = tc(key);
+      locale.value = "tr";
+      const tr = tc(key);
+      expect(en.length).toBeGreaterThan(10);
+      expect(tr).not.toBe(en);
+    }
+  });
+});

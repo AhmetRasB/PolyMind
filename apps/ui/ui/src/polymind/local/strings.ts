@@ -1,7 +1,9 @@
 // POLYMIND: Local models page strings (EN + TR). Read through `tl()`, which follows the UI locale reactively and falls back
 // to English for locales other than Turkish. The route title/subtitle used by the sidebar live in the regular catalogs
 // (tabs.localModels / subtitles.localModels).
+import { formatUiError } from "../../lib/format-error.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { serverCodeText } from "../common/server-errors.ts";
 import { installReasonKey, localErrorKey } from "./logic.ts";
 
 type Entry = readonly [en: string, tr: string];
@@ -245,6 +247,12 @@ export function tl(key: LocalStringKey, params?: Record<string, string | number>
 }
 
 /** A gateway / pm-local message in the UI language when it is a known one; anything else is shown as it came. */
+/** Text for a failed call: a shared detail code (provider_exists, key_exists, key_too_long, key_invisible_chars...)
+ * first, then the known English texts of pm-local and the gateway. */
+export function localErrorOf(e: unknown): string {
+  return serverCodeText(e) ?? localError(formatUiError(e));
+}
+
 export function localError(message: string): string {
   const hit = localErrorKey(message);
   if (hit) {

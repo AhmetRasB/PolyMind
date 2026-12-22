@@ -6,6 +6,7 @@ import {
   canInterrupt,
   effectiveLanguage,
   pickBrowserVoice,
+  shortenedSpeech,
   turkishBadge,
   voiceQuality,
   wantsBetterVoice,
@@ -230,5 +231,15 @@ describe("second pass: long and unicode speech", () => {
   it("drops pieces with nothing to say", () => {
     expect(splitForSpeech("…")).toEqual([]);
     expect(splitForSpeech("Done.\n\n---\n\n?!")).toEqual(["Done."]);
+  });
+});
+
+describe("shortened speech (S2-66)", () => {
+  it("reports the counts when the server read only the start", () => {
+    expect(shortenedSpeech({ truncated: true, spokenChars: 4000, totalChars: 5200 })).toEqual({ spoken: 4000, total: 5200 });
+    expect(shortenedSpeech({ truncated: false, spokenChars: 10, totalChars: 10 })).toBeNull();
+    expect(shortenedSpeech({})).toBeNull();
+    expect(shortenedSpeech(null)).toBeNull();
+    expect(shortenedSpeech({ truncated: true })).toEqual({ spoken: 0, total: 0 });
   });
 });

@@ -7,7 +7,7 @@ import { toSanitizedMarkdownHtml } from "../../components/markdown.ts";
 import { SanitizedHtml } from "../../components/solid/sanitized-html.tsx";
 import { notesPreview } from "../update/logic.ts";
 import {
-  checkNow, installAndRestart, restartNow, retryInstall, setAutoCheck, skipVersion, startUpdateWatcher, updateBusy,
+  checkNow, installAndRestart, restartNow, retryInstall, setAutoCheck, skipVersion, startUpdateWatcher, unsnoozeVersion, updateBusy,
   updateCallError, updatesAvailable, updateState,
 } from "../update/store.ts";
 import { errorWords, percentText, sizeText, tu, whenText } from "../update/strings.ts";
@@ -109,7 +109,20 @@ export function UpdateCard(props: { app: ApplicationContext }) {
                   </button>
                 </Show>
                 <Show when={st().snoozedUntil}>
-                  {(u) => <span class="muted"> {tu("snoozedNote", { when: whenText(u()) })}</span>}
+                  {(u) => (
+                    <>
+                      <span class="muted"> {tu("snoozedNote", { when: whenText(u()) })}</span>{" "}
+                      <button
+                        class="btn btn--sm pm-upd__link"
+                        type="button"
+                        data-testid="update-unsnooze"
+                        disabled={updateBusy() !== null}
+                        onClick={() => void unsnoozeVersion(st().version ?? "")}
+                      >
+                        {tu("showReminder")}
+                      </button>
+                    </>
+                  )}
                 </Show>
               </p>
             </Show>

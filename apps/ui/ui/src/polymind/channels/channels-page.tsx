@@ -30,8 +30,10 @@ import {
   MODEL_PRESETS,
   modelPresetKey,
   parseAllowList,
+  saveWarnings,
   secretFields,
   stateKey,
+  subscriptionModelPublic,
   stateTone,
   testLine,
   type ChannelRow,
@@ -576,7 +578,11 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       });
       setToken("");
       setAppToken("");
-      say("success", init ? tc("saved") : tc("added", { name: r.channel.name }));
+      if (saveWarnings(r).includes("subscription_model_public")) {
+        say("warning", tc("savedSubscriptionPublic"));
+      } else {
+        say("success", init ? tc("saved") : tc("added", { name: r.channel.name }));
+      }
       props.onDone();
     } catch (e) {
       setError(errorText(e));
@@ -668,6 +674,11 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       <label class="pm-ch-field">
         <span>{tc("fModel")}</span>
         <SettingsSelect aria-label={tc("fModel")} value={model()} options={modelOptions()} disabled={busy()} onChange={(e) => setModel(e.currentTarget.value)} />
+        <Show when={kind !== "webhook" && subscriptionModelPublic(model(), parseAllowList(allow()), models())}>
+          <span class="pm-ch-error" role="status" data-testid="channel-subscription-public">
+            {tc("fSubscriptionPublic")}
+          </span>
+        </Show>
       </label>
       <Show when={kind !== "webhook"}>
         <label class="pm-ch-field pm-ch-span">

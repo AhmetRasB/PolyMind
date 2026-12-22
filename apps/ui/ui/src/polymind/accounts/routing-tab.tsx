@@ -2,9 +2,8 @@
 import { createSignal, For, Show } from "solid-js";
 import { SettingsEmpty, SettingsRow, SettingsSection, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
-import { formatUiError } from "../../lib/format-error.ts";
-import { deletePreset, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
-import { parseDecimal, presetProblem, sameRouting } from "./logic.ts";
+import { aliases, defaults, deletePreset, errorText, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
+import { parseDecimal, presetProblem, presetUsers, sameRouting } from "./logic.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
@@ -74,7 +73,7 @@ function GlobalRouting() {
       setDraft(null);
       say("success", ta("routingSaved"));
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
       setBusy(false);
     }
@@ -160,7 +159,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
       say("success", ta("presetSaved"));
       props.onClose();
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
       saving = false;
       setBusy(false);
@@ -239,7 +238,10 @@ function PresetsSection() {
     }
     deleteRunning = true;
     try {
-      if (!(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
+      const users = presetUsers(p.slug, aliases(), defaults());
+      const names = [...users.aliases, ...(users.defaultModel ? [ta("presetUserDefault")] : []), ...(users.planModel ? [ta("presetUserPlan")] : [])];
+      const question = names.length > 0 ? ta("presetDeleteInUse", { name: p.name, users: names.join(", ") }) : ta("presetDeleteConfirm", { name: p.name });
+      if (!(await askConfirm(question, ta("delete")))) {
         return;
       }
       setDeleting(p.slug);

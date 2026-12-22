@@ -21,6 +21,7 @@ import {
   effectiveLanguage,
   messageText,
   pickBrowserVoice,
+  shortenedSpeech,
   speechLang,
   splitForSpeech,
   type BrowserVoice,
@@ -614,11 +615,19 @@ async function speakText(me: Run | null, text: string, signal: AbortSignal): Pro
   await speakInBrowser(me, pieces, signal);
 }
 
+type SpeakReply = { audioBase64: string; mimeType?: string; fileExtension?: string; truncated?: boolean; spokenChars?: number; totalChars?: number };
+
 async function speakWithModel(me: Run | null, pieces: string[], signal: AbortSignal, progress: { spoken: number }): Promise<void> {
-  const synth = (piece: string) => call<{ audioBase64: string; mimeType?: string; fileExtension?: string }>(METHOD.speak, { text: piece, uiLanguage: getLocale() }, signal);
+  const synth = (piece: string) => call<SpeakReply>(METHOD.speak, { text: piece, uiLanguage: getLocale() }, signal);
   let next = pieces.length > 0 ? synth(pieces[0]!) : null;
+  let toldShortened = false;
   for (let i = 0; i < pieces.length; i += 1) {
     const clip = await next!;
+    const cut = shortenedSpeech(clip);
+    if (cut && !toldShortened) {
+      toldShortened = true;
+      say("info", tt("speechShortened", cut));
+    }
     next = i + 1 < pieces.length ? synth(pieces[i + 1]!) : null;
     next?.catch(() => undefined);
     if (signal.aborted) {

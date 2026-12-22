@@ -107,3 +107,30 @@ export function allowsEveryone(list: readonly string[]): boolean {
 export function isOfflineError(message: string): boolean {
   return /^(gateway )?not connected\.?$/i.test(message.trim());
 }
+
+/** Warning codes `polymind.channels.save` may return next to a saved channel (feat_channels.rs save_warnings). */
+export function saveWarnings(reply: { warnings?: unknown } | null | undefined): string[] {
+  const list = reply?.warnings;
+  return Array.isArray(list) ? list.filter((w): w is string => typeof w === "string") : [];
+}
+
+/**
+ * Should the form warn before saving that a subscription model would be open to strangers? Mirrors the server's
+ * `subscription_model_public` warning (a subscription provider's model with no allowed senders), and also counts "*".
+ */
+export function subscriptionModelPublic(
+  modelRef: string,
+  allowFrom: readonly string[],
+  models: readonly { ref: string; kind?: string }[],
+): boolean {
+  if (!modelRef) {
+    return false;
+  }
+  const kind = models.find((m) => m.ref === modelRef)?.kind;
+  return kind === "subscription" && (allowFrom.length === 0 || allowsEveryone(allowFrom));
+}
+
+/** Detail codes of a refused `polymind.channels.save` that the page words itself (the server's text may be English). */
+export function channelErrorKey(code: string | null): "errUnknownModel" | "errPrivateUrl" | null {
+  return code === "unknown_model" ? "errUnknownModel" : code === "private_network_url" ? "errPrivateUrl" : null;
+}

@@ -301,3 +301,16 @@ export function autoUsesBrowserVoice(o: { modelCount: number; auto: string | nul
   }
   return o.lang === "tr" && (o.autoTier ?? 9) > 0 && o.hasLanguageVoice;
 }
+
+/**
+ * The server read only the start of a long text (talk.speak `truncated`, feat_talk.rs MAX_SPEECH_CHARS): the counts to
+ * tell the user, else null.
+ */
+export function shortenedSpeech(reply: { truncated?: unknown; spokenChars?: unknown; totalChars?: unknown } | null | undefined): { spoken: number; total: number } | null {
+  if (reply?.truncated !== true) {
+    return null;
+  }
+  const spoken = typeof reply.spokenChars === "number" && Number.isFinite(reply.spokenChars) ? reply.spokenChars : 0;
+  const total = typeof reply.totalChars === "number" && Number.isFinite(reply.totalChars) ? reply.totalChars : 0;
+  return { spoken, total };
+}

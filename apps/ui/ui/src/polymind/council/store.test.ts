@@ -386,7 +386,8 @@ describe("council store", () => {
     const S = await freshStore();
     const client = fakeClient({
       "polymind.council.discuss": () => {
-        throw new Error("prompt too long");
+        // matched by the stable code (S2-142), whatever language the text is in
+        throw Object.assign(new Error("istem çok uzun"), { details: { code: "COUNCIL_PROMPT_TOO_LONG" } });
       },
     });
     S.attach(fakeApp(client).app);

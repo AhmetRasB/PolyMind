@@ -80,3 +80,18 @@ describe("chat server codes", () => {
     locale.value = "en";
   });
 });
+
+describe("shared codes through chatServerErrorText (S2-172)", () => {
+  it("words the shared file and key codes on every screen that uses formatUiError", () => {
+    locale.value = "tr";
+    expect(chatServerErrorText(rpcError("FILE_NOT_ALLOWED", "this file cannot be used"))).toMatch(/^Bu dosya kullanılamaz/);
+    expect(chatServerErrorText(rpcError("key_exists", "a key named 'x' already exists"))).toMatch(/zaten var/);
+    locale.value = "en";
+    expect(chatServerErrorText(rpcError("private_network_url", "Giden adres"))).toMatch(/public internet/);
+  });
+  it("lists the refs of an unknown_model from a settings save", () => {
+    locale.value = "en";
+    const e = Object.assign(new Error("model: unknown model a/x"), { details: { code: "unknown_model", refs: ["a/x"] } });
+    expect(chatServerErrorText(e)).toContain("a/x");
+  });
+});

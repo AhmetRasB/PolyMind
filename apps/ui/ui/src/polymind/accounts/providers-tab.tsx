@@ -13,6 +13,7 @@ import {
   advertised,
   clis,
   deleteCustom,
+  errorText,
   fail,
   formatCount,
   loadClis,
@@ -283,7 +284,7 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
       setVisible(false);
       say("success", ta("keyAdded"));
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
       working = false;
       setBusy(false);
@@ -604,7 +605,7 @@ function CustomEndpoint() {
       setOpen(false);
       say("success", ta("saved"));
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
       saving = false;
       setBusy(false);

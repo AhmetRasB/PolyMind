@@ -462,3 +462,20 @@ export function providerExperimental(
 ): boolean {
   return p.experimental === true || (models ?? []).some((m) => m.provider === p.id && (m.tags ?? []).includes("experimental"));
 }
+
+/**
+ * What still points at preset `slug` (aliases, the default and plan models), so deleting it can warn first: those
+ * would stop working. Targets read `preset/<slug>` (convert.rs target_to_string).
+ */
+export function presetUsers(
+  slug: string,
+  aliases: readonly { handle: string; target: string; fallbacks?: readonly string[] }[] | null,
+  defaults: { model: { ref: string }; planModel: { ref: string } | null } | null,
+): { aliases: string[]; defaultModel: boolean; planModel: boolean } {
+  const ref = `preset/${slug}`;
+  return {
+    aliases: (aliases ?? []).filter((a) => a.target === ref || (a.fallbacks ?? []).includes(ref)).map((a) => `@${a.handle}`),
+    defaultModel: defaults?.model.ref === ref,
+    planModel: defaults?.planModel?.ref === ref,
+  };
+}

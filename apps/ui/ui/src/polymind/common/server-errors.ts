@@ -145,11 +145,94 @@ export function localizeServerError(message: string, lang: ErrorLang = getLocale
   return clip(text, MAX_TEXT);
 }
 
+/** The server's stable detail code of a failed call (`error.details.code`), when there is one. */
+export function serverDetailCode(error: unknown): string | null {
+  const details = (error as { details?: unknown } | null)?.details;
+  const code = details && typeof details === "object" ? (details as { code?: unknown }).code : undefined;
+  return typeof code === "string" && code ? code : null;
+}
+
+/**
+ * Detail codes several pages share (crates/pm-ui-server: auth.rs key_problem, polymind_accounts.rs, polymind_studio.rs,
+ * feat_channels.rs). Matched by code, so the text is right whatever language the server guessed for its own message.
+ */
+const CODE_TEXT: Record<string, Text> = {
+  key_exists: [
+    "A key with that name already exists. Pick another name, or use Replace on the existing key.",
+    "Bu adla bir anahtar zaten var. Başka bir ad seçin ya da mevcut anahtarda Değiştir'i kullanın.",
+  ],
+  provider_exists: [
+    "A provider with that id already exists. Pick another id, or edit the existing one.",
+    "Bu kimlikle bir sağlayıcı zaten var. Başka bir kimlik seçin ya da mevcut olanı düzenleyin.",
+  ],
+  key_empty: ["Paste an API key.", "Bir API anahtarı yapıştırın."],
+  key_has_spaces: [
+    "That does not look like an API key: it may not contain spaces or line breaks.",
+    "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu içeremez.",
+  ],
+  key_too_long: [
+    "That does not look like an API key: it can be at most 4096 characters long.",
+    "Bu bir API anahtarına benzemiyor: en çok 4096 karakter olabilir.",
+  ],
+  key_invisible_chars: [
+    "That key contains invisible characters (such as a zero-width space). Copy it again from the provider's page.",
+    "Bu anahtarda görünmeyen karakterler var (ör. sıfır genişlikli boşluk). Anahtarı sağlayıcının sayfasından yeniden kopyalayın.",
+  ],
+  FILE_NOT_ALLOWED: [
+    "This file cannot be used: only files in your own folders can be opened or shown.",
+    "Bu dosya kullanılamaz: yalnızca kendi klasörlerinizdeki dosyalar açılabilir ya da gösterilebilir.",
+  ],
+  FILE_TYPE_NOT_OPENABLE: [
+    "Only documents, images, audio and video can be opened from here. Use \"Show in folder\" instead.",
+    "Buradan yalnızca belge, görsel, ses ve video açılabilir. Bunun yerine \"Klasörde göster\"i kullanın.",
+  ],
+  private_network_url: [
+    "The outgoing address must be on the public internet, not this computer or a private network.",
+    "Giden adres genel internette olmalı; bu bilgisayar ya da özel bir ağ olamaz.",
+  ],
+};
+
+const UNKNOWN_MODEL: Text = [
+  "That model is not known to Polymind. Pick one from the list.",
+  "Bu model Polymind'de tanınmıyor. Listeden bir model seçin.",
+];
+const UNKNOWN_MODEL_REFS: Text = [
+  "Polymind does not know these models: {refs}. Pick models from the list.",
+  "Polymind bu modelleri tanımıyor: {refs}. Listeden model seçin.",
+];
+
+/**
+ * Text for a shared detail code of a failed call (see CODE_TEXT; `unknown_model` names `details.refs` when the server
+ * sends them). Null when the error has no code this table knows: the caller then uses its own text.
+ */
+export function serverCodeText(error: unknown, lang: ErrorLang = getLocale() === "tr" ? "tr" : "en"): string | null {
+  const code = serverDetailCode(error);
+  if (!code) {
+    return null;
+  }
+  if (code === "unknown_model") {
+    const raw = (error as { details?: { refs?: unknown } }).details?.refs;
+    const refs = Array.isArray(raw) ? raw.filter((r): r is string => typeof r === "string" && r.length > 0) : [];
+    if (refs.length === 0) {
+      return pick(UNKNOWN_MODEL, lang);
+    }
+    const list = clip(refs.map((r) => clip(r, MAX_ECHO)).join(", "), MAX_TEXT - 80);
+    return pick(UNKNOWN_MODEL_REFS, lang).replace("{refs}", list);
+  }
+  const text = CODE_TEXT[code];
+  return text ? pick(text, lang) : null;
+}
+
 /**
  * User-facing text for any thrown value. A gateway transport error is matched by its `code` first (the client gives
- * GATEWAY_NOT_CONNECTED, GATEWAY_CLIENT_STOPPED and GATEWAY_CLOSED), so no English text needs to be parsed.
+ * GATEWAY_NOT_CONNECTED, GATEWAY_CLIENT_STOPPED and GATEWAY_CLOSED), so no English text needs to be parsed. A shared
+ * server detail code (serverCodeText) comes next.
  */
 export function localizeErrorValue(error: unknown, lang: ErrorLang = getLocale() === "tr" ? "tr" : "en"): string {
+  const coded = serverCodeText(error, lang);
+  if (coded) {
+    return coded;
+  }
   const code = gatewayTransportErrorCode(error);
   if (code === "GATEWAY_CLOSED") {
     return pick((error as { closeCode?: number }).closeCode === 1013 ? TOO_MANY_WINDOWS : CONNECTION_LOST, lang);

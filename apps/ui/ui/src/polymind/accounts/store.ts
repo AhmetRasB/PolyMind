@@ -5,6 +5,7 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
+import { serverCodeText } from "../common/server-errors.ts";
 import { ta } from "./strings.ts";
 
 export type Tier = "free" | "local" | "subscription" | "paid";
@@ -202,10 +203,20 @@ export function say(tone: "success" | "danger", text: string) {
   }
 }
 
-export function fail(e: unknown) {
+/** Text for a failed call: a known detail code (key_exists, provider_exists, key_*, unknown_model...) in the UI language
+ * first, then the shared mapping of the server's text. */
+export function errorText(e: unknown): string {
+  const coded = serverCodeText(e);
+  if (coded) {
+    return coded;
+  }
   const text = formatUiError(e);
   // the transport's own English text when the gateway is away: show the translated one
-  say("danger", /\bgateway not connected\b/i.test(text) ? ta("notConnected") : text);
+  return /\bgateway not connected\b/i.test(text) ? ta("notConnected") : text;
+}
+
+export function fail(e: unknown) {
+  say("danger", errorText(e));
 }
 
 export async function loadProviders() {
@@ -250,11 +261,22 @@ function replaceProvider(p: ProviderView) {
   setProviders((list) => list?.map((x) => (x.id === p.id ? p : x)) ?? list);
 }
 
+/**
+ * Switches a provider on or off. The switch moves at once; when saving fails it moves back to the saved state. (Only
+ * re-reading the list did not move it back: the saved value had not changed, so the switch kept the user's click.)
+ */
 export async function setEnabled(id: string, enabled: boolean) {
+  const before = providers()?.find((x) => x.id === id);
+  if (before) {
+    replaceProvider({ ...before, enabled });
+  }
   try {
     replaceProvider(await call<ProviderView>(METHOD.setEnabled, { provider: id, enabled }));
   } catch (e) {
     fail(e);
+    if (before) {
+      replaceProvider(before);
+    }
     await loadProviders().catch(() => undefined);
   }
 }
@@ -265,8 +287,14 @@ export async function testProvider(id: string): Promise<{ ok: boolean; latencyMs
   return r;
 }
 
+/** The add forms send `isNew: true`, so the server refuses a label that is already taken (key_exists) instead of
+ * silently replacing that key. */
+export function keyAddParams(provider: string, apiKey: string, label: string) {
+  return { provider, apiKey, isNew: true, ...(label.trim() ? { label: label.trim() } : {}) };
+}
+
 export async function addKey(provider: string, apiKey: string, label: string) {
-  await call(METHOD.keyAdd, { provider, apiKey, ...(label.trim() ? { label: label.trim() } : {}) });
+  await call(METHOD.keyAdd, keyAddParams(provider, apiKey, label));
   await loadProviders();
 }
 
@@ -279,8 +307,15 @@ export async function reorderKeys(provider: string, order: string[]) {
   replaceProvider(await call<ProviderView>(METHOD.keyPriority, { provider, order }));
 }
 
-export async function saveCustom(input: { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] }) {
-  await call(METHOD.saveCustom, { ...input, apiKey: input.apiKey || undefined });
+type CustomInput = { id: string; displayName: string; baseUrl: string; apiKey: string; models: string[] };
+
+/** "Add a server" sends `isNew: true`, so the server refuses an id that is already saved (provider_exists). */
+export function saveCustomParams(input: CustomInput) {
+  return { ...input, apiKey: input.apiKey || undefined, isNew: true };
+}
+
+export async function saveCustom(input: CustomInput) {
+  await call(METHOD.saveCustom, saveCustomParams(input));
   await Promise.all([loadProviders(), loadModels()]);
 }
 

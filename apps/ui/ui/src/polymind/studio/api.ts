@@ -2,6 +2,7 @@
 import { createSignal, onSettled } from "solid-js";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
+import { serverCodeText } from "../common/server-errors.ts";
 import { ps } from "./i18n.ts";
 
 export const STUDIO_METHODS = ["polymind.studio.capabilities", "polymind.mcp.list"] as const;
@@ -66,7 +67,13 @@ export function useStudioGateway() {
   };
 }
 
+/** Text of a failed call. Shared detail codes (FILE_NOT_ALLOWED, FILE_TYPE_NOT_OPENABLE, unknown_model with refs, key
+ * codes) read in the UI language first, whatever language the server guessed; other errors keep their message. */
 export function errorMessage(error: unknown): string {
+  const coded = serverCodeText(error);
+  if (coded) {
+    return coded;
+  }
   if (error instanceof Error) {
     return error.message;
   }

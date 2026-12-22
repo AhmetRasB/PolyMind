@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { classifyError, councilErrorText, isCancelledText, looksLikeFailure, truncateText } from "./errors.ts";
+import { classifyError, councilErrorKey, councilErrorText, isCancelledText, looksLikeFailure, truncateText } from "./errors.ts";
 import {
   canonicalFolder,
   dedupeByFolder,
@@ -75,11 +75,17 @@ describe("errors", () => {
     expect(isCancelledText("Cancelled")).toBe(true);
     expect(isCancelledText("Compilation failed")).toBe(false);
   });
-  it("turns the server's fixed refusals into sentences", () => {
-    expect(councilErrorText(new Error("unknown run"))).not.toMatch(/unknown run/u);
-    expect(councilErrorText(new Error("prompt too long"))).toContain("60");
-    expect(councilErrorText(new Error("project folder not found: /x"))).not.toMatch(/^project folder/u);
-    expect(councilErrorText(new Error("at least one step must stay active"))).not.toMatch(/^at least/u);
+  it("turns the server's refusals into sentences by details.code, not by their text (S2-142)", () => {
+    const coded = (message: string, code: string) => Object.assign(new Error(message), { details: { code } });
+    expect(councilErrorText(coded("unknown run", "COUNCIL_UNKNOWN_RUN"))).not.toMatch(/unknown run/u);
+    expect(councilErrorText(coded("prompt too long", "COUNCIL_PROMPT_TOO_LONG"))).toContain("60");
+    expect(councilErrorText(coded("project folder not found: /x", "COUNCIL_PROJECT_NOT_FOUND"))).not.toMatch(/^project folder/u);
+    expect(councilErrorText(coded("at least one step must stay active", "COUNCIL_INVALID_ROLES"))).not.toMatch(/^at least/u);
+    // a Turkish (or any other) server text with a known code reads the same
+    expect(councilErrorText(coded("bilinmeyen çalıştırma", "COUNCIL_UNKNOWN_RUN"))).toBe(councilErrorText(coded("unknown run", "COUNCIL_UNKNOWN_RUN")));
+    expect(councilErrorText(coded("no plan: run a discussion first", "COUNCIL_NO_PLAN"))).not.toMatch(/^no plan/u);
+    expect(councilErrorText(coded("unknown council session", "COUNCIL_UNKNOWN_SESSION"))).not.toMatch(/^unknown council/u);
+    expect(councilErrorKey(coded("x", "COUNCIL_SOMETHING_NEW"))).toBeNull();
     expect(councilErrorText(new Error("something else"))).toContain("something else");
   });
   it("does not repeat the card title in the final message", () => {

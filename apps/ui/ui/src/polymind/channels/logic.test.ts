@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowListText, allowsEveryone, isOfflineError, modelPresetKey, parseAllowList, secretFields, stateKey, stateTone, testLine } from "./logic.ts";
+import { allowListText, allowsEveryone, channelErrorKey, isOfflineError, modelPresetKey, parseAllowList, saveWarnings, secretFields, stateKey, stateTone, subscriptionModelPublic, testLine } from "./logic.ts";
 
 describe("parseAllowList", () => {
   it("splits lines, commas and semicolons, trims, and drops duplicates ignoring case and a leading @", () => {
@@ -77,5 +77,31 @@ describe("isOfflineError", () => {
     expect(isOfflineError("gateway not connected")).toBe(true);
     expect(isOfflineError("not connected")).toBe(true);
     expect(isOfflineError("Slack is not connected to the workspace")).toBe(false);
+  });
+});
+
+describe("channel save warnings and codes (S2-151, S2-172)", () => {
+  const models = [
+    { ref: "claude-cli/sonnet", kind: "subscription" },
+    { ref: "groq/llama", kind: "free" },
+  ];
+  it("warns before saving a subscription model on a bot anyone can reach", () => {
+    expect(subscriptionModelPublic("claude-cli/sonnet", [], models)).toBe(true);
+    expect(subscriptionModelPublic("claude-cli/sonnet", ["*"], models)).toBe(true);
+    expect(subscriptionModelPublic("claude-cli/sonnet", ["alice"], models)).toBe(false);
+    expect(subscriptionModelPublic("groq/llama", [], models)).toBe(false);
+    expect(subscriptionModelPublic("", [], models)).toBe(false);
+    expect(subscriptionModelPublic("unknown/x", [], models)).toBe(false);
+  });
+  it("reads the server's warnings", () => {
+    expect(saveWarnings({ warnings: ["subscription_model_public", 3] })).toEqual(["subscription_model_public"]);
+    expect(saveWarnings({})).toEqual([]);
+    expect(saveWarnings(null)).toEqual([]);
+  });
+  it("maps the refusal codes of channels.save", () => {
+    expect(channelErrorKey("unknown_model")).toBe("errUnknownModel");
+    expect(channelErrorKey("private_network_url")).toBe("errPrivateUrl");
+    expect(channelErrorKey("other")).toBeNull();
+    expect(channelErrorKey(null)).toBeNull();
   });
 });

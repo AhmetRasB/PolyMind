@@ -16,7 +16,8 @@ import { copyToClipboard } from "../../lib/clipboard.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { openChatSession } from "../common/open-session.ts";
-import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
+import { WORKTREES_CHANGED } from "../coding/change-events.ts";
+import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
 import {
@@ -100,6 +101,17 @@ export function WorktreesPage() {
         void L.load();
       }
     },
+  );
+  // A worktree created, removed or pruned in another window: the server says so (S2-10), re-read quietly.
+  refreshOnEvents(
+    gw,
+    [WORKTREES_CHANGED],
+    () => {
+      if (advertised(METHOD) && connected()) {
+        void L.load(true);
+      }
+    },
+    250,
   );
   const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
   // timers that clear a notice or the "Copied" label: stopped when the page goes away

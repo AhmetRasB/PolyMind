@@ -56,7 +56,14 @@ export function friendlyRunError(raw: string, model?: string, kind?: string): st
     return ct("err.routing");
   }
   if (lower.includes("no usable model matches")) {
-    return lower.includes('"local"') ? ct("err.noLocal") : ct("err.noModel");
+    const base = lower.includes('"local"') ? ct("err.noLocal") : ct("err.noModel");
+    // pm-router routing.rs auto_left_out_hint: Auto skipped signed-in subscription apps or trial providers (S1-61).
+    const hint = lower.includes("subscription apps are used by auto only")
+      ? ct("err.autoSubscriptionHint")
+      : lower.includes("trial providers are used by auto only")
+        ? ct("err.autoTrialHint")
+        : null;
+    return hint ? `${base} ${hint}` : base;
   }
   if (lower.startsWith("model error") || attempts !== null) {
     if (/\bunauthorized\b|\binvalid[ _]api[ _]key\b|\b401\b/u.test(lower)) {

@@ -351,6 +351,31 @@
       "terminal.uploadUnsupportedShell",
       "OpenClaw can’t insert uploaded file paths into {shell}. Select Cancel to clear the batch.",
       "OpenClaw, yüklenen dosyaların yollarını {shell} kabuğuna ekleyemiyor. Dosya grubunu temizlemek için Vazgeç'i seçin."
+    ],
+    [
+      "sessionsView.deleteSessionConfirm",
+      "This deletes the chat and its history for good. Chats forked or started from it are deleted too. Work on any attached device stops first.",
+      "Bu işlem sohbeti ve geçmişini kalıcı olarak siler. Ondan çatallanan veya başlatılan sohbetler de silinir. Önce bağlı cihazlardaki çalışmalar durdurulur."
+    ],
+    [
+      "sessionsView.deleteSessionsConfirm",
+      "This deletes the chats and their history for good. Chats forked or started from them are deleted too. Work on any attached devices stops first.",
+      "Bu işlem sohbetleri ve geçmişlerini kalıcı olarak siler. Onlardan çatallanan veya başlatılan sohbetler de silinir. Önce bağlı cihazlardaki çalışmalar durdurulur."
+    ],
+    [
+      "sessionsView.deleteMixedSessionsConfirm",
+      "This deletes the chats and their history for good, incognito ones included. Chats forked or started from them are deleted too. Work on any attached devices stops first.",
+      "Bu işlem gizli olanlar dahil sohbetleri ve geçmişlerini kalıcı olarak siler. Onlardan çatallanan veya başlatılan sohbetler de silinir. Önce bağlı cihazlardaki çalışmalar durdurulur."
+    ],
+    [
+      "sessionsView.deleteSessionChildrenRemoved",
+      "Also deleted with it: {names}.",
+      "Onunla birlikte bunlar da silindi: {names}."
+    ],
+    [
+      "sessionsView.deleteSessionChildrenRemovedMore",
+      "Also deleted with it: {names} and {count} more.",
+      "Onunla birlikte bunlar da silindi: {names} ve {count} sohbet daha."
     ]
   ],
   "replacements": [

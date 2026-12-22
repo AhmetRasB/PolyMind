@@ -89,3 +89,15 @@ describe("friendlyRunError", () => {
     expect(friendlyRunError("disk full")).toBe("disk full");
   });
 });
+
+describe("Auto opt-in hint (S1-61)", () => {
+  const sub =
+    'model not found: no usable model matches tags ["chat"]. Enable a provider and add a key (or start a local runtime) in Settings. Signed-in subscription apps are used by Auto only when you allow them under Routing, or pick one of their models.';
+  const trial =
+    'model not found: no usable model matches tags ["chat"]. Enable a provider and add a key (or start a local runtime) in Settings. Trial providers are used by Auto only when you allow them under Routing, or pick one of their models.';
+  it("keeps the hint after the friendly sentence", () => {
+    expect(friendlyRunError(sub)).toMatch(/allow them under Routing/);
+    expect(friendlyRunError(trial)).toMatch(/Trial providers/);
+    expect(friendlyRunError('model not found: no usable model matches tags ["chat"].')).not.toMatch(/Routing/);
+  });
+});

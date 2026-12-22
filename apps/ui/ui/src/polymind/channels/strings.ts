@@ -161,7 +161,20 @@ const S = {
   pairApproved: ["{sender} can now talk to your agent.", "{sender} artık ajanınızla konuşabilir."],
   pairDenied: ["Request from {sender} denied.", "{sender} isteği reddedildi."],
   pairLimit: ["At most {n} waiting requests per channel; extra ones are refused.", "Kanal başına en fazla {n} bekleyen istek; fazlası reddedilir."],
+  fSubscriptionPublic: [
+    "This model runs on your own signed-in account (a subscription CLI). With no allowed senders (or with *), anyone who reaches this bot uses your account. Add allowed senders, or pick another model.",
+    "Bu model kendi oturum açtığınız hesabınızla çalışır (abonelik komut satırı aracı). İzinli gönderici yoksa (ya da * varsa) bu bota ulaşan herkes hesabınızı kullanır. İzinli göndericiler ekleyin ya da başka bir model seçin.",
+  ],
+  savedSubscriptionPublic: [
+    "Channel saved. Note: its model runs on your own signed-in account and the bot has no allowed senders, so anyone who reaches it uses your account.",
+    "Kanal kaydedildi. Not: modeli kendi oturum açtığınız hesabınızla çalışıyor ve botun izinli göndericisi yok; ona ulaşan herkes hesabınızı kullanır.",
+  ],
   // errors
+  errUnknownModel: ["That model is not known to Polymind. Pick one from the list.", "Bu model Polymind'de tanınmıyor. Listeden bir model seçin."],
+  errPrivateUrl: [
+    "The outgoing address must be on the public internet, not this computer or a private network.",
+    "Giden adres genel internette olmalı; bu bilgisayar ya da özel bir ağ olamaz.",
+  ],
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   needName: ["Give the channel a name.", "Kanala bir ad verin."],
   offline: ["Polymind is not connected right now. Try again once it is back.", "Polymind şu anda bağlı değil. Bağlantı geri gelince yeniden deneyin."],

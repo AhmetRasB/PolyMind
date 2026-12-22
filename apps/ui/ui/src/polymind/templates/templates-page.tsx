@@ -9,7 +9,8 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { openChatSession } from "../common/open-session.ts";
-import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
+import { TEMPLATES_CHANGED } from "../coding/change-events.ts";
+import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
 import {
@@ -87,6 +88,17 @@ export function TemplatesPage() {
       setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
     }
   };
+  // A template saved, deleted or imported in another window: the server says so (S2-10), re-read quietly.
+  refreshOnEvents(
+    gw,
+    [TEMPLATES_CHANGED],
+    () => {
+      if (advertised(METHOD) && connected()) {
+        void L.load(true);
+      }
+    },
+    250,
+  );
   // Templates deleted or changed in another window: refresh quietly when this one comes back to the front.
   onSettled(() => {
     const refresh = () => {

@@ -102,3 +102,17 @@ describe("update store", () => {
     expect(updateCallError()).toBe("An update is already being installed.");
   });
 });
+
+describe("undo Later (S2-136)", () => {
+  it("unsnoozeVersion sends snooze:false and shows the reminder state the server returns", async () => {
+    const { unsnoozeVersion } = await import("./store.ts");
+    const { app, client } = fakeApp((method) =>
+      method === "polymind.update.snooze" ? Promise.resolve({ ...base, snoozedUntil: null, notify: true }) : Promise.resolve({ ...base, snoozedUntil: 123 }),
+    );
+    startUpdateWatcher(app);
+    await unsnoozeVersion("1.1.0");
+    expect(client.request.mock.calls.find(([m]) => m === "polymind.update.snooze")?.[1]).toEqual({ version: "1.1.0", snooze: false });
+    expect(updateState()?.snoozedUntil).toBeNull();
+    expect(updateState()?.notify).toBe(true);
+  });
+});

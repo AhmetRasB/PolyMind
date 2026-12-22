@@ -64,6 +64,10 @@ const S = {
   replyFailed: ["The reply failed: {e}", "Yanıt alınamadı: {e}"],
   replyTimeout: ["the answer took longer than 3 minutes and was stopped", "yanıt 3 dakikadan uzun sürdü ve durduruldu"],
   speechFailed: ["Speech playback failed: {e}", "Seslendirme başarısız: {e}"],
+  speechShortened: [
+    "The answer was too long to read aloud in full: only the first {spoken} of {total} characters were read.",
+    "Yanıt sesli okunamayacak kadar uzundu: {total} karakterin yalnızca ilk {spoken} karakteri okundu.",
+  ],
   fellBack: ["The speech model did not answer, so the browser voice was used.", "Ses modeli yanıt vermedi, tarayıcı sesi kullanıldı."],
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
   // settings

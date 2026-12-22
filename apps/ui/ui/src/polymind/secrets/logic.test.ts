@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { cleanSecretValue, hasKey, knownServerError, validateSecretForm, withoutResult } from "./logic.ts";
+import { cleanSecretValue, hasKey, knownServerCode, knownServerError, secretSetParams, validateSecretForm, withoutResult } from "./logic.ts";
 
 const base = { mode: "add" as const, provider: "openai", label: "", value: "sk-abc", existingLabels: ["key-1", "work"] };
 
@@ -95,5 +95,25 @@ describe("hasKey", () => {
     expect(hasKey(listing, "groq", "key-2")).toBe(false);
     expect(hasKey(listing, "other", "key-1")).toBe(false);
     expect(hasKey(null, "groq", "key-1")).toBe(true);
+  });
+});
+
+describe("secrets server codes (S2-171, S2-92)", () => {
+  it("maps the key codes to the page's own translated messages", () => {
+    expect(knownServerCode("key_exists")).toBe("dlgLabelTaken");
+    expect(knownServerCode("key_too_long")).toBe("dlgValueLong");
+    expect(knownServerCode("key_invisible_chars")).toBe("dlgValueChars");
+    expect(knownServerCode("key_has_spaces")).toBe("dlgValueSpace");
+    expect(knownServerCode("key_empty")).toBe("dlgValuePh");
+    expect(knownServerCode("not_found", "replace")).toBe("dlgReplaceGone");
+    expect(knownServerCode("not_found")).toBe("keyGone");
+    expect(knownServerCode("other")).toBeNull();
+    expect(knownServerCode(null)).toBeNull();
+  });
+
+  it("Add sends isNew and Replace sends replace", () => {
+    expect(secretSetParams("add", "openai", " work ", "sk")).toEqual({ provider: "openai", apiKey: "sk", label: "work", isNew: true });
+    expect(secretSetParams("add", "openai", "", "sk")).toEqual({ provider: "openai", apiKey: "sk", isNew: true });
+    expect(secretSetParams("replace", "openai", "work", "sk")).toEqual({ provider: "openai", apiKey: "sk", label: "work", replace: true });
   });
 });

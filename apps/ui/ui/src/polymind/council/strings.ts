@@ -245,6 +245,21 @@ const S = {
     "At least one role must stay active. Turn one on under Roles.",
     "En az bir rol etkin kalmalı. Roller bölümünden birini açın.",
   ],
+  errPromptRequired: ["Write a task first.", "Önce bir görev yazın."],
+  errUnknownSession: [
+    "This council session is no longer known to the server. Start a new discussion.",
+    "Bu konsey oturumu sunucuda artık yok. Yeni bir tartışma başlatın.",
+  ],
+  errSessionOtherProject: [
+    "This session belongs to another project. Open that project, or start a new discussion here.",
+    "Bu oturum başka bir projeye ait. O projeyi açın ya da burada yeni bir tartışma başlatın.",
+  ],
+  errNoPlan: ["There is no plan yet. Run a discussion first.", "Henüz bir plan yok. Önce bir tartışma çalıştırın."],
+  errNotReady: [
+    "The last discussion did not get enough answers to build a plan from. Run it again first.",
+    "Son tartışma bir plan oluşturmaya yetecek kadar yanıt almadı. Önce yeniden çalıştırın.",
+  ],
+  errHistoryNotFound: ["This saved session was not found. It may have been deleted.", "Bu kayıtlı oturum bulunamadı. Silinmiş olabilir."],
   taskTooLong: ["{n} / {max} characters: shorten the task.", "{n} / {max} karakter: görevi kısaltın."],
   scopeEdited: ["Unsaved changes", "Kaydedilmemiş değişiklikler"],
   planNoSynthesisStep: [

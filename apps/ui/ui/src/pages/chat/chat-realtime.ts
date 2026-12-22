@@ -20,6 +20,9 @@ import type { RealtimeTalkSession, RealtimeTalkStatus } from "./talk/session.ts"
 import type { SplitTalkOptions } from "./talk/split.ts";
 import type { RealtimeTalkVoiceSelection } from "./talk/voice-selection.ts";
 
+/** feat_talk.rs MAX_SPEECH_CHARS: longer text sent to one talk.speak call is cut. */
+const TALK_SPEAK_MAX_CHARS = 4000;
+
 export type ChatRealtimeState = {
   client: GatewayBrowserClient | null;
   connected: boolean;
@@ -316,12 +319,15 @@ function attachChatRealtimeActions(
         if (!sendMessage) {
           throw new Error(t("chat.voice.replyFailed"));
         }
+        const speechMethod = talk.provider || talk.resolved?.provider ? "talk.speak" : "tts.speak";
         split = {
           silenceTimeoutMs: talk.silenceTimeoutMs ?? 900,
-          speechMethod: talk.provider || talk.resolved?.provider ? "talk.speak" : "tts.speak",
+          speechMethod,
           sendMessage,
           playback,
-          maxTextLength,
+          // POLYMIND: Polymind's talk.speak reads at most TALK_SPEAK_MAX_CHARS per call and cuts the rest (S2-66):
+          // smaller pieces are all read instead of losing the end of a long reply.
+          maxTextLength: speechMethod === "talk.speak" ? Math.min(maxTextLength ?? TALK_SPEAK_MAX_CHARS, TALK_SPEAK_MAX_CHARS) : maxTextLength,
         };
       }
     } catch (error) {

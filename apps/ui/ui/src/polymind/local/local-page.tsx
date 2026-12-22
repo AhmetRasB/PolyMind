@@ -22,7 +22,6 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
-import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
@@ -67,7 +66,7 @@ import {
   type UseCaseId,
 } from "./store.ts";
 import { customIdTaken, downloadBlock, installReasonKey, mergeTiers, phaseKey, sizeParts } from "./logic.ts";
-import { catalogText, localError, tl, type LocalStringKey } from "./strings.ts";
+import { catalogText, localError, localErrorOf, tl, type LocalStringKey } from "./strings.ts";
 import "./local.css";
 
 const PANEL_ID = "pm-local-panel";
@@ -815,7 +814,7 @@ function InstalledRow(props: { m: InstalledModel }) {
       const name = await tuneModel(props.m.id, n);
       say("success", tl("instTuned", { name }));
     } catch (e) {
-      say("danger", tl("actionFailed", { e: localError(formatUiError(e)) }));
+      say("danger", tl("actionFailed", { e: localErrorOf(e) }));
     } finally {
       inFlight = false;
       setBusy(false);
@@ -895,7 +894,8 @@ function CustomSection() {
     try {
       // Saving an id that already exists replaces that server: ask first.
       const existing = await providerList().catch(() => []);
-      if (customIdTaken(id(), existing)) {
+      const taken = customIdTaken(id(), existing);
+      if (taken) {
         const ok = await showConfirmDialog({
           title: tl("customReplaceTitle"),
           message: tl("customReplaceText", { id: id().trim().toLowerCase() }),
@@ -907,16 +907,19 @@ function CustomSection() {
           return;
         }
       }
-      await saveCustomEndpoint({
-        id: id().trim(),
-        displayName: name().trim() || id().trim(),
-        baseUrl: url().trim(),
-        apiKey: key().trim(),
-        models: modelIds()
-          .split("\n")
-          .map((s) => s.trim())
-          .filter(Boolean),
-      });
+      await saveCustomEndpoint(
+        {
+          id: id().trim(),
+          displayName: name().trim() || id().trim(),
+          baseUrl: url().trim(),
+          apiKey: key().trim(),
+          models: modelIds()
+            .split("\n")
+            .map((s) => s.trim())
+            .filter(Boolean),
+        },
+        !taken,
+      );
       setId("");
       setName("");
       setKey("");
@@ -924,7 +927,7 @@ function CustomSection() {
       setOpen(false);
       say("success", tl("customSaved"));
     } catch (e) {
-      setError(localError(formatUiError(e)));
+      setError(localErrorOf(e));
     } finally {
       inFlight = false;
       setBusy(false);

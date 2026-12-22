@@ -3,11 +3,11 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsEmpty, SettingsRow, SettingsSection } from "../../components/solid/settings-ui.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
-import { formatUiError } from "../../lib/format-error.ts";
 import {
   aliases,
   clis,
   defaults,
+  errorText,
   fail,
   formatCount,
   models,
@@ -140,7 +140,7 @@ function AliasesSection() {
       setDrafts(null);
       say("success", ta("aliasesSaved"));
     } catch (e) {
-      setError(formatUiError(e));
+      setError(errorText(e));
     } finally {
       working = false;
       setBusy(false);

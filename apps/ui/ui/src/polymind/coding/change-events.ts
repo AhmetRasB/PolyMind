@@ -8,3 +8,8 @@ const GRANTS_CHANGED = "polymind.grants.changed";
 export function refreshesGrants(event: string): boolean {
   return event === GRANTS_CHANGED;
 }
+
+/** A chat template was saved, deleted or imported (in this window or another one). */
+export const TEMPLATES_CHANGED = "polymind.templates.changed";
+/** A worktree was created, removed or pruned (in this window or another one). */
+export const WORKTREES_CHANGED = "polymind.worktrees.changed";

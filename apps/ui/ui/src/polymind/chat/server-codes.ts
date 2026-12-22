@@ -1,6 +1,7 @@
 // POLYMIND: chat errors from the Polymind server, worded by their stable `details.code` (crates/pm-ui-server: send.rs,
 // ctx.rs, sessions.rs, conn.rs) instead of the server's English text. Unknown codes give null: the caller shows the
 // server's text as before. Notice frames carry a `code` too; the fixed ones are worded here in the UI language.
+import { serverCodeText } from "../common/server-errors.ts";
 import { ct, type ChatKey } from "./i18n.ts";
 
 /** The server's detail code of a failed call (`error.details.code`), when there is one. */
@@ -62,9 +63,18 @@ export function chatServerCodeText(code: string | null | undefined, message = ""
   }
 }
 
-/** The UI text for a failed chat call with a known server code, or null. */
+/**
+ * The UI text for a failed call with a known server code, or null: the chat codes above, then the codes every page
+ * shares (common/server-errors.ts: key_exists, provider_exists, key_*, FILE_NOT_ALLOWED, FILE_TYPE_NOT_OPENABLE,
+ * private_network_url). An `unknown_model` that names `details.refs` (settings saves) lists those refs.
+ */
 export function chatServerErrorText(error: unknown): string | null {
-  return chatServerCodeText(serverErrorCode(error), errorMessage(error));
+  const code = serverErrorCode(error);
+  const refs = (error as { details?: { refs?: unknown } } | null)?.details?.refs;
+  if (code === "unknown_model" && Array.isArray(refs) && refs.length > 0) {
+    return serverCodeText(error);
+  }
+  return chatServerCodeText(code, errorMessage(error)) ?? serverCodeText(error);
 }
 
 /** Notice codes whose text has no values (translate.rs `notice_code`). Others keep the server's text. */

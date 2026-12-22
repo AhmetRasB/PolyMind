@@ -19,7 +19,8 @@ import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { cleanSecretValue, hasKey, knownServerError, validateSecretForm, withoutResult } from "./logic.ts";
+import { serverDetailCode } from "../common/server-errors.ts";
+import { cleanSecretValue, hasKey, knownServerCode, knownServerError, secretSetParams, validateSecretForm, withoutResult } from "./logic.ts";
 import { tsec } from "./strings.ts";
 
 type KeyRow = {
@@ -96,7 +97,11 @@ export function SecretsPage() {
   }
 
   /** A server or connection error in the reader's language where it is a known one. */
-  function readable(e: unknown): string {
+  function readable(e: unknown, mode: "add" | "replace" | null = null): string {
+    const byCode = knownServerCode(serverDetailCode(e), mode);
+    if (byCode) {
+      return tsec(byCode);
+    }
     const text = errText(e);
     const known = knownServerError(text);
     return known ? tsec(known) : text;
@@ -167,13 +172,13 @@ export function SecretsPage() {
     setSaving(true);
     setFormError(null);
     try {
-      await gw.call("polymind.secrets.set", { provider: f.provider, apiKey: key, ...(f.label.trim() ? { label: f.label.trim() } : {}) });
+      await gw.call("polymind.secrets.set", secretSetParams(f.mode, f.provider, f.label, key));
       closeForm();
       say("success", tsec("saved"));
       setResults((r) => withoutResult(r, f.provider));
       await L.load(true);
     } catch (e) {
-      setFormError(readable(e));
+      setFormError(readable(e, f.mode));
     } finally {
       saveInFlight = false;
       setSaving(false);
@@ -195,7 +200,7 @@ export function SecretsPage() {
       await L.load(true);
     } catch (e) {
       setDel(null);
-      if (knownServerError(errText(e)) === "keyGone") {
+      if (serverDetailCode(e) === "not_found" || knownServerError(errText(e)) === "keyGone") {
         // Deleted in another window meanwhile: the outcome the user asked for.
         setResults((r) => withoutResult(r, d.provider.provider));
         say("success", tsec("keyGone"));

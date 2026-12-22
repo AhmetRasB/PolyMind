@@ -85,13 +85,14 @@ async fn export(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
             let terms: Vec<Value> = stmt
                 .query_map([&acc], |r| Ok(json!({ "version": r.get::<_, String>(0)?, "accepted_at": r.get::<_, i64>(1)? })))?
                 .collect::<Result<_, _>>()?;
-            let mut stmt = c.prepare("SELECT id, name, kind, ed25519_pub, x25519_pub, created_at, last_seen, revoked_at FROM devices WHERE account_id = ?1 ORDER BY created_at")?;
+            let mut stmt = c.prepare("SELECT id, name, kind, ed25519_pub, x25519_pub, created_at, last_seen, revoked_at, paired_at FROM devices WHERE account_id = ?1 ORDER BY created_at")?;
             let devices: Vec<Value> = stmt
                 .query_map([&acc], |r| {
                     Ok(json!({
                         "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "kind": r.get::<_, String>(2)?,
                         "ed25519_pub": b64(&r.get::<_, Vec<u8>>(3)?), "x25519_pub": b64(&r.get::<_, Vec<u8>>(4)?),
                         "created_at": r.get::<_, i64>(5)?, "last_seen": r.get::<_, Option<i64>>(6)?, "revoked_at": r.get::<_, Option<i64>>(7)?,
+                        "paired_at": r.get::<_, Option<i64>>(8)?,
                     }))
                 })?
                 .collect::<Result<_, _>>()?;

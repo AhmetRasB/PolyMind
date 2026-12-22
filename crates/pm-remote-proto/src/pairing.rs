@@ -211,9 +211,10 @@ pub fn normalize_short_code(input: &str) -> Option<String> {
     (s.len() == SHORT_CODE_LEN && s.bytes().all(|b| SHORT_CODE_ALPHABET.contains(&b))).then_some(s)
 }
 
-/// Display grouping `ABCDE-FGHJK`.
+/// Display grouping `ABCDE-FGHJK`. Anything that is not exactly 10 ASCII bytes is returned unchanged
+/// (the input can come from a relay response, so it must never panic on a char boundary).
 pub fn format_short_code(code: &str) -> String {
-    if code.len() == SHORT_CODE_LEN {
+    if code.len() == SHORT_CODE_LEN && code.is_ascii() {
         format!("{}-{}", &code[..5], &code[5..])
     } else {
         code.to_string()
@@ -355,6 +356,16 @@ mod tests {
         }
         assert!(normalize_short_code("ABC").is_none());
         assert!(normalize_short_code("0123456789").is_none());
+    }
+
+    #[test]
+    fn format_short_code_never_panics_on_non_ascii() {
+        // 10 bytes, but byte 5 is inside a multi-byte char: must not panic.
+        assert_eq!(format_short_code("ééééé"), "ééééé");
+        assert_eq!(format_short_code("AB€CDEFG"), "AB€CDEFG");
+        assert_eq!(format_short_code("ABCDEFGHJK"), "ABCDE-FGHJK");
+        assert_eq!(format_short_code("ABC"), "ABC");
+        assert!(normalize_short_code("ééééé").is_none());
     }
 
     #[test]

@@ -564,3 +564,41 @@ async fn push_hint_from_desktop_is_validated_and_dropped() {
     send_frame(&mut desk, Frame::new(FrameType::PushHint, Sid::ZERO, b"not json".to_vec())).await;
     assert_eq!(close_code(&mut desk).await, 4000);
 }
+
+#[tokio::test]
+async fn accept_from_a_stranger_desktop_does_not_spend_the_offer() {
+    let h = Harness::start().await;
+    let a = setup_pair(&h, "own-a@example.org").await;
+    let b = setup_pair(&h, "own-b@example.org").await;
+    let mut desk_a = ws_login(&h, &a.desktop).await.unwrap();
+    let mut desk_b = ws_login(&h, &b.desktop).await.unwrap();
+    let mut phone_a = ws_login(&h, &a.phone).await.unwrap();
+
+    let (_, v) = h.post("/v1/offers", Some(&a.session.access), json!({"desktop_device_id": a.desktop.id, "psk_hash": pm_relay::util::b64(&[7u8; 32])})).await;
+    let pair = pair_id_bytes(v["pair_id"].as_str().unwrap());
+    let sid = Sid(rand_bytes::<16>());
+    send_frame(&mut phone_a, Frame::new(FrameType::Open, sid, open_payload(1, pair, b"m1"))).await;
+    assert_eq!(recv_frame(&mut desk_a).await.unwrap().ty, FrameType::Open);
+
+    // another account's desktop that knows (or guessed) the sid: refused, the offer stays alive
+    send_frame(&mut desk_b, Frame::new(FrameType::Accept, sid, b"evil".to_vec())).await;
+    expect_close(recv_frame(&mut desk_b).await, CloseReason::NotFound);
+    assert!(tokio::time::timeout(Duration::from_millis(150), phone_a.next()).await.is_err(), "the phone never sees the stranger");
+
+    // the real desktop still completes the pairing
+    send_frame(&mut desk_a, Frame::new(FrameType::Accept, sid, b"msg2".to_vec())).await;
+    let f = recv_frame(&mut phone_a).await.unwrap();
+    assert_eq!((f.ty, &f.payload[..]), (FrameType::Accept, &b"msg2"[..]));
+}
+
+#[tokio::test]
+async fn open_on_the_control_sid_is_refused() {
+    let h = Harness::start().await;
+    let s = setup_pair(&h, "zero@example.org").await;
+    let mut desk = ws_login(&h, &s.desktop).await.unwrap();
+    let mut phone = ws_login(&h, &s.phone).await.unwrap();
+    send_frame(&mut phone, Frame::new(FrameType::Open, Sid::ZERO, open_payload(0, s.desktop.id_bytes(), b"m1"))).await;
+    expect_close(recv_frame(&mut phone).await, CloseReason::Protocol);
+    assert!(tokio::time::timeout(Duration::from_millis(150), desk.next()).await.is_err(), "the desktop is not bothered");
+    assert_eq!(h.state.hub.session_count(), 0);
+}

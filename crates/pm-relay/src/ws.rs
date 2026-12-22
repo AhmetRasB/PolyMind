@@ -197,16 +197,15 @@ impl Hub {
 
     fn register(&self, account: &str, device_id: &str, role: Role, tx: mpsc::Sender<Out>, cancel: CancellationToken) -> Result<ConnHandle, Kill> {
         let mut g = self.lock();
-        if role == Role::Desktop {
-            if let Some(old) = g.desktops.get(account).copied() {
-                if let Some(c) = g.conns.get(&old) {
-                    Self::set_kill(c, Kill::REPLACED);
-                }
-            }
-        }
-        let live = g.conns.values().filter(|c| c.account == account && !c.cancel.is_cancelled()).count();
+        // The desktop socket this one replaces does not count: it is closed below, but only once the new
+        // socket is certain to be accepted (a refused newcomer must not take the working desktop down).
+        let replaced = if role == Role::Desktop { g.desktops.get(account).copied() } else { None };
+        let live = g.conns.iter().filter(|(id, c)| c.account == account && !c.cancel.is_cancelled() && Some(**id) != replaced).count();
         if live >= self.limits.max_ws_per_account {
             return Err(Kill::RATE_LIMITED);
+        }
+        if let Some(c) = replaced.and_then(|old| g.conns.get(&old)) {
+            Self::set_kill(c, Kill::REPLACED);
         }
         let id = self.next_conn.fetch_add(1, Ordering::Relaxed);
         let kill = Arc::new(Mutex::new(None));
@@ -263,7 +262,8 @@ impl Hub {
             Some(c) if c.role == Role::Phone => (c.account.clone(), c.sids.len()),
             _ => return Err(CloseReason::Protocol),
         };
-        if g.sessions.contains_key(&sid) {
+        // Sid zero is the control channel (HELLO, AUTH, PING); it never names a session.
+        if sid == Sid::ZERO || g.sessions.contains_key(&sid) {
             return Err(CloseReason::Protocol);
         }
         if phone_sids >= self.limits.max_sessions_per_phone_conn {
@@ -307,8 +307,10 @@ impl Hub {
         Ok(())
     }
 
-    fn session_pair(&self, sid: &Sid) -> Option<String> {
-        self.lock().sessions.get(sid).and_then(|s| s.pair.clone())
+    /// Pairing offer of a session that `from` (its desktop) may still ACCEPT. Anyone else (another account's
+    /// desktop guessing the sid, a second ACCEPT) gets `None` and is refused by `route` without spending the offer.
+    fn session_pair(&self, sid: &Sid, from: u64) -> Option<String> {
+        self.lock().sessions.get(sid).filter(|s| s.desktop == from && s.state == SState::Opening).and_then(|s| s.pair.clone())
     }
 
     /// Close a session on both sides with `reason`.
@@ -754,7 +756,7 @@ async fn on_route(st: &Arc<AppState>, conn: u64, frame: Frame, raw: Bytes, tx: &
     let n = raw.len() as u64;
     if frame.ty == FrameType::Accept {
         // Single use: the offer is spent by the first ACCEPT; a second one is refused.
-        if let Some(pair) = st.hub.session_pair(&sid) {
+        if let Some(pair) = st.hub.session_pair(&sid, conn) {
             let now = st.clock.now();
             let spent = st.db.call(move |c| Ok(offers::consume(c, &pair, now)?)).await.unwrap_or(false);
             if !spent {

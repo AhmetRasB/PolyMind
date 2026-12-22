@@ -104,6 +104,14 @@ pub(crate) async fn revoke_local(inner: &Arc<Inner>, id: &str, _why: &str) {
     inner.emit("status");
 }
 
+/// The sign-in request id from a relay answer; without one the dialog could never poll.
+fn request_id_of(v: &Value) -> RemoteResult<String> {
+    match v["request_id"].as_str().filter(|s| !s.is_empty()) {
+        Some(id) => Ok(id.to_string()),
+        None => Err(RemoteError::new(codes::RELAY_ERROR, "the relay answered without a sign-in request id")),
+    }
+}
+
 fn email_ok(e: &str) -> bool {
     let e = e.trim();
     e.len() <= 254 && e.len() >= 3 && e.contains('@') && !e.contains(char::is_whitespace)
@@ -117,7 +125,8 @@ impl RemoteLink {
             return Err(RemoteError::new(codes::RELAY_ERROR, "the relay answered without an account"));
         }
         // A different account cannot reach the phones paired to the old one: start clean (new keys, no phones).
-        let previous = inner.kv_get(K_ACCOUNT_ID);
+        // `K_ACCOUNT_ID` is gone after a sign-out, so the owner of the local phones is remembered separately.
+        let previous = inner.kv_get(K_LAST_ACCOUNT).or_else(|| inner.kv_get(K_ACCOUNT_ID));
         if previous.as_deref().is_some_and(|p| p != account_id) {
             inner.stop_link().await;
             *inner.devices.write().unwrap_or_else(|e| e.into_inner()) = Vec::new();
@@ -125,6 +134,9 @@ impl RemoteLink {
             identity::wipe(inner.secrets.as_ref()).await;
             *inner.identity.lock().await = None;
             inner.kv_del(K_DESKTOP_ID).await;
+            // revocations still owed to the old account cannot be sent with the new one
+            inner.kv_del(K_PENDING_REVOKES).await;
+            lk(&inner.push_last).clear();
             inner.emit("devices");
         }
         inner.adopt_session(session).await?;
@@ -148,6 +160,7 @@ impl RemoteLink {
             a.provider = provider.to_string();
         }
         inner.kv_put(K_ACCOUNT_ID, &account_id).await;
+        inner.kv_put(K_LAST_ACCOUNT, &account_id).await;
         inner.kv_put(K_ACCOUNT_LABEL, &label).await;
         inner.kv_put(K_ACCOUNT_PROVIDER, provider).await;
         inner.emit("status");
@@ -202,7 +215,7 @@ impl RemoteControl for RemoteLink {
         match req.method {
             SignInMethod::Github => {
                 let v = api.post("/v1/auth/github/start", None, &body).await.map_err(|e| map_api_error(&e))?;
-                let request_id = v["request_id"].as_str().unwrap_or_default().to_string();
+                let request_id = request_id_of(&v)?;
                 lk(&inner.signins).insert(request_id.clone(), SignInKind::Github);
                 Ok(SignInPrompt {
                     request_id,
@@ -221,7 +234,7 @@ impl RemoteControl for RemoteLink {
                 }
                 body["email"] = json!(email.trim());
                 let v = api.post("/v1/auth/email/start", None, &body).await.map_err(|e| map_api_error(&e))?;
-                let request_id = v["request_id"].as_str().unwrap_or_default().to_string();
+                let request_id = request_id_of(&v)?;
                 lk(&inner.signins).insert(request_id.clone(), SignInKind::Email);
                 Ok(SignInPrompt {
                     request_id,

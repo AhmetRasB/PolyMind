@@ -23,6 +23,16 @@ pub enum AuthRole {
 }
 
 impl AuthRole {
+    /// Strict parse of `"desktop"` / `"phone"`. Anything else is an error, never a silent default:
+    /// a typo must not sign or verify for the wrong role.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "desktop" => Ok(AuthRole::Desktop),
+            "phone" => Ok(AuthRole::Phone),
+            _ => Err(ProtoError::BadSignature),
+        }
+    }
+
     fn byte(self) -> u8 {
         match self {
             AuthRole::Desktop => b'd',
@@ -112,5 +122,14 @@ mod tests {
         // Ed25519 is deterministic
         assert_eq!(k.sign_hello(AuthRole::Phone, &[1; 16]).unwrap(), k2.sign_hello(AuthRole::Phone, &[1; 16]).unwrap());
         assert!(!format!("{k:?}").contains("seed"));
+    }
+
+    #[test]
+    fn role_parse_is_strict() {
+        assert_eq!(AuthRole::parse("desktop"), Ok(AuthRole::Desktop));
+        assert_eq!(AuthRole::parse("phone"), Ok(AuthRole::Phone));
+        for bad in ["Desktop", "", "d", "p", "phone ", "relay"] {
+            assert_eq!(AuthRole::parse(bad), Err(ProtoError::BadSignature), "{bad:?}");
+        }
     }
 }

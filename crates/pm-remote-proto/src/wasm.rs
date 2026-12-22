@@ -311,14 +311,14 @@ impl WasmSigningKey {
     /// `role`: "desktop" | "phone".
     #[wasm_bindgen(js_name = signHello)]
     pub fn sign_hello(&self, role: &str, nonce: &[u8]) -> Result<Vec<u8>, JsError> {
-        let role = if role == "desktop" { AuthRole::Desktop } else { AuthRole::Phone };
+        let role = AuthRole::parse(role).map_err(js_err)?;
         Ok(self.0.sign_hello(role, nonce).map_err(js_err)?.to_vec())
     }
 }
 
 #[wasm_bindgen(js_name = verifyHello)]
 pub fn verify_hello(public: &[u8], role: &str, nonce: &[u8], signature: &[u8]) -> Result<(), JsError> {
-    let role = if role == "desktop" { AuthRole::Desktop } else { AuthRole::Phone };
+    let role = AuthRole::parse(role).map_err(js_err)?;
     auth::verify_hello(&arr32(public)?, role, nonce, signature).map_err(js_err)
 }
 
@@ -336,7 +336,11 @@ pub fn test_vector_handshake(
     use crate::noise::Role;
     let remote = remote.map(|r| arr32(&r)).transpose()?;
     let psk = psk.map(|p| arr32(&p)).transpose()?;
-    let role = if role == "initiator" { Role::Initiator } else { Role::Responder };
+    let role = match role {
+        "initiator" => Role::Initiator,
+        "responder" => Role::Responder,
+        _ => return Err(js_err(ProtoError::BadKey)),
+    };
     Ok(WasmHandshake(
         Handshake::with_fixed_ephemeral(role, pattern_of(pattern)?, &local.0, remote.as_ref(), psk.as_ref(), &arr32(ephemeral_private)?)
             .map_err(js_err)?,

@@ -216,6 +216,9 @@ pub(crate) const K_ACCOUNT_PROVIDER: &str = "account_provider";
 pub(crate) const K_DESKTOP_ID: &str = "desktop_device_id";
 pub(crate) const K_TERMS_VERSION: &str = "terms_version";
 pub(crate) const K_PENDING_REVOKES: &str = "pending_revokes";
+/// The account the local phones and device keys belong to. Survives sign-out (unlike `K_ACCOUNT_ID`) so that signing in
+/// with a different account later can start clean.
+pub(crate) const K_LAST_ACCOUNT: &str = "last_account_id";
 
 fn default_device_name() -> String {
     for v in ["COMPUTERNAME", "HOSTNAME"] {
@@ -550,7 +553,15 @@ impl Inner {
             let a = lk(&self.acct);
             a.signed_in && !a.terms_required && self.settings().enabled
         };
-        let running = lk(&self.link_task).is_some();
+        // A link task that already ended by itself (terms, sign-out, account gone) does not count as running, so a
+        // later "on" starts a fresh one instead of waiting forever on a dead handle.
+        let running = {
+            let mut t = lk(&self.link_task);
+            if t.as_ref().is_some_and(|t| t.join.is_finished()) {
+                *t = None;
+            }
+            t.is_some()
+        };
         if want && !running {
             *lk(&self.link_task) = Some(spawn_link(self.arc()));
             self.set_link(LinkState::Connecting, None);
@@ -640,6 +651,7 @@ impl Inner {
         let _ = self.store.remote_devices_clear().await;
         let _ = self.store.remote_audit_clear().await;
         self.kv_del(K_PENDING_REVOKES).await;
+        self.kv_del(K_LAST_ACCOUNT).await;
         identity::wipe(self.secrets.as_ref()).await;
         *self.identity.lock().await = None;
         self.emit("devices");

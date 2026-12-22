@@ -616,6 +616,28 @@ async fn sign_out_stops_the_link_and_keeps_the_paired_phones() {
 }
 
 #[tokio::test]
+async fn signing_in_again_keeps_the_phones_only_for_the_same_account() {
+    let (relay, d) = ready().await;
+    pair_phone(&relay, &d, "Pixel", chat()).await;
+    use pm_types::SecretStore;
+    let seed = d.secrets.get("polymind-remote", "device_ed25519_seed").await.expect("device key");
+
+    // same account after a sign-out: the phones and the device keys stay
+    d.link.sign_out().await.unwrap();
+    d.sign_in(&relay, EMAIL).await;
+    assert_eq!(d.link.list_devices().await.unwrap().len(), 1);
+    assert_eq!(d.secrets.get("polymind-remote", "device_ed25519_seed").await.as_deref(), Some(seed.as_str()));
+
+    // a different account after a sign-out: it cannot reach the old phones, so this computer starts clean
+    d.link.sign_out().await.unwrap();
+    d.sign_in(&relay, "someone-else@example.org").await;
+    assert!(d.link.list_devices().await.unwrap().is_empty(), "phones of the previous account are dropped");
+    assert_ne!(d.secrets.get("polymind-remote", "device_ed25519_seed").await.as_deref(), Some(seed.as_str()), "new device keys");
+    d.enable().await;
+    assert!(d.link.status().await.desktop_device_id.is_some());
+}
+
+#[tokio::test]
 async fn an_app_restart_resumes_the_link_with_the_saved_sign_in() {
     let (relay, d) = ready().await;
     let (store, secrets) = (d.store.clone(), d.secrets.clone());

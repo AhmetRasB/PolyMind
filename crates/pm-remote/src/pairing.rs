@@ -116,6 +116,11 @@ pub(crate) async fn start(inner: &Inner, mode: PairMode) -> RemoteResult<PublicO
         PairMode::ShortCode => v["short_code"].as_str().map(format_short_code),
         PairMode::Qr => None,
     };
+    if mode == PairMode::ShortCode && short_code.is_none() {
+        // Nothing to show the user: the phone could never find this offer.
+        let _ = inner.authed(reqwest::Method::DELETE, &format!("/v1/offers/{pair_id}"), None).await;
+        return Err(RemoteError::new(codes::RELAY_ERROR, "the relay answered without a short code"));
+    }
     *lk(&inner.pairing) = Some(PairSlot {
         pair_id: pair_id.clone(),
         offer,

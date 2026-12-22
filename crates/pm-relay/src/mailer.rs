@@ -55,15 +55,15 @@ pub trait Mailer: Send + Sync {
 pub fn render(template: &MailTemplate) -> (String, String) {
     match template {
         MailTemplate::SignIn { code, link } => (
-            "Polymind giris / sign-in".to_string(),
+            "Polymind giriş / sign-in".to_string(),
             format!(
-                "Polymind giris kodunuz: {code}\n\nKod 10 dakika gecerlidir. Uygulamaya yazin ya da su baglantiya acin:\n{link}\n\nBu istegi siz yapmadiysaniz bu iletiyi yok sayin.\n\n--\n\nYour Polymind sign-in code: {code}\n\nIt is valid for 10 minutes. Type it into the app or open this link:\n{link}\n\nIf you did not ask for this, ignore this message. Check your spam folder if it does not arrive.\n"
+                "Polymind giriş kodunuz: {code}\n\nKod 10 dakika geçerlidir. Uygulamaya yazın ya da şu bağlantıyı açın:\n{link}\n\nBu isteği siz yapmadıysanız bu iletiyi yok sayın. İleti gelmezse istenmeyen posta klasörünüze bakın.\n\n--\n\nYour Polymind sign-in code: {code}\n\nIt is valid for 10 minutes. Type it into the app or open this link:\n{link}\n\nIf you did not ask for this, ignore this message. Check your spam folder if it does not arrive.\n"
             ),
         ),
         MailTemplate::NewDevice { device_name } => (
             "Polymind: yeni cihaz / new device".to_string(),
             format!(
-                "Hesabiniza yeni bir cihaz eklendi: {device_name}\n\nSiz eklemediyseniz Polymind > Ayarlar > Uzaktan erisim bolumunden cihazi kaldirin.\n\n--\n\nA new device was added to your account: {device_name}\n\nIf this was not you, remove it in Polymind > Settings > Remote access.\n"
+                "Hesabınıza yeni bir cihaz eklendi: {device_name}\n\nSiz eklemediyseniz Polymind > Ayarlar > Uzaktan erişim bölümünden cihazı kaldırın.\n\n--\n\nA new device was added to your account: {device_name}\n\nIf this was not you, remove it in Polymind > Settings > Remote access.\n"
             ),
         ),
         MailTemplate::Test => (
@@ -209,5 +209,24 @@ impl Mailer for FakeMailer {
         }
         self.sent.lock().unwrap_or_else(|p| p.into_inner()).push(SentMail { to: to.to_string(), template: template.clone() });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turkish_text_is_proper_turkish() {
+        let (subject, body) = render(&MailTemplate::SignIn { code: "12345678".into(), link: "https://relay.example/l?t=x".into() });
+        assert!(subject.contains("giriş"), "{subject}");
+        assert!(body.contains("geçerlidir") && body.contains("bağlantıyı açın") && body.contains("12345678"), "{body}");
+        let (_, body) = render(&MailTemplate::NewDevice { device_name: "Telefon".into() });
+        assert!(body.contains("Hesabınıza") && body.contains("Uzaktan erişim") && body.contains("Telefon"), "{body}");
+        for (_, b) in [render(&MailTemplate::SignIn { code: "1".into(), link: "l".into() }), render(&MailTemplate::NewDevice { device_name: "d".into() })] {
+            for ascii_only in ["giris ", "gecerli", "baglanti", "Hesabiniza", "erisim", "kaldirin"] {
+                assert!(!b.contains(ascii_only), "ASCII-only Turkish left: {ascii_only}");
+            }
+        }
     }
 }

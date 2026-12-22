@@ -395,6 +395,9 @@ impl Session {
     /// Decrypt one Noise message into a tunnel record. Tampered, replayed, reordered or truncated
     /// input errors and kills the session.
     pub fn decrypt_record(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        if self.dead {
+            return Err(ProtoError::SessionDead);
+        }
         if ciphertext.len() > NOISE_MAX_MESSAGE || ciphertext.len() < NOISE_TAG_LEN {
             self.kill();
             return Err(ProtoError::Decrypt);
@@ -566,6 +569,10 @@ mod tests {
         let (_, mut r2) = run(Pattern::IK, &a, &b, None);
         assert!(r2.open(&[1, 2, 3]).is_err());
         assert!(r2.is_dead());
+        // a dead session reports SessionDead for any later input, short or not
+        assert_eq!(r2.open(&[1, 2, 3]), Err(ProtoError::SessionDead));
+        assert_eq!(r2.open(&ct), Err(ProtoError::SessionDead));
+        assert_eq!(r2.seal(b"x"), Err(ProtoError::SessionDead));
     }
 
     #[test]

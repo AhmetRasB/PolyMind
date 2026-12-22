@@ -3,6 +3,8 @@ import {
   type AuditEntry,
   type Confirmation,
   AUDIT_FILTERS,
+  accountLabel,
+  auditHead,
   CONFIRMATION_TIMEOUT_MS,
   auditGroup,
   codeDigits,
@@ -21,6 +23,7 @@ import {
   mergeAudit,
   msLeft,
   nextPollDelayMs,
+  pairApproveName,
   pairOfferDead,
   remainingShare,
   remoteErrorCode,
@@ -152,6 +155,22 @@ describe("remote audit list", () => {
     expect(merged.find((r) => r.id === 4)?.event).toBe("disconnected");
   });
 
+  it("a fresh newest page drops rows the desktop no longer has", () => {
+    const loaded = [row(9, "connected"), row(8, "connected"), row(3, "paired")];
+    // short page = the whole log (for example after the account was deleted): it replaces the list
+    expect(auditHead(loaded, [], 100)).toEqual([]);
+    expect(auditHead(loaded, [row(10, "revoked")], 100).map((r) => r.id)).toEqual([10]);
+    // full page: rows it covers are replaced, older pages that were loaded stay
+    const full = auditHead(loaded, [row(10, "revoked"), row(8, "disconnected")], 2);
+    expect(full.map((r) => r.id)).toEqual([10, 8, 3]);
+    expect(full.find((r) => r.id === 8)?.event).toBe("disconnected");
+  });
+
+  it("a full page keeps nothing newer than it that it did not return", () => {
+    // row 9 vanished on the desktop; the page (ids 10 and 7) covers it, so it goes
+    expect(auditHead([row(9, "connected"), row(5, "paired")], [row(10, "x"), row(7, "y")], 2).map((r) => r.id)).toEqual([10, 7, 5]);
+  });
+
   it("words every audit event in both languages without raw keys", () => {
     for (const ev of ["connected", "disconnected", "method_denied", "rate_limited", "approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired", "scope_changed", "paired", "revoked"]) {
       expect(auditEventText(ev, "polymind.x")).not.toMatch(/^ev_/);
@@ -272,5 +291,26 @@ describe("phone names", () => {
     expect(pairOfferDead({ ...base, leftMs: 0, state: "needs_approval" })).toBe(false);
     expect(pairOfferDead({ ...base, leftMs: 0, terminal: true })).toBe(false);
     expect(pairOfferDead({ ...base, hasOffer: false, gone: true })).toBe(false);
+  });
+});
+
+describe("remote account and pairing name", () => {
+  it("shows the account email but never the server's English placeholder", () => {
+    expect(accountLabel({ label: "me@example.com", provider: "email" })).toBe("me@example.com");
+    expect(accountLabel({ label: " dev@example.com ", provider: "github" })).toBe("dev@example.com");
+    expect(accountLabel({ label: "GitHub account", provider: "github" })).toBeNull();
+    expect(accountLabel({ label: "github ACCOUNT", provider: "github" })).toBeNull();
+    expect(accountLabel({ label: "", provider: "github" })).toBeNull();
+    expect(accountLabel({ label: "   ", provider: "email" })).toBeNull();
+    expect(accountLabel(null)).toBeNull();
+    expect(accountLabel({ provider: "github" })).toBeNull();
+  });
+
+  it("approves with the typed name, or the phone's own one", () => {
+    expect(pairApproveName(null, "iPhone (Safari)")).toBe("iPhone (Safari)");
+    expect(pairApproveName("  Work phone ", "iPhone")).toBe("Work phone");
+    expect(pairApproveName("   ", "iPhone")).toBe("");
+    expect(pairApproveName(null, null)).toBe("");
+    expect(pairApproveName("Telefonum 📱", undefined)).toBe("Telefonum 📱");
   });
 });

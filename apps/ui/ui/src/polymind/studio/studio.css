@@ -173,6 +173,7 @@
 
 .studio-row-actions {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
 }
@@ -415,6 +416,13 @@
 
 .studio-tile--wide {
   grid-column: span 2;
+}
+
+/* On a phone the gallery has one column: "span 2" would add a second column and push the page sideways. */
+@media (max-width: 560px) {
+  .studio-tile--wide {
+    grid-column: 1 / -1;
+  }
 }
 
 .studio-tile__media {

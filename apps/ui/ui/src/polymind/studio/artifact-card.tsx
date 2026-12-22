@@ -37,12 +37,13 @@ function readArtifact(card: ToolCard): ArtifactInfo | null {
 export function ArtifactFileCard(props: { card: ToolCard }) {
   const app = useApplication();
   const info = createMemo(() => readArtifact(props.card));
-  const call = (method: string, path: string) =>
-    app.gateway.snapshot.client
-      ?.request(method, { path })
-      .catch((e: unknown) =>
-        showToast({ message: ps("docs.openFailed", { message: errorMessage(e) }), severity: "error" }),
-      );
+  const call = (method: string, path: string) => {
+    const fail = (e: unknown) =>
+      showToast({ message: ps("docs.openFailed", { message: errorMessage(e) }), severity: "error" });
+    const client = app.gateway.snapshot.client;
+    // while disconnected a click must still say why nothing opens
+    return client ? client.request(method, { path }).catch(fail) : fail(new Error(ps("common.disconnected")));
+  };
   return (
     <Show when={info()}>
       {(a) => {

@@ -4,7 +4,7 @@ import { SettingsEmpty, SettingsRow, SettingsSection, SettingsToggleRow } from "
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { formatUiError } from "../../lib/format-error.ts";
 import { deletePreset, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
-import { sameRouting } from "./logic.ts";
+import { parseDecimal, presetProblem, sameRouting } from "./logic.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
@@ -124,10 +124,31 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
   const [d, setD] = createSignal(props.draft);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const patch = (p: Partial<PresetDraft>) => setD({ ...d(), ...p });
+  const patch = (p: Partial<PresetDraft>) => {
+    setD({ ...d(), ...p });
+    setError(null);
+  };
   const save = async (event: Event) => {
     event.preventDefault();
+    if (busy()) {
+      return;
+    }
     const v = d();
+    const models = split(v.models);
+    // Checked here first: a new preset must not silently replace a saved one with the same slug, and a typo in the
+    // temperature or token limit must not be dropped without a word.
+    const problem = presetProblem({
+      isNew: v.isNew,
+      slug: v.slug,
+      models,
+      temperature: v.temperature,
+      maxTokens: v.maxTokens,
+      existingSlugs: presets().map((p) => p.slug),
+    });
+    if (problem) {
+      setError(ta(problem.key, problem));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -135,11 +156,11 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
         slug: v.slug.trim(),
         name: v.name.trim() || v.slug.trim(),
         description: v.description.trim(),
-        models: split(v.models),
+        models,
         routing: v.routing,
         systemPrompt: v.systemPrompt.trim(),
-        temperature: num(v.temperature),
-        maxTokens: num(v.maxTokens) != null ? Math.round(num(v.maxTokens) as number) : null,
+        temperature: parseDecimal(v.temperature),
+        maxTokens: parseDecimal(v.maxTokens),
       });
       say("success", ta("presetSaved"));
       props.onClose();
@@ -150,7 +171,20 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
     }
   };
   return (
-    <form class="pm-acc-panel" onSubmit={(e) => void save(e)} autocomplete="off">
+    <form
+      class="pm-acc-panel"
+      onSubmit={(e) => void save(e)}
+      novalidate
+      onKeyDown={(e) => {
+        // Esc leaves the editor without saving, like Cancel.
+        if (e.key === "Escape" && !busy()) {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onClose();
+        }
+      }}
+      autocomplete="off"
+    >
       <div class="pm-acc-form pm-acc-form--wide">
         <label class="pm-acc-field">
           <span>{ta("presetSlug")}</span>
@@ -200,14 +234,22 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
 
 function PresetsSection() {
   const [editing, setEditing] = createSignal<PresetDraft | null>(null);
+  const [deleting, setDeleting] = createSignal<string | null>(null);
   const del = async (p: PresetView) => {
-    if (!(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
+    if (deleting() !== null || !(await askConfirm(ta("presetDeleteConfirm", { name: p.name }), ta("delete")))) {
       return;
     }
+    setDeleting(p.slug);
     try {
       await deletePreset(p.slug);
+      // The editor of a deleted preset would save it back under the old slug: close it.
+      if (editing()?.slug === p.slug && !editing()?.isNew) {
+        setEditing(null);
+      }
     } catch (e) {
       fail(e);
+    } finally {
+      setDeleting(null);
     }
   };
   return (
@@ -243,7 +285,7 @@ function PresetsSection() {
                     <button type="button" class="btn btn--sm" disabled={editing() !== null} onClick={() => setEditing(draftOf(p()))}>
                       {ta("edit")}
                     </button>
-                    <button type="button" class="btn btn--sm btn--ghost danger" onClick={() => void del(p())}>
+                    <button type="button" class="btn btn--sm btn--ghost danger" disabled={deleting() !== null} onClick={() => void del(p())}>
                       {ta("delete")}
                     </button>
                   </div>

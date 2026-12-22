@@ -105,6 +105,7 @@ const S = {
   rolToolsN: ["{n} tools", "{n} araç"],
   rolToolsOnly: ["Only these tools", "Yalnızca bu araçlar"],
   rolToolsAllLabel: ["Give every tool (including tool servers)", "Her aracı ver (araç sunucuları dahil)"],
+  rolToolGone: ["no longer available", "artık yok"],
   rolName: ["Name", "Ad"],
   rolDesc: ["Description", "Açıklama"],
   rolSaved: ["Role saved.", "Rol kaydedildi."],

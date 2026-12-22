@@ -62,6 +62,32 @@ export function cleanForSpeech(text: string): string {
   return out.join(" ");
 }
 
+/** Cuts a sentence longer than `max` at the last space before the limit (else exactly at the limit), never inside a
+ *  UTF-16 surrogate pair: half an emoji is not valid JSON for the server and garbles the browser voice. */
+function hardSplit(sentence: string, max: number): string[] {
+  const out: string[] = [];
+  let rest = sentence.trim();
+  while (rest.length > max) {
+    let cut = rest.lastIndexOf(" ", max);
+    if (cut < max / 2) {
+      cut = max;
+      const code = rest.charCodeAt(cut - 1);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        cut -= 1; // keep the pair together
+      }
+    }
+    out.push(rest.slice(0, cut).trim());
+    rest = rest.slice(cut).trim();
+  }
+  if (rest) {
+    out.push(rest);
+  }
+  return out.filter(Boolean);
+}
+
+/** A piece made only of punctuation or symbols has nothing to say (the server refuses it as empty). */
+const speakable = (piece: string) => /[\p{L}\p{N}]/u.test(piece);
+
 /** Sentence-aligned pieces of at most `max` characters, so the first words are heard quickly. */
 export function splitForSpeech(text: string, max = 360): string[] {
   const clean = cleanForSpeech(text);
@@ -80,9 +106,7 @@ export function splitForSpeech(text: string, max = 360): string[] {
   for (const sentence of sentences) {
     if (sentence.length > max) {
       push();
-      for (let i = 0; i < sentence.length; i += max) {
-        pieces.push(sentence.slice(i, i + max).trim());
-      }
+      pieces.push(...hardSplit(sentence, max));
       continue;
     }
     if ((cur + sentence).length > max) {
@@ -91,7 +115,7 @@ export function splitForSpeech(text: string, max = 360): string[] {
     cur += sentence;
   }
   push();
-  return pieces.filter(Boolean);
+  return pieces.filter((p) => p && speakable(p));
 }
 
 export type VadState = { heardSpeech: boolean; quietMs: number; totalMs: number };

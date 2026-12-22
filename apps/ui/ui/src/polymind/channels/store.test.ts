@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { bindApp, data, load, loadError, loading, pairings } from "./store.ts";
 
@@ -6,6 +6,7 @@ type Pending = { method: string; resolve: (v: unknown) => void; reject: (e: unkn
 
 function fakeApp() {
   const pending: Pending[] = [];
+  const listeners: ((e: unknown) => void)[] = [];
   const client = {
     request: (method: string) => new Promise((resolve, reject) => pending.push({ method, resolve, reject })),
   };
@@ -13,10 +14,13 @@ function fakeApp() {
     gateway: {
       snapshot: { client, phase: "connected" },
       subscribe: () => () => {},
-      subscribeEvents: () => () => {},
+      subscribeEvents: (fn: (e: unknown) => void) => {
+        listeners.push(fn);
+        return () => {};
+      },
     },
   } as unknown as ApplicationContext;
-  return { app, pending };
+  return { app, pending, emit: (e: unknown) => listeners.forEach((fn) => fn(e)) };
 }
 
 const view = (name: string) => ({
@@ -65,5 +69,61 @@ describe("channels store load", () => {
     await ok;
     expect(loadError()).toBeNull();
     expect(pairings()).toEqual([]);
+  });
+});
+
+describe("channels store, fresh module", () => {
+  async function fresh() {
+    vi.resetModules();
+    return import("./store.ts");
+  }
+
+  it("reports a background failure when nothing was loaded yet", async () => {
+    const store = await fresh();
+    const { app, pending } = fakeApp();
+    store.bindApp(app);
+    const quiet = store.load(true);
+    pending[0]!.reject(new Error("gateway went away"));
+    pending[1]!.resolve({ requests: [] });
+    await quiet;
+    await settle();
+    expect(store.loadError()).toBeTruthy();
+  });
+
+  it("does not bring back the test result of a channel deleted while it was tested", async () => {
+    const store = await fresh();
+    const { app, pending } = fakeApp();
+    store.bindApp(app);
+    const testing = store.testChannel("a");
+    await settle();
+    expect(store.tests()["a"]).toBe("running");
+    const removing = store.removeChannel("a");
+    pending[1]!.resolve({ ok: true });
+    await settle();
+    pending[2]!.resolve(view("b"));
+    pending[3]!.resolve({ requests: [] });
+    await removing;
+    pending[0]!.resolve({ ok: true, detail: "", identity: null, simulated: false, ms: 1, testedAt: 1 });
+    await settle();
+    pending[4]!.resolve(view("b"));
+    pending[5]!.resolve({ requests: [] });
+    await testing;
+    await settle();
+    expect(store.tests()["a"]).toBeUndefined();
+  });
+
+  it("reloads on change events only while a Channels page is open", async () => {
+    const store = await fresh();
+    const { app, pending, emit } = fakeApp();
+    store.bindApp(app);
+    emit({ event: store.EVENT });
+    expect(pending).toHaveLength(0);
+    const release = store.activate();
+    emit({ event: store.EVENT });
+    expect(pending.map((p) => p.method)).toEqual([store.METHOD.list, store.METHOD.pairings]);
+    release();
+    release();
+    emit({ event: store.EVENT });
+    expect(pending).toHaveLength(2);
   });
 });

@@ -18,7 +18,7 @@ import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { validateSecretForm, withoutResult } from "./logic.ts";
+import { knownServerError, validateSecretForm, withoutResult } from "./logic.ts";
 import { tsec } from "./strings.ts";
 
 type KeyRow = {
@@ -97,6 +97,14 @@ export function SecretsPage() {
     setForm(null);
   }
 
+  /** Cancel, Esc and the close button: a save in flight finishes first, so its result cannot close a dialog opened
+   * after it, and a refusal is not lost. */
+  function dismissForm() {
+    if (!saving()) {
+      closeForm();
+    }
+  }
+
   async function save() {
     const f = form();
     if (!f || saving()) {
@@ -118,7 +126,9 @@ export function SecretsPage() {
       setResults((r) => withoutResult(r, f.provider));
       await L.load(true);
     } catch (e) {
-      setFormError(errText(e));
+      const text = errText(e);
+      const known = knownServerError(text);
+      setFormError(known ? tsec(known) : text);
     } finally {
       setSaving(false);
     }
@@ -315,10 +325,10 @@ export function SecretsPage() {
             title={f().mode === "replace" ? tsec("dlgReplaceTitle") : tsec("dlgAddTitle")}
             description={f().mode === "replace" ? tsec("dlgReplaceNote") : undefined}
             width="480px"
-            onClose={closeForm}
+            onClose={dismissForm}
             footer={
               <>
-                <button class="btn" type="button" onClick={closeForm}>{tsec("cancel")}</button>
+                <button class="btn" type="button" disabled={saving()} onClick={dismissForm}>{tsec("cancel")}</button>
                 <button class="btn primary" type="button" disabled={saving() || !value().trim() || !f().provider} onClick={() => void save()}>
                   {saving() ? tsec("dlgSaving") : tsec("dlgSave")}
                 </button>

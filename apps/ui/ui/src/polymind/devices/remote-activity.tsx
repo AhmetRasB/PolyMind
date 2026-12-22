@@ -21,6 +21,12 @@ import { scopeLabel } from "../access/remote-ui.tsx";
 import "../access/access.css";
 import "../access/remote.css";
 
+/** The `datetime` of an audit row; a time outside the Date range would make `toISOString` throw and take the list down. */
+function isoTime(ms: number): string | undefined {
+  const d = new Date(ms);
+  return Number.isFinite(d.getTime()) ? d.toISOString() : undefined;
+}
+
 const FILTER_LABEL: Record<AuditFilter, RemoteStringKey> = {
   all: "devFilterAll",
   connections: "devFilterConnections",
@@ -37,6 +43,19 @@ export function RemoteDevices() {
   });
   const [filter, setFilter] = createSignal<AuditFilter>("all");
   const [picked, setDevice] = createSignal("");
+  // One audit read at a time: a second click on Reload or "Load more" while one runs would only repeat it.
+  const [auditBusy, setAuditBusy] = createSignal(false);
+  async function loadAudit(older: boolean) {
+    if (auditBusy()) {
+      return;
+    }
+    setAuditBusy(true);
+    try {
+      await refreshAudit(older);
+    } finally {
+      setAuditBusy(false);
+    }
+  }
   // A phone removed while it was picked leaves no option to show; fall back to all phones instead of an empty list
   // whose selector already reads "All phones".
   const device = createMemo(() => {
@@ -89,7 +108,7 @@ export function RemoteDevices() {
           title={rs("devActivityTitle")}
           description={rs("devActivityDesc")}
           actions={
-            <button type="button" class="btn btn--sm" onClick={() => void refreshAudit()}>
+            <button type="button" class="btn btn--sm" disabled={auditBusy()} onClick={() => void loadAudit(false)}>
               {rs("reload")}
             </button>
           }
@@ -120,7 +139,7 @@ export function RemoteDevices() {
               <For each={shown()} keyed={(e) => e.id}>
                 {(e) => (
                   <li class="pm-rm-audit__row" data-event={e().event}>
-                    <time class="pm-rm-audit__time" datetime={new Date(e().tsMs).toISOString()}>
+                    <time class="pm-rm-audit__time" datetime={isoTime(e().tsMs)}>
                       {dateText(e().tsMs, "short")}
                     </time>
                     <span class="pm-rm-audit__what" title={e().method ?? undefined}>
@@ -133,7 +152,7 @@ export function RemoteDevices() {
           </Show>
           <Show when={remoteAuditHasMore()}>
             <div class="pm-rm-more">
-              <button type="button" class="btn btn--sm" onClick={() => void refreshAudit(true)}>
+              <button type="button" class="btn btn--sm" disabled={auditBusy()} aria-busy={auditBusy() ? "true" : undefined} onClick={() => void loadAudit(true)}>
                 {rs("devLoadMore")}
               </button>
             </div>

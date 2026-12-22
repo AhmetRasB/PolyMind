@@ -34,18 +34,28 @@ export function formatCount(n: number | null | undefined): string {
   return String(Math.round(n));
 }
 
-export function formatDuration(ms: number): string {
+const DURATION_UNITS = {
+  en: { d: "d", h: "h", m: "m", s: "s" },
+  tr: { d: " gün", h: " sa", m: " dk", s: " sn" },
+} as const;
+
+/** "2d 3h", "1h 5m", "4m", "12s"; with `lang` "tr": "2 gün 3 sa", "1 sa 5 dk", "4 dk", "12 sn". Not a number or negative: "-". */
+export function formatDuration(ms: number, lang: "en" | "tr" = "en"): string {
+  if (!Number.isFinite(ms) || ms < 0) {
+    return "-";
+  }
+  const u = DURATION_UNITS[lang] ?? DURATION_UNITS.en;
   const s = Math.floor(ms / 1000);
   const d = Math.floor(s / 86400);
   const h = Math.floor((s % 86400) / 3600);
   const m = Math.floor((s % 3600) / 60);
   if (d > 0) {
-    return `${d}d ${h}h`;
+    return `${d}${u.d} ${h}${u.h}`;
   }
   if (h > 0) {
-    return `${h}h ${m}m`;
+    return `${h}${u.h} ${m}${u.m}`;
   }
-  return m > 0 ? `${m}m` : `${s}s`;
+  return m > 0 ? `${m}${u.m}` : `${s}${u.s}`;
 }
 
 /** Start of the user's local day in unix ms (the server counts "today" from here). */

@@ -1,6 +1,6 @@
 // POLYMIND: Settings > Accounts & models. Providers (free / local / CLI sign-in / paid, BYOK key pools),
 // models (defaults, @aliases, catalog with live stats) and routing (preferences, presets).
-import { createEffect, createSignal, Match, Show, Switch } from "solid-js";
+import { createEffect, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { SettingsEmpty, SettingsLoadingSkeleton, SettingsPageHeader, RetryAction, SettingsUnavailable } from "../../components/solid/settings-ui.tsx";
@@ -24,6 +24,11 @@ export function AccountsPage() {
   registerEnglishCatalog(registerRouteSubtitlesEnglish);
   const app = useApplication();
   bindApp(app);
+  // A message from an earlier visit ("Key added.", a failed save) does not belong to this one. Written once the page
+  // has settled: a write in the component body itself is not allowed.
+  onSettled(() => {
+    setNotice(null);
+  });
   const [tab, setTab] = createSignal<Tab>("providers");
   const connected = () => app.gateway.snapshot.phase === "connected";
 // Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.

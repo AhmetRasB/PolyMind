@@ -1,7 +1,7 @@
 // POLYMIND: Channels. Telegram, Discord, Slack and webhook channels that let people talk to Polymind agents: add, edit,
 // turn on/off, test, delete, pairing approvals, allowed senders, which agent/model answers. Tokens never come back from
 // the gateway; only "set" and the last four characters.
-import { createMemo, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { CopyButton } from "../../components/solid/copy-button.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -25,8 +25,9 @@ import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
-import { allowListText, MODEL_PRESETS, parseAllowList, secretFields, stateKey, stateTone, type ChannelRow } from "./logic.ts";
+import { allowListText, MODEL_PRESETS, parseAllowList, secretFields, stateKey, stateTone, testLine, type ChannelRow, type TestOutcome } from "./logic.ts";
 import {
+  activate,
   advertised,
   bindApp,
   data,
@@ -80,28 +81,34 @@ export function ChannelsPage() {
   const connected = () => app.gateway.snapshot.phase === "connected";
   const [editor, setEditor] = createSignal<Editor | null>(null);
   onSettled(() => {
+    // Change events only reload while this page is open.
+    const release = activate();
     const timer = setInterval(() => {
-      if (advertised(METHOD.list) && connected()) {
+      // a hidden tab does not poll; it catches up on the next tick once visible
+      if (advertised(METHOD.list) && connected() && (typeof document === "undefined" || document.visibilityState === "visible")) {
         void load(true);
       }
     }, 5000);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      release();
+    };
   });
-  // Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
+  // Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives. The load runs in the
+  // effect's apply phase: writing signals from a memo is refused by Solid (REACTIVE_WRITE_IN_OWNED_SCOPE).
   const ready = createMemo(() => advertised(METHOD.list) && connected());
-  const started = createMemo(() => {
-    if (ready()) {
+  createEffect(ready, (ok) => {
+    if (ok) {
       void load();
       void loadModels();
     }
-    return ready();
   });
   return (
     <div class="pm-ch-page">
       <SettingsPageHeader title={t("tabs.channels")} subtitle={t("subtitles.channels")} />
       <SettingsWorkspace>
         <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={tc("unavailable")} />}>
-          <div class="pm-ch-stack" data-started={started() ? "1" : "0"}>
+          <div class="pm-ch-stack" data-started={ready() ? "1" : "0"}>
             <p class="pm-ch-hint">{tc("intro")}</p>
             <Show when={notice()}>
               {(n) => (
@@ -321,10 +328,13 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
   );
 }
 
-function TestLine(props: { r: () => { ok: boolean; detail: string; identity: string | null; simulated: boolean; testedAt: number } }) {
+function TestLine(props: { r: () => TestOutcome & { testedAt: number } }) {
   const r = props.r;
-  const text = () =>
-    r().simulated ? tc("testSimulated") : r().ok ? (r().identity ? tc("testOkAs", { who: r().identity ?? "" }) : tc("testOk")) : tc("testFail", { detail: r().detail });
+  // A failed simulated check (no token, Slack without its app token) shows why, not the generic "simulated" line.
+  const text = () => {
+    const line = testLine(r());
+    return tc(line.key, line.params);
+  };
   return (
     <div class={["pm-ch-test", r().ok ? "pm-ch-test--ok" : "pm-ch-test--bad"]} role="status">
       <span>{text()}</span>
@@ -520,7 +530,17 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
     <form
       class="pm-ch-panel pm-ch-form"
       ref={(el) => queueMicrotask(() => el.scrollIntoView?.({ block: "nearest", behavior: "smooth" }))}
-      onSubmit={(e) => void submit(e)} autocomplete="off" data-testid="channel-form">
+      onSubmit={(e) => void submit(e)}
+      onKeyDown={(e) => {
+        // Esc closes the form (a native select or the browser may already have used the key)
+        if (e.key === "Escape" && !e.defaultPrevented && !busy()) {
+          e.preventDefault();
+          e.stopPropagation();
+          props.onDone();
+        }
+      }}
+      autocomplete="off"
+      data-testid="channel-form">
       <h3 class="pm-ch-form-title pm-ch-span">{init ? tc("formEditTitle", { name: init.name }) : tc("formAddTitle", { kind: kindLabel() })}</h3>
       <label class="pm-ch-field">
         <span>{tc("fName")}</span>

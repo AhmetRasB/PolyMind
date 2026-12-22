@@ -1,0 +1,8 @@
+/* POLYMIND: Debug page, recent errors. A server message can be up to 400 characters with no spaces (a path, a JSON
+   blob): let it wrap inside the row instead of pushing the page sideways on a narrow window. */
+.debug-error-message {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}

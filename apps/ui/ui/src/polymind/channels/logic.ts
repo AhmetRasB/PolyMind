@@ -75,3 +75,20 @@ export function secretFields(kind: string): { token: boolean; appToken: boolean;
 
 /** Model values the picker always offers; real models are appended by the page. */
 export const MODEL_PRESETS = ["", "polymind/free", "polymind/auto"] as const;
+
+export type TestOutcome = { ok: boolean; detail: string; identity: string | null; simulated: boolean };
+
+/** Which sentence a connection test shows. A failure always shows its detail, simulated or not. */
+export function testLine(r: TestOutcome):
+  | { key: "testSimulated" | "testOk" | "testFailBare"; params?: undefined }
+  | { key: "testOkAs"; params: { who: string } }
+  | { key: "testFail"; params: { detail: string } } {
+  if (!r.ok) {
+    const detail = (r.detail ?? "").trim();
+    return detail ? { key: "testFail", params: { detail } } : { key: "testFailBare" };
+  }
+  if (r.simulated) {
+    return { key: "testSimulated" };
+  }
+  return r.identity ? { key: "testOkAs", params: { who: r.identity } } : { key: "testOk" };
+}

@@ -1,5 +1,6 @@
-// POLYMIND: Talk page state and the voice conversation loop. Module level on purpose: a conversation keeps running
-// while the user looks at another page, and the page picks the state up again when it is reopened.
+// POLYMIND: Talk page state and the voice conversation loop. Module level on purpose: the transcript and the loaded
+// settings survive leaving the page and come back when it is reopened. The conversation itself (microphone, speech)
+// is stopped by the page when it closes.
 //
 //   listen (MediaRecorder) -> polymind.talk.transcribe -> chat.send (the chat session answers) -> talk.speak
 //   (speech model) or the browser's SpeechSynthesis -> listen again (continuous) or stop (push to talk)
@@ -111,6 +112,10 @@ let voicesBound = false;
 export function bindApp(app: ApplicationContext) {
   appRef = app;
   trackGateway(app);
+}
+
+/** Reads the system voices and follows later changes (the page calls it once it has settled: it writes a signal). */
+export function bindVoices() {
   if (!voicesBound && typeof speechSynthesis !== "undefined") {
     voicesBound = true;
     const read = () => setBrowserVoices(speechSynthesis.getVoices().map((v) => ({ name: v.name, lang: v.lang, localService: v.localService, default: v.default })));
@@ -124,10 +129,30 @@ export function advertised(method: string): boolean {
   return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
 }
 
+/** Has the gateway said which methods it has? Before its `hello` a missing method means "not known yet", not
+ *  "unavailable". */
+export function methodsKnown(): boolean {
+  gatewayRevision();
+  return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, METHOD.state) !== null : false;
+}
+
+/** Reactive: is the gateway connected right now? */
+export function connected(): boolean {
+  gatewayRevision();
+  return appRef?.gateway.snapshot.phase === "connected";
+}
+
+/** Reactive: is the gateway on its way to a connection (first start or a reconnect)? */
+export function connecting(): boolean {
+  gatewayRevision();
+  const p = appRef?.gateway.snapshot.phase;
+  return p === "connecting" || p === "starting" || p === "reconnecting";
+}
+
 function client() {
   const c = appRef?.gateway.snapshot.client;
   if (!c) {
-    throw new Error("not connected");
+    throw new Error(tt("notConnected"));
   }
   return c;
 }
@@ -159,7 +184,7 @@ export function loadState(refresh = false): Promise<void> {
   setLoading(true);
   const once = async (r: boolean): Promise<void> => {
     try {
-      setState(await call<TalkState>(METHOD.state, { refresh: r, uiLanguage: getLocale() }));
+      setState(withPending(await call<TalkState>(METHOD.state, { refresh: r, uiLanguage: getLocale() })));
       setLoadError(null);
     } catch (e) {
       setLoadError(formatUiError(e));
@@ -181,18 +206,32 @@ export function loadState(refresh = false): Promise<void> {
   return inFlight;
 }
 
-export async function saveSettings(patch: Partial<TalkSettings>): Promise<void> {
-  const before = state();
-  if (before) {
-    setState({ ...before, settings: { ...before.settings, ...patch } });
-  }
-  try {
-    await call<{ settings: TalkSettings }>(METHOD.set, { settings: patch });
+/** Changes sent but not yet confirmed. A state read that lands meanwhile keeps showing them. */
+const pendingPatches: Partial<TalkSettings>[] = [];
+let saveChain: Promise<void> = Promise.resolve();
+
+function withPending(st: TalkState): TalkState {
+  return pendingPatches.length === 0 ? st : { ...st, settings: Object.assign({}, st.settings, ...pendingPatches) };
+}
+
+/** Saves one change. Changes go to the server one after the other: the server reads, patches and writes the whole
+ *  settings object, so two changes sent at once (language, then voice) could lose the first. */
+export function saveSettings(patch: Partial<TalkSettings>): Promise<void> {
+  pendingPatches.push(patch);
+  // The updater form reads the newest value: two changes made in the same tick must not overwrite each other.
+  setState((before) => (before ? { ...before, settings: { ...before.settings, ...patch } } : before));
+  const job = saveChain.then(async () => {
+    try {
+      await call<{ settings: TalkSettings }>(METHOD.set, { settings: patch });
+    } catch (e) {
+      fail(e);
+    } finally {
+      pendingPatches.splice(pendingPatches.indexOf(patch), 1);
+    }
     await loadState(false);
-  } catch (e) {
-    fail(e);
-    await loadState(false);
-  }
+  });
+  saveChain = job.catch(() => undefined);
+  return job;
 }
 
 export function settings(): TalkSettings | null {
@@ -224,6 +263,10 @@ function patchTurn(id: string, patch: Partial<Turn>) {
   setTurns((prev) => prev.map((t) => (t.id === id ? { ...t, ...patch } : t)));
 }
 
+function removeTurn(id: string) {
+  setTurns((prev) => prev.filter((t) => t.id !== id));
+}
+
 export function clearTranscript() {
   setTurns([]);
 }
@@ -234,7 +277,7 @@ export function isActive(): boolean {
 
 function captureMessage(e: unknown): string {
   if (e instanceof CaptureError) {
-    return e.code === "denied" ? tt("micDenied") : e.code === "missing" ? tt("micMissing") : e.code === "unsupported" ? tt("micUnsupported") : formatUiError(e);
+    return e.code === "denied" ? tt("micDenied") : e.code === "missing" ? tt("micMissing") : e.code === "unsupported" ? tt("micUnsupported") : tt("micFailed", { e: e.message });
   }
   return formatUiError(e);
 }
@@ -252,6 +295,8 @@ export function startConversation(mode?: TalkMode): void {
     return;
   }
   setNotice(null);
+  // The test sentence would be heard by the microphone and answered.
+  stopVoiceTest();
   const me: Run = { id: (runCounter += 1), mode: mode ?? s.mode };
   run = me;
   void loop(me).finally(() => {
@@ -277,6 +322,15 @@ export function stopConversation(): void {
   setPhase("idle");
   setLevel(0);
   setHolding(false);
+}
+
+/** The connection went away: nothing of a running conversation can reach the gateway any more. */
+export function stopForLostConnection(): void {
+  if (!run) {
+    return;
+  }
+  stopConversation();
+  say("danger", tt("connectionLost"));
 }
 
 /** Cuts the current answer (thinking or speaking) or transcription; a continuous conversation listens again. */
@@ -396,7 +450,7 @@ async function answerTurn(me: Run, blob: Blob, mime: string, signal: AbortSignal
   if (signal.aborted) {
     throw new DOMException("interrupted", "AbortError");
   }
-  const text = heard.text.trim();
+  const text = (typeof heard?.text === "string" ? heard.text : "").trim();
   if (!text) {
     say("info", tt("nothingHeard"));
     return me.mode === "push" ? "stop" : "ok";
@@ -408,7 +462,13 @@ async function answerTurn(me: Run, blob: Blob, mime: string, signal: AbortSignal
   try {
     reply = await askChat(text, signal, (partial) => patchTurn(answerId, { text: partial }));
   } catch (e) {
-    patchTurn(answerId, { pending: false });
+    // Keep what streamed in before the failure; an answer that never started leaves no empty bubble.
+    const partial = turns().find((t) => t.id === answerId)?.text ?? "";
+    if (partial.trim()) {
+      patchTurn(answerId, { pending: false });
+    } else {
+      removeTurn(answerId);
+    }
     throw e;
   }
   patchTurn(answerId, { text: reply, pending: false });
@@ -465,7 +525,7 @@ async function askChat(text: string, signal: AbortSignal, onPartial: (text: stri
       } else if (p.state === "aborted") {
         reject(new DOMException(p.errorMessage ?? "aborted", "AbortError"));
       } else if (p.state === "error") {
-        reject(new Error(p.errorMessage ?? "the reply failed"));
+        reject(new Error(p.errorMessage || tt("replyError")));
       }
     });
   });
@@ -517,9 +577,14 @@ export function bestBrowserVoice(lang: string = workingLanguage()): BrowserVoice
 }
 
 async function speakText(me: Run | null, text: string, signal: AbortSignal): Promise<void> {
+  const pieces = splitForSpeech(text);
+  if (pieces.length === 0) {
+    return;
+  }
   if (!usesBrowserVoice()) {
+    const progress = { spoken: 0 };
     try {
-      await speakWithModel(me, text, signal);
+      await speakWithModel(me, pieces, signal, progress);
       return;
     } catch (e) {
       if (isAbort(e) || signal.aborted) {
@@ -529,13 +594,15 @@ async function speakText(me: Run | null, text: string, signal: AbortSignal): Pro
         throw e;
       }
       say("info", tt("fellBack"));
+      // Only what was not heard yet: a model that fails half way must not make the browser repeat the start.
+      await speakInBrowser(me, pieces.slice(progress.spoken), signal);
+      return;
     }
   }
-  await speakInBrowser(me, text, signal);
+  await speakInBrowser(me, pieces, signal);
 }
 
-async function speakWithModel(me: Run | null, text: string, signal: AbortSignal): Promise<void> {
-  const pieces = splitForSpeech(text);
+async function speakWithModel(me: Run | null, pieces: string[], signal: AbortSignal, progress: { spoken: number }): Promise<void> {
   const synth = (piece: string) => call<{ audioBase64: string; mimeType?: string; fileExtension?: string }>(METHOD.speak, { text: piece, uiLanguage: getLocale() }, signal);
   let next = pieces.length > 0 ? synth(pieces[0]!) : null;
   for (let i = 0; i < pieces.length; i += 1) {
@@ -546,6 +613,7 @@ async function speakWithModel(me: Run | null, text: string, signal: AbortSignal)
       throw new DOMException("interrupted", "AbortError");
     }
     await playClip(me, base64ToBlob(clip.audioBase64, clip.mimeType || "audio/mpeg"), signal);
+    progress.spoken = i + 1;
   }
 }
 
@@ -584,17 +652,16 @@ function playClip(me: Run | null, blob: Blob, signal: AbortSignal): Promise<void
     }
     signal.addEventListener("abort", stop, { once: true });
     audio.addEventListener("ended", stop, { once: true });
-    audio.addEventListener("error", () => finish(new Error("the browser could not play the generated speech")), { once: true });
+    audio.addEventListener("error", () => finish(new Error(tt("playFailed"))), { once: true });
     void audio.play().catch((e: unknown) => finish(e));
   });
 }
 
-function speakInBrowser(me: Run | null, text: string, signal: AbortSignal): Promise<void> {
+function speakInBrowser(me: Run | null, pieces: readonly string[], signal: AbortSignal): Promise<void> {
   if (typeof speechSynthesis === "undefined") {
-    return Promise.reject(new Error("this browser has no speech synthesis"));
+    return Promise.reject(new Error(tt("noSynthesis")));
   }
   const s = settings();
-  const pieces = splitForSpeech(text);
   return new Promise<void>((resolve) => {
     let i = 0;
     let finished = false;
@@ -680,6 +747,9 @@ export async function testVoice(): Promise<void> {
   if (testing()) {
     stopVoiceTest();
     return;
+  }
+  if (run) {
+    return; // the microphone would hear the sample and answer it
   }
   setTesting(true);
   setNotice(null);

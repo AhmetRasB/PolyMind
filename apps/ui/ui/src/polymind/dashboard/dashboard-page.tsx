@@ -1,6 +1,6 @@
 // POLYMIND: Dashboard. An overview built from real data: recent sessions, runs in progress, provider and key health,
 // today's token totals (never costs), council and studio activity, and quick actions.
-import { createEffect, For, Show } from "solid-js";
+import { createEffect, For, onCleanup, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon, type IconName } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -15,10 +15,21 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { formatCount, localDayStart } from "../common/format.ts";
 import { openChatSession } from "../common/open-session.ts";
-import { createLoader, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
+import { createLoader, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { councilStatusKind, healthView, jobStatusKind, kindKey, statusKey } from "./logic.ts";
-import { td, type DashKey } from "./strings.ts";
+import "./dashboard.css";
+import {
+  councilStatusKind,
+  councilWhen,
+  createRefreshThrottle,
+  healthView,
+  jobStatusKind,
+  jobTitle,
+  kindKey,
+  msUntilNextLocalDay,
+  statusKey,
+} from "./logic.ts";
+import { td, tdn, type DashKey } from "./strings.ts";
 
 type Health = "unknown" | "ok" | "no_key" | "auth_error" | "rate_limited" | "down" | "not_installed";
 
@@ -45,6 +56,7 @@ type ProviderRow = {
 };
 
 const METHOD = "polymind.dashboard.overview";
+const REFRESH_EVENTS = ["sessions.changed", "chat", "polymind.accounts.changed", "polymind.council.event", "polymind.media.job"];
 
 const QUICK: { route: string; icon: IconName; label: DashKey }[] = [
   { route: "new-session", icon: "messageSquarePlus", label: "qNewChat" },
@@ -79,7 +91,29 @@ export function DashboardPage() {
       }
     },
   );
-  refreshOnEvents(gw, ["sessions.changed", "chat", "polymind.accounts.changed", "polymind.council.event", "polymind.media.job"], () => void L.load(true));
+  // Events come in bursts (a chat streams one event per token): refresh at most every few seconds, and still while a long
+  // answer streams, so "Running now" shows runs that are in progress.
+  const throttle = createRefreshThrottle(() => void L.load(true));
+  const offEvents = gw.onEvent((event) => {
+    if (REFRESH_EVENTS.includes(event)) {
+      throttle.poke();
+    }
+  });
+  // "Today" starts at local midnight: reload then, so a page left open overnight does not keep showing yesterday.
+  let dayTimer: ReturnType<typeof setTimeout> | undefined;
+  const scheduleDayRollover = () => {
+    clearTimeout(dayTimer);
+    dayTimer = setTimeout(() => {
+      void L.load(true);
+      scheduleDayRollover();
+    }, msUntilNextLocalDay() + 1_000);
+  };
+  scheduleDayRollover();
+  onCleanup(() => {
+    throttle.dispose();
+    offEvents();
+    clearTimeout(dayTimer);
+  });
   const go = (route: string) => app.navigate(route as Parameters<typeof app.navigate>[0]);
   const open = (key: string) => openChatSession(app, key);
   return (
@@ -118,13 +152,13 @@ export function DashboardPage() {
                       <div class="pm-hub-tile">
                         <span class="pm-hub-tile__label">{td("tileModels")}</span>
                         <span class="pm-hub-tile__value">{formatCount(d().providers.freeModels)}</span>
-                        <span class="pm-hub-tile__hint">{td("tileModelsHint", { n: d().providers.keys })}</span>
+                        <span class="pm-hub-tile__hint">{tdn("tileModelsHint", d().providers.keys)}</span>
                       </div>
                       <div class="pm-hub-tile">
                         <span class="pm-hub-tile__label">{td("tileProviders")}</span>
                         <span class="pm-hub-tile__value">{d().providers.healthy}</span>
                         <span class="pm-hub-tile__hint">
-                          {d().providers.attention > 0 ? td("tileProvidersAttention", { n: d().providers.attention }) : td("tileProvidersHint", { n: d().providers.enabled })}
+                          {d().providers.attention > 0 ? tdn("tileProvidersAttention", d().providers.attention) : td("tileProvidersHint", { n: d().providers.enabled })}
                         </span>
                       </div>
                       <div class="pm-hub-tile">
@@ -187,7 +221,7 @@ export function DashboardPage() {
                                     <span>{formatRelativeTimestamp(s.updatedAt)}</span>
                                     <span class="pm-hub-mono">{s.provider}/{s.model}</span>
                                     <Show when={s.totalTokens > 0}>
-                                      <span>{td("tokensN", { n: formatCount(s.totalTokens) })}</span>
+                                      <span>{tdn("tokensN", s.totalTokens, { n: formatCount(s.totalTokens) })}</span>
                                     </Show>
                                   </span>
                                 </span>
@@ -217,7 +251,7 @@ export function DashboardPage() {
                                 <span class="pm-hub-item__meta">
                                   <span>{p.keyCount === 1 ? td("keyOne") : td("keysN", { n: p.keyCount })}</span>
                                   <Show when={p.requestsToday > 0}>
-                                    <span>{td("reqToday", { n: formatCount(p.requestsToday) })}</span>
+                                    <span>{tdn("reqToday", p.requestsToday, { n: formatCount(p.requestsToday) })}</span>
                                   </Show>
                                   <Show when={p.lastError && p.health !== "ok"}>
                                     <span>{p.lastError}</span>
@@ -249,8 +283,11 @@ export function DashboardPage() {
                                   <span class="pm-hub-item__title">{c.title || c.project}</span>
                                   <span class="pm-hub-item__meta">
                                     <span>{c.project}</span>
+                                    <Show when={councilWhen(c.timestamp)}>
+                                      <span>{councilWhen(c.timestamp)}</span>
+                                    </Show>
                                     <Show when={c.rounds > 0}>
-                                      <span>{td("roundsN", { n: c.rounds })}</span>
+                                      <span>{tdn("roundsN", c.rounds)}</span>
                                     </Show>
                                   </span>
                                 </span>
@@ -275,7 +312,7 @@ export function DashboardPage() {
                             {(j) => (
                               <div class="pm-hub-item">
                                 <span class="pm-hub-item__main">
-                                  <span class="pm-hub-item__title">{j.prompt || kindLabel(j.kind)}</span>
+                                  <span class="pm-hub-item__title" title={j.prompt || undefined}>{jobTitle(j.kind, j.prompt) ?? kindLabel(j.kind)}</span>
                                   <span class="pm-hub-item__meta">
                                     <span>{kindLabel(j.kind)}</span>
                                     <span class="pm-hub-mono">{j.model}</span>

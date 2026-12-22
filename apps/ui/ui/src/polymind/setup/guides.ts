@@ -6,7 +6,7 @@ type Pair = readonly [en: string, tr: string];
 export type Guide = {
   /** Shown first in the list when the user has nothing yet. Lower = earlier. */
   rank: number;
-  /** A card / payment method is required by the provider (shown as a clear warning, never hidden). */
+  /** The provider asks for extra account details on its own site before the key works (shown as a clear warning, never hidden). */
   needsCard?: boolean;
   /** Needs more than a key (e.g. an account id): shown as advanced, not preselected. */
   advanced?: Pair;

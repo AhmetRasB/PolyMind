@@ -17,6 +17,8 @@ const S = {
   os: ["Operating system", "İşletim sistemi"],
   cpu: ["Processor", "İşlemci"],
   cpuValue: ["{name}, {n} threads", "{name}, {n} iş parçacığı"],
+  cpuValueOne: ["{name}, 1 thread", "{name}, 1 iş parçacığı"],
+  cpuValueName: ["{name}", "{name}"],
   ram: ["Memory", "Bellek"],
   ramValue: ["{total} GB, {free} GB free", "{total} GB, {free} GB boş"],
   ramValueTotal: ["{total} GB", "{total} GB"],
@@ -24,6 +26,8 @@ const S = {
   noGpu: ["No dedicated GPU", "Ayrı GPU yok"],
   disk: ["Free disk space", "Boş disk alanı"],
   diskValue: ["{free} GB of {total} GB", "{total} GB içinde {free} GB"],
+  diskValueTotal: ["{total} GB in total, free space unknown", "Toplam {total} GB, boş alan bilinmiyor"],
+  hwUnavailable: ["Hardware details could not be read. Press Refresh to try again.", "Donanım bilgisi okunamadı. Yeniden denemek için Yenile'ye basın."],
   unknown: ["Unknown", "Bilinmiyor"],
   // polymind
   appTitle: ["Polymind", "Polymind"],
@@ -43,6 +47,7 @@ const S = {
   totalTrunc: ["{size} or more", "{size} veya daha fazla"],
   copy: ["Copy", "Kopyala"],
   copied: ["Copied", "Kopyalandı"],
+  copyFailed: ["Could not copy", "Kopyalanamadı"],
   // updates
   updTitle: ["Updates", "Güncellemeler"],
   updSupported: ["This app can update itself.", "Bu uygulama kendini güncelleyebilir."],
@@ -50,6 +55,15 @@ const S = {
   updCheck: ["Check for updates", "Güncellemeleri denetle"],
   updChecking: ["Checking…", "Denetleniyor…"],
   updUpToDate: ["You are on the latest version ({v}).", "En son sürümdesiniz ({v})."],
+  updUpToDateNoVersion: ["You are on the latest version.", "En son sürümdesiniz."],
+  updNotChecked: ["Not checked yet.", "Henüz denetlenmedi."],
+  updDownloading: ["Version {v} is being downloaded. Follow it in Accounts & models.", "{v} sürümü indiriliyor. Hesaplar ve modeller bölümünden izleyin."],
+  updDownloadingNoVersion: ["An update is being downloaded. Follow it in Accounts & models.", "Bir güncelleme indiriliyor. Hesaplar ve modeller bölümünden izleyin."],
+  updRestarting: ["Polymind is restarting to finish the update.", "Polymind güncellemeyi bitirmek için yeniden başlıyor."],
+  updReady: ["Version {v} is installed. Restart from Accounts & models to start using it.", "{v} sürümü kuruldu. Kullanmaya başlamak için Hesaplar ve modeller bölümünden yeniden başlatın."],
+  updReadyNoVersion: ["The update is installed. Restart from Accounts & models to start using it.", "Güncelleme kuruldu. Kullanmaya başlamak için Hesaplar ve modeller bölümünden yeniden başlatın."],
+  updCheckFailed: ["The last update check failed.", "Son güncelleme denetimi başarısız oldu."],
+  updInstallFailed: ["The update did not go through.", "Güncelleme tamamlanamadı."],
   updAvailable: ["Version {v} is available. Install it from Accounts & models.", "{v} sürümü hazır. Hesaplar ve modeller bölümünden kurun."],
   updAvailableNoVersion: ["A new version is available. Install it from Accounts & models.", "Yeni bir sürüm hazır. Hesaplar ve modeller bölümünden kurun."],
   updOpenAccounts: ["Open Accounts & models", "Hesaplar ve modeller'i aç"],
@@ -65,6 +79,7 @@ const S = {
   mcpState_error: ["Error", "Hata"],
   mcpState_disabled: ["Off", "Kapalı"],
   toolsN: ["{n} tools", "{n} araç"],
+  toolsN_one: ["1 tool", "1 araç"],
   mcpSummary: ["{r} of {e} enabled servers running", "Etkin {e} sunucunun {r} tanesi çalışıyor"],
   // cli
   cliTitle: ["CLI agents", "CLI ajanları"],
@@ -84,9 +99,16 @@ const S = {
   localStopped: ["Installed, not running", "Kurulu, çalışmıyor"],
   localMissing: ["Not installed", "Kurulu değil"],
   modelsN: ["{n} models", "{n} model"],
+  modelsN_one: ["1 model", "1 model"],
   localManage: ["Manage local models", "Yerel modelleri yönet"],
   versionN: ["version {v}", "sürüm {v}"],
 } as const satisfies Record<string, Entry>;
 
 export type SysKey = keyof typeof S;
 export const ts = makeTranslator<SysKey>(S);
+
+/** `ts` for a counted text: uses the `<key>_one` form when `count` is exactly 1 and that form exists. */
+export function tsn(key: SysKey, count: number, params?: Record<string, string | number>): string {
+  const one = `${key}_one`;
+  return ts(count === 1 && Object.hasOwn(S, one) ? (one as SysKey) : key, { n: count, ...params });
+}

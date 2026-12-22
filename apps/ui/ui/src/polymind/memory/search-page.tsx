@@ -1,5 +1,5 @@
 // POLYMIND: Settings > Search. One box that searches your memories, the knowledge library and past chats, plus an honest
-// view of how the agents can search the web (built-in DuckDuckGo, installed search servers, free options in the catalog).
+// view of how the agents can search the web (built-in DuckDuckGo, installed search servers, options in the catalog).
 import { createEffect, For, Match, onSettled, Show, Switch as SwitchView } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";

@@ -30,6 +30,8 @@ const g = (k: keyof typeof S) => (getLocale().toLowerCase().startsWith("tr") ? S
 export function GithubCard(props: { app: ApplicationContext }) {
   const [status, setStatus] = createSignal<Status | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  // One call at a time: a double click must not start two sign-ins or race a sign-out.
+  const [busy, setBusy] = createSignal(false);
   const call = <T,>(method: string) => {
     const client = props.app.gateway.snapshot.client;
     return client ? client.request<T>(method, {}) : Promise.reject(new Error(ta("notConnected")));
@@ -52,19 +54,22 @@ export function GithubCard(props: { app: ApplicationContext }) {
   });
   onCleanup(off);
 
-  const start = async () => {
+  const run = (method: string) => async () => {
+    if (busy()) {
+      return;
+    }
+    setBusy(true);
     setError(null);
     try {
-      await call("polymind.github.login.start");
+      await call(method);
       await load();
     } catch (e) {
       setError(formatUiError(e));
+    } finally {
+      setBusy(false);
     }
   };
-  const run = (method: string) => () => {
-    setError(null);
-    return call(method).then(load, (e) => setError(formatUiError(e)));
-  };
+  const start = run("polymind.github.login.start");
 
   return (
     <Show when={advertised("polymind.github.status") && status()}>
@@ -79,7 +84,7 @@ export function GithubCard(props: { app: ApplicationContext }) {
                 <span>
                   {g("signedAs")} <a href={p().profileUrl ?? `https://github.com/${p().login}`} target="_blank" rel="noopener noreferrer">{p().name || p().login}</a>
                 </span>
-                <button class="btn btn--sm" type="button" onClick={run("polymind.github.logout")}>{g("signOut")}</button>
+                <button class="btn btn--sm" type="button" disabled={busy()} onClick={() => void run("polymind.github.logout")()}>{g("signOut")}</button>
               </div>
             )}
           </Show>
@@ -90,13 +95,13 @@ export function GithubCard(props: { app: ApplicationContext }) {
                 <code class="pm-acc-github-code">{p().userCode}</code>
                 <a class="btn btn--sm" href={p().verificationUri} target="_blank" rel="noopener noreferrer">{g("open")}</a>
                 <span class="muted">{g("waiting")}</span>
-                <button class="btn btn--sm" type="button" onClick={run("polymind.github.login.cancel")}>{g("cancel")}</button>
+                <button class="btn btn--sm" type="button" disabled={busy()} onClick={() => void run("polymind.github.login.cancel")()}>{g("cancel")}</button>
               </div>
             )}
           </Show>
           <Show when={!s().signedIn && !s().pending}>
             <div class="pm-acc-github-row">
-              <button class="btn btn--sm" type="button" onClick={() => void start()}>{g("signIn")}</button>
+              <button class="btn btn--sm" type="button" disabled={busy()} onClick={() => void start()}>{g("signIn")}</button>
             </div>
           </Show>
           <Show when={error() ?? s().error}>{(m) => <p class="pm-acc-github-error">{m()}</p>}</Show>

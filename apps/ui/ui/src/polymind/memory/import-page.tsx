@@ -13,8 +13,10 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { showToast } from "../../lib/toast.ts";
 import {
+  addTarget,
   importable,
   importFormatForFile,
+  importTooLarge,
   invalidJsonImport,
   parseScope,
   projectScopeValue,
@@ -76,6 +78,8 @@ export function MemoryImportPage() {
     ...projects().map((p) => ({ value: projectScopeValue(p.key), label: mt("scopeProject", { name: p.name }) })),
   ];
   const chosen = createMemo(() => importable(items(), excluded()));
+  // a project that was removed (or a folder that is no longer a project) falls back to personal
+  const destinationValue = createMemo(() => addTarget(destination(), overview()));
 
   async function chooseFile(file: File | undefined) {
     if (!file) {
@@ -102,8 +106,13 @@ export function MemoryImportPage() {
       setError(mt("impPasteFirst"));
       return;
     }
-    const dest = parseScope(destination());
+    const dest = parseScope(destinationValue());
     const body = text().trim();
+    if (importTooLarge(text())) {
+      setPreview(null);
+      setError(mt("impTextTooBig"));
+      return;
+    }
     if (invalidJsonImport(format(), body)) {
       setPreview(null);
       setError(mt("impBadJson"));
@@ -254,7 +263,7 @@ export function MemoryImportPage() {
                       <span>{mt("impDestination")}</span>
                       <SettingsSelect
                         aria-label={mt("impDestination")}
-                        value={destination()}
+                        value={destinationValue()}
                         options={destinationOptions()}
                         onChange={(event) => setDestination(event.currentTarget.value)}
                       />
@@ -284,7 +293,7 @@ export function MemoryImportPage() {
                         <div class={["settings-row pm-import-item", { "pm-import-item--skip": item().status !== "new" || excluded().has(item().index) }]}>
                           <input
                             type="checkbox"
-                            aria-label={mt("impInclude")}
+                            aria-label={mt("impIncludeItem", { text: item().content.length > 80 ? `${item().content.slice(0, 80)}…` : item().content })}
                             checked={item().status === "new" && !excluded().has(item().index)}
                             disabled={item().status !== "new"}
                             onChange={(event) => toggle(item().index, event.currentTarget.checked)}

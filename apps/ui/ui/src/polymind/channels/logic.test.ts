@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowListText, parseAllowList, secretFields, stateKey, stateTone } from "./logic.ts";
+import { allowListText, parseAllowList, secretFields, stateKey, stateTone, testLine } from "./logic.ts";
 
 describe("parseAllowList", () => {
   it("splits lines, commas and semicolons, trims, and drops duplicates ignoring case and a leading @", () => {
@@ -31,5 +31,25 @@ describe("secretFields", () => {
     expect(secretFields("slack")).toEqual({ token: true, appToken: true, tokenIsHookSecret: false });
     expect(secretFields("webhook")).toEqual({ token: false, appToken: false, tokenIsHookSecret: true });
     expect(secretFields("telegram").appToken).toBe(false);
+  });
+});
+
+describe("testLine", () => {
+  const base = { ok: true, detail: "", identity: null, simulated: false };
+  it("shows the reason when a simulated check fails", () => {
+    expect(testLine({ ...base, ok: false, simulated: true, detail: "No token is stored for this channel." })).toEqual({
+      key: "testFail",
+      params: { detail: "No token is stored for this channel." },
+    });
+  });
+  it("keeps the simulated note for a passing simulation", () => {
+    expect(testLine({ ...base, simulated: true, detail: "Simulated check" })).toEqual({ key: "testSimulated" });
+  });
+  it("names the bot identity of a real passing test", () => {
+    expect(testLine({ ...base, identity: "@my_bot" })).toEqual({ key: "testOkAs", params: { who: "@my_bot" } });
+    expect(testLine(base)).toEqual({ key: "testOk" });
+  });
+  it("never ends a failure with an empty colon", () => {
+    expect(testLine({ ...base, ok: false, detail: "  " })).toEqual({ key: "testFailBare" });
   });
 });

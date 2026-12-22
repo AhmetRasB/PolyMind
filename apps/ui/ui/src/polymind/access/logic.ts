@@ -10,11 +10,12 @@ export function formatBytes(n: number | null | undefined): string {
   const units = ["KB", "MB", "GB", "TB"];
   let v = n / 1024;
   let i = 0;
-  while (v >= 1024 && i < units.length - 1) {
+  // Compare the rounded value: 1023.97 KB would otherwise print as "1024 KB" instead of "1.0 MB".
+  while (Math.round(v) >= 1024 && i < units.length - 1) {
     v /= 1024;
     i += 1;
   }
-  return `${v >= 100 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+  return `${v >= 99.95 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
 }
 
 /** A run length ("1 min 5 s"; in Turkish "1 dk 5 sn"). */
@@ -136,15 +137,29 @@ export function setMatrixKey(aa: Record<string, boolean>, key: MatrixKey, on: bo
   return next;
 }
 
+/**
+ * The tool checkboxes of the role editor: every tool the server offers, then the tools the role still lists that are gone
+ * (an MCP server was removed). Those stay visible, so they can be unticked instead of being saved again unseen.
+ */
+export function toolChoices(available: readonly { name: string }[], selected: readonly string[]): { name: string; known: boolean }[] {
+  const known = new Set(available.map((t) => t.name));
+  const gone = [...new Set(selected.filter((n) => !known.has(n)))];
+  return [...available.map((t) => ({ name: t.name, known: true })), ...gone.map((name) => ({ name, known: false }))];
+}
+
 /** String key of a preset role's name (`rolRead_only`) or description (`rolDescRead_only`). */
 export function presetKey(id: string, kind: "name" | "desc"): string {
   const tail = `${id.charAt(0).toUpperCase()}${id.slice(1).replace(/-/g, "_")}`;
   return kind === "name" ? `rol${tail}` : `rolDesc${tail}`;
 }
 
-/** A port typed in a form: 1024..65535 or null. */
+/** A port typed in a form: 1024..65535 or null. Digits only ("0x1000", "1e4" and "4141.0" are not ports). */
 export function parsePort(text: string): number | null {
-  const n = Number(text.trim());
+  const t = text.trim();
+  if (!/^\d{1,5}$/.test(t)) {
+    return null;
+  }
+  const n = Number(t);
   return Number.isInteger(n) && n >= 1024 && n <= 65535 ? n : null;
 }
 

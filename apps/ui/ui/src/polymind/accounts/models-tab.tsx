@@ -20,7 +20,7 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { modelPickable, usableResolved } from "./logic.ts";
+import { aliasProblem, modelPickable, searchMatches, usableResolved } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -108,6 +108,7 @@ function AliasesSection() {
   const patch = (key: number, p: Partial<Draft>) => {
     setDrafts(current().map((d) => (d.key === key ? { ...d, ...p } : d)));
     setDirty(true);
+    setError(null);
   };
   const remove = (key: number) => {
     setDrafts(current().filter((d) => d.key !== key));
@@ -118,10 +119,19 @@ function AliasesSection() {
     setDirty(true);
   };
   const save = async () => {
+    if (busy()) {
+      return;
+    }
+    const list: AliasInput[] = current().map((d) => ({ handle: d.handle.trim().replace(/^@/, ""), kind: d.kind, target: d.target.trim(), fallbacks: split(d.fallbacks), tags: split(d.tags) }));
+    // Checked here first: the reader gets a translated message, and a mistyped fallback is not dropped without a word.
+    const problem = aliasProblem(list);
+    if (problem) {
+      setError(ta(problem.key, problem));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const list: AliasInput[] = current().map((d) => ({ handle: d.handle, kind: d.kind, target: d.target.trim(), fallbacks: split(d.fallbacks), tags: split(d.tags) }));
       await saveAliases(list);
       setDirty(false);
       setDrafts(null);
@@ -329,10 +339,10 @@ function CatalogSection() {
   const [limit, setLimit] = createSignal(PAGE);
   const [refreshing, setRefreshing] = createSignal(false);
   const list = createMemo(() => {
-    const q = query().trim().toLowerCase();
+    const q = query();
     const f = active();
     return (models() ?? []).filter((m) => {
-      if (q && !`${m.name} ${m.ref} ${m.providerName} ${m.tags.join(" ")}`.toLowerCase().includes(q)) {
+      if (!searchMatches(`${m.name} ${localizeName(m.name)} ${m.ref} ${m.providerName} ${localizeName(m.providerName)} ${m.tags.join(" ")}`, q)) {
         return false;
       }
       // kind filters are alternatives (free OR local), capability filters are additive

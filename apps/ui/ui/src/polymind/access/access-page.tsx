@@ -2,7 +2,9 @@
 // windows) and the local API server (on/off, port, MCP endpoint, API keys).
 import { createSignal, For, Show } from "solid-js";
 import { SettingsRow, SettingsSection, SettingsStatus, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
+import { copyToClipboard } from "../../lib/clipboard.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
+import { copyPendingText } from "./clipboard.ts";
 import { parsePort } from "./logic.ts";
 import { advertised, call, createNotice, loadOnce } from "./rpc.ts";
 import { RemoteSection } from "./remote-section.tsx"; // POLYMIND: remote access
@@ -35,15 +37,6 @@ const ENDPOINT_LABEL: Record<string, AccessStringKey> = {
   mcp: "accApiEndpointMcp",
 };
 
-async function copyText(text: string): Promise<boolean> {
-  try {
-    await navigator.clipboard.writeText(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function AccessPage() {
   const app = useApplication();
   const o = loadOnce<Overview>("polymind.access.get");
@@ -73,8 +66,8 @@ export function AccessPage() {
 
   const revealToken = async () => {
     try {
-      const r = await call<{ token: string }>("polymind.access.token.reveal");
-      const ok = await copyText(r.token);
+      // Started in the click itself: the macOS window refuses a clipboard write that only happens after the server answers.
+      const ok = await copyPendingText(call<{ token: string }>("polymind.access.token.reveal").then((r) => r.token));
       n.say(ok ? "success" : "danger", ok ? ta("accTokenCopied") : ta("copyFailed"));
     } catch (e) {
       n.fail(e);
@@ -203,7 +196,17 @@ export function AccessPage() {
                   title={ta("accApiPort")}
                   description={`${ta("accApiPortDesc")} ${ta("accApiNoHostChange")}`}
                   control={
-                    <span class="pm-acc-actions">
+                    <form
+                      class="pm-acc-actions"
+                      onSubmit={(e) => {
+                        // Enter in the field saves, like the button.
+                        e.preventDefault();
+                        const p = parsePort(portValue());
+                        if (!busy() && p !== null && p !== api()?.port) {
+                          void setApi({ port: p });
+                        }
+                      }}
+                    >
                       <input
                         class="pm-acc-input pm-acc-input--short"
                         type="text"
@@ -213,15 +216,10 @@ export function AccessPage() {
                         value={portValue()}
                         onInput={(e) => setPort(e.currentTarget.value)}
                       />
-                      <button
-                        type="button"
-                        class="btn btn--sm"
-                        disabled={busy() || !portOk() || parsePort(portValue()) === api()?.port}
-                        onClick={() => void setApi({ port: parsePort(portValue()) })}
-                      >
+                      <button type="submit" class="btn btn--sm" disabled={busy() || !portOk() || parsePort(portValue()) === api()?.port}>
                         {ta("accApiPortSave")}
                       </button>
-                    </span>
+                    </form>
                   }
                 />
                 <SettingsToggleRow
@@ -273,7 +271,7 @@ export function AccessPage() {
                           type="button"
                           class="btn btn--sm"
                           onClick={async () => {
-                            const ok = await copyText(k());
+                            const ok = await copyToClipboard(k());
                             n.say(ok ? "success" : "danger", ok ? ta("copied") : ta("copyFailed"));
                           }}
                         >

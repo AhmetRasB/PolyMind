@@ -61,3 +61,126 @@ export function installReasonKey(reason: string | null | undefined): InstallReas
   if (r.startsWith("download the installer from the official page")) return "rtManual";
   return null;
 }
+
+/**
+ * Merge the gateway's job list into ours in one step: drop jobs that vanished (see `dropVanishedJobs`) and add the
+ * gateway's jobs we do not know yet (started before this page opened). Jobs that already finished here are never
+ * re-added from an older list, so a reply that was in flight while a job ended cannot bring it back as running.
+ */
+export function mergeServerJobs<J extends { id: string; status: string }>(
+  list: J[],
+  activeBefore: readonly string[],
+  serverJobs: readonly J[],
+  finished: ReadonlySet<string>,
+): J[] {
+  const kept = dropVanishedJobs(
+    list,
+    activeBefore,
+    serverJobs.map((j) => j.id),
+  );
+  const fresh = serverJobs.filter((j) => !finished.has(j.id) && !kept.some((x) => x.id === j.id));
+  return fresh.length ? [...kept, ...fresh] : kept;
+}
+
+export type PhaseKey = "phManifest" | "phVerify" | "phFinalize";
+
+/** Pull phases the gateway reports (Ollama / LM Studio), as a translated label (null = no label needed). */
+export function phaseKey(phase: string | null | undefined): PhaseKey | null {
+  switch (phase) {
+    case "manifest":
+      return "phManifest";
+    case "verify":
+      return "phVerify";
+    case "finalize":
+      return "phFinalize";
+    default:
+      return null;
+  }
+}
+
+/** "1h 5m", "3m 20s", "42s" with the given unit suffixes. Rounds to whole seconds and never shows "60m" or "60s". */
+export function formatEtaUnits(secs: number, units: { h: string; m: string; s: string }): string {
+  const total = Math.max(0, Math.round(Number.isFinite(secs) ? secs : 0));
+  if (total >= 3600) {
+    const mins = Math.round(total / 60);
+    return `${Math.floor(mins / 60)}${units.h} ${mins % 60}${units.m}`;
+  }
+  if (total >= 60) {
+    return `${Math.floor(total / 60)}${units.m} ${total % 60}${units.s}`;
+  }
+  return `${total}${units.s}`;
+}
+
+export type LocalErrorKey =
+  | "errNotConnected"
+  | "errCancelled"
+  | "errOllamaTimeout"
+  | "errLmsNoAnswer"
+  | "errNotInstalled"
+  | "errAlreadyInstalled"
+  | "errStalled"
+  | "errLmsCli"
+  | "errEndedEarly"
+  | "errRemoteOllama"
+  | "errCannotReachAt"
+  | "errCannotReach"
+  | "errServeExited"
+  | "errCannotStart"
+  | "errLmsStart"
+  | "errModelNotFound"
+  | "errLmsGetExit"
+  | "errInstallerExit"
+  | "errAlreadyDownloading"
+  | "errInstallBusy"
+  | "errLmsDeleteInApp"
+  | "errInvalidModel"
+  | "errNumCtx"
+  | "errOllamaAnswered"
+  | "rtManual";
+
+// Ordered: the first match wins. Groups become the named params, in order. Messages may carry a "invalid: " or
+// "unsupported: " prefix (job errors) or be wrapped by the RPC layer, so nothing is anchored at the start.
+const ERROR_PATTERNS: readonly (readonly [RegExp, LocalErrorKey, readonly string[]])[] = [
+  [/^not connected$/i, "errNotConnected", []],
+  [/^cancelled$/i, "errCancelled", []],
+  [/Ollama did not answer within (\d+) ?s/i, "errOllamaTimeout", ["n"]],
+  [/LM Studio's server did not answer/i, "errLmsNoAnswer", []],
+  [/\b(Ollama|LM Studio) is already installed/i, "errAlreadyInstalled", ["name"]],
+  [/\b(Ollama|LM Studio) is not installed/i, "errNotInstalled", ["name"]],
+  [/download stalled \(no data for (\d+) ?s\)/i, "errStalled", ["n"]],
+  [/the `lms` CLI is not available/i, "errLmsCli", []],
+  [/the download ended before Ollama reported success/i, "errEndedEarly", []],
+  [/Ollama at (\S+) runs on another machine/i, "errRemoteOllama", ["host"]],
+  [/cannot reach Ollama at (\S+):\s+(.*)$/i, "errCannotReachAt", ["url", "detail"]],
+  [/cannot reach Ollama:\s*(.*)$/i, "errCannotReach", ["detail"]],
+  [/ollama serve exited early \((.*)\)/i, "errServeExited", ["detail"]],
+  [/lms server start failed:\s*(.*)$/i, "errLmsStart", ["detail"]],
+  [/cannot start (.+?):\s+(.*)$/i, "errCannotStart", ["program", "detail"]],
+  [/model not found:\s*(.*)$/i, "errModelNotFound", ["model"]],
+  [/lms get exited with code (-?\d+)/i, "errLmsGetExit", ["code"]],
+  [/the installer exited with code (-?\d+)/i, "errInstallerExit", ["code"]],
+  [/(\S+) is already downloading/i, "errAlreadyDownloading", ["model"]],
+  [/an install is already in progress/i, "errInstallBusy", []],
+  [/LM Studio models are deleted in the LM Studio app/i, "errLmsDeleteInApp", []],
+  [/invalid model name/i, "errInvalidModel", []],
+  [/numCtx must be between (\d+) and (\d+)/i, "errNumCtx", ["min", "max"]],
+  [/Ollama answered (.*)$/i, "errOllamaAnswered", ["detail"]],
+  [/this runtime has to be installed manually|install it manually/i, "rtManual", []],
+];
+
+/** Known English gateway / pm-local error messages as a translation key plus params (null = show the text as is). */
+export function localErrorKey(message: string | null | undefined): { key: LocalErrorKey; params: Record<string, string> } | null {
+  const text = (message ?? "").trim();
+  if (!text) return null;
+  for (const [re, key, names] of ERROR_PATTERNS) {
+    const m = re.exec(text);
+    if (m) {
+      const params: Record<string, string> = {};
+      names.forEach((n, i) => {
+        params[n] = (m[i + 1] ?? "").trim();
+      });
+      return { key, params };
+    }
+  }
+  return null;
+}

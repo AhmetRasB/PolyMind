@@ -15,3 +15,9 @@ export function addedKeyLabel(before: readonly string[], after: readonly string[
   const added = after.filter((l) => !before.includes(l));
   return added.length === 1 ? added[0]! : null;
 }
+
+/** The app's landing places (home, a chat, a new session): the only places the first-run wizard may take over. */
+export function isLandingPath(pathname: string): boolean {
+  const path = pathname.replace(/\/+$/, "");
+  return path === "" || path === "/" || path === "/chat" || path.startsWith("/chat/") || path === "/new" || path.startsWith("/new/");
+}

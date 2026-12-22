@@ -19,6 +19,7 @@ const S = {
   edit: ["Edit", "Düzenle"],
   add: ["Add", "Ekle"],
   close: ["Close", "Kapat"],
+  showAllNotes: ["Show all release notes", "Tüm sürüm notlarını göster"],
   yes: ["Yes", "Evet"],
   no: ["No", "Hayır"],
   // tabs
@@ -116,6 +117,9 @@ const S = {
   keyNone: ["No keys yet.", "Henüz anahtar yok."],
   keyAdded: ["Key added.", "Anahtar eklendi."],
   keyRemoved: ["Key removed.", "Anahtar kaldırıldı."],
+  keyValueBad: ["That does not look like an API key: no spaces or line breaks, at most 4096 characters.", "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu olmamalı, en çok 4096 karakter."],
+  keyLabelBad: ["A name may use plain letters (A–Z), digits, spaces, - _ and . (at most 40 characters) and cannot be “env”.", "Ad yalnızca Türkçe karakter içermeyen harfler, rakamlar, boşluk, - _ ve . içerebilir (en çok 40 karakter) ve “env” olamaz."],
+  keyLabelTaken: ["This provider already has a key named “{name}”. Remove it first or pick another name.", "Bu sağlayıcıda “{name}” adlı bir anahtar zaten var. Önce onu kaldırın ya da başka bir ad seçin."],
   // cli
   cliTitle: ["Sign in from your terminal", "Terminalinizden oturum açın"],
   cliInstalled: ["Installed", "Kurulu"],
@@ -149,6 +153,9 @@ const S = {
   customDelete: ["Delete endpoint", "Uç noktayı sil"],
   customDeleteConfirm: ["Delete “{name}” and its keys?", "“{name}” ve anahtarları silinsin mi?"],
   customBadge: ["Custom", "Özel"],
+  customIdBad: ["The id may use plain letters (A–Z), digits, - _ and . (at most 48 characters).", "Kimlik yalnızca Türkçe karakter içermeyen harfler, rakamlar, - _ ve . içerebilir (en çok 48 karakter)."],
+  customIdTaken: ["The id “{id}” is already used by a provider. Pick another id.", "“{id}” kimliği zaten bir sağlayıcıda kullanılıyor. Başka bir kimlik seçin."],
+  customUrlBad: ["The base URL must start with http:// or https:// and name a server.", "Taban URL http:// veya https:// ile başlamalı ve bir sunucu adı içermeli."],
   // models
   defaultsTitle: ["Default models", "Varsayılan modeller"],
   defaultsDesc: ["Used for new chats and, when set, for the planning step.", "Yeni sohbetlerde ve ayarlandıysa planlama adımında kullanılır."],
@@ -181,6 +188,12 @@ const S = {
   aliasResetConfirm: ["Replace all aliases with the built-in set?", "Tüm takma adlar yerleşik kümeyle değiştirilsin mi?"],
   aliasesSaved: ["Aliases saved.", "Takma adlar kaydedildi."],
   aliasUnsaved: ["Unsaved changes", "Kaydedilmemiş değişiklikler"],
+  aliasHandleEmpty: ["Every alias needs a handle.", "Her takma adın bir adı olmalı."],
+  aliasHandleBad: ["Alias “@{handle}”: use plain letters (A–Z), digits, - and _ (at most 32 characters).", "“@{handle}” takma adı: yalnızca Türkçe karakter içermeyen harfler, rakamlar, - ve _ kullanın (en çok 32 karakter)."],
+  aliasHandleTaken: ["The alias “@{handle}” is listed twice.", "“@{handle}” takma adı iki kez yazılmış."],
+  aliasTargetBad: ["Alias “@{handle}”: pick a model as provider/model.", "“@{handle}” takma adı: modeli sağlayıcı/model biçiminde seçin."],
+  aliasFallbackBad: ["Alias “@{handle}”: the fallback “{ref}” is not provider/model.", "“@{handle}” takma adı: “{ref}” yedeği sağlayıcı/model biçiminde değil."],
+  aliasPresetMissing: ["Alias “@{handle}”: enter the preset slug.", "“@{handle}” takma adı: ön ayar kodunu girin."],
   catalogTitle: ["Model catalog", "Model kataloğu"],
   catalogDesc: ["Every model of every provider. Speed and success rate are measured on this computer.", "Tüm sağlayıcıların tüm modelleri. Hız ve başarı oranı bu bilgisayarda ölçülür."],
   searchModels: ["Search models", "Model ara"],
@@ -257,6 +270,12 @@ const S = {
   presetVersion: ["version {n}", "sürüm {n}"],
   presetDeleteConfirm: ["Delete preset “{name}”?", "“{name}” ön ayarı silinsin mi?"],
   presetSaved: ["Preset saved.", "Ön ayar kaydedildi."],
+  presetSlugBad: ["The slug may use plain letters (A–Z), digits, - _ and . (at most 48 characters).", "Kod yalnızca Türkçe karakter içermeyen harfler, rakamlar, - _ ve . içerebilir (en çok 48 karakter)."],
+  presetSlugTaken: ["A preset with this slug already exists. Edit that one or pick another slug.", "Bu kodla bir ön ayar zaten var. Onu düzenleyin ya da başka bir kod seçin."],
+  presetModelsMissing: ["Add at least one model.", "En az bir model ekleyin."],
+  presetModelBad: ["“{ref}” is not provider/model.", "“{ref}” sağlayıcı/model biçiminde değil."],
+  presetTemperatureBad: ["Temperature must be a number from 0 to 2.", "Sıcaklık 0 ile 2 arasında bir sayı olmalı."],
+  presetMaxTokensBad: ["Max output tokens must be a whole number above 0.", "En çok çıktı tokenı 0'dan büyük bir tam sayı olmalı."],
   presetUse: ["Use in chat as: {ref}", "Sohbette şöyle seçilir: {ref}"],
 } as const satisfies Record<string, Entry>;
 

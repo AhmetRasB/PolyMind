@@ -254,6 +254,22 @@ export function filterAudit(entries: readonly AuditEntry[], filter: AuditFilter,
   });
 }
 
+/**
+ * A fresh read of the newest audit page. A page shorter than `pageSize` is the whole log, so it replaces the list (rows the
+ * desktop dropped, for example after the account was deleted, disappear). A full page replaces the rows it covers and
+ * keeps the older pages loaded before.
+ */
+export function auditHead(current: readonly AuditEntry[], incoming: readonly AuditEntry[], pageSize: number): AuditEntry[] {
+  if (incoming.length < pageSize) {
+    return mergeAudit([], incoming);
+  }
+  const oldest = Math.min(...incoming.map((e) => e.id));
+  return mergeAudit(
+    current.filter((e) => e.id < oldest),
+    incoming,
+  );
+}
+
 /** Merge a newer page of audit rows into the list (newest first, unique by id). */
 export function mergeAudit(current: readonly AuditEntry[], incoming: readonly AuditEntry[]): AuditEntry[] {
   const byId = new Map<number, AuditEntry>();
@@ -336,6 +352,24 @@ export function pairOfferDead(p: { hasOffer: boolean; terminal: boolean; gone: b
 
 export function isTerminalPairState(state: PairState): boolean {
   return state === "approved" || state === "denied" || state === "expired" || state === "cancelled" || state === "failed";
+}
+
+/**
+ * The account's own label (its email) for the Access card, or null when there is none to show: the desktop sends an empty
+ * label when it could not read the account, and the English placeholder "GitHub account" when GitHub gave no email. The
+ * card then only says which provider was used, in the UI language.
+ */
+export function accountLabel(account: { label?: unknown; provider?: unknown } | null | undefined): string | null {
+  const label = typeof account?.label === "string" ? account.label.trim() : "";
+  if (label === "" || (account?.provider === "github" && label.toLowerCase() === "github account")) {
+    return null;
+  }
+  return label;
+}
+
+/** The name to send when a pairing is approved: the typed one when the user changed it, otherwise the phone's own. */
+export function pairApproveName(typed: string | null, candidate: string | null | undefined): string {
+  return (typed ?? candidate ?? "").trim();
 }
 
 /** Terms row: the accepted/current version, or null when the server did not report one. */

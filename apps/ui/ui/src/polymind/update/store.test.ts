@@ -7,7 +7,7 @@ vi.mock("../../lib/gateway-methods.ts", () => ({
     host.hello?.features?.methods?.includes(method) ?? null,
 }));
 
-import { checkNow, installAndRestart, resetUpdateStoreForTests, startUpdateWatcher, updateState } from "./store.ts";
+import { checkNow, installAndRestart, resetUpdateStoreForTests, retryInstall, startUpdateWatcher, updateCallError, updateState } from "./store.ts";
 
 const base: UpdateState = {
   supported: true, current: "1.0.0", lastChecked: null, autoCheck: true, available: true, version: "1.1.0", notes: null,
@@ -19,7 +19,7 @@ function fakeApp(request: (method: string, params: unknown) => Promise<unknown>)
   const client = { request: vi.fn(request) };
   const app = {
     gateway: {
-      snapshot: { phase: "connected", client, hello: { features: { methods: ["polymind.update.status", "polymind.update.check", "polymind.update.install"] } } },
+      snapshot: { phase: "connected", client, hello: { features: { methods: ["polymind.update.status", "polymind.update.check", "polymind.update.install", "polymind.update.restart"] } } },
       subscribe: () => () => undefined,
       subscribeEvents: () => () => undefined,
     },
@@ -62,5 +62,43 @@ describe("update store", () => {
     expect(checks()).toBe(1);
     await vi.advanceTimersByTimeAsync(5 * 60_000);
     expect(checks()).toBe(2);
+  });
+
+  it("keeps the install request open for the whole download (no 60 s reply limit)", async () => {
+    const { app, client } = fakeApp((method) =>
+      Promise.resolve(method === "polymind.update.install" ? { ...base, phase: "failed", error: { code: "network", detail: "x" } } : base),
+    );
+    startUpdateWatcher(app);
+    await installAndRestart();
+    const install = client.request.mock.calls.find(([m]) => m === "polymind.update.install") as unknown[] | undefined;
+    expect(install?.[2]).toEqual({ detachedCommand: true });
+    const status = client.request.mock.calls.find(([m]) => m === "polymind.update.status") as unknown[] | undefined;
+    expect(status?.[2]).toBeUndefined();
+  });
+
+  it("retrying after a failed relaunch restarts again instead of downloading again", async () => {
+    vi.useFakeTimers();
+    const failed: UpdateState = { ...base, phase: "failed", error: { code: "other", detail: "Polymind did not restart." } };
+    const { app, client } = fakeApp((method) =>
+      Promise.resolve(method === "polymind.update.restart" ? { ...failed, phase: "restarting", error: null } : failed),
+    );
+    startUpdateWatcher(app);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(updateState()?.phase).toBe("failed");
+    const done = retryInstall();
+    await vi.advanceTimersByTimeAsync(300);
+    await done;
+    const methods = client.request.mock.calls.map(([m]) => m);
+    expect(methods).toContain("polymind.update.restart");
+    expect(methods).not.toContain("polymind.update.install");
+  });
+
+  it("shows the server's refusal as text", async () => {
+    const { app } = fakeApp((method) =>
+      method === "polymind.update.install" ? Promise.reject(new Error("An update is already being installed.")) : Promise.resolve(base),
+    );
+    startUpdateWatcher(app);
+    await installAndRestart();
+    expect(updateCallError()).toBe("An update is already being installed.");
   });
 });

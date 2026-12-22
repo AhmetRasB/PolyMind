@@ -174,10 +174,6 @@ export function needsKey(p: { auth: "api_key" | "none" | "cli_login" }): boolean
   return p.auth === "api_key";
 }
 
-/**
- * A model is offered as a default only when it can actually run now: its provider is set up and, for a command line
- * tool, the tool is installed and not known to be signed out.
- */
 /** The ref an alias resolves to, or null when that model cannot run now (its provider is not set up): "no usable target". */
 export function usableResolved(
   ref: string | null,
@@ -191,6 +187,10 @@ export function usableResolved(
   return m && !modelPickable(m, clis) ? null : ref;
 }
 
+/**
+ * A model is offered as a default only when it can actually run now: its provider is set up and, for a command line
+ * tool, the tool is installed and not known to be signed out.
+ */
 export function modelPickable(m: { usable: boolean; provider: string; kind: string }, clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined): boolean {
   if (!m.usable) {
     return false;
@@ -200,4 +200,176 @@ export function modelPickable(m: { usable: boolean; provider: string; kind: stri
   }
   const cli = clis?.find((c) => c.provider === m.provider);
   return cli ? cli.installed && cli.loggedIn !== false : true;
+}
+
+/**
+ * Search text folded so a Turkish keyboard and accents do not get in the way: "İ", "I", "ı" and "i" all match, and
+ * "Ücretsiz" is found by "ucretsiz".
+ */
+export function foldSearch(text: string): string {
+  return text
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/ı/g, "i")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Does `haystack` contain the folded `query`? An empty query matches everything. */
+export function searchMatches(haystack: string, query: string): boolean {
+  const q = foldSearch(query);
+  return q === "" || foldSearch(haystack).includes(q);
+}
+
+/** The next moment a key's cooldown ends (any key, enabled or not), so the page can refresh its status then. */
+export function nextCooldownEnd(keys: { cooldownUntil: number | null }[], now = Date.now()): number | null {
+  const ends = keys.map((k) => k.cooldownUntil).filter((t): t is number => typeof t === "number" && t > now);
+  return ends.length > 0 ? Math.min(...ends) : null;
+}
+
+// ------------------------------------------------------------------ form checks
+// They mirror the rules of the server (`polymind.keys.add`, `providers.saveCustom`, `aliases.set`,
+// `routing.presets.save` in pm-ui-server polymind_accounts.rs and pm-router) so the reader gets a translated message
+// before the call, and they stop an "add" form from silently replacing something that already exists.
+
+const KEY_LABEL_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
+const ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
+const HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
+
+export type KeyFormProblem = "keyValueBad" | "keyLabelBad" | "keyLabelTaken";
+
+/** The "Add key" form. An empty key is not a problem here: the button stays disabled. */
+export function keyFormProblem(input: { value: string; label: string; existingLabels: readonly string[] }): KeyFormProblem | null {
+  const key = input.value.trim();
+  if (key.length > 4096 || /\s/.test(key)) {
+    return "keyValueBad";
+  }
+  const label = input.label.trim();
+  if (label) {
+    if (label === "env" || !KEY_LABEL_RE.test(label)) {
+      return "keyLabelBad";
+    }
+    if (input.existingLabels.includes(label)) {
+      return "keyLabelTaken";
+    }
+  }
+  return null;
+}
+
+export type CustomFormProblem = "customIdBad" | "customIdTaken" | "customUrlBad";
+
+/** The "Add endpoint" form. The server lowercases the id, so "My-Server" and "my-server" are the same endpoint. */
+export function customEndpointProblem(input: { id: string; baseUrl: string; existingIds: readonly string[] }): CustomFormProblem | null {
+  const id = input.id.trim();
+  if (!ID_RE.test(id)) {
+    return "customIdBad";
+  }
+  const lower = id.toLowerCase();
+  if (input.existingIds.some((x) => x.toLowerCase() === lower)) {
+    return "customIdTaken";
+  }
+  const url = URL.parse(input.baseUrl.trim().replace(/\/+$/, ""));
+  if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
+    return "customUrlBad";
+  }
+  return null;
+}
+
+/** "provider/model" with both halves present, like `ModelRef::from_str`. */
+export function isModelRef(text: string): boolean {
+  const s = text.trim();
+  const i = s.indexOf("/");
+  return i > 0 && i < s.length - 1;
+}
+
+export type AliasDraftLike = { handle: string; kind: "model" | "auto" | "preset"; target: string; fallbacks: string[] };
+export type AliasProblem =
+  | { key: "aliasHandleEmpty" }
+  | { key: "aliasHandleBad"; handle: string }
+  | { key: "aliasHandleTaken"; handle: string }
+  | { key: "aliasTargetBad"; handle: string; ref: string }
+  | { key: "aliasFallbackBad"; handle: string; ref: string }
+  | { key: "aliasPresetMissing"; handle: string };
+
+/** First problem of the alias list. Handles compare like the server stores them: without "@", lowercased. */
+export function aliasProblem(list: readonly AliasDraftLike[]): AliasProblem | null {
+  const seen = new Set<string>();
+  for (const a of list) {
+    const handle = a.handle.trim().replace(/^@/, "").toLowerCase();
+    if (!handle) {
+      return { key: "aliasHandleEmpty" };
+    }
+    if (!HANDLE_RE.test(handle)) {
+      return { key: "aliasHandleBad", handle: a.handle.trim() };
+    }
+    if (seen.has(handle)) {
+      return { key: "aliasHandleTaken", handle };
+    }
+    seen.add(handle);
+    if (a.kind === "model") {
+      if (!isModelRef(a.target)) {
+        return { key: "aliasTargetBad", handle, ref: a.target.trim() };
+      }
+      // The server silently drops a fallback it cannot parse; say so instead.
+      const bad = a.fallbacks.find((f) => !isModelRef(f));
+      if (bad !== undefined) {
+        return { key: "aliasFallbackBad", handle, ref: bad };
+      }
+    } else if (a.kind === "preset" && !a.target.trim().replace(/^preset\//, "")) {
+      return { key: "aliasPresetMissing", handle };
+    }
+  }
+  return null;
+}
+
+export type PresetProblem =
+  | { key: "presetSlugBad" }
+  | { key: "presetSlugTaken" }
+  | { key: "presetModelsMissing" }
+  | { key: "presetModelBad"; ref: string }
+  | { key: "presetTemperatureBad" }
+  | { key: "presetMaxTokensBad" };
+
+/** Parses a decimal typed with either "." or "," ("0,7"). Empty is null; anything else that is not a number is NaN. */
+export function parseDecimal(text: string): number | null {
+  const s = text.trim();
+  if (s === "") {
+    return null;
+  }
+  return /^[+]?(\d+([.,]\d*)?|[.,]\d+)$/.test(s) ? Number(s.replace(",", ".")) : Number.NaN;
+}
+
+/** The preset editor. A new preset may not reuse a saved slug: saving would replace that preset. */
+export function presetProblem(input: {
+  isNew: boolean;
+  slug: string;
+  models: readonly string[];
+  temperature: string;
+  maxTokens: string;
+  existingSlugs: readonly string[];
+}): PresetProblem | null {
+  const slug = input.slug.trim();
+  if (!ID_RE.test(slug)) {
+    return { key: "presetSlugBad" };
+  }
+  if (input.isNew && input.existingSlugs.includes(slug)) {
+    return { key: "presetSlugTaken" };
+  }
+  if (input.models.length === 0) {
+    return { key: "presetModelsMissing" };
+  }
+  const bad = input.models.find((m) => !isModelRef(m));
+  if (bad !== undefined) {
+    return { key: "presetModelBad", ref: bad };
+  }
+  const t = parseDecimal(input.temperature);
+  if (t !== null && (Number.isNaN(t) || t < 0 || t > 2)) {
+    return { key: "presetTemperatureBad" };
+  }
+  const m = parseDecimal(input.maxTokens);
+  if (m !== null && (Number.isNaN(m) || !Number.isInteger(m) || m < 1 || m > 4_294_967_295)) {
+    return { key: "presetMaxTokensBad" };
+  }
+  return null;
 }

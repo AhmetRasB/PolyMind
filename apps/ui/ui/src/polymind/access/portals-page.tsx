@@ -25,6 +25,8 @@ export function PortalsPage() {
   const [format, setFormat] = createSignal<"html" | "md">("html");
   const [busy, setBusy] = createSignal(false);
   const [preview, setPreview] = createSignal<{ name: string; format: string; content: string } | null>(null);
+  /** Two Preview clicks in a row: only the last one may open (a slow first answer must not replace it). */
+  let previewSerial = 0;
 
   const options = () => {
     const s = src.data();
@@ -86,6 +88,7 @@ export function PortalsPage() {
     try {
       await call("polymind.portals.delete", { name });
       if (preview()?.name === name) {
+        previewSerial += 1;
         setPreview(null);
       }
       n.say("success", ta("porDeleted"));
@@ -180,8 +183,9 @@ export function PortalsPage() {
                       type="button"
                       class="btn btn--sm"
                       onClick={async () => {
+                        const mine = ++previewSerial;
                         const r = await read(f().name);
-                        if (r) {
+                        if (r && mine === previewSerial) {
                           setPreview({ name: r.name, format: r.format, content: r.content });
                         }
                       }}
@@ -203,7 +207,14 @@ export function PortalsPage() {
             <div class="pm-acc-panel">
               <span class="pm-acc-actions">
                 <strong>{ta("porPreviewTitle", { name: p().name })}</strong>
-                <button type="button" class="btn btn--sm btn--ghost" onClick={() => setPreview(null)}>
+                <button
+                  type="button"
+                  class="btn btn--sm btn--ghost"
+                  onClick={() => {
+                    previewSerial += 1;
+                    setPreview(null);
+                  }}
+                >
                   {ta("close")}
                 </button>
               </span>

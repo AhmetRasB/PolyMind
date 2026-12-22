@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { draftOf, draftProblem, emptyDraft, startParams, type Template } from "./logic.ts";
+import { draftOf, draftProblem, emptyDraft, errorCode, errorKey, problemKey, startParams, type Template } from "./logic.ts";
+import { tt } from "./strings.ts";
 
 const base: Template = {
   id: "t1",
@@ -32,5 +33,27 @@ describe("templates logic", () => {
   it("drops a removed project when editing", () => {
     expect(draftOf({ ...base, projectMissing: true }).projectId).toBe("");
     expect(draftOf(base).projectId).toBe("p1");
+  });
+});
+
+describe("gateway codes", () => {
+  it("words import problems by code", () => {
+    expect(problemKey("limit")).toBe("probLimit");
+    expect(problemKey("name_required")).toBe("probName");
+    expect(problemKey("prompt_required")).toBe("probPrompt");
+    expect(problemKey("bad_model")).toBe("probModel");
+    expect(problemKey("something_new")).toBe("probInvalid");
+    expect(tt(problemKey("limit"), { i: 3, limit: 200 })).toBe("#3: the limit of 200 templates is reached");
+  });
+  it("reads the detail code of a failed call", () => {
+    expect(errorCode({ details: { code: "not_json" } })).toBe("not_json");
+    expect(errorCode(new Error("x"))).toBeNull();
+    expect(errorCode(null)).toBeNull();
+    expect(errorKey("not_json")).toBe("errNotJson");
+    expect(errorKey("not_export")).toBe("errNotExport");
+    expect(errorKey("no_templates")).toBe("errNoTemplates");
+    expect(errorKey("bad_model")).toBe("errBadModel");
+    expect(errorKey(null)).toBeNull();
+    expect(errorKey("OTHER")).toBeNull();
   });
 });

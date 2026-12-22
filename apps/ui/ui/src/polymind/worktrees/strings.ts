@@ -9,6 +9,7 @@ const S = {
   ],
   unavailable: ["Worktrees are not available on this gateway.", "Çalışma ağaçları bu ağ geçidinde kullanılamıyor."],
   loading: ["Looking at your projects…", "Projeleriniz inceleniyor…"],
+  offline: ["Not connected. The list loads as soon as the connection is back.", "Bağlantı yok. Bağlantı geri gelince liste yüklenir."],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],

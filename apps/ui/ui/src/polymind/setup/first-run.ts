@@ -1,6 +1,7 @@
 // POLYMIND: decides when the setup wizard opens by itself: once, on the very first launch, only when no provider has a
 // key yet and the user is not already somewhere specific. Skipping or finishing remembers the choice.
 import type { ApplicationContext } from "../../app/context-types.ts";
+import { isLandingPath } from "./logic.ts";
 
 const FLAG = "polymind.setup.v1";
 
@@ -36,16 +37,15 @@ export function installFirstRun(app: ApplicationContext): void {
     }
     checked = true;
     stop?.();
-    const path = location.pathname.replace(/\/+$/, "");
-    const onLanding = path === "" || path === "/" || path.startsWith("/chat") || path.startsWith("/new");
-    if (!onLanding) {
+    if (!isLandingPath(location.pathname)) {
       return;
     }
     snapshot.client
       .request<{ providers: Array<{ tier: string; keys: unknown[] }> }>("polymind.providers.list", {})
       .then((r) => {
         const anyKey = r.providers.some((p) => p.keys.length > 0);
-        if (!anyKey && !alreadyHandled()) {
+        // the user may have moved on while the list loaded: never pull them away from where they went
+        if (!anyKey && !alreadyHandled() && isLandingPath(location.pathname)) {
           app.navigate("setup");
         }
       })

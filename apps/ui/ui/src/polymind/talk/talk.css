@@ -33,6 +33,11 @@
   cursor: pointer;
   transition: box-shadow 120ms ease, background 120ms ease;
   box-shadow: 0 0 0 calc(var(--pm-talk-level, 0) * 18px) color-mix(in srgb, var(--accent) 22%, transparent);
+  /* Hold to talk on a phone: no long-press menu, text selection or scrolling while the finger is down. */
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
 }
 
 .pm-talk-orb:hover:not(:disabled) {
@@ -157,8 +162,17 @@
 
 .pm-talk-range {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--space-3);
+  gap: var(--space-2) var(--space-3);
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* Long system voice names must not push the row wider than a phone screen. */
+.pm-talk-range .settings-select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .pm-talk-range input[type="range"] {
@@ -219,5 +233,28 @@
 @media (max-width: 720px) {
   .pm-talk-log {
     max-height: 300px;
+  }
+}
+
+@media (max-width: 480px) {
+  .pm-talk-stage {
+    padding: var(--space-4) var(--space-2);
+  }
+
+  .pm-talk-log {
+    padding: var(--space-3) var(--space-2);
+  }
+
+  .pm-talk-turn {
+    max-width: 100%;
+  }
+
+  .pm-talk-range input[type="range"] {
+    width: min(160px, 100%);
+    flex: 1 1 120px;
+  }
+
+  .pm-talk-style {
+    width: 100%;
   }
 }

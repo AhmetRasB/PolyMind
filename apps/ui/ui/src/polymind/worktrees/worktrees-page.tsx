@@ -1,6 +1,6 @@
 // POLYMIND: Worktrees. Real `git worktree` for the projects you added: list, create (new or existing branch), start a session
 // inside one, remove with confirmation. Folders that are not git repositories get a clear message instead.
-import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -19,7 +19,16 @@ import { openChatSession } from "../common/open-session.ts";
 import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
-import { branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, worktreeError, type BranchRow } from "./logic.ts";
+import {
+  badBranchName,
+  branchSlug,
+  defaultStartBranch,
+  existingBranchFolder,
+  selectableBranches,
+  validFolderName,
+  worktreeError,
+  type BranchRow,
+} from "./logic.ts";
 import { tw } from "./strings.ts";
 
 type Session = { key: string; title: string; updatedAt: number; running: boolean };
@@ -88,16 +97,34 @@ export function WorktreesPage() {
     },
   );
   const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
+  // timers that clear a notice or the "Copied" label: stopped when the page goes away
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  const later = (fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      timers.delete(id);
+      fn();
+    }, ms);
+    timers.add(id);
+  };
+  onCleanup(() => {
+    for (const id of timers) {
+      clearTimeout(id);
+    }
+    timers.clear();
+  });
   const say = (tone: "success" | "danger" | "info", text: string) => {
     setNotice({ tone, text });
     if (tone !== "danger") {
-      setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
+      later(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
     }
   };
   const [copied, setCopied] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal<string | null>(null);
 
   const gitProjects = createMemo(() => (L.data()?.projects ?? []).filter((p) => p.status === "git" && !p.sharedWith));
+  /** Projects inside a repository another project already shows: listed under that project, not hidden. */
+  const sharedProjects = (owner: ProjectRow) =>
+    (L.data()?.projects ?? []).filter((p) => p.status === "git" && p.sharedWith && p.id !== owner.id && p.repoRoot != null && p.repoRoot === owner.repoRoot);
   const otherProjects = createMemo(() => (L.data()?.projects ?? []).filter((p) => p.status !== "git"));
   const byProject = (id: string) => (L.data()?.worktrees ?? []).filter((w) => w.projectId === id);
 
@@ -121,7 +148,7 @@ export function WorktreesPage() {
   async function copyPath(w: Worktree) {
     if (await copyToClipboard(w.path)) {
       setCopied(w.id);
-      setTimeout(() => setCopied((c) => (c === w.id ? null : c)), 1600);
+      later(() => setCopied((c) => (c === w.id ? null : c)), 1600);
     }
   }
 
@@ -175,7 +202,14 @@ export function WorktreesPage() {
     }
   }
 
+  // bumped whenever the create dialog opens or closes, so a late answer only touches the dialog it was sent from
+  let formGeneration = 0;
+  function closeCreate() {
+    formGeneration += 1;
+    setForm(null);
+  }
   function openCreate(projectId?: string) {
+    formGeneration += 1;
     const id = projectId ?? gitProjects()[0]?.id ?? "";
     setFormError(null);
     setForm({ projectId: id, kind: "new", newBranch: "", base: "", existing: "", folder: "", folderTouched: false });
@@ -192,13 +226,24 @@ export function WorktreesPage() {
     const sep = root.includes("\\") ? "\\" : "/";
     return root ? `${root.slice(0, cut)}${sep}${root.slice(cut + 1)}-worktrees${sep}${effectiveFolder(f) || "…"}` : "";
   };
-  const canCreate = (f: CreateForm) => Boolean(f.projectId) && Boolean(effectiveFolder(f)) && (f.kind === "new" ? Boolean(f.newBranch.trim()) : Boolean(f.existing));
+  const folderProblem = (f: CreateForm) => {
+    const name = effectiveFolder(f);
+    return name !== "" && !validFolderName(name);
+  };
+  const branchProblem = (f: CreateForm) => f.kind === "new" && badBranchName(f.newBranch);
+  const canCreate = (f: CreateForm) =>
+    Boolean(f.projectId) &&
+    Boolean(effectiveFolder(f)) &&
+    !folderProblem(f) &&
+    !branchProblem(f) &&
+    (f.kind === "new" ? Boolean(f.newBranch.trim()) : Boolean(f.existing));
 
   async function create() {
     const f = form();
     if (!f || creating() || !canCreate(f)) {
       return;
     }
+    const generation = formGeneration;
     setCreating(true);
     setFormError(null);
     try {
@@ -207,11 +252,18 @@ export function WorktreesPage() {
         name: effectiveFolder(f),
         ...(f.kind === "new" ? { newBranch: f.newBranch.trim(), ...(f.base ? { baseRef: f.base } : {}) } : { branch: f.existing }),
       });
-      setForm(null);
+      // the dialog may have been closed (or another one opened) while git was working: only close this one
+      if (formGeneration === generation) {
+        closeCreate();
+      }
       say("success", tw("created", { path: r.path }));
       await L.load(true);
     } catch (e) {
-      setFormError(wtErrorText(e));
+      if (formGeneration === generation && form()) {
+        setFormError(wtErrorText(e));
+      } else {
+        say("danger", tw("actionFailed", { e: wtErrorText(e) }));
+      }
     } finally {
       setCreating(false);
     }
@@ -239,16 +291,21 @@ export function WorktreesPage() {
         force: d.force,
         deleteBranch: d.deleteBranch,
       });
-      setRm(null);
+      if (rm()?.w.id === d.w.id) {
+        setRm(null);
+      }
       say(r.branchError ? "info" : "success", r.branchError ? tw("removedBranchKept", { e: r.branchError }) : tw("removed"));
       await L.load(true);
     } catch (e) {
       const code = (e as { details?: { code?: string } })?.details?.code;
-      if (code === "DIRTY") {
-        setRm({ ...d, needForce: true });
+      if (rm()?.w.id !== d.w.id) {
+        // the dialog was closed while git was working: report here instead of reopening it
+        say("danger", tw("actionFailed", { e: wtErrorText(e) }));
+      } else if (code === "DIRTY") {
+        setRm({ ...(rm() ?? d), needForce: true });
         setRmError(tw("needForce"));
       } else if (code === "LOCKED") {
-        setRm({ ...d, needForce: true });
+        setRm({ ...(rm() ?? d), needForce: true });
         setRmError(tw("errLocked"));
       } else {
         setRmError(wtErrorText(e));
@@ -268,7 +325,7 @@ export function WorktreesPage() {
         subtitle={tw("subtitle")}
         actions={
           <span class="pm-hub-actions">
-            <button class="btn btn--sm" type="button" disabled={L.loading()} onClick={() => void L.load()}>
+            <button class="btn btn--sm" type="button" disabled={L.loading() || !connected()} onClick={() => void L.load()}>
               <Icon name="repeat" /> {tw("refresh")}
             </button>
             <button class="btn btn--sm primary" type="button" disabled={gitProjects().length === 0} onClick={() => openCreate()}>
@@ -280,7 +337,12 @@ export function WorktreesPage() {
       <SettingsWorkspace id="sessions-hub-panel">
         <SettingsPage wide>
           <div class="pm-hub">
-            <Show when={advertised(METHOD)} fallback={<SettingsEmpty message={tw("unavailable")} />}>
+            <Show
+              when={advertised(METHOD)}
+              fallback={
+                connected() ? <SettingsEmpty message={tw("unavailable")} /> : <InlineAlert tone="warning" role="status">{tw("offline")}</InlineAlert>
+              }
+            >
               <Show when={notice()}>
                 {(n) => (
                   <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tw("close")}>
@@ -295,7 +357,17 @@ export function WorktreesPage() {
                   </InlineAlert>
                 )}
               </Show>
-              <Show when={L.data()} fallback={<Show when={!L.error()}><SettingsLoadingSkeleton label={tw("loading")} rows={4} /></Show>}>
+              <Show when={!connected() && !L.data() && !L.error()}>
+                <InlineAlert tone="warning" role="status">{tw("offline")}</InlineAlert>
+              </Show>
+              <Show
+                when={L.data()}
+                fallback={
+                  <Show when={!L.error() && connected()}>
+                    <SettingsLoadingSkeleton label={tw("loading")} rows={4} />
+                  </Show>
+                }
+              >
                 {(d) => (
                   <>
                     <Show when={!d().gitAvailable}>
@@ -326,6 +398,19 @@ export function WorktreesPage() {
                             </span>
                           }
                         >
+                          <For each={sharedProjects(p)}>
+                            {(s) => (
+                              <div class="pm-hub-item" data-pm-wt-shared={s.id}>
+                                <span class="pm-hub-item__main">
+                                  <span class="pm-hub-item__title">{s.name}</span>
+                                  <span class="pm-hub-item__meta">
+                                    <span class="pm-hub-mono">{s.path}</span>
+                                  </span>
+                                  <span class="pm-hub-item__meta">{tw("sharedNote", { name: p.name })}</span>
+                                </span>
+                              </div>
+                            )}
+                          </For>
                           <For each={byProject(p.id)}>
                             {(w) => (
                               <div class="pm-hub-item">
@@ -433,17 +518,27 @@ export function WorktreesPage() {
             title={tw("dlgTitle")}
             description={tw("dlgDesc")}
             width="560px"
-            onClose={() => setForm(null)}
+            onClose={closeCreate}
             footer={
               <>
-                <button class="btn" type="button" onClick={() => setForm(null)}>{tw("cancel")}</button>
+                <button class="btn" type="button" onClick={closeCreate}>{tw("cancel")}</button>
                 <button class="btn primary" type="button" disabled={creating() || !canCreate(f())} onClick={() => void create()}>
                   {creating() ? tw("dlgCreating") : tw("dlgCreate")}
                 </button>
               </>
             }
           >
-            <form class="pm-hub-form" onSubmit={(e) => { e.preventDefault(); void create(); }}>
+            <form
+              class="pm-hub-form"
+              onSubmit={(e) => { e.preventDefault(); void create(); }}
+              onKeyDown={(e) => {
+                // the Create button sits in the dialog footer, outside this form: Enter in a text field creates
+                if (e.key === "Enter" && !e.isComposing && e.target instanceof HTMLInputElement && e.target.type === "text") {
+                  e.preventDefault();
+                  void create();
+                }
+              }}
+            >
               <Show when={formError()}>
                 {(e) => <InlineAlert tone="danger" role="alert">{e()}</InlineAlert>}
               </Show>
@@ -476,7 +571,16 @@ export function WorktreesPage() {
                 <div class="pm-hub-two">
                   <label class="pm-hub-field">
                     <span>{tw("dlgBranchName")}</span>
-                    <input class="settings-input" type="text" maxlength="100" autocomplete="off" spellcheck={false} value={f().newBranch} onInput={(e) => setForm({ ...f(), newBranch: e.currentTarget.value })} />
+                    <input
+                      class="settings-input"
+                      type="text"
+                      maxlength="100"
+                      autocomplete="off"
+                      spellcheck={false}
+                      aria-invalid={branchProblem(f()) ? "true" : undefined}
+                      value={f().newBranch}
+                      onInput={(e) => setForm({ ...f(), newBranch: e.currentTarget.value })}
+                    />
                   </label>
                   <label class="pm-hub-field">
                     <span>{tw("dlgBase")}</span>
@@ -502,10 +606,25 @@ export function WorktreesPage() {
                   </select>
                 </label>
               </Show>
+              <Show when={branchProblem(f())}>
+                <p class="pm-hub-muted" role="alert">{tw("errBadBranch", { branch: f().newBranch.trim() })}</p>
+              </Show>
               <label class="pm-hub-field">
                 <span>{tw("dlgFolder")}</span>
-                <input class="settings-input" type="text" maxlength="64" autocomplete="off" spellcheck={false} value={effectiveFolder(f())} onInput={(e) => setForm({ ...f(), folder: e.currentTarget.value, folderTouched: true })} />
+                <input
+                  class="settings-input"
+                  type="text"
+                  maxlength="64"
+                  autocomplete="off"
+                  spellcheck={false}
+                  aria-invalid={folderProblem(f()) ? "true" : undefined}
+                  value={effectiveFolder(f())}
+                  onInput={(e) => setForm({ ...f(), folder: e.currentTarget.value, folderTouched: true })}
+                />
               </label>
+              <Show when={folderProblem(f())}>
+                <p class="pm-hub-muted" role="alert">{tw("errBadFolder")}</p>
+              </Show>
               <Show when={previewPath(f())}>
                 <p class="pm-hub-muted">{tw("dlgWhere")}: <span class="pm-hub-mono">{previewPath(f())}</span></p>
               </Show>

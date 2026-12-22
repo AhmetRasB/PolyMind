@@ -162,7 +162,18 @@ const DESTRUCTIVE_WORDS = new Set([
   "destroy",
   "wipe",
   "truncate",
+  "run",
+  "eval",
+  "evaluate",
+  "powershell",
+  "bash",
+  "terminal",
+  "overwrite",
+  "purge",
 ]);
+
+/** Words that only mean "runs a program" together with "process": `start_process`, `interact_with_process`. */
+const PROCESS_VERBS = new Set(["start", "interact", "spawn", "launch"]);
 
 /** Splits `write_file`, `deleteDirectory` and `kill-process` into lower-case words. */
 export function toolWords(name: string): string[] {
@@ -175,7 +186,11 @@ export function toolWords(name: string): string[] {
 
 /** Tools that delete, overwrite or run things: auto-approve needs an explicit confirmation first. */
 export function isDestructiveTool(name: string): boolean {
-  return toolWords(name).some((w) => DESTRUCTIVE_WORDS.has(w));
+  const words = toolWords(name);
+  if (words.some((w) => DESTRUCTIVE_WORDS.has(w))) {
+    return true;
+  }
+  return words.includes("process") && words.some((w) => PROCESS_VERBS.has(w));
 }
 
 // ------------------------------------------------------------ new tools
@@ -199,4 +214,14 @@ export function firstCommandWord(commandLine: string): string {
     return quoted[1]!.replace(/\\"/gu, '"');
   }
   return line.split(/\s+/u)[0] ?? "";
+}
+
+// ------------------------------------------------------------ element ids
+
+/**
+ * An element id for a server name. Names may hold any characters (Turkish letters, spaces, dots); a plain
+ * "replace with -" would give `çay` and `şay` the same id, so the name is percent-encoded first.
+ */
+export function serverDomId(name: string): string {
+  return `studio-mcp-${encodeURIComponent(name).replace(/[^A-Za-z0-9-]/gu, "_")}`;
 }

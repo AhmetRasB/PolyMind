@@ -5,7 +5,8 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
-import { activeJobIds, dropVanishedJobs } from "./logic.ts";
+import { activeJobIds, formatEtaUnits, mergeServerJobs } from "./logic.ts";
+import { localError, tl } from "./strings.ts";
 
 export type Fit = "gpu" | "offload" | "cpu" | "too_big";
 export type Speed = "fast" | "ok" | "slow";
@@ -179,15 +180,34 @@ export function say(tone: "success" | "danger" | "info", text: string) {
 }
 
 export function fail(e: unknown) {
-  say("danger", formatUiError(e));
+  say("danger", localError(formatUiError(e)));
 }
 
 const TERMINAL: JobStatus[] = ["done", "error", "cancelled", "denied"];
 let reloadTimer: ReturnType<typeof setTimeout> | undefined;
 /** Finished jobs stay visible for a while (so the result is readable), then disappear. */
 const FINISHED_MS = 12_000;
+/** Jobs that reached a final state here. A late or replayed "running" event for one of them is ignored. */
+const finishedIds = new Set<string>();
+
+function rememberFinished(id: string) {
+  finishedIds.add(id);
+  if (finishedIds.size > 200) {
+    const oldest = finishedIds.values().next().value;
+    if (oldest !== undefined) {
+      finishedIds.delete(oldest);
+    }
+  }
+}
 
 function onProgress(p: JobView) {
+  const terminal = TERMINAL.includes(p.status);
+  if (!terminal && finishedIds.has(p.id)) {
+    return;
+  }
+  if (terminal) {
+    rememberFinished(p.id);
+  }
   setJobs((list) => {
     const i = list.findIndex((j) => j.id === p.id);
     if (i === -1) {
@@ -197,7 +217,7 @@ function onProgress(p: JobView) {
     next[i] = { ...next[i], ...p };
     return next;
   });
-  if (TERMINAL.includes(p.status)) {
+  if (terminal) {
     clearTimeout(reloadTimer);
     reloadTimer = setTimeout(() => void load(true), 400);
     if (p.status === "done" || p.status === "cancelled") {
@@ -232,18 +252,13 @@ export async function load(quiet = false, refresh = false) {
     setData(rec);
     setRuntimes(rt.runtimes);
     setInstalled(models.models);
-    // jobs whose final progress event was lost (reconnect, sleep) would otherwise spin forever
-    const serverIds = rt.jobs.map((j) => j.id);
-    setJobs((list) => dropVanishedJobs(list, activeBefore, serverIds));
-    // jobs that were started before this page opened
-    for (const j of rt.jobs) {
-      if (!jobs().some((x) => x.id === j.id)) {
-        onProgress(j);
-      }
-    }
+    // One update: drop jobs whose final progress event was lost (reconnect, sleep), which would otherwise spin
+    // forever, and add jobs that were started before this page opened.
+    setJobs((list) => mergeServerJobs(list, activeBefore, rt.jobs ?? [], finishedIds));
   } catch (e) {
-    if (!quiet && gen === loadGen) {
-      setLoadError(formatUiError(e));
+    // A quiet reload that replaced the first visible load must still explain an empty page.
+    if (gen === loadGen && (!quiet || data() === null)) {
+      setLoadError(localError(formatUiError(e)));
     }
   } finally {
     if (gen === loadGen) {
@@ -309,13 +324,7 @@ export function formatBytes(n: number): string {
 }
 
 export function formatEta(secs: number): string {
-  if (secs >= 3600) {
-    return `${Math.floor(secs / 3600)}h ${Math.round((secs % 3600) / 60)}m`;
-  }
-  if (secs >= 60) {
-    return `${Math.floor(secs / 60)}m ${secs % 60}s`;
-  }
-  return `${secs}s`;
+  return formatEtaUnits(secs, { h: tl("unitH"), m: tl("unitM"), s: tl("unitS") });
 }
 
 export function formatCtx(n: number): string {

@@ -34,6 +34,8 @@ export function AppsPage() {
     return out;
   };
 
+  // The server names its own API row in English ("Local API"); the UI names it in its language.
+  const nameOf = (i: Item): string => (i.kind === "api" && i.id === "api" ? ta("appKind_api") : i.name);
   const open = (i: Item) => app.navigate(i.route as Parameters<typeof app.navigate>[0], i.query ? { search: `?${i.query}` } : undefined);
   const configureLabel = (route: string): string => {
     const key = `appConfigure_${route.replace(/-/g, "_")}` as AccessStringKey;
@@ -71,7 +73,7 @@ export function AppsPage() {
                     <SettingsRow
                       title={
                         <span class="pm-acc-title">
-                          {i().name}
+                          {nameOf(i())}
                           <SettingsStatus kind={appStateKind(i().state)} label={i().kind === "cli" && i().state === "idle" ? ta("appState_signedout") : ta(`appState_${i().state}` as AccessStringKey)} />
                         </span>
                       }

@@ -82,35 +82,80 @@ export function ConfirmButton(props: {
 }) {
   const [open, setOpen] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
+  /** Keyboard users keep their place: the question takes the focus, Esc cancels, and the button gets it back. */
+  let returnFocus = false;
+  const close = (refocus: boolean) => {
+    returnFocus = refocus;
+    setOpen(false);
+  };
+  const focusSoon = (el: HTMLElement) => queueMicrotask(() => el.isConnected && el.focus({ preventScroll: true }));
   return (
     <span class="pm-acc-confirm">
       <Show
         when={open()}
         fallback={
-          <button type="button" class={props.class ?? "btn btn--sm btn--ghost"} disabled={props.disabled} onClick={() => setOpen(true)}>
+          <button
+            type="button"
+            class={props.class ?? "btn btn--sm btn--ghost"}
+            disabled={props.disabled}
+            ref={(el) => {
+              if (returnFocus) {
+                returnFocus = false;
+                focusSoon(el);
+              }
+            }}
+            onClick={() => setOpen(true)}
+          >
             {props.label}
           </button>
         }
       >
-        <span class="pm-acc-confirm__box" role="group" aria-label={props.message}>
+        <span
+          class="pm-acc-confirm__box"
+          role="group"
+          aria-label={props.message}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !busy()) {
+              e.preventDefault();
+              e.stopPropagation();
+              close(true);
+            }
+          }}
+        >
           <span class="pm-acc-confirm__text">{props.message}</span>
           <button
             type="button"
             class={props.danger ? "btn btn--sm danger" : "btn btn--sm primary"}
             disabled={busy()}
+            ref={(el) => {
+              if (!props.danger) {
+                focusSoon(el);
+              }
+            }}
             onClick={async () => {
               setBusy(true);
               try {
                 await props.onConfirm();
               } finally {
                 setBusy(false);
-                setOpen(false);
+                close(false);
               }
             }}
           >
             {props.confirmLabel ?? ta("confirm")}
           </button>
-          <button type="button" class="btn btn--sm btn--ghost" disabled={busy()} onClick={() => setOpen(false)}>
+          {/* A dangerous question starts on Cancel, so a second Enter never deletes by accident. */}
+          <button
+            type="button"
+            class="btn btn--sm btn--ghost"
+            disabled={busy()}
+            ref={(el) => {
+              if (props.danger) {
+                focusSoon(el);
+              }
+            }}
+            onClick={() => close(true)}
+          >
             {ta("cancel")}
           </button>
         </span>

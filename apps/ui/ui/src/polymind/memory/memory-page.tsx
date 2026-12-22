@@ -67,6 +67,9 @@ export function MemoryPage() {
   const [busy, setBusy] = sig(false);
   let lastRevision = "";
   let seq = 0;
+  let overviewSeq = 0;
+  let personalSwitch: HTMLInputElement | undefined;
+  let projectSwitch: HTMLInputElement | undefined;
 
   const ready = () => gw.connected() && gw.advertised(M.overview);
   const locale = () => (getLocale() === "tr" ? "tr-TR" : "en-US");
@@ -79,7 +82,12 @@ export function MemoryPage() {
   };
 
   async function loadOverview(): Promise<boolean> {
+    const mine = ++overviewSeq;
     const ov = await gw.call<MemoryOverview>(M.overview);
+    // the poll and a reload after an action can overlap: an older answer never replaces a newer one
+    if (mine !== overviewSeq) {
+      return false;
+    }
     setOverview(ov);
     const changed = ov.revision !== lastRevision;
     lastRevision = ov.revision;
@@ -165,16 +173,37 @@ export function MemoryPage() {
     showToast({ message, severity });
   };
 
-  async function guarded(work: () => Promise<void>) {
+  /** Runs one change at a time; false when it failed (the error is shown). */
+  async function guarded(work: () => Promise<void>): Promise<boolean> {
     setBusy(true);
     try {
       await work();
       setError(null);
+      return true;
     } catch (e) {
       setError(errText(e));
+      return false;
     } finally {
       setBusy(false);
     }
+  }
+
+  /** Puts keyboard focus back on a row's Edit button after its inline editor closes. */
+  function focusEditButton(id: string) {
+    // after the row has switched back from the editor
+    setTimeout(() => {
+      for (const el of document.querySelectorAll<HTMLButtonElement>("button[data-memory-edit]")) {
+        if (el.dataset.memoryEdit === id) {
+          el.focus();
+          return;
+        }
+      }
+    }, 0);
+  }
+
+  function closeEdit(id: string) {
+    setEditing(null);
+    focusEditButton(id);
   }
 
   async function add() {
@@ -212,7 +241,7 @@ export function MemoryPage() {
         await gw.call(M.update, { id: m.id, content });
         toast(mt("toastUpdated"));
       }
-      setEditing(null);
+      closeEdit(m.id);
       await reload();
     });
   }
@@ -235,24 +264,34 @@ export function MemoryPage() {
     });
   }
 
-  async function setUsed(m: MemoryEntry, used: boolean) {
-    await guarded(async () => {
+  // A switch keeps the position it was flipped to; when the change fails it is put back by hand, because the
+  // saved value did not change and so the switch would not redraw.
+  async function setUsed(m: MemoryEntry, used: boolean, input: HTMLInputElement | undefined) {
+    const ok = await guarded(async () => {
       await gw.call(M.setDisabled, { id: m.id, disabled: !used });
       toast(used ? mt("toastOn") : mt("toastOff"));
-      await reload();
     });
+    if (ok) {
+      await reload();
+    } else if (input) {
+      input.checked = !used;
+    }
   }
 
-  async function setScopeUsed(used: boolean) {
+  async function setScopeUsed(used: boolean, input: HTMLInputElement | undefined) {
     const s = parseScope(current());
-    await guarded(async () => {
+    const ok = await guarded(async () => {
       await gw.call(M.setScopeEnabled, {
         scope: s.scope === "project" ? "project" : "personal",
         ...(s.projectKey ? { projectKey: s.projectKey } : {}),
         enabled: used,
       });
-      await reload();
     });
+    if (ok) {
+      await reload();
+    } else if (input) {
+      input.checked = !used;
+    }
   }
 
   async function clearScope() {
@@ -458,7 +497,9 @@ export function MemoryPage() {
                     }
                   >
                     <For each={list()} keyed={(m) => m.id}>
-                      {(m) => (
+                      {(m) => {
+                        let useSwitch: HTMLInputElement | undefined;
+                        return (
                         <div class={["settings-row pm-memory-row", { "pm-memory-row--off": !m().active }]}>
                           <Show
                             when={editing() === m().id}
@@ -485,14 +526,16 @@ export function MemoryPage() {
                                 <div class="pm-memory-row__actions">
                                   <Switch
                                     size="sm"
-                                    ariaLabel={mt("useMemory")}
+                                    ariaLabel={`${mt("useMemory")}: ${m().content}`}
                                     checked={!m().disabled}
                                     disabled={busy()}
-                                    onChange={(used) => void setUsed(m(), used)}
+                                    inputRef={(el) => (useSwitch = el)}
+                                    onChange={(used) => void setUsed(m(), used, useSwitch)}
                                   />
                                   <button
                                     type="button"
                                     class="btn btn--sm btn--ghost"
+                                    data-memory-edit={m().id}
                                     aria-label={`${mt("edit")}: ${m().content}`}
                                     disabled={busy()}
                                     onClick={() => {
@@ -525,8 +568,9 @@ export function MemoryPage() {
                               }}
                               onKeyDown={(event) => {
                                 if (event.key === "Escape") {
+                                  event.preventDefault();
                                   event.stopPropagation();
-                                  setEditing(null);
+                                  closeEdit(m().id);
                                 }
                               }}
                             >
@@ -536,19 +580,20 @@ export function MemoryPage() {
                                 aria-label={mt("editMemory")}
                                 value={editText()}
                                 maxlength={MAX_CHARS}
-                                autofocus
+                                ref={(el) => setTimeout(() => el.focus(), 0)}
                                 onInput={(event) => setEditText(event.currentTarget.value)}
                               />
                               <button type="submit" class="btn btn--sm primary" disabled={busy() || !editText().trim()}>
                                 {mt("save")}
                               </button>
-                              <button type="button" class="btn btn--sm" onClick={() => setEditing(null)}>
+                              <button type="button" class="btn btn--sm" onClick={() => closeEdit(m().id)}>
                                 {mt("cancel")}
                               </button>
                             </form>
                           </Show>
                         </div>
-                      )}
+                        );
+                      }}
                     </For>
                   </Show>
                 )}
@@ -562,7 +607,8 @@ export function MemoryPage() {
                   description={mt("useScopePersonalDesc")}
                   checked={overview()?.personal.enabled ?? true}
                   disabled={busy()}
-                  onChange={(used) => void setScopeUsed(used)}
+                  inputRef={(el) => (personalSwitch = el)}
+                  onChange={(used) => void setScopeUsed(used, personalSwitch)}
                 />
                 <SettingsRow
                   title={mt("clearPersonal")}
@@ -584,7 +630,8 @@ export function MemoryPage() {
                     description={mt("useScopeProjectDesc")}
                     checked={p().enabled}
                     disabled={busy()}
-                    onChange={(used) => void setScopeUsed(used)}
+                    inputRef={(el) => (projectSwitch = el)}
+                    onChange={(used) => void setScopeUsed(used, projectSwitch)}
                   />
                   <SettingsRow
                     title={mt("clearProject")}

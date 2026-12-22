@@ -7,7 +7,7 @@ import {
   snoozeVersion, startUpdateWatcher, updateBusy, updateCallError, updateState, updateWarning,
 } from "./store.ts";
 import { clampPercent, formatBytes, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
-import { errorWords, kindLabel, tu } from "./strings.ts";
+import { errorWords, kindLabel, percentText, tu } from "./strings.ts";
 import "./update.css";
 
 export function UpdateProgressBar(props: { percent: number | null; label: string }) {
@@ -90,7 +90,7 @@ export function UpdateToast() {
               <UpdateProgressBar percent={percent()} label={tu("progressLabel")} />
               <p class="pm-upd__sub">
                 <Show when={percent() !== null} fallback={formatBytes(s()?.progress?.downloaded ?? 0)}>
-                  {percent()}%
+                  {percentText(percent() ?? 0)}
                   <Show when={s()?.progress?.total}>{(t) => <> · {formatBytes(s()?.progress?.downloaded ?? 0)} / {formatBytes(t())}</>}</Show>
                 </Show>
               </p>
@@ -122,7 +122,7 @@ export function UpdateToast() {
 
             <Show when={mode() === "failed"}>
               <h3 class="pm-upd__title">{tu("failedTitle")}</h3>
-              <p class="pm-upd__error" role="alert">{errorWords(s()?.error?.code)}</p>
+              <p class="pm-upd__error" role="alert">{errorWords(s()?.error?.code, s()?.error?.detail)}</p>
               <div class="pm-upd__actions">
                 <button type="button" class="btn btn--sm primary" disabled={updateBusy() !== null} onClick={() => void retryInstall()}>
                   {tu("retry")}

@@ -44,6 +44,55 @@ export function draftProblem(d: TemplateDraft): "needName" | "needPrompt" | null
   return d.prompt.trim() ? null : "needPrompt";
 }
 
+/** One problem of `polymind.templates.import`, as a code and the 1-based position in the file. */
+export type ImportProblem = { index: number; code: string; limit?: number };
+
+type ProblemKey = "probLimit" | "probName" | "probPrompt" | "probModel" | "probInvalid";
+
+/** The strings-table key that words an import problem code (unknown codes read as "not a valid template"). */
+export function problemKey(code: string): ProblemKey {
+  switch (code) {
+    case "limit":
+      return "probLimit";
+    case "name_required":
+      return "probName";
+    case "prompt_required":
+      return "probPrompt";
+    case "bad_model":
+      return "probModel";
+    default:
+      return "probInvalid";
+  }
+}
+
+/** The gateway's detail code of a failed call (`error.details.code`), when there is one. */
+export function errorCode(e: unknown): string | null {
+  const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+  return typeof code === "string" ? code : null;
+}
+
+type ErrorKey = "errNotJson" | "errNotExport" | "errNoTemplates" | "needName" | "needPrompt" | "errBadModel";
+
+/** The strings-table key for a gateway error code of the templates methods, or null to show the gateway's text. */
+export function errorKey(code: string | null): ErrorKey | null {
+  switch (code) {
+    case "not_json":
+      return "errNotJson";
+    case "not_export":
+      return "errNotExport";
+    case "no_templates":
+      return "errNoTemplates";
+    case "name_required":
+      return "needName";
+    case "prompt_required":
+      return "needPrompt";
+    case "bad_model":
+      return "errBadModel";
+    default:
+      return null;
+  }
+}
+
 /** Local file download of some JSON text. */
 export function downloadJson(fileName: string, value: unknown): void {
   const blob = new Blob([JSON.stringify(value, null, 2)], { type: "application/json" });

@@ -135,8 +135,8 @@ const S = {
   partialError: ["{part} could not be searched: {e}", "{part} aranamadı: {e}"],
   webTitle: ["Web search for agents", "Ajanlar için web araması"],
   webDesc: [
-    "Agents search the web with a tool. This shows what is set up and the free options you can add.",
-    "Ajanlar web'de bir araçla arama yapar. Burada nelerin kurulu olduğunu ve ekleyebileceğiniz ücretsiz seçenekleri görürsünüz.",
+    "Agents search the web with a tool. This shows what is set up and the options you can add.",
+    "Ajanlar web'de bir araçla arama yapar. Burada nelerin kurulu olduğunu ve ekleyebileceğiniz seçenekleri görürsünüz.",
   ],
   webOn: ["On", "Açık"],
   webOff: ["Not set up", "Kurulu değil"],
@@ -152,7 +152,7 @@ const S = {
   webServerOff: ["Off", "Kapalı"],
   webServerError: ["Error", "Hata"],
   webServerStarting: ["Starting", "Başlıyor"],
-  webOptions: ["Free options in the catalog", "Katalogdaki ücretsiz seçenekler"],
+  webOptions: ["Search options in the catalog", "Katalogdaki arama seçenekleri"],
   webOptionsDesc: ["Install one from Studio > Marketplace. Nothing is installed until you confirm.", "Stüdyo > Pazar yeri bölümünden kurun. Siz onaylamadan hiçbir şey kurulmaz."],
   webInstalled: ["Installed", "Kurulu"],
   webNoKey: ["No key", "Anahtar yok"],
@@ -213,6 +213,11 @@ const S = {
   impViewMemory: ["View memories", "Anıları gör"],
   impAnother: ["Import more", "Daha fazla içe aktar"],
   impPasteFirst: ["Paste some text or choose a file first.", "Önce metin yapıştırın veya bir dosya seçin."],
+  impTextTooBig: [
+    "That text is too long to import at once (over 2 million characters). Split it and import the parts.",
+    "Bu metin tek seferde içe aktarmak için çok uzun (2 milyon karakterden fazla). Bölüp parçalar halinde içe aktarın.",
+  ],
+  impIncludeItem: ["Include: {text}", "Dahil et: {text}"],
 } as const satisfies Record<string, Entry>;
 
 export type MemoryStringKey = keyof typeof S;

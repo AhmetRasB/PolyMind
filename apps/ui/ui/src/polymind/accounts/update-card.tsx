@@ -8,12 +8,12 @@ import {
   checkNow, installAndRestart, restartNow, retryInstall, setAutoCheck, skipVersion, startUpdateWatcher, updateBusy,
   updateCallError, updatesAvailable, updateState,
 } from "../update/store.ts";
-import { errorWords, tu, whenText } from "../update/strings.ts";
+import { errorWords, percentText, tu, whenText } from "../update/strings.ts";
 import { UpdateProgressBar } from "../update/update-toast.tsx";
-import { getLocale } from "../../lib/reactive/i18n.ts";
+import { ta } from "./strings.ts";
 
-// Turkish writes the percent sign first ("%42").
-const percentText = (n: number) => (getLocale() === "tr" ? `%${Math.round(n)}` : `${Math.round(n)}%`);
+// `percentText` writes "%42" in Turkish, "42%" otherwise.
+const knownPercent = (n: number | null | undefined): number | null => (typeof n === "number" && Number.isFinite(n) ? Math.min(100, Math.max(0, n)) : null);
 
 export function UpdateCard(props: { app: ApplicationContext }) {
   onSettled(() => startUpdateWatcher(props.app));
@@ -100,7 +100,7 @@ export function UpdateCard(props: { app: ApplicationContext }) {
                   <For each={noteLines()}>{(l) => <li>{l}</li>}</For>
                 </ul>
                 <Show when={!showAllNotes() && allLines() > 6}>
-                  <button class="btn btn--sm pm-upd__link" type="button" onClick={() => setShowAllNotes(true)}>
+                  <button class="btn btn--sm pm-upd__link" type="button" aria-label={ta("showAllNotes")} title={ta("showAllNotes")} onClick={() => setShowAllNotes(true)}>
                     …
                   </button>
                 </Show>
@@ -108,7 +108,10 @@ export function UpdateCard(props: { app: ApplicationContext }) {
             </Show>
             <Show when={st().phase === "downloading"}>
               <UpdateProgressBar percent={st().progress?.percent ?? null} label={tu("progressLabel")} />
-              <p class="muted">{percentText(st().progress?.percent ?? 0)}</p>
+              {/* an unknown size (no percent yet) shows the moving bar only, not a misleading "0%" */}
+              <Show when={knownPercent(st().progress?.percent) !== null}>
+                <p class="muted">{percentText(knownPercent(st().progress?.percent) ?? 0)}</p>
+              </Show>
             </Show>
             <Show when={st().phase === "restarting"}>
               <p class="muted">{tu("restarting")}</p>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, worktreeError } from "./logic.ts";
+import { badBranchName, branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, validFolderName, worktreeError } from "./logic.ts";
 
 describe("worktrees logic", () => {
   it("makes folder names from branch names", () => {
@@ -58,5 +58,30 @@ describe("worktrees logic", () => {
     expect(worktreeError('A run in "Fix it" is still working in this worktree. Stop it first.')?.params).toEqual({ title: "Fix it" });
     expect(worktreeError("anything", "LOCKED")?.key).toBe("errLocked");
     expect(worktreeError("something else entirely")).toBeNull();
+  });
+
+  it("checks folder names the way the server does", () => {
+    expect(validFolderName("feature-x_1.2")).toBe(true);
+    expect(validFolderName("")).toBe(false);
+    expect(validFolderName(".hidden")).toBe(false);
+    expect(validFolderName("giriş")).toBe(false);
+    expect(validFolderName("a b")).toBe(false);
+    expect(validFolderName("a/b")).toBe(false);
+    expect(validFolderName("a".repeat(64))).toBe(true);
+    expect(validFolderName("a".repeat(65))).toBe(false);
+    // every slug the page suggests is accepted
+    for (const name of ["feature/Login page", "Giriş sayfası", "  --Fix:Bug!! ", "x".repeat(70) + "-y"]) {
+      const slug = branchSlug(name);
+      expect(slug === "" || validFolderName(slug)).toBe(true);
+    }
+  });
+
+  it("spots branch names git always refuses, and nothing else", () => {
+    for (const bad of ["feature/Giriş sayfası", "a..b", "a~1", "a^", "x:y", "what?", "a*", "a[1]", "a\\b", "-x", "@", "a@{1}", "a/", "/a", "a//b", "a/.b", "a.lock", "a.", "tab\tname"]) {
+      expect(badBranchName(bad), bad).toBe(true);
+    }
+    for (const good of ["", "main", "feature/login-page", "fix/giriş", "release-1.2", "user@host", "a.b/c_d"]) {
+      expect(badBranchName(good), good).toBe(false);
+    }
   });
 });

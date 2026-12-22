@@ -17,6 +17,29 @@ export function branchSlug(name: string): string {
     .slice(0, 64);
 }
 
+/** The server's folder-name rule: ASCII letters, digits, '-', '_' and '.', at most 64, not starting with a dot. */
+export function validFolderName(name: string): boolean {
+  return name.length > 0 && name.length <= 64 && !name.startsWith(".") && /^[A-Za-z0-9._-]+$/.test(name);
+}
+
+/** True when git would certainly refuse `name` as a new branch (`git check-ref-format --branch` rules that need no
+ *  repository): spaces, control characters, ~ ^ : ? * [ \, "..", "@{", a lone "@", empty or dot-led parts, a
+ *  trailing "." or ".lock". Anything else is left to the server, which asks git itself. */
+export function badBranchName(name: string): boolean {
+  const n = name.trim();
+  if (!n) {
+    return false;
+  }
+  if (n === "@" || n.startsWith("-") || n.includes("..") || n.includes("@{") || n.endsWith(".")) {
+    return true;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\s\u0000-\u001f\u007f~^:?*[\\]/.test(n)) {
+    return true;
+  }
+  return n.split("/").some((part) => part === "" || part.startsWith(".") || part.endsWith(".lock"));
+}
+
 /** The branch a new branch should start from: the default branch, else the current one, else HEAD (""). */
 export function defaultStartBranch(b: { branches: BranchRow[]; defaultBranch?: string; headBranch?: string }): string {
   const local = new Set(b.branches.filter((x) => x.kind === "local").map((x) => x.name));

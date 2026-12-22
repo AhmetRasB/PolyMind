@@ -1,6 +1,6 @@
 // POLYMIND: Systems. This computer and the Polymind server: versions, data folder and database sizes, MCP servers,
 // CLI agents found on the machine, local model services and the updater, with a refresh button.
-import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -17,10 +17,12 @@ import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx
 import { copyToClipboard } from "../../lib/clipboard.ts";
 import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { formatBytes } from "../common/format.ts";
-import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
+import { createLoader, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
-import { gbText, mcpStateView, uptimeParts } from "./logic.ts";
-import { ts } from "./strings.ts";
+import { checkNow, startUpdateWatcher, updateBusy, updateCallError, updateState } from "../update/store.ts";
+import { errorWords } from "../update/strings.ts";
+import { cpuText, diskText, gbText, mcpStateView, osName, updateLine, updateNeedsCard, uptimeParts } from "./logic.ts";
+import { ts, tsn } from "./strings.ts";
 
 type Info = {
   ts: number;
@@ -33,10 +35,7 @@ type Info = {
   updater: { supported: boolean };
 };
 
-type UpdateCheck = { unsupported?: boolean; current?: string; available?: boolean; version?: string | null };
-
 const METHOD = "polymind.system.info";
-const OS_NAME: Record<string, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
 
 function ramText(totalMb: number | null, freeMb: number | null): string {
   const total = gbText(totalMb);
@@ -68,25 +67,39 @@ export function SystemsPage() {
       }
     },
   );
-  const [copied, setCopied] = createSignal(false);
+  const [copied, setCopied] = createSignal<"idle" | "copied" | "failed">("idle");
   let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(copiedTimer));
-  const [upd, setUpd] = createSignal<{ busy: boolean; result: UpdateCheck | null; error: string | null }>({ busy: false, result: null, error: null });
-  async function checkUpdates() {
-    setUpd({ busy: true, result: null, error: null });
-    try {
-      setUpd({ busy: false, result: await gw.call<UpdateCheck>("polymind.update.check", {}), error: null });
-    } catch (e) {
-      setUpd({ busy: false, result: null, error: errText(e) });
+  // "Updated 2 minutes ago" is computed from the clock: re-read it every 30 s so it does not stay at "just now".
+  const [tick, setTick] = createSignal(0);
+  const tickTimer = setInterval(() => setTick((n) => n + 1), 30_000);
+  onCleanup(() => {
+    clearTimeout(copiedTimer);
+    clearInterval(tickTimer);
+  });
+  // The update check goes through the shared update store, so the corner popup, the Settings dot and the Updates card
+  // see the same answer (and a failed check shows as failed instead of "latest version").
+  onSettled(() => startUpdateWatcher(app));
+  const updText = (): string | undefined => {
+    const line = updateLine(updateState());
+    if (line.kind === "text") {
+      return ts(line.key, line.params);
     }
-  }
+    if (line.kind === "error") {
+      return `${ts(line.install ? "updInstallFailed" : "updCheckFailed")} ${errorWords(line.code)}`;
+    }
+    return undefined;
+  };
+  const updWorking = () => updateBusy() !== null || updateState()?.phase === "downloading" || updateState()?.phase === "restarting";
   async function copyPath(path: string) {
-    if (await copyToClipboard(path)) {
-      setCopied(true);
-      clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => setCopied(false), 1800);
-    }
+    const ok = await copyToClipboard(path);
+    setCopied(ok ? "copied" : "failed");
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => setCopied("idle"), 1800);
   }
+  const updatedText = (at: number) => {
+    tick();
+    return ts("updatedAt", { t: formatRelativeTimestamp(at) });
+  };
   const go = (route: string) => app.navigate(route as Parameters<typeof app.navigate>[0]);
   return (
     <div class="pm-sys-page">
@@ -115,15 +128,15 @@ export function SystemsPage() {
               <Show when={L.data()} fallback={<Show when={!L.error()}><SettingsLoadingSkeleton label={ts("loading")} rows={5} /></Show>}>
                 {(d) => (
                   <>
-                    <p class="pm-hub-muted">{ts("updatedAt", { t: formatRelativeTimestamp(d().ts) })}</p>
+                    <p class="pm-hub-muted">{updatedText(d().ts)}</p>
                     <SettingsSection title={ts("pcTitle")} description={ts("pcDesc")}>
-                      <SettingsRow title={ts("os")} control={<SettingsValue value={`${OS_NAME[d().app.os] ?? d().app.os} · ${d().app.arch}`} />} />
-                      <Show when={d().hardware}>
+                      <SettingsRow title={ts("os")} control={<SettingsValue value={[osName(d().app.os), d().app.arch].filter(Boolean).join(" · ") || ts("unknown")} />} />
+                      <Show when={d().hardware} fallback={<SettingsRow title={ts("hwUnavailable")} />}>
                         {(h) => (
                           <>
                             <SettingsRow
                               title={ts("cpu")}
-                              control={<SettingsValue value={h().cpu ? ts("cpuValue", { name: h().cpu ?? "", n: h().cores ?? 0 }) : ts("unknown")} />}
+                              control={<SettingsValue value={ts(cpuText(h().cpu, h().cores).key, cpuText(h().cpu, h().cores).params)} />}
                             />
                             <SettingsRow
                               title={ts("ram")}
@@ -132,7 +145,7 @@ export function SystemsPage() {
                             <SettingsRow title={ts("gpu")} control={<SettingsValue value={gpuNames(h().gpus).length > 0 ? gpuNames(h().gpus).join(", ") : ts("noGpu")} />} />
                             <SettingsRow
                               title={ts("disk")}
-                              control={<SettingsValue value={h().diskTotalGb ? ts("diskValue", { free: Math.round(h().diskFreeGb ?? 0), total: Math.round(h().diskTotalGb ?? 0) }) : ts("unknown")} />}
+                              control={<SettingsValue value={ts(diskText(h().diskFreeGb, h().diskTotalGb).key, diskText(h().diskFreeGb, h().diskTotalGb).params)} />}
                             />
                           </>
                         )}
@@ -140,7 +153,7 @@ export function SystemsPage() {
                     </SettingsSection>
 
                     <SettingsSection title={ts("appTitle")} description={ts("appDesc")}>
-                      <SettingsRow title={ts("version")} control={<SettingsValue mono value={d().app.version} />} />
+                      <SettingsRow title={ts("version")} control={<SettingsValue mono value={d().app.version || ts("unknown")} />} />
                       <SettingsRow title={ts("uptime")} control={<SettingsValue value={uptimeText(d().app.uptimeMs)} />} />
                       <SettingsRow title={ts("activeRuns")} control={<SettingsValue value={String(d().app.activeRuns)} />} />
                       <SettingsRow
@@ -150,7 +163,7 @@ export function SystemsPage() {
                           <Show when={d().data}>
                             {(f) => (
                               <button class="btn btn--sm" type="button" onClick={() => void copyPath(f().path)}>
-                                {copied() ? ts("copied") : ts("copy")}
+                                {copied() === "copied" ? ts("copied") : copied() === "failed" ? ts("copyFailed") : ts("copy")}
                               </button>
                             )}
                           </Show>
@@ -174,31 +187,21 @@ export function SystemsPage() {
                       <Show when={d().updater.supported}>
                         <SettingsRow
                           title={ts("updCheck")}
-                          description={
-                            <Show when={upd().result}>
-                              {(r) => (
-                                <Show when={!r().unsupported} fallback={ts("updBrowser")}>
-                                  <Show when={r().available} fallback={ts("updUpToDate", { v: r().current ?? d().app.version })}>
-                                    {r().version ? ts("updAvailable", { v: r().version ?? "" }) : ts("updAvailableNoVersion")}
-                                  </Show>
-                                </Show>
-                              )}
-                            </Show>
-                          }
+                          description={updText()}
                           control={
                             <span class="pm-hub-actions">
-                              <Show when={upd().result?.available}>
-                                <button class="btn btn--sm primary" type="button" onClick={() => go("accounts")}>
+                              <Show when={updateNeedsCard(updateState())}>
+                                <button class="btn btn--sm primary" type="button" onClick={() => go("updates")}>
                                   {ts("updOpenAccounts")}
                                 </button>
                               </Show>
-                              <button class="btn btn--sm" type="button" disabled={upd().busy} onClick={() => void checkUpdates()}>
-                                {upd().busy ? ts("updChecking") : ts("updCheck")}
+                              <button class="btn btn--sm" type="button" disabled={updWorking()} onClick={() => void checkNow(false)}>
+                                {updateBusy() === "check" ? ts("updChecking") : ts("updCheck")}
                               </button>
                             </span>
                           }
                         />
-                        <Show when={upd().error}>
+                        <Show when={updateCallError()}>
                           {(e) => <SettingsRow role="alert" title={ts("updFailed", { e: e() })} />}
                         </Show>
                       </Show>
@@ -211,7 +214,7 @@ export function SystemsPage() {
                           ? ts("mcpSummary", { r: d().mcp.servers.filter((s) => s.state === "running").length, e: d().mcp.servers.filter((s) => s.enabled).length })
                           : ""
                       }`.trim()}
-                      actions={<button class="btn btn--sm" type="button" onClick={() => go("studio")}>{ts("mcpManage")}</button>}
+                      actions={<button class="btn btn--sm" type="button" onClick={() => go("mcp")}>{ts("mcpManage")}</button>}
                     >
                       <Show when={d().mcp.servers.length > 0} fallback={<SettingsEmpty message={ts("mcpEmpty")} />}>
                         <For each={d().mcp.servers}>
@@ -220,7 +223,7 @@ export function SystemsPage() {
                               <span class="pm-hub-item__main">
                                 <span class="pm-hub-item__title">{s.name}</span>
                                 <span class="pm-hub-item__meta">
-                                  <span>{ts("toolsN", { n: s.toolCount })}</span>
+                                  <span>{tsn("toolsN", s.toolCount)}</span>
                                   <Show when={s.error}>
                                     <span>{s.error}</span>
                                   </Show>
@@ -281,7 +284,7 @@ export function SystemsPage() {
                                     <span>{ts("versionN", { v: r.version ?? "" })}</span>
                                   </Show>
                                   <Show when={r.running}>
-                                    <span>{ts("modelsN", { n: r.modelCount })}</span>
+                                    <span>{tsn("modelsN", r.modelCount)}</span>
                                   </Show>
                                   <span class="pm-hub-mono">{r.baseUrl}</span>
                                 </span>

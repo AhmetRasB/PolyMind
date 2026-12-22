@@ -19,9 +19,11 @@ const S = {
   // tiles
   tileModels: ["Free models ready", "Hazır ücretsiz model"],
   tileModelsHint: ["{n} keys stored", "{n} anahtar kayıtlı"],
+  tileModelsHint_one: ["1 key stored", "1 anahtar kayıtlı"],
   tileProviders: ["Providers working", "Çalışan sağlayıcı"],
   tileProvidersHint: ["{n} enabled", "{n} etkin"],
   tileProvidersAttention: ["{n} need attention", "{n} dikkat istiyor"],
+  tileProvidersAttention_one: ["1 needs attention", "1 dikkat istiyor"],
   tileRequests: ["Requests today", "Bugünkü istek"],
   tileErrors: ["{n} failed", "{n} başarısız"],
   tileTokens: ["Tokens today", "Bugünkü token"],
@@ -49,6 +51,7 @@ const S = {
   recentDesc: ["Pick up where you left off.", "Kaldığınız yerden devam edin."],
   recentEmpty: ["No sessions yet. Start a new chat to see it here.", "Henüz oturum yok. Yeni bir sohbet başlatın, burada görünür."],
   tokensN: ["{n} tokens", "{n} token"],
+  tokensN_one: ["1 token", "1 token"],
   runningBadge: ["Running", "Çalışıyor"],
   // providers
   provTitle: ["Providers and keys", "Sağlayıcılar ve anahtarlar"],
@@ -66,11 +69,13 @@ const S = {
   keysN: ["{n} keys", "{n} anahtar"],
   keyOne: ["1 key", "1 anahtar"],
   reqToday: ["{n} requests today", "bugün {n} istek"],
+  reqToday_one: ["1 request today", "bugün 1 istek"],
   // council + studio
   councilTitle: ["Council", "Konsey"],
   councilDesc: ["Latest council sessions.", "Son konsey oturumları."],
   councilEmpty: ["No council session yet.", "Henüz konsey oturumu yok."],
   roundsN: ["{n} rounds", "{n} tur"],
+  roundsN_one: ["1 round", "1 tur"],
   studioTitle: ["Studio", "Stüdyo"],
   studioDesc: ["Latest images, audio and video jobs.", "Son görsel, ses ve video işleri."],
   studioEmpty: ["Nothing generated yet.", "Henüz üretilen bir şey yok."],
@@ -91,3 +96,9 @@ const S = {
 
 export type DashKey = keyof typeof S;
 export const td = makeTranslator<DashKey>(S);
+
+/** `td` for a counted text: uses the `<key>_one` form when `count` is exactly 1 and that form exists. */
+export function tdn(key: DashKey, count: number, params?: Record<string, string | number>): string {
+  const one = `${key}_one`;
+  return td(count === 1 && Object.hasOwn(S, one) ? (one as DashKey) : key, { n: count, ...params });
+}

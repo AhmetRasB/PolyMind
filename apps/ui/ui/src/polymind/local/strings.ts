@@ -2,6 +2,7 @@
 // to English for locales other than Turkish. The route title/subtitle used by the sidebar live in the regular catalogs
 // (tabs.localModels / subtitles.localModels).
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { installReasonKey, localErrorKey } from "./logic.ts";
 
 type Entry = readonly [en: string, tr: string];
 
@@ -149,6 +150,41 @@ const S = {
     "These community models have their safety training removed. Use them only for your own experiments; they are not an approved company tool.",
     "Bu topluluk modellerinin güvenlik eğitimi kaldırılmıştır. Yalnızca kendi denemeleriniz için kullanın; onaylı bir şirket aracı değildir.",
   ],
+  // download phases and units
+  phManifest: ["Preparing", "Hazırlanıyor"],
+  phVerify: ["Verifying", "Doğrulanıyor"],
+  phFinalize: ["Finishing", "Tamamlanıyor"],
+  unitH: ["h", " sa"],
+  unitM: ["m", " dk"],
+  unitS: ["s", " sn"],
+  perSec: ["{v}/s", "{v}/sn"],
+  instDeleteTitle: ["Delete model", "Modeli sil"],
+  instDeleteCancel: ["Cancel", "Vazgeç"],
+  // gateway errors (the gateway sends English; these keep Turkish users in Turkish)
+  errNotConnected: ["Not connected to the gateway. Wait for it to reconnect, then retry.", "Ağ geçidine bağlı değil. Yeniden bağlanmasını bekleyip tekrar deneyin."],
+  errCancelled: ["Cancelled.", "Vazgeçildi."],
+  errOllamaTimeout: ["Ollama did not answer within {n} s.", "Ollama {n} sn içinde yanıt vermedi."],
+  errLmsNoAnswer: ["LM Studio's server did not answer.", "LM Studio sunucusu yanıt vermedi."],
+  errNotInstalled: ["{name} is not installed.", "{name} kurulu değil."],
+  errAlreadyInstalled: ["{name} is already installed.", "{name} zaten kurulu."],
+  errStalled: ["The download stalled (no data for {n} s).", "İndirme takıldı ({n} sn boyunca veri gelmedi)."],
+  errLmsCli: ["The `lms` command line tool is not available: open LM Studio once, then retry.", "`lms` komut satırı aracı yok: LM Studio'yu bir kez açın, sonra tekrar deneyin."],
+  errEndedEarly: ["The download ended before Ollama reported success.", "İndirme, Ollama başarılı olduğunu bildirmeden bitti."],
+  errRemoteOllama: ["Ollama at {host} runs on another machine: start it there.", "{host} adresindeki Ollama başka bir makinede çalışıyor: orada başlatın."],
+  errCannotReachAt: ["Cannot reach Ollama at {url}: {detail}", "{url} adresindeki Ollama'ya ulaşılamıyor: {detail}"],
+  errCannotReach: ["Cannot reach Ollama: {detail}", "Ollama'ya ulaşılamıyor: {detail}"],
+  errServeExited: ["ollama serve exited early ({detail}).", "ollama serve erken kapandı ({detail})."],
+  errCannotStart: ["Cannot start {program}: {detail}", "{program} başlatılamadı: {detail}"],
+  errLmsStart: ["Starting the LM Studio server failed: {detail}", "LM Studio sunucusu başlatılamadı: {detail}"],
+  errModelNotFound: ["Model not found: {model}", "Model bulunamadı: {model}"],
+  errLmsGetExit: ["lms get stopped with exit code {code}.", "lms get {code} çıkış koduyla durdu."],
+  errInstallerExit: ["The installer stopped with exit code {code}.", "Kurulum programı {code} çıkış koduyla durdu."],
+  errAlreadyDownloading: ["{model} is already downloading.", "{model} zaten indiriliyor."],
+  errInstallBusy: ["An install is already in progress.", "Zaten süren bir kurulum var."],
+  errLmsDeleteInApp: ["Delete LM Studio models in the LM Studio app (My Models).", "LM Studio modellerini LM Studio uygulamasında (My Models) silin."],
+  errInvalidModel: ["Invalid model name (example: qwen3:8b).", "Geçersiz model adı (örnek: qwen3:8b)."],
+  errNumCtx: ["The context must be between {min} and {max} tokens.", "Bağlam {min} ile {max} token arasında olmalı."],
+  errOllamaAnswered: ["Ollama answered {detail}", "Ollama şu yanıtı verdi: {detail}"],
   // errors
   actionFailed: ["Something went wrong: {e}", "Bir sorun oluştu: {e}"],
 } as const satisfies Record<string, Entry>;
@@ -159,4 +195,14 @@ export function tl(key: LocalStringKey, params?: Record<string, string | number>
   const entry: Entry = S[key];
   const text = getLocale() === "tr" ? entry[1] : entry[0];
   return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}
+
+/** A gateway / pm-local message in the UI language when it is a known one; anything else is shown as it came. */
+export function localError(message: string): string {
+  const hit = localErrorKey(message);
+  if (hit) {
+    return tl(hit.key, hit.params);
+  }
+  const reason = message.trim() ? installReasonKey(message) : null;
+  return reason ? tl(reason) : message;
 }

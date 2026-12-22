@@ -14,6 +14,8 @@ import {
   type SignInPrompt,
   PAIRING_TTL_MS,
   codeDigits,
+  deviceNameProblem,
+  pairApproveName,
   dangerousFlagApplies,
   countdownText,
   isTerminalPairState,
@@ -47,6 +49,13 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
 
   async function begin(): Promise<void> {
     const mine = ++run;
+    // "Try again" after a failed poll: the old request may still be open at the relay, so it is given up first. The new
+    // attempt starts unfinished, so closing the dialog cancels it.
+    if (requestId && !finished) {
+      void remoteCall("polymind.remote.signIn.cancel", { requestId }).catch(() => undefined);
+    }
+    requestId = null;
+    finished = false;
     setPrompt(null);
     setStartError(null);
     setEnd(null);
@@ -86,8 +95,8 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
       try {
         r = await remoteCall<SignInPoll>("polymind.remote.signIn.poll", { requestId: p.requestId });
       } catch (e) {
+        // Not `finished`: the request may still be open at the relay, and closing the dialog must cancel it.
         if (!disposed && mine === run) {
-          finished = true;
           setEnd({ kind: "failed", error: remoteErrorText(e) });
         }
         return;
@@ -381,15 +390,22 @@ export function PairDialog(props: { onClose: () => void }) {
     if (!s || !o || busy()) {
       return;
     }
+    const chosen = pairApproveName(name(), s.candidate?.name);
+    // An emptied field means "keep the phone's own name"; anything else must be a name the desktop accepts.
+    const problem = chosen === "" ? null : deviceNameProblem(chosen);
+    if (problem !== null) {
+      setError(problem === "long" ? rs("renameTooLong") : rs("renameInvalid"));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
-      const chosen = name() ?? s.candidate?.name ?? "";
       const r = await remoteCall<{ device: RemoteDevice }>("polymind.remote.pairing.approve", {
         pairId: o.pairId,
         scope: scope(),
-        approveDangerous: dangerous(),
-        ...(chosen.trim() ? { name: chosen.trim() } : {}),
+        // The flag means nothing below "approve"; never send it on for a lower scope.
+        approveDangerous: dangerous() && dangerousFlagApplies(scope()),
+        ...(chosen ? { name: chosen } : {}),
       });
       terminal = true;
       await refreshAll();
@@ -433,7 +449,8 @@ export function PairDialog(props: { onClose: () => void }) {
       cancelLabel: rs("cancel"),
       danger: true,
     });
-    setDangerous(ok === true);
+    // The scope may have been lowered while the question was open.
+    setDangerous(ok === true && dangerousFlagApplies(scope()));
   }
 
   onSettled(() => {

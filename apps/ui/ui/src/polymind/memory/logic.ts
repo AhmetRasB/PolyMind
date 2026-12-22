@@ -104,17 +104,43 @@ export function offCount(entries: readonly MemoryEntry[]): number {
 
 export type TextPart = { text: string; hit: boolean };
 
-/** Splits `text` so the words of `query` can be highlighted (case-insensitive, any order). */
+/** Lower case for matching. "İ" lowercases to "i" + a combining dot: the dot is dropped so "istanbul" finds "İstanbul". */
+function foldCase(text: string): string {
+  return text.toLowerCase().replace(/\u0307/g, "");
+}
+
+/**
+ * `text` folded with `foldCase`, plus for every code unit of the folded text the range of the original text it came
+ * from. Folding can change the length (e.g. "İ"), so match positions are mapped back through `starts` / `ends`.
+ */
+function foldWithMap(text: string): { lower: string; starts: number[]; ends: number[] } {
+  let lower = "";
+  const starts: number[] = [];
+  const ends: number[] = [];
+  let i = 0;
+  for (const ch of text) {
+    const low = foldCase(ch);
+    for (let k = 0; k < low.length; k++) {
+      starts.push(i);
+      ends.push(i + ch.length);
+    }
+    lower += low;
+    i += ch.length;
+  }
+  return { lower, starts, ends };
+}
+
+function queryWords(query: string): string[] {
+  return [...new Set(foldCase(query).split(/\s+/).filter((w) => w.length > 0))];
+}
+
+/** Splits `text` so the words of `query` can be highlighted (case-insensitive, any order, Turkish İ/i included). */
 export function highlightParts(text: string, query: string): TextPart[] {
-  const words = [...new Set(query.toLowerCase().split(/\s+/).filter((w) => w.length > 0))].sort((a, b) => b.length - a.length);
+  const words = queryWords(query).sort((a, b) => b.length - a.length);
   if (words.length === 0 || text.length === 0) {
     return [{ text, hit: false }];
   }
-  const lower = text.toLowerCase();
-  // toLowerCase can change the length of a few characters; fall back to no highlight then
-  if (lower.length !== text.length) {
-    return [{ text, hit: false }];
-  }
+  const { lower, starts, ends } = foldWithMap(text);
   const marks: Array<[number, number]> = [];
   for (const w of words) {
     let from = 0;
@@ -123,7 +149,7 @@ export function highlightParts(text: string, query: string): TextPart[] {
       if (at === -1) {
         break;
       }
-      marks.push([at, at + w.length]);
+      marks.push([starts[at] ?? 0, ends[at + w.length - 1] ?? text.length]);
       from = at + w.length;
     }
   }
@@ -158,17 +184,29 @@ export function excerpt(text: string, query: string, max = 320): string {
   if (flat.length <= max) {
     return flat;
   }
-  const lower = flat.toLowerCase();
+  const { lower, starts } = foldWithMap(flat);
   let at = -1;
-  for (const w of query.toLowerCase().split(/\s+/).filter(Boolean)) {
-    at = lower.length === flat.length ? lower.indexOf(w) : -1;
-    if (at !== -1) {
+  for (const w of queryWords(query)) {
+    const found = lower.indexOf(w);
+    if (found !== -1) {
+      at = starts[found] ?? 0;
       break;
     }
   }
-  const start = Math.max(0, at === -1 ? 0 : at - Math.floor(max / 4));
-  const end = Math.min(flat.length, start + max);
+  let start = Math.max(0, at === -1 ? 0 : at - Math.floor(max / 4));
+  let end = Math.min(flat.length, start + max);
+  // never cut an emoji (or another character outside the BMP) in half
+  if (start > 0 && isLowSurrogate(flat.charCodeAt(start))) {
+    start += 1;
+  }
+  if (end < flat.length && isLowSurrogate(flat.charCodeAt(end))) {
+    end -= 1;
+  }
   return `${start > 0 ? "…" : ""}${flat.slice(start, end).trim()}${end < flat.length ? "…" : ""}`;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
 }
 
 export function formatWhen(ms: number, locale: string): string {
@@ -224,6 +262,26 @@ export function invalidJsonImport(format: ImportFormat, text: string): boolean {
   }
 }
 
+/** Largest text the gateway reads in one import, in characters (code points, as the gateway counts them). */
+export const MAX_IMPORT_CHARS = 2_000_000;
+
+/** True when `text` is longer than one import may be, so the page can say so in the UI language. */
+export function importTooLarge(text: string): boolean {
+  // a UTF-16 length within the limit is always within it in code points; only count when it may be over
+  if (text.length <= MAX_IMPORT_CHARS) {
+    return false;
+  }
+  let pairs = 0;
+  for (let i = 0; i < text.length - 1; i++) {
+    const c = text.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff && isLowSurrogate(text.charCodeAt(i + 1))) {
+      pairs += 1;
+      i += 1;
+    }
+  }
+  return text.length - pairs > MAX_IMPORT_CHARS;
+}
+
 /** Items the user left ticked and the server marked importable. */
 export function importable(items: readonly ImportItem[], excluded: ReadonlySet<number>): ImportItem[] {
   return items.filter((i) => i.status === "new" && !excluded.has(i.index) && i.content.trim().length > 0);
@@ -267,7 +325,7 @@ export type WebSearchStatus = {
   freeOptions: WebOption[];
 };
 
-/** Key requirement of a free search option: none, optional or required. */
+/** Key requirement of a catalog search option: none, optional or required. */
 export function keyKind(option: Pick<WebOption, "requiresKey" | "keyOptional">): "none" | "optional" | "required" {
   if (option.requiresKey) {
     return "required";

@@ -1,11 +1,13 @@
 // POLYMIND: Providers tab: all catalog providers grouped Free / Local / CLI sign-in / Paid, with key pools.
-import { createMemo, createSignal, For, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsSection, SettingsEmpty, SettingsSecretInput, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { EXTERNAL_LINK_TARGET, buildExternalLinkRel } from "../../lib/external-link.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { useApplication } from "../../lib/reactive/context.ts";
+import { handleNavigationClick } from "../../lib/navigation-click.ts";
 import {
   addKey,
   advertised,
@@ -27,7 +29,20 @@ import {
   type ProviderView,
   type Tier,
 } from "./store.ts";
-import { cleanFreeTierNote, coolingUntil, movedKeyOrder, needsKey, providerStatus, sanitizeDescription, testFailureText, type StatusKey } from "./logic.ts";
+import {
+  cleanFreeTierNote,
+  coolingUntil,
+  customEndpointProblem,
+  keyFormProblem,
+  movedKeyOrder,
+  needsKey,
+  nextCooldownEnd,
+  providerStatus,
+  sanitizeDescription,
+  searchMatches,
+  testFailureText,
+  type StatusKey,
+} from "./logic.ts";
 import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -59,10 +74,10 @@ const STATUS: Record<StatusKey, { kind: "ok" | "warn" | "danger" | "muted" | "ac
   ready: { kind: "accent", label: "statusReady" },
 };
 
-function statusOf(p: ProviderView, cli: CliView | undefined): { kind: "ok" | "warn" | "danger" | "muted" | "accent"; label: string } {
-  const key = providerStatus(p, cli);
+function statusOf(p: ProviderView, cli: CliView | undefined, now: number): { kind: "ok" | "warn" | "danger" | "muted" | "accent"; label: string } {
+  const key = providerStatus(p, cli, now);
   const s = STATUS[key];
-  const cool = key === "cooling" ? coolingUntil(p) : null;
+  const cool = key === "cooling" ? coolingUntil(p, now) : null;
   return { kind: s.kind, label: cool ? ta("statusCooling", { time: timeLabel(cool) }) : ta(s.label) };
 }
 
@@ -165,8 +180,8 @@ function CliPanel(props: { p: ProviderView; cli: CliView | undefined }) {
   );
 }
 
-function KeyRow(props: { p: ProviderView; k: KeyView; index: number; count: number; busy: boolean; onMove: (dir: -1 | 1) => void; onRemove: () => void }) {
-  const cooling = () => (props.k.cooldownUntil && props.k.cooldownUntil > Date.now() ? props.k.cooldownUntil : null);
+function KeyRow(props: { p: ProviderView; k: KeyView; index: number; count: number; busy: boolean; now: number; onMove: (dir: -1 | 1) => void; onRemove: () => void }) {
+  const cooling = () => (props.k.cooldownUntil && props.k.cooldownUntil > props.now ? props.k.cooldownUntil : null);
   return (
     <div class="pm-acc-key">
       <span class="pm-acc-key__name">{props.k.label}</span>
@@ -196,7 +211,7 @@ function KeyRow(props: { p: ProviderView; k: KeyView; index: number; count: numb
   );
 }
 
-function KeyPanel(props: { p: ProviderView }) {
+function KeyPanel(props: { p: ProviderView; now: number }) {
   const [label, setLabel] = createSignal("");
   const [value, setValue] = createSignal("");
   const [visible, setVisible] = createSignal(false);
@@ -206,7 +221,13 @@ function KeyPanel(props: { p: ProviderView }) {
   const submit = async (event: Event) => {
     event.preventDefault();
     const key = value().trim();
-    if (!key) {
+    if (!key || busy()) {
+      return;
+    }
+    // Checked here first, so the message is translated and "Add" never silently replaces a key with the same name.
+    const problem = keyFormProblem({ value: key, label: label(), existingLabels: props.p.keys.map((k) => k.label) });
+    if (problem) {
+      setError(ta(problem, { name: label().trim() }));
       return;
     }
     setBusy(true);
@@ -267,6 +288,7 @@ function KeyPanel(props: { p: ProviderView }) {
                 index={movable().indexOf(k().label)}
                 count={movable().length}
                 busy={busy()}
+                now={props.now}
                 onMove={(d) => void move(k().label, d)}
                 onRemove={() => void remove(k())}
               />
@@ -277,7 +299,18 @@ function KeyPanel(props: { p: ProviderView }) {
       <form class="pm-acc-form" onSubmit={(e) => void submit(e)} autocomplete="off">
         <label class="pm-acc-field">
           <span>{ta("keyLabel")}</span>
-          <input class="settings-input" type="text" maxlength={40} placeholder={ta("keyLabelPlaceholder")} value={label()} disabled={busy()} onInput={(e) => setLabel(e.currentTarget.value)} />
+          <input
+            class="settings-input"
+            type="text"
+            maxlength={40}
+            placeholder={ta("keyLabelPlaceholder")}
+            value={label()}
+            disabled={busy()}
+            onInput={(e) => {
+              setLabel(e.currentTarget.value);
+              setError(null);
+            }}
+          />
         </label>
         <label class="pm-acc-field">
           <span>{ta("keyValue")}</span>
@@ -288,7 +321,10 @@ function KeyPanel(props: { p: ProviderView }) {
             visible={visible()}
             disabled={busy()}
             toggleLabel={visible() ? ta("keyHide") : ta("keyShow")}
-            onInput={setValue}
+            onInput={(v) => {
+              setValue(v);
+              setError(null);
+            }}
             onToggle={() => setVisible(!visible())}
           />
         </label>
@@ -305,8 +341,21 @@ function ProviderRow(props: { p: ProviderView }) {
   const [open, setOpen] = createSignal(false);
   const [testing, setTesting] = createSignal(false);
   const [result, setResult] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const [deleting, setDeleting] = createSignal(false);
+  // "Cooling down until 14:05" must turn back into the real status when that moment passes, without a reload.
+  const [now, setNow] = createSignal(Date.now());
+  createEffect(
+    () => nextCooldownEnd(props.p.keys, now()),
+    (end) => {
+      if (end === null) {
+        return;
+      }
+      const t = setTimeout(() => setNow(Date.now()), Math.min(Math.max(0, end - Date.now()) + 250, 2_147_000_000));
+      return () => clearTimeout(t);
+    },
+  );
   const cli = createMemo(() => clis()?.find((c) => c.provider === props.p.id));
-  const status = createMemo(() => statusOf(props.p, cli()));
+  const status = createMemo(() => statusOf(props.p, cli(), now()));
   const limits = createMemo(() => limitsText(props.p));
   const isCli = () => props.p.auth === "cli_login";
   const usesKeys = () => needsKey(props.p);
@@ -326,13 +375,16 @@ function ProviderRow(props: { p: ProviderView }) {
     }
   };
   const del = async () => {
-    if (!(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
+    if (deleting() || !(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
       return;
     }
+    setDeleting(true);
     try {
       await deleteCustom(props.p.id);
     } catch (e) {
       fail(e);
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -391,7 +443,7 @@ function ProviderRow(props: { p: ProviderView }) {
           <CliPanel p={props.p} cli={cli()} />
         </Show>
         <Show when={usesKeys()}>
-          <KeyPanel p={props.p} />
+          <KeyPanel p={props.p} now={now()} />
         </Show>
         <div class="pm-acc-panel">
           <div class="pm-acc-actions">
@@ -406,7 +458,7 @@ function ProviderRow(props: { p: ProviderView }) {
               )}
             </Show>
             <Show when={!props.p.builtin}>
-              <button type="button" class="btn btn--sm danger" onClick={() => void del()}>
+              <button type="button" class="btn btn--sm danger" disabled={deleting()} onClick={() => void del()}>
                 {ta("customDelete")}
               </button>
             </Show>
@@ -442,6 +494,15 @@ function CustomEndpoint() {
   const [error, setError] = createSignal<string | null>(null);
   const submit = async (event: Event) => {
     event.preventDefault();
+    if (busy()) {
+      return;
+    }
+    // The server would quietly replace an endpoint saved under the same id; built-in ids are refused there in English.
+    const problem = customEndpointProblem({ id: id(), baseUrl: url(), existingIds: (providers() ?? []).map((p) => p.id) });
+    if (problem) {
+      setError(ta(problem, { id: id().trim().toLowerCase() }));
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -476,7 +537,21 @@ function CustomEndpoint() {
       }
     >
       <Show when={open()}>
-        <form class="pm-acc-panel pm-acc-form pm-acc-form--wide" onSubmit={(e) => void submit(e)} autocomplete="off">
+        <form
+          class="pm-acc-panel pm-acc-form pm-acc-form--wide"
+          onSubmit={(e) => void submit(e)}
+          onInput={() => setError(null)}
+          novalidate
+          onKeyDown={(e) => {
+            // Esc closes the form; what was typed stays for the next time it opens.
+            if (e.key === "Escape" && !busy()) {
+              e.preventDefault();
+              e.stopPropagation();
+              setOpen(false);
+            }
+          }}
+          autocomplete="off"
+        >
           <label class="pm-acc-field">
             <span>{ta("customId")}</span>
             <input class="settings-input" required maxlength={48} pattern="[A-Za-z0-9._\-]+" placeholder="my-server" value={id()} disabled={busy()} onInput={(e) => setId(e.currentTarget.value)} />
@@ -511,11 +586,18 @@ function CustomEndpoint() {
 }
 
 export function ProvidersTab() {
+  const app = useApplication();
   const [query, setQuery] = createSignal("");
   const filtered = createMemo(() => {
-    const q = query().trim().toLowerCase();
+    const q = query();
     const all = providers() ?? [];
-    return q ? all.filter((p) => `${p.displayName} ${p.id} ${sanitizeDescription(p.description) ?? ""}`.toLowerCase().includes(q)) : all;
+    // Search what the reader sees (the Turkish name and description too), not only the English catalog text.
+    return all.filter((p) =>
+      searchMatches(
+        `${localizeName(p.displayName)} ${p.displayName} ${p.id} ${providerDescription(p.id, p.description, sanitizeDescription) ?? ""} ${sanitizeDescription(p.description) ?? ""}`,
+        q,
+      ),
+    );
   });
   const grouped = createMemo(() => GROUPS.map((g) => ({ ...g, items: filtered().filter((p) => p.tier === g.tier) })).filter((g) => g.items.length > 0));
   return (
@@ -536,7 +618,11 @@ export function ProvidersTab() {
                       <span class="settings-row__desc">{ta("localLinkDesc")}</span>
                     </div>
                     <div class="settings-row__control">
-                      <a class="btn btn--sm primary" href={new URL("polymind/local", document.baseURI).toString()}>
+                      <a
+                        class="btn btn--sm primary"
+                        href={new URL("polymind/local", document.baseURI).toString()}
+                        onClick={(e) => handleNavigationClick(e, () => app.navigate("local-models"))}
+                      >
                         {ta("localOpen")}
                       </a>
                     </div>

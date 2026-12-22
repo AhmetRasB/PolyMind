@@ -14,6 +14,7 @@ import {
   type RemoteScope,
   type RemoteSettings,
   type RemoteStatus,
+  auditHead,
   mergeAudit,
   removeConfirmation,
   upsertConfirmation,
@@ -66,6 +67,11 @@ let eventSeq = 0;
 let confirmationEvents = 0;
 const pendingRefresh = new Set<string>();
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+/**
+ * Read counters: several reads of the same thing can be in flight (an event, the 20 s safety tick, an action), and the
+ * answers can arrive out of order. Only the newest read may publish, so an older answer never overwrites a newer state.
+ */
+const reads = { status: 0, settings: 0, devices: 0 };
 let safetyTimer: ReturnType<typeof setInterval> | undefined;
 let clockTimer: ReturnType<typeof setInterval> | undefined;
 let clockUsers = 0;
@@ -119,28 +125,43 @@ function putConfirmations(next: Confirmation[]): void {
 }
 
 export async function refreshStatus(): Promise<void> {
+  const mine = ++reads.status;
   try {
     const s = await call<RemoteStatus>(REMOTE_METHOD.status);
+    if (mine !== reads.status) {
+      return;
+    }
     setStatus(s);
     setLoadError(null);
     setLoaded(true);
   } catch (e) {
+    if (mine !== reads.status) {
+      return;
+    }
     setLoadError(remoteErrorText(e));
     setLoaded(true);
   }
 }
 
 export async function refreshSettings(): Promise<void> {
+  const mine = ++reads.settings;
   try {
-    setSettings((await call<{ settings: RemoteSettings }>("polymind.remote.settings.get")).settings);
+    const next = (await call<{ settings: RemoteSettings }>("polymind.remote.settings.get")).settings;
+    if (mine === reads.settings) {
+      setSettings(next);
+    }
   } catch {
     // shown through the status read
   }
 }
 
 export async function refreshDevices(): Promise<void> {
+  const mine = ++reads.devices;
   try {
-    setDevices((await call<{ devices: RemoteDevice[] }>("polymind.remote.devices.list")).devices);
+    const next = (await call<{ devices: RemoteDevice[] }>("polymind.remote.devices.list")).devices;
+    if (mine === reads.devices) {
+      setDevices(next);
+    }
   } catch {
     // keeps the last list
   }
@@ -152,12 +173,18 @@ export async function refreshAudit(older = false): Promise<void> {
   try {
     const before = older && latestAudit.length > 0 ? Math.min(...latestAudit.map((e) => e.id)) : undefined;
     const { entries } = await call<{ entries: AuditEntry[] }>("polymind.remote.audit.list", { limit: AUDIT_PAGE, ...(before ? { before } : {}) });
-    const first = latestAudit.length === 0;
-    latestAudit = mergeAudit(latestAudit, entries);
-    setAudit(latestAudit);
-    if (older || first) {
+    if (older) {
+      latestAudit = mergeAudit(latestAudit, entries);
       setAuditHasMore(entries.length >= AUDIT_PAGE);
+    } else {
+      // The newest page: rows the desktop no longer has (sign-out with another account, account deleted) must go.
+      const first = latestAudit.length === 0;
+      latestAudit = auditHead(latestAudit, entries, AUDIT_PAGE);
+      if (first || entries.length < AUDIT_PAGE) {
+        setAuditHasMore(entries.length >= AUDIT_PAGE);
+      }
     }
+    setAudit(latestAudit);
   } catch {
     // keeps the last list
   }
@@ -279,6 +306,7 @@ export function stopRemoteStoreForTests(): void {
 
 export async function setRemoteSettings(patch: Partial<RemoteSettings>): Promise<RemoteSettings> {
   const r = await call<{ settings: RemoteSettings }>("polymind.remote.settings.set", patch);
+  reads.settings += 1; // a read that started before this write must not bring the old values back
   setSettings(r.settings);
   void refreshStatus();
   return r.settings;
@@ -286,6 +314,7 @@ export async function setRemoteSettings(patch: Partial<RemoteSettings>): Promise
 
 export async function revokeRemoteDevice(id: string): Promise<void> {
   await call("polymind.remote.devices.revoke", { id });
+  reads.devices += 1;
   setDevices(devices().filter((d) => d.id !== id));
   void refreshDevices();
   void refreshStatus();
@@ -294,6 +323,7 @@ export async function revokeRemoteDevice(id: string): Promise<void> {
 
 export async function setRemoteScope(params: { id: string; scope: RemoteScope; approveDangerous?: boolean }): Promise<RemoteDevice> {
   const r = await call<{ device: RemoteDevice }>("polymind.remote.devices.setScope", params);
+  reads.devices += 1;
   setDevices(devices().map((d) => (d.id === r.device.id ? r.device : d)));
   void refreshAudit();
   return r.device;
@@ -301,6 +331,7 @@ export async function setRemoteScope(params: { id: string; scope: RemoteScope; a
 
 export async function renameRemoteDevice(id: string, name: string): Promise<RemoteDevice> {
   const r = await call<{ device: RemoteDevice }>("polymind.remote.devices.rename", { id, name });
+  reads.devices += 1;
   setDevices(devices().map((d) => (d.id === r.device.id ? r.device : d)));
   return r.device;
 }

@@ -62,6 +62,8 @@ export const EVENT = "polymind.channels.changed";
 
 let appRef: ApplicationContext | undefined;
 let subscribed = false;
+/** Open Channels pages. Change events only reload while one is open (the subscription itself lives on). */
+let activeViews = 0;
 
 export const [data, setData] = createSignal<ChannelsView | null>(null);
 export const [pairings, setPairings] = createSignal<PairingView[]>([]);
@@ -80,11 +82,23 @@ export function bindApp(app: ApplicationContext) {
     subscribed = true;
     app.gateway.subscribeEvents((e) => {
       const ev = e as { event?: string };
-      if (ev.event === EVENT) {
+      if (ev.event === EVENT && activeViews > 0) {
         void load(true);
       }
     });
   }
+}
+
+/** Marks a Channels page as open; call the returned function when it closes. */
+export function activate(): () => void {
+  activeViews += 1;
+  let released = false;
+  return () => {
+    if (!released) {
+      released = true;
+      activeViews = Math.max(0, activeViews - 1);
+    }
+  };
 }
 
 export function advertised(method: string): boolean {
@@ -129,7 +143,9 @@ export async function load(quiet = false) {
       setLoadError(null);
     }
   } catch (e) {
-    if (!quiet && seq === loadSeq) {
+    // A quiet (background) failure stays quiet while there is something to show; with nothing loaded yet it is the
+    // only answer the user gets, e.g. when the poll overtook the first load.
+    if (seq === loadSeq && (!quiet || data() === null)) {
       setLoadError(formatUiError(e));
     }
   } finally {
@@ -180,11 +196,16 @@ export async function testChannel(id: string) {
   setTests((t) => ({ ...t, [id]: "running" }));
   try {
     const r = await call<TestResult>(METHOD.test, { id });
-    setTests((t) => ({ ...t, [id]: r }));
+    publishTest(id, r);
   } catch (e) {
-    setTests((t) => ({ ...t, [id]: { ok: false, detail: formatUiError(e), identity: null, simulated: false, ms: 0, testedAt: Date.now() } }));
+    publishTest(id, { ok: false, detail: formatUiError(e), identity: null, simulated: false, ms: 0, testedAt: Date.now() });
   }
   await load(true);
+}
+
+/** A test answer lands only while its run is still the one shown: a channel deleted meanwhile does not get it back. */
+function publishTest(id: string, result: TestResult) {
+  setTests((t) => (t[id] === "running" ? { ...t, [id]: { ...result, testedAt: Number.isFinite(result.testedAt) ? result.testedAt : Date.now() } } : t));
 }
 
 export async function resolvePairing(p: PairingView, approve: boolean) {

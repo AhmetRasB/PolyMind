@@ -17,6 +17,7 @@ const S = {
   ],
   unknownTitle: ["Unknown methods", "Bilinmeyen yöntemler"],
   unknownCount: ["{count} calls", "{count} çağrı"],
+  unknownCountOne: ["1 call", "1 çağrı"],
   requestStats: ["{calls} requests, {failed} failed", "{calls} istek, {failed} başarısız"],
   logsTitle: ["Log capture", "Günlük kaydı"],
   logsValue: ["{buffered} of {capacity} lines kept in memory", "Bellekte {buffered} / {capacity} satır tutuluyor"],
@@ -26,6 +27,7 @@ const S = {
   ],
   logLevelCounts: ["{error} errors · {warn} warnings", "{error} hata · {warn} uyarı"],
   logsDropped: ["{count} older lines were dropped", "{count} eski satır silindi"],
+  logsDroppedOne: ["1 older line was dropped", "1 eski satır silindi"],
   readOnlyNote: [
     "Only read-only methods are listed here. Anything that changes data is not available in this box.",
     "Burada yalnızca salt okunur yöntemler listelenir. Veri değiştiren hiçbir şey bu kutuda yok.",

@@ -14,7 +14,14 @@ export type SecretFormInput = {
 export type SecretFormError = "dlgPickProvider" | "dlgValuePh" | "dlgValueBad" | "dlgLabelBad" | "dlgLabelTaken";
 
 const LABEL_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
-const MAX_KEY_LEN = 4096;
+/** The server's limit is in UTF-8 bytes (Rust `str::len`), not UTF-16 code units. */
+const MAX_KEY_BYTES = 4096;
+/** Rust `char::is_whitespace` also counts U+0085 (NEL), which JavaScript's `\s` does not. */
+const KEY_SPACE_RE = /[\s\u0085]/;
+
+function utf8Length(text: string): number {
+  return new TextEncoder().encode(text).length;
+}
 
 export function validateSecretForm(input: SecretFormInput): SecretFormError | null {
   if (!input.provider) {
@@ -24,7 +31,7 @@ export function validateSecretForm(input: SecretFormInput): SecretFormError | nu
   if (!key) {
     return "dlgValuePh";
   }
-  if (key.length > MAX_KEY_LEN || /\s/.test(key)) {
+  if (KEY_SPACE_RE.test(key) || utf8Length(key) > MAX_KEY_BYTES) {
     return "dlgValueBad";
   }
   const label = input.label.trim();
@@ -35,6 +42,27 @@ export function validateSecretForm(input: SecretFormInput): SecretFormError | nu
     if (input.mode === "add" && input.existingLabels.includes(label)) {
       return "dlgLabelTaken";
     }
+  }
+  return null;
+}
+
+/**
+ * Maps the English refusals of `polymind.keys.add` to the page's own (translated) message keys, so a refusal the
+ * local checks could not foresee still reads in the reader's language. Unknown text returns null and is shown as is.
+ */
+export function knownServerError(text: string): SecretFormError | "dlgCliProvider" | null {
+  const t = text.toLowerCase();
+  if (t.includes("does not look like an api key")) {
+    return "dlgValueBad";
+  }
+  if (t.includes("label may use letters")) {
+    return "dlgLabelBad";
+  }
+  if (t.includes("cli providers use their own sign-in")) {
+    return "dlgCliProvider";
+  }
+  if (t.includes("apikey required")) {
+    return "dlgValuePh";
   }
   return null;
 }

@@ -3,7 +3,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { SettingsRow, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
-import { MATRIX_KEYS, presetKey, setMatrixKey, type MatrixKey } from "./logic.ts";
+import { MATRIX_KEYS, presetKey, setMatrixKey, toolChoices, type MatrixKey } from "./logic.ts";
 import { call, createNotice, loadOnce } from "./rpc.ts";
 import { ta, type AccessStringKey } from "./strings.ts";
 import { ConfirmButton, PageShell } from "./ui.tsx";
@@ -205,10 +205,29 @@ export function RolesPage() {
             <Show when={draft()}>
               {(dr) => (
                 <SettingsSection title={dr().id ? ta("edit") : ta("rolNew")}>
-                  <div class="pm-acc-panel">
+                  <div
+                    class="pm-acc-panel"
+                    onKeyDown={(e) => {
+                      // Esc closes the editor without saving, like Cancel.
+                      if (e.key === "Escape" && !busy()) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setDraft(null);
+                      }
+                    }}
+                  >
                     <div class="pm-acc-field">
                       <label for="pm-role-name">{ta("rolName")}</label>
-                      <input id="pm-role-name" class="pm-acc-input" type="text" maxlength="60" value={dr().name} onInput={(e) => setDraft({ ...dr(), name: e.currentTarget.value })} />
+                      {/* The editor opens below the list: it takes the focus, which also scrolls it into view. */}
+                      <input
+                        id="pm-role-name"
+                        class="pm-acc-input"
+                        type="text"
+                        maxlength="60"
+                        ref={(el) => queueMicrotask(() => el.isConnected && el.focus())}
+                        value={dr().name}
+                        onInput={(e) => setDraft({ ...dr(), name: e.currentTarget.value })}
+                      />
                     </div>
                     <div class="pm-acc-field">
                       <label for="pm-role-desc">{ta("rolDesc")}</label>
@@ -236,7 +255,7 @@ export function RolesPage() {
                       </label>
                       <Show when={!dr().allTools}>
                         <div class="pm-acc-tools" role="group" aria-label={ta("rolToolsOnly")}>
-                          <For each={d().tools} keyed={(t) => t.name}>
+                          <For each={toolChoices(d().tools, dr().tools)} keyed={(t) => t.name}>
                             {(t) => (
                               <label class="pm-acc-check">
                                 <input
@@ -250,6 +269,9 @@ export function RolesPage() {
                                   }
                                 />
                                 <span class="pm-acc-mono">{t().name}</span>
+                                <Show when={!t().known}>
+                                  <span class="pm-acc-hint">({ta("rolToolGone")})</span>
+                                </Show>
                               </label>
                             )}
                           </For>

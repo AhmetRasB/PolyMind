@@ -14,6 +14,7 @@ import {
   type RemoteDevice,
   type RemoteScope,
   TERMS_URL,
+  accountLabel,
   deviceNameProblem,
   distinctDeviceNames,
   exportFileName,
@@ -58,6 +59,16 @@ function downloadJson(name: string, data: unknown): void {
 
 function providerWord(provider: string): string {
   return provider === "github" ? rs("providerGithub") : rs("providerEmail");
+}
+
+/** "me@example.com · Signed in with GitHub." (only the second half when the desktop has no email to show). */
+function accountText(account: { label: string; provider: string } | null): string {
+  if (!account) {
+    return "";
+  }
+  const desc = rs("accountDesc", { provider: providerWord(account.provider) });
+  const label = accountLabel(account);
+  return label ? `${label} · ${desc}` : desc;
 }
 
 export function RemoteSection() {
@@ -321,7 +332,7 @@ function SignedIn(props: {
         title={rs("accountTitle")}
         description={
           <span data-testid="remote-account">
-            {props.st.account ? `${props.st.account.label} · ${rs("accountDesc", { provider: providerWord(props.st.account.provider) })}` : ""}
+            {accountText(props.st.account)}
           </span>
         }
         control={

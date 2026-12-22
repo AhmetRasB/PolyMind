@@ -13,7 +13,16 @@ import {
   type StudioGateway,
 } from "./api.ts";
 import { ps, type StudioKey } from "./i18n.ts";
-import { clampDuration, effectiveOption, runnablePicks } from "./media-logic.ts";
+import {
+  clampDuration,
+  effectiveOption,
+  fillDefaultPicks,
+  isInterruptedJobError,
+  mergeJobSnapshot,
+  newerJob,
+  prependJobs,
+  runnablePicks,
+} from "./media-logic.ts";
 import { Badge, ErrorNote, Field } from "./ui.tsx";
 
 type Kind = "image" | "video" | "speech" | "transcription" | "music";
@@ -74,7 +83,9 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const gw = props.gateway;
   const [models, setModels] = createSignal<MediaModel[] | null>(null);
   const [jobs, setJobs] = createSignal<Job[]>([]);
-  const [error, setError] = createSignal<string | null>(null);
+  // the model list and the job list load separately: one succeeding must not hide the other's failure
+  const [modelsError, setModelsError] = createSignal<string | null>(null);
+  const [jobsError, setJobsError] = createSignal<string | null>(null);
   const [types, setTypes] = createSignal<Kind[]>(["image"]);
   const [picked, setPicked] = createSignal<Record<Kind, string[]>>({
     image: [],
@@ -93,28 +104,28 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const [starting, setStarting] = createSignal(false);
   const [formError, setFormError] = createSignal<string | null>(null);
 
+  let defaultImageModel: string | undefined;
   async function loadModels() {
     try {
       const res = await gw.call<{ models: MediaModel[]; defaultImageModel: string }>("polymind.media.models");
+      defaultImageModel = res.defaultImageModel;
       setModels(res.models);
-      // default: the keyless image model
-      setPicked((prev) =>
-        prev.image.length === 0 && res.models.some((m) => m.id === res.defaultImageModel)
-          ? { ...prev, image: [res.defaultImageModel] }
-          : prev,
-      );
-      setError(null);
+      // default: the keyless image model; a type turned on before the list arrived gets its first usable model
+      setPicked((prev) => fillDefaultPicks(prev, types(), res.models, res.defaultImageModel));
+      setModelsError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      setModelsError(errorMessage(e));
       setModels((prev) => prev ?? []);
     }
   }
   async function loadJobs() {
     try {
       const res = await gw.call<{ jobs: Job[] }>("polymind.media.jobs", { limit: 60 });
-      setJobs(res.jobs);
+      // an event that arrived while this list was on its way may already be newer than the list
+      setJobs((prev) => mergeJobSnapshot(prev, res.jobs));
+      setJobsError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      setJobsError(errorMessage(e));
     }
   }
   createEffect(
@@ -137,7 +148,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         return [job, ...prev].slice(0, 80);
       }
       const next = prev.slice();
-      next[i] = job;
+      next[i] = newerJob(prev[i], job);
       return next;
     });
   });
@@ -152,9 +163,8 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     const turningOn = !types().includes(k);
     setTypes((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
     // a model that can run right now is picked for you (nothing to pick when only key-only models exist)
-    const first = usable(k)[0];
-    if (turningOn && first && picked()[k].length === 0) {
-      setPicked((prev) => ({ ...prev, [k]: [first.id] }));
+    if (turningOn) {
+      setPicked((prev) => fillDefaultPicks(prev, [k], models() ?? [], defaultImageModel));
     }
   };
   /** Selected types that have no model which can run: Generate waits for a key. */
@@ -237,7 +247,8 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         }
         const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", params);
         started += res.jobs.length;
-        setJobs((prev) => [...res.jobs, ...prev.filter((j) => !res.jobs.some((n) => n.id === j.id))]);
+        // a job that already failed or finished (its event came first) must not fall back to "queued"
+        setJobs((prev) => prependJobs(prev, res.jobs));
       }
       showToast({ message: (started === 1 ? ps("media.startedOne") : ps("media.started", { n: started })), severity: "success" });
     } catch (e) {
@@ -273,7 +284,13 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
 
   return (
     <div class="studio-stack">
-      <ErrorNote message={error()} onRetry={() => void loadModels()} />
+      <ErrorNote
+        message={modelsError() ?? jobsError()}
+        onRetry={() => {
+          void loadModels();
+          void loadJobs();
+        }}
+      />
       <div class="studio-media">
         <form
           class="studio-form"
@@ -552,7 +569,9 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void })
           <span class="studio-job__title">
             {kindLabel(j().kind)} · {modelName(props.models, j().model)}
           </span>
-          <span class="studio-job__prompt">{j().prompt || fileName(j().prompt)}</span>
+          <span class="studio-job__prompt" title={j().prompt}>
+            {j().kind === "transcription" ? fileName(j().prompt) : j().prompt}
+          </span>
         </span>
         <SettingsStatus kind={kind()} label={ps(`media.status.${j().status}` as StudioKey)} />
         <Show when={active()}>
@@ -573,7 +592,11 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void })
         </div>
       </Show>
       <Show when={j().error}>
-        <span class="studio-job__error">{j().error}</span>
+        {(message) => (
+          <span class="studio-job__error">
+            {isInterruptedJobError(message()) ? ps("media.interrupted") : message()}
+          </span>
+        )}
       </Show>
     </div>
   );
@@ -651,7 +674,7 @@ function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: M
       </div>
       <figcaption class="studio-tile__meta">
         <span class="studio-tile__prompt" title={props.job.prompt}>
-          {props.job.prompt || kindLabel(props.job.kind)}
+          {(props.job.kind === "transcription" ? fileName(props.job.prompt) : props.job.prompt) || kindLabel(props.job.kind)}
         </span>
         <span class="studio-tile__sub">
           {modelName(props.models, props.job.model)}

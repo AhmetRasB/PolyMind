@@ -9,6 +9,7 @@ import {
 import { formatTimeMs } from "../../lib/format.ts";
 import type { PolymindDebugSnapshot } from "./debug-snapshot.ts";
 import { td } from "./strings.ts";
+import "./debug-sections.css";
 
 export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot | null }) {
   return (
@@ -58,7 +59,7 @@ export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot |
                     info
                     title={<span class="mono">{unknown.method}</span>}
                     description={formatTimeMs(unknown.lastAt, undefined, "")}
-                    control={<Status kind="muted" label={td("unknownCount", { count: unknown.count })} />}
+                    control={<Status kind="muted" label={unknown.count === 1 ? td("unknownCountOne") : td("unknownCount", { count: unknown.count })} />}
                   />
                 )}
               </For>
@@ -77,7 +78,9 @@ export function PolymindDebugSections(props: { snapshot: PolymindDebugSnapshot |
               }
               description={
                 snapshot().logs.dropped > 0
-                  ? td("logsDropped", { count: snapshot().logs.dropped })
+                  ? snapshot().logs.dropped === 1
+                    ? td("logsDroppedOne")
+                    : td("logsDropped", { count: snapshot().logs.dropped })
                   : undefined
               }
               control={

@@ -45,8 +45,44 @@ export function runRefusal(reason: string | undefined): string {
     case "invalid-spec":
       return ta("emptyPrompt");
     case "disabled":
-      return ta("paused");
+      return ta("pausedRefusal");
     default:
       return ta("actionFailed");
   }
+}
+
+/** A run's length in the largest unit that keeps it short: "42 s", "3 min", "1 h 5 min". Empty for a missing value. */
+export function durationText(ms: number | null | undefined): string {
+  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) {
+    return "";
+  }
+  const seconds = Math.max(1, Math.round(ms / 1000));
+  if (seconds < 60) {
+    return ta("duration", { n: seconds });
+  }
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) {
+    return ta("durationMin", { n: minutes });
+  }
+  const hours = Math.floor(minutes / 60);
+  const rest = minutes % 60;
+  return rest ? ta("durationHoursMin", { h: hours, m: rest }) : ta("durationHours", { n: hours });
+}
+
+/** A count with the UI language's digit grouping ("12,345" / "12.345"). */
+export function countText(n: number): string {
+  try {
+    return new Intl.NumberFormat(getLocale()).format(n);
+  } catch {
+    return String(n);
+  }
+}
+
+/** This device's UTC offset at the given moment, as the scheduler writes it ("+03:00", "-05:30"). */
+export function utcOffsetAt(ms: number): string {
+  const total = -new Date(ms).getTimezoneOffset();
+  const abs = Math.abs(total);
+  const hh = String(Math.floor(abs / 60)).padStart(2, "0");
+  const mm = String(abs % 60).padStart(2, "0");
+  return `${total < 0 ? "-" : "+"}${hh}:${mm}`;
 }

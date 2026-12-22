@@ -48,7 +48,7 @@ import {
   type PluginView,
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
-import { installFacts, installNotes, looksLikeGitSource } from "./logic.ts";
+import { installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
@@ -77,6 +77,17 @@ export function SkillPacksPage() {
   const app = useApplication();
   bindApp(app);
   const connected = () => app.gateway.snapshot.phase === "connected";
+  let noticeBox: HTMLDivElement | undefined;
+  // errors of actions far down the page (catalog install, marketplace removal) are shown at the top: bring them into
+  // view (a success already shows in place, e.g. the "Installed" badge)
+  createEffect(
+    () => notice(),
+    (n) => {
+      if (n?.tone === "danger" && noticeBox && typeof noticeBox.scrollIntoView === "function") {
+        setTimeout(() => noticeBox?.scrollIntoView({ block: "nearest" }), 0);
+      }
+    },
+  );
 // Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
   createEffect(
     () => advertised(METHOD.list),
@@ -93,13 +104,15 @@ export function SkillPacksPage() {
         <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={tl("unavailable")} />}>
           <div class="pm-skills-stack">
             <p class="pm-skills-hint">{tl("intro")}</p>
-            <Show when={notice()}>
-              {(n) => (
-                <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tl("close")}>
-                  {n().text}
-                </InlineAlert>
-              )}
-            </Show>
+            <div ref={(el) => (noticeBox = el)} aria-live="polite">
+              <Show when={notice()}>
+                {(n) => (
+                  <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tl("close")}>
+                    {n().text}
+                  </InlineAlert>
+                )}
+              </Show>
+            </div>
             <Show when={loadError()}>
               {(e) => (
                 <InlineAlert tone="danger" action={<RetryAction onRetry={() => void load()} label={tl("retry")} />}>
@@ -110,8 +123,10 @@ export function SkillPacksPage() {
             <Show
               when={plugins() !== null}
               fallback={
-                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={tl("loading")} />}>
-                  <SettingsLoadingSkeleton rows={5} />
+                <Show when={connected()} fallback={<SettingsEmpty message={tl("notConnected")} />}>
+                  <Show when={!loadError()}>
+                    <SettingsLoadingSkeleton rows={5} label={tl("loading")} />
+                  </Show>
                 </Show>
               }
             >
@@ -137,6 +152,10 @@ function ImportSection() {
     event.preventDefault();
     const v = value().trim();
     if (!v) {
+      return;
+    }
+    if (unsupportedGitSource(v)) {
+      say("danger", tl("impOnlyHttps"));
       return;
     }
     const ok = await showConfirmDialog({
@@ -207,7 +226,9 @@ function InstalledSection() {
       <Show when={(plugins() ?? []).length > 0} fallback={<SettingsEmpty message={tl("instEmpty")} />}>
         <div role="list">
           <For each={plugins() ?? []} keyed={(p) => p.name}>
-            {(p) => (
+            {(p) => {
+              let toggle: HTMLInputElement | undefined;
+              return (
               <div class="pm-skills-item" role="listitem">
                 <SettingsToggleRow
                   title={
@@ -234,6 +255,7 @@ function InstalledSection() {
                     </>
                   }
                   checked={p().enabled}
+                  inputRef={(el) => (toggle = el)}
                   actions={
                     <>
                       <Show when={p().mcpServers.length > 0}>
@@ -245,9 +267,14 @@ function InstalledSection() {
                     </>
                   }
                   onChange={(v) => {
-                    // reload either way so the switch shows the real state after a failure too
                     void setPluginEnabled(p().name, v)
-                      .catch(fail)
+                      .catch((e) => {
+                        // the saved value did not change, so the switch would not redraw by itself
+                        if (toggle) {
+                          toggle.checked = !v;
+                        }
+                        fail(e);
+                      })
                       .finally(() => load(true));
                   }}
                 />
@@ -255,7 +282,8 @@ function InstalledSection() {
                   <McpReview plugin={p().name} onClose={() => setReviewing(null)} />
                 </Show>
               </div>
-            )}
+              );
+            }}
           </For>
         </div>
       </Show>
@@ -508,6 +536,10 @@ function MarketsSection() {
     event.preventDefault();
     const v = value().trim();
     if (!v) {
+      return;
+    }
+    if (unsupportedGitSource(v)) {
+      say("danger", tl("impOnlyHttps"));
       return;
     }
     setBusy(true);

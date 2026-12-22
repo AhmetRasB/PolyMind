@@ -12,14 +12,43 @@ import { openChatSession } from "../common/open-session.ts";
 import { createLoader, errText, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
-import { downloadJson, draftOf, draftProblem, emptyDraft, startParams, type Template, type TemplateDraft } from "./logic.ts";
+import {
+  downloadJson,
+  draftOf,
+  draftProblem,
+  emptyDraft,
+  errorCode,
+  errorKey,
+  problemKey,
+  startParams,
+  type ImportProblem,
+  type Template,
+  type TemplateDraft,
+} from "./logic.ts";
 import { tt } from "./strings.ts";
 
 type Listing = { templates: Template[]; max: number };
-type ModelChoice = { ref: string; name: string; providerName: string; usable: boolean; free: boolean };
+type ModelChoice = { ref: string; name: string; providerName: string; usable: boolean };
 type ProjectChoice = { id: string; displayName: string };
 
 const METHOD = "polymind.templates.list";
+/** How many import problems are listed by name; the rest are counted. */
+const SHOWN_PROBLEMS = 5;
+
+/** A failed templates call in the UI language when the gateway gave a known code, else its own text. */
+function failText(e: unknown): string {
+  const key = errorKey(errorCode(e));
+  return key ? tt(key) : errText(e);
+}
+
+/** The skipped entries of an import, worded in the UI language from the gateway's problem codes. */
+function problemsText(problems: readonly ImportProblem[] | undefined, errors: readonly string[], skipped: number): string {
+  const listed = problems && problems.length > 0
+    ? problems.slice(0, SHOWN_PROBLEMS).map((p) => tt(problemKey(p.code), { i: p.index, limit: p.limit ?? "" }))
+    : errors.slice(0, SHOWN_PROBLEMS);
+  const rest = skipped - listed.length;
+  return rest > 0 ? `${listed.join("; ")}${listed.length > 0 ? "; " : ""}${tt("probMore", { n: rest })}` : listed.join("; ");
+}
 
 export function TemplatesPage() {
   const { app, gw, advertised } = useHubGateway();
@@ -104,17 +133,25 @@ export function TemplatesPage() {
       say("success", tt("saved"));
       await L.load(true);
     } catch (err) {
-      setFormError(errText(err));
+      setFormError(failText(err));
     } finally {
       setSaving(false);
     }
   }
+  // one copy per click: a second click while the first copy is being saved does nothing
+  const [duplicating, setDuplicating] = createSignal<string | null>(null);
   async function duplicate(t: Template) {
+    if (duplicating() !== null) {
+      return;
+    }
+    setDuplicating(t.id);
     try {
       await gw.call("polymind.templates.save", { ...draftOf(t), name: tt("copySuffix", { name: t.name }), projectId: draftOf(t).projectId || null });
       await L.load(true);
     } catch (err) {
-      say("danger", tt("actionFailed", { e: errText(err) }));
+      say("danger", tt("actionFailed", { e: failText(err) }));
+    } finally {
+      setDuplicating(null);
     }
   }
 
@@ -203,12 +240,23 @@ export function TemplatesPage() {
     }
     setImporting({ ...i, busy: true, error: null });
     try {
-      const r = await gw.call<{ imported: number; skipped: number; errors: string[] }>("polymind.templates.import", { json: i.text });
+      const r = await gw.call<{ imported: number; skipped: number; errors: string[]; problems?: ImportProblem[] }>("polymind.templates.import", { json: i.text });
       setImporting(null);
-      say(r.skipped > 0 && r.imported === 0 ? "danger" : "success", r.skipped > 0 ? `${tt("impDone", { n: r.imported })} ${tt("impSkipped", { n: r.skipped, e: r.errors.join("; ") })}` : tt("impDone", { n: r.imported }));
+      say(
+        r.skipped > 0 && r.imported === 0 ? "danger" : "success",
+        r.skipped > 0
+          ? `${tt("impDone", { n: r.imported })} ${tt("impSkipped", { n: r.skipped, e: problemsText(r.problems, r.errors ?? [], r.skipped) })}`
+          : tt("impDone", { n: r.imported }),
+      );
       await L.load(true);
     } catch (err) {
-      setImporting({ ...i, busy: false, error: errText(err) });
+      // the dialog may have been closed meanwhile: do not open it again just to show the error
+      const now = importing();
+      if (now) {
+        setImporting({ ...now, busy: false, error: failText(err) });
+      } else {
+        say("danger", tt("actionFailed", { e: failText(err) }));
+      }
     }
   }
 
@@ -294,7 +342,7 @@ export function TemplatesPage() {
                                 {starting() === t.id ? tt("starting") : tt("start")}
                               </button>
                               <button class="btn btn--sm" type="button" onClick={() => openEdit(t)}>{tt("edit")}</button>
-                              <button class="btn btn--sm" type="button" onClick={() => void duplicate(t)}>{tt("duplicate")}</button>
+                              <button class="btn btn--sm" type="button" disabled={duplicating() !== null} onClick={() => void duplicate(t)}>{tt("duplicate")}</button>
                               <button class="btn btn--sm danger" type="button" onClick={() => setDel(t)}>{tt("remove")}</button>
                             </span>
                           </div>
@@ -417,11 +465,11 @@ export function TemplatesPage() {
               </Show>
               <label class="pm-hub-field">
                 <span>{tt("impFile")}</span>
-                <input class="settings-input" type="file" accept="application/json,.json" onChange={(ev) => void readFile(ev.currentTarget.files?.[0])} />
+                <input class="settings-input" type="file" accept="application/json,.json" disabled={i().busy} onChange={(ev) => void readFile(ev.currentTarget.files?.[0])} />
               </label>
               <label class="pm-hub-field">
                 <span>{tt("impPaste")}</span>
-                <textarea class="settings-input" spellcheck={false} value={i().text} onInput={(ev) => setImporting({ ...i(), text: ev.currentTarget.value })} />
+                <textarea class="settings-input" spellcheck={false} value={i().text} disabled={i().busy} onInput={(ev) => setImporting({ ...i(), text: ev.currentTarget.value })} />
               </label>
             </div>
           </CodingDialog>

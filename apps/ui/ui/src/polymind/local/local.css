@@ -41,9 +41,12 @@
 
 .pm-local-mono {
   font-family: var(--font-mono, ui-monospace, monospace);
+  overflow-wrap: anywhere;
 }
 
 .pm-local-log {
+  display: block;
+  min-width: 0;
   max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -206,4 +209,30 @@
   display: block;
   max-width: 14rem;
   text-align: right;
+}
+
+/* Rows keep their buttons reachable: the control area wraps, and on phones it moves below the text. */
+.pm-local-item > .settings-row > .settings-row__control {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 640px) {
+  .pm-local-item > .settings-row {
+    flex-wrap: wrap;
+  }
+
+  .pm-local-item > .settings-row > .settings-row__text {
+    flex-basis: 100%;
+  }
+
+  .pm-local-item > .settings-row > .settings-row__control {
+    width: 100%;
+    max-width: none;
+    justify-content: flex-start;
+  }
+
+  .pm-local-why {
+    max-width: none;
+    text-align: left;
+  }
 }

@@ -1,0 +1,5 @@
+/* POLYMIND: Dashboard page. The shared wide grid asks for 320 px columns; on a 375 px phone the page is narrower than
+   that once padding is taken off, so a column may shrink to the available width instead of overflowing sideways. */
+.pm-dash-page .pm-hub-grid--wide {
+  grid-template-columns: repeat(auto-fit, minmax(min(320px, 100%), 1fr));
+}

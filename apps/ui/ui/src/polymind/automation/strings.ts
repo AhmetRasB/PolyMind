@@ -32,6 +32,10 @@ const S = {
   previewPast: ["This time has passed: the run starts as soon as you save.", "Bu zaman geçti: kaydedince hemen çalışır."],
   previewInvalid: ["This schedule is not valid: {e}", "Bu zamanlama geçerli değil: {e}"],
   previewLocalTime: ["Times are in your computer's time zone (UTC{offset}).", "Saatler bilgisayarınızın saat dilimindedir (UTC{offset})."],
+  previewHostClock: [
+    "The schedule follows the clock of the computer running Polymind (UTC{offset}).",
+    "Zamanlama, Polymind'ı çalıştıran bilgisayarın saatine göre işler (UTC{offset}).",
+  ],
   // workboard
   boardTitle: ["Workboard", "İş Panosu"],
   boardIntro: [
@@ -49,6 +53,7 @@ const S = {
   newAutomation: ["New automation", "Yeni otomasyon"],
   allAutomations: ["Automations", "Otomasyonlar"],
   refresh: ["Refresh", "Yenile"],
+  dismiss: ["Dismiss", "Kapat"],
   runNow: ["Run now", "Şimdi çalıştır"],
   retry: ["Run again", "Yeniden çalıştır"],
   openSession: ["Open session", "Oturumu aç"],
@@ -59,6 +64,9 @@ const S = {
   startedAgo: ["Started {when}", "Başlangıç: {when}"],
   finishedAt: ["{when}", "{when}"],
   duration: ["{n} s", "{n} sn"],
+  durationMin: ["{n} min", "{n} dk"],
+  durationHours: ["{n} h", "{n} sa"],
+  durationHoursMin: ["{h} h {m} min", "{h} sa {m} dk"],
   tokens: ["{n} tokens", "{n} belirteç"],
   manualRun: ["manual", "elle"],
   scheduleRun: ["scheduled", "zamanlı"],
@@ -67,6 +75,7 @@ const S = {
   unavailable: ["Automations are not available in this build.", "Otomasyonlar bu sürümde kullanılamıyor."],
   loadFailed: ["The board could not be loaded.", "Pano yüklenemedi."],
   actionFailed: ["That did not work", "Bu işlem olmadı"],
+  pausedRefusal: ["This automation is paused. Turn it on to run it.", "Bu otomasyon duraklatıldı. Çalıştırmak için açın."],
   alreadyRunning: ["This automation is already running.", "Bu otomasyon zaten çalışıyor."],
   emptyPrompt: ["This automation has no prompt to run. Edit it and add one.", "Bu otomasyonun çalıştıracağı bir istem yok. Düzenleyip bir istem ekleyin."],
   notConnected: ["Not connected to the gateway.", "Ağ geçidine bağlı değil."],

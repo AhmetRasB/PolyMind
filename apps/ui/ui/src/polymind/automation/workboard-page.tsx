@@ -12,7 +12,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { projectGateway } from "../../lib/reactive/application.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { openChatSession } from "../common/open-session.ts";
-import { formatWhen, runRefusal, scheduleSummary } from "./board-logic.ts";
+import { countText, durationText, formatWhen, runRefusal, scheduleSummary } from "./board-logic.ts";
 import { seededCardText, ta, type AutomationStringKey } from "./strings.ts";
 import "./workboard.css";
 
@@ -60,7 +60,12 @@ export function WorkboardPage() {
   const connected = () => gateway.read().snapshot.phase === "connected" && Boolean(gateway.read().snapshot.client);
   const [board, setBoard] = createSignal<Board | null>(null);
   const [error, setError] = createSignal<string | null>(null);
-  const [busy, setBusy] = createSignal<string | null>(null);
+  // The outcome of the last button press. Kept apart from `error` so the reload that follows a refused run does not
+  // wipe the reason before anyone can read it.
+  const [notice, setNotice] = createSignal<{ tone: "danger" | "success"; text: string } | null>(null);
+  // Jobs whose "Run now" is in flight; several cards can be started at once.
+  const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
+  const isBusy = (jobId: string | undefined) => Boolean(jobId && busy().has(jobId));
   const [loading, setLoading] = createSignal(false);
 
   // Events, the timer and the buttons can overlap loads: only the newest request may publish its result.
@@ -116,19 +121,27 @@ export function WorkboardPage() {
     if (!client || !jobId) {
       return;
     }
-    setBusy(jobId);
+    if (isBusy(jobId)) {
+      return;
+    }
+    setBusy((s) => new Set(s).add(jobId));
     try {
       const res = await client.request<{ ok?: boolean; ran?: boolean; reason?: string }>("cron.run", { id: jobId, mode: "force" });
-      if (res?.ran === false) {
-        setError(runRefusal(res.reason));
-      } else {
-        setError(null);
+      const next = res?.ran === false ? ({ tone: "danger", text: runRefusal(res.reason) } as const) : ({ tone: "success", text: ta("runStarted") } as const);
+      setNotice(next);
+      if (next.tone === "success") {
+        // a success note goes away on its own; a newer note stays
+        setTimeout(() => setNotice((n) => (n === next ? null : n)), 5000);
       }
       await load();
     } catch (e) {
-      setError(`${ta("actionFailed")}: ${formatUiError(e)}`);
+      setNotice({ tone: "danger", text: `${ta("actionFailed")}: ${formatUiError(e)}` });
     } finally {
-      setBusy(null);
+      setBusy((s) => {
+        const next = new Set(s);
+        next.delete(jobId);
+        return next;
+      });
     }
   };
   const edit = (jobId: string | undefined) => {
@@ -157,9 +170,16 @@ export function WorkboardPage() {
       />
       <SettingsWorkspace>
         <SettingsPage wide>
+          <Show when={notice()}>
+            {(n) => (
+              <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={ta("dismiss")}>
+                {n().text}
+              </InlineAlert>
+            )}
+          </Show>
           <Show when={error()}>
             {(message) => (
-              <InlineAlert tone="danger" role="alert" onDismiss={() => setError(null)}>
+              <InlineAlert tone="danger" role="alert" onDismiss={() => setError(null)} dismissLabel={ta("dismiss")}>
                 {message()}
               </InlineAlert>
             )}
@@ -187,12 +207,12 @@ export function WorkboardPage() {
                                   <CardBody card={card()} column={col.id} />
                                   <div class="workboard__actions">
                                     <Show when={card().kind === "job" && col.id === "scheduled"}>
-                                      <button type="button" class="btn btn--sm" disabled={busy() === card().jobId} onClick={() => void run(card().jobId)}>
+                                      <button type="button" class="btn btn--sm" disabled={isBusy(card().jobId)} onClick={() => void run(card().jobId)}>
                                         {ta("runNow")}
                                       </button>
                                     </Show>
                                     <Show when={card().kind === "run" && col.id === "failed"}>
-                                      <button type="button" class="btn btn--sm" disabled={busy() === card().jobId} onClick={() => void run(card().jobId)}>
+                                      <button type="button" class="btn btn--sm" disabled={isBusy(card().jobId)} onClick={() => void run(card().jobId)}>
                                         {ta("retry")}
                                       </button>
                                     </Show>
@@ -261,10 +281,10 @@ function CardBody(props: { card: BoardCard; column: string }) {
         <div class="workboard__meta">
           <span>{formatWhen(c().ts)}</span>
           <Show when={typeof c().durationMs === "number"}>
-            <span>{ta("duration", { n: Math.max(1, Math.round((c().durationMs ?? 0) / 1000)) })}</span>
+            <span>{durationText(c().durationMs)}</span>
           </Show>
           <Show when={c().usage?.total_tokens}>
-            <span>{ta("tokens", { n: c().usage?.total_tokens ?? 0 })}</span>
+            <span>{ta("tokens", { n: countText(c().usage?.total_tokens ?? 0) })}</span>
           </Show>
           <Show when={c().trigger}>
             <span class="workboard__badge">{c().trigger === "manual" ? ta("manualRun") : c().trigger === "webhook" ? ta("webhookRun") : ta("scheduleRun")}</span>

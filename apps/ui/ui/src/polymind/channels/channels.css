@@ -127,6 +127,8 @@
 
 .pm-ch-code {
   display: flex;
+  min-width: 0;
+  max-width: 100%;
   align-items: center;
   gap: var(--space-2);
   padding: 6px 10px;
@@ -138,6 +140,8 @@
 
 .pm-ch-code code {
   flex: 1 1 auto;
+  /* a long secret or address wraps instead of pushing the copy button off a 375 px screen */
+  min-width: 0;
   overflow-wrap: anywhere;
 }
 

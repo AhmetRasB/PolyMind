@@ -1,7 +1,7 @@
 // POLYMIND: Settings > Talk. A real voice conversation: speak, the transcription model writes it down, the chat
 // answers, the answer is read aloud by a speech model (or the browser's voice). Settings: models, language, voice,
 // speed. The wake word is shown as unsupported with the reason (no toggle).
-import { createEffect, createMemo, For, onCleanup, Show } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { MarkdownHtml } from "../../components/solid/markdown-html.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -25,15 +25,20 @@ import {
   advertised,
   bestBrowserVoice,
   bindApp,
+  bindVoices,
   browserVoices,
   clearTranscript,
+  connected,
+  connecting,
   holding,
+  isActive,
   interrupt,
   level,
   loadError,
   loading,
   loadState,
   METHOD,
+  methodsKnown,
   notice,
   phase,
   pushEnd,
@@ -43,6 +48,7 @@ import {
   startConversation,
   state,
   stopConversation,
+  stopForLostConnection,
   stopVoiceTest,
   testing,
   testVoice,
@@ -101,11 +107,21 @@ export function TalkPage() {
   registerEnglishCatalog(registerRouteSubtitlesEnglish);
   const app = useApplication();
   bindApp(app);
-  const connected = () => app.gateway.snapshot.phase === "connected";
   // The microphone only runs while this page is open: leaving it ends the conversation.
   onCleanup(() => {
     stopConversation();
     stopVoiceTest();
+  });
+  onSettled(() => {
+    bindVoices();
+    // A held push-to-talk key never sends its keyup once the window loses focus: release it then.
+    const release = () => {
+      if (holding()) {
+        pushEnd();
+      }
+    };
+    window.addEventListener("blur", release);
+    return () => window.removeEventListener("blur", release);
   });
   createEffect(
     () => advertised(METHOD.state) && connected(),
@@ -115,11 +131,34 @@ export function TalkPage() {
       }
     },
   );
+  createEffect(
+    () => connected(),
+    (ok) => {
+      if (!ok) {
+        stopForLostConnection();
+      }
+    },
+  );
+  // Esc ends the conversation (or a voice test) from anywhere on the page; otherwise it is left to the shell.
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key !== "Escape" || e.defaultPrevented) {
+      return;
+    }
+    if (isActive()) {
+      e.preventDefault();
+      e.stopPropagation();
+      stopConversation();
+    } else if (testing()) {
+      e.preventDefault();
+      e.stopPropagation();
+      stopVoiceTest();
+    }
+  };
   return (
-    <div class="pm-talk-page">
+    <div class="pm-talk-page" onKeyDown={onKeyDown}>
       <SettingsPageHeader title={t("tabs.talk")} subtitle={t("subtitles.talk")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.state)} fallback={<SettingsUnavailable message={tt("unavailable")} />}>
+        <Show when={advertised(METHOD.state) || !methodsKnown()} fallback={<SettingsUnavailable message={tt("unavailable")} />}>
           <div class="pm-talk-stack">
             <p class="pm-talk-hint">{tt("intro")}</p>
             <Show when={notice()}>
@@ -139,8 +178,11 @@ export function TalkPage() {
             <Show
               when={state()}
               fallback={
-                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={tt("loading")} />}>
-                  <SettingsLoadingSkeleton rows={4} />
+                <Show when={connected() || connecting()} fallback={<SettingsEmpty message={tt("notConnected")} />}>
+                  {/* A failed first load shows only its error with Retry above, not a skeleton that never fills. */}
+                  <Show when={!loadError()}>
+                    <SettingsLoadingSkeleton rows={4} />
+                  </Show>
                 </Show>
               }
             >
@@ -163,6 +205,17 @@ function ConversationSection() {
   const mode = (): TalkMode => state()?.settings.mode ?? "continuous";
   const noStt = () => (state()?.stt.models.length ?? 0) === 0;
   const active = () => isBusy(phase());
+  let log: HTMLDivElement | undefined;
+  // Follow new turns and the streaming answer, unless the user scrolled up to read an earlier one.
+  let stick = true;
+  createEffect(
+    () => turns(),
+    () => {
+      if (log && stick) {
+        log.scrollTop = log.scrollHeight;
+      }
+    },
+  );
   const onSpace = (e: KeyboardEvent, down: boolean) => {
     if (e.code !== "Space" || mode() !== "push" || (e.target instanceof HTMLElement && /^(INPUT|SELECT|TEXTAREA|BUTTON)$/.test(e.target.tagName) && e.target.dataset.talkOrb !== "true")) {
       return;
@@ -189,7 +242,7 @@ function ConversationSection() {
               data-active={active() ? "true" : "false"}
               data-talk-orb="true"
               disabled={noStt()}
-              aria-pressed={active()}
+              aria-pressed={active() ? "true" : "false"}
               aria-label={active() ? tt("stop") : tt("start")}
               title={active() ? tt("stop") : tt("start")}
               onClick={() => (active() ? stopConversation() : startConversation())}
@@ -207,9 +260,13 @@ function ConversationSection() {
             aria-label={holding() ? tt("holdActive") : tt("hold")}
             title={tt("holdHint")}
             onPointerDown={(e) => {
+              if (e.button !== 0) {
+                return; // a right click opens the menu; it does not record
+              }
               e.currentTarget.setPointerCapture(e.pointerId);
               pushStart();
             }}
+            onContextMenu={(e) => e.preventDefault()}
             onPointerUp={() => pushEnd()}
             onPointerCancel={() => pushEnd()}
             onKeyDown={(e) => onSpace(e, true)}
@@ -245,11 +302,24 @@ function ConversationSection() {
         <Show when={mode() === "push" && phase() === "idle"}>
           <p class="pm-talk-hint">{tt("holdHint")}</p>
         </Show>
+        <Show when={active()}>
+          <p class="pm-talk-hint">{tt("escHint")}</p>
+        </Show>
         <Show when={noStt()}>
           <p class="pm-talk-hint">{tt("noStt")}</p>
         </Show>
       </div>
-      <div class="pm-talk-log" aria-label={tt("transcript")} role="log" aria-live="polite">
+      <div
+        class="pm-talk-log"
+        aria-label={tt("transcript")}
+        role="log"
+        aria-live="polite"
+        ref={(el) => (log = el)}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          stick = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+        }}
+      >
         <Show when={turns().length > 0} fallback={<SettingsEmpty message={tt("transcriptEmpty")} />}>
           <For each={turns()} keyed={(turn) => turn.id}>
             {(turn) => (
@@ -463,6 +533,9 @@ function VoiceSection() {
     const first = { value: "", label: tt("voiceDefault") };
     return [first, ...(activeModel()?.voices ?? []).map((v) => ({ value: v, label: v }))];
   });
+  // The value shown next to the slider follows the drag; the setting is saved when it is released.
+  const [dragSpeed, setDragSpeed] = createSignal<number | null>(null);
+  const shownSpeed = () => dragSpeed() ?? st().settings.speed;
   const languageOptions = () => LANGUAGES.map((l) => ({ value: l.code, label: getLocale() === "tr" ? l.tr : l.en }));
   return (
     <SettingsSection title={tt("voiceTitle")}>
@@ -496,8 +569,14 @@ function VoiceSection() {
         control={
           <span class="pm-talk-range">
             <SettingsSelect aria-label={tt("voice")} value={st().settings.voice} options={voiceOptions()} onChange={(e) => void saveSettings({ voice: e.currentTarget.value })} />
-            <button type="button" class="btn btn--sm" onClick={() => void testVoice()}>
-              <Icon name={testing() ? "square" : "volume2"} /> {tt("testVoice")}
+            <button
+              type="button"
+              class="btn btn--sm"
+              aria-pressed={testing() ? "true" : "false"}
+              disabled={!testing() && isBusy(phase())}
+              onClick={() => void testVoice()}
+            >
+              <Icon name={testing() ? "square" : "volume2"} /> {testing() ? tt("stopTest") : tt("testVoice")}
             </button>
           </span>
         }
@@ -538,9 +617,14 @@ function VoiceSection() {
               step="0.05"
               aria-label={tt("speed")}
               value={String(st().settings.speed)}
-              onChange={(e) => void saveSettings({ speed: Number(e.currentTarget.value) })}
+              onInput={(e) => setDragSpeed(Number(e.currentTarget.value))}
+              onChange={(e) => {
+                const speed = Number(e.currentTarget.value);
+                setDragSpeed(null);
+                void saveSettings({ speed });
+              }}
             />
-            <span class="pm-talk-value">{st().settings.speed.toFixed(2)}x</span>
+            <span class="pm-talk-value">{shownSpeed().toFixed(2)}x</span>
           </span>
         }
       />

@@ -7,6 +7,7 @@ import { useApplication } from "../../lib/reactive/context.ts";
 import { FieldRow, inputIdForField } from "../../pages/cron/view-fields.tsx";
 import { SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
 import type { CronProps } from "../../pages/cron/view-types.ts";
+import { utcOffsetAt } from "./board-logic.ts";
 import { ta } from "./strings.ts";
 
 type ProjectEntry = { id?: string; displayName?: string; repoRoot?: string };
@@ -183,8 +184,17 @@ export function SchedulePreview(props: CronProps) {
             <Show when={p().note && (p().nextRuns ?? []).length > 0}>
               <div>{ta("previewPast")}</div>
             </Show>
-            <Show when={(p().nextRuns ?? []).length > 0 && p().utcOffset}>
-              {(offset) => <div>{ta("previewLocalTime", { offset: offset() })}</div>}
+            {/* The times above are drawn in this device's zone; the scheduler fires on the host's clock (`utcOffset`, taken
+                now on the host). They differ when the page is opened from another computer, so say both then. */}
+            <Show when={(p().nextRuns ?? [])[0]}>
+              {(first) => (
+                <>
+                  <div>{ta("previewLocalTime", { offset: utcOffsetAt(first()) })}</div>
+                  <Show when={p().utcOffset && p().utcOffset !== utcOffsetAt(Date.now()) ? p().utcOffset : null}>
+                    {(host) => <div>{ta("previewHostClock", { offset: host() })}</div>}
+                  </Show>
+                </>
+              )}
             </Show>
           </Show>
         </div>

@@ -8,6 +8,7 @@ import {
   parsePort,
   presetKey,
   setMatrixKey,
+  toolChoices,
 } from "./logic.ts";
 import { ACCESS_STRINGS, missingText, ta, type AccessStringKey } from "./strings.ts";
 import { rs, type RemoteStringKey } from "./remote-strings.ts";
@@ -89,5 +90,46 @@ describe("access logic", () => {
       const holes = (s: string) => (s.match(/\{[a-z]+\}/g) ?? []).sort().join(",");
       expect(holes(tr), key).toBe(holes(en));
     }
+  });
+});
+
+describe("access logic, second pass", () => {
+  it("accepts only plain digit ports", () => {
+    expect(parsePort("4141")).toBe(4141);
+    expect(parsePort(" 8080 ")).toBe(8080);
+    expect(parsePort("0x1000")).toBeNull();
+    expect(parsePort("1e4")).toBeNull();
+    expect(parsePort("4141.0")).toBeNull();
+    expect(parsePort("+4141")).toBeNull();
+    expect(parsePort("１２３４")).toBeNull(); // full-width digits
+    expect(parsePort("1023")).toBeNull();
+    expect(parsePort("65536")).toBeNull();
+    expect(parsePort("999999")).toBeNull();
+    expect(parsePort("")).toBeNull();
+  });
+
+  it("moves to the next unit instead of printing 1024 of the smaller one", () => {
+    expect(formatBytes(1024 * 1024 - 1)).toBe("1.0 MB");
+    expect(formatBytes(1023.6 * 1024)).toBe("1.0 MB");
+    expect(formatBytes(99.96 * 1024)).toBe("100 KB");
+    expect(formatBytes(5 * 1024 ** 5)).toBe("5120 TB");
+  });
+
+  it("keeps tools a role lists that the server no longer offers", () => {
+    const available = [{ name: "read_file" }, { name: "bash" }];
+    expect(toolChoices(available, ["bash"])).toEqual([
+      { name: "read_file", known: true },
+      { name: "bash", known: true },
+    ]);
+    expect(toolChoices(available, ["mcp__gone__x", "bash", "mcp__gone__x"])).toEqual([
+      { name: "read_file", known: true },
+      { name: "bash", known: true },
+      { name: "mcp__gone__x", known: false },
+    ]);
+    expect(toolChoices([], [])).toEqual([]);
+  });
+
+  it("has the new string in both languages", () => {
+    expect(ACCESS_STRINGS.rolToolGone[1]).not.toBe("");
   });
 });

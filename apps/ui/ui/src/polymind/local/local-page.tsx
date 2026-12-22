@@ -1,6 +1,7 @@
 // POLYMIND: Settings > Local models. Hardware, runtimes (Ollama / LM Studio), recommendations that fit this machine,
 // downloads with progress, installed models, a custom OpenAI-compatible server, and the opt-in "uncensored" category.
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
+import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { CapacityMeter } from "../../components/solid/capacity-meter.tsx";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
@@ -24,6 +25,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
+import { gatewayRevision } from "../shell/gateway-revision.ts";
 import {
   advertised,
   bindApp,
@@ -59,8 +61,8 @@ import {
   type RuntimeView,
   type UseCaseId,
 } from "./store.ts";
-import { downloadBlock, installReasonKey, mergeTiers } from "./logic.ts";
-import { tl, type LocalStringKey } from "./strings.ts";
+import { downloadBlock, installReasonKey, mergeTiers, phaseKey } from "./logic.ts";
+import { localError, tl, type LocalStringKey } from "./strings.ts";
 import "./local.css";
 
 const PANEL_ID = "pm-local-panel";
@@ -85,16 +87,17 @@ export function LocalModelsPage() {
   registerEnglishCatalog(registerRouteSubtitlesEnglish);
   const app = useApplication();
   bindApp(app);
-  const connected = () => app.gateway.snapshot.phase === "connected";
-// Re-run when the gateway `hello` lands: a deep link / reload renders before it arrives.
-  createEffect(
-    () => advertised(METHOD.recommend),
-    (ok) => {
-      if (ok) {
-        void load();
-      }
-    },
-  );
+  // The snapshot is a plain value: read the revision so this re-evaluates when the connection changes.
+  const connected = () => (gatewayRevision(), app.gateway.snapshot.phase === "connected");
+  // Load when the gateway `hello` lands (a deep link / reload renders before it arrives) and again after a reconnect,
+  // which also clears downloads whose final event was lost. The memo stops reloads on every other snapshot change:
+  // an effect's apply runs each time its compute runs, even for an equal value.
+  const ready = createMemo(() => advertised(METHOD.recommend) && connected());
+  createEffect(ready, (ok) => {
+    if (ok) {
+      void load();
+    }
+  });
   return (
     <div class="pm-local-page">
       <SettingsPageHeader title={t("tabs.localModels")} subtitle={t("subtitles.localModels")} />
@@ -284,7 +287,7 @@ function RuntimeRow(props: { r: RuntimeView }) {
         </div>
         <div class="settings-row__control">
           <Show when={installJob()}>
-            <span class="pm-local-hint">{installJob()?.status === "awaiting_approval" ? tl("rtWaiting") : installJob()?.message}</span>
+            <span class="pm-local-hint pm-local-log">{installJob()?.status === "awaiting_approval" ? tl("rtWaiting") : installJob()?.message}</span>
           </Show>
           <Show when={props.r.installed && !props.r.running && props.r.canStart}>
             <button type="button" class="btn btn--sm primary" disabled={busy()} onClick={() => void start()}>
@@ -370,6 +373,11 @@ function JobRow(props: { j: JobView }) {
     }
   };
   const pct = () => Math.max(0, Math.min(100, props.j.percent ?? 0));
+  const phaseText = () => {
+    const key = phaseKey(props.j.phase);
+    return key ? tl(key) : null;
+  };
+  const errorText = () => localError(props.j.error || props.j.message || "");
   return (
     <div class="pm-local-item" role="listitem">
       <div class="settings-row">
@@ -381,7 +389,7 @@ function JobRow(props: { j: JobView }) {
           <Show when={props.j.status === "running" && props.j.kind === "pull"}>
             <span class="pm-local-progress">
               <CapacityMeter mode="continuous" percent={pct()} tone="accent" label={`${Math.round(pct())}%`} />
-              <span class="pm-local-value">{props.j.percent === null ? props.j.message : `${Math.round(pct())}%`}</span>
+              <span class="pm-local-value">{props.j.percent === null ? (phaseText() ?? props.j.message) : `${Math.round(pct())}%`}</span>
             </span>
             <span class="settings-row__desc pm-local-meta">
               <Show when={props.j.total > 0}>
@@ -389,13 +397,11 @@ function JobRow(props: { j: JobView }) {
                   {formatBytes(props.j.completed)} / {formatBytes(props.j.total)}
                 </span>
               </Show>
-              <Show when={props.j.speedBps}>{(s) => <span>{formatBytes(s())}/s</span>}</Show>
+              <Show when={props.j.speedBps}>{(s) => <span>{tl("perSec", { v: formatBytes(s()) })}</span>}</Show>
               <Show when={props.j.etaSecs !== null && props.j.etaSecs !== undefined}>
                 <span>{formatEta(props.j.etaSecs ?? 0)}</span>
               </Show>
-              <Show when={props.j.percent === null || props.j.phase !== "download"}>
-                <span>{props.j.phase}</span>
-              </Show>
+              <Show when={props.j.percent !== null && phaseText()}>{(ph) => <span>{ph()}</span>}</Show>
             </span>
           </Show>
           <Show when={props.j.status === "awaiting_approval"}>
@@ -404,8 +410,12 @@ function JobRow(props: { j: JobView }) {
           <Show when={props.j.kind === "install" && props.j.status === "running"}>
             <span class="settings-row__desc pm-local-mono pm-local-log">{props.j.message}</span>
           </Show>
-          <Show when={props.j.status === "error" && (props.j.error || props.j.message)}>
-            <span class="settings-row__desc pm-local-meta--error">{props.j.error || props.j.message}</span>
+          <Show when={props.j.status === "error" && errorText()}>
+            {(e) => (
+              <span class="settings-row__desc pm-local-meta--error" role="alert">
+                {e()}
+              </span>
+            )}
           </Show>
         </div>
         <div class="settings-row__control">
@@ -449,6 +459,8 @@ function RecommendSection() {
   const [runtime, setRuntime] = createSignal<RuntimeId | null>(null);
   const byId = createMemo(() => new Map((data()?.models ?? []).map((m) => [m.id, m])));
   const set = createMemo(() => data()?.useCases.find((u) => u.id === uc()) ?? data()?.useCases[0]);
+  // The chosen tab can disappear (turning "uncensored" off removes that use case): follow the set actually shown.
+  const active = (): UseCaseId => set()?.id ?? uc();
   const usable = createMemo(() => (runtimes() ?? []).filter((r) => r.installed));
   const chosen = (): RuntimeId | null => {
     const sel = runtime();
@@ -490,7 +502,7 @@ function RecommendSection() {
         <HubTabs<UseCaseId>
           id="pm-local"
           variant="sub"
-          active={uc()}
+          active={active()}
           tabs={(data()?.useCases ?? []).map((u) => ({ value: u.id, label: tl(USE_CASE_LABEL[u.id]) }))}
           ariaLabel={tl("ucTablist")}
           panelId={PANEL_ID}
@@ -501,7 +513,7 @@ function RecommendSection() {
         />
       </div>
       <div id={PANEL_ID} role="tabpanel">
-        <Show when={uc() === "uncensored"}>
+        <Show when={active() === "uncensored"}>
           <div class="pm-local-panel pm-local-panel--flat">
             <InlineAlert tone="warning" compact>
               {tl("uncensoredWarn")}
@@ -509,7 +521,7 @@ function RecommendSection() {
           </div>
         </Show>
         <Show when={list().length > 0} fallback={<SettingsEmpty message={tl("noModels")} />}>
-          <Show when={tiers().length > 0 && uc() !== "uncensored"}>
+          <Show when={tiers().length > 0 && active() !== "uncensored"}>
             <div class="pm-local-tiers" role="list">
               <For each={tiers()} keyed={(r) => r.key}>
                 {(r) => <ModelRow m={r().model as RecModel} tier={r().labels.join(" · ")} tierDesc={r().descs[r().descs.length - 1]} runtime={chosen()} />}
@@ -688,7 +700,15 @@ function InstalledRow(props: { m: InstalledModel }) {
   const runtimeName = () => (props.m.runtime === "ollama" ? "Ollama" : "LM Studio");
   const rec = createMemo(() => data()?.models.find((r) => r.ollamaTag === props.m.id || r.id === props.m.id));
   const del = async () => {
-    if (!window.confirm(tl("instDeleteConfirm", { name: props.m.name, runtime: runtimeName() }))) {
+    // the native confirm() is not reliable in the desktop webview
+    const ok = await showConfirmDialog({
+      title: tl("instDeleteTitle"),
+      message: tl("instDeleteConfirm", { name: props.m.name, runtime: runtimeName() }),
+      confirmLabel: tl("instDelete"),
+      cancelLabel: tl("instDeleteCancel"),
+      danger: true,
+    });
+    if (!ok) {
       return;
     }
     setBusy(true);
@@ -708,7 +728,7 @@ function InstalledRow(props: { m: InstalledModel }) {
       const name = await tuneModel(props.m.id, n);
       say("success", tl("instTuned", { name }));
     } catch (e) {
-      say("danger", tl("actionFailed", { e: formatUiError(e) }));
+      say("danger", tl("actionFailed", { e: localError(formatUiError(e)) }));
     } finally {
       setBusy(false);
     }
@@ -799,7 +819,17 @@ function CustomSection() {
       }
     >
       <Show when={open()}>
-        <form class="pm-local-panel pm-local-form" onSubmit={(e) => void submit(e)} autocomplete="off">
+        <form
+          class="pm-local-panel pm-local-form"
+          onSubmit={(e) => void submit(e)}
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !busy()) {
+              e.stopPropagation();
+              setOpen(false);
+            }
+          }}
+          autocomplete="off"
+        >
           <label class="pm-local-field">
             <span>{tl("customId")}</span>
             <input class="settings-input" required maxlength={48} pattern="[A-Za-z0-9._\-]+" placeholder="llamacpp" value={id()} disabled={busy()} onInput={(e) => setId(e.currentTarget.value)} />

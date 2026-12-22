@@ -63,7 +63,13 @@ const S = {
   errPermission: ["Polymind is not allowed to replace its own files. Move the app to the Applications folder, or install the new version by hand.", "Polymind kendi dosyalarını değiştiremiyor. Uygulamayı Uygulamalar klasörüne taşıyın ya da yeni sürümü elle kurun."],
   errDisk: ["There is not enough free disk space to install the update. Free some space and try again.", "Güncellemeyi kurmak için yeterli boş disk alanı yok. Yer açıp yeniden deneyin."],
   errOther: ["Something went wrong while updating. Try again; if it keeps happening, install the new version by hand.", "Güncellenirken bir şeyler ters gitti. Yeniden deneyin; sürerse yeni sürümü elle kurun."],
+  errNotRestarted: ["Polymind did not restart by itself. Quit it and open it again to finish the update.", "Polymind kendiliğinden yeniden başlamadı. Güncellemeyi bitirmek için uygulamadan çıkıp yeniden açın."],
   details: ["Details: {detail}", "Ayrıntı: {detail}"],
+  // replies of the server (polymind.update.*) and the store, which arrive in English
+  srvNothingToInstall: ["There is no newer version to install. Check for updates first.", "Kurulacak daha yeni bir sürüm yok. Önce güncellemeleri denetleyin."],
+  srvAlreadyInstalling: ["An update is already being installed.", "Bir güncelleme zaten kuruluyor."],
+  srvNothingToRestart: ["No installed update is waiting for a restart.", "Yeniden başlatma bekleyen kurulu bir güncelleme yok."],
+  srvNotConnected: ["Polymind is not connected yet. Try again in a moment.", "Polymind henüz bağlanmadı. Birazdan yeniden deneyin."],
   settingsDot: ["Update available", "Güncelleme var"],
 } as const satisfies Record<string, Entry>;
 
@@ -74,7 +80,40 @@ export function tu(key: UpdateKey, params?: Record<string, string | number>): st
   return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? "")) : text;
 }
 
-export function errorWords(code: string | undefined): string {
+/** Server texts (English) that the UI shows as they come; mapped to the table above so Turkish reads Turkish. */
+const SERVER_TEXT: Record<string, UpdateKey> = {
+  "There is no newer version to install. Check for updates first.": "srvNothingToInstall",
+  "An update is already being installed.": "srvAlreadyInstalling",
+  "No installed update is waiting for a restart.": "srvNothingToRestart",
+  "not connected": "srvNotConnected",
+  "Polymind did not restart.": "errNotRestarted",
+};
+
+/**
+ * An error text from an update call in the UI language. RPC errors may carry a prefix (for example "INVALID_REQUEST: ")
+ * or a trailing period, so the known sentence is looked for inside the text. Unknown texts pass through unchanged.
+ */
+export function localizeUpdateMessage(text: string): string {
+  const trimmed = text.trim();
+  for (const [en, key] of Object.entries(SERVER_TEXT)) {
+    if (trimmed === en || trimmed.endsWith(`: ${en}`) || (en.length > 20 && trimmed.includes(en))) {
+      return tu(key);
+    }
+  }
+  return text;
+}
+
+/** "42%" in English, "%42" in Turkish (the percent sign comes first there). */
+export function percentText(n: number): string {
+  const v = Math.round(n);
+  return getLocale().toLowerCase().startsWith("tr") ? `%${v}` : `${v}%`;
+}
+
+/** Plain words for a failed update. `detail` picks a more exact text for failures the server names (no restart). */
+export function errorWords(code: string | undefined, detail?: string | null): string {
+  if (code === "other" && detail?.trim() === "Polymind did not restart.") {
+    return tu("errNotRestarted");
+  }
   switch (code) {
     case "network": return tu("errNetwork");
     case "signature": return tu("errSignature");

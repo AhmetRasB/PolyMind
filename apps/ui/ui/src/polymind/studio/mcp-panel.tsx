@@ -18,7 +18,14 @@ import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
 import { categoryLabel, entryDescription, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
 import { ps, type StudioKey } from "./i18n.ts";
-import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, type ParsedImport } from "./mcp-logic.ts";
+import {
+  firstCommandWord,
+  isDestructiveTool,
+  newToolNames,
+  parseMcpImport,
+  serverDomId,
+  type ParsedImport,
+} from "./mcp-logic.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
 
 type McpTool = { name: string; description: string; autoApprove: boolean };
@@ -99,11 +106,14 @@ export function McpPanel(props: { gateway: StudioGateway }) {
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "market" ? "market" : "installed",
   );
   const [servers, setServers] = createSignal<McpServer[] | null>(null);
+  // the server list and the marketplace load separately: one succeeding must not hide the other's failure
   const [error, setError] = createSignal<string | null>(null);
+  const [catalogError, setCatalogError] = createSignal<string | null>(null);
   const [catalog, setCatalog] = createSignal<CatalogEntry[]>([]);
   const [categories, setCategories] = createSignal<string[]>([]);
   const [open, setOpen] = createSignal<string | null>(null);
-  const [busy, setBusy] = createSignal<string | null>(null);
+  // several servers can be busy at once (restart one while another is switching on)
+  const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
   const [installing, setInstalling] = createSignal<CatalogEntry | null>(null);
   const [importing, setImporting] = createSignal(false);
   const [query, setQuery] = createSignal("");
@@ -124,8 +134,9 @@ export function McpPanel(props: { gateway: StudioGateway }) {
       const res = await gw.call<{ entries: CatalogEntry[]; categories: string[] }>("polymind.mcp.catalog");
       setCatalog(res.entries);
       setCategories(res.categories);
+      setCatalogError(null);
     } catch (e) {
-      setError(errorMessage(e));
+      setCatalogError(errorMessage(e));
     }
   }
   createEffect(
@@ -151,7 +162,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   onSettled(() => () => clearTimeout(timer));
 
   async function run(name: string, label: string, fn: () => Promise<unknown>) {
-    setBusy(name);
+    setBusy((prev) => new Set(prev).add(name));
     try {
       await fn();
       await reload();
@@ -159,7 +170,11 @@ export function McpPanel(props: { gateway: StudioGateway }) {
     } catch (e) {
       showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
     } finally {
-      setBusy(null);
+      setBusy((prev) => {
+        const next = new Set(prev);
+        next.delete(name);
+        return next;
+      });
     }
     void label;
   }
@@ -262,7 +277,13 @@ export function McpPanel(props: { gateway: StudioGateway }) {
           {ps("mcp.import")}
         </button>
       </div>
-      <ErrorNote message={error()} onRetry={() => void reload()} />
+      <ErrorNote
+        message={error() ?? catalogError()}
+        onRetry={() => {
+          void reload();
+          void loadCatalog();
+        }}
+      />
 
       <Show when={view() === "installed"}>
         <SettingsSection title={ps("mcp.installed")} count={servers()?.length}>
@@ -288,7 +309,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
                     <ServerRow
                       server={server()}
                       open={open() === server().name}
-                      busy={busy() === server().name}
+                      busy={busy().has(server().name)}
                       onToggleOpen={() => setOpen(open() === server().name ? null : server().name)}
                       onToggle={(on) => void toggle(server(), on)}
                       onRestart={() => void restart(server())}
@@ -422,7 +443,7 @@ function ServerRow(props: {
     writeSeenTools({ ...readSeenTools(), [s().name]: toolNames() });
     setSeenRev(seenRev() + 1);
   };
-  const detailId = () => `studio-mcp-${s().name.replace(/[^a-z0-9-]/giu, "-")}`;
+  const detailId = () => serverDomId(s().name);
   return (
     <div
       class={[
@@ -685,13 +706,13 @@ function InstallDialog(props: {
     setWorking(true);
     setError(null);
     try {
-      await gw.call("polymind.mcp.install", {
+      const res = await gw.call<{ server?: { name?: string } }>("polymind.mcp.install", {
         catalogId: e().id,
         params: values(),
         confirmed: true,
         confirmedCommand: p.commandLine,
       });
-      props.onInstalled(e().id);
+      props.onInstalled(res.server?.name ?? e().id);
     } catch (err) {
       setError(errorMessage(err));
       setWorking(false);

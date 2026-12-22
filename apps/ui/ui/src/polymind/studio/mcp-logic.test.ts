@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, toolWords } from "./mcp-logic.ts";
+import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, serverDomId, toolWords } from "./mcp-logic.ts";
 
 describe("parseMcpImport", () => {
   it("accepts valid entries and lists the invalid ones with a reason", () => {
@@ -51,12 +51,28 @@ describe("parseMcpImport", () => {
 
 describe("isDestructiveTool", () => {
   it("flags tools that delete, write, execute or kill", () => {
-    for (const n of ["delete_file", "delete_directory", "write_file", "removeItem", "drop_table", "exec_command", "executeSql", "shell", "kill-process", "danger_wipe"]) {
+    for (const n of [
+      "delete_file",
+      "delete_directory",
+      "write_file",
+      "removeItem",
+      "drop_table",
+      "exec_command",
+      "executeSql",
+      "shell",
+      "kill-process",
+      "danger_wipe",
+      "start_process",
+      "interact_with_process",
+      "run_command",
+      "browser_evaluate",
+      "Powershell-Tool",
+    ]) {
       expect(isDestructiveTool(n), n).toBe(true);
     }
   });
   it("leaves read-only tools alone", () => {
-    for (const n of ["read_file", "list_directory", "search_files", "get_file_info", "edit_file", "dropbox_search".replace("dropbox", "files")]) {
+    for (const n of ["read_file", "list_directory", "search_files", "get_file_info", "edit_file", "list_processes", "read_process_output", "runtime_info", "dropbox_search".replace("dropbox", "files")]) {
       expect(isDestructiveTool(n), n).toBe(false);
     }
   });
@@ -81,5 +97,13 @@ describe("firstCommandWord", () => {
     expect(firstCommandWord('"/opt/my \\"tool\\"/bin" --serve')).toBe('/opt/my "tool"/bin');
     expect(firstCommandWord("uvx")).toBe("uvx");
     expect(firstCommandWord("")).toBe("");
+  });
+});
+
+describe("serverDomId", () => {
+  it("gives different names different ids that are safe in HTML", () => {
+    expect(serverDomId("çay")).not.toBe(serverDomId("şay"));
+    expect(serverDomId("my server.v2")).toMatch(/^studio-mcp-[A-Za-z0-9_-]+$/u);
+    expect(serverDomId("filesystem")).toBe("studio-mcp-filesystem");
   });
 });

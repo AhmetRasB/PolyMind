@@ -196,3 +196,30 @@ describe("sweep fixes", () => {
     expect(browserSpeechGuardMs(360, 0.5)).toBeGreaterThan(60_000);
   });
 });
+
+describe("second pass: long and unicode speech", () => {
+  it("cuts a long sentence at a space, not inside a word", () => {
+    const pieces = splitForSpeech("alpha beta gamma delta epsilon zeta", 12);
+    expect(pieces.every((p) => p.length <= 12)).toBe(true);
+    expect(pieces.join(" ")).toBe("alpha beta gamma delta epsilon zeta");
+  });
+  it("never splits an emoji into half a surrogate pair", () => {
+    // "a" then emoji: the limit of 10 falls right after a high surrogate.
+    const pieces = [...splitForSpeech("a" + "😀".repeat(5) + "b" + "😀".repeat(4), 10), ...splitForSpeech("a😀".repeat(20), 10)];
+    expect(splitForSpeech("a" + "😀".repeat(5) + "b" + "😀".repeat(4), 10)[0]).toBe("a" + "😀".repeat(4));
+    for (const p of pieces) {
+      expect(p.length).toBeLessThanOrEqual(10);
+      expect(/[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/.test(p)).toBe(false);
+      // A lone surrogate would make JSON the server cannot read.
+      expect(() => encodeURIComponent(p)).not.toThrow();
+    }
+    expect(splitForSpeech("a😀".repeat(20), 10).join("")).toBe("a😀".repeat(20));
+  });
+  it("keeps Turkish letters intact", () => {
+    expect(splitForSpeech("Çok güzel. Şimdi ığdır öğün!", 12)).toEqual(["Çok güzel.", "Şimdi ığdır", "öğün!"]);
+  });
+  it("drops pieces with nothing to say", () => {
+    expect(splitForSpeech("…")).toEqual([]);
+    expect(splitForSpeech("Done.\n\n---\n\n?!")).toEqual(["Done."]);
+  });
+});

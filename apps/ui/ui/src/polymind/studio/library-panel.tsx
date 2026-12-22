@@ -92,6 +92,9 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
     () => gw.revision(),
     () => {
       if (gw.connected()) {
+        // "indexing" marks from before a reconnect may never get their end event (the server restarted): the
+        // collection list's own `ingesting` flag says what is still running
+        setRunning({});
         void reload();
         void loadSessions();
       }
@@ -379,7 +382,11 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
   const [error, setError] = createSignal<string | null>(null);
   const [busy, setBusy] = createSignal(false);
   async function submit() {
+    if (busy() || !name().trim()) {
+      return;
+    }
     setBusy(true);
+    setError(null);
     try {
       const res = await props.gateway.call<{ collection: { id: string } }>("polymind.knowledge.createCollection", {
         name: name().trim(),
@@ -391,6 +398,13 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
       setBusy(false);
     }
   }
+  // Enter in either field creates the collection, like the footer button (not while an IME is composing)
+  const submitOnEnter = (event: KeyboardEvent) => {
+    if (event.key === "Enter" && !event.isComposing) {
+      event.preventDefault();
+      void submit();
+    }
+  };
   return (
     <StudioDialog
       label={ps("lib.newCollection")}
@@ -410,10 +424,23 @@ function CreateDialog(props: { gateway: StudioGateway; onClose: () => void; onCr
     >
       <ErrorNote message={error()} />
       <Field label={ps("lib.collectionName")}>
-        <input class="settings-input" type="text" autofocus value={name()} onInput={(e) => setName(e.currentTarget.value)} />
+        <input
+          class="settings-input"
+          type="text"
+          autofocus
+          value={name()}
+          onInput={(e) => setName(e.currentTarget.value)}
+          onKeyDown={submitOnEnter}
+        />
       </Field>
       <Field label={ps("lib.collectionDesc")}>
-        <input class="settings-input" type="text" value={desc()} onInput={(e) => setDesc(e.currentTarget.value)} />
+        <input
+          class="settings-input"
+          type="text"
+          value={desc()}
+          onInput={(e) => setDesc(e.currentTarget.value)}
+          onKeyDown={submitOnEnter}
+        />
       </Field>
     </StudioDialog>
   );
@@ -506,7 +533,7 @@ function SearchTester(props: { gateway: StudioGateway; collections: Collection[]
 }
 
 function SessionsSection(props: { rows: SessionRow[] | null; gateway: StudioGateway; onChange: () => void }) {
-  const [saving, setSaving] = createSignal<string | null>(null);
+  const [saving, setSaving] = createSignal<Record<string, boolean>>({});
   return (
     <SettingsSection title={ps("lib.useInChat")} description={ps("lib.useInChatHint")}>
       <Show when={props.rows} fallback={<SettingsLoadingSkeleton rows={2} />}>
@@ -520,11 +547,12 @@ function SessionsSection(props: { rows: SessionRow[] | null; gateway: StudioGate
                     <Switch
                       ariaLabel={`${ps("lib.useInChat")}: ${r().title || r().key}`}
                       checked={r().enabled}
-                      saving={saving() === r().key}
+                      saving={saving()[r().key] === true}
                       onChange={(enabled) => {
-                        setSaving(r().key);
+                        const key = r().key;
+                        setSaving((prev) => ({ ...prev, [key]: true }));
                         void props.gateway
-                          .call("polymind.knowledge.sessionSet", { key: r().key, enabled })
+                          .call("polymind.knowledge.sessionSet", { key, enabled })
                           .then(() => props.onChange())
                           .catch((e) =>
                             showToast({
@@ -532,7 +560,13 @@ function SessionsSection(props: { rows: SessionRow[] | null; gateway: StudioGate
                               severity: "error",
                             }),
                           )
-                          .finally(() => setSaving(null));
+                          .finally(() =>
+                            setSaving((prev) => {
+                              const next = { ...prev };
+                              delete next[key];
+                              return next;
+                            }),
+                          );
                         return false;
                       }}
                     />
@@ -557,6 +591,8 @@ function MemorySection(props: { gateway: StudioGateway }) {
   const [editing, setEditing] = createSignal<string | null>(null);
   const [editText, setEditText] = createSignal("");
   const [error, setError] = createSignal<string | null>(null);
+  // a second Enter while a save is on its way would store the same memory twice
+  const [saving, setSaving] = createSignal(false);
 
   const scopeParams = (): Record<string, unknown> =>
     scope() === "project" && projectId() ? { projectId: projectId() } : {};
@@ -610,24 +646,34 @@ function MemorySection(props: { gateway: StudioGateway }) {
   );
   async function add() {
     const v = text().trim();
-    if (!v) {
+    if (!v || saving()) {
       return;
     }
+    setSaving(true);
     try {
       await gw.call("polymind.memory.add", { content: v, ...scopeParams() });
       setText("");
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setSaving(false);
     }
   }
   async function saveEdit(id: string) {
+    const v = editText().trim();
+    if (!v || saving()) {
+      return;
+    }
+    setSaving(true);
     try {
-      await gw.call("polymind.memory.update", { id, content: editText().trim() });
+      await gw.call("polymind.memory.update", { id, content: v });
       setEditing(null);
       await load();
     } catch (e) {
       setError(errorMessage(e));
+    } finally {
+      setSaving(false);
     }
   }
   async function forget(m: Memory) {
@@ -697,7 +743,7 @@ function MemorySection(props: { gateway: StudioGateway }) {
           <button
             type="submit"
             class="btn btn--sm"
-            disabled={!text().trim() || (scope() === "project" && !projectId())}
+            disabled={saving() || !text().trim() || (scope() === "project" && !projectId())}
           >
             <Icon name="plus" />
             {ps("lib.addMemory")}
@@ -752,8 +798,16 @@ function MemorySection(props: { gateway: StudioGateway }) {
                         aria-label={ps("common.edit")}
                         value={editText()}
                         onInput={(event) => setEditText(event.currentTarget.value)}
+                        onKeyDown={(event) => {
+                          // Esc leaves the edit without saving, like the Cancel button
+                          if (event.key === "Escape") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            setEditing(null);
+                          }
+                        }}
                       />
-                      <button type="submit" class="btn btn--sm primary" disabled={!editText().trim()}>
+                      <button type="submit" class="btn btn--sm primary" disabled={saving() || !editText().trim()}>
                         {ps("common.save")}
                       </button>
                       <button type="button" class="btn btn--sm" onClick={() => setEditing(null)}>

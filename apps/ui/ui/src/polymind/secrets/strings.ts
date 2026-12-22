@@ -74,6 +74,10 @@ const S = {
     "This provider already has a key with that name. Pick another name, or use Replace on that key.",
     "Bu sağlayıcının bu adda bir anahtarı zaten var. Başka bir ad seçin ya da o anahtarda Değiştir'i kullanın.",
   ],
+  dlgCliProvider: [
+    "This provider signs in through its own command-line tool, so it takes no API key here.",
+    "Bu sağlayıcı kendi komut satırı aracıyla oturum açar; burada API anahtarı almaz.",
+  ],
   saved: ["Saved. The key is in the keychain.", "Kaydedildi. Anahtar, anahtar zincirinde."],
   // delete
   delTitle: ["Delete this key?", "Bu anahtar silinsin mi?"],

@@ -26,6 +26,10 @@ const S = {
   impPlaceholder: ["https://github.com/owner/repo   or   ~/skills/my-skill", "https://github.com/kullanici/depo   veya   ~/skills/becerim"],
   impButton: ["Import", "İçe aktar"],
   impBusy: ["Importing…", "İçe aktarılıyor…"],
+  impOnlyHttps: [
+    "Only https:// git links (or owner/repo for GitHub) can be imported. For a folder, paste its path.",
+    "Yalnızca https:// git adresleri (veya GitHub için kullanici/depo) içe aktarılabilir. Bir klasör için yolunu yapıştırın.",
+  ],
   impDone: ["Installed {name}: {s} skills, {c} commands.", "{name} kuruldu: {s} beceri, {c} komut."],
   impMarket: ["Added the marketplace {name} with {n} plugins.", "{name} pazar yeri {n} eklentiyle eklendi."],
   impMcp: [

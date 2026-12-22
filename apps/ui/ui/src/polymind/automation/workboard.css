@@ -27,6 +27,10 @@
   .workboard {
     grid-template-columns: minmax(0, 1fr);
   }
+  /* on a phone-width window the 32 px end gutter took a tenth of the width */
+  .workboard-page {
+    padding-inline-end: var(--space-3);
+  }
 }
 .workboard__col {
   background: var(--card, var(--bg-elevated, transparent));

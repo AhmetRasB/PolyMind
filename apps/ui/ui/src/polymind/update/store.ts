@@ -7,6 +7,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { nextCheckDelay, type UpdateState } from "./logic.ts";
+import { localizeUpdateMessage } from "./strings.ts";
 
 const M = {
   status: "polymind.update.status",
@@ -27,7 +28,13 @@ const [warning, setWarning] = createSignal<UpdateState | null>(null);
 /** The user closed the failed / ready popup for the current phase. */
 const [closed, setClosed] = createSignal(false);
 
-export { state as updateState, busy as updateBusy, callError as updateCallError, warning as updateWarning, closed as popupClosed };
+/** The last call error in the UI language. The raw text is kept, so a language switch re-translates it. */
+function callErrorText(): string | null {
+  const raw = callError();
+  return raw ? localizeUpdateMessage(raw) : null;
+}
+
+export { state as updateState, busy as updateBusy, callErrorText as updateCallError, warning as updateWarning, closed as popupClosed };
 
 /** Latest state as a plain value: Solid 2 batches signal writes, so reading `state()` right after `setState` can be stale. */
 let latest: UpdateState | null = null;
@@ -55,9 +62,17 @@ export function updatesAvailable(): boolean {
   return app ? isGatewayMethodAdvertised(app.gateway.snapshot, M.status) === true : false;
 }
 
-function call<T>(method: string, params: unknown = {}): Promise<T> {
+/**
+ * `long`: the call stays open for the whole download (minutes). The gateway client drops the connection when an ordinary
+ * request gets no reply within 60 s, which failed every slow download with a connection error; a detached request is
+ * not held to that limit. Progress still arrives as `polymind.update.progress` events meanwhile.
+ */
+function call<T>(method: string, params: unknown = {}, long = false): Promise<T> {
   const client = app?.gateway.snapshot.client;
-  return client ? client.request<T>(method, params) : Promise.reject(new Error("not connected"));
+  if (!client) {
+    return Promise.reject(new Error("not connected"));
+  }
+  return long ? client.request<T>(method, params, { detachedCommand: true }) : client.request<T>(method, params);
 }
 
 function put(next: UpdateState | null) {
@@ -128,7 +143,7 @@ export async function installAndRestart(): Promise<void> {
   if (latest?.phase !== "ready") {
     setBusyNow("install");
     try {
-      apply(await call<UpdateState>(M.install));
+      apply(await call<UpdateState>(M.install, {}, true));
     } catch (e) {
       setCallError(formatUiError(e));
       setBusyNow(null);
@@ -143,6 +158,11 @@ export async function installAndRestart(): Promise<void> {
 
 export async function retryInstall(): Promise<void> {
   setClosed(false);
+  // The update is already installed when only the relaunch failed: try the restart again instead of downloading again.
+  if (latest?.phase === "failed" && latest.error?.detail?.trim() === "Polymind did not restart.") {
+    await restartNow(false);
+    return;
+  }
   await installAndRestart();
 }
 

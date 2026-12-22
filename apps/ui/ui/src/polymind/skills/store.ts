@@ -120,27 +120,40 @@ export function fail(e: unknown) {
   say("danger", formatUiError(e));
 }
 
+let loadSeq = 0;
+
 export async function load(quiet = false) {
+  // a reload after an action and one from a `skills.changed` event can overlap: only the newest answer is shown
+  const mine = ++loadSeq;
   if (!quiet) {
     setLoading(true);
   }
   try {
-    setLoadError(null);
+    if (!quiet) {
+      setLoadError(null);
+    }
     const [list, cat] = await Promise.all([
       call<{ skills: SkillView[]; plugins: PluginView[]; marketplaces: MarketView[]; userDir: string | null; pluginsDir: string | null; bundledDir: string | null }>(METHOD.list),
       call<{ collections: CollectionView[] }>(METHOD.catalog),
     ]);
+    if (mine !== loadSeq) {
+      return;
+    }
+    setLoadError(null);
     setPlugins(list.plugins);
     setSkills(list.skills);
     setMarkets(list.marketplaces);
     setDirs({ userDir: list.userDir, pluginsDir: list.pluginsDir, bundledDir: list.bundledDir });
     setCollections(cat.collections);
   } catch (e) {
-    if (!quiet) {
+    // a quiet reload keeps the list on screen; with nothing loaded yet its failure must still show
+    if ((!quiet || plugins() === null) && mine === loadSeq) {
       setLoadError(formatUiError(e));
     }
   } finally {
-    setLoading(false);
+    if (mine === loadSeq) {
+      setLoading(false);
+    }
   }
 }
 

@@ -1,5 +1,24 @@
 import { describe, expect, it } from "vitest";
-import { cleanFreeTierNote, coolingUntil, modelPickable, movedKeyOrder, needsKey, providerStatus, sameRouting, sanitizeDescription, testFailureText } from "./logic.ts";
+import {
+  aliasProblem,
+  cleanFreeTierNote,
+  coolingUntil,
+  customEndpointProblem,
+  foldSearch,
+  isModelRef,
+  keyFormProblem,
+  modelPickable,
+  movedKeyOrder,
+  needsKey,
+  nextCooldownEnd,
+  parseDecimal,
+  presetProblem,
+  providerStatus,
+  sameRouting,
+  sanitizeDescription,
+  searchMatches,
+  testFailureText,
+} from "./logic.ts";
 
 const base = { enabled: true, health: "unknown", auth: "api_key" as const, keys: [] };
 
@@ -114,5 +133,110 @@ describe("key pool", () => {
     expect(movedKeyOrder(keys, "b", 1)).toBeNull();
     expect(movedKeyOrder(keys, "env", 1)).toBeNull();
     expect(movedKeyOrder(keys, "missing", 1)).toBeNull();
+  });
+});
+
+describe("search folding", () => {
+  it("matches across Turkish dotted / dotless i and accents", () => {
+    expect(foldSearch("  İstanbul  Işık ")).toBe("istanbul isik");
+    expect(searchMatches("Ücretsiz katmanlar", "ucretsiz")).toBe(true);
+    expect(searchMatches("OpenAI GPT", "İ")).toBe(true);
+    expect(searchMatches("Groq", "ollama")).toBe(false);
+    expect(searchMatches("anything", "   ")).toBe(true);
+  });
+});
+
+describe("nextCooldownEnd", () => {
+  it("returns the earliest future cooldown of any key", () => {
+    const now = 1_000;
+    expect(nextCooldownEnd([], now)).toBeNull();
+    expect(nextCooldownEnd([{ cooldownUntil: null }, { cooldownUntil: 500 }], now)).toBeNull();
+    expect(nextCooldownEnd([{ cooldownUntil: 5_000 }, { cooldownUntil: 2_000 }, { cooldownUntil: 900 }], now)).toBe(2_000);
+  });
+  it("lets the status leave 'cooling' once the moment has passed", () => {
+    const p = { ...base, health: "ok", keys: [{ cooldownUntil: 2_000, enabled: true }] };
+    expect(providerStatus(p, undefined, 1_000)).toBe("cooling");
+    expect(providerStatus(p, undefined, 2_001)).toBe("working");
+  });
+});
+
+describe("keyFormProblem", () => {
+  const ok = { value: "sk-abc", label: "", existingLabels: ["key-1", "work"] };
+  it("accepts a plain key with or without a free name", () => {
+    expect(keyFormProblem(ok)).toBeNull();
+    expect(keyFormProblem({ ...ok, label: "my key_2.b-c" })).toBeNull();
+    expect(keyFormProblem({ ...ok, value: "x".repeat(4096) })).toBeNull();
+  });
+  it("refuses what the server refuses, in the reader's language", () => {
+    expect(keyFormProblem({ ...ok, value: "sk abc" })).toBe("keyValueBad");
+    expect(keyFormProblem({ ...ok, value: "sk-\nabc" })).toBe("keyValueBad");
+    expect(keyFormProblem({ ...ok, value: "x".repeat(4097) })).toBe("keyValueBad");
+    expect(keyFormProblem({ ...ok, label: "env" })).toBe("keyLabelBad");
+    expect(keyFormProblem({ ...ok, label: "kişisel" })).toBe("keyLabelBad");
+    expect(keyFormProblem({ ...ok, label: "x".repeat(41) })).toBe("keyLabelBad");
+  });
+  it("never silently replaces a key with the same name", () => {
+    expect(keyFormProblem({ ...ok, label: " work " })).toBe("keyLabelTaken");
+  });
+});
+
+describe("customEndpointProblem", () => {
+  const ok = { id: "my-server", baseUrl: "http://localhost:8000/v1", existingIds: ["groq", "Office"] };
+  it("accepts a fresh id and an http(s) URL", () => {
+    expect(customEndpointProblem(ok)).toBeNull();
+    expect(customEndpointProblem({ ...ok, baseUrl: "https://gw.example.com/v1/" })).toBeNull();
+  });
+  it("refuses bad ids, taken ids (case-insensitive) and bad URLs", () => {
+    expect(customEndpointProblem({ ...ok, id: "" })).toBe("customIdBad");
+    expect(customEndpointProblem({ ...ok, id: "sunucu-ş" })).toBe("customIdBad");
+    expect(customEndpointProblem({ ...ok, id: "a/b" })).toBe("customIdBad");
+    expect(customEndpointProblem({ ...ok, id: "GROQ" })).toBe("customIdTaken");
+    expect(customEndpointProblem({ ...ok, id: "office" })).toBe("customIdTaken");
+    expect(customEndpointProblem({ ...ok, baseUrl: "localhost:8000" })).toBe("customUrlBad");
+    expect(customEndpointProblem({ ...ok, baseUrl: "ftp://host/v1" })).toBe("customUrlBad");
+    expect(customEndpointProblem({ ...ok, baseUrl: "" })).toBe("customUrlBad");
+  });
+});
+
+describe("aliasProblem", () => {
+  const m = (handle: string, target = "groq/llama", fallbacks: string[] = []) => ({ handle, kind: "model" as const, target, fallbacks });
+  it("accepts a valid list", () => {
+    expect(isModelRef("openrouter/meta/llama:free")).toBe(true);
+    expect(aliasProblem([m("fast"), { handle: "@smart", kind: "auto", target: "", fallbacks: [] }, { handle: "team", kind: "preset", target: "preset/team", fallbacks: [] }])).toBeNull();
+  });
+  it("finds empty, bad and duplicate handles the way the server compares them", () => {
+    expect(aliasProblem([m("  ")])).toEqual({ key: "aliasHandleEmpty" });
+    expect(aliasProblem([m("hızlı")])).toEqual({ key: "aliasHandleBad", handle: "hızlı" });
+    expect(aliasProblem([m("Fast"), m("@fast")])).toEqual({ key: "aliasHandleTaken", handle: "fast" });
+  });
+  it("finds a bad target, a bad fallback (the server would drop it silently) and a missing preset", () => {
+    expect(aliasProblem([m("a", "llama")])).toEqual({ key: "aliasTargetBad", handle: "a", ref: "llama" });
+    expect(aliasProblem([m("a", "groq/x", ["groq/y", "oops"])])).toEqual({ key: "aliasFallbackBad", handle: "a", ref: "oops" });
+    expect(aliasProblem([{ handle: "p", kind: "preset", target: "preset/", fallbacks: [] }])).toEqual({ key: "aliasPresetMissing", handle: "p" });
+  });
+});
+
+describe("presetProblem", () => {
+  const ok = { isNew: true, slug: "team", models: ["groq/llama"], temperature: "", maxTokens: "", existingSlugs: ["daily"] };
+  it("accepts a valid preset and decimal commas", () => {
+    expect(presetProblem(ok)).toBeNull();
+    expect(presetProblem({ ...ok, temperature: "0,7", maxTokens: "2048" })).toBeNull();
+    expect(parseDecimal("0,7")).toBe(0.7);
+    expect(parseDecimal(" ")).toBeNull();
+    expect(Number.isNaN(parseDecimal("1e3") as number)).toBe(true);
+  });
+  it("refuses a new preset that would replace a saved one, but not an edit of it", () => {
+    expect(presetProblem({ ...ok, slug: "daily" })).toEqual({ key: "presetSlugTaken" });
+    expect(presetProblem({ ...ok, isNew: false, slug: "daily" })).toBeNull();
+  });
+  it("names the problem instead of dropping the value", () => {
+    expect(presetProblem({ ...ok, slug: "takım" })).toEqual({ key: "presetSlugBad" });
+    expect(presetProblem({ ...ok, models: [] })).toEqual({ key: "presetModelsMissing" });
+    expect(presetProblem({ ...ok, models: ["groq/llama", "llama"] })).toEqual({ key: "presetModelBad", ref: "llama" });
+    expect(presetProblem({ ...ok, temperature: "warm" })).toEqual({ key: "presetTemperatureBad" });
+    expect(presetProblem({ ...ok, temperature: "-1" })).toEqual({ key: "presetTemperatureBad" });
+    expect(presetProblem({ ...ok, temperature: "2.5" })).toEqual({ key: "presetTemperatureBad" });
+    expect(presetProblem({ ...ok, maxTokens: "1.5" })).toEqual({ key: "presetMaxTokensBad" });
+    expect(presetProblem({ ...ok, maxTokens: "0" })).toEqual({ key: "presetMaxTokensBad" });
   });
 });

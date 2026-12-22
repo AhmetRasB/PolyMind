@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { installFacts, installNotes, looksLikeGitSource } from "./logic.ts";
+import { installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
 
 const entry = { displayName: "Sales", name: "sales", kind: "git" as const, url: "https://github.com/o/r", collection: "Bundled", skills: 3, commands: 2, mcpServers: ["crm"], license: "MIT", version: "1.0.0" };
 
@@ -38,5 +38,18 @@ describe("installNotes", () => {
   it("reports MCP servers and ignored hooks", () => {
     expect(installNotes({ mcpServers: ["crm", "mail"], hooksIgnored: ["PreToolUse"] })).toEqual({ mcpServers: ["crm", "mail"], hooksIgnored: true });
     expect(installNotes({ mcpServers: [], hooksIgnored: [] })).toEqual({ mcpServers: [], hooksIgnored: false });
+  });
+});
+
+describe("unsupportedGitSource", () => {
+  it("catches links the gateway will not download from", () => {
+    for (const v of ["http://example.com/a/b", "ssh://git@github.com/a/b", "git@github.com:a/b.git", "file:///tmp/x", "git://host/a"]) {
+      expect(unsupportedGitSource(v), v).toBe(true);
+    }
+  });
+  it("lets https links, GitHub shorthand and folders through", () => {
+    for (const v of ["https://github.com/o/r", "owner/repo", "~/skills/x", "./x", "C:\\skills\\x", "/Users/me/my@skills"]) {
+      expect(unsupportedGitSource(v), v).toBe(false);
+    }
   });
 });

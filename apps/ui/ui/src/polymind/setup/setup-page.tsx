@@ -33,14 +33,18 @@ export function SetupPage() {
   const [message, setMessage] = createSignal<string | null>(null);
   let seeded = false;
 
-  createEffect(
-    () => advertised(METHOD.providers),
-    (ok) => {
-      if (ok) {
-        void loadProviders().catch((e) => setMessage(formatUiError(e)));
-      }
-    },
-  );
+  const reload = () => {
+    setMessage(null);
+    void loadProviders().catch((e) => setMessage(formatUiError(e)));
+  };
+  // The memo matters: an effect's apply runs every time its compute runs, and `advertised()` re-runs on every gateway
+  // snapshot change. Without it the provider list would be fetched again on each of them.
+  const ready = createMemo(() => advertised(METHOD.providers));
+  createEffect(ready, (ok) => {
+    if (ok) {
+      reload();
+    }
+  });
 
   const keyless = createMemo(() => (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "none"));
   const keyed = createMemo(() =>
@@ -142,6 +146,20 @@ export function SetupPage() {
     openDefaultAgentMainChat(app); // POLYMIND: a bare /chat has no session and logs a not-found navigation error
   };
 
+  // A failed provider load must be visible (and retryable) on every step, not only while entering a key.
+  const LoadProblem = () => (
+    <Show when={step() !== "key" && message()}>
+      {(m) => (
+        <div class="pm-setup__actions" role="alert">
+          <p class="pm-setup__warn">{m()}</p>
+          <button class="btn btn--sm" type="button" onClick={reload}>
+            {L(SS.retry)}
+          </button>
+        </div>
+      )}
+    </Show>
+  );
+
   return (
     <div class="pm-setup">
       <header class="pm-setup__head">
@@ -160,6 +178,7 @@ export function SetupPage() {
               </p>
             </Show>
             <p class="pm-setup__muted">{L(SS.privacy)}</p>
+            <LoadProblem />
             <div class="pm-setup__actions">
               <button class="btn primary" type="button" onClick={() => setStep("pick")}>
                 {L(SS.start)}
@@ -175,6 +194,15 @@ export function SetupPage() {
           <section class="pm-setup__card">
             <h2>{L(SS.pickTitle)}</h2>
             <p class="pm-setup__muted">{L(SS.pickBody)}</p>
+            <LoadProblem />
+            <Show when={providers() === null && !message()}>
+              <p class="pm-setup__muted" role="status">
+                {L(SS.loading)}
+              </p>
+            </Show>
+            <Show when={providers() !== null && keyed().length === 0}>
+              <p class="pm-setup__muted">{L(SS.noProviders)}</p>
+            </Show>
             <ul class="pm-setup__list">
               <For each={keyed()}>
                 {(p) => {
@@ -246,7 +274,13 @@ export function SetupPage() {
                 </Show>
 
                 <Show when={outcome()?.state !== "ok"}>
-                  <div class="pm-setup__field">
+                  <form
+                    class="pm-setup__field"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      void saveAndTest();
+                    }}
+                  >
                     <label>{L(SS.pasteKey)}</label>
                     <SettingsSecretInput
                       ariaLabel={L(SS.keyAria).replace("{name}", p().displayName)}
@@ -261,7 +295,7 @@ export function SetupPage() {
                     <Show when={prefixWarn()}>
                       <span class="pm-setup__note">{L(SS.prefixHint)} {g()!.prefix}</span>
                     </Show>
-                  </div>
+                  </form>
                 </Show>
 
                 <Show when={outcome()?.state === "ok"}>

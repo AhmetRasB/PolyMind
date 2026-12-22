@@ -16,7 +16,8 @@ import { ErrorNote } from "./ui.tsx";
 type DocFile = {
   name: string;
   path: string;
-  ext: string;
+  /** null for a file without an extension (README, Makefile). */
+  ext: string | null;
   size: number;
   modifiedAt: number;
   openable: boolean;
@@ -73,15 +74,18 @@ export function DocumentsPanel(props: { gateway: StudioGateway }) {
               <For each={list()} keyed={(f) => f.path}>
                 {(f) => (
                   <SettingsRow
+                    stackedOnNarrow
                     title={
                       <>
                         <span class="studio-doc-icon" aria-hidden="true">
-                          {f().ext.slice(0, 4)}
+                          {(f().ext ?? "").slice(0, 4)}
                         </span>
                         {f().name}
                       </>
                     }
-                    description={`${formatBytes(f().size)} · ${formatRelativeTimestamp(f().modifiedAt)}`}
+                    description={[formatBytes(f().size), f().modifiedAt > 0 ? formatRelativeTimestamp(f().modifiedAt) : ""]
+                      .filter(Boolean)
+                      .join(" · ")}
                     control={
                       <span class="studio-row-actions">
                         <button

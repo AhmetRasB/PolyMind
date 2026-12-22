@@ -59,6 +59,7 @@ const S = {
   testOk: ["Connection works.", "Bağlantı çalışıyor."],
   testOkAs: ["Connection works ({who}).", "Bağlantı çalışıyor ({who})."],
   testFail: ["Connection failed: {detail}", "Bağlantı kurulamadı: {detail}"],
+  testFailBare: ["Connection failed.", "Bağlantı kurulamadı."],
   testSimulated: ["Simulated check, nothing was sent to the platform.", "Simülasyon denemesi, platforma hiçbir şey gönderilmedi."],
   testAt: ["checked {ago}", "{ago} denendi"],
   // add

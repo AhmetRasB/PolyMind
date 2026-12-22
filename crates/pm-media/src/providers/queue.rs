@@ -189,16 +189,16 @@ impl MediaProvider for Fal {
         let id = "fal";
         let v = &["1280x720", "720x1280", "1024x1024"];
         vec![
-            model_info(id, "fal-ai/flux/schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
-            model_info(id, "fal-ai/flux/dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
-            model_info(id, "fal-ai/flux-pro/v1.1", MediaKind::Image, "FLUX1.1 pro", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
-            model_info(id, "fal-ai/flux-2/klein/4b", MediaKind::Image, "FLUX.2 klein 4B", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
-            model_info(id, "fal-ai/kling-video/v3/standard/text-to-video", MediaKind::Video, "Kling 3 Standard", false).sizes(v).desc("Image-to-video is used automatically when an input image is given").price("pay per use").done(),
-            model_info(id, "fal-ai/wan/v2.7/text-to-video", MediaKind::Video, "Wan 2.7", false).sizes(v).price("pay per use").done(),
-            model_info(id, "fal-ai/minimax/hailuo-2.3/standard/text-to-video", MediaKind::Video, "Hailuo 2.3 Standard", false).sizes(v).price("pay per use").done(),
-            model_info(id, "fal-ai/ltx-2.3/text-to-video/fast", MediaKind::Video, "LTX 2.3 Fast", false).sizes(v).price("pay per use (cheap)").done(),
-            model_info(id, "fal-ai/veo3.1", MediaKind::Video, "Veo 3.1", false).sizes(v).price("pay per use (premium)").done(),
-            model_info(id, "fal-ai/veo3.1/fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(v).price("pay per use").done(),
+            model_info(id, "fal-ai/flux/schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "fal-ai/flux/dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "fal-ai/flux-pro/v1.1", MediaKind::Image, "FLUX1.1 pro", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "fal-ai/flux-2/klein/4b", MediaKind::Image, "FLUX.2 klein 4B", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "fal-ai/kling-video/v3/standard/text-to-video", MediaKind::Video, "Kling 3 Standard", false).sizes(v).desc("Image-to-video is used automatically when an input image is given").done(),
+            model_info(id, "fal-ai/wan/v2.7/text-to-video", MediaKind::Video, "Wan 2.7", false).sizes(v).done(),
+            model_info(id, "fal-ai/minimax/hailuo-2.3/standard/text-to-video", MediaKind::Video, "Hailuo 2.3 Standard", false).sizes(v).done(),
+            model_info(id, "fal-ai/ltx-2.3/text-to-video/fast", MediaKind::Video, "LTX 2.3 Fast", false).sizes(v).done(),
+            model_info(id, "fal-ai/veo3.1", MediaKind::Video, "Veo 3.1", false).sizes(v).done(),
+            model_info(id, "fal-ai/veo3.1/fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(v).done(),
         ]
     }
 
@@ -206,7 +206,7 @@ impl MediaProvider for Fal {
         let key = require_key(&self.secrets, "fal").await?;
         let h = [("Authorization", format!("Key {key}"))];
         let (mut model, mut image) = (model.to_string(), None);
-        if req.kind == Some(MediaKind::Video) && req.input_path.is_some() {
+        if req.kind == Some(MediaKind::Video) && input_path(req).is_some() {
             let (b, n) = read_input(req).await?;
             image = Some(input_data_uri(&b, &n));
             model = fal_i2v_endpoint(&model);
@@ -333,19 +333,19 @@ impl MediaProvider for Replicate {
     async fn models(&self) -> Vec<MediaModelInfo> {
         let id = "replicate";
         vec![
-            model_info(id, "black-forest-labs/flux-schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use (cheap)").done(),
-            model_info(id, "black-forest-labs/flux-dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).price("pay per use").done(),
-            model_info(id, "google/veo-3.1-fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(&["1280x720", "720x1280"]).price("pay per use").done(),
-            model_info(id, "minimax/video-01", MediaKind::Video, "MiniMax Video-01 (Hailuo)", false).price("pay per use").done(),
-            model_info(id, "google/lyria-2", MediaKind::Music, "Lyria 2 (music)", false).desc("Fixed-length clip").price("pay per use").done(),
-            model_info(id, "stability-ai/stable-audio-2.5", MediaKind::Music, "Stable Audio 2.5", false).desc("Up to ~3 minutes").price("pay per use").done(),
+            model_info(id, "black-forest-labs/flux-schnell", MediaKind::Image, "FLUX.1 schnell", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "black-forest-labs/flux-dev", MediaKind::Image, "FLUX.1 dev", false).sizes(&["1024x1024", "1344x768", "768x1344"]).done(),
+            model_info(id, "google/veo-3.1-fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(&["1280x720", "720x1280"]).done(),
+            model_info(id, "minimax/video-01", MediaKind::Video, "MiniMax Video-01 (Hailuo)", false).done(),
+            model_info(id, "google/lyria-2", MediaKind::Music, "Lyria 2 (music)", false).desc("Fixed-length clip").done(),
+            model_info(id, "stability-ai/stable-audio-2.5", MediaKind::Music, "Stable Audio 2.5", false).desc("Up to ~3 minutes").done(),
         ]
     }
 
     async fn generate(&self, model: &str, req: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         let key = require_key(&self.secrets, "replicate").await?;
         let h = [bearer(&key)];
-        let image = match (req.kind, &req.input_path) {
+        let image = match (req.kind, input_path(req)) {
             (Some(MediaKind::Video), Some(_)) => {
                 let (b, n) = read_input(req).await?;
                 Some(input_data_uri(&b, &n))
@@ -408,19 +408,17 @@ impl MediaProvider for Runway {
             model_info("runway", "gen4_turbo", MediaKind::Video, "Runway Gen-4 Turbo (image to video)", false)
                 .desc("Needs an input image")
                 .sizes(&["1280x720", "720x1280"])
-                .price("pay per use")
                 .done(),
             model_info("runway", "gen4.5", MediaKind::Video, "Runway Gen-4.5 (image to video)", false)
                 .desc("Needs an input image")
                 .sizes(&["1280x720", "720x1280"])
-                .price("pay per use")
                 .done(),
         ]
     }
 
     async fn generate(&self, model: &str, req: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         let key = require_key(&self.secrets, "runway").await?;
-        if req.input_path.is_none() {
+        if input_path(req).is_none() {
             return Err(ProviderError::bad_request("Runway models need an input image (image-to-video)"));
         }
         let (b, n) = read_input(req).await?;

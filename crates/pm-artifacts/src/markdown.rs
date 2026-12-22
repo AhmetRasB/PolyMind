@@ -175,7 +175,20 @@ impl Conv {
                 TagEnd::BlockQuote(_) => self.quote = self.quote.saturating_sub(1),
                 TagEnd::CodeBlock => {
                     if let Some(c) = self.code.take() {
-                        self.blocks.push(Block::Code { text: c.trim_end_matches('\n').to_string() });
+                        let text = c.trim_end_matches('\n').to_string();
+                        if self.list_depth > 0 {
+                            // A code block inside a list item ("1. Run:" + fenced block) stays in
+                            // that item as code runs on their own lines: pushing a block here
+                            // would print it above the whole list and split the numbering.
+                            if self.runs.iter().any(|r| !r.text.trim().is_empty()) {
+                                self.runs.push(Run { text: "\n".into(), ..Default::default() });
+                            }
+                            self.item_para_break = false;
+                            self.runs.push(Run { text, code: true, ..Default::default() });
+                            self.item_para_break = true;
+                        } else {
+                            self.blocks.push(Block::Code { text });
+                        }
                     }
                 }
                 TagEnd::List(_) => {
@@ -251,6 +264,8 @@ impl Conv {
             Event::HardBreak => self.push_text("\n", false),
             Event::Rule => self.blocks.push(Block::Paragraph { text: "* * *".into(), align: Align::Center }),
             Event::TaskListMarker(done) => self.push_text(if done { "☑ " } else { "☐ " }, false),
+            // `<br>` is common in model-written table cells; it is a line break, not markup to drop.
+            Event::InlineHtml(h) if is_br(&h) => self.push_text("\n", false),
             Event::Html(_) | Event::InlineHtml(_) => {}
             _ => {}
         }
@@ -265,4 +280,9 @@ impl Conv {
         self.flush_images();
         self.blocks
     }
+}
+
+fn is_br(h: &str) -> bool {
+    let t: String = h.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_ascii_lowercase();
+    matches!(t.as_str(), "<br>" | "<br/>" | "</br>")
 }

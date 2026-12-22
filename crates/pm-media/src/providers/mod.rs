@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use pm_types::{MediaProvider, SecretStore};
 
-/// All built-in providers, free ones first.
+/// All built-in providers, keyless and local ones first.
 pub fn builtin(secrets: Arc<dyn SecretStore>) -> Vec<Arc<dyn MediaProvider>> {
     use oai::{Flavor, OaiProvider};
     vec![

@@ -135,7 +135,8 @@ the tests check (all XML well-formed, every relationship target exists, every pa
 ```
 
 ICS: RFC 3339 times become UTC; local times (`2026-12-22T14:00`) are written floating (+ `X-WR-TIMEZONE` when
-`timezone` is given); `all_day` uses dates (`end` is the last day, inclusive); lines folded at 75 octets; `METHOD:REQUEST`
+`timezone` is given); an `end` without offset after a `start` with one is read on the start's clock, while an `end` with
+an offset after a floating `start` is rejected; `all_day` uses dates (`end` is the last day, inclusive); lines folded at 75 octets; `METHOD:REQUEST`
 when there are attendees, else `PUBLISH`. EML: UTF-8 base64 bodies, RFC 2047 subjects/names, RFC 2231 file names,
 header-injection (CR/LF) rejected, `X-Unsent: 1` so Outlook opens it as an editable draft. Nothing is ever sent.
 

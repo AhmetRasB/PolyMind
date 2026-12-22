@@ -250,9 +250,18 @@ impl Tool for ArtifactTool {
             let fallback = if title.trim().is_empty() { kind.label().to_string() } else { title };
             let name = sanitize_filename(hint.as_deref().unwrap_or(&fallback), &fallback, rendered.ext);
             let path = write_unique(&dir, &name, &rendered.bytes)?;
+            // Cancelled while the file was being written: the caller already reported
+            // "Cancelled.", so take the file back out instead of leaving an orphan.
+            if cancel.is_cancelled() {
+                let _ = std::fs::remove_file(&path);
+                return Err(ArtifactError::Render("cancelled".into()));
+            }
             Ok((path, rendered))
         });
+        // `biased`: a render that already finished (file on disk) is reported as created even if
+        // the cancel lands in the same instant, so the reply always matches the disk.
         let res = tokio::select! {
+            biased;
             r = fut => r,
             _ = ctx.cancel.cancelled() => return ToolOutput::err("Cancelled."),
         };

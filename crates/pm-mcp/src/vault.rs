@@ -85,6 +85,18 @@ pub(crate) async fn resolve_for_start(secrets: Option<&Arc<dyn SecretStore>>, cf
     }
 }
 
+/// Blank out every credential value in `cfg` (for copies that leave the manager, such as status events). Empty values
+/// stay empty so a listener can still tell "not set" from "set".
+pub(crate) fn redact(cfg: &mut McpServerConfig) {
+    for (_, value) in secret_slots(cfg) {
+        if !value.is_empty() {
+            *value = REDACTED.to_string();
+        }
+    }
+}
+
+pub(crate) const REDACTED: &str = "[redacted]";
+
 /// Delete keychain entries of `old` that `new` no longer has (`new = None`: the server was removed).
 pub(crate) async fn purge(secrets: &Arc<dyn SecretStore>, old: &McpServerConfig, new: Option<&McpServerConfig>) {
     let keep: Vec<String> = new.filter(|n| n.name == old.name).map(labels).unwrap_or_default();

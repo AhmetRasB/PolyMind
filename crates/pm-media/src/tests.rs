@@ -75,6 +75,11 @@ enum Mode {
     Hang,
     RateLimitOnce,
     Slow,
+    /// Writes one file, then fails (a partial result).
+    PartialFail,
+    /// Ignores the cancellation token and takes long.
+    Deaf,
+    Panic,
 }
 
 struct Fake {
@@ -114,6 +119,16 @@ impl MediaProvider for Fake {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await.map(|a| vec![a])
             }
+            Mode::PartialFail => {
+                util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1], "png").await?;
+                Err(ProviderError::bad_request("second image failed"))
+            }
+            Mode::Deaf => {
+                util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1], "png").await?;
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err(ProviderError::other("too late"))
+            }
+            Mode::Panic => panic!("provider bug"),
             _ => {
                 let a = util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await?;
                 let b = util::save_bytes(out_dir, b"hello".to_vec(), "txt").await?;
@@ -205,7 +220,7 @@ async fn lifecycle_and_naming() {
     let j = &done[0];
     assert_eq!(j.status, MediaJobStatus::Succeeded);
     assert_eq!(j.assets.len(), 2);
-    let day = date_dir_name(now_ms());
+    let day = util::local_date_dir_name(now_ms());
     let p0 = PathBuf::from(&j.assets[0].path);
     assert_eq!(p0.file_name().unwrap().to_string_lossy(), format!("{}-1.png", j.id));
     assert_eq!(PathBuf::from(&j.assets[1].path).file_name().unwrap().to_string_lossy(), format!("{}-2.txt", j.id));
@@ -326,8 +341,8 @@ async fn missing_key_error_message() {
 
 #[test]
 fn civil_dates() {
-    assert_eq!(date_dir_name(0), "1970-01-01");
-    assert_eq!(date_dir_name(1_798_761_600_000), "2027-01-01");
+    assert_eq!(util::date_dir_name(0), "1970-01-01");
+    assert_eq!(util::date_dir_name(1_798_761_600_000), "2027-01-01");
     assert_eq!(util::civil(1_798_761_600_000).6, 5);
 }
 
@@ -375,6 +390,187 @@ async fn running_job_is_never_reported_interrupted() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     wait_done(&hub, 1).await;
+}
+
+/// Day folder entries that are scratch (`.pmtmp-*`).
+fn scratch_left(dir: &Path) -> Vec<PathBuf> {
+    let mut v = vec![];
+    for day in std::fs::read_dir(dir).unwrap().flatten() {
+        if day.path().is_dir() {
+            for e in std::fs::read_dir(day.path()).unwrap().flatten() {
+                if e.file_name().to_string_lossy().starts_with(".pmtmp-") {
+                    v.push(e.path());
+                }
+            }
+        }
+    }
+    v
+}
+
+#[tokio::test]
+async fn partial_failure_leaves_no_scratch_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::PartialFail), dir.path(), None);
+    hub.register(Fake::new("b", Mode::Ok));
+    hub.generate(req(&["a/m1", "b/m1"])).await.unwrap();
+    let done = wait_done(&hub, 2).await;
+    assert!(done.iter().any(|j| j.status == MediaJobStatus::Failed));
+    let ok = done.iter().find(|j| j.status == MediaJobStatus::Succeeded).unwrap();
+    assert!(ok.assets.iter().all(|a| PathBuf::from(&a.path).is_file()));
+    assert!(scratch_left(dir.path()).is_empty(), "{:?}", scratch_left(dir.path()));
+}
+
+#[tokio::test]
+async fn cancel_stops_a_provider_that_ignores_the_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Deaf), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let t = std::time::Instant::now();
+    hub.cancel(&jobs[0].id);
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Cancelled);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    assert!(scratch_left(dir.path()).is_empty());
+}
+
+#[tokio::test]
+async fn panicking_provider_fails_the_job_instead_of_hanging() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Panic), dir.path(), None);
+    hub.generate(req(&["a/m1"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Failed);
+    assert!(done[0].error.as_deref().unwrap().contains("stopped unexpectedly"));
+    assert!(hub.cancels.lock().unwrap().is_empty(), "job must be unregistered");
+}
+
+#[tokio::test]
+async fn stale_scratch_is_swept_and_fresh_or_real_files_are_kept() {
+    let dir = tempfile::tempdir().unwrap();
+    let day = dir.path().join("2026-12-21");
+    std::fs::create_dir_all(day.join(".pmtmp-job1")).unwrap();
+    std::fs::write(day.join(".pmtmp-job1").join("x.png"), b"x").unwrap();
+    std::fs::write(day.join(".pmtmp-abc.png"), b"x").unwrap();
+    std::fs::write(day.join("job-1.png"), b"x").unwrap();
+    std::fs::create_dir_all(day.join("deeper")).unwrap();
+    std::fs::write(day.join("deeper").join(".pmtmp-keep.png"), b"x").unwrap();
+    assert_eq!(util::remove_stale_scratch(dir.path(), Duration::from_secs(3600)), 0);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(util::remove_stale_scratch(dir.path(), Duration::ZERO), 2);
+    assert!(!day.join(".pmtmp-job1").exists() && !day.join(".pmtmp-abc.png").exists());
+    assert!(day.join("job-1.png").is_file());
+    assert!(day.join("deeper").join(".pmtmp-keep.png").is_file(), "only the day folders are swept");
+    assert_eq!(util::remove_stale_scratch(&dir.path().join("missing"), Duration::ZERO), 0);
+}
+
+#[test]
+fn local_day_folder_uses_the_local_calendar_date() {
+    let now = now_ms();
+    let name = util::local_date_dir_name(now);
+    assert_eq!(name.len(), 10);
+    let expect = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert!(name == expect || util::local_date_dir_name(now_ms()) == expect, "{name} vs {expect}");
+}
+
+#[test]
+fn request_helpers() {
+    let mut r = req(&["a/m1"]);
+    assert_eq!(util::input_path(&r), None);
+    r.input_path = Some("   ".into());
+    assert_eq!(util::input_path(&r), None, "a blank path is no input file");
+    r.input_path = Some(" /x/y.png ".into());
+    assert_eq!(util::input_path(&r), Some("/x/y.png"));
+    for (l, want) in [(None, None), (Some(""), None), (Some("auto"), None), (Some("AUTO"), None), (Some("tr-TR"), Some("tr")), (Some("EN_us"), Some("en"))] {
+        r.language = l.map(String::from);
+        assert_eq!(util::lang_hint(&r).as_deref(), want, "{l:?}");
+    }
+    assert_eq!(util::audio_ext_from_name("clip.M4A"), "m4a");
+    assert_eq!(util::audio_ext_from_name("clip"), "wav");
+    assert_eq!(util::audio_ext_from_name("audio"), "wav");
+    assert_eq!(util::audio_ext_from_name("a.longextension"), "wav");
+}
+
+#[test]
+fn status_mapping() {
+    assert!(util::map_status(408, None, "").is_retryable());
+    assert!(matches!(util::map_status(414, None, "URI too long"), ProviderError::BadRequest { .. }));
+    assert!(matches!(util::map_status(402, None, r#"{"error":{"message":"Free limit reached"}}"#), ProviderError::RateLimited { .. }));
+    assert!(matches!(util::map_status(402, None, "no balance"), ProviderError::QuotaExhausted { .. }));
+}
+
+#[test]
+fn jpeg_size_skips_fill_bytes_and_standalone_markers() {
+    // SOI, fill byte, RST0, APP0 (len 4), SOF0 with 16x8
+    let mut b = vec![0xFF, 0xD8, 0xFF, 0xFF, 0xD0, 0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00];
+    b.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08, 0x00, 0x08, 0x00, 0x10, 0x03, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(util::image_dimensions(&b), Some((16, 8)));
+}
+
+#[tokio::test]
+async fn oversized_and_blank_inputs_are_rejected_before_reading() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("huge.wav");
+    std::fs::File::create(&big).unwrap().set_len(util::MAX_INPUT_BYTES + 1).unwrap();
+    let mut r = req(&["a/m1"]);
+    r.input_path = Some(big.to_string_lossy().into());
+    let e = util::read_input(&r).await.unwrap_err();
+    assert!(e.to_string().contains("too large"), "{e}");
+    r.input_path = Some(" ".into());
+    assert!(util::read_input(&r).await.unwrap_err().to_string().contains("input file is required"));
+}
+
+#[tokio::test]
+async fn runway_with_a_blank_input_path_asks_for_an_image() {
+    let secrets = Arc::new(Secrets::default());
+    secrets.set("runway", "default", "k").await.unwrap();
+    let p = providers::queue::Runway::new(secrets);
+    let mut r = req(&["runway/gen4_turbo"]);
+    r.kind = Some(MediaKind::Video);
+    r.input_path = Some("".into());
+    let dir = tempfile::tempdir().unwrap();
+    let e = p.generate("gen4_turbo", &r, dir.path(), CancellationToken::new()).await.unwrap_err();
+    assert!(e.to_string().contains("need an input image"), "{e}");
+}
+
+#[tokio::test]
+async fn transcription_language_auto_is_left_out_and_regions_are_trimmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("a.wav");
+    std::fs::write(&input, util::pcm_to_wav(&[0u8; 64], 16000)).unwrap();
+    let secrets = Arc::new(Secrets::default());
+    secrets.set("groq", "default", "k").await.unwrap();
+    for (lang, want) in [("auto", None), ("tr-TR", Some("tr"))] {
+        let (base, seen) = mockhttp::serve(vec![mockhttp::Canned::json(serde_json::json!({ "text": "Merhaba" }))]).await;
+        let p = providers::oai::OaiProvider::new(providers::oai::Flavor::Groq, secrets.clone()).with_base(&base);
+        let r = MediaRequest { kind: Some(MediaKind::Transcription), input_path: Some(input.to_string_lossy().into()), language: Some(lang.into()), ..Default::default() };
+        let out = p.generate("whisper-large-v3", &r, dir.path(), CancellationToken::new()).await.unwrap();
+        assert_eq!(out[0].text.as_deref(), Some("Merhaba"));
+        let body = String::from_utf8_lossy(&seen.lock().unwrap()[0].body).to_string();
+        match want {
+            None => assert!(!body.contains("name=\"language\""), "{body}"),
+            Some(w) => assert!(body.contains(&format!("name=\"language\"\r\n\r\n{w}\r\n")), "{body}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn built_in_models_carry_no_pricing_text() {
+    let words = ["free", "paid", "price", "credit", "plan", "cheap", "pay per"];
+    for p in providers::builtin(Arc::new(Secrets::default())) {
+        for m in tokio::time::timeout(Duration::from_secs(5), p.models()).await.unwrap_or_default() {
+            assert!(m.price_hint.is_none(), "{}", m.model);
+            let text = format!("{} {}", m.display_name, m.description.unwrap_or_default()).to_lowercase();
+            assert!(!words.iter().any(|w| text.contains(w)), "{}: {text}", m.model);
+        }
+    }
+    for k in [MediaKind::Transcription, MediaKind::Speech] {
+        for m in ["gemini/gemini-transcribe-1", "groq/whisper-large-v3", "gemini/gemini-3.8-flash-tts", "local/whisper.cpp"] {
+            if let Some(r) = lang::turkish_reason(k, m) {
+                assert!(!r.to_lowercase().contains("free"), "{r}");
+            }
+        }
+    }
 }
 
 /// Live smoke test (network). Run with `cargo test -p pm-media -- --ignored --nocapture`.

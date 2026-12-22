@@ -146,11 +146,16 @@ impl KnowledgeStore {
         if content.chars().count() > 2000 {
             return Err(PmError::Invalid("memory too long (max 2000 characters); store a concise fact".into()));
         }
-        let tags: Vec<String> = tags
-            .iter()
-            .map(|t| t.trim().replace(',', " "))
-            .filter(|t| !t.is_empty())
-            .collect();
+        // tags come from the model too: keep them few and short
+        let mut clean: Vec<String> = Vec::new();
+        for t in tags {
+            let t: String = t.trim().replace(',', " ").chars().take(40).collect();
+            let t = t.trim().to_string();
+            if !t.is_empty() && !clean.contains(&t) && clean.len() < 12 {
+                clean.push(t);
+            }
+        }
+        let tags = clean;
         let pid = project_id.map(|s| s.to_string());
         self.with_db(move |c| {
             let now = now_ms();
@@ -553,6 +558,13 @@ impl KnowledgeStore {
         if name.trim().is_empty() {
             return Err(PmError::Invalid("document name is empty".into()));
         }
+        if text.len() as u64 > opts.max_file_bytes {
+            return Err(PmError::Invalid(format!(
+                "text too large ({} bytes, limit {})",
+                text.len(),
+                opts.max_file_bytes
+            )));
+        }
         let ck = collection.to_string();
         let cid = self.with_db(move |c| resolve_collection(c, &ck)).await?;
         let path = format!("text:{}", name.trim());
@@ -612,7 +624,11 @@ impl KnowledgeStore {
                 break;
             }
             seen.push(f.to_string_lossy().to_string());
-            let out = self.index_file(&cid, f, opts).await;
+            let Some(out) = self.index_file_cancellable(&cid, f, opts).await else {
+                report.cancelled = true;
+                break;
+            };
+            self.check_collection_alive(&cid, &out).await?;
             apply_outcome(&mut report, f, out);
         }
         // Only prune after a full walk: when the file limit cut the walk short, unseen
@@ -658,10 +674,43 @@ impl KnowledgeStore {
                 report.removed += 1;
                 continue;
             }
-            let out = self.index_file(&cid, &pb, opts).await;
+            let Some(out) = self.index_file_cancellable(&cid, &pb, opts).await else {
+                report.cancelled = true;
+                break;
+            };
+            self.check_collection_alive(&cid, &out).await?;
             apply_outcome(&mut report, &pb, out);
         }
         Ok(report)
+    }
+
+    /// `index_file`, but a cancel request stops it mid-file (a long PDF or a slow embedding
+    /// call) instead of after it. `None` = cancelled. Database writes are single transactions
+    /// running on a blocking thread, so a document is either fully replaced or left as it was.
+    async fn index_file_cancellable(&self, cid: &str, file: &Path, opts: &IngestOptions) -> Option<PmResult<Outcome>> {
+        match &opts.cancel {
+            Some(c) => tokio::select! {
+                biased;
+                _ = c.cancelled() => None,
+                r = self.index_file(cid, file, opts) => Some(r),
+            },
+            None => Some(self.index_file(cid, file, opts).await),
+        }
+    }
+
+    /// After a failed file, stop the whole ingest if its collection was deleted meanwhile,
+    /// instead of reporting every remaining file as skipped.
+    async fn check_collection_alive(&self, cid: &str, out: &PmResult<Outcome>) -> PmResult<()> {
+        if out.is_ok() {
+            return Ok(());
+        }
+        let id = cid.to_string();
+        let alive = self.with_db(move |c| collection_by_id(c, &id).map(|x| x.is_some())).await?;
+        if alive {
+            Ok(())
+        } else {
+            Err(PmError::NotFound("the collection was deleted while it was being indexed".into()))
+        }
     }
 
     async fn index_file(&self, cid: &str, file: &Path, opts: &IngestOptions) -> PmResult<Outcome> {
@@ -766,16 +815,29 @@ impl KnowledgeStore {
                 Some(id) => Some(id),
                 None => doc_row(&tx, &cid, &path)?.map(|r| r.id),
             };
-            let doc_id = match existing_id {
+            // the document (or its collection) may have been removed while chunks were embedded
+            let existing_id = match existing_id {
                 Some(id) => {
                     clear_chunks(&tx, &id)?;
-                    tx.execute(
-                        "UPDATE documents SET title=?1, hash=?2, size=?3, mtime=?4, chunk_count=?5, indexed_at=?6 WHERE id=?7",
-                        params![title, hash, size as i64, mtime, n as i64, now_ms(), id],
-                    )
-                    .map_err(dberr)?;
-                    id
+                    let updated = tx
+                        .execute(
+                            "UPDATE documents SET title=?1, hash=?2, size=?3, mtime=?4, chunk_count=?5, indexed_at=?6 WHERE id=?7",
+                            params![title, hash, size as i64, mtime, n as i64, now_ms(), id],
+                        )
+                        .map_err(dberr)?;
+                    if updated == 0 {
+                        // removed by the user meanwhile: do not bring it back
+                        return Err(PmError::NotFound("the document was removed while it was being indexed".into()));
+                    }
+                    Some(id)
                 }
+                None => None,
+            };
+            if existing_id.is_none() && collection_by_id(&tx, &cid)?.is_none() {
+                return Err(PmError::NotFound("the collection was deleted while it was being indexed".into()));
+            }
+            let doc_id = match existing_id {
+                Some(id) => id,
                 None => {
                     let id = new_id();
                     tx.execute(
@@ -1016,7 +1078,7 @@ fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<Skippe
     }
     let mut complete = true;
     let mut wb = ignore::WalkBuilder::new(root);
-    wb.follow_links(false).max_filesize(Some(opts.max_file_bytes));
+    wb.follow_links(false);
     if !opts.respect_ignore {
         wb.standard_filters(false);
     }
@@ -1025,11 +1087,34 @@ fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<Skippe
         !matches!(n.as_ref(), "node_modules" | ".git" | "target" | "__pycache__" | ".venv")
     });
     for ent in wb.build() {
-        let Ok(ent) = ent else { continue };
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                // An unreadable folder (permissions, a drive that went away) hides files that
+                // still exist: report it and do not prune, or their documents would be deleted.
+                // Bad .gitignore lines are only partial errors and do not hide files.
+                if e.is_io() && !e.is_partial() {
+                    complete = false;
+                    let reason = match e.io_error() {
+                        Some(io) => format!("cannot read folder: {io}"),
+                        None => format!("cannot read folder: {e}"),
+                    };
+                    skipped.push(SkippedFile { path: walk_err_path(&e).unwrap_or(root).to_string_lossy().to_string(), reason });
+                }
+                continue;
+            }
+        };
         if !ent.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
         if classify(ent.path()).is_none() {
+            continue;
+        }
+        if let Some(len) = ent.metadata().ok().map(|m| m.len()).filter(|l| *l > opts.max_file_bytes) {
+            skipped.push(SkippedFile {
+                path: ent.path().to_string_lossy().to_string(),
+                reason: format!("file too large ({len} bytes, limit {})", opts.max_file_bytes),
+            });
             continue;
         }
         if files.len() >= opts.max_files {
@@ -1044,6 +1129,14 @@ fn collect_files(root: &Path, opts: &IngestOptions) -> (Vec<PathBuf>, Vec<Skippe
     }
     files.sort();
     (files, skipped, complete)
+}
+
+fn walk_err_path(e: &ignore::Error) -> Option<&Path> {
+    match e {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => walk_err_path(err),
+        _ => None,
+    }
 }
 
 struct DocRow {

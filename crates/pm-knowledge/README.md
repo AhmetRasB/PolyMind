@@ -27,7 +27,10 @@ store.set_embedder(Some(Arc::new(OpenAiEmbedder::new("https://api.openai.com/v1"
   docx/pptx via zip+XML, html via html2text; scanned/binary/encrypted files are reported in `skipped`, never fatal),
   `ingest_text(coll, name, text, opts)`, `reindex_collection(coll, opts)` (changed -> re-chunk, vanished -> removed),
   `embed_pending(cancel)` (backfill vectors after enabling an embedder or switching models).
-  Change detection: size+mtime fast path, then SHA-256 content hash. Folder ingest prunes deleted files.
+  Change detection: size+mtime fast path, then SHA-256 content hash. Folder ingest prunes deleted files, but only
+  after a complete walk (not when the file limit was hit, a sub-folder could not be read, or the ingest was cancelled).
+  Text files may be UTF-8 or UTF-16 with a BOM. Files over `max_file_bytes` are listed in `skipped`. The cancel token
+  also stops a file that is mid-extraction or mid-embedding; each document is written in one transaction.
   Chunks ~1200 chars, 200 overlap, paragraph/line/sentence-aware; PDF/PPTX chunks never cross pages.
 - Retrieve: `search(query, &SearchOptions{collections, limit, per_document}) -> Vec<KnowledgeHit>` — FTS5 BM25 always
   (+ cosine over stored L2-normalised f32 blobs if an embedder is set) fused with reciprocal-rank fusion (k=60).

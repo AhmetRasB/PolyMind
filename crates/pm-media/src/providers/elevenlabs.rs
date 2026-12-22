@@ -1,4 +1,4 @@
-//! ElevenLabs: TTS, Scribe speech-to-text, music (free tier available).
+//! ElevenLabs: TTS, Scribe speech-to-text, music.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -47,13 +47,13 @@ impl MediaProvider for ElevenLabs {
     async fn models(&self) -> Vec<MediaModelInfo> {
         let names: Vec<&str> = VOICE_IDS.iter().map(|v| v.0).collect();
         vec![
-            model_info(ID, "eleven_v4", MediaKind::Speech, "Eleven v4", true).voices(&names).price("free tier (monthly credits)").done(),
-            model_info(ID, "eleven_flash_v2_5", MediaKind::Speech, "Eleven Flash v2.5", true).voices(&names).price("free tier (monthly credits)").done(),
-            model_info(ID, "eleven_multilingual_v2", MediaKind::Speech, "Eleven Multilingual v2", true).voices(&names).price("free tier (monthly credits)").done(),
-            model_info(ID, "eleven_v3", MediaKind::Speech, "Eleven v3", true).voices(&names).price("free tier (monthly credits)").done(),
-            model_info(ID, "scribe_v3", MediaKind::Transcription, "Scribe v3 (speech to text)", true).price("free tier (monthly credits)").done(),
-            model_info(ID, "scribe_v2", MediaKind::Transcription, "Scribe v2 (speech to text)", true).price("free tier (monthly credits)").done(),
-            model_info(ID, "music_v2_5", MediaKind::Music, "Eleven Music v2.5", false).desc("Up to 10 minutes; API needs a paid plan").price("paid plans").done(),
+            model_info(ID, "eleven_v4", MediaKind::Speech, "Eleven v4", true).voices(&names).done(),
+            model_info(ID, "eleven_flash_v2_5", MediaKind::Speech, "Eleven Flash v2.5", true).voices(&names).done(),
+            model_info(ID, "eleven_multilingual_v2", MediaKind::Speech, "Eleven Multilingual v2", true).voices(&names).done(),
+            model_info(ID, "eleven_v3", MediaKind::Speech, "Eleven v3", true).voices(&names).done(),
+            model_info(ID, "scribe_v3", MediaKind::Transcription, "Scribe v3 (speech to text)", true).done(),
+            model_info(ID, "scribe_v2", MediaKind::Transcription, "Scribe v2 (speech to text)", true).done(),
+            model_info(ID, "music_v2_5", MediaKind::Music, "Eleven Music v2.5", false).desc("Up to 10 minutes").done(),
         ]
     }
 
@@ -65,8 +65,8 @@ impl MediaProvider for ElevenLabs {
                 let url = tts_url(&voice_id(req.voice.as_deref()));
                 let mut body = serde_json::json!({ "text": req.prompt, "model_id": model });
                 // eleven_multilingual_v2 rejects language_code.
-                if let Some(l) = req.language.as_ref().filter(|_| model != "eleven_multilingual_v2") {
-                    body["language_code"] = l.split(['-', '_']).next().unwrap_or("en").into();
+                if let Some(l) = lang_hint(req).filter(|_| model != "eleven_multilingual_v2") {
+                    body["language_code"] = l.into();
                 }
                 let r = post_json(&url, &h, &body, &cancel).await?;
                 Ok(vec![save_bytes(out_dir, read_bytes(r, &cancel).await?, "mp3").await?])
@@ -76,8 +76,8 @@ impl MediaProvider for ElevenLabs {
                 let mut form = reqwest::multipart::Form::new()
                     .text("model_id", model.to_string())
                     .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-                if let Some(l) = &req.language {
-                    form = form.text("language_code", l.split(['-', '_']).next().unwrap_or("en").to_string());
+                if let Some(l) = lang_hint(req) {
+                    form = form.text("language_code", l);
                 }
                 let rb = client().post(format!("{BASE}/speech-to-text")).header("xi-api-key", &h[0].1).multipart(form);
                 let v = read_json(send(rb, &cancel).await?, &cancel).await?;

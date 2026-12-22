@@ -75,7 +75,9 @@ pub fn render_eml(spec: &EmailDraftSpec, opts: &RenderOptions) -> Result<Rendere
             return Err(ArtifactError::Invalid("attachments larger than 25 MB".into()));
         }
         let mime = a.mime.clone().filter(|m| valid_mime(m)).unwrap_or_else(|| guess_mime(&a.filename).to_string());
-        atts.push((a.filename.clone(), mime, data));
+        // An empty name would give `filename=""`, which mail apps show as a nameless blob.
+        let name = if a.filename.trim().is_empty() { "attachment".to_string() } else { a.filename.trim().to_string() };
+        atts.push((name, mime, data));
     }
 
     let mut out = h.join("\r\n");

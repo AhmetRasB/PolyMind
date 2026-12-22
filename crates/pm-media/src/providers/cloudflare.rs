@@ -1,4 +1,4 @@
-//! Cloudflare Workers AI REST API (free daily allowance).
+//! Cloudflare Workers AI REST API.
 //! Needs an API token (label "default") and the account id (label "account_id").
 
 use std::path::Path;
@@ -43,10 +43,6 @@ pub fn image_body(model: &str, prompt: &str, negative: Option<&str>, size: Optio
     b
 }
 
-fn lang_code(l: Option<&str>) -> String {
-    l.map(|l| l.split(['-', '_']).next().unwrap_or("en").to_lowercase()).unwrap_or_else(|| "en".into())
-}
-
 #[async_trait::async_trait]
 impl MediaProvider for Cloudflare {
     fn id(&self) -> &str {
@@ -54,12 +50,11 @@ impl MediaProvider for Cloudflare {
     }
 
     async fn models(&self) -> Vec<MediaModelInfo> {
-        let p = "free daily allowance";
         vec![
-            model_info(ID, "@cf/black-forest-labs/flux-1-schnell", MediaKind::Image, "FLUX.1 schnell", true).sizes(&["1024x1024"]).price(p).done(),
-            model_info(ID, "@cf/deepgram/aura-1", MediaKind::Speech, "Deepgram Aura 1", true).voices(&["angus", "asteria", "arcas", "orion", "orpheus", "athena", "luna", "zeus", "perseus", "helios", "hera", "stella"]).desc("English").price(p).done(),
-            model_info(ID, "@cf/openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).price(p).done(),
-            model_info(ID, "@cf/openai/whisper", MediaKind::Transcription, "Whisper", true).price(p).done(),
+            model_info(ID, "@cf/black-forest-labs/flux-1-schnell", MediaKind::Image, "FLUX.1 schnell", true).sizes(&["1024x1024"]).done(),
+            model_info(ID, "@cf/deepgram/aura-1", MediaKind::Speech, "Deepgram Aura 1", true).voices(&["angus", "asteria", "arcas", "orion", "orpheus", "athena", "luna", "zeus", "perseus", "helios", "hera", "stella"]).desc("English").done(),
+            model_info(ID, "@cf/openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).done(),
+            model_info(ID, "@cf/openai/whisper", MediaKind::Transcription, "Whisper", true).done(),
         ]
     }
 
@@ -111,8 +106,8 @@ impl MediaProvider for Cloudflare {
                 let (bytes, _) = read_input(req).await?;
                 let body = if model.contains("turbo") || model.contains("v3") {
                     let mut b = serde_json::json!({ "audio": b64_encode(&bytes) });
-                    if let Some(l) = &req.language {
-                        b["language"] = lang_code(Some(l)).into();
+                    if let Some(l) = lang_hint(req) {
+                        b["language"] = l.into();
                     }
                     b
                 } else {

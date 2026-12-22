@@ -51,6 +51,14 @@ pub fn ollama_serve_host(root: &str) -> Result<Option<String>, String> {
     }
 }
 
+/// Is `root` an address on this machine (so a server started here answers there)?
+pub fn is_local_root(root: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(root) else { return true };
+    let Some(host) = u.host_str() else { return true };
+    let h = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    matches!(h.as_str(), "localhost" | "::1" | "0.0.0.0" | "::") || h.starts_with("127.") || h.ends_with(".localhost")
+}
+
 /// `http://host:1234/v1` -> `http://host:1234`.
 pub fn lmstudio_root(base: &str) -> String {
     let b = base.trim().trim_end_matches('/');
@@ -73,6 +81,8 @@ pub struct InstallPlan {
     /// Can the command be run from here (winget / brew present)?
     pub available: bool,
     pub reason: Option<String>,
+    /// Stable key of `reason` for translations: no_winget | no_brew | linux_script | manual.
+    pub reason_code: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -133,20 +143,22 @@ fn runtime_url(id: &str) -> &'static str {
 /// The official, non-interactive install command for `runtime` on `os` (windows | macos | linux).
 pub fn install_plan(runtime: &str, os: &str, has_winget: bool, has_brew: bool) -> InstallPlan {
     let url = runtime_url(runtime).to_string();
-    let manual = |reason: &str| InstallPlan { method: "manual".into(), command: None, program: None, args: vec![], url: url.clone(), available: false, reason: Some(reason.into()) };
-    let (prog, args, method, present, missing): (&str, Vec<&str>, &str, bool, &str) = match (os, runtime) {
-        ("windows", OLLAMA) => ("winget", vec!["install", "--id", "Ollama.Ollama", "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], "winget", has_winget, "winget is not available; use the download page"),
-        ("windows", LMSTUDIO) => ("winget", vec!["install", "--id", "ElementLabs.LMStudio", "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], "winget", has_winget, "winget is not available; use the download page"),
-        ("macos", OLLAMA) => ("brew", vec!["install", "ollama"], "brew", has_brew, "Homebrew is not installed; use the download page"),
-        ("macos", LMSTUDIO) => ("brew", vec!["install", "--cask", "lm-studio"], "brew", has_brew, "Homebrew is not installed; use the download page"),
-        ("linux", OLLAMA) => return manual("On Linux use the official install script from the download page (it needs sudo)"),
-        _ => return manual("Download the installer from the official page"),
+    let manual = |(code, reason): (&str, &str)| InstallPlan { method: "manual".into(), command: None, program: None, args: vec![], url: url.clone(), available: false, reason: Some(reason.into()), reason_code: Some(code.into()) };
+    const NO_WINGET: (&str, &str) = ("no_winget", "winget is not available; use the download page");
+    const NO_BREW: (&str, &str) = ("no_brew", "Homebrew is not installed; use the download page");
+    let (prog, args, method, present, missing): (&str, Vec<&str>, &str, bool, (&str, &str)) = match (os, runtime) {
+        ("windows", OLLAMA) => ("winget", vec!["install", "--id", "Ollama.Ollama", "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], "winget", has_winget, NO_WINGET),
+        ("windows", LMSTUDIO) => ("winget", vec!["install", "--id", "ElementLabs.LMStudio", "-e", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity"], "winget", has_winget, NO_WINGET),
+        ("macos", OLLAMA) => ("brew", vec!["install", "ollama"], "brew", has_brew, NO_BREW),
+        ("macos", LMSTUDIO) => ("brew", vec!["install", "--cask", "lm-studio"], "brew", has_brew, NO_BREW),
+        ("linux", OLLAMA) => return manual(("linux_script", "On Linux use the official install script from the download page (it needs sudo)")),
+        _ => return manual(("manual", "Download the installer from the official page")),
     };
     if !present {
         return manual(missing);
     }
     let command = std::iter::once(prog).chain(args.iter().copied()).collect::<Vec<_>>().join(" ");
-    InstallPlan { method: method.into(), command: Some(command), program: Some(prog.into()), args: args.into_iter().map(String::from).collect(), url, available: true, reason: None }
+    InstallPlan { method: method.into(), command: Some(command), program: Some(prog.into()), args: args.into_iter().map(String::from).collect(), url, available: true, reason: None, reason_code: None }
 }
 
 /// Run an install plan (only plans from [`install_plan`], never user text). Returns the exit code.
@@ -155,7 +167,14 @@ pub async fn run_install(plan: &InstallPlan, cancel: &CancellationToken, on_line
     if plan.method != "winget" && plan.method != "brew" {
         return Err(LocalError::Unsupported("unknown install method".into()));
     }
-    crate::pull::run_streaming(prog, &plan.args, cancel, on_line).await
+    // A desktop app started from the Dock / Finder gets a minimal PATH without Homebrew's folder: run the binary
+    // that detection found, by its full path.
+    let resolved = match plan.method.as_str() {
+        "brew" => tokio::task::spawn_blocking(brew_binary).await.ok().flatten(),
+        _ => tokio::task::spawn_blocking(winget_binary).await.ok().flatten(),
+    };
+    let program = resolved.map(|p| p.display().to_string()).unwrap_or_else(|| prog.clone());
+    crate::pull::run_streaming(&program, &plan.args, cancel, on_line).await
 }
 
 // ------------------------------------------------------------------ discovery
@@ -180,6 +199,19 @@ pub fn lms_binary() -> Option<PathBuf> {
     find_in_path("lms").or_else(|| {
         let exe = if cfg!(windows) { "lms.exe" } else { "lms" };
         first_existing(vec![home_dir().map(|h| h.join(".lmstudio").join("bin").join(exe))])
+    })
+}
+
+/// Homebrew, also when its folder is not on PATH (apps started from the Dock / Finder).
+pub fn brew_binary() -> Option<PathBuf> {
+    find_in_path("brew").or_else(|| first_existing(vec![Some(PathBuf::from("/opt/homebrew/bin/brew")), Some(PathBuf::from("/usr/local/bin/brew")), Some(PathBuf::from("/home/linuxbrew/.linuxbrew/bin/brew"))]))
+}
+
+/// winget (an app execution alias under `%LOCALAPPDATA%\Microsoft\WindowsApps`).
+pub fn winget_binary() -> Option<PathBuf> {
+    find_in_path("winget").or_else(|| find_in_path("winget.exe")).or_else(|| {
+        let p = env_path("LOCALAPPDATA")?.join("Microsoft").join("WindowsApps").join("winget.exe");
+        std::fs::symlink_metadata(&p).is_ok().then_some(p)
     })
 }
 
@@ -251,7 +283,7 @@ pub async fn detect_runtimes(ep: &Endpoints) -> Vec<RuntimeInfo> {
     let (paths, tools) = tokio::task::spawn_blocking(|| {
         (
             (ollama_binary(), lms_binary(), lmstudio_app()),
-            (find_in_path("winget").is_some() || find_in_path("winget.exe").is_some(), find_in_path("brew").is_some() || PathBuf::from("/opt/homebrew/bin/brew").exists()),
+            (winget_binary().is_some(), brew_binary().is_some()),
         )
     })
     .await
@@ -310,8 +342,12 @@ pub async fn detect_runtimes(ep: &Endpoints) -> Vec<RuntimeInfo> {
     vec![ollama, lmstudio]
 }
 
+/// One start at a time: two clicks (or a pull and the Start button) must not launch two servers that race for the port.
+static START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Start the runtime's server and wait until it answers (up to ~25 s).
 pub async fn start_runtime(id: &str, ep: &Endpoints) -> Result<(), LocalError> {
+    let _guard = START_LOCK.lock().await;
     let c = client();
     match id {
         OLLAMA => {
@@ -344,10 +380,13 @@ pub async fn start_runtime(id: &str, ep: &Endpoints) -> Result<(), LocalError> {
                 }
                 // `ollama serve` quit (port taken, broken install): say so now instead of waiting 25 s.
                 if let Ok(Some(st)) = child.try_wait() {
-                    // Another server (the desktop app) may have taken the port meanwhile: that is a success.
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    if probe_ollama(&c, &root).await.is_some() {
-                        return Ok(());
+                    // Another server (the desktop app starting at login) may hold the port and answer a moment later:
+                    // that is a success.
+                    for _ in 0..4 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        if probe_ollama(&c, &root).await.is_some() {
+                            return Ok(());
+                        }
                     }
                     return Err(LocalError::Failed(format!("ollama serve exited early ({st})")));
                 }
@@ -362,8 +401,12 @@ pub async fn start_runtime(id: &str, ep: &Endpoints) -> Result<(), LocalError> {
             if probe_lmstudio(&c, &root).await.is_some() {
                 return Ok(());
             }
+            if !is_local_root(&root) {
+                let host = reqwest::Url::parse(&root).ok().and_then(|u| u.host_str().map(String::from)).unwrap_or_default();
+                return Err(LocalError::Unsupported(format!("LM Studio at {host} runs on another machine; start it there")));
+            }
             let lms = tokio::task::spawn_blocking(lms_binary).await.ok().flatten().ok_or_else(|| LocalError::Failed("the `lms` CLI is not available; open LM Studio once".into()))?;
-            let port = root.rsplit(':').next().and_then(|p| p.parse::<u16>().ok());
+            let port = reqwest::Url::parse(&root).ok().and_then(|u| u.port());
             let port_s = port.map(|p| p.to_string());
             let mut args = vec!["server", "start"];
             if let Some(p) = &port_s {
@@ -535,6 +578,29 @@ mod tests {
         assert_eq!(p.method, "manual");
         let p = install_plan(OLLAMA, "windows", false, false);
         assert!(!p.available && p.reason.is_some());
+    }
+
+    #[test]
+    fn install_reason_codes() {
+        let code = |os, has_winget, has_brew| install_plan(OLLAMA, os, has_winget, has_brew).reason_code;
+        assert_eq!(code("windows", false, false).as_deref(), Some("no_winget"));
+        assert_eq!(code("macos", false, false).as_deref(), Some("no_brew"));
+        assert_eq!(code("linux", true, true).as_deref(), Some("linux_script"));
+        assert_eq!(install_plan(LMSTUDIO, "linux", true, true).reason_code.as_deref(), Some("manual"));
+        assert_eq!(code("macos", false, true), None);
+        let v = serde_json::to_value(install_plan(OLLAMA, "macos", false, false)).unwrap();
+        assert_eq!(v["reasonCode"], "no_brew");
+        assert!(v.get("program").is_none() && v.get("args").is_none());
+    }
+
+    #[test]
+    fn local_roots() {
+        assert!(is_local_root("http://localhost:1234"));
+        assert!(is_local_root("http://127.0.0.1:1234"));
+        assert!(is_local_root("http://[::1]:1234"));
+        assert!(is_local_root("not a url"));
+        assert!(!is_local_root("http://192.168.1.5:1234"));
+        assert!(!is_local_root("http://gpu-box.lan:1234"));
     }
 
     #[test]

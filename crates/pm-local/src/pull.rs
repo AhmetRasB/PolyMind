@@ -135,13 +135,16 @@ fn feed_ndjson_line(tracker: &mut OllamaPullTracker, line: &[u8], now_ms: u64, s
     }
 }
 
+/// Longest NDJSON line accepted from `/api/pull` (real lines are a few hundred bytes).
+const MAX_NDJSON_LINE: usize = 1 << 20;
+
 /// Pull from Ollama; `on` receives progress updates.
 pub async fn ollama_pull(base: &str, model: &str, cancel: CancellationToken, mut on: impl FnMut(PullProgress) + Send) -> Result<(), LocalError> {
     if !valid_model_name(model) {
         return Err(LocalError::Invalid(format!("invalid model name: {model}")));
     }
     let root = crate::runtime::ollama_root(base);
-    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).user_agent(concat!("polymind/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| LocalError::Failed(e.to_string()))?;
+    let client = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).no_proxy().user_agent(concat!("polymind/", env!("CARGO_PKG_VERSION"))).build().map_err(|e| LocalError::Failed(e.to_string()))?;
     let req = client.post(format!("{root}/api/pull")).json(&json!({ "model": model, "stream": true })).send();
     let resp = tokio::select! {
         _ = cancel.cancelled() => return Err(LocalError::Cancelled),
@@ -170,6 +173,9 @@ pub async fn ollama_pull(base: &str, model: &str, cancel: CancellationToken, mut
             Ok(Some(Ok(c))) => c,
         };
         buf.extend_from_slice(&chunk);
+        if buf.len() > MAX_NDJSON_LINE && !buf.contains(&b'\n') {
+            return Err(LocalError::Failed("Ollama sent an unreadable answer (a progress line over 1 MB)".into()));
+        }
         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
             feed_ndjson_line(&mut tracker, &line, started.elapsed().as_millis() as u64, &mut saw_success, &mut on)?;
@@ -269,8 +275,9 @@ impl SegmentSplitter {
     }
 }
 
-/// Run a program, streaming its combined output as lines to `on_line`. Killed on cancel.
-/// Returns the exit code.
+/// Run a program, streaming its combined output as lines to `on_line`. Killed (with the processes it started) on cancel.
+/// Returns the exit code once the program ended; a background process that inherited the pipes cannot hold it up
+/// for longer than [`crate::proc::PIPE_GRACE`].
 pub async fn run_streaming(program: &str, args: &[String], cancel: &CancellationToken, mut on_line: impl FnMut(String) + Send) -> Result<i32, LocalError> {
     let mut c = command(program);
     c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -278,10 +285,11 @@ pub async fn run_streaming(program: &str, args: &[String], cancel: &Cancellation
     // (stream index, bytes): stdout and stderr get their own splitter so a partial line of one is never glued to the other.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, Vec<u8>)>();
     let streams = [child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>), child.stderr.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>)];
+    let mut readers = Vec::new();
     for (idx, stream) in streams.into_iter().enumerate() {
         let Some(stream) = stream else { continue };
         let tx = tx.clone();
-        tokio::spawn(async move {
+        readers.push(tokio::spawn(async move {
             let mut s = stream;
             let mut b = vec![0u8; 4096];
             while let Ok(n) = s.read(&mut b).await {
@@ -289,30 +297,42 @@ pub async fn run_streaming(program: &str, args: &[String], cancel: &Cancellation
                     break;
                 }
             }
-        });
+        }));
     }
     drop(tx);
     let mut split = [SegmentSplitter::default(), SegmentSplitter::default()];
+    let mut status: Option<std::process::ExitStatus> = None;
+    let mut grace_until = tokio::time::Instant::now();
     loop {
         tokio::select! {
             _ = cancel.cancelled() => {
-                let _ = child.kill().await;
+                crate::proc::kill_tree(&mut child).await;
+                readers.iter().for_each(|r| r.abort());
                 return Err(LocalError::Cancelled);
             }
             chunk = rx.recv() => match chunk {
                 Some((idx, c)) => for l in split[idx].push(&c) { on_line(l) },
                 None => break,
             },
+            st = child.wait(), if status.is_none() => {
+                status = Some(st.map_err(|e| LocalError::Failed(e.to_string()))?);
+                grace_until = tokio::time::Instant::now() + crate::proc::PIPE_GRACE;
+            }
+            _ = tokio::time::sleep_until(grace_until), if status.is_some() => break,
         }
     }
+    readers.iter().for_each(|r| r.abort());
     for s in split.iter_mut() {
         if let Some(l) = s.finish() {
             on_line(l);
         }
     }
-    let st = tokio::select! {
-        _ = cancel.cancelled() => { let _ = child.kill().await; return Err(LocalError::Cancelled) }
-        s = child.wait() => s.map_err(|e| LocalError::Failed(e.to_string()))?,
+    let st = match status {
+        Some(st) => st,
+        None => tokio::select! {
+            _ = cancel.cancelled() => { crate::proc::kill_tree(&mut child).await; return Err(LocalError::Cancelled) }
+            s = child.wait() => s.map_err(|e| LocalError::Failed(e.to_string()))?,
+        },
     };
     Ok(st.code().unwrap_or(-1))
 }
@@ -340,7 +360,7 @@ pub async fn lms_get(lms_path: &str, model: &str, cancel: CancellationToken, mut
         on(PullProgress { phase: "done".into(), message: "success".into(), percent: Some(100.0), ..Default::default() });
         Ok(())
     } else {
-        Err(LocalError::Failed(if last_err.is_empty() { format!("lms get exited with code {code}") } else { last_err }))
+        Err(LocalError::Failed(if last_err.is_empty() { format!("lms get exited with code {code}") } else { format!("lms get failed: {last_err}") }))
     }
 }
 
@@ -449,6 +469,50 @@ mod tests {
         assert_eq!(code, 3);
         lines.sort();
         assert_eq!(lines, vec!["err-line", "out-aout-b"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn streaming_ends_when_the_program_ends() {
+        // a background process inherits stdout and keeps it open: the exit code must still come back promptly
+        let args = vec!["-c".to_string(), "echo done; sleep 6 & exit 0".to_string()];
+        let t = std::time::Instant::now();
+        let mut lines = vec![];
+        let code = run_streaming("sh", &args, &CancellationToken::new(), |l| lines.push(l)).await.unwrap();
+        assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
+        assert_eq!((code, lines), (0, vec!["done".to_string()]));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancel_stops_the_whole_process_group() {
+        let args = vec!["-c".to_string(), "sleep 30 & echo $!; wait".to_string()];
+        let cancel = CancellationToken::new();
+        let pid = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let (c2, p2) = (cancel.clone(), pid.clone());
+        let res = run_streaming("sh", &args, &cancel, move |l| {
+            *p2.lock().unwrap() = l;
+            c2.cancel();
+        })
+        .await;
+        assert_eq!(res, Err(LocalError::Cancelled));
+        let pid = pid.lock().unwrap().clone();
+        assert!(pid.parse::<u32>().is_ok(), "{pid}");
+        let mut alive = true;
+        for _ in 0..20 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            alive = std::process::Command::new("kill").args(["-0", &pid]).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
+            if !alive {
+                break;
+            }
+        }
+        assert!(!alive, "the grandchild {pid} survived the cancel");
+    }
+
+    #[test]
+    fn lms_get_error_lines_keep_a_known_prefix() {
+        let e = LocalError::Failed(format!("lms get failed: {}", "Error: model not found"));
+        assert_eq!(e.code(), Some("lms_get_failed"));
     }
 
     #[test]

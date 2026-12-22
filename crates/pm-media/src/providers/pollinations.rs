@@ -1,6 +1,6 @@
 //! Pollinations (https://pollinations.ai).
 //!
-//! Since 2026 `gen.pollinations.ai` needs a (free) key for every generation; get one at
+//! Since 2026 `gen.pollinations.ai` needs a key for every generation; get one at
 //! https://enter.pollinations.ai (secret id "pollinations", label "default").
 //! The only keyless path is the legacy host `image.pollinations.ai` (model `sana`, limited to
 //! 1 image / 45 s per network); it is exposed as model `sana`.
@@ -70,25 +70,23 @@ impl MediaProvider for Pollinations {
         let sq = &["512x512", "768x768", "1024x1024", "1280x720", "720x1280", "1536x1024"];
         let voices = &["alloy", "echo", "fable", "onyx", "nova", "shimmer"];
         let has_key = api_key_opt(&self.secrets).await.is_some();
-        let free_key = "free key from enter.pollinations.ai";
         let mut v = vec![
             model_info("pollinations", KEYLESS_MODEL, MediaKind::Image, "Sana (no key)", true)
                 .desc("Keyless: 1 image every 45 s per network, 1024px max")
                 .sizes(&["512x512", "768x768", "1024x1024"])
-                .price("free, no key (rate limited)")
                 .done(),
-            model_info("pollinations", "flux", MediaKind::Image, "FLUX.1 schnell", true).desc("Fast open FLUX model").sizes(sq).price(free_key).done(),
-            model_info("pollinations", "z-image-turbo", MediaKind::Image, "Z-Image Turbo", true).desc("Sharp, fast image model (Alibaba)").sizes(sq).price(free_key).done(),
-            model_info("pollinations", "flux-klein", MediaKind::Image, "FLUX.2 klein 4B", true).sizes(sq).price(free_key).done(),
-            model_info("pollinations", "openmoss/moss-image", MediaKind::Image, "MOSS Image", true).sizes(sq).price(free_key).done(),
-            model_info("pollinations", "kontext", MediaKind::Image, "FLUX.1 Kontext pro", true).sizes(sq).price(free_key).done(),
-            model_info("pollinations", "black-forest-labs/flux.2-flex", MediaKind::Image, "FLUX.2 flex", true).sizes(sq).price(free_key).done(),
-            model_info("pollinations", "microsoft/mai-image-2.7-flash", MediaKind::Image, "MAI-Image 2.7 flash", true).sizes(sq).price(free_key).done(),
-            model_info("pollinations", "tts-1", MediaKind::Speech, "OpenAI TTS-1 (via Pollinations)", true).voices(voices).price(free_key).done(),
-            model_info("pollinations", "tts-1-hd", MediaKind::Speech, "OpenAI TTS-1 HD (via Pollinations)", true).voices(voices).price(free_key).done(),
-            model_info("pollinations", "microsoft/mai-voice-2.1", MediaKind::Speech, "MAI-Voice 2.1 (via Pollinations)", true).voices(&["en-US-Harper", "en-US-Grant", "de-DE-Harper", "de-DE-Grant"]).price(free_key).done(),
-            model_info("pollinations", "whisper-1", MediaKind::Transcription, "Whisper large v3 (via Pollinations)", true).price(free_key).done(),
-            model_info("pollinations", "microsoft/mai-transcribe-2.5", MediaKind::Transcription, "MAI-Transcribe 2.5 (via Pollinations)", true).price(free_key).done(),
+            model_info("pollinations", "flux", MediaKind::Image, "FLUX.1 schnell", true).desc("Fast open FLUX model").sizes(sq).done(),
+            model_info("pollinations", "z-image-turbo", MediaKind::Image, "Z-Image Turbo", true).desc("Sharp, fast image model (Alibaba)").sizes(sq).done(),
+            model_info("pollinations", "flux-klein", MediaKind::Image, "FLUX.2 klein 4B", true).sizes(sq).done(),
+            model_info("pollinations", "openmoss/moss-image", MediaKind::Image, "MOSS Image", true).sizes(sq).done(),
+            model_info("pollinations", "kontext", MediaKind::Image, "FLUX.1 Kontext pro", true).sizes(sq).done(),
+            model_info("pollinations", "black-forest-labs/flux.2-flex", MediaKind::Image, "FLUX.2 flex", true).sizes(sq).done(),
+            model_info("pollinations", "microsoft/mai-image-2.7-flash", MediaKind::Image, "MAI-Image 2.7 flash", true).sizes(sq).done(),
+            model_info("pollinations", "tts-1", MediaKind::Speech, "OpenAI TTS-1 (via Pollinations)", true).voices(voices).done(),
+            model_info("pollinations", "tts-1-hd", MediaKind::Speech, "OpenAI TTS-1 HD (via Pollinations)", true).voices(voices).done(),
+            model_info("pollinations", "microsoft/mai-voice-2.1", MediaKind::Speech, "MAI-Voice 2.1 (via Pollinations)", true).voices(&["en-US-Harper", "en-US-Grant", "de-DE-Harper", "de-DE-Grant"]).done(),
+            model_info("pollinations", "whisper-1", MediaKind::Transcription, "Whisper large v3 (via Pollinations)", true).done(),
+            model_info("pollinations", "microsoft/mai-transcribe-2.5", MediaKind::Transcription, "MAI-Transcribe 2.5 (via Pollinations)", true).done(),
         ];
         for m in &mut v {
             if m.model.model != KEYLESS_MODEL {
@@ -131,7 +129,7 @@ impl MediaProvider for Pollinations {
                 Ok(out)
             }
             Some(MediaKind::Image) if headers.is_empty() => Err(ProviderError::Auth {
-                message: "this Pollinations model needs a free API key from https://enter.pollinations.ai - or pick the keyless Sana model".into(),
+                message: "this Pollinations model needs an API key from https://enter.pollinations.ai - or pick the keyless Sana model".into(),
             }),
             Some(MediaKind::Image) => {
                 let (w, h) = size_or(req, (1024, 1024));
@@ -146,7 +144,7 @@ impl MediaProvider for Pollinations {
                 Ok(out)
             }
             Some(MediaKind::Speech | MediaKind::Transcription) if headers.is_empty() => Err(ProviderError::Auth {
-                message: "needs API key for Pollinations speech/transcription - get a free one at https://enter.pollinations.ai".into(),
+                message: "needs API key for Pollinations speech/transcription - get one at https://enter.pollinations.ai".into(),
             }),
             Some(MediaKind::Speech) => {
                 let url = speech_url(&req.prompt, model, req.voice.as_deref());
@@ -158,8 +156,8 @@ impl MediaProvider for Pollinations {
                 let mut form = reqwest::multipart::Form::new()
                     .text("model", model.to_string())
                     .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-                if let Some(l) = &req.language {
-                    form = form.text("language", l.clone());
+                if let Some(l) = lang_hint(req) {
+                    form = form.text("language", l);
                 }
                 let mut rb = client().post(format!("{BASE}/v1/audio/transcriptions")).multipart(form);
                 for (k, v) in &headers {

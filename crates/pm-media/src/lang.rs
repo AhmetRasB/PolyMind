@@ -90,9 +90,9 @@ pub fn turkish_reason(kind: MediaKind, model_id: &str) -> Option<&'static str> {
     let (provider, _) = model_id.split_once('/').unwrap_or((model_id, ""));
     match (kind, provider) {
         (MediaKind::Transcription, "local") => Some("whisper-large-v3 / turbo runs on this computer and knows Turkish well"),
-        (MediaKind::Transcription, "gemini") => Some("Free with a Google AI Studio key, very good Turkish"),
-        (MediaKind::Transcription, "groq") => Some("Free tier, Whisper large v3 handles Turkish well"),
-        (MediaKind::Speech, "gemini") => Some("Free with a Google AI Studio key, natural Turkish voices (language is detected from the text)"),
+        (MediaKind::Transcription, "gemini") => Some("Works with a Google AI Studio key, very good Turkish"),
+        (MediaKind::Transcription, "groq") => Some("Whisper large v3 handles Turkish well"),
+        (MediaKind::Speech, "gemini") => Some("Works with a Google AI Studio key, natural Turkish voices (language is detected from the text)"),
         _ => None,
     }
 }

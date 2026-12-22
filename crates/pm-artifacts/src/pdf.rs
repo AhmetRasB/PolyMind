@@ -542,7 +542,8 @@ impl Doc {
         let li = load_image(&b.source, opts)?;
         let max_w = self.content_w();
         let max_h = self.h - self.mt - self.mb - 30.0;
-        let mut w = b.width_px.map(|p| p as f64 * 0.75).unwrap_or(li.width as f64 * 0.75);
+        // `width_px: 0` means "natural size", not an invisible zero-size picture.
+        let mut w = b.width_px.filter(|p| *p > 0).unwrap_or(li.width) as f64 * 0.75;
         let mut h = w * li.height as f64 / li.width as f64;
         if w > max_w {
             h *= max_w / w;
@@ -655,7 +656,14 @@ impl Doc {
             }
         };
 
-        let header_row: Option<Vec<Vec<RunStyle>>> = all_rows.first().filter(|r| r.0).map(|r| r.1.clone());
+        // The header repeats on every page a table continues on, but only when it is short: a
+        // header taller than the room left for rows would leave no line for the row it heads,
+        // and the row would start one fresh page after another without end.
+        let page_usable = self.h - self.mt - self.mb;
+        let header_row: Option<Vec<Vec<RunStyle>>> = all_rows.first().filter(|r| r.0).map(|r| r.1.clone()).filter(|h| {
+            let lines = h.iter().enumerate().map(|(c, runs)| self.wrap(runs, size, widths[c] - 2.0 * pad).len()).max().unwrap_or(1);
+            lines as f64 * lh + 2.0 * pad <= page_usable / 3.0
+        });
         let mut first = true;
         for (is_head, row) in &all_rows {
             let laid: Vec<Vec<Line>> =
@@ -924,6 +932,23 @@ fn utf16_hex(s: &str) -> String {
     o
 }
 
+/// PDF URI actions are 7-bit ASCII: percent-encode the rest (`.../wiki/İstanbul`) instead of
+/// letting `pdf_str` drop those characters and break the link.
+fn uri_ascii(u: &str) -> String {
+    let mut o = String::with_capacity(u.len());
+    for c in u.trim().chars() {
+        if c.is_ascii_graphic() {
+            o.push(c);
+        } else {
+            let mut b = [0u8; 4];
+            for byte in c.encode_utf8(&mut b).bytes() {
+                let _ = write!(o, "%{byte:02X}");
+            }
+        }
+    }
+    o
+}
+
 fn pdf_str(s: &str) -> String {
     let mut o = String::from("(");
     for c in s.chars() {
@@ -1083,7 +1108,7 @@ fn write_pdf(d: &mut Doc, spec: &DocumentSpec) -> Result<Vec<u8>> {
                 a.rect[1],
                 a.rect[2],
                 a.rect[3],
-                pdf_str(&a.url)
+                pdf_str(&uri_ascii(&a.url))
             )));
         }
         let xobj: String = page.images.iter().map(|i| format!("/Im{} {} 0 R", i, image_objs[*i])).collect::<Vec<_>>().join(" ");

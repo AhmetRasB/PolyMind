@@ -123,9 +123,6 @@ fn read_text(p: &Path) -> Option<String> {
         return None;
     }
     let bytes = std::fs::read(p).ok()?;
-    if bytes.contains(&0) {
-        return None;
-    }
-    let s = String::from_utf8_lossy(&bytes);
-    Some(s.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+    // UTF-16 with BOM is accepted: Windows PowerShell 5 writes `echo x > AGENTS.md` that way.
+    crate::text::decode_text(&bytes)
 }

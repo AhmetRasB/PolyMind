@@ -122,7 +122,10 @@ pub fn map_status(status: u16, retry_after_ms: Option<u64>, body: &str) -> Provi
         402 if message.starts_with("Free limit") => ProviderError::RateLimited { retry_after_ms, message },
         402 => ProviderError::QuotaExhausted { message },
         429 => ProviderError::RateLimited { retry_after_ms, message },
-        400 | 413 | 415 | 422 => ProviderError::BadRequest { message },
+        // 414: a prompt too long for a GET url (Pollinations puts the prompt in the path).
+        400 | 413 | 414 | 415 | 422 => ProviderError::BadRequest { message },
+        // 408: the server gave up waiting for our request; worth another try like a network error.
+        408 => ProviderError::Network { message: if message.is_empty() { "request timed out".into() } else { message } },
         404 => ProviderError::ModelNotFound { message },
         500..=599 => ProviderError::Server { status, message },
         _ => ProviderError::Other { message: format!("HTTP {status}: {message}") },
@@ -307,6 +310,15 @@ pub fn image_dimensions(b: &[u8]) -> Option<(u32, u32)> {
                 continue;
             }
             let m = b[i + 1];
+            // Fill bytes (FF FF ...) and markers without a length field (TEM, RSTn, SOI).
+            if m == 0xFF {
+                i += 1;
+                continue;
+            }
+            if m == 0x01 || (0xD0..=0xD8).contains(&m) {
+                i += 2;
+                continue;
+            }
             if (0xC0..=0xCF).contains(&m) && !matches!(m, 0xC4 | 0xC8 | 0xCC) {
                 let h = u16::from_be_bytes([b[i + 5], b[i + 6]]) as u32;
                 let w = u16::from_be_bytes([b[i + 7], b[i + 8]]) as u32;
@@ -381,9 +393,27 @@ pub async fn save_transcript(out_dir: &Path, text: String) -> PResult<MediaAsset
     Ok(a)
 }
 
+/// Largest input file read into memory (audio to transcribe, first frame for video).
+pub const MAX_INPUT_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The request's input file path; a blank path means "no input file".
+pub fn input_path(req: &pm_types::MediaRequest) -> Option<&str> {
+    req.input_path.as_deref().map(str::trim).filter(|p| !p.is_empty())
+}
+
+/// Language hint for a provider: the two letter base code (`tr-TR` -> `tr`), or `None` when unset, blank or `auto`
+/// (most APIs reject `auto`; leaving the field out lets them detect the language).
+pub fn lang_hint(req: &pm_types::MediaRequest) -> Option<String> {
+    req.language.as_deref().map(crate::lang::base_code).filter(|l| !l.is_empty() && l != "auto")
+}
+
 /// Read the request's input file (audio / image) from disk.
 pub async fn read_input(req: &pm_types::MediaRequest) -> PResult<(Vec<u8>, String)> {
-    let p = req.input_path.as_deref().ok_or_else(|| ProviderError::bad_request("an input file is required"))?;
+    let p = input_path(req).ok_or_else(|| ProviderError::bad_request("an input file is required"))?;
+    let meta = tokio::fs::metadata(p).await.map_err(|e| ProviderError::bad_request(format!("cannot read input file '{p}': {e}")))?;
+    if meta.len() > MAX_INPUT_BYTES {
+        return Err(ProviderError::bad_request(format!("input file is too large ({} MB, at most {} MB)", meta.len() / (1024 * 1024), MAX_INPUT_BYTES / (1024 * 1024))));
+    }
     let bytes = tokio::fs::read(p).await.map_err(|e| ProviderError::bad_request(format!("cannot read input file '{p}': {e}")))?;
     let name = Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "input".into());
     Ok((bytes, name))
@@ -395,8 +425,14 @@ pub fn input_data_uri(bytes: &[u8], name: &str) -> String {
     format!("data:{};base64,{}", mime, b64_encode(bytes))
 }
 
+/// Lower-case extension of a file name, `wav` when it has none (`recording` is not an extension).
 pub fn audio_ext_from_name(name: &str) -> String {
-    name.rsplit('.').next().map(|s| s.to_lowercase()).filter(|s| s.len() <= 5).unwrap_or_else(|| "wav".into())
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s.len() <= 5)
+        .unwrap_or_else(|| "wav".into())
 }
 
 pub fn count(req: &pm_types::MediaRequest) -> u32 {
@@ -458,6 +494,7 @@ impl MI {
         self.0.description = Some(d.into());
         self
     }
+    /// Sets `price_hint`. The built-in providers leave it empty: the app shows no pricing.
     pub fn price(mut self, d: &str) -> Self {
         self.0.price_hint = Some(d.into());
         self
@@ -501,4 +538,52 @@ pub fn civil(ms: i64) -> (i64, u32, u32, u32, u32, u32, u32) {
 pub fn date_dir_name(ms: i64) -> String {
     let (y, m, d, ..) = civil(ms);
     format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Day folder name in this computer's time zone: a picture made at 01:30 in Istanbul (UTC+3) goes into that day's
+/// folder, not the previous day's. Falls back to the UTC date.
+pub fn local_date_dir_name(ms: i64) -> String {
+    use chrono::TimeZone as _;
+    match chrono::Local.timestamp_millis_opt(ms).single() {
+        Some(t) => t.format("%Y-%m-%d").to_string(),
+        None => date_dir_name(ms),
+    }
+}
+
+/// Is this a scratch entry (`.pmtmp-*` file, or a job's scratch folder)?
+pub fn is_scratch_name(name: &str) -> bool {
+    name.starts_with(".pmtmp-")
+}
+
+/// Removes scratch entries older than `max_age` from `dir` and its direct subfolders (the day folders and `voice`).
+/// A job ends within its time limit (20 minutes at most), so an old entry belongs to no running job: it is left over
+/// from a failed attempt or from an app that was closed mid-job. Returns how many entries were removed.
+pub fn remove_stale_scratch(dir: &Path, max_age: Duration) -> usize {
+    fn sweep(dir: &Path, max_age: Duration, depth: u8, removed: &mut usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            if !is_scratch_name(&name) {
+                if ft.is_dir() && depth == 0 {
+                    sweep(&e.path(), max_age, 1, removed);
+                }
+                continue;
+            }
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|age| age > max_age).unwrap_or(false);
+            if !old {
+                continue;
+            }
+            let ok = if ft.is_dir() { std::fs::remove_dir_all(e.path()).is_ok() } else { std::fs::remove_file(e.path()).is_ok() };
+            if ok {
+                *removed += 1;
+            }
+        }
+    }
+    let mut removed = 0;
+    sweep(dir, max_age, 0, &mut removed);
+    removed
 }

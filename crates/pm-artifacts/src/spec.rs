@@ -84,7 +84,7 @@ pub enum Align {
     Justify,
 }
 
-/// Where an image comes from. Exactly one of `base64` / `path` / `data_uri`.
+/// Where an image comes from: `base64` (raw or a `data:` URI) or `path`. If both are given, `base64` wins.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ImageSource {

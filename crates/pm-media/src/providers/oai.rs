@@ -192,8 +192,8 @@ impl OaiProvider {
         let (bytes, name) = read_input(req).await?;
         let v = if self.flavor == Flavor::OpenRouter {
             let mut b = json!({ "model": model, "input_audio": { "data": b64_encode(&bytes), "format": audio_ext_from_name(&name) } });
-            if let Some(l) = &req.language {
-                b["language"] = l.clone().into();
+            if let Some(l) = lang_hint(req) {
+                b["language"] = l.into();
             }
             read_json(post_json(&self.url("/audio/transcriptions"), &[bearer(key)], &b, cancel).await?, cancel).await?
         } else {
@@ -201,8 +201,8 @@ impl OaiProvider {
                 .text("model", model.to_string())
                 .text("response_format", "json")
                 .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
-            if let Some(l) = req.language.as_ref().filter(|_| model != "gpt-transcribe") {
-                form = form.text("language", l.split(['-', '_']).next().unwrap_or("en").to_string());
+            if let Some(l) = lang_hint(req).filter(|_| model != "gpt-transcribe") {
+                form = form.text("language", l);
             }
             let rb = client().post(self.url("/audio/transcriptions")).header("Authorization", format!("Bearer {key}")).multipart(form);
             read_json(send(rb, cancel).await?, cancel).await?
@@ -213,7 +213,7 @@ impl OaiProvider {
 
     async fn video(&self, key: &str, model: &str, req: &MediaRequest, out_dir: &Path, cancel: &CancellationToken) -> PResult<Vec<MediaAsset>> {
         let h = [bearer(key)];
-        let frame = match req.input_path {
+        let frame = match input_path(req) {
             Some(_) => {
                 let (b, n) = read_input(req).await?;
                 Some(input_data_uri(&b, &n))
@@ -265,43 +265,43 @@ impl MediaProvider for OaiProvider {
         let id = self.id;
         match self.flavor {
             Flavor::OpenAi => vec![
-                model_info(id, "gpt-image-2.6-flare", MediaKind::Image, "GPT Image 2.6 Flare", false).sizes(&["1024x1024", "1536x1024", "1024x1536"]).price("paid").done(),
-                model_info(id, "gpt-image-2.5-flare", MediaKind::Image, "GPT Image 2.5 Flare", false).sizes(&["1024x1024", "1536x1024", "1024x1536"]).price("paid").done(),
-                model_info(id, "gpt-4o-mini-tts", MediaKind::Speech, "GPT-4o mini TTS", false).voices(&["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse", "marin", "cedar"]).desc("Scheduled to shut down 2027-01-06").price("paid").done(),
-                model_info(id, "tts-1", MediaKind::Speech, "TTS-1", false).voices(&["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]).desc("Scheduled to shut down 2027-01-06").price("paid").done(),
-                model_info(id, "gpt-transcribe", MediaKind::Transcription, "GPT Transcribe", false).price("paid").done(),
-                model_info(id, "gpt-4o-mini-transcribe", MediaKind::Transcription, "GPT-4o mini Transcribe", false).desc("Scheduled to shut down 2027-02-26").price("paid").done(),
-                model_info(id, "whisper-1", MediaKind::Transcription, "Whisper", false).desc("Scheduled to shut down 2027-02-26").price("paid").done(),
+                model_info(id, "gpt-image-2.6-flare", MediaKind::Image, "GPT Image 2.6 Flare", false).sizes(&["1024x1024", "1536x1024", "1024x1536"]).done(),
+                model_info(id, "gpt-image-2.5-flare", MediaKind::Image, "GPT Image 2.5 Flare", false).sizes(&["1024x1024", "1536x1024", "1024x1536"]).done(),
+                model_info(id, "gpt-4o-mini-tts", MediaKind::Speech, "GPT-4o mini TTS", false).voices(&["alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer", "verse", "marin", "cedar"]).desc("Scheduled to shut down 2027-01-06").done(),
+                model_info(id, "tts-1", MediaKind::Speech, "TTS-1", false).voices(&["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]).desc("Scheduled to shut down 2027-01-06").done(),
+                model_info(id, "gpt-transcribe", MediaKind::Transcription, "GPT Transcribe", false).done(),
+                model_info(id, "gpt-4o-mini-transcribe", MediaKind::Transcription, "GPT-4o mini Transcribe", false).desc("Scheduled to shut down 2027-02-26").done(),
+                model_info(id, "whisper-1", MediaKind::Transcription, "Whisper", false).desc("Scheduled to shut down 2027-02-26").done(),
             ],
             Flavor::Groq => vec![
-                model_info(id, "whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).price("free tier").done(),
-                model_info(id, "whisper-large-v3", MediaKind::Transcription, "Whisper large v3", true).price("free tier").done(),
-                model_info(id, "canopylabs/orpheus-v1-english", MediaKind::Speech, "Orpheus v1 English", true).voices(&["autumn", "diana", "hannah", "austin", "daniel", "troy"]).desc("Max ~200 characters per request").price("free tier (limited)").done(),
-                model_info(id, "canopylabs/orpheus-arabic-saudi", MediaKind::Speech, "Orpheus Arabic (Saudi)", true).voices(&["abdullah", "fahad", "sultan", "lulwa", "noura", "aisha"]).desc("Max ~200 characters per request").price("free tier (limited)").done(),
+                model_info(id, "whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", true).done(),
+                model_info(id, "whisper-large-v3", MediaKind::Transcription, "Whisper large v3", true).done(),
+                model_info(id, "canopylabs/orpheus-v1-english", MediaKind::Speech, "Orpheus v1 English", true).voices(&["autumn", "diana", "hannah", "austin", "daniel", "troy"]).desc("Max ~200 characters per request").done(),
+                model_info(id, "canopylabs/orpheus-arabic-saudi", MediaKind::Speech, "Orpheus Arabic (Saudi)", true).voices(&["abdullah", "fahad", "sultan", "lulwa", "noura", "aisha"]).desc("Max ~200 characters per request").done(),
             ],
             Flavor::OpenRouter => vec![
-                model_info(id, "fish-audio/s3-pro:free", MediaKind::Speech, "Fish Audio S3 Pro (free)", true).price("free model (daily request cap)").done(),
-                model_info(id, "fish-audio/s2.1-pro-free:free", MediaKind::Speech, "Fish Audio S2.1 Pro (free)", true).price("free model (daily request cap)").done(),
-                model_info(id, "black-forest-labs/flux.2-klein-4b", MediaKind::Image, "FLUX.2 klein 4B", false).price("pay per use (very cheap)").done(),
-                model_info(id, "bytedance-seed/seedream-4.5", MediaKind::Image, "Seedream 4.5", false).price("pay per use").done(),
-                model_info(id, "mistralai/voxtral-mini-tts-2603", MediaKind::Speech, "Voxtral Mini TTS", false).voices(&["en_paul_neutral", "en_paul_happy"]).price("pay per use").done(),
-                model_info(id, "hexgrad/kokoro-82m", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "af_nicole", "am_adam", "am_michael", "bf_emma"]).price("pay per use (very cheap)").done(),
-                model_info(id, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", false).price("pay per use").done(),
-                model_info(id, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).price("pay per use").done(),
-                model_info(id, "google/veo-3.1", MediaKind::Video, "Veo 3.1", false).sizes(&["1280x720", "720x1280"]).price("pay per use").done(),
-                model_info(id, "google/veo-3.1-fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(&["1280x720", "720x1280"]).price("pay per use").done(),
-                model_info(id, "google/veo-3.1-lite", MediaKind::Video, "Veo 3.1 Lite", false).sizes(&["1280x720", "720x1280"]).price("pay per use (cheapest Veo)").done(),
+                model_info(id, "fish-audio/s3-pro:free", MediaKind::Speech, "Fish Audio S3 Pro", true).done(),
+                model_info(id, "fish-audio/s2.1-pro-free:free", MediaKind::Speech, "Fish Audio S2.1 Pro", true).done(),
+                model_info(id, "black-forest-labs/flux.2-klein-4b", MediaKind::Image, "FLUX.2 klein 4B", false).done(),
+                model_info(id, "bytedance-seed/seedream-4.5", MediaKind::Image, "Seedream 4.5", false).done(),
+                model_info(id, "mistralai/voxtral-mini-tts-2603", MediaKind::Speech, "Voxtral Mini TTS", false).voices(&["en_paul_neutral", "en_paul_happy"]).done(),
+                model_info(id, "hexgrad/kokoro-82m", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "af_nicole", "am_adam", "am_michael", "bf_emma"]).done(),
+                model_info(id, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", false).done(),
+                model_info(id, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).done(),
+                model_info(id, "google/veo-3.1", MediaKind::Video, "Veo 3.1", false).sizes(&["1280x720", "720x1280"]).done(),
+                model_info(id, "google/veo-3.1-fast", MediaKind::Video, "Veo 3.1 Fast", false).sizes(&["1280x720", "720x1280"]).done(),
+                model_info(id, "google/veo-3.1-lite", MediaKind::Video, "Veo 3.1 Lite", false).sizes(&["1280x720", "720x1280"]).done(),
             ],
             Flavor::Together => vec![
                 // Together serverless no longer offers image/video models (removed 2025-12 .. 2026-12).
-                model_info(id, "hexgrad/Kokoro-82M", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "am_adam", "bf_emma"]).price("pay per use (cheap)").done(),
-                model_info(id, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).price("pay per use (cheap)").done(),
+                model_info(id, "hexgrad/Kokoro-82M", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "am_adam", "bf_emma"]).done(),
+                model_info(id, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).done(),
             ],
             Flavor::Xai => vec![
-                model_info(id, "grok-imagine-image", MediaKind::Image, "Grok Imagine", false).price("paid").done(),
-                model_info(id, "grok-imagine-image-2.0", MediaKind::Image, "Grok Imagine 2.0", false).price("paid").done(),
-                model_info(id, "grok-imagine-video-1.5-lite", MediaKind::Video, "Grok Imagine Video 1.5 Lite", false).desc("Up to 15 s; an input image is optional").price("paid (cheapest)").done(),
-                model_info(id, "grok-imagine-video-1.5", MediaKind::Video, "Grok Imagine Video 1.5", false).desc("Up to 15 s; an input image is optional").price("paid").done(),
+                model_info(id, "grok-imagine-image", MediaKind::Image, "Grok Imagine", false).done(),
+                model_info(id, "grok-imagine-image-2.0", MediaKind::Image, "Grok Imagine 2.0", false).done(),
+                model_info(id, "grok-imagine-video-1.5-lite", MediaKind::Video, "Grok Imagine Video 1.5 Lite", false).desc("Up to 15 s; an input image is optional").done(),
+                model_info(id, "grok-imagine-video-1.5", MediaKind::Video, "Grok Imagine Video 1.5", false).desc("Up to 15 s; an input image is optional").done(),
             ],
         }
     }

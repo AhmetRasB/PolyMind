@@ -78,6 +78,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>> {
         .decode(cleaned.as_bytes())
         .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(cleaned.as_bytes()))
         .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(cleaned.as_bytes()))
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(cleaned.as_bytes()))
         .map_err(|e| ArtifactError::Invalid(format!("invalid base64: {e}")))
 }
 
@@ -131,19 +132,34 @@ fn sanitize_stem(raw: &str, fallback: &str, ext: &str) -> String {
         })
         .collect();
     out = out.trim_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+    // Windows device names are reserved with any extension too (`con.backup.docx`).
     let reserved = ["CON", "PRN", "AUX", "NUL"];
-    let up = out.to_uppercase();
+    let up = out.split('.').next().unwrap_or("").trim_end().to_uppercase();
     let is_dev = reserved.contains(&up.as_str())
         || (up.len() == 4 && (up.starts_with("COM") || up.starts_with("LPT")) && up.as_bytes()[3].is_ascii_digit());
     if out.is_empty() || is_dev {
         out = if fallback.trim().is_empty() { "document".into() } else { sanitize_stem(fallback, "document", ext) };
     }
-    if out.chars().count() > 100 {
-        out = out.chars().take(100).collect();
-        out = out.trim_end().to_string();
+    // File systems cap a name at 255 bytes (UTF-8 on macOS / Linux), and ` (12).docx` is
+    // appended later: cap by characters and by bytes, so 100 emoji or CJK characters still fit.
+    if out.chars().count() > 100 || out.len() > MAX_STEM_BYTES {
+        let mut cut = String::new();
+        for c in out.chars().take(100) {
+            if cut.len() + c.len_utf8() > MAX_STEM_BYTES {
+                break;
+            }
+            cut.push(c);
+        }
+        // Windows drops trailing dots / spaces, so a cut must not end in one either.
+        out = cut.trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
+        if out.is_empty() {
+            out = "document".into();
+        }
     }
     out
 }
+
+const MAX_STEM_BYTES: usize = 200;
 
 /// `name.ext` -> `name (2).ext` ... first that does not exist.
 pub fn unique_path(dir: &Path, file: &str) -> PathBuf {

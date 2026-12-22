@@ -14,7 +14,7 @@ use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use rmcp::{ClientHandler, ServiceExt};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::sync::mpsc;
 
 pub const STDERR_RING: usize = 50;
@@ -178,6 +178,46 @@ fn client_side(tx: mpsc::UnboundedSender<()>) -> ClientSide {
     }
 }
 
+/// Longest stderr line kept, in bytes; the rest of a longer line is dropped (marked with `…`).
+const STDERR_LINE_MAX: usize = 4096;
+
+/// Read a child's stderr into the ring buffer until EOF. Bytes are decoded lossily and an overlong line is cut: a
+/// server that prints a non-UTF-8 line (a Windows code page, binary noise) or one huge line must neither stop the drain
+/// (the child would block once the pipe buffer is full) nor grow memory without bound.
+async fn drain_stderr<R: AsyncRead + Unpin>(r: R, buf: StderrBuf) {
+    let mut reader = BufReader::new(r);
+    let mut line: Vec<u8> = Vec::new();
+    let mut cut = false;
+    loop {
+        let (used, ended) = match reader.fill_buf().await {
+            Ok([]) | Err(_) => break,
+            Ok(chunk) => {
+                let end = chunk.iter().position(|&b| b == b'\n');
+                let part = &chunk[..end.unwrap_or(chunk.len())];
+                let room = STDERR_LINE_MAX.saturating_sub(line.len());
+                cut |= part.len() > room;
+                line.extend_from_slice(&part[..part.len().min(room)]);
+                (end.map(|i| i + 1).unwrap_or(chunk.len()), end.is_some())
+            }
+        };
+        reader.consume(used);
+        if ended {
+            push_stderr_bytes(&buf, &line, cut);
+            line.clear();
+            cut = false;
+        }
+    }
+    if !line.is_empty() {
+        push_stderr_bytes(&buf, &line, cut);
+    }
+}
+
+fn push_stderr_bytes(buf: &StderrBuf, line: &[u8], cut: bool) {
+    let text = String::from_utf8_lossy(line);
+    let text = text.trim_end_matches('\r');
+    push_stderr(buf, if cut { format!("{text}\u{2026}") } else { text.to_string() });
+}
+
 fn push_stderr(buf: &StderrBuf, line: String) {
     if let Ok(mut b) = buf.lock() {
         if b.len() >= STDERR_RING {
@@ -251,13 +291,7 @@ pub async fn connect(cfg: &McpServerConfig, stderr: StderrBuf) -> PmResult<Conne
                     .spawn()
                     .map_err(|e| PmError::Other(format!("cannot start '{command}': {e}")))?;
                 if let Some(err) = err {
-                    let buf = stderr.clone();
-                    tokio::spawn(async move {
-                        let mut lines = BufReader::new(err).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            push_stderr(&buf, line);
-                        }
-                    });
+                    tokio::spawn(drain_stderr(err, stderr.clone()));
                 }
                 handler
                     .serve(proc)
@@ -273,13 +307,7 @@ pub async fn connect(cfg: &McpServerConfig, stderr: StderrBuf) -> PmResult<Conne
                     .spawn()
                     .map_err(|e| PmError::Other(format!("cannot start SSE bridge (needs Node/npx): {e}")))?;
                 if let Some(err) = err {
-                    let buf = stderr.clone();
-                    tokio::spawn(async move {
-                        let mut lines = BufReader::new(err).lines();
-                        while let Ok(Some(line)) = lines.next_line().await {
-                            push_stderr(&buf, line);
-                        }
-                    });
+                    tokio::spawn(drain_stderr(err, stderr.clone()));
                 }
                 handler
                     .serve(proc)
@@ -339,6 +367,33 @@ mod tests {
         assert!(args.iter().all(|a| !a.contains("fake-value")), "{args:?}");
         assert!(args.contains(&"Authorization:${PM_MCP_HEADER_0}".to_string()));
         assert_eq!(env["PM_MCP_HEADER_0"], "Bearer fake-value");
+    }
+
+    #[tokio::test]
+    async fn stderr_drain_survives_invalid_utf8_and_long_lines() {
+        let buf: StderrBuf = Arc::new(Mutex::new(VecDeque::new()));
+        let mut input: Vec<u8> = b"first\r\n".to_vec();
+        input.extend_from_slice(b"caf\xe9 bozuk\n"); // Latin-1, not UTF-8
+        input.resize(input.len() + 100_000, b'x');
+        input.extend_from_slice(b"\nT\xc3\xbcrk\xc3\xa7e son"); // no trailing newline
+        drain_stderr(&input[..], buf.clone()).await;
+        let lines: Vec<String> = buf.lock().unwrap().iter().cloned().collect();
+        assert_eq!(lines.len(), 4, "{:?}", lines.iter().map(|l| l.len()).collect::<Vec<_>>());
+        assert_eq!(lines[0], "first");
+        assert_eq!(lines[1], "caf\u{fffd} bozuk");
+        assert!(lines[2].len() <= STDERR_LINE_MAX + 3 && lines[2].ends_with('\u{2026}'));
+        assert_eq!(lines[3], "Türkçe son");
+    }
+
+    #[tokio::test]
+    async fn stderr_ring_keeps_only_the_newest_lines() {
+        let buf: StderrBuf = Arc::new(Mutex::new(VecDeque::new()));
+        let input: String = (0..STDERR_RING + 10).map(|i| format!("line {i}\n")).collect();
+        drain_stderr(input.as_bytes(), buf.clone()).await;
+        let b = buf.lock().unwrap();
+        assert_eq!(b.len(), STDERR_RING);
+        assert_eq!(b.front().unwrap(), "line 10");
+        assert_eq!(b.back().unwrap(), &format!("line {}", STDERR_RING + 9));
     }
 
     #[test]

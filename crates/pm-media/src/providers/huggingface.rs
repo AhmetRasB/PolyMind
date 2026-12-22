@@ -1,4 +1,4 @@
-//! Hugging Face Inference Providers (router). Needs an HF token with credits (no free credits since 2026).
+//! Hugging Face Inference Providers (router). Needs an HF access token.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,14 +45,12 @@ impl MediaProvider for HuggingFace {
     }
 
     async fn models(&self) -> Vec<MediaModelInfo> {
-        // Hugging Face no longer gives free users inference credits (Dec 2026): everything here
-        // needs purchased credits or PRO. Only models actually served today are listed.
-        let p = "needs HF credits / PRO";
+        // Only models actually served by the router today are listed.
         vec![
-            model_info(ID, "stabilityai/stable-diffusion-3-medium-diffusers", MediaKind::Image, "Stable Diffusion 3 Medium", false).sizes(&["512x512", "768x768", "1024x1024"]).price(p).done(),
-            model_info(ID, "hexgrad/Kokoro-82M", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "am_adam", "bf_emma"]).price(p).done(),
-            model_info(ID, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", false).price(p).done(),
-            model_info(ID, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).price(p).done(),
+            model_info(ID, "stabilityai/stable-diffusion-3-medium-diffusers", MediaKind::Image, "Stable Diffusion 3 Medium", false).sizes(&["512x512", "768x768", "1024x1024"]).done(),
+            model_info(ID, "hexgrad/Kokoro-82M", MediaKind::Speech, "Kokoro 82M", false).voices(&["af_heart", "af_bella", "am_adam", "bf_emma"]).done(),
+            model_info(ID, "openai/whisper-large-v3-turbo", MediaKind::Transcription, "Whisper large v3 turbo", false).done(),
+            model_info(ID, "openai/whisper-large-v3", MediaKind::Transcription, "Whisper large v3", false).done(),
         ]
     }
 

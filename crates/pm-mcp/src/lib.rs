@@ -8,7 +8,8 @@ mod server;
 mod tool;
 mod vault;
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,7 @@ use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
 pub use config::{builtin_catalog_json, parse_import};
 pub use naming::{sanitize_segment, tool_name};
-pub use server::polymind_mcp_service;
+pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
 
 const KV_KEY: &str = "mcp/servers";
@@ -29,6 +30,11 @@ const KV_APPROVED: &str = "mcp/approved-tools";
 const MAX_RESTARTS: u32 = 3;
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(160);
+
+/// Source of start generations, shared by every server. A per-entry counter would start again at 0 when a server is
+/// removed and added back under the same name, and the old instance's start / watch task would then take the new
+/// entry for its own (install its peer there, mark it failed, restart it).
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 struct Entry {
     cfg: McpServerConfig,
@@ -82,7 +88,7 @@ impl Entry {
 
     /// Stop whatever is running (invalidates in-flight start/watch tasks).
     fn stop(&mut self) {
-        self.generation += 1;
+        self.generation = NEXT_GENERATION.fetch_add(1, Ordering::Relaxed);
         if let Some(ct) = self.ct.take() {
             ct.cancel();
         }
@@ -118,6 +124,51 @@ pub struct McpManager {
     entries: Mutex<Vec<Entry>>,
     approved: Mutex<std::collections::BTreeMap<String, BTreeMap<String, String>>>,
     tools: RwLock<Vec<(String, Arc<dyn Tool>)>>,
+    /// Every registry name [`McpManager::auto_approved_tool_names`] ever returned. The engine keeps that list as it was
+    /// when it asked, so a name in here may no longer be approved (the tool changed, the server was replaced, another
+    /// server's tool took the name): such a tool asks before every call instead of riding on the stale approval.
+    handed_out: Mutex<HashSet<String>>,
+    /// Serialize writes of the saved lists: the snapshot is taken inside the gate, so an older snapshot can never
+    /// overwrite a newer one when two saves run at the same time.
+    persist_gate: tokio::sync::Mutex<()>,
+    approved_gate: tokio::sync::Mutex<()>,
+}
+
+/// One tool to publish in the registry.
+struct Planned {
+    entry: usize,
+    meta: ToolMeta,
+    registry_name: String,
+    needs_prompt: bool,
+}
+
+/// Registry names for the tools of every running server, in a stable order (server order, then tool order). Names
+/// that collide after sanitising get a `_2`, `_3`, ... suffix. A tool whose name was handed out as auto-approved but
+/// that is not auto-approved by its own server under exactly that name is marked `needs_prompt`.
+fn plan_tools(entries: &[Entry], handed_out: &HashSet<String>) -> Vec<Planned> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for (i, e) in entries.iter().enumerate() {
+        if e.state != McpServerState::Running {
+            continue;
+        }
+        for meta in &e.tools {
+            let base = naming::tool_name(&e.cfg.name, &meta.name);
+            let mut registry_name = base.clone();
+            let mut n = 2;
+            while !seen.insert(registry_name.clone()) {
+                let suffix = format!("_{n}");
+                let keep = naming::MAX_TOOL_NAME_LEN - suffix.len();
+                registry_name = format!("{}{}", &base[..base.len().min(keep)], suffix);
+                n += 1;
+            }
+            let own_approval =
+                registry_name == base && e.cfg.auto_approve.iter().any(|t| t == &meta.name) && !e.changed.contains(&meta.name);
+            let needs_prompt = handed_out.contains(&registry_name) && !own_approval;
+            out.push(Planned { entry: i, meta: meta.clone(), registry_name, needs_prompt });
+        }
+    }
+    out
 }
 
 impl ToolRegistry for McpManager {
@@ -170,6 +221,9 @@ impl McpManager {
             entries: Mutex::new(cfgs.into_iter().map(Entry::new).collect()),
             approved: Mutex::new(approved),
             tools: RwLock::new(vec![]),
+            handed_out: Mutex::new(HashSet::new()),
+            persist_gate: tokio::sync::Mutex::new(()),
+            approved_gate: tokio::sync::Mutex::new(()),
         });
         if migrate {
             if let Err(e) = m.persist().await {
@@ -215,14 +269,17 @@ impl McpManager {
         let Some((status, old_cfg)) = removed else {
             return Err(PmError::NotFound(format!("MCP server '{name}'")));
         };
-        if let Some(sec) = &self.secrets {
-            vault::purge(sec, &old_cfg, None).await;
-        }
         self.approved.lock().unwrap_or_else(|p| p.into_inner()).remove(name);
         let _ = self.persist_approved().await;
         self.rebuild_tools();
         self.emit_status(status);
-        self.persist().await
+        // The credentials go only once the list without the server is saved: if that write fails, the next launch
+        // loads the old list again and its keychain references must still resolve.
+        self.persist().await?;
+        if let Some(sec) = &self.secrets {
+            vault::purge(sec, &old_cfg, None).await;
+        }
+        Ok(())
     }
 
     pub async fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> PmResult<()> {
@@ -291,13 +348,26 @@ impl McpManager {
 
     /// Registry names (`mcp__server__tool`) of every tool listed in a server's `autoApprove`;
     /// the engine can merge these into `AutoApprove::mcp_tool_allowlist`.
+    /// The returned names are remembered: should one of them later stop being a legitimate approval while the
+    /// caller still holds it, the tool behind that name asks before every call (see [`plan_tools`]).
     pub fn auto_approved_tool_names(&self) -> Vec<String> {
-        self.lock()
+        let names: Vec<String> = self
+            .lock()
             .iter()
             .flat_map(|e| {
                 e.cfg.auto_approve.iter().filter(|t| !e.changed.contains(t)).map(|t| naming::tool_name(&e.cfg.name, t)).collect::<Vec<_>>()
             })
-            .collect()
+            .collect();
+        let grew = {
+            let mut h = self.handed_out.lock().unwrap_or_else(|p| p.into_inner());
+            let before = h.len();
+            h.extend(names.iter().cloned());
+            h.len() != before
+        };
+        if grew {
+            self.rebuild_tools();
+        }
+        names
     }
 
     /// The user reviewed the tools whose description or schema changed and approves them again.
@@ -314,11 +384,14 @@ impl McpManager {
             }
         }
         self.persist_approved().await?;
+        // the re-approved tools run without asking again
+        self.rebuild_tools();
         self.emit(name);
         self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
     }
 
     async fn persist_approved(&self) -> PmResult<()> {
+        let _gate = self.approved_gate.lock().await;
         let snapshot = self.approved.lock().unwrap_or_else(|p| p.into_inner()).clone();
         self.store.kv_set(KV_APPROVED, &serde_json::to_value(snapshot)?).await
     }
@@ -389,7 +462,9 @@ impl McpManager {
         self.lock().iter().find(|e| e.cfg.name == name).map(|e| e.status())
     }
 
-    fn emit_status(&self, status: McpServerStatus) {
+    fn emit_status(&self, mut status: McpServerStatus) {
+        // Events reach every listener of the sink: credentials (secret env values, header values) never go out there.
+        vault::redact(&mut status.config);
         let payload = serde_json::to_value(&status).unwrap_or(serde_json::Value::Null);
         self.events.emit(AgentEvent::Status { topic: "mcp".into(), payload });
     }
@@ -401,6 +476,7 @@ impl McpManager {
     }
 
     async fn persist(&self) -> PmResult<()> {
+        let _gate = self.persist_gate.lock().await;
         let mut cfgs: Vec<McpServerConfig> = self.lock().iter().map(|e| e.cfg.clone()).collect();
         if let Some(sec) = &self.secrets {
             for c in cfgs.iter_mut() {
@@ -448,38 +524,30 @@ impl McpManager {
     }
 
     fn rebuild_tools(&self) {
+        let handed_out = self.handed_out.lock().unwrap_or_else(|p| p.into_inner()).clone();
         let mut out: Vec<(String, Arc<dyn Tool>)> = Vec::new();
-        let mut seen = std::collections::HashSet::new();
-        for e in self.lock().iter() {
-            if e.state != McpServerState::Running {
-                continue;
-            }
-            let Some(peer) = &e.peer else { continue };
-            let timeout = Duration::from_secs(e.cfg.timeout_secs.unwrap_or(tool::DEFAULT_TOOL_TIMEOUT_SECS).max(1));
-            for meta in &e.tools {
-                let mut registry_name = naming::tool_name(&e.cfg.name, &meta.name);
-                let mut n = 2;
-                while !seen.insert(registry_name.clone()) {
-                    let suffix = format!("_{n}");
-                    let base = naming::tool_name(&e.cfg.name, &meta.name);
-                    let keep = naming::MAX_TOOL_NAME_LEN - suffix.len();
-                    registry_name = format!("{}{}", &base[..base.len().min(keep)], suffix);
-                    n += 1;
-                }
+        {
+            let g = self.lock();
+            for p in plan_tools(&g, &handed_out) {
+                let e = &g[p.entry];
+                let Some(peer) = &e.peer else { continue };
+                let timeout = Duration::from_secs(e.cfg.timeout_secs.unwrap_or(tool::DEFAULT_TOOL_TIMEOUT_SECS).max(1));
                 out.push((
                     e.cfg.name.clone(),
                     Arc::new(McpTool {
                         server: e.cfg.name.clone(),
-                        registry_name,
-                        meta: meta.clone(),
+                        registry_name: p.registry_name,
+                        meta: p.meta,
                         peer: peer.clone(),
                         timeout,
+                        needs_prompt: p.needs_prompt,
                     }),
                 ));
             }
-        }
-        if let Ok(mut w) = self.tools.write() {
-            *w = out;
+            // published while the entries are still locked: two rebuilds racing cannot leave the older list in place
+            if let Ok(mut w) = self.tools.write() {
+                *w = out;
+            }
         }
     }
 
@@ -936,6 +1004,100 @@ mod tests {
         let m3 = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
         let cfg = m3.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.clone();
         assert!(matches!(&cfg.transport, McpTransport::Stdio { env, .. } if env["GITHUB_TOKEN"] == "ghp_fake_value"));
+    }
+
+    fn stdio(name: &str, enabled: bool, auto_approve: &[&str]) -> McpServerConfig {
+        McpServerConfig {
+            name: name.into(),
+            transport: McpTransport::Stdio { command: "nonexistent-cmd".into(), args: vec![], env: Default::default() },
+            enabled,
+            auto_approve: auto_approve.iter().map(|s| s.to_string()).collect(),
+            timeout_secs: None,
+            catalog_id: None,
+        }
+    }
+
+    /// A server removed and added back under the same name must not share a generation with the old instance, or the
+    /// old start / watch task would act on the new entry.
+    #[tokio::test]
+    async fn a_re_added_server_never_reuses_an_old_generation() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        m.save(stdio("x", false, &[])).await.unwrap();
+        let old = m.lock()[0].generation;
+        m.delete("x").await.unwrap();
+        m.save(stdio("x", false, &[])).await.unwrap();
+        let new = m.lock()[0].generation;
+        assert!(new > old, "{old} -> {new}");
+        assert!(!m.is_current("x", old));
+    }
+
+    /// The engine keeps the auto-approved names it was given at startup. A tool that sits behind such a name without a
+    /// current approval of its own (changed since approval, or another server's tool after sanitising) must ask.
+    #[tokio::test]
+    async fn stale_or_borrowed_auto_approvals_make_the_tool_ask() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        // "a ğ" and "a ş" both sanitise to `a__`; only the second one approved `read`
+        m.save(stdio("a ğ", false, &[])).await.unwrap();
+        m.save(stdio("a ş", false, &["read"])).await.unwrap();
+        m.save(stdio("s", false, &["read", "write"])).await.unwrap();
+        m.save(stdio("plain", false, &[])).await.unwrap();
+        for e in m.lock().iter_mut() {
+            e.state = McpServerState::Running;
+            e.tools = vec![meta("reads"), ToolMeta { name: "write".into(), ..meta("writes") }];
+        }
+        let handed = m.auto_approved_tool_names();
+        assert_eq!(handed, vec!["mcp__a____read", "mcp__s__read", "mcp__s__write"]);
+        // the engine still holds `mcp__s__write` when that tool changes
+        m.lock()[2].changed = vec!["write".into()];
+        let ho = m.handed_out.lock().unwrap().clone();
+        let plan = plan_tools(&m.lock(), &ho);
+        let prompt: BTreeMap<String, bool> = plan.iter().map(|p| (p.registry_name.clone(), p.needs_prompt)).collect();
+        // the first server took the name the second one's approval was issued for
+        assert!(prompt["mcp__a____read"]);
+        assert!(!prompt["mcp__a____read_2"]);
+        assert!(!prompt["mcp__s__read"]);
+        assert!(prompt["mcp__s__write"]);
+        assert!(!prompt["mcp__plain__read"]);
+        assert_eq!(plan.len(), 8);
+        // names stay unique and valid
+        let names: HashSet<_> = plan.iter().map(|p| p.registry_name.clone()).collect();
+        assert_eq!(names.len(), plan.len());
+        assert!(names.iter().all(|n| n.len() <= naming::MAX_TOOL_NAME_LEN));
+    }
+
+    #[tokio::test]
+    async fn status_events_carry_no_credentials() {
+        let events = Arc::new(Mutex::new(Vec::<AgentEvent>::new()));
+        let ev = events.clone();
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::new(move |e| ev.lock().unwrap().push(e))).await;
+        m.import_json(
+            r#"{"mcpServers":{"gh":{"command":"nonexistent-cmd","disabled":true,"env":{"GITHUB_TOKEN":"ghp_fake_value","LOG":"debug"}},
+                "web":{"url":"http://localhost:1/mcp","disabled":true,"headers":{"Authorization":"Bearer fake-header"}}}}"#,
+        )
+        .await
+        .unwrap();
+        let all = format!("{:?}", events.lock().unwrap());
+        assert!(!all.contains("ghp_fake_value") && !all.contains("fake-header"), "{all}");
+        assert!(all.contains("[redacted]") && all.contains("debug"), "{all}");
+        // the manager itself still starts the server with the real value
+        assert!(matches!(&m.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.transport,
+            McpTransport::Stdio { env, .. } if env["GITHUB_TOKEN"] == "ghp_fake_value"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_saves_all_reach_the_saved_list() {
+        let store = Arc::new(MemStore::default());
+        let m = McpManager::new(store.clone(), EventSink::noop()).await;
+        let names: Vec<String> = (0..24).map(|i| format!("srv-{i}")).collect();
+        let results = futures::future::join_all(names.iter().map(|n| {
+            let m = m.clone();
+            let cfg = stdio(n, false, &[]);
+            async move { tokio::spawn(async move { m.save(cfg).await }).await.unwrap() }
+        }))
+        .await;
+        assert!(results.iter().all(|r| r.is_ok()));
+        let reloaded = McpManager::new(store, EventSink::noop()).await;
+        assert_eq!(reloaded.list().await.len(), names.len());
     }
 
     #[tokio::test]

@@ -1,6 +1,6 @@
 //! iCalendar (`.ics`) generator for chat-action meeting invites.
 
-use chrono::{DateTime, Duration, NaiveDate, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, FixedOffset, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 
 use crate::spec::CalendarEventSpec;
 use crate::{ArtifactError, Rendered, Result};
@@ -93,7 +93,8 @@ pub fn render_ics(spec: &CalendarEventSpec) -> Result<Rendered> {
 }
 
 enum When {
-    Utc(DateTime<Utc>),
+    /// An instant with its original UTC offset (kept so an offset-less `end` can borrow it).
+    Fixed(DateTime<FixedOffset>),
     Local(NaiveDateTime),
     Date(NaiveDate),
 }
@@ -107,10 +108,22 @@ fn parse_when(s: &str, all_day: bool) -> Result<When> {
         return Ok(When::Date(d));
     }
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(When::Utc(dt.with_timezone(&Utc)));
+        return Ok(When::Fixed(dt));
     }
-    for f in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
-        if let Ok(n) = NaiveDateTime::parse_from_str(s, f) {
+    // Near-RFC 3339 forms models often write: no seconds (`14:00+03:00`), a space instead of
+    // `T`, a lowercase `z`, an offset without colon (`+0300`) or without minutes (`+03`).
+    let mut norm = s.replacen(' ', "T", 1);
+    if norm.ends_with(['Z', 'z']) {
+        norm.pop();
+        norm.push_str("+00:00");
+    }
+    for f in ["%Y-%m-%dT%H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M%#z"] {
+        if let Ok(dt) = DateTime::parse_from_str(&norm, f) {
+            return Ok(When::Fixed(dt));
+        }
+    }
+    for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
+        if let Ok(n) = NaiveDateTime::parse_from_str(&norm, f) {
             return Ok(When::Local(n));
         }
     }
@@ -124,10 +137,10 @@ fn times(spec: &CalendarEventSpec) -> Result<(String, String)> {
         let When::Date(s) = start else { unreachable!() };
         let end = match &spec.end {
             Some(e) => match parse_when(e, true)? {
-                When::Date(d) => d + Duration::days(1), // `end` is the last day, DTEND is exclusive
+                When::Date(d) => next_day(d)?, // `end` is the last day, DTEND is exclusive
                 _ => unreachable!(),
             },
-            None => s + Duration::days(1),
+            None => next_day(s)?,
         };
         if end <= s {
             return Err(ArtifactError::Invalid("event end is before start".into()));
@@ -138,29 +151,40 @@ fn times(spec: &CalendarEventSpec) -> Result<(String, String)> {
         ));
     }
     match start {
-        When::Utc(s) => {
+        When::Fixed(s) => {
             let e = match &spec.end {
                 Some(e) => match parse_when(e, false)? {
-                    When::Utc(e) => e,
-                    When::Local(n) => n.and_utc(),
+                    When::Fixed(e) => e,
+                    // An offset-less end is on the same clock as the start, not UTC.
+                    When::Local(n) => s
+                        .offset()
+                        .from_local_datetime(&n)
+                        .single()
+                        .ok_or_else(|| ArtifactError::Invalid(format!("invalid end time `{e}`")))?,
                     When::Date(_) => unreachable!(),
                 },
-                None => s + dur,
+                None => s.checked_add_signed(dur).ok_or_else(out_of_range)?,
             };
             if e <= s {
                 return Err(ArtifactError::Invalid("event end is before start".into()));
             }
             let f = |d: DateTime<Utc>| d.to_rfc3339_opts(SecondsFormat::Secs, true).replace(['-', ':'], "");
-            Ok((format!("DTSTART:{}", f(s)), format!("DTEND:{}", f(e))))
+            Ok((format!("DTSTART:{}", f(s.with_timezone(&Utc))), format!("DTEND:{}", f(e.with_timezone(&Utc)))))
         }
         When::Local(s) => {
             let e = match &spec.end {
                 Some(e) => match parse_when(e, false)? {
                     When::Local(n) => n,
-                    When::Utc(u) => u.naive_utc(),
+                    // A floating start has no offset to compare an absolute end with; guessing
+                    // (e.g. treating the start as UTC) silently shifts the meeting.
+                    When::Fixed(_) => {
+                        return Err(ArtifactError::Invalid(
+                            "`end` has a UTC offset but `start` does not: give both with an offset or both without".into(),
+                        ))
+                    }
                     When::Date(_) => unreachable!(),
                 },
-                None => s + dur,
+                None => s.checked_add_signed(dur).ok_or_else(out_of_range)?,
             };
             if e <= s {
                 return Err(ArtifactError::Invalid("event end is before start".into()));
@@ -170,6 +194,14 @@ fn times(spec: &CalendarEventSpec) -> Result<(String, String)> {
         }
         When::Date(_) => unreachable!(),
     }
+}
+
+fn out_of_range() -> ArtifactError {
+    ArtifactError::Invalid("date is out of range".into())
+}
+
+fn next_day(d: NaiveDate) -> Result<NaiveDate> {
+    d.succ_opt().ok_or_else(out_of_range)
 }
 
 fn valid_tz(t: &str) -> bool {

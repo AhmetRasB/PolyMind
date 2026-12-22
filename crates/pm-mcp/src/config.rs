@@ -153,6 +153,11 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
 }
 
 fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
+    // Checked here, before anything is saved: a blank name failing later would leave half of the import applied.
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(PmError::Invalid("a server in the JSON has an empty name".into()));
+    }
     let obj = v
         .as_object()
         .ok_or_else(|| PmError::Invalid(format!("server '{name}': expected an object")))?;
@@ -342,6 +347,11 @@ mod tests {
         assert!(parse_import(r#"{"mcpServers":{}}"#).is_err());
         assert!(parse_import(r#"{"mcpServers":{"x":{"foo":1}}}"#).is_err());
         assert!(parse_import("not json").is_err());
+        // a blank name fails the whole import up front instead of after the first servers were saved
+        assert!(parse_import(r#"{"mcpServers":{"ok":{"command":"x"},"  ":{"command":"y"}}}"#).is_err());
+        // names are trimmed, Unicode names stay as they are
+        let v = parse_import(r#"{"mcpServers":{" dosya sunucusu ":{"command":"x"},"ağ":{"url":"http://localhost:1/mcp"}}}"#).unwrap();
+        assert!(v.iter().any(|c| c.name == "dosya sunucusu") && v.iter().any(|c| c.name == "ağ"));
     }
 
     #[test]

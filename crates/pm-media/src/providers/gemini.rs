@@ -245,20 +245,20 @@ impl MediaProvider for Gemini {
     async fn models(&self) -> Vec<MediaModelInfo> {
         let sz = &["1024x1024", "1344x768", "768x1344"];
         vec![
-            model_info(ID, "gemini-nano-banana-3", MediaKind::Image, "Nano Banana 3", false).sizes(sz).price("paid").done(),
-            model_info(ID, "gemini-3.1-flash-image", MediaKind::Image, "Gemini 3.1 Flash Image (Nano Banana 2)", false).sizes(sz).price("paid").done(),
-            model_info(ID, "gemini-3.1-flash-lite-image", MediaKind::Image, "Gemini 3.1 Flash-Lite Image", false).sizes(&["1024x1024"]).price("paid (cheapest)").done(),
-            model_info(ID, "gemini-3-pro-image", MediaKind::Image, "Gemini 3 Pro Image (Nano Banana Pro)", false).sizes(sz).price("paid").done(),
-            model_info(ID, "gemini-2.5-flash-image", MediaKind::Image, "Gemini 2.5 Flash Image (Nano Banana)", false).sizes(sz).price("paid").done(),
-            model_info(ID, "gemini-3.8-flash-tts", MediaKind::Speech, "Gemini 3.8 Flash TTS", true).voices(VOICES).desc("Free tier with an AI Studio key; excellent Turkish. Style prompts supported.").price("free tier available").done(),
-            model_info(ID, "gemini-3.8-flash-lite-tts", MediaKind::Speech, "Gemini 3.8 Flash-Lite TTS", true).voices(VOICES).desc("Free tier with an AI Studio key; good Turkish, faster and lighter.").price("free tier available").done(),
-            model_info(ID, "gemini-3.1-flash-tts-preview", MediaKind::Speech, "Gemini 3.1 Flash TTS (preview)", true).voices(VOICES).desc("Older preview; the 3.8 models are better.").price("free tier available").done(),
-            model_info(ID, "gemini-transcribe-1", MediaKind::Transcription, "Gemini Transcribe 1", true).desc("Free tier with an AI Studio key; excellent Turkish. Verbatim text, language detected or hinted.").price("free tier available").done(),
-            model_info(ID, "gemini-3.8-flash", MediaKind::Transcription, "Gemini 3.8 Flash (audio in)", true).desc("Free tier with an AI Studio key; excellent Turkish.").price("free tier available").done(),
-            model_info(ID, "gemini-3.5-flash-lite", MediaKind::Transcription, "Gemini 3.5 Flash-Lite (audio in)", true).desc("Free tier with an AI Studio key; fast.").price("free tier available").done(),
-            model_info(ID, "gemini-omni-1.2-flash", MediaKind::Video, "Gemini Omni 1.2 Flash (video + audio)", false).sizes(&["1280x720", "720x1280"]).desc("3-15 s videos with native audio").price("paid").done(),
-            model_info(ID, "lyria-4", MediaKind::Music, "Lyria 4", false).desc("Full songs, 48 kHz stereo").price("paid").done(),
-            model_info(ID, "lyria-3-clip-preview", MediaKind::Music, "Lyria 3 Clip (preview)", false).desc("30 s clips").price("paid").done(),
+            model_info(ID, "gemini-nano-banana-3", MediaKind::Image, "Nano Banana 3", false).sizes(sz).done(),
+            model_info(ID, "gemini-3.1-flash-image", MediaKind::Image, "Gemini 3.1 Flash Image (Nano Banana 2)", false).sizes(sz).done(),
+            model_info(ID, "gemini-3.1-flash-lite-image", MediaKind::Image, "Gemini 3.1 Flash-Lite Image", false).sizes(&["1024x1024"]).done(),
+            model_info(ID, "gemini-3-pro-image", MediaKind::Image, "Gemini 3 Pro Image (Nano Banana Pro)", false).sizes(sz).done(),
+            model_info(ID, "gemini-2.5-flash-image", MediaKind::Image, "Gemini 2.5 Flash Image (Nano Banana)", false).sizes(sz).done(),
+            model_info(ID, "gemini-3.8-flash-tts", MediaKind::Speech, "Gemini 3.8 Flash TTS", true).voices(VOICES).desc("AI Studio key; excellent Turkish. Style prompts supported.").done(),
+            model_info(ID, "gemini-3.8-flash-lite-tts", MediaKind::Speech, "Gemini 3.8 Flash-Lite TTS", true).voices(VOICES).desc("AI Studio key; good Turkish, faster and lighter.").done(),
+            model_info(ID, "gemini-3.1-flash-tts-preview", MediaKind::Speech, "Gemini 3.1 Flash TTS (preview)", true).voices(VOICES).desc("Older preview; the 3.8 models are better.").done(),
+            model_info(ID, "gemini-transcribe-1", MediaKind::Transcription, "Gemini Transcribe 1", true).desc("AI Studio key; excellent Turkish. Verbatim text, language detected or hinted.").done(),
+            model_info(ID, "gemini-3.8-flash", MediaKind::Transcription, "Gemini 3.8 Flash (audio in)", true).desc("AI Studio key; excellent Turkish.").done(),
+            model_info(ID, "gemini-3.5-flash-lite", MediaKind::Transcription, "Gemini 3.5 Flash-Lite (audio in)", true).desc("AI Studio key; fast.").done(),
+            model_info(ID, "gemini-omni-1.2-flash", MediaKind::Video, "Gemini Omni 1.2 Flash (video + audio)", false).sizes(&["1280x720", "720x1280"]).desc("3-15 s videos with native audio").done(),
+            model_info(ID, "lyria-4", MediaKind::Music, "Lyria 4", false).desc("Full songs, 48 kHz stereo").done(),
+            model_info(ID, "lyria-3-clip-preview", MediaKind::Music, "Lyria 3 Clip (preview)", false).desc("30 s clips").done(),
         ]
     }
 

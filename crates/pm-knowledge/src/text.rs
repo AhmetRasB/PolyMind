@@ -114,6 +114,30 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
     t
 }
 
+/// Decode a text file: UTF-8 (BOM optional) or UTF-16 LE/BE with a BOM (what Windows
+/// PowerShell 5 writes for `echo x > file`). Line endings become `\n`. `None` for binary data.
+pub fn decode_text(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], le: bool| -> String {
+        let units = rest.chunks_exact(2).map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) });
+        char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
+    };
+    let s = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        utf16(rest, true)
+    } else if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        utf16(rest, false)
+    } else {
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+        if bytes[..bytes.len().min(8000)].contains(&0) {
+            return None;
+        }
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    if s.chars().take(8000).any(|c| c == '\0') {
+        return None;
+    }
+    Some(if s.contains('\r') { s.replace("\r\n", "\n").replace('\r', "\n") } else { s })
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct RawChunk {
     pub text: String,
@@ -292,6 +316,24 @@ mod tests {
         assert!(!s.contains("<INSTRUCTIONS"), "{s}");
         assert!(s.starts_with("İİİ") && s.ends_with(" ok"));
         assert_eq!(neutralize_tags("a < b <p> ü"), "a < b <p> ü");
+    }
+
+    #[test]
+    fn decode_utf16_bom_and_line_endings() {
+        // "İzin\r\nçok" as UTF-16LE with BOM (Windows PowerShell 5 redirect output)
+        let mut le = vec![0xFF, 0xFE];
+        for u in "İzin\r\nçok".encode_utf16() {
+            le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text(&le).as_deref(), Some("İzin\nçok"));
+        let mut be = vec![0xFE, 0xFF];
+        for u in "a\rb".encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text(&be).as_deref(), Some("a\nb"));
+        assert_eq!(decode_text("\u{feff}x\r\ny".as_bytes()).as_deref(), Some("x\ny"));
+        assert!(decode_text(&[b'a', 0, b'b']).is_none());
+        assert_eq!(decode_text(b"").as_deref(), Some(""));
     }
 
     #[test]

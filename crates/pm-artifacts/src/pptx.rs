@@ -241,11 +241,27 @@ impl Ids {
 }
 
 fn run(text: &str, size: i64, bold: bool, color: &str, lang: &str) -> String {
-    format!(
-        "<a:r><a:rPr lang=\"{lang}\" sz=\"{size}\" b=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r>",
-        bold as u8,
-        xml_escape(text)
-    )
+    let rpr = format!(
+        "<a:rPr lang=\"{lang}\" sz=\"{size}\" b=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill></a:rPr>",
+        bold as u8
+    );
+    runs_with_breaks(text, &rpr)
+}
+
+/// Text runs with `<a:br>` for each line break: a raw newline inside `<a:t>` is not a line
+/// break in PowerPoint, so multi-line bullets / cells / captions would run together.
+fn runs_with_breaks(text: &str, rpr: &str) -> String {
+    let text = text.replace("\r\n", "\n").replace(['\r', '\u{0B}'], "\n");
+    let mut out = String::new();
+    for (i, line) in text.split('\n').enumerate() {
+        if i > 0 {
+            let _ = write!(out, "<a:br>{rpr}</a:br>");
+        }
+        if !line.is_empty() {
+            let _ = write!(out, "<a:r>{rpr}<a:t>{}</a:t></a:r>", xml_escape(line));
+        }
+    }
+    out
 }
 
 fn xfrm(x: i64, y: i64, w: i64, h: i64) -> String {
@@ -320,11 +336,16 @@ fn body_shape(ids: &mut Ids, name: &str, ph: &str, items: &[(String, u8, bool)],
 
 fn textbox(ids: &mut Ids, text: &str, x: i64, y: i64, w: i64, h: i64, size: i64, italic: bool, color: &str, algn: &str, lang: &str) -> String {
     format!(
-        "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"TextBox\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\"><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn=\"{algn}\"/><a:r><a:rPr lang=\"{lang}\" sz=\"{size}\" i=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill></a:rPr><a:t>{}</a:t></a:r></a:p></p:txBody></p:sp>",
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"TextBox\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\"><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn=\"{algn}\"/>{}</a:p></p:txBody></p:sp>",
         ids.id(),
         xfrm(x, y, w, h),
-        italic as u8,
-        xml_escape(text)
+        runs_with_breaks(
+            text,
+            &format!(
+                "<a:rPr lang=\"{lang}\" sz=\"{size}\" i=\"{}\" dirty=\"0\"><a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill></a:rPr>",
+                italic as u8
+            )
+        )
     )
 }
 

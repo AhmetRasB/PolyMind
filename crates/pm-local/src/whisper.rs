@@ -108,7 +108,7 @@ pub fn guide(os: &str, has_brew: bool, model: &WhisperModel) -> Vec<Step> {
         }),
     }
     let download = if os == "windows" {
-        format!("New-Item -ItemType Directory -Force \"$HOME\\.polymind\\models\\whisper\" | Out-Null; Invoke-WebRequest -Uri {} -OutFile \"{path}\"", model.url)
+        format!("$ProgressPreference = 'SilentlyContinue'; New-Item -ItemType Directory -Force \"$HOME\\.polymind\\models\\whisper\" | Out-Null; Invoke-WebRequest -Uri {} -OutFile \"{path}\"", model.url)
     } else {
         format!("mkdir -p \"$HOME/.polymind/models/whisper\" && curl -fL -o \"{path}\" {}", model.url)
     };
@@ -153,5 +153,7 @@ mod tests {
         let win = guide("windows", false, &model);
         assert!(win[0].command.is_none());
         assert!(win[1].command.as_ref().unwrap().contains("Invoke-WebRequest"));
+        // Windows PowerShell 5.1 downloads many times slower while it draws its progress bar
+        assert!(win[1].command.as_ref().unwrap().starts_with("$ProgressPreference = 'SilentlyContinue';"));
     }
 }

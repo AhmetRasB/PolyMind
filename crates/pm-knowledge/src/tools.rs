@@ -112,12 +112,12 @@ impl Tool for Forget {
         if let Some(id) = str_arg(&input, "id") {
             // Resolve only among memories this conversation can see (personal + this project),
             // so a short id prefix can never delete another project's memory.
-            let prefix = id.trim_start_matches("id:").trim();
+            let prefix = id.trim_start_matches("id:").trim().to_ascii_lowercase();
             let visible = match self.store.list_memories(Some(&pid), true).await {
                 Ok(m) => m,
                 Err(e) => return ToolOutput::err(e.to_string()),
             };
-            let matches: Vec<_> = visible.iter().filter(|m| !prefix.is_empty() && m.id.starts_with(prefix)).collect();
+            let matches: Vec<_> = visible.iter().filter(|m| !prefix.is_empty() && m.id.starts_with(prefix.as_str())).collect();
             return match matches.as_slice() {
                 [] => ToolOutput::err(format!("No memory with id `{id}`.")),
                 [m] => match self.store.forget(&m.id).await {
@@ -255,6 +255,7 @@ impl Tool for SearchKnowledge {
             return ToolOutput::ok(format!("No knowledge excerpts found for `{q}`. Try different terms."));
         }
         let mut out = String::new();
+        let mut shown = 0;
         for h in &hits {
             out.push_str(&format!(
                 "[{}] {} — {}\n{}\n\n",
@@ -263,10 +264,12 @@ impl Tool for SearchKnowledge {
                 h.location(),
                 truncate_chars(&h.text, 1800)
             ));
+            shown += 1;
             if out.len() > 14_000 {
                 break;
             }
         }
-        ToolOutput::ok(out.trim_end().to_string()).with_meta(json!({"hits": hits}))
+        // Only the excerpts the model actually saw, so the sources shown in the UI match its [K] labels.
+        ToolOutput::ok(out.trim_end().to_string()).with_meta(json!({"hits": &hits[..shown]}))
     }
 }

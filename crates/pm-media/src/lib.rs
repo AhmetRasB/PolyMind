@@ -13,16 +13,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use pm_types::*;
 use tokio::sync::Semaphore;
 
-use util::{date_dir_name, has_credentials, key_info};
+use util::{has_credentials, key_info, local_date_dir_name};
 
 const JOB_PREFIX: &str = "media/jobs/";
 const MAX_MODELS: usize = 12;
 const MAX_STORED_JOBS: usize = 500;
 const PER_PROVIDER_CONCURRENCY: usize = 2;
 const MAX_RETRIES: usize = 2;
+/// Scratch files older than this belong to no running job (the longest job limit is 20 minutes).
+const STALE_SCRATCH: Duration = Duration::from_secs(24 * 3600);
 
 struct Tuning {
     backoff: Vec<Duration>,
@@ -115,10 +118,6 @@ pub fn validate_request(req: &MediaRequest) -> PmResult<MediaKind> {
     Ok(kind)
 }
 
-fn is_app_data_name(n: &str) -> bool {
-    n.starts_with(".pmtmp-")
-}
-
 impl MediaHub {
     pub fn new(store: Arc<dyn Store>, secrets: Arc<dyn SecretStore>, out_dir: PathBuf, events: EventSink) -> Arc<Self> {
         Self::build(store, secrets, out_dir, events, Tuning { backoff: vec![Duration::from_secs(2), Duration::from_secs(6)], timeout: None })
@@ -172,7 +171,7 @@ impl MediaHub {
         }))
         .await;
         let mut all: Vec<MediaModelInfo> = lists.into_iter().flatten().collect();
-        // Usable-and-free first, then usable, then those that still need a key (stable).
+        // Usable models without a key requirement first, then usable, then those that still need a key (stable).
         all.sort_by_key(|m| (m.needs_key, !m.free));
         all
     }
@@ -193,7 +192,7 @@ impl MediaHub {
         }
         let batch_id = new_id();
         let now = now_ms();
-        let day = self.out_dir.join(date_dir_name(now));
+        let day = self.out_dir.join(local_date_dir_name(now));
         let mut jobs = vec![];
         for (model, p) in targets {
             let job = MediaJob {
@@ -266,6 +265,13 @@ impl MediaHub {
         for j in jobs.into_iter().skip(MAX_STORED_JOBS) {
             let _ = self.store.kv_delete(&format!("{JOB_PREFIX}{}", j.id)).await;
         }
+        // Scratch left by failed attempts or by an app closed mid-job.
+        let dir = self.out_dir.clone();
+        if let Ok(n) = tokio::task::spawn_blocking(move || util::remove_stale_scratch(&dir, STALE_SCRATCH)).await {
+            if n > 0 {
+                tracing::info!("removed {n} stale media scratch entries");
+            }
+        }
     }
 
     fn semaphore(&self, provider: &str) -> Arc<Semaphore> {
@@ -278,7 +284,17 @@ impl MediaHub {
     }
 
     async fn run_job(self: Arc<Self>, mut job: MediaJob, req: MediaRequest, provider: Arc<dyn MediaProvider>, day_dir: PathBuf, cancel: CancellationToken) {
-        let outcome = self.run_job_inner(&mut job, &req, provider, &day_dir, &cancel).await;
+        // Providers write into a per-job scratch folder; finished files are moved into the day folder and the scratch
+        // folder (with whatever a failed, cancelled or timed-out attempt left behind) is removed afterwards.
+        let scratch = day_dir.join(format!(".pmtmp-{}", job.id));
+        // A panicking provider must not leave the job "running" (and registered) forever.
+        let outcome = std::panic::AssertUnwindSafe(self.run_job_inner(&mut job, &req, provider, &day_dir, &scratch, &cancel))
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| Err(ProviderError::other("the media provider stopped unexpectedly")));
+        if tokio::fs::metadata(&scratch).await.is_ok() {
+            let _ = tokio::fs::remove_dir_all(&scratch).await;
+        }
         match outcome {
             Ok(assets) => {
                 job.status = MediaJobStatus::Succeeded;
@@ -302,7 +318,7 @@ impl MediaHub {
         self.cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.id);
     }
 
-    async fn run_job_inner(&self, job: &mut MediaJob, req: &MediaRequest, provider: Arc<dyn MediaProvider>, day_dir: &Path, cancel: &CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+    async fn run_job_inner(&self, job: &mut MediaJob, req: &MediaRequest, provider: Arc<dyn MediaProvider>, day_dir: &Path, scratch: &Path, cancel: &CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         // Wait for a slot (max concurrent jobs per provider).
         let sem = self.semaphore(provider.id());
         let _permit = tokio::select! {
@@ -320,12 +336,14 @@ impl MediaHub {
         let started = std::time::Instant::now();
         let mut attempt = 0usize;
         let assets = loop {
-            let fut = tokio::time::timeout(limit.saturating_sub(started.elapsed()), provider.generate(&job.model.model, &one, day_dir, cancel.clone()));
+            let fut = tokio::time::timeout(limit.saturating_sub(started.elapsed()), provider.generate(&job.model.model, &one, scratch, cancel.clone()));
             tokio::pin!(fut);
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             let res = loop {
                 tokio::select! {
                     r = &mut fut => break r,
+                    // Stop at once even when a provider does not watch the token (dropping the call aborts its request).
+                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                     _ = tick.tick() => {
                         let t = started.elapsed().as_secs_f32();
                         let p = 0.95 * (1.0 - (-t / expected_secs(kind)).exp());
@@ -374,7 +392,7 @@ pub async fn finalize_assets(assets: Vec<MediaAsset>, day_dir: &Path, job_id: &s
             let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("bin").to_string();
             let name = format!("{job_id}-{}.{ext}", i + 1);
             let dst = day_dir.join(name);
-            let is_scratch = src.file_name().and_then(|n| n.to_str()).map(is_app_data_name).unwrap_or(false);
+            let is_scratch = src.file_name().and_then(|n| n.to_str()).map(util::is_scratch_name).unwrap_or(false);
             if src != dst {
                 tokio::fs::create_dir_all(day_dir).await.map_err(|e| ProviderError::other(format!("cannot create output dir: {e}")))?;
                 let moved = tokio::fs::rename(&src, &dst).await;

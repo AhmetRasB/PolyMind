@@ -86,7 +86,11 @@ pub fn render_docx(spec: &DocumentSpec, opts: &RenderOptions) -> Result<Rendered
                 let nid = if *ordered {
                     let id = next_num_id;
                     next_num_id += 1;
-                    docx = docx.add_numbering(Numbering::new(id, 2));
+                    // Word continues the count across every list that shares an abstract
+                    // numbering unless the level starts over explicitly.
+                    docx = docx.add_numbering(
+                        (0..9).fold(Numbering::new(id, 2), |n, l| n.add_override(LevelOverride::new(l).start(1))),
+                    );
                     id
                 } else {
                     1
@@ -154,7 +158,8 @@ pub fn render_docx(spec: &DocumentSpec, opts: &RenderOptions) -> Result<Rendered
             Block::Image(img) => {
                 let li = load_image(&img.source, opts)?;
                 n_images += 1;
-                let mut w_px = img.width_px.unwrap_or(li.width) as f64;
+                // `width_px: 0` means "natural size", not an invisible zero-size picture.
+                let mut w_px = img.width_px.filter(|w| *w > 0).unwrap_or(li.width) as f64;
                 let max_px = content_w as f64 / 15.0; // twips -> px @96dpi
                 if w_px > max_px {
                     w_px = max_px;

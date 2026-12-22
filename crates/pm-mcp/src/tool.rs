@@ -42,6 +42,10 @@ pub struct McpTool {
     pub(crate) meta: ToolMeta,
     pub(crate) peer: Peer<RoleClient>,
     pub(crate) timeout: Duration,
+    /// The engine may still hold this registry name as auto-approved although the approval no longer stands (the
+    /// tool's description or schema changed, the server was replaced, another server's tool took the name). The tool
+    /// then reports [`RiskLevel::Dangerous`], which always asks unless YOLO is on.
+    pub(crate) needs_prompt: bool,
 }
 
 impl McpTool {
@@ -85,6 +89,9 @@ impl Tool for McpTool {
     }
 
     fn risk(&self, _input: &Value, _cwd: &std::path::Path) -> RiskLevel {
+        if self.needs_prompt {
+            return RiskLevel::Dangerous;
+        }
         risk_for_hint(self.meta.read_only)
     }
 
@@ -146,6 +153,11 @@ pub fn convert_result(v: &Value) -> ToolOutput {
                 "image" => {
                     let data = item.get("data").and_then(|d| d.as_str()).unwrap_or("");
                     let mt = item.get("mimeType").and_then(|d| d.as_str()).unwrap_or("image/png");
+                    // an image without data would reach the model as an empty, invalid image block
+                    if data.is_empty() {
+                        texts.push(format!("[empty image: {mt}]"));
+                        continue;
+                    }
                     images.push(json!({"image_base64": data, "media_type": mt}));
                     texts.push(format!("[image: {mt}]"));
                 }
@@ -215,6 +227,14 @@ mod tests {
         assert_eq!(m["image_base64"], "QUJD");
         assert_eq!(m["media_type"], "image/jpeg");
         assert!(!o.is_error);
+    }
+
+    #[test]
+    fn an_image_without_data_is_not_passed_on() {
+        let v = json!({"content":[{"type":"image","data":"","mimeType":"image/png"},{"type":"text","text":"ok"}]});
+        let o = convert_result(&v);
+        assert!(o.metadata.is_none());
+        assert_eq!(o.content, "[empty image: image/png]\nok");
     }
 
     #[test]

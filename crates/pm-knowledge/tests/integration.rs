@@ -494,3 +494,166 @@ async fn ingest_text_rejects_empty_name_and_replaces_same_name() {
     assert!(s.search("tulips", &SearchOptions::default()).await.unwrap().is_empty());
     assert_eq!(s.search("roses", &SearchOptions::default()).await.unwrap().len(), 1);
 }
+
+/// Embedder that parks inside `embed` until the test releases it.
+struct Gate {
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+#[async_trait::async_trait]
+impl Embedder for Gate {
+    fn id(&self) -> String {
+        "gate".into()
+    }
+    async fn embed(&self, texts: &[String]) -> PmResult<Vec<Vec<f32>>> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(texts.iter().map(|_| vec![1.0, 0.0]).collect())
+    }
+}
+
+fn gate() -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>, Arc<dyn Embedder>) {
+    let (entered, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let e: Arc<dyn Embedder> = Arc::new(Gate { entered: entered.clone(), release: release.clone() });
+    (entered, release, e)
+}
+
+#[tokio::test]
+async fn cancel_stops_mid_file_without_partial_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("a.md"), "alpha document about rivers");
+    write(&dir.path().join("b.md"), "beta document about mountains");
+    let s = Arc::new(KnowledgeStore::open_in_memory().unwrap());
+    s.create_collection("kb", "").await.unwrap();
+    let (entered, _release, e) = gate();
+    s.set_embedder(Some(e));
+    let token = CancellationToken::new();
+    let opts = IngestOptions { cancel: Some(token.clone()), ..Default::default() };
+    let (s2, root) = (s.clone(), dir.path().to_path_buf());
+    let task = tokio::spawn(async move { s2.ingest_path("kb", &root, &opts).await });
+    entered.notified().await; // stuck embedding the first file
+    token.cancel();
+    let r = tokio::time::timeout(std::time::Duration::from_secs(5), task).await.expect("cancel must not wait for the embedder").unwrap().unwrap();
+    assert!(r.cancelled);
+    assert_eq!(r.added, 0);
+    assert!(s.list_documents("kb").await.unwrap().is_empty(), "no half-written document");
+}
+
+#[tokio::test]
+async fn deleting_the_collection_mid_ingest_ends_it_with_one_error() {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..3 {
+        write(&dir.path().join(format!("f{i}.md")), &format!("file {i} about birds"));
+    }
+    let s = Arc::new(KnowledgeStore::open_in_memory().unwrap());
+    s.create_collection("kb", "").await.unwrap();
+    let (entered, release, e) = gate();
+    s.set_embedder(Some(e));
+    let (s2, root) = (s.clone(), dir.path().to_path_buf());
+    let task = tokio::spawn(async move { s2.ingest_path("kb", &root, &IngestOptions::default()).await });
+    entered.notified().await;
+    s.delete_collection("kb").await.unwrap();
+    release.notify_one();
+    let err = task.await.unwrap().unwrap_err();
+    assert!(err.to_string().contains("deleted"), "{err}");
+    s.create_collection("kb2", "").await.unwrap();
+    let c = s.list_collections().await.unwrap();
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].document_count, 0, "no orphan documents");
+}
+
+#[tokio::test]
+async fn removed_document_is_not_brought_back_by_a_running_reindex() {
+    let s = Arc::new(KnowledgeStore::open_in_memory().unwrap());
+    s.create_collection("kb", "").await.unwrap();
+    s.ingest_text("kb", "note", "first text about owls", &IngestOptions::default()).await.unwrap();
+    let (entered, release, e) = gate();
+    s.set_embedder(Some(e));
+    let s2 = s.clone();
+    let task = tokio::spawn(async move { s2.ingest_text("kb", "note", "second text about owls", &IngestOptions::default()).await });
+    entered.notified().await;
+    assert!(s.remove_document("kb", "text:note").await.unwrap());
+    release.notify_one();
+    assert!(task.await.unwrap().is_err());
+    assert!(s.list_documents("kb").await.unwrap().is_empty());
+    s.set_embedder(None); // the gate embedder would park the query embedding forever
+    assert!(s.search("owls", &SearchOptions::default()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn oversized_files_and_text_are_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("small.md"), "small note about lakes");
+    write(&dir.path().join("big.md"), &"word ".repeat(400));
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    s.create_collection("kb", "").await.unwrap();
+    let opts = IngestOptions { max_file_bytes: 1000, ..Default::default() };
+    let r = s.ingest_path("kb", dir.path(), &opts).await.unwrap();
+    assert_eq!(r.added, 1);
+    assert!(r.skipped.iter().any(|k| k.path.ends_with("big.md") && k.reason.contains("too large")), "{:?}", r.skipped);
+    assert!(s.ingest_text("kb", "huge", &"x".repeat(2000), &opts).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unreadable_folder_does_not_prune_its_documents() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    write(&dir.path().join("top.md"), "top level note about clouds");
+    let sub = dir.path().join("sub");
+    write(&sub.join("inner.md"), "inner note about storms");
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    s.create_collection("kb", "").await.unwrap();
+    assert_eq!(s.ingest_path("kb", dir.path(), &IngestOptions::default()).await.unwrap().added, 2);
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = std::fs::read_dir(&sub).is_ok(); // running as root ignores permissions
+    let r = s.ingest_path("kb", dir.path(), &IngestOptions::default()).await;
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let r = r.unwrap();
+    if !readable {
+        assert_eq!(r.removed, 0, "{r:?}");
+        assert!(r.skipped.iter().any(|k| k.reason.contains("cannot read")), "{:?}", r.skipped);
+    }
+    assert_eq!(s.list_documents("kb").await.unwrap().len(), 2);
+}
+
+#[test]
+fn utf16_instruction_file_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut b = vec![0xFF, 0xFE];
+    for u in "Always answer in Türkçe.\r\n".encode_utf16() {
+        b.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(dir.path().join("AGENTS.md"), b).unwrap();
+    let p = load_project_instructions(dir.path(), &InstructionOptions::default());
+    assert_eq!(p.sources.len(), 1);
+    assert!(p.text.contains("Always answer in Türkçe."), "{}", p.text);
+}
+
+#[tokio::test]
+async fn search_tool_meta_lists_only_shown_excerpts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(KnowledgeStore::open_in_memory().unwrap());
+    store.create_collection("kb", "").await.unwrap();
+    for i in 0..12 {
+        let body = format!("glacier report {i}. {}", "Ice sheets move slowly over rock. ".repeat(60));
+        store.ingest_text("kb", &format!("doc{i}"), &body, &IngestOptions { chunk_chars: 2000, ..Default::default() }).await.unwrap();
+    }
+    let tools = knowledge_tools(store.clone(), KnowledgeScope::default());
+    let search = tools.iter().find(|t| t.spec().name == "search_knowledge").unwrap().clone();
+    let out = search.call(serde_json::json!({"query":"glacier","limit":12}), &ctx(dir.path())).await;
+    assert!(!out.is_error, "{}", out.content);
+    let shown = out.content.matches("\n\n[K").count() + 1;
+    let meta = out.metadata.unwrap()["hits"].as_array().unwrap().len();
+    assert!(shown < 12, "test needs the output cap to kick in");
+    assert_eq!(meta, shown);
+}
+
+#[tokio::test]
+async fn remember_caps_model_supplied_tags() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    let tags: Vec<String> = (0..50).map(|i| format!("tag{i}-{}", "x".repeat(100))).collect();
+    let m = s.remember(None, "Fact with many tags", &tags).await.unwrap();
+    assert_eq!(m.tags.len(), 12);
+    assert!(m.tags.iter().all(|t| t.chars().count() <= 40));
+}

@@ -135,12 +135,18 @@ async fn ask(
         }
         Ok::<_, String>((used, text))
     };
-    match tokio::time::timeout(ASK_TIMEOUT, fut).await {
-        Ok(r) => r,
-        Err(_) => {
-            cancel.cancel();
-            Err(format!("timed out after {}s", ASK_TIMEOUT.as_secs()))
-        }
+    // The client cancelling the call (or closing its session) ends the wait at once, even if the provider stream
+    // does not notice the token by itself.
+    let cancelled = cancel.clone();
+    tokio::select! {
+        _ = cancelled.cancelled() => Err("cancelled".into()),
+        r = tokio::time::timeout(ASK_TIMEOUT, fut) => match r {
+            Ok(r) => r,
+            Err(_) => {
+                cancel.cancel();
+                Err(format!("timed out after {}s", ASK_TIMEOUT.as_secs()))
+            }
+        },
     }
 }
 
@@ -320,12 +326,38 @@ impl ServerHandler for PolymindServer {
 /// Polymind as an MCP server over streamable HTTP. Mount it at `/mcp`:
 /// `Router::new().nest_service("/mcp", polymind_mcp_service(router))`
 /// (the returned router already serves the service at both `/` and any sub path).
+/// Only loopback `Host` headers are accepted (DNS-rebinding protection); for a gateway bound to a LAN address use
+/// [`polymind_mcp_service_with_hosts`].
 pub fn polymind_mcp_service(router: Arc<dyn ModelRouter>) -> axum::Router {
-    let service = StreamableHttpService::new(
-        move || Ok(PolymindServer { router: router.clone() }),
-        Arc::new(LocalSessionManager::default()),
-        StreamableHttpServerConfig::default(),
-    );
+    service_with_config(router, StreamableHttpServerConfig::default())
+}
+
+/// Like [`polymind_mcp_service`], but requests may also carry the given `Host` values (`"192.168.1.5"`,
+/// `"pc.local:4141"`; without a port any port matches) in addition to localhost / 127.0.0.1 / ::1. Meant for a
+/// gateway bound to a LAN address that authenticates `/mcp` with its own API keys. Blank entries are ignored, so an
+/// empty list keeps the loopback-only default (it never switches the check off).
+pub fn polymind_mcp_service_with_hosts(router: Arc<dyn ModelRouter>, extra_hosts: &[String]) -> axum::Router {
+    let cfg = StreamableHttpServerConfig::default();
+    let hosts = allowed_hosts(&cfg.allowed_hosts, extra_hosts);
+    service_with_config(router, cfg.with_allowed_hosts(hosts))
+}
+
+/// Loopback defaults plus the trimmed, non-blank, de-duplicated extra hosts (IPv6 brackets removed).
+fn allowed_hosts(defaults: &[String], extra: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = defaults.to_vec();
+    for h in extra {
+        let h = h.trim();
+        let h = h.strip_prefix('[').and_then(|x| x.strip_suffix(']')).unwrap_or(h).to_ascii_lowercase();
+        if !h.is_empty() && !out.iter().any(|o| o.eq_ignore_ascii_case(&h)) {
+            out.push(h);
+        }
+    }
+    out
+}
+
+fn service_with_config(router: Arc<dyn ModelRouter>, cfg: StreamableHttpServerConfig) -> axum::Router {
+    let service =
+        StreamableHttpService::new(move || Ok(PolymindServer { router: router.clone() }), Arc::new(LocalSessionManager::default()), cfg);
     axum::Router::new().fallback_service(service)
 }
 
@@ -385,6 +417,108 @@ mod tests {
         assert_eq!(council_models(Some(&json!(many))).len(), MAX_COUNCIL_MODELS);
         assert!(council_models(None).is_empty());
         assert!(council_models(Some(&json!("groq/a"))).is_empty());
+    }
+
+    /// `bad/*` fails to open, `hang/*` never answers, anything else echoes the model id. Every opened target is logged.
+    #[derive(Default)]
+    struct FakeRouter {
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelRouter for FakeRouter {
+        async fn chat_stream(
+            &self,
+            target: &RouteTarget,
+            _prefs: &RoutingPrefs,
+            _req: ChatRequest,
+            _cancel: CancellationToken,
+        ) -> Result<(ModelRef, pm_types::ChatStream), ProviderError> {
+            let RouteTarget::Model { model, .. } = target else {
+                return Err(ProviderError::ModelNotFound { message: "auto".into() });
+            };
+            self.asked.lock().unwrap().push(model.to_string());
+            match model.provider.as_str() {
+                "bad" => Err(ProviderError::Network { message: "down".into() }),
+                // ignores the cancellation token on purpose
+                "hang" => Ok((model.clone(), Box::pin(futures::stream::pending()))),
+                _ => {
+                    let text = format!("answer from {model}");
+                    let events = vec![
+                        Ok(StreamEvent::TextDelta { text }),
+                        Ok(StreamEvent::Done { stop_reason: pm_types::StopReason::EndTurn }),
+                    ];
+                    Ok((model.clone(), Box::pin(futures::stream::iter(events))))
+                }
+            }
+        }
+        async fn list_models(&self) -> Vec<ModelInfo> {
+            vec![]
+        }
+        async fn get_model(&self, _m: &ModelRef) -> Option<ModelInfo> {
+            None
+        }
+        async fn refresh(&self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    fn args(v: Value) -> serde_json::Map<String, Value> {
+        v.as_object().cloned().unwrap()
+    }
+
+    fn text_of(r: &CallToolResult) -> String {
+        serde_json::to_value(r).unwrap()["content"][0]["text"].as_str().unwrap_or_default().to_string()
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_call_returns_at_once_even_if_the_provider_ignores_the_token() {
+        let router: Arc<dyn ModelRouter> = Arc::new(FakeRouter::default());
+        let cancel = CancellationToken::new();
+        let c = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            c.cancel();
+        });
+        let started = std::time::Instant::now();
+        let r = ask(&router, Some("hang/x"), None, "hi", cancel).await;
+        assert_eq!(r.unwrap_err(), "cancelled");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn council_reports_failures_and_synthesizes_with_a_member_that_answered() {
+        let fake = Arc::new(FakeRouter::default());
+        let s = PolymindServer { router: fake.clone() };
+        let r = s
+            .do_call("council", args(json!({"prompt": "q", "models": ["bad/a", "ok/b"], "synthesize": true})), CancellationToken::new())
+            .await;
+        let out = text_of(&r);
+        assert_ne!(r.is_error, Some(true), "{out}");
+        assert!(out.contains("## bad/a\n(failed:"), "{out}");
+        assert!(out.contains("## ok/b\nanswer from ok/b"), "{out}");
+        assert!(out.contains("## Synthesis (ok/b)"), "{out}");
+        assert!(!fake.asked.lock().unwrap().iter().skip(2).any(|m| m == "bad/a"));
+        // every member failing is an error result
+        let r = s.do_call("council", args(json!({"prompt": "q", "models": ["bad/a"]})), CancellationToken::new()).await;
+        assert_eq!(r.is_error, Some(true));
+        // a blank prompt is refused before any model is asked
+        let before = fake.asked.lock().unwrap().len();
+        let r = s.do_call("ask_model", args(json!({"prompt": "   "})), CancellationToken::new()).await;
+        assert_eq!(r.is_error, Some(true));
+        assert_eq!(fake.asked.lock().unwrap().len(), before);
+    }
+
+    #[test]
+    fn extra_hosts_extend_the_loopback_list() {
+        let d = StreamableHttpServerConfig::default().allowed_hosts;
+        assert!(d.iter().any(|h| h == "localhost"));
+        let h = allowed_hosts(&d, &[" 192.168.1.5 ".into(), "".into(), "[fe80::1]".into(), "LOCALHOST".into(), "PC.local:4141".into()]);
+        assert_eq!(h.len(), d.len() + 3, "{h:?}");
+        assert!(h.contains(&"192.168.1.5".to_string()) && h.contains(&"fe80::1".to_string()) && h.contains(&"pc.local:4141".to_string()));
+        // nothing extra: the loopback default stays, the check is never switched off
+        assert_eq!(allowed_hosts(&d, &[]), d);
+        assert!(!allowed_hosts(&d, &["  ".into()]).is_empty());
     }
 
     #[test]

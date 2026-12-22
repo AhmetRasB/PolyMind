@@ -308,7 +308,7 @@ pub fn parse_cell(s: &str) -> Option<(u32, u16)> {
         col = col * 26 + (ch - b'A' + 1) as u32;
     }
     let row: u32 = digits.parse().ok()?;
-    if row == 0 || col == 0 || col > 16_384 {
+    if row == 0 || row > 1_048_576 || col == 0 || col > 16_384 {
         return None;
     }
     Some((row - 1, (col - 1) as u16))

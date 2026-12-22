@@ -87,19 +87,18 @@ impl MediaProvider for Local {
         let (w, k, c) = tokio::join!(probe(&self.whisper), probe(&kurl), comfy_checkpoints(&self.comfy));
         let mut v = vec![];
         if w {
-            v.push(model_info("local", "whisper.cpp", MediaKind::Transcription, "whisper.cpp server (local)", true).desc("Runs on this computer. Use a multilingual model (large-v3-turbo, medium or small) for Turkish.").local().price("local").done());
+            v.push(model_info("local", "whisper.cpp", MediaKind::Transcription, "whisper.cpp server (local)", true).desc("Runs on this computer. Use a multilingual model (large-v3-turbo, medium or small) for Turkish.").local().done());
         }
         if k {
             v.push(
                 model_info("local", "kokoro", MediaKind::Speech, "Kokoro (local)", true)
                     .voices(&["af_heart", "af_bella", "af_nicole", "af_sky", "am_adam", "am_michael", "bf_emma", "bm_george"])
                     .local()
-                    .price("local")
                     .done(),
             );
         }
         for ck in c {
-            v.push(model_info("local", &format!("comfyui/{ck}"), MediaKind::Image, &format!("ComfyUI: {ck}"), true).sizes(&["512x512", "768x768", "1024x1024"]).local().price("local").done());
+            v.push(model_info("local", &format!("comfyui/{ck}"), MediaKind::Image, &format!("ComfyUI: {ck}"), true).sizes(&["512x512", "768x768", "1024x1024"]).local().done());
         }
         v
     }
@@ -114,7 +113,7 @@ impl MediaProvider for Local {
                     .text("temperature", "0.0")
                     .part("file", reqwest::multipart::Part::bytes(bytes).file_name(name));
                 // whisper-server defaults to English when no language is sent, so ask for detection explicitly.
-                let lang = req.language.as_deref().map(|l| l.split(['-', '_']).next().unwrap_or("auto").to_string()).filter(|l| !l.is_empty()).unwrap_or_else(|| "auto".into());
+                let lang = lang_hint(req).unwrap_or_else(|| "auto".into());
                 form = form.text("language", lang);
                 let rb = client().post(format!("{}/inference", self.whisper)).multipart(form);
                 let r = send(rb, &cancel).await.map_err(|e| if matches!(e, ProviderError::Network { .. }) { down("whisper.cpp server", &self.whisper) } else { e })?;

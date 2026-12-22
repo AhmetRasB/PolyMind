@@ -81,12 +81,7 @@ fn guarded<F: FnOnce() -> Result<String, String> + std::panic::UnwindSafe>(f: F)
 }
 
 fn extract_plain(bytes: &[u8]) -> Result<String, String> {
-    let head = &bytes[..bytes.len().min(8000)];
-    if head.contains(&0) {
-        return Err("binary file".into());
-    }
-    let s = String::from_utf8_lossy(bytes);
-    Ok(s.trim_start_matches('\u{feff}').replace("\r\n", "\n"))
+    crate::text::decode_text(bytes).ok_or_else(|| "binary file".to_string())
 }
 
 fn extract_html(bytes: &[u8]) -> Result<String, String> {
@@ -226,6 +221,15 @@ mod tests {
     #[test]
     fn binary_rejected() {
         assert!(extract_bytes(&[1, 0, 2, 3], FileKind::Text).is_err());
+    }
+
+    #[test]
+    fn utf16_text_file_is_read() {
+        let mut b = vec![0xFF, 0xFE];
+        for u in "Merhaba dünya\r\n".encode_utf16() {
+            b.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(extract_bytes(&b, FileKind::Text).unwrap().text, "Merhaba dünya\n");
     }
 
     #[test]

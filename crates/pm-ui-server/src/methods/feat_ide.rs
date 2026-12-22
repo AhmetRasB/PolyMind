@@ -55,7 +55,7 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::files::resolve_under;
+use super::files::{colon_refused, resolve_under};
 use crate::ctx::UiCtx;
 use crate::wire::*;
 
@@ -97,6 +97,8 @@ const MAX_TEXT: u64 = 2 * 1024 * 1024;
 const MAX_IMAGE: u64 = 5 * 1024 * 1024;
 const MAX_WRITE: usize = 8 * 1024 * 1024;
 const MAX_DIFF: usize = 400_000;
+/// Rows one git status answer lists.
+const MAX_GIT_FILES: usize = 5000;
 /// Files one `stat` call may hash (each up to 2 MB).
 const MAX_STAT: usize = 500;
 const SEARCH_TIME: Duration = Duration::from_secs(10);
@@ -200,7 +202,11 @@ async fn scope(ctx: &Arc<UiCtx>, p: &Value) -> Result<Scope, RpcError> {
             }
         }
     }
-    let root = root.and_then(|r| std::fs::canonicalize(r).ok()).filter(|r| r.is_dir()).ok_or_else(no_folder)?;
+    let had_root = root.is_some();
+    let root = root.and_then(|r| std::fs::canonicalize(r).ok()).filter(|r| r.is_dir()).ok_or_else(|| {
+        // a folder that was recorded but is gone (moved or deleted) is not the same as a chat without a folder
+        if had_root { RpcError::invalid("the project folder does not exist any more") } else { no_folder() }
+    })?;
     Ok(Scope { root, session, session_key, project_id })
 }
 
@@ -213,7 +219,7 @@ fn clean(p: &Path) -> String {
 }
 
 fn rel_of(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default()
+    p.strip_prefix(root).map(|r| if cfg!(windows) { r.to_string_lossy().replace('\\', "/") } else { r.to_string_lossy().into_owned() }).unwrap_or_default()
 }
 
 fn sha_hex(bytes: &[u8]) -> String {
@@ -240,11 +246,14 @@ fn components(rel: &str) -> Result<Vec<String>, RpcError> {
         return Err(RpcError::invalid("path must be relative to the project"));
     }
     let mut out = Vec::new();
-    for c in rel.replace('\\', "/").split('/') {
+    // `\` and `:` are separators / drive marks only on Windows; elsewhere they are ordinary name characters
+    // (`back\slash.txt`, `time 10:30.txt`), and turning `\` into `/` there would address a different file.
+    let normalized = if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_string() };
+    for c in normalized.split('/') {
         if c.is_empty() || c == "." {
             continue;
         }
-        if c == ".." || c.contains(':') || c.contains('\0') {
+        if c == ".." || colon_refused(c, out.is_empty()) || c.contains('\0') {
             return Err(RpcError::invalid("path is not allowed"));
         }
         out.push(c.to_string());
@@ -527,8 +536,8 @@ fn event(ctx: &UiCtx, sc: &Scope, path: &str, op: &str, extra: Value) {
 
 fn atomic_write(real: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let dir = real.parent().ok_or_else(|| std::io::Error::other("no parent folder"))?;
-    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let tmp = dir.join(format!(".{name}.pm-tmp-{}", uuid::Uuid::new_v4().simple()));
+    // a short temp name: the file's own name may already use most of the 255-byte limit of the file system
+    let tmp = dir.join(format!(".pm-tmp-{}", &uuid::Uuid::new_v4().simple().to_string()[..16]));
     let res = (|| {
         let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
         f.write_all(bytes)?;
@@ -660,11 +669,17 @@ async fn file_rename_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
         if src == root {
             return Err(RpcError::invalid("the project folder cannot be renamed"));
         }
-        let dst = resolve_new(&root, &to, true)?;
+        let mut dst = resolve_new(&root, &to, true)?;
         if std::fs::symlink_metadata(&dst).is_ok() {
-            return Err(RpcError::invalid("target exists"));
-        }
-        if dst.starts_with(&src) {
+            // A case-only rename ("padded.txt" -> "Padded.txt") on a case-insensitive disk finds the file itself.
+            let new_name = components(&to)?.pop().unwrap_or_default();
+            let old_name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let case_only = new_name != old_name && new_name.to_lowercase() == old_name.to_lowercase();
+            match src.parent() {
+                Some(parent) if case_only && same_entry(&src, &dst) => dst = parent.join(new_name),
+                _ => return Err(RpcError::invalid("target exists")),
+            }
+        } else if dst.starts_with(&src) {
             return Err(RpcError::invalid("cannot move a folder into itself"));
         }
         std::fs::rename(&src, &dst).map_err(|e| RpcError::invalid(format!("could not rename: {e}")))?;
@@ -673,6 +688,25 @@ async fn file_rename_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     .await?;
     event(ctx, sc, &t, "rename", json!({ "from": f }));
     Ok(json!({ "from": f, "to": t }))
+}
+
+/// Whether two paths name the same directory entry (a case-insensitive disk resolves "a.txt" and "A.txt" to one file).
+fn same_entry(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::symlink_metadata(a), std::fs::symlink_metadata(b)) {
+            (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+            _ => false,
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x.to_string_lossy().to_lowercase() == y.to_string_lossy().to_lowercase(),
+            _ => false,
+        }
+    }
 }
 
 // ------------------------------------------------------------------ trash
@@ -1060,11 +1094,16 @@ fn space_if(c: char) -> String {
 async fn git_status_files(root: &Path) -> Option<(Option<String>, Vec<Value>)> {
     let prefix = git_prefix(root).await?;
     let branch = git_branch(root).await;
-    let o = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=normal"]).await?;
+    // `all`: the files inside a new folder are listed one by one (`normal` folds them into a `dir/` row that cannot be
+    // opened or reviewed). Ignored folders (node_modules, target) stay out either way; the list is capped.
+    let o = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=all"]).await?;
     let raw = text_of(&o);
     let mut files = Vec::new();
     let mut parts = raw.split('\0');
     while let Some(entry) = parts.next() {
+        if files.len() >= MAX_GIT_FILES {
+            break;
+        }
         let chars: Vec<char> = entry.chars().take(3).collect();
         if chars.len() < 3 {
             continue;
@@ -1214,6 +1253,23 @@ async fn git_log_rpc(root: &Path, p: &Value) -> RpcResult {
     Ok(json!({ "commits": commits }))
 }
 
+/// The old name (root-relative) of a file staged as the new name of a rename, if git pairs it as one.
+async fn rename_source(root: &Path, rel: &str) -> Option<String> {
+    let prefix = git_prefix(root).await?;
+    let o = git(root, &["status", "--porcelain=v1", "-z", "--untracked-files=no"]).await?;
+    let raw = text_of(&o);
+    let full = format!("{prefix}{rel}");
+    let mut parts = raw.split('\0');
+    while let Some(entry) = parts.next() {
+        let renamed = entry.starts_with('R') || entry.starts_with('C');
+        let orig = if renamed { parts.next() } else { None };
+        if entry.get(3..) == Some(full.as_str()) && entry.starts_with('R') {
+            return orig.and_then(|o| o.strip_prefix(prefix.as_str())).map(str::to_string);
+        }
+    }
+    None
+}
+
 async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     if p_bool(p, "confirm") != Some(true) {
         return Err(RpcError::invalid("confirm required"));
@@ -1238,6 +1294,13 @@ async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     if !tracked && !untracked {
         return Err(RpcError::invalid("file is not tracked by git"));
     }
+    // A staged file with no version in HEAD (`git add` of a new file, the new name of a `git mv`, any file of a
+    // repository without commits) has nothing to go back to: reverting it removes it from the index and the disk, and a
+    // rename gets its old name back. Decided before anything is touched.
+    let in_head = tracked && git(&sc.root, &["cat-file", "-e", &format!("HEAD:./{rel}")]).await.map(|o| o.ok).unwrap_or(false);
+    let staged_new = tracked && !in_head;
+    let renamed_from = if staged_new { rename_source(&sc.root, &rel).await } else { None };
+    let remove = untracked || staged_new;
     // 1. checkpoint (a failed one stops here), 2. keep what is on disk (undoable), 3. restore from HEAD / remove
     let checkpoint_id = take_checkpoint(ctx, sc, Some("before discard".into()))
         .await
@@ -1247,13 +1310,25 @@ async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let trash = trash_dir(ctx);
     let rel2 = rel.clone();
     let trash_id = blocking(move || match resolve_entry(&root, &rel2) {
-        Ok(src) => trash_put(&trash, &root, &src, !untracked).map(Some),
+        Ok(src) => trash_put(&trash, &root, &src, !remove).map(Some),
         Err(_) => Ok(None), // already deleted on disk
     })
     .await?;
-    if untracked {
+    if staged_new {
+        let unstaged = git(&sc.root, &["rm", "--cached", "--quiet", "--ignore-unmatch", "--", &rel]).await.map(|o| o.ok).unwrap_or(false);
+        if !unstaged {
+            return Err(RpcError::invalid("git could not unstage this file"));
+        }
+        if let Some(old) = &renamed_from {
+            if !git(&sc.root, &["checkout", "HEAD", "--", old]).await.map(|o| o.ok).unwrap_or(false) {
+                return Err(RpcError::invalid("git could not restore this file from HEAD"));
+            }
+            event(ctx, sc, old, "discard", json!({}));
+        }
+    }
+    if remove {
         event(ctx, sc, &rel, "delete", json!({}));
-        return Ok(json!({ "path": rel, "checkpointId": checkpoint_id, "trashId": trash_id, "deleted": true }));
+        return Ok(json!({ "path": rel, "checkpointId": checkpoint_id, "trashId": trash_id, "deleted": true, "restored": renamed_from }));
     }
     let out = git(&sc.root, &["checkout", "HEAD", "--", &rel]).await;
     if !out.map(|o| o.ok).unwrap_or(false) {
@@ -1602,7 +1677,8 @@ fn pick_shell() -> (String, Vec<String>) {
 
 /// A ZDOTDIR whose startup files hand over to the user's own. The only difference: while the user's `.zshrc` runs, a
 /// silent `compdef` stand-in exists, so a `source <(tool completion zsh)` line placed before `compinit` does not print
-/// "command not found: compdef" at the start of every terminal.
+/// "command not found: compdef" at the start of every terminal. A HISTFILE that the system zshrc derived from the
+/// wrapper folder is pointed back at the user's own history file.
 fn zsh_wrapper_dir() -> Option<PathBuf> {
     let dir = std::env::temp_dir().join(format!("polymind-zdotdir-{}", std::env::var("USER").unwrap_or_default().replace(['/', '\\'], "_")));
     std::fs::create_dir_all(&dir).ok()?;
@@ -1613,7 +1689,7 @@ fn zsh_wrapper_dir() -> Option<PathBuf> {
         (
             ".zshrc",
             format!(
-                "__pm_real=\"{real}\"\nif [[ -n \"$PM_REAL_ZDOTDIR\" ]]; then ZDOTDIR=\"$PM_REAL_ZDOTDIR\"; else unset ZDOTDIR; fi\nunset PM_REAL_ZDOTDIR\n(( $+functions[compdef] )) || __pm_compdef() {{ :; }}\n(( $+functions[compdef] )) || functions[compdef]='__pm_compdef \"$@\"'\n[[ -f \"$__pm_real/.zshrc\" ]] && source \"$__pm_real/.zshrc\"\n[[ \"${{functions[compdef]}}\" == '__pm_compdef \"$@\"' ]] && unfunction compdef\nunfunction __pm_compdef 2>/dev/null\nunset __pm_real\n"
+                "__pm_real=\"{real}\"\n[[ \"$HISTFILE\" == \"$ZDOTDIR/.zsh_history\" ]] && HISTFILE=\"$__pm_real/.zsh_history\"\nif [[ -n \"$PM_REAL_ZDOTDIR\" ]]; then ZDOTDIR=\"$PM_REAL_ZDOTDIR\"; else unset ZDOTDIR; fi\nunset PM_REAL_ZDOTDIR\n(( $+functions[compdef] )) || __pm_compdef() {{ :; }}\n(( $+functions[compdef] )) || functions[compdef]='__pm_compdef \"$@\"'\n[[ -f \"$__pm_real/.zshrc\" ]] && source \"$__pm_real/.zshrc\"\n[[ \"${{functions[compdef]}}\" == '__pm_compdef \"$@\"' ]] && unfunction compdef\nunfunction __pm_compdef 2>/dev/null\nunset __pm_real\n"
             ),
         ),
     ];
@@ -1624,6 +1700,14 @@ fn zsh_wrapper_dir() -> Option<PathBuf> {
         }
     }
     Some(dir)
+}
+
+/// The LANG a terminal gets when the server's own environment names no locale (none of LC_ALL, LC_CTYPE, LANG set).
+fn default_utf8_locale(get: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    if cfg!(windows) || ["LC_ALL", "LC_CTYPE", "LANG"].iter().any(|k| get(k).is_some_and(|v| !v.trim().is_empty())) {
+        return None;
+    }
+    Some(if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" })
 }
 
 fn live_count() -> usize {
@@ -1708,6 +1792,10 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
+        if let Some(lang) = default_utf8_locale(|k| std::env::var(k).ok()) {
+            // an app started from the desktop often has no locale: the shell would then drop every non-ASCII key
+            cmd.env("LANG", lang);
+        }
         if Path::new(&shell).file_name().map(|n| n == "zsh").unwrap_or(false) && std::env::var_os("POLYMIND_IDE_SHELL").is_none() {
             if let Some(dir) = zsh_wrapper_dir() {
                 let real = std::env::var("ZDOTDIR").ok().filter(|z| !z.is_empty());
@@ -1867,6 +1955,51 @@ mod tests {
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(!err.contains("compdef"), "{err}");
         assert!(String::from_utf8_lossy(&out.stdout).contains("rc=1"), "the user's .zshrc must still run");
+    }
+
+    #[test]
+    fn a_terminal_gets_a_utf8_locale_only_when_none_is_set() {
+        let none = |_: &str| None;
+        assert_eq!(default_utf8_locale(none).is_some(), !cfg!(windows));
+        assert_eq!(default_utf8_locale(|k| (k == "LANG").then(|| "tr_TR.UTF-8".to_string())), None);
+        assert_eq!(default_utf8_locale(|k| (k == "LC_ALL").then(|| "C.UTF-8".to_string())), None);
+        assert_eq!(default_utf8_locale(|_| Some("  ".to_string())).is_some(), !cfg!(windows));
+    }
+
+    #[test]
+    fn backslash_and_colon_are_name_characters_outside_windows() {
+        let c = components("back\\slash.txt").unwrap();
+        let t = components("time 10:30.txt");
+        if cfg!(windows) {
+            assert_eq!(c, ["back", "slash.txt"]);
+            assert!(t.is_err());
+        } else {
+            assert_eq!(c, ["back\\slash.txt"]);
+            assert_eq!(t.unwrap(), ["time 10:30.txt"]);
+        }
+        assert!(components("a/../b").is_err());
+        assert!(components("C:/x").is_err(), "a Windows drive is refused everywhere");
+    }
+
+    #[test]
+    fn zsh_history_goes_to_the_users_own_file() {
+        if !Path::new("/bin/zsh").exists() {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let dir = zsh_wrapper_dir().unwrap();
+        // what macOS /etc/zshrc does: HISTFILE=${ZDOTDIR:-$HOME}/.zsh_history (here set before the wrapper rc runs)
+        let out = std::process::Command::new("/bin/zsh")
+            .args(["-i", "-c", "print -r -- hist=$HISTFILE"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("ZDOTDIR", &dir)
+            .env("HISTFILE", dir.join(".zsh_history"))
+            .env("PM_REAL_ZDOTDIR", "")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(&format!("hist={}/.zsh_history", home.path().display())), "{text}");
     }
 
     #[test]

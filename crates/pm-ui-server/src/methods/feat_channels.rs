@@ -91,24 +91,26 @@ async fn route(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
 
 /// English message -> Turkish. `{}` stands for the one variable part.
 const TR_MESSAGES: &[(&str, &str)] = &[
-    ("kind required", "Kanal türü gerekli."),
-    ("unknown channel type: {}", "Bilinmeyen kanal türü: {}"),
-    ("the type of an existing channel cannot be changed", "Var olan bir kanalın türü değiştirilemez."),
-    ("name must be 1-80 characters", "Ad 1-80 karakter olmalı."),
-    ("name required", "Ad gerekli."),
-    ("that agent does not exist", "Bu ajan yok."),
-    ("model must look like provider/model, polymind/auto or polymind/free", "Model sağlayıcı/model, polymind/auto ya da polymind/free biçiminde olmalı."),
-    ("an allowed sender is not valid", "İzin verilen gönderenlerden biri geçerli değil."),
-    ("at most {} allowed senders", "En fazla {} izinli gönderen eklenebilir."),
-    ("the outgoing URL must start with http:// or https://", "Giden adres http:// veya https:// ile başlamalı."),
-    ("the default destination is not valid", "Varsayılan hedef geçerli değil."),
+    ("Choose a channel type.", "Bir kanal türü seçin."),
+    ("Unknown channel type: {}.", "Bilinmeyen kanal türü: {}."),
+    ("The type of an existing channel cannot be changed.", "Var olan bir kanalın türü değiştirilemez."),
+    ("The name must be 1 to 80 characters.", "Ad 1 ile 80 karakter arasında olmalı."),
+    ("Give the channel a name.", "Kanala bir ad verin."),
+    ("That agent does not exist.", "Bu ajan yok."),
+    ("The model must look like provider/model, polymind/auto or polymind/free.", "Model sağlayıcı/model, polymind/auto ya da polymind/free biçiminde olmalı."),
+    ("An allowed sender is not valid: at most 128 characters, without control or text-direction characters.", "İzinli gönderenlerden biri geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
+    ("At most {} allowed senders.", "En fazla {} izinli gönderen eklenebilir."),
+    ("The outgoing address must start with http:// or https:// and name a host.", "Giden adres http:// veya https:// ile başlamalı ve bir sunucu adı içermeli."),
+    ("The default destination is not valid: at most 128 characters, without control or text-direction characters.", "Varsayılan hedef geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
+    ("That token is too long: at most 4096 characters.", "Bu anahtar çok uzun: en fazla 4096 karakter olabilir."),
+    ("That app token is too long: at most 4096 characters.", "Bu uygulama anahtarı çok uzun: en fazla 4096 karakter olabilir."),
     ("That token is not valid: it must not contain spaces or line breaks.", "Bu anahtar geçerli değil: boşluk ya da satır sonu içermemeli."),
     ("That app token is not valid: it must not contain spaces or line breaks.", "Bu uygulama anahtarı geçerli değil: boşluk ya da satır sonu içermemeli."),
-    ("{} must be text", "{} metin olmalı."),
-    ("a token is required before this channel can be turned on", "Bu kanalı açmadan önce bir anahtar (token) girin."),
-    ("Slack also needs the app-level token (xapp-...) for Socket Mode", "Slack, Socket Mode için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
-    ("the channel was not saved", "Kanal kaydedilemedi."),
-    ("that channel no longer exists", "Bu kanal artık yok."),
+    ("{} must be text.", "{} metin olmalı."),
+    ("A token is required before this channel can be turned on.", "Bu kanalı açmadan önce bir anahtar (token) girin."),
+    ("Slack also needs the app-level token (xapp-...) for Socket Mode.", "Slack, Socket Mode için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
+    ("The channel was not saved.", "Kanal kaydedilemedi."),
+    ("That channel no longer exists.", "Bu kanal artık yok."),
     ("id required", "Kimlik gerekli."),
     ("enabled required", "Açık/kapalı bilgisi gerekli."),
     ("channelId required", "Kanal kimliği gerekli."),
@@ -120,7 +122,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("Simulated check (demo server): the token is stored, nothing was sent to the platform.", "Simülasyon denemesi (demo sunucusu): anahtar kayıtlı, platforma hiçbir şey gönderilmedi."),
     ("No token is stored for this channel.", "Bu kanal için kayıtlı bir anahtar yok."),
     ("Slack also needs the app-level token (xapp-...) before it can connect.", "Slack bağlanabilmek için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
-    ("the name must not contain line breaks", "Ad satır sonu içermemeli."),
+    ("The name must not contain line breaks, control or text-direction characters.", "Ad satır sonu, kontrol ya da yazı yönü karakteri içermemeli."),
     ("not found: channel {}", "Bu kanal artık yok."),
     // results of a real connection test (pm-gateway)
     ("no token is stored for this channel", "Bu kanal için kayıtlı bir anahtar yok."),
@@ -177,7 +179,7 @@ fn parse_kind(s: &str) -> Result<ChannelKind, RpcError> {
     match KINDS.iter().find(|i| i.id == s) {
         Some(KindInfo { kind: Some(k), .. }) => Ok(*k),
         Some(i) => Err(RpcError::invalid(format!("{} is not available: {}", i.label, i.reason))),
-        None => Err(RpcError::invalid(format!("unknown channel type: {s}"))),
+        None => Err(RpcError::invalid(format!("Unknown channel type: {s}."))),
     }
 }
 
@@ -396,6 +398,23 @@ struct SaveArgs {
     rotate: bool,
 }
 
+const MAX_SECRET: usize = 4096;
+
+fn secret_word(k: &str) -> &'static str {
+    if k == "app_token" || k == "appToken" {
+        "app token"
+    } else {
+        "token"
+    }
+}
+
+/// Characters a name or id typed by the user must not contain: control characters (NUL, line breaks) and the
+/// invisible text-direction marks and overrides that can make a name read as something else (U+202E turns
+/// "ab\u{202E}evil" into "ablive"). The zero-width joiner stays allowed: emoji sequences use it.
+fn unsafe_text_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -403,14 +422,16 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
             let t = s.trim();
             if t.is_empty() {
                 Ok(None)
-            } else if t.len() > 4096 || t.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                let what = if k == "app_token" || k == "appToken" { "app token" } else { "token" };
+            } else if t.chars().count() > MAX_SECRET {
+                Err(RpcError::invalid(format!("That {} is too long: at most {MAX_SECRET} characters.", secret_word(k))))
+            } else if t.chars().any(|c| c.is_whitespace() || c.is_control() || unsafe_text_char(c)) {
+                let what = secret_word(k);
                 Err(RpcError::invalid(format!("That {what} is not valid: it must not contain spaces or line breaks.")))
             } else {
                 Ok(Some(t.to_string()))
             }
         }
-        Some(_) => Err(RpcError::invalid(format!("{k} must be text"))),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be text."))),
     }
 }
 
@@ -424,27 +445,27 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
     let mut cfg = match existing {
         Some(r) => r.cfg.clone(),
         None => {
-            let kind = parse_kind(p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required"))?)?;
+            let kind = parse_kind(p_str(p, "kind").ok_or_else(|| RpcError::invalid("Choose a channel type."))?)?;
             ChannelConfig { id: String::new(), kind, name: String::new(), enabled: true, agent_profile_id: None, target: None, allow_from: vec![], require_mention: true, settings: Default::default() }
         }
     };
     if let (Some(r), Some(k)) = (existing, p_str(p, "kind")) {
         if parse_kind(k)? != r.cfg.kind {
-            return Err(RpcError::invalid("the type of an existing channel cannot be changed"));
+            return Err(RpcError::invalid("The type of an existing channel cannot be changed."));
         }
     }
     if let Some(n) = p_str(p, "name") {
         let n = n.trim();
         if n.is_empty() || n.chars().count() > 80 {
-            return Err(RpcError::invalid("name must be 1-80 characters"));
+            return Err(RpcError::invalid("The name must be 1 to 80 characters."));
         }
-        if n.chars().any(char::is_control) {
-            return Err(RpcError::invalid("the name must not contain line breaks"));
+        if n.chars().any(unsafe_text_char) {
+            return Err(RpcError::invalid("The name must not contain line breaks, control or text-direction characters."));
         }
         cfg.name = n.to_string();
     }
     if cfg.name.trim().is_empty() {
-        return Err(RpcError::invalid("name required"));
+        return Err(RpcError::invalid("Give the channel a name."));
     }
     if let Some(b) = p_bool(p, "enabled") {
         cfg.enabled = b;
@@ -458,14 +479,14 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
             cfg.agent_profile_id = None;
         } else {
             if !ctx.load_agents().await.iter().any(|x| x.id == a) {
-                return Err(RpcError::invalid("that agent does not exist"));
+                return Err(RpcError::invalid("That agent does not exist."));
             }
             cfg.agent_profile_id = Some(a.to_string());
         }
     }
     if p_has(p, "model") {
         let m = p_str(p, "model").unwrap_or("").trim();
-        cfg.target = if m.is_empty() { None } else { Some(parse_target(m).ok_or_else(|| RpcError::invalid("model must look like provider/model, polymind/auto or polymind/free"))?) };
+        cfg.target = if m.is_empty() { None } else { Some(parse_target(m).ok_or_else(|| RpcError::invalid("The model must look like provider/model, polymind/auto or polymind/free."))?) };
     }
     if p_has(p, "allowFrom") {
         let mut list: Vec<String> = vec![];
@@ -475,12 +496,12 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
             if s.is_empty() || list.iter().any(|x| norm(x) == norm(&s)) {
                 continue;
             }
-            if s.chars().count() > 128 || s.chars().any(char::is_control) {
-                return Err(RpcError::invalid("an allowed sender is not valid"));
+            if s.chars().count() > 128 || s.chars().any(unsafe_text_char) {
+                return Err(RpcError::invalid("An allowed sender is not valid: at most 128 characters, without control or text-direction characters."));
             }
             // checked while reading, so a huge list is refused before the duplicate check gets slow
             if list.len() >= MAX_ALLOW {
-                return Err(RpcError::invalid(format!("at most {MAX_ALLOW} allowed senders")));
+                return Err(RpcError::invalid(format!("At most {MAX_ALLOW} allowed senders.")));
             }
             list.push(s);
         }
@@ -494,10 +515,10 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                     cfg.settings.remove(k);
                 } else {
                     if k == "url" && !http_url(v) {
-                        return Err(RpcError::invalid("the outgoing URL must start with http:// or https://"));
+                        return Err(RpcError::invalid("The outgoing address must start with http:// or https:// and name a host."));
                     }
-                    if k == "default_to" && (v.chars().count() > 128 || v.chars().any(char::is_control)) {
-                        return Err(RpcError::invalid("the default destination is not valid"));
+                    if k == "default_to" && (v.chars().count() > 128 || v.chars().any(unsafe_text_char)) {
+                        return Err(RpcError::invalid("The default destination is not valid: at most 128 characters, without control or text-direction characters."));
                     }
                     cfg.settings.insert(k.into(), v.to_string());
                 }
@@ -514,10 +535,10 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
     if cfg.enabled && cfg.kind != ChannelKind::Webhook {
         let has_token = token.is_some() || existing.is_some_and(|r| r.token_hint.is_some());
         if !has_token {
-            return Err(RpcError::invalid("a token is required before this channel can be turned on"));
+            return Err(RpcError::invalid("A token is required before this channel can be turned on."));
         }
         if cfg.kind == ChannelKind::Slack && !(app_token.is_some() || existing.is_some_and(|r| r.app_hint.is_some())) {
-            return Err(RpcError::invalid("Slack also needs the app-level token (xapp-...) for Socket Mode"));
+            return Err(RpcError::invalid("Slack also needs the app-level token (xapp-...) for Socket Mode."));
         }
     }
     Ok(SaveArgs { cfg, token, app_token, rotate })
@@ -557,13 +578,13 @@ async fn persist(ctx: &Arc<UiCtx>, mut a: SaveArgs) -> Result<(Row, Option<Strin
         ctx.deps.store.kv_set(&format!("{CH_PREFIX}{id}"), &v).await.map_err(|e| RpcError::invalid(e.to_string()))?;
     }
     changed(ctx, &id);
-    let row = find_row(ctx, &id).await.ok_or_else(|| RpcError::invalid("the channel was not saved"))?;
+    let row = find_row(ctx, &id).await.ok_or_else(|| RpcError::invalid("The channel was not saved."))?;
     Ok((row, generated))
 }
 
 async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let existing = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
-        Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?),
+        Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?),
         None => None,
     };
     let args = build_cfg(ctx, p, existing.as_ref()).await?;
@@ -575,7 +596,7 @@ async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
-    let existing = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?;
+    let existing = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?;
     let args = build_cfg(ctx, &json!({ "enabled": enabled }), Some(&existing)).await?;
     let (row, _) = persist(ctx, args).await?;
     let (base, _) = gateway_base(ctx).await;
@@ -585,7 +606,7 @@ async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     if find_row(ctx, id).await.is_none() {
-        return Err(RpcError::invalid("that channel no longer exists"));
+        return Err(RpcError::invalid("That channel no longer exists."));
     }
     if let Some(gw) = runtime(ctx) {
         gw.delete_channel(id).await.map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -601,7 +622,7 @@ async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn test(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
-    let row = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("that channel no longer exists"))?;
+    let row = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?;
     let t0 = std::time::Instant::now();
     if let Some(gw) = runtime(ctx) {
         let r = gw.test_channel(id).await.map_err(|e| RpcError::invalid(e.to_string()))?;
@@ -825,8 +846,10 @@ mod tests {
 
     #[test]
     fn turkish_errors() {
-        assert_eq!(tr_message("that channel no longer exists"), "Bu kanal artık yok.");
-        assert_eq!(tr_message("at most 200 allowed senders"), "En fazla 200 izinli gönderen eklenebilir.");
+        assert_eq!(tr_message("That channel no longer exists."), "Bu kanal artık yok.");
+        assert_eq!(tr_message("At most 200 allowed senders."), "En fazla 200 izinli gönderen eklenebilir.");
+        assert_eq!(tr_message("Unknown channel type: fax."), "Bilinmeyen kanal türü: fax.");
+        assert_eq!(tr_message("That token is too long: at most 4096 characters."), "Bu anahtar çok uzun: en fazla 4096 karakter olabilir.");
         let e = parse_kind("whatsapp").unwrap_err();
         assert!(tr_message(&e.message).starts_with("WhatsApp kullanılamıyor"), "{}", tr_message(&e.message));
         assert_eq!(tr_message("gateway exploded"), "gateway exploded");
@@ -835,6 +858,30 @@ mod tests {
         assert_eq!(tr_message("no token is stored for this channel"), "Bu kanal için kayıtlı bir anahtar yok.");
         assert_eq!(tr_message("not found: channel 1234"), "Bu kanal artık yok.");
         assert!(tr_message("The bot token works, but the app-level token (xapp-...) for Socket Mode is missing.").starts_with("Bot anahtarı çalışıyor"));
+    }
+
+    #[test]
+    fn names_refuse_control_and_text_direction_characters() {
+        for c in ['\0', '\n', '\u{202E}', '\u{202A}', '\u{2066}', '\u{2069}', '\u{200F}', '\u{061C}'] {
+            assert!(unsafe_text_char(c), "{:?} must be refused", c);
+        }
+        // emoji sequences (zero-width joiner), Arabic, Hebrew and Turkish letters stay allowed
+        for s in ["👩\u{200D}💻", "مرحبا", "שלום", "Çağrı İş"] {
+            assert!(!s.chars().any(unsafe_text_char), "{s} must be allowed");
+        }
+    }
+
+    #[test]
+    fn an_over_long_token_says_it_is_too_long() {
+        let long = "a".repeat(5000);
+        let e = clean_secret(&json!({ "token": long }), "token").unwrap_err();
+        assert!(e.message.contains("too long"), "{}", e.message);
+        let e = clean_secret(&json!({ "appToken": "a b" }), "appToken").unwrap_err();
+        assert!(e.message.contains("app token") && e.message.contains("spaces"), "{}", e.message);
+        let e = clean_secret(&json!({ "token": "ab\u{202E}cd" }), "token").unwrap_err();
+        assert!(e.message.contains("not valid"), "{}", e.message);
+        assert_eq!(clean_secret(&json!({ "token": "a".repeat(4096) }), "token").unwrap().map(|s| s.len()), Some(4096));
+        assert_eq!(clean_secret(&json!({ "token": "  " }), "token").unwrap(), None);
     }
 
     #[test]

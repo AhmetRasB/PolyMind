@@ -189,6 +189,7 @@ pub const EVENTS: &[&str] = &[
     "polymind.accounts.changed", // POLYMIND: accounts
     "polymind.github.changed",
     "polymind.local.progress", // POLYMIND: local
+    "polymind.local.changed", // POLYMIND: local (settings changed in another window)
     "polymind.council.event", // POLYMIND: council
     "polymind.media.job", // POLYMIND: studio
     "polymind.mcp.status", // POLYMIND: studio

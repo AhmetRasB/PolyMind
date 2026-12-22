@@ -236,6 +236,16 @@ async fn a_recording_produces_a_live_labelled_transcript_a_mixed_file_and_a_summ
     assert_eq!(started["sources"], json!(["mic", "system"]));
     assert_eq!(c.request_raw("polymind.meetings.record.start", json!({})).await["ok"], false, "a second recording is refused");
 
+    // while recording: the transcript cannot be replaced (live lines would be lost), a rename reaches the banner,
+    // and a detected meeting app is not offered for recording
+    let r = c.request_raw("polymind.meetings.update", json!({ "id": id, "transcript": "typed over" })).await;
+    assert_eq!(r["error"]["details"]["code"], "MEETING_RECORDING", "{r}");
+    c.request("polymind.meetings.update", json!({ "id": id, "title": "Standup (renamed)" })).await;
+    assert_eq!(c.request("polymind.meetings.record.status", json!({})).await["title"], "Standup (renamed)");
+    c.request("polymind.meetings.update", json!({ "id": id, "title": "Standup" })).await;
+    c.request("polymind.meetings.record.simulateDetected", json!({ "app": "Webex" })).await;
+    assert!(c.request("polymind.meetings.record.detect", json!({})).await["detected"].as_array().unwrap().is_empty());
+
     // live meters
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let st = c.request("polymind.meetings.record.status", json!({})).await;
@@ -333,6 +343,12 @@ async fn detection_settings_snooze_and_event_flow() {
     assert_eq!(c.request_raw("polymind.meetings.record.setSettings", json!({ "sources": ["bogus"] })).await["ok"], false);
     let again = c.request("polymind.meetings.record.settings", json!({})).await;
     assert_eq!(again["settings"]["language"], "tr", "settings persist");
+    // back to "detect automatically" / "keep the live transcript": an empty string clears the choice
+    c.request("polymind.meetings.record.setSettings", json!({ "finalModel": "mocktx/whisper" })).await;
+    let cleared = c.request("polymind.meetings.record.setSettings", json!({ "language": "", "finalModel": "" })).await;
+    assert_eq!(cleared["settings"]["language"], "");
+    assert_eq!(cleared["settings"]["finalModel"], "");
+    assert_eq!(c.request("polymind.meetings.record.settings", json!({})).await["settings"]["language"], "", "the cleared value persists");
 
     // a (simulated, demo only) detection pushes an event and shows in status; dismissing snoozes it
     c.request("polymind.meetings.record.simulateDetected", json!({ "app": "Zoom" })).await;

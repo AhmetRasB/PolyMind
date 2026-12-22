@@ -218,8 +218,15 @@ fn rank_language(settings: &Settings, p: &Value) -> Option<String> {
 }
 
 /// Turkish letters that other Latin languages in the list do not use.
+/// Turkish text without a language setting: letters only Turkish has (ğ ı İ ş), helped by ç ö ü (German and others
+/// have some of those) and common short Turkish words, so "Bugün çok güzel, değil mi?" is read with a Turkish voice.
 fn looks_turkish(text: &str) -> bool {
-    text.chars().filter(|c| matches!(c, 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ş' | 'Ş')).count() >= 2
+    const WORDS: [&str; 16] = ["ve", "bir", "bu", "için", "değil", "evet", "hayır", "merhaba", "teşekkürler", "çok", "ne", "mi", "mı", "ama", "şimdi", "nasıl"];
+    let only = text.chars().filter(|c| matches!(c, 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ş' | 'Ş')).count();
+    let shared = text.chars().filter(|c| matches!(c, 'ç' | 'Ç' | 'ö' | 'Ö' | 'ü' | 'Ü')).count();
+    let lower = text.to_lowercase();
+    let words = lower.split(|c: char| !c.is_alphanumeric()).filter(|w| WORDS.contains(w)).count();
+    only >= 2 || (only >= 1 && (shared >= 1 || words >= 1)) || (shared >= 1 && words >= 2) || words >= 3
 }
 
 /// `(rank, model)` of the usable models of one kind, best first. Rank `None` = the model is known not to support
@@ -518,7 +525,10 @@ fn clean_for_speech(text: &str) -> String {
                     }
                 }
             }
-            if !matches!(chars[i], '*' | '`' | '_' | '~') {
+            // Markdown markers go; the same sign inside a word or a number stays ("snake_case", "2*3", "~5").
+            let inside = |k: usize| k > 0 && chars.get(k + 1).is_some_and(|n| n.is_alphanumeric()) && chars[k - 1].is_alphanumeric();
+            let marker = chars[i] == '`' || (matches!(chars[i], '*' | '_' | '~') && !inside(i) && !(chars[i] == '~' && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())));
+            if !marker {
                 s.push(chars[i]);
             }
             i += 1;
@@ -805,6 +815,8 @@ mod tests {
         let t = "# Title\nSome **bold** and `code` text with a [link](http://x.y).\n```rust\nfn main() {}\n```\n- item one\nDone.";
         assert_eq!(clean_for_speech(t), "Title Some bold and code text with a link. item one Done.");
         assert_eq!(clean_for_speech("```\nonly code\n```"), "");
+        // signs inside words and numbers are read, only the formatting goes
+        assert_eq!(clean_for_speech("Set **max_tokens** to 2*3, about ~5 _seconds_."), "Set max_tokens to 2*3, about ~5 seconds.");
     }
 
     #[test]
@@ -897,6 +909,10 @@ mod tests {
         assert_eq!(rank_language(&en, &json!({ "uiLanguage": "tr" })).as_deref(), Some("en"));
         assert!(looks_turkish("Bugün hava çok güzel, ışık parlıyor"));
         assert!(!looks_turkish("Straße über Köln"));
+        assert!(looks_turkish("Bugün çok güzel, değil mi?"));
+        assert!(looks_turkish("Evet, bu bir test."));
+        assert!(!looks_turkish("Müller and Söhne met in München"));
+        assert!(!looks_turkish("This is a test."));
     }
 
     #[test]

@@ -57,9 +57,12 @@ async fn root_of(ctx: &Arc<UiCtx>, p: &Value) -> Result<(String, Option<PathBuf>
 /// `rel` ("" or "a/b") resolved under `root`; None when it escapes, is absolute or does not exist.
 pub(crate) fn resolve_under(root: &Path, rel: &str) -> Option<PathBuf> {
     let mut out = root.to_path_buf();
-    for c in Path::new(&rel.replace('\\', "/")).components() {
+    // `\` and `:` are path syntax only on Windows. Elsewhere they are ordinary name characters (`back\slash.txt`,
+    // `time 10:30.txt`); only a Windows drive ("C:") as the first part is still refused there.
+    let rel = if cfg!(windows) { rel.replace('\\', "/") } else { rel.to_string() };
+    for (i, c) in Path::new(&rel).components().enumerate() {
         match c {
-            Component::Normal(p) if p.to_string_lossy().contains(':') => return None,
+            Component::Normal(p) if colon_refused(&p.to_string_lossy(), i == 0) => return None,
             Component::Normal(p) => out.push(p),
             Component::CurDir => {}
             _ => return None,
@@ -67,6 +70,16 @@ pub(crate) fn resolve_under(root: &Path, rel: &str) -> Option<PathBuf> {
     }
     let real = std::fs::canonicalize(&out).ok()?;
     real.starts_with(root).then_some(real)
+}
+
+/// Whether a path part with a colon is refused: any colon on Windows (drives, alternate data streams), elsewhere only a
+/// drive-like first part such as "C:" (a Windows path pasted on macOS / Linux).
+pub(crate) fn colon_refused(part: &str, first: bool) -> bool {
+    if cfg!(windows) {
+        return part.contains(':');
+    }
+    let b = part.as_bytes();
+    first && b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
 }
 
 /// The path the panel asked for, relative to `root`. The panel may send back the absolute path `list` / `get`
@@ -97,7 +110,7 @@ fn not_found(tr: bool, what: &str) -> RpcError {
 }
 
 fn rel_of(root: &Path, p: &Path) -> String {
-    p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default()
+    p.strip_prefix(root).map(|r| if cfg!(windows) { r.to_string_lossy().replace('\\', "/") } else { r.to_string_lossy().into_owned() }).unwrap_or_default()
 }
 
 fn mtime_ms(md: &std::fs::Metadata) -> Option<u64> {

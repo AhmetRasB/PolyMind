@@ -447,6 +447,89 @@ async fn git_status_diff_log_and_discard_after_a_checkpoint() {
 }
 
 #[tokio::test]
+async fn git_lists_files_in_new_folders_and_reverts_staged_new_and_renamed_files() {
+    if !git_available() {
+        eprintln!("git missing; skipping");
+        return;
+    }
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    git(&dir, &["init", "-q"]);
+    std::fs::write(dir.join("old.txt"), "old\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-q", "-m", "first"]);
+
+    // files inside an untracked folder are listed one by one (no `dir/` row)
+    std::fs::create_dir_all(dir.join("newdir")).unwrap();
+    std::fs::write(dir.join("newdir/a.txt"), "a\n").unwrap();
+    std::fs::write(dir.join("newdir/b.txt"), "b\n").unwrap();
+    let s = c.ide("polymind.ide.git.status", json!({})).await;
+    let paths: Vec<&str> = s["files"].as_array().unwrap().iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(paths.contains(&"newdir/a.txt") && paths.contains(&"newdir/b.txt"), "{paths:?}");
+    assert!(!s["files"].as_array().unwrap().iter().any(|f| f["dir"] == true), "{s}");
+
+    // a staged new file: revert removes it from the index and the disk (into the trash)
+    std::fs::write(dir.join("staged.txt"), "staged\n").unwrap();
+    git(&dir, &["add", "staged.txt"]);
+    let r = c.ide("polymind.ide.git.discard", json!({ "path": "staged.txt", "confirm": true })).await;
+    assert_eq!(r["deleted"], true, "{r}");
+    assert!(!dir.join("staged.txt").exists());
+    let s = c.ide("polymind.ide.git.status", json!({})).await;
+    assert!(!s["files"].as_array().unwrap().iter().any(|f| f["path"] == "staged.txt"), "{s}");
+
+    // a rename: reverting the new name brings the old one back
+    git(&dir, &["mv", "old.txt", "moved.txt"]);
+    let r = c.ide("polymind.ide.git.discard", json!({ "path": "moved.txt", "confirm": true })).await;
+    assert_eq!((r["deleted"].as_bool(), r["restored"].as_str()), (Some(true), Some("old.txt")), "{r}");
+    assert!(!dir.join("moved.txt").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("old.txt")).unwrap(), "old\n");
+    h.server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn names_with_backslash_or_colon_and_long_names_work_outside_windows() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    std::fs::create_dir_all(dir.join("back")).unwrap();
+    std::fs::write(dir.join("back/slash.txt"), "decoy\n").unwrap();
+    std::fs::write(dir.join("back\\slash.txt"), "real\n").unwrap();
+    std::fs::write(dir.join("time 10:30.txt"), "colon\n").unwrap();
+    assert_eq!(c.ide("polymind.ide.file.read", json!({ "path": "back\\slash.txt" })).await["content"], "real\n");
+    assert_eq!(c.ide("polymind.ide.file.read", json!({ "path": "time 10:30.txt" })).await["content"], "colon\n");
+    c.ide("polymind.ide.file.delete", json!({ "path": "back\\slash.txt" })).await;
+    assert!(!dir.join("back\\slash.txt").exists());
+    assert_eq!(std::fs::read_to_string(dir.join("back/slash.txt")).unwrap(), "decoy\n");
+
+    // a name near the file-system limit can be created and saved (the temp name does not grow with it)
+    let long = format!("{}.txt", "n".repeat(240));
+    c.ide("polymind.ide.file.create", json!({ "path": long, "kind": "file", "content": "x" })).await;
+    let read = c.ide("polymind.ide.file.read", json!({ "path": long })).await;
+    c.ide("polymind.ide.file.write", json!({ "path": long, "content": "y", "expectedHash": read["hash"] })).await;
+    assert_eq!(std::fs::read_to_string(dir.join(&long)).unwrap(), "y");
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_case_only_rename_works() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    std::fs::write(dir.join("padded.txt"), "p\n").unwrap();
+    let r = c.ide("polymind.ide.file.rename", json!({ "from": "padded.txt", "to": "Padded.txt" })).await;
+    assert_eq!(r["to"], "Padded.txt");
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.contains(&"Padded.txt".to_string()) && !names.contains(&"padded.txt".to_string()), "{names:?}");
+    // a different file with that name is still refused
+    std::fs::write(dir.join("other.txt"), "o\n").unwrap();
+    let e = c.ide_err("polymind.ide.file.rename", json!({ "from": "other.txt", "to": "Padded.txt" })).await;
+    assert!(e["message"].as_str().unwrap().contains("exists"));
+    h.server.stop().await;
+}
+
+#[tokio::test]
 async fn changes_list_what_changed_since_a_checkpoint_and_review_marks() {
     if !git_available() {
         return;

@@ -130,10 +130,6 @@ impl Client {
     }
 }
 
-fn provider<'a>(list: &'a Value, id: &str) -> &'a Value {
-    list["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("provider {id} missing"))
-}
-
 
 // ---------------------------------------------------------------- fake Ollama
 
@@ -222,6 +218,7 @@ async fn advertised_methods_and_event() {
         assert!(methods.iter().any(|x| x == &format!("polymind.local.{m}")), "missing polymind.local.{m}");
     }
     assert!(hello["features"]["events"].as_array().unwrap().iter().any(|x| x == "polymind.local.progress"));
+    assert!(hello["features"]["events"].as_array().unwrap().iter().any(|x| x == "polymind.local.changed"));
 }
 
 #[tokio::test]
@@ -252,6 +249,8 @@ async fn uncensored_category_is_opt_in() {
     let (mut c, _) = Client::open(&h).await;
     assert_eq!(c.request("polymind.local.settings", json!({})).await["showUncensored"], false);
     assert_eq!(c.request("polymind.local.settings", json!({ "showUncensored": true })).await["showUncensored"], true);
+    // other open windows hear about it and reload
+    assert_eq!(c.event("polymind.local.changed").await["payload"]["scope"], "settings");
     let r = c.request("polymind.local.recommend", json!({})).await;
     assert_eq!(r["showUncensored"], true);
     let unc = r["useCases"].as_array().unwrap().iter().find(|u| u["id"] == "uncensored").expect("category when enabled");

@@ -41,6 +41,8 @@ pub const METHODS: &[&str] = &[
 const MAX_IMPORT_CHARS: usize = 2_000_000;
 const MAX_IMPORT_ITEMS: usize = 1000;
 const MAX_MEMORY_CHARS: usize = 2000;
+/// Ends a Markdown export line of a switched-off memory; importing the file switches it off again.
+const MD_OFF_MARK: &str = " _(off)_";
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     Some(match method {
@@ -229,7 +231,8 @@ async fn entries(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         ("project", Some(key)) => Some(scope_by_key(&scopes, key).ok_or_else(|| RpcError::invalid("unknown project"))?),
         _ => None,
     };
-    let tokens: Vec<String> = p_str(p, "query").unwrap_or("").to_lowercase().split_whitespace().map(str::to_string).collect();
+    // folded like the search index: "istanbul", "ISTANBUL" and "İstanbul" all match
+    let tokens: Vec<String> = pm_knowledge::text::fold(p_str(p, "query").unwrap_or("")).split_whitespace().map(str::to_string).collect();
     let limit = p_u64(p, "limit").unwrap_or(1000).clamp(1, 5000) as usize;
     let include_disabled = p_bool(p, "includeDisabled").unwrap_or(true);
     let mut out = Vec::new();
@@ -248,7 +251,7 @@ async fn entries(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             continue;
         }
         if !tokens.is_empty() {
-            let hay = format!("{} {}", m.content, m.tags.join(" ")).to_lowercase();
+            let hay = pm_knowledge::text::fold(&format!("{} {}", m.content, m.tags.join(" ")));
             if !tokens.iter().all(|t| hay.contains(t.as_str())) {
                 continue;
             }
@@ -363,7 +366,7 @@ async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if !personal.is_empty() {
             out.push_str("\n## Personal\n\n");
             for m in personal {
-                out.push_str(&format!("- {}\n", md_one_line(&m.content)));
+                out.push_str(&md_item(m, &f));
             }
         }
         for s in &scopes {
@@ -373,7 +376,7 @@ async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
             out.push_str(&format!("\n## Project: {}\n\n", md_one_line(&s.name)));
             for m in mine {
-                out.push_str(&format!("- {}\n", md_one_line(&m.content)));
+                out.push_str(&md_item(m, &f));
             }
         }
         (out, "polymind-memories.md")
@@ -387,6 +390,8 @@ async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 struct Parsed {
     content: String,
     tags: Vec<String>,
+    /// Switched off in the file (a Polymind JSON export keeps `"disabled": true`).
+    disabled: bool,
     /// Scope named inside the file (`personal` / project name), when it names one.
     scope_hint: Option<String>,
 }
@@ -396,7 +401,7 @@ const TEXT_KEYS: &[&str] = &["content", "text", "memory", "fact", "value", "note
 
 fn json_item(v: &Value, hint: Option<String>, out: &mut Vec<Parsed>) {
     match v {
-        Value::String(s) => out.push(Parsed { content: s.trim().to_string(), tags: vec![], scope_hint: hint }),
+        Value::String(s) => out.push(Parsed { content: s.trim().to_string(), tags: vec![], disabled: false, scope_hint: hint }),
         Value::Object(o) => {
             let text = TEXT_KEYS.iter().find_map(|k| o.get(*k).and_then(Value::as_str));
             let Some(text) = text else { return };
@@ -410,7 +415,8 @@ fn json_item(v: &Value, hint: Option<String>, out: &mut Vec<Parsed>) {
                 (Some("project"), name, key) => Some(format!("project:{}", name.or(key).unwrap_or(""))),
                 _ => hint,
             };
-            out.push(Parsed { content: text.trim().to_string(), tags, scope_hint: hint });
+            let disabled = o.get("disabled").and_then(Value::as_bool).unwrap_or(false);
+            out.push(Parsed { content: text.trim().to_string(), tags, disabled, scope_hint: hint });
         }
         _ => {}
     }
@@ -455,6 +461,11 @@ fn strip_prefix_ascii_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then(|| &s[prefix.len()..])
 }
 
+fn md_item(m: &Memory, f: &Flags) -> String {
+    let off = if f.disabled.contains(&m.id) { MD_OFF_MARK } else { "" };
+    format!("- {}{off}\n", md_one_line(&m.content))
+}
+
 fn parse_text(text: &str) -> Vec<Parsed> {
     let mut out: Vec<Parsed> = Vec::new();
     let mut hint: Option<String> = None;
@@ -462,8 +473,12 @@ fn parse_text(text: &str) -> Vec<Parsed> {
     let flush = |cur: &mut Option<String>, hint: &Option<String>, out: &mut Vec<Parsed>| {
         if let Some(c) = cur.take() {
             let c = c.trim().to_string();
+            let (c, disabled) = match c.strip_suffix(MD_OFF_MARK.trim_start()) {
+                Some(rest) if !rest.trim().is_empty() => (rest.trim_end().to_string(), true),
+                _ => (c, false),
+            };
             if !c.is_empty() {
-                out.push(Parsed { content: c, tags: vec![], scope_hint: hint.clone() });
+                out.push(Parsed { content: c, tags: vec![], disabled, scope_hint: hint.clone() });
             }
         }
     };
@@ -507,27 +522,12 @@ fn parse_text(text: &str) -> Vec<Parsed> {
             flush(&mut cur, &hint, &mut out);
             cur = Some(t.to_string());
         } else {
-            // no bullets at all: a blank-line separated paragraph is one entry, lines of one paragraph are joined
-            match cur.as_mut() {
-                Some(c) => {
-                    c.push(' ');
-                    c.push_str(t);
-                }
-                None => cur = Some(t.to_string()),
-            }
+            // no bullets at all: one memory per line, as the import page says ("one fact per line")
+            flush(&mut cur, &hint, &mut out);
+            cur = Some(t.to_string());
         }
     }
     flush(&mut cur, &hint, &mut out);
-    // A block of single lines without blank lines between them is a list: one memory per line.
-    if !has_bullets && out.len() == 1 && text.lines().filter(|l| !l.trim().is_empty() && !l.trim().starts_with('#')).count() > 1 {
-        let h = out[0].scope_hint.clone();
-        return text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .map(|l| Parsed { content: l.to_string(), tags: vec![], scope_hint: h.clone() })
-            .collect();
-    }
     out
 }
 
@@ -607,8 +607,14 @@ async fn import_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut seen: HashSet<(Option<String>, String)> = HashSet::new();
     let mut items = Vec::new();
     let (mut n_new, mut n_dup, mut n_bad) = (0, 0, 0);
-    let truncated = parsed.len() > MAX_IMPORT_ITEMS;
-    for (i, it) in parsed.into_iter().take(MAX_IMPORT_ITEMS).enumerate() {
+    // The limit counts what can still be imported: entries already saved do not use it up, so a long file can be
+    // brought in over several imports. Rows that cannot be imported are listed up to the same number.
+    let mut truncated = false;
+    for (i, it) in parsed.into_iter().enumerate() {
+        if n_new >= MAX_IMPORT_ITEMS || items.len() >= 2 * MAX_IMPORT_ITEMS {
+            truncated = true;
+            break;
+        }
         let (scope, key) = resolve_target(it.scope_hint.as_deref(), default_scope, default_key, &scopes);
         let content = it.content.trim().to_string();
         let marker = (key.clone(), content.clone());
@@ -636,6 +642,7 @@ async fn import_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             "projectName": key.as_ref().map(|k| scope_by_key(&scopes, k).map(|s| s.name.clone()).unwrap_or_else(|| basename(k))),
             "status": status,
             "note": note,
+            "disabled": it.disabled,
         }));
     }
     Ok(json!({
@@ -688,7 +695,13 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             continue;
         }
         match k.remember(project.as_deref(), content, &tags).await {
-            Ok(_) => {
+            Ok(m) => {
+                // a memory exported while switched off comes back switched off
+                if it.get("disabled").and_then(Value::as_bool) == Some(true) {
+                    if let Err(e) = k.set_memory_disabled(&m.id, true).await {
+                        tracing::warn!("import: could not switch memory {} off: {e}", m.id);
+                    }
+                }
                 saved_now.insert(marker);
                 imported += 1;
             }
@@ -793,7 +806,11 @@ mod tests {
     #[test]
     fn plain_lines_and_paragraphs() {
         assert_eq!(texts(&parse_text("one fact\nanother fact\nthird")), vec!["one fact", "another fact", "third"]);
-        assert_eq!(texts(&parse_text("first line\nsecond line\n\nnext para")), vec!["first line second line", "next para"]);
+        // one memory per line, also when blank lines group them (the duplicate stays visible as its own row)
+        assert_eq!(
+            texts(&parse_text("I prefer short answers\nI like Rust\nI like Rust\n\nuses tabs not spaces")),
+            vec!["I prefer short answers", "I like Rust", "I like Rust", "uses tabs not spaces"]
+        );
         assert!(parse_text("   \n\n").is_empty());
     }
 
@@ -832,6 +849,20 @@ mod tests {
         let (f, v) = parse_import("[just a bracket line", "auto");
         assert_eq!(f, "markdown");
         assert_eq!(v.len(), 1);
+    }
+
+    #[test]
+    fn json_export_keeps_switched_off_memories_off() {
+        let (_, v) = parse_import(r#"{"format":"polymind-memory","memories":[{"content":"x","disabled":true},{"content":"y"}]}"#, "auto");
+        assert!(v[0].disabled);
+        assert!(!v[1].disabled);
+    }
+
+    #[test]
+    fn markdown_off_mark_round_trips() {
+        let v = parse_text("## Personal\n- quiet fact _(off)_\n- loud fact\n");
+        assert_eq!(texts(&v), vec!["quiet fact", "loud fact"]);
+        assert!(v[0].disabled && !v[1].disabled);
     }
 
     #[test]

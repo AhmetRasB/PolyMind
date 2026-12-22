@@ -24,6 +24,7 @@ struct State {
     notified: u32,
     /// Ids handed to paired phones so far: never reused, not even after a revoke.
     next_device: u32,
+    next_offer: u32,
 }
 
 /// Scripted remote-access service.
@@ -46,9 +47,22 @@ impl State {
     }
 }
 
-fn device(id: &str, name: &str, scope: Scope, approve_dangerous: bool, online: bool) -> RemoteDevice {
+fn device(id: &str, name: &str, scope: Scope, approve_dangerous: bool, online: bool, paired_days_ago: i64) -> RemoteDevice {
     let t = now();
-    RemoteDevice { id: id.into(), name: name.into(), scope, approve_dangerous, created_ms: t - 9 * 86_400_000, last_seen_ms: Some(if online { t - 5_000 } else { t - 3 * 3_600_000 }), online }
+    RemoteDevice {
+        id: id.into(),
+        name: name.into(),
+        scope,
+        approve_dangerous,
+        created_ms: t - paired_days_ago * 86_400_000,
+        last_seen_ms: Some(if online { t - 5_000 } else { t - 3 * 3_600_000 }),
+        online,
+    }
+}
+
+/// What the Access page sees: no phone is online while the link is off (or nobody is signed in).
+fn shown(d: &RemoteDevice, link_up: bool) -> RemoteDevice {
+    RemoteDevice { online: d.online && link_up, ..d.clone() }
 }
 
 impl FakeRemote {
@@ -60,8 +74,9 @@ impl FakeRemote {
             enabled: true,
             settings: RemoteSettings { enabled: true, device_name: "Demo computer".into(), relay_url: "https://polymind-relay.agotasoft.com".into(), close_to_tray: true, keep_awake: false },
             devices: vec![
-                device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "Pixel 8", Scope::Chat, false, true),
-                device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", "iPhone 15", Scope::Approve, false, false),
+                // The live one is iPhone 15: `ui_dev --demo` runs it as a connected phone session.
+                device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", "Pixel 8", Scope::Chat, false, false, 9),
+                device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", "iPhone 15", Scope::Approve, false, true, 3),
             ],
             audit: Vec::new(),
             next_audit_id: 1,
@@ -72,15 +87,16 @@ impl FakeRemote {
             events: None,
             notified: 0,
             next_device: 3,
+            next_offer: 0,
         };
         for (ago, dev, name, ev, method, approval) in [
             (9 * 86_400_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "paired", None, None),
             (3 * 86_400_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), Some("iPhone 15"), "paired", None, None),
+            (4 * 3_600_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "connected", None, None),
+            (3 * 3_600_000 + 60_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "method_denied", Some("polymind.ide.file.write"), None),
+            (3 * 3_600_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "disconnected", None, None),
             (7_200_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), Some("iPhone 15"), "connected", None, None),
             (7_100_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), Some("iPhone 15"), "approval_resolved_remote", None, Some("demo-approval-1")),
-            (3_700_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), Some("iPhone 15"), "disconnected", None, None),
-            (60_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "connected", None, None),
-            (30_000, Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1"), Some("Pixel 8"), "method_denied", Some("polymind.ide.file.write"), None),
         ] {
             let id = st.next_audit_id;
             st.next_audit_id += 1;
@@ -141,13 +157,46 @@ impl Default for FakeRemote {
     }
 }
 
-/// 1 to 64 characters after trimming, no control characters (same rule as the real service).
+/// Control characters, bidi overrides and isolates, invisible spaces: a name with them can pose as another one (same rule
+/// as the real service and the relay; emoji joiners stay allowed).
+fn name_char_refused(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}')
+}
+
+/// 1 to 64 characters after trimming, none of [`name_char_refused`] (same rule as the real service).
 fn valid_name(name: &str) -> RemoteResult<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(name_char_refused) {
         return Err(RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters"));
     }
     Ok(name.to_string())
+}
+
+fn is_final(st: PairingState) -> bool {
+    matches!(st, PairingState::Approved | PairingState::Denied | PairingState::Expired | PairingState::Cancelled | PairingState::Failed)
+}
+
+/// The real service's relay address rule: `https://host[:port]` with no user, path, query or fragment, or `http://` to a
+/// loopback address. Returns the address without a trailing slash.
+fn relay_url_ok(raw: &str) -> Option<String> {
+    let u = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = u.split_once("://")?;
+    if rest.is_empty() || rest.contains(['/', '?', '#', '@', ' ', '\\']) {
+        return None;
+    }
+    let host = match rest.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').map(|(h, _)| h)?,
+        None => rest.rsplit_once(':').map_or(rest, |(h, port)| if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() { h } else { "" }),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let loopback = host == "localhost" || host == "127.0.0.1" || host == "::1";
+    match scheme {
+        "https" => Some(u.to_string()),
+        "http" if loopback => Some(u.to_string()),
+        _ => None,
+    }
 }
 
 fn not_signed_in() -> RemoteError {
@@ -162,6 +211,7 @@ impl RemoteControl for FakeRemote {
 
     async fn status(&self) -> RemoteStatus {
         let s = self.st();
+        let link_up = s.signed_in && s.enabled;
         RemoteStatus {
             available: true,
             signed_in: s.signed_in,
@@ -175,7 +225,7 @@ impl RemoteControl for FakeRemote {
             desktop_device_id: s.signed_in.then(|| "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string()),
             terms_required: false,
             terms_version: Some("2026-12".into()),
-            phones_online: s.devices.iter().filter(|d| d.online).count() as u32,
+            phones_online: if link_up { s.devices.iter().filter(|d| d.online).count() as u32 } else { 0 },
             phones_total: s.devices.len() as u32,
         }
     }
@@ -197,8 +247,12 @@ impl RemoteControl for FakeRemote {
                 message: None,
             },
             SignInMethod::Email => {
-                let email = req.email.filter(|e| e.contains('@')).ok_or_else(|| RemoteError::new(codes::BAD_REQUEST, "a valid email is required"))?;
-                SignInPrompt { request_id: "demo-signin-1".into(), method: SignInMethod::Email, user_code: None, verification_uri: None, expires_in_secs: 600, interval_secs: 1, message: Some(format!("We sent a code to {email}")) }
+                // the real service's check: 3 to 254 bytes, an @, no spaces
+                let ok = req.email.as_deref().map(str::trim).is_some_and(|e| (3..=254).contains(&e.len()) && e.contains('@') && !e.starts_with('@') && !e.ends_with('@') && !e.contains(char::is_whitespace));
+                if !ok {
+                    return Err(RemoteError::new(codes::BAD_REQUEST, "enter a valid e-mail address"));
+                }
+                SignInPrompt { request_id: "demo-signin-1".into(), method: SignInMethod::Email, user_code: None, verification_uri: None, expires_in_secs: 600, interval_secs: 1, message: Some("We sent a code".into()) }
             }
         })
     }
@@ -207,7 +261,9 @@ impl RemoteControl for FakeRemote {
         if self.st().sign_in_request.as_deref() != Some(request_id) {
             return Err(RemoteError::new(codes::BAD_REQUEST, "unknown sign-in request"));
         }
-        if code.chars().filter(char::is_ascii_digit).count() != 8 {
+        // 8 digits; spaces and dashes between groups are fine, letters are not
+        let code = code.trim();
+        if code.chars().filter(char::is_ascii_digit).count() != 8 || code.chars().any(|c| !(c.is_ascii_digit() || c == ' ' || c == '-')) {
             return Err(RemoteError::new(codes::BAD_REQUEST, "the code has 8 digits"));
         }
         Ok(())
@@ -238,8 +294,12 @@ impl RemoteControl for FakeRemote {
         }
     }
 
-    async fn sign_in_cancel(&self, _request_id: &str) -> RemoteResult<()> {
-        self.st().sign_in_request = None;
+    async fn sign_in_cancel(&self, request_id: &str) -> RemoteResult<()> {
+        // only the sign-in that was asked about (an old dialog must not cancel the one running now)
+        let mut s = self.st();
+        if s.sign_in_request.as_deref() == Some(request_id) {
+            s.sign_in_request = None;
+        }
         Ok(())
     }
 
@@ -281,12 +341,16 @@ impl RemoteControl for FakeRemote {
 
     async fn update_settings(&self, p: RemoteSettingsPatch) -> RemoteResult<RemoteSettings> {
         let mut s = self.st();
-        if let Some(u) = &p.relay_url {
-            let ok = u.starts_with("https://") || u.starts_with("http://127.0.0.1") || u.starts_with("http://localhost");
-            if !ok {
-                return Err(RemoteError::new(codes::BAD_REQUEST, "the relay address must use https"));
+        let relay_url = match &p.relay_url {
+            Some(u) => {
+                let u = relay_url_ok(u).ok_or_else(|| RemoteError::new(codes::BAD_REQUEST, "the relay address must use https"))?;
+                if u != s.settings.relay_url && s.signed_in {
+                    return Err(RemoteError::new(codes::BAD_REQUEST, "sign out before changing the relay address"));
+                }
+                Some(u)
             }
-        }
+            None => None,
+        };
         if p.enabled == Some(true) && !s.signed_in {
             return Err(not_signed_in());
         }
@@ -301,7 +365,7 @@ impl RemoteControl for FakeRemote {
         if let Some(v) = device_name {
             s.settings.device_name = v;
         }
-        if let Some(v) = p.relay_url {
+        if let Some(v) = relay_url {
             s.settings.relay_url = v;
         }
         if let Some(v) = p.close_to_tray {
@@ -314,7 +378,9 @@ impl RemoteControl for FakeRemote {
     }
 
     async fn list_devices(&self) -> RemoteResult<Vec<RemoteDevice>> {
-        Ok(self.st().devices.clone())
+        let s = self.st();
+        let link_up = s.signed_in && s.enabled;
+        Ok(s.devices.iter().map(|d| shown(d, link_up)).collect())
     }
 
     async fn revoke_device(&self, id: &str) -> RemoteResult<()> {
@@ -329,14 +395,20 @@ impl RemoteControl for FakeRemote {
     async fn set_device_grant(&self, id: &str, grant: DeviceGrant) -> RemoteResult<RemoteDevice> {
         let mut s = self.st();
         let d = s.devices.iter_mut().find(|d| d.id == id).ok_or_else(|| RemoteError::new(codes::DEVICE_NOT_FOUND, "no such device"))?;
-        let changed = d.grant() != grant;
+        let scope_changed = d.scope != grant.scope;
+        let flag_changed = d.approve_dangerous != grant.approve_dangerous;
         d.scope = grant.scope;
         d.approve_dangerous = grant.approve_dangerous;
         let d = d.clone();
-        if changed {
+        if scope_changed {
             s.push_audit(Some(d.id.clone()), Some(d.name.clone()), "scope_changed", None, None);
         }
-        Ok(d)
+        if flag_changed {
+            let event = if grant.approve_dangerous { "dangerous_allowed" } else { "dangerous_blocked" };
+            s.push_audit(Some(d.id.clone()), Some(d.name.clone()), event, None, None);
+        }
+        let link_up = s.signed_in && s.enabled;
+        Ok(shown(&d, link_up))
     }
 
     async fn rename_device(&self, id: &str, name: &str) -> RemoteResult<RemoteDevice> {
@@ -356,8 +428,11 @@ impl RemoteControl for FakeRemote {
             return Err(RemoteError::new(codes::LIMIT_REACHED, "3 phones per account"));
         }
         let t = now();
+        s.next_offer += 1;
+        let pair_id = format!("{:c>32}", s.next_offer);
+        // a new offer replaces the old one, like the real service
         let offer = PairingOffer {
-            pair_id: "cccccccccccccccccccccccccccccccc".into(),
+            pair_id,
             url: "https://polymind-app.agotasoft.com/p#relay.example.cccccccccccccccccccccc.DEMODEMODEMODEMODEMODEMODEMODEMODEMODEMODEM0.DEMODEMODEMODEMODEMODEMODEMODEMODEMODEMODEM1".into(),
             short_code: (mode == PairMode::ShortCode).then(|| "ABCDE-FGHJK".to_string()),
             expires_at_ms: t + 300_000,
@@ -403,7 +478,7 @@ impl RemoteControl for FakeRemote {
         }
         let n = s.next_device;
         s.next_device += 1;
-        let d = device(&format!("{n:a>32}"), &name, grant.scope, grant.approve_dangerous, true);
+        let d = device(&format!("{n:a>32}"), &name, grant.scope, grant.approve_dangerous, true, 0);
         s.devices.push(d.clone());
         if let Some((_, _, st)) = s.offer.as_mut() {
             *st = PairingState::Approved;
@@ -415,7 +490,7 @@ impl RemoteControl for FakeRemote {
     async fn pairing_deny(&self, pair_id: &str) -> RemoteResult<()> {
         let mut s = self.st();
         match s.offer.as_mut() {
-            Some((o, _, st)) if o.pair_id == pair_id => {
+            Some((o, _, st)) if o.pair_id == pair_id && !is_final(*st) => {
                 *st = PairingState::Denied;
                 Ok(())
             }
@@ -426,7 +501,7 @@ impl RemoteControl for FakeRemote {
     async fn pairing_cancel(&self, pair_id: &str) -> RemoteResult<()> {
         let mut s = self.st();
         match s.offer.as_mut() {
-            Some((o, _, st)) if o.pair_id == pair_id => {
+            Some((o, _, st)) if o.pair_id == pair_id && !is_final(*st) => {
                 *st = PairingState::Cancelled;
                 Ok(())
             }
@@ -450,7 +525,14 @@ impl RemoteControl for FakeRemote {
     }
 
     fn live_grant(&self, device_id: &str) -> Option<DeviceGrant> {
-        self.st().devices.iter().find(|d| d.id == device_id).map(RemoteDevice::grant)
+        // Like the real service, a revoked phone gets the lowest grant, never the one its session started with: the fake
+        // cannot close that session, and a request from it must not keep its old rights. An id the fake never handed out
+        // (a test's own principal) keeps "no opinion".
+        let s = self.st();
+        if s.revoked.iter().any(|r| r == device_id) {
+            return Some(DeviceGrant::new(Scope::Read, false));
+        }
+        s.devices.iter().find(|d| d.id == device_id).map(RemoteDevice::grant)
     }
 
     fn device_revoked(&self, device_id: &str) -> bool {
@@ -484,7 +566,8 @@ mod tests {
         uniq.sort();
         uniq.dedup();
         assert_eq!(ids.len(), uniq.len());
-        assert!(f.live_grant(&a.id).is_none());
+        assert_eq!(f.live_grant(&a.id), Some(DeviceGrant::new(Scope::Read, false)), "a revoked phone keeps no rights");
+        assert_eq!(f.live_grant("never-handed-out"), None);
     }
 
     #[tokio::test]
@@ -514,7 +597,7 @@ mod tests {
         assert_eq!(f.audit_events().last().map(String::as_str), Some("scope_changed"));
         assert!(!f.device_revoked(&id));
         f.revoke_device(&id).await.unwrap();
-        assert!(f.device_revoked(&id) && f.live_grant(&id).is_none());
+        assert!(f.device_revoked(&id) && f.live_grant(&id) == Some(DeviceGrant::new(Scope::Read, false)));
         let last = f.audit_rows().pop().unwrap();
         assert_eq!((last.event.as_str(), last.device_id.as_deref()), ("revoked", Some(id.as_str())));
         assert_eq!(f.revoke_device(&id).await.unwrap_err().code, codes::DEVICE_NOT_FOUND);
@@ -543,12 +626,71 @@ mod tests {
     async fn names_are_validated() {
         let f = FakeRemote::new();
         let id = f.list_devices().await.unwrap()[0].id.clone();
-        for bad in ["", "   ", "a\u{7}b"] {
+        for bad in ["", "   ", "a\u{7}b", "\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2067}b"] {
             assert_eq!(f.rename_device(&id, bad).await.unwrap_err().code, codes::BAD_REQUEST, "{bad:?}");
         }
         let long = "x".repeat(65);
         assert!(f.update_settings(RemoteSettingsPatch { device_name: Some(long), ..Default::default() }).await.is_err());
         let s = f.update_settings(RemoteSettingsPatch { device_name: Some(" Work Mac ".into()), ..Default::default() }).await.unwrap();
         assert_eq!(s.device_name, "Work Mac");
+    }
+
+    #[tokio::test]
+    async fn nobody_is_online_while_the_link_is_off() {
+        let f = FakeRemote::new();
+        assert_eq!(f.status().await.phones_online, 1);
+        assert!(f.list_devices().await.unwrap().iter().any(|d| d.online));
+        f.update_settings(RemoteSettingsPatch { enabled: Some(false), ..Default::default() }).await.unwrap();
+        assert_eq!(f.status().await.phones_online, 0);
+        assert!(f.list_devices().await.unwrap().iter().all(|d| !d.online));
+    }
+
+    #[tokio::test]
+    async fn the_fake_follows_the_real_input_rules() {
+        let f = FakeRemote::new();
+        for bad in ["http://localhost.evil.example", "http://localhost@evil.example", "http://127.0.0.1.nip.io", "https://", "https://relay.example/path?q=1#f", "ftp://x"] {
+            assert!(relay_url_ok(bad).is_none(), "{bad}");
+        }
+        assert_eq!(relay_url_ok("https://relay.example:8443/").as_deref(), Some("https://relay.example:8443"));
+        assert!(relay_url_ok("http://127.0.0.1:8100").is_some() && relay_url_ok("http://[::1]:9").is_some());
+        // signed in: the relay address cannot move
+        let e = f.update_settings(RemoteSettingsPatch { relay_url: Some("https://other.example".into()), ..Default::default() }).await.unwrap_err();
+        assert_eq!(e.code, codes::BAD_REQUEST);
+
+        let out = FakeRemote::signed_out();
+        for bad in ["@", "a@", "@b", "a b@c.d"] {
+            let r = out.sign_in_start(SignInStart { method: SignInMethod::Email, email: Some(bad.into()), accept_terms: true }).await;
+            assert!(r.is_err(), "{bad}");
+        }
+        let p = out.sign_in_start(SignInStart { method: SignInMethod::Email, email: Some("me@example.org".into()), accept_terms: true }).await.unwrap();
+        assert!(!p.message.unwrap_or_default().contains("me@example.org"), "the address is not echoed");
+        assert!(out.sign_in_verify(&p.request_id, "1a2b3c4d5e6f7g8h").await.is_err());
+        out.sign_in_verify(&p.request_id, "1234-5678").await.unwrap();
+        // cancelling an old id leaves the running sign-in alone
+        out.sign_in_cancel("old").await.unwrap();
+        assert!(out.sign_in_poll(&p.request_id).await.is_ok());
+
+        // a finished offer cannot be denied or cancelled any more; a new offer gets a new id
+        let offer = f.pairing_start(PairMode::Qr).await.unwrap();
+        for _ in 0..3 {
+            f.pairing_status(&offer.pair_id).await.unwrap();
+        }
+        f.pairing_approve(&offer.pair_id, DeviceGrant::new(Scope::Chat, false), None).await.unwrap();
+        assert_eq!(f.pairing_deny(&offer.pair_id).await.unwrap_err().code, codes::PAIRING_NOT_FOUND);
+        assert_eq!(f.pairing_cancel(&offer.pair_id).await.unwrap_err().code, codes::PAIRING_NOT_FOUND);
+        f.revoke_device(&f.list_devices().await.unwrap()[0].id).await.unwrap();
+        let next = f.pairing_start(PairMode::Qr).await.unwrap();
+        assert_ne!(next.pair_id, offer.pair_id);
+    }
+
+    #[tokio::test]
+    async fn flag_changes_get_their_own_activity_row() {
+        let f = FakeRemote::new();
+        let id = f.list_devices().await.unwrap()[1].id.clone();
+        f.set_device_grant(&id, DeviceGrant::new(Scope::Approve, true)).await.unwrap();
+        assert_eq!(f.audit_events().last().map(String::as_str), Some("dangerous_allowed"));
+        f.set_device_grant(&id, DeviceGrant::new(Scope::Full, false)).await.unwrap();
+        let ev = f.audit_events();
+        assert_eq!(&ev[ev.len() - 2..], ["scope_changed", "dangerous_blocked"]);
     }
 }

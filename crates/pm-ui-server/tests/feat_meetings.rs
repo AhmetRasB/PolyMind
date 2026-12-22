@@ -305,3 +305,72 @@ async fn two_transcriptions_started_at_once_run_only_once_and_errors_carry_codes
     let r = c.request_raw("polymind.meetings.summarize", json!({ "id": id })).await;
     assert_eq!(r["error"]["details"]["code"], "NO_TRANSCRIPT", "{r}");
 }
+
+#[tokio::test]
+async fn action_items_change_one_at_a_time_and_two_clients_keep_both_changes() {
+    let h = harness(true).await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let id = a.request("polymind.meetings.create", json!({ "title": "Items", "transcript": "We decided to launch on Friday." })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let s = a.request("polymind.meetings.summarize", json!({ "id": id, "language": "en" })).await;
+    let items = s["meeting"]["summary"]["actionItems"].as_array().unwrap().clone();
+    // the automatic choice answered with a free API model, never a signed-in subscription
+    let used = s["meeting"]["summary"]["model"].as_str().unwrap().to_string();
+    assert!(!used.contains("-cli/"), "{used}");
+    let (i0, i1) = (items[0]["id"].as_str().unwrap().to_string(), items[1]["id"].as_str().unwrap().to_string());
+
+    // two clients tick two items at once: both stay ticked
+    let (x, y) = tokio::join!(
+        a.request_raw("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "set", "id": i0, "done": true } })),
+        b.request_raw("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "set", "id": i1, "done": true } })),
+    );
+    assert_eq!((x["ok"].clone(), y["ok"].clone()), (json!(true), json!(true)));
+    let m = a.request("polymind.meetings.get", json!({ "id": id })).await;
+    assert!(m["meeting"]["summary"]["actionItems"].as_array().unwrap().iter().all(|i| i["done"] == true), "{m}");
+
+    // add, refuse a duplicate, remove twice (the second is a no-op)
+    let added = a.request("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "add", "text": "Book the venue" } })).await;
+    let new_id = added["meeting"]["summary"]["actionItems"].as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
+    let dup = b.request_raw("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "add", "text": "book the venue!" } })).await;
+    assert_eq!(dup["error"]["details"]["code"], "ITEM_DUPLICATE", "{dup}");
+    a.request("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "remove", "id": new_id } })).await;
+    b.request("polymind.meetings.update", json!({ "id": id, "actionItem": { "op": "remove", "id": new_id } })).await;
+
+    // a transcript edit marks the summary stale (the page compares the two times)
+    let e = a.request("polymind.meetings.update", json!({ "id": id, "transcript": "Something else entirely." })).await;
+    assert!(e["meeting"]["transcriptUpdatedAt"].as_i64().unwrap() >= e["meeting"]["summary"]["generatedAt"].as_i64().unwrap());
+    // a hand edit of the summary is flagged
+    let ed = a.request("polymind.meetings.update", json!({ "id": id, "summary": { "overview": "Mine", "decisions": ["Ship v2", "ship v2"] } })).await;
+    assert_eq!(ed["meeting"]["summary"]["edited"], true);
+    assert_eq!(ed["meeting"]["summary"]["decisions"], json!(["Ship v2"]));
+
+    // Turkish export with the local date
+    let ex = a.request("polymind.meetings.export", json!({ "id": id, "format": "markdown", "language": "tr", "tzOffsetMinutes": 180 })).await;
+    assert!(ex["text"].as_str().unwrap().contains("## Özet"), "{ex}");
+}
+
+#[tokio::test]
+async fn files_that_are_not_audio_are_refused_and_saved_audio_can_be_transcribed() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    let id = c.request("polymind.meetings.create", json!({ "title": "Files" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    use base64::Engine as _;
+    let text = base64::engine::general_purpose::STANDARD.encode(b"just some text, not audio\n");
+    let r = c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": text, "fileName": "fake.wav" })).await;
+    assert_eq!(r["error"]["details"]["code"], "NOT_AUDIO", "{r}");
+    let r = c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
+    assert_eq!(r["error"]["details"]["code"], "NO_AUDIO", "{r}");
+
+    // a real upload keeps its audio; it can be transcribed again from the saved copy
+    let wav = base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\0\0\0WAVEfmt ");
+    c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": wav, "fileName": "call.wav" })).await;
+    for _ in 0..60 {
+        if c.request("polymind.meetings.get", json!({ "id": id })).await["meeting"]["status"] != "transcribing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let again = c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
+    assert_eq!(again["meeting"]["status"], "transcribing");
+    assert_eq!(again["meeting"]["audio"]["name"], "call.wav");
+}

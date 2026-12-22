@@ -135,6 +135,20 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The meeting was renamed: the recording banner shows the new title from the next status read on.
+pub(super) fn retitle(ctx: &UiCtx, meeting_id: &str, title: &str) {
+    let changed = match lock(&recorder(ctx).active).as_mut() {
+        Some(a) if a.meeting_id == meeting_id && a.title != title => {
+            a.title = title.to_string();
+            true
+        }
+        _ => false,
+    };
+    if changed {
+        emit(ctx, json!({ "kind": "title", "meetingId": meeting_id, "title": title, "ts": now() }));
+    }
+}
+
 /// True while a recording of this meeting is running (or being finished) in this process.
 pub(super) fn is_active(ctx: &UiCtx, meeting_id: &str) -> bool {
     lock(&recorder(ctx).active).as_ref().map(|a| a.meeting_id == meeting_id).unwrap_or(false)
@@ -193,6 +207,7 @@ async fn append_segment(ctx: &UiCtx, rec: &Recorder, meeting_id: &str, seg: Segm
         s.seq = i as u32;
     }
     m.updated_at = now();
+    m.transcript_updated_at = Some(m.updated_at);
     let seg = m.segments[idx].clone();
     if save(ctx, &m).await.is_ok() {
         emit(ctx, json!({ "kind": "segment", "meetingId": meeting_id, "index": idx, "segment": seg, "segmentCount": m.segments.len(), "pending": pending, "ts": now() }));
@@ -324,8 +339,10 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(b) = p_bool(p, "autoSummarize") {
         s.auto_summarize = b;
     }
+    // An empty string is a real value here ("detect automatically", "keep the live transcript"), so it is read as
+    // is: `p_str` treats "" as missing and the old choice could never be cleared.
     for (key, slot) in [("sttModel", &mut s.stt_model), ("finalModel", &mut s.final_model), ("language", &mut s.language), ("micDevice", &mut s.mic_device)] {
-        if let Some(v) = p_str(p, key) {
+        if let Some(v) = p.get(key).and_then(Value::as_str) {
             if v.len() > 300 {
                 return Err(RpcError::invalid(format!("{key} is too long")));
             }
@@ -679,6 +696,7 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
                     s.seq = i as u32;
                 }
                 m.segments = keep;
+                m.transcript_updated_at = Some(now());
                 let _ = save(&ctx, &m).await;
                 replaced = true;
             }
@@ -789,6 +807,10 @@ pub(super) fn ensure_detector(ctx: &Arc<UiCtx>) {
 
 fn publish_detected(ctx: &UiCtx, rec: &Recorder, mut found: Vec<Detected>, prev: &mut HashSet<String>) {
     let t = now();
+    // While a recording runs (or finishes) "Record this meeting?" can only fail: nothing is offered.
+    if lock(&rec.active).is_some() {
+        found.clear();
+    }
     {
         let mut sn = lock(&rec.snoozed);
         sn.retain(|_, until| *until > t);
@@ -895,7 +917,7 @@ pub(super) async fn recover_interrupted(ctx: &UiCtx, m: &mut Meeting) {
     }
     cur.status = if cur.segments.is_empty() { "empty".into() } else { "ready".into() };
     if cur.audio.is_some() {
-        cur.set_error("RECORDING_INTERRUPTED", "the recording was interrupted (the app closed); the audio up to the last few seconds was saved, add it for transcription");
+        cur.set_error("RECORDING_INTERRUPTED", "the recording was interrupted (the app closed); the audio up to the last few seconds was saved and can be transcribed");
     } else {
         cur.set_error("RECORDING_INTERRUPTED_NO_AUDIO", "the recording was interrupted before any audio was saved");
     }

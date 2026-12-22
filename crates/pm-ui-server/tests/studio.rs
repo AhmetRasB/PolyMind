@@ -227,6 +227,9 @@ async fn mcp_catalog_preview_confirm_and_import() {
     assert_eq!(servers[0]["state"], "disabled");
     assert_eq!(servers[0]["envKeys"], json!(["API_KEY"]));
     assert!(!list.to_string().contains("top-secret"));
+    // auto-approvals in a paste are never imported (destructive tools must go through the confirm in Polymind)
+    assert_eq!(servers[0]["autoApprove"], json!([]));
+    assert_eq!(prev["servers"][0]["ignoredAutoApprove"], json!(["t1"]));
 
     let auto = c.request("polymind.mcp.setAutoApprove", json!({ "name": "alpha", "tools": ["a", "b", "a"] })).await;
     assert_eq!(auto["server"]["autoApprove"], json!(["a", "b"]));
@@ -234,6 +237,14 @@ async fn mcp_catalog_preview_confirm_and_import() {
     assert_eq!(en["server"]["enabled"], false);
     assert_eq!(c.request("polymind.mcp.delete", json!({ "name": "alpha" })).await["ok"], true);
     assert_eq!(c.request_raw("polymind.mcp.restart", json!({ "name": "alpha" })).await["ok"], false);
+
+    // a custom server that shares a marketplace id is not that marketplace entry
+    let own = r#"{"mcpServers":{"deepwiki":{"url":"http://127.0.0.1:9/mcp","disabled":true}}}"#;
+    c.request("polymind.mcp.import", json!({ "json": own, "confirmed": true, "confirmedCommands": [] })).await;
+    let cat = c.request("polymind.mcp.catalog", json!({})).await;
+    let dw = cat["entries"].as_array().unwrap().iter().find(|e| e["id"] == "deepwiki").expect("deepwiki entry");
+    assert_eq!(dw["installed"], false);
+    assert_eq!(dw["nameTaken"], true);
     h.server.stop().await;
 }
 

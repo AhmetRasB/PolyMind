@@ -6,7 +6,8 @@
 //! Data lives in a temp dir that is deleted on exit. Provider keys use the OS keychain.
 //!
 //! `--demo`: scripted fake provider, in-memory secrets, fake keys and a sample project: for screenshots, touches
-//! neither the keychain nor any real account. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
+//! neither the keychain nor any real account. Local models are scripted too (`POLYMIND_FAKE_LOCAL`): installing a
+//! runtime or downloading a model only plays a fake progress, nothing is run or fetched. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
 //! scope "Chat and approvals", dangerous flag off) is connected and allows any `demo_cleanup` request, so asking the
 //! chat to "clean the build folder" ("build klasörünü temizle") opens the desktop confirmation dialog.
 
@@ -69,6 +70,9 @@ async fn main() -> anyhow::Result<()> {
             std::env::set_var("PM_UI_DEMO_NO_SPAWN", "1");
             // Meetings: generated tones + scripted speech-to-text instead of the real microphone and system audio.
             std::env::set_var("POLYMIND_FAKE_AUDIO", "1");
+            // Local models: scripted runtimes, installs and downloads. Never runs brew / winget, never pulls a model,
+            // never starts or probes Ollama / LM Studio on this machine.
+            std::env::set_var("POLYMIND_FAKE_LOCAL", "1");
         }
     }
     let secrets: Arc<dyn SecretStore> = if demo { Arc::new(pm_router::MemorySecrets::new()) } else { Arc::new(KeyringSecrets::new()) };

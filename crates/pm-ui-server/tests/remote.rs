@@ -699,7 +699,7 @@ async fn remote_methods_drive_the_service_and_emit_changes() {
     let d = c.request("polymind.remote.devices.setScope", json!({ "id": id, "scope": "approve", "approveDangerous": true })).await;
     assert_eq!(d["device"]["approveDangerous"], true);
     let d = c.request("polymind.remote.devices.setScope", json!({ "id": id, "scope": "chat" })).await;
-    assert_eq!(d["device"]["approveDangerous"], true, "omitted flag stays as it was");
+    assert_eq!(d["device"]["approveDangerous"], false, "a scope below approve cannot keep the flag");
     assert_eq!(c.request_raw("polymind.remote.devices.setScope", json!({ "id": id, "scope": "root" })).await["ok"], false);
     assert_eq!(detail_code(&c.request_raw("polymind.remote.devices.setScope", json!({ "id": "nope", "scope": "chat" })).await), "REMOTE_DEVICE_NOT_FOUND");
     let r = c.request("polymind.remote.devices.rename", json!({ "id": id, "name": "My phone" })).await;

@@ -194,7 +194,7 @@ async fn job_lifecycle_run_history_and_board() {
     assert_eq!(pv["nextRuns"].as_array().unwrap().len(), 5);
     let bad = c.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "61 * * * *" } })).await;
     assert_eq!(bad["ok"], false);
-    assert!(bad["error"].as_str().unwrap().contains("invalid cron expression"));
+    assert!(bad["error"].as_str().unwrap().contains("not a valid cron expression"), "{bad}");
 
     // refused: unsupported kinds, bad folder, missing prompt
     let r = c.request_raw("cron.add", json!({ "name": "x", "schedule": { "kind": "stream", "command": ["tail"] }, "sessionTarget": "isolated", "wakeMode": "now", "payload": { "kind": "agentTurn", "message": "m" } })).await;
@@ -212,7 +212,8 @@ async fn job_lifecycle_run_history_and_board() {
             "schedule": { "kind": "cron", "expr": "0 9 * * *" },
             "sessionTarget": "isolated", "wakeMode": "now",
             "projectDir": dir, "permissions": { "editProject": false },
-            "activeHours": { "start": "08:00", "end": "22:00" },
+            // all day: "Run now" below follows the active hours (see `run_now_follows_the_active_hours`)
+            "activeHours": { "start": "00:00", "end": "24:00" },
             "payload": { "kind": "agentTurn", "message": "summarise the repo", "model": "groq/llama-3.3-70b-versatile" },
             "delivery": { "mode": "none" },
         }))
@@ -222,7 +223,7 @@ async fn job_lifecycle_run_history_and_board() {
     assert_eq!(job["schedule"], json!({ "kind": "cron", "expr": "0 9 * * *" }));
     assert_eq!(job["payload"]["model"], "groq/llama-3.3-70b-versatile");
     assert_eq!(job["projectDir"], dir);
-    assert_eq!(job["activeHours"]["start"], "08:00");
+    assert_eq!((job["activeHours"]["start"].clone(), job["activeHours"]["end"].clone()), (json!("00:00"), json!("24:00")));
     assert!(job["state"]["nextRunAtMs"].as_i64().unwrap() > now_ms());
     assert_eq!(job["permissions"]["editProject"], false);
 
@@ -345,23 +346,31 @@ async fn channel_delivery_one_shot_cleanup_and_turkish_errors() {
     let upd = c.request("cron.update", json!({ "id": job["id"], "patch": { "delivery": { "mode": "webhook", "to": "https://example.invalid/hook" } } })).await;
     assert_eq!(upd["delivery"], json!({ "mode": "webhook", "to": "https://example.invalid/hook" }));
 
-    // a one-shot marked "delete after run" goes away after its scheduled run
+    // a one-shot keeps itself and its run history after its scheduled run, even when an older client asked for
+    // "delete after run" (the job used to vanish together with its only run)
     let once = c
         .request("cron.add", json!({ "name": "Once", "deleteAfterRun": true, "schedule": { "kind": "at", "at": "2020-01-01T00:00:00.000Z" }, "sessionTarget": "isolated", "payload": { "kind": "agentTurn", "message": "once" } }))
         .await;
     let oid = once["id"].as_str().unwrap().to_string();
     wait_runs(&mut c, &oid, 1).await;
-    let mut gone = false;
-    for _ in 0..50 {
-        let l = c.request("cron.list", json!({ "query": "Once" })).await;
-        if l["total"] == 0 {
-            gone = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+    for _ in 0..20 {
+        // the list, the board and the detail all read the snapshot; give a reaper (if any) the time to act
+        c.request("polymind.automation.board", json!({})).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(gone, "the one-shot was not removed after its run");
-    assert_eq!(c.request_raw("cron.get", json!({ "id": oid })).await["ok"], false);
+    let kept = c.request("cron.get", json!({ "id": oid })).await;
+    assert_eq!((kept["enabled"].clone(), kept["state"]["oneShotEnded"].clone()), (json!(false), json!(true)), "{kept}");
+    assert_eq!(c.request("cron.list", json!({ "query": "Once" })).await["total"], 1);
+    assert_eq!(wait_runs(&mut c, &oid, 1).await["entries"].as_array().unwrap().len(), 1);
+    let board = c.request("polymind.automation.board", json!({})).await;
+    let card = board["columns"]["scheduled"].as_array().unwrap().iter().find(|c| c["jobId"] == oid.as_str()).cloned().unwrap();
+    assert_eq!(card["oneShotEnded"], true);
+    assert!(card["lastRunAtMs"].is_i64());
+
+    // an interval that is not a whole number of minutes is refused, not rounded
+    let r = c.request_raw("cron.add", json!({ "name": "x", "schedule": { "kind": "every", "everyMs": 90_000 }, "payload": { "kind": "agentTurn", "message": "m" } })).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]["message"].as_str().unwrap().contains("whole number of minutes"), "{r}");
 
     // a Turkish screen reads the errors in Turkish
     let mut req = h.url.as_str().into_client_request().unwrap();
@@ -374,6 +383,11 @@ async fn channel_delivery_one_shot_cleanup_and_turkish_errors() {
     assert_eq!(r["error"]["message"], "Otomasyon bulunamadı: nope");
     let pv = tr.request("polymind.automation.preview", json!({ "schedule": { "kind": "every", "everyMs": 1000 } })).await;
     assert_eq!(pv["error"], "Aralık en az 1 dakika olmalı.");
+    // the cron parser's English text never reaches a Turkish screen
+    let pv = tr.request("polymind.automation.preview", json!({ "schedule": { "kind": "cron", "expr": "61 * * * *" } })).await;
+    let msg = pv["error"].as_str().unwrap();
+    assert!(msg.starts_with("'61 * * * *' geçerli bir cron ifadesi değil"), "{msg}");
+    assert!(!msg.contains("Number out of bounds"), "{msg}");
     let r = tr.request_raw("polymind.channels.delete", json!({ "id": "nope" })).await;
     assert_eq!(r["error"]["message"], "Bu kanal artık yok.");
 }
@@ -413,4 +427,32 @@ async fn ended_one_shots_are_rescheduled_not_silently_left_on() {
     assert_eq!(r["ok"], false);
     c.request("cron.update", json!({ "id": id, "patch": { "name": "İstanbul raporu" } })).await;
     assert_eq!(c.request("cron.list", json!({ "query": "istanbul" })).await["total"], 1);
+}
+
+#[tokio::test]
+async fn run_now_follows_the_active_hours() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    // a one-hour window that starts two hours from now: closed right now
+    let now = chrono::Local::now();
+    let start = (now + chrono::Duration::hours(2)).format("%H:%M").to_string();
+    let end = (now + chrono::Duration::hours(3)).format("%H:%M").to_string();
+    let job = c
+        .request("cron.add", json!({
+            "name": "Office hours", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "sessionTarget": "isolated",
+            "activeHours": { "start": start, "end": end }, "payload": { "kind": "agentTurn", "message": "check" },
+        }))
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    let r = c.request("cron.run", json!({ "id": id, "mode": "force" })).await;
+    assert_eq!((r["ran"].clone(), r["reason"].clone()), (json!(false), json!("outside-active-hours")), "{r}");
+    // the next run shown is one the scheduler will really make: inside the window
+    let next = job["state"]["nextRunAtMs"].as_i64().unwrap();
+    let t = chrono::TimeZone::timestamp_millis_opt(&chrono::Local, next).single().unwrap().format("%H:%M").to_string();
+    assert!(t >= start || start > end, "next run {t} is before the window {start}-{end}");
+    // with the window open all day it runs
+    c.request("cron.update", json!({ "id": id, "patch": { "activeHours": null } })).await;
+    let r = c.request("cron.run", json!({ "id": id, "mode": "force" })).await;
+    assert_eq!(r["enqueued"], true, "{r}");
+    wait_runs(&mut c, &id, 1).await;
 }

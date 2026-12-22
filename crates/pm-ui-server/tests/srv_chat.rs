@@ -363,3 +363,85 @@ async fn files_panel_finds_names_without_accents_and_takes_its_absolute_root_bac
     let st = c.request("sessions.files.stat", json!({ "sessionKey": key, "files": many })).await;
     assert_eq!(st["files"].as_array().unwrap().len(), 64);
 }
+
+#[tokio::test]
+async fn a_double_create_with_one_key_makes_one_chat() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let p = json!({ "label": "idem-race", "idempotencyKey": "k-1" });
+    let (ra, rb) = tokio::join!(a.request("sessions.create", p.clone()), b.request("sessions.create", p.clone()));
+    assert_eq!(ra["sessionId"], rb["sessionId"], "{ra} / {rb}");
+    let all = h.store.list_sessions(None, true).await.unwrap();
+    assert_eq!(all.iter().filter(|s| s.title == "idem-race").count(), 1);
+}
+
+#[tokio::test]
+async fn bad_session_params_are_refused_and_change_nothing() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    // a model nobody knows, a folder that does not exist, a file instead of a folder
+    assert_eq!(c.request_raw("sessions.create", json!({ "label": "mx", "model": "x/y" })).await["ok"], false);
+    assert_eq!(c.request_raw("sessions.create", json!({ "label": "mx", "model": 42 })).await["ok"], false);
+    assert_eq!(c.request_raw("sessions.create", json!({ "label": "mx", "cwd": "/definitely/not/here" })).await["ok"], false);
+    let file = std::env::temp_dir().join(format!("pm-srv-chat-{}.txt", std::process::id()));
+    std::fs::write(&file, "x").unwrap();
+    assert_eq!(c.request_raw("sessions.create", json!({ "label": "mx", "cwd": file.display().to_string() })).await["ok"], false);
+    let _ = std::fs::remove_file(&file);
+    assert!(h.store.list_sessions(None, true).await.unwrap().iter().all(|s| s.title != "mx"), "no half-made chat");
+
+    // patch: garbage and numbers are refused, the model stays; null goes back to the default
+    let s = c.request("sessions.create", json!({ "label": "pm" })).await;
+    let key = s["key"].clone();
+    let before = s["entry"]["model"].clone();
+    for bad in [json!("garbage"), json!(42)] {
+        assert_eq!(c.request_raw("sessions.patch", json!({ "key": key, "model": bad })).await["ok"], false, "{bad}");
+    }
+    let row = c.request("sessions.describe", json!({ "key": key })).await;
+    assert_eq!(row["session"]["model"], before);
+
+    // a wrong type never wipes the groups
+    c.request("sessions.groups.put", json!({ "names": ["Work", "Home"], "sectionOrder": ["x", "x", "y"] })).await;
+    assert_eq!(c.request_raw("sessions.groups.put", json!({ "names": "abc" })).await["ok"], false);
+    let g = c.request("sessions.groups.list", json!({})).await;
+    assert_eq!(g["groups"].as_array().unwrap().len(), 2, "{g}");
+    assert_eq!(g["sectionOrder"], json!(["x", "y"]));
+
+    // labels are one clean, capped line
+    let r = c.request("sessions.create", json!({ "label": format!("\u{202E}gnp.exe\u{202C}\0{}", "a".repeat(5000)) })).await;
+    let label = r["entry"]["label"].as_str().or(r["entry"]["displayName"].as_str()).unwrap_or_default().to_string();
+    assert!(label.starts_with("gnp.exe") && label.chars().count() <= 200, "{label}");
+}
+
+#[tokio::test]
+async fn a_stopped_answer_comes_back_stopped_and_a_fallback_names_both_models() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let s = c.request("sessions.create", json!({ "label": "Stopped" })).await;
+    let key = s["key"].as_str().unwrap().to_string();
+    let sid = session_id_titled(&h.store, "Stopped").await;
+    h.store.append_message(&sid, &Message::user_text("write a long story")).await.unwrap();
+    let mut half = Message::assistant_text("Once upon a");
+    half.model = Some("b/y".parse().unwrap());
+    h.store.append_message(&sid, &half).await.unwrap();
+    pm_engine::msgmeta::mark_stopped(&*h.store, &sid, &half.id).await;
+    pm_engine::msgmeta::put(&*h.store, &sid, &half.id, pm_engine::msgmeta::ROUTE, json!({ "from": "a/x", "to": "b/y", "reasonCode": "rate_limit" })).await;
+    let done = Message::assistant_text("The end.");
+    h.store.append_message(&sid, &done).await.unwrap();
+
+    let p = c.request("chat.history", json!({ "sessionKey": key })).await;
+    let msgs = p["messages"].as_array().unwrap();
+    let stopped = msgs.iter().find(|m| m["__openclaw"]["id"] == half.id.as_str()).unwrap();
+    assert_eq!(stopped["stopReason"], "aborted", "{stopped}");
+    assert_eq!(stopped["openclawAbort"]["aborted"], true);
+    assert_eq!(stopped["polymindRoute"]["requested"], "a/x");
+    assert_eq!(stopped["polymindRoute"]["answered"], "b/y");
+    assert_eq!(stopped["polymindRoute"]["reasonCode"], "rate_limit");
+    let fin = msgs.iter().find(|m| m["__openclaw"]["id"] == done.id.as_str()).unwrap();
+    assert_eq!(fin["stopReason"], "stop");
+    assert!(fin.get("polymindRoute").is_none());
+
+    // deleting the chat drops its facts too
+    c.request("sessions.delete", json!({ "key": key })).await;
+    assert!(pm_engine::msgmeta::load_session(&*h.store, &sid).await.is_empty());
+}

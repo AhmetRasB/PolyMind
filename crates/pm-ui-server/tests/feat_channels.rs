@@ -155,7 +155,18 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     assert_eq!(c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "two\nlines" })).await["ok"], false);
     let many: Vec<String> = (0..5000).map(|i| format!("user{i}")).collect();
     let r = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "allowFrom": many })).await;
-    assert!(r["error"]["message"].as_str().unwrap_or("").contains("at most 200"), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap_or("").contains("At most 200"), "{r}");
+    // names that could be spoofed (NUL, right-to-left override) are refused; emoji and RTL letters are not
+    for bad in ["a\u{0}b", "ab\u{202E}evil", "x\u{2066}y"] {
+        let r = c.request_raw("polymind.channels.save", json!({ "kind": "webhook", "name": bad })).await;
+        assert_eq!(r["ok"], false, "{bad:?} was saved: {r}");
+        assert!(r["error"]["message"].as_str().unwrap_or("").contains("text-direction"), "{r}");
+    }
+    let r = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "allowFrom": ["ok", "a\u{202E}b"] })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    let long = "x".repeat(5000);
+    let r = c.request_raw("polymind.channels.save", json!({ "kind": "telegram", "name": "Bot", "token": long })).await;
+    assert!(r["error"]["message"].as_str().unwrap_or("").contains("too long"), "{r}");
 
     // create, secret is masked everywhere
     let secret = "123456:ABCDEF-secret-9Z8Y";

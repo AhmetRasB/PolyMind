@@ -104,6 +104,9 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("'{}' schedules are not supported in Polymind; use a cron expression, an interval or a single time", "'{}' zamanlamaları Polymind'da desteklenmiyor; bir cron ifadesi, bir aralık ya da tek bir zaman kullanın."),
     ("unknown schedule kind '{}'", "Bilinmeyen zamanlama türü: '{}'."),
     ("invalid cron expression {}", "Geçersiz cron ifadesi: {}"),
+    ("'{}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5", "'{}' geçerli bir cron ifadesi değil: beş alan kullanın (dakika saat gün ay haftanın günü), örneğin 0 9 * * 1-5."),
+    ("'{}' never runs: no date matches it", "'{}' hiç çalışmaz: ona uyan bir tarih yok."),
+    ("the interval must be a whole number of minutes", "Aralık tam dakika olmalı (örneğin 2 dakika ya da 1,5 saat)."),
     ("active hours must look like 09:00 to 18:00", "Etkin saatler 09:00 - 18:00 biçiminde olmalı."),
     ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
     ("the project folder '{}' does not exist", "'{}' proje klasörü bulunamadı."),
@@ -283,14 +286,29 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
             if !is_local_zone(v.get("tz").and_then(Value::as_str).unwrap_or("")) {
                 return Err(format!("the schedule runs in this computer's time zone (UTC{}); leave the time zone empty", local_offset()));
             }
-            Schedule::Cron { expr: expr.to_string() }
+            let s = Schedule::Cron { expr: expr.to_string() };
+            // The parser's own text ("Component error: Number out of bounds") means nothing to the user and has no
+            // translation: say what a cron expression looks like instead.
+            if pm_gateway::validate_schedule(&s).is_err() {
+                return Err(format!("'{expr}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5"));
+            }
+            // A valid expression that matches no date (30 February) would be saved as "on" and never run.
+            if pm_gateway::compute_next(&s, now_ms(), None).is_none() {
+                return Err(format!("'{expr}' never runs: no date matches it"));
+            }
+            s
         }
         "every" => {
             let ms = v.get("everyMs").and_then(|e| e.as_f64()).unwrap_or(0.0);
             if ms < 60_000.0 {
                 return Err("the interval must be at least 1 minute".into());
             }
-            Schedule::Every { minutes: (ms / 60_000.0).round().clamp(1.0, u32::MAX as f64) as u32 }
+            // The scheduler counts whole minutes. 1.5 minutes used to be rounded to 2 without a word: refuse it.
+            let minutes = ms / 60_000.0;
+            if minutes.fract().abs() > 1e-9 {
+                return Err("the interval must be a whole number of minutes".into());
+            }
+            Schedule::Every { minutes: minutes.round().clamp(1.0, u32::MAX as f64) as u32 }
         }
         "at" => {
             let at = v.get("at").and_then(|e| e.as_str()).unwrap_or("");
@@ -405,15 +423,63 @@ struct RunState {
     last_delivered: Option<bool>,
 }
 
+/// A run the user stopped before it finished (Background runs > Stop).
+fn is_stopped(r: &AutomationRun) -> bool {
+    r.status == "cancelled"
+}
+
+/// The run status on the wire: `ok`, `error`, or `skipped` for a stopped run (the protocol has no "stopped").
+fn wire_status(r: &AutomationRun) -> &'static str {
+    if r.status == "ok" {
+        "ok"
+    } else if is_stopped(r) {
+        "skipped"
+    } else {
+        "error"
+    }
+}
+
+/// What a stopped run's history row says, in the UI language.
+fn stopped_text(turkish: bool) -> &'static str {
+    if turkish {
+        "Bitmeden durduruldu."
+    } else {
+        "Stopped before it finished."
+    }
+}
+
+/// The next run that will really happen: a slot outside the active hours is skipped by the scheduler, so it is not
+/// shown as "next run" either. A one-shot waits for the window instead; its planned time is shown as is.
+fn next_run_in_hours(a: &Automation) -> Option<i64> {
+    let n = a.next_run_at.filter(|_| a.enabled)?;
+    let Some(hours) = a.active_hours.as_deref() else { return Some(n) };
+    if matches!(a.schedule, Schedule::At { .. }) {
+        return Some(n);
+    }
+    let mut t = n;
+    for _ in 0..5_000 {
+        let Some(local) = Local.timestamp_millis_opt(t).single() else { return Some(n) };
+        if pm_gateway::in_active_hours(hours, local.time()) {
+            return Some(t);
+        }
+        match pm_gateway::compute_next(&a.schedule, t, Some(t)) {
+            Some(x) if x > t => t = x,
+            _ => return Some(n),
+        }
+    }
+    Some(n)
+}
+
 fn run_state(a: &Automation, runs: &[&AutomationRun], running_at: Option<i64>) -> RunState {
     let mut st = RunState { running_at, ..Default::default() };
     if let Some(r) = runs.first() {
         st.last_run_at = Some(r.finished_at);
-        st.last_status = Some(if r.status == "ok" { "ok" } else { "error" });
+        st.last_status = Some(wire_status(r));
         st.last_error = r.error.clone();
         st.last_duration_ms = Some(r.duration_ms);
         st.last_delivered = Some(r.delivered);
-        st.consecutive_errors = runs.iter().take_while(|r| r.status != "ok").count() as u32;
+        // a stopped run is neither a success nor a failure: it does not end or extend a streak of errors
+        st.consecutive_errors = runs.iter().filter(|r| !is_stopped(r)).take_while(|r| r.status != "ok").count() as u32;
     } else if let Some(t) = a.last_run_at {
         // runs recorded before the history existed
         st.last_run_at = Some(t);
@@ -430,7 +496,7 @@ fn run_state(a: &Automation, runs: &[&AutomationRun], running_at: Option<i64>) -
 
 fn state_json(a: &Automation, st: &RunState) -> Value {
     let mut s = Map::new();
-    if let Some(n) = a.next_run_at.filter(|_| a.enabled) {
+    if let Some(n) = next_run_in_hours(a) {
         s.insert("nextRunAtMs".into(), json!(n));
     }
     if let Some(t) = st.running_at {
@@ -532,16 +598,12 @@ fn job_json(a: &Automation, meta: &Meta, st: &RunState, session_target: &str, se
     if let Some(k) = session_key {
         o.insert("sessionKey".into(), json!(k));
     }
-    if let Some(d) = meta.delete_after_run {
-        o.insert("deleteAfterRun".into(), json!(d));
-    }
+    // `deleteAfterRun` is not echoed: Polymind keeps an ended one-shot (and its history), see `snapshot`.
     if let Some(h) = a.active_hours.as_deref().and_then(|h| active_hours_to_json(h, meta.active_hours_timezone.as_deref())) {
         o.insert("activeHours".into(), h);
     }
-    if a.enabled {
-        if let Some(n) = a.next_run_at {
-            o.insert("nextRunAtMs".into(), json!(n));
-        }
+    if let Some(n) = next_run_in_hours(a) {
+        o.insert("nextRunAtMs".into(), json!(n));
     }
     if let Some(t) = st.last_run_at {
         o.insert("lastRunAtMs".into(), json!(t));
@@ -592,45 +654,15 @@ struct Snapshot {
     channels: Vec<ChannelRef>,
 }
 
+/// Everything the list, the detail view and the board read. An ended one-shot stays, with its run history: it used to
+/// be deleted after its run when the (invisible) "delete after run" flag was set, which also deleted the run and left
+/// an open detail page on "not found".
 async fn snapshot(ctx: &UiCtx, gw: &Gateway) -> Snapshot {
-    let mut automations: Vec<Automation> = gw.list_automations().await.into_iter().filter(is_scheduled).collect();
-    let mut runs = gw.list_automation_runs(None).await;
-    let mut meta = load_all_meta(ctx).await;
+    let automations: Vec<Automation> = gw.list_automations().await.into_iter().filter(is_scheduled).collect();
+    let runs = gw.list_automation_runs(None).await;
+    let meta = load_all_meta(ctx).await;
     let running = gw.running_automations();
-    let reaped = reap_one_shots(ctx, gw, &automations, &runs, &meta, &running).await;
-    if !reaped.is_empty() {
-        automations.retain(|a| !reaped.contains(&a.id));
-        runs.retain(|r| !reaped.contains(&r.automation_id));
-        meta.retain(|id, _| !reaped.contains(id));
-    }
     Snapshot { automations, runs, meta, running, channels: channel_refs(gw).await }
-}
-
-/// A one-shot job marked "delete after run" goes away once its scheduled run succeeded (a manual "Run now" or a
-/// failed run keeps it, so the user can look at it and try again).
-fn should_reap(a: &Automation, meta: Option<&Meta>, newest_run: Option<&AutomationRun>, running: bool) -> bool {
-    matches!(a.schedule, Schedule::At { .. })
-        && !a.enabled
-        && !running
-        && meta.is_some_and(|m| m.delete_after_run == Some(true))
-        && newest_run.is_some_and(|r| r.status == "ok" && r.trigger == "schedule")
-}
-
-/// Deletes the ended one-shot jobs that asked for it; returns their ids.
-async fn reap_one_shots(ctx: &UiCtx, gw: &Gateway, automations: &[Automation], runs: &[AutomationRun], meta: &HashMap<String, Meta>, running: &HashMap<String, i64>) -> HashSet<String> {
-    let mut out = HashSet::new();
-    for a in automations {
-        // runs are newest first
-        let newest = runs.iter().find(|r| r.automation_id == a.id);
-        if should_reap(a, meta.get(&a.id), newest, running.contains_key(&a.id)) && gw.delete_automation(&a.id).await.is_ok() {
-            let _ = ctx.deps.store.kv_delete(&format!("{META_PREFIX}{}", a.id)).await;
-            out.insert(a.id.clone());
-        }
-    }
-    if !out.is_empty() {
-        changed(ctx);
-    }
-    out
 }
 
 // ------------------------------------------------------------------ channel delivery
@@ -1168,6 +1200,11 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if a.prompt.trim().is_empty() {
         return Ok(json!({ "ok": true, "ran": false, "reason": "invalid-spec" }));
     }
+    // "Manual runs follow it too", as the editor says about the active hours.
+    if gw.outside_active_hours(&id) {
+        let hours = a.active_hours.as_deref().and_then(|h| active_hours_to_json(h, None));
+        return Ok(json!({ "ok": true, "ran": false, "reason": "outside-active-hours", "activeHours": hours }));
+    }
     match gw.start_automation_now(&id) {
         Ok(()) => Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() })),
         // started by the scheduler between the check above and this call
@@ -1185,7 +1222,7 @@ async fn acknowledge_failure(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
     let at = match p.get("failedAtMs").and_then(|v| v.as_i64()) {
         Some(t) => t,
-        None => gw.list_automation_runs(Some(&id)).await.iter().find(|r| r.status != "ok").map(|r| r.finished_at).unwrap_or(0),
+        None => gw.list_automation_runs(Some(&id)).await.iter().find(|r| wire_status(r) == "error").map(|r| r.finished_at).unwrap_or(0),
     };
     Ok(json!({ "acknowledgedAtMs": at }))
 }
@@ -1203,7 +1240,7 @@ async fn run_entry(ctx: &UiCtx, r: &AutomationRun, next: Option<i64>, requested:
         "jobId": r.automation_id,
         "jobName": r.automation_name,
         "action": "finished",
-        "status": if r.status == "ok" { "ok" } else { "error" },
+        "status": wire_status(r),
         "runId": r.id,
         "runAtMs": r.started_at,
         "durationMs": r.duration_ms,
@@ -1212,7 +1249,10 @@ async fn run_entry(ctx: &UiCtx, r: &AutomationRun, next: Option<i64>, requested:
         "trigger": r.trigger,
     });
     let o = e.as_object_mut().expect("object");
-    if let Some(x) = &r.error {
+    if is_stopped(r) {
+        o.insert("stopped".into(), json!(true));
+        o.insert("error".into(), json!(stopped_text(crate::translate::prefers_turkish(ctx))));
+    } else if let Some(x) = &r.error {
         o.insert("error".into(), json!(x));
     }
     if let Some(x) = &r.summary {
@@ -1270,7 +1310,7 @@ async fn runs(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let q = fold(p_str(p, "query").unwrap_or("").trim());
     let run_id = p_str(p, "runId");
     all.retain(|r| {
-        let st = if r.status == "ok" { "ok" } else { "error" };
+        let st = wire_status(r);
         let ds = ds_of(r);
         run_id.is_none_or(|id| r.id == id)
             && (statuses.is_empty() || statuses.iter().any(|s| s == st))
@@ -1334,6 +1374,7 @@ async fn board(ctx: &Arc<UiCtx>) -> RpcResult {
     let mut scheduled = vec![];
     let mut running = vec![];
     for a in &snap.automations {
+        let ended = matches!(a.schedule, Schedule::At { .. }) && !a.enabled && a.last_run_at.is_some();
         let card = json!({
             "id": a.id,
             "kind": "job",
@@ -1343,7 +1384,10 @@ async fn board(ctx: &Arc<UiCtx>) -> RpcResult {
             "schedule": schedule_to_json(&a.schedule),
             "scheduleKind": schedule_kind(&a.schedule),
             "enabled": a.enabled,
-            "nextRunAtMs": a.next_run_at.filter(|_| a.enabled),
+            "nextRunAtMs": next_run_in_hours(a),
+            "activeHours": a.active_hours.as_deref().and_then(|h| active_hours_to_json(h, None)),
+            "oneShotEnded": ended,
+            "lastRunAtMs": a.last_run_at,
             "projectDir": a.cwd,
             "model": a.target.as_ref().map(model_to_string),
             "agentId": a.agent_profile_id,
@@ -1360,6 +1404,7 @@ async fn board(ctx: &Arc<UiCtx>) -> RpcResult {
     let mut done = vec![];
     let mut failed = vec![];
     for r in snap.runs.iter().filter(|r| by_id.contains_key(r.automation_id.as_str())) {
+        // a stopped run did not finish: it sits with the failed ones (with "Run again"), marked as stopped
         let target = if r.status == "ok" { &mut done } else { &mut failed };
         if target.len() >= 30 {
             continue;
@@ -1555,7 +1600,8 @@ mod tests {
             active_hours: Some("08:00-22:00".into()),
             allow_silent: true,
             last_run_at: None,
-            next_run_at: Some(42),
+            // 09:00 local: inside the active hours, so it is the next run shown
+            next_run_at: local_wall_ms(&Local, Local::now().date_naive().and_hms_opt(9, 0, 0).unwrap()),
             last_result: None,
             permissions: None,
             webhook_secret: None,
@@ -1585,7 +1631,7 @@ mod tests {
         assert_eq!(j["state"]["lastRunStatus"], "error");
         assert_eq!(j["state"]["lastError"], "boom");
         assert_eq!(j["state"]["consecutiveErrors"], 1);
-        assert_eq!(j["nextRunAtMs"], 42);
+        assert_eq!(j["nextRunAtMs"].as_i64(), a.next_run_at);
         assert_eq!(j["activeHours"]["start"], "08:00");
         assert_eq!(j["delivery"]["mode"], "none");
         let c = compact_json(&j);
@@ -1662,11 +1708,8 @@ mod tests {
         assert_eq!(same, json!({ "mode": "webhook" }));
     }
 
-    #[test]
-    fn one_shots_are_reaped_only_after_a_successful_scheduled_run() {
-        let a = auto(Delivery::None, Schedule::At { at_ms: 1 }, false);
-        let keep = Meta { delete_after_run: Some(true), ..Default::default() };
-        let run = |status: &str, trigger: &str| AutomationRun {
+    fn run_with(status: &str) -> AutomationRun {
+        AutomationRun {
             id: "r".into(),
             automation_id: "j".into(),
             automation_name: "n".into(),
@@ -1674,7 +1717,7 @@ mod tests {
             finished_at: 2,
             duration_ms: 1,
             status: status.into(),
-            trigger: trigger.into(),
+            trigger: "manual".into(),
             error: None,
             summary: None,
             session_id: None,
@@ -1682,15 +1725,56 @@ mod tests {
             tokens: 0,
             delivered: false,
             delivery_error: None,
-        };
-        assert!(should_reap(&a, Some(&keep), Some(&run("ok", "schedule")), false));
-        assert!(!should_reap(&a, Some(&keep), Some(&run("error", "schedule")), false), "a failed run stays visible");
-        assert!(!should_reap(&a, Some(&keep), Some(&run("ok", "manual")), false), "Run now is a test, not the one-shot");
-        assert!(!should_reap(&a, Some(&keep), Some(&run("ok", "schedule")), true));
-        assert!(!should_reap(&a, Some(&Meta::default()), Some(&run("ok", "schedule")), false));
-        assert!(!should_reap(&a, Some(&keep), None, false));
-        let every = auto(Delivery::None, Schedule::Every { minutes: 5 }, false);
-        assert!(!should_reap(&every, Some(&keep), Some(&run("ok", "schedule")), false));
+        }
+    }
+
+    #[test]
+    fn stopped_runs_are_not_successes_or_errors() {
+        assert_eq!(wire_status(&run_with("ok")), "ok");
+        assert_eq!(wire_status(&run_with("error")), "error");
+        assert_eq!(wire_status(&run_with("cancelled")), "skipped");
+        let a = auto(Delivery::None, Schedule::Every { minutes: 5 }, true);
+        let (stopped, err, ok) = (run_with("cancelled"), run_with("error"), run_with("ok"));
+        // newest first: stopped, error, ok -> the last run was stopped, one error in a row
+        let st = run_state(&a, &[&stopped, &err, &ok], None);
+        assert_eq!((st.last_status, st.consecutive_errors), (Some("skipped"), 1));
+        assert_eq!(stopped_text(true), "Bitmeden durduruldu.");
+    }
+
+    #[test]
+    fn next_run_skips_slots_outside_the_active_hours() {
+        let mut a = auto(Delivery::None, Schedule::Every { minutes: 30 }, true);
+        // a slot today at 05:00 local, window 09:00-10:00: the first slot shown is 09:00
+        let five = Local::now().date_naive().and_hms_opt(5, 0, 0).unwrap();
+        let five_ms = local_wall_ms(&Local, five).unwrap();
+        a.next_run_at = Some(five_ms);
+        a.active_hours = Some("09:00-10:00".into());
+        let n = next_run_in_hours(&a).unwrap();
+        let t = Local.timestamp_millis_opt(n).single().unwrap().time();
+        assert_eq!(t.format("%H:%M").to_string(), "09:00");
+        // no window, or a paused job: unchanged / none
+        a.active_hours = None;
+        assert_eq!(next_run_in_hours(&a), Some(five_ms));
+        a.enabled = false;
+        assert_eq!(next_run_in_hours(&a), None);
+    }
+
+    #[test]
+    fn intervals_are_whole_minutes_and_cron_errors_plain() {
+        assert!(matches!(schedule_from_json(&json!({ "kind": "every", "everyMs": 5_400_000 })), Ok(Schedule::Every { minutes: 90 })));
+        let e = schedule_from_json(&json!({ "kind": "every", "everyMs": 90_000 })).unwrap_err();
+        assert_eq!(e, "the interval must be a whole number of minutes");
+        assert_eq!(tr_message(&e), "Aralık tam dakika olmalı (örneğin 2 dakika ya da 1,5 saat).");
+        // the parser's English never reaches the user
+        for bad in ["61 * * * *", "abc", "0 0 1 1 * 2030"] {
+            let e = schedule_from_json(&json!({ "kind": "cron", "expr": bad })).unwrap_err();
+            assert!(e.contains("is not a valid cron expression") && !e.contains("error"), "{e}");
+            assert!(tr_message(&e).contains("geçerli bir cron ifadesi değil"), "{}", tr_message(&e));
+        }
+        // 30 February matches no date: refused, not saved as an automation that never runs
+        let e = schedule_from_json(&json!({ "kind": "cron", "expr": "0 7 30 2 *" })).unwrap_err();
+        assert!(e.contains("never runs"), "{e}");
+        assert!(tr_message(&e).contains("hiç çalışmaz"));
     }
 
     #[test]
@@ -1756,6 +1840,6 @@ mod tests {
         assert_eq!(runs[1].as_i64().unwrap() - runs[0].as_i64().unwrap(), 120_000);
         let v = preview(&json!({ "schedule": { "kind": "cron", "expr": "nope" } })).unwrap();
         assert_eq!(v["ok"], false);
-        assert!(v["error"].as_str().unwrap().contains("invalid cron"));
+        assert!(v["error"].as_str().unwrap().contains("not a valid cron expression"));
     }
 }

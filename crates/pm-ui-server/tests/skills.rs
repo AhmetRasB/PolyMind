@@ -179,6 +179,22 @@ async fn catalog_install_toggle_card_and_commands() {
     // remote entries are listed but only https git can be installed
     assert!(kwp["plugins"].as_array().unwrap().iter().any(|p| p["kind"] == "git"));
 
+    // an added folder marketplace never takes a bundled collection's id
+    let dup = std::env::temp_dir().join(format!("pm-skills-dup-{}", new_id()));
+    let bundled_id = mp["id"].as_str().unwrap().to_string();
+    write(&dup.join(".claude-plugin/marketplace.json"), &format!(r#"{{"name":"{bundled_id}","plugins":[{{"name":"p1","source":"./p1","description":"d"}}]}}"#));
+    write(&dup.join("p1/skills/one/SKILL.md"), "---\nname: one\ndescription: one\n---\nx");
+    let added = c.request("polymind.skills.marketplaceAdd", json!({ "path": dup.display().to_string() })).await;
+    assert_eq!(added["id"], format!("{bundled_id}-2"));
+    let cat2 = c.request("polymind.skills.catalog", json!({})).await;
+    assert!(find(&cat2["collections"], "id", &bundled_id).is_some());
+    assert!(find(&cat2["collections"], "id", &format!("{bundled_id}-2")).is_some());
+    // adding the same folder again keeps its id
+    let again = c.request("polymind.skills.marketplaceAdd", json!({ "path": dup.display().to_string() })).await;
+    assert_eq!(again["id"], format!("{bundled_id}-2"));
+    c.request("polymind.skills.marketplaceRemove", json!({ "id": format!("{bundled_id}-2") })).await;
+    let _ = std::fs::remove_dir_all(&dup);
+
     // OpenClaw registry screens
     let found = c.request("skills.search", json!({ "query": "tdd" })).await;
     assert!(found["results"].as_array().unwrap().iter().any(|r| r["slug"] == "mattpocock-skills"), "{found}");
@@ -306,6 +322,12 @@ async fn folder_import_mcp_review_and_git_restrictions() {
     c.request("polymind.skills.marketplaceRemove", json!({ "id": "acme-market" })).await;
     let cat = c.request("polymind.skills.catalog", json!({})).await;
     assert!(find(&cat["collections"], "id", "acme-market").is_none());
+
+    // `~` means the home folder (the placeholder suggests it); a missing folder answers with a stable code
+    let r = c.request_raw("polymind.skills.install", json!({ "path": "~/pm-definitely-not-here-xyz" })).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(r["error"]["details"]["code"], "folder_not_found");
+    assert!(!r["error"]["message"].as_str().unwrap().contains("~/"), "{r}");
 
     c.request("polymind.skills.uninstall", json!({ "name": "acme" })).await;
     assert!(h.engine.skills(None).await.is_empty());

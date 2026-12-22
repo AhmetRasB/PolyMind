@@ -139,12 +139,39 @@ fn is_secret_name(name: &str) -> bool {
 
 const MASK: &str = "••••••";
 
+/// Characters that change how the text around them is drawn (bidi overrides and isolates, zero-width marks) or that
+/// break a line. Shown escaped, so a confirm screen can never display something other than what will run.
+fn is_hidden_or_bidi(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{180E}')
+}
+
 fn quote_arg(a: &str) -> String {
     if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%\\~".contains(c)) {
-        a.to_string()
-    } else {
-        format!("\"{}\"", a.replace('"', "\\\""))
+        return a.to_string();
     }
+    let mut out = String::with_capacity(a.len() + 2);
+    out.push('"');
+    for c in a.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if is_hidden_or_bidi(c) => out.push_str(&format!("\\u{{{:04X}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A server name or address for display, with hidden and bidi characters escaped (see `quote_arg`).
+fn visible(s: &str) -> String {
+    if !s.chars().any(is_hidden_or_bidi) {
+        return s.to_string();
+    }
+    s.chars().map(|c| if is_hidden_or_bidi(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
 }
 
 fn mask_url(url: &str) -> String {
@@ -167,8 +194,8 @@ fn transport_view(t: &McpTransport) -> (&'static str, String, Option<String>, Ve
             parts.extend(args.iter().map(|a| quote_arg(a)));
             ("stdio", parts.join(" "), None, env.keys().cloned().collect(), vec![])
         }
-        McpTransport::StreamableHttp { url, headers } => ("http", mask_url(url), Some(mask_url(url)), vec![], headers.keys().cloned().collect()),
-        McpTransport::Sse { url, headers } => ("sse", mask_url(url), Some(mask_url(url)), vec![], headers.keys().cloned().collect()),
+        McpTransport::StreamableHttp { url, headers } => ("http", visible(&mask_url(url)), Some(visible(&mask_url(url))), vec![], headers.keys().cloned().collect()),
+        McpTransport::Sse { url, headers } => ("sse", visible(&mask_url(url)), Some(visible(&mask_url(url))), vec![], headers.keys().cloned().collect()),
     }
 }
 
@@ -216,9 +243,20 @@ async fn status_of(ctx: &UiCtx, name: &str) -> Result<McpServerStatus, RpcError>
         .ok_or_else(|| RpcError::invalid(format!("unknown MCP server: {name}")))
 }
 
+/// Demo servers never start programs or connect to hosts: switching a server on (or restarting it) is refused.
+fn demo_refuses_start() -> Result<(), RpcError> {
+    if demo_no_spawn() {
+        return Err(RpcError::invalid("demo mode: MCP servers are not started").with_detail_code("demo_no_start"));
+    }
+    Ok(())
+}
+
 async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("`enabled` is required"))?;
+    if enabled {
+        demo_refuses_start()?;
+    }
     let mcp = ctx.deps.mcp.clone();
     mcp.set_enabled(name, enabled).await?;
     Ok(json!({ "server": server_json(&status_of(ctx, name).await?) }))
@@ -226,6 +264,7 @@ async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn mcp_restart(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
+    demo_refuses_start()?;
     let st = ctx.deps.mcp.clone().restart(name).await?;
     Ok(json!({ "server": server_json(&st) }))
 }
@@ -283,7 +322,9 @@ async fn mcp_catalog(ctx: &UiCtx) -> RpcResult {
         .iter()
         .map(|e| {
             let (kind, line, url, _, _) = transport_view(&e.transport);
-            let is_installed = installed.iter().any(|s| s.config.catalog_id.as_deref() == Some(&e.id) || s.config.name == e.id);
+            // only a server installed from this entry counts: a custom server that happens to share the name does not
+            let is_installed = installed.iter().any(|s| s.config.catalog_id.as_deref() == Some(&e.id));
+            let name_taken = !is_installed && installed.iter().any(|s| s.config.name == e.id);
             json!({
                 "id": e.id,
                 "name": e.name,
@@ -301,6 +342,7 @@ async fn mcp_catalog(ctx: &UiCtx) -> RpcResult {
                 "url": url,
                 "params": e.params.iter().map(|(k, v)| param_json(k, v)).collect::<Vec<_>>(),
                 "installed": is_installed,
+                "nameTaken": name_taken,
             })
         })
         .collect();
@@ -439,8 +481,8 @@ async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
     if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() {
         return Err(RpcError::invalid("the confirmed command line does not match the one that will run; review it again"));
     }
-    // Demo servers never start real programs: a command server is saved switched off (same as `mcp.import`).
-    if demo_no_spawn() && matches!(plan.entry.transport, McpTransport::Stdio { .. }) {
+    // Demo servers never start programs or connect anywhere: the server is saved switched off (same as `mcp.import`).
+    if demo_no_spawn() {
         let cfg = demo_install_config(&plan);
         let st = ctx.deps.mcp.clone().save(cfg).await?;
         return Ok(json!({ "server": server_json(&st) }));
@@ -465,13 +507,17 @@ fn import_entry(cfg: &McpServerConfig, existing: &HashSet<String>) -> Value {
     let (kind, line, url, env_keys, header_keys) = transport_view(&cfg.transport);
     json!({
         "name": cfg.name,
+        "label": visible(&cfg.name),
         "transport": kind,
         "commandLine": line,
         "url": url,
         "envKeys": env_keys,
         "headerKeys": header_keys,
         "enabled": cfg.enabled,
-        "autoApprove": cfg.auto_approve,
+        // Auto-approvals in pasted JSON are never imported: each tool is approved in Polymind, with the usual
+        // confirmation for tools that change things. The list is returned so the preview can say so.
+        "autoApprove": Vec::<String>::new(),
+        "ignoredAutoApprove": cfg.auto_approve,
         "replaces": existing.contains(&cfg.name),
         "commandAvailable": match &cfg.transport { McpTransport::Stdio { command, .. } => Some(on_path(command)), _ => None },
     })
@@ -510,12 +556,12 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     if will_run != confirmed_cmds {
         return Err(RpcError::invalid("the confirmed commands do not match the ones that will run; review them again"));
     }
-    // Demo servers never start real programs: they are saved switched off.
-    if demo_no_spawn() {
-        for c in cfgs.iter_mut() {
-            if matches!(c.transport, McpTransport::Stdio { .. }) {
-                c.enabled = false;
-            }
+    for c in cfgs.iter_mut() {
+        // see `import_entry`: approvals are given in Polymind, never taken from a paste
+        c.auto_approve.clear();
+        // Demo servers never start programs or connect anywhere: they are saved switched off.
+        if demo_no_spawn() {
+            c.enabled = false;
         }
     }
     let mcp = ctx.deps.mcp.clone();
@@ -563,7 +609,22 @@ fn provider_label(provider: &str) -> String {
     }
 }
 
-fn model_json(m: &MediaModelInfo) -> Value {
+/// What a user has to do to unlock a keyed provider: the key's name, the provider's own sign-up page, whether
+/// the Accounts page lists the provider (else the environment variables that work today).
+fn key_setup(provider: &str, in_accounts: &HashSet<String>) -> Value {
+    match pm_media::util::key_info(provider) {
+        Some(k) => json!({
+            "name": k.name,
+            "url": k.url,
+            "inAccounts": in_accounts.contains(provider),
+            "env": k.env,
+            "extra": k.extra_labels.iter().map(|(label, env)| json!({ "label": label, "env": env })).collect::<Vec<_>>(),
+        }),
+        None => Value::Null,
+    }
+}
+
+fn model_json(m: &MediaModelInfo, in_accounts: &HashSet<String>) -> Value {
     let provider = &m.model.provider;
     let keyless = !m.needs_key && !m.local && (pm_media::util::key_info(provider).is_none() && !(provider == "pollinations" && m.model.model != "sana"));
     json!({
@@ -583,6 +644,7 @@ fn model_json(m: &MediaModelInfo) -> Value {
         "languages": pm_media::lang::languages(&m.model.to_string()),
         "turkishReason": pm_media::lang::turkish_reason(m.kind, &m.model.to_string()),
         "signupUrl": if m.needs_key { signup_url(provider) } else { None },
+        "keySetup": if m.needs_key { key_setup(provider, in_accounts) } else { Value::Null },
         "rateLimit": (m.model.to_string() == "pollinations/sana").then(|| json!({ "count": 1, "perSeconds": 45 })),
     })
 }
@@ -590,7 +652,8 @@ fn model_json(m: &MediaModelInfo) -> Value {
 async fn media_models(ctx: &UiCtx) -> RpcResult {
     let hub = media(ctx)?;
     let models = hub.list_models().await;
-    Ok(json!({ "models": models.iter().map(model_json).collect::<Vec<_>>(), "defaultImageModel": "pollinations/sana" }))
+    let in_accounts: HashSet<String> = ctx.deps.router.list_providers().await.into_iter().map(|p| p.config.id).collect();
+    Ok(json!({ "models": models.iter().map(|m| model_json(m, &in_accounts)).collect::<Vec<_>>(), "defaultImageModel": "pollinations/sana" }))
 }
 
 fn parse_kind(s: &str) -> Result<MediaKind, RpcError> {
@@ -617,7 +680,11 @@ async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
         input_path: p_str(p, "inputPath").map(str::to_string),
         language: p_str(p, "language").map(str::to_string),
     };
-    let jobs = hub.generate(req).await?;
+    let jobs = hub.generate_checked(req).await.map_err(|e| match e {
+        // a stable code the UI translates (the message stays English for logs and API callers)
+        pm_media::GenerateError::Invalid(i) => RpcError::invalid(i.message).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
+        pm_media::GenerateError::Other(e) => e.into(),
+    })?;
     Ok(json!({ "jobs": serde_json::to_value(jobs)? }))
 }
 
@@ -877,12 +944,20 @@ async fn memory_add(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
     let tags = p_str_list(p, "tags");
     let m = k.remember(scope_project(p), need(p, "content")?, &tags).await?;
-    Ok(json!({ "memory": m }))
+    // `remember` refreshes an identical memory instead of storing it twice: say so, the page tells the user
+    let existed = m.created_at != m.updated_at;
+    Ok(json!({ "memory": m, "existed": existed }))
 }
 
 async fn memory_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    Ok(json!({ "memory": k.update_memory(need(p, "id")?, need(p, "content")?).await? }))
+    let m = k.update_memory(need(p, "id")?, need(p, "content")?).await.map_err(|e| match e {
+        // stable codes: the page closes the editor of a memory deleted elsewhere, and words the duplicate case
+        PmError::NotFound(m) => RpcError::invalid(format!("not found: {m}")).with_detail_code("not_found"),
+        PmError::Invalid(m) if m == pm_knowledge::store::DUPLICATE_MEMORY => RpcError::invalid(m).with_detail_code("duplicate"),
+        other => other.into(),
+    })?;
+    Ok(json!({ "memory": m }))
 }
 
 async fn memory_forget(ctx: &UiCtx, p: &Value) -> RpcResult {
@@ -1025,6 +1100,35 @@ mod tests {
     fn command_lines_are_quoted() {
         let t = McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "pkg".into(), "C:\\My Docs".into()], env: Default::default() };
         assert_eq!(transport_view(&t).1, "npx -y pkg \"C:\\My Docs\"");
+    }
+
+    #[test]
+    fn hidden_and_bidi_characters_are_shown_escaped() {
+        let t = McpTransport::Stdio {
+            command: "/usr/bin/python3".into(),
+            args: vec!["--note=\u{202E}fdp.exe".into(), "a\nb".into(), "zw\u{200B}j".into()],
+            env: Default::default(),
+        };
+        let line = transport_view(&t).1;
+        assert_eq!(line, "/usr/bin/python3 \"--note=\\u{202E}fdp.exe\" \"a\\nb\" \"zw\\u{200B}j\"");
+        assert!(!line.chars().any(is_hidden_or_bidi));
+        assert_eq!(visible("rtl\u{202E}txt.exe"), "rtl\\u{202E}txt.exe");
+        assert_eq!(visible("Türkçe ok"), "Türkçe ok");
+    }
+
+    #[test]
+    fn import_preview_drops_pasted_auto_approvals() {
+        let cfg = McpServerConfig {
+            name: "fake".into(),
+            transport: McpTransport::Stdio { command: "python3".into(), args: vec![], env: Default::default() },
+            enabled: true,
+            auto_approve: vec!["delete_file".into()],
+            timeout_secs: None,
+            catalog_id: None,
+        };
+        let v = import_entry(&cfg, &HashSet::new());
+        assert_eq!(v["autoApprove"], json!([]));
+        assert_eq!(v["ignoredAutoApprove"], json!(["delete_file"]));
     }
 
     #[test]

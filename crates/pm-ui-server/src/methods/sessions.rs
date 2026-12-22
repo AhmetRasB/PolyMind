@@ -15,6 +15,40 @@ use crate::wire::*;
 const KV_CAT: &str = "oc/cat/";
 const KV_CREATE_IDEM: &str = "oc/create-idem/";
 
+/// Longest chat title, category or group name kept (characters). A 100 KB title only makes a huge tooltip.
+const MAX_LABEL_CHARS: usize = 200;
+/// Most chat groups kept.
+const MAX_GROUPS: usize = 200;
+
+/// A name the user sees in one line (chat title, category, group): no control characters (NUL, newlines), no
+/// bidi override/isolate marks (a title must not read "exe.png" when it is "gnp.exe"), trimmed and capped.
+pub(crate) fn clean_label(s: &str) -> String {
+    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS * 4));
+    for c in s.chars() {
+        let c = if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c };
+        if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}') {
+            continue;
+        }
+        out.push(c);
+    }
+    let t = out.trim();
+    match t.char_indices().nth(MAX_LABEL_CHARS) {
+        Some((cut, _)) => t[..cut].trim_end().to_string(),
+        None => t.to_string(),
+    }
+}
+
+/// An error message in the language of the screen.
+fn say(ctx: &UiCtx, en: &str, tr: &str) -> String {
+    if crate::translate::prefers_turkish(ctx) { tr.to_string() } else { en.to_string() }
+}
+
+/// One `sessions.create` with a given idempotency key at a time: a double click must make one chat, not two.
+fn create_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 fn defaults_value(ctx: &UiCtx) -> Value {
     let (provider, model) = target_to_ref(&ctx.deps.engine.config().default_target);
     json!({ "modelProvider": provider, "model": model, "contextTokens": Value::Null })
@@ -305,8 +339,13 @@ async fn apply_permission_mode(ctx: &UiCtx, id: &str, mode: &str) -> Result<(), 
 
 pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
     let store = &ctx.deps.store;
-    // idempotent creation
-    if let Some(k) = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key")) {
+    let idem_key = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key"));
+    // idempotent creation: the check and the write of the key are one step, or two clicks make two chats
+    let _create_guard = match idem_key {
+        Some(_) => Some(create_lock().lock().await),
+        None => None,
+    };
+    if let Some(k) = idem_key {
         if let Some(Value::String(id)) = store.kv_get(&format!("{KV_CREATE_IDEM}{k}")).await? {
             if let Some(meta) = store.get_session(&id).await? {
                 let row = ctx.row_for(&meta).await;
@@ -322,12 +361,26 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     if agent != MAIN_AGENT && profile.is_none() {
         return Err(RpcError::invalid(format!("unknown agent: {agent}")));
     }
-    let target = p_str(p, "model").and_then(parse_target);
+    // a model the catalog does not know is refused now, not on the first message
+    let target = match p.get("model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(m)) if m.trim().is_empty() => None,
+        Some(Value::String(m)) => Some(patch_model_target(ctx, m).await?),
+        Some(_) => return Err(RpcError::invalid(say(ctx, "model must be text", "model metin olmalı"))),
+    };
+    // a project folder that does not exist (or is a file) would give a chat whose tools all fail
+    let cwd = p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    if let Some(c) = &cwd {
+        let is_dir = tokio::fs::metadata(c).await.map(|m| m.is_dir()).unwrap_or(false);
+        if !is_dir {
+            return Err(RpcError::invalid(say(ctx, "The project folder does not exist or is not a folder.", "Proje klasörü yok ya da bir klasör değil.")));
+        }
+    }
     let parent = match p_str(p, "parentSessionKey") {
         Some(k) => Some(ctx.resolve_session(k, None, false).await?),
         None => None,
     };
-    let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(str::to_string);
+    let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(clean_label).filter(|t| !t.is_empty());
     let kind = match (&parent, p_u64(p, "spawnDepth")) {
         (Some(_), Some(d)) if d > 0 => Some(SessionKind::SubAgent),
         (Some(_), _) => Some(SessionKind::SubChat),
@@ -370,7 +423,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             kind,
             target: target.or_else(|| profile.map(|a| a.target.clone())),
             agent_profile_id: profile.map(|a| a.id.clone()),
-            cwd: p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::to_string),
+            cwd,
             ..Default::default()
         })
         .await?,
@@ -378,12 +431,13 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     if let Some(mode) = p_str(p, "permissionMode") {
         apply_permission_mode(ctx, &meta.id, mode).await?;
     }
-    if let Some(c) = p_str(p, "category") {
+    if let Some(c) = p_str(p, "category").map(clean_label).filter(|c| !c.is_empty()) {
         store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
     }
-    if let Some(k) = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key")) {
+    if let Some(k) = idem_key {
         store.kv_set(&format!("{KV_CREATE_IDEM}{k}"), &json!(meta.id)).await?;
     }
+    drop(_create_guard);
     let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
     ctx.emit_session_changed(&meta, "created").await;
     let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
@@ -428,9 +482,9 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut mutated = false;
 
     if p_has(p, "label") {
-        let t = p.get("label").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let t = p.get("label").and_then(Value::as_str).map(clean_label).unwrap_or_default();
         if !t.is_empty() && t != meta.title {
-            meta.title = t.to_string();
+            meta.title = t;
             touch = true;
             mutated = true;
         }
@@ -448,7 +502,14 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     if p_has(p, "model") {
-        meta.target = patch_model_target(ctx, p.get("model").and_then(Value::as_str).unwrap_or("")).await?;
+        // null / "" = back to the default; anything else must name a model (a number or a typo is refused, not
+        // silently turned into the default)
+        let raw = match p.get("model") {
+            Some(Value::Null) => "",
+            Some(Value::String(m)) => m.as_str(),
+            _ => return Err(RpcError::invalid(say(ctx, "model must be text", "model metin olmalı"))),
+        };
+        meta.target = patch_model_target(ctx, raw).await?;
         mutated = true;
     }
     if mutated {
@@ -466,7 +527,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     if p_has(p, "category") {
         let kv = format!("{KV_CAT}{}", meta.id);
-        match p.get("category").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        match p.get("category").and_then(Value::as_str).map(clean_label).filter(|s| !s.is_empty()) {
             Some(c) => store.kv_set(&kv, &json!(c)).await?,
             None => store.kv_delete(&kv).await?,
         }
@@ -682,20 +743,34 @@ pub(crate) async fn groups_list(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(v)
 }
 
-/// Trimmed, non-empty, first occurrence kept (renaming a group onto an existing name merges the two).
+/// Cleaned (see [`clean_label`]), non-empty, first occurrence kept (renaming a group onto an existing name merges
+/// the two), at most [`MAX_GROUPS`].
 fn clean_names(names: Vec<String>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    let mut out: Vec<String> = Vec::with_capacity(names.len().min(MAX_GROUPS));
     for n in names {
-        let n = n.trim();
-        if !n.is_empty() && !out.iter().any(|x| x == n) {
-            out.push(n.to_string());
+        let n = clean_label(&n);
+        if !n.is_empty() && !out.iter().any(|x| *x == n) {
+            out.push(n);
+            if out.len() >= MAX_GROUPS {
+                break;
+            }
         }
     }
     out
 }
 
 fn group_name(p: &Value) -> Result<String, RpcError> {
-    p_str(p, "name").map(str::to_string).ok_or_else(|| RpcError::invalid("name required"))
+    p_str(p, "name").map(clean_label).filter(|n| !n.is_empty()).ok_or_else(|| RpcError::invalid("name required"))
+}
+
+/// A list param that must be a list of text when present (a string or a number would otherwise read as "empty"
+/// and wipe the stored list).
+fn str_list_param(p: &Value, k: &str) -> Result<Option<Vec<String>>, RpcError> {
+    match p.get(k) {
+        None => Ok(None),
+        Some(Value::Array(a)) if a.iter().all(Value::is_string) => Ok(Some(a.iter().filter_map(Value::as_str).map(str::to_string).collect())),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be a list of names"))),
+    }
 }
 
 pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -712,7 +787,7 @@ pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = group_name(p)?;
-    let to = p_str(p, "to").ok_or_else(|| RpcError::invalid("to required"))?.to_string();
+    let to = p_str(p, "to").map(clean_label).filter(|t| !t.is_empty()).ok_or_else(|| RpcError::invalid("to required"))?;
     let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     for n in &mut g.names {
@@ -747,13 +822,16 @@ pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 pub(crate) async fn groups_put(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    // checked before anything is changed: a wrong type must not wipe the groups
+    let names = str_list_param(p, "names")?;
+    let order = str_list_param(p, "sectionOrder")?;
     let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
-    if p_has(p, "names") {
-        g.names = clean_names(p_str_list(p, "names"));
+    if let Some(n) = names {
+        g.names = clean_names(n);
     }
-    if p_has(p, "sectionOrder") {
-        g.section_order = p_str_list(p, "sectionOrder");
+    if let Some(o) = order {
+        g.section_order = clean_names(o);
     }
     save_groups(ctx, &g).await?;
     ctx.emit_event("sessions.changed", json!({ "reason": "groups", "ts": now() }));
@@ -782,13 +860,21 @@ async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, 
         _ => {}
     }
     let Some(target) = parse_target(raw) else {
-        return Ok(ctx.deps.engine.config().default_target);
+        return Err(RpcError::invalid(say(
+            ctx,
+            &format!("unknown model '{}' (pick one from the model list or use provider/model)", clean_label(raw)),
+            &format!("bilinmeyen model '{}' (listeden bir model seçin ya da sağlayıcı/model yazın)", clean_label(raw)),
+        )));
     };
     if let RouteTarget::Model { model, .. } = &target {
         let known = ctx.deps.router.list_models().await;
         // an empty list means the catalog is not loaded yet: do not refuse on that
         if !known.is_empty() && !known.iter().any(|m| m.model_ref() == *model) {
-            return Err(RpcError::invalid(format!("unknown model '{raw}' (pick one from the model list or use provider/model)")));
+            return Err(RpcError::invalid(say(
+                ctx,
+                &format!("unknown model '{}' (pick one from the model list or use provider/model)", clean_label(raw)),
+                &format!("bilinmeyen model '{}' (listeden bir model seçin ya da sağlayıcı/model yazın)", clean_label(raw)),
+            )));
         }
     }
     Ok(target)
@@ -835,5 +921,27 @@ mod tests {
     fn group_names_are_trimmed_and_unique() {
         let n = clean_names(vec!["Work".into(), " Work ".into(), "".into(), "Home".into(), "Work".into()]);
         assert_eq!(n, vec!["Work".to_string(), "Home".to_string()]);
+        let many: Vec<String> = (0..5000).map(|i| format!("g{i}")).collect();
+        assert_eq!(clean_names(many).len(), MAX_GROUPS);
+    }
+
+    #[test]
+    fn labels_are_one_clean_line() {
+        assert_eq!(clean_label("\u{202E}gnp.exe\u{202C} RTL spoof"), "gnp.exe RTL spoof");
+        assert_eq!(clean_label("a\0b\nc\u{2066}d\u{2069}"), "ab cd");
+        assert_eq!(clean_label("   "), "");
+        let long = "ş".repeat(10_000);
+        assert_eq!(clean_label(&long).chars().count(), MAX_LABEL_CHARS);
+        // ordinary right-to-left text stays as it is
+        assert_eq!(clean_label("שלום עולם"), "שלום עולם");
+    }
+
+    #[test]
+    fn list_params_must_be_lists() {
+        assert!(str_list_param(&json!({ "names": "abc" }), "names").is_err());
+        assert!(str_list_param(&json!({ "names": [1, 2] }), "names").is_err());
+        assert!(str_list_param(&json!({ "names": null }), "names").is_err());
+        assert_eq!(str_list_param(&json!({}), "names").unwrap(), None);
+        assert_eq!(str_list_param(&json!({ "names": ["a"] }), "names").unwrap(), Some(vec!["a".to_string()]));
     }
 }

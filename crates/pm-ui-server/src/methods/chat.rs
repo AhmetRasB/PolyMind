@@ -109,12 +109,25 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
     let tr_max = p_u64(p, "toolResultMaxChars").map(|n| n as usize);
 
     let msgs = ctx.deps.store.list_messages(&session.id).await?;
+    // stopped answers and model fallbacks (facts the message type has no field for)
+    let mut meta = pm_engine::msgmeta::load_session(&*ctx.deps.store, &session.id).await;
+    let turkish = crate::translate::prefers_turkish(ctx);
     let mut all: Vec<Value> = Vec::new();
     let mut seq = 1u64;
     let mut last_id: Option<String> = None;
     for m in &msgs {
         let idem = if m.role == pm_types::Role::User { lk(&ctx.user_idem).get(&m.id).cloned() } else { None };
-        let conv = convert_message(m, &ConvertOpts { seq_start: seq, tool_result_max_chars: tr_max, run_id: idem.clone(), idempotency_key: idem, ..Default::default() });
+        let conv = convert_message(
+            m,
+            &ConvertOpts {
+                seq_start: seq,
+                tool_result_max_chars: tr_max,
+                run_id: idem.clone(),
+                idempotency_key: idem,
+                meta: meta.remove(&m.id),
+                turkish,
+            },
+        );
         seq += conv.len() as u64;
         if !conv.is_empty() {
             last_id = Some(m.id.clone());

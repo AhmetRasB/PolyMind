@@ -224,6 +224,10 @@ pub struct ConvertOpts {
     pub idempotency_key: Option<String>,
     /// Truncate tool result text to this many chars.
     pub tool_result_max_chars: Option<usize>,
+    /// Stored facts of the message (`pm_engine::msgmeta`): `{stop?, route?}`.
+    pub meta: Option<Value>,
+    /// Texts meant for the user (the fallback reason) in Turkish.
+    pub turkish: bool,
 }
 
 fn openclaw_meta(id: &str, seq: u64, o: &ConvertOpts, user: bool) -> Value {
@@ -297,10 +301,12 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
             if blocks.is_empty() {
                 blocks.push(text_block(""));
             }
+            // A partial answer the user stopped is stored as it was; it must not read as a finished answer.
+            let stopped = o.meta.as_ref().is_some_and(|m| m["stop"].as_str() == Some("aborted"));
             let mut v = json!({
                 "role": "assistant",
                 "content": blocks,
-                "stopReason": if has_calls { "toolUse" } else { "stop" },
+                "stopReason": if stopped { "aborted" } else if has_calls { "toolUse" } else { "stop" },
                 "timestamp": m.created_at,
                 "__openclaw": openclaw_meta(&m.id, o.seq_start.max(1), o, false),
             });
@@ -310,6 +316,16 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
             }
             if let Some(a) = &m.agent {
                 v["agent"] = json!(a);
+            }
+            if stopped {
+                let mut abort = json!({ "aborted": true });
+                if let Some(r) = &o.run_id {
+                    abort["runId"] = json!(r);
+                }
+                v["openclawAbort"] = abort;
+            }
+            if let Some(route) = o.meta.as_ref().and_then(|m| route_wire(&m["route"], o.turkish)) {
+                v["polymindRoute"] = route;
             }
             vec![v]
         }
@@ -367,6 +383,82 @@ pub fn converted_count(m: &Message) -> usize {
 /// Assistant message carrying only the text blocks (live `chat` messages).
 pub fn live_assistant(text: &str, ts: i64) -> Value {
     json!({ "role": "assistant", "content": [text_block(text)], "timestamp": ts })
+}
+
+// ------------------------------------------------------------ model fallback
+
+/// Why the model asked for did not answer, as a stable code. `raw` is the router's attempt error or skip note
+/// (English, may carry provider text, which is never shown as is).
+pub fn fallback_reason_code(raw: &str) -> &'static str {
+    let l = raw.to_lowercase();
+    if l.contains("cooling down") {
+        "cooling_down"
+    } else if l.contains("no usable key") || l.contains("key secret missing") || l.contains("no key") {
+        "no_key"
+    } else if l.starts_with("authentication failed") || l.contains("unauthorized") || l.contains("401") {
+        "auth"
+    } else if l.starts_with("rate limited") || l.starts_with("quota exhausted") || l.contains("rate limit") || l.contains("429") {
+        "rate_limit"
+    } else if l.starts_with("model not found") {
+        "model_unavailable"
+    } else if l.starts_with("network error") || l.contains("timed out") || l.contains("timeout") {
+        "network"
+    } else if l.starts_with("server error") {
+        "server_error"
+    } else if l.starts_with("unsupported") {
+        "unsupported"
+    } else {
+        "unavailable"
+    }
+}
+
+/// The reason of a fallback code, as the end of "... was skipped because ...".
+pub fn fallback_reason_text(code: &str, tr: bool) -> &'static str {
+    match (code, tr) {
+        ("rate_limit", false) => "it hit a rate limit or its quota",
+        ("rate_limit", true) => "hız sınırına ya da kotasına takıldı",
+        ("cooling_down", false) => "it is paused for a while after an earlier rate limit",
+        ("cooling_down", true) => "önceki bir hız sınırı yüzünden bir süre bekletiliyor",
+        ("no_key", false) => "it has no usable key",
+        ("no_key", true) => "kullanılabilir bir anahtarı yok",
+        ("auth", false) => "its key was refused",
+        ("auth", true) => "anahtarı reddedildi",
+        ("model_unavailable", false) => "the provider does not offer it right now",
+        ("model_unavailable", true) => "sağlayıcı bu modeli şu an sunmuyor",
+        ("network", false) => "it could not be reached in time",
+        ("network", true) => "zamanında ulaşılamadı",
+        ("server_error", false) => "its provider returned a server error",
+        ("server_error", true) => "sağlayıcısı bir sunucu hatası verdi",
+        ("unsupported", false) => "it cannot handle this request",
+        ("unsupported", true) => "bu isteği işleyemiyor",
+        (_, false) => "it was not available",
+        (_, true) => "kullanılamıyordu",
+    }
+}
+
+/// One line for the user: which model answered and why the first choice was skipped.
+pub fn fallback_notice(from: &str, to: &str, code: &str, tr: bool) -> String {
+    let why = fallback_reason_text(code, tr);
+    if tr {
+        format!("Yanıtı {to} veriyor: {from} atlandı, çünkü {why}.")
+    } else {
+        format!("{to} is answering: {from} was skipped because {why}.")
+    }
+}
+
+/// `polymindRoute` of a message or run: the model asked for, the one that answered, and why (code + text).
+/// `stored` is `{from, to, reasonCode}`; anything else gives `None`.
+pub fn route_wire(stored: &Value, tr: bool) -> Option<Value> {
+    let from = stored["from"].as_str().filter(|s| !s.is_empty())?;
+    let to = stored["to"].as_str().filter(|s| !s.is_empty())?;
+    let code = stored["reasonCode"].as_str().unwrap_or("unavailable");
+    Some(json!({
+        "requested": from,
+        "answered": to,
+        "reasonCode": code,
+        "reason": fallback_reason_text(code, tr),
+        "message": fallback_notice(from, to, code, tr),
+    }))
 }
 
 /// Map an engine error string to a `chat.error` kind.
@@ -508,6 +600,52 @@ mod tests {
         assert_eq!(b["attachment"]["kind"], "document");
         assert!(b["attachment"]["url"].as_str().unwrap().starts_with("data:text/plain;base64,"));
         assert!(!v[0].to_string().contains("[file:"));
+    }
+
+    #[test]
+    fn stopped_answer_is_not_a_finished_one() {
+        let m = Message::assistant_text("half an ans");
+        let done = &convert_message(&m, &ConvertOpts::default())[0];
+        assert_eq!(done["stopReason"], "stop");
+        assert!(done.get("openclawAbort").is_none());
+        let meta = json!({ "stop": "aborted" });
+        let o = ConvertOpts { meta: Some(meta), run_id: Some("R".into()), ..Default::default() };
+        let v = &convert_message(&m, &o)[0];
+        assert_eq!(v["stopReason"], "aborted");
+        assert_eq!(v["openclawAbort"]["aborted"], true);
+        assert_eq!(v["openclawAbort"]["runId"], "R");
+        assert_eq!(v["content"][0]["text"], "half an ans");
+        // a stopped turn that had started a tool call is still a stopped answer
+        let mut c = Message::assistant_text("x");
+        c.parts.push(ContentPart::ToolCall { id: "c".into(), name: "bash".into(), arguments: json!({}) });
+        assert_eq!(convert_message(&c, &ConvertOpts { meta: Some(json!({ "stop": "aborted" })), ..Default::default() })[0]["stopReason"], "aborted");
+    }
+
+    #[test]
+    fn fallback_is_reported_with_a_reason() {
+        assert_eq!(fallback_reason_code("rate limited: slow down"), "rate_limit");
+        assert_eq!(fallback_reason_code("quota exhausted: x"), "rate_limit");
+        assert_eq!(fallback_reason_code("authentication failed: bad key"), "auth");
+        assert_eq!(fallback_reason_code("model not found: gone"), "model_unavailable");
+        assert_eq!(fallback_reason_code("network error: timed out waiting for the first token"), "network");
+        assert_eq!(fallback_reason_code("server error (503): busy"), "server_error");
+        assert_eq!(fallback_reason_code("a/b: cooling down after a rate limit"), "cooling_down");
+        assert_eq!(fallback_reason_code("router fallback"), "unavailable");
+        let mut m = Message::assistant_text("hi");
+        m.model = Some(ModelRef::new("b", "y"));
+        let meta = json!({ "route": { "from": "a/x", "to": "b/y", "reasonCode": "rate_limit" } });
+        let v = &convert_message(&m, &ConvertOpts { meta: Some(meta.clone()), ..Default::default() })[0];
+        assert_eq!(v["polymindRoute"]["requested"], "a/x");
+        assert_eq!(v["polymindRoute"]["answered"], "b/y");
+        assert_eq!(v["polymindRoute"]["reasonCode"], "rate_limit");
+        assert_eq!(v["stopReason"], "stop");
+        let t = &convert_message(&m, &ConvertOpts { meta: Some(meta), turkish: true, ..Default::default() })[0];
+        let msg = t["polymindRoute"]["message"].as_str().unwrap();
+        assert!(msg.starts_with("Yanıtı b/y veriyor") && msg.contains("hız sınırına"), "{msg}");
+        // the provider's own error text never reaches the notice
+        let raw = "rate limited: {\"error\":\"secret account detail\"}";
+        assert!(!fallback_notice("a/x", "b/y", fallback_reason_code(raw), false).contains("secret"));
+        assert!(route_wire(&json!({ "from": "", "to": "b/y" }), false).is_none());
     }
 
     #[test]

@@ -180,12 +180,53 @@ fn turn_limit_of(msg: &str) -> Option<u64> {
     tail.starts_with("turns (limit reached)").then(|| n.parse().ok()).flatten()
 }
 
-/// The warning shown when the router moved a run to another model.
-fn fallback_notice(from: &str, to: &str, reason: &str, tr: bool) -> String {
-    if tr {
-        format!("{from} yerine {to} modeline geçildi: {}", friendly_error(reason, true))
-    } else {
-        format!("Switched {from} -> {to}: {reason}")
+/// Fallbacks the router reported without a run id (it does not know the run): `(when, from, reason code)`. The
+/// engine's own event for the same switch (with the run id, but only a generic reason) picks the code up from here.
+fn router_fallbacks() -> &'static Mutex<Vec<(Instant, ModelRef, &'static str)>> {
+    static S: std::sync::OnceLock<Mutex<Vec<(Instant, ModelRef, &'static str)>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// How long a run-less router fallback may wait for the engine's event of the same switch.
+const ROUTER_FALLBACK_WINDOW: Duration = Duration::from_secs(120);
+
+/// The model switch of a run: asked-for model, the one answering now, why.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RouteNote {
+    pub from: ModelRef,
+    pub to: ModelRef,
+    pub code: &'static str,
+    /// Not yet written to the next assistant message of the run.
+    pub unsaved: bool,
+}
+
+impl RouteNote {
+    fn stored(&self) -> Value {
+        json!({ "from": self.from.to_string(), "to": self.to.to_string(), "reasonCode": self.code })
+    }
+}
+
+/// Fold one fallback event into the run's note. Returns whether the user should be told (a new or longer switch;
+/// the engine's repeat of a switch the router already reported is not news).
+fn merge_route(note: &mut Option<RouteNote>, from: &ModelRef, to: &ModelRef, code: &'static str) -> bool {
+    match note {
+        Some(n) if &n.from == from && &n.to == to => {
+            if n.code == "unavailable" && code != "unavailable" {
+                n.code = code;
+                n.unsaved = true;
+            }
+            false
+        }
+        // the router went on: a -> b, then b -> c
+        Some(n) if &n.to == from => {
+            n.to = to.clone();
+            n.unsaved = true;
+            true
+        }
+        _ => {
+            *note = Some(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
+            true
+        }
     }
 }
 
@@ -306,6 +347,8 @@ pub(crate) struct RunState {
     pub usage: Usage,
     pub model: Option<ModelRef>,
     pub terminal_sent: bool,
+    /// The model switch of this run, if the router moved it (see [`on_model_fallback`]).
+    pub route: Option<RouteNote>,
 }
 
 impl RunState {
@@ -331,6 +374,7 @@ impl RunState {
             usage: Usage::default(),
             model: None,
             terminal_sent: false,
+            route: None,
         }
     }
 
@@ -687,21 +731,7 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 r.model = Some(model);
             }
         }
-        AgentEvent::ModelFallback { run_id, from, to, reason, .. } => {
-            let mut frames = Vec::new();
-            let tr = prefers_turkish(ctx);
-            {
-                let mut runs = lk(&ctx.runs);
-                if let Some(r) = runs.get_mut(&run_id) {
-                    frames.push(r.lifecycle("fallback", json!({ "from": from.to_string(), "to": to.to_string(), "reason": reason })));
-                    frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&from.to_string(), &to.to_string(), &reason, tr) })));
-                    r.model = Some(to);
-                }
-            }
-            for f in frames {
-                ctx.emit(f);
-            }
-        }
+        AgentEvent::ModelFallback { run_id, session_id, from, to, reason } => on_model_fallback(ctx, run_id, session_id, from, to, reason).await,
         AgentEvent::SubAgentSpawned { child_session_id, .. } => {
             if let Ok(Some(meta)) = ctx.deps.store.get_session(&child_session_id).await {
                 ctx.emit_session_changed(&meta, "created").await;
@@ -803,6 +833,70 @@ fn append_note(r: &mut RunState, note: &str) {
     text.push_str(note);
 }
 
+/// What an edit asks for when the engine could not preview it: the file could not be read, or the text to replace
+/// is not in it. Plain text, never a diff: a diff "at line 1" would claim a change that will not happen.
+fn failed_edit_preview(input: &Value, tr: bool) -> Option<String> {
+    fn clip_lines(text: &str) -> String {
+        let mut out: String = text.lines().take(40).collect::<Vec<_>>().join("\n");
+        if text.lines().count() > 40 {
+            out.push_str(&format!("\n… (+{})", text.lines().count() - 40));
+        }
+        out
+    }
+    let path = input.get("path").and_then(Value::as_str)?;
+    let mut ops: Vec<(String, String)> = Vec::new();
+    if let Some(old) = input.get("old_string").and_then(Value::as_str) {
+        ops.push((old.to_string(), input.get("new_string").and_then(Value::as_str).unwrap_or_default().to_string()));
+    }
+    for e in input.get("edits").and_then(Value::as_array).into_iter().flatten() {
+        if let Some(old) = e.get("old_string").and_then(Value::as_str) {
+            ops.push((old.to_string(), e.get("new_string").and_then(Value::as_str).unwrap_or_default().to_string()));
+        }
+    }
+    if ops.is_empty() {
+        return None;
+    }
+    let (head, replace, with) = if tr {
+        (format!("{path} okunamadı ya da değiştirilecek metin dosyada yok: bu düzenleme büyük olasılıkla başarısız olacak."), "Değiştirilecek metin:", "Yeni metin:")
+    } else {
+        (format!("{path} could not be read, or the text to replace is not in it: this edit will most likely fail."), "Text to replace:", "New text:")
+    };
+    let mut out = head;
+    for (old, new) in ops.iter().take(10) {
+        out.push_str(&format!("\n\n{replace}\n{}\n\n{with}\n{}", clip_lines(old), clip_lines(new)));
+    }
+    Some(out)
+}
+
+/// The input of a tool that is not a shell command, as `key=value` pairs, so an approval says what it will act on
+/// (a dangerous `cleanup` must show which folder). Values the summary already shows are left out.
+fn args_suffix(summary: &str, input: &Value) -> String {
+    let Some(obj) = input.as_object() else { return String::new() };
+    let mut parts = Vec::new();
+    for (k, v) in obj.iter().take(8) {
+        let shown = match v {
+            Value::String(s) => s.clone(),
+            Value::Null => continue,
+            other => other.to_string(),
+        };
+        if shown.is_empty() || summary.contains(&shown) {
+            continue;
+        }
+        let shown: String = shown.replace(['\n', '\r'], " ");
+        let shown = match shown.char_indices().nth(200) {
+            Some((cut, _)) => format!("{}…", &shown[..cut]),
+            None => shown,
+        };
+        parts.push(format!("{k}={shown}"));
+    }
+    if parts.is_empty() { String::new() } else { format!(" {}", parts.join(" ")) }
+}
+
+/// Tools whose summary already is the full command line.
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "bash" | "bash_output" | "kill_job" | "shell" | "exec")
+}
+
 /// What an edit will change, as a small diff, built from the tool input when the engine could not preview the file.
 fn input_preview(tool: &str, input: &Value) -> Option<String> {
     fn lines(prefix: char, text: &str, out: &mut String) {
@@ -852,6 +946,93 @@ fn input_preview(tool: &str, input: &Value) -> Option<String> {
     Some(out)
 }
 
+/// Why a provider could not serve its model right now, from its status (the router skips such models without an
+/// attempt, so it reports no error of its own).
+async fn provider_reason(ctx: &UiCtx, provider: &str) -> Option<&'static str> {
+    let list = ctx.deps.router.list_providers().await;
+    let st = list.iter().find(|s| s.config.id == provider)?;
+    let t = now();
+    if !st.keys.is_empty() && st.keys.iter().filter(|k| k.enabled).all(|k| k.cooldown_until.is_some_and(|c| c > t)) && st.keys.iter().any(|k| k.enabled) {
+        return Some("cooling_down");
+    }
+    match st.health {
+        ProviderHealth::NoKey => Some("no_key"),
+        ProviderHealth::AuthError => Some("auth"),
+        ProviderHealth::RateLimited => Some("rate_limit"),
+        ProviderHealth::Down => Some("network"),
+        _ => None,
+    }
+}
+
+/// The router moved a request to another model. The run reports which model answers and why the first choice was
+/// skipped: a live notice, a `fallback` lifecycle event the chat already understands, `polymindRoute` on the final
+/// message, and a stored fact on the answer so the chat history still says it after a reload.
+async fn on_model_fallback(ctx: &Arc<UiCtx>, run_id: String, session_id: String, from: ModelRef, to: ModelRef, reason: String) {
+    let mut code = fallback_reason_code(&reason);
+    let router_origin = run_id.is_empty();
+    {
+        let mut stash = lk(router_fallbacks());
+        stash.retain(|(at, _, _)| at.elapsed() < ROUTER_FALLBACK_WINDOW);
+        if router_origin {
+            stash.push((Instant::now(), from.clone(), code));
+            if stash.len() > 32 {
+                stash.remove(0);
+            }
+        } else if code == "unavailable" {
+            if let Some((_, _, c)) = stash.iter().rev().find(|(_, f, _)| f == &from) {
+                code = c;
+            }
+        }
+    }
+    if code == "unavailable" {
+        if let Some(c) = provider_reason(ctx, &from.provider).await {
+            code = c;
+        }
+    }
+    let tr = prefers_turkish(ctx);
+    let mut frames = Vec::new();
+    {
+        let mut runs = lk(&ctx.runs);
+        let target = if router_origin {
+            // the router does not know the run: the only active run (of the session, when it says), else the one
+            // whose current model is the one that failed
+            let active: Vec<&String> = runs
+                .iter()
+                .filter(|(_, r)| !r.terminal_sent && (session_id.is_empty() || r.session_id == session_id))
+                .map(|(k, _)| k)
+                .collect();
+            if active.len() == 1 {
+                Some(active[0].clone())
+            } else {
+                let same: Vec<&String> = runs.iter().filter(|(_, r)| !r.terminal_sent && r.model.as_ref() == Some(&from)).map(|(k, _)| k).collect();
+                (same.len() == 1).then(|| same[0].clone())
+            }
+        } else {
+            Some(run_id.clone())
+        };
+        if let Some(r) = target.and_then(|k| runs.get_mut(&k)) {
+            if merge_route(&mut r.route, &from, &to, code) {
+                let n = r.route.clone().unwrap_or(RouteNote { from: from.clone(), to: to.clone(), code, unsaved: true });
+                let (f, t) = (n.from.to_string(), n.to.to_string());
+                frames.push(r.lifecycle(
+                    "fallback",
+                    json!({
+                        "from": f, "to": t,
+                        "fromProvider": n.from.provider, "fromModel": n.from.model,
+                        "toProvider": n.to.provider, "toModel": n.to.model,
+                        "reasonCode": n.code, "reason": fallback_reason_text(n.code, tr),
+                    }),
+                ));
+                frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&f, &t, n.code, tr) })));
+            }
+            r.model = Some(to);
+        }
+    }
+    for f in frames {
+        ctx.emit(f);
+    }
+}
+
 async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     let meta = ctx.deps.store.get_session(&req.session_id).await.ok().flatten();
     let known = {
@@ -868,8 +1049,17 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     };
     let created = now();
     let expires = created + ctx.deps.gate.ttl_ms();
-    let command = if req.summary.trim().is_empty() { format!("{} {}", req.tool, req.input) } else { req.summary.clone() };
-    let allowed = json!(["allow-once", "allow-always", "deny"]);
+    let tr = prefers_turkish(ctx);
+    let has_diff = req.diff.as_ref().is_some_and(|d| !d.trim().is_empty());
+    let command = if req.summary.trim().is_empty() {
+        format!("{} {}", req.tool, req.input)
+    } else if !has_diff && !is_shell_tool(&req.tool) && !matches!(req.tool.as_str(), "edit_file" | "write_file") {
+        format!("{}{}", req.summary, args_suffix(&req.summary, &req.input))
+    } else {
+        req.summary.clone()
+    };
+    // "Always allow" is never remembered for a dangerous action (the engine asks again every time): not offered
+    let allowed = if req.risk == RiskLevel::Dangerous { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
     let (kind, request) = match &req.diff {
         Some(diff) if !diff.trim().is_empty() => (
             ApprovalKind::Plugin,
@@ -888,7 +1078,8 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
                 "host": "gateway", "allowedDecisions": allowed, "acceptsNote": true, "toolName": req.tool,
                 "risk": serde_json::to_value(req.risk).unwrap_or(Value::Null),
             });
-            if let Some(d) = input_preview(&req.tool, &req.input) {
+            let preview = if req.tool == "edit_file" { failed_edit_preview(&req.input, tr) } else { input_preview(&req.tool, &req.input) };
+            if let Some(d) = preview {
                 r["detail"] = json!(clip_detail(&d));
             }
             if let Some(c) = meta.as_ref().and_then(|m| m.cwd.as_ref()) {
@@ -957,6 +1148,20 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
             m.insert(message.id.clone(), k.clone());
         }
     }
+    // An answer given by another model than the one asked for keeps that fact (and why) for the history.
+    let mut meta = None;
+    if message.role == Role::Assistant {
+        let route = run_engine.as_ref().and_then(|r| {
+            let mut runs = lk(&ctx.runs);
+            let n = runs.get_mut(r)?.route.as_mut().filter(|n| n.unsaved)?;
+            n.unsaved = false;
+            Some(n.stored())
+        });
+        if let Some(v) = route {
+            pm_engine::msgmeta::put(&*ctx.deps.store, &session_id, &message.id, pm_engine::msgmeta::ROUTE, v).await;
+        }
+        meta = pm_engine::msgmeta::load_one(&*ctx.deps.store, &session_id, &message.id).await;
+    }
     let converted = convert_message(
         &message,
         &ConvertOpts {
@@ -964,6 +1169,8 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
             run_id: oc_run.clone(),
             idempotency_key: if message.role == Role::User { pending_idem.clone() } else { None },
             tool_result_max_chars: None,
+            meta,
+            turkish: prefers_turkish(ctx),
         },
     );
     let mut frames = Vec::new();
@@ -1092,6 +1299,13 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
                 m["model"] = json!(mo.model);
                 m["usage"] = usage_json(&usage);
             }
+            // which model answered, and why the one asked for did not
+            if let Some(route) = r.route.as_ref().and_then(|n| route_wire(&n.stored(), tr)) {
+                if let Some(m) = msg.as_mut() {
+                    m["polymindRoute"] = route.clone();
+                }
+                extra["polymindRoute"] = route;
+            }
             if let Some(m) = msg {
                 extra["message"] = m;
             }
@@ -1200,9 +1414,32 @@ mod tests {
 
     #[test]
     fn fallback_notice_follows_the_language() {
-        assert_eq!(fallback_notice("a/x", "b/y", "rate limited", false), "Switched a/x -> b/y: rate limited");
-        let t = fallback_notice("a/x", "b/y", "rate limited", true);
-        assert!(t.starts_with("a/x yerine b/y modeline geçildi") && !t.contains("Switched"), "{t}");
+        assert_eq!(fallback_notice("a/x", "b/y", "rate_limit", false), "b/y is answering: a/x was skipped because it hit a rate limit or its quota.");
+        let t = fallback_notice("a/x", "b/y", "rate_limit", true);
+        assert!(t.starts_with("Yanıtı b/y veriyor: a/x atlandı") && !t.contains("skipped"), "{t}");
+    }
+
+    #[test]
+    fn router_and_engine_fallbacks_make_one_note() {
+        let (a, b, c) = (ModelRef::new("p", "a"), ModelRef::new("q", "b"), ModelRef::new("r", "c"));
+        let mut note = None;
+        // the router reports the real reason first, the engine repeats the switch with a generic one
+        assert!(merge_route(&mut note, &a, &b, "rate_limit"));
+        assert!(!merge_route(&mut note, &a, &b, "unavailable"));
+        assert_eq!(note.as_ref().unwrap().code, "rate_limit");
+        // the router went on to a third model: one switch a -> c, still with the first reason
+        note.as_mut().unwrap().unsaved = false;
+        assert!(merge_route(&mut note, &b, &c, "server_error"));
+        let n = note.clone().unwrap();
+        assert_eq!((n.from.clone(), n.to.clone(), n.code, n.unsaved), (a.clone(), c.clone(), "rate_limit", true));
+        assert!(!merge_route(&mut note, &a, &c, "unavailable"));
+        // a generic note learns the reason when it comes later
+        let mut g = None;
+        merge_route(&mut g, &a, &b, "unavailable");
+        g.as_mut().unwrap().unsaved = false;
+        assert!(!merge_route(&mut g, &a, &b, "no_key"));
+        assert_eq!(g.as_ref().map(|n| (n.code, n.unsaved)), Some(("no_key", true)));
+        assert_eq!(n.stored()["reasonCode"], "rate_limit");
     }
 
     #[test]
@@ -1228,6 +1465,24 @@ mod tests {
         let w = input_preview("write_file", &json!({ "path": "n.txt", "content": "a\nb" })).unwrap();
         assert!(w.contains("@@ -1,0 +1,2 @@") && w.ends_with("+a\n+b\n"));
         assert!(input_preview("bash", &json!({ "command": "ls" })).is_none());
+    }
+
+    #[test]
+    fn an_edit_that_cannot_apply_says_so_instead_of_a_fake_diff() {
+        let d = failed_edit_preview(&json!({ "path": "src/a.rs", "old_string": "port: 8080", "new_string": "port: 3000" }), false).unwrap();
+        assert!(d.starts_with("src/a.rs could not be read") && !d.contains("@@"), "{d}");
+        assert!(d.contains("port: 8080") && d.contains("port: 3000"));
+        assert!(failed_edit_preview(&json!({ "path": "a", "old_string": "x", "new_string": "y" }), true).unwrap().contains("başarısız olacak"));
+        assert!(failed_edit_preview(&json!({ "path": "a" }), false).is_none());
+    }
+
+    #[test]
+    fn non_shell_approvals_show_their_input() {
+        assert_eq!(args_suffix("demo_cleanup", &json!({ "path": "target" })), " path=target");
+        assert_eq!(args_suffix("Delete target", &json!({ "path": "target" })), "", "already in the summary");
+        assert_eq!(args_suffix("x", &json!({ "n": 3, "skip": null })), " n=3");
+        assert!(args_suffix("x", &json!({ "s": "a".repeat(500) })).chars().count() < 220);
+        assert!(is_shell_tool("bash") && !is_shell_tool("demo_cleanup"));
     }
 
     #[test]

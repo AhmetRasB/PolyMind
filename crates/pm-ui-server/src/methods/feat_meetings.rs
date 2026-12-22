@@ -133,6 +133,9 @@ pub struct Summary {
     pub source: String,
     pub generated_at: i64,
     pub language: Option<String>,
+    /// The overview, decisions or risks were changed by hand after the model wrote them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -177,6 +180,10 @@ pub struct Meeting {
     pub audio: Option<AudioRef>,
     pub job: Option<JobRef>,
     pub summary: Option<Summary>,
+    /// When the transcript last changed (pasted, edited, transcribed, recorded). A summary written before that is
+    /// stale and the page says so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transcript_updated_at: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -280,14 +287,31 @@ fn split_timestamp(line: &str) -> (Option<u64>, &str) {
     (None, line.trim())
 }
 
-/// "Name: text" when `Name` looks like a person (short, no sentence punctuation).
+/// Words that start a labelled line ("Decision: ...", "Karar: ...") rather than name who spoke.
+const LINE_LABELS: &[&str] = &[
+    "action", "action item", "action items", "agenda", "answer", "decision", "decisions", "next steps", "note", "notes", "question", "risk", "risks", "summary", "todo", "to do", "to-do", "update", "topic", "result", "outcome", "conclusion",
+    "eylem", "gündem", "görev", "karar", "kararlar", "not", "notlar", "özet", "risk", "riskler", "soru", "cevap", "yanıt", "sonuç", "konu", "yapılacak", "yapılacaklar",
+];
+
+/// True when a word written in a script with capitals starts with a lower-case letter ("paragraph", "item"). Scripts
+/// without capitals (Arabic, CJK, ...) never count as lower case.
+fn starts_lower(word: &str) -> bool {
+    word.chars().next().is_some_and(|c| c.is_lowercase())
+}
+
+/// "Name: text" when `Name` looks like a person (short, no sentence punctuation, not a label such as "Decision", and
+/// a name of several words is written with capitals: "Second paragraph: ..." is a sentence, not a speaker).
 fn split_speaker(line: &str) -> (Option<String>, &str) {
     if let Some((name, rest)) = line.split_once(':') {
         let n = name.trim();
-        let words = n.split_whitespace().count();
+        let words: Vec<&str> = n.split_whitespace().collect();
+        let label = LINE_LABELS.contains(&n.to_lowercase().as_str());
         if !n.is_empty()
             && n.chars().count() <= 40
-            && (1..=4).contains(&words)
+            && (1..=4).contains(&words.len())
+            && !label
+            && !(words.len() > 1 && words.iter().skip(1).any(|w| starts_lower(w) && !matches!(*w, "de" | "da" | "van" | "von" | "bin" | "al" | "la" | "le" | "di" | "du")))
+            && !(words.len() > 1 && starts_lower(words[0]))
             && !n.chars().any(|c| matches!(c, '.' | '?' | '!' | ',' | ';' | '/' | '\\' | '"' | '(' | ')') || c.is_ascii_digit())
             && !rest.trim().is_empty()
             && !rest.trim_start().starts_with("//")
@@ -548,6 +572,7 @@ pub fn summary_from_json(v: &Value) -> Option<Summary> {
         source: "model".into(),
         generated_at: now(),
         language: None,
+        edited: false,
     })
 }
 
@@ -555,9 +580,12 @@ pub fn summary_from_json(v: &Value) -> Option<Summary> {
 /// and action items are lifted from lines of the transcript that state them explicitly.
 pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
     let decision_marks = ["decided", "decision", "agreed", "we will go with", "karar", "anlaştık", "kararlaştır"];
-    let action_marks = ["action item", "action:", "todo", "to-do", "will send", "will prepare", "needs to", "should ", "yapılacak", "görev", "eylem", "hazırlayacak", "gönderecek", "takip"];
+    // Only phrases that commit someone to a task: a bare "should" ("we should be fine") is opinion, not an action.
+    let action_marks = ["action item", "action:", "todo", "to-do", "will send", "will prepare", "will follow up", "needs to", "i will ", "i'll ", "yapılacak", "görev", "eylem", "hazırlayacak", "gönderecek", "takip edecek", "halledecek"];
+    let risk_marks = ["risk", "concern", "blocker", "blocked", "might delay", "may slip", "could be late", "may be late", "endişe", "engel", "gecikebilir", "gecikme riski", "sorun olabilir"];
     let mut decisions = vec![];
     let mut actions = vec![];
+    let mut risks = vec![];
     for seg in &m.segments {
         let low = seg.text.to_lowercase();
         let line: String = seg.text.chars().take(240).collect();
@@ -565,6 +593,8 @@ pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
             decisions.push(line.clone());
         } else if action_marks.iter().any(|k| low.contains(k)) && actions.len() < 20 {
             actions.push(ActionItem { id: new_id(), text: line, owner: seg.speaker.clone(), due: None, done: false, source: Some("ai".into()) });
+        } else if risk_marks.iter().any(|k| low.contains(k)) && risks.len() < 12 {
+            risks.push(line);
         }
     }
     let overview = {
@@ -572,7 +602,7 @@ pub fn heuristic_summary(m: &Meeting, model_text: &str) -> Summary {
         let base = if t.is_empty() { m.segments.iter().take(3).map(|s| s.text.as_str()).collect::<Vec<_>>().join(" ") } else { t.to_string() };
         base.chars().take(600).collect::<String>()
     };
-    Summary { overview, decisions, action_items: actions, risks: vec![], model: None, source: "heuristic".into(), generated_at: now(), language: None }
+    Summary { overview, decisions, action_items: actions, risks, model: None, source: "heuristic".into(), generated_at: now(), language: None, edited: false }
 }
 
 /// Comparable form of a summary line: lower case, no "Decision:"/"Action item:"/"Risk:" or speaker prefix, letters and
@@ -651,14 +681,47 @@ fn summary_markdown(m: &Meeting, s: &Summary) -> String {
 }
 
 fn action_line(a: &ActionItem) -> String {
+    action_line_in(a, &Locale::default())
+}
+
+fn action_line_in(a: &ActionItem, loc: &Locale) -> String {
     let mut s = a.text.clone();
     if let Some(o) = &a.owner {
-        s.push_str(&format!(" (owner: {o})"));
+        s.push_str(&format!(" ({}: {o})", loc.t("owner", "sorumlu")));
     }
     if let Some(d) = &a.due {
-        s.push_str(&format!(" (due: {d})"));
+        s.push_str(&format!(" ({}: {d})", loc.t("due", "son tarih")));
     }
     s
+}
+
+/// Language and time zone of the person exporting or sending: headings in their language (English or Turkish), the
+/// date as it was on their calendar (a meeting at 01:30 in Istanbul is not dated the day before).
+#[derive(Debug, Clone, Copy, Default)]
+struct Locale {
+    tr: bool,
+    /// Minutes east of UTC (Istanbul: 180), as the page reports it.
+    offset_min: i64,
+}
+
+impl Locale {
+    fn of(p: &Value) -> Self {
+        let tr = p_str(p, "language").is_some_and(|l| l.trim().to_lowercase().starts_with("tr"));
+        let offset_min = p.get("tzOffsetMinutes").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).filter(|m| m.abs() <= 14 * 60).unwrap_or(0);
+        Self { tr, offset_min }
+    }
+
+    fn date(&self, ms: i64) -> String {
+        chrono_date(ms.saturating_add(self.offset_min * 60_000))
+    }
+
+    fn t(&self, en: &'static str, tr: &'static str) -> &'static str {
+        if self.tr {
+            tr
+        } else {
+            en
+        }
+    }
 }
 
 // ------------------------------------------------------------------ model call
@@ -690,17 +753,44 @@ fn target_of(model: Option<&str>) -> Result<RouteTarget, RpcError> {
     }
 }
 
+/// A model that runs on a subscription the user signed into (Claude Code, Codex, Gemini CLI). Such models count as
+/// "free" for routing, but a subscription has its own limits: a summary only uses one when the user picks it.
+fn is_subscription_model(m: &ModelInfo) -> bool {
+    matches!(m.pricing, Pricing::Subscription) || m.provider.ends_with("-cli") || m.tags.iter().any(|t| t == "subscription")
+}
+
+/// Routing for a summary. The automatic choice (and any fallback after the chosen model failed) never lands on a
+/// subscription provider; a subscription model the user picked by hand stays allowed.
+fn summary_prefs(models: &[ModelInfo], target: &RouteTarget) -> RoutingPrefs {
+    let chosen = match target {
+        RouteTarget::Model { model, .. } => Some(model.provider.as_str()),
+        _ => None,
+    };
+    let mut ignore: Vec<String> = vec![];
+    for m in models.iter().filter(|m| is_subscription_model(m)) {
+        if Some(m.provider.as_str()) != chosen && !ignore.contains(&m.provider) {
+            ignore.push(m.provider.clone());
+        }
+    }
+    RoutingPrefs { ignore, ..RoutingPrefs::default() }
+}
+
 /// One tool-less model call returning the full text and the model that answered.
-async fn ask_model(ctx: &UiCtx, target: &RouteTarget, system: &str, prompt: String, max_tokens: u32) -> Result<(String, Option<ModelRef>), RpcError> {
+async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, system: &str, prompt: String, max_tokens: u32) -> Result<(String, Option<ModelRef>), RpcError> {
     let model = match target {
         RouteTarget::Model { model, .. } => model.model.clone(),
         _ => String::new(),
     };
     let req = ChatRequest { model, system: Some(system.to_string()), messages: vec![Message::user_text(prompt)], max_tokens: Some(max_tokens), temperature: Some(0.2), ..Default::default() };
-    let prefs = RoutingPrefs::default();
     let cancel = CancellationToken::new();
     let run = async {
-        let (used, mut stream) = ctx.deps.router.chat_stream(target, &prefs, req, cancel.clone()).await.map_err(|e| RpcError::unavailable(format!("the model could not be reached: {e}")).with_detail_code("MODEL_UNREACHABLE"))?;
+        let (used, mut stream) = ctx.deps.router.chat_stream(target, prefs, req, cancel.clone()).await.map_err(|e| match (target, &e) {
+            // Automatic choice with no free model left once subscriptions are set aside: say what to do instead.
+            (RouteTarget::Auto { .. }, ProviderError::ModelNotFound { .. }) => {
+                RpcError::unavailable("no model is ready for an automatic summary (models of signed-in apps are only used when you pick one); add a key in Accounts & models or choose a model").with_detail_code("NO_AUTO_MODEL")
+            }
+            _ => RpcError::unavailable(format!("the model could not be reached: {e}")).with_detail_code("MODEL_UNREACHABLE"),
+        })?;
         let mut text = String::new();
         while let Some(ev) = stream.next().await {
             match ev {
@@ -752,6 +842,7 @@ fn summary_prompt(m: &Meeting, body: &str, language: &str, partial: bool) -> Str
 /// pieces first.
 async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &str) -> Result<Summary, RpcError> {
     let target = target_of(model)?;
+    let prefs = summary_prefs(&ctx.deps.router.list_models().await, &target);
     let full = transcript_text(m);
     if full.trim().is_empty() {
         return Err(RpcError::invalid("this meeting has no transcript to summarize yet").with_detail_code("NO_TRANSCRIPT"));
@@ -765,7 +856,7 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
         let total = chunks.len();
         let mut notes = String::new();
         for (i, c) in chunks.iter().enumerate() {
-            let (t, u) = ask_model(ctx, &target, SUMMARY_SYSTEM, summary_prompt(m, c, language, true), 900).await?;
+            let (t, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, c, language, true), 900).await?;
             used = u.or(used);
             notes.push_str(&format!("Part {}/{}:\n{}\n\n", i + 1, total, t.trim()));
         }
@@ -773,7 +864,7 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
     } else {
         full
     };
-    let (reply, u) = ask_model(ctx, &target, SUMMARY_SYSTEM, summary_prompt(m, &body, language, false), 1500).await?;
+    let (reply, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, &body, language, false), 1500).await?;
     used = u.or(used);
     let mut s = match extract_json(&reply).as_ref().and_then(summary_from_json) {
         Some(s) => s,
@@ -826,6 +917,7 @@ async fn reconcile(ctx: &UiCtx, m: &mut Meeting) {
         return;
     }
     cur.segments = next.segments;
+    cur.transcript_updated_at = next.transcript_updated_at;
     cur.status = next.status;
     cur.error = next.error;
     cur.error_code = next.error_code;
@@ -858,12 +950,15 @@ async fn reconcile_jobs(ctx: &UiCtx, m: &mut Meeting) -> bool {
     if active {
         return false;
     }
-    let done = jobs.iter().find(|j| j.status == MediaJobStatus::Succeeded && j.assets.iter().any(|a| a.text.as_deref().is_some_and(|t| !t.trim().is_empty())));
+    // Silence or music often comes back as "Thanks for watching!": that is no transcript.
+    let real_text = |t: &str| !t.trim().is_empty() && !stt::is_hallucination(t);
+    let done = jobs.iter().find(|j| j.status == MediaJobStatus::Succeeded && j.assets.iter().any(|a| a.text.as_deref().is_some_and(real_text)));
     if let Some(j) = done {
-        let text = j.assets.iter().filter_map(|a| a.text.clone()).collect::<Vec<_>>().join("\n\n");
+        let text = j.assets.iter().filter_map(|a| a.text.clone()).filter(|t| real_text(t)).collect::<Vec<_>>().join("\n\n");
         let text: String = text.chars().take(MAX_TRANSCRIPT_CHARS).collect();
         m.segments = parse_transcript(&text);
         m.status = "ready".into();
+        m.transcript_updated_at = Some(now());
         m.clear_error();
     } else {
         m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
@@ -898,11 +993,20 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     let dir = meetings_dir(ctx).join(id);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the meeting folder: {e}")))?;
-    let (path, name): (PathBuf, String) = if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
+    let (path, name): (PathBuf, String) = if p_bool(p, "existingAudio") == Some(true) {
+        // The audio Polymind already keeps for this meeting (a recording, or the file saved after a crash).
+        let a = m.audio.clone().filter(|a| std::path::Path::new(&a.path).is_file()).ok_or_else(|| RpcError::invalid("this meeting has no saved audio to transcribe").with_detail_code("NO_AUDIO"))?;
+        (PathBuf::from(&a.path), a.name)
+    } else if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
         if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
             return Err(RpcError::invalid("the file is too large (64 MB limit); pick it by path instead").with_detail_code("FILE_TOO_LARGE"));
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64"))?;
+        // Checked here, before anything is sent to a cloud model: a text or image file renamed to .wav only wastes
+        // a request and comes back as a provider error.
+        if !looks_like_media(&bytes[..bytes.len().min(64)]) {
+            return Err(RpcError::invalid("this file is not audio or video").with_detail_code("NOT_AUDIO"));
+        }
         let name = safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm"));
         let target = dir.join(&name);
         tokio::fs::write(&target, &bytes).await.map_err(|e| RpcError::unavailable(format!("cannot save the file: {e}")))?;
@@ -955,6 +1059,29 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.updated_at = now();
     save(ctx, &m).await?;
     Ok(json!({ "meeting": full_view(&m), "jobs": serde_json::to_value(jobs)? }))
+}
+
+/// Whether the first bytes of a file can be audio or video. Known containers pass; an image, an empty file or plain
+/// text is refused. Unknown binary data passes (an unusual codec is the model's call, not ours).
+fn looks_like_media(head: &[u8]) -> bool {
+    if head.is_empty() {
+        return false;
+    }
+    if let Some((_, mime)) = pm_media::util::sniff(head) {
+        return !mime.starts_with("image/");
+    }
+    const MAGIC: &[&[u8]] = &[b"RIFF", b"FORM", b"caff", b"#!AMR", b"OggS", &[0x30, 0x26, 0xB2, 0x75]];
+    if MAGIC.iter().any(|m| head.starts_with(m)) {
+        return true;
+    }
+    // Text (letters, digits, punctuation, line breaks only) is not audio.
+    let text = match std::str::from_utf8(head) {
+        Ok(t) => t,
+        // The sample may end in the middle of a letter.
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&head[..e.valid_up_to()]).unwrap_or(""),
+        Err(_) => return true,
+    };
+    !text.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
 }
 
 /// A meeting that is being transcribed or recorded cannot start another transcription.
@@ -1103,6 +1230,7 @@ fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
             return Err(RpcError::invalid("the transcript is too long").with_detail_code("TRANSCRIPT_TOO_LONG"));
         }
         m.segments = parse_transcript(t);
+        m.transcript_updated_at = Some(now());
         // A running transcription or recording keeps its state (it ends by itself and sets the final one).
         if m.status != "transcribing" && m.status != "recording" {
             m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
@@ -1143,18 +1271,86 @@ async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
     Ok(json!({ "meeting": full_view(&m) }))
 }
 
+/// Longest action item text kept (a pasted page is not a task).
+const MAX_ITEM_CHARS: usize = 500;
+
+fn item_text(v: &Value) -> Option<String> {
+    opt_str(v, "text").map(|t| t.chars().take(MAX_ITEM_CHARS).collect::<String>().trim().to_string()).filter(|t| !t.is_empty())
+}
+
+/// Strings of a hand-edited list, each point once ("Ship v2", "ship v2" and "• Ship v2" are one decision).
+fn edited_list(v: &Value) -> Vec<String> {
+    let mut seen: Vec<String> = vec![];
+    str_list(v)
+        .into_iter()
+        .map(|x| x.trim_start_matches(['-', '*', '\u{2022}', ' ']).trim().chars().take(MAX_ITEM_CHARS).collect::<String>())
+        .filter(|x| {
+            let k = summary_key(x);
+            if x.is_empty() || seen.contains(&k) {
+                false
+            } else {
+                seen.push(k);
+                true
+            }
+        })
+        .collect()
+}
+
+/// One change to one action item, applied to the list as it is stored now (not to a copy a page holds): two tabs or
+/// two quick clicks each change their own item and neither undoes the other.
+///
+/// `{op: "add", text, owner?, due?}`, `{op: "set", id, done?, text?}`, `{op: "remove", id}`.
+fn apply_item_op(s: &mut Summary, op: &Value) -> Result<(), RpcError> {
+    match p_str(op, "op").unwrap_or("") {
+        "add" => {
+            let text = item_text(op).ok_or_else(|| RpcError::invalid("the action item is empty").with_detail_code("ITEM_EMPTY"))?;
+            let key = summary_key(&text);
+            if s.action_items.iter().any(|a| summary_key(&a.text) == key) {
+                return Err(RpcError::invalid("this action item is already on the list").with_detail_code("ITEM_DUPLICATE"));
+            }
+            if s.action_items.len() >= 100 {
+                return Err(RpcError::invalid("this meeting has too many action items (100)").with_detail_code("ITEM_LIMIT"));
+            }
+            s.action_items.push(ActionItem { id: new_id(), text, owner: opt_str(op, "owner"), due: opt_str(op, "due"), done: false, source: Some("user".into()) });
+        }
+        "set" => {
+            let id = need(op, "id")?;
+            let a = s.action_items.iter_mut().find(|a| a.id == id).ok_or_else(|| RpcError::invalid("this action item was removed meanwhile").with_detail_code("ITEM_NOT_FOUND"))?;
+            if let Some(d) = p_bool(op, "done") {
+                a.done = d;
+            }
+            if let Some(t) = item_text(op) {
+                a.text = t;
+            }
+        }
+        // Removing an item that is already gone is what the user wanted: not an error.
+        "remove" => {
+            let id = need(op, "id")?;
+            s.action_items.retain(|a| a.id != id);
+        }
+        other => return Err(RpcError::invalid(format!("unknown action item change: {other}"))),
+    }
+    Ok(())
+}
+
 async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
     // Same lock as the live recording's segment writer: an edit saved during a call must not drop the segments
     // that arrived between this load and save.
     let rec = rec::recorder(ctx);
     let _w = rec.write.lock().await;
     let mut m = load(ctx, need(p, "id")?).await?;
+    // The live transcript grows while recording: replacing it now would drop the lines that arrive meanwhile.
+    if p.get("transcript").is_some() && rec::is_active(ctx, &m.id) {
+        return Err(RpcError::invalid("this meeting is being recorded; stop the recording first").with_detail_code("MEETING_RECORDING"));
+    }
     if let Some(t) = p_str(p, "title") {
         let t = t.trim();
         if t.is_empty() {
             return Err(RpcError::invalid("the title cannot be empty").with_detail_code("TITLE_EMPTY"));
         }
         m.title = t.chars().take(200).collect();
+        // The recording banner (on every page) shows the new name too.
+        rec::retitle(ctx, &m.id, &m.title);
     }
     if let Some(d) = parse_date(p) {
         m.date = d;
@@ -1175,24 +1371,36 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
         }
     }
     apply_transcript(&mut m, p)?;
+    let blank = || Summary { source: "manual".into(), generated_at: now(), ..Default::default() };
+    if let Some(op) = p.get("actionItem").filter(|v| v.is_object()) {
+        let mut s = m.summary.clone().unwrap_or_else(blank);
+        apply_item_op(&mut s, op)?;
+        m.summary = Some(s);
+    }
     // Edits to the summary: lists of strings and action items (text/owner/due/done).
     if let Some(sv) = p.get("summary").filter(|v| v.is_object()) {
-        let mut s = m.summary.clone().unwrap_or(Summary { source: "manual".into(), generated_at: now(), ..Default::default() });
+        let mut s = m.summary.clone().unwrap_or_else(blank);
         if let Some(o) = sv.get("overview").and_then(Value::as_str) {
-            s.overview = o.trim().chars().take(4000).collect();
+            let o: String = o.trim().chars().take(4000).collect();
+            s.edited |= o != s.overview;
+            s.overview = o;
         }
         if let Some(d) = sv.get("decisions") {
-            s.decisions = str_list(d);
+            let d = edited_list(d);
+            s.edited |= d != s.decisions;
+            s.decisions = d;
         }
         if let Some(r) = sv.get("risks") {
-            s.risks = str_list(r);
+            let r = edited_list(r);
+            s.edited |= r != s.risks;
+            s.risks = r;
         }
         if let Some(a) = sv.get("actionItems").and_then(Value::as_array) {
             let old_items = s.action_items.clone();
             s.action_items = a
                 .iter()
                 .filter_map(|x| {
-                    let text = opt_str(x, "text")?;
+                    let text = item_text(x)?;
                     // An item that is new here (no known id) was typed by the user.
                     let known = opt_str(x, "id").and_then(|id| old_items.iter().find(|o| o.id == id));
                     let source = match known {
@@ -1255,37 +1463,36 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 // ------------------------------------------------------------------ export
 
-fn export_markdown(m: &Meeting, project: Option<&str>, with_transcript: bool) -> String {
+fn export_markdown(m: &Meeting, project: Option<&str>, with_transcript: bool, loc: &Locale) -> String {
     let mut out = format!("# {}\n\n", m.title);
-    let date = chrono_date(m.date);
-    out.push_str(&format!("- Date: {date}\n"));
+    out.push_str(&format!("- {}: {}\n", loc.t("Date", "Tarih"), loc.date(m.date)));
     if !m.participants.is_empty() {
-        out.push_str(&format!("- Participants: {}\n", m.participants.join(", ")));
+        out.push_str(&format!("- {}: {}\n", loc.t("Participants", "Katılımcılar"), m.participants.join(", ")));
     }
     if let Some(p) = project {
-        out.push_str(&format!("- Project: {p}\n"));
+        out.push_str(&format!("- {}: {p}\n", loc.t("Project", "Proje")));
     }
     out.push('\n');
     if let Some(s) = &m.summary {
-        out.push_str("## Summary\n\n");
+        out.push_str(&format!("## {}\n\n", loc.t("Summary", "Özet")));
         out.push_str(&s.overview);
         out.push_str("\n\n");
         if !s.decisions.is_empty() {
-            out.push_str("## Decisions\n\n");
+            out.push_str(&format!("## {}\n\n", loc.t("Decisions", "Kararlar")));
             for d in &s.decisions {
                 out.push_str(&format!("- {d}\n"));
             }
             out.push('\n');
         }
         if !s.action_items.is_empty() {
-            out.push_str("## Action items\n\n");
+            out.push_str(&format!("## {}\n\n", loc.t("Action items", "Yapılacaklar")));
             for a in &s.action_items {
-                out.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line(a)));
+                out.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line_in(a, loc)));
             }
             out.push('\n');
         }
         if !s.risks.is_empty() {
-            out.push_str("## Risks\n\n");
+            out.push_str(&format!("## {}\n\n", loc.t("Risks", "Riskler")));
             for r in &s.risks {
                 out.push_str(&format!("- {r}\n"));
             }
@@ -1293,12 +1500,12 @@ fn export_markdown(m: &Meeting, project: Option<&str>, with_transcript: bool) ->
         }
     }
     if !m.notes.trim().is_empty() {
-        out.push_str("## Notes\n\n");
+        out.push_str(&format!("## {}\n\n", loc.t("Notes", "Notlar")));
         out.push_str(m.notes.trim());
         out.push_str("\n\n");
     }
     if with_transcript && !m.segments.is_empty() {
-        out.push_str("## Transcript\n\n");
+        out.push_str(&format!("## {}\n\n", loc.t("Transcript", "Döküm")));
         for seg in &m.segments {
             out.push_str(&format!("- {}\n", timeline_line(seg)));
         }
@@ -1323,38 +1530,41 @@ fn chrono_date(ms: i64) -> String {
     format!("{y:04}-{mo:02}-{d:02}")
 }
 
-fn file_stem(m: &Meeting) -> String {
-    let slug: String = m.title.chars().map(|c| if c.is_alphanumeric() { c.to_ascii_lowercase() } else { '-' }).collect();
+fn file_stem(m: &Meeting, loc: &Locale) -> String {
+    // Every letter is lowered (not only ASCII): "İç Toplantı" gives "iç-toplantı", not "İç-toplantı".
+    // The Turkish capital İ lowers to a plain i (Unicode would add a combining dot).
+    let slug: String = m.title.chars().flat_map(|c| if c == 'İ' { vec!['i'] } else if c.is_alphanumeric() { c.to_lowercase().collect::<Vec<_>>() } else { vec!['-'] }).collect();
     let slug = slug.split('-').filter(|s| !s.is_empty()).collect::<Vec<_>>().join("-");
     let slug: String = slug.chars().take(50).collect();
-    format!("{}-{}", chrono_date(m.date), if slug.is_empty() { "meeting".to_string() } else { slug })
+    format!("{}-{}", loc.date(m.date), if slug.is_empty() { loc.t("meeting", "toplanti").to_string() } else { slug })
 }
 
 async fn export(ctx: &UiCtx, p: &Value) -> RpcResult {
     let m = load(ctx, need(p, "id")?).await?;
+    let loc = Locale::of(p);
     let format = p_str(p, "format").unwrap_or("markdown");
     let with_transcript = p_bool(p, "includeTranscript").unwrap_or(true);
     let names = project_names(ctx).await;
     let project = m.project_id.as_ref().and_then(|id| names.get(id)).map(String::as_str);
     let (text, ext, mime) = match format {
-        "markdown" | "md" => (export_markdown(&m, project, with_transcript), "md", "text/markdown"),
+        "markdown" | "md" => (export_markdown(&m, project, with_transcript, &loc), "md", "text/markdown"),
         "txt" | "text" => (m.segments.iter().map(timeline_line).collect::<Vec<_>>().join("\n") + "\n", "txt", "text/plain"),
         "json" => (serde_json::to_string_pretty(&full_view(&m))?, "json", "application/json"),
         other => return Err(RpcError::invalid(format!("unknown export format: {other}"))),
     };
-    Ok(json!({ "filename": format!("{}.{ext}", file_stem(&m)), "mimeType": mime, "text": text, "sizeBytes": text.len() }))
+    Ok(json!({ "filename": format!("{}.{ext}", file_stem(&m, &loc)), "mimeType": mime, "text": text, "sizeBytes": text.len() }))
 }
 
 // ------------------------------------------------------------------ send to chat
 
-fn actions_message(m: &Meeting, items: &[&ActionItem], project: Option<&str>) -> String {
-    let mut s = format!("Action items from the meeting \"{}\" ({}", m.title, chrono_date(m.date));
+fn actions_message(m: &Meeting, items: &[&ActionItem], project: Option<&str>, loc: &Locale) -> String {
+    let mut s = if loc.tr { format!("\"{}\" toplantısının yapılacakları ({}", m.title, loc.date(m.date)) } else { format!("Action items from the meeting \"{}\" ({}", m.title, loc.date(m.date)) };
     if let Some(p) = project {
-        s.push_str(&format!(", project {p}"));
+        s.push_str(&format!(", {} {p}", loc.t("project", "proje")));
     }
     s.push_str("):\n\n");
     for a in items {
-        s.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line(a)));
+        s.push_str(&format!("- [{}] {}\n", if a.done { "x" } else { " " }, action_line_in(a, loc)));
     }
     s
 }
@@ -1372,7 +1582,7 @@ async fn send_action_items(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let session = ctx.resolve_session(key, None, true).await?;
     let names = project_names(ctx).await;
-    let text = actions_message(&m, &items, m.project_id.as_ref().and_then(|id| names.get(id)).map(String::as_str));
+    let text = actions_message(&m, &items, m.project_id.as_ref().and_then(|id| names.get(id)).map(String::as_str), &Locale::of(p));
     let run_id = new_id();
     let req = crate::send::SendRequest { run_id: run_id.clone(), message: text, attachments: vec![], queue_mode: None, require_idle: false, mentions: vec![] };
     let status = crate::send::send_message(ctx, &session, req, false).await?;
@@ -1501,13 +1711,13 @@ async fn transcripts_export(ctx: &UiCtx, p: &Value) -> RpcResult {
             }
             (s, "jsonl", "application/x-ndjson")
         }
-        _ => (export_markdown(&m, None, true), "md", "text/markdown"),
+        _ => (export_markdown(&m, None, true, &Locale::default()), "md", "text/markdown"),
     };
     if data.len() > 4 * 1024 * 1024 {
         return Err(RpcError::invalid("the export is larger than 4 MiB"));
     }
     Ok(json!({
-        "selector": selector_of(&m.id), "filename": format!("{}.{ext}", file_stem(&m)), "mimeType": mime,
+        "selector": selector_of(&m.id), "filename": format!("{}.{ext}", file_stem(&m, &Locale::default())), "mimeType": mime,
         "encoding": "base64", "data": base64::engine::general_purpose::STANDARD.encode(data.as_bytes()), "sizeBytes": data.len(),
     }))
 }
@@ -1658,7 +1868,7 @@ mod tests {
             source: "model".into(),
             ..Default::default()
         });
-        let md = export_markdown(&m, Some("acme-api"), true);
+        let md = export_markdown(&m, Some("acme-api"), true, &Locale::default());
         for needle in ["# Weekly sync", "2025-12-21", "Ayse, Can", "Project: acme-api", "A quick sync.", "- Ship", "- [ ] Send deck (owner: Can) (due: Friday)", "- Late", "Bring slides", "[00:10] Ayse: Hello"] {
             assert!(md.contains(needle), "missing {needle:?} in\n{md}");
         }
@@ -1741,6 +1951,110 @@ mod tests {
         let m = Meeting { id: "m".into(), date: MAX_DATE_MS, segments: vec![Segment { seq: 0, start_ms: Some(u64::MAX), speaker: None, text: "x".into() }], ..Default::default() };
         let v = transcripts_get_value(&m, true, 0, 10);
         assert!(v["utterances"][0]["startedAt"].as_str().is_some());
+    }
+
+    fn model(provider: &str, id: &str, pricing: Pricing, free: bool) -> ModelInfo {
+        let mut m: ModelInfo = serde_json::from_value(json!({ "id": id, "provider": provider, "displayName": id })).unwrap();
+        m.pricing = pricing;
+        m.free = free;
+        m
+    }
+
+    #[test]
+    fn automatic_summaries_never_use_a_subscription() {
+        let models = vec![
+            model("claude-cli", "opus", Pricing::Subscription, true),
+            model("codex-cli", "gpt", Pricing::Free, true),
+            model("groq", "llama", Pricing::Free, true),
+        ];
+        let auto = summary_prefs(&models, &target_of(None).unwrap());
+        assert!(auto.ignore.contains(&"claude-cli".to_string()) && auto.ignore.contains(&"codex-cli".to_string()), "{:?}", auto.ignore);
+        assert!(!auto.ignore.contains(&"groq".to_string()));
+        // Picked by hand: that subscription is allowed, the others stay out of the fallbacks.
+        let picked = summary_prefs(&models, &target_of(Some("claude-cli/opus")).unwrap());
+        assert!(!picked.ignore.contains(&"claude-cli".to_string()));
+        assert!(picked.ignore.contains(&"codex-cli".to_string()));
+    }
+
+    #[test]
+    fn labels_and_sentences_are_not_speakers() {
+        for line in ["Second paragraph: risk of delay.", "Karar: v2 cuma çıkıyor", "Action item: send the deck", "Agenda: launch", "Decision: ship"] {
+            assert_eq!(split_speaker(line).0, None, "{line}");
+        }
+        for (line, who) in [("Ayşe Yılmaz: merhaba", "Ayşe Yılmaz"), ("Can: tamam", "Can"), ("Ludwig van Beethoven: hello", "Ludwig van Beethoven"), ("محمد: سنرسل", "محمد")] {
+            assert_eq!(split_speaker(line).0.as_deref(), Some(who), "{line}");
+        }
+        // the colon stays in a plain sentence
+        let segs = parse_transcript("Second paragraph: risk of delay.");
+        assert_eq!(segs[0].text, "Second paragraph: risk of delay.");
+    }
+
+    #[test]
+    fn exports_use_the_local_date_and_the_ui_language() {
+        // 2026-12-22 22:30 UTC is 23 Dec 01:30 in Istanbul (UTC+3).
+        let m = Meeting { title: "İç Toplantı".into(), date: 1_798_000_000_000 - (1_798_000_000_000 % 86_400_000) + 22 * 3_600_000 + 30 * 60_000, ..Default::default() };
+        let utc = Locale::default();
+        let ist = Locale::of(&json!({ "language": "tr", "tzOffsetMinutes": 180 }));
+        let d_utc = utc.date(m.date);
+        let d_ist = ist.date(m.date);
+        assert_ne!(d_utc, d_ist, "the Istanbul date is the next day");
+        assert!(file_stem(&m, &ist).starts_with(&d_ist));
+        assert!(file_stem(&m, &ist).ends_with("iç-toplantı"), "{}", file_stem(&m, &ist));
+        let mut m2 = m.clone();
+        m2.summary = Some(Summary { overview: "o".into(), decisions: vec!["d".into()], action_items: vec![ActionItem { id: "1".into(), text: "t".into(), owner: Some("Can".into()), ..Default::default() }], risks: vec!["r".into()], ..Default::default() });
+        let md = export_markdown(&m2, None, true, &ist);
+        for needle in ["- Tarih:", "## Özet", "## Kararlar", "## Yapılacaklar", "## Riskler", "(sorumlu: Can)"] {
+            assert!(md.contains(needle), "missing {needle:?} in\n{md}");
+        }
+        let items: Vec<&ActionItem> = m2.summary.as_ref().unwrap().action_items.iter().collect();
+        assert!(actions_message(&m2, &items, None, &ist).contains("toplantısının yapılacakları"));
+        // out-of-range offsets are ignored
+        assert_eq!(Locale::of(&json!({ "tzOffsetMinutes": 99_999 })).offset_min, 0);
+    }
+
+    #[test]
+    fn item_changes_apply_to_the_stored_list() {
+        let mut s = Summary::default();
+        apply_item_op(&mut s, &json!({ "op": "add", "text": "Book the venue ✅" })).unwrap();
+        apply_item_op(&mut s, &json!({ "op": "add", "text": "Send deck" })).unwrap();
+        // the same item again (case, punctuation, a name in front) is refused
+        assert_eq!(apply_item_op(&mut s, &json!({ "op": "add", "text": "book the venue" })).unwrap_err().details.unwrap()["code"], "ITEM_DUPLICATE");
+        assert_eq!(apply_item_op(&mut s, &json!({ "op": "add", "text": "Deniz: Send deck." })).unwrap_err().details.unwrap()["code"], "ITEM_DUPLICATE");
+        let (a, b) = (s.action_items[0].id.clone(), s.action_items[1].id.clone());
+        // two "tabs" tick different items: both stay ticked
+        apply_item_op(&mut s, &json!({ "op": "set", "id": a, "done": true })).unwrap();
+        apply_item_op(&mut s, &json!({ "op": "set", "id": b, "done": true })).unwrap();
+        assert!(s.action_items.iter().all(|x| x.done));
+        apply_item_op(&mut s, &json!({ "op": "remove", "id": a })).unwrap();
+        apply_item_op(&mut s, &json!({ "op": "remove", "id": a })).unwrap();
+        assert_eq!(s.action_items.len(), 1);
+        assert!(apply_item_op(&mut s, &json!({ "op": "set", "id": "gone", "done": true })).is_err());
+        // a pasted page is cut to a task-sized text
+        apply_item_op(&mut s, &json!({ "op": "add", "text": "x".repeat(20_000) })).unwrap();
+        assert_eq!(s.action_items.last().unwrap().text.chars().count(), MAX_ITEM_CHARS);
+        assert_eq!(edited_list(&json!(["Ship v2", "ship v2", "• Ship v2", "Other"])), vec!["Ship v2", "Other"]);
+    }
+
+    #[test]
+    fn only_audio_like_files_are_sent_for_transcription() {
+        assert!(looks_like_media(b"RIFF\0\0\0\0WAVEfmt "));
+        assert!(looks_like_media(b"ID3\x04\0"));
+        assert!(looks_like_media(&[0x1A, 0x45, 0xDF, 0xA3, 1, 2]));
+        assert!(looks_like_media(&[0, 0, 0, 0x20, b'f', b't', b'y', b'p', b'M', b'4', b'A', b' ', 0]));
+        assert!(!looks_like_media(b"this is just text\n"));
+        assert!(!looks_like_media(b""));
+        assert!(!looks_like_media(&[0x89, b'P', b'N', b'G', 0, 0]));
+        // text cut in the middle of a letter is still text
+        let tr = "çğıöşü".repeat(20);
+        assert!(!looks_like_media(&tr.as_bytes()[..63]));
+    }
+
+    #[test]
+    fn heuristic_fallback_finds_risks_and_skips_opinions() {
+        let m = Meeting { segments: parse_transcript("We should be fine.\n\nThe vendor might delay the launch, that is a risk.\n\nCan: I will send the deck."), ..Default::default() };
+        let s = heuristic_summary(&m, "");
+        assert_eq!(s.action_items.len(), 1, "{:?}", s.action_items);
+        assert_eq!(s.risks.len(), 1);
     }
 
     #[test]

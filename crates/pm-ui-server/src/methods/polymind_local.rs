@@ -12,15 +12,19 @@
 //! * `polymind.local.settings`  `{showUncensored?}`: get / set (persisted). The opt-in "uncensored" category is hidden unless enabled.
 //! * `polymind.local.delete`    `{runtime, model}`, `polymind.local.models`: installed local models.
 //!
+//! Demo sandbox: with `POLYMIND_FAKE_LOCAL=1` (set by the `--demo` dev server) nothing real is installed, downloaded,
+//! started, deleted or probed. Runtimes, installed models, installs and pulls are scripted in memory; the approval card is
+//! still raised, so the flow can be walked end to end without touching the machine or the network.
+//!
 //! Progress of installs and pulls streams as the `polymind.local.progress` event
 //! `{id, kind: "pull"|"install", runtime, model?, status, phase, message, percent, completed, total, speedBps, etaSecs, error?}`;
 //! `status` is `awaiting_approval | running | done | error | cancelled | denied`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use pm_local::{Endpoints, LocalError, PullProgress};
+use pm_local::{Endpoints, InstalledModel, LocalError, PullProgress, RuntimeInfo};
 use pm_types::*;
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
@@ -43,7 +47,8 @@ pub const METHODS: &[&str] = &[
 ];
 
 const EV_PROGRESS: &str = "polymind.local.progress";
-const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
+/// The local settings changed (another window reloads).
+const EV_CHANGED: &str = "polymind.local.changed";
 const HW_TTL: Duration = Duration::from_secs(60);
 
 struct Job {
@@ -57,11 +62,27 @@ struct Job {
 struct State {
     jobs: HashMap<String, Job>,
     hw: Option<(Instant, pm_local::HardwareInfo)>,
+    demo: DemoLocal,
+}
+
+/// The scripted machine of the demo sandbox (see the module docs).
+#[derive(Default)]
+struct DemoLocal {
+    installed: HashSet<String>,
+    running: HashSet<String>,
+    models: Vec<InstalledModel>,
 }
 
 fn st() -> std::sync::MutexGuard<'static, State> {
     static S: OnceLock<Mutex<State>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(State { jobs: HashMap::new(), hw: None })).lock().unwrap_or_else(|e| e.into_inner())
+    S.get_or_init(|| Mutex::new(State { jobs: HashMap::new(), hw: None, demo: DemoLocal::default() })).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Set to `1` by the demo server: local runtimes are faked (never installs, downloads, starts or deletes anything).
+pub const FAKE_ENV: &str = "POLYMIND_FAKE_LOCAL";
+
+fn fake() -> bool {
+    std::env::var(FAKE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn req_str<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
@@ -137,6 +158,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("Download the installer from the official page", "Yükleyiciyi resmi sayfadan indirin."),
     ("install it manually", "Elle kurun."),
     ("an install is already in progress", "Zaten bir kurulum sürüyor."),
+    ("the approval request expired", "Onay isteğinin süresi doldu."),
     ("the installer exited with code {}", "Yükleyici {} çıkış koduyla sona erdi."),
     ("numCtx must be between 2048 and 1048576", "Bağlam uzunluğu 2048 ile 1048576 arasında olmalı."),
     ("model not found: {}", "Model bulunamadı: {}"),
@@ -177,7 +199,12 @@ async fn endpoints(ctx: &Arc<UiCtx>, p: &Value) -> Endpoints {
 
 fn is_loopback_url(u: &str) -> bool {
     let Some(rest) = u.strip_prefix("http://") else { return false };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // Paths are appended to this base (`{base}/api/version`): a query or fragment would swallow them, so the probe
+    // would read some other page as "Ollama is running".
+    if rest.contains(['?', '#', '\\']) || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
     // `http://localhost:1@other.host/` reaches `other.host`: user info is never accepted.
     if authority.contains('@') {
         return false;
@@ -300,7 +327,7 @@ async fn hardware(p: &Value) -> RpcResult {
 async fn recommend(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let hw = hardware_cached(p_bool(p, "refresh").unwrap_or(false)).await;
     let ep = endpoints(ctx, p).await;
-    let installed: Vec<String> = pm_local::list_installed(&ep).await.into_iter().map(|m| m.id).collect();
+    let installed: Vec<String> = installed_models(&ep).await.into_iter().map(|m| m.id).collect();
     let opts = pm_local::RecommendOptions { include_uncensored: load_settings(ctx).await.0 };
     let set = pm_local::recommend_with(&hw, p_u64(p, "ctx").map(|c| c.min(u32::MAX as u64) as u32), &installed, &opts);
     let mut v = serde_json::to_value(&set)?;
@@ -312,14 +339,136 @@ async fn recommend(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn runtimes(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ep = endpoints(ctx, p).await;
-    let rt = pm_local::detect_runtimes(&ep).await;
+    let rt = detect(&ep).await;
     Ok(json!({ "ts": ts(), "runtimes": rt, "jobs": jobs_json() }))
 }
 
 async fn models(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ep = endpoints(ctx, p).await;
-    let list = pm_local::list_installed(&ep).await;
+    let list = installed_models(&ep).await;
     Ok(json!({ "ts": ts(), "models": list, "jobs": jobs_json() }))
+}
+
+/// Runtime status: probed on this machine, or the scripted one in the demo sandbox.
+async fn detect(ep: &Endpoints) -> Vec<RuntimeInfo> {
+    if fake() {
+        demo_runtimes()
+    } else {
+        pm_local::detect_runtimes(ep).await
+    }
+}
+
+async fn installed_models(ep: &Endpoints) -> Vec<InstalledModel> {
+    if fake() {
+        st().demo.models.clone()
+    } else {
+        pm_local::list_installed(ep).await
+    }
+}
+
+// ---------------------------------------------------------------- demo sandbox
+
+fn runtime_name(id: &str) -> &'static str {
+    if id == "ollama" {
+        "Ollama"
+    } else {
+        "LM Studio"
+    }
+}
+
+/// Both runtimes as the demo machine has them. The install plan is the real one for this OS (so the command shown is
+/// accurate), but it is never run.
+fn demo_runtimes() -> Vec<RuntimeInfo> {
+    let s = st();
+    let ep = Endpoints::default();
+    ["ollama", "lmstudio"]
+        .into_iter()
+        .map(|id| {
+            let installed = s.demo.installed.contains(id);
+            let running = installed && s.demo.running.contains(id);
+            RuntimeInfo {
+                id: id.into(),
+                name: runtime_name(id).into(),
+                installed,
+                path: installed.then(|| format!("demo/{id}")),
+                version: installed.then(|| "0.0.0-demo".to_string()),
+                running,
+                base_url: if id == "ollama" { ep.ollama.clone() } else { format!("{}/v1", ep.lmstudio) },
+                model_count: if running { s.demo.models.iter().filter(|m| m.runtime == id).count() } else { 0 },
+                cli_ready: installed,
+                can_start: installed && !running,
+                start_command: installed.then(|| if id == "ollama" { "ollama serve".to_string() } else { "lms server start".to_string() }),
+                install: pm_local::install_plan(id, std::env::consts::OS, true, true),
+                note: None,
+            }
+        })
+        .collect()
+}
+
+fn demo_start(runtime: &str) -> Result<(), RpcError> {
+    let mut s = st();
+    if !s.demo.installed.contains(runtime) {
+        return Err(RpcError::invalid(format!("{} is not installed", runtime_name(runtime))).with_detail_code("RUNTIME_NOT_INSTALLED"));
+    }
+    s.demo.running.insert(runtime.to_string());
+    Ok(())
+}
+
+fn demo_add_model(runtime: &str, id: &str, size_bytes: u64) {
+    let mut s = st();
+    s.demo.models.retain(|m| !(m.runtime == runtime && m.id == id));
+    let lower = id.to_ascii_lowercase();
+    let kind = if lower.contains("embed") || lower.contains("minilm") || lower.contains("bge-") { "embedding" } else { "llm" };
+    s.demo.models.push(InstalledModel { runtime: runtime.into(), id: id.into(), name: id.into(), size_bytes, kind: kind.into(), ..Default::default() });
+}
+
+/// Download size of a catalog tag (Ollama tag or LM Studio key), for the scripted progress.
+fn demo_size(model: &str) -> u64 {
+    pm_local::catalog()
+        .iter()
+        .find_map(|e| {
+            e.variants.iter().find(|v| v.ollama_tag == model).map(|v| v.size_gb).or_else(|| (e.lmstudio == Some(model) || e.id == model).then(|| e.variants.first().map(|v| v.size_gb).unwrap_or(1.0)))
+        })
+        .map(|gb| (gb.max(0.01) as f64 * 1e9) as u64)
+        .unwrap_or(2_000_000_000)
+}
+
+/// A scripted download: 20 steps over about 3 s, honouring cancel. Nothing touches the network.
+async fn demo_pull(model: &str, cancel: &CancellationToken, mut on: impl FnMut(PullProgress)) -> Result<u64, LocalError> {
+    let total = demo_size(model);
+    for step in 0..=20u64 {
+        let completed = total / 20 * step;
+        on(PullProgress {
+            phase: if step == 0 { "manifest".into() } else { "download".into() },
+            message: format!("(demo) {model}"),
+            percent: Some(step as f64 * 5.0),
+            completed,
+            total,
+            speed_bps: Some(total / 3),
+            eta_secs: Some((20 - step) * 150 / 1000),
+        });
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(LocalError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+    }
+    Ok(total)
+}
+
+/// A scripted install: prints what a real one would do, then marks the runtime installed and running.
+async fn demo_install(runtime: &str, command: &str, cancel: &CancellationToken, mut on_line: impl FnMut(String)) -> Result<i32, LocalError> {
+    let lines = [format!("(demo) would run: {command}"), "(demo) nothing is downloaded or installed on this computer".to_string(), format!("(demo) {} is ready", runtime_name(runtime))];
+    for line in lines {
+        on_line(line);
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(LocalError::Cancelled),
+            _ = tokio::time::sleep(Duration::from_millis(400)) => {}
+        }
+    }
+    let mut s = st();
+    s.demo.installed.insert(runtime.to_string());
+    s.demo.running.insert(runtime.to_string());
+    Ok(0)
 }
 
 // ---------------------------------------------------------------- start / cancel / delete
@@ -327,9 +476,13 @@ async fn models(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let runtime = runtime_param(p)?;
     let ep = endpoints(ctx, p).await;
-    pm_local::start_runtime(runtime, &ep).await.map_err(map_err)?;
+    if fake() {
+        demo_start(runtime)?;
+    } else {
+        pm_local::start_runtime(runtime, &ep).await.map_err(map_err)?;
+    }
     refresh_router(ctx).await;
-    let rt = pm_local::detect_runtimes(&ep).await;
+    let rt = detect(&ep).await;
     Ok(json!({ "ok": true, "runtime": rt.into_iter().find(|r| r.id == runtime) }))
 }
 
@@ -349,7 +502,22 @@ async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let runtime = runtime_param(p)?;
     let model = req_str(p, "model")?;
     let ep = endpoints(ctx, p).await;
-    pm_local::delete_model(runtime, model, &ep).await.map_err(map_err)?;
+    if fake() {
+        if !pm_local::pull::valid_model_name(model) {
+            return Err(RpcError::invalid(format!("invalid model name: {model}")));
+        }
+        if runtime == "lmstudio" {
+            return Err(RpcError::invalid("LM Studio models are deleted in the LM Studio app (My Models)").with_detail_code("UNSUPPORTED"));
+        }
+        let mut s = st();
+        let before = s.demo.models.len();
+        s.demo.models.retain(|m| !(m.runtime == runtime && m.id == model));
+        if s.demo.models.len() == before {
+            return Err(RpcError::unavailable(format!("model not found: {model}")));
+        }
+    } else {
+        pm_local::delete_model(runtime, model, &ep).await.map_err(map_err)?;
+    }
     refresh_router(ctx).await;
     Ok(json!({ "ok": true, "runtime": runtime, "model": model }))
 }
@@ -367,13 +535,17 @@ async fn pull(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let ep = endpoints(ctx, p).await;
     // Fail early with a clear message instead of a stream error.
-    let infos = pm_local::detect_runtimes(&ep).await;
+    let infos = detect(&ep).await;
     let info = infos.into_iter().find(|r| r.id == runtime).ok_or_else(|| RpcError::invalid("unknown runtime"))?;
     if !info.installed {
         return Err(RpcError::invalid(format!("{} is not installed", info.name)).with_detail_code("RUNTIME_NOT_INSTALLED"));
     }
     if runtime == "ollama" && !info.running {
-        pm_local::start_runtime("ollama", &ep).await.map_err(map_err)?;
+        if fake() {
+            demo_start("ollama")?;
+        } else {
+            pm_local::start_runtime("ollama", &ep).await.map_err(map_err)?;
+        }
     }
     let lms_path = if runtime == "lmstudio" {
         Some(info.path.clone().filter(|_| info.cli_ready).ok_or_else(|| RpcError::invalid("the `lms` CLI is not available: open LM Studio once, then retry").with_detail_code("LMS_CLI_MISSING"))?)
@@ -398,9 +570,13 @@ async fn pull(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             *l = (Instant::now(), pct, pr.phase.clone());
             publish(&c2, progress_payload(&j2, "pull", &r2, Some(&m2), "running", Some(&pr), None));
         };
-        let res = match (rt.as_str(), lms_path) {
-            ("lmstudio", Some(path)) => pm_local::lms_get(&path, &m, cancel.clone(), on).await,
-            _ => pm_local::ollama_pull(&ep.ollama, &m, cancel.clone(), on).await,
+        let res = if fake() {
+            demo_pull(&m, &cancel, on).await.map(|size| demo_add_model(&rt, &m, size))
+        } else {
+            match (rt.as_str(), lms_path) {
+                ("lmstudio", Some(path)) => pm_local::lms_get(&path, &m, cancel.clone(), on).await,
+                _ => pm_local::ollama_pull(&ep.ollama, &m, cancel.clone(), on).await,
+            }
         };
         match res {
             Ok(()) => {
@@ -420,7 +596,7 @@ async fn pull(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let runtime = runtime_param(p)?.to_string();
     let ep = endpoints(ctx, p).await;
-    let info = pm_local::detect_runtimes(&ep).await.into_iter().find(|r| r.id == runtime).ok_or_else(|| RpcError::invalid("unknown runtime"))?;
+    let info = detect(&ep).await.into_iter().find(|r| r.id == runtime).ok_or_else(|| RpcError::invalid("unknown runtime"))?;
     if info.installed {
         return Err(RpcError::invalid(format!("{} is already installed", info.name)).with_detail_code("ALREADY_INSTALLED"));
     }
@@ -451,36 +627,37 @@ async fn install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             let gate = gate.clone();
             async move { gate.request(req).await }
         });
+        // No timer of our own: the gate denies an unanswered request after its TTL, which is exactly the expiry the
+        // approval card shows (an earlier 300 s timer here made the card promise hours that did not exist).
         let decision = tokio::select! {
             d = &mut fut => d,
             _ = cancel.cancelled() => {
                 gate.respond(&aid, PermissionDecision::Deny { reason: Some("cancelled".into()) });
                 fut.await
             }
-            _ = tokio::time::sleep(APPROVAL_TIMEOUT) => {
-                gate.respond(&aid, PermissionDecision::Deny { reason: Some("approval timed out".into()) });
-                fut.await
-            }
         };
+        let expired = matches!(&decision, PermissionDecision::Deny { reason: Some(r) } if r == "approval expired");
         let allowed = !matches!(decision, PermissionDecision::Deny { .. });
         c.deps.hub.emit(AgentEvent::PermissionResolved { request_id: aid.clone(), allowed });
         if !allowed {
             let status = if cancel.is_cancelled() { "cancelled" } else { "denied" };
-            publish(&c, progress_payload(&jid, "install", &rt, None, status, None, None));
+            // An unanswered request says so, instead of silently turning into "not approved".
+            let why = (expired && status == "denied").then_some("the approval request expired");
+            publish(&c, progress_payload(&jid, "install", &rt, None, status, None, why));
             return;
         }
         publish(&c, progress_payload(&jid, "install", &rt, None, "running", Some(&PullProgress { phase: "install".into(), message: format!("$ {cmd}"), ..Default::default() }), None));
         let c2 = c.clone();
         let (j2, r2) = (jid.clone(), rt.clone());
-        let res = pm_local::run_install(&plan, &cancel, move |line| {
+        let on_line = move |line: String| {
             publish(&c2, progress_payload(&j2, "install", &r2, None, "running", Some(&PullProgress { phase: "install".into(), message: line, ..Default::default() }), None));
-        })
-        .await;
+        };
+        let res = if fake() { demo_install(&rt, &cmd, &cancel, on_line).await } else { pm_local::run_install(&plan, &cancel, on_line).await };
         match res {
             Ok(0) => {
                 let ep = endpoints(&c, &Value::Null).await;
                 // The installer may leave the app stopped: start Ollama's server so pulls work right away.
-                if rt == "ollama" {
+                if rt == "ollama" && !fake() {
                     let _ = pm_local::start_runtime("ollama", &ep).await;
                 }
                 publish(&c, progress_payload(&jid, "install", &rt, None, "done", Some(&PullProgress { phase: "done".into(), message: format!("{name} installed"), percent: Some(100.0), ..Default::default() }), None));
@@ -507,6 +684,8 @@ async fn load_settings(ctx: &Arc<UiCtx>) -> (bool,) {
 async fn settings(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(b) = p_bool(p, "showUncensored") {
         ctx.deps.store.kv_set(KV_SETTINGS, &json!({ "showUncensored": b })).await?;
+        // Other open windows reload the recommendations (the uncensored category appears / disappears there too).
+        ctx.emit_event(EV_CHANGED, json!({ "scope": "settings", "ts": ts() }));
     }
     let (show,) = load_settings(ctx).await;
     Ok(json!({ "showUncensored": show }))
@@ -516,7 +695,18 @@ async fn tune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let model = req_str(p, "model")?;
     let num_ctx = p_u64(p, "numCtx").ok_or_else(|| RpcError::invalid("numCtx required"))?.min(u32::MAX as u64) as u32;
     let ep = endpoints(ctx, p).await;
-    let name = pm_local::tune::ollama_create_tuned(&ep.ollama, model, p_str(p, "name"), num_ctx, None).await.map_err(map_err)?;
+    let name = if fake() {
+        if !pm_local::tune::valid_num_ctx(num_ctx) {
+            return Err(RpcError::invalid("numCtx must be between 2048 and 1048576"));
+        }
+        let from = st().demo.models.iter().find(|m| m.runtime == "ollama" && m.id == model).map(|m| m.size_bytes);
+        let size = from.ok_or_else(|| RpcError::unavailable(format!("model not found: {model}")))?;
+        let name = p_str(p, "name").filter(|n| pm_local::pull::valid_model_name(n)).map(str::to_string).unwrap_or_else(|| pm_local::tune::tuned_name(model));
+        demo_add_model("ollama", &name, size);
+        name
+    } else {
+        pm_local::tune::ollama_create_tuned(&ep.ollama, model, p_str(p, "name"), num_ctx, None).await.map_err(map_err)?
+    };
     refresh_router(ctx).await;
     Ok(json!({ "ok": true, "name": name, "from": model, "numCtx": num_ctx, "modelfile": pm_local::tune::build_modelfile(model, num_ctx, None) }))
 }
@@ -540,6 +730,10 @@ mod tests {
             "http://localhost:99999",
             "http://localhost:",
             "http://10.0.0.5:11434",
+            "http://127.0.0.1:18963#@evil",
+            "http://127.0.0.1:11434/?x=1",
+            "http://127.0.0.1:11434\\@evil",
+            "http://localhost:11434/ api",
         ] {
             assert!(!is_loopback_url(bad), "{bad}");
         }
@@ -557,6 +751,7 @@ mod tests {
         assert_eq!(tr_message("LM Studio is not installed"), "LM Studio kurulu değil.");
         assert_eq!(tr_message("unknown runtime: x (ollama | lmstudio)"), "Bilinmeyen çalışma ortamı: x (ollama | lmstudio)");
         assert_eq!(tr_message("unknown runtime"), "Bilinmeyen çalışma ortamı.");
+        assert_eq!(tr_message("the approval request expired"), "Onay isteğinin süresi doldu.");
         assert_eq!(tr_message("runtime required"), "runtime gerekli.");
         assert_eq!(tr_message("cannot reach Ollama at http://127.0.0.1:11434: connection refused"), "Ollama'ya ulaşılamıyor: http://127.0.0.1:11434: connection refused");
         // unknown text (for example a model's own error from lms) stays as it is

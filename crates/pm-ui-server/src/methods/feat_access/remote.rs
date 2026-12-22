@@ -50,15 +50,63 @@ fn to_json<T: serde::Serialize>(v: &T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
 }
 
+fn bad(message: String) -> RpcError {
+    RpcError::invalid(message).with_detail_code(codes::BAD_REQUEST)
+}
+
+/// `k` when it is a string; a value of another type is refused by name (it is not silently treated as missing).
+fn opt_str<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(_)) => Ok(p_str(p, k)),
+        Some(_) => Err(bad(format!("{k} must be a string"))),
+    }
+}
+
+fn opt_bool(p: &Value, k: &str) -> Result<Option<bool>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(bad(format!("{k} must be true or false"))),
+    }
+}
+
+fn opt_count(p: &Value, k: &str) -> Result<Option<u64>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| bad(format!("{k} must be a whole number of at least 0"))),
+    }
+}
+
 fn need<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
-    p_str(p, k).ok_or_else(|| RpcError::invalid(format!("{k} required")))
+    opt_str(p, k)?.ok_or_else(|| RpcError::invalid(format!("{k} required")))
 }
 
 fn scope_of(p: &Value, default: Option<Scope>) -> Result<Scope, RpcError> {
-    match p_str(p, "scope") {
-        Some(s) => s.parse::<Scope>().map_err(|_| RpcError::invalid(format!("invalid scope: {s} (read, chat, approve or full)")).with_detail_code(codes::BAD_REQUEST)),
+    match opt_str(p, "scope")? {
+        Some(s) => s.parse::<Scope>().map_err(|_| bad(format!("invalid scope: {s} (read, chat, approve or full)"))),
         None => default.ok_or_else(|| RpcError::invalid("scope required")),
     }
+}
+
+/// Only `approve` and `full` can answer approvals: below them the dangerous flag is never stored, so a later raise of the
+/// scope cannot switch it on silently.
+fn grant_for(scope: Scope, approve_dangerous: bool) -> DeviceGrant {
+    DeviceGrant::new(scope, approve_dangerous && scope >= Scope::Approve)
+}
+
+/// A revoked phone (or a deleted account) takes its waiting desktop confirmations with it: they are declined, so a stolen
+/// phone's request cannot be allowed after its access was removed. `None` = every phone.
+async fn decline_confirmations_of(ctx: &Arc<UiCtx>, device_id: Option<&str>) {
+    let ids: Vec<String> = crate::ctx::lk(&ctx.confirmations).values().filter(|c| device_id.is_none_or(|d| c.device_id == d)).map(|c| c.approval_id.clone()).collect();
+    for id in ids {
+        let _ = super::super::approvals::confirm(ctx, &id, false).await;
+    }
+}
+
+/// `settings.set` with no field at all changes nothing (and tells nobody).
+fn patch_is_empty(p: &RemoteSettingsPatch) -> bool {
+    *p == RemoteSettingsPatch::default()
 }
 
 fn changed(ctx: &UiCtx, what: &str) {
@@ -111,10 +159,11 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         }
         "polymind.remote.account.export" => Ok(json!({ "export": r.account_export().await? })),
         "polymind.remote.account.delete" => {
-            if p_bool(p, "confirm") != Some(true) {
+            if opt_bool(p, "confirm").ok().flatten() != Some(true) {
                 return Err(RpcError::invalid("confirm: true required to delete the account").with_detail_code(codes::BAD_REQUEST));
             }
             r.account_delete().await?;
+            decline_confirmations_of(ctx, None).await;
             // the account takes its phones, the activity log and any open pairing offer with it
             for what in ["status", "devices", "audit", "pairing", "settings"] {
                 changed(ctx, what);
@@ -124,6 +173,9 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         "polymind.remote.settings.get" => Ok(json!({ "settings": to_json(&r.settings().await?) })),
         "polymind.remote.settings.set" => {
             let patch: RemoteSettingsPatch = serde_json::from_value(p.clone())?;
+            if patch_is_empty(&patch) {
+                return Ok(json!({ "settings": to_json(&r.settings().await?) }));
+            }
             let s = r.update_settings(patch).await?;
             changed(ctx, "settings");
             changed(ctx, "status");
@@ -131,7 +183,9 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         }
         "polymind.remote.devices.list" => Ok(json!({ "devices": to_json(&r.list_devices().await?) })),
         "polymind.remote.devices.revoke" => {
-            r.revoke_device(need(p, "id")?).await?;
+            let id = need(p, "id")?;
+            r.revoke_device(id).await?;
+            decline_confirmations_of(ctx, Some(id)).await;
             changed(ctx, "devices");
             changed(ctx, "audit");
             Ok(json!({ "ok": true }))
@@ -140,7 +194,7 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
             let id = need(p, "id")?;
             let scope = scope_of(p, None)?;
             // the flag is only changed when it is given: choosing a scope never switches it on
-            let flag = match p_bool(p, "approveDangerous") {
+            let flag = match opt_bool(p, "approveDangerous")? {
                 Some(b) => b,
                 None => r
                     .list_devices()
@@ -150,7 +204,7 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
                     .map(|d| d.approve_dangerous)
                     .ok_or_else(|| RpcError::invalid("no such device").with_detail_code(codes::DEVICE_NOT_FOUND))?,
             };
-            let d = r.set_device_grant(id, DeviceGrant::new(scope, flag)).await?;
+            let d = r.set_device_grant(id, grant_for(scope, flag)).await?;
             changed(ctx, "devices");
             changed(ctx, "audit");
             Ok(json!({ "device": to_json(&d) }))
@@ -161,7 +215,7 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
             Ok(json!({ "device": to_json(&d) }))
         }
         "polymind.remote.pairing.start" => {
-            let mode = match p_str(p, "mode") {
+            let mode = match opt_str(p, "mode")? {
                 None | Some("qr") => PairMode::Qr,
                 Some("short_code") => PairMode::ShortCode,
                 Some(m) => return Err(RpcError::invalid(format!("invalid mode: {m} (qr or short_code)")).with_detail_code(codes::BAD_REQUEST)),
@@ -173,8 +227,9 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
         "polymind.remote.pairing.status" => Ok(json!({ "pairing": to_json(&r.pairing_status(need(p, "pairId")?).await?) })),
         "polymind.remote.pairing.approve" => {
             let pair_id = need(p, "pairId")?;
-            let grant = DeviceGrant::new(scope_of(p, Some(Scope::Chat))?, p_bool(p, "approveDangerous").unwrap_or(false));
-            let d = r.pairing_approve(pair_id, grant, p_str(p, "name").map(str::to_string)).await?;
+            let grant = grant_for(scope_of(p, Some(Scope::Chat))?, opt_bool(p, "approveDangerous")?.unwrap_or(false));
+            let name = opt_str(p, "name")?.map(str::to_string);
+            let d = r.pairing_approve(pair_id, grant, name).await?;
             changed(ctx, "pairing");
             changed(ctx, "devices");
             changed(ctx, "audit");
@@ -191,14 +246,14 @@ async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
             Ok(json!({ "ok": true }))
         }
         "polymind.remote.audit.list" => {
-            let limit = p_u64(p, "limit").unwrap_or(50).clamp(1, 200) as usize;
-            let before = p.get("before").and_then(Value::as_i64);
+            let limit = opt_count(p, "limit")?.unwrap_or(50).clamp(1, 200) as usize;
+            let before = opt_count(p, "before")?.map(|b| b.min(i64::MAX as u64) as i64);
             Ok(json!({ "entries": to_json(&r.audit_list(limit, before).await?) }))
         }
         "polymind.remote.pendingConfirmations" => Ok(json!({ "confirmations": super::super::approvals::pending_confirmations(ctx) })),
         "polymind.remote.confirmApproval" => {
             let id = need(p, "approvalId")?;
-            let confirm = p_bool(p, "confirm").ok_or_else(|| RpcError::invalid("confirm (true or false) required"))?;
+            let confirm = opt_bool(p, "confirm")?.ok_or_else(|| RpcError::invalid("confirm (true or false) required"))?;
             let out = super::super::approvals::confirm(ctx, id, confirm).await;
             changed(ctx, "audit");
             out

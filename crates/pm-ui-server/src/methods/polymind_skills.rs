@@ -349,7 +349,7 @@ fn valid_git_url(raw: &str) -> Result<String, RpcError> {
     if parts.len() == 2 && parts.iter().all(|s| ok(s)) {
         return Ok(format!("https://github.com/{}/{}.git", parts[0], parts[1]));
     }
-    Err(RpcError::invalid("only https:// git URLs (or owner/repo for GitHub) can be imported"))
+    Err(RpcError::invalid("only https:// git URLs (or owner/repo for GitHub) can be imported").with_detail_code("only_https"))
 }
 
 fn valid_ref(r: &str) -> Result<(), RpcError> {
@@ -379,20 +379,20 @@ async fn git_clone(url: &str, git_ref: Option<&str>, dest: &Path) -> Result<(), 
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let child = cmd.spawn().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
-            RpcError::unavailable("git is not installed (needed to import from a URL)")
+            RpcError::unavailable("git is not installed (needed to import from a URL)").with_detail_code("git_missing")
         } else {
-            RpcError::unavailable(format!("could not start git: {e}"))
+            RpcError::unavailable(format!("could not start git: {e}")).with_detail_code("git_failed")
         }
     })?;
     let out = match tokio::time::timeout(GIT_TIMEOUT, child.wait_with_output()).await {
         Ok(Ok(o)) => o,
-        Ok(Err(e)) => return Err(RpcError::unavailable(format!("git failed: {e}"))),
-        Err(_) => return Err(RpcError::unavailable("git clone timed out")),
+        Ok(Err(e)) => return Err(RpcError::unavailable(format!("git failed: {e}")).with_detail_code("git_failed")),
+        Err(_) => return Err(RpcError::unavailable("git clone timed out").with_detail_code("git_timeout")),
     };
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr);
         let last = msg.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("git clone failed");
-        return Err(RpcError::invalid(format!("git clone failed: {}", last.trim())));
+        return Err(RpcError::invalid(format!("git clone failed: {}", last.trim())).with_detail_code("git_failed"));
     }
     Ok(())
 }
@@ -876,9 +876,11 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let result = if let Some(rf) = p_str(p, "ref").filter(|_| !url_given) {
         install_catalog_entry(ctx, &r, split_ref(rf)).await?.plugin
     } else if let Some(path) = p_str(p, "path").filter(|_| !url_given) {
-        let dir = PathBuf::from(path);
+        // `~/skills/my-skill` (the hint the page shows) means the home folder: there is no shell to expand it
+        let path = pm_media::expand_home(path);
+        let dir = PathBuf::from(&path);
         if !dir.is_dir() {
-            return Err(RpcError::invalid(format!("folder not found: {path}")));
+            return Err(RpcError::invalid(format!("folder not found: {path}")).with_detail_code("folder_not_found"));
         }
         let dir = join_subdir(&dir, p_str(p, "subdir"))?;
         if is_marketplace_root(&dir) {
@@ -917,7 +919,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Option<String>, dir: PathBuf) -> RpcResult {
     let text = std::fs::read_to_string(dir.join(".claude-plugin").join("marketplace.json")).map_err(|_| RpcError::invalid("no .claude-plugin/marketplace.json found"))?;
     let market = sk::parse_marketplace(&text)?;
-    let id = sk::sanitize_plugin_name(&market.name);
+    let id = marketplace_id(r, &sk::sanitize_plugin_name(&market.name), &dir);
     let r2 = r.clone();
     let (origin, dir2, url2, id2) = (origin.to_string(), dir.clone(), url.clone(), id.clone());
     tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
@@ -932,12 +934,29 @@ async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Op
     Ok(json!({ "kind": "marketplace", "id": id, "name": market.name, "plugins": market.plugins.len() }))
 }
 
+/// The id a newly added marketplace is listed under. A bundled collection keeps its id (the catalog would hide an
+/// added marketplace with the same id, and both would share list keys): an added one gets `-2`, `-3`, ... The same
+/// folder added again keeps its earlier id, so it replaces its own entry.
+fn marketplace_id(r: &Roots, base: &str, dir: &Path) -> String {
+    let bundled: HashSet<String> = r.bundled.as_ref().map(|b| sk::bundled_collections(b).into_iter().map(|(id, _, _)| id).collect()).unwrap_or_default();
+    let index = read_index(r);
+    let path = dir.display().to_string();
+    let taken = |id: &str| bundled.contains(id) || index.iter().any(|e| e["id"].as_str() == Some(id) && e["path"].as_str() != Some(path.as_str()));
+    if !taken(base) {
+        return base.to_string();
+    }
+    (2..).map(|n| format!("{base}-{n}")).find(|id| !taken(id)).unwrap_or_else(|| base.to_string())
+}
+
 async fn marketplace_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
     if let Some(path) = p_str(p, "path") {
-        let dir = PathBuf::from(path);
+        let dir = PathBuf::from(pm_media::expand_home(path));
+        if !dir.is_dir() {
+            return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("folder_not_found"));
+        }
         if !dir.join(".claude-plugin").join("marketplace.json").is_file() {
-            return Err(RpcError::invalid("no .claude-plugin/marketplace.json in that folder"));
+            return Err(RpcError::invalid("no .claude-plugin/marketplace.json in that folder").with_detail_code("not_marketplace"));
         }
         return register_marketplace(ctx, &r, "folder", None, dir).await;
     }
@@ -948,7 +967,7 @@ async fn marketplace_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let guard = TempDir(tmp.clone());
     git_clone(&url, p_str(p, "ref"), &tmp).await?;
     if !tmp.join(".claude-plugin").join("marketplace.json").is_file() {
-        return Err(RpcError::invalid("the repository has no .claude-plugin/marketplace.json"));
+        return Err(RpcError::invalid("the repository has no .claude-plugin/marketplace.json").with_detail_code("not_marketplace"));
     }
     let market = sk::parse_marketplace(&std::fs::read_to_string(tmp.join(".claude-plugin").join("marketplace.json")).map_err(|e| RpcError::invalid(e.to_string()))?)?;
     let dest = base.join(sk::sanitize_plugin_name(&market.name));

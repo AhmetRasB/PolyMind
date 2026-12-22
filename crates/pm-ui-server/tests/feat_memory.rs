@@ -324,3 +324,53 @@ async fn web_search_status_lists_free_options_from_the_catalog() {
     assert!(opts.iter().all(|o| o["name"].is_string()));
     h.server.stop().await;
 }
+
+#[tokio::test]
+async fn memory_fixes_search_edit_import_and_off_state() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    // Turkish dotted / dotless I match in any case
+    c.request("polymind.memory.add", json!({ "content": "Lives in İstanbul" })).await;
+    for q in ["istanbul", "ISTANBUL", "İSTANBUL"] {
+        assert_eq!(c.request("polymind.memory.entries", json!({ "query": q })).await["total"], 1, "{q}");
+    }
+    // adding the same text again says it already existed
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    let again = c.request("polymind.memory.add", json!({ "content": "Lives in İstanbul" })).await;
+    assert_eq!(again["existed"], true);
+    // editing into another memory's text is refused with a code; editing a deleted memory says not_found
+    let other = c.request("polymind.memory.add", json!({ "content": "double click test" })).await;
+    assert_eq!(other["existed"], false);
+    let id = other["memory"]["id"].as_str().unwrap().to_string();
+    let r = c.request_raw("polymind.memory.update", json!({ "id": id, "content": "Lives in İstanbul" })).await;
+    assert_eq!(r["error"]["details"]["code"], "duplicate");
+    c.request("polymind.memory.forget", json!({ "id": id })).await;
+    let r = c.request_raw("polymind.memory.update", json!({ "id": id, "content": "x" })).await;
+    assert_eq!(r["error"]["details"]["code"], "not_found");
+
+    // a switched-off memory stays off through a JSON export and import
+    let m = c.request("polymind.memory.add", json!({ "content": "quiet fact" })).await["memory"].clone();
+    c.request("polymind.memory.setDisabled", json!({ "id": m["id"], "disabled": true })).await;
+    let js = c.request("polymind.memory.export", json!({ "format": "json" })).await;
+    let md = c.request("polymind.memory.export", json!({ "format": "markdown" })).await;
+    assert!(md["content"].as_str().unwrap().contains("- quiet fact _(off)_\n"), "{md}");
+    h.knowledge.clear_memories(None).await.unwrap();
+    let pv = c.request("polymind.memory.importPreview", json!({ "text": js["content"] })).await;
+    c.request("polymind.memory.import", json!({ "items": pv["items"] })).await;
+    let all = c.request("polymind.memory.entries", json!({})).await;
+    let quiet = all["memories"].as_array().unwrap().iter().find(|m| m["content"] == "quiet fact").unwrap();
+    assert_eq!(quiet["disabled"], true);
+
+    // a long list can be imported in parts: entries already saved do not use up the limit
+    h.knowledge.clear_memories(None).await.unwrap();
+    let text: String = (0..1200).map(|i| format!("- fact number {i}\n")).collect();
+    let pv = c.request("polymind.memory.importPreview", json!({ "text": text })).await;
+    assert_eq!(pv["counts"]["new"], 1000);
+    assert_eq!(pv["truncated"], true);
+    let news: Vec<Value> = pv["items"].as_array().unwrap().iter().filter(|i| i["status"] == "new").cloned().collect();
+    c.request("polymind.memory.import", json!({ "items": news })).await;
+    let pv = c.request("polymind.memory.importPreview", json!({ "text": text })).await;
+    assert_eq!(pv["counts"]["new"], 200);
+    assert_eq!(pv["truncated"], false);
+    h.server.stop().await;
+}

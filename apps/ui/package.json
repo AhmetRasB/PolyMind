@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "pnpm --filter openclaw-control-ui dev",
     "build": "pnpm --filter openclaw-control-ui build",
+    "build:remote": "pnpm --filter openclaw-control-ui build:remote",
+    "test:remote": "pnpm --filter openclaw-control-ui test:remote",
     "preview": "pnpm --filter openclaw-control-ui preview",
     "gen:validators": "node scripts/prepare-protocol-validators.mjs --force"
   },

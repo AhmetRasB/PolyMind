@@ -43,6 +43,8 @@ jobs:
       - name: Cargo.toml and tauri.conf.json carry the same version
         run: |
           sh scripts/check-release-version.sh "v$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+      - name: Pre-push check script tests
+        run: sh scripts/prepush-check.test.sh
       - uses: pnpm/action-setup@v4
         with:
           version: 11
@@ -54,10 +56,14 @@ jobs:
       - run: pnpm install --frozen-lockfile
         working-directory: apps/ui
       # vitest is not a dependency of the UI package, so it runs through npx at a fixed version.
-      # chat-composer-mention-menu-state.polymind.test.ts is left out until it can run outside a browser: under the UI's
-      # Vite config its import chain loads micromark's DOM-only entry and fails with "document is not defined".
       - name: UI unit tests
-        run: npx --yes vitest@5.1.2 run --exclude "src/pages/chat/components/chat-composer-mention-menu-state.polymind.test.ts"
+        run: npx --yes vitest@5.1.2 run
         working-directory: apps/ui/ui
+      - name: Phone client unit tests
+        run: pnpm test:remote
+        working-directory: apps/ui
       - run: pnpm build
+        working-directory: apps/ui
+      - name: Phone client build
+        run: pnpm build:remote
         working-directory: apps/ui

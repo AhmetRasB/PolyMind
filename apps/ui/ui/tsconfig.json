@@ -6,7 +6,6 @@
     "jsxImportSource": "@solidjs/web",
     "rootDir": ".."
   },
-  "files": ["../src/config/sessions/session-entry.test-compat.d.ts"],
   "include": [
     "**/*.ts",
     "**/*.tsx",

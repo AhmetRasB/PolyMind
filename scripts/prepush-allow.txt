@@ -1,0 +1,6 @@
+# Files whose key-shaped strings are reviewed test fakes (one repository-relative path per line).
+# scripts/prepush-check.sh does not report key-shaped strings in these files. Private words are still checked.
+crates/pm-relay/tests/common/mod.rs
+crates/pm-remote/examples/remote_dev_desktop.rs
+crates/pm-remote/tests/common/mod.rs
+crates/pm-ui-server/src/logcap.rs

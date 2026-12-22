@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, looksLikeGitSource, skillErrorCode, unsupportedGitSource } from "./logic.ts";
 
 const entry = { displayName: "Sales", name: "sales", kind: "git" as const, url: "https://github.com/o/r", collection: "Bundled", skills: 3, commands: 2, mcpServers: ["crm"], license: "MIT", version: "1.0.0" };
 
@@ -51,5 +51,35 @@ describe("unsupportedGitSource", () => {
     for (const v of ["https://github.com/o/r", "owner/repo", "~/skills/x", "./x", "C:\\skills\\x", "/Users/me/my@skills"]) {
       expect(unsupportedGitSource(v), v).toBe(false);
     }
+  });
+});
+
+describe("catalogMatches", () => {
+  const e = { name: "sales", displayName: "Sales", description: "Prospecting and İstanbul pipeline reviews", category: "business" };
+  it("filters by every word, case-insensitively, Turkish capitals too", () => {
+    expect(catalogMatches(e, "")).toBe(true);
+    expect(catalogMatches(e, "SALES")).toBe(true);
+    expect(catalogMatches(e, "pipeline sales")).toBe(true);
+    expect(catalogMatches(e, "istanbul")).toBe(true);
+    expect(catalogMatches(e, "zzzz")).toBe(false);
+    expect(catalogMatches(e, "sales zzzz")).toBe(false);
+  });
+});
+
+describe("skill errors and sources", () => {
+  it("reads stable codes and known engine messages", () => {
+    expect(skillErrorCode({ details: { code: "folder_not_found" } })).toBe("folder_not_found");
+    expect(skillErrorCode(new Error("invalid: no skills (SKILL.md), commands or MCP servers found in this folder"))).toBe("no_content");
+    expect(skillErrorCode(new Error("io: No such file or directory (os error 2)"))).toBe("busy");
+    expect(skillErrorCode(new Error("something else"))).toBeNull();
+  });
+  it("names the GitHub download behind owner/repo", () => {
+    expect(githubShorthandUrl("skills/my-skill")).toBe("https://github.com/skills/my-skill");
+    expect(githubShorthandUrl("https://github.com/o/r")).toBeNull();
+    expect(githubShorthandUrl("/Users/me/skills/x")).toBeNull();
+  });
+  it("tells a user-added marketplace from the bundled catalog", () => {
+    expect(installFacts({ ...entry, kind: "local", origin: "folder" }).bundled).toBe(false);
+    expect(installFacts({ ...entry, kind: "local" }).bundled).toBe(true);
   });
 });

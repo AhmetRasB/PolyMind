@@ -29,7 +29,11 @@ const KV_KEY: &str = "mcp/servers";
 const KV_APPROVED: &str = "mcp/approved-tools";
 const MAX_RESTARTS: u32 = 3;
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `start_all` waits for every server to finish starting (a first `npx -y` run can download for a while).
 const SETTLE_TIMEOUT: Duration = Duration::from_secs(160);
+/// How long a call from the UI (switch on, restart, save) waits before it answers. A server that is still starting
+/// after this keeps starting in the background and reports through status events; the caller is not held for minutes.
+const INTERACTIVE_SETTLE: Duration = Duration::from_secs(10);
 
 /// Source of start generations, shared by every server. A per-entry counter would start again at 0 when a server is
 /// removed and added back under the same name, and the old instance's start / watch task would then take the new
@@ -240,7 +244,7 @@ impl McpManager {
         for n in &names {
             self.begin(n);
         }
-        futures::future::join_all(names.iter().map(|n| self.wait_settled(n))).await;
+        futures::future::join_all(names.iter().map(|n| self.wait_settled(n, SETTLE_TIMEOUT))).await;
     }
 
     pub async fn list(&self) -> Vec<McpServerStatus> {
@@ -249,7 +253,7 @@ impl McpManager {
 
     pub async fn save(self: &Arc<Self>, cfg: McpServerConfig) -> PmResult<McpServerStatus> {
         let name = self.upsert(cfg).await?;
-        self.wait_settled(&name).await;
+        self.wait_settled(&name, INTERACTIVE_SETTLE).await;
         self.status_of(&name).ok_or_else(|| PmError::NotFound(name))
     }
 
@@ -294,7 +298,7 @@ impl McpManager {
         self.persist().await?;
         self.begin(name);
         if enabled {
-            self.wait_settled(name).await;
+            self.wait_settled(name, INTERACTIVE_SETTLE).await;
         }
         Ok(())
     }
@@ -304,7 +308,7 @@ impl McpManager {
             return Err(PmError::NotFound(format!("MCP server '{name}'")));
         }
         self.begin(name);
-        self.wait_settled(name).await;
+        self.wait_settled(name, INTERACTIVE_SETTLE).await;
         self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
     }
 
@@ -329,7 +333,7 @@ impl McpManager {
         for c in cfgs {
             names.push(self.upsert(c).await?);
         }
-        futures::future::join_all(names.iter().map(|n| self.wait_settled(n))).await;
+        futures::future::join_all(names.iter().map(|n| self.wait_settled(n, INTERACTIVE_SETTLE))).await;
         Ok(names.iter().filter_map(|n| self.status_of(n)).collect())
     }
 
@@ -512,8 +516,8 @@ impl McpManager {
         Ok(name)
     }
 
-    async fn wait_settled(&self, name: &str) {
-        let deadline = Instant::now() + SETTLE_TIMEOUT;
+    async fn wait_settled(&self, name: &str, limit: Duration) {
+        let deadline = Instant::now() + limit;
         loop {
             match self.lock().iter().find(|e| e.cfg.name == name).map(|e| e.state) {
                 Some(McpServerState::Starting) if Instant::now() < deadline => {}

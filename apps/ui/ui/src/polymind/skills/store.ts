@@ -4,7 +4,8 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
-import { tl } from "./strings.ts";
+import { skillErrorCode, type SkillErrorCode } from "./logic.ts";
+import { tl, type SkillStringKey } from "./strings.ts";
 
 export type PluginView = {
   name: string;
@@ -116,8 +117,25 @@ export function say(tone: "success" | "danger" | "info", text: string) {
   }
 }
 
+const ERROR_TEXT: Record<SkillErrorCode, SkillStringKey> = {
+  folder_not_found: "errFolderNotFound",
+  not_marketplace: "errNotMarketplace",
+  git_missing: "errGitMissing",
+  git_failed: "errGitFailed",
+  git_timeout: "errGitTimeout",
+  only_https: "impOnlyHttps",
+  no_content: "errNoContent",
+  busy: "errBusy",
+};
+
+/** A failed call in the UI language: known reasons get a plain sentence, anything else keeps the server's text. */
+export function errorText(e: unknown): string {
+  const code = skillErrorCode(e);
+  return code ? tl(ERROR_TEXT[code]) : tl("errOther", { message: formatUiError(e) });
+}
+
 export function fail(e: unknown) {
-  say("danger", formatUiError(e));
+  say("danger", errorText(e));
 }
 
 let loadSeq = 0;
@@ -161,6 +179,7 @@ export const installRef = (ref: string) => call<InstallResult>(METHOD.install, {
 export const importFrom = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.install, source);
 export const uninstallPlugin = (name: string) => call(METHOD.uninstall, { name });
 export const setPluginEnabled = (name: string, enabled: boolean) => call(METHOD.setEnabled, { kind: "plugin", key: name, enabled });
+export const setSkillEnabled = (key: string, enabled: boolean) => call(METHOD.setEnabled, { kind: "skill", key, enabled });
 export const addMarketplace = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.marketAdd, source);
 export const removeMarketplace = (id: string) => call(METHOD.marketRemove, { id });
 export const mcpPreview = (plugin: string) => call<{ servers: McpServerPreview[] }>(METHOD.mcpPreview, { plugin });

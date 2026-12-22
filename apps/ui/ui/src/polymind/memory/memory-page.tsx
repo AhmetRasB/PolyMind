@@ -34,7 +34,7 @@ import {
   type MemoryOverview,
   type ProjectScope,
 } from "./logic.ts";
-import { downloadText, errText, MEMORY_METHODS as M, sig, useMemoryGateway } from "./store.ts";
+import { charCount, downloadText, errCode, errText, MEMORY_METHODS as M, sig, useMemoryGateway } from "./store.ts";
 import { mt } from "./strings.ts";
 import "../../styles/config.css";
 import "../../styles/sessions.css";
@@ -57,6 +57,10 @@ export function MemoryPage() {
   const [overview, setOverview] = sig<MemoryOverview | null>(null);
   const [entries, setEntries] = sig<MemoryEntry[] | null>(null);
   const [error, setError] = sig<string | null>(null);
+  // Retry only helps when loading failed: a refused change (too long, duplicate) shows no Retry button
+  const [loadFailed, setLoadFailed] = sig(false);
+  // newest-first list size the server holds back beyond `limit`
+  const [listTotal, setListTotal] = sig(0);
   const [scope, setScope] = sig<string>("all");
   const [query, setQuery] = sig(initialQuery());
   const [text, setText] = sig("");
@@ -97,17 +101,20 @@ export function MemoryPage() {
   async function loadEntries() {
     const mine = ++seq;
     try {
-      const res = await gw.call<{ memories: MemoryEntry[] }>(M.entries, {
+      const res = await gw.call<{ memories: MemoryEntry[]; total?: number }>(M.entries, {
         ...scopeParams(current()),
         ...(query().trim() ? { query: query().trim() } : {}),
       });
       if (mine === seq) {
         setEntries(res.memories);
+        setListTotal(res.total ?? res.memories.length);
         setError(null);
+        setLoadFailed(false);
       }
     } catch (e) {
       if (mine === seq) {
         setError(errText(e));
+        setLoadFailed(true);
         setEntries((prev) => prev ?? []);
       }
     }
@@ -118,6 +125,7 @@ export function MemoryPage() {
       await loadOverview();
     } catch (e) {
       setError(errText(e));
+      setLoadFailed(true);
     }
     await loadEntries();
   }
@@ -173,8 +181,14 @@ export function MemoryPage() {
     showToast({ message, severity });
   };
 
-  /** Runs one change at a time; false when it failed (the error is shown). */
+  // A plain flag, not the `busy` signal: a double click in the same tick still reads the old signal value.
+  let working = false;
+  /** Runs one change at a time; false when it failed or another change was still running (the error is shown). */
   async function guarded(work: () => Promise<void>): Promise<boolean> {
+    if (working) {
+      return false;
+    }
+    working = true;
     setBusy(true);
     try {
       await work();
@@ -182,8 +196,10 @@ export function MemoryPage() {
       return true;
     } catch (e) {
       setError(errText(e));
+      setLoadFailed(false);
       return false;
     } finally {
+      working = false;
       setBusy(false);
     }
   }
@@ -211,18 +227,19 @@ export function MemoryPage() {
     if (!content) {
       return;
     }
-    if (content.length > MAX_CHARS) {
+    if (charCount(content) > MAX_CHARS) {
       setError(mt("tooLong"));
+      setLoadFailed(false);
       return;
     }
     const target = parseScope(addValue());
     await guarded(async () => {
-      await gw.call(M.add, {
+      const res = await gw.call<{ existed?: boolean }>(M.add, {
         content,
         ...(target.scope === "project" && target.projectKey ? { projectId: target.projectKey } : {}),
       });
       setText("");
-      toast(mt("toastAdded"));
+      toast(res.existed ? mt("toastExisted") : mt("toastAdded"));
       await reload();
     });
   }
@@ -232,13 +249,26 @@ export function MemoryPage() {
     if (!content) {
       return;
     }
-    if (content.length > MAX_CHARS) {
+    if (charCount(content) > MAX_CHARS) {
       setError(mt("tooLong"));
+      setLoadFailed(false);
       return;
     }
     await guarded(async () => {
       if (content !== m.content) {
-        await gw.call(M.update, { id: m.id, content });
+        try {
+          await gw.call(M.update, { id: m.id, content });
+        } catch (e) {
+          const code = errCode(e);
+          if (code === "not_found") {
+            // deleted in another window or by the assistant: close the editor and show the list as it is now
+            setEditing(null);
+            toast(mt("toastGone"), "error");
+            await reload();
+            return;
+          }
+          throw code === "duplicate" ? new Error(mt("editDuplicate")) : e;
+        }
         toast(mt("toastUpdated"));
       }
       closeEdit(m.id);
@@ -258,8 +288,8 @@ export function MemoryPage() {
       return;
     }
     await guarded(async () => {
-      await gw.call(M.forget, { id: m.id });
-      toast(mt("toastDeleted"));
+      const res = await gw.call<{ forgotten?: boolean }>(M.forget, { id: m.id });
+      toast(res.forgotten === false ? mt("toastGone") : mt("toastDeleted"));
       await reload();
     });
   }
@@ -301,7 +331,7 @@ export function MemoryPage() {
     }
     const n = memoryCount(overview(), current());
     const ok = await showConfirmDialog({
-      title: mt("clearTitle", { n }),
+      title: n === 1 ? mt("clearTitleOne") : mt("clearTitle", { n }),
       message: mt("clearMessage"),
       confirmLabel: mt("delete"),
       danger: true,
@@ -314,7 +344,7 @@ export function MemoryPage() {
         scope: s.scope,
         ...(s.projectKey ? { projectKey: s.projectKey } : {}),
       });
-      toast(mt("clearToast", { n: res.removed }));
+      toast(res.removed === 1 ? mt("clearToastOne") : mt("clearToast", { n: res.removed }));
       setScope("all");
       await reload();
     });
@@ -336,13 +366,13 @@ export function MemoryPage() {
         } catch {
           throw new Error(mt("exportFailed", { e: mt("clipboardBlocked") }));
         }
-        toast(mt("exportCopied", { n: res.count }));
+        toast(res.count === 1 ? mt("exportCopiedOne") : mt("exportCopied", { n: res.count }));
         return;
       }
       const stamp = fileNameStamp(new Date());
       const file = res.filename.replace(/(\.\w+)$/, `-${stamp}$1`);
       if (downloadText(file, res.content, format === "json" ? "application/json" : "text/markdown")) {
-        toast(mt("exportDone", { n: res.count, file }));
+        toast(res.count === 1 ? mt("exportDoneOne", { file }) : mt("exportDone", { n: res.count, file }));
       } else {
         throw new Error(mt("exportFailed", { e: mt("downloadBlocked") }));
       }
@@ -368,10 +398,18 @@ export function MemoryPage() {
 
   const countText = () => {
     const list = entries() ?? [];
-    const n = list.length;
+    // the server sends the newest rows up to its limit: count all of them, and say when some are not listed
+    const n = Math.max(listTotal(), list.length);
     const base = n === 1 ? mt("countOne") : mt("countMany", { n });
     const off = offCount(list);
-    return off > 0 ? `${base} · ${mt("countOff", { n: off })}` : base;
+    const parts = [base];
+    if (off > 0) {
+      parts.push(mt("countOff", { n: off }));
+    }
+    if (n > list.length) {
+      parts.push(mt("countTruncated", { shown: list.length, total: n }));
+    }
+    return parts.join(" · ");
   };
 
   return (
@@ -406,7 +444,7 @@ export function MemoryPage() {
             <p class="pm-memory-hint">{mt("memIntro")}</p>
             <Show when={error()}>
               {(e) => (
-                <InlineAlert tone="danger" onDismiss={() => setError(null)} dismissLabel={mt("close")} action={<RetryAction onRetry={() => void reload()} label={mt("retry")} />}>
+                <InlineAlert tone="danger" onDismiss={() => setError(null)} dismissLabel={mt("close")} action={loadFailed() ? <RetryAction onRetry={() => void reload()} label={mt("retry")} /> : undefined}>
                   {e()}
                 </InlineAlert>
               )}
@@ -427,7 +465,7 @@ export function MemoryPage() {
                     aria-label={mt("addTitle")}
                     placeholder={mt("addPlaceholder")}
                     value={text()}
-                    maxlength={MAX_CHARS}
+                    maxlength={MAX_CHARS * 2}
                     onInput={(event) => setText(event.currentTarget.value)}
                   />
                   <label class="pm-memory-add__scope">
@@ -447,8 +485,8 @@ export function MemoryPage() {
                     {mt("add")}
                   </button>
                 </form>
-                <Show when={text().length > MAX_CHARS * 0.8}>
-                  <span class="pm-memory-counter">{mt("chars", { n: text().length })}</span>
+                <Show when={charCount(text()) > MAX_CHARS * 0.8}>
+                  <span class="pm-memory-counter">{mt("chars", { n: charCount(text()) })}</span>
                 </Show>
               </div>
             </SettingsSection>
@@ -579,7 +617,7 @@ export function MemoryPage() {
                                 type="text"
                                 aria-label={mt("editMemory")}
                                 value={editText()}
-                                maxlength={MAX_CHARS}
+                                maxlength={MAX_CHARS * 2}
                                 ref={(el) => setTimeout(() => el.focus(), 0)}
                                 onInput={(event) => setEditText(event.currentTarget.value)}
                               />

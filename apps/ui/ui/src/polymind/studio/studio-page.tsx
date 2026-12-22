@@ -1,5 +1,5 @@
 // POLYMIND: Studio page. Tools (MCP), Media, Library (knowledge + memory), Documents.
-import { createSignal, Match, onSettled, Show, Switch } from "solid-js";
+import { createMemo, createSignal, Match, onSettled, Show, Switch } from "solid-js";
 import { ShellLayoutBoundary } from "../../app/shell-layout-traits-solid.tsx";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { HubTabs } from "../../components/solid/hub-tabs.tsx";
@@ -11,7 +11,6 @@ import { ps } from "./i18n.ts";
 import { LibraryPanel } from "./library-panel.tsx";
 import { MediaPanel } from "./media-panel.tsx";
 import { McpPanel } from "./mcp-panel.tsx";
-import { Unavailable } from "./ui.tsx";
 import "../../styles/config.css";
 import "../../styles/sessions.css";
 import "./studio.css";
@@ -43,6 +42,15 @@ export function StudioPage() {
     }, 250);
     return () => clearInterval(timer);
   });
+  // Once the panels have been shown they stay mounted through a dropped connection, so a typed prompt or an open
+  // dialog survives a reconnect; a status line says what is going on instead of "not set up in this build".
+  let seenConnected = false;
+  const mounted = createMemo(() => {
+    if (gateway.connected()) {
+      seenConnected = true;
+    }
+    return seenConnected;
+  });
   const select = (next: Tab) => {
     lastQuery = next;
     setTab(next);
@@ -70,7 +78,12 @@ export function StudioPage() {
               onSelect={select}
             />
           </div>
-          <Show when={gateway.connected()} fallback={<Unavailable />}>
+          <Show when={!gateway.connected()}>
+            <div class="settings-empty" role="status">
+              {mounted() ? ps("common.reconnecting") : ps("common.connecting")}
+            </div>
+          </Show>
+          <Show when={mounted()}>
             <Switch>
               <Match when={tab() === "tools"}>
                 <McpPanel gateway={gateway} />

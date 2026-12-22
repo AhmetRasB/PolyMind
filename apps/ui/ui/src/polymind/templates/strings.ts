@@ -49,6 +49,10 @@ const S = {
   fDesc: ["Description (optional)", "Açıklama (isteğe bağlı)"],
   fPrompt: ["Prompt", "İstem"],
   fPromptPh: ["What should the model do?", "Model ne yapsın?"],
+  fPromptHint: [
+    "End the prompt with a colon (:) when you want to add your own text first: the chat then opens with the prompt in the message box instead of sending it.",
+    "Önce kendi metninizi eklemek istiyorsanız istemi iki nokta (:) ile bitirin: sohbet istemi göndermek yerine mesaj kutusunda açar.",
+  ],
   fModel: ["Model", "Model"],
   fMode: ["Mode", "Mod"],
   fProject: ["Project", "Proje"],
@@ -111,8 +115,8 @@ const S = {
   s4Name: ["Summarize a text", "Metni özetle"],
   s4Desc: ["Short summary with the key points.", "Ana noktalarla kısa özet."],
   s4Prompt: [
-    "Summarize the text I paste below in five bullet points, then add one sentence that says what to do next.\n\n",
-    "Aşağıya yapıştıracağım metni beş maddede özetle, sonra bundan sonra ne yapılacağını söyleyen tek bir cümle ekle.\n\n",
+    "Summarize the text below in five bullet points, then add one sentence that says what to do next. The text:",
+    "Aşağıdaki metni beş maddede özetle, sonra bundan sonra ne yapılacağını söyleyen tek bir cümle ekle. Metin:",
   ],
 } as const satisfies Record<string, Entry>;
 

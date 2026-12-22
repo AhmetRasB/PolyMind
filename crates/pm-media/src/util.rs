@@ -42,7 +42,64 @@ fn env_first(names: &[&str]) -> Option<String> {
     names.iter().find_map(|n| std::env::var(n).ok().filter(|v| !v.trim().is_empty()))
 }
 
-/// Secret (label "default") or environment variable.
+/// Where the Accounts page (pm-router) lists the key labels of a provider: `router/keys/<provider>` holds a JSON
+/// array of `pm_types::KeyInfo`. Keep in sync with `pm_router::state::KEYS_PREFIX`.
+pub const ACCOUNT_KEYS_PREFIX: &str = "router/keys/";
+
+/// A `SecretStore` view that also finds keys added on the Accounts page.
+///
+/// Media providers ask for the label `"default"`. The Accounts page saves keys as `key-1`, `key-2` or a label the
+/// user picked, so a plain lookup never saw them. When `"default"` is empty, this view tries the provider's enabled
+/// Accounts keys in priority order. Other labels (for example Cloudflare's `account_id`) are looked up as they are.
+pub struct AccountSecrets {
+    inner: Arc<dyn SecretStore>,
+    store: Arc<dyn pm_types::Store>,
+}
+
+impl AccountSecrets {
+    pub fn new(inner: Arc<dyn SecretStore>, store: Arc<dyn pm_types::Store>) -> Self {
+        Self { inner, store }
+    }
+
+    /// Enabled Accounts key labels of a provider, lowest priority value first.
+    async fn account_labels(&self, provider_id: &str) -> Vec<String> {
+        let Ok(Some(v)) = self.store.kv_get(&format!("{ACCOUNT_KEYS_PREFIX}{provider_id}")).await else { return vec![] };
+        let Ok(mut keys) = serde_json::from_value::<Vec<pm_types::KeyInfo>>(v) else { return vec![] };
+        keys.retain(|k| k.enabled);
+        keys.sort_by_key(|k| k.priority);
+        keys.into_iter().map(|k| k.label).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl SecretStore for AccountSecrets {
+    async fn get(&self, provider_id: &str, label: &str) -> Option<String> {
+        if let Some(v) = self.inner.get(provider_id, label).await.filter(|v| !v.trim().is_empty()) {
+            return Some(v);
+        }
+        if label != "default" {
+            return None;
+        }
+        for l in self.account_labels(provider_id).await {
+            if l == "default" {
+                continue;
+            }
+            if let Some(v) = self.inner.get(provider_id, &l).await.filter(|v| !v.trim().is_empty()) {
+                return Some(v);
+            }
+        }
+        None
+    }
+    async fn set(&self, provider_id: &str, label: &str, secret: &str) -> Result<(), String> {
+        self.inner.set(provider_id, label, secret).await
+    }
+    async fn delete(&self, provider_id: &str, label: &str) -> Result<(), String> {
+        self.inner.delete(provider_id, label).await
+    }
+}
+
+/// Secret (label "default", or a key added on the Accounts page when the store is an `AccountSecrets`) or
+/// environment variable.
 pub async fn api_key(secrets: &Arc<dyn SecretStore>, id: &str) -> Option<String> {
     if let Some(v) = secrets.get(id, "default").await.filter(|v| !v.trim().is_empty()) {
         return Some(v.trim().to_string());

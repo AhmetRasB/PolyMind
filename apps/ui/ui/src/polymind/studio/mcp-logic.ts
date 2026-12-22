@@ -225,3 +225,11 @@ export function firstCommandWord(commandLine: string): string {
 export function serverDomId(name: string): string {
   return `studio-mcp-${encodeURIComponent(name).replace(/[^A-Za-z0-9-]/gu, "_")}`;
 }
+
+/**
+ * Text folded for a case-insensitive search that works for Turkish too: "İNCELER", "INCELER" and "inceler" all
+ * match, whatever the UI language (plain `toLowerCase` turns "İ" into "i" plus a combining dot).
+ */
+export function foldSearch(text: string): string {
+  return text.toLocaleLowerCase("tr").replace(/ı/g, "i").normalize("NFKD").replace(/\u0307/g, "");
+}

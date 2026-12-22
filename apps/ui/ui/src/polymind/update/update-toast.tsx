@@ -6,8 +6,8 @@ import {
   acknowledgeUpdated, cancelWarning, closePopup, installAndRestart, popupClosed, restartNow, retryInstall, skipVersion,
   snoozeVersion, startUpdateWatcher, updateBusy, updateCallError, updateState, updateWarning,
 } from "./store.ts";
-import { clampPercent, formatBytes, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
-import { errorWords, kindLabel, percentText, tu } from "./strings.ts";
+import { clampPercent, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
+import { errorWords, kindLabel, percentText, sizeText, tu } from "./strings.ts";
 import "./update.css";
 
 export function UpdateProgressBar(props: { percent: number | null; label: string }) {
@@ -89,12 +89,17 @@ export function UpdateToast() {
               <h3 class="pm-upd__title">{tu("downloadingTitle", { version: version() })}</h3>
               <UpdateProgressBar percent={percent()} label={tu("progressLabel")} />
               <p class="pm-upd__sub">
-                <Show when={percent() !== null} fallback={formatBytes(s()?.progress?.downloaded ?? 0)}>
+                <Show when={percent() !== null} fallback={sizeText(s()?.progress?.downloaded ?? 0)}>
                   {percentText(percent() ?? 0)}
-                  <Show when={s()?.progress?.total}>{(t) => <> · {formatBytes(s()?.progress?.downloaded ?? 0)} / {formatBytes(t())}</>}</Show>
+                  <Show when={s()?.progress?.total}>{(t) => <> · {sizeText(s()?.progress?.downloaded ?? 0)} / {sizeText(t())}</>}</Show>
                 </Show>
               </p>
               <p class="pm-upd__sub">{tu("downloadingHint")}</p>
+              <div class="pm-upd__actions">
+                <button type="button" class="btn btn--sm" onClick={closePopup}>
+                  {tu("hide")}
+                </button>
+              </div>
             </Show>
 
             <Show when={mode() === "ready"}>
@@ -143,10 +148,42 @@ export function UpdateToast() {
         {(w) => {
           const running = () => w().running;
           let cancel: HTMLButtonElement | undefined;
+          let dialog: HTMLDivElement | undefined;
           onSettled(() => cancel?.focus());
+          // aria-modal: Tab and Shift+Tab stay inside the dialog
+          const trapTab = (e: KeyboardEvent) => {
+            if (e.key !== "Tab" || !dialog) {
+              return;
+            }
+            const items = [...dialog.querySelectorAll<HTMLElement>("button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])")];
+            const first = items[0];
+            const last = items[items.length - 1];
+            if (!first || !last) {
+              return;
+            }
+            const active = document.activeElement;
+            if (e.shiftKey && (active === first || !dialog.contains(active))) {
+              e.preventDefault();
+              last.focus();
+            } else if (!e.shiftKey && (active === last || !dialog.contains(active))) {
+              e.preventDefault();
+              first.focus();
+            }
+          };
           return (
-            <div class="pm-upd-backdrop" onClick={cancelWarning} onKeyDown={(e) => e.key === "Escape" && cancelWarning()}>
+            <div
+              class="pm-upd-backdrop"
+              onClick={cancelWarning}
+              onKeyDown={(e) => {
+                if (e.key === "Escape") {
+                  cancelWarning();
+                } else {
+                  trapTab(e);
+                }
+              }}
+            >
               <div
+                ref={dialog}
                 class="pm-upd-dialog"
                 role="alertdialog"
                 aria-modal="true"

@@ -16,7 +16,6 @@ const S = {
     "Skills are folders with a SKILL.md that teach the agent a task; plugins bundle skills, slash commands and MCP servers. Only a skill's name and description are sent to the model: the full text is loaded when it is needed. Nothing in a plugin is ever run when you install it.",
     "Beceriler, ajana bir işi öğreten ve SKILL.md içeren klasörlerdir; eklentiler beceri, slash komutu ve MCP sunucularını bir arada getirir. Modele yalnızca becerinin adı ve açıklaması gönderilir, tam metin gerektiğinde yüklenir. Bir eklentideki hiçbir şey kurulurken çalıştırılmaz.",
   ],
-  openSkills: ["Open the Skills page", "Beceriler sayfasını aç"],
   // import
   impTitle: ["Import", "İçe aktar"],
   impDesc: [
@@ -30,10 +29,14 @@ const S = {
     "Only https:// git links (or owner/repo for GitHub) can be imported. For a folder, paste its path.",
     "Yalnızca https:// git adresleri (veya GitHub için kullanici/depo) içe aktarılabilir. Bir klasör için yolunu yapıştırın.",
   ],
-  impDone: ["Installed {name}: {s} skills, {c} commands.", "{name} kuruldu: {s} beceri, {c} komut."],
+  impDone: ["Installed {name}: {what}.", "{name} kuruldu: {what}."],
   impMarket: ["Added the marketplace {name} with {n} plugins.", "{name} pazar yeri {n} eklentiyle eklendi."],
+  impMcpOne: [
+    "It includes 1 MCP server ({list}). It is not started: review it under MCP servers first.",
+    "1 MCP sunucusu içeriyor ({list}). Başlatılmadı: önce MCP sunucuları bölümünden gözden geçirin.",
+  ],
   impMcp: [
-    "It includes {n} MCP server(s) ({list}). They are not started: review them under MCP servers first.",
+    "It includes {n} MCP servers ({list}). They are not started: review them under MCP servers first.",
     "{n} MCP sunucusu içeriyor ({list}). Başlatılmadılar: önce MCP sunucuları bölümünden gözden geçirin.",
   ],
   impHooks: ["Hooks in this plugin are ignored; Polymind never runs them.", "Bu eklentideki kancalar (hooks) yok sayılır, Polymind bunları hiç çalıştırmaz."],
@@ -43,7 +46,12 @@ const S = {
   cfName: ["Name", "Ad"],
   cfSource: ["Source", "Kaynak"],
   cfSourceGit: ["downloaded from {url}", "{url} adresinden indirilir"],
-  cfSourceBundled: ["bundled catalog: {name}", "paketli katalog: {name}"],
+  cfSourceBundled: ["bundled catalog: {name}", "uygulamayla gelen katalog: {name}"],
+  cfSourceAdded: ["copied from the marketplace you added: {name}", "eklediğiniz pazar yerinden kopyalanır: {name}"],
+  cfImportGithub: [
+    "This looks like a GitHub repository: Polymind will download {url}. For a folder on this computer, enter its full path (starting with / or ~).",
+    "Bu bir GitHub deposuna benziyor: Polymind {url} adresinden indirir. Bu bilgisayardaki bir klasör için tam yolunu girin (/ ya da ~ ile başlayan).",
+  ],
   cfAdds: ["Adds", "Ekler"],
   cfAddsUnknown: ["The contents are shown after installing.", "İçeriği kurulumdan sonra görünür."],
   cfMcp: ["MCP servers (stay off until you approve each): {list}", "MCP sunucuları (siz tek tek onaylayana kadar kapalı kalır): {list}"],
@@ -54,8 +62,12 @@ const S = {
   instTitle: ["Installed plugins", "Kurulu eklentiler"],
   instDesc: ["Switch a plugin off to hide all its skills and commands without deleting it.", "Bir eklentiyi kapatınca tüm becerileri ve komutları silinmeden gizlenir."],
   instEmpty: ["No plugins installed yet. Pick some from the catalog below.", "Henüz eklenti kurulu değil. Aşağıdaki katalogdan seçin."],
-  counts: ["{s} skills · {c} commands", "{s} beceri · {c} komut"],
-  countsMcp: ["{s} skills · {c} commands · {m} MCP servers", "{s} beceri · {c} komut · {m} MCP sunucusu"],
+  skillsOne: ["1 skill", "1 beceri"],
+  skillsMany: ["{n} skills", "{n} beceri"],
+  commandsOne: ["1 command", "1 komut"],
+  commandsMany: ["{n} commands", "{n} komut"],
+  mcpOne: ["1 MCP server", "1 MCP sunucusu"],
+  mcpMany: ["{n} MCP servers", "{n} MCP sunucusu"],
   sourceCatalog: ["from the catalog", "katalogdan"],
   sourceFolder: ["from a folder", "klasörden"],
   sourceGit: ["from git", "git'ten"],
@@ -75,7 +87,8 @@ const S = {
   mcpProblem: ["cannot be used as is: {why}", "olduğu gibi kullanılamaz: {why}"],
   mcpNeedsSetup: ["Fill in the address in the plugin's .mcp.json first (it ships empty).", "Önce eklentinin .mcp.json dosyasında adresi doldurun (boş geliyor)."],
   mcpRun: ["Run {n} selected", "Seçilen {n} sunucuyu çalıştır"],
-  mcpResult: ["{n} server(s) started.", "{n} sunucu başlatıldı."],
+  mcpResultOne: ["1 server added.", "1 sunucu eklendi."],
+  mcpResult: ["{n} servers added.", "{n} sunucu eklendi."],
   // catalog
   catTitle: ["Catalog", "Katalog"],
   catDesc: ["Bundled collections and the marketplaces you add. Only what you install is used.", "Uygulamayla gelen koleksiyonlar ve eklediğiniz pazar yerleri. Yalnızca kurduklarınız kullanılır."],
@@ -101,8 +114,9 @@ const S = {
   mkRemoved: ["Removed the marketplace {name}.", "{name} pazar yeri kaldırıldı."],
   originGit: ["git", "git"],
   originFolder: ["folder", "klasör"],
+  mkPluginsOne: ["1 plugin", "1 eklenti"],
   mkPlugins: ["{n} plugins", "{n} eklenti"],
-  mkBundled: ["bundled", "paketli"],
+  mkBundled: ["Bundled", "Uygulamayla gelir"],
   // folders
   dirsTitle: ["Where skills live", "Becerilerin yeri"],
   dirsDesc: [
@@ -113,6 +127,27 @@ const S = {
   dirUser: ["Your skills", "Kendi becerileriniz"],
   dirBundled: ["Bundled catalog", "Paketli katalog"],
   skillTotal: ["{n} skills available to the agent", "Ajanın kullanabildiği {n} beceri"],
+  skillTotalOne: ["1 skill available to the agent", "Ajanın kullanabildiği 1 beceri"],
+  // skills outside plugins
+  ownTitle: ["Your skills", "Kendi becerileriniz"],
+  ownDesc: [
+    "Skills found in your skill folders and in the open project. Switch one off to hide it from the agent.",
+    "Beceri klasörlerinizde ve açık projede bulunan beceriler. Ajandan gizlemek için kapatın.",
+  ],
+  ownSource: ["from {where}", "kaynak: {where}"],
+  whereUser: ["your skill folder", "beceri klasörünüz"],
+  whereProject: ["this project", "bu proje"],
+  whereCompat: ["another app's skill folder", "başka bir uygulamanın beceri klasörü"],
+  whereBundled: ["the bundled catalog", "uygulamayla gelen katalog"],
+  // errors
+  errFolderNotFound: ["That folder was not found. Check the path (a path that starts with ~ means your home folder).", "Klasör bulunamadı. Yolu kontrol edin (~ ile başlayan yol ana klasörünüz demektir)."],
+  errNotMarketplace: ["This is not a marketplace: it has no .claude-plugin/marketplace.json. To install a single plugin, use Import above.", "Bu bir pazar yeri değil: .claude-plugin/marketplace.json dosyası yok. Tek bir eklenti kurmak için yukarıdaki İçe aktar'ı kullanın."],
+  errGitMissing: ["Git is not installed on this computer. Install git to import from a link, or import a folder instead.", "Bu bilgisayarda git kurulu değil. Bağlantıdan içe aktarmak için git kurun ya da bir klasörden içe aktarın."],
+  errGitFailed: ["Could not download the repository. Check the address and your internet connection.", "Depo indirilemedi. Adresi ve internet bağlantınızı kontrol edin."],
+  errGitTimeout: ["Downloading the repository took too long. Try again later.", "Depoyu indirmek çok uzun sürdü. Daha sonra yeniden deneyin."],
+  errNoContent: ["No skills (SKILL.md), commands or MCP servers were found in this folder.", "Bu klasörde beceri (SKILL.md), komut ya da MCP sunucusu bulunamadı."],
+  errBusy: ["A file Polymind needed was missing. If another install was running, wait for it to finish and try again.", "Polymind'ın ihtiyaç duyduğu bir dosya eksikti. Başka bir kurulum sürüyorsa bitmesini bekleyip yeniden deneyin."],
+  errOther: ["Failed: {message}", "Başarısız: {message}"],
 } as const satisfies Record<string, Entry>;
 
 export type SkillStringKey = keyof typeof S;

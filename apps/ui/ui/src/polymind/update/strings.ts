@@ -1,18 +1,23 @@
 // POLYMIND: update strings (EN + TR). `tu(key, params)` follows the UI locale reactively.
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { formatBytes } from "./logic.ts";
 
 type Entry = readonly [en: string, tr: string];
 
 const S = {
   // popup
-  availableTitle: ["Polymind {version} is available", "Polymind {version} sürümü hazır"],
+  availableTitle: ["Polymind {version} is available", "Polymind {version} çıktı"],
   availableSub: ["You have {current}. Updating takes a minute and keeps your chats and settings.", "Şu an {current} sürümündesiniz. Güncelleme bir dakika sürer, sohbetleriniz ve ayarlarınız korunur."],
   updateNow: ["Update now", "Şimdi güncelle"],
   later: ["Later", "Sonra"],
   skip: ["Skip this version", "Bu sürümü atla"],
   close: ["Close", "Kapat"],
+  hide: ["Hide", "Gizle"],
   downloadingTitle: ["Downloading Polymind {version}", "Polymind {version} indiriliyor"],
-  downloadingHint: ["You can keep working. The app only restarts when you say so.", "Çalışmaya devam edebilirsiniz. Uygulama yalnızca siz onaylayınca yeniden başlar."],
+  downloadingHint: [
+    "You can keep working. When the download is done Polymind restarts by itself; if tasks are still running it asks first.",
+    "Çalışmaya devam edebilirsiniz. İndirme bitince Polymind kendiliğinden yeniden başlar; çalışan görevler varsa önce sorar.",
+  ],
   readyTitle: ["Polymind {version} is installed", "Polymind {version} kuruldu"],
   readyHint: ["Restart to start using it.", "Kullanmaya başlamak için yeniden başlatın."],
   restart: ["Restart now", "Şimdi yeniden başlat"],
@@ -31,8 +36,8 @@ const S = {
   kindChatMany: ["{n} chat runs", "{n} sohbet çalışması"],
   kindCouncil: ["{n} council run", "{n} konsey çalışması"],
   kindCouncilMany: ["{n} council runs", "{n} konsey çalışması"],
-  kindRecording: ["{n} recording or transcription", "{n} kayıt veya çözümleme"],
-  kindRecordingMany: ["{n} recordings or transcriptions", "{n} kayıt veya çözümleme"],
+  kindRecording: ["{n} recording or transcription", "{n} kayıt veya döküm"],
+  kindRecordingMany: ["{n} recordings or transcriptions", "{n} kayıt veya döküm"],
   kindAutomation: ["{n} automation", "{n} otomasyon"],
   kindAutomationMany: ["{n} automations", "{n} otomasyon"],
   // after the restart
@@ -47,7 +52,7 @@ const S = {
   checkNow: ["Check now", "Şimdi denetle"],
   checking: ["Checking…", "Denetleniyor…"],
   upToDate: ["You are on the latest version.", "En son sürümdesiniz."],
-  availableLine: ["Version {version} is available.", "{version} sürümü hazır."],
+  availableLine: ["Version {version} is available.", "{version} sürümü yayımlandı."],
   notes: ["What is new", "Yenilikler"],
   installRestart: ["Install and restart", "Kur ve yeniden başlat"],
   installing: ["Downloading…", "İndiriliyor…"],
@@ -55,7 +60,7 @@ const S = {
   skippedNote: ["You skipped this version.", "Bu sürümü atladınız."],
   stopSkipping: ["Stop skipping", "Atlamayı bırak"],
   autoLabel: ["Check for updates automatically", "Güncellemeleri otomatik denetle"],
-  autoHint: ["Looks for a new version a few seconds after start and then every 6 hours. It never installs anything by itself.", "Açılıştan birkaç saniye sonra ve sonra her 6 saatte bir yeni sürüm arar. Hiçbir şeyi kendiliğinden kurmaz."],
+  autoHint: ["Looks for a new version a few seconds after start and then every 6 hours. It never installs anything by itself.", "Açılıştan birkaç saniye sonra, ardından her 6 saatte bir yeni sürüm arar. Hiçbir şeyi kendiliğinden kurmaz."],
   // plain-words failures
   errNetwork: ["Polymind could not reach the update server. Check your internet connection and try again.", "Polymind güncelleme sunucusuna ulaşamadı. İnternet bağlantınızı denetleyip yeniden deneyin."],
   errSignature: ["The downloaded update did not pass its security check, so it was not installed. Try again in a little while.", "İndirilen güncelleme güvenlik denetimini geçemedi, bu yüzden kurulmadı. Biraz sonra yeniden deneyin."],
@@ -69,6 +74,7 @@ const S = {
   srvNothingToInstall: ["There is no newer version to install. Check for updates first.", "Kurulacak daha yeni bir sürüm yok. Önce güncellemeleri denetleyin."],
   srvAlreadyInstalling: ["An update is already being installed.", "Bir güncelleme zaten kuruluyor."],
   srvNothingToRestart: ["No installed update is waiting for a restart.", "Yeniden başlatma bekleyen kurulu bir güncelleme yok."],
+  srvStillDownloading: ["An update is still downloading. Restart when it is ready.", "Bir güncelleme hâlâ indiriliyor. Hazır olunca yeniden başlatın."],
   srvNotConnected: ["Polymind is not connected yet. Try again in a moment.", "Polymind henüz bağlanmadı. Birazdan yeniden deneyin."],
   settingsDot: ["Update available", "Güncelleme var"],
 } as const satisfies Record<string, Entry>;
@@ -85,6 +91,7 @@ const SERVER_TEXT: Record<string, UpdateKey> = {
   "There is no newer version to install. Check for updates first.": "srvNothingToInstall",
   "An update is already being installed.": "srvAlreadyInstalling",
   "No installed update is waiting for a restart.": "srvNothingToRestart",
+  "An update is still downloading. Restart when it is ready.": "srvStillDownloading",
   "not connected": "srvNotConnected",
   "Polymind did not restart.": "errNotRestarted",
 };
@@ -107,6 +114,11 @@ export function localizeUpdateMessage(text: string): string {
 export function percentText(n: number): string {
   const v = Math.round(n);
   return getLocale().toLowerCase().startsWith("tr") ? `%${v}` : `${v}%`;
+}
+
+/** A download size in the UI language ("2.4 MB", Turkish "2,4 MB"). */
+export function sizeText(n: number): string {
+  return formatBytes(n, getLocale().toLowerCase().startsWith("tr"));
 }
 
 /** Plain words for a failed update. `detail` picks a more exact text for failures the server names (no restart). */

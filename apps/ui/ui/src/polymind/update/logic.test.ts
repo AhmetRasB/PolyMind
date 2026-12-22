@@ -48,7 +48,8 @@ describe("popupMode / showUpdateDot", () => {
     expect(popupMode({ ...base, supported: false }, false)).toBe("hidden");
   });
   it("follows the install phases; failed/ready can be closed, downloading cannot", () => {
-    expect(popupMode({ ...base, phase: "downloading" }, true)).toBe("downloading");
+    expect(popupMode({ ...base, phase: "downloading" }, false)).toBe("downloading");
+    expect(popupMode({ ...base, phase: "downloading" }, true)).toBe("hidden");
     expect(popupMode({ ...base, phase: "restarting" }, false)).toBe("restarting");
     expect(popupMode({ ...base, phase: "restarting" }, true)).toBe("hidden");
     expect(popupMode({ ...base, phase: "failed" }, false)).toBe("failed");
@@ -81,6 +82,7 @@ describe("small helpers", () => {
     expect(formatBytes(500)).toBe("1 KB");
     expect(formatBytes(3 * 1024 * 1024)).toBe("3.0 MB");
     expect(formatBytes(48 * 1024 * 1024)).toBe("48 MB");
+    expect(formatBytes(2.4 * 1024 * 1024, true)).toBe("2,4 MB");
   });
   it("lists only the running kinds", () => {
     expect(runningBreakdown({ total: 3, chat: 2, council: 0, recording: 1, automation: 0 })).toEqual([

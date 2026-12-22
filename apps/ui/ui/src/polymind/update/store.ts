@@ -80,14 +80,41 @@ function put(next: UpdateState | null) {
   setState(next);
 }
 
+/**
+ * "Close" / "Later" / "Hide" on the popup is remembered for this window session per phase and version, so a reload or
+ * a route change does not bring the same popup back over the composer. A new phase or version shows it again.
+ */
+const CLOSED_KEY = "pm-update-popup-closed";
+
+function closedKey(s: UpdateState | null): string {
+  return s ? `${s.phase}|${s.installVersion ?? s.version ?? ""}` : "";
+}
+
+function rememberedClosed(s: UpdateState | null): boolean {
+  try {
+    return Boolean(s) && sessionStorage.getItem(CLOSED_KEY) === closedKey(s);
+  } catch {
+    return false;
+  }
+}
+
+/** Follows the phase: a new phase opens the popup again unless it was closed before (same phase and version). */
+function syncClosed(prev: UpdateState | null, next: UpdateState) {
+  if (!prev || prev.phase !== next.phase) {
+    setClosed(rememberedClosed(next));
+  }
+  // the server moved on: an earlier refusal ("already being installed", "still downloading") no longer applies
+  if (prev && prev.phase !== next.phase) {
+    setCallError(null);
+  }
+}
+
 function apply(next: UpdateState | { unsupported: true }) {
   if ("unsupported" in next) {
     put(null);
     return;
   }
-  if (!latest || latest.phase !== next.phase) {
-    setClosed(false);
-  }
+  syncClosed(latest, next);
   put(next);
 }
 
@@ -158,6 +185,7 @@ export async function installAndRestart(): Promise<void> {
 
 export async function retryInstall(): Promise<void> {
   setClosed(false);
+  forgetClosed();
   // The update is already installed when only the relaunch failed: try the restart again instead of downloading again.
   if (latest?.phase === "failed" && latest.error?.detail?.trim() === "Polymind did not restart.") {
     await restartNow(false);
@@ -252,6 +280,19 @@ export async function acknowledgeUpdated(): Promise<void> {
 
 export function closePopup(): void {
   setClosed(true);
+  try {
+    sessionStorage.setItem(CLOSED_KEY, closedKey(latest));
+  } catch {
+    // storage blocked: closed until the next reload only
+  }
+}
+
+function forgetClosed() {
+  try {
+    sessionStorage.removeItem(CLOSED_KEY);
+  } catch {
+    // nothing stored
+  }
 }
 
 /** (Re)arm the single timer for the next automatic check. */
@@ -306,16 +347,15 @@ export function startUpdateWatcher(application: ApplicationContext): void {
         void refreshStatus();
         return;
       }
-      if (prev.phase !== p.phase) {
-        setClosed(false);
-      }
-      put({
+      const next: UpdateState = {
         ...prev,
         phase: p.phase,
         error: p.error ?? null,
         installVersion: p.version ?? prev.installVersion,
         progress: p.phase === "downloading" ? { downloaded: p.downloaded ?? 0, total: p.total ?? null, percent: p.percent ?? null } : null,
-      });
+      };
+      syncClosed(prev, next);
+      put(next);
       if (p.phase === "ready" || p.phase === "failed") {
         void refreshStatus();
       }
@@ -335,6 +375,7 @@ export function resetUpdateStoreForTests(): void {
   setCallError(null);
   setWarning(null);
   setClosed(false);
+  forgetClosed();
   lastRunAt = null;
   lastFailedAt = null;
   lastClient = undefined;

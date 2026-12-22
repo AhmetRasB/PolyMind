@@ -17,7 +17,8 @@ import {
   clampDuration,
   effectiveOption,
   fillDefaultPicks,
-  isInterruptedJobError,
+  jobErrorReason,
+  mediaRequestErrorCode,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
@@ -34,6 +35,13 @@ const KINDS: { kind: Kind; icon: IconName }[] = [
   { kind: "music", icon: "music" },
 ];
 
+type KeySetup = {
+  name: string;
+  url: string;
+  inAccounts: boolean;
+  env: string[];
+  extra: { label: string; env: string }[];
+};
 type MediaModel = {
   id: string;
   provider: string;
@@ -50,6 +58,7 @@ type MediaModel = {
   languages?: string[] | null;
   turkishReason?: string | null;
   signupUrl: string | null;
+  keySetup?: KeySetup | null;
   rateLimit: { count: number; perSeconds: number } | null;
 };
 type Asset = {
@@ -75,6 +84,26 @@ type Job = {
 };
 
 const kindLabel = (k: Kind) => ps(`media.${k}` as StudioKey);
+
+/** Most jobs loaded and kept: failed or cancelled runs must not push finished pictures out of the gallery. */
+const JOB_WINDOW = 200;
+/** Longest prompt the server accepts (characters). */
+const MAX_PROMPT = 20000;
+
+/** A refused generate call in the user's language (known refusal codes are translated). */
+function requestErrorText(e: unknown): string {
+  const code = mediaRequestErrorCode(e);
+  if (code) {
+    return ps(`media.err.${code}` as StudioKey, { max: MAX_PROMPT });
+  }
+  return ps("media.err.other", { message: errorMessage(e) });
+}
+
+/** A failed job's error in the user's language; unknown texts are shown as they are. */
+function jobErrorText(error: string): string {
+  const reason = jobErrorReason(error);
+  return reason ? ps(`media.jobErr.${reason}` as StudioKey) : error;
+}
 
 /** "Sana (no key)" already has a "No key needed" badge next to it: keep the name itself clean. */
 const cleanName = (name: string) => name.replace(/\s*\((?:no key|keyless)\)\s*$/iu, "");
@@ -120,7 +149,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   }
   async function loadJobs() {
     try {
-      const res = await gw.call<{ jobs: Job[] }>("polymind.media.jobs", { limit: 60 });
+      const res = await gw.call<{ jobs: Job[] }>("polymind.media.jobs", { limit: JOB_WINDOW });
       // an event that arrived while this list was on its way may already be newer than the list
       setJobs((prev) => mergeJobSnapshot(prev, res.jobs));
       setJobsError(null);
@@ -145,7 +174,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     setJobs((prev) => {
       const i = prev.findIndex((j) => j.id === job.id);
       if (i < 0) {
-        return [job, ...prev].slice(0, 80);
+        return [job, ...prev].slice(0, JOB_WINDOW);
       }
       const next = prev.slice();
       next[i] = newerJob(prev[i], job);
@@ -157,8 +186,17 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const modelById = (id: string) => (models() ?? []).find((m) => m.id === id);
   const selectedModels = (k: Kind) => picked()[k].map(modelById).filter((m): m is MediaModel => Boolean(m));
   const usable = (k: Kind) => byKind(k).filter((m) => !m.needsKey);
-  /** Providers whose key would unlock a model of this kind, for the empty state. */
-  const keyProviders = (k: Kind) => [...new Set(byKind(k).filter((m) => m.needsKey).map((m) => m.providerLabel))];
+  /** One entry per provider whose key would unlock a model of this kind, for the "nothing ready" note. */
+  const keySetups = (k: Kind) => {
+    const seen = new Map<string, KeySetup>();
+    for (const m of byKind(k)) {
+      if (m.needsKey && m.keySetup && !seen.has(m.provider)) {
+        seen.set(m.provider, m.keySetup);
+      }
+    }
+    // providers the Accounts page lists first: that is the easier way
+    return [...seen.values()].sort((a, b) => Number(b.inAccounts) - Number(a.inAccounts));
+  };
   const toggleType = (k: Kind) => {
     const turningOn = !types().includes(k);
     setTypes((prev) => (prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k]));
@@ -186,7 +224,12 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const needsPrompt = () => types().some((k) => k !== "transcription");
   const needsFile = () => types().includes("transcription");
 
+  // A plain flag, not the `starting` signal: a second click in the same tick still reads the old signal value.
+  let inFlight = false;
   async function generate() {
+    if (inFlight) {
+      return;
+    }
     setFormError(null);
     const ks = types();
     if (ks.length === 0) {
@@ -212,6 +255,7 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
         return;
       }
     }
+    inFlight = true;
     setStarting(true);
     let started = 0;
     try {
@@ -252,12 +296,13 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       }
       showToast({ message: (started === 1 ? ps("media.startedOne") : ps("media.started", { n: started })), severity: "success" });
     } catch (e) {
-      setFormError(errorMessage(e));
+      setFormError(requestErrorText(e));
       // the types before the failing one did start: say so, they are already in the queue
       if (started > 0) {
         showToast({ message: started === 1 ? ps("media.startedOne") : ps("media.started", { n: started }), severity: "info" });
       }
     } finally {
+      inFlight = false;
       setStarting(false);
     }
   }
@@ -323,8 +368,16 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                 class="settings-input studio-textarea"
                 rows={4}
                 placeholder={promptPlaceholder()}
+                maxlength={MAX_PROMPT}
                 value={prompt()}
                 onInput={(event) => setPrompt(event.currentTarget.value)}
+                onKeyDown={(event) => {
+                  // Ctrl/Cmd+Enter starts the jobs from the prompt box
+                  if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+                    event.preventDefault();
+                    void generate();
+                  }
+                }}
               />
             </Field>
           </Show>
@@ -354,14 +407,22 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                   </div>
                   <Show when={models() && byKind(k).length > 0 && usable(k).length === 0}>
                     <div class="studio-nokey" role="note">
-                      <span>
-                        {keyProviders(k).length > 0
-                          ? ps("media.noUsable", { type: kindLabel(k), providers: keyProviders(k).join(", ") })
-                          : ps("media.noUsableGeneric", { type: kindLabel(k) })}
-                      </span>
-                      <button type="button" class="btn btn--sm" onClick={() => gw.app.navigate("accounts")}>
-                        {ps("media.openAccounts")}
-                      </button>
+                      <Show
+                        when={keySetups(k).length > 0}
+                        fallback={<span>{ps("media.noUsableGeneric", { type: kindLabel(k) })}</span>}
+                      >
+                        <span>{ps("media.noUsable", { type: kindLabel(k) })}</span>
+                        <ul class="studio-nokey__list">
+                          <For each={keySetups(k)} keyed={(s) => s.name}>
+                            {(setup) => <KeyStep setup={setup()} />}
+                          </For>
+                        </ul>
+                      </Show>
+                      <Show when={keySetups(k).length === 0 || keySetups(k).some((s) => s.inAccounts)}>
+                        <button type="button" class="btn btn--sm" onClick={() => gw.app.navigate("accounts")}>
+                          {ps("media.openAccounts")}
+                        </button>
+                      </Show>
                     </div>
                   </Show>
                   <Show
@@ -506,6 +567,28 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   );
 }
 
+function KeyStep(props: { setup: KeySetup }) {
+  const s = () => props.setup;
+  return (
+    <li>
+      <strong>{s().name}</strong>
+      {" · "}
+      <a href={s().url} target="_blank" rel="noopener noreferrer">
+        {ps("media.getKey")}
+      </a>
+      <span class="studio-nokey__step">
+        {s().inAccounts
+          ? ps("media.keyStepAccounts", { name: s().name })
+          : ps("media.keyStepEnv", { name: s().name, env: s().env[0] ?? "" })}
+        <Show when={s().extra.length > 0}>
+          {" "}
+          {ps("media.keyStepExtra", { env: s().extra.map((x) => x.env).join(", ") })}
+        </Show>
+      </span>
+    </li>
+  );
+}
+
 function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () => void }) {
   const m = () => props.model;
   return (
@@ -593,8 +676,8 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void })
       </Show>
       <Show when={j().error}>
         {(message) => (
-          <span class="studio-job__error">
-            {isInterruptedJobError(message()) ? ps("media.interrupted") : message()}
+          <span class="studio-job__error" title={jobErrorReason(message()) ? `${ps("media.jobErr.details")}: ${message()}` : undefined}>
+            {jobErrorText(message())}
           </span>
         )}
       </Show>
@@ -628,7 +711,7 @@ function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: M
       })
       .catch((e) => {
         if (!gone) {
-          setFailure(errorMessage(e));
+          setFailure(ps("media.previewFailed", { message: errorMessage(e) }));
         }
       });
     return () => {
@@ -644,8 +727,13 @@ function Tile(props: { gateway: StudioGateway; job: Job; asset: Asset; models: M
     );
   const copy = () => {
     const write = navigator.clipboard?.writeText(a().text ?? "");
-    void write?.catch((e: unknown) =>
-      showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" }),
+    if (!write) {
+      showToast({ message: ps("media.copyUnavailable"), severity: "error" });
+      return;
+    }
+    void write.then(
+      () => showToast({ message: ps("media.copied"), severity: "success" }),
+      (e: unknown) => showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" }),
     );
   };
   return (

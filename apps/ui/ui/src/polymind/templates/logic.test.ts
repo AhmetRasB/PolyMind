@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { draftOf, draftProblem, emptyDraft, errorCode, errorKey, problemKey, startParams, type Template } from "./logic.ts";
+import { draftOf, draftProblem, emptyDraft, errorCode, errorKey, expectsInput, problemKey, startParams, type Template } from "./logic.ts";
 import { tt } from "./strings.ts";
 
 const base: Template = {
@@ -22,6 +22,14 @@ describe("templates logic", () => {
   it("leaves automatic model, act mode and removed projects out", () => {
     expect(startParams({ ...base, model: "", mode: "act", projectMissing: true })).toEqual({ label: "Review", message: "Review it" });
     expect(startParams({ ...base, model: "auto", mode: "act", projectId: null })).toEqual({ label: "Review", message: "Review it" });
+  });
+
+  it("opens a prompt that ends with a colon in the message box instead of sending it", () => {
+    expect(expectsInput("Summarize this text:")).toBe(true);
+    expect(expectsInput("Metin：  ")).toBe(true);
+    expect(expectsInput("Review it")).toBe(false);
+    expect(startParams({ ...base, prompt: "Summarize this text:" })).not.toHaveProperty("message");
+    expect(expectsInput(tt("s4Prompt"))).toBe(true);
   });
 
   it("validates drafts", () => {

@@ -69,6 +69,9 @@ CREATE INDEX IF NOT EXISTS chunks_coll ON chunks(collection_id);
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, tokenize='unicode61 remove_diacritics 2');
 "#;
 
+/// `PmError::Invalid` text of an edit that would give a memory the same text as another one in its scope.
+pub const DUPLICATE_MEMORY: &str = "another memory already has this text";
+
 pub struct KnowledgeStore {
     db: Arc<Mutex<Connection>>,
     embedder: RwLock<Option<Arc<dyn Embedder>>>,
@@ -196,7 +199,8 @@ impl KnowledgeStore {
         .await
     }
 
-    /// Edit the text of an existing memory (id or unique id prefix).
+    /// Edit the text of an existing memory (id or unique id prefix). Refused with `DUPLICATE_MEMORY` when another
+    /// memory of the same scope already has this text.
     pub async fn update_memory(&self, id: &str, content: &str) -> PmResult<Memory> {
         let content = content.trim().to_string();
         if content.is_empty() || content.chars().count() > 2000 {
@@ -209,6 +213,18 @@ impl KnowledgeStore {
             let (rowid, tags): (i64, String) = tx
                 .query_row("SELECT rowid, tags FROM memories WHERE id=?1", params![full], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(dberr)?;
+            // adding and importing never store the same text twice in one scope: editing must not either
+            let twin: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM memories WHERE content = ?1 AND id != ?2 AND project_id IS (SELECT project_id FROM memories WHERE id = ?2)",
+                    params![content, full],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(dberr)?;
+            if twin.is_some() {
+                return Err(PmError::Invalid(DUPLICATE_MEMORY.into()));
+            }
             tx.execute("UPDATE memories SET content=?1, updated_at=?2 WHERE id=?3", params![content, now_ms(), full])
                 .map_err(dberr)?;
             tx.execute("DELETE FROM memories_fts WHERE rowid=?1", params![rowid]).map_err(dberr)?;

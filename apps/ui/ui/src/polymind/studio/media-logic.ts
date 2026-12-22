@@ -90,3 +90,80 @@ export function fillDefaultPicks<K extends string>(
   }
   return next;
 }
+
+// ------------------------------------------------------------------ error texts
+
+/** Refusal codes `polymind.media.generate` sends in `error.details.code` (each has a translated text). */
+const REQUEST_ERROR_CODES = [
+  "input_required",
+  "input_not_found",
+  "input_is_folder",
+  "input_not_audio",
+  "prompt_empty",
+  "prompt_too_long",
+  "unknown_model",
+  "wrong_kind",
+] as const;
+export type MediaRequestErrorCode = (typeof REQUEST_ERROR_CODES)[number];
+
+/** The translated-text code of a refused generate call, or null for anything else. */
+export function mediaRequestErrorCode(error: unknown): MediaRequestErrorCode | null {
+  const code = (error as { details?: { code?: unknown } } | null)?.details?.code;
+  return typeof code === "string" && (REQUEST_ERROR_CODES as readonly string[]).includes(code)
+    ? (code as MediaRequestErrorCode)
+    : null;
+}
+
+export type JobErrorReason =
+  | "interrupted"
+  | "timeout"
+  | "noOutput"
+  | "auth"
+  | "limit"
+  | "network"
+  | "server"
+  | "model"
+  | "refused"
+  | "demo"
+  | "crashed";
+
+/**
+ * Why a job failed, read from the English text the server stores (`ProviderError` display forms and the hub's own
+ * messages). Null when the text is not one of them: then the raw text is shown.
+ */
+export function jobErrorReason(error: string | null | undefined): JobErrorReason | null {
+  if (typeof error !== "string" || !error) {
+    return null;
+  }
+  if (isInterruptedJobError(error)) {
+    return "interrupted";
+  }
+  if (/^unsupported: demo\b/.test(error)) {
+    return "demo";
+  }
+  if (/^timed out after\b/.test(error)) {
+    return "timeout";
+  }
+  if (/^provider returned (no output|no images|an empty file)/.test(error)) {
+    return "noOutput";
+  }
+  if (error.startsWith("the media provider stopped unexpectedly")) {
+    return "crashed";
+  }
+  const prefixes: [string, JobErrorReason][] = [
+    ["authentication failed:", "auth"],
+    ["rate limited:", "limit"],
+    ["quota exhausted:", "limit"],
+    ["network error:", "network"],
+    ["server error (", "server"],
+    ["model not found:", "model"],
+    ["bad request:", "refused"],
+    ["context too long:", "refused"],
+  ];
+  for (const [prefix, reason] of prefixes) {
+    if (error.startsWith(prefix)) {
+      return reason;
+    }
+  }
+  return null;
+}

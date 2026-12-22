@@ -14,7 +14,6 @@ import {
   SettingsUnavailable,
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
-import { pathForRoute } from "../../app-route-paths.ts";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
@@ -41,14 +40,16 @@ import {
   say,
   setNotice,
   setPluginEnabled,
+  setSkillEnabled,
   skills,
   uninstallPlugin,
   type CatalogEntry,
   type McpServerPreview,
   type PluginView,
+  type SkillView,
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
-import { installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
@@ -56,12 +57,22 @@ registerRouteSubtitlesEnglish();
 
 const PAGE_SIZE = 24;
 
+const skillsText = (n: number) => (n === 1 ? tl("skillsOne") : tl("skillsMany", { n }));
+const commandsText = (n: number) => (n === 1 ? tl("commandsOne") : tl("commandsMany", { n }));
+const mcpText = (n: number) => (n === 1 ? tl("mcpOne") : tl("mcpMany", { n }));
+const pluginsText = (n: number) => (n === 1 ? tl("mkPluginsOne") : tl("mkPlugins", { n }));
+/** "3 skills · 1 command" (plus the MCP server count when there is one). */
+function countsText(s: number, c: number, m = 0): string {
+  return [skillsText(s), commandsText(c), ...(m > 0 ? [mcpText(m)] : [])].join(" · ");
+}
+
 /** The "installed" message, with the MCP / hooks notes in the UI language. */
 function installedMessage(plugin: PluginView): string {
   const notes = installNotes(plugin);
-  const parts = [tl("impDone", { name: plugin.name, s: plugin.skills, c: plugin.commands })];
+  const parts = [tl("impDone", { name: plugin.name, what: `${skillsText(plugin.skills)}, ${commandsText(plugin.commands)}` })];
   if (notes.mcpServers.length > 0) {
-    parts.push(tl("impMcp", { n: notes.mcpServers.length, list: notes.mcpServers.join(", ") }));
+    const list = notes.mcpServers.join(", ");
+    parts.push(notes.mcpServers.length === 1 ? tl("impMcpOne", { list }) : tl("impMcp", { n: notes.mcpServers.length, list }));
   }
   if (notes.hooksIgnored) {
     parts.push(tl("impHooks"));
@@ -132,6 +143,7 @@ export function SkillPacksPage() {
             >
               <ImportSection />
               <InstalledSection />
+              <OwnSkillsSection />
               <CatalogSection />
               <MarketsSection />
               <DirsSection />
@@ -148,23 +160,33 @@ export function SkillPacksPage() {
 function ImportSection() {
   const [value, setValue] = createSignal("");
   const [busy, setBusy] = createSignal(false);
+  // plain flag: a second Enter in the same tick still reads the old `busy` signal
+  let inFlight = false;
   const submit = async (event: Event) => {
     event.preventDefault();
     const v = value().trim();
-    if (!v) {
+    if (!v || inFlight) {
       return;
     }
     if (unsupportedGitSource(v)) {
       say("danger", tl("impOnlyHttps"));
       return;
     }
+    inFlight = true;
+    const github = githubShorthandUrl(v);
     const ok = await showConfirmDialog({
       title: tl("cfImportTitle"),
       message: tl("cfImportLead"),
-      details: () => <code>{v}</code>,
+      details: () => (
+        <>
+          <code>{v}</code>
+          <Show when={github}>{(url) => <p>{tl("cfImportGithub", { url: url() })}</p>}</Show>
+        </>
+      ),
       confirmLabel: tl("impButton"),
     });
     if (!ok) {
+      inFlight = false;
       return;
     }
     setBusy(true);
@@ -181,6 +203,7 @@ function ImportSection() {
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
@@ -216,12 +239,7 @@ function InstalledSection() {
   return (
     <SettingsSection
       title={tl("instTitle")}
-      description={`${tl("instDesc")} ${tl("skillTotal", { n: total() })}`}
-      actions={
-        <a class="btn btn--sm btn--ghost" href={pathForRoute("skills", "")}>
-          {tl("openSkills")}
-        </a>
-      }
+      description={`${tl("instDesc")} ${total() === 1 ? tl("skillTotalOne") : tl("skillTotal", { n: total() })}`}
     >
       <Show when={(plugins() ?? []).length > 0} fallback={<SettingsEmpty message={tl("instEmpty")} />}>
         <div role="list">
@@ -243,9 +261,7 @@ function InstalledSection() {
                       <span>{p().description}</span>
                       <span class="pm-skills-meta">
                         <span>
-                          {p().mcpServers.length > 0
-                            ? tl("countsMcp", { s: p().skills, c: p().commands, m: p().mcpServers.length })
-                            : tl("counts", { s: p().skills, c: p().commands })}
+                          {countsText(p().skills, p().commands, p().mcpServers.length)}
                         </span>
                         <span>{sourceLabel(p())}</span>
                         <Show when={p().hooksIgnored.length > 0}>
@@ -338,17 +354,24 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
     }
     setPicked(next);
   };
+  let inFlight = false;
   const run = async () => {
+    if (inFlight) {
+      return;
+    }
+    inFlight = true;
     setBusy(true);
     try {
       const res = await mcpImport(props.plugin, [...picked()]);
       const failures = res.errors.map((e) => `${e.name}: ${e.message}`).concat(res.servers.filter((s) => s.error).map((s) => `${s.name}: ${s.error}`));
-      say(failures.length > 0 ? "danger" : "success", failures.length > 0 ? failures.join("; ") : tl("mcpResult", { n: res.servers.length }));
+      const n = res.servers.length;
+      say(failures.length > 0 ? "danger" : "success", failures.length > 0 ? failures.join("; ") : n === 1 ? tl("mcpResultOne") : tl("mcpResult", { n }));
       await load(true);
       props.onClose();
     } catch (e) {
       fail(e);
     } finally {
+      inFlight = false;
       setBusy(false);
     }
   };
@@ -399,12 +422,19 @@ function CatalogSection() {
   const [query, setQuery] = createSignal("");
   const [limits, setLimits] = createSignal<Record<string, number>>({});
   const [busyRef, setBusyRef] = createSignal<string | null>(null);
-  const match = (e: CatalogEntry) => {
-    const q = query().trim().toLowerCase();
-    return q === "" || e.name.toLowerCase().includes(q) || e.displayName.toLowerCase().includes(q) || e.description.toLowerCase().includes(q) || (e.category ?? "").toLowerCase().includes(q);
-  };
-  const install = async (e: CatalogEntry) => {
-    const f = installFacts(e);
+  // One memo over all collections: the matches of each collection follow the search box directly.
+  const filtered = createMemo(() => {
+    const q = query();
+    return collections().map((c) => ({ c, items: c.plugins.filter((e) => catalogMatches(e, q)) }));
+  });
+  const searching = () => query().trim() !== "";
+  const anyMatch = () => filtered().some((g) => g.items.length > 0);
+  let installing = false;
+  const install = async (e: CatalogEntry, origin: string) => {
+    if (installing) {
+      return;
+    }
+    const f = installFacts({ ...e, origin });
     const ok = await showConfirmDialog({
       title: tl("cfTitle", { name: f.name }),
       message: tl("cfLead"),
@@ -415,10 +445,11 @@ function CatalogSection() {
             {f.version ? ` ${f.version}` : ""}
           </li>
           <li>
-            {tl("cfSource")}: {f.remote ? tl("cfSourceGit", { url: f.source }) : tl("cfSourceBundled", { name: f.source })}
+            {tl("cfSource")}:{" "}
+            {f.remote ? tl("cfSourceGit", { url: f.source }) : f.bundled ? tl("cfSourceBundled", { name: f.source }) : tl("cfSourceAdded", { name: f.source })}
           </li>
           <li>
-            {tl("cfAdds")}: {f.skills === null ? tl("cfAddsUnknown") : tl("counts", { s: f.skills, c: f.commands ?? 0 })}
+            {tl("cfAdds")}: {f.skills === null ? tl("cfAddsUnknown") : countsText(f.skills, f.commands ?? 0)}
           </li>
           <Show when={f.mcpServers.length > 0}>
             <li>{tl("cfMcp", { list: f.mcpServers.join(", ") })}</li>
@@ -428,9 +459,10 @@ function CatalogSection() {
       ),
       confirmLabel: tl("catInstall"),
     });
-    if (!ok) {
+    if (!ok || installing) {
       return;
     }
+    installing = true;
     setBusyRef(e.ref);
     try {
       const res = await installRef(e.ref);
@@ -441,6 +473,7 @@ function CatalogSection() {
     } catch (err) {
       fail(err);
     } finally {
+      installing = false;
       setBusyRef(null);
     }
   };
@@ -450,12 +483,16 @@ function CatalogSection() {
         <input class="settings-input" type="search" aria-label={tl("catSearch")} placeholder={tl("catSearch")} value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
       </div>
       <Show when={collections().length > 0} fallback={<SettingsEmpty message={tl("catEmpty")} />}>
-        <For each={collections()} keyed={(c) => c.id}>
-          {(c) => {
-            const items = createMemo(() => c().plugins.filter(match));
+        <Show when={searching() && !anyMatch()}>
+          <SettingsEmpty message={tl("catNone")} />
+        </Show>
+        <For each={filtered()} keyed={(g) => g.c.id}>
+          {(g) => {
+            const c = () => g().c;
+            const items = () => g().items;
             const limit = () => limits()[c().id] ?? PAGE_SIZE;
             return (
-              <Show when={items().length > 0 || query().trim() === ""}>
+              <Show when={items().length > 0 || !searching()}>
                 <div role="group" aria-label={c().name}>
                   <div class="settings-row">
                     <div class="settings-row__text">
@@ -463,7 +500,7 @@ function CatalogSection() {
                         {c().name}
                         <span class="pm-skills-badge">{originLabel(c().origin)}</span>
                       </span>
-                      <span class="settings-row__desc">{c().owner ?? ""} {tl("mkPlugins", { n: c().plugins.length })}</span>
+                      <span class="settings-row__desc">{[c().owner, pluginsText(c().plugins.length)].filter(Boolean).join(" · ")}</span>
                     </div>
                   </div>
                   <Show when={items().length > 0} fallback={<SettingsEmpty message={tl("catNone")} />}>
@@ -485,10 +522,7 @@ function CatalogSection() {
                                   <span>{e().description}</span>
                                   <Show when={e().skills !== null}>
                                     <span class="pm-skills-meta">
-                                      <span>{tl("counts", { s: e().skills ?? 0, c: e().commands ?? 0 })}</span>
-                                      <Show when={(e().mcpServers ?? []).length > 0}>
-                                        <span>{(e().mcpServers ?? []).length} MCP</span>
-                                      </Show>
+                                      <span>{countsText(e().skills ?? 0, e().commands ?? 0, (e().mcpServers ?? []).length)}</span>
                                     </span>
                                   </Show>
                                 </>
@@ -498,7 +532,7 @@ function CatalogSection() {
                                   when={!e().installed}
                                   fallback={<span class="pm-skills-badge">{tl("catInstalled")}</span>}
                                 >
-                                  <button type="button" class="btn btn--sm primary" disabled={!e().installable || busyRef() !== null} onClick={() => void install(e())}>
+                                  <button type="button" class="btn btn--sm primary" disabled={!e().installable || busyRef() !== null} onClick={() => void install(e(), c().origin)}>
                                     {busyRef() === e().ref ? tl("catInstalling") : e().installable ? tl("catInstall") : tl("catUnavailable")}
                                   </button>
                                 </Show>
@@ -567,7 +601,7 @@ function MarketsSection() {
                 title={m().name}
                 description={
                   <span class="pm-skills-meta">
-                    <span>{tl("mkPlugins", { n: m().plugins })}</span>
+                    <span>{pluginsText(m().plugins)}</span>
                     <Show when={m().url}>{(u) => <span class="pm-skills-mono">{u()}</span>}</Show>
                   </span>
                 }
@@ -614,6 +648,54 @@ function MarketsSection() {
         </button>
       </form>
     </SettingsSection>
+  );
+}
+
+/** Skills outside plugins (the user's and the open project's folders): listed with an on/off switch each. */
+function OwnSkillsSection() {
+  const own = createMemo(() => skills().filter((s) => s.source !== "plugin"));
+  const where = (s: SkillView) =>
+    s.source === "project" ? tl("whereProject") : s.source === "compat" ? tl("whereCompat") : s.source === "bundled" ? tl("whereBundled") : tl("whereUser");
+  return (
+    <Show when={own().length > 0}>
+      <SettingsSection title={tl("ownTitle")} description={tl("ownDesc")}>
+        <div role="list">
+          <For each={own()} keyed={(s) => s.key}>
+            {(s) => {
+              let toggle: HTMLInputElement | undefined;
+              return (
+                <div class="pm-skills-item" role="listitem">
+                  <SettingsToggleRow
+                    title={<span class="pm-skills-title">{s().name}</span>}
+                    ariaLabel={s().name}
+                    description={
+                      <>
+                        <span>{s().description}</span>
+                        <span class="pm-skills-meta">
+                          <span>{tl("ownSource", { where: where(s()) })}</span>
+                        </span>
+                      </>
+                    }
+                    checked={s().enabled}
+                    inputRef={(el) => (toggle = el)}
+                    onChange={(v) => {
+                      void setSkillEnabled(s().key, v)
+                        .catch((e) => {
+                          if (toggle) {
+                            toggle.checked = !v;
+                          }
+                          fail(e);
+                        })
+                        .finally(() => load(true));
+                    }}
+                  />
+                </div>
+              );
+            }}
+          </For>
+        </div>
+      </SettingsSection>
+    </Show>
   );
 }
 

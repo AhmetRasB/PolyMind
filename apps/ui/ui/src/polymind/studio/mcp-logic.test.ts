@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { firstCommandWord, isDestructiveTool, newToolNames, parseMcpImport, serverDomId, toolWords } from "./mcp-logic.ts";
+import { firstCommandWord, foldSearch, isDestructiveTool, newToolNames, parseMcpImport, serverDomId, toolWords } from "./mcp-logic.ts";
 
 describe("parseMcpImport", () => {
   it("accepts valid entries and lists the invalid ones with a reason", () => {
@@ -105,5 +105,15 @@ describe("serverDomId", () => {
     expect(serverDomId("çay")).not.toBe(serverDomId("şay"));
     expect(serverDomId("my server.v2")).toMatch(/^studio-mcp-[A-Za-z0-9_-]+$/u);
     expect(serverDomId("filesystem")).toBe("studio-mcp-filesystem");
+  });
+});
+
+describe("foldSearch", () => {
+  it("matches Turkish capitals in any UI language", () => {
+    expect(foldSearch("İNCELER")).toBe(foldSearch("inceler"));
+    expect(foldSearch("INCELER")).toBe(foldSearch("inceler"));
+    expect(foldSearch("YÖNETİR")).toBe(foldSearch("yönetir"));
+    expect(foldSearch("İŞLER")).toBe(foldSearch("işler"));
+    expect(foldSearch("Kubernetes kümelerini inceler").includes(foldSearch("İNCELER"))).toBe(true);
   });
 });

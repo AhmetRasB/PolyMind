@@ -40,7 +40,20 @@ export function useMemoryGateway() {
 export type MemoryGateway = ReturnType<typeof useMemoryGateway>;
 
 export function errText(e: unknown): string {
-  return formatUiError(e);
+  const text = formatUiError(e);
+  // the gateway client's own English text when the socket is gone
+  return /gateway not connected|not connected to the gateway/i.test(text) ? mt("notConnected") : text;
+}
+
+/** The gateway's detail code of a failed call (`error.details.code`), when there is one. */
+export function errCode(e: unknown): string | null {
+  const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+  return typeof code === "string" ? code : null;
+}
+
+/** Length as the gateway counts it (characters, not UTF-16 units: an emoji is one). */
+export function charCount(text: string): number {
+  return Array.from(text).length;
 }
 
 /** Saves `content` as a file through the browser. Returns false when the page cannot start a download. */

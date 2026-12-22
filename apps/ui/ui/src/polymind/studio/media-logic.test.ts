@@ -4,6 +4,8 @@ import {
   effectiveOption,
   fillDefaultPicks,
   isInterruptedJobError,
+  jobErrorReason,
+  mediaRequestErrorCode,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
@@ -99,5 +101,26 @@ describe("fillDefaultPicks", () => {
   it("leaves existing picks and types without a usable model alone", () => {
     const picked = { ...none, image: ["fal/flux"] };
     expect(fillDefaultPicks(picked, ["image", "video"], all, "pollinations/sana")).toBe(picked);
+  });
+});
+
+describe("media error texts", () => {
+  it("reads only known refusal codes", () => {
+    expect(mediaRequestErrorCode({ details: { code: "input_is_folder" } })).toBe("input_is_folder");
+    expect(mediaRequestErrorCode({ details: { code: "something_else" } })).toBeNull();
+    expect(mediaRequestErrorCode(new Error("x"))).toBeNull();
+    expect(mediaRequestErrorCode(null)).toBeNull();
+  });
+  it("maps the server's job errors to a reason", () => {
+    expect(jobErrorReason("interrupted (the app was closed while this job was running)")).toBe("interrupted");
+    expect(jobErrorReason("unsupported: demo: this model needs the network")).toBe("demo");
+    expect(jobErrorReason("timed out after 3 min")).toBe("timeout");
+    expect(jobErrorReason("provider returned no output")).toBe("noOutput");
+    expect(jobErrorReason("authentication failed: needs API key for fal.ai")).toBe("auth");
+    expect(jobErrorReason("rate limited: slow down")).toBe("limit");
+    expect(jobErrorReason("server error (503): busy")).toBe("server");
+    expect(jobErrorReason("bad request: nope")).toBe("refused");
+    expect(jobErrorReason("something new")).toBeNull();
+    expect(jobErrorReason(null)).toBeNull();
   });
 });

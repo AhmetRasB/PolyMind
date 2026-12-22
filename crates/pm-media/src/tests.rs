@@ -588,3 +588,76 @@ async fn live_pollinations() {
         assert_eq!(j.status, MediaJobStatus::Succeeded);
     }
 }
+
+#[test]
+fn input_file_reasons_are_coded() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("kayıt.m4a");
+    std::fs::write(&audio, b"x").unwrap();
+    let text = dir.path().join("notes.txt");
+    std::fs::write(&text, b"x").unwrap();
+    let mut t = req(&["a/m1"]);
+    t.kind = Some(MediaKind::Transcription);
+    t.input_path = Some(audio.to_string_lossy().into_owned());
+    assert!(check_request(&t).is_ok());
+    t.input_path = Some(dir.path().to_string_lossy().into_owned());
+    assert_eq!(check_request(&t).unwrap_err().code, "input_is_folder");
+    t.input_path = Some(text.to_string_lossy().into_owned());
+    assert_eq!(check_request(&t).unwrap_err().code, "input_not_audio");
+    t.input_path = Some(dir.path().join("gone.wav").to_string_lossy().into_owned());
+    assert_eq!(check_request(&t).unwrap_err().code, "input_not_found");
+    let mut long = req(&["a/m1"]);
+    long.prompt = "x".repeat(MAX_PROMPT_CHARS + 1);
+    assert_eq!(check_request(&long).unwrap_err().code, "prompt_too_long");
+}
+
+#[test]
+fn home_folder_is_expanded() {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let Some(home) = home else { return };
+    let got = expand_home("~/Downloads/a.m4a");
+    assert_eq!(PathBuf::from(got), PathBuf::from(&home).join("Downloads/a.m4a"));
+    assert_eq!(PathBuf::from(expand_home("~")), PathBuf::from(&home));
+    assert_eq!(expand_home(" /tmp/x.wav "), "/tmp/x.wav");
+    assert_eq!(expand_home("~other/x"), "~other/x");
+}
+
+#[tokio::test]
+async fn unknown_model_of_a_known_provider_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("fake", Mode::Ok), dir.path(), None);
+    match hub.generate_checked(req(&["fake/doesnotexist"])).await {
+        Err(GenerateError::Invalid(e)) => assert_eq!(e.code, "unknown_model"),
+        other => panic!("expected unknown_model, got {other:?}"),
+    }
+    match hub.generate_checked(req(&["fake/voice"])).await {
+        Err(GenerateError::Invalid(e)) => assert_eq!(e.code, "wrong_kind"),
+        other => panic!("expected wrong_kind, got {other:?}"),
+    }
+}
+
+/// A key added on the Accounts page is stored under its own label (`key-1`), not "default": media must find it.
+#[tokio::test]
+async fn keys_added_in_accounts_unlock_media_models() {
+    let store: Arc<dyn Store> = Arc::new(MemStore::default());
+    let inner: Arc<dyn SecretStore> = Arc::new(Secrets::default());
+    let view: Arc<dyn SecretStore> = Arc::new(util::AccountSecrets::new(inner.clone(), store.clone()));
+    assert!(!util::has_credentials(&view, "fal").await || std::env::var("FAL_KEY").is_ok());
+    inner.set("fal", "key-2", "second").await.unwrap();
+    inner.set("fal", "key-1", "first").await.unwrap();
+    inner.set("fal", "off", "disabled").await.unwrap();
+    let info = |label: &str, priority: i32, enabled: bool| {
+        serde_json::json!({ "providerId": "fal", "label": label, "masked": "x", "priority": priority, "enabled": enabled })
+    };
+    store
+        .kv_set(&format!("{}fal", util::ACCOUNT_KEYS_PREFIX), &serde_json::json!([info("off", -1, false), info("key-2", 1, true), info("key-1", 0, true)]))
+        .await
+        .unwrap();
+    assert_eq!(view.get("fal", "default").await.as_deref(), Some("first"));
+    assert!(util::has_credentials(&view, "fal").await);
+    // other labels are looked up as they are
+    assert_eq!(view.get("fal", "account_id").await, None);
+    // an explicit "default" key still wins
+    inner.set("fal", "default", "explicit").await.unwrap();
+    assert_eq!(view.get("fal", "default").await.as_deref(), Some("explicit"));
+}

@@ -20,6 +20,7 @@ import { categoryLabel, entryDescription, paramHint, paramLabel, replacesLabel, 
 import { ps, type StudioKey } from "./i18n.ts";
 import {
   firstCommandWord,
+  foldSearch,
   isDestructiveTool,
   newToolNames,
   parseMcpImport,
@@ -68,6 +69,8 @@ type CatalogEntry = {
   transport: string;
   params: CatalogParam[];
   installed: boolean;
+  /** A server that was not installed from this entry already uses its name: installing replaces it. */
+  nameTaken?: boolean;
 };
 type InstallPreview = {
   name: string;
@@ -80,6 +83,10 @@ type InstallPreview = {
 };
 type ImportEntry = {
   name: string;
+  /** The name with hidden and right-to-left control characters shown escaped. */
+  label?: string;
+  /** Auto-approvals found in the paste: never imported, listed so the preview can say so. */
+  ignoredAutoApprove?: string[];
   transport: string;
   commandLine: string;
   enabled: boolean;
@@ -90,6 +97,19 @@ type ImportEntry = {
 };
 
 const uiLang = (): Lang => (getLocale() === "tr" ? "tr" : "en");
+
+/** A failed MCP call in the user's language: known cases get a plain sentence, the rest the server's text. */
+function mcpErrorText(e: unknown): string {
+  const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+  if (code === "demo_no_start") {
+    return ps("mcp.err.demo");
+  }
+  const message = errorMessage(e);
+  if (/^not found: MCP server\b/.test(message) || /^unknown MCP server\b/.test(message)) {
+    return ps("mcp.err.gone");
+  }
+  return ps("common.failed", { message });
+}
 
 const STATE_KIND = {
   running: "ok",
@@ -168,7 +188,9 @@ export function McpPanel(props: { gateway: StudioGateway }) {
       await reload();
       await loadCatalog();
     } catch (e) {
-      showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
+      showToast({ message: mcpErrorText(e), severity: "error" });
+      // removed or changed in another tab: show the list as it is now
+      void reload();
     } finally {
       setBusy((prev) => {
         const next = new Set(prev);
@@ -224,7 +246,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   }
 
   const filtered = createMemo(() => {
-    const q = query().trim().toLowerCase();
+    const q = foldSearch(query().trim());
     const cat = category();
     return catalog().filter(
       (e) =>
@@ -241,7 +263,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
             e.replaces ?? "",
             replacesLabel(e.replaces ?? "", uiLang()),
           ].some((x) =>
-            x.toLowerCase().includes(q),
+            foldSearch(x).includes(q),
           )),
     );
   });
@@ -598,10 +620,10 @@ function ServerRow(props: {
               </button>
             </Show>
             <CopyButton text={s().commandLine} idleLabel={ps("common.copy")} iconFeedback />
+            {/* Remove stays available while a server is starting: it also stops it */}
             <button
               type="button"
               class="btn btn--sm btn--ghost danger studio-server-footer__remove"
-              disabled={props.busy}
               onClick={() => props.onRemove()}
             >
               {ps("common.remove")}
@@ -648,6 +670,10 @@ function MarketRow(props: { entry: CatalogEntry; onInstall: () => void }) {
           <Show when={e().requires.length > 0}>
             {" "}
             · {ps("mcp.requires", { list: e().requires.join(", ") })}
+          </Show>
+          <Show when={e().nameTaken}>
+            {" "}
+            · <strong>{ps("mcp.nameTaken", { name: e().id })}</strong>
           </Show>
         </>
       }
@@ -916,7 +942,8 @@ function ImportDialog(props: {
         setError(null);
       }
     } catch {
-      // clipboard access denied: the user can still paste into the box
+      // clipboard access denied: say so, the user can still paste into the box
+      setError(ps("mcp.pasteDenied"));
     }
   }
   return (
@@ -976,8 +1003,24 @@ function ImportDialog(props: {
               spellcheck={false}
               placeholder={ps("mcp.importPlaceholder")}
               value={text()}
-              onInput={(event) => setText(event.currentTarget.value)}
+              onInput={(event) => {
+                setText(event.currentTarget.value);
+                setParsed(null);
+              }}
             />
+            <Show when={parsed() && parsed()!.valid.length === 0 && parsed()!.invalid.length > 0}>
+              <div class="studio-import-skipped" role="status">
+                <ul>
+                  <For each={parsed()?.invalid ?? []}>
+                    {(issue) => (
+                      <li>
+                        <strong>{issue.name || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </div>
+            </Show>
             <Show when={typeof navigator !== "undefined" && Boolean(navigator.clipboard?.readText)}>
               <div>
                 <button type="button" class="btn btn--sm" onClick={() => void pasteFromClipboard()}>
@@ -1000,7 +1043,19 @@ function ImportDialog(props: {
                   <For each={chosenCommands()}>
                     {(s) => (
                       <li>
-                        <strong>{s.name}</strong>: <code>{s.commandLine}</code>
+                        <strong class="studio-isolate">{s.label ?? s.name}</strong>: <code class="studio-isolate">{s.commandLine}</code>
+                      </li>
+                    )}
+                  </For>
+                  <For each={chosen().filter((s) => s.transport !== "stdio")}>
+                    {(s) => (
+                      <li>
+                        <strong class="studio-isolate">{s.label ?? s.name}</strong>:{" "}
+                        <span class="studio-isolate">{ps("mcp.importRemoteLine", { url: s.commandLine })}</span>
+                        <Show when={s.headerKeys.length > 0}>
+                          {" "}
+                          {ps("mcp.importSendsHeaders", { keys: s.headerKeys.join(", ") })}
+                        </Show>
                       </li>
                     )}
                   </For>
@@ -1012,12 +1067,16 @@ function ImportDialog(props: {
             <Show when={chosenCommands().length > 0}>
               <div class="studio-import-warn" role="alert">
                 <strong>{ps("mcp.importWarnTitle")}</strong>
-                <span>{ps("mcp.importWarnText", { n: chosenCommands().length })}</span>
+                <span>
+                  {chosenCommands().length === 1
+                    ? ps("mcp.importWarnTextOne")
+                    : ps("mcp.importWarnText", { n: chosenCommands().length })}
+                </span>
                 <ul class="studio-env">
                   <For each={chosenCommands()}>
                     {(s) => (
                       <li>
-                        <strong>{s.name}</strong>: {s.commandLine}
+                        <strong class="studio-isolate">{s.label ?? s.name}</strong>: <span class="studio-isolate">{s.commandLine}</span>
                       </li>
                     )}
                   </For>
@@ -1051,7 +1110,7 @@ function ImportDialog(props: {
                     />
                     <span class="settings-row__text">
                       <span class="settings-row__title">
-                        {s().name}
+                        <span class="studio-isolate">{s().label ?? s().name}</span>
                         <span class="studio-badges">
                           <Badge kind={s().replaces ? "warn" : "ok"}>
                             {s().replaces ? ps("mcp.importReplaces") : ps("mcp.importNew")}
@@ -1067,7 +1126,17 @@ function ImportDialog(props: {
                           <span class="settings-row__desc">{ps("mcp.importRemoteLine", { url: s().commandLine })}</span>
                         }
                       >
-                        <code class="settings-row__desc">{s().commandLine}</code>
+                        <code class="settings-row__desc studio-isolate">{s().commandLine}</code>
+                        <Show when={s().commandAvailable === false}>
+                          <span class="settings-row__desc studio-warn-text">
+                            {ps("mcp.missingCommand", { cmd: firstCommandWord(s().commandLine) })}
+                          </span>
+                        </Show>
+                      </Show>
+                      <Show when={(s().ignoredAutoApprove ?? []).length > 0}>
+                        <span class="settings-row__desc">
+                          {ps("mcp.importAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).join(", ") })}
+                        </span>
                       </Show>
                       <Show when={s().envKeys.length + s().headerKeys.length > 0}>
                         <span class="settings-row__desc">

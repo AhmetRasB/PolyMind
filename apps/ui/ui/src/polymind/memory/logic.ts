@@ -243,6 +243,8 @@ export type ImportItem = {
   projectName: string | null;
   status: "new" | "duplicate" | "tooLong" | "empty";
   note: string;
+  /** Switched off in the file (a Polymind JSON export): imported switched off. */
+  disabled?: boolean;
 };
 
 /**

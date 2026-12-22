@@ -78,14 +78,6 @@ export function ErrorNote(props: { message: string | null; onRetry?: () => void 
   );
 }
 
-export function Unavailable() {
-  return (
-    <div class="settings-empty" role="status">
-      {ps("common.unavailable")}
-    </div>
-  );
-}
-
 export function SearchField(props: {
   label: string;
   value: string;

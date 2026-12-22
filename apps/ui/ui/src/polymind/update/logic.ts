@@ -66,7 +66,8 @@ export function popupMode(s: UpdateState | null, closed: boolean): PopupMode {
     return closed ? "hidden" : "restarting";
   }
   if (s.phase === "downloading") {
-    return s.phase;
+    // hidden on request: the download goes on, and the popup comes back when it is ready or fails
+    return closed ? "hidden" : s.phase;
   }
   if (s.phase === "failed" || s.phase === "ready") {
     return closed ? "hidden" : s.phase;
@@ -103,14 +104,16 @@ export function notesPreview(notes: string | null | undefined, maxLines = 4, max
   return (body.length > 0 ? body : headings).slice(0, maxLines);
 }
 
-export function formatBytes(n: number): string {
+/** "2.4 MB"; with `decimalComma` (Turkish) "2,4 MB". */
+export function formatBytes(n: number, decimalComma = false): string {
   if (!Number.isFinite(n) || n < 0) {
     return "";
   }
   if (n < 1024 * 1024) {
     return `${Math.max(1, Math.round(n / 1024))} KB`;
   }
-  return `${(n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0)} MB`;
+  const mb = (n / (1024 * 1024)).toFixed(n < 10 * 1024 * 1024 ? 1 : 0);
+  return `${decimalComma ? mb.replace(".", ",") : mb} MB`;
 }
 
 /** "Updating will stop N running tasks": the parts that are non-zero, for the dialog. */

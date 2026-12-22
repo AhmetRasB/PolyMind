@@ -148,7 +148,7 @@ export function MemoryImportPage() {
     setBusy("import");
     try {
       const res = await gw.call<{ imported: number; duplicates: number; failed: unknown[] }>(M.importRun, {
-        items: list.map((i) => ({ content: i.content, tags: i.tags, scope: i.scope, projectKey: i.projectKey })),
+        items: list.map((i) => ({ content: i.content, tags: i.tags, scope: i.scope, projectKey: i.projectKey, ...(i.disabled ? { disabled: true } : {}) })),
       });
       const result = { imported: res.imported, duplicates: res.duplicates, failed: res.failed.length };
       setDone(result);
@@ -157,7 +157,7 @@ export function MemoryImportPage() {
       setText("");
       setFileName(null);
       setError(null);
-      showToast({ message: mt("impDone", { n: result.imported }), severity: "success" });
+      showToast({ message: result.imported === 1 ? mt("impDoneOne") : mt("impDone", { n: result.imported }), severity: "success" });
     } catch (e) {
       setError(errText(e));
     } finally {
@@ -209,7 +209,7 @@ export function MemoryImportPage() {
             <Show when={done()}>
               {(d) => (
                 <InlineAlert tone="success" role="status">
-                  {[mt("impDone", { n: d().imported }), d().duplicates > 0 ? mt("impDoneDup", { d: d().duplicates }) : "", d().failed > 0 ? mt("impDoneFailed", { f: d().failed }) : ""]
+                  {[d().imported === 1 ? mt("impDoneOne") : mt("impDone", { n: d().imported }), d().duplicates === 1 ? mt("impDoneDupOne") : d().duplicates > 0 ? mt("impDoneDup", { d: d().duplicates }) : "", d().failed > 0 ? mt("impDoneFailed", { f: d().failed }) : ""]
                     .filter(Boolean)
                     .join(" ")}
                 </InlineAlert>
@@ -280,7 +280,7 @@ export function MemoryImportPage() {
               {(pv) => (
                 <SettingsSection
                   title={mt("impReviewTitle")}
-                  description={`${mt("impReviewDesc")} ${mt("impFound", { format: pv().format === "json" ? mt("impFormatNameJson") : mt("impFormatNameText"), n: pv().items.length })}`}
+                  description={`${mt("impReviewDesc")} ${pv().items.length === 1 ? mt("impFoundOne", { format: pv().format === "json" ? mt("impFormatNameJson") : mt("impFormatNameText") }) : mt("impFound", { format: pv().format === "json" ? mt("impFormatNameJson") : mt("impFormatNameText"), n: pv().items.length })}`}
                 >
                   <Show when={pv().truncated}>
                     <div class="settings-row settings-row--stacked">

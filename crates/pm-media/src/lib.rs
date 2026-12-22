@@ -54,6 +54,29 @@ pub fn timeout_for(kind: MediaKind) -> Duration {
     }
 }
 
+/// Why `generate_checked` refused a request.
+#[derive(Debug)]
+pub enum GenerateError {
+    Invalid(InvalidRequest),
+    Other(PmError),
+}
+
+impl From<InvalidRequest> for GenerateError {
+    fn from(e: InvalidRequest) -> Self {
+        GenerateError::Invalid(e)
+    }
+}
+
+fn kind_name(kind: MediaKind) -> &'static str {
+    match kind {
+        MediaKind::Image => "image",
+        MediaKind::Video => "video",
+        MediaKind::Speech => "speech",
+        MediaKind::Transcription => "transcription",
+        MediaKind::Music => "music",
+    }
+}
+
 /// Rough expected duration, used to animate the progress bar.
 fn expected_secs(kind: MediaKind) -> f32 {
     match kind {
@@ -65,57 +88,129 @@ fn expected_secs(kind: MediaKind) -> f32 {
     }
 }
 
-/// Validate a request; returns its kind. Pure, no I/O except checking the input file exists.
-pub fn validate_request(req: &MediaRequest) -> PmResult<MediaKind> {
-    let kind = req.kind.ok_or_else(|| PmError::Invalid("media kind is required".into()))?;
+/// A request the hub refuses before any job starts. `code` is stable (the UI translates it); `message` is the
+/// English text for logs and API callers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidRequest {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl InvalidRequest {
+    fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl From<InvalidRequest> for PmError {
+    fn from(e: InvalidRequest) -> Self {
+        PmError::Invalid(e.message)
+    }
+}
+
+/// Longest prompt accepted, in characters.
+pub const MAX_PROMPT_CHARS: usize = 20_000;
+
+/// File types a transcription accepts (audio, or video with a sound track), by extension.
+const TRANSCRIBE_EXTS: &[&str] = &[
+    "mp3", "mpga", "mpeg", "m4a", "mp4", "m4v", "aac", "wav", "wave", "ogg", "oga", "opus", "flac", "webm", "weba",
+    "mov", "mkv", "avi", "aiff", "aif", "caf", "amr", "3gp", "wma",
+];
+
+/// `~` and `~/...` (also `~\...` on Windows) expanded to the home folder; other paths are returned trimmed.
+pub fn expand_home(path: &str) -> String {
+    let p = path.trim();
+    let rest = if p == "~" {
+        Some("")
+    } else {
+        p.strip_prefix("~/").or_else(|| if cfg!(windows) { p.strip_prefix("~\\") } else { None })
+    };
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).filter(|h| !h.is_empty());
+    match (rest, home) {
+        (Some(r), Some(h)) => {
+            let base = PathBuf::from(h);
+            (if r.is_empty() { base } else { base.join(r) }).to_string_lossy().into_owned()
+        }
+        _ => p.to_string(),
+    }
+}
+
+/// Expands `~` in the request's input path (the file box has no picker, people type `~/Downloads/...`).
+pub fn normalize_request(req: &mut MediaRequest) {
+    if let Some(p) = req.input_path.as_mut() {
+        *p = expand_home(p);
+    }
+}
+
+fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> {
+    let path = Path::new(p);
+    if path.is_dir() {
+        return Err(InvalidRequest::new("input_is_folder", format!("this is a folder, not a file: {p}")));
+    }
+    if !path.is_file() {
+        return Err(InvalidRequest::new("input_not_found", format!("input file not found: {p}")));
+    }
+    if transcription {
+        let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
+        if !TRANSCRIBE_EXTS.contains(&ext.as_str()) {
+            return Err(InvalidRequest::new("input_not_audio", format!("not an audio or video file: {p}")));
+        }
+    }
+    Ok(())
+}
+
+/// Validate a request; returns its kind or a coded reason. No I/O except looking at the input file.
+pub fn check_request(req: &MediaRequest) -> Result<MediaKind, InvalidRequest> {
+    let kind = req.kind.ok_or_else(|| InvalidRequest::new("kind_required", "media kind is required"))?;
     if req.models.is_empty() {
-        return Err(PmError::Invalid("select at least one model".into()));
+        return Err(InvalidRequest::new("no_model", "select at least one model"));
     }
     if req.models.len() > MAX_MODELS {
-        return Err(PmError::Invalid(format!("at most {MAX_MODELS} models per request")));
+        return Err(InvalidRequest::new("too_many_models", format!("at most {MAX_MODELS} models per request")));
     }
     for (i, m) in req.models.iter().enumerate() {
         if req.models[..i].contains(m) {
-            return Err(PmError::Invalid(format!("model {m} selected twice")));
+            return Err(InvalidRequest::new("model_twice", format!("model {m} selected twice")));
         }
     }
     match kind {
         MediaKind::Transcription => {
-            let p = req.input_path.as_deref().filter(|p| !p.trim().is_empty()).ok_or_else(|| PmError::Invalid("transcription needs an audio/video file".into()))?;
-            if !Path::new(p).is_file() {
-                return Err(PmError::Invalid(format!("input file not found: {p}")));
-            }
+            let p = req.input_path.as_deref().filter(|p| !p.trim().is_empty()).ok_or_else(|| InvalidRequest::new("input_required", "transcription needs an audio/video file"))?;
+            check_input_file(p, true)?;
         }
         _ => {
             if req.prompt.trim().is_empty() {
-                return Err(PmError::Invalid(if kind == MediaKind::Speech { "text to speak is empty".into() } else { "prompt is empty".into() }));
+                return Err(if kind == MediaKind::Speech { InvalidRequest::new("prompt_empty", "text to speak is empty") } else { InvalidRequest::new("prompt_empty", "prompt is empty") });
             }
             if let Some(p) = req.input_path.as_deref().filter(|p| !p.trim().is_empty()) {
-                if !Path::new(p).is_file() {
-                    return Err(PmError::Invalid(format!("input file not found: {p}")));
-                }
+                check_input_file(p, false)?;
             }
         }
     }
-    if req.prompt.chars().count() > 20_000 {
-        return Err(PmError::Invalid("prompt is too long (max 20000 characters)".into()));
+    if req.prompt.chars().count() > MAX_PROMPT_CHARS {
+        return Err(InvalidRequest::new("prompt_too_long", format!("prompt is too long (max {MAX_PROMPT_CHARS} characters)")));
     }
     if let Some(c) = req.count {
         if c == 0 || c > 8 {
-            return Err(PmError::Invalid("count must be between 1 and 8".into()));
+            return Err(InvalidRequest::new("bad_count", "count must be between 1 and 8"));
         }
     }
     if let Some(d) = req.duration_secs {
         if !d.is_finite() || d <= 0.0 || d > 600.0 {
-            return Err(PmError::Invalid("duration must be between 0 and 600 seconds".into()));
+            return Err(InvalidRequest::new("bad_duration", "duration must be between 0 and 600 seconds"));
         }
     }
     if let Some(s) = req.size.as_deref() {
         if util::parse_size(s).is_none() {
-            return Err(PmError::Invalid(format!("invalid size '{s}', expected WIDTHxHEIGHT")));
+            return Err(InvalidRequest::new("bad_size", format!("invalid size '{s}', expected WIDTHxHEIGHT")));
         }
     }
     Ok(kind)
+}
+
+/// Validate a request; returns its kind. Pure, no I/O except checking the input file exists.
+pub fn validate_request(req: &MediaRequest) -> PmResult<MediaKind> {
+    check_request(req).map_err(PmError::from)
 }
 
 impl MediaHub {
@@ -124,6 +219,8 @@ impl MediaHub {
     }
 
     fn build(store: Arc<dyn Store>, secrets: Arc<dyn SecretStore>, out_dir: PathBuf, events: EventSink, tuning: Tuning) -> Arc<Self> {
+        // keys added on the Accounts page carry their own labels (`key-1`, ...): media must find them too
+        let secrets: Arc<dyn SecretStore> = Arc::new(util::AccountSecrets::new(secrets, store.clone()));
         let hub = Arc::new(Self {
             store,
             secrets: secrets.clone(),
@@ -178,15 +275,31 @@ impl MediaHub {
 
     /// Validate, create one `Queued` job per model, spawn them and return immediately.
     pub async fn generate(self: &Arc<Self>, req: MediaRequest) -> PmResult<Vec<MediaJob>> {
-        let kind = validate_request(&req)?;
+        self.generate_checked(req).await.map_err(|e| match e {
+            GenerateError::Invalid(i) => i.into(),
+            GenerateError::Other(e) => e,
+        })
+    }
+
+    /// Like `generate`, with refusals kept as coded `InvalidRequest`s (the UI translates the code).
+    pub async fn generate_checked(self: &Arc<Self>, mut req: MediaRequest) -> Result<Vec<MediaJob>, GenerateError> {
+        normalize_request(&mut req);
+        let kind = check_request(&req)?;
         let mut targets = vec![];
         for m in &req.models {
-            let p = self.provider(&m.provider).ok_or_else(|| PmError::Invalid(format!("unknown media provider '{}'", m.provider)))?;
+            let p = self.provider(&m.provider).ok_or_else(|| InvalidRequest::new("unknown_provider", format!("unknown media provider '{}'", m.provider)))?;
             let known = tokio::time::timeout(Duration::from_secs(5), p.models()).await.unwrap_or_default();
-            if let Some(info) = known.iter().find(|i| i.model == *m) {
-                if info.kind != kind {
-                    return Err(PmError::Invalid(format!("{m} is a {:?} model, request is {:?}", info.kind, kind)));
+            match known.iter().find(|i| i.model == *m) {
+                Some(info) if info.kind != kind => {
+                    return Err(InvalidRequest::new("wrong_kind", format!("{m} is not a {} model", kind_name(kind))).into());
                 }
+                Some(_) => {}
+                // A provider that listed its models but not this one would get a made-up id (an empty list means the
+                // list could not be read in time: the provider decides then).
+                None if !known.is_empty() => {
+                    return Err(InvalidRequest::new("unknown_model", format!("unknown model {m}")).into());
+                }
+                None => {}
             }
             targets.push((m.clone(), p));
         }

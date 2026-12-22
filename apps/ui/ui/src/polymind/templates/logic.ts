@@ -17,11 +17,19 @@ export type Template = {
 
 export type TemplateDraft = Pick<Template, "name" | "description" | "prompt" | "model" | "mode"> & { projectId: string };
 
+/**
+ * A prompt that ends with a colon ("Summarize the text I paste below:") waits for the user's own text: the chat
+ * opens with it in the message box instead of sending it at once.
+ */
+export function expectsInput(prompt: string): boolean {
+  return /[:：]$/.test(prompt.trim());
+}
+
 /** Parameters of `sessions.create` that start a chat from a template (plan mode = the read-only permission mode). */
 export function startParams(t: Pick<Template, "name" | "prompt" | "model" | "mode" | "projectId" | "projectMissing">): Record<string, unknown> {
   return {
     label: t.name,
-    message: t.prompt,
+    ...(expectsInput(t.prompt) ? {} : { message: t.prompt }),
     ...(t.model && t.model !== "auto" ? { model: t.model } : {}),
     ...(t.mode === "plan" ? { permissionMode: "read-only" } : {}),
     ...(t.projectId && !t.projectMissing ? { projectId: t.projectId } : {}),

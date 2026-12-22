@@ -1,6 +1,6 @@
 // POLYMIND: Templates. Reusable prompt / agent presets (name, prompt, model, mode, project) kept on the gateway, with
 // "start a chat from this template" and JSON import / export.
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -19,6 +19,7 @@ import {
   emptyDraft,
   errorCode,
   errorKey,
+  expectsInput,
   problemKey,
   startParams,
   type ImportProblem,
@@ -86,20 +87,53 @@ export function TemplatesPage() {
       setTimeout(() => setNotice((n) => (n?.text === text ? null : n)), 5000);
     }
   };
-  const [starting, setStarting] = createSignal<string | null>(null);
+  // Templates deleted or changed in another window: refresh quietly when this one comes back to the front.
+  onSettled(() => {
+    const refresh = () => {
+      if (document.visibilityState === "visible" && advertised(METHOD) && connected()) {
+        void L.load(true);
+      }
+    };
+    window.addEventListener("focus", refresh);
+    document.addEventListener("visibilitychange", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      document.removeEventListener("visibilitychange", refresh);
+    };
+  });
 
-  async function start(t: Template) {
-    setStarting(t.id);
+  // Actions guarded by plain flags: the busy signals below only drive the buttons, and a second click in the same
+  // tick still reads their old value (Solid batches signal writes).
+  const running = new Set<string>();
+  async function once(key: string, fn: () => Promise<void>): Promise<void> {
+    if (running.has(key)) {
+      return;
+    }
+    running.add(key);
     try {
-      const r = await gw.call<{ key: string; entry?: { agentId?: string } }>("sessions.create", startParams(t));
-      void gw.call("polymind.templates.used", { id: t.id }).catch(() => undefined);
-      openChatSession(app, r.key, { agentId: r.entry?.agentId });
-    } catch (e) {
-      say("danger", tt("startFailed", { e: errText(e) }));
+      await fn();
     } finally {
-      setStarting(null);
+      running.delete(key);
     }
   }
+
+  const [starting, setStarting] = createSignal<string | null>(null);
+
+  const start = (t: Template) =>
+    once("start", async () => {
+      setStarting(t.id);
+      try {
+        const r = await gw.call<{ key: string; entry?: { agentId?: string } }>("sessions.create", startParams(t));
+        void gw.call("polymind.templates.used", { id: t.id }).catch(() => undefined);
+        // a prompt that waits for the user's text opens in the message box instead of being sent
+        openChatSession(app, r.key, { agentId: r.entry?.agentId, ...(expectsInput(t.prompt) ? { draft: `${t.prompt.trim()}\n\n` } : {}) });
+      } catch (e) {
+        say("danger", tt("startFailed", { e: failText(e) }));
+        void L.load(true);
+      } finally {
+        setStarting(null);
+      }
+    });
 
   // ----------------------------------------------------------------- edit
   const [editing, setEditing] = createSignal<{ id: string | null; draft: TemplateDraft } | null>(null);
@@ -115,9 +149,10 @@ export function TemplatesPage() {
     setFormError(null);
     setEditing(t ? { id: t.id, draft: draftOf(t) } : { id: null, draft: emptyDraft() });
   }
-  async function save() {
+  const save = () => once("save", saveNow);
+  async function saveNow() {
     const e = editing();
-    if (!e || saving()) {
+    if (!e) {
       return;
     }
     const problem = draftProblem(e.draft);
@@ -140,10 +175,8 @@ export function TemplatesPage() {
   }
   // one copy per click: a second click while the first copy is being saved does nothing
   const [duplicating, setDuplicating] = createSignal<string | null>(null);
-  async function duplicate(t: Template) {
-    if (duplicating() !== null) {
-      return;
-    }
+  const duplicate = (t: Template) => once("duplicate", () => duplicateNow(t));
+  async function duplicateNow(t: Template) {
     setDuplicating(t.id);
     try {
       await gw.call("polymind.templates.save", { ...draftOf(t), name: tt("copySuffix", { name: t.name }), projectId: draftOf(t).projectId || null });
@@ -158,9 +191,10 @@ export function TemplatesPage() {
   // --------------------------------------------------------------- delete
   const [del, setDel] = createSignal<Template | null>(null);
   const [deleting, setDeleting] = createSignal(false);
-  async function confirmDelete() {
+  const confirmDelete = () => once("delete", deleteNow);
+  async function deleteNow() {
     const t = del();
-    if (!t || deleting()) {
+    if (!t) {
       return;
     }
     setDeleting(true);
@@ -171,7 +205,7 @@ export function TemplatesPage() {
       await L.load(true);
     } catch (err) {
       setDel(null);
-      say("danger", tt("actionFailed", { e: errText(err) }));
+      say("danger", tt("actionFailed", { e: failText(err) }));
     } finally {
       setDeleting(false);
     }
@@ -179,10 +213,8 @@ export function TemplatesPage() {
 
   // ------------------------------------------------------- starters / io
   const [addingStarters, setAddingStarters] = createSignal(false);
-  async function addStarters() {
-    if (addingStarters()) {
-      return;
-    }
+  const addStarters = () => once("starters", addStartersNow);
+  async function addStartersNow() {
     setAddingStarters(true);
     const sets: [Parameters<typeof tt>[0], Parameters<typeof tt>[0], Parameters<typeof tt>[0], "act" | "plan"][] = [
       ["s1Name", "s1Desc", "s1Prompt", "plan"],
@@ -197,7 +229,7 @@ export function TemplatesPage() {
       say("success", tt("startersAdded", { n: sets.length }));
       await L.load(true);
     } catch (err) {
-      say("danger", tt("actionFailed", { e: errText(err) }));
+      say("danger", tt("actionFailed", { e: failText(err) }));
       await L.load(true);
     } finally {
       setAddingStarters(false);
@@ -214,7 +246,7 @@ export function TemplatesPage() {
       downloadJson("polymind-templates.json", r);
       say("success", tt("expDone", { n: r.templates.length }));
     } catch (err) {
-      say("danger", tt("actionFailed", { e: errText(err) }));
+      say("danger", tt("actionFailed", { e: failText(err) }));
     }
   }
 
@@ -230,10 +262,11 @@ export function TemplatesPage() {
     try {
       setImporting({ text: await file.text(), busy: false, error: null });
     } catch (err) {
-      setImporting({ text: "", busy: false, error: tt("actionFailed", { e: errText(err) }) });
+      setImporting({ text: "", busy: false, error: tt("actionFailed", { e: failText(err) }) });
     }
   }
-  async function runImport() {
+  const runImport = () => once("import", runImportNow);
+  async function runImportNow() {
     const i = importing();
     if (!i || i.busy || !i.text.trim()) {
       return;
@@ -242,6 +275,10 @@ export function TemplatesPage() {
     try {
       const r = await gw.call<{ imported: number; skipped: number; errors: string[]; problems?: ImportProblem[] }>("polymind.templates.import", { json: i.text });
       setImporting(null);
+      if (r.imported === 0 && r.skipped === 0) {
+        say("info", tt("errNoTemplates"));
+        return;
+      }
       say(
         r.skipped > 0 && r.imported === 0 ? "danger" : "success",
         r.skipped > 0
@@ -387,6 +424,7 @@ export function TemplatesPage() {
               <label class="pm-hub-field">
                 <span>{tt("fPrompt")}</span>
                 <textarea class="settings-input" maxlength="20000" placeholder={tt("fPromptPh")} value={e().draft.prompt} onInput={(ev) => patchDraft({ prompt: ev.currentTarget.value })} />
+                <small class="pm-hub-muted">{tt("fPromptHint")}</small>
               </label>
               <div class="pm-hub-two">
                 <label class="pm-hub-field">

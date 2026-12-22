@@ -11,12 +11,16 @@ export type InstallFactsInput = {
   mcpServers: string[] | null;
   license: string | null;
   version: string | null;
+  /** Where the collection came from: the app's bundled catalog, or a marketplace the user added. */
+  origin?: string;
 };
 
 export type InstallFacts = {
   name: string;
-  /** "git" entries are downloaded, "local" ones are copied from the bundled catalog. */
+  /** "git" entries are downloaded, "local" ones are copied from their collection's folder. */
   remote: boolean;
+  /** The collection is the app's bundled catalog (not a marketplace the user added). */
+  bundled: boolean;
   source: string;
   skills: number | null;
   commands: number | null;
@@ -30,6 +34,7 @@ export function installFacts(e: InstallFactsInput): InstallFacts {
   return {
     name: e.displayName || e.name,
     remote: e.kind === "git",
+    bundled: (e.origin ?? "bundled") === "bundled",
     source: e.kind === "git" && e.url ? e.url : e.collection,
     skills: e.skills,
     commands: e.commands,
@@ -71,4 +76,50 @@ export type InstallNotes ={ mcpServers: string[]; hooksIgnored: boolean };
 /** What to tell the user after a plugin install (said in the UI language instead of the gateway's English warnings). */
 export function installNotes(plugin: { mcpServers: readonly string[]; hooksIgnored: readonly string[] }): InstallNotes {
   return { mcpServers: [...plugin.mcpServers], hooksIgnored: plugin.hooksIgnored.length > 0 };
+}
+
+/** Text folded for a case-insensitive search that also matches Turkish capitals ("İ", "I"). */
+function fold(text: string): string {
+  return text.toLocaleLowerCase("tr").replace(/ı/g, "i").normalize("NFKD").replace(/\u0307/g, "");
+}
+
+type Searchable = { name: string; displayName: string; description: string; category: string | null };
+
+/** Does a catalog entry match the search box? Every word must appear in its name, description or category. */
+export function catalogMatches(e: Searchable, query: string): boolean {
+  const words = fold(query).split(/\s+/).filter(Boolean);
+  if (words.length === 0) {
+    return true;
+  }
+  const hay = fold([e.name, e.displayName, e.description, e.category ?? ""].join(" "));
+  return words.every((w) => hay.includes(w));
+}
+
+/** Server error codes of `polymind.skills.*` the page says in the UI language. */
+const ERROR_CODES = ["folder_not_found", "not_marketplace", "git_missing", "git_failed", "git_timeout", "only_https"] as const;
+export type SkillErrorCode = (typeof ERROR_CODES)[number] | "no_content" | "busy";
+
+/** The translatable reason of a failed call: a stable `details.code`, or a known engine message. */
+export function skillErrorCode(e: unknown): SkillErrorCode | null {
+  const code = (e as { details?: { code?: unknown } } | null)?.details?.code;
+  if (typeof code === "string" && (ERROR_CODES as readonly string[]).includes(code)) {
+    return code as SkillErrorCode;
+  }
+  const message = e instanceof Error ? e.message : String((e as { message?: unknown } | null)?.message ?? "");
+  if (/no skills \(SKILL\.md\), commands or MCP servers/.test(message)) {
+    return "no_content";
+  }
+  if (/No such file or directory|os error 2\b/.test(message)) {
+    return "busy";
+  }
+  return null;
+}
+
+/** GitHub `owner/repo` shorthand (not a full https URL): the confirm must say it is downloaded from GitHub. */
+export function githubShorthandUrl(v: string): string | null {
+  const t = v.trim();
+  if (/^https:\/\//i.test(t) || !looksLikeGitSource(t)) {
+    return null;
+  }
+  return `https://github.com/${t.replace(/\.git$/i, "")}`;
 }

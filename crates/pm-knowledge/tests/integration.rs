@@ -657,3 +657,17 @@ async fn remember_caps_model_supplied_tags() {
     assert_eq!(m.tags.len(), 12);
     assert!(m.tags.iter().all(|t| t.chars().count() <= 40));
 }
+
+#[tokio::test]
+async fn editing_never_creates_a_duplicate_in_the_same_scope() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    let a = s.remember(None, "I prefer short answers", &[]).await.unwrap();
+    let b = s.remember(None, "double click test", &[]).await.unwrap();
+    let other = s.remember(Some("p1"), "double click test", &[]).await.unwrap();
+    let err = s.update_memory(&b.id, "I prefer short answers").await.unwrap_err();
+    assert!(err.to_string().contains(pm_knowledge::store::DUPLICATE_MEMORY), "{err}");
+    // the same text in another scope is fine, and so is saving a memory unchanged
+    assert_eq!(s.update_memory(&other.id, "I prefer short answers").await.unwrap().content, "I prefer short answers");
+    assert_eq!(s.update_memory(&a.id, "I prefer short answers").await.unwrap().id, a.id);
+    assert_eq!(s.list_memories(None, false).await.unwrap().len(), 2);
+}

@@ -1,7 +1,13 @@
 # Remote access: control Polymind from a phone
 
-Status: design proposal, 2026-12-21. Nothing here is built. Scope: a small hosted relay under `agotasoft.com`,
-a phone client (PWA now, native iOS later), and the desktop changes that connect them.
+Status (2026-12-22): Phase 0 and Phase 1 are built: the relay (`crates/pm-relay`, with GitHub and email-code sign-in),
+the shared protocol (`crates/pm-remote-proto`), the desktop link (`crates/pm-remote`), the Remote access card on the Access
+page (sign-in, link on/off, tray and keep-awake settings, QR and short-code pairing, per-phone scopes, revoke, data export and
+account deletion), the desktop confirmation for dangerous approvals, and the phone client (`apps/ui/ui/src/remote`, built with
+`pnpm build:remote` in `apps/ui/ui`, output `apps/ui/dist/remote-ui`). Not built yet: push notifications (Phase 2), the native iOS app (Phase 3)
+and the self-hosting guide (Phase 4). The rest of this file is the original design and is kept as the reference.
+Scope: a small hosted relay under `agotasoft.com`, a phone client (PWA now, native iOS later), and the desktop changes that
+connect them.
 
 ## Ozet (Turkce)
 
@@ -645,9 +651,9 @@ alerts on process down, disk above 80%, certificate expiry under 14 days, error 
 - No access log with full IPs: the relay logs time, hashed account id, event type and byte count only. An IP, when needed for rate limiting or abuse, is kept at most 7 days (or truncated to /24 for IPv4, /48 for IPv6). Docker `json-file` log driver with `max-size: 10m`, `max-file: 3`, so logs cannot fill the disk.
 - Rate-limit counters live in memory. Security events (sign-in, device add/revoke, terms accepted) kept 90 days in the database and shown to the account owner.
 
-### Cost in plain terms
-There are no billing features. Costs are the VDS (already owned and shared; a separate small VPS later costs a few euros per month), the domain
-(already owned), the existing mail hosting (no extra cost; it has an hourly send cap), APNs and Web Push (free), the Apple Developer account (the user already has one, yearly fee), and the off-box backup bucket (cents). Bandwidth is small
+### Running it in plain terms
+The product has no paid features. What the service runs on: the VDS (already owned and shared; a separate small VPS later), the domain
+(already owned), the existing mail hosting (it has an hourly send cap), APNs and Web Push, the Apple Developer account (the user already has one), and later an off-box backup target. Bandwidth is small
 because only text is carried; the per-account monthly soft cap prevents one account from using the box up.
 
 ### Abuse and terms points (short list for the terms page)

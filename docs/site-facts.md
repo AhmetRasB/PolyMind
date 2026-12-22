@@ -1,4 +1,4 @@
-# Polymind: verified facts for the promo site (as of 2026-12-21, commit 8bff09c)
+# Polymind: verified facts for the promo site (as of 2026-12-21, commit 8bff09c; platform and feature rows updated 2026-12-22)
 
 Status words: **works** = used by hand or covered by tests; **partial** = exists, with a known gap; **planned** = not built.
 
@@ -25,14 +25,19 @@ Status words: **works** = used by hand or covered by tests; **partial** = exists
 | Key setup wizard (`/setup`) | works | step by step, opens on first launch, tested with the app; a key that fails its test is removed |
 | Key storage | works | OS keychain (service `polymind`); SQLite keeps only labels, priorities, cooldowns. MCP credentials and gateway API keys moved there too |
 | Telemetry | none | no analytics or telemetry code in the repo (grep) |
-| Billing / credits | none by design | providers link to their own sign-up pages |
+| Sign-up inside Polymind | none by design | providers link to their own sign-up pages; remote access sign-in is optional |
 | Local OpenAI-compatible API (gateway) | works | tests; API keys in the keychain |
 | Turkish + English UI | partial | some provider descriptions and a few labels are English only |
-| GitHub login | planned | design proposed, not built |
+| GitHub sign-in (app) | works | optional, OAuth device flow, `read:user` only, token in the keychain; nothing local depends on it |
+| Code view (light IDE) | works | file tree, CodeMirror editor, agent diff review with hunk accept/reject, search, terminals, "Open in" editor; tests |
+| Meetings | partial | records, file transcription, live recording (mic + meeting-app audio, macOS 14.2+ for app audio), calendar feeds, call-app detection, AI summary; tests; transcription quality depends on the user's models |
+| Remote access (phone) | partial | relay, GitHub/email sign-in, QR and short-code pairing, end-to-end encryption, per-phone scopes, desktop confirmation of dangerous approvals; tests; push notifications and the iOS app are planned |
+| In-app updates | works | signed update bundles from GitHub Releases, checks 15 s after start then every 6 h, installs only on click; demo updater in tests |
 
 ## Platforms and roadmap
-- macOS: the desktop app runs from source (`cargo run -p polymind-desktop`). **No signed dmg yet; no published package.**
-- Windows installer, signed dmg, iOS, web (polymind.agotasoft.com app): **planned**, none built. Windows has not been run at all.
+- Installers: the release workflow builds macOS (Apple silicon and Intel) `.dmg`, Windows and Linux packages on a version tag
+  (v0.1.0 tagged). **None are code-signed or notarized yet**: macOS Gatekeeper and Windows SmartScreen warn on first launch.
+- Testing happens on macOS (Apple silicon). Windows and Linux get far less testing. Native iOS app: **planned**.
 - Minimum macOS / Intel vs Apple Silicon: **not decided or tested**; development was on Apple Silicon only. Do not state a minimum.
 - License: MIT. Repo: https://github.com/AhmetRasB/PolyMind
 

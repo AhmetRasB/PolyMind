@@ -15,7 +15,8 @@ In-app updates are verified with an ed25519 key pair made by `pnpm tauri signer 
 ## Code signing
 
 The installers are not yet signed with an Apple Developer ID or a Windows certificate, so macOS and Windows show a warning on
-first launch. This is separate from the updater key above.
+first launch. This is separate from the updater key above. How a teammate gets past the macOS Gatekeeper warning ("Open Anyway",
+or removing the quarantine flag when macOS calls the app damaged) is in the README under "Install on macOS".
 
 ## How an update reaches users
 

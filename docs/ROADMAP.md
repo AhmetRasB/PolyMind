@@ -1,24 +1,30 @@
 # Roadmap
 
-## Where we are / next steps (2026-12-21)
-Done and tested (446+ workspace tests): Rust core (engine, tools, router, providers, store), the UI protocol
-server `pm-ui-server`, council, knowledge library, artifacts, media, MCP, local models, skills/plugins, token saver
-(`pm-compact`), and these UI screens on the forked OpenClaw UI: chat/coding, Council, Accounts & models,
-Studio (MCP / media / library / documents), Local models, Skills & plugins. Live-verified with keyless free models.
+## Where we are / next steps (2026-12-22)
+Done and tested: Rust core (engine, tools, router, providers, store), the UI protocol server `pm-ui-server`, council,
+knowledge library, artifacts, media, MCP, local models, skills/plugins, token saver (`pm-compact`), and the screens on the
+forked OpenClaw UI: chat/coding, Code view (light IDE), Council, Accounts & models, Studio (MCP / media / library /
+documents), Meetings (records, live recording, calendar), Local models, Skills & plugins, Automations, Channels, Worktrees,
+Templates, Talk, Systems, Secrets, Dashboard and Access (with Remote access).
+
+Also done since the last update:
+- **Tauri shell** (`apps/desktop/src-tauri`): hosts `pm-ui-server` on loopback and the bundled UI, native folder picker,
+  tray and keep-awake, zoom, external links to the system browser, `pm-compact` and the library tools wired into the engine.
+- **Releases**: `.github/workflows/release.yml` builds macOS (Apple silicon and Intel), Windows and Linux installers on a
+  `vX.Y.Z` tag, and the in-app updater installs signed update bundles (see `docs/RELEASING.md`).
+- **Remote access Phase 0 and 1**: relay, pairing, desktop link and phone client (see `docs/REMOTE_ACCESS.md`).
+- MCP credentials and gateway API keys are in the OS keychain.
 
 Not done yet (in order):
-1. **Tauri shell**: host `apps/ui` + `pm-ui-server` server inside `apps/desktop/src-tauri`, native folder picker
-   for `polymind.projects.pickFolder`, wire `pm-compact` and the library/document tools into the engine there.
-   Today the UI runs via `cargo run -p pm-ui-server --example ui_dev`.
-2. Integrated click-through of every screen (TR/EN, light/dark) with a real model; fix what it finds.
-3. **Builds**: Windows installer, macOS dmg (signing/notarization) — none produced or published yet.
-4. **iOS app** and **web** build; any hosted service goes on the project's own server
-   (`polymind.agotasoft.com`). The UI already supports a remote gateway URL; needs auth + TLS design first.
-5. M7 gateway/channels/cron screens, M11 debate mode, meetings (`docs/MEETINGS_PLAN.md`), phase-2 CLI.
+1. Integrated click-through of every screen (TR/EN, light/dark) with a real model; fix what it finds.
+2. **Code signing**: Apple Developer ID signing and notarization (also stops macOS asking for permissions again after
+   each update), and a Windows code-signing certificate. Until then the installers show a warning on first launch.
+3. Remote access Phase 2 (push notifications), Phase 3 (native iOS app) and Phase 4 (self-hosting guide).
+4. M11 debate mode, phase-2 CLI.
 
-Open caveats: Codex app-server provider (`pm-providers/src/codex_app.rs`) is untested against a real codex;
-MCP secrets and gateway API keys are still in the SQLite store (not the keychain); security findings 13 and 21
-are deferred (see `docs/reviews/security-2026-12-21.md`).
+Open caveats: Codex app-server provider (`pm-providers/src/codex_app.rs`) is untested against a real codex; Windows and
+Linux builds get far less testing than macOS; findings 5, 15, 16, 17 and 18 of `docs/reviews/security-2026-12-21.md` were
+fixed only in part (the deferred parts are listed in its remediation table).
 
 ## Milestones (agreed 2026-12-21: vertical slice first; OpenClaw UI migration is mandatory)
 

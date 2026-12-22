@@ -1,6 +1,14 @@
 # Meetings plan (anarlog study + Polymind design)
 
-Status: analysis and plan, 2026-12-21. Only code written: `crates/pm-meet-probe` (device listing, no recording).
+Status: analysis and plan, 2026-12-21; built since then (2026-12-22): `crates/pm-audio-capture` (microphone through cpal,
+system / app audio through a CoreAudio process tap on macOS 14.2+, WASAPI loopback on Windows, a PulseAudio/PipeWire monitor
+on Linux, 16 kHz chunks, crash-safe WAV), `crates/pm-calendar` (iCalendar feeds with recurrence and time zones, meeting
+links), the server side in `crates/pm-ui-server/src/methods/feat_meetings*` and `feat_calendar.rs` (meeting records, live
+recording with chunked transcription by the user's own models, local whisper.cpp server first, call-app detection, AI
+summary, export, the five upstream `transcripts.*` methods) and the Meetings page in `apps/ui/ui/src/polymind/meetings`.
+Not built from this plan: echo cancellation, diarization beyond the You / Others channel split, and a bundled in-process
+whisper. No anarlog code was copied. The text below is the original study and plan.
+Earlier probe: `crates/pm-meet-probe` (device listing, no recording).
 Reference checkout: `_vendor/anarlog` (shallow clone, read-only, MIT root licence). Nothing from it is copied yet.
 
 ## 0. TL;DR

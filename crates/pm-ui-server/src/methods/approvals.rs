@@ -1,10 +1,12 @@
 //! Approval methods: `approval.resolve`, `*.approval.list`, `exec.approvals.get`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use pm_types::PermissionDecision;
+use pm_types::{PermissionDecision, SessionMeta};
 use serde_json::{json, Value};
 
+use crate::convert::{parse_key, MAIN_AGENT};
 use crate::ctx::{lk, UiCtx};
 use crate::gate::decision_from_wire;
 use crate::policy::Principal;
@@ -123,15 +125,7 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
         let mut log = lk(&ctx.approval_log);
         log.push_front(item);
         log.truncate(HISTORY_MAX);
-        if wire == "allow-always" && !info.session_key.is_empty() {
-            lk(&ctx.approval_grants).push(json!({
-                "approvalId": id,
-                "sessionKey": info.session_key,
-                "agentId": agent.unwrap_or_else(|| "main".into()),
-                "tool": req["toolName"].as_str().unwrap_or(""),
-                "createdAt": now(),
-            }));
-        }
+        // "allow-always" grants are kept by the engine (and its store) once the gate answer reaches it.
     }
     Ok(json!({ "applied": true, "approval": approval }))
 }
@@ -278,38 +272,40 @@ fn history(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "items": items }))
 }
 
-/// The grant id is `<session key>|<engine grant key>`; the engine key is `tool|Risk|scope`.
+/// The standing grants ("Always allow") of every session, from the engine (which keeps them in the store, so they
+/// survive a restart). The grant id is `<session key>|<engine grant key>`; the engine key is `tool|Risk|scope`.
 async fn grants_list(ctx: &Arc<UiCtx>) -> RpcResult {
-    let recs: Vec<Value> = lk(&ctx.approval_grants).clone();
-    let field = |r: &Value, k: &str| r[k].as_str().unwrap_or("").to_string();
-    let mut keys: Vec<String> = recs.iter().map(|r| field(r, "sessionKey")).collect();
-    keys.sort();
-    keys.dedup();
     let mut grants: Vec<Value> = Vec::new();
-    for sk in keys {
-        let Ok(meta) = ctx.resolve_session(&sk, None, false).await else { continue };
-        for gk in ctx.deps.engine.session_grants(&meta.id) {
-            let tool = gk.split('|').next().unwrap_or("");
-            let scope = gk.splitn(3, '|').nth(2).unwrap_or("");
-            let rec = recs.iter().rev().find(|r| field(r, "sessionKey") == sk && field(r, "tool") == tool).or_else(|| recs.iter().rev().find(|r| field(r, "sessionKey") == sk));
-            let Some(rec) = rec else { continue };
-            let command = if scope.is_empty() { tool.to_string() } else { format!("{tool} {scope}") };
-            grants.push(json!({
-                "grantId": format!("{sk}|{gk}"),
-                "mintedByApprovalId": field(rec, "approvalId"),
-                "agentId": field(rec, "agentId"),
-                "cronJobId": sk,
-                "cronJobName": if meta.title.trim().is_empty() { Value::Null } else { json!(clip(&meta.title, 200)) },
-                "command": clip(&command, 512),
-                "cwd": meta.cwd.as_ref().map(|c| clip(&c.display().to_string(), 512)),
-                "createdAtMs": rec["createdAt"],
-                "expiresAtMs": Value::Null,
-                "revokedAtMs": Value::Null,
-                "revokedBy": Value::Null,
-                "lastUsedAtMs": Value::Null,
-                "useCount": 0,
-            }));
+    let mut sessions: HashMap<String, Option<(String, SessionMeta)>> = HashMap::new();
+    for g in ctx.deps.engine.standing_grants().await {
+        if !sessions.contains_key(&g.session_id) {
+            let found = match ctx.deps.store.get_session(&g.session_id).await {
+                Ok(Some(meta)) => Some((ctx.key_for_id(&g.session_id).await, meta)),
+                _ => None,
+            };
+            sessions.insert(g.session_id.clone(), found);
         }
+        // a grant of a session that no longer exists is not listed (deleting the session drops its stored grants)
+        let Some(Some((sk, meta))) = sessions.get(&g.session_id) else { continue };
+        let mut parts = g.grant_key.splitn(3, '|');
+        let tool = parts.next().unwrap_or("");
+        let scope = parts.nth(1).unwrap_or("");
+        let command = if scope.is_empty() { tool.to_string() } else { format!("{tool} {scope}") };
+        grants.push(json!({
+            "grantId": format!("{sk}|{}", g.grant_key),
+            "mintedByApprovalId": g.approval_id.clone().unwrap_or_default(),
+            "agentId": parse_key(sk).agent.unwrap_or_else(|| MAIN_AGENT.into()),
+            "cronJobId": sk,
+            "cronJobName": if meta.title.trim().is_empty() { Value::Null } else { json!(clip(&meta.title, 200)) },
+            "command": clip(&command, 512),
+            "cwd": meta.cwd.as_ref().map(|c| clip(&c.display().to_string(), 512)),
+            "createdAtMs": g.created_at,
+            "expiresAtMs": Value::Null,
+            "revokedAtMs": Value::Null,
+            "revokedBy": Value::Null,
+            "lastUsedAtMs": Value::Null,
+            "useCount": 0,
+        }));
     }
     Ok(json!({ "grants": grants }))
 }
@@ -318,7 +314,7 @@ async fn grants_revoke(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gid = p_str(p, "grantId").ok_or_else(|| RpcError::invalid("grantId required"))?;
     let Some((sk, gk)) = gid.split_once('|') else { return Ok(json!({ "outcome": "not-found" })) };
     let Ok(meta) = ctx.resolve_session(sk, None, false).await else { return Ok(json!({ "outcome": "not-found" })) };
-    let removed = ctx.deps.engine.revoke_session_grant(&meta.id, gk);
+    let removed = ctx.deps.engine.revoke_session_grant(&meta.id, gk).await;
     Ok(json!({ "outcome": if removed { "revoked" } else { "not-found" } }))
 }
 

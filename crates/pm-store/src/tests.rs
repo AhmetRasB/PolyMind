@@ -311,3 +311,66 @@ async fn remote_tables_roundtrip() {
     s.remote_setting_delete("k").await.unwrap();
     assert_eq!(s.remote_setting_get("k").await.unwrap(), None);
 }
+
+#[tokio::test]
+async fn session_grants_persist_revoke_and_cascade() {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    let path = dir.join("db.sqlite");
+    let g = |sid: &str, key: &str, at: i64| SessionGrant {
+        session_id: sid.into(),
+        grant_key: key.into(),
+        tool: key.split('|').next().unwrap_or("").into(),
+        approval_id: Some(format!("ap-{at}")),
+        created_at: at,
+    };
+    {
+        let s = SqliteStore::open(&path).unwrap();
+        s.upsert_session(&session("a", None, None, 1)).await.unwrap();
+        s.upsert_session(&session("b", None, None, 1)).await.unwrap();
+        s.put_session_grant(&g("a", "bash|Medium|git", 2)).await.unwrap();
+        s.put_session_grant(&g("a", "write_file|Low|src", 3)).await.unwrap();
+        s.put_session_grant(&g("b", "bash|Medium|npm", 4)).await.unwrap();
+        // the same key again replaces the row
+        s.put_session_grant(&g("a", "bash|Medium|git", 5)).await.unwrap();
+    }
+    // a restart keeps them
+    let s = SqliteStore::open(&path).unwrap();
+    let l = s.list_session_grants().await.unwrap();
+    assert_eq!(l.len(), 3);
+    assert_eq!(l.last().unwrap(), &g("a", "bash|Medium|git", 5));
+    // revoke one
+    assert!(s.delete_session_grant("a", "write_file|Low|src").await.unwrap());
+    assert!(!s.delete_session_grant("a", "write_file|Low|src").await.unwrap());
+    // deleting a session drops its grants
+    s.delete_session("b").await.unwrap();
+    let l = s.list_session_grants().await.unwrap();
+    assert_eq!(l.iter().map(|x| (x.session_id.as_str(), x.grant_key.as_str())).collect::<Vec<_>>(), vec![("a", "bash|Medium|git")]);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn migration_v3_upgrades_a_v2_database() {
+    let dir = std::env::temp_dir().join(format!("pm-store-test-{}", new_id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("db.sqlite");
+    {
+        // a database written by a build that knew migrations v1 and v2 only
+        let mut c = Connection::open(&path).unwrap();
+        c.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);").unwrap();
+        let tx = c.transaction().unwrap();
+        for (i, sql) in MIGRATIONS.iter().take(2).enumerate() {
+            tx.execute_batch(sql).unwrap();
+            tx.execute("INSERT INTO schema_migrations(version, applied_at) VALUES (?1, 0)", params![i as i64 + 1]).unwrap();
+        }
+        tx.commit().unwrap();
+    }
+    let s = SqliteStore::open(&path).unwrap();
+    s.upsert_session(&session("a", None, None, 1)).await.unwrap();
+    s.put_session_grant(&SessionGrant { session_id: "a".into(), grant_key: "k".into(), tool: "t".into(), approval_id: None, created_at: 1 }).await.unwrap();
+    assert_eq!(s.list_session_grants().await.unwrap().len(), 1);
+    let v: i64 = s.conn.lock().unwrap().query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0)).unwrap();
+    assert_eq!(v, MIGRATIONS.len() as i64);
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}

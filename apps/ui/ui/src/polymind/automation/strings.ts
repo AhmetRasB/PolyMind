@@ -72,6 +72,39 @@ const S = {
   cron: ["Cron", "Cron"],
   total: ["{n} total", "toplam {n}"],
   runStarted: ["Run started. It shows up in the history.", "Çalıştırma başladı. Geçmişte görünecek."],
+  // Settings > Automation: the hub that links the automation features
+  hubIntro: [
+    "Everything that runs without you typing a message: scheduled jobs, webhooks and the agent runs they start.",
+    "Siz mesaj yazmadan çalışan her şey: zamanlanmış işler, webhook'lar ve bunların başlattığı ajan çalıştırmaları.",
+  ],
+  hubCron: ["Scheduled automations", "Zamanlanmış otomasyonlar"],
+  hubCronDesc: [
+    "Cron jobs: run an agent prompt on a schedule (cron expression, every N minutes or once) and deliver the answer to a chat, a channel or a webhook.",
+    "Cron işleri: bir ajan istemini zamanlamayla çalıştırır (cron ifadesi, her N dakikada bir ya da bir kez) ve yanıtı bir sohbete, bir kanala ya da bir webhook'a teslim eder.",
+  ],
+  hubCronNone: ["No automations yet.", "Henüz otomasyon yok."],
+  hubCronCount: ["{n} automations", "{n} otomasyon"],
+  hubCronOne: ["1 automation", "1 otomasyon"],
+  hubCronNext: ["next run {when}", "sonraki çalışma {when}"],
+  hubOpenCron: ["Open Automations", "Otomasyonları aç"],
+  hubWorkboard: ["Workboard", "Workboard"],
+  hubWorkboardDesc: [
+    "The same automations as a board: scheduled, running, done and failed runs.",
+    "Aynı otomasyonlar pano olarak: zamanlanmış, çalışan, biten ve başarısız çalıştırmalar.",
+  ],
+  hubOpenWorkboard: ["Open Workboard", "Workboard'u aç"],
+  hubWebhooks: ["Webhooks", "Webhook'lar"],
+  hubWebhooksDesc: [
+    "A webhook channel lets any service that can call a URL talk to an agent; automations can also deliver their answers to it. Set them up under Channels.",
+    "Webhook kanalı, bir adresi çağırabilen her servisin bir ajanla konuşmasını sağlar; otomasyonlar yanıtlarını oraya da teslim edebilir. Kanallar bölümünden kurulur.",
+  ],
+  hubOpenChannels: ["Open Channels", "Kanalları aç"],
+  hubBackground: ["Background runs", "Arka plan çalıştırmaları"],
+  hubBackgroundDesc: [
+    "Agent runs working with no window open (automations, channel replies, webhooks, the local API). See them and stop them.",
+    "Pencere açık olmadan çalışan ajan çalıştırmaları (otomasyonlar, kanal yanıtları, webhook'lar, yerel API). Onları görün ve durdurun.",
+  ],
+  hubOpenBackground: ["Open Background runs", "Arka plan çalıştırmalarını aç"],
 } as const satisfies Record<string, Entry>;
 
 export type AutomationStringKey = keyof typeof S;

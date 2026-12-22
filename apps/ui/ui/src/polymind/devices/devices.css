@@ -1,0 +1,15 @@
+/* POLYMIND: "This computer" / "This screen" marker on the Devices page (self-badge.tsx). */
+.pm-dev-self {
+  display: inline-flex;
+  align-items: center;
+  margin-inline-start: var(--space-2, 8px);
+  padding: 0 var(--space-2, 8px);
+  border-radius: 999px;
+  font-size: var(--control-ui-text-xs, 0.75rem);
+  font-weight: 500;
+  line-height: 1.6;
+  vertical-align: middle;
+  color: var(--accent, currentColor);
+  background: var(--accent-subtle, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent, currentColor) 40%, transparent);
+}

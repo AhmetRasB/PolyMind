@@ -179,9 +179,9 @@ pub struct UiCtx {
     pub(crate) pref_lock: tokio::sync::Mutex<()>,
     pub(crate) config_lock: tokio::sync::Mutex<()>,
     pub(crate) conns: std::sync::atomic::AtomicUsize,
-    /// Resolved approvals, newest first (the `approval.history` answer), and the "Always allow" grants they minted.
+    /// Resolved approvals, newest first (the `approval.history` answer). The "Always allow" grants they minted are
+    /// kept by the engine and its store.
     pub(crate) approval_log: Mutex<VecDeque<Value>>,
-    pub(crate) approval_grants: Mutex<Vec<Value>>,
     /// Remote access service (`NullRemote` until `UiServer::attach_remote`).
     pub(crate) remote: RwLock<Arc<dyn RemoteControl>>,
     /// Dangerous approvals a phone wants to allow, waiting for the user at the computer (approval id -> confirmation).
@@ -222,7 +222,6 @@ impl UiCtx {
             config_lock: tokio::sync::Mutex::new(()),
             conns: std::sync::atomic::AtomicUsize::new(0),
             approval_log: Mutex::new(VecDeque::new()),
-            approval_grants: Mutex::new(Vec::new()),
             remote: RwLock::new(Arc::new(NullRemote)),
             confirmations: Mutex::new(HashMap::new()),
             confirm_timeout_ms: std::sync::atomic::AtomicU64::new(crate::remote::CONFIRM_TIMEOUT_MS),

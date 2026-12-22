@@ -43,6 +43,19 @@ pub struct UsageSummary {
     pub estimated_savings_usd: f64,
 }
 
+/// A standing grant: one remembered "always allow" decision of a session. `grant_key` is `tool|Risk|scope` (see
+/// `Tool::grant_scope`); `approval_id` is the approval that created it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionGrant {
+    pub session_id: String,
+    pub grant_key: String,
+    pub tool: String,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    pub created_at: i64,
+}
+
 #[async_trait::async_trait]
 pub trait Store: Send + Sync {
     // projects
@@ -85,4 +98,20 @@ pub trait Store: Send + Sync {
     async fn kv_set(&self, key: &str, value: &serde_json::Value) -> PmResult<()>;
     async fn kv_delete(&self, key: &str) -> PmResult<()>;
     async fn kv_list(&self, prefix: &str) -> PmResult<Vec<(String, serde_json::Value)>>;
+
+    // standing grants ("always allow" per session). The defaults keep nothing: a store without them leaves the
+    // grants in the engine's memory only (they end with the process).
+    async fn list_session_grants(&self) -> PmResult<Vec<SessionGrant>> {
+        Ok(Vec::new())
+    }
+    /// Insert or replace the grant `(session_id, grant_key)`.
+    async fn put_session_grant(&self, g: &SessionGrant) -> PmResult<()> {
+        let _ = g;
+        Ok(())
+    }
+    /// Remove one grant. Returns whether it was stored.
+    async fn delete_session_grant(&self, session_id: &str, grant_key: &str) -> PmResult<bool> {
+        let _ = (session_id, grant_key);
+        Ok(false)
+    }
 }

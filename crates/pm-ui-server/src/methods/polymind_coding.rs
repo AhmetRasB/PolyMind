@@ -299,8 +299,8 @@ fn grant_json(key: &str) -> Value {
 async fn auto_approve_revoke(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let meta = session_of(ctx, p).await?;
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
-    let removed = ctx.deps.engine.revoke_session_grant(&meta.id, key);
-    let grants: Vec<Value> = ctx.deps.engine.session_grants(&meta.id).iter().map(|k| grant_json(k)).collect();
+    let removed = ctx.deps.engine.revoke_session_grant(&meta.id, key).await;
+    let grants: Vec<Value> = ctx.deps.engine.session_grants(&meta.id).await.iter().map(|k| grant_json(k)).collect();
     Ok(json!({ "ok": true, "removed": removed, "sessionGrants": grants }))
 }
 
@@ -309,7 +309,7 @@ async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if p_str(p, "sessionKey").is_some() {
         let meta = session_of(ctx, p).await?;
         let mut v = aa_payload("session", &global, meta.auto_approve.as_ref());
-        v["sessionGrants"] = json!(ctx.deps.engine.session_grants(&meta.id).iter().map(|k| grant_json(k)).collect::<Vec<_>>());
+        v["sessionGrants"] = json!(ctx.deps.engine.session_grants(&meta.id).await.iter().map(|k| grant_json(k)).collect::<Vec<_>>());
         return Ok(v);
     }
     Ok(aa_payload("global", &global, None))

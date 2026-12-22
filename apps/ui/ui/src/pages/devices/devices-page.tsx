@@ -648,6 +648,7 @@ export function DevicesPage(props: { routeData?: DevicesRouteData }) {
       presence: presence(),
       gatewayVersion: gatewaySnapshot.hello?.server?.version?.trim() || null,
       basePath: context.basePath,
+      selfInstanceId: gatewayBinding.client?.instanceId ?? null,
       gatewaySystemInfo: gatewaySystemInfo(),
       desktopEnvironments: desktopEnvironments(),
       lastError: devices.lastError,

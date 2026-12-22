@@ -488,3 +488,33 @@ export function parseApprovalEvent(
   const detail = req.command.replace(/^\[[a-z_]+\]\s*/u, "");
   return { id, action, detail, runId: req.runId ?? "" };
 }
+
+/**
+ * The approval cards of `runId` that are still open on the server, from an `exec.approval.list` answer. The live
+ * `exec.approval.requested` events of a run are gone after a page reload; the list brings its open cards back.
+ */
+export function pendingApprovalsOfRun(list: unknown, runId: string): PendingApproval[] {
+  if (!Array.isArray(list) || !runId) {
+    return [];
+  }
+  const out: PendingApproval[] = [];
+  for (const item of list) {
+    const a = parseApprovalEvent(item);
+    if (a && a.runId === runId && !out.some((x) => x.id === a.id)) {
+      out.push({ id: a.id, action: a.action, detail: a.detail });
+    }
+  }
+  return out;
+}
+
+/**
+ * The plan of the last restored turn, as the server computed it (`session.get` answers `plan` and `ready`). Without it
+ * a reloaded page would not offer "Execute Plan" for a discussion that finished before the reload.
+ */
+export function withRestoredPlan<R extends { run: RunView }>(rounds: R[], plan: string | null | undefined, ready: boolean | undefined): R[] {
+  const last = rounds[rounds.length - 1];
+  if (!last || !plan || ready !== true) {
+    return rounds;
+  }
+  return [...rounds.slice(0, -1), { ...last, run: { ...last.run, plan, planReady: true } }];
+}

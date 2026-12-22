@@ -575,7 +575,7 @@
   {
     "id": "freefall",
     "name": "Freefall (computer use)",
-    "description": "Free voice + screen computer-use agent (macOS; Windows/Linux preview) that acts through a safety gate. Install Freefall first, then `freefall mcp`.",
+    "description": "Voice + screen computer-use agent (macOS; Windows/Linux preview) that acts through a safety gate. Install Freefall first, then `freefall mcp`.",
     "category": "computer-use",
     "replaces": "OpenAI Skydive",
     "free": true,
@@ -659,9 +659,9 @@
   {
     "id": "duckduckgo",
     "name": "DuckDuckGo Search",
-    "description": "Free web search and page fetching, no API key.",
+    "description": "Web search and page fetching, no API key.",
     "category": "search",
-    "replaces": "Perplexity / paid search APIs",
+    "replaces": "Perplexity / hosted search APIs",
     "free": true,
     "requiresKey": null,
     "transport": {
@@ -718,7 +718,7 @@
   {
     "id": "brave-search",
     "name": "Brave Search",
-    "description": "Web, local and news search. API key required; plans include free monthly credits.",
+    "description": "Web, local and news search. Needs a Brave Search API key.",
     "category": "search",
     "replaces": null,
     "free": true,
@@ -774,7 +774,7 @@
   {
     "id": "tavily",
     "name": "Tavily Search",
-    "description": "Search and extraction built for agents (hosted, free tier).",
+    "description": "Search and extraction built for agents (hosted). Needs a Tavily API key.",
     "category": "search",
     "replaces": null,
     "free": true,
@@ -856,7 +856,7 @@
   {
     "id": "firecrawl",
     "name": "Firecrawl (self-hosted)",
-    "description": "Firecrawl MCP pointed at your own self-hosted Firecrawl API instead of the paid cloud.",
+    "description": "Firecrawl MCP pointed at your own self-hosted Firecrawl API instead of the hosted service.",
     "category": "search",
     "replaces": "Firecrawl Cloud",
     "free": true,
@@ -1346,7 +1346,7 @@
   {
     "id": "polymind-self",
     "name": "Polymind (this app)",
-    "description": "Use Polymind's free model pool from other tools: list_models, ask_model, council. Enable the gateway MCP server first.",
+    "description": "Use Polymind's model pool from other tools: list_models, ask_model, council. Enable the gateway MCP server first.",
     "category": "ai",
     "replaces": null,
     "free": true,

@@ -174,6 +174,8 @@ export function DeviceDisclosure(props: {
   revealed?: boolean;
   deviceId?: string;
   name: string;
+  /** POLYMIND: a short marker after the name ("This computer" / "This screen"). */
+  badge?: JSX.Element;
   meta: readonly string[];
   alerts?: JSX.Element;
   status?: JSX.Element;
@@ -204,7 +206,10 @@ export function DeviceDisclosure(props: {
     >
       <summary id={props.setting} class="settings-row settings-row--nav device-entry__summary">
         <span class="settings-row__text">
-          <span class="settings-row__title">{props.name}</span>
+          <span class="settings-row__title">
+            {props.name}
+            {props.badge}
+          </span>
           <span class="device-entry__line">
             <MetaLine parts={props.meta} />
             {props.alerts}

@@ -643,9 +643,7 @@ impl Engine {
         };
         // "Allow always" is scoped to (tool, risk level, tool-specific scope such as the command prefix or the path).
         let grant_key = format!("{name}|{risk:?}|{}", tool.grant_scope(input, cwd));
-        let remembered = risk != RiskLevel::Dangerous
-            && !rp.headless
-            && lock(&self.session_allow).get(&session.id).map(|s| s.contains(&grant_key)).unwrap_or(false);
+        let remembered = risk != RiskLevel::Dangerous && !rp.headless && self.has_session_grant(&session.id, &grant_key).await;
         let auto = if risk == RiskLevel::Dangerous && (rp.headless || !aa.yolo) {
             false
         } else {
@@ -680,12 +678,19 @@ impl Engine {
             d = self.deps.permission.request(req) => d,
         };
         let allowed = !matches!(decision, PermissionDecision::Deny { .. });
-        self.emit(AgentEvent::PermissionResolved { request_id: rid, allowed });
+        self.emit(AgentEvent::PermissionResolved { request_id: rid.clone(), allowed });
         match decision {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::AllowSession => {
                 if risk != RiskLevel::Dangerous {
-                    lock(&self.session_allow).entry(session.id.clone()).or_default().insert(grant_key);
+                    self.add_session_grant(SessionGrant {
+                        session_id: session.id.clone(),
+                        grant_key,
+                        tool: name.to_string(),
+                        approval_id: Some(rid),
+                        created_at: now_ms(),
+                    })
+                    .await;
                 }
                 Ok(())
             }

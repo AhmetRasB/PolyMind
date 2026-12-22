@@ -9,7 +9,7 @@
     "auth": "api_key",
     "signupUrl": "https://build.nvidia.com/settings/api-keys",
     "docsUrl": "https://docs.api.nvidia.com/nim/reference/llm-apis",
-    "description": "Free hosted models for prototyping with an NVIDIA Developer account.",
+    "description": "Hosted models for prototyping with an NVIDIA Developer account.",
     "defaultModels": [
       {
         "id": "nvidia/nemotron-3-ultra-550b-a55b",
@@ -226,7 +226,7 @@
     "apiKeyEnv": "NVIDIA_API_KEY",
     "freeTier": {
       "rpm": 40,
-      "notes": "Free for evaluation; limits vary per model."
+      "notes": "Meant for evaluation; limits vary per model."
     }
   },
   {
@@ -239,7 +239,7 @@
     "auth": "api_key",
     "signupUrl": "https://console.groq.com/keys",
     "docsUrl": "https://console.groq.com/docs",
-    "description": "Very fast inference with a free plan.",
+    "description": "Very fast inference.",
     "defaultModels": [
       {
         "id": "openai/gpt-oss-120b",
@@ -434,7 +434,7 @@
       "rpd": 100,
       "tpm": 8000,
       "tpd": 200000,
-      "notes": "Free-plan limits differ per model; see your Groq console."
+      "notes": "Limits differ per model; see your Groq console."
     }
   },
   {
@@ -447,7 +447,7 @@
     "auth": "api_key",
     "signupUrl": "https://cloud.cerebras.ai",
     "docsUrl": "https://inference-docs.cerebras.ai",
-    "description": "Very fast inference. Starts as a trial.",
+    "description": "Very fast inference with a Cerebras API key.",
     "defaultModels": [
       {
         "id": "gpt-oss-120b",
@@ -536,7 +536,7 @@
     "freeTier": {
       "rpm": 5,
       "tpd": 1000000,
-      "notes": "Trial credit only, and a payment method is required. After the trial, usage is billed by Cerebras, not by Polymind."
+      "notes": "Account requirements and limits are set by Cerebras; see your Cerebras console."
     }
   },
   {
@@ -549,7 +549,7 @@
     "auth": "api_key",
     "signupUrl": "https://cloud.sambanova.ai/apis",
     "docsUrl": "https://docs.sambanova.ai",
-    "description": "Fast open-model inference with a small free tier.",
+    "description": "Fast open-model inference.",
     "defaultModels": [
       {
         "id": "gpt-oss-120b",
@@ -663,7 +663,7 @@
       "rpm": 20,
       "rpd": 20,
       "tpd": 200000,
-      "notes": "The free tier may ask for a payment method on file. A few models only, with low daily limits."
+      "notes": "A few models only, with low daily limits."
     }
   },
   {
@@ -676,7 +676,7 @@
     "auth": "api_key",
     "signupUrl": "https://aistudio.google.com/apikey",
     "docsUrl": "https://aistudio.google.com/docs",
-    "description": "Google Gemini models with a free tier through an AI Studio key.",
+    "description": "Google Gemini models through an AI Studio key.",
     "defaultModels": [
       {
         "id": "gemini-3.8-flash",
@@ -849,7 +849,7 @@
     "baseUrl": "https://generativelanguage.googleapis.com",
     "apiKeyEnv": "GEMINI_API_KEY",
     "freeTier": {
-      "notes": "Free tier needs no card. Free-tier prompts may be used by Google to improve its products."
+      "notes": "Depending on your account settings, Google may use prompts to improve its products."
     }
   },
   {
@@ -866,7 +866,7 @@
     "auth": "api_key",
     "signupUrl": "https://openrouter.ai/settings/keys",
     "docsUrl": "https://openrouter.ai/docs",
-    "description": "Hundreds of models behind one key. Models marked free cost nothing.",
+    "description": "Hundreds of models behind one key.",
     "defaultModels": [
       {
         "id": "prime-intellect/intellect-4:free",
@@ -1251,7 +1251,7 @@
     "freeTier": {
       "rpm": 20,
       "rpd": 50,
-      "notes": "Free models: about 20 requests/min and 50/day. The free set changes over time; some free endpoints may log prompts."
+      "notes": "Models marked (free): about 20 requests/min and 50/day. That set changes over time; some of those endpoints may log prompts."
     }
   },
   {
@@ -1373,7 +1373,7 @@
     "baseUrl": "https://api.mistral.ai/v1",
     "apiKeyEnv": "MISTRAL_API_KEY",
     "freeTier": {
-      "notes": "Free accounts may not be able to use the API until credits or a paid plan are added."
+      "notes": "API access depends on your Mistral account; check it in the Mistral console."
     }
   },
   {
@@ -1386,7 +1386,7 @@
     "auth": "api_key",
     "signupUrl": "https://dash.cloudflare.com/profile/api-tokens",
     "docsUrl": "https://developers.cloudflare.com/workers-ai/",
-    "description": "Open models on Cloudflare GPUs with a daily free allowance.",
+    "description": "Open models on Cloudflare GPUs.",
     "defaultModels": [
       {
         "id": "@cf/openai/gpt-oss-120b",
@@ -1501,7 +1501,7 @@
     "apiKeyEnv": "CLOUDFLARE_API_KEY",
     "freeTier": {
       "rpm": 300,
-      "notes": "Free allowance resets every day; requests stop when it is used up. Replace {account_id} in the address."
+      "notes": "A daily allowance resets every day; requests stop when it is used up. Replace {account_id} in the address."
     }
   },
   {
@@ -1681,7 +1681,7 @@
     "baseUrl": "https://router.huggingface.co/v1",
     "apiKeyEnv": "HF_TOKEN",
     "freeTier": {
-      "notes": "Pay-per-use; free accounts have no monthly credits."
+      "notes": "Usage limits depend on your Hugging Face account."
     }
   },
   {
@@ -1726,20 +1726,20 @@
     "baseUrl": "https://api.together.ai/v1",
     "apiKeyEnv": "TOGETHER_API_KEY",
     "freeTier": {
-      "notes": "Needs a funded account before an API key can be created."
+      "notes": "Your Together AI account must be set up before an API key can be created."
     }
   },
   {
     "builtin": true,
     "extraHeaders": {},
     "id": "cohere",
-    "displayName": "Cohere (trial key)",
+    "displayName": "Cohere",
     "kind": "openai_compatible",
     "tier": "free",
     "auth": "api_key",
     "signupUrl": "https://dashboard.cohere.com/api-keys",
     "docsUrl": "https://docs.cohere.com/docs/compatibility-api",
-    "description": "Command models with a free trial key.",
+    "description": "Command models with a Cohere API key.",
     "defaultModels": [
       {
         "id": "command-a-plus-05-2026",
@@ -1907,7 +1907,7 @@
     "apiKeyEnv": "COHERE_API_KEY",
     "freeTier": {
       "rpm": 20,
-      "notes": "Trial key: about 20 requests/min and 1,000 calls a month. Trial keys are meant for non-commercial use."
+      "notes": "Evaluation keys: about 20 requests/min and 1,000 calls a month, for non-commercial use."
     }
   },
   {
@@ -1920,7 +1920,7 @@
     "auth": "api_key",
     "signupUrl": "https://chutes.ai/account/access/",
     "docsUrl": "https://chutes.ai/docs/",
-    "description": "Decentralised GPU inference. Prepaid balance; there is no free tier.",
+    "description": "Decentralised GPU inference.",
     "defaultModels": [
       {
         "id": "sn120/SN120-I-9B-TEE",
@@ -2089,7 +2089,7 @@
     "auth": "none",
     "signupUrl": "https://token.llm7.io",
     "docsUrl": "https://docs.llm7.io",
-    "description": "Keyless access to open models. A free token raises the limits.",
+    "description": "Keyless access to open models. A token from LLM7 raises the limits.",
     "defaultModels": [
       {
         "id": "gemma4:31b",
@@ -2342,7 +2342,7 @@
     "baseUrl": "https://api.scaleway.ai/v1",
     "apiKeyEnv": "SCW_SECRET_KEY",
     "freeTier": {
-      "notes": "Includes a free token allowance for new accounts. Needs an IAM secret key."
+      "notes": "Needs an IAM secret key."
     }
   },
   {
@@ -2360,7 +2360,7 @@
     "baseUrl": "https://api.tokenfactory.nebius.com/v1",
     "apiKeyEnv": "NEBIUS_API_KEY",
     "freeTier": {
-      "notes": "Trial credit for new accounts; billing setup is required."
+      "notes": "Account setup at Nebius is required before the key works."
     }
   },
   {
@@ -2373,7 +2373,7 @@
     "auth": "api_key",
     "signupUrl": "https://novita.ai/settings/key-management",
     "docsUrl": "https://docs.novita.ai/guides/quickstart",
-    "description": "Open-model inference. Pay per use.",
+    "description": "Open-model inference.",
     "defaultModels": [
       {
         "id": "deepseek/deepseek-v4.1-flash-1214",
@@ -2467,7 +2467,7 @@
     "auth": "api_key",
     "signupUrl": "https://app.hyperbolic.ai/settings/api-keys",
     "docsUrl": "https://hyperbolic.ai/docs/inference/quickstart.md",
-    "description": "GPU marketplace inference. Needs a prepaid balance; there is no free tier.",
+    "description": "GPU marketplace inference.",
     "defaultModels": [
       {
         "id": "glm-5.3-flash",
@@ -2508,7 +2508,7 @@
     "auth": "api_key",
     "signupUrl": "https://app.fireworks.ai/settings/users/api-keys",
     "docsUrl": "https://docs.fireworks.ai",
-    "description": "Fast open-model inference. Without a payment method requests are capped at about 10 per minute.",
+    "description": "Fast open-model inference. Until your Fireworks account is fully set up, requests are capped at about 10 per minute.",
     "defaultModels": [
       {
         "id": "accounts/fireworks/models/glm-5p3-flash",
@@ -2549,7 +2549,7 @@
     "auth": "api_key",
     "signupUrl": "https://platform.openai.com/api-keys",
     "docsUrl": "https://developers.openai.com/api/docs",
-    "description": "OpenAI GPT models. Paid API key from OpenAI.",
+    "description": "OpenAI GPT models. API key from OpenAI.",
     "defaultModels": [
       {
         "id": "gpt-6.3-astra",
@@ -2680,7 +2680,7 @@
     "auth": "api_key",
     "signupUrl": "https://platform.claude.com/docs/en/get-api-key",
     "docsUrl": "https://platform.claude.com/docs/en/home",
-    "description": "Anthropic Claude models. Paid API key from Anthropic.",
+    "description": "Anthropic Claude models. API key from Anthropic.",
     "defaultModels": [
       {
         "id": "claude-fable-5-2",
@@ -2812,7 +2812,7 @@
     "auth": "api_key",
     "signupUrl": "https://platform.deepseek.com/api_keys",
     "docsUrl": "https://api-docs.deepseek.com",
-    "description": "DeepSeek models. Paid API key.",
+    "description": "DeepSeek models. API key from DeepSeek.",
     "defaultModels": [
       {
         "id": "deepseek-flash",
@@ -2883,7 +2883,7 @@
     "auth": "api_key",
     "signupUrl": "https://console.x.ai",
     "docsUrl": "https://docs.grok.com/docs/models",
-    "description": "xAI Grok models. Paid API key; free credits may be offered to new accounts.",
+    "description": "xAI Grok models. API key from xAI.",
     "defaultModels": [
       {
         "id": "grok-4.7",
@@ -3009,7 +3009,7 @@
     "auth": "api_key",
     "signupUrl": "https://platform.kimi.ai/console/api-keys",
     "docsUrl": "https://platform.kimi.ai/docs/overview",
-    "description": "Moonshot Kimi models. Paid API key.",
+    "description": "Moonshot Kimi models. API key from Moonshot.",
     "defaultModels": [
       {
         "id": "kimi-k3.1-pro",
@@ -3193,7 +3193,7 @@
     "baseUrl": "https://dashscope-intl.aliyuncs.com/compatible-mode/v1",
     "apiKeyEnv": "DASHSCOPE_API_KEY",
     "freeTier": {
-      "notes": "New accounts get a free token quota per model for 90 days."
+      "notes": "Usage limits are set per model in Model Studio."
     }
   },
   {
@@ -3206,7 +3206,7 @@
     "auth": "api_key",
     "signupUrl": "https://z.ai/manage-apikey/apikey-list",
     "docsUrl": "https://docs.z.ai/guides/overview/quick-start",
-    "description": "GLM models from Zhipu AI. The Flash models are free.",
+    "description": "GLM models from Zhipu AI.",
     "defaultModels": [
       {
         "id": "glm-4.7-flash",
@@ -3343,7 +3343,7 @@
     "baseUrl": "https://api.z.ai/api/paas/v4",
     "apiKeyEnv": "ZAI_API_KEY",
     "freeTier": {
-      "notes": "Free models have undocumented concurrency limits."
+      "notes": "The Flash models have undocumented concurrency limits."
     }
   },
   {
@@ -3356,7 +3356,7 @@
     "auth": "api_key",
     "signupUrl": "https://platform.minimax.io/user-center/basic-information/interface-key",
     "docsUrl": "https://platform.minimax.io/docs/api-reference/text-openai-api",
-    "description": "MiniMax M-series models. Paid API key.",
+    "description": "MiniMax M-series models. API key from MiniMax.",
     "defaultModels": [
       {
         "id": "MiniMax-M4",
@@ -3450,7 +3450,7 @@
     "auth": "api_key",
     "signupUrl": "https://console.perplexity.ai",
     "docsUrl": "https://docs.perplexity.ai/",
-    "description": "Perplexity router across several model vendors. Paid API key.",
+    "description": "Perplexity router across several model vendors. API key from Perplexity.",
     "defaultModels": [
       {
         "id": "perplexity/auto",
@@ -3546,7 +3546,7 @@
     "baseUrl": "https://{resource}.openai.azure.com/openai/v1",
     "apiKeyEnv": "AZURE_OPENAI_API_KEY",
     "freeTier": {
-      "notes": "Needs your Azure resource; there is no free tier. Replace {resource} in the address."
+      "notes": "Needs your own Azure resource. Replace {resource} in the address."
     }
   },
   {
@@ -3669,7 +3669,7 @@
     "baseUrl": "https://ai-gateway.vercel.sh/v1",
     "apiKeyEnv": "AI_GATEWAY_API_KEY",
     "freeTier": {
-      "notes": "A free allowance may cover some models; it is rate limited."
+      "notes": "Requests are rate limited; see your Vercel dashboard for the limits."
     }
   },
   {
@@ -3696,7 +3696,7 @@
     "auth": "api_key",
     "signupUrl": "https://ollama.com/settings/keys",
     "docsUrl": "https://docs.ollama.com/cloud",
-    "description": "Hosted Ollama models. Paid plans (pay as you go, Pro, Max).",
+    "description": "Hosted Ollama models. API key from your Ollama account.",
     "defaultModels": [],
     "baseUrl": "https://ollama.com",
     "apiKeyEnv": "OLLAMA_API_KEY"
@@ -3803,11 +3803,11 @@
     "builtin": true,
     "extraHeaders": {},
     "id": "claude-cli",
-    "displayName": "Claude Code (Pro/Max)",
+    "displayName": "Claude Code",
     "kind": "cli_bridge",
     "tier": "subscription",
     "auth": "cli_login",
-    "signupUrl": "https://claude.com/pricing",
+    "signupUrl": "https://code.claude.com/docs/en/setup",
     "docsUrl": "https://code.claude.com/docs/en/headless",
     "description": "Use your own installed Claude Code with its own login. Polymind never touches your Claude credentials.",
     "defaultModels": [
@@ -3956,11 +3956,11 @@
     "builtin": true,
     "extraHeaders": {},
     "id": "codex-cli",
-    "displayName": "Codex CLI (ChatGPT plan)",
+    "displayName": "Codex CLI",
     "kind": "cli_bridge",
     "tier": "subscription",
     "auth": "cli_login",
-    "signupUrl": "https://chatgpt.com/pricing",
+    "signupUrl": "https://github.com/openai/codex",
     "docsUrl": "https://learn.chatgpt.com/docs/non-interactive-mode",
     "description": "Use your own installed Codex CLI after running codex login.",
     "defaultModels": [
@@ -4084,7 +4084,7 @@
     "auth": "cli_login",
     "signupUrl": "https://github.com/google-gemini/gemini-cli",
     "docsUrl": "https://geminicli.com/docs/cli/headless/",
-    "description": "Use your own installed Gemini CLI. Google moved free individual access to the Antigravity CLI; the Gemini CLI now needs a Code Assist plan or an API key.",
+    "description": "Use your own installed Gemini CLI. Sign in with Code Assist or use an API key; for individual Google accounts Google now points to the Antigravity CLI.",
     "defaultModels": [
       {
         "id": "gemini-3.8-flash",
@@ -4137,9 +4137,9 @@
     "kind": "cli_bridge",
     "tier": "subscription",
     "auth": "cli_login",
-    "signupUrl": "https://grok.com/pricing",
+    "signupUrl": "https://grok.com",
     "docsUrl": "https://docs.grok.com/build/cli/headless-scripting",
-    "description": "Use your own installed Grok CLI. Free plan has limited access.",
+    "description": "Use your own installed Grok CLI. Sign in inside the CLI with your xAI account.",
     "defaultModels": [],
     "cliCommand": "grok"
   },
@@ -4165,9 +4165,9 @@
     "kind": "cli_bridge",
     "tier": "subscription",
     "auth": "cli_login",
-    "signupUrl": "https://github.com/features/copilot/plans",
+    "signupUrl": "https://github.com/github/copilot-cli",
     "docsUrl": "https://docs.github.com/en/copilot/reference/copilot-cli-reference/cli-command-reference",
-    "description": "Use your own installed GitHub Copilot CLI. Needs a GitHub Copilot plan.",
+    "description": "Use your own installed GitHub Copilot CLI. Needs Copilot access on your GitHub account.",
     "defaultModels": [],
     "cliCommand": "copilot"
   },
@@ -4184,7 +4184,7 @@
     "auth": "api_key",
     "signupUrl": "https://app.requesty.ai/sign-up",
     "docsUrl": "https://docs.requesty.ai",
-    "description": "LLM gateway with 800+ models. Free-priced models work with a free key and no card.",
+    "description": "LLM gateway with 800+ models behind one key.",
     "defaultModels": [
       {
         "id": "nvidia/nemotron-3.5-lightning-30b-a3b",
@@ -4299,7 +4299,7 @@
     "baseUrl": "https://router.requesty.ai/v1",
     "apiKeyEnv": "REQUESTY_API_KEY",
     "freeTier": {
-      "notes": "Daily request limit on free models; paid models need credits."
+      "notes": "Some models have a daily request limit."
     }
   },
   {
@@ -4312,7 +4312,7 @@
     "auth": "none",
     "signupUrl": "https://app.kilo.ai",
     "docsUrl": "https://kilo.ai/docs/gateway",
-    "description": "Kilo Code's gateway. Free models work without a key; a key raises the limits.",
+    "description": "Kilo Code's gateway. Some models work without a key; a key raises the limits.",
     "defaultModels": [
       {
         "id": "kilo-auto/free",
@@ -4566,7 +4566,7 @@
     "baseUrl": "https://ai-gateway.kilo.ai/api/v1",
     "apiKeyEnv": "KILO_API_KEY",
     "freeTier": {
-      "notes": "About 200 requests/hour per IP without a key. The free set rotates; free providers may log prompts."
+      "notes": "About 200 requests/hour per IP without a key. The keyless set rotates; its providers may log prompts."
     }
   },
   {
@@ -4579,7 +4579,7 @@
     "auth": "api_key",
     "signupUrl": "https://opencode.ai/console",
     "docsUrl": "https://opencode.ai/docs/zen/",
-    "description": "OpenCode's gateway with a rotating set of free models (limited-time promotions).",
+    "description": "OpenCode's gateway with a rotating set of models offered for a limited time.",
     "defaultModels": [
       {
         "id": "big-pickle",
@@ -4888,7 +4888,7 @@
     "baseUrl": "https://opencode.ai/inference/openai/v1",
     "apiKeyEnv": "OPENCODE_API_KEY",
     "freeTier": {
-      "notes": "Free models have undisclosed rate caps and may use prompts for training: do not send confidential data."
+      "notes": "Those models have undisclosed rate caps and may use prompts for training: do not send confidential data."
     }
   }
 ]

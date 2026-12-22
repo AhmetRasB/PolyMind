@@ -30,6 +30,7 @@ import type { InventoryRemovalRequest } from "../../lib/nodes/page-operations.ts
 import { prettifyPlatform } from "../../lib/platform-label.ts";
 import { t, registerEnglishCatalog } from "../../lib/reactive/i18n.ts";
 import { accessPageHref } from "../access/access-location.ts";
+import { SelfMarkerBadge } from "../../polymind/devices/self-badge.tsx"; // POLYMIND: mark this computer / this screen
 import { CapabilityList } from "./capability-list.tsx";
 import { deviceDesktopEnvironment, DeviceEntryActions } from "./entry-actions.tsx";
 import { HostPressure, HostStats } from "./host-stats.tsx";
@@ -348,6 +349,7 @@ function InventoryEntry(props: {
       setting={`devices.device.${props.entry.id}`}
       deviceId={props.entry.id}
       name={props.entry.name}
+      badge={<SelfMarkerBadge id={props.entry.id} selfInstanceId={props.devices.selfInstanceId} />}
       meta={entryMeta(props.entry, rowConnected())}
       status={
         <SettingsStatus

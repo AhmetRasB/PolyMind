@@ -76,6 +76,7 @@ import { page as setupPage } from "./polymind/setup/route.tsx"; // POLYMIND: set
 import { page as studioPage } from "./polymind/studio/route.tsx"; // POLYMIND: studio
 import { page as idePage } from "./polymind/ide/route.tsx"; // POLYMIND: ide
 import { page as talkPage } from "./polymind/talk/route.ts"; // POLYMIND: talk
+import { automationPage } from "./polymind/automation/route.ts"; // POLYMIND: automation (hub page instead of the empty config section)
 
 type AppRouteModule = {
   renderSolid: (props: SolidRouteProps) => JSX.Element;
@@ -111,8 +112,9 @@ const APP_ROUTE_TREE = [
   labsPage,
   aboutPage,
   lobsterdexPage,
-  ...configPages.filter((page) => page.id !== "talk" && page.id !== "memory" && page.id !== "mcp" && page.id !== "updates" && page.id !== "infrastructure"), // POLYMIND: talk (own page below), memory (own page below)
+  ...configPages.filter((page) => page.id !== "talk" && page.id !== "memory" && page.id !== "mcp" && page.id !== "updates" && page.id !== "infrastructure" && page.id !== "automation"), // POLYMIND: talk (own page below), memory (own page below), automation (hub page below)
   memoryPage, // POLYMIND: memory
+  automationPage, // POLYMIND: automation
   infrastructurePage, // POLYMIND: access
   ...aliasPages, // POLYMIND: access
   talkPage, // POLYMIND: talk

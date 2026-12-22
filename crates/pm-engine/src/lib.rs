@@ -204,8 +204,11 @@ pub struct Engine {
     pub(crate) deps: EngineDeps,
     cfg: RwLock<EngineConfig>,
     pub(crate) runs: Mutex<HashMap<String, RunInfo>>,
-    /// Remembered "allow always" grants per session, keyed `tool|risk|scope` (see `Tool::grant_scope`).
-    pub(crate) session_allow: Mutex<HashMap<String, HashSet<String>>>,
+    /// Remembered "allow always" grants (standing grants) per session, keyed `tool|risk|scope` (see
+    /// `Tool::grant_scope`). Mirrored in the store so they survive a restart; read back once, on first use.
+    pub(crate) session_allow: Mutex<HashMap<String, HashMap<String, SessionGrant>>>,
+    /// Set once the stored grants have been merged into `session_allow`.
+    grants_loaded: tokio::sync::OnceCell<()>,
     /// Permission policy of live headless runs (by run id). Headless runs never use the interactive
     /// auto-approve settings or YOLO.
     pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
@@ -222,6 +225,7 @@ impl Engine {
             cfg: RwLock::new(cfg),
             runs: Mutex::new(HashMap::new()),
             session_allow: Mutex::new(HashMap::new()),
+            grants_loaded: tokio::sync::OnceCell::new(),
             headless_policy: Mutex::new(HashMap::new()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
@@ -462,16 +466,74 @@ impl Engine {
         }
     }
 
+    /// Merge the grants kept in the store into memory (once per engine; retried after a store error). Grants made
+    /// before this ran stay.
+    pub(crate) async fn ensure_grants_loaded(&self) {
+        let r = self
+            .grants_loaded
+            .get_or_try_init(|| async {
+                let stored = self.deps.store.list_session_grants().await?;
+                let mut map = lock(&self.session_allow);
+                for g in stored {
+                    map.entry(g.session_id.clone()).or_default().entry(g.grant_key.clone()).or_insert(g);
+                }
+                Ok::<(), PmError>(())
+            })
+            .await;
+        if let Err(e) = r {
+            tracing::warn!("standing grants could not be read from the store: {e}");
+        }
+    }
+
+    /// Remember an "always allow" decision for the session and keep it in the store.
+    pub(crate) async fn add_session_grant(&self, grant: SessionGrant) {
+        lock(&self.session_allow).entry(grant.session_id.clone()).or_default().insert(grant.grant_key.clone(), grant.clone());
+        if let Err(e) = self.deps.store.put_session_grant(&grant).await {
+            tracing::warn!("standing grant {} of session {} is kept for this run only: {e}", grant.grant_key, grant.session_id);
+        }
+    }
+
+    /// Whether `key` is a remembered grant of the session.
+    pub(crate) async fn has_session_grant(&self, session_id: &str, key: &str) -> bool {
+        self.ensure_grants_loaded().await;
+        lock(&self.session_allow).get(session_id).is_some_and(|s| s.contains_key(key))
+    }
+
     /// "Always allow" grants remembered for a session, as raw keys (`tool|Risk|scope`).
-    pub fn session_grants(&self, session_id: &str) -> Vec<String> {
-        let mut v: Vec<String> = lock(&self.session_allow).get(session_id).map(|s| s.iter().cloned().collect()).unwrap_or_default();
+    pub async fn session_grants(&self, session_id: &str) -> Vec<String> {
+        self.ensure_grants_loaded().await;
+        let mut v: Vec<String> = lock(&self.session_allow).get(session_id).map(|s| s.keys().cloned().collect()).unwrap_or_default();
         v.sort();
         v
     }
 
-    /// Forget one remembered grant. Returns whether it existed.
-    pub fn revoke_session_grant(&self, session_id: &str, key: &str) -> bool {
-        lock(&self.session_allow).get_mut(session_id).map(|s| s.remove(key)).unwrap_or(false)
+    /// Every standing grant of every session, oldest first.
+    pub async fn standing_grants(&self) -> Vec<SessionGrant> {
+        self.ensure_grants_loaded().await;
+        let mut v: Vec<SessionGrant> = lock(&self.session_allow).values().flat_map(|s| s.values().cloned()).collect();
+        v.sort_by(|a, b| a.created_at.cmp(&b.created_at).then_with(|| a.session_id.cmp(&b.session_id)).then_with(|| a.grant_key.cmp(&b.grant_key)));
+        v
+    }
+
+    /// Forget one remembered grant, in memory and in the store. Returns whether it existed.
+    pub async fn revoke_session_grant(&self, session_id: &str, key: &str) -> bool {
+        self.ensure_grants_loaded().await;
+        let in_memory = {
+            let mut map = lock(&self.session_allow);
+            let removed = map.get_mut(session_id).is_some_and(|s| s.remove(key).is_some());
+            if map.get(session_id).is_some_and(|s| s.is_empty()) {
+                map.remove(session_id);
+            }
+            removed
+        };
+        let stored = match self.deps.store.delete_session_grant(session_id, key).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::warn!("standing grant {key} of session {session_id} could not be removed from the store: {e}");
+                false
+            }
+        };
+        in_memory || stored
     }
 
     pub fn cancel_session(&self, session_id: &str) {

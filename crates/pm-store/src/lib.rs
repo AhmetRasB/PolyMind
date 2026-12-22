@@ -120,6 +120,17 @@ const MIGRATIONS: &[&str] = &[
         value TEXT NOT NULL
     );
     "#,
+    // v3: standing grants ("always allow" decisions per session), so they survive a restart. Deleted with the session.
+    r#"
+    CREATE TABLE session_grants (
+        session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        grant_key TEXT NOT NULL,
+        tool TEXT NOT NULL,
+        approval_id TEXT,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (session_id, grant_key)
+    );
+    "#,
 ];
 
 fn migrate(conn: &mut Connection) -> PmResult<()> {
@@ -714,6 +725,45 @@ impl Store for SqliteStore {
                 out.push((k, from_json(&j)?));
             }
             Ok(out)
+        })
+        .await
+    }
+
+    // ---- standing grants
+    async fn list_session_grants(&self) -> PmResult<Vec<SessionGrant>> {
+        self.run(|c| {
+            let mut st = c
+                .prepare("SELECT session_id, grant_key, tool, approval_id, created_at FROM session_grants ORDER BY created_at, session_id, grant_key")
+                .map_err(db)?;
+            let rows = st
+                .query_map([], |r| {
+                    Ok(SessionGrant { session_id: r.get(0)?, grant_key: r.get(1)?, tool: r.get(2)?, approval_id: r.get(3)?, created_at: r.get(4)? })
+                })
+                .map_err(db)?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(db)
+        })
+        .await
+    }
+
+    async fn put_session_grant(&self, g: &SessionGrant) -> PmResult<()> {
+        let g = g.clone();
+        self.run(move |c| {
+            c.execute(
+                "INSERT INTO session_grants(session_id, grant_key, tool, approval_id, created_at) VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(session_id, grant_key) DO UPDATE SET tool=excluded.tool, approval_id=excluded.approval_id, created_at=excluded.created_at",
+                params![g.session_id, g.grant_key, g.tool, g.approval_id, g.created_at],
+            )
+            .map_err(db)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_session_grant(&self, session_id: &str, grant_key: &str) -> PmResult<bool> {
+        let (sid, key) = (session_id.to_string(), grant_key.to_string());
+        self.run(move |c| {
+            let n = c.execute("DELETE FROM session_grants WHERE session_id = ?1 AND grant_key = ?2", params![sid, key]).map_err(db)?;
+            Ok(n > 0)
         })
         .await
     }

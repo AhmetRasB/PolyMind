@@ -9,6 +9,7 @@ import { grantsForSession } from "../../app/approval-presentation.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { t } from "../../lib/reactive/i18n.ts";
+import { localizeApprovalSummary } from "../../polymind/common/approval-summary.ts"; // POLYMIND: Turkish request summaries
 
 const APPROVAL_KIND_LABELS = {
   exec: "approvalHistory.kinds.exec",
@@ -48,7 +49,7 @@ const APPROVAL_REASON_LABELS = {
 function requestLabel(item: TerminalApprovalSnapshot): string {
   const presentation = item.presentation;
   const request = presentation.kind === "exec" ? presentation.commandText : presentation.title;
-  return request || t("approvalHistory.unknown");
+  return request ? localizeApprovalSummary(request) : t("approvalHistory.unknown");
 }
 
 function statusLabel(item: TerminalApprovalSnapshot) {

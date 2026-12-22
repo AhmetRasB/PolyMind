@@ -169,10 +169,11 @@ export async function deleteSessionsBatch(
       }
     }
     if (result.preservedWorktrees.length > 0) {
-      window.alert(formatPreservedWorktreesNotice(result.preservedWorktrees));
-      if (!deps.sessionData.isSessionMutationScopeCurrent(scope)) {
-        return;
-      }
+      // POLYMIND: in-app toast instead of the blocking native alert().
+      showToast({
+        severity: undefined,
+        message: formatPreservedWorktreesNotice(result.preservedWorktrees),
+      });
     }
     if (result.errors.length > 0) {
       deps.sessionData.publishSessionMutationError(
@@ -636,7 +637,8 @@ export async function deleteSession(
         requiredScope: "operator.admin",
       });
       if (!removeAccess.allowed) {
-        window.alert(formatPreservedWorktreesNotice([preserved]));
+        // POLYMIND: in-app toast instead of the blocking native alert().
+        showToast({ severity: undefined, message: formatPreservedWorktreesNotice([preserved]) });
       } else {
         const removeWorktree = await showConfirmDialog({
           title: t("sessionsView.removePreservedWorktreeTitle", { branch: preserved.branch }),

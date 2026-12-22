@@ -72,6 +72,7 @@ struct Inner {
     usage: Vec<UsageRecord>,
     kv: BTreeMap<String, Value>,
     projects: Vec<Project>,
+    grants: Vec<SessionGrant>,
 }
 
 #[derive(Default)]
@@ -171,6 +172,21 @@ impl Store for MemStore {
     }
     async fn kv_list(&self, p: &str) -> PmResult<Vec<(String, Value)>> {
         Ok(self.0.lock().unwrap().kv.iter().filter(|(k, _)| k.starts_with(p)).map(|(k, v)| (k.clone(), v.clone())).collect())
+    }
+    async fn list_session_grants(&self) -> PmResult<Vec<SessionGrant>> {
+        Ok(self.0.lock().unwrap().grants.clone())
+    }
+    async fn put_session_grant(&self, g: &SessionGrant) -> PmResult<()> {
+        let mut inner = self.0.lock().unwrap();
+        inner.grants.retain(|x| !(x.session_id == g.session_id && x.grant_key == g.grant_key));
+        inner.grants.push(g.clone());
+        Ok(())
+    }
+    async fn delete_session_grant(&self, sid: &str, key: &str) -> PmResult<bool> {
+        let mut inner = self.0.lock().unwrap();
+        let before = inner.grants.len();
+        inner.grants.retain(|x| !(x.session_id == sid && x.grant_key == key));
+        Ok(inner.grants.len() != before)
     }
 }
 
@@ -996,6 +1012,71 @@ async fn allow_session_is_scoped_not_per_tool_name() {
     assert_eq!(h.tool_calls.lock().unwrap().len(), 3);
     // ls asked once (second ls remembered), curl asked again
     assert_eq!(h.gate.asked.load(Ordering::SeqCst), 2);
+}
+
+/// "Always allow" is written to the store (with the approval that made it) and revoking it removes it there too.
+#[tokio::test]
+async fn allow_session_grant_is_stored_and_revocable() {
+    let h = setup(
+        |_, req, n| {
+            if is_title(req) {
+                return text_events("t");
+            }
+            match n {
+                1 => call_events("c1", "scoped_exec", json!({"cmd":"ls"})),
+                _ => text_events("ok"),
+            }
+        },
+        PermissionDecision::AllowSession,
+        |_| {},
+        false,
+        128_000,
+        true,
+    );
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "go")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let key = "scoped_exec|Execute|ls";
+    let stored = h.store.list_session_grants().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!((stored[0].session_id.as_str(), stored[0].grant_key.as_str(), stored[0].tool.as_str()), (s.id.as_str(), key, "scoped_exec"));
+    assert!(stored[0].approval_id.is_some());
+    assert_eq!(h.engine.session_grants(&s.id).await, vec![key.to_string()]);
+    assert_eq!(h.engine.standing_grants().await, stored);
+    assert!(h.engine.revoke_session_grant(&s.id, key).await);
+    assert!(h.store.list_session_grants().await.unwrap().is_empty());
+    assert!(h.engine.session_grants(&s.id).await.is_empty());
+    assert!(!h.engine.revoke_session_grant(&s.id, key).await);
+}
+
+/// After a restart the engine reads the stored grants back: a remembered command is not asked again.
+#[tokio::test]
+async fn stored_grants_are_restored() {
+    let h = setup(
+        |_, req, n| {
+            if is_title(req) {
+                return text_events("t");
+            }
+            match n {
+                1 => call_events("c1", "scoped_exec", json!({"cmd":"ls"})),
+                _ => text_events("ok"),
+            }
+        },
+        PermissionDecision::Deny { reason: None },
+        |_| {},
+        false,
+        128_000,
+        true,
+    );
+    let s = new_session(&h).await;
+    h.store
+        .put_session_grant(&SessionGrant { session_id: s.id.clone(), grant_key: "scoped_exec|Execute|ls".into(), tool: "scoped_exec".into(), approval_id: None, created_at: 1 })
+        .await
+        .unwrap();
+    let run = h.engine.send(SendArgs::text(&s.id, "go")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.gate.asked.load(Ordering::SeqCst), 0);
+    assert_eq!(h.tool_calls.lock().unwrap().len(), 1);
 }
 
 /// Dangerous calls are never remembered by "allow always".

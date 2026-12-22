@@ -17,7 +17,7 @@ import {
   synthesisExists,
   versionIsError,
 } from "./logic.ts";
-import { reduceCouncilEvent, emptyRun, stageStatusOf, type AgentResponse, type RoleConfig } from "./model.ts";
+import { reduceCouncilEvent, emptyRun, pendingApprovalsOfRun, stageStatusOf, withRestoredPlan, type AgentResponse, type RoleConfig } from "./model.ts";
 
 const resp = (over: Partial<AgentResponse> = {}): AgentResponse => ({
   agentId: "claude",
@@ -235,5 +235,47 @@ describe("history", () => {
     expect(historyTitleFromTurns([{ userPrompt: "\n  Explain   error handling in Rust\nand more", responses: [] }])).toBe("Explain error handling in Rust");
     expect(historyTitleFromTurns([{ userPrompt: "a".repeat(200), responses: [] }], 20)).toHaveLength(20);
     expect(historyTitleFromTurns(undefined)).toBe("");
+  });
+});
+
+describe("pendingApprovalsOfRun", () => {
+  const card = (id: string, runId: string, toolName = "run_tests", command = "[run_tests] npm test") => ({
+    id,
+    createdAtMs: 1,
+    request: { command, toolName, runId, sessionKey: "k" },
+  });
+
+  it("keeps the open council cards of the run, without the action prefix", () => {
+    const list = [card("a1", "run-1"), card("a2", "run-2"), card("a3", "run-1", "deploy", "[deploy] ./deploy.sh")];
+    expect(pendingApprovalsOfRun(list, "run-1")).toEqual([
+      { id: "a1", action: "run_tests", detail: "npm test" },
+      { id: "a3", action: "deploy", detail: "./deploy.sh" },
+    ]);
+  });
+
+  it("ignores approvals that are not council actions, duplicates and bad answers", () => {
+    expect(pendingApprovalsOfRun([card("b1", "run-1", "bash", "ls"), card("a1", "run-1"), card("a1", "run-1")], "run-1")).toHaveLength(1);
+    expect(pendingApprovalsOfRun(null, "run-1")).toEqual([]);
+    expect(pendingApprovalsOfRun({ items: [] }, "run-1")).toEqual([]);
+    expect(pendingApprovalsOfRun([card("a1", "run-1")], "")).toEqual([]);
+  });
+});
+
+describe("withRestoredPlan", () => {
+  const round = (id: string) => ({ runId: id, prompt: "p", run: emptyRun(id, "discuss") });
+
+  it("puts the server's plan on the last restored turn so Execute Plan is offered again", () => {
+    const out = withRestoredPlan([round("r0"), round("r1")], "THE PLAN", true);
+    expect(out[1]!.run.plan).toBe("THE PLAN");
+    expect(out[1]!.run.planReady).toBe(true);
+    expect(out[0]!.run.plan).toBeUndefined();
+  });
+
+  it("leaves the turns alone when the last discussion is not a plan", () => {
+    const rounds = [round("r0")];
+    expect(withRestoredPlan(rounds, "", true)).toBe(rounds);
+    expect(withRestoredPlan(rounds, "PLAN", false)).toBe(rounds);
+    expect(withRestoredPlan(rounds, null, undefined)).toBe(rounds);
+    expect(withRestoredPlan([], "PLAN", true)).toEqual([]);
   });
 });

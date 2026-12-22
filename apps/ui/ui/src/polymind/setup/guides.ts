@@ -66,7 +66,7 @@ export const GUIDES: Record<string, Guide> = {
   },
   cohere: {
     rank: 6,
-    gets: ["Command models with a free trial key (rate limited, not for production).", "Ücretsiz deneme anahtarıyla Command modelleri (hız sınırlı, üretim için değil)."],
+    gets: ["Command models with a Cohere API key (rate limited, not for production).", "Cohere API anahtarıyla Command modelleri (hız sınırlı, üretim için değil)."],
   },
   zhipu: {
     rank: 7,

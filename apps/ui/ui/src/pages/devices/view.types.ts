@@ -30,6 +30,8 @@ export type DevicesProps = Omit<
   presence: PresenceEntry[];
   gatewayVersion: string | null;
   basePath: string;
+  /** POLYMIND: the `client.instanceId` this screen connected with, to mark its own entry. */
+  selfInstanceId?: string | null;
   gatewaySystemInfo?: SystemInfoResult | null;
   desktopEnvironments?: EnvironmentSummary[];
   canPairDevice: boolean;

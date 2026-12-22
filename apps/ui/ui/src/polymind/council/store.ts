@@ -19,6 +19,8 @@ import {
 import {
   emptyRun,
   parseApprovalEvent,
+  pendingApprovalsOfRun,
+  withRestoredPlan,
   reduceCouncilEvent,
   stageStatusOf,
   type AgentAvailability,
@@ -314,6 +316,23 @@ function showRun(r: RunSummary, view: RunView) {
   }
   if (r.running) {
     setActiveRunId(r.runId);
+    void restorePendingApprovals(r.runId);
+  }
+}
+
+/**
+ * Bring back the approval cards a running run asked for before this page was loaded (reload, another window): the
+ * run's events do not carry them, and without a card the run waits until its approval times out.
+ */
+async function restorePendingApprovals(runId: string) {
+  let pending: ReturnType<typeof pendingApprovalsOfRun>;
+  try {
+    pending = pendingApprovalsOfRun(await rpc<unknown>("exec.approval.list", {}), runId);
+  } catch {
+    return; // new cards still arrive as live events
+  }
+  if (pending.length > 0) {
+    updateRun(runId, (run) => ({ ...run, approvals: [...run.approvals, ...pending.filter((p) => !run.approvals.some((x) => x.id === p.id))] }));
   }
 }
 
@@ -337,10 +356,13 @@ async function restoreRuns() {
   const sid = prefs.sessionId;
   if (sid && rounds().length === 0) {
     try {
-      const s = await rpc<{ sessionId: string; projectName: string; projectPath: string; turns: CouncilTurn[] }>(METHOD.sessionGet, { sessionId: sid });
+      const s = await rpc<{ sessionId: string; projectName: string; projectPath: string; turns: CouncilTurn[]; plan?: string | null; ready?: boolean }>(
+        METHOD.sessionGet,
+        { sessionId: sid },
+      );
       if (sameFolder(s.projectPath, projectPath()) || !projectPath()) {
         setSessionId(s.sessionId);
-        setRounds(s.turns.map((t, i) => viewFromTurn(`restored-${i}`, t, s.projectName, s.projectPath)));
+        setRounds(withRestoredPlan(s.turns.map((t, i) => viewFromTurn(`restored-${i}`, t, s.projectName, s.projectPath)), s.plan, s.ready));
       }
     } catch {
       writePrefs({ sessionId: undefined });

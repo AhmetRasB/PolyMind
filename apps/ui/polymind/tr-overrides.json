@@ -176,6 +176,11 @@
       "execApproval.expiresIn",
       "expires in {time}",
       "{time} içinde süresi dolar"
+    ],
+    [
+      "subtitles.automation",
+      "Scheduled automations, webhooks and background runs.",
+      "Zamanlanmış otomasyonlar, webhook'lar ve arka plan çalıştırmaları."
     ]
   ],
   "replacements": [

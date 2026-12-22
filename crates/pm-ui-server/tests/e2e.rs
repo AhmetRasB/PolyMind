@@ -538,10 +538,15 @@ async fn approval_history_and_always_allow_grants() {
     assert_eq!(list.len(), 1, "{grants}");
     assert_eq!(list[0]["mintedByApprovalId"], id.as_str());
     assert!(list[0]["command"].as_str().unwrap().contains("fake_write"), "{grants}");
+    // the grant is in the database, so a restart keeps it
+    let stored = h._store.list_session_grants().await.unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].approval_id.as_deref(), Some(id.as_str()));
 
     let gid = list[0]["grantId"].as_str().unwrap().to_string();
     assert_eq!(c.request("exec.approval.grants.revoke", json!({ "grantId": gid })).await["outcome"], "revoked");
     assert_eq!(c.request("exec.approval.grants.revoke", json!({ "grantId": gid })).await["outcome"], "not-found");
     assert_eq!(c.request("exec.approval.grants.list", json!({})).await["grants"].as_array().unwrap().len(), 0);
+    assert!(h._store.list_session_grants().await.unwrap().is_empty());
     h.server.stop().await;
 }

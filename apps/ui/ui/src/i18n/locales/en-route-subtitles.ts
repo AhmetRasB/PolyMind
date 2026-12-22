@@ -37,7 +37,7 @@ const enRouteSubtitles = {
     communications: "Messages, text-to-speech, and meeting capture settings.",
     appearance: "Theme and UI settings.",
     lobsterdex: "Every lobster palette that has visited this browser.",
-    automation: "Commands, hooks, bindings, and automations.",
+    automation: "Scheduled automations, webhooks and background runs.",
     mcp: "Connect and manage MCP servers that provide tools to OpenClaw.",
     memory: "What Polymind remembers about you and your projects: add, edit, switch off or delete.",
     search: "Search memories, library documents and chats, and see how agents search the web.",

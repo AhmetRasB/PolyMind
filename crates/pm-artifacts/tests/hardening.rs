@@ -149,7 +149,7 @@ fn markdown_images_in_lists_headings_and_end_are_kept() {
         .collect();
     assert_eq!(imgs, vec!["h", "a", "t"], "{blocks:?}");
     // image is placed after the block that contained it
-    let pos = |pred: &dyn Fn(&Block) -> bool| blocks.iter().position(|b| pred(b)).unwrap();
+    let pos = |pred: &dyn Fn(&Block) -> bool| blocks.iter().position(pred).unwrap();
     assert!(pos(&|b| matches!(b, Block::List { .. })) < pos(&|b| matches!(b, Block::Image(i) if i.alt.as_deref() == Some("a"))));
 }
 

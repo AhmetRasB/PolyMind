@@ -171,8 +171,7 @@ async fn build(data_dir: Option<PathBuf>) -> PmResult<App> {
     let tools: Arc<dyn ToolRegistry> = Arc::new(builtin_tools(ToolsConfig::default()));
     let checkpointer = Arc::new(GitCheckpointer::new(dir.clone()));
 
-    let mut cfg = EngineConfig::default();
-    cfg.aliases = Router::default_aliases();
+    let mut cfg = EngineConfig { aliases: Router::default_aliases(), ..Default::default() };
     cfg.auto_approve.edit_project = true;
     cfg.auto_approve.execute_safe = true;
     cfg.auto_approve.execute_all = true;
@@ -446,6 +445,7 @@ async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, tas
     args.mode = Some(if plan { AgentMode::Plan } else { AgentMode::Act });
     let run_id = app.engine.send(args).await.map_err(|e| e.to_string())?;
 
+    #[allow(clippy::large_enum_variant)] // one short-lived value per loop turn; boxing the event buys nothing
     enum Step {
         Event(AgentEvent),
         Closed,

@@ -190,7 +190,7 @@ impl Client {
 
     async fn next_event_where(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
         loop {
-            if let Some(pos) = self.events.iter().position(|e| pred(e)) {
+            if let Some(pos) = self.events.iter().position(&pred) {
                 return self.events.remove(pos).unwrap();
             }
             let f = self.read().await;
@@ -237,6 +237,7 @@ fn summarize(evs: &[Value]) -> Vec<String> {
 
 // ---------------------------------------------------------------- tests
 
+#[allow(clippy::too_many_arguments)] // test row builder: one positional argument per column
 fn rec(id: &str, session: Option<&str>, provider: &str, model: &str, input: u64, output: u64, ok: bool, source: &str, at: i64) -> UsageRecord {
     UsageRecord {
         id: id.into(),

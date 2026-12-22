@@ -116,22 +116,6 @@ impl Client {
             }
         }
     }
-
-    async fn event(&mut self, name: &str) -> Value {
-        loop {
-            if let Some(pos) = self.events.iter().position(|e| e["event"] == name) {
-                return self.events.remove(pos).unwrap();
-            }
-            let f = self.read().await;
-            if f["type"] == "event" {
-                self.events.push_back(f);
-            }
-        }
-    }
-}
-
-fn provider<'a>(list: &'a Value, id: &str) -> &'a Value {
-    list["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("provider {id} missing"))
 }
 
 /// Methods the UI calls on ordinary pages that Polymind has no feature for: they must answer with a valid,

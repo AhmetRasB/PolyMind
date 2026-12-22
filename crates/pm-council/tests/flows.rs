@@ -387,8 +387,6 @@ async fn model_member_without_runner_fails_gracefully() {
 
 #[tokio::test]
 async fn model_member_timeout_and_cancel() {
-    let mut env = CouncilEnv::default();
-    env.timeout = Duration::from_millis(50);
     struct Slow;
     #[async_trait]
     impl ModelMemberRunner for Slow {
@@ -397,16 +395,13 @@ async fn model_member_timeout_and_cancel() {
             Ok("late".into())
         }
     }
-    env.runner = Some(Arc::new(Slow));
-    let env = Arc::new(env);
+    let env = Arc::new(CouncilEnv { timeout: Duration::from_millis(50), runner: Some(Arc::new(Slow)), ..Default::default() });
     let m = Roster::new(env.clone()).resolve("model:x/y").unwrap();
     let r = m.execute(&env, "hi", Path::new("."), false, Lang::En, "role", &CancellationToken::new()).await;
     assert!(!r.success && r.error.unwrap().starts_with("Timed out (0s)"));
     let c = CancellationToken::new();
     c.cancel();
-    let mut env2 = CouncilEnv::default();
-    env2.runner = Some(Arc::new(Slow));
-    let env2 = Arc::new(env2);
+    let env2 = Arc::new(CouncilEnv { runner: Some(Arc::new(Slow)), ..Default::default() });
     let m2 = Roster::new(env2.clone()).resolve("model:x/y").unwrap();
     let r2 = m2.execute(&env2, "hi", Path::new("."), false, Lang::Tr, "role", &c).await;
     assert_eq!(r2.error.as_deref(), Some("İptal edildi."));

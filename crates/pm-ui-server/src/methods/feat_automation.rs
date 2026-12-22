@@ -1499,6 +1499,7 @@ fn watch_changes(ctx: &Arc<UiCtx>, gw: Arc<Gateway>) {
     }
     let weak = Arc::downgrade(ctx);
     tokio::spawn(async move {
+        #[allow(clippy::type_complexity)] // local snapshot map, read only in this loop
         let mut prev: HashMap<String, (bool, Option<i64>, Option<i64>, Option<i64>)> = HashMap::new();
         let mut first = true;
         loop {

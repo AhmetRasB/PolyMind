@@ -50,6 +50,7 @@ pub fn system_lang() -> Lang {
 
 /// Every label the shell shows itself.
 #[derive(Debug)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))] // some labels (Services, Hide, Full Screen ...) are only used by the macOS app menu
 pub struct Labels {
     pub tray_open: String,
     pub tray_quit: String,

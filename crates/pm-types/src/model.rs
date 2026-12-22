@@ -78,7 +78,7 @@ pub struct Capabilities {
     pub json_mode: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum Pricing {
     Free,
@@ -87,13 +87,8 @@ pub enum Pricing {
     /// Covered by a subscription the user logged into (Claude/Codex/Gemini CLI).
     Subscription,
     Local,
+    #[default]
     Unknown,
-}
-
-impl Default for Pricing {
-    fn default() -> Self {
-        Pricing::Unknown
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

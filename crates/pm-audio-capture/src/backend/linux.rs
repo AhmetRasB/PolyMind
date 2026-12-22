@@ -68,7 +68,7 @@ pub(crate) fn start(sink: Sink) -> Result<BackendHandle, CaptureError> {
                         rest.extend_from_slice(&buf[..n]);
                         let usable = rest.len() / 8 * 8;
                         if usable > 0 {
-                            let samples: Vec<f32> = rest[..usable].chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                            let samples: Vec<f32> = rest[..usable].as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
                             rest.drain(..usable);
                             sink(&samples, RATE, CHANNELS);
                         }

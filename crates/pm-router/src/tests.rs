@@ -851,7 +851,7 @@ async fn a_stale_model_cache_cannot_keep_paid_models_free() {
     let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
     let r = Router::build(store.clone(), Arc::new(MemorySecrets::new()), factory, Router::builtin_catalog(), false).await.unwrap();
     assert!(store.kv_get("router/models").await.unwrap().is_none(), "the v1 cache is dropped");
-    assert!(r.st.read().unwrap().models.get("requesty").is_none());
+    assert!(!r.st.read().unwrap().models.contains_key("requesty"));
     let cached = r.st.read().unwrap().models.get("claude-cli").cloned().unwrap();
     assert!(!cached[0].free, "re-enriched on load");
 }
@@ -1259,7 +1259,7 @@ async fn a_generic_400_shows_the_upstream_detail_and_parks_the_model_briefly() {
     let parked: Vec<i64> = st.model_cooldown.iter().filter(|(k, _)| k.starts_with("groq/")).map(|(_, v)| *v).collect();
     assert!(!parked.is_empty());
     assert!(parked.iter().all(|t| *t <= now_ms() + crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS), "{parked:?}");
-    assert!(crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS <= 5 * 60_000);
+    const { assert!(crate::routing::AUTO_BAD_REQUEST_COOLDOWN_MS <= 5 * 60_000) };
 }
 
 // ---------------------------------------------------------------- catalog honesty and picker labels (S1-02, S1-03, S1-08, S1-12, S1-22, S1-26)

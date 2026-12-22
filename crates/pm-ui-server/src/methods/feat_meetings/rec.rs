@@ -216,6 +216,7 @@ async fn append_segment(ctx: &UiCtx, rec: &Recorder, meeting_id: &str, seg: Segm
 
 // ------------------------------------------------------------------ workers
 
+#[allow(clippy::too_many_arguments)] // one transcription worker per source; all inputs are owned by the task
 async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meeting_id: String, offset_ms: u64, mut rx: UnboundedReceiver<SpeechChunk>, counters: Arc<Counters>, tmp: PathBuf) {
     let mut tail = String::new();
     while let Some(chunk) = rx.recv().await {
@@ -252,6 +253,7 @@ async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meetin
     }
 }
 
+#[allow(clippy::too_many_arguments)] // wires the recorder, engine and per-source workers together in one place
 fn spawn_pipeline(ctx: &Arc<UiCtx>, rec: &Arc<Recorder>, engine: &Arc<Engine>, meeting_id: &str, offset_ms: u64, sources: &[Source], mut chunks: UnboundedReceiver<SpeechChunk>, counters: &Arc<Counters>, tmp: PathBuf) -> Vec<JoinHandle<()>> {
     let mut senders: HashMap<Source, UnboundedSender<SpeechChunk>> = HashMap::new();
     let mut tasks = vec![];
@@ -358,6 +360,7 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 /// Opens the OS page where the user grants the permission. Only fixed addresses, picked by name.
+#[allow(clippy::needless_return)] // each cfg(target_os) block returns; which block comes last depends on the target
 async fn open_settings(p: &Value) -> RpcResult {
     let target = p_str(p, "target").unwrap_or("system");
     if BackendMode::from_env() == BackendMode::Fake {

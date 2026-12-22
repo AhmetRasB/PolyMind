@@ -83,9 +83,9 @@ pub(crate) fn parse(text: &str, aliases: &[ModelAlias], agents: &[AgentProfile])
     }
     out.rest = rest.to_string();
     // inline mentions in the remainder
-    let mut chars = out.rest.char_indices().peekable();
+    let chars = out.rest.char_indices();
     let mut prev_ws = true;
-    while let Some((i, c)) = chars.next() {
+    for (i, c) in chars {
         if c == '@' && prev_ws {
             let body = &out.rest[i + 1..];
             let end = body.find(|c: char| !is_handle_char(c)).unwrap_or(body.len());

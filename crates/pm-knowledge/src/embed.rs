@@ -139,8 +139,8 @@ pub(crate) fn dot_blob(q: &[f32], blob: &[u8]) -> Option<f32> {
         return None;
     }
     let mut s = 0.0f32;
-    for (i, c) in blob.chunks_exact(4).enumerate() {
-        s += q[i] * f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+    for (i, c) in blob.as_chunks::<4>().0.iter().enumerate() {
+        s += q[i] * f32::from_le_bytes(*c);
     }
     Some(s)
 }

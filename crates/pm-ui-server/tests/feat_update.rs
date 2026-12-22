@@ -61,8 +61,7 @@ async fn harness(updater: Arc<dyn pm_ui_server::AppUpdater>) -> Harness {
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let mut extras = pm_ui_server::UiExtras::default();
-    extras.updater = Some(updater);
+    let extras = pm_ui_server::UiExtras { updater: Some(updater), ..Default::default() };
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
@@ -114,18 +113,6 @@ impl Client {
             if f["type"] == "res" && f["id"] == id.as_str() {
                 return f;
             }
-            if f["type"] == "event" {
-                self.events.push_back(f);
-            }
-        }
-    }
-
-    async fn event(&mut self, name: &str) -> Value {
-        loop {
-            if let Some(pos) = self.events.iter().position(|e| e["event"] == name) {
-                return self.events.remove(pos).unwrap();
-            }
-            let f = self.read().await;
             if f["type"] == "event" {
                 self.events.push_back(f);
             }

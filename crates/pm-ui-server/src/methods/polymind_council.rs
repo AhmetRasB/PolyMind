@@ -206,7 +206,7 @@ fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
             let message = adapter_text(if crashed { "internal error" } else { "ended without result" }, lang);
             serde_json::to_value(CouncilEnvelope {
                 run_id: run_id.to_string(),
-                event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message: message.into(), status: if r.cancelled { "cancelled" } else { "failed" }.into() },
+                event: pm_council::CouncilEvent::Finished { mode: mode.into(), success: false, message, status: if r.cancelled { "cancelled" } else { "failed" }.into() },
             })
             .unwrap_or(Value::Null)
         });
@@ -440,6 +440,7 @@ async fn load_roles(ctx: &Arc<UiCtx>, project_path: Option<&str>) -> (RoleConfig
 
 // ------------------------------------------------------------ availability
 
+#[allow(clippy::type_complexity)] // per-agent cache: (checked at, availability)
 static CLI_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Result<(), String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const CLI_CACHE_TTL: Duration = Duration::from_secs(20);
 

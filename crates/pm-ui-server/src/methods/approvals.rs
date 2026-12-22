@@ -93,10 +93,7 @@ fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
     let presentation = match info.kind {
         ApprovalKind::Exec => json!({ "kind": "exec", "commandText": req["command"], "allowedDecisions": req["allowedDecisions"], "agentId": req["agentId"] }),
         ApprovalKind::Plugin => {
-            let severity = match req["severity"].as_str() {
-                Some(s @ ("info" | "warning" | "critical")) => s,
-                _ => "warning",
-            };
+            let severity = req["severity"].as_str().filter(|s| matches!(*s, "info" | "warning" | "critical")).unwrap_or("warning");
             let mut v = json!({
                 "kind": "plugin", "title": clip(req["title"].as_str().unwrap_or(""), 80), "description": clip(req["description"].as_str().unwrap_or(""), 512),
                 "severity": severity, "allowedDecisions": req["allowedDecisions"],

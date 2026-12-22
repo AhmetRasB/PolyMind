@@ -95,21 +95,6 @@ impl Client {
             }
         }
     }
-
-    async fn event(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
-        loop {
-            if let Some(pos) = self.events.iter().position(|e| pred(e)) {
-                return self.events.remove(pos).unwrap();
-            }
-            let f = self.read().await;
-            if f["type"] == "event" {
-                if pred(&f) {
-                    return f;
-                }
-                self.events.push_back(f);
-            }
-        }
-    }
 }
 
 

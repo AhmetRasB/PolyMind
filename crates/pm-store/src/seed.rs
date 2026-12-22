@@ -7,6 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 const SEED_KEY: &str = "store/agents_seeded";
 
+#[allow(clippy::too_many_arguments)] // one positional row per built-in agent in the seed table below
 fn agent(
     id: &str,
     name: &str,

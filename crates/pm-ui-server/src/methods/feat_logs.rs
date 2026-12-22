@@ -159,11 +159,7 @@ async fn lanes(ctx: &Arc<UiCtx>) -> RpcResult {
 // ------------------------------------------------------------------------------------------------- status / health
 
 fn os_name() -> &'static str {
-    match std::env::consts::OS {
-        "macos" => "macos",
-        "windows" => "windows",
-        other => other,
-    }
+    std::env::consts::OS
 }
 
 fn host_name() -> String {

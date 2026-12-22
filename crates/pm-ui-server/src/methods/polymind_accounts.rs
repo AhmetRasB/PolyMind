@@ -783,7 +783,7 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "name").unwrap_or(&slug).to_string();
     let models: Vec<ModelRef> = p_str_list(p, "models")
         .iter()
-        .map(|s| s.trim().parse::<ModelRef>().map_err(|e| RpcError::invalid(e)))
+        .map(|s| s.trim().parse::<ModelRef>().map_err(RpcError::invalid))
         .collect::<Result<_, _>>()?;
     if !models.is_empty() {
         let t = RouteTarget::Model { model: models[0].clone(), fallbacks: models[1..].to_vec() };

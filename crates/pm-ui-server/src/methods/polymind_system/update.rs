@@ -196,7 +196,7 @@ impl ProgressGate {
 
 fn percent(downloaded: u64, total: Option<u64>) -> Value {
     match total {
-        Some(t) if t > 0 => json!((downloaded.min(t) * 100 / t) as u64),
+        Some(t) if t > 0 => json!(downloaded.min(t) * 100 / t),
         _ => Value::Null,
     }
 }

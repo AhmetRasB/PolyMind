@@ -121,10 +121,11 @@ fn write_sheet(ws: &mut Worksheet, sh: &SheetSpec) -> Result<(usize, usize)> {
         }
     }
     // widths
-    for c in 0..max_cols {
+    // `widths` has exactly `max_cols` entries (resized above).
+    for (c, &auto) in widths.iter().enumerate() {
         let w = match sh.column_widths.get(c) {
             Some(w) if *w > 0.0 => w.min(255.0),
-            _ => (widths[c] + 2.0).clamp(8.0, 60.0),
+            _ => (auto + 2.0).clamp(8.0, 60.0),
         };
         ws.set_column_width(c as u16, w).map_err(xe)?;
     }

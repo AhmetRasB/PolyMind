@@ -383,7 +383,7 @@ impl Engine {
             }
 
             let used_model = res.model.clone().or(model_ref.clone()).unwrap_or_else(auto_model_ref);
-            let usage = res.usage.unwrap_or(Usage { input_tokens: est, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+            let usage = res.usage.unwrap_or(Usage { input_tokens: est, output_tokens: (res.text.len() as u64).div_ceil(4), ..Default::default() });
             if res.model.is_some() || res.usage.is_some() {
                 total.add(&usage);
                 self.record_turn_usage(rp, &session, &used_model, &usage, &res, !tools.is_empty()).await;
@@ -724,7 +724,7 @@ impl Engine {
         if res.cancelled {
             return Err(PmError::Provider(ProviderError::Cancelled));
         }
-        let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+        let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64).div_ceil(4), ..Default::default() });
         if let Some(e) = res.error {
             return Err(PmError::Provider(e));
         }

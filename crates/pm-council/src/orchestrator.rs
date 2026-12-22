@@ -37,7 +37,7 @@ pub fn previous_rounds_context(previous_turns: &[CouncilTurn], lang: Lang) -> St
         s.push_str(&t(lang, format!("[Round {idx}] User Prompt: {}\n", turn.user_prompt), format!("[Tur {idx}] Kullanıcı Komutu: {}\n", turn.user_prompt)));
         for r in &turn.responses {
             if r.usable() {
-                let brief = r.content.lines().filter(|l| !l.trim().is_empty()).last().map(|l| l.to_string()).unwrap_or_else(|| t(lang, "Completed", "Tamamlandı"));
+                let brief = r.content.lines().rfind(|l| !l.trim().is_empty()).map(|l| l.to_string()).unwrap_or_else(|| t(lang, "Completed", "Tamamlandı"));
                 s.push_str(&format!("  • {}: {}\n", r.name, brief));
             }
         }

@@ -181,6 +181,7 @@ impl Member {
 
     /// Run `prompt` in `project_dir`. `role_hint` becomes the response role of model members
     /// (CLI agents report their own role, like the original).
+    #[allow(clippy::too_many_arguments)] // public API used by the orchestrator and tests; a params struct is a separate change
     pub async fn execute(&self, env: &CouncilEnv, prompt: &str, project_dir: &Path, write_mode: bool, lang: Lang, role_hint: &str, cancel: &CancellationToken) -> AgentResponse {
         match self {
             Member::Cli(a) => {

@@ -354,13 +354,15 @@ fn setup_with(
         Arc::new(FakeTool { name: "danger", risk: RiskLevel::Dangerous, calls: tool_calls.clone() }),
     ])));
     let gate = Arc::new(ScriptGate { decision, asked: AtomicUsize::new(0) });
-    let mut cfg = EngineConfig::default();
-    cfg.default_target = model_target("anthropic/claude");
-    cfg.checkpoints_enabled = false;
-    cfg.aliases = vec![
-        ModelAlias { handle: "claude".into(), target: model_target("anthropic/claude") },
-        ModelAlias { handle: "gpt".into(), target: model_target("openai/gpt-x") },
-    ];
+    let mut cfg = EngineConfig {
+        default_target: model_target("anthropic/claude"),
+        checkpoints_enabled: false,
+        aliases: vec![
+            ModelAlias { handle: "claude".into(), target: model_target("anthropic/claude") },
+            ModelAlias { handle: "gpt".into(), target: model_target("openai/gpt-x") },
+        ],
+        ..Default::default()
+    };
     cfg_edit(&mut cfg);
     let engine = Engine::new(
         EngineDeps {
@@ -1284,9 +1286,7 @@ fn big_log_h(saver: bool) -> H {
     let ev2 = events.clone();
     let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![Arc::new(BigLogTool)]));
     let gate = Arc::new(ScriptGate { decision: PermissionDecision::Allow, asked: AtomicUsize::new(0) });
-    let mut cfg = EngineConfig::default();
-    cfg.default_target = model_target("anthropic/claude");
-    cfg.checkpoints_enabled = false;
+    let cfg = EngineConfig { default_target: model_target("anthropic/claude"), checkpoints_enabled: false, ..Default::default() };
     let engine = Engine::new(
         EngineDeps { router: router.clone(), tools, store: store.clone(), checkpointer: None, permission: gate.clone(), events: EventSink::new(move |e| ev2.lock().unwrap().push(e)) },
         cfg,
@@ -1303,7 +1303,7 @@ async fn run_big_log(h: &H) -> (ChatRequest, String) {
     let s = new_session(h).await;
     let run = h.engine.send(SendArgs::text(&s.id, "build it")).await.unwrap();
     assert!(matches!(wait_finished(h, &run).await, AgentEvent::RunFinished { error: None, .. }));
-    let req = h.router.recorded().into_iter().map(|(_, r)| r).find(|r| last_is_tool(r)).expect("follow-up request");
+    let req = h.router.recorded().into_iter().map(|(_, r)| r).find(last_is_tool).expect("follow-up request");
     let result = match &req.messages.last().unwrap().parts[0] {
         ContentPart::ToolResult { content, .. } => content.clone(),
         other => panic!("{other:?}"),
@@ -1319,7 +1319,7 @@ async fn token_saver_compacts_tool_output_and_offers_recovery() {
     assert!(result.contains("error[E0432]"), "the error line must survive");
     assert!(result.len() < 8_000, "not compacted: {} bytes", result.len());
     assert!(req.tools.iter().any(|t| t.name == "recover_output"), "recover tool missing");
-    assert!(req.system.as_deref().unwrap_or("").len() > 0);
+    assert!(!req.system.as_deref().unwrap_or("").is_empty());
     let report = h.engine.compaction_report().unwrap();
     assert!(report.outputs_compacted >= 1 && report.tokens_after < report.tokens_before);
 }
@@ -1639,9 +1639,7 @@ impl Checkpointer for FakeCp {
 fn engine_with(router: Arc<dyn ModelRouter>, cp: Option<Arc<FakeCp>>, store: Arc<MemStore>, events: Arc<Mutex<Vec<AgentEvent>>>) -> Arc<Engine> {
     let ev2 = events.clone();
     let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![Arc::new(FakeTool { name: "write_file", risk: RiskLevel::Write, calls: Arc::new(Mutex::new(vec![])) })]));
-    let mut cfg = EngineConfig::default();
-    cfg.default_target = model_target("anthropic/claude");
-    cfg.checkpoints_enabled = cp.is_some();
+    let cfg = EngineConfig { default_target: model_target("anthropic/claude"), checkpoints_enabled: cp.is_some(), ..Default::default() };
     let engine = Engine::new(
         EngineDeps {
             router,

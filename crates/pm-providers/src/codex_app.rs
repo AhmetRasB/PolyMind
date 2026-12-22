@@ -263,11 +263,8 @@ impl Conn {
             let c = conn.clone();
             tokio::spawn(async move {
                 let mut lines = BufReader::new(reader).lines();
-                loop {
-                    match lines.next_line().await {
-                        Ok(Some(line)) => c.dispatch(&line),
-                        _ => break,
-                    }
+                while let Ok(Some(line)) = lines.next_line().await {
+                    c.dispatch(&line);
                 }
                 c.mark_dead();
             });

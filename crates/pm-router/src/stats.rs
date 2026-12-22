@@ -136,7 +136,7 @@ impl StatsBook {
                 })
             })
             .collect();
-        v.sort_by(|a, b| b.requests.cmp(&a.requests));
+        v.sort_by_key(|b| std::cmp::Reverse(b.requests));
         v
     }
 }

@@ -117,22 +117,6 @@ impl Client {
             }
         }
     }
-
-    async fn event(&mut self, name: &str) -> Value {
-        loop {
-            if let Some(pos) = self.events.iter().position(|e| e["event"] == name) {
-                return self.events.remove(pos).unwrap();
-            }
-            let f = self.read().await;
-            if f["type"] == "event" {
-                self.events.push_back(f);
-            }
-        }
-    }
-}
-
-fn provider<'a>(list: &'a Value, id: &str) -> &'a Value {
-    list["providers"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap_or_else(|| panic!("provider {id} missing"))
 }
 
 /// A fake github.com + api.github.com: the code is approved on the second poll.

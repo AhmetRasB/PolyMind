@@ -92,8 +92,7 @@ async fn harness(reply_json: bool) -> Harness {
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
     let media = pm_media::MediaHub::new(store.clone(), secrets, dir.path().join("media"), hub.event_sink());
     media.register(Arc::new(ScriptedTranscriber));
-    let mut extras = UiExtras::default();
-    extras.media = Some(media);
+    let extras = UiExtras { media: Some(media), ..Default::default() };
     store.upsert_project(&Project { id: "proj-1".into(), name: "acme-api".into(), path: dir.path().to_path_buf(), created_at: 1, last_opened_at: None }).await.unwrap();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, data_dir: Some(dir.path().to_path_buf()), ..Default::default() });
@@ -263,7 +262,7 @@ async fn a_recording_produces_a_live_labelled_transcript_a_mixed_file_and_a_summ
     assert!(seg["segment"]["text"].as_str().unwrap().contains("Good morning"));
     let m = c.request("polymind.meetings.get", json!({ "id": id })).await;
     assert_eq!(m["meeting"]["status"], "recording");
-    assert!(m["meeting"]["segments"].as_array().unwrap().len() >= 1);
+    assert!(!m["meeting"]["segments"].as_array().unwrap().is_empty());
 
     // pause freezes the clock
     c.request("polymind.meetings.record.pause", json!({})).await;

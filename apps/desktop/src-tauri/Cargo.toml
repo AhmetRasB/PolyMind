@@ -37,7 +37,3 @@ pm-remote = { path = "../../../crates/pm-remote" }
 pm-council = { path = "../../../crates/pm-council" }
 pm-knowledge = { path = "../../../crates/pm-knowledge" }
 async-trait.workspace = true
-tokio-util.workspace = true
-futures.workspace = true
-axum.workspace = true
-ignore.workspace = true

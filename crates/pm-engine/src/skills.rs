@@ -623,9 +623,7 @@ fn collect_command_files(p: &Path, out: &mut Vec<PathBuf>) {
     let mut kids: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
     kids.sort();
     for k in kids {
-        if k.is_file() {
-            collect_command_files(&k, out);
-        } else if k.is_dir() && !k.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(true) {
+        if k.is_file() || (k.is_dir() && !k.file_name().and_then(|n| n.to_str()).map(|n| n.starts_with('.')).unwrap_or(true)) {
             collect_command_files(&k, out);
         }
     }

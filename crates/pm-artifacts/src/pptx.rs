@@ -268,6 +268,7 @@ fn xfrm(x: i64, y: i64, w: i64, h: i64) -> String {
     format!("<a:xfrm><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"{w}\" cy=\"{h}\"/></a:xfrm>")
 }
 
+#[allow(clippy::too_many_arguments)] // flat shape geometry and text parameters, mirrors the OOXML attributes
 fn title_shape(ids: &mut Ids, text: &str, color: &str, lang: &str, ph: &str, x: i64, y: i64, w: i64, h: i64, size: i64, anchor: &str, algn: &str) -> String {
     format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"Title\"/><p:cNvSpPr><a:spLocks noGrp=\"1\"/></p:cNvSpPr><p:nvPr><p:ph {ph}/></p:nvPr></p:nvSpPr><p:spPr>{}</p:spPr><p:txBody><a:bodyPr anchor=\"{anchor}\"><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn=\"{algn}\"/>{}</a:p></p:txBody></p:sp>",
@@ -297,6 +298,7 @@ fn fit_size(items: &[(String, u8)], w_emu: i64, h_emu: i64) -> i64 {
     1100
 }
 
+#[allow(clippy::too_many_arguments)] // flat shape geometry and text parameters, mirrors the OOXML attributes
 fn body_shape(ids: &mut Ids, name: &str, ph: &str, items: &[(String, u8, bool)], x: i64, y: i64, w: i64, h: i64, lang: &str, heading: Option<&str>, accent: &str) -> String {
     let mut paras = String::new();
     let plain: Vec<(String, u8)> = items.iter().map(|(t, l, _)| (t.clone(), *l)).collect();
@@ -334,6 +336,7 @@ fn body_shape(ids: &mut Ids, name: &str, ph: &str, items: &[(String, u8, bool)],
     )
 }
 
+#[allow(clippy::too_many_arguments)] // flat shape geometry and text parameters, mirrors the OOXML attributes
 fn textbox(ids: &mut Ids, text: &str, x: i64, y: i64, w: i64, h: i64, size: i64, italic: bool, color: &str, algn: &str, lang: &str) -> String {
     format!(
         "<p:sp><p:nvSpPr><p:cNvPr id=\"{}\" name=\"TextBox\"/><p:cNvSpPr txBox=\"1\"/><p:nvPr/></p:nvSpPr><p:spPr>{}<a:prstGeom prst=\"rect\"><a:avLst/></a:prstGeom><a:noFill/></p:spPr><p:txBody><a:bodyPr wrap=\"square\"><a:normAutofit/></a:bodyPr><a:lstStyle/><a:p><a:pPr algn=\"{algn}\"/>{}</a:p></p:txBody></p:sp>",

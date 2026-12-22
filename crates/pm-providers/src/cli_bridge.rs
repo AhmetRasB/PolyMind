@@ -578,16 +578,14 @@ impl Decoder for CodexExecDecoder {
                             out.push(StreamEvent::ThinkingDelta { text: t.to_string(), signature: None });
                         }
                     }
-                    kind @ ("command_execution" | "file_change" | "mcp_tool_call" | "web_search") => {
-                        if self.shown.insert(id) {
-                            let line = match kind {
-                                "command_execution" => format!("\n⚙ shell({})\n", shorten(item.get("command").and_then(|c| c.as_str()).unwrap_or(""), 120)),
-                                "file_change" => "\n⚙ edit_files\n".to_string(),
-                                "web_search" => format!("\n⚙ web_search({})\n", shorten(item.get("query").and_then(|c| c.as_str()).unwrap_or(""), 120)),
-                                _ => format!("\n⚙ {}\n", item.get("tool").and_then(|c| c.as_str()).unwrap_or("tool")),
-                            };
-                            out.push(StreamEvent::TextDelta { text: line });
-                        }
+                    kind @ ("command_execution" | "file_change" | "mcp_tool_call" | "web_search") if self.shown.insert(id.clone()) => {
+                        let line = match kind {
+                            "command_execution" => format!("\n⚙ shell({})\n", shorten(item.get("command").and_then(|c| c.as_str()).unwrap_or(""), 120)),
+                            "file_change" => "\n⚙ edit_files\n".to_string(),
+                            "web_search" => format!("\n⚙ web_search({})\n", shorten(item.get("query").and_then(|c| c.as_str()).unwrap_or(""), 120)),
+                            _ => format!("\n⚙ {}\n", item.get("tool").and_then(|c| c.as_str()).unwrap_or("tool")),
+                        };
+                        out.push(StreamEvent::TextDelta { text: line });
                     }
                     _ => {}
                 }

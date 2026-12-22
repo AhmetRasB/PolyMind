@@ -126,7 +126,7 @@ impl SqliteStore {
 
     /// Deletes rows older than `before_ms`; returns how many.
     pub async fn remote_audit_prune(&self, before_ms: i64) -> PmResult<usize> {
-        self.run(move |c| Ok(c.execute("DELETE FROM remote_audit WHERE ts_ms < ?1", params![before_ms]).map_err(db)?)).await
+        self.run(move |c| c.execute("DELETE FROM remote_audit WHERE ts_ms < ?1", params![before_ms]).map_err(db)).await
     }
 
     pub async fn remote_audit_clear(&self) -> PmResult<()> {

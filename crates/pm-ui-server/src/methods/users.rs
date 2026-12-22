@@ -48,7 +48,7 @@ async fn profile(ctx: &Arc<UiCtx>) -> Value {
         "avatarMime": Value::Null,
         "mergedInto": Value::Null,
         "createdAt": 1_766_000_000_000i64,
-        "updatedAt": now() as i64,
+        "updatedAt": now(),
         "emails": [],
         "githubIdentity": Value::Null,
         "hasAvatar": false,
@@ -166,7 +166,7 @@ fn clean_path(p: PathBuf) -> PathBuf {
 
 pub(crate) async fn projects_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let mut projects = ctx.deps.store.list_projects().await?;
-    projects.sort_by(|a, b| b.last_opened_at.unwrap_or(b.created_at).cmp(&a.last_opened_at.unwrap_or(a.created_at)));
+    projects.sort_by_key(|p| std::cmp::Reverse(p.last_opened_at.unwrap_or(p.created_at)));
     let recents: Vec<Value> = projects.iter().take(8).map(|p| json!({ "kind": "project", "projectId": p.id, "displayName": p.name })).collect();
     Ok(json!({ "projects": projects.iter().map(project_record).collect::<Vec<_>>(), "recents": recents }))
 }

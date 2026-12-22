@@ -96,9 +96,7 @@ async fn harness_full(reject_reviews: bool, block: bool, fail: &[&str], cli_off:
     let runner = Arc::new(FakeRunner { prompts: Mutex::new(vec![]), reject_reviews, block, fail: fail.iter().map(|s| s.to_string()).collect() });
     let shell = Arc::new(FakeShell::default());
     let history = tempfile::tempdir().unwrap();
-    let mut env = CouncilEnv::default();
-    env.runner = Some(runner.clone());
-    env.shell = shell.clone();
+    let mut env = CouncilEnv { runner: Some(runner.clone()), shell: shell.clone(), ..Default::default() };
     // no real CLI agent may ever start from these tests, whatever is installed on this machine
     for m in pm_council::agent_metas() {
         env.bin_overrides.insert(m.id.to_string(), std::env::temp_dir().join("polymind-test-no-such-cli").join(m.id));

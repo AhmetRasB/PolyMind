@@ -244,17 +244,18 @@ async fn mock_telegram(sent: Arc<std::sync::Mutex<Vec<String>>>) -> String {
     use axum::extract::State;
     use axum::routing::post;
     let polls = Arc::new(AtomicUsize::new(0));
+    type BotState = (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>);
     async fn get_me() -> axum::Json<Value> {
         axum::Json(json!({ "ok": true, "result": { "id": 99, "username": "pm_test_bot" } }))
     }
-    async fn get_updates(State((polls, _)): State<(Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>)>) -> axum::Json<Value> {
+    async fn get_updates(State((polls, _)): State<BotState>) -> axum::Json<Value> {
         if polls.fetch_add(1, Ordering::SeqCst) == 0 {
             return axum::Json(json!({ "ok": true, "result": [{ "update_id": 1, "message": { "text": "hello", "chat": { "id": 555, "type": "private" }, "from": { "id": 555, "username": "carol" } } }] }));
         }
         tokio::time::sleep(Duration::from_secs(30)).await;
         axum::Json(json!({ "ok": true, "result": [] }))
     }
-    async fn send_message(State((_, sent)): State<(Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<String>>>)>, axum::Json(b): axum::Json<Value>) -> axum::Json<Value> {
+    async fn send_message(State((_, sent)): State<BotState>, axum::Json(b): axum::Json<Value>) -> axum::Json<Value> {
         sent.lock().unwrap().push(b["text"].as_str().unwrap_or("").to_string());
         axum::Json(json!({ "ok": true, "result": {} }))
     }

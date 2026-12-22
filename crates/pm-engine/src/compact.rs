@@ -38,7 +38,7 @@ pub(crate) async fn clear_summary(store: &Arc<dyn Store>, session_id: &str) -> P
 }
 
 pub(crate) fn estimate_tokens_str(s: &str) -> u64 {
-    (s.chars().count() as u64 + 3) / 4
+    (s.chars().count() as u64).div_ceil(4)
 }
 
 pub(crate) fn estimate_message(m: &Message) -> u64 {

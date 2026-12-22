@@ -9,13 +9,10 @@ pm-types.workspace = true
 # only for the shared Accounts key-list prefix (`KEYS_PREFIX`)
 pm-router.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 futures.workspace = true
 async-trait.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-uuid.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
 base64 = "0.23.1"
 urlencoding = "2.1.3"

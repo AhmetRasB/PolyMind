@@ -760,7 +760,7 @@ fn clean_names(names: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(names.len().min(MAX_GROUPS));
     for n in names {
         let n = clean_label(&n);
-        if !n.is_empty() && !out.iter().any(|x| *x == n) {
+        if !n.is_empty() && !out.contains(&n) {
             out.push(n);
             if out.len() >= MAX_GROUPS {
                 break;

@@ -147,7 +147,7 @@ impl Client {
 
     async fn event(&mut self, pred: impl Fn(&Value) -> bool) -> Value {
         loop {
-            if let Some(pos) = self.events.iter().position(|e| pred(e)) {
+            if let Some(pos) = self.events.iter().position(&pred) {
                 return self.events.remove(pos).unwrap();
             }
             let f = self.read().await;
@@ -368,7 +368,7 @@ async fn state_is_language_aware_and_explains_the_local_whisper_install() {
     assert!(w["running"].is_boolean());
     let steps = w["guide"].as_array().unwrap();
     assert!(steps.len() >= 3);
-    assert!(steps.iter().any(|st| st["command"].as_str().map_or(false, |c| c.contains("ggerganov/whisper.cpp/resolve/main/ggml-"))));
+    assert!(steps.iter().any(|st| st["command"].as_str().is_some_and(|c| c.contains("ggerganov/whisper.cpp/resolve/main/ggml-"))));
     assert!(w["pick"]["model"]["id"].as_str().unwrap().contains("q5"));
     // Without the page language there is no language, and the speech style is a stored setting.
     let s = c.request("polymind.talk.state", json!({})).await;

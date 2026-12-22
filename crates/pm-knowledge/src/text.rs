@@ -118,7 +118,7 @@ pub fn truncate_chars(s: &str, max: usize) -> String {
 /// PowerShell 5 writes for `echo x > file`). Line endings become `\n`. `None` for binary data.
 pub fn decode_text(bytes: &[u8]) -> Option<String> {
     let utf16 = |rest: &[u8], le: bool| -> String {
-        let units = rest.chunks_exact(2).map(|p| if le { u16::from_le_bytes([p[0], p[1]]) } else { u16::from_be_bytes([p[0], p[1]]) });
+        let units = rest.as_chunks::<2>().0.iter().map(|p| if le { u16::from_le_bytes(*p) } else { u16::from_be_bytes(*p) });
         char::decode_utf16(units).map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER)).collect()
     };
     let s = if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {

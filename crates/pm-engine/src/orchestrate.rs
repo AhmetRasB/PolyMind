@@ -330,7 +330,7 @@ impl Engine {
             .await;
         let used = res.model.clone().or(want).unwrap_or_else(crate::agentloop::auto_model_ref);
         if res.model.is_some() || res.usage.is_some() {
-            let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64 + 3) / 4, ..Default::default() });
+            let usage = res.usage.unwrap_or(Usage { input_tokens: 0, output_tokens: (res.text.len() as u64).div_ceil(4), ..Default::default() });
             self.record_turn_usage(rp, session, &used, &usage, &res, false).await;
         }
         if !res.text.is_empty() {

@@ -218,7 +218,7 @@ impl Client {
 
     async fn next_event_where(&mut self, what: &str, pred: impl Fn(&Value) -> bool) -> Value {
         loop {
-            if let Some(pos) = self.events.iter().position(|e| pred(e)) {
+            if let Some(pos) = self.events.iter().position(&pred) {
                 return self.events.remove(pos).unwrap();
             }
             let f = self.read().await;

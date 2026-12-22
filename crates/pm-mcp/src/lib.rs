@@ -254,7 +254,7 @@ impl McpManager {
     pub async fn save(self: &Arc<Self>, cfg: McpServerConfig) -> PmResult<McpServerStatus> {
         let name = self.upsert(cfg).await?;
         self.wait_settled(&name, INTERACTIVE_SETTLE).await;
-        self.status_of(&name).ok_or_else(|| PmError::NotFound(name))
+        self.status_of(&name).ok_or(PmError::NotFound(name))
     }
 
     pub async fn delete(&self, name: &str) -> PmResult<()> {

@@ -279,12 +279,12 @@ fn search_file(path: &Path, display: &str, re: &regex::Regex, ctx_lines: usize, 
                 }
                 _ => from,
             };
-            for i in from..=to {
+            for (i, line) in lines.iter().enumerate().take(to + 1).skip(from) {
                 if last_printed.map(|lp| i <= lp).unwrap_or(false) {
                     continue;
                 }
                 let sep = if hits.binary_search(&i).is_ok() { ':' } else { '-' };
-                let mut l = lines[i].to_string();
+                let mut l = line.to_string();
                 if l.chars().count() > 500 {
                     l = l.chars().take(500).collect::<String>() + "...";
                 }
@@ -370,7 +370,6 @@ impl Tool for Grep {
                 wb.overrides(ob.build().map_err(|e| format!("Invalid glob: {e}"))?);
             }
             let want_lines = mode2 == "content";
-            let is_file_root = root2.is_file();
             wb.build_parallel().run(|| {
                 let (hits, stop, total, re, cancel, base) = (hits.clone(), stop.clone(), total.clone(), re.clone(), cancel.clone(), base.clone());
                 Box::new(move |entry| {
@@ -381,7 +380,7 @@ impl Tool for Grep {
                     if !e.file_type().map(|t| t.is_file()).unwrap_or(false) {
                         return WalkState::Continue;
                     }
-                    let display = if is_file_root { rel_display(&base, e.path()) } else { rel_display(&base, e.path()) };
+                    let display = rel_display(&base, e.path());
                     if let Some(h) = search_file(e.path(), &display, &re, ctx_lines, want_lines) {
                         let n = if want_lines { h.lines.len().max(1) } else { 1 };
                         let t = total.fetch_add(n, Ordering::Relaxed) + n;

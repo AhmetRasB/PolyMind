@@ -26,6 +26,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libsoup-3.0-dev libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libasound2-dev libxcb1-dev libxrandr-dev libgbm-dev clang libclang-dev pkg-config
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
           # Only main writes the cache; pull requests read it. Keeps the repository's cache space for the cache that
@@ -35,6 +37,10 @@ jobs:
       - run: mkdir -p apps/ui/dist/control-ui
       # --no-fail-fast: report the failing tests of every crate in one run, not only of the first one that fails.
       - run: cargo test --workspace --locked --no-fail-fast
+      # Runs even when a test failed, so one CI run reports both.
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
   ui:
     runs-on: ubuntu-latest
     timeout-minutes: 30

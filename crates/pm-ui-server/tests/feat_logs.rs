@@ -229,7 +229,7 @@ async fn active_only_session_list_is_empty_when_nothing_runs() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h, "act-1").await;
     let all = c.request("sessions.list", json!({})).await;
-    assert!(all["sessions"].as_array().unwrap().len() >= 1, "the main session exists");
+    assert!(!all["sessions"].as_array().unwrap().is_empty(), "the main session exists");
     let active = c.request("sessions.list", json!({ "activeOnly": true, "archived": "all", "includeGlobal": true })).await;
     assert!(active["sessions"].as_array().unwrap().is_empty());
     assert_eq!((active["totalCount"].clone(), active["count"].clone(), active["hasMore"].clone()), (json!(0), json!(0), json!(false)));

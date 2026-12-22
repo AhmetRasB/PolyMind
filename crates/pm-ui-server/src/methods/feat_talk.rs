@@ -179,6 +179,7 @@ fn media(ctx: &UiCtx) -> Result<Arc<pm_media::MediaHub>, RpcError> {
     ctx.deps.extras.media.clone().ok_or_else(|| RpcError::unavailable("voice needs the media service, which is not configured here").with_detail_code("MEDIA_UNAVAILABLE"))
 }
 
+#[allow(clippy::type_complexity)] // a single cache slot: (filled at, models)
 static MODEL_CACHE: OnceLock<Mutex<Option<(Instant, Vec<MediaModelInfo>)>>> = OnceLock::new();
 
 /// All speech and transcription models (cached for a few seconds: listing probes local servers).
@@ -269,7 +270,7 @@ async fn candidates(ctx: &UiCtx, kind: MediaKind, chosen: &str, lang: Option<&st
 fn model_json(m: &MediaModelInfo, lang: Option<&str>) -> Value {
     let id = m.model.to_string();
     let supports = |l: &str| pm_media::lang::supports(&id, l);
-    let unfit = lang.map_or(false, |l| supports(l) == pm_media::lang::Support::No);
+    let unfit = lang.is_some_and(|l| supports(l) == pm_media::lang::Support::No);
     json!({
         "id": id, "provider": m.model.provider, "model": m.model.model, "displayName": m.display_name,
         "free": m.free, "local": m.local, "voices": m.voices, "description": m.description,

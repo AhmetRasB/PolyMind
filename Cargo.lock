@@ -4541,7 +4541,6 @@ dependencies = [
  "rpassword",
  "serde_json",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -4555,7 +4554,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
 ]
 
 [[package]]
@@ -4608,11 +4606,8 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite 0.30.0",
- "tokio-util",
- "tower",
  "tracing",
  "uuid",
 ]
@@ -4633,7 +4628,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
- "thiserror 2.0.21",
  "tokio",
  "tracing",
  "zip 9.10.0",
@@ -4649,11 +4643,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sysinfo",
- "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
- "tracing",
 ]
 
 [[package]]
@@ -4667,12 +4659,9 @@ dependencies = [
  "pm-store",
  "pm-types",
  "rmcp",
- "serde",
  "serde_json",
  "sha2 0.10.9",
- "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
@@ -4687,14 +4676,11 @@ dependencies = [
  "pm-router",
  "pm-types",
  "reqwest",
- "serde",
  "serde_json",
  "tempfile",
  "tokio",
- "tokio-util",
  "tracing",
  "urlencoding",
- "uuid",
 ]
 
 [[package]]
@@ -4808,9 +4794,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "tracing",
  "which",
 ]
@@ -4849,7 +4833,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-util",
- "tracing",
  "url",
  "uuid",
  "xcap",
@@ -4973,9 +4956,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
- "axum",
- "futures",
- "ignore",
  "pm-compact",
  "pm-council",
  "pm-engine",
@@ -4998,7 +4978,6 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-updater",
  "tokio",
- "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]

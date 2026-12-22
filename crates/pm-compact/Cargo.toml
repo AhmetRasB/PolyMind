@@ -15,5 +15,4 @@ tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "macros"] }
-tokio-util.workspace = true
 tempfile = "3"

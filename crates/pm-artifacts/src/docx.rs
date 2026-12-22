@@ -113,14 +113,14 @@ pub fn render_docx(spec: &DocumentSpec, opts: &RenderOptions) -> Result<Rendered
                 let mut rows = Vec::new();
                 if !t.header.is_empty() {
                     let mut cells = Vec::new();
-                    for c in 0..ncols {
+                    for (c, &w) in widths.iter().enumerate().take(ncols) {
                         let txt = t.header.get(c).cloned().unwrap_or_default();
                         n_words += words(&txt);
                         let p = add_inlines(Paragraph::new(), &txt, true);
                         cells.push(
                             TableCell::new()
                                 .add_paragraph(p)
-                                .width(widths[c], WidthType::Dxa)
+                                .width(w, WidthType::Dxa)
                                 .shading(Shading::new().shd_type(ShdType::Clear).fill("D9E2F3")),
                         );
                     }
@@ -128,11 +128,11 @@ pub fn render_docx(spec: &DocumentSpec, opts: &RenderOptions) -> Result<Rendered
                 }
                 for r in &t.rows {
                     let mut cells = Vec::new();
-                    for c in 0..ncols {
+                    for (c, &w) in widths.iter().enumerate().take(ncols) {
                         let txt = r.get(c).cloned().unwrap_or_default();
                         n_words += words(&txt);
                         let p = add_inlines(Paragraph::new(), &txt, false);
-                        cells.push(TableCell::new().add_paragraph(p).width(widths[c], WidthType::Dxa));
+                        cells.push(TableCell::new().add_paragraph(p).width(w, WidthType::Dxa));
                     }
                     rows.push(TableRow::new(cells).cant_split());
                 }

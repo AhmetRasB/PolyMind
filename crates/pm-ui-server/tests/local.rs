@@ -159,7 +159,7 @@ async fn fake_ollama() -> (String, Arc<Mutex<FakeOllamaState>>) {
                     });
                     return axum::body::Body::from_stream(s);
                 }
-                let lines = vec![
+                let lines = [
                     json!({ "status": "pulling manifest" }),
                     json!({ "status": "pulling aaa", "digest": "sha256:aaa", "total": 1000, "completed": 250 }),
                     json!({ "status": "pulling aaa", "digest": "sha256:aaa", "total": 1000, "completed": 1000 }),

@@ -20,6 +20,7 @@ pub enum NoticeLevel {
 /// event channel `"agent-event"`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case", rename_all_fields = "camelCase")]
+#[allow(clippy::large_enum_variant)] // wire type shared with the UI; boxing a variant changes every constructor and match
 pub enum AgentEvent {
     RunStarted {
         run_id: String,

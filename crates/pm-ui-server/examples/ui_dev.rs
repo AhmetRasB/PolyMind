@@ -127,16 +127,18 @@ async fn main() -> anyhow::Result<()> {
 
     engine.set_home_dir(Some(tmp.path().join("home"))); // POLYMIND: skills (throw-away ~/.polymind: plugins, skills, state)
     engine.set_compaction(Some((pm_compact::Compactor::from_config(&pm_compact::CompactConfig::free_tier()), pm_compact::CompactSettings::default()))); // POLYMIND: compact
-    let mut extras = pm_ui_server::UiExtras::default();
-    extras.github = Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone()));
-    extras.media = Some(media); // POLYMIND: studio
-    extras.knowledge = Some(knowledge); // POLYMIND: studio
-    extras.artifacts_dir = Some(artifacts_dir); // POLYMIND: studio
-    extras.checkpointer = Some(checkpointer); // POLYMIND: coding
-    // POLYMIND: council (runner is completed by the adapter). Demo: never spawn a real CLI agent; every role is a model
-    // that runs through the router, i.e. the scripted DemoProvider.
-    extras.council = Some(Arc::new(if demo { pm_council::CouncilEnv::default().without_cli() } else { pm_council::CouncilEnv::default() }));
-    extras.council_history_dir = Some(tmp.path().join("council-history")); // POLYMIND: council
+    let mut extras = pm_ui_server::UiExtras {
+        github: Some(pm_ui_server::GithubLogin::new(secrets.clone(), store.clone())),
+        media: Some(media),                 // POLYMIND: studio
+        knowledge: Some(knowledge),         // POLYMIND: studio
+        artifacts_dir: Some(artifacts_dir), // POLYMIND: studio
+        checkpointer: Some(checkpointer),   // POLYMIND: coding
+        // POLYMIND: council (runner is completed by the adapter). Demo: never spawn a real CLI agent; every role is a model
+        // that runs through the router, i.e. the scripted DemoProvider.
+        council: Some(Arc::new(if demo { pm_council::CouncilEnv::default().without_cli() } else { pm_council::CouncilEnv::default() })),
+        council_history_dir: Some(tmp.path().join("council-history")), // POLYMIND: council
+        ..Default::default()
+    };
     if demo {
         extras.updater = Some(Arc::new(DemoUpdater::default())); // POLYMIND: update (scripted fake: 9.9.9 is "available")
     }

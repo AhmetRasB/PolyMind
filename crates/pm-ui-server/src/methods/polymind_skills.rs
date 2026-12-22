@@ -112,7 +112,7 @@ async fn cwd_of(ctx: &Arc<UiCtx>, p: &Value) -> Option<PathBuf> {
     }
     let key = p_str(p, "sessionKey")?;
     let s = ctx.resolve_session(key, p_str(p, "agentId"), false).await.ok()?;
-    s.cwd.map(PathBuf::from).filter(|p| p.is_dir())
+    s.cwd.filter(|p| p.is_dir())
 }
 
 fn changed(ctx: &UiCtx) {

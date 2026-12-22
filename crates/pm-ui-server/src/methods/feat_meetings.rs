@@ -1729,7 +1729,7 @@ async fn transcripts_list(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     all.retain(|m| q.as_ref().map(|q| m.title.to_lowercase().contains(q) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q))).unwrap_or(true));
-    all.sort_by(|a, b| b.date.cmp(&a.date));
+    all.sort_by_key(|m| std::cmp::Reverse(m.date));
     let end = offset.saturating_add(limit).min(all.len());
     let sessions: Vec<Value> = all[offset.min(end)..end].iter().map(session_summary).collect();
     Ok(json!({ "sessions": sessions, "nextCursor": if end < all.len() { json!(end.to_string()) } else { Value::Null } }))
@@ -1775,7 +1775,7 @@ async fn transcripts_export(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn transcripts_status(ctx: &UiCtx) -> RpcResult {
     let mut all = load_all(ctx).await;
-    all.sort_by(|a, b| b.date.cmp(&a.date));
+    all.sort_by_key(|m| std::cmp::Reverse(m.date));
     let active: Vec<Value> = all.iter().filter(|m| matches!(m.status.as_str(), "transcribing" | "recording")).take(100).map(session_summary).collect();
     Ok(json!({
         "enabled": true,

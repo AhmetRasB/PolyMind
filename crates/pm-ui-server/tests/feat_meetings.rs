@@ -91,8 +91,7 @@ async fn harness(reply_json: bool) -> Harness {
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
     let media = pm_media::MediaHub::new(store.clone(), secrets, dir.path().join("media"), hub.event_sink());
     media.register(Arc::new(ScriptedTranscriber));
-    let mut extras = UiExtras::default();
-    extras.media = Some(media);
+    let extras = UiExtras { media: Some(media), ..Default::default() };
     store.upsert_project(&Project { id: "proj-1".into(), name: "acme-api".into(), path: dir.path().to_path_buf(), created_at: 1, last_opened_at: None }).await.unwrap();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, data_dir: Some(dir.path().to_path_buf()), ..Default::default() });

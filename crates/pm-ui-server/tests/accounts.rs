@@ -31,7 +31,11 @@ impl Provider for FakeProvider {
         }
         Ok(self.cfg.default_models.clone())
     }
-    async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+    async fn chat_stream(&self, req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        // a retired model: the provider answers 410
+        if req.model == "openai/gpt-oss-20b" {
+            return Err(ProviderError::ModelNotFound { message: "HTTP 410: model reached its end of life".into() });
+        }
         Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
     }
 }
@@ -49,6 +53,7 @@ struct Harness {
     token: String,
     port: u16,
     _store: Arc<SqliteStore>,
+    router: Arc<Router>,
 }
 
 async fn harness() -> Harness {
@@ -60,10 +65,10 @@ async fn harness() -> Harness {
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let deps = UiDeps { engine, router: router.clone(), store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
-    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, _store: store }
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, _store: store, router }
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -238,14 +243,14 @@ async fn defaults_aliases_and_routing_roundtrip() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
 
-    let d = c.request("polymind.models.defaults.set", json!({ "model": "groq/llama-3.3-70b-versatile", "planModel": "anthropic/claude-sonnet-5-5" })).await;
-    assert_eq!(d["model"]["ref"], "groq/llama-3.3-70b-versatile");
+    let d = c.request("polymind.models.defaults.set", json!({ "model": "groq/openai/gpt-oss-120b", "planModel": "anthropic/claude-sonnet-5-5" })).await;
+    assert_eq!(d["model"]["ref"], "groq/openai/gpt-oss-120b");
     assert_eq!(d["planModel"]["ref"], "anthropic/claude-sonnet-5-5");
     let d = c.request("polymind.models.defaults.set", json!({ "planModel": null })).await;
     assert!(d["planModel"].is_null());
     assert_eq!(c.request_raw("polymind.models.defaults.set", json!({ "model": "nonsense" })).await["ok"], false);
     let cfg = c.request("config.get", json!({})).await;
-    assert!(cfg.to_string().contains("groq/llama-3.3-70b-versatile"));
+    assert!(cfg.to_string().contains("groq/openai/gpt-oss-120b"));
 
     let a = c.request("polymind.aliases.list", json!({})).await;
     assert!(a["aliases"].as_array().unwrap().iter().any(|x| x["handle"] == "claude" && x["kind"] == "model"));
@@ -254,7 +259,7 @@ async fn defaults_aliases_and_routing_roundtrip() {
         .request(
             "polymind.aliases.set",
             json!({ "aliases": [
-                { "handle": "@Fast", "kind": "model", "target": "groq/llama-3.1-8b-instant", "fallbacks": ["ovh/gpt-oss-120b"] },
+                { "handle": "@Fast", "kind": "model", "target": "groq/openai/gpt-oss-20b", "fallbacks": ["ovh/gpt-oss-120b"] },
                 { "handle": "cheap", "kind": "auto", "tags": ["free", "fast"] },
             ] }),
         )
@@ -289,11 +294,11 @@ async fn presets_are_chat_picker_targets() {
     let saved = c
         .request(
             "polymind.routing.presets.save",
-            json!({ "slug": "cheap-fast", "name": "Cheap and fast", "models": ["groq/llama-3.3-70b-versatile", "ovh/gpt-oss-120b"], "routing": { "sort": "latency", "freeOnly": true }, "temperature": 0.3 }),
+            json!({ "slug": "cheap-fast", "name": "Cheap and fast", "models": ["groq/openai/gpt-oss-120b", "ovh/gpt-oss-120b"], "routing": { "sort": "latency", "freeOnly": true }, "temperature": 0.3 }),
         )
         .await;
     assert_eq!(saved["preset"]["version"], 1);
-    let again = c.request("polymind.routing.presets.save", json!({ "slug": "cheap-fast", "name": "Cheap and fast", "models": ["groq/llama-3.3-70b-versatile"] })).await;
+    let again = c.request("polymind.routing.presets.save", json!({ "slug": "cheap-fast", "name": "Cheap and fast", "models": ["groq/openai/gpt-oss-120b"] })).await;
     assert_eq!(again["preset"]["version"], 2);
     assert_eq!(c.request_raw("polymind.routing.presets.save", json!({ "slug": "bad slug", "models": ["a/b"] })).await["ok"], false);
     assert_eq!(c.request_raw("polymind.routing.presets.save", json!({ "slug": "empty", "models": [] })).await["ok"], false);
@@ -325,7 +330,7 @@ async fn cli_detection_shape() {
 async fn config_writes_keep_alias_fallbacks() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
-    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/llama-3.1-8b-instant", "fallbacks": ["ovh/gpt-oss-120b"] }] })).await;
+    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/openai/gpt-oss-20b", "fallbacks": ["ovh/gpt-oss-120b"] }] })).await;
     // An unrelated settings write (the UI language) goes through the whole config document.
     let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
     c.request("config.patch", json!({ "raw": "{\"ui\":{\"prefs\":{\"locale\":\"tr\"}}}", "baseHash": hash })).await;
@@ -436,13 +441,13 @@ async fn key_labels_and_orders_are_checked_before_anything_changes() {
 async fn engine_settings_are_saved_for_the_next_start() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
-    c.request("polymind.models.defaults.set", json!({ "model": "groq/llama-3.3-70b-versatile" })).await;
+    c.request("polymind.models.defaults.set", json!({ "model": "groq/openai/gpt-oss-120b" })).await;
     c.request("polymind.routing.set", json!({ "prefs": { "sort": "latency" } })).await;
-    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/llama-3.1-8b-instant" }] })).await;
+    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/openai/gpt-oss-20b" }] })).await;
     let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
     c.request("config.patch", json!({ "raw": "{\"polymind\":{\"globalInstructions\":\"Kısa yanıt ver.\",\"maxTurns\":12}}", "baseHash": hash })).await;
     let saved = h._store.kv_get("app/settings").await.unwrap().expect("settings saved");
-    assert_eq!(saved["defaultTarget"]["model"], "groq/llama-3.3-70b-versatile", "{saved}");
+    assert_eq!(saved["defaultTarget"]["model"], "groq/openai/gpt-oss-120b", "{saved}");
     assert_eq!(saved["routing"]["sort"], "latency");
     assert_eq!(saved["aliases"][0]["handle"], "fast");
     assert_eq!(saved["globalInstructions"], "Kısa yanıt ver.");
@@ -498,4 +503,53 @@ async fn profile_and_project_names_are_cleaned() {
     assert_eq!(c.request_raw("projects.rename", json!({ "projectId": r1["id"], "name": "a\tb" })).await["ok"], false);
     let r = c.request("projects.rename", json!({ "projectId": r1["id"], "name": " Tez çalışması " })).await;
     assert_eq!(r["displayName"], "Tez çalışması");
+}
+
+#[tokio::test]
+async fn a_model_the_provider_retired_is_listed_as_unavailable() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_test_0123456789abcdef", "label": "main" })).await;
+    let t = RouteTarget::Model { model: "groq/openai/gpt-oss-20b".parse().unwrap(), fallbacks: vec![] };
+    let prefs = RoutingPrefs { allow_fallbacks: false, ..serde_json::from_str("{}").unwrap() };
+    let req = ChatRequest { messages: vec![], ..Default::default() };
+    assert!(h.router.chat_stream(&t, &prefs, req, CancellationToken::new()).await.is_err());
+    let models = c.request("polymind.models.list", json!({})).await;
+    let list = models["models"].as_array().unwrap();
+    let gone = list.iter().find(|m| m["ref"] == "groq/openai/gpt-oss-20b").expect("listed");
+    assert_eq!(gone["unavailable"], true, "{gone}");
+    assert_eq!(gone["usable"], false);
+    let ok = list.iter().find(|m| m["ref"] == "groq/openai/gpt-oss-120b").expect("listed");
+    assert_eq!(ok["unavailable"], false);
+    assert_eq!(ok["usable"], true);
+}
+
+#[tokio::test]
+async fn a_new_preset_does_not_replace_a_saved_one_and_numbers_are_checked() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let first = json!({ "slug": "fast", "name": "Fast", "models": ["groq/openai/gpt-oss-120b"], "isNew": true });
+    assert_eq!(c.request_raw("polymind.routing.presets.save", first.clone()).await["ok"], true);
+    assert_eq!(c.request_raw("polymind.routing.presets.save", first).await["ok"], false, "same slug as a new preset");
+    // editing the saved one is fine
+    let edit = json!({ "slug": "fast", "name": "Faster", "models": ["groq/openai/gpt-oss-120b"], "isNew": false });
+    assert_eq!(c.request_raw("polymind.routing.presets.save", edit).await["ok"], true);
+    for bad in [json!({ "temperature": 99 }), json!({ "temperature": -1 }), json!({ "maxTokens": 0 })] {
+        let mut p = json!({ "slug": "x", "models": ["groq/openai/gpt-oss-120b"] });
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(c.request_raw("polymind.routing.presets.save", p).await["ok"], false);
+    }
+    // a preset saved without routing gets the documented defaults (fallbacks on)
+    let r = c.request("polymind.routing.presets.save", json!({ "slug": "plain", "models": ["groq/openai/gpt-oss-120b"] })).await;
+    assert_eq!(r["preset"]["routing"]["allowFallbacks"], true, "{r}");
+}
+
+#[tokio::test]
+async fn routing_provider_lists_are_normalised() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let prefs = json!({ "only": ["Groq cerebras", "GROQ"], "ignore": [" OpenRouter "], "order": [] });
+    let r = c.request("polymind.routing.set", json!({ "prefs": prefs })).await;
+    assert_eq!(r["prefs"]["only"], json!(["groq", "cerebras"]), "{r}");
+    assert_eq!(r["prefs"]["ignore"], json!(["openrouter"]));
 }

@@ -249,17 +249,17 @@ async fn key_rotation_and_cooldown() {
     .await;
     r.add_key("groq", "a", "k1").await.unwrap();
     r.add_key("groq", "b", "k2").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let t = model_target("groq/openai/gpt-oss-120b", &[]);
     let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
-    assert_eq!(m.to_string(), "groq/llama-3.3-70b-versatile");
+    assert_eq!(m.to_string(), "groq/openai/gpt-oss-120b");
     assert_eq!(drain(s).await, "hi");
-    assert_eq!(calls_of(&calls), vec!["groq|k1|llama-3.3-70b-versatile", "groq|k2|llama-3.3-70b-versatile"]);
+    assert_eq!(calls_of(&calls), vec!["groq|k1|openai/gpt-oss-120b", "groq|k2|openai/gpt-oss-120b"]);
 
     // Second request skips the cooling key.
     calls.log.lock().unwrap().clear();
     let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
     drain(s).await;
-    assert_eq!(calls_of(&calls), vec!["groq|k2|llama-3.3-70b-versatile"]);
+    assert_eq!(calls_of(&calls), vec!["groq|k2|openai/gpt-oss-120b"]);
 
     let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
     let a = st.keys.iter().find(|k| k.label == "a").unwrap();
@@ -276,7 +276,7 @@ async fn auth_error_disables_key() {
     .await;
     r.add_key("groq", "a", "bad").await.unwrap();
     r.add_key("groq", "b", "good").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let t = model_target("groq/openai/gpt-oss-120b", &[]);
     let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
     drain(s).await;
     assert_eq!(calls_of(&calls).len(), 2);
@@ -298,7 +298,7 @@ async fn fallback_before_first_token_emits_event() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev = events.clone();
     r.set_event_sink(EventSink::new(move |e| ev.lock().unwrap().push(e)));
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let t = model_target("groq/openai/gpt-oss-120b", &["cerebras/gpt-oss-120b"]);
     let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
     assert_eq!(m.to_string(), "cerebras/gpt-oss-120b");
     assert_eq!(drain(s).await, "from cerebras");
@@ -334,7 +334,7 @@ async fn non_fallbackable_error_returns_immediately() {
     let (r, calls) = setup(|_, _, _| Behavior::Err(ProviderError::bad_request("nope"))).await;
     r.add_key("groq", "a", "g").await.unwrap();
     r.add_key("cerebras", "a", "c").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let t = model_target("groq/openai/gpt-oss-120b", &["cerebras/gpt-oss-120b"]);
     let e = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
     assert!(matches!(e, ProviderError::BadRequest { .. }));
     assert_eq!(calls_of(&calls).len(), 1);
@@ -350,7 +350,7 @@ async fn auto_skips_a_candidate_that_answers_400_but_an_explicit_model_does_not(
     assert_eq!(drain(s).await, "served");
     assert_ne!(m.provider, "groq", "{:?}", calls_of(&calls));
     // an explicit model keeps surfacing the 400 immediately (see non_fallbackable_error_returns_immediately)
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let t = model_target("groq/explicit-only-model", &["cerebras/gpt-oss-120b"]);
     let e = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
     assert!(matches!(e, ProviderError::BadRequest { .. }), "{e:?}");
 }
@@ -420,7 +420,7 @@ async fn capability_filtering() {
     // An explicit non-vision model is skipped in favour of a vision fallback.
     let mut rq = req("look");
     rq.messages[0].parts.push(ContentPart::Image { media_type: "image/png".into(), data_base64: "AAAA".into() });
-    let t = model_target("groq/llama-3.3-70b-versatile", &["groq/meta-llama/llama-4-scout-17b-16e-instruct"]);
+    let t = model_target("groq/openai/gpt-oss-120b", &["groq/meta-llama/llama-4-scout-17b-16e-instruct"]);
     let (m, _s) = r.chat_stream(&t, &prefs(), rq, CancellationToken::new()).await.unwrap();
     assert_eq!(m.model, "meta-llama/llama-4-scout-17b-16e-instruct");
 
@@ -446,7 +446,7 @@ async fn preset_resolution() {
         slug: "my-coder".into(),
         name: "My coder".into(),
         description: None,
-        models: vec!["groq/llama-3.3-70b-versatile".parse().unwrap(), "cerebras/gpt-oss-120b".parse().unwrap()],
+        models: vec!["groq/openai/gpt-oss-120b".parse().unwrap(), "cerebras/gpt-oss-120b".parse().unwrap()],
         routing: prefs(),
         system_prompt: Some("You are terse.".into()),
         temperature: Some(0.1),
@@ -540,7 +540,7 @@ async fn test_provider_and_refresh_cache_models() {
     let s = r.test_provider("groq").await.unwrap();
     assert_eq!(s.health, ProviderHealth::Ok);
     assert!(s.model_count > 0);
-    assert!(r.get_model(&ModelRef::new("groq", "llama-3.3-70b-versatile")).await.is_some());
+    assert!(r.get_model(&ModelRef::new("groq", "openai/gpt-oss-120b")).await.is_some());
     assert!(ModelRouter::list_models(&*r).await.iter().all(|m| ["groq", "pollinations", "ovh", "llm7", "kilo"].contains(&m.provider.as_str())));
     // keyless hosted providers are on by default, keyed ones only with a key
     assert!(ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "pollinations"));
@@ -643,7 +643,7 @@ async fn endpoint_errors_do_not_burn_every_key_of_the_same_model() {
     r.add_key("groq", "b", "g2").await.unwrap();
     r.add_key("groq", "c", "g3").await.unwrap();
     r.add_key("cerebras", "a", "c").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &["cerebras/gpt-oss-120b"]);
+    let t = model_target("groq/openai/gpt-oss-120b", &["cerebras/gpt-oss-120b"]);
     let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
     assert_eq!(drain(s).await, "cerebras");
     assert_eq!(m.provider, "cerebras");
@@ -733,7 +733,7 @@ async fn testing_a_provider_brings_back_a_key_parked_after_an_auth_error() {
     })
     .await;
     r.add_key("groq", "a", "gsk_abcdefghijklmnop").await.unwrap();
-    let t = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let t = model_target("groq/openai/gpt-oss-120b", &[]);
     let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
     assert!(r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.is_err());
     let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
@@ -775,7 +775,7 @@ async fn cooling_estimate_only_counts_the_requested_providers() {
     r.add_key("cerebras", "a", "c").await.unwrap();
     let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
     // groq's key cools for 2 minutes
-    let g = model_target("groq/llama-3.3-70b-versatile", &[]);
+    let g = model_target("groq/openai/gpt-oss-120b", &[]);
     let _ = r.chat_stream(&g, &p, req("x"), CancellationToken::new()).await;
     // an unrelated provider whose key frees up in 5 seconds must not shorten groq's estimate
     {
@@ -790,4 +790,198 @@ async fn cooling_estimate_only_counts_the_requested_providers() {
         }
         e => panic!("unexpected {e:?}"),
     }
+}
+
+// ---------------------------------------------------------------- truthful routing (re6 QA)
+
+fn live(provider: &str, id: &str, pricing: Pricing) -> ModelInfo {
+    serde_json::from_value(serde_json::json!({ "id": id, "provider": provider, "displayName": id })).map(|mut m: ModelInfo| {
+        m.pricing = pricing;
+        m
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn only_models_that_are_really_free_are_flagged_free() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let cfg = |id: &str| r.require_config(id).unwrap();
+    let enrich = |id: &str, m: ModelInfo| crate::state::enrich_model(&cfg(id), m);
+    // a gateway that needs a funded account: nothing is free, whatever the listing says (or does not say)
+    assert_eq!(cfg("requesty").tier, ProviderTier::Paid);
+    assert!(!enrich("requesty", live("requesty", "deepseek/deepseek-reasoner", Pricing::Unknown)).free);
+    assert!(cfg("requesty").default_models.iter().all(|m| !m.free));
+    // gateways with free variants: only the variant (or a real zero price) is free
+    assert!(enrich("openrouter", live("openrouter", "vendor/model:free", Pricing::Unknown)).free);
+    assert!(!enrich("openrouter", live("openrouter", "vendor/model", Pricing::Unknown)).free);
+    assert!(!enrich("kilo", live("kilo", "kilo-auto/balanced", Pricing::Unknown)).free);
+    assert!(enrich("kilo", live("kilo", "kilo-auto/free", Pricing::Unknown)).free);
+    assert!(!enrich("zhipu", live("zhipu", "glm-9-pro", Pricing::Unknown)).free);
+    // a provider whose free tier covers its whole list
+    assert!(enrich("groq", live("groq", "openai/gpt-oss-20b", Pricing::Unknown)).free);
+    // Gemini's Pro / agent models are not in its free tier
+    assert!(!enrich("gemini", live("gemini", "gemini-9-pro-preview", Pricing::Unknown)).free);
+    assert!(!crate::state::is_chat_model(&live("gemini", "deep-research-max-preview-04-2026", Pricing::Unknown)));
+    // a priced listing is never free
+    assert!(!enrich("groq", live("groq", "x", Pricing::PerMillion { input: 1.0, output: 1.0 })).free);
+    // subscription CLIs need a paid plan
+    for id in ["claude-cli", "codex-cli", "gemini-cli"] {
+        assert!(cfg(id).default_models.iter().all(|m| !m.free), "{id}");
+        assert!(!enrich(id, live(id, "opus", Pricing::Unknown)).free, "{id}");
+    }
+    // payment-required and retired defaults are gone from the free catalog
+    assert!(cfg("sambanova").default_models.iter().any(|m| m.id == "gemma-4-31B-it" && !m.free));
+    assert!(!cfg("groq").default_models.iter().any(|m| m.id.starts_with("llama-3")));
+}
+
+#[tokio::test]
+async fn a_stale_model_cache_cannot_keep_paid_models_free() {
+    let store = Arc::new(MemStore::default());
+    let mut m = live("requesty", "deepseek/deepseek-reasoner", Pricing::Free);
+    m.free = true;
+    store.kv_set("router/models", &serde_json::to_value(vec![m.clone()]).unwrap()).await.unwrap();
+    m.provider = "claude-cli".into();
+    m.id = "opus".into();
+    store.kv_set("router/models.v2", &serde_json::to_value(vec![m]).unwrap()).await.unwrap();
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let r = Router::build(store.clone(), Arc::new(MemorySecrets::new()), factory, Router::builtin_catalog(), false).await.unwrap();
+    assert!(store.kv_get("router/models").await.unwrap().is_none(), "the v1 cache is dropped");
+    assert!(r.st.read().unwrap().models.get("requesty").is_none());
+    let cached = r.st.read().unwrap().models.get("claude-cli").cloned().unwrap();
+    assert!(!cached[0].free, "re-enriched on load");
+}
+
+#[tokio::test]
+async fn auto_free_never_picks_a_paid_gateway_or_a_subscription() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("requesty", "a", "rq").await.unwrap();
+    r.add_key("groq", "a", "g").await.unwrap();
+    {
+        let mut st = r.st.write().unwrap();
+        let cfg = st.config("requesty").unwrap();
+        st.models.insert("requesty".into(), vec![crate::state::enrich_model(&cfg, live("requesty", "deepseek/deepseek-reasoner", Pricing::Unknown))]);
+    }
+    let free = r.auto_candidates(&["free".into()], &prefs(), &crate::routing::Needs::default());
+    assert!(!free.is_empty());
+    assert!(free.iter().all(|m| m.provider != "requesty" && !m.provider.ends_with("-cli")), "{free:?}");
+    let fo = r.auto_candidates(&[], &RoutingPrefs { free_only: true, ..prefs() }, &crate::routing::Needs::default());
+    assert!(fo.iter().all(|m| m.provider != "requesty"), "{fo:?}");
+}
+
+#[tokio::test]
+async fn a_retired_model_is_marked_unavailable_and_not_retried() {
+    let (r, calls) = setup(|_, _, model| match model {
+        "old-model" => Behavior::Err(ProviderError::ModelNotFound { message: "HTTP 410: end of life".into() }),
+        _ => Behavior::Ok("new"),
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let t = model_target("groq/old-model", &["groq/openai/gpt-oss-20b"]);
+    let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "new");
+    assert_eq!(m.model, "openai/gpt-oss-20b");
+    assert_eq!(r.unavailable_models().into_iter().map(|x| x.0).collect::<Vec<_>>(), vec!["groq/old-model".to_string()]);
+    // next time it is skipped without a call
+    calls.log.lock().unwrap().clear();
+    let (_, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+    drain(s).await;
+    assert_eq!(calls_of(&calls), vec!["groq|g|openai/gpt-oss-20b"]);
+    // alone, it says so (not "add a key")
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&model_target("groq/old-model", &[]), &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::ModelNotFound { .. }), "{e:?}");
+    // a manual test gives it another chance
+    r.test_provider("groq").await.unwrap();
+    assert!(r.unavailable_models().is_empty());
+}
+
+#[tokio::test]
+async fn a_402_parks_the_model_not_the_key() {
+    let (r, calls) = setup(|_, _, model| match model {
+        "gemma-4-31B-it" => Behavior::Err(ProviderError::QuotaExhausted { message: "HTTP 402: payment method required".into() }),
+        _ => Behavior::Ok("free answer"),
+    })
+    .await;
+    r.add_key("sambanova", "a", "s").await.unwrap();
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    assert!(r.chat_stream(&model_target("sambanova/gemma-4-31B-it", &[]), &p, req("x"), CancellationToken::new()).await.is_err());
+    // the key still serves the provider's free model at once
+    let (_, s) = r.chat_stream(&model_target("sambanova/gpt-oss-120b", &[]), &p, req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "free answer");
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "sambanova").unwrap();
+    assert!(st.keys[0].cooldown_until.is_none(), "{:?}", st.keys);
+    // and the paid model is not called again
+    calls.log.lock().unwrap().clear();
+    let _ = r.chat_stream(&model_target("sambanova/gemma-4-31B-it", &[]), &p, req("x"), CancellationToken::new()).await;
+    assert!(calls_of(&calls).is_empty());
+}
+
+#[tokio::test]
+async fn a_per_minute_limit_cools_the_key_for_seconds_and_errors_are_scrubbed() {
+    let (r, _c) = setup(|_, _, _| {
+        Behavior::Err(ProviderError::RateLimited { retry_after_ms: Some(10_860), message: "HTTP 429: limit in organization org_01abcdefghijk123".into() })
+    })
+    .await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&model_target("groq/openai/gpt-oss-120b", &[]), &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(!e.to_string().contains("org_01"), "{e}");
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    let until = st.keys[0].cooldown_until.unwrap();
+    assert!(until - now_ms() <= 11_000, "a per-minute limit must not park the key for long");
+    assert!(!st.keys[0].last_error.as_deref().unwrap().contains("org_01"));
+    assert!(!st.last_error.as_deref().unwrap_or("").contains("org_01"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_signed_out_cli_is_not_ready_and_not_routed() {
+    let (r, calls) = setup(|_, _, _| Behavior::Err(ProviderError::Auth { message: "Your login reached its time limit".into() })).await;
+    // a sign-in CLI whose command exists on every unix machine
+    let mut cfg = r.require_config("claude-cli").unwrap();
+    cfg.id = "test-cli".into();
+    cfg.cli_command = Some("sh".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.set_provider_enabled("test-cli", true).await.unwrap();
+    let t = model_target("test-cli/opus", &[]);
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    assert!(r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.is_err());
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "test-cli").unwrap();
+    assert_eq!(st.health, ProviderHealth::AuthError);
+    assert!(!ModelRouter::list_models(&*r).await.iter().any(|m| m.provider == "test-cli" && m.free));
+    // not offered by Auto any more
+    assert!(!r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    // the Accounts check finds it signed in again: ready
+    r.set_cli_readiness("test-cli", Some(true), Some(true));
+    assert!(r.auto_candidates(&[], &prefs(), &crate::routing::Needs::default()).iter().any(|m| m.provider == "test-cli"));
+    // a check that finds it not installed: not ready, shown as such
+    r.set_cli_readiness("test-cli", Some(false), None);
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "test-cli").unwrap();
+    assert_eq!(st.health, ProviderHealth::NotInstalled);
+    assert_eq!(calls_of(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn a_preset_can_turn_fallbacks_back_on() {
+    let (r, _c) = setup(|p, _, _| if p == "groq" { Behavior::Err(rate_limited(None)) } else { Behavior::Ok("fallback answered") }).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    r.add_key("cerebras", "a", "c").await.unwrap();
+    let p = Preset {
+        slug: "loose".into(),
+        name: "Loose".into(),
+        description: None,
+        models: vec!["groq/openai/gpt-oss-120b".parse().unwrap(), "cerebras/gpt-oss-120b".parse().unwrap()],
+        routing: prefs(),
+        system_prompt: None,
+        temperature: None,
+        max_tokens: None,
+        version: 0,
+        updated_at: 0,
+    };
+    r.save_preset(p).await.unwrap();
+    // the global setting forbids fallbacks, the preset allows them: the preset wins
+    let global = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let (m, s) = r.chat_stream(&RouteTarget::Preset { slug: "loose".into() }, &global, req("x"), CancellationToken::new()).await.unwrap();
+    assert_eq!(drain(s).await, "fallback answered");
+    assert_eq!(m.provider, "cerebras");
 }

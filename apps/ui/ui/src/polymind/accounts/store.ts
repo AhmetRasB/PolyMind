@@ -72,6 +72,8 @@ export type ModelView = {
   tags: string[];
   providerEnabled: boolean;
   usable: boolean;
+  /** The provider answered 404 / 410 for this model (retired or unknown): not offered for now. */
+  unavailable?: boolean;
   pricePerMillion?: { input: number; output: number };
   stats?: { requests: number; errors: number; successRate: number | null; p50TtftMs: number | null; p50TokensPerSec: number | null };
 };
@@ -186,7 +188,9 @@ export function say(tone: "success" | "danger", text: string) {
 }
 
 export function fail(e: unknown) {
-  say("danger", formatUiError(e));
+  const text = formatUiError(e);
+  // the transport's own English text when the gateway is away: show the translated one
+  say("danger", /\bgateway not connected\b/i.test(text) ? ta("notConnected") : text);
 }
 
 export async function loadProviders() {

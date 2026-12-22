@@ -282,32 +282,93 @@ pub fn retry_after_ms(headers: &HeaderMap, body: &str) -> Option<u64> {
     None
 }
 
-/// Map an HTTP error response to a `ProviderError`.
+/// A delay the provider names in its message text: "Please try again in 10.86s", "retry in 1m30s",
+/// "try again in 20 seconds" (Groq, OpenAI-style bodies that carry no `Retry-After` header).
+pub fn retry_after_from_text(text: &str) -> Option<u64> {
+    let lower = text.to_ascii_lowercase();
+    for marker in ["try again in ", "retry in ", "retry after ", "retrying in ", "wait "] {
+        let Some(at) = lower.find(marker) else { continue };
+        let rest = &lower[at + marker.len()..];
+        let mut words = rest.split_whitespace();
+        let Some(first) = words.next() else { continue };
+        let token = first.trim_end_matches(['.', ',', ';', ')', '!']);
+        if !token.starts_with(|c: char| c.is_ascii_digit()) {
+            continue;
+        }
+        let unit_word = words.next().map(|w| w.trim_end_matches(['.', ',', ';', ')', '!'])).unwrap_or("");
+        // "20 seconds" / "2 minutes": a bare number followed by a unit word
+        if token.chars().all(|c| c.is_ascii_digit() || c == '.') {
+            if let Ok(n) = token.parse::<f64>() {
+                let mult = if unit_word.starts_with("ms") || unit_word.starts_with("millisecond") {
+                    1.0
+                } else if unit_word.starts_with("min") {
+                    60_000.0
+                } else if unit_word.starts_with("hour") || unit_word == "h" {
+                    3_600_000.0
+                } else {
+                    1000.0
+                };
+                if n.is_finite() && n >= 0.0 {
+                    return Some((n * mult) as u64);
+                }
+            }
+            continue;
+        }
+        if let Some(ms) = parse_duration_ms(token) {
+            return Some(ms);
+        }
+    }
+    None
+}
+
+/// A 429 about a per-minute (or per-second) window: tokens or requests per minute. These clear within a minute.
+fn is_short_window_limit(lower: &str) -> bool {
+    ["per minute", "perminute", "per-minute", "(tpm)", "(rpm)", " tpm", " rpm", "tpm:", "rpm:", "per second", "persecond", "rate limit reached", "too many requests"]
+        .iter()
+        .any(|k| lower.contains(k))
+}
+
+/// A 429 about a daily (or longer) allowance.
+fn is_daily_limit(lower: &str) -> bool {
+    ["per day", "perday", "per-day", "(tpd)", "(rpd)", " tpd", " rpd", "daily", "per month", "permonth"].iter().any(|k| lower.contains(k))
+}
+
+/// Map an HTTP error response to a `ProviderError`. The text is scrubbed of account, organisation and project ids
+/// (it is stored in usage rows and shown to the user).
 pub fn map_http_error(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
+    map_http_error_raw(status, headers, body).scrubbed()
+}
+
+fn map_http_error_raw(status: u16, headers: &HeaderMap, body: &str) -> ProviderError {
     let msg = extract_error_message(body);
     let message = if msg.is_empty() { format!("HTTP {status}") } else { format!("HTTP {status}: {msg}") };
     let lower = body.to_ascii_lowercase();
     match status {
         401 | 403 => ProviderError::Auth { message },
         402 => ProviderError::QuotaExhausted { message },
-        404 => ProviderError::ModelNotFound { message },
-        413 => ProviderError::ContextTooLong { message },
+        // 410 Gone: the model reached its end of life. Same handling as an unknown model.
+        404 | 410 => ProviderError::ModelNotFound { message },
+        413 =>ProviderError::ContextTooLong { message },
         // Anthropic answers an empty prepaid balance with a plain 400
         400 if lower.contains("credit balance is too low") => ProviderError::QuotaExhausted { message },
         _ if mentions_context_limit(&lower) && status != 429 && status < 500 => ProviderError::ContextTooLong { message },
         429 => {
-            // Gemini answers its per-minute limits with "You exceeded your current quota, please
-            // check your plan and billing details" plus a short `retryDelay`: a delay the server
-            // names wins over the wording, so such a key cools down for seconds, not an hour.
-            let retry = retry_after_ms(headers, body);
-            if lower.contains("insufficient_quota") || (retry.is_none() && (lower.contains("exceeded your current quota") || lower.contains("billing"))) {
+            // A delay the server names wins over the wording: Gemini answers its per-minute limits with "You exceeded
+            // your current quota, please check your plan and billing details" plus a short `retryDelay`, and Groq's
+            // per-minute 429 ends with a pointer to its billing page. Such a key cools down for seconds, not an hour.
+            let retry = retry_after_ms(headers, body).or_else(|| retry_after_from_text(&msg));
+            if lower.contains("insufficient_quota") {
+                ProviderError::QuotaExhausted { message }
+            } else if retry.is_some() || (is_short_window_limit(&lower) && !is_daily_limit(&lower)) {
+                ProviderError::RateLimited { retry_after_ms: retry, message }
+            } else if is_daily_limit(&lower) || lower.contains("exceeded your current quota") || lower.contains("billing") {
                 ProviderError::QuotaExhausted { message }
             } else {
-                ProviderError::RateLimited { retry_after_ms: retry, message }
+                ProviderError::RateLimited { retry_after_ms: None, message }
             }
         }
         408 | 504 => ProviderError::Network { message },
-        400 | 405 | 409 | 410 | 415 | 422 => ProviderError::BadRequest { message },
+        400 | 405 | 409 | 415 | 422 => ProviderError::BadRequest { message },
         500..=599 => ProviderError::Server { status, message },
         _ => ProviderError::Other { message },
     }
@@ -461,6 +522,39 @@ mod tests {
         // the same wording without any delay stays a quota error
         let body = r#"{"error":{"code":429,"message":"You exceeded your current quota, please check your plan and billing details."}}"#;
         assert!(matches!(map_http_error(429, &HeaderMap::new(), body), ProviderError::QuotaExhausted { .. }));
+    }
+
+    #[test]
+    fn groq_per_minute_429_is_a_short_rate_limit_not_a_quota() {
+        // no Retry-After header; the body names the delay and points at the billing page
+        let body = r#"{"error":{"message":"Rate limit reached for model `openai/gpt-oss-120b` in organization `org_01abcdefghjkmnpqrstvwxyz2` service tier `on_demand` on tokens per minute (TPM): Limit 8000, Used 7980, Requested 900. Please try again in 10.86s. Need more tokens? Upgrade to Dev Tier today at https://console.groq.com/settings/billing","type":"tokens","code":"rate_limit_exceeded"}}"#;
+        match map_http_error(429, &HeaderMap::new(), body) {
+            ProviderError::RateLimited { retry_after_ms, message } => {
+                assert_eq!(retry_after_ms, Some(10_860));
+                assert!(!message.contains("org_01"), "account id must be scrubbed: {message}");
+            }
+            e => panic!("{e:?}"),
+        }
+        // the same per-minute wording without any delay: still a short rate limit (default cooldown), never an hour
+        let body = r#"{"error":{"message":"Rate limit reached on requests per minute (RPM). Upgrade at /settings/billing"}}"#;
+        assert!(matches!(map_http_error(429, &HeaderMap::new(), body), ProviderError::RateLimited { retry_after_ms: None, .. }));
+        // a daily allowance without a delay is a quota
+        let body = r#"{"error":{"message":"You have used your allowance of requests per day (RPD)."}}"#;
+        assert!(matches!(map_http_error(429, &HeaderMap::new(), body), ProviderError::QuotaExhausted { .. }));
+    }
+
+    #[test]
+    fn retry_delay_in_text() {
+        assert_eq!(retry_after_from_text("Please try again in 10.86s."), Some(10_860));
+        assert_eq!(retry_after_from_text("try again in 1m30s"), Some(90_000));
+        assert_eq!(retry_after_from_text("Please retry in 20 seconds"), Some(20_000));
+        assert_eq!(retry_after_from_text("retry after 2 minutes"), Some(120_000));
+        assert_eq!(retry_after_from_text("try again later"), None);
+    }
+
+    #[test]
+    fn gone_model_is_not_found() {
+        assert!(matches!(map_http_error(410, &HeaderMap::new(), r#"{"detail":"model reached its end of life"}"#), ProviderError::ModelNotFound { .. }));
     }
 
     #[test]

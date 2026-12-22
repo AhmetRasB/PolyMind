@@ -335,16 +335,24 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
     let list = ctx.deps.router.list_providers().await;
-    let clis: Vec<ProviderConfig> = list.into_iter().map(|s| s.config).filter(|c| c.auth == AuthMethod::CliLogin).collect();
-    let futs = clis.into_iter().map(|c| async move {
+    // `which`-level answer from the router: used when the full check does not finish in time
+    let clis: Vec<(ProviderConfig, bool)> =
+        list.into_iter().filter(|s| s.config.auth == AuthMethod::CliLogin).map(|s| (s.config, s.health != ProviderHealth::NotInstalled)).collect();
+    let futs = clis.into_iter().map(|(c, on_path)| async move {
         let cmd = c.cli_command.clone().unwrap_or_else(|| c.id.clone());
-        let info = tokio::time::timeout(Duration::from_secs(15), pm_providers::detect_cli(&cmd, &cmd)).await.ok();
+        let info = tokio::time::timeout(Duration::from_secs(20), pm_providers::detect_cli(&cmd, &cmd)).await.ok();
+        // Routing must agree with this page: a CLI found not installed or signed out is not offered.
+        match &info {
+            Some(i) => ctx.deps.router.set_cli_readiness(&c.id, Some(i.installed), if i.installed { i.logged_in } else { None }),
+            None => ctx.deps.router.set_cli_readiness(&c.id, None, None),
+        }
         let (steps, interactive) = cli_login(&cmd);
         json!({
             "provider": c.id,
             "displayName": c.display_name,
             "command": cmd,
-            "installed": info.as_ref().map(|i| i.installed).unwrap_or(false),
+            // a check that did not finish says nothing about sign-in, and only PATH about installation
+            "installed": info.as_ref().map(|i| i.installed).unwrap_or(on_path),
             "loggedIn": info.as_ref().and_then(|i| i.logged_in),
             "version": info.as_ref().and_then(|i| i.version.clone()),
             "loginSteps": steps,
@@ -359,7 +367,8 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
 
 // ------------------------------------------------------------------ models
 
-fn model_value(m: &ModelInfo, st: Option<&ProviderStatus>, stats: Option<&ModelStats>) -> Value {
+/// `unavailable_until`: the provider answered 404 / 410 for this model (retired or unknown); it is not offered until then.
+fn model_value(m: &ModelInfo, st: Option<&ProviderStatus>, stats: Option<&ModelStats>, unavailable_until: Option<i64>) -> Value {
     let tier = st.map(|s| s.config.tier);
     let pricing_kind = match &m.pricing {
         Pricing::Free => "free",
@@ -377,7 +386,8 @@ fn model_value(m: &ModelInfo, st: Option<&ProviderStatus>, stats: Option<&ModelS
         _ if m.free => "free",
         _ => "paid",
     };
-    let usable = st.is_some_and(|s| s.enabled && !matches!(s.health, ProviderHealth::NoKey | ProviderHealth::NotInstalled | ProviderHealth::AuthError));
+    let usable = unavailable_until.is_none()
+        && st.is_some_and(|s| s.enabled && !matches!(s.health, ProviderHealth::NoKey | ProviderHealth::NotInstalled | ProviderHealth::AuthError));
     let mut v = json!({
         "ref": m.model_ref().to_string(),
         "id": m.id,
@@ -397,6 +407,8 @@ fn model_value(m: &ModelInfo, st: Option<&ProviderStatus>, stats: Option<&ModelS
         "providerEnabled": st.map(|s| s.enabled).unwrap_or(false),
         "usable": usable,
         "health": st.map(|s| enum_str(s.health)).unwrap_or(Value::Null),
+        "unavailable": unavailable_until.is_some(),
+        "unavailableUntil": unavailable_until,
     });
     if let Pricing::PerMillion { input, output } = &m.pricing {
         v["pricePerMillion"] = json!({ "input": input, "output": output });
@@ -419,6 +431,7 @@ async fn models_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let providers = ctx.deps.router.list_providers().await;
     let by_id: HashMap<&str, &ProviderStatus> = providers.iter().map(|s| (s.config.id.as_str(), s)).collect();
     let stats: HashMap<String, ModelStats> = ctx.deps.router.model_stats().await.into_iter().filter_map(|s| s.model.clone().map(|m| (m.to_string(), s))).collect();
+    let gone: HashMap<String, i64> = ctx.deps.router.unavailable_models().into_iter().collect();
     // Live/cached models of enabled providers win over catalog defaults.
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Value> = Vec::new();
@@ -434,7 +447,7 @@ async fn models_list(ctx: &Arc<UiCtx>) -> RpcResult {
         if !seen.insert(r.clone()) {
             continue;
         }
-        out.push(model_value(m, by_id.get(m.provider.as_str()).copied(), stats.get(&r)));
+        out.push(model_value(m, by_id.get(m.provider.as_str()).copied(), stats.get(&r), gone.get(&r).copied()));
     }
     out.sort_by(|a, b| {
         let key = |v: &Value| (!v["usable"].as_bool().unwrap_or(false), v["provider"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_lowercase());
@@ -608,8 +621,22 @@ async fn routing_get(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "prefs": prefs, "presets": presets, "providers": providers }))
 }
 
+/// Provider ids are lower case without spaces: "Groq" or "groq cerebras" typed in a list field mean `groq` (and `cerebras`).
+fn normalize_ids(list: &mut Vec<String>) {
+    let mut out: Vec<String> = Vec::new();
+    for id in list.iter().flat_map(|x| x.split(|c: char| c.is_whitespace() || c == ',' || c == ';')).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    *list = out;
+}
+
 fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
-    let prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid(format!("invalid routing prefs: {e}")))?;
+    let mut prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid(format!("invalid routing prefs: {e}")))?;
+    normalize_ids(&mut prefs.only);
+    normalize_ids(&mut prefs.ignore);
+    normalize_ids(&mut prefs.order);
     for (name, p) in [("maxPriceInput", prefs.max_price_input), ("maxPriceOutput", prefs.max_price_output)] {
         if p.is_some_and(|x| x < 0.0 || !x.is_finite()) {
             return Err(RpcError::invalid(format!("{name} must be a positive number")));
@@ -645,8 +672,24 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .collect::<Result<_, _>>()?;
     let routing = match p.get("routing") {
         Some(v) if !v.is_null() => prefs_from(v)?,
-        _ => RoutingPrefs::default(),
+        // the documented defaults (free first, fallbacks on), not the all-off `Default`
+        _ => prefs_from(&json!({}))?,
     };
+    // "New preset" must not silently replace a saved one with the same slug
+    if p.get("isNew").and_then(Value::as_bool) == Some(true) && ctx.deps.router.list_presets().await?.iter().any(|x| x.slug == slug.trim()) {
+        return Err(RpcError::invalid(format!("a preset named '{}' already exists", slug.trim())));
+    }
+    let temperature = p.get("temperature").and_then(Value::as_f64);
+    if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
+        return Err(RpcError::invalid("temperature must be between 0 and 2"));
+    }
+    let max_tokens = p_u64(p, "maxTokens");
+    if max_tokens == Some(0) {
+        return Err(RpcError::invalid("maxTokens must be at least 1"));
+    }
+    if slug.trim().chars().count() > 48 {
+        return Err(RpcError::invalid("preset slug is longer than 48 characters"));
+    }
     let preset = Preset {
         slug,
         name,
@@ -654,8 +697,8 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         models,
         routing,
         system_prompt: p_str(p, "systemPrompt").map(str::to_string),
-        temperature: p.get("temperature").and_then(Value::as_f64).map(|t| t as f32),
-        max_tokens: p_u64(p, "maxTokens").map(|n| n.min(u32::MAX as u64) as u32),
+        temperature: temperature.map(|t| t as f32),
+        max_tokens: max_tokens.map(|n| n.min(u32::MAX as u64) as u32),
         version: 0,
         updated_at: now(),
     };

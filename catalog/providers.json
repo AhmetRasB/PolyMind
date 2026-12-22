@@ -195,13 +195,13 @@
         ]
       },
       {
-        "id": "google/gemma-3-12b-it",
+        "id": "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
         "provider": "nvidia",
-        "displayName": "Gemma 3 12B",
+        "displayName": "Nemotron 3 Nano Omni 30B",
         "capabilities": {
-          "tools": false,
+          "tools": true,
           "vision": true,
-          "reasoning": false,
+          "reasoning": true,
           "streaming": true,
           "jsonMode": true
         },
@@ -217,9 +217,11 @@
         },
         "free": true,
         "tags": [
+          "fast",
           "small",
           "vision"
-        ]
+        ],
+        "contextWindow": 128000
       }
     ],
     "baseUrl": "https://integrate.api.nvidia.com/v1",
@@ -276,59 +278,6 @@
           "tools": true,
           "vision": false,
           "reasoning": true,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "fast",
-          "small"
-        ],
-        "contextWindow": 131072
-      },
-      {
-        "id": "llama-3.3-70b-versatile",
-        "provider": "groq",
-        "displayName": "Llama 3.3 70B Versatile",
-        "capabilities": {
-          "tools": true,
-          "vision": false,
-          "reasoning": false,
-          "streaming": true,
-          "jsonMode": true
-        },
-        "inputModalities": [
-          "text"
-        ],
-        "outputModalities": [
-          "text"
-        ],
-        "pricing": {
-          "type": "free"
-        },
-        "free": true,
-        "tags": [
-          "general"
-        ],
-        "contextWindow": 131072
-      },
-      {
-        "id": "llama-3.1-8b-instant",
-        "provider": "groq",
-        "displayName": "Llama 3.1 8B Instant",
-        "capabilities": {
-          "tools": true,
-          "vision": false,
-          "reasoning": false,
           "streaming": true,
           "jsonMode": true
         },
@@ -596,9 +545,9 @@
           "text"
         ],
         "pricing": {
-          "type": "free"
+          "type": "unknown"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "general"
         ],
@@ -3832,7 +3781,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding",
           "general"
@@ -3860,7 +3809,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning",
           "coding"
@@ -3888,7 +3837,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding",
           "general"
@@ -3916,7 +3865,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "fast"
         ],
@@ -3943,7 +3892,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning"
         ],
@@ -3985,7 +3934,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning",
           "coding"
@@ -4012,7 +3961,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding",
           "general"
@@ -4039,7 +3988,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "fast"
         ]
@@ -4065,7 +4014,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "fast",
           "small"
@@ -4107,7 +4056,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "fast"
         ]
@@ -4147,7 +4096,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding"
         ]
@@ -4187,7 +4136,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding"
         ]
@@ -4227,7 +4176,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding"
         ]
@@ -4267,7 +4216,7 @@
         "pricing": {
           "type": "subscription"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "coding"
         ]
@@ -4284,7 +4233,7 @@
     "id": "requesty",
     "displayName": "Requesty",
     "kind": "openai_compatible",
-    "tier": "free",
+    "tier": "paid",
     "auth": "api_key",
     "signupUrl": "https://app.requesty.ai/sign-up",
     "docsUrl": "https://docs.requesty.ai",
@@ -4308,9 +4257,9 @@
           "text"
         ],
         "pricing": {
-          "type": "free"
+          "type": "unknown"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning"
         ],
@@ -4335,9 +4284,9 @@
           "text"
         ],
         "pricing": {
-          "type": "free"
+          "type": "unknown"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning"
         ],
@@ -4362,9 +4311,9 @@
           "text"
         ],
         "pricing": {
-          "type": "free"
+          "type": "unknown"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning"
         ],
@@ -4390,9 +4339,9 @@
           "text"
         ],
         "pricing": {
-          "type": "free"
+          "type": "unknown"
         },
-        "free": true,
+        "free": false,
         "tags": [
           "reasoning"
         ],
@@ -4401,10 +4350,7 @@
       }
     ],
     "baseUrl": "https://router.requesty.ai/v1",
-    "apiKeyEnv": "REQUESTY_API_KEY",
-    "freeTier": {
-      "notes": "Some models have a daily request limit."
-    }
+    "apiKeyEnv": "REQUESTY_API_KEY"
   },
   {
     "builtin": true,

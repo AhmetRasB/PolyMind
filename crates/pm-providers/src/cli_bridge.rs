@@ -223,7 +223,8 @@ fn run_cli<D: Decoder>(program: PathBuf, args: Vec<String>, cwd: Option<PathBuf>
         let mut child = match make_command(&program, &args, cwd.as_deref()).spawn() {
             Ok(c) => c,
             Err(e) => {
-                yield Err(ProviderError::other(format!("cannot start {}: {e}", program.display())));
+                // the tool cannot start at all: treat it as not installed so routing moves on
+                yield Err(ProviderError::unsupported(format!("cannot start {}: {e}", program.display())));
                 return;
             }
         };
@@ -750,7 +751,7 @@ impl Provider for CliBridgeProvider {
                 m.capabilities = Capabilities { tools: false, vision: false, reasoning: true, streaming: true, json_mode: false };
                 m.display_name = name.unwrap_or_else(|| id.clone());
                 m.pricing = Pricing::Subscription;
-                m.free = true;
+                m.free = false; // needs a paid subscription: never routed as "free"
                 derive_tags(&mut m);
                 models.push(m);
             }
@@ -857,30 +858,54 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)
 }
 
-async fn run_quick(program: &Path, args: &[&str]) -> Option<(bool, String)> {
+/// Outcome of a short probe run of a CLI (`--version`, `auth status`).
+enum Quick {
+    /// It ran: did it exit with success, and what did it print.
+    Ran(bool, String),
+    /// It is still running after the time limit (a slow first start, a network check): nothing is known.
+    TimedOut,
+    /// It could not be started at all.
+    Failed,
+}
+
+/// How long a probe may take. Some CLIs need several seconds on a cold start (`claude auth status` about 5 s,
+/// a Node based CLI far longer on its first run), so a slow answer is "unknown", never "not installed" or "signed out".
+const QUICK_TIMEOUT: Duration = Duration::from_secs(8);
+
+async fn run_quick_within(program: &Path, args: &[&str], limit: Duration) -> Quick {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
     let mut c = make_command(program, &args, None);
     c.stdin(Stdio::null());
-    let out = tokio::time::timeout(Duration::from_secs(5), c.output()).await.ok()?.ok()?;
+    let out = match tokio::time::timeout(limit, c.output()).await {
+        Err(_) => return Quick::TimedOut,
+        Ok(Err(_)) => return Quick::Failed,
+        Ok(Ok(o)) => o,
+    };
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();
     if text.trim().is_empty() {
         text = String::from_utf8_lossy(&out.stderr).to_string();
     }
-    Some((out.status.success(), text))
+    Quick::Ran(out.status.success(), text)
 }
 
-/// Detect whether a CLI is installed and (where possible) logged in.
+/// Detect whether a CLI is installed and (where possible) logged in. `logged_in` is `None` when it cannot be told
+/// (no known check, or the check did not answer in time).
 pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
+    detect_cli_within(id, command, QUICK_TIMEOUT).await
+}
+
+async fn detect_cli_within(id: &str, command: &str, limit: Duration) -> CliInfo {
     let mut info = CliInfo { id: id.to_string(), command: command.to_string(), installed: false, logged_in: None, version: None };
     let cmd = command.to_string();
     let Ok(Ok(program)) = tokio::task::spawn_blocking(move || resolve(&cmd)).await else { return info };
     info.installed = true;
     // A command that is on PATH but cannot report its version is broken (e.g. an npm install whose platform binary is
     // missing prints "spawn ... ENOENT"): offer it as not installed, so the user is pointed at reinstalling instead of
-    // seeing a login prompt for a tool that cannot start.
-    match run_quick(&program, &["--version"]).await {
-        Some((true, text)) => info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()),
-        _ => {
+    // seeing a login prompt for a tool that cannot start. One that is merely slow stays installed.
+    match run_quick_within(&program, &["--version"], limit).await {
+        Quick::Ran(true, text) => info.version = text.lines().find(|l| !l.trim().is_empty()).map(|l| l.trim().to_string()),
+        Quick::TimedOut => return info,
+        Quick::Ran(false, _) | Quick::Failed => {
             info.installed = false;
             return info;
         }
@@ -897,9 +922,11 @@ pub async fn detect_cli(id: &str, command: &str) -> CliInfo {
             if file {
                 Some(true)
             } else {
-                match run_quick(&program, &["auth", "status"]).await {
-                    Some((true, _)) => Some(true),
-                    _ => Some(false),
+                match run_quick_within(&program, &["auth", "status"], limit).await {
+                    Quick::Ran(true, _) => Some(true),
+                    Quick::Ran(false, _) => Some(false),
+                    // slow or not startable: unknown, not "signed out"
+                    Quick::TimedOut | Quick::Failed => None,
                 }
             }
         }
@@ -941,6 +968,18 @@ mod tests {
         std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
         let info = super::detect_cli("codex-cli", good.to_str().unwrap()).await;
         assert!(info.installed && info.version.as_deref() == Some("codex 1.2.3"), "{info:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_cli_is_installed_and_unknown_not_missing_or_signed_out() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let slow = dir.path().join("claude");
+        std::fs::write(&slow, "#!/bin/sh\nsleep 3\necho 'x 1.0'\n").unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let info = super::detect_cli_within("claude-cli", slow.to_str().unwrap(), Duration::from_millis(300)).await;
+        assert!(info.installed && info.logged_in.is_none(), "{info:?}");
     }
 
     #[test]

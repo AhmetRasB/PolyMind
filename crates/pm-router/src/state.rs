@@ -7,7 +7,10 @@ use pm_types::*;
 pub(crate) const KEYS_PREFIX: &str = "router/keys/";
 pub(crate) const KV_CUSTOM: &str = "router/providers/custom";
 pub(crate) const KV_ENABLED: &str = "router/providers/enabled";
-pub(crate) const KV_MODELS: &str = "router/models";
+/// Model cache. Version 2: the free flag of gateway and subscription models is computed by the current rules (a
+/// version-1 cache had rewritten unknown prices to "free", so it cannot be re-checked and is dropped).
+pub(crate) const KV_MODELS: &str = "router/models.v2";
+pub(crate) const KV_MODELS_V1: &str = "router/models";
 pub(crate) const KV_STATS: &str = "router/stats";
 pub(crate) const KV_COOLDOWNS: &str = "router/cooldowns";
 pub(crate) const PRESET_PREFIX: &str = "router/presets/";
@@ -18,6 +21,23 @@ pub(crate) struct PersistedCooldowns {
     pub models: HashMap<String, i64>,
     #[serde(default)]
     pub providers: HashMap<String, i64>,
+    /// `provider/model` -> until: models that answered 404 / 410 (gone).
+    #[serde(default)]
+    pub gone: HashMap<String, i64>,
+}
+
+/// What the last check of a sign-in CLI found. `None` = not checked / could not tell.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct CliReadiness {
+    pub installed: Option<bool>,
+    pub logged_in: Option<bool>,
+}
+
+impl CliReadiness {
+    /// Known to be unable to answer: not installed (or cannot start), or signed out.
+    pub fn known_not_ready(&self) -> bool {
+        self.installed == Some(false) || self.logged_in == Some(false)
+    }
 }
 
 #[derive(Default)]
@@ -36,6 +56,10 @@ pub(crate) struct State {
     pub model_cooldown: HashMap<String, i64>,
     /// provider -> (day number, requests, tokens)
     pub usage_today: HashMap<String, (i64, u64, u64)>,
+    /// `provider/model` -> until: the model answered 404 / 410 (retired or unknown). Never tried before that time.
+    pub model_gone: HashMap<String, i64>,
+    /// Sign-in CLIs: installed / signed in, as last checked.
+    pub cli_ready: HashMap<String, CliReadiness>,
 }
 
 pub(crate) fn day_number(ms: i64) -> i64 {
@@ -125,8 +149,18 @@ impl State {
         match cfg.auth {
             AuthMethod::ApiKey => self.has_key(cfg),
             AuthMethod::None => cfg.tier != ProviderTier::Local || self.local_running.contains(&cfg.id),
-            AuthMethod::CliLogin => cli_installed(cfg),
+            AuthMethod::CliLogin => self.cli_ready_now(cfg),
         }
+    }
+
+    /// A sign-in CLI is on PATH and not known to be broken or signed out.
+    pub fn cli_ready_now(&self, cfg: &ProviderConfig) -> bool {
+        cli_installed(cfg) && !self.cli_ready.get(&cfg.id).is_some_and(|r| r.known_not_ready())
+    }
+
+    /// The model answered 404 / 410 recently: it is not offered and not tried.
+    pub fn is_gone(&self, mref: &str, now: i64) -> bool {
+        self.model_gone.get(mref).is_some_and(|&t| t > now)
     }
 
     /// Models of one provider: cache, else the catalog defaults.
@@ -206,18 +240,14 @@ pub(crate) fn enrich_model(cfg: &ProviderConfig, mut mi: ModelInfo) -> ModelInfo
             mi.pricing = Pricing::Local;
         }
         ProviderTier::Subscription => {
-            mi.free = true;
+            // Runs on the user's own subscription: it needs a paid plan, so it is never labelled or routed as free.
+            mi.free = false;
             mi.pricing = Pricing::Subscription;
         }
         ProviderTier::Free => {
             let free = match default {
                 Some(d) => d.free,
-                None => match cfg.id.as_str() {
-                    "openrouter" => mi.id.ends_with(":free") || mi.pricing == Pricing::Free,
-                    "together" => mi.id.to_lowercase().contains("free") || mi.pricing == Pricing::Free,
-                    // live listing carries a real price (LLM7 "pro" models need a paid token): not free
-                    _ => !matches!(mi.pricing, Pricing::PerMillion { .. }),
-                },
+                None => live_model_is_free(cfg, &mi),
             };
             mi.free = free;
             if free {
@@ -225,7 +255,7 @@ pub(crate) fn enrich_model(cfg: &ProviderConfig, mut mi: ModelInfo) -> ModelInfo
             }
         }
         ProviderTier::Paid => {
-            let free = mi.pricing == Pricing::Free || default.is_some_and(|d| d.free);
+            let free = mi.pricing == Pricing::Free || named_free(&mi.id) || default.is_some_and(|d| d.free);
             mi.free = free;
             if free {
                 mi.pricing = Pricing::Free;
@@ -233,6 +263,37 @@ pub(crate) fn enrich_model(cfg: &ProviderConfig, mut mi: ModelInfo) -> ModelInfo
         }
     }
     mi
+}
+
+/// Providers whose free tier covers every chat model they list, so a listed model without a price is free.
+/// Gateways that resell other vendors' models (OpenRouter, Kilo, OpenCode, Together...) are NOT here: there an
+/// unknown price means "not known to be free", and only a `:free` / `-free` variant or a real zero price counts.
+const WHOLE_LIST_FREE: &[&str] = &["groq", "nvidia", "cerebras", "cloudflare", "cohere", "gemini", "pollinations", "llm7", "ovh"];
+
+/// The model id itself says it is the free variant (`deepseek-r1:free`, `mimo-flash-free`, `kilo-auto/free`).
+fn named_free(id: &str) -> bool {
+    let l = id.to_ascii_lowercase();
+    l.ends_with(":free") || l.ends_with("-free") || l.ends_with("/free") || l.ends_with("_free")
+}
+
+/// Is a live-listed model of a free-tier provider (one the catalog does not describe) usable at no cost?
+fn live_model_is_free(cfg: &ProviderConfig, mi: &ModelInfo) -> bool {
+    if mi.pricing == Pricing::Free || named_free(&mi.id) {
+        return true;
+    }
+    // a listing that carries a real price (LLM7 "pro" models need a paid token) is not free
+    if matches!(mi.pricing, Pricing::PerMillion { .. }) {
+        return false;
+    }
+    match cfg.id.as_str() {
+        "together" => mi.id.to_lowercase().contains("free"),
+        // Gemini's free tier does not cover its Pro and agent models (they answer 429 "check your plan")
+        "gemini" => {
+            let l = mi.id.to_ascii_lowercase();
+            !(l.contains("-pro") || l.contains("deep-research") || l.contains("computer-use") || l.contains("ultra"))
+        }
+        id => WHOLE_LIST_FREE.contains(&id),
+    }
 }
 
 pub(crate) fn infer_tags(id: &str) -> Vec<String> {
@@ -260,9 +321,10 @@ pub(crate) fn infer_tags(id: &str) -> Vec<String> {
 }
 
 /// Does a model satisfy a tag filter? Pseudo tags: `free`, `local`, `subscription`.
+/// `free` means usable at no cost: a subscription (paid plan) is never free, whatever a stale cache says.
 pub(crate) fn model_has_tag(m: &ModelInfo, tier: Option<ProviderTier>, tag: &str) -> bool {
     match tag {
-        "free" => m.free,
+        "free" => m.free && tier != Some(ProviderTier::Subscription),
         "local" => tier == Some(ProviderTier::Local) || m.tags.iter().any(|t| t == "local"),
         "subscription" => tier == Some(ProviderTier::Subscription),
         other => m.tags.iter().any(|t| t == other),
@@ -283,7 +345,7 @@ pub(crate) fn is_chat_model(m: &ModelInfo) -> bool {
         return false;
     }
     let l = m.id.to_ascii_lowercase();
-    !["embed", "bge-", "bge_", "-e5-", "gte-", "rerank", "moderation", "whisper", "tts", "guard", "stable-diffusion", "dall-e", "transcribe", "lyria", "imagen", "veo-", "sora-", "musicgen"]
+    !["embed", "bge-", "bge_", "-e5-", "gte-", "rerank", "moderation", "whisper", "tts", "guard", "stable-diffusion", "dall-e", "transcribe", "lyria", "imagen", "veo-", "sora-", "musicgen", "deep-research", "orpheus"]
         .iter()
         .any(|k| l.contains(k))
 }

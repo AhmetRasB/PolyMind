@@ -21,6 +21,12 @@ const MAX_COOLDOWN_MS: u64 = 86_400_000;
 const AUTH_PROVIDER_COOLDOWN_MS: i64 = 300_000;
 /// A keyless provider refusing one model with 401: skip that model for a day.
 const KEYLESS_MODEL_AUTH_COOLDOWN_MS: i64 = 86_400_000;
+/// A model that answered 404 / 410 (retired, unknown id) is not offered or tried for this long (a manual
+/// "Test" of the provider clears it sooner).
+pub(crate) const GONE_MODEL_MS: i64 = 3 * 86_400_000;
+/// A model that answered 402 (needs payment on this account) is skipped for a day; the key keeps serving the
+/// provider's free models.
+const PAYMENT_MODEL_COOLDOWN_MS: i64 = 86_400_000;
 const STATS_FLUSH_MS: i64 = 30_000;
 
 /// A resolved credential for one attempt.
@@ -71,8 +77,13 @@ fn rewrap(e: &ProviderError, msg: String) -> ProviderError {
     }
 }
 
+/// 402 Payment Required: this model needs a funded account. The text comes from `map_http_error` ("HTTP 402: ...").
+fn payment_required(e: &ProviderError) -> bool {
+    matches!(e, ProviderError::QuotaExhausted { message } if message.starts_with("HTTP 402"))
+}
+
 fn short(e: &ProviderError) -> String {
-    let s = e.to_string();
+    let s = scrub_account_ids(&e.to_string());
     if s.chars().count() > 160 {
         format!("{}…", s.chars().take(160).collect::<String>())
     } else {
@@ -80,44 +91,16 @@ fn short(e: &ProviderError) -> String {
     }
 }
 
-fn merge_prefs(base: &RoutingPrefs, p: &RoutingPrefs) -> RoutingPrefs {
-    let d = RoutingPrefs::default();
-    let mut o = base.clone();
-    if p.sort != d.sort {
-        o.sort = p.sort;
-    }
-    if !p.order.is_empty() {
-        o.order = p.order.clone();
-    }
-    if !p.only.is_empty() {
-        o.only = p.only.clone();
-    }
-    if !p.ignore.is_empty() {
-        o.ignore = p.ignore.clone();
-    }
-    if !p.allow_fallbacks {
-        o.allow_fallbacks = false;
-    }
-    if !p.require_capabilities {
-        o.require_capabilities = false;
-    }
-    if p.max_price_input.is_some() {
-        o.max_price_input = p.max_price_input;
-    }
-    if p.max_price_output.is_some() {
-        o.max_price_output = p.max_price_output;
-    }
-    if p.free_only {
-        o.free_only = true;
-    }
-    o
+/// Provider lists typed by hand ("Groq") match the id case-insensitively.
+fn has_provider(list: &[String], id: &str) -> bool {
+    list.iter().any(|p| p.trim().eq_ignore_ascii_case(id))
 }
 
 fn passes(m: &ModelInfo, prefs: &RoutingPrefs, needs: &Needs) -> bool {
-    if !prefs.only.is_empty() && !prefs.only.contains(&m.provider) {
+    if !prefs.only.is_empty() && !has_provider(&prefs.only, &m.provider) {
         return false;
     }
-    if prefs.ignore.contains(&m.provider) {
+    if has_provider(&prefs.ignore, &m.provider) {
         return false;
     }
     if prefs.free_only && !m.free {
@@ -235,7 +218,7 @@ impl Tracker {
                 self.in_tokens = usage.input_tokens;
             }
             Ok(_) => {}
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => self.error = Some(scrub_account_ids(&e.to_string())),
         }
     }
 }
@@ -387,6 +370,7 @@ impl Router {
             .iter()
             .filter(|c| st.is_usable(c, now))
             .flat_map(|c| st.provider_models(c).into_iter().map(move |m| (m, c.tier)))
+            .filter(|(m, _)| !st.is_gone(&m.model_ref().to_string(), now))
             .collect()
     }
 
@@ -437,7 +421,7 @@ impl Router {
             }
         }
         if !prefs.order.is_empty() {
-            let pos = |m: &ModelRef| prefs.order.iter().position(|p| *p == m.provider).unwrap_or(usize::MAX);
+            let pos = |m: &ModelRef| prefs.order.iter().position(|p| p.trim().eq_ignore_ascii_case(&m.provider)).unwrap_or(usize::MAX);
             out.sort_by_key(|m| pos(m)); // stable
         }
         out
@@ -486,10 +470,10 @@ impl Router {
             if out.contains(&m) {
                 continue;
             }
-            if !prefs.only.is_empty() && !prefs.only.contains(&m.provider) {
+            if !prefs.only.is_empty() && !has_provider(&prefs.only, &m.provider) {
                 continue;
             }
-            if prefs.ignore.contains(&m.provider) {
+            if has_provider(&prefs.ignore, &m.provider) {
                 continue;
             }
             match st.find_model(&m) {
@@ -502,7 +486,7 @@ impl Router {
                     // Unknown model (live-only id): cannot verify, but honour free_only.
                     if prefs.free_only {
                         let free_tier = st.config(&m.provider).is_some_and(|c| {
-                            matches!(c.tier, ProviderTier::Local | ProviderTier::Subscription) || m.model.ends_with(":free")
+                            c.tier == ProviderTier::Local || m.model.ends_with(":free") || m.model.ends_with("-free")
                         });
                         if !free_tier {
                             continue;
@@ -520,16 +504,38 @@ impl Router {
     async fn on_failure(&self, mref: &ModelRef, cred: &Cred, err: &ProviderError, started: Instant) {
         let now = now_ms();
         self.stats.lock().unwrap().record_error(mref, now);
-        let msg = err.to_string();
+        // provider texts carry account / organisation / project ids: never store or show them
+        let msg = scrub_account_ids(&err.to_string());
         let mut persist_key = false;
         let mut persist_cd = false;
         {
             let mut st = self.st.write().unwrap();
+            let model_key = mref.to_string();
+            // About the model, not the key: a retired / unknown model, or one this account has to pay for.
+            if matches!(err, ProviderError::ModelNotFound { .. }) {
+                st.model_gone.insert(model_key.clone(), now + GONE_MODEL_MS);
+                persist_cd = true;
+            }
+            let payment = payment_required(err);
+            if payment {
+                st.model_cooldown.insert(model_key.clone(), now + PAYMENT_MODEL_COOLDOWN_MS);
+                persist_cd = true;
+            }
+            // A sign-in CLI that cannot start or whose login expired is not ready until a later check finds it ready.
+            if st.config(&mref.provider).is_some_and(|c| c.auth == AuthMethod::CliLogin) {
+                let r = st.cli_ready.entry(mref.provider.clone()).or_default();
+                match err {
+                    ProviderError::Unsupported { .. } => r.installed = Some(false),
+                    ProviderError::Auth { .. } => r.logged_in = Some(false),
+                    _ => {}
+                }
+            }
             let until = match err {
                 ProviderError::RateLimited { retry_after_ms, .. } => {
                     Some(now + retry_after_ms.unwrap_or(DEFAULT_RATE_COOLDOWN_MS).min(MAX_COOLDOWN_MS) as i64)
                 }
-                ProviderError::QuotaExhausted { .. } => Some(now + QUOTA_COOLDOWN_MS),
+                // only a daily / account-wide quota parks the key for long
+                ProviderError::QuotaExhausted { .. } if !payment => Some(now + QUOTA_COOLDOWN_MS),
                 _ => None,
             };
             let is_auth = matches!(err, ProviderError::Auth { .. });
@@ -657,7 +663,9 @@ impl Router {
                     .await
                     .map_err(|e| ProviderError::other(format!("loading preset '{slug}' failed: {e}")))?
                     .ok_or_else(|| ProviderError::ModelNotFound { message: format!("preset '{slug}' not found") })?;
-                prefs = merge_prefs(&prefs, &preset.routing);
+                // The preset editor shows a complete routing form: what it says applies, in both directions (it can
+                // turn fallbacks back on or clear an ignore list), instead of only being able to tighten the global one.
+                prefs = preset.routing.clone();
                 if req.system.is_none() {
                     req.system = preset.system_prompt.clone();
                 }
@@ -726,6 +734,10 @@ impl Router {
                 continue;
             };
             let now = now_ms();
+            if self.st.read().unwrap().is_gone(&mref.to_string(), now) {
+                tried.push(format!("{mref}: no longer available (the provider answered 404/410)"));
+                continue;
+            }
             let model_cd = self.st.read().unwrap().model_cooldown.get(&mref.to_string()).copied().filter(|&t| t > now);
             if let Some(t) = model_cd {
                 wake = Some(wake.map_or(t, |w| w.min(t)));
@@ -849,7 +861,7 @@ impl Router {
                         {
                             skip.insert((mref.provider.clone(), mref.model.clone()));
                         }
-                        prev_failed = Some((mref.clone(), e.to_string()));
+                        prev_failed = Some((mref.clone(), scrub_account_ids(&e.to_string())));
                         last_err = Some(e);
                         if skip.contains(&(mref.provider.clone(), mref.model.clone())) {
                             continue 'outer;
@@ -861,7 +873,7 @@ impl Router {
 
         let summary = summarize_attempts(attempts, &tried);
         Err(match last_err {
-            Some(e) => rewrap(&e, summary),
+            Some(e) => rewrap(&e, scrub_account_ids(&summary)),
             None if tried.iter().any(|t| t.contains("cooling down")) => {
                 // tell the user WHEN something frees up instead of "retry shortly"
                 let now = now_ms();
@@ -873,6 +885,9 @@ impl Router {
                     retry_after_ms,
                     message: format!("{summary}. Keys are cooling down after earlier rate limits; {when}."),
                 }
+            }
+            None if tried.iter().any(|t| t.contains("no longer available")) && !tried.iter().any(|t| t.contains("no usable key")) => {
+                ProviderError::ModelNotFound { message: format!("{summary}. Pick another model.") }
             }
             None => ProviderError::Auth {
                 message: format!("{summary}. Add an API key for one of these providers in Settings."),
@@ -890,6 +905,7 @@ fn summarize_attempts(attempts: usize, tried: &[String]) -> String {
         ("cooling down", "cooling down"),
         ("stored key secret missing", "key secret missing"),
         ("unknown provider", "unknown provider"),
+        ("no longer available", "no longer available"),
     ];
     let mut errors: Vec<&str> = Vec::new();
     let mut skipped: Vec<(&str, usize)> = Vec::new();

@@ -11,6 +11,7 @@ import {
   movedKeyOrder,
   needsKey,
   nextCooldownEnd,
+  notReadyReason,
   parseDecimal,
   presetProblem,
   providerStatus,
@@ -238,5 +239,25 @@ describe("presetProblem", () => {
     expect(presetProblem({ ...ok, temperature: "2.5" })).toEqual({ key: "presetTemperatureBad" });
     expect(presetProblem({ ...ok, maxTokens: "1.5" })).toEqual({ key: "presetMaxTokensBad" });
     expect(presetProblem({ ...ok, maxTokens: "0" })).toEqual({ key: "presetMaxTokensBad" });
+  });
+});
+
+describe("notReadyReason", () => {
+  const clis = [
+    { provider: "claude-cli", installed: true, loggedIn: false },
+    { provider: "gemini-cli", installed: true, loggedIn: true },
+  ];
+  it("explains why a model cannot be picked", () => {
+    const base = { usable: true, provider: "groq", kind: "free", providerEnabled: true };
+    expect(notReadyReason(base, clis)).toBeNull();
+    // retired by the provider (404 / 410): never offered, whatever the provider state
+    expect(modelPickable({ ...base, unavailable: true }, clis)).toBe(false);
+    expect(notReadyReason({ ...base, unavailable: true }, clis)).toBe("modelGone");
+    // switched off, key still saved: not "not set up"
+    expect(notReadyReason({ ...base, usable: false, providerEnabled: false }, clis)).toBe("providerOff");
+    expect(notReadyReason({ ...base, usable: false }, clis)).toBe("needsSetup");
+    // a signed-out CLI
+    expect(notReadyReason({ usable: true, provider: "claude-cli", kind: "subscription", providerEnabled: true }, clis)).toBe("cliNotReady");
+    expect(notReadyReason({ usable: true, provider: "gemini-cli", kind: "subscription", providerEnabled: true }, clis)).toBeNull();
   });
 });

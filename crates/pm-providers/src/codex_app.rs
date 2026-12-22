@@ -41,10 +41,22 @@ const BACKOFF_WINDOW: Duration = Duration::from_secs(30);
 
 /// Map free-form codex error text to a `ProviderError`.
 pub(crate) fn classify_message(msg: &str) -> ProviderError {
+    classify_message_raw(msg).scrubbed()
+}
+
+fn classify_message_raw(msg: &str) -> ProviderError {
     let m = msg.trim();
     let l = m.to_ascii_lowercase();
     let has = |needles: &[&str]| needles.iter().any(|n| l.contains(n));
     let message = if m.is_empty() { "codex error".to_string() } else { m.to_string() };
+    // The tool itself cannot start (an npm install whose platform binary is missing): not installed, try another model.
+    if has(&["enoent", "cannot find module"]) {
+        return ProviderError::Unsupported { message };
+    }
+    // An account the tool will not serve any more: an expired login, or a sign-in tier the service no longer accepts.
+    if has(&["ineligibletier", "ineligible tier", "ineligible_tier", "reached its time limit", "login has expired", "session has expired", "session expired", "please run /login", "run /login", "re-authenticate", "reauthenticate"]) {
+        return ProviderError::Auth { message };
+    }
     if has(&["not logged in", "login required", "please log in", "please login", "log in to", "sign in", "unauthorized", "401", "invalid api key", "incorrect api key", "authentication", "codex login", "missing bearer", "token expired"]) {
         ProviderError::Auth { message }
     } else if has(&["quota", "insufficient_quota", "billing", "spend limit", "out of credits", "run out of credits"]) {
@@ -737,6 +749,18 @@ mod tests {
         assert!(matches!(cls("exceeds the context window"), ProviderError::ContextTooLong { .. }));
         assert!(matches!(cls("something odd happened"), ProviderError::Other { .. }));
         assert!(matches!(cls(""), ProviderError::Other { .. }));
+    }
+
+    #[test]
+    fn classify_expired_logins_and_broken_installs() {
+        assert!(matches!(cls("Your login reached its time limit. Please run /login again."), ProviderError::Auth { .. }));
+        assert!(matches!(cls("IneligibleTierError: this account tier is not supported"), ProviderError::Auth { .. }));
+        assert!(matches!(cls("Error: spawn /usr/local/lib/node_modules/x/bin ENOENT"), ProviderError::Unsupported { .. }));
+        // e-mail addresses in a CLI's message do not reach the UI
+        match cls("Not logged in as someone@example.com") {
+            ProviderError::Auth { message } => assert!(!message.contains("example.com"), "{message}"),
+            e => panic!("{e:?}"),
+        }
     }
 
     #[test]

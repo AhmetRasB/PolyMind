@@ -8,15 +8,14 @@ import { parseDecimal, presetProblem, sameRouting } from "./logic.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
 
-const split = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
-const num = (s: string): number | null => {
-  const n = Number(s.trim().replace(",", "."));
-  return s.trim() !== "" && Number.isFinite(n) && n >= 0 ? n : null;
-};
+/** Provider ids: commas, semicolons, spaces or line breaks separate them; ids are lower case ("Groq" is "groq"). */
+const split = (s: string) => [...new Set(s.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
 
-const SORT_OPTIONS = () => [
+// No sorting or filtering by price: Polymind has no pricing UI. A "price" sort saved by an older version stays
+// selectable so the form does not show an empty choice.
+const SORT_OPTIONS = (current: string) => [
   { value: "free_first", label: ta("sortFreeFirst") },
-  { value: "price", label: ta("sortPrice") },
+  ...(current === "price" ? [{ value: "price", label: ta("sortPrice") }] : []),
   { value: "throughput", label: ta("sortThroughput") },
   { value: "latency", label: ta("sortLatency") },
   { value: "quality", label: ta("sortQuality") },
@@ -29,7 +28,7 @@ function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs
     <>
       <SettingsRow
         title={ta("sort")}
-        control={<SettingsSelect aria-label={ta("sort")} disabled={props.disabled} value={props.value.sort} options={SORT_OPTIONS()} onChange={(e) => set({ sort: e.currentTarget.value as RoutingPrefs["sort"] })} />}
+        control={<SettingsSelect aria-label={ta("sort")} disabled={props.disabled} value={props.value.sort} options={SORT_OPTIONS(props.value.sort)} onChange={(e) => set({ sort: e.currentTarget.value as RoutingPrefs["sort"] })} />}
       />
       <SettingsToggleRow title={ta("freeOnly")} description={ta("freeOnlyDesc")} checked={props.value.freeOnly} disabled={props.disabled} onChange={(v) => set({ freeOnly: v })} />
       <SettingsToggleRow title={ta("allowFallbacks")} description={ta("allowFallbacksDesc")} checked={props.value.allowFallbacks} disabled={props.disabled} onChange={(v) => set({ allowFallbacks: v })} />
@@ -46,15 +45,6 @@ function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs
       <SettingsRow
         title={ta("orderProviders")}
         control={<input class="settings-input" aria-label={ta("orderProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.order.join(", ")} onChange={(e) => set({ order: split(e.currentTarget.value) })} />}
-      />
-      <SettingsRow
-        title={ta("maxPriceIn")}
-        description={ta("maxRateDesc")}
-        control={<input class="settings-input" inputmode="decimal" aria-label={ta("maxPriceIn")} disabled={props.disabled} value={props.value.maxPriceInput ?? ""} onChange={(e) => set({ maxPriceInput: num(e.currentTarget.value) })} />}
-      />
-      <SettingsRow
-        title={ta("maxPriceOut")}
-        control={<input class="settings-input" inputmode="decimal" aria-label={ta("maxPriceOut")} disabled={props.disabled} value={props.value.maxPriceOutput ?? ""} onChange={(e) => set({ maxPriceOutput: num(e.currentTarget.value) })} />}
       />
     </>
   );
@@ -201,7 +191,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
         </label>
         <label class="pm-acc-field pm-acc-span">
           <span>{ta("presetModels")}</span>
-          <textarea class="settings-input" required spellcheck={false} placeholder="groq/llama-3.3-70b-versatile" disabled={busy()} value={d().models} onInput={(e) => patch({ models: e.currentTarget.value })} />
+          <textarea class="settings-input" required spellcheck={false} placeholder="groq/openai/gpt-oss-120b" disabled={busy()} value={d().models} onInput={(e) => patch({ models: e.currentTarget.value })} />
         </label>
         <label class="pm-acc-field">
           <span>{ta("presetTemperature")}</span>

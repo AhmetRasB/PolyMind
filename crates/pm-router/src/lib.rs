@@ -26,6 +26,8 @@ use state::*;
 use stats::{StatAcc, StatsBook};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// A sign-in CLI check runs the tool (`--version`, `auth status`): slower than an HTTP probe.
+const CLI_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The model router. Implements [`ModelRouter`].
 pub struct Router {
@@ -111,15 +113,25 @@ impl Router {
         if let Some(v) = store.kv_get(KV_MODELS).await? {
             if let Ok(list) = serde_json::from_value::<Vec<ModelInfo>>(v) {
                 for m in list {
+                    // re-apply the catalog's current knowledge (free flags, retired defaults) to the cached listing
+                    let m = match st.config(&m.provider) {
+                        Some(cfg) => enrich_model(&cfg, m),
+                        None => m,
+                    };
                     st.models.entry(m.provider.clone()).or_default().push(m);
                 }
             }
+        }
+        if store.kv_get(KV_MODELS_V1).await.ok().flatten().is_some() {
+            // stale free flags; the background refresh lists the models again
+            let _ = store.kv_delete(KV_MODELS_V1).await;
         }
         if let Some(v) = store.kv_get(KV_COOLDOWNS).await? {
             let now = now_ms();
             if let Ok(c) = serde_json::from_value::<PersistedCooldowns>(v) {
                 st.model_cooldown = c.models.into_iter().filter(|(_, t)| *t > now).collect();
                 st.provider_cooldown = c.providers.into_iter().filter(|(_, t)| *t > now).collect();
+                st.model_gone = c.gone.into_iter().filter(|(_, t)| *t > now).collect();
             }
         }
         let mut book = StatsBook::default();
@@ -208,6 +220,7 @@ impl Router {
             PersistedCooldowns {
                 models: st.model_cooldown.iter().filter(|(_, t)| **t > now).map(|(k, v)| (k.clone(), *v)).collect(),
                 providers: st.provider_cooldown.iter().filter(|(_, t)| **t > now).map(|(k, v)| (k.clone(), *v)).collect(),
+                gone: st.model_gone.iter().filter(|(_, t)| **t > now).map(|(k, v)| (k.clone(), *v)).collect(),
             }
         };
         if let Ok(v) = serde_json::to_value(&c) {
@@ -260,6 +273,9 @@ impl Router {
         let health = match cfg.auth {
             AuthMethod::ApiKey if !st.has_key(cfg) && keys.is_empty() => ProviderHealth::NoKey,
             AuthMethod::CliLogin if !cli_installed(cfg) => ProviderHealth::NotInstalled,
+            // checked: the tool cannot start, or its login expired / is not accepted
+            AuthMethod::CliLogin if st.cli_ready.get(&cfg.id).is_some_and(|r| r.installed == Some(false)) => ProviderHealth::NotInstalled,
+            AuthMethod::CliLogin if st.cli_ready.get(&cfg.id).is_some_and(|r| r.logged_in == Some(false)) => ProviderHealth::AuthError,
             AuthMethod::None if cfg.tier == ProviderTier::Local && !st.local_running.contains(&cfg.id) => {
                 if stored_health == ProviderHealth::Down {
                     ProviderHealth::Down
@@ -396,6 +412,13 @@ impl Router {
         if cfg.tier == ProviderTier::Local {
             self.detect_local_runtimes().await;
         }
+        // A manual test is how a model marked unavailable (404 / 410) gets another chance.
+        self.clear_unavailable(&cfg.id).await;
+        if cfg.auth == AuthMethod::CliLogin && cli_installed(&cfg) {
+            let provider = self.factory.build(&cfg, None);
+            let res = tokio::time::timeout(CLI_CHECK_TIMEOUT, provider.health()).await;
+            self.note_cli_check(&cfg.id, res.ok());
+        }
         let now = now_ms();
         let need_key = cfg.auth == AuthMethod::ApiKey;
         let mut plan = self.key_plan(&cfg, now, false);
@@ -437,7 +460,10 @@ impl Router {
                             if !models.is_empty() {
                                 st.models.insert(cfg.id.clone(), models);
                             }
-                            st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                            // a CLI lists its models even when signed out: keep the sign-in state its check found
+                            if !st.cli_ready.get(&cfg.id).is_some_and(|r| r.known_not_ready()) {
+                                st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                            }
                             if let Some(label) = &cred.label {
                                 if let Some(k) = st.keys.get_mut(&cfg.id).and_then(|l| l.iter_mut().find(|k| &k.label == label)) {
                                     k.last_error = None;
@@ -460,12 +486,73 @@ impl Router {
     }
 
     fn note_probe_error(&self, provider_id: &str, cred: &routing::Cred, e: &ProviderError) {
+        let text = scrub_account_ids(&e.to_string());
         let mut st = self.st.write().unwrap();
-        st.health.insert(provider_id.to_string(), (map_health(e), Some(e.to_string())));
+        st.health.insert(provider_id.to_string(), (map_health(e), Some(text.clone())));
         if let Some(label) = &cred.label {
             if let Some(k) = st.keys.get_mut(provider_id).and_then(|l| l.iter_mut().find(|k| &k.label == label)) {
-                k.last_error = Some(e.to_string());
+                k.last_error = Some(text);
             }
+        }
+    }
+
+    /// Record a sign-in CLI check (`None` = it did not answer in time: nothing learned).
+    fn note_cli_check(&self, provider_id: &str, res: Option<Result<(), ProviderError>>) {
+        let Some(res) = res else { return };
+        let mut st = self.st.write().unwrap();
+        let r = match &res {
+            Ok(()) => CliReadiness { installed: Some(true), logged_in: Some(true) },
+            Err(ProviderError::Unsupported { .. }) => CliReadiness { installed: Some(false), logged_in: None },
+            Err(ProviderError::Auth { .. }) => CliReadiness { installed: Some(true), logged_in: Some(false) },
+            Err(_) => return,
+        };
+        st.cli_ready.insert(provider_id.to_string(), r);
+        match res {
+            Ok(()) => {
+                st.provider_cooldown.remove(provider_id);
+                st.health.insert(provider_id.to_string(), (ProviderHealth::Ok, None));
+            }
+            Err(e) => {
+                let h = if r.installed == Some(false) { ProviderHealth::NotInstalled } else { ProviderHealth::AuthError };
+                st.health.insert(provider_id.to_string(), (h, Some(scrub_account_ids(&e.to_string()))));
+            }
+        }
+    }
+
+    /// What the Accounts page found for a sign-in CLI (`installed` / `logged_in`, `None` = could not tell). A CLI that is
+    /// known not installed or signed out is not offered by routing until a later check finds it ready.
+    pub fn set_cli_readiness(&self, provider_id: &str, installed: Option<bool>, logged_in: Option<bool>) {
+        let mut st = self.st.write().unwrap();
+        let r = CliReadiness { installed, logged_in: if installed == Some(false) { None } else { logged_in } };
+        if r.installed == Some(true) && r.logged_in == Some(true) {
+            st.provider_cooldown.remove(provider_id);
+            if st.health.get(provider_id).is_some_and(|h| matches!(h.0, ProviderHealth::AuthError | ProviderHealth::NotInstalled)) {
+                st.health.remove(provider_id);
+            }
+        }
+        st.cli_ready.insert(provider_id.to_string(), r);
+    }
+
+    /// Models that answered 404 / 410 and are not offered until the given time (`provider/model`, until ms).
+    pub fn unavailable_models(&self) -> Vec<(String, i64)> {
+        let now = now_ms();
+        let st = self.st.read().unwrap();
+        let mut v: Vec<(String, i64)> = st.model_gone.iter().filter(|(_, t)| **t > now).map(|(k, t)| (k.clone(), *t)).collect();
+        v.sort();
+        v
+    }
+
+    /// Give every model of a provider that was marked unavailable another chance.
+    pub async fn clear_unavailable(&self, provider_id: &str) {
+        let prefix = format!("{provider_id}/");
+        let changed = {
+            let mut st = self.st.write().unwrap();
+            let before = st.model_gone.len();
+            st.model_gone.retain(|k, _| !k.starts_with(&prefix));
+            before != st.model_gone.len()
+        };
+        if changed {
+            self.persist_cooldowns().await;
         }
     }
 
@@ -490,6 +577,8 @@ impl Router {
                 // not show another server's list until the next test/refresh.
                 st.models.remove(&cfg.id);
                 st.health.remove(&cfg.id);
+                let prefix = format!("{}/", cfg.id);
+                st.model_gone.retain(|k, _| !k.starts_with(&prefix));
             }
             st.custom.retain(|c| c.id != cfg.id);
             st.custom.push(cfg);
@@ -605,12 +694,9 @@ impl Router {
             model("gemini", "gemini/gemini-3.8-flash", &["gemini-cli/gemini-3.8-flash"]),
             model("deepseek", "deepseek/deepseek-v4-pro", &["deepseek/deepseek-flash", "huggingface/deepseek-ai/DeepSeek-V4.1-Flash", "ovh/DeepSeek-V4.1-Flash-1017"]),
             model("grok", "xai/grok-4.7", &["xai/grok-4.3"]),
-            model(
-                "llama",
-                "groq/llama-3.3-70b-versatile",
-                &["ovh/Meta-Llama-3_3-70B-Instruct", "nvidia/nemotron-3.5-lightning-30b-a3b"],
-            ),
-            model("groq", "groq/llama-3.3-70b-versatile", &["groq/openai/gpt-oss-120b"]),
+            // Groq retired its Llama models (404 since 2026-08): Llama comes from OVH, Groq's handle uses its successor.
+            model("llama", "ovh/Meta-Llama-3_3-70B-Instruct", &["nvidia/nemotron-3.5-lightning-30b-a3b"]),
+            model("groq", "groq/openai/gpt-oss-120b", &["groq/openai/gpt-oss-20b"]),
             model("mistral", "mistral/mistral-medium-latest", &["mistral/mistral-small-latest"]),
             model("kimi", "moonshot/kimi-k3.1-pro", &["nvidia/moonshotai/kimi-k3.1-pro", "huggingface/moonshotai/Kimi-K3.1-Pro"]),
             model("qwen", "qwen/qwen4-max", &["groq/qwen/qwen3.8-27b", "ovh/Qwen3.6-27B", "cerebras/qwen-3.8-27b"]),
@@ -687,13 +773,19 @@ impl ModelRouter for Router {
                 continue;
             }
             let provider = self.factory.build(&cfg, cred.as_ref().and_then(|c| c.secret.clone()));
+            let check_cli = cfg.auth == AuthMethod::CliLogin && cli_installed(&cfg);
             jobs.push(async move {
+                // a sign-in CLI that is on PATH may still be broken or signed out: check before offering its models
+                let cli = if check_cli { tokio::time::timeout(CLI_CHECK_TIMEOUT, provider.health()).await.ok().map(Some) } else { None };
                 let res = tokio::time::timeout(PROBE_TIMEOUT, provider.list_models()).await;
-                (cfg, cred, res)
+                (cfg, cred, res, cli)
             });
         }
         let results = futures::future::join_all(jobs).await;
-        for (cfg, cred, res) in results {
+        for (cfg, cred, res, cli) in results {
+            if let Some(check) = cli {
+                self.note_cli_check(&cfg.id, check);
+            }
             match res {
                 Ok(Ok(models)) => {
                     let models: Vec<ModelInfo> = models.into_iter().filter(is_chat_model).map(|m| enrich_model(&cfg, m)).collect();
@@ -701,13 +793,15 @@ impl ModelRouter for Router {
                     if !models.is_empty() {
                         st.models.insert(cfg.id.clone(), models);
                     }
-                    st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                    if !st.cli_ready.get(&cfg.id).is_some_and(|r| r.known_not_ready()) {
+                        st.health.insert(cfg.id.clone(), (ProviderHealth::Ok, None));
+                    }
                 }
                 Ok(Err(e)) => {
                     if let Some(c) = &cred {
                         self.note_probe_error(&cfg.id, c, &e);
                     } else {
-                        self.st.write().unwrap().health.insert(cfg.id.clone(), (map_health(&e), Some(e.to_string())));
+                        self.st.write().unwrap().health.insert(cfg.id.clone(), (map_health(&e), Some(scrub_account_ids(&e.to_string()))));
                     }
                 }
                 Err(_) => {

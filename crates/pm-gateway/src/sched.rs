@@ -128,8 +128,30 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
+/// Sessions whose headless run the user stopped (Background runs > Stop), with the time of the stop. The engine
+/// reports a stopped run as an ordinary empty answer, so the scheduler looks here to record it as "cancelled".
+/// Session ids are unique across gateways, so one table serves them all.
+static STOPPED_SESSIONS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, i64>>> = std::sync::OnceLock::new();
+/// Marks older than this are dropped (a stop that never matched an automation run, e.g. a channel reply).
+const STOP_MARK_TTL_MS: i64 = 10 * 60_000;
+
+fn stopped_sessions() -> std::sync::MutexGuard<'static, std::collections::HashMap<String, i64>> {
+    STOPPED_SESSIONS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Was the run in `session_id` that started at `started_ms` stopped by the user? Consumes the mark. A mark set before
+/// the run started belongs to an earlier run of the same session and does not count.
+fn take_stop_mark(session_id: &str, started_ms: i64) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    stopped_sessions().remove(session_id).is_some_and(|at| at >= started_ms)
+}
+
 /// What one execution produced (the run record is built from it).
 struct RunOutcome {
+    /// The user stopped the run before it finished.
+    cancelled: bool,
     outcome: Result<(String, String), String>,
     model: Option<String>,
     tokens: u64,
@@ -360,6 +382,7 @@ impl Gateway {
         let finished = now_ms();
         // Run history (status, duration, tokens, error): one row per execution.
         let (status, error, summary, sid) = match &res.outcome {
+            Ok((sid, text)) if res.cancelled => ("cancelled", None, Some(truncate(text.trim(), 2000)).filter(|t| !t.is_empty()), Some(sid.clone())),
             Ok((sid, text)) => ("ok", None, Some(truncate(text.trim(), 2000)).filter(|t| !t.is_empty()), Some(sid.clone())),
             Err(e) => ("error", Some(truncate(e, 1000)), None, None),
         };
@@ -444,6 +467,23 @@ impl Gateway {
         self.auto_started.lock().unwrap().clone()
     }
 
+    /// The user stopped the windowless run working in `session_id` (Background runs > Stop). Call it before cancelling
+    /// the run: when that run belongs to an automation, its history row then says "cancelled" instead of "ok".
+    pub fn note_session_stopped(&self, session_id: &str) {
+        let now = now_ms();
+        let mut m = stopped_sessions();
+        m.retain(|_, at| now - *at < STOP_MARK_TTL_MS);
+        m.insert(session_id.to_string(), now);
+    }
+
+    /// Is `id` outside its active hours right now? Manual runs follow the window like scheduled ones (the editor says
+    /// so); `false` for an unknown id or one with no window.
+    pub fn outside_active_hours(&self, id: &str) -> bool {
+        self.get_automation(id)
+            .and_then(|a| a.active_hours)
+            .is_some_and(|h| !in_active_hours(&h, Local::now().time()))
+    }
+
     /// Start an automation in the background (the "Run now" button). Returns as soon as it started; progress and the
     /// outcome show up as an automation event and in the run history.
     pub fn start_automation_now(self: &Arc<Self>, id: &str) -> PmResult<()> {
@@ -495,9 +535,12 @@ impl Gateway {
             Some(id) => self.store.get_session(id).await.ok().flatten().map(|m| m.total_tokens).unwrap_or(0),
             None => 0,
         };
+        let run_started = now_ms();
         let outcome = self.runner.run_with_policy(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone()).await;
         let finished = now_ms();
+        let cancelled = matches!(&outcome, Ok((sid, _)) if take_stop_mark(sid, run_started));
         let (sid, text, result_str, err) = match &outcome {
+            Ok((sid, text)) if cancelled => (sid.clone(), text.clone(), "stopped".to_string(), None),
             Ok((sid, text)) => {
                 let silent = a.allow_silent && text.trim() == "NO_REPLY";
                 (sid.clone(), text.clone(), if silent { "NO_REPLY".to_string() } else { truncate(text, 500) }, None)
@@ -547,7 +590,11 @@ impl Gateway {
         }
         if let Some(e) = err {
             self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' failed: {e}", a.name) });
-            return RunOutcome { outcome: Err(e), model, tokens, delivered: false, delivery_error: None };
+            return RunOutcome { cancelled: false, outcome: Err(e), model, tokens, delivered: false, delivery_error: None };
+        }
+        if cancelled {
+            // a stopped run delivers nothing: its answer is incomplete
+            return RunOutcome { cancelled, outcome: Ok((sid, text)), model, tokens, delivered: false, delivery_error: None };
         }
         let (mut delivered, mut delivery_error) = (false, None);
         if !(a.allow_silent && text.trim() == "NO_REPLY") && !text.trim().is_empty() {
@@ -559,7 +606,7 @@ impl Gateway {
                 }
             }
         }
-        RunOutcome { outcome: Ok((sid, text)), model, tokens, delivered, delivery_error }
+        RunOutcome { cancelled: false, outcome: Ok((sid, text)), model, tokens, delivered, delivery_error }
     }
 
     async fn deliver(&self, a: &Automation, text: &str) -> PmResult<()> {
@@ -640,6 +687,98 @@ mod tests {
         assert!(!in_active_hours("22:00-06:00", t(12, 0)));
         // garbage = always on
         assert!(in_active_hours("whenever", t(12, 0)));
+    }
+
+    fn automation(id: &str, session: &str, hours: Option<&str>) -> Automation {
+        Automation {
+            id: id.into(),
+            name: id.into(),
+            enabled: true,
+            schedule: Schedule::Every { minutes: 60 },
+            prompt: "p".into(),
+            agent_profile_id: None,
+            target: None,
+            cwd: None,
+            delivery: Delivery::Session { session_id: Some(session.into()) },
+            active_hours: hours.map(str::to_string),
+            allow_silent: false,
+            last_run_at: None,
+            next_run_at: None,
+            last_result: None,
+            permissions: None,
+            webhook_secret: None,
+        }
+    }
+
+    async fn wait_for(mut f: impl FnMut() -> bool) -> bool {
+        for _ in 0..200 {
+            if f() {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        false
+    }
+
+    #[test]
+    fn stop_marks_only_count_for_runs_that_started_before_the_stop() {
+        let sid = format!("stop-mark-{}", new_id());
+        assert!(!take_stop_mark(&sid, 0));
+        stopped_sessions().insert(sid.clone(), 1_000);
+        assert!(!take_stop_mark(&sid, 2_000), "a mark from an earlier run of the same session");
+        assert!(!take_stop_mark(&sid, 0), "the mark is consumed");
+        stopped_sessions().insert(sid.clone(), 3_000);
+        assert!(take_stop_mark(&sid, 2_000));
+        assert!(!take_stop_mark("", 0));
+    }
+
+    /// A run the user stops (Background runs > Stop) is recorded as cancelled, not as a finished "ok" run, and
+    /// delivers nothing. The next run of the same session is an ordinary one again.
+    #[tokio::test]
+    async fn a_stopped_run_is_recorded_as_cancelled() {
+        use crate::tests_support::*;
+        let store = Arc::new(MemStore::default());
+        let runner = Arc::new(EchoRunner::default());
+        let gw = Gateway::new(FakeRouter::new(vec![]), store, Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        gw.init().await.unwrap();
+        let sid = format!("stopped-{}", new_id());
+        gw.save_automation(automation("stopme", &sid, None)).await.unwrap();
+
+        let hold = runner.hold.clone().write_owned().await;
+        gw.start_automation_now("stopme").unwrap();
+        assert!(wait_for(|| !runner.calls.lock().unwrap().is_empty()).await);
+        gw.note_session_stopped(&sid);
+        drop(hold);
+        assert!(wait_for(|| !gw.running_automations().contains_key("stopme")).await);
+        let runs = gw.list_automation_runs(Some("stopme")).await;
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].status, "cancelled");
+        assert!(!runs[0].delivered);
+
+        gw.start_automation_now("stopme").unwrap();
+        assert!(wait_for(|| runner.calls.lock().unwrap().len() == 2 && !gw.running_automations().contains_key("stopme")).await);
+        let runs = gw.list_automation_runs(Some("stopme")).await;
+        assert_eq!(runs[0].status, "ok", "{runs:?}");
+        gw.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn manual_runs_know_about_active_hours() {
+        use crate::tests_support::*;
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), Arc::new(EchoRunner::default()));
+        gw.init().await.unwrap();
+        let now = Local::now().time();
+        // a one-hour window that ends right now (the end minute is exclusive), and one that covers all day
+        let start = (now - chrono::Duration::hours(1)).format("%H:%M").to_string();
+        let end = now.format("%H:%M").to_string();
+        gw.save_automation(automation("closed", "s-closed", Some(&format!("{start}-{end}")))).await.unwrap();
+        gw.save_automation(automation("open", "s-open", Some("00:00-00:00"))).await.unwrap();
+        gw.save_automation(automation("none", "s-none", None)).await.unwrap();
+        assert!(gw.outside_active_hours("closed"));
+        assert!(!gw.outside_active_hours("open"));
+        assert!(!gw.outside_active_hours("none"));
+        assert!(!gw.outside_active_hours("missing"));
+        gw.shutdown().await;
     }
 
     #[test]

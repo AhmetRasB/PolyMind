@@ -29,7 +29,7 @@ const CH_STATE_PREFIX: &str = "gateway/channel_state/";
 /// Above this many per-chat locks, idle ones are dropped (webhook callers can name any number of chats).
 const MAX_IDLE_CHAT_LOCKS: usize = 256;
 
-const HELP: &str = "Polymind agent. Send a message to chat.\n/new - start a fresh session\n/model <provider/model> - switch model (e.g. groq/llama-3.3-70b-versatile, polymind/auto, polymind/free)\n/model - show the current model";
+const HELP: &str = "Polymind agent. Send a message to chat.\n/new - start a fresh session\n/model <provider/model> - switch model (e.g. groq/openai/gpt-oss-120b, polymind/auto, polymind/free)\n/model - show the current model";
 
 pub(crate) struct AbortOnDrop(pub JoinHandle<()>);
 impl Drop for AbortOnDrop {

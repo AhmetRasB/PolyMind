@@ -191,8 +191,11 @@ export function usableResolved(
  * A model is offered as a default only when it can actually run now: its provider is set up and, for a command line
  * tool, the tool is installed and not known to be signed out.
  */
-export function modelPickable(m: { usable: boolean; provider: string; kind: string }, clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined): boolean {
-  if (!m.usable) {
+export function modelPickable(
+  m: { usable: boolean; provider: string; kind: string; unavailable?: boolean },
+  clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined,
+): boolean {
+  if (!m.usable || m.unavailable) {
     return false;
   }
   if (m.kind !== "subscription") {
@@ -200,6 +203,34 @@ export function modelPickable(m: { usable: boolean; provider: string; kind: stri
   }
   const cli = clis?.find((c) => c.provider === m.provider);
   return cli ? cli.installed && cli.loggedIn !== false : true;
+}
+
+export type NotReadyReason = "modelGone" | "providerOff" | "cliNotReady" | "needsSetup";
+
+/**
+ * Why a model cannot be picked now, for the hint next to it: the provider retired it, its provider is switched off
+ * (the key is still there), its command line tool is missing or signed out, or the provider is not set up.
+ */
+export function notReadyReason(
+  m: { usable: boolean; provider: string; kind: string; unavailable?: boolean; providerEnabled?: boolean },
+  clis: { provider: string; installed: boolean; loggedIn: boolean | null }[] | null | undefined,
+): NotReadyReason | null {
+  if (modelPickable(m, clis)) {
+    return null;
+  }
+  if (m.unavailable) {
+    return "modelGone";
+  }
+  if (m.kind === "subscription") {
+    const cli = clis?.find((c) => c.provider === m.provider);
+    if (cli && (!cli.installed || cli.loggedIn === false)) {
+      return "cliNotReady";
+    }
+  }
+  if (m.providerEnabled === false) {
+    return "providerOff";
+  }
+  return "needsSetup";
 }
 
 /**

@@ -20,7 +20,7 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { aliasProblem, modelPickable, searchMatches, usableResolved } from "./logic.ts";
+import { aliasProblem, modelPickable, notReadyReason, searchMatches, usableResolved } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -41,7 +41,7 @@ function DefaultsSection() {
       if (ref && ref !== AUTO_REF && !list.some((o) => o.value === ref) && !extra.some((o) => o.value === ref)) {
         // A saved default whose provider is not ready any more: show its name and why, never the raw id.
         const known = (models() ?? []).find((m) => m.ref === ref);
-        extra.push({ value: ref, label: known ? `${modelLabel(known)} (${ta("needsSetup")})` : localizeName(ref.split("/").slice(1).join("/") || ref) });
+        extra.push({ value: ref, label: known ? `${modelLabel(known)} (${ta(notReadyReason(known, clis()) ?? "needsSetup")})` : localizeName(ref.split("/").slice(1).join("/") || ref) });
       }
     }
     return [includeSame ? { value: "", label: ta("samePlan") } : { value: AUTO_REF, label: ta("autoModel") }, ...extra, ...list];
@@ -301,9 +301,7 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
           <span class="settings-row__desc pm-acc-meta">
             <span>{props.m.ref}</span>
             <Show when={props.m.contextWindow}>{(c) => <span>{ta("context", { n: formatCount(c()) })}</span>}</Show>
-            <Show when={!modelPickable(props.m, clis())}>
-              <span>{ta("needsSetup")}</span>
-            </Show>
+            <Show when={notReadyReason(props.m, clis())}>{(why) => <span>{ta(why())}</span>}</Show>
           </span>
           <span class="settings-row__desc pm-acc-meta">
             <Show when={s() && s()!.requests > 0} fallback={<span>{ta("noStats")}</span>}>
@@ -321,10 +319,10 @@ function ModelRow(props: { m: ModelView; isDefault: boolean; isPlan: boolean }) 
           </span>
         </div>
         <div class="settings-row__control">
-          <button type="button" class={props.isDefault ? "btn btn--sm active" : "btn btn--sm"} disabled={busy() || props.isDefault || !pickable()} title={pickable() ? undefined : ta("needsSetup")} onClick={() => void set({ model: props.m.ref })}>
+          <button type="button" class={props.isDefault ? "btn btn--sm active" : "btn btn--sm"} disabled={busy() || props.isDefault || !pickable()} title={pickable() ? undefined : ta(notReadyReason(props.m, clis()) ?? "needsSetup")} onClick={() => void set({ model: props.m.ref })}>
             {props.isDefault ? ta("isDefault") : ta("setDefault")}
           </button>
-          <button type="button" class={props.isPlan ? "btn btn--sm active" : "btn btn--sm btn--ghost"} disabled={busy() || (!props.isPlan && !pickable())} title={!props.isPlan && !pickable() ? ta("needsSetup") : undefined} onClick={() => void set({ planModel: props.isPlan ? null : props.m.ref })}>
+          <button type="button" class={props.isPlan ? "btn btn--sm active" : "btn btn--sm btn--ghost"} disabled={busy() || (!props.isPlan && !pickable())} title={!props.isPlan && !pickable() ? ta(notReadyReason(props.m, clis()) ?? "needsSetup") : undefined} onClick={() => void set({ planModel: props.isPlan ? null : props.m.ref })}>
             {props.isPlan ? ta("isPlan") : ta("setPlan")}
           </button>
         </div>

@@ -10,9 +10,10 @@ From the repository root:
 ```sh
 cd apps/ui
 pnpm install --frozen-lockfile
-REMOTE_RELAY_ORIGIN=https://polymind-relay.agotasoft.com pnpm build:remote   # -> apps/ui/dist/remote-ui
 git checkout pnpm-workspace.yaml                                              # pnpm may rewrite it
-cd ../..
+cd ui                                                                         # the build:remote script lives in apps/ui/ui
+REMOTE_RELAY_ORIGIN=https://polymind-relay.agotasoft.com pnpm build:remote   # -> apps/ui/dist/remote-ui
+cd ../../..
 docker build -f crates/pm-relay/deploy/pwa/Dockerfile \
   --build-arg RELAY_ORIGIN=https://polymind-relay.agotasoft.com \
   -t "$REGISTRY/polymind-pwa:$(git rev-parse --short HEAD)" .

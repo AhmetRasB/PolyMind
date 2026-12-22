@@ -259,8 +259,19 @@ impl SqliteStore {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let conn = Connection::open(path).map_err(db)?;
-        Self::init(conn, true)
+        // Several processes (or windows) can open a new file at the same moment. Switching the journal to WAL and the
+        // first migration do not always wait for the busy timeout, so a "locked" answer is tried again for a while.
+        let mut tries = 0;
+        loop {
+            let conn = Connection::open(path).map_err(db)?;
+            match Self::init(conn, true) {
+                Err(e) if tries < 40 && { let m = e.to_string(); m.contains("locked") || m.contains("busy") } => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                r => return r,
+            }
+        }
     }
 
     pub fn open_in_memory() -> PmResult<Arc<Self>> {

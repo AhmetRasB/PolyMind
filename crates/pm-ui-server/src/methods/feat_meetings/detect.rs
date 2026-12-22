@@ -3,6 +3,7 @@
 //! once for "Automation" access to each browser, which is why that part is off until the user enables it.
 
 use std::collections::HashSet;
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use serde::Serialize;

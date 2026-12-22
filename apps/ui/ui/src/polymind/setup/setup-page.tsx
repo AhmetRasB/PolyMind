@@ -11,6 +11,7 @@ import { addKey, advertised, bindApp, loadProviders, METHOD, providers, removeKe
 import { sanitizeDescription } from "../accounts/logic.ts";
 import { GENERIC_STEPS, GUIDES } from "./guides.ts";
 import { markSetupDone } from "./first-run.ts";
+import { gatewayRevision } from "../shell/gateway-revision.ts";
 import { addedKeyLabel, orderPicked, pickedForMore } from "./logic.ts";
 import { apiKeyProblem, cleanSecretValue, knownServerError } from "../secrets/logic.ts";
 import { tsec } from "../secrets/strings.ts";
@@ -25,6 +26,7 @@ const rankOf = (p: ProviderView) => GUIDES[p.id]?.rank ?? 50;
 export function SetupPage() {
   const app = useApplication();
   bindApp(app);
+  const connected = () => (gatewayRevision(), app.gateway.snapshot.phase === "connected");
   const [step, setStep] = createSignal<Step>("welcome");
   const [picked, setPicked] = createSignal<string[]>([]);
   const [index, setIndex] = createSignal(0);
@@ -188,7 +190,7 @@ export function SetupPage() {
         <p>{L(SS.subtitle)}</p>
       </header>
 
-      <Show when={advertised(METHOD.providers)} fallback={<p class="pm-setup__muted">{L(SS.unavailable)}</p>}>
+      <Show when={advertised(METHOD.providers)} fallback={<p class="pm-setup__muted">{L(connected() ? SS.unavailable : SS.reconnecting)}</p>}>
         <Show when={step() === "welcome"}>
           <section class="pm-setup__card">
             <h2>{L(SS.welcomeTitle)}</h2>

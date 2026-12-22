@@ -2,16 +2,18 @@
 // English for locales other than Turkish. The route title/subtitle used by the sidebar live in the regular catalogs
 // (tabs.channels / subtitles.channels).
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { localizeBuiltinAgentName } from "../server-text.ts";
 
 type Entry = readonly [en: string, tr: string];
 
 const S = {
   unavailable: ["Channels are not available on this gateway.", "Kanallar bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… Channels show again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince kanallar yeniden görünür."],
   loading: ["Loading channels…", "Kanallar yükleniyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
-  cancel: ["Cancel", "İptal"],
+  cancel: ["Cancel", "Vazgeç"],
   show: ["Show", "Göster"],
   hide: ["Hide", "Gizle"],
   intro: [
@@ -184,4 +186,9 @@ export function tc(key: ChannelStringKey, params?: Record<string, string | numbe
   const entry: Entry = S[key];
   const text = getLocale() === "tr" ? entry[1] : entry[0];
   return params ? text.replace(/\{(\w+)\}/g, (_, k: string) => String(params[k] ?? `{${k}}`)) : text;
+}
+
+/** An agent's name in the UI language. The server lists built-in agents (id `builtin:<name>`) in English. */
+export function agentLabel(agent: { id: string; name: string }): string {
+  return localizeBuiltinAgentName(agent.name, agent.id.startsWith("builtin:"));
 }

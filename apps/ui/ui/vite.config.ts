@@ -37,6 +37,8 @@ import { controlUiNavigationPreloadsPlugin } from "./config/control-ui-navigatio
 import { controlUiPluginDistributionsPlugin } from "./config/control-ui-plugin-distributions.ts";
 import { controlUiSocialCardPlugin } from "./config/control-ui-social-card.ts";
 import { controlUiSolidPlugin } from "./config/control-ui-solid.ts";
+import { controlUiNodeTestEntriesPlugin } from "./config/control-ui-node-test-entries.ts";
+import { controlUiSourcemapEnabled } from "./config/control-ui-sourcemap.ts";
 import { extractControlUiStartupAssetPaths } from "./config/control-ui-startup-assets.ts";
 import { inlineControlUiStatusSidebar } from "./config/control-ui-status-sidebar.ts";
 import { controlUiUpdateCachePlugins } from "./config/control-ui-update-cache.ts";
@@ -719,18 +721,7 @@ function controlUiBuildOutputPlugin(
           publicDir,
           copiedInputs,
         );
-        const inputs = [...new Set([...this.getModuleIds(), ...copiedInputs])]
-          .map((file) => file.split("?")[0])
-          .filter((file): file is string => Boolean(file && path.isAbsolute(file)))
-          .map((file) => path.relative(repoRoot, file).split(path.sep).join("/"))
-          .filter(
-            (file) =>
-              !file.startsWith("../") &&
-              !file.includes("node_modules/") &&
-              fs.statSync(path.join(repoRoot, file), { throwIfNoEntry: false })?.isFile(),
-          )
-          .toSorted();
-        fs.writeFileSync(path.join(buildOutDir, ".build-inputs.json"), JSON.stringify(inputs));
+        // POLYMIND: the upstream `.build-inputs.json` list of source files is not written into the shipped bundle.
         this.environment.logger.info(
           `Control UI deferred offline inventory: ${deferred.count} assets, ${deferred.rawBytes} B raw`,
         );
@@ -879,7 +870,8 @@ export default function controlUiViteConfig(
       outDir: options.outDir ?? outDir,
       emptyOutDir: true,
       reportCompressedSize: false,
-      sourcemap: buildInfo.release ? "hidden" : true,
+      // POLYMIND: no source maps in the shipped bundle; set POLYMIND_UI_SOURCEMAP=1 for a local debug build.
+      sourcemap: controlUiSourcemapEnabled(),
       modulePreload: {
         polyfill: false,
         resolveDependencies: resolveModulePreloadDependencies,
@@ -905,6 +897,7 @@ export default function controlUiViteConfig(
       ...(devGateway ? { proxy: devGateway.proxy } : {}),
     },
     plugins: [
+      ...(process.env.VITEST ? [controlUiNodeTestEntriesPlugin()] : []),
       controlUiSolidPlugin(),
       peleClassicBundlePlugin(),
       controlUiIsolatedDesktopRuntimePlugin(),

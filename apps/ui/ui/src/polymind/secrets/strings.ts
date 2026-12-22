@@ -8,6 +8,7 @@ const S = {
     "Bu bilgisayarın güvenli anahtar zincirinde tutulan API anahtarları. Burada yalnızca adlar ve durum görünür, değerler asla.",
   ],
   unavailable: ["Secrets are not available on this gateway.", "Gizli bilgiler bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… Secrets show again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince gizli bilgiler yeniden görünür."],
   loading: ["Loading…", "Yükleniyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],

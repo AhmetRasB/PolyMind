@@ -12,6 +12,7 @@ const S = {
     "Beş model (veya CLI ajanı) görevinizi sırayla değerlendirir: mimar, geliştirici, inceleyici, güvenlik, test ve sentez. Ardından Planı Uygula kod, inceleme, test, arayüz derlemesi ve yayınlamayı çalıştırır.",
   ],
   unavailable: ["The council is not available on this gateway.", "Konsey bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… The council shows again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince konsey yeniden görünür."],
   loading: ["Loading council…", "Konsey yükleniyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],

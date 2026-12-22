@@ -1234,7 +1234,7 @@ export function CouncilPage() {
           <div class="council">
             <Show
               when={connected() && supported()}
-              fallback={<SettingsEmpty message={connected() ? tc("unavailable") : tc("loading")} />}
+              fallback={<SettingsEmpty message={connected() ? tc("unavailable") : tc("reconnecting")} />}
             >
               <Show when={S.error()}>
                 {(err) => (

@@ -254,8 +254,10 @@ export function SecretsPage() {
             <Show
               when={advertised(METHOD)}
               fallback={
-                <Show when={connected() && helloKnown()} fallback={<SettingsLoadingSkeleton label={tsec("loading")} rows={4} />}>
-                  <SettingsEmpty message={tsec("unavailable")} />
+                <Show when={connected()} fallback={<SettingsEmpty message={tsec("reconnecting")} />}>
+                  <Show when={helloKnown()} fallback={<SettingsLoadingSkeleton label={tsec("loading")} rows={4} />}>
+                    <SettingsEmpty message={tsec("unavailable")} />
+                  </Show>
                 </Show>
               }
             >

@@ -13,6 +13,7 @@ import {
   installStaleChunkReloadListener,
 } from "./app/stale-chunk-reload.ts";
 import { refreshControlUiServiceWorker } from "./app/sw-refresh.ts";
+import { reportServiceWorkerRegistrationError } from "./app/sw-registration-log.ts";
 import { CONTROL_UI_BUILD_INFO, controlUiWorkerActivationRetires } from "./build-info.ts";
 import { needsIpadKeyboardAccessoryClearance } from "./lib/browser-platform.ts";
 import { installKeyboardHints } from "./lib/keyboard-hints.ts";
@@ -99,7 +100,7 @@ export async function startControlUi(
         return refresh();
       })
       .catch((error: unknown) => {
-        console.warn("OpenClaw service worker registration failed.", error);
+        reportServiceWorkerRegistrationError(error); // POLYMIND: quiet when the browser refuses workers
       });
   } else if (!isProd && ownsServiceWorker && "serviceWorker" in navigator) {
     void navigator.serviceWorker.getRegistrations().then((registrations) => {

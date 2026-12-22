@@ -9,6 +9,7 @@ export const SS = {
   title: ["Set up your models", "Modellerinizi kurun"],
   subtitle: ["Get free API keys step by step. Takes a few minutes and you can redo it any time.", "Ücretsiz API anahtarlarını adım adım alın. Birkaç dakika sürer, istediğiniz zaman tekrar yapabilirsiniz."],
   unavailable: ["Setup is not available on this gateway.", "Kurulum bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… Setup shows again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince kurulum yeniden görünür."],
   loading: ["Loading providers…", "Sağlayıcılar yükleniyor…"],
   noProviders: ["This gateway offers no free providers that need a key.", "Bu ağ geçidinde anahtar isteyen ücretsiz sağlayıcı yok."],
   retry: ["Retry", "Yeniden dene"],

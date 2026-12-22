@@ -65,7 +65,7 @@ import {
   type KindView,
   type PairingView,
 } from "./store.ts";
-import { kindReason, tc, type ChannelStringKey } from "./strings.ts";
+import { agentLabel, kindReason, tc, type ChannelStringKey } from "./strings.ts";
 import "./channels.css";
 
 type Editor = { mode: "add"; kind: KindView } | { mode: "edit"; id: string };
@@ -119,7 +119,7 @@ export function ChannelsPage() {
     <div class="pm-ch-page">
       <SettingsPageHeader title={t("tabs.channels")} subtitle={t("subtitles.channels")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={tc("unavailable")} />}>
+        <Show when={advertised(METHOD.list)} fallback={<SettingsUnavailable message={connected() ? tc("unavailable") : tc("reconnecting")} />}>
           <div class="pm-ch-stack" data-started={ready() ? "1" : "0"}>
             <p class="pm-ch-hint">{tc("intro")}</p>
             <Show when={notice()}>
@@ -139,7 +139,7 @@ export function ChannelsPage() {
             <Show
               when={data()}
               fallback={
-                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={tc("loading")} />}>
+                <Show when={!loadError() && connected()} fallback={<SettingsEmpty message={connected() ? tc("loading") : tc("reconnecting")} />}>
                   <SettingsLoadingSkeleton rows={4} />
                 </Show>
               }
@@ -248,7 +248,8 @@ function ChannelItem(props: { row: () => ChannelRow; editor: Editor | null; setE
   };
   const agentName = () => {
     const id = row().agentProfileId;
-    return id ? data()?.agents.find((a) => a.id === id)?.name : undefined;
+    const agent = id ? data()?.agents.find((a) => a.id === id) : undefined;
+    return agent ? agentLabel(agent) : undefined;
   };
   const editing = () => props.editor?.mode === "edit" && props.editor.id === row().id;
   const facts = () => {
@@ -532,7 +533,7 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
     return list;
   });
   const agentOptions = createMemo(() => {
-    const list = [{ value: "", label: tc("fAgentDefault") }, ...(data()?.agents ?? []).map((a) => ({ value: a.id, label: `${a.name} (@${a.handle})` }))];
+    const list = [{ value: "", label: tc("fAgentDefault") }, ...(data()?.agents ?? []).map((a) => ({ value: a.id, label: `${agentLabel(a)} (@${a.handle})` }))];
     // A deleted agent stays selected (and visible as such) until the user picks another one.
     const cur = agent();
     if (cur && !list.some((o) => o.value === cur)) {

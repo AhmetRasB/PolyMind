@@ -6,7 +6,8 @@ import {
 } from "@openclaw/normalization-core/error-coercion";
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import { t } from "../i18n/index.ts";
-import { localizeServerError } from "../polymind/common/server-errors.ts";
+import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
+import { localizeErrorValue, localizeServerError } from "../polymind/common/server-errors.ts";
 import { redactToolDetail } from "./browser-redact.ts";
 import {
   isProgrammingError,
@@ -25,6 +26,10 @@ export function formatUiError(error: unknown, fallback = ""): string {
   if (override !== undefined) {
     return override;
   }
+  // POLYMIND: gateway transport errors are matched by their code, not by the English text (S2-133).
+  if (gatewayTransportErrorCode(error)) {
+    return localizeErrorValue(error);
+  }
   let message = formatErrorMessage(error);
   for (const cause of collectErrorGraphCandidates(error, readErrorCauses)) {
     if (isProgrammingError(cause)) {
@@ -34,7 +39,7 @@ export function formatUiError(error: unknown, fallback = ""): string {
       message = message.replace(` | ${cause.message}`, "");
     }
   }
-  // POLYMIND: raw gateway/server texts ("gateway not connected", "unknown agent: x") become plain EN/TR text.
+  // POLYMIND: raw server texts ("unknown agent: x") become plain EN/TR text.
   return localizeServerError(redactToolDetail(message)) || fallback;
 }
 

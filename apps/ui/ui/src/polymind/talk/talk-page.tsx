@@ -158,7 +158,7 @@ export function TalkPage() {
     <div class="pm-talk-page" onKeyDown={onKeyDown}>
       <SettingsPageHeader title={t("tabs.talk")} subtitle={t("subtitles.talk")} />
       <SettingsWorkspace>
-        <Show when={advertised(METHOD.state) || !methodsKnown()} fallback={<SettingsUnavailable message={tt("unavailable")} />}>
+        <Show when={advertised(METHOD.state) || !methodsKnown()} fallback={<SettingsUnavailable message={connected() ? tt("unavailable") : tt("reconnecting")} />}>
           <div class="pm-talk-stack">
             <p class="pm-talk-hint">{tt("intro")}</p>
             <Show when={notice()}>

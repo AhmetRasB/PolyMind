@@ -32,6 +32,11 @@ const CONNECTION_LOST: Text = [
   "The connection to Polymind was interrupted. It reconnects by itself; try again in a moment.",
   "Polymind ile bağlantı kesildi. Bağlantı kendiliğinden yeniden kurulur; birazdan yeniden deneyin.",
 ];
+// The server refuses a connection with close code 1013 when too many windows are connected (S2-78).
+const TOO_MANY_WINDOWS: Text = [
+  "Too many Polymind windows are open. Close one, then try again.",
+  "Çok fazla Polymind penceresi açık. Birini kapatıp yeniden deneyin.",
+];
 const ABORTED: Text = ["The request was cancelled.", "İstek iptal edildi."];
 
 const pick = (text: Text, lang: ErrorLang) => (lang === "tr" ? text[1] : text[0]);
@@ -39,6 +44,7 @@ const pick = (text: Text, lang: ErrorLang) => (lang === "tr" ? text[1] : text[0]
 /** Transport errors: rewritten in every language. */
 const TRANSPORT: readonly (readonly [RegExp, Text])[] = [
   [/^(?:gateway not connected|not connected|gateway client stopped|gateway connection retired)\.?$/i, NOT_CONNECTED],
+  [/^gateway closed \(1013\)/i, TOO_MANY_WINDOWS],
   [/^gateway closed \(\d+\)/i, CONNECTION_LOST],
   [/^gateway transient pre-hello clean close$/i, CONNECTION_LOST],
   [/^gateway request aborted\b/i, ABORTED],
@@ -146,7 +152,7 @@ export function localizeServerError(message: string, lang: ErrorLang = getLocale
 export function localizeErrorValue(error: unknown, lang: ErrorLang = getLocale() === "tr" ? "tr" : "en"): string {
   const code = gatewayTransportErrorCode(error);
   if (code === "GATEWAY_CLOSED") {
-    return pick(CONNECTION_LOST, lang);
+    return pick((error as { closeCode?: number }).closeCode === 1013 ? TOO_MANY_WINDOWS : CONNECTION_LOST, lang);
   }
   if (code) {
     return pick(NOT_CONNECTED, lang);
@@ -166,5 +172,5 @@ export function isConnectionErrorValue(error: unknown): boolean {
 /** True for the transport errors above (the page can show a "reconnecting" state instead of a failure). */
 export function isConnectionError(message: string): boolean {
   const text = (message ?? "").trim();
-  return TRANSPORT.some(([re, out]) => out !== ABORTED && re.test(text));
+  return TRANSPORT.some(([re, out]) => out !== ABORTED && out !== TOO_MANY_WINDOWS && re.test(text));
 }

@@ -1,4 +1,8 @@
-import { GatewayPayloadLimitError } from "@openclaw/gateway-client/browser";
+import {
+  GATEWAY_NOT_CONNECTED,
+  GatewayPayloadLimitError,
+  gatewayTransportErrorCode,
+} from "@openclaw/gateway-client/browser";
 import { sleepWithAbort } from "@openclaw/retry";
 import type {
   SessionPlacement,
@@ -527,9 +531,8 @@ export async function startSessionPlacementInitialTurn(
     }
     if (
       error instanceof GatewayPayloadLimitError ||
-      (error instanceof Error &&
-        !(error instanceof GatewayRequestError) &&
-        error.message === "gateway not connected")
+      (!(error instanceof GatewayRequestError) &&
+        gatewayTransportErrorCode(error) === GATEWAY_NOT_CONNECTED)
     ) {
       return rejectBeforeDelivery(formatUiError(error), "send-not-started");
     }

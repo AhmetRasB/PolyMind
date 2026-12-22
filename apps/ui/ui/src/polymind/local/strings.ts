@@ -8,6 +8,7 @@ type Entry = readonly [en: string, tr: string];
 
 const S = {
   unavailable: ["Local models are not available on this gateway.", "Yerel modeller bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… Local models show again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince yerel modeller yeniden görünür."],
   loading: ["Detecting your hardware…", "Donanımınız algılanıyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],

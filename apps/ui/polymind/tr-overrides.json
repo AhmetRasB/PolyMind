@@ -256,6 +256,101 @@
       "tabs.worktrees",
       "Worktrees",
       "Çalışma ağaçları"
+    ],
+    [
+      "common.cancel",
+      "Cancel",
+      "Vazgeç"
+    ],
+    [
+      "nav.gateway.sectionLabel",
+      "Gateway",
+      "Sunucu"
+    ],
+    [
+      "tabs.connection",
+      "Gateway",
+      "Sunucu"
+    ],
+    [
+      "nav.gateway.openSettings",
+      "Gateway settings",
+      "Sunucu ayarları"
+    ],
+    [
+      "cron.form.activeHoursStart",
+      "From",
+      "Başlangıç saati"
+    ],
+    [
+      "chat.goals.sessionChanged",
+      "Session changed. Cancel and select Goal again.",
+      "Oturum değişti. Vazgeç'i seçin ve Hedef'i yeniden seçin."
+    ],
+    [
+      "connection.scopeUpgrade.pending",
+      "Ask an admin to approve this browser in Devices or run {command} on the Gateway. Retry checks the same request. Cancel stops waiting.",
+      "Bir yöneticiden Cihazlar bölümünde bu tarayıcıyı onaylamasını isteyin veya Gateway üzerinde {command} komutunu çalıştırın. Yeniden deneme aynı isteği kontrol eder. Vazgeç beklemeyi durdurur."
+    ],
+    [
+      "cron.form.transferDraftChanged",
+      "The automation changed. Your edits are still here. Copy what you want to keep, then choose Cancel to discard your edits and review the latest settings.",
+      "Otomasyon değişti. Düzenlemeleriniz hâlâ burada. Saklamak istediklerinizi kopyalayın, ardından düzenlemelerinizi silip en güncel ayarları incelemek için Vazgeç'i seçin."
+    ],
+    [
+      "cron.form.transferDraftMissing",
+      "This automation is no longer available. Your edits are still here. Copy what you want to keep, then choose Cancel to discard your edits and return to Automations.",
+      "Bu otomasyon artık kullanılamıyor. Düzenlemeleriniz hâlâ burada. Saklamak istediklerinizi kopyalayın, ardından düzenlemelerinizi silip Otomasyonlar'a dönmek için Vazgeç'i seçin."
+    ],
+    [
+      "cron.form.transferDraftUnavailable",
+      "Your edits are still here. When connected, choose Cancel to retry loading the latest settings. This keeps your draft.",
+      "Düzenlemeleriniz hâlâ burada. Bağlandığınızda en güncel ayarları yüklemeyi yeniden denemek için Vazgeç'i seçin. Bu işlem taslağınızı korur."
+    ],
+    [
+      "login.browserPair.alreadyApproved",
+      "The pairing request was already approved, so Cancel didn’t remove access. Choose Continue to connect.",
+      "Eşleştirme isteği zaten onaylandığı için Vazgeç seçeneği erişimi kaldırmadı. Bağlanmak için Devam et seçeneğini seçin."
+    ],
+    [
+      "memoryImport.actionToast.reviewImportPlan",
+      "Cancel, choose Refresh, and review the destination agent and selected files.",
+      "Vazgeç'i seçin, Yenile'yi seçin ve hedef aracıyı ve seçili dosyaları gözden geçirin."
+    ],
+    [
+      "memoryImport.actionToast.reviewRollbackAgent",
+      "Cancel, choose Refresh, and review the destination agent.",
+      "Vazgeç'i seçin, Yenile'yi seçin ve hedef ajanı gözden geçirin."
+    ],
+    [
+      "openclawId.errorUnlinkClawChanged",
+      "OpenClaw stopped the unlink because the Claw’s remote-access link changed. Select Cancel, then reopen Unlink from OpenClaw ID to review the current link.",
+      "Claw'ın uzaktan erişim bağlantısı değiştiği için OpenClaw bağlantıyı kaldırma işlemini durdurdu. Vazgeç'i seçin, ardından mevcut bağlantıyı incelemek için OpenClaw ID bağlantısını kaldır seçeneğini yeniden açın."
+    ],
+    [
+      "pluginsPage.credentials.referenceDiscardReadFailed.description",
+      "Your draft is still here. Try Cancel again.",
+      "Taslağınız hâlâ burada. Vazgeç'i yeniden deneyin."
+    ],
+    [
+      "profilePage.modelAccounts.statusFailed",
+      "Couldn’t check sign-in status. Select Check status or Cancel.",
+      "Oturum açma durumu kontrol edilemedi. Durumu kontrol et veya Vazgeç seçeneğini seçin."
+    ],
+    [
+      "terminal.uploadInvalidNativePath",
+      "OpenClaw can’t use the path returned for this file. Select Cancel to clear the batch.",
+      "OpenClaw, bu dosya için döndürülen yolu kullanamıyor. Dosya grubunu temizlemek için Vazgeç'i seçin."
+    ],
+    [
+      "terminal.uploadUnsafeCmdPath",
+      "OpenClaw can’t insert this path into Command Prompt because it contains % or !. Select Cancel to clear the batch.",
+      "OpenClaw, % veya ! içerdiği için bu yolu Komut İstemi'ne ekleyemiyor. Dosya grubunu temizlemek için Vazgeç'i seçin."
+    ],
+    [
+      "terminal.uploadUnsupportedShell",
+      "OpenClaw can’t insert uploaded file paths into {shell}. Select Cancel to clear the batch.",
+      "OpenClaw, yüklenen dosyaların yollarını {shell} kabuğuna ekleyemiyor. Dosya grubunu temizlemek için Vazgeç'i seçin."
     ]
   ],
   "replacements": [

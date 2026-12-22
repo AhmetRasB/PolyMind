@@ -15,6 +15,7 @@ import { POLYMIND_BRAND_NAME } from "./lib/polymind-brand.ts";
 import { isRouteAlias, isRouteHidden } from "./polymind/shell/route-gates.ts"; // POLYMIND: shell
 import { ps } from "./polymind/studio/i18n.ts"; // POLYMIND: studio
 import { ideNavText } from "./polymind/ide/nav-text.ts"; // POLYMIND: ide
+import { L as setupText, SS as SETUP_STRINGS } from "./polymind/setup/strings.ts"; // POLYMIND: setup
 
 export type NavigationRouteId = RouteId;
 export type ShellNavigationIntent = "sidebar-section";
@@ -345,6 +346,9 @@ export function titleForRoute(routeId: NavigationRouteId, translate = t): string
   if (routeId === "code") {
     return ideNavText("title"); // POLYMIND: ide
   }
+  if (routeId === "setup") {
+    return setupText(SETUP_STRINGS.title); // POLYMIND: setup (the wizard's own title, also in the mobile header)
+  }
   const [, titleKey] = NAVIGATION_PRESENTATION[routeId];
   return translate(titleKey);
 }
@@ -381,6 +385,9 @@ export function subtitleForRoute(routeId: NavigationRouteId, translate = t): str
   }
   if (routeId === "code") {
     return ideNavText("subtitle"); // POLYMIND: ide
+  }
+  if (routeId === "setup") {
+    return setupText(SETUP_STRINGS.subtitle); // POLYMIND: setup
   }
   const subtitleKey = NAVIGATION_PRESENTATION[routeId][2];
   return subtitleKey ? translate(subtitleKey) : "";

@@ -1,3 +1,4 @@
+import { GATEWAY_NOT_CONNECTED, GatewayTransportError } from "@openclaw/gateway-client/browser";
 import type { SessionsDescribeParams } from "../../../../packages/gateway-protocol/src/index.js";
 import type { GatewaySessionRow } from "../../api/types.ts";
 import {
@@ -94,7 +95,7 @@ export function createSessionDescribeReads(host: {
       if (options.refresh && options.client) {
         return options.client.request<Result>("sessions.describe", params, ...requestOptions);
       }
-      throw new Error("gateway not connected");
+      throw new GatewayTransportError(GATEWAY_NOT_CONNECTED);
     }
     const impliedAgentId = parseAgentSessionKey(params.key)?.agentId;
     const key = JSON.stringify([

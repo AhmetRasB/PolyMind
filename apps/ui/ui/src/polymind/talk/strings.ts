@@ -10,6 +10,7 @@ const S = {
     "Polymind ile sesli konuşun. Konuşmanız bir yazıya çevirme modeliyle metne dönüşür, sohbet yanıt verir ve yanıt bir ses modeliyle veya tarayıcınızın sesiyle okunur.",
   ],
   unavailable: ["Voice conversation is not available on this gateway.", "Sesli konuşma bu ağ geçidinde kullanılamıyor."],
+  reconnecting: ["Connecting to Polymind… Voice conversation shows again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince sesli konuşma yeniden görünür."],
   loading: ["Loading voice settings…", "Ses ayarları yükleniyor…"],
   notConnected: ["Not connected to the gateway. The voice settings load once the connection is back.", "Ağ geçidine bağlı değil. Bağlantı geri gelince ses ayarları yüklenir."],
   connectionLost: ["The connection to the gateway was lost, so the conversation was stopped.", "Ağ geçidiyle bağlantı koptuğu için konuşma durduruldu."],

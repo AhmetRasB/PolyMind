@@ -21,6 +21,7 @@ import {
   resolvePageGatewaySettings,
   type UiSettings,
 } from "./settings.ts";
+import { isLoopbackGatewayUrl } from "../polymind/shell/gateway-url-policy.ts"; // POLYMIND
 
 type NativeControlAuth = {
   gatewayUrl?: string | null;
@@ -185,15 +186,20 @@ export function resolveApplicationStartupSettings(
   );
   const params = new URLSearchParams(url.search);
   const hashParams = new URLSearchParams(url.hash.startsWith("#") ? url.hash.slice(1) : url.hash);
-  const gatewayUrlRaw = remoteIngress
+  const gatewayUrlParam = remoteIngress
     ? null
     : (params.get("gatewayUrl") ?? hashParams.get("gatewayUrl"));
+  // POLYMIND: only a loopback gateway may come from the page address (S2-78); the parameter is still removed below.
+  const gatewayUrlRejected = gatewayUrlParam != null && !isLoopbackGatewayUrl(gatewayUrlParam);
+  const gatewayUrlRaw = gatewayUrlRejected ? null : gatewayUrlParam;
   const nextGatewayUrl = normalizeOptionalString(gatewayUrlRaw) ?? "";
   const gatewayUrlChanged = Boolean(nextGatewayUrl && nextGatewayUrl !== settings.gatewayUrl);
   const queryToken = params.get("token");
   const hashToken = hashParams.get("token");
   const hasTokenParam = hashToken != null || queryToken != null;
-  const token = remoteIngress ? undefined : normalizeOptionalString(hashToken ?? queryToken);
+  // A token that came with a refused gateway address belongs to that other machine: ignore it too.
+  const token =
+    remoteIngress || gatewayUrlRejected ? undefined : normalizeOptionalString(hashToken ?? queryToken);
   const hasBootstrapTokenParam = !remoteIngress && hashParams.has("bootstrapToken");
   const bootstrapToken = normalizeOptionalString(hashParams.get("bootstrapToken"));
   const bootstrapProfile = normalizeOptionalString(

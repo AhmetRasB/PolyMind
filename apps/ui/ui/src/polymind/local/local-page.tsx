@@ -135,8 +135,10 @@ export function LocalModelsPage() {
           when={advertised(METHOD.recommend)}
           fallback={
             // Before the `hello` frame it is unknown whether the gateway has local models: load, do not say "not available".
-            <Show when={connected() && helloKnown(METHOD.recommend)} fallback={<SettingsLoadingSkeleton rows={5} />}>
-              <SettingsUnavailable message={tl("unavailable")} />
+            <Show when={connected()} fallback={<SettingsUnavailable message={tl("reconnecting")} />}>
+              <Show when={helloKnown(METHOD.recommend)} fallback={<SettingsLoadingSkeleton rows={5} />}>
+                <SettingsUnavailable message={tl("unavailable")} />
+              </Show>
             </Show>
           }
         >

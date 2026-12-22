@@ -79,7 +79,11 @@ export type WtErrorKey =
   | "errBranchExists"
   | "errRunActive"
   | "errLocked"
-  | "errNotWorktree";
+  | "errNotWorktree"
+  | "errNameRequired"
+  | "errOffline"
+  | "errFolderGone"
+  | "errNoCommits";
 
 /** Maps the server's fixed English worktree errors (and git's most common ones) to a translatable key with its
  *  values. Unknown text gives null and is shown as it is. */
@@ -104,6 +108,10 @@ export function worktreeError(message: string, code?: string | null): { key: WtE
   if ((r = /'(.+?)' is not a known branch\./s.exec(m))) {
     return { key: "errUnknownBranch", params: { branch: r[1] ?? "" } };
   }
+  if (/'HEAD' is not a known commit or branch/.test(m)) {
+    // a repository without any commit: there is nothing to start a worktree from
+    return { key: "errNoCommits", params: {} };
+  }
   if ((r = /'(.+?)' is not a known commit or branch\./s.exec(m))) {
     return { key: "errUnknownBase", params: { ref: r[1] ?? "" } };
   }
@@ -116,5 +124,19 @@ export function worktreeError(message: string, code?: string | null): { key: WtE
   if (/That folder is not a worktree of this repository/i.test(m)) {
     return { key: "errNotWorktree", params: {} };
   }
+  if (/^\s*name required\s*$/i.test(m)) {
+    return { key: "errNameRequired", params: {} };
+  }
+  if (/^\s*(gateway )?not connected/i.test(m)) {
+    return { key: "errOffline", params: {} };
+  }
+  if (/does not exist any more/i.test(m)) {
+    return { key: "errFolderGone", params: {} };
+  }
   return null;
+}
+
+/** git's reason for keeping a branch after a remove, as a translatable key when it is the usual one (not merged). */
+export function branchKeptKey(error: string): "branchNotMerged" | null {
+  return /not fully merged/i.test(error) ? "branchNotMerged" : null;
 }

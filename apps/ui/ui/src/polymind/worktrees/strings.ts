@@ -25,8 +25,8 @@ const S = {
     "Henüz proje yok. Önce bir proje klasörü ekleyin (Projeler); çalışma ağaçları burada görünür.",
   ],
   noGitProjects: [
-    "None of your projects is a git repository, so there is nothing to show. Run `git init` in a project folder to use worktrees.",
-    "Projelerinizin hiçbiri bir git deposu değil, gösterilecek bir şey yok. Çalışma ağaçlarını kullanmak için bir proje klasöründe `git init` çalıştırın.",
+    "None of your projects is a git repository yet, so there is nothing to show.",
+    "Projelerinizin hiçbiri henüz bir git deposu değil, gösterilecek bir şey yok.",
   ],
   newWorktree: ["New worktree", "Yeni çalışma ağacı"],
   // not git
@@ -34,8 +34,8 @@ const S = {
   notGitDesc: ["Worktrees need a git repository. These projects are not one.", "Çalışma ağaçları bir git deposu ister. Bu projeler depo değil."],
   notGitBadge: ["Not a git repository", "Git deposu değil"],
   notGitHint: [
-    "Worktrees need git. Run `git init` in this folder to use them.",
-    "Çalışma ağaçları için git gerekir. Kullanmak için bu klasörde `git init` çalıştırın.",
+    "Worktrees need git: run \u201cgit init\u201d in this folder and make a first commit.",
+    "Çalışma ağaçları için git gerekir: bu klasörde \u201cgit init\u201d çalıştırın ve ilk commit'i yapın.",
   ],
   gitMissingHint: [
     "Git is not installed or not on the PATH, so this folder cannot be read.",
@@ -72,7 +72,7 @@ const S = {
   dlgKindExisting: ["Existing branch", "Var olan dal"],
   dlgBranchName: ["New branch name", "Yeni dalın adı"],
   dlgBase: ["Start from", "Başlangıç noktası"],
-  dlgExisting: ["Branch to check out", "Çıkış yapılacak dal"],
+  dlgExisting: ["Branch to open", "Açılacak dal"],
   dlgInUse: ["(already open in another folder)", "(başka bir klasörde zaten açık)"],
   dlgFolder: ["Folder name", "Klasör adı"],
   dlgWhere: ["Will be created at", "Oluşturulacak yer"],
@@ -130,20 +130,46 @@ const S = {
     "{branch} dalı zaten {path} içinde açık. Başka bir dal seçin ya da yeni bir dal oluşturun.",
   ],
   errBadBranch: [
-    "'{branch}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.",
-    "'{branch}' geçerli bir dal adı değil. Boşluk olmadan harf, rakam, '-', '_', '.' ve '/' kullanın.",
+    "'{branch}' is not a valid branch name. Leave out spaces and the characters ~ ^ : ? * [ \\, do not use \"..\" or start a part with a dot or '-', and do not name it \"@\" or HEAD.",
+    "'{branch}' geçerli bir dal adı değil. Boşluk ve ~ ^ : ? * [ \\ karakterlerini kullanmayın, \"..\" yazmayın, bir bölümü nokta ya da '-' ile başlatmayın, adı \"@\" ya da HEAD olmasın.",
   ],
   errUnknownBranch: ["'{branch}' is not a known branch.", "'{branch}' bilinen bir dal değil."],
   errUnknownBase: ["'{ref}' is not a known commit or branch.", "'{ref}' bilinen bir işleme ya da dal değil."],
   errBadFolder: [
-    "The folder name may only use letters, digits, '-', '_' and '.' (max 64) and must not start with a dot.",
-    "Klasör adında yalnızca harf, rakam, '-', '_' ve '.' olabilir (en çok 64) ve nokta ile başlayamaz.",
+    "The folder name may only use the letters a-z and A-Z (no accented letters), digits, '-', '_' and '.' (max 64), and must not start with a dot.",
+    "Klasör adında yalnızca a-z ve A-Z harfleri (ç, ğ, ı, ö, ş, ü gibi harfler olmadan), rakamlar, '-', '_' ve '.' olabilir (en çok 64) ve nokta ile başlayamaz.",
   ],
   errBranchExists: ["A branch named {branch} already exists. Pick another name or use \"Existing branch\".", "{branch} adında bir dal zaten var. Başka bir ad seçin ya da \"Var olan dal\" seçeneğini kullanın."],
   errRunActive: ["A run in \"{title}\" is still working in this worktree. Stop it first.", "\"{title}\" oturumundaki bir çalışma bu klasörde hâlâ sürüyor. Önce onu durdurun."],
   errLocked: [
     "This worktree is locked. Tick the box below to remove it anyway.",
     "Bu çalışma ağacı kilitli. Yine de kaldırmak için aşağıdaki kutuyu işaretleyin.",
+  ],
+  errNameRequired: ["Enter a folder name.", "Bir klasör adı yazın."],
+  errOffline: ["Not connected to the gateway. Try again once the connection is back.", "Ağ geçidine bağlı değil. Bağlantı geri gelince yeniden deneyin."],
+  errFolderGone: ["The project folder does not exist any more. It was moved or deleted.", "Proje klasörü artık yok. Taşınmış ya da silinmiş."],
+  errNoCommits: [
+    "This repository has no commits yet. Make a first commit, then create a worktree.",
+    "Bu depoda henüz commit yok. Önce ilk commit'i yapın, sonra çalışma ağacı oluşturun.",
+  ],
+  branchNotMerged: [
+    "the branch has commits that are not merged anywhere. Delete it in git yourself if you are sure.",
+    "dalda hiçbir yere birleştirilmemiş commit'ler var. Eminseniz dalı git ile kendiniz silin.",
+  ],
+  rmTextMissing: [
+    "The folder {path} is already gone. Only git's record of it is removed. The branch {branch} stays in the repository.",
+    "{path} klasörü zaten yok. Yalnızca git'teki kaydı silinir. {branch} dalı depoda kalır.",
+  ],
+  otherTitle: ["Other projects", "Diğer projeler"],
+  otherDesc: [
+    "Worktrees need a git repository with a folder that can be read. These projects cannot show any.",
+    "Çalışma ağaçları, okunabilen bir klasördeki git deposunu ister. Bu projeler gösteremez.",
+  ],
+  missingBadge: ["Folder is gone", "Klasör yok"],
+  newWorktreeDisabled: ["Add a project that is a git repository first.", "Önce git deposu olan bir proje ekleyin."],
+  noBranchesFree: [
+    "Every branch is already open in a folder. Create a new branch instead.",
+    "Her dal zaten bir klasörde açık. Bunun yerine yeni bir dal oluşturun.",
   ],
   errNotWorktree: ["That folder is no longer a worktree of this repository. Refresh the list.", "Bu klasör artık bu deponun bir çalışma ağacı değil. Listeyi yenileyin."],
 } as const satisfies Record<string, Entry>;

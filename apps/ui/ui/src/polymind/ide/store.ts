@@ -6,6 +6,7 @@ import { showToast } from "../../lib/toast.ts";
 import {
   errorCode,
   errorText,
+  isGoneError,
   type ChangesResult,
   type CheckpointRow,
   type FileRead,
@@ -89,12 +90,14 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   const [changeSource, setChangeSource] = sig<ChangeSource>("session");
   const [sinceId, setSinceId] = sig<string | null>(null);
   const [hashes, setHashes] = sig<Record<string, string>>({});
+  /** Disk hashes of the files open in git diff tabs (refreshed each tick), so an open git diff follows the disk. */
+  const [gitHashes, setGitHashes] = sig<Record<string, string>>({});
   /** "Reviewed" marks (path -> file hash): per chat, or per project folder when the view has no chat. */
   const [reviewedMap, setReviewedMap] = sig<Record<string, string>>({});
   const [openIn, setOpenIn] = sig<OpenInApp[]>([]);
   const [allFiles, setAllFiles] = sig<string[]>([]);
   const [quickOpen, setQuickOpen] = sig(false);
-  const [terminalOpen, setTerminalOpen] = sig(false);
+  const [terminalOpen, setTerminalOpenSig] = sig(false);
   const [revealNonce, setRevealNonce] = sig(0);
   const [cursor, setCursor] = sig<{ line: number; col: number; selectedChars: number; selectedLines: number } | null>(null);
 
@@ -127,6 +130,20 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
   }
 
+  // The terminal panel stays open across a reload or a reconnect (its shells live on in the server).
+  const terminalKey = (r: string) => `polymind.ide.terminal.${r}`;
+  function setTerminalOpen(open: boolean) {
+    setTerminalOpenSig(open);
+    const r = root();
+    if (r) {
+      try {
+        localStorage.setItem(terminalKey(r.root), open ? "1" : "0");
+      } catch {
+        // best effort
+      }
+    }
+  }
+
   // ---------------------------------------------------------------------------------------------- root
   async function loadRoot() {
     try {
@@ -135,6 +152,13 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       setRootError(null);
       // reads see a write only after a flush: the helpers below read root()
       flush();
+      try {
+        if (localStorage.getItem(terminalKey(info.root)) === "1") {
+          setTerminalOpenSig(true);
+        }
+      } catch {
+        // best effort
+      }
       void loadDir("");
       void loadGit();
       void loadChanges();
@@ -149,7 +173,8 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   // ------------------------------------------------------------------------------------------- tree
   /** Latest listing request per folder: an older answer that arrives late (a slow refresh) must not replace a newer one. */
   const dirTicket = new Map<string, number>();
-  async function loadDir(path: string) {
+  /** Lists one folder: "gone" when it does not exist (any more), "error" for any other failure. */
+  async function loadDir(path: string): Promise<"ok" | "gone" | "error"> {
     const mine = (dirTicket.get(path) ?? 0) + 1;
     dirTicket.set(path, mine);
     setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: true, error: null, truncated: d[path]?.truncated ?? false } }));
@@ -158,11 +183,23 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       if (dirTicket.get(path) === mine) {
         setDirs((d) => ({ ...d, [path]: { entries: r.entries, loading: false, error: null, truncated: r.truncated } }));
       }
+      return "ok";
     } catch (e) {
       if (dirTicket.get(path) === mine) {
         setDirs((d) => ({ ...d, [path]: { entries: d[path]?.entries ?? [], loading: false, error: errorText(e), truncated: false } }));
       }
+      return isGoneError(e) ? "gone" : "error";
     }
+  }
+
+  /** Forgets folders (and everything below them) that are gone: they are no longer listed, opened or polled. */
+  function forgetDirs(gone: readonly string[]) {
+    if (gone.length === 0) {
+      return;
+    }
+    const under = (p: string) => gone.some((g) => p === g || p.startsWith(`${g}/`));
+    setExpanded((prev) => new Set([...prev].filter((p) => !under(p))));
+    setDirs((d) => Object.fromEntries(Object.entries(d).filter(([p]) => !under(p))));
   }
 
   function toggleDir(path: string) {
@@ -182,10 +219,19 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   async function revealInTree(path: string, opts: { expand?: boolean } = {}) {
     const next = new Set(expanded());
     for (const dir of opts.expand && path ? [...ancestors(path), path] : ancestors(path)) {
-      next.add(dir);
-      if (!dirs()[dir]) {
-        await loadDir(dir);
+      // a link to a path that does not exist opens no phantom folders (that would be polled forever)
+      if (!dirs()[dir] || dirs()[dir]?.error) {
+        if ((await loadDir(dir)) !== "ok") {
+          forgetDirs([dir]);
+          for (const p of [...next]) {
+            if (p === dir || p.startsWith(`${dir}/`)) {
+              next.delete(p);
+            }
+          }
+          break;
+        }
       }
+      next.add(dir);
     }
     batch(() => {
       setExpanded(next);
@@ -205,7 +251,9 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
 
   async function refreshTree() {
     const open = ["", ...expanded()];
-    await Promise.all(open.map((d) => loadDir(d)));
+    const outcome = await Promise.all(open.map((d) => loadDir(d)));
+    // folders deleted or renamed elsewhere stop being reloaded every tick
+    forgetDirs(open.filter((d, i) => d !== "" && outcome[i] === "gone"));
     void loadGit();
   }
 
@@ -399,9 +447,10 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     if (!fs) {
       return;
     }
-    // Comparing a big document on every key stroke would be slow: only small ones are compared exactly.
-    // A kept copy of a file deleted on disk (hash "") stays unsaved until it is written back.
-    const dirty = doc.length > 200_000 || fs.read?.hash === "" ? true : doc.toString() !== fs.saved;
+    // A kept copy of a file deleted on disk (hash "") stays unsaved until it is written back. A length that differs
+    // settles it without building the text; only a document of the saved length is compared in full (an undo back to
+    // the saved text is then clean again, also in a big file).
+    const dirty = fs.read?.hash === "" ? true : doc.length !== fs.saved.length ? true : doc.toString() !== fs.saved;
     if (dirty !== fs.dirty) {
       patchFile(path, { dirty });
     }
@@ -556,7 +605,15 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           setActiveId(idMap.get(a) ?? a);
         }
       });
+      // an open folder that was renamed stays open under its new name (and is not polled under the old one)
+      setExpanded((prev) => new Set([...prev].map((p) => movedPath(p, path, to))));
+      setDirs((d) => Object.fromEntries(Object.entries(d).filter(([p]) => movedPath(p, path, to) === p)));
       await loadDir(dirname(path));
+      for (const p of expanded()) {
+        if (p === to || p.startsWith(`${to}/`)) {
+          void loadDir(p);
+        }
+      }
       void ensureFileList(true);
       void loadGit();
       persistTabs();
@@ -585,6 +642,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       for (const t of tabs().filter((x) => inside(x.path))) {
         await closeTab(t.id, true);
       }
+      forgetDirs([path]);
       await loadDir(dirname(path));
       void ensureFileList(true);
       void loadGit();
@@ -631,6 +689,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   /** Latest change-list request: a periodic refresh that started before the user picked another checkpoint answers
    * for the old one and must not replace the list of the new one. */
   let changesTicket = 0;
+  let sourcePicked = false;
   async function loadChanges(since?: string) {
     // a write is only visible to reads after a flush: use the new value directly
     const sinceCheckpoint = since !== undefined ? since || null : sinceId();
@@ -666,8 +725,13 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       setChanges(r);
       setReviewedMap(r.reviewed ?? {});
       setChangesError(null);
-      if (r.files.length === 0 && r.git.files.length > 0 && changeSource() === "session") {
-        setChangeSource("git");
+      // only the first answer picks the source for the user: later refreshes (or a checkpoint with no changes since)
+      // must not take "This chat" away again
+      if (!sourcePicked) {
+        sourcePicked = true;
+        if (r.files.length === 0 && r.git.files.length > 0 && changeSource() === "session") {
+          setChangeSource("git");
+        }
       }
       const paths = r.files.map((f) => f.path);
       if (paths.length) {
@@ -749,16 +813,36 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   /** Reverts one file; resolves true when it was reverted (false on Cancel or failure). */
   async function revertFile(path: string, source: ChangeSource, status?: string, baseText?: string): Promise<boolean> {
     const untracked = source === "git" && status === "?";
+    // a staged new file (A) or the new name of a rename (R) has no committed version: reverting removes it
+    const stagedNew = source === "git" && (status === "A" || status === "R");
+    const restoreDeleted = (source === "git" && status === "D") || (source === "session" && status === "deleted");
+    const name = basename(path);
     const ok = await showConfirmDialog({
-      title: untracked ? pi("review.deleteUntrackedTitle") : pi("review.revertFileTitle"),
+      title: untracked
+        ? pi("review.deleteUntrackedTitle")
+        : stagedNew
+          ? pi("review.removeStagedTitle")
+          : restoreDeleted
+            ? pi("review.restoreDeletedTitle")
+            : pi("review.revertFileTitle"),
       message: untracked
-        ? pi("review.deleteUntrackedMessage", { name: basename(path) })
-        : source === "git"
-          ? pi("review.revertGitMessage", { name: basename(path) })
-          : pi("review.revertFileMessage", { name: basename(path) }),
-      confirmLabel: untracked ? pi("review.deleteUntracked") : pi("review.revertFile"),
+        ? pi("review.deleteUntrackedMessage", { name })
+        : stagedNew
+          ? pi("review.removeStagedMessage", { name })
+          : restoreDeleted
+            ? pi("review.restoreDeletedMessage", { name })
+            : source === "git"
+              ? pi("review.revertGitMessage", { name })
+              : pi("review.revertFileMessage", { name }),
+      confirmLabel: untracked
+        ? pi("review.deleteUntracked")
+        : stagedNew
+          ? pi("review.removeStaged")
+          : restoreDeleted
+            ? pi("review.restoreFile")
+            : pi("review.revertFile"),
       cancelLabel: pi("common.cancel"),
-      danger: true,
+      danger: !restoreDeleted,
     });
     if (!ok) {
       return false;
@@ -767,11 +851,14 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     const before = await readFile(path, true);
     const beforeText = before?.kind === "text" ? (before.content ?? "") : null;
     let trashId: string | null = null;
+    /** The file left the disk (moved to the trash): Undo puts the trash copy back. */
+    let removed = untracked;
     try {
       if (source === "git") {
         // the server takes the checkpoint and keeps the current file in the trash before it touches anything
-        const r = await call<{ trashId?: string | null }>("polymind.ide.git.discard", { path, confirm: true, ...(sessionKey() ? { sessionKey: sessionKey() } : {}) });
+        const r = await call<{ trashId?: string | null; deleted?: boolean }>("polymind.ide.git.discard", { path, confirm: true, ...(sessionKey() ? { sessionKey: sessionKey() } : {}) });
         trashId = r.trashId ?? null;
+        removed = removed || r.deleted === true;
       } else {
         if (!(await checkpointBefore("ide: before revert"))) {
           return false;
@@ -779,6 +866,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         if (status === "added") {
           const r = await call<{ trashId: string }>("polymind.ide.file.delete", { path });
           trashId = r.trashId;
+          removed = true;
         } else if (baseText !== undefined) {
           const cur = await readFile(path, true);
           await call("polymind.ide.file.write", {
@@ -791,26 +879,28 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       }
       const undo = async () => {
         try {
-          if (trashId && (untracked || status === "added")) {
+          if (trashId && removed) {
             // the file was moved to the trash: put it back
             await call("polymind.ide.trash.restore", { trashId });
           } else if (beforeText !== null) {
-            await call("polymind.ide.file.write", { path, content: beforeText, create: true });
+            // the file is there again (reverted): overwrite exactly that version, so a change made since is not lost
+            const now = await readFile(path, true);
+            await call("polymind.ide.file.write", { path, content: beforeText, ...(now ? { expectedHash: now.hash } : { create: true }) });
           } else if (trashId) {
             await call("polymind.ide.trash.restore", { trashId });
           }
           await refreshAll(true);
         } catch (e) {
-          toast("error", pi("review.revertFailed", { error: errorText(e) }));
+          toast("error", pi("review.undoFailed", { error: errorText(e) }));
         }
       };
       const canUndo = trashId !== null || beforeText !== null;
       void showToast({
         severity: "success",
-        message: untracked ? pi("tree.deleted", { name: basename(path) }) : pi("review.reverted", { name: basename(path) }),
+        message: removed ? pi("tree.deleted", { name }) : pi("review.reverted", { name }),
         ...(canUndo ? { actionLabel: pi("tree.undo"), onAction: () => void undo() } : {}),
       });
-      if (untracked || status === "added") {
+      if (removed) {
         for (const t of tabs().filter((x) => x.kind === "file" && x.path === path)) {
           await closeTab(t.id, true);
         }
@@ -824,11 +914,18 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   }
 
   /** Base text of a changed file: the file before the agent's edit. */
-  async function baseOf(path: string, source: ChangeSource): Promise<{ base: string; current: string | null; currentHash: string | null; note?: "truncated" | "binary" | "mismatch" }> {
+  async function baseOf(
+    path: string,
+    source: ChangeSource,
+  ): Promise<{ base: string; current: string | null; currentHash: string | null; note?: "truncated" | "binary" | "mismatch" | "large"; diff?: string }> {
     if (source === "git") {
-      const d = await call<{ base: string | null }>("polymind.ide.git.diff", { path });
+      const d = await call<{ base: string | null; diff?: string }>("polymind.ide.git.diff", { path });
       const read = await readFile(path, true);
-      return { base: d.base ?? "", current: read?.kind === "text" ? (read.content ?? "") : null, currentHash: read?.hash ?? null };
+      if (read && read.kind !== "text") {
+        // too large for the editors (or not text): the unified git diff is what can be shown
+        return { base: "", current: null, currentHash: read.hash, note: read.kind === "large" ? "large" : "binary", diff: d.diff ?? "" };
+      }
+      return { base: d.base ?? "", current: read?.kind === "text" ? (read.content ?? "") : null, currentHash: read?.hash ?? null, diff: d.diff ?? "" };
     }
     const change = changes()?.files.find((f) => f.path === path);
     const read = change?.status === "deleted" ? null : await readFile(path, true);
@@ -908,6 +1005,11 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           }
         }
       }
+      const gitDiffs = [...new Set(tabs().filter((t) => t.kind === "diff" && t.source === "git").map((t) => t.path))];
+      if (gitDiffs.length) {
+        const st = await call<{ files: { path: string; hash?: string }[] }>("polymind.ide.stat", { paths: gitDiffs });
+        setGitHashes(Object.fromEntries(st.files.filter((f) => f.hash).map((f) => [f.path, f.hash as string])));
+      }
       await Promise.all([refreshTree(), loadChanges()]);
       // Listing every file of a big project each tick is costly: only while quick open shows the list (opening it
       // lists again anyway).
@@ -984,6 +1086,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     setChangeSource,
     sinceId,
     hashes,
+    gitHashes,
     openIn,
     allFiles,
     quickOpen,

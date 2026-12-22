@@ -75,6 +75,9 @@ export function IdePage(props: { search: string }) {
 function ProjectPicker(props: { gw: ReturnType<typeof useIdeGateway>; onPick: (projectId: string) => void }) {
   const [items, setItems] = createSignal<Recent[] | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  // folders that were moved or deleted are not offered, but the list says so instead of looking empty
+  const present = () => (items() ?? []).filter((i) => i.exists);
+  const missing = () => (items() ?? []).length - present().length;
   onSettled(() => {
     void props.gw
       .call<{ folders: Recent[] }>("polymind.projects.recent")
@@ -89,9 +92,12 @@ function ProjectPicker(props: { gw: ReturnType<typeof useIdeGateway>; onPick: (p
         <div class="ide-hint ide-hint--error">{error()}</div>
       </Show>
       <Show when={items()} fallback={<p class="ide-hint">{pi("common.loading")}</p>}>
-        <Show when={items()!.length > 0} fallback={<p class="ide-hint">{pi("picker.none")}</p>}>
+        <Show when={missing() > 0}>
+          <p class="ide-hint">{present().length === 0 ? pi("picker.allMissing") : pi("picker.missing", { n: missing() })}</p>
+        </Show>
+        <Show when={present().length > 0} fallback={<Show when={missing() === 0}><p class="ide-hint">{pi("picker.none")}</p></Show>}>
           <div class="ide-picker__list">
-            <For each={items()!.filter((i) => i.exists)} keyed={(i) => i.projectId}>
+            <For each={present()} keyed={(i) => i.projectId}>
               {(i) => (
                 <button type="button" class="ide-picker__item" onClick={() => props.onPick(i().projectId)}>
                   <Icon name="folder" />
@@ -172,7 +178,14 @@ function IdeWorkspace(props: { gw: ReturnType<typeof useIdeGateway>; target: Tar
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "p") {
         e.preventDefault();
         e.stopImmediatePropagation();
-        s.setQuickOpen(true);
+        if (s.quickOpen()) {
+          // already open (the focus may have wandered off): bring the focus back to its input
+          const input = document.querySelector<HTMLInputElement>(".ide-quick__box input");
+          input?.focus();
+          input?.select();
+        } else {
+          s.setQuickOpen(true);
+        }
       }
     };
     const dirtyFiles = () => Object.values(s.files()).filter((f) => f.dirty);
@@ -343,6 +356,10 @@ function Toolbar(props: {
     return t?.kind === "file" ? s.files()[t.path] : undefined;
   };
   const stop = (e: Event) => e.stopPropagation();
+  // the branch of the last git status, so a checkout outside the app shows after the next refresh
+  const branch = () => (s.git().isGit ? s.git().branch : null) ?? s.root()?.branch;
+  // Go to line needs a text editor (not an image, a binary, a too-large or a missing file)
+  const hasEditor = () => activeFile()?.read?.kind === "text";
   return (
     <div class="ide-toolbar">
       <Show when={fromChat()}>
@@ -353,9 +370,9 @@ function Toolbar(props: {
       <span class="ide-toolbar__title" title={s.root()?.root}>
         <Icon name="folder" /> {s.root()?.name}
       </span>
-      <Show when={s.root()?.branch}>
+      <Show when={branch()}>
         <span class="ide-tag">
-          <Icon name="gitBranch" /> {s.root()?.branch}
+          <Icon name="gitBranch" /> {branch()}
         </span>
       </Show>
       <span class="ide-toolbar__fill" />
@@ -370,7 +387,7 @@ function Toolbar(props: {
           {pi("toolbar.saveAll", { n: props.dirtyCount })}
         </button>
       </Show>
-      <button type="button" class="btn btn--sm" onClick={() => s.activeEditor()?.openGoto()} disabled={!activeFile()}>
+      <button type="button" class="btn btn--sm" onClick={() => s.activeEditor()?.openGoto()} disabled={!hasEditor()}>
         {pi("toolbar.goto")}
       </button>
       <button type="button" class="btn btn--sm" onClick={() => void s.setTerminalOpen(!s.terminalOpen())} aria-pressed={(s.terminalOpen()) ? "true" : "false"} title="Ctrl+`">

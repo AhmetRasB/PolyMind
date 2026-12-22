@@ -10,6 +10,11 @@ import type { TermHandle } from "./terminal.ts";
 
 type Term = { id: string; title: string; exited: boolean };
 
+/** Same limit as the server (feat_ide.rs MAX_TERMINALS). */
+const MAX_TERMINALS = 4;
+/** Characters per write call (the server refuses more than 1 MB of bytes; 128 K characters stay below it). */
+const WRITE_PIECE = 128 * 1024;
+
 /** "zsh", "bash", "pwsh": the name of the shell program, for the tab title. */
 function shellName(shell: string | undefined): string {
   return ((shell ?? "").split(/[\\/]/).pop() ?? "").replace(/\.exe$/i, "") || "shell";
@@ -29,6 +34,13 @@ export function TerminalPanel(props: { store: IdeStore }) {
   const [terms, setTerms] = createSignal<Term[]>([]);
   const [active, setActive] = createSignal<string | null>(null);
   const [error, setError] = createSignal<string | null>(null);
+  /** Terminals that printed something: until then the screen says the shell is starting (a login shell can be slow). */
+  const [started, setStarted] = createSignal<Record<string, true>>({});
+  const [opening, setOpening] = createSignal(false);
+  /** An open call is running (a plain flag: a signal read in the same tick would still show the old value). */
+  let openBusy = false;
+  /** Input of each terminal is written in order, one call after the other (a big paste goes in pieces). */
+  const writeChains = new Map<string, Promise<void>>();
   const handles = new Map<string, TermHandle>();
   /** Output of each terminal of this panel, in order and exactly once (see createTermFeed). */
   const feeds = new Map<string, TermFeed<Uint8Array>>();
@@ -48,12 +60,35 @@ export function TerminalPanel(props: { store: IdeStore }) {
     return f;
   }
 
+  /** The server takes at most 1 MB per write: a longer paste is sent in pieces, in order with the typing around it. */
+  function write(id: string, text: string) {
+    const pieces: string[] = [];
+    for (let i = 0; i < text.length; i += WRITE_PIECE) {
+      pieces.push(text.slice(i, i + WRITE_PIECE));
+    }
+    const prev = writeChains.get(id) ?? Promise.resolve();
+    const next = prev.then(async () => {
+      for (const data of pieces) {
+        try {
+          await s.gw.call("polymind.ide.terminal.write", { terminalId: id, data });
+        } catch (e) {
+          // typing into a shell that ended is harmless; anything else (a paste that failed) is said
+          if (text.length > 1 && !/terminal (has exited|not found)/i.test(String((e as { message?: unknown })?.message ?? ""))) {
+            setError(pi("terminal.pasteFailed", { error: errorText(e) }));
+          }
+          return;
+        }
+      }
+    });
+    writeChains.set(id, next);
+  }
+
   function sendInput(id: string, text: string) {
     if (!ready.has(id)) {
       queued.set(id, [...(queued.get(id) ?? []), text]);
       return;
     }
-    void s.gw.call("polymind.ide.terminal.write", { terminalId: id, data: text }).catch(() => undefined);
+    write(id, text);
   }
 
   function markReady(id: string) {
@@ -62,7 +97,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     }
     ready.add(id);
     for (const text of queued.get(id) ?? []) {
-      void s.gw.call("polymind.ide.terminal.write", { terminalId: id, data: text }).catch(() => undefined);
+      write(id, text);
     }
     queued.delete(id);
   }
@@ -76,6 +111,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     }
     if (event === "polymind.ide.terminal.data" && typeof payload.data === "string") {
       feed.push(typeof payload.seq === "number" ? payload.seq : null, b64ToBytes(payload.data));
+      markStarted(id);
       if (feed.synced()) {
         markReady(id);
       }
@@ -85,6 +121,12 @@ export function TerminalPanel(props: { store: IdeStore }) {
     }
   });
 
+  function markStarted(id: string) {
+    if (!started()[id]) {
+      setStarted((m) => ({ ...m, [id]: true }));
+    }
+  }
+
   async function mount(id: string, el: HTMLElement) {
     const mod = await import("./terminal.ts");
     // closed while xterm was loading (the panel, or this terminal): nothing to show any more
@@ -93,6 +135,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     }
     const h = mod.createTerm(el, {
       fontSize: s.settings().fontSize,
+      inputLabel: pi("terminal.inputLabel"),
       onData: (text) => sendInput(id, text),
       onResize: (cols, rows) => void s.gw.call("polymind.ide.terminal.resize", { terminalId: id, cols, rows }).catch(() => undefined),
     });
@@ -112,6 +155,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
       return;
     }
     if (hadOutput) {
+      markStarted(id);
       markReady(id);
     } else {
       // the shell has not printed yet: typing is sent once it does, or after a short while
@@ -125,6 +169,11 @@ export function TerminalPanel(props: { store: IdeStore }) {
   }
 
   async function open() {
+    if (openBusy) {
+      return;
+    }
+    openBusy = true;
+    setOpening(true);
     setError(null);
     try {
       const r = await s.call<{ terminalId: string; shell: string }>("polymind.ide.terminal.open", { cols: 100, rows: 28 });
@@ -138,6 +187,9 @@ export function TerminalPanel(props: { store: IdeStore }) {
       setActive(r.terminalId);
     } catch (e) {
       setError(errorCode(e).code === "TERMINAL_LIMIT" ? pi("terminal.limit") : errorText(e));
+    } finally {
+      openBusy = false;
+      setOpening(false);
     }
   }
 
@@ -148,6 +200,9 @@ export function TerminalPanel(props: { store: IdeStore }) {
     feeds.delete(id);
     ready.delete(id);
     queued.delete(id);
+    writeChains.delete(id);
+    // a limit message is out of date once a terminal is closed
+    setError(null);
     const rest = terms().filter((t) => t.id !== id);
     setTerms(rest);
     if (active() === id) {
@@ -220,10 +275,11 @@ export function TerminalPanel(props: { store: IdeStore }) {
     <div class="ide-terminal">
       <div class="ide-terminal__bar">
         <Icon name="terminal" />
+        <span class="ide-terminal__tabs" role="tablist" aria-label={pi("toolbar.terminal")}>
         <For each={terms()} keyed={(t) => t.id}>
           {(t) => (
             <span class={["ide-term-tab", active() === t().id && "is-on"]}>
-              <button type="button" onClick={() => (setActive(t().id), queueMicrotask(() => handles.get(t().id)?.fit()), handles.get(t().id)?.focus())}>
+              <button type="button" role="tab" aria-selected={active() === t().id ? "true" : "false"} onClick={() => (setActive(t().id), queueMicrotask(() => handles.get(t().id)?.fit()), handles.get(t().id)?.focus())}>
                 {t().title}
                 <Show when={t().exited}> ({pi("terminal.exitedShort")})</Show>
               </button>
@@ -233,7 +289,15 @@ export function TerminalPanel(props: { store: IdeStore }) {
             </span>
           )}
         </For>
-        <button type="button" class="ide-iconbtn" title={pi("terminal.new")} onClick={() => void open()}>
+        </span>
+        <button
+          type="button"
+          class="ide-iconbtn"
+          title={terms().filter((t) => !t.exited).length >= MAX_TERMINALS ? pi("terminal.limit") : pi("terminal.new")}
+          aria-label={pi("terminal.new")}
+          disabled={opening() || terms().filter((t) => !t.exited).length >= MAX_TERMINALS}
+          onClick={() => void open()}
+        >
           <Icon name="plus" />
         </button>
         <span class="ide-diffbar__fill" />
@@ -245,6 +309,11 @@ export function TerminalPanel(props: { store: IdeStore }) {
         <div class="ide-hint ide-hint--error">{error()}</div>
       </Show>
       <div class="ide-terminal__body" ref={(el) => (host = el)}>
+        <Show when={active() && !started()[active()!]}>
+          <div class="ide-terminal__starting" role="status">
+            {pi("terminal.starting")}
+          </div>
+        </Show>
         <For each={terms()} keyed={(t) => t.id}>
           {(t) => (
             <div

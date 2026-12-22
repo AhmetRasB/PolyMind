@@ -55,10 +55,49 @@ export function ideTabId(tab: { kind: "file" | "diff" | "merge"; path: string; s
   }
 }
 
+export type EntryNameProblem = "empty" | "dots" | "chars" | "control" | "long";
+
+/** Why `name` is not safe as a single file or folder name (null when it is). */
+export function entryNameProblem(name: string): EntryNameProblem | null {
+  const n = name.trim();
+  if (n.length === 0) {
+    return "empty";
+  }
+  if (n === "." || n === "..") {
+    return "dots";
+  }
+  if (/[\\/:]/.test(n)) {
+    return "chars";
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(n)) {
+    return "control";
+  }
+  // file systems count bytes, not characters
+  return new TextEncoder().encode(n).length > 255 ? "long" : null;
+}
+
 /** A name that is safe as a single file or folder name (no separators, not "." / ".."). */
 export function isValidEntryName(name: string): boolean {
-  const n = name.trim();
-  return n.length > 0 && n !== "." && n !== ".." && !/[\\/:\0]/.test(n) && n.length <= 255;
+  return entryNameProblem(name) === null;
+}
+
+/**
+ * Tab labels: the file name, plus the parent folder for names that are open more than once (`src/a/mod.rs` and
+ * `src/b/mod.rs` read "mod.rs · a" and "mod.rs · b").
+ */
+export function tabLabels(paths: readonly string[]): Map<string, string> {
+  const count = new Map<string, number>();
+  for (const p of new Set(paths)) {
+    count.set(basename(p), (count.get(basename(p)) ?? 0) + 1);
+  }
+  const out = new Map<string, string>();
+  for (const p of paths) {
+    const name = basename(p);
+    const parent = basename(dirname(p));
+    out.set(p, (count.get(name) ?? 0) > 1 && parent ? `${name} \u00b7 ${parent}` : name);
+  }
+  return out;
 }
 
 /** Normalises a path typed or linked in chat: strips a leading "./", the project root prefix and a ":line" suffix. */
@@ -81,7 +120,12 @@ export function normalizeLinkedPath(raw: string, root?: string | null): { path: 
   while (p.startsWith("./")) {
     p = p.slice(2);
   }
-  return { path: p.replace(/^\/+/, ""), line };
+  p = p.replace(/^\/+/, "");
+  // a link that leaves the project ("../../etc/hosts") opens nothing: the server would refuse it anyway
+  if (p.split("/").includes("..")) {
+    return { path: "", line: null };
+  }
+  return { path: p, line };
 }
 
 // ------------------------------------------------------------------------------------------- languages
@@ -585,7 +629,7 @@ export function createTermFeed<T>(write: (chunk: T) => void): TermFeed<T> {
 
 // ----------------------------------------------------------------------------------- misc
 
-export function formatSize(bytes: number): string {
+export function formatSize(bytes: number, locale = "en"): string {
   if (!Number.isFinite(bytes) || bytes < 0) {
     return "";
   }
@@ -599,7 +643,9 @@ export function formatSize(bytes: number): string {
     v /= 1024;
     u++;
   }
-  return `${v >= 100 ? v.toFixed(0) : v.toFixed(1)} ${units[u]}`;
+  const n = v >= 100 ? v.toFixed(0) : v.toFixed(1);
+  // Turkish (and most other locales) write the decimal part after a comma
+  return `${locale.startsWith("en") ? n : n.replace(".", ",")} ${units[u]}`;
 }
 
 export function clamp(n: number, min: number, max: number): number {

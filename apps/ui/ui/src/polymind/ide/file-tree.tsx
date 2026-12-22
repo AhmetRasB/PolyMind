@@ -1,8 +1,8 @@
 // POLYMIND: Code view > Files. Lazy file tree with git colours, context menu, new file / folder, rename, delete.
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
-import { pi } from "./i18n.ts";
-import { basename, dirname, folderStatuses, gitLetterClass, isValidEntryName } from "./logic.ts";
+import { pi, type IdeKey } from "./i18n.ts";
+import { basename, dirname, folderStatuses, gitLetterClass, entryNameProblem, type EntryNameProblem } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
 import { IdeDialog } from "./ui.tsx";
 
@@ -144,6 +144,16 @@ export function FileTree(props: { store: IdeStore }) {
 
   const m = () => menu();
   const parentOf = (path: string, kind: MenuState["kind"]) => (kind === "directory" ? path : kind === "root" ? "" : dirname(path));
+  /** Where the toolbar's New file / New folder go: the selected folder, or the folder of the selected file. */
+  const selectedFolder = () => {
+    const sel = s.selectedPath();
+    if (!sel) {
+      return "";
+    }
+    const parent = dirname(sel);
+    const isDir = s.dirs()[parent]?.entries.some((e) => e.path === sel && e.kind === "directory") ?? false;
+    return isDir ? sel : parent;
+  };
 
   return (
     <div
@@ -158,10 +168,10 @@ export function FileTree(props: { store: IdeStore }) {
         <span class="ide-tree__title" title={s.root()?.root}>
           {s.root()?.name}
         </span>
-        <button type="button" class="ide-iconbtn" title={pi("tree.newFile")} onClick={() => setNameReq({ mode: "file", parent: parentOf(s.selectedPath() ?? "", "root"), initial: "" })}>
+        <button type="button" class="ide-iconbtn" title={pi("tree.newFile")} onClick={() => setNameReq({ mode: "file", parent: selectedFolder(), initial: "" })}>
           <Icon name="plus" />
         </button>
-        <button type="button" class="ide-iconbtn" title={pi("tree.newFolder")} onClick={() => setNameReq({ mode: "directory", parent: "", initial: "" })}>
+        <button type="button" class="ide-iconbtn" title={pi("tree.newFolder")} onClick={() => setNameReq({ mode: "directory", parent: selectedFolder(), initial: "" })}>
           <Icon name="folder" />
         </button>
         <button type="button" class="ide-iconbtn" title={pi("common.refresh")} onClick={() => void s.refreshAll()}>
@@ -222,13 +232,25 @@ export function FileTree(props: { store: IdeStore }) {
   );
 }
 
+const NAME_PROBLEM_TEXT: Record<EntryNameProblem, IdeKey> = {
+  empty: "tree.nameEmpty",
+  dots: "tree.nameDots",
+  chars: "tree.nameChars",
+  control: "tree.nameControl",
+  long: "tree.nameLong",
+};
+
 function NameDialog(props: { title: string; initial: string; where?: string; onSubmit: (v: string) => void; onCancel: () => void }) {
   const [value, setValue] = createSignal(props.initial);
-  const valid = () => isValidEntryName(value());
+  const problem = () => entryNameProblem(value());
+  const valid = () => problem() === null;
   let input: HTMLInputElement | undefined;
   onSettled(() => {
-    input?.focus();
-    input?.select();
+    // the modal focuses `initialFocus` itself once it is open; selecting here keeps Rename's old name selected
+    queueMicrotask(() => {
+      input?.focus();
+      input?.select();
+    });
   });
   const submit = () => valid() && props.onSubmit(value().trim());
   return (
@@ -236,6 +258,7 @@ function NameDialog(props: { title: string; initial: string; where?: string; onS
       label={props.title}
       width={420}
       onClose={props.onCancel}
+      initialFocus={() => input ?? null}
       footer={
         <>
           <button type="button" class="btn btn--sm" onClick={props.onCancel}>
@@ -255,6 +278,7 @@ function NameDialog(props: { title: string; initial: string; where?: string; onS
         class="ide-input"
         value={value()}
         aria-label={pi("tree.nameLabel")}
+        placeholder={pi("tree.nameLabel")}
         onInput={(e) => setValue(e.currentTarget.value)}
         onKeyDown={(e) => {
           if (e.key === "Enter") {
@@ -263,8 +287,8 @@ function NameDialog(props: { title: string; initial: string; where?: string; onS
           }
         }}
       />
-      <Show when={value().length > 0 && !valid()}>
-        <p class="ide-hint ide-hint--error">{pi("tree.nameInvalid")}</p>
+      <Show when={value().length > 0 && problem()}>
+        {(p) => <p class="ide-hint ide-hint--error">{pi(NAME_PROBLEM_TEXT[p()])}</p>}
       </Show>
     </IdeDialog>
   );

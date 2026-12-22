@@ -128,7 +128,11 @@ export function SearchPanel(props: { store: IdeStore }) {
         <div class="ide-hint">
           {result()!.matches.length === 0
             ? pi("search.none")
-            : pi("search.count", { n: result()!.matches.length, files: groups().length })}
+            : groups().length === 1
+              ? result()!.matches.length === 1
+                ? pi("search.countOne")
+                : pi("search.countOneFile", { n: result()!.matches.length })
+              : pi("search.count", { n: result()!.matches.length, files: groups().length })}
           {result()!.truncated ? ` ${pi("search.truncated")}` : ""}
         </div>
       </Show>

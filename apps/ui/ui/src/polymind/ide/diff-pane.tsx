@@ -15,7 +15,9 @@ type Loaded = {
   base: string;
   current: string | null;
   hash: string | null;
-  note?: "truncated" | "binary" | "mismatch";
+  note?: "truncated" | "binary" | "mismatch" | "large";
+  /** The unified git diff (git source only), shown when the two texts cannot be. */
+  diff?: string;
 };
 
 const MODE_KEY = "polymind.ide.diffMode";
@@ -27,7 +29,9 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
   const isMerge = tab.kind === "merge";
   const source = tab.kind === "diff" ? tab.source : "session";
   const [mode, setMode] = createSignal<"split" | "unified">(
-    (typeof localStorage !== "undefined" && (localStorage.getItem(MODE_KEY) as "split" | "unified" | null)) || "split",
+    (typeof localStorage !== "undefined" && (localStorage.getItem(MODE_KEY) as "split" | "unified" | null)) ||
+      // two columns of ~170 px cut the code off on a phone-width screen
+      (typeof window !== "undefined" && window.innerWidth < 700 ? "unified" : "split"),
   );
   const [loaded, setLoaded] = createSignal<Loaded | null>(null);
   const [error, setError] = createSignal<string | null>(null);
@@ -59,7 +63,9 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
     const l = loaded();
     return l && !l.note && l.current !== null ? lineDiffCounts(l.base, l.current) : null;
   });
-  const reviewed = () => s.isReviewed(path, s.hashes()[path] ?? hash ?? undefined);
+  /** The disk hash the store last saw for this file (session changes or an open git diff), if any. */
+  const diskHash = () => (source === "git" ? s.gitHashes()[path] : s.hashes()[path]);
+  const reviewed = () => s.isReviewed(path, diskHash() ?? hash ?? undefined);
 
   async function load() {
     setError(null);
@@ -78,7 +84,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       }
       const r = await s.baseOf(path, source);
       hash = r.currentHash;
-      setLoaded({ base: r.base, current: r.current, hash: r.currentHash, note: r.note });
+      setLoaded({ base: r.base, current: r.current, hash: r.currentHash, note: r.note, diff: r.diff });
       setBuildTick((n) => n + 1);
     } catch (e) {
       setError(errorText(e));
@@ -202,9 +208,10 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       queueMicrotask(() => void build());
     },
   );
-  // The agent changed the file again while this review is open: show the new state (never while the user is typing).
+  // The file changed on disk again while this review is open (the agent, the terminal, another window): show the new
+  // state (never while the user is typing).
   createEffect(
-    () => s.hashes()[path],
+    () => diskHash(),
     (h) => {
       if (!isMerge && h && hash && h !== hash && !timer && !saving()) {
         void reload();
@@ -250,7 +257,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
   const untracked = () => source === "git" && gitFile()?.status === "?";
 
   const toggleReviewed = async () => {
-    const h = s.hashes()[path] ?? hash;
+    const h = diskHash() ?? hash;
     if (reviewed()) {
       await s.setReviewed(path, null);
     } else if (h) {
@@ -284,7 +291,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
           <Show when={saving()}>{pi("review.saving")}</Show>
           <Show when={!saving() && savedAt()}>{pi("review.saved")}</Show>
           <Show when={!saving() && !savedAt() && pending() > 0}>{pending() === 1 ? pi("review.pendingOne") : pi("review.pending", { n: pending() })}</Show>
-          <Show when={!saving() && !savedAt() && pending() === 0 && loaded() && !loaded()?.note}>{pi("review.noneLeft")}</Show>
+          <Show when={!saving() && !savedAt() && pending() === 0 && loaded() && !loaded()?.note && loaded()?.current !== null}>{pi("review.noneLeft")}</Show>
         </span>
         <button type="button" class="ide-iconbtn" title={pi("review.prev")} onClick={() => editor?.prev()}>
           <Icon name="arrowUp" />
@@ -292,6 +299,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
         <button type="button" class="ide-iconbtn" title={pi("review.next")} onClick={() => editor?.next()}>
           <Icon name="arrowDown" />
         </button>
+        <Show when={!loaded()?.note && loaded()?.current !== null}>
         <div class="ide-seg" role="group" aria-label={pi("review.view")}>
           <button type="button" class={[mode() === "split" && "is-on"]} aria-pressed={(mode() === "split") ? "true" : "false"} onClick={() => void switchMode("split")}>
             {pi("review.split")}
@@ -300,6 +308,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
             {pi("review.unified")}
           </button>
         </div>
+        </Show>
         <Show when={mode() === "unified" && !isMerge}>
           <button type="button" class="btn btn--sm" onClick={() => editor?.acceptAll()} disabled={pending() === 0}>
             {pi("review.acceptAll")}
@@ -355,6 +364,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
             path={path}
             source={source}
             note={loaded()?.note ?? null}
+            gitDiff={loaded()?.diff ?? ""}
             deleted={source === "git" ? gitFile()?.status === "D" : change()?.status === "deleted"}
             onRestore={revert}
           />
@@ -372,13 +382,14 @@ function RawDiff(props: {
   store: IdeStore;
   path: string;
   source: "session" | "git";
-  note: "truncated" | "binary" | "mismatch" | null;
+  note: "truncated" | "binary" | "mismatch" | "large" | null;
+  gitDiff: string;
   deleted: boolean;
   onRestore: () => void;
 }) {
   const s = props.store;
-  // only the chat's change list carries diff text; a git change has none to show here
-  const diff = () => (props.source === "session" ? (s.changes()?.files.find((f) => f.path === props.path)?.diff ?? "") : "");
+  // the chat's change list carries the session diff; a git change brings the unified git diff (capped by the server)
+  const diff = () => (props.source === "session" ? (s.changes()?.files.find((f) => f.path === props.path)?.diff ?? "") : props.note === "large" ? props.gitDiff : "");
   const lines = () => diff().split("\n");
   return (
     <div class="ide-rawdiff">
@@ -389,7 +400,9 @@ function RawDiff(props: {
             : pi("review.deleted")
           : props.note === "truncated"
             ? pi("review.truncated")
-            : props.source === "git"
+            : props.note === "large"
+              ? pi("review.tooLargeGit")
+              : props.source === "git"
               ? pi("review.binaryGit")
               : props.note === "binary"
                 ? pi("review.binary")

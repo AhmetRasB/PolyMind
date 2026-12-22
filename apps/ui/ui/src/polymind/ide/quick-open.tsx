@@ -12,7 +12,11 @@ export function QuickOpen(props: { store: IdeStore }) {
   const [listing, setListing] = createSignal<"loading" | "done" | "failed">("loading");
   let input: HTMLInputElement | undefined;
   let list: HTMLDivElement | undefined;
-  const results = createMemo(() => fuzzyFilter(query(), s.allFiles(), 60));
+  let box: HTMLDivElement | undefined;
+  const SHOWN = 60;
+  // one more than is shown, so the list can say that it is cut
+  const matched = createMemo(() => fuzzyFilter(query(), s.allFiles(), SHOWN + 1));
+  const results = createMemo(() => matched().slice(0, SHOWN));
   const close = () => s.setQuickOpen(false);
   const load = () => {
     setListing("loading");
@@ -21,6 +25,29 @@ export function QuickOpen(props: { store: IdeStore }) {
   onSettled(() => {
     load();
     input?.focus();
+    // Esc closes wherever the focus went, and a click outside the box (the app rail, the header) closes it too
+    const keys = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        close();
+      } else if (e.key === "Tab") {
+        // the dialog keeps the focus: the input is its only stop
+        e.preventDefault();
+        input?.focus();
+      }
+    };
+    const outside = (e: PointerEvent) => {
+      if (box && !box.contains(e.target as Node)) {
+        close();
+      }
+    };
+    window.addEventListener("keydown", keys, true);
+    window.addEventListener("pointerdown", outside, true);
+    return () => {
+      window.removeEventListener("keydown", keys, true);
+      window.removeEventListener("pointerdown", outside, true);
+    };
   });
   const choose = (path: string | undefined) => {
     if (path) {
@@ -38,17 +65,8 @@ export function QuickOpen(props: { store: IdeStore }) {
     <div
       class="ide-quick"
       role="presentation"
-      onMouseDown={(e: MouseEvent) => e.target === e.currentTarget && close()}
-      onKeyDown={(e: KeyboardEvent) => {
-        // Esc closes from anywhere in the box (a clicked result has the focus then, not the input)
-        if (e.key === "Escape") {
-          e.preventDefault();
-          e.stopPropagation();
-          close();
-        }
-      }}
     >
-      <div class="ide-quick__box" role="dialog" aria-label={pi("toolbar.quickOpen")}>
+      <div class="ide-quick__box" role="dialog" aria-modal="true" aria-label={pi("toolbar.quickOpen")} ref={(el) => (box = el)}>
         <input
           ref={(el) => (input = el)}
           class="ide-input"
@@ -85,6 +103,9 @@ export function QuickOpen(props: { store: IdeStore }) {
               </button>
             )}
           </For>
+          <Show when={matched().length > SHOWN}>
+            <div class="ide-hint">{pi("quick.more", { n: SHOWN })}</div>
+          </Show>
           <Show when={results().length === 0}>
             <Show
               when={listing() === "failed" && s.allFiles().length === 0}

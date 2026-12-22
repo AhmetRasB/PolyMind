@@ -8,9 +8,11 @@ import {
   crumbs,
   dirname,
   diskAction,
+  entryNameProblem,
   extname,
   folderStatuses,
   formatAgentQuote,
+  formatSize,
   fuzzyFilter,
   fuzzyScore,
   ideTabId,
@@ -24,8 +26,10 @@ import {
   reverseApplyDiff,
   revertHunk,
   stepIndex,
+  tabLabels,
   type Hunk,
 } from "./logic.ts";
+import { serverErrorText } from "./i18n.ts";
 
 const DIFF = [
   "diff --git a/a.ts b/a.ts",
@@ -69,6 +73,37 @@ describe("paths", () => {
     expect(normalizeLinkedPath("./src/a.ts")).toEqual({ path: "src/a.ts", line: null });
     expect(normalizeLinkedPath("/work/proj/src/a.ts:3:9", "/work/proj")).toEqual({ path: "src/a.ts", line: 3 });
     expect(normalizeLinkedPath("C:\\work\\proj\\a.ts", "C:/work/proj")).toEqual({ path: "a.ts", line: null });
+    // a link that leaves the project opens nothing
+    expect(normalizeLinkedPath("../../etc/hosts")).toEqual({ path: "", line: null });
+    expect(normalizeLinkedPath("src/../../x.rs:4")).toEqual({ path: "", line: null });
+  });
+  it("says why a name is refused", () => {
+    expect(entryNameProblem("ok.txt")).toBeNull();
+    expect(entryNameProblem("  ")).toBe("empty");
+    expect(entryNameProblem("..")).toBe("dots");
+    expect(entryNameProblem("a:b")).toBe("chars");
+    expect(entryNameProblem("tab\there.txt")).toBe("control");
+    expect(entryNameProblem("x".repeat(255))).toBeNull();
+    expect(entryNameProblem("x".repeat(256))).toBe("long");
+    // bytes, not characters: 128 two-byte letters are 256 bytes
+    expect(entryNameProblem("ş".repeat(128))).toBe("long");
+  });
+  it("labels tabs with the same file name by their folder", () => {
+    const l = tabLabels(["src/a/mod.rs", "src/b/mod.rs", "main.rs"]);
+    expect(l.get("src/a/mod.rs")).toBe("mod.rs \u00b7 a");
+    expect(l.get("src/b/mod.rs")).toBe("mod.rs \u00b7 b");
+    expect(l.get("main.rs")).toBe("main.rs");
+  });
+  it("writes sizes with the locale's decimal mark", () => {
+    expect(formatSize(3 * 1024 * 1024 * 0.97)).toBe("2.9 MB");
+    expect(formatSize(3 * 1024 * 1024 * 0.97, "tr")).toBe("2,9 MB");
+    expect(formatSize(500, "tr")).toBe("500 B");
+  });
+  it("maps known server errors to UI text and keeps unknown ones", () => {
+    expect(serverErrorText("path not found in this project")).toBe("This file or folder is not in the project (any more).");
+    expect(serverErrorText("could not create the file: File name too long (os error 63)")).toBe("The name is too long for the disk.");
+    expect(serverErrorText("target exists")).toBe("Something with this name already exists.");
+    expect(serverErrorText("something new")).toBe("something new");
   });
 });
 

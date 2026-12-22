@@ -2,6 +2,7 @@
 import { createSignal, onSettled } from "solid-js";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
+import { serverErrorText } from "./i18n.ts";
 
 export type Target = { sessionKey?: string; projectId?: string };
 
@@ -76,7 +77,12 @@ export type OpenInApp = { id: string; name: string; available: boolean };
 
 export type GitLogCommit = { hash: string; short: string; author: string; dateMs: number; subject: string };
 
+/** The message of a failed call, in the UI language when it is one of the known server errors. */
 export function errorText(error: unknown): string {
+  return serverErrorText(rawErrorText(error));
+}
+
+function rawErrorText(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
   }
@@ -84,6 +90,11 @@ export function errorText(error: unknown): string {
     return String((error as { message: unknown }).message);
   }
   return String(error);
+}
+
+/** The path of the call does not exist (any more): the server's answer for a missing file or folder. */
+export function isGoneError(error: unknown): boolean {
+  return /^(path not found in this project|not a folder)$/i.test(rawErrorText(error).trim());
 }
 
 /** The gateway error code ("CONFLICT", "TERMINAL_LIMIT", ...) and its details, when the server sent them. */

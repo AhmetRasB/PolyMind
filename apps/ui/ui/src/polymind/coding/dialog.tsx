@@ -11,6 +11,8 @@ export function CodingDialog(props: {
   /** CSS width of the dialog, e.g. "560px". */
   width?: string;
   onClose: () => void;
+  /** Esc (the modal's cancel); defaults to onClose. */
+  onCancel?: () => void;
   footer?: JSX.Element;
   children?: JSX.Element;
   class?: string;
@@ -21,7 +23,7 @@ export function CodingDialog(props: {
       style={{ "--openclaw-modal-width": props.width ?? "560px" }}
       onModal-cancel={(event: Event) => {
         event.preventDefault();
-        props.onClose();
+        (props.onCancel ?? props.onClose)();
       }}
     >
       <div class={["oc-dialog", "polymind-dialog", props.class]}>

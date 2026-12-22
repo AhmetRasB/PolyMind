@@ -50,7 +50,8 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
   const [diffLoading, setDiffLoading] = createSignal(false);
   const [diffError, setDiffError] = createSignal<string | null>(null);
   const [restoring, setRestoring] = createSignal(false);
-  const [restoreMode, setRestoreMode] = createSignal<RestoreMode>("files_and_task");
+  // the least destructive choice first: putting the conversation back as well cannot be undone from here
+  const [restoreMode, setRestoreMode] = createSignal<RestoreMode>("files");
   const [restoreBusy, setRestoreBusy] = createSignal(false);
   const [restoreError, setRestoreError] = createSignal<string | null>(null);
 
@@ -189,8 +190,8 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
   };
 
   const modes: ReadonlyArray<{ mode: RestoreMode; title: () => string; hint: () => string }> = [
-    { mode: "files_and_task", title: () => pt("cp.restore.both"), hint: () => pt("cp.restore.both.hint") },
     { mode: "files", title: () => pt("cp.restore.files"), hint: () => pt("cp.restore.files.hint") },
+    { mode: "files_and_task", title: () => pt("cp.restore.both"), hint: () => pt("cp.restore.both.hint") },
     { mode: "task", title: () => pt("cp.restore.task"), hint: () => pt("cp.restore.task.hint") },
   ];
 
@@ -199,6 +200,14 @@ export function CheckpointsDialog(props: { gateway: CodingGateway; sessionKey: s
       title={pt("cp.title")}
       description={pt("cp.description")}
       onClose={props.onClose}
+      onCancel={() => {
+        // Esc on the open restore panel only closes that panel, not the whole dialog
+        if (restoring() && !restoreBusy()) {
+          setRestoring(false);
+          return;
+        }
+        props.onClose();
+      }}
       width="980px"
       class="polymind-cp-dialog"
       footer={

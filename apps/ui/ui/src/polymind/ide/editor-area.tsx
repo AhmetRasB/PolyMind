@@ -5,19 +5,37 @@ import { DiffPane } from "./diff-pane.tsx";
 import type { TextEditor } from "./editor.ts";
 import { askAgent } from "./handoff.ts";
 import { pi } from "./i18n.ts";
-import { basename, formatSize, gitLetterClass, languageLabel } from "./logic.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+import { formatSize as formatBytes, gitLetterClass, ideTabId, languageLabel, tabLabels } from "./logic.ts";
 import { editorLabels } from "./labels.ts";
 import type { IdeStore, IdeTab } from "./store.ts";
 
 export const modKey = () => (typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform) ? "\u2318" : "Ctrl+");
 
+const formatSize = (bytes: number) => formatBytes(bytes, getLocale());
+
+/** The status bar's language name ("Plain text" is the only one that is not a proper name). */
+const languageText = (path: string) => {
+  const label = languageLabel(path);
+  return label === "Plain text" ? pi("status.plainText") : label;
+};
+
 export function EditorArea(props: { store: IdeStore }) {
   const s = props.store;
+  let strip: HTMLDivElement | undefined;
+  const labels = () => tabLabels(s.tabs().map((t) => t.path));
+  // the active tab is always visible in a tab bar that overflows (opened from quick open, restored, ...)
+  createEffect(
+    () => [s.activeId(), s.tabs().length] as const,
+    () => {
+      queueMicrotask(() => strip?.querySelector<HTMLElement>(".ide-tab--active")?.scrollIntoView({ block: "nearest", inline: "nearest" }));
+    },
+  );
   return (
     <div class="ide-editor-area">
-      <div class="ide-tabs" role="tablist" aria-label={pi("tabs.aria")}>
+      <div class="ide-tabs" role="tablist" aria-label={pi("tabs.aria")} ref={(el) => (strip = el)}>
         <For each={s.tabs()} keyed={(t) => t.id}>
-          {(tab) => <TabButton store={s} tab={tab()} />}
+          {(tab) => <TabButton store={s} tab={tab()} label={labels().get(tab().path) ?? tab().path} />}
         </For>
       </div>
       <div class="ide-panes">
@@ -43,12 +61,11 @@ export function EditorArea(props: { store: IdeStore }) {
   );
 }
 
-function tabTitle(tab: IdeTab): string {
-  const name = basename(tab.path);
+function tabTitle(tab: IdeTab, name: string): string {
   return tab.kind === "diff" ? `${name} \u21C4` : tab.kind === "merge" ? `${name} (${pi("merge.short")})` : name;
 }
 
-function TabButton(props: { store: IdeStore; tab: IdeTab }) {
+function TabButton(props: { store: IdeStore; tab: IdeTab; label: string }) {
   const s = props.store;
   const fs = () => (props.tab.kind === "file" ? s.files()[props.tab.path] : undefined);
   const active = () => s.activeId() === props.tab.id;
@@ -68,7 +85,7 @@ function TabButton(props: { store: IdeStore; tab: IdeTab }) {
           }
         }}
       >
-        <span class={["ide-tab__name", gitLetterClass(letter())]}>{tabTitle(props.tab)}</span>
+        <span class={["ide-tab__name", gitLetterClass(letter())]}>{tabTitle(props.tab, props.label)}</span>
         <Show when={fs()?.conflict}>
           <span class="ide-tab__warn" title={pi("conflict.title")}>
             !
@@ -78,8 +95,8 @@ function TabButton(props: { store: IdeStore; tab: IdeTab }) {
       <button
         type="button"
         class="ide-tab__close"
-        title={pi("tabs.closeNamed", { name: tabTitle(props.tab) })}
-        aria-label={pi("tabs.closeNamed", { name: tabTitle(props.tab) })}
+        title={pi("tabs.closeNamed", { name: tabTitle(props.tab, props.label) })}
+        aria-label={pi("tabs.closeNamed", { name: tabTitle(props.tab, props.label) })}
         onClick={() => void s.closeTab(props.tab.id)}
       >
         <Show when={fs()?.dirty} fallback={<Icon name="x" />}>
@@ -308,12 +325,18 @@ function ConflictBanner(props: { store: IdeStore; path: string }) {
   const s = props.store;
   const fs = () => s.files()[props.path];
   const gone = () => fs()?.conflict && fs()?.conflict?.currentHash === "";
+  const body = () => (gone() ? (fs()?.dirty ? pi("conflict.bodyDeleted") : pi("conflict.bodyDeletedClean")) : pi("conflict.body"));
   return (
     <Show when={fs()?.conflict}>
       <div class="ide-banner ide-banner--warn" role="alert">
         <strong>{gone() ? pi("conflict.deleted") : fs()?.conflict?.origin === "save" ? pi("conflict.saveRefused") : pi("conflict.title")}</strong>
-        <span>{pi("conflict.body")}</span>
+        <span>{body()}</span>
         <span class="ide-banner__actions">
+          <Show when={gone() && !fs()?.dirty}>
+            <button type="button" class="btn btn--sm" onClick={() => void s.closeTab(ideTabId({ kind: "file", path: props.path }), true)}>
+              {pi("conflict.closeTab")}
+            </button>
+          </Show>
           <button type="button" class="btn btn--sm" onClick={() => void s.keepMine(props.path)}>
             {pi("conflict.keepMine")}
           </button>
@@ -333,6 +356,8 @@ function ConflictBanner(props: { store: IdeStore; path: string }) {
 
 export function StatusBar(props: { store: IdeStore }) {
   const s = props.store;
+  // the branch of the last git status (a checkout outside the app shows after the next refresh)
+  const branch = () => (s.git().isGit ? s.git().branch : null) ?? s.root()?.branch;
   const active = () => s.tabs().find((t) => t.id === s.activeId());
   const fs = () => {
     const t = active();
@@ -340,14 +365,14 @@ export function StatusBar(props: { store: IdeStore }) {
   };
   return (
     <div class="ide-status">
-      <Show when={s.root()?.branch}>
+      <Show when={branch()}>
         <span class="ide-status__item">
-          <Icon name="gitBranch" /> {s.root()?.branch}
+          <Icon name="gitBranch" /> {branch()}
         </span>
       </Show>
       <span class="ide-status__fill" />
       <Show when={active()}>
-        <Show when={s.cursor() && active()?.kind === "file"}>
+        <Show when={s.cursor() && active()?.kind === "file" && fs()?.read?.kind === "text"}>
           <span class="ide-status__item">
             {pi("status.pos", { line: s.cursor()!.line, col: s.cursor()!.col })}
             <Show when={s.cursor()!.selectedChars > 0}>
@@ -361,7 +386,7 @@ export function StatusBar(props: { store: IdeStore }) {
           <span class="ide-status__item">UTF-8{fs()!.read!.bom ? " BOM" : ""}</span>
           <span class="ide-status__item">{formatSize(fs()!.read!.size)}</span>
         </Show>
-        <span class="ide-status__item">{languageLabel(active()!.path)}</span>
+        <span class="ide-status__item">{languageText(active()!.path)}</span>
       </Show>
     </div>
   );

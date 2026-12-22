@@ -30,7 +30,7 @@ function themeFor(el: HTMLElement) {
 
 export function createTerm(
   parent: HTMLElement,
-  opts: { fontSize: number; onData: (text: string) => void; onResize: (cols: number, rows: number) => void },
+  opts: { fontSize: number; inputLabel?: string; onData: (text: string) => void; onResize: (cols: number, rows: number) => void },
 ): TermHandle {
   const term = new Terminal({
     fontFamily: cssVar(parent, "--mono", "ui-monospace, Menlo, monospace"),
@@ -44,6 +44,10 @@ export function createTerm(
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(parent);
+  // xterm names its hidden input "Terminal input" in English: use the UI language
+  if (opts.inputLabel) {
+    term.textarea?.setAttribute("aria-label", opts.inputLabel);
+  }
   const doFit = () => {
     try {
       fit.fit();

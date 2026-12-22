@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { badBranchName, branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, validFolderName, worktreeError } from "./logic.ts";
+import { badBranchName, branchSlug, defaultStartBranch, existingBranchFolder, selectableBranches, validFolderName, worktreeError, branchKeptKey } from "./logic.ts";
 
 describe("worktrees logic", () => {
   it("makes folder names from branch names", () => {
@@ -83,5 +83,13 @@ describe("worktrees logic", () => {
     for (const good of ["", "main", "feature/login-page", "fix/giriş", "release-1.2", "user@host", "a.b/c_d"]) {
       expect(badBranchName(good), good).toBe(false);
     }
+  });
+  it("words the plain server and git errors too", () => {
+    expect(worktreeError("name required")?.key).toBe("errNameRequired");
+    expect(worktreeError("gateway not connected")?.key).toBe("errOffline");
+    expect(worktreeError("The folder does not exist any more: /x")?.key).toBe("errFolderGone");
+    expect(worktreeError("'HEAD' is not a known commit or branch.")?.key).toBe("errNoCommits");
+    expect(branchKeptKey("error: The branch 'x' is not fully merged.")).toBe("branchNotMerged");
+    expect(branchKeptKey("something else")).toBeNull();
   });
 });

@@ -609,3 +609,27 @@
     transition: none;
   }
 }
+
+/* Long unbroken text (an email address) wraps instead of running out of the dialog. */
+.pm-rm-wrap,
+.pm-rm-dialog .pm-acc-hint {
+  overflow-wrap: anywhere;
+}
+
+.pm-rm-name-error {
+  flex-basis: 100%;
+}
+
+/* The phone filter never pushes past the card (a 64-character phone name at 375 px). */
+.pm-rm-filters__device {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.pm-rm-filters__device .pm-rm-select {
+  min-width: 0;
+  max-width: min(100%, 16rem);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: inherit;
+}

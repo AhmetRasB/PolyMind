@@ -511,9 +511,15 @@ fn verify_tx(tx: &Connection, id: &str, code_hash: &str, now: i64, current: &str
 
 const PAGE_CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 
+/// A two-language page: English, then Turkish, each marked with its language (screen readers and translation tools read
+/// the Turkish line as Turkish). `extra` is markup after the text (the confirm form).
+fn page(en: &str, tr: &str, extra: &str) -> Response {
+    html_page(&format!("<h1>Polymind</h1><p lang=\"en\">{en}</p><p lang=\"tr\">{tr}</p>{extra}"))
+}
+
 fn html_page(body: &str) -> Response {
     let page = format!(
-        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Polymind</title><style>body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222}}button{{font-size:1rem;padding:.6rem 1.2rem}}</style></head><body>{body}</body></html>"
+        "<!doctype html><html lang=\"mul\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>Polymind</title><style>:root{{color-scheme:light dark}}body{{font-family:system-ui,sans-serif;max-width:28rem;margin:4rem auto;padding:0 1rem;color:#222;background:#fff}}button{{font-size:1rem;padding:.6rem 1.2rem}}@media (prefers-color-scheme:dark){{body{{color:#e8e8ea;background:#16171b}}}}</style></head><body>{body}</body></html>"
     );
     let mut resp = Html(page).into_response();
     let h = resp.headers_mut();
@@ -539,18 +545,20 @@ struct LinkForm {
 async fn link_page(Query(q): Query<LinkQuery>) -> Response {
     let t = q.t.unwrap_or_default();
     if t.len() != 64 || !t.chars().all(|c| c.is_ascii_hexdigit()) {
-        return html_page("<h1>Polymind</h1><p>This link is not valid.<br>Bu bağlantı geçerli değil.</p>");
+        return page("This link is not valid.", "Bu bağlantı geçerli değil.", "");
     }
-    html_page(&format!(
-        "<h1>Polymind</h1><p>Confirm sign-in on your Polymind app?<br>Polymind uygulamasında girişi onaylayın.</p><form method=\"post\" action=\"/v1/auth/email/link\"><input type=\"hidden\" name=\"t\" value=\"{t}\"><button type=\"submit\">Confirm / Onayla</button></form>"
-    ))
+    page(
+        "Confirm sign-in on your Polymind app?",
+        "Polymind uygulamasında girişi onaylayın.",
+        &format!("<form method=\"post\" action=\"/v1/auth/email/link\"><input type=\"hidden\" name=\"t\" value=\"{t}\"><button type=\"submit\">Confirm / Onayla</button></form>"),
+    )
 }
 
 async fn link_confirm(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, Form(f): Form<LinkForm>) -> Response {
     let now = st.clock.now();
     let key = format!("link:ip:{ip}");
     if st.limiter.try_acquire(&[Rule { key: &key, limit: 60, window_secs: 3600 }], now).is_err() {
-        return html_page("<h1>Polymind</h1><p>Too many attempts. Try again later.<br>Çok fazla deneme yapıldı. Daha sonra yeniden deneyin.</p>");
+        return page("Too many attempts. Try again later.", "Çok fazla deneme yapıldı. Daha sonra yeniden deneyin.", "");
     }
     let (current, lh, ip_s) = (st.cfg.terms_version.clone(), hash_token(&f.t), ip.to_string());
     let res = st
@@ -573,9 +581,17 @@ async fn link_confirm(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, F
         })
         .await;
     match res {
-        Ok(()) => html_page("<h1>Polymind</h1><p>Done. Go back to the Polymind app.<br>Tamam. Polymind uygulamasına dönün.</p>"),
-        Err(e) if e.code == "TERMS_REQUIRED" => html_page("<h1>Polymind</h1><p>Accept the terms in the Polymind app first, then request a new code.<br>Önce Polymind uygulamasında koşulları kabul edin, sonra yeni bir kod isteyin.</p>"),
-        Err(_) => html_page("<h1>Polymind</h1><p>This link has expired or was already used. Request a new code in the app.<br>Bu bağlantının süresi dolmuş ya da daha önce kullanılmış. Uygulamadan yeni bir kod isteyin.</p>"),
+        Ok(()) => page("Done. Go back to the Polymind app.", "Tamam. Polymind uygulamasına dönün.", ""),
+        Err(e) if e.code == "TERMS_REQUIRED" => page(
+            "Accept the terms in the Polymind app first, then request a new code.",
+            "Önce Polymind uygulamasında koşulları kabul edin, sonra yeni bir kod isteyin.",
+            "",
+        ),
+        Err(_) => page(
+            "This link has expired or was already used. Request a new code in the app.",
+            "Bu bağlantının süresi dolmuş ya da daha önce kullanılmış. Uygulamadan yeni bir kod isteyin.",
+            "",
+        ),
     }
 }
 

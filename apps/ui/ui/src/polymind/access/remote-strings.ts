@@ -1,7 +1,7 @@
 // POLYMIND: strings (EN + TR) for Remote access: the Access card, the pairing and sign-in dialogs, the Devices additions
 // and the desktop confirmation of a phone's dangerous approval. Read through `rs()`, which follows the UI locale.
 import { getLocale } from "../../lib/reactive/i18n.ts";
-import { remoteErrorCode, remoteRelayCode } from "./remote-logic.ts";
+import { isDisconnectedError, remoteErrorCode, remoteRelayCode } from "./remote-logic.ts";
 
 type Entry = readonly [en: string, tr: string];
 
@@ -121,7 +121,8 @@ const S = {
   linkOffline: ["Off", "Kapalı"],
   linkError: ["Offline", "Çevrimdışı"],
   linkLast: ["Last connected {t}.", "Son bağlantı {t}."],
-  linkSince: ["Connected since {t}.", "{t} tarihinden beri bağlı."],
+  // "{t}" is a clock time today and a date otherwise: "itibarıyla" fits both without a suffix that depends on the number.
+  linkSince: ["Connected since {t}.", "{t} itibarıyla bağlı."],
   linkErrRetry: ["Cannot reach the relay. Polymind keeps trying.", "Aktarıcıya ulaşılamıyor. Polymind denemeye devam ediyor."],
   linkErrLimit: [
     "Another computer is already linked to this account. Only one computer can be linked at a time.",
@@ -168,7 +169,15 @@ const S = {
 
   // ---------------------------------------------------------------- phones list
   phonesTitle: ["Paired phones", "Eşleşmiş telefonlar"],
-  phonesCount: ["{online} of {total} online now", "{total} telefondan {online} tanesi şu an çevrimiçi"],
+  phonesCount: ["{online} of {total} online now.", "{total} telefondan {online} tanesi şu an çevrimiçi."],
+  phonesAtLimit: [
+    "This account has {limit} phones, the most allowed. Revoke one to pair another.",
+    "Bu hesapta izin verilen en çok telefon ({limit}) var. Başka bir telefon eşlemek için birinin erişimini kaldırın.",
+  ],
+  pairNeedsLocal: [
+    "Polymind is reconnecting to its local service. Pairing is possible again once it is back.",
+    "Polymind yerel hizmetine yeniden bağlanıyor. Bağlantı geri gelince eşleme yeniden yapılabilir.",
+  ],
   pairAction: ["Pair a phone", "Telefon eşle"],
   pairNeedsLink: ["Turn the link on to pair a phone.", "Telefon eşlemek için bağlantıyı açın."],
   pairNeedsOnline: ["Pairing needs the link to be online.", "Eşleme için bağlantının çevrimiçi olması gerekir."],
@@ -179,7 +188,7 @@ const S = {
   phoneOnline: ["Online now", "Şu an çevrimiçi"],
   phoneLastSeen: ["Last seen {t}", "Son görülme {t}"],
   phoneNeverSeen: ["Not connected yet", "Henüz bağlanmadı"],
-  phonePairedAt: ["paired {t}", "{t} eşleşti"],
+  phonePairedAt: ["paired {t}", "eşleşme: {t}"],
   scopeLabel: ["Access", "Erişim"],
   scope_read: ["Read only", "Yalnızca okuma"],
   scope_chat: ["Chat", "Sohbet"],
@@ -187,8 +196,14 @@ const S = {
   scope_full: ["Full", "Tam"],
   scopeHelp_read: ["Can view chats and status. Cannot send anything.", "Sohbetleri ve durumu görebilir. Hiçbir şey gönderemez."],
   scopeHelp_chat: ["Can read and send messages. Cannot approve anything or change files.", "Mesaj okuyup gönderebilir. Hiçbir şeyi onaylayamaz, dosyaları değiştiremez."],
-  scopeHelp_approve: ["Chat plus answering approvals and stopping runs. Dangerous actions still need you here.", "Sohbetin yanı sıra onayları yanıtlayabilir, çalıştırmaları durdurabilir. Tehlikeli işlemler yine burada sizin onayınızı ister."],
-  scopeHelp_full: ["Everything above plus starting runs and editing files in your projects. Dangerous actions still need you here.", "Yukarıdakilerin tümü; ayrıca çalıştırma başlatabilir, projelerinizdeki dosyaları düzenleyebilir. Tehlikeli işlemler yine burada sizin onayınızı ister."],
+  scopeHelp_approve: [
+    "Chat plus answering approvals and stopping runs. Dangerous actions still need you here, unless you allow them below.",
+    "Sohbetin yanı sıra onayları yanıtlayabilir, çalıştırmaları durdurabilir. Aşağıda izin vermediğiniz sürece tehlikeli işlemler yine burada sizin onayınızı ister.",
+  ],
+  scopeHelp_full: [
+    "Everything above plus starting runs and editing files in your projects. Dangerous actions still need you here, unless you allow them below.",
+    "Yukarıdakilerin tümü; ayrıca çalıştırma başlatabilir, projelerinizdeki dosyaları düzenleyebilir. Aşağıda izin vermediğiniz sürece tehlikeli işlemler yine burada sizin onayınızı ister.",
+  ],
   scopeSaved: ["{name} now has \"{scope}\" access.", "{name} artık \"{scope}\" erişimine sahip."],
   dangerousToggle: ["Also let this phone approve dangerous actions without asking me here", "Bu telefon, tehlikeli işlemleri burada bana sormadan da onaylayabilsin"],
   dangerousToggleNew: ["Also allow approving dangerous actions", "Tehlikeli işlemleri onaylamaya da izin ver"],
@@ -218,12 +233,16 @@ const S = {
   dangerousConfirmAction: ["Allow it", "İzin ver"],
   dangerousOffSaved: ["{name} must be confirmed on this computer again.", "{name} için tehlikeli işlemler yine bu bilgisayarda onaylanacak."],
   dangerousOnSaved: ["{name} can approve dangerous actions by itself.", "{name} tehlikeli işlemleri tek başına onaylayabilir."],
-  rename: ["Rename", "Yeniden adlandır"],
+  rename: ["Rename…", "Yeniden adlandır…"],
   renameTitle: ["Rename this phone", "Telefonu yeniden adlandır"],
   renameLabel: ["Phone name", "Telefon adı"],
   renamed: ["Renamed to {name}.", "Adı {name} oldu."],
   renameTooLong: ["Use at most 64 characters.", "En çok 64 karakter kullanın."],
-  renameInvalid: ["Use 1 to 64 letters, digits or symbols (no line breaks).", "1 ile 64 arasında harf, rakam ya da simge kullanın (satır sonu olmadan)."],
+  renameInvalid: [
+    "Use 1 to 64 letters, digits or symbols, without tabs, line breaks or invisible characters.",
+    "1 ile 64 arasında harf, rakam ya da simge kullanın; sekme, satır sonu ya da görünmeyen karakter olmadan.",
+  ],
+  renameEmpty: ["Enter a name.", "Bir ad girin."],
   revoke: ["Revoke…", "Erişimi kaldır…"],
   revokeTitle: ["Revoke {name}?", "{name} erişimi kaldırılsın mı?"],
   revokeBody: [
@@ -232,6 +251,10 @@ const S = {
   ],
   revokeConfirm: ["Revoke", "Erişimi kaldır"],
   revoked: ["{name} was revoked.", "{name} erişimi kaldırıldı."],
+  revokedWithRequest: [
+    "{name} was revoked. Its request that was waiting for your OK was declined.",
+    "{name} erişimi kaldırıldı. Onayınızı bekleyen isteği reddedildi.",
+  ],
   deviceBusy: ["Working…", "Çalışıyor…"],
 
   // ---------------------------------------------------------------- pairing dialog
@@ -273,6 +296,7 @@ const S = {
   pairApprove: ["Approve", "Onayla"],
   pairDeny: ["Deny", "Reddet"],
   pairApproved: ["{name} is paired.", "{name} eşleşti."],
+  pairApprovedPlain: ["The phone is paired.", "Telefon eşleşti."],
   pairDenied: ["Pairing was denied.", "Eşleşme reddedildi."],
   pairCancelled: ["Pairing was cancelled.", "Eşleşme iptal edildi."],
   pairFailed: ["Pairing did not work. Try again.", "Eşleşme yapılamadı. Yeniden deneyin."],
@@ -313,6 +337,7 @@ const S = {
   cfDeclined: ["Declined. The phone is told it was refused.", "Reddedildi. Telefona reddedildiği bildirilir."],
   cfExpired: ["The request from {device} timed out and was declined.", "{device} isteğinin süresi doldu ve reddedildi."],
   cfGone: ["That request is no longer waiting.", "Bu istek artık beklemiyor."],
+  cfElsewhere: ["The request from {device} was handled in another window.", "{device} isteği başka bir pencerede yanıtlandı."],
   cfFailed: ["Could not send your answer: {error}", "Yanıtınız iletilemedi: {error}"],
   cfPill: ["{device} is waiting for your OK to run a dangerous action.", "{device}, tehlikeli bir işlem için onayınızı bekliyor."],
   cfPillMore: ["{n} phone requests are waiting for your OK.", "{n} telefon isteği onayınızı bekliyor."],
@@ -358,7 +383,7 @@ const S = {
   devUnknownPhone: ["Unknown phone", "Bilinmeyen telefon"],
   ev_connected: ["connected", "bağlandı"],
   ev_disconnected: ["disconnected", "bağlantıyı kesti"],
-  ev_method_denied: ["was refused: {method}", "reddedildi: {method}"],
+  ev_method_denied: ["was refused: {method}", "isteği reddedildi: {method}"],
   m_chat: ["sending or changing chat messages", "sohbet mesajı gönderme ya da değiştirme"],
   m_approval: ["answering an approval", "bir onayı yanıtlama"],
   m_sessions: ["changing a chat", "bir sohbeti değiştirme"],
@@ -372,11 +397,13 @@ const S = {
   ev_method_denied_plain: ["request refused", "istek reddedildi"],
   ev_rate_limited: ["too many requests, slowed down", "çok fazla istek, yavaşlatıldı"],
   ev_approval_resolved_remote: ["answered an approval", "bir onayı yanıtladı"],
-  ev_approval_needs_confirm: ["asked to allow a dangerous action, waiting for you here", "tehlikeli bir işleme izin istedi, burada sizi bekliyor"],
+  ev_approval_needs_confirm: ["asked to allow a dangerous action (needed your OK here)", "tehlikeli bir işleme izin istedi (burada onayınız gerekti)"],
   ev_approval_confirmed: ["dangerous action: you allowed it here", "tehlikeli işlem: burada siz izin verdiniz"],
   ev_approval_declined: ["dangerous action: you declined it here", "tehlikeli işlem: burada siz reddettiniz"],
   ev_approval_confirm_expired: ["dangerous action: no answer in time, declined", "tehlikeli işlem: zamanında yanıt verilmedi, reddedildi"],
   ev_scope_changed: ["access level changed", "erişim düzeyi değişti"],
+  ev_dangerous_allowed: ["may now approve dangerous actions without asking here", "artık tehlikeli işlemleri burada sormadan onaylayabilir"],
+  ev_dangerous_blocked: ["dangerous actions need your OK here again", "tehlikeli işlemler yine burada onayınızı istiyor"],
   ev_paired: ["paired", "eşleşti"],
   ev_revoked: ["revoked", "erişimi kaldırıldı"],
   ev_other: ["{event}", "{event}"],
@@ -400,6 +427,10 @@ const S = {
   errSuspended: ["This account is suspended.", "Bu hesap askıya alındı."],
   errDeviceRevoked: ["This computer was removed from the account. Sign out, then sign in again.", "Bu bilgisayar hesaptan kaldırıldı. Çıkış yapıp yeniden giriş yapın."],
   errStore: ["This computer could not save the change. Try again.", "Bu bilgisayar değişikliği kaydedemedi. Yeniden deneyin."],
+  errTimeout: [
+    "Polymind did not answer in time. Check the connection and try again.",
+    "Polymind zamanında yanıt vermedi. Bağlantıyı kontrol edip yeniden deneyin.",
+  ],
 } as const satisfies Record<string, Entry>;
 
 export type RemoteStringKey = keyof typeof S;
@@ -429,6 +460,7 @@ const BY_CODE: Record<string, RemoteStringKey> = {
   REMOTE_BAD_REQUEST: "errBadRequest",
   REMOTE_RELAY_ERROR: "errRelay",
   REMOTE_RATE_LIMITED: "errRateLimited",
+  REMOTE_TIMEOUT: "errTimeout",
 };
 
 /** The relay's own codes (`details.relayCode`), more precise than the `REMOTE_*` code they arrive with. */
@@ -460,7 +492,7 @@ export function remoteErrorText(error: unknown, overrides: Partial<Record<string
   if (key) {
     return rs(key);
   }
-  if (error instanceof Error && error.message === "not connected") {
+  if (isDisconnectedError(error)) {
     return rs("errNotConnected");
   }
   return rs("errGeneric");
@@ -532,6 +564,10 @@ export function auditEventText(event: string, method: string | null): string {
       return rs("ev_approval_confirm_expired");
     case "scope_changed":
       return rs("ev_scope_changed");
+    case "dangerous_allowed":
+      return rs("ev_dangerous_allowed");
+    case "dangerous_blocked":
+      return rs("ev_dangerous_blocked");
     case "paired":
       return rs("ev_paired");
     case "revoked":
@@ -559,7 +595,8 @@ export function sinceText(ms: number, nowMs: number = Date.now()): string {
   const today = new Date(nowMs).toDateString() === d.toDateString();
   try {
     const locale = getLocale() === "tr" ? "tr-TR" : undefined;
-    return today ? d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" }) : dateText(ms);
+    // "4:29 PM" like the other times on the card (no leading zero); Turkish keeps "16:29".
+    return today ? d.toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" }) : dateText(ms);
   } catch {
     return "";
   }

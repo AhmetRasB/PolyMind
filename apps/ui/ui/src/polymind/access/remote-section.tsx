@@ -20,16 +20,19 @@ import {
   exportFileName,
   linkTone,
   looksLikeEmail,
+  PHONE_LIMIT,
   scopePatch,
 } from "./remote-logic.ts";
 import {
   refreshAll,
+  refreshAllIfStale,
   remoteAcceptTerms,
   remoteAvailable,
   remoteDeleteAccount,
   remoteDevices,
   remoteExport,
   remoteLoadError,
+  remoteLocalUp,
   remoteOffered,
   remoteSettings,
   remoteSignOut,
@@ -75,7 +78,8 @@ export function RemoteSection() {
   const app = useApplication();
   startRemoteStore(app);
   onSettled(() => {
-    void refreshAll();
+    // The store reads everything when it connects; a second full read right after that only doubles the traffic.
+    void refreshAllIfStale();
   });
   const [notice, setNotice] = createSignal<Notice | null>(null);
   const [signIn, setSignIn] = createSignal<{ method: "github" | "email"; email: string } | null>(null);
@@ -239,13 +243,33 @@ function SignedIn(props: {
 }) {
   const [busy, setBusy] = createSignal<string | null>(null);
   const [nameDraft, setNameDraft] = createSignal<string | null>(null);
+  const [nameError, setNameError] = createSignal<string | null>(null);
+  /**
+   * One action at a time. A plain variable, not `busy()`: two clicks (or a click and Enter) in the same tick would both
+   * read the signal before its write lands.
+   */
+  let acting = false;
+  const begin = (key: string): boolean => {
+    if (acting) {
+      return false;
+    }
+    acting = true;
+    setBusy(key);
+    return true;
+  };
+  const end = () => {
+    acting = false;
+    setBusy(null);
+  };
   const settings = () => remoteSettings();
   const name = () => nameDraft() ?? settings()?.deviceName ?? props.st.deviceName;
   const nameChanged = () => name().trim() !== "" && name().trim() !== (settings()?.deviceName ?? props.st.deviceName);
 
   /** True when the change was saved. */
   const save = async (patch: Parameters<typeof setRemoteSettings>[0], key: string, done?: string): Promise<boolean> => {
-    setBusy(key);
+    if (!begin(key)) {
+      return false;
+    }
     try {
       await setRemoteSettings(patch);
       if (done) {
@@ -256,7 +280,7 @@ function SignedIn(props: {
       props.onFail(e);
       return false;
     } finally {
-      setBusy(null);
+      end();
     }
   };
 
@@ -265,19 +289,23 @@ function SignedIn(props: {
     if (!ok) {
       return;
     }
-    setBusy("signout");
+    if (!begin("signout")) {
+      return;
+    }
     try {
       await remoteSignOut();
       showToast({ message: rs("signedOutDone"), severity: "info" });
     } catch (e) {
       props.onFail(e);
     } finally {
-      setBusy(null);
+      end();
     }
   };
 
   const exportData = async () => {
-    setBusy("export");
+    if (!begin("export")) {
+      return;
+    }
     try {
       const data = await remoteExport();
       const file = exportFileName(Date.now());
@@ -286,7 +314,7 @@ function SignedIn(props: {
     } catch (e) {
       props.onFail(e);
     } finally {
-      setBusy(null);
+      end();
     }
   };
 
@@ -295,26 +323,30 @@ function SignedIn(props: {
     if (!ok) {
       return;
     }
-    setBusy("delete");
+    if (!begin("delete")) {
+      return;
+    }
     try {
       await remoteDeleteAccount();
       showToast({ message: rs("deleteDone"), severity: "info" });
     } catch (e) {
       props.onFail(e);
     } finally {
-      setBusy(null);
+      end();
     }
   };
 
   const acceptTerms = async () => {
-    setBusy("terms");
+    if (!begin("terms")) {
+      return;
+    }
     try {
       await remoteAcceptTerms();
       showToast({ message: rs("termsAcceptedNow"), severity: "success" });
     } catch (e) {
       props.onFail(e);
     } finally {
-      setBusy(null);
+      end();
     }
   };
 
@@ -385,14 +417,17 @@ function SignedIn(props: {
             class="pm-acc-actions"
             onSubmit={(e) => {
               e.preventDefault();
+              const problem = deviceNameProblem(name());
+              if (problem !== null) {
+                // Said next to the field, not at the top of the card (it may be scrolled out of view).
+                setNameError(problem === "long" ? rs("renameTooLong") : problem === "empty" ? rs("renameEmpty") : rs("renameInvalid"));
+                return;
+              }
               if (!nameChanged()) {
                 return;
               }
-              if (deviceNameProblem(name()) !== null) {
-                props.onNotice({ tone: "danger", text: deviceNameProblem(name()) === "long" ? rs("renameTooLong") : rs("renameInvalid") });
-                return;
-              }
-              // A failed save keeps what was typed (the error is shown above the card).
+              setNameError(null);
+              // A failed save keeps what was typed.
               void save({ deviceName: name().trim() }, "name", rs("deviceNameSaved")).then((ok) => {
                 if (ok) {
                   setNameDraft(null);
@@ -403,14 +438,27 @@ function SignedIn(props: {
             <input
               class="input pm-rm-name"
               type="text"
-              maxlength="64"
+              // Not 64: the browser counts UTF-16 units and would cut a long paste silently; the check says so instead.
+              maxlength="256"
               aria-label={rs("deviceNameTitle")}
+              aria-invalid={nameError() ? "true" : undefined}
+              aria-describedby={nameError() ? "pm-rm-name-error" : undefined}
               value={name()}
-              onInput={(e) => setNameDraft(e.currentTarget.value)}
+              onInput={(e) => {
+                setNameDraft(e.currentTarget.value);
+                setNameError(null);
+              }}
             />
-            <button type="submit" class="btn btn--sm" disabled={!nameChanged() || busy() !== null}>
+            <button type="submit" class="btn btn--sm" disabled={busy() !== null || name() === (settings()?.deviceName ?? props.st.deviceName)}>
               {rs("save")}
             </button>
+            <Show when={nameError()}>
+              {(m) => (
+                <span id="pm-rm-name-error" class="pm-rm-error pm-rm-name-error" role="alert">
+                  {m()}
+                </span>
+              )}
+            </Show>
           </form>
         }
       />
@@ -487,9 +535,25 @@ function Phones(props: {
   onNotice: (n: Notice | null) => void;
   onPair: () => void;
 }) {
-  const online = () => remoteDevices().filter((d) => d.online).length;
-  // Pairing needs a live link: without it the dialog could only say "could not start".
-  const canPair = () => props.st.enabled && props.st.link === "connected";
+  // No phone can be online while the link is down, whatever the last list said.
+  const linkUp = () => props.st.enabled && props.st.link === "connected";
+  const online = () => (linkUp() ? remoteDevices().filter((d) => d.online).length : 0);
+  const atLimit = () => remoteDevices().length >= PHONE_LIMIT;
+  // Pairing needs a live link, room for one more phone and this window's own connection: otherwise the dialog could
+  // only say "could not start".
+  const canPair = () => linkUp() && !atLimit() && remoteLocalUp();
+  const pairHint = () => {
+    if (!props.st.enabled) {
+      return rs("pairNeedsLink");
+    }
+    if (!remoteLocalUp()) {
+      return rs("pairNeedsLocal");
+    }
+    if (props.st.link !== "connected") {
+      return rs("pairNeedsOnline");
+    }
+    return atLimit() ? rs("phonesAtLimit", { limit: PHONE_LIMIT }) : "";
+  };
   const names = createMemo(() => distinctDeviceNames(remoteDevices(), dayText));
   return (
     <>
@@ -498,32 +562,41 @@ function Phones(props: {
         description={
           <span data-testid="remote-phones-count">
             {remoteDevices().length > 0 ? rs("phonesCount", { online: online(), total: remoteDevices().length }) : rs("phonesNone")}
-            <Show when={!canPair()}> {props.st.enabled ? rs("pairNeedsOnline") : rs("pairNeedsLink")}</Show>
+            <Show when={!canPair() && pairHint()}> {pairHint()}</Show>
           </span>
         }
         control={
-          <button type="button" class="btn btn--sm primary" disabled={!canPair()} onClick={props.onPair}>
+          <button type="button" id="pm-rm-pair-btn" class="btn btn--sm primary" disabled={!canPair()} onClick={props.onPair}>
             {rs("pairAction")}
           </button>
         }
       />
       <For each={remoteDevices()} keyed={(d) => d.id}>
-        {(d) => <PhoneRow device={d()} label={names().get(d().id) ?? d().name} onFail={props.onFail} />}
+        {(d) => <PhoneRow device={d()} label={names().get(d().id) ?? d().name} linkUp={linkUp()} onFail={props.onFail} />}
       </For>
     </>
   );
 }
 
-function PhoneRow(props: { device: RemoteDevice; label: string; onFail: (e: unknown) => void }) {
+function PhoneRow(props: { device: RemoteDevice; label: string; linkUp: boolean; onFail: (e: unknown) => void }) {
   const [busy, setBusy] = createSignal(false);
   const d = () => props.device;
+  /** Shown as online only while the link is up (a stale list must not show a green dot with the link off). */
+  const online = () => d().online && props.linkUp;
+  // Plain flag: a second change in the same tick must not start a second request (`busy()` is still false then).
+  let running = false;
   const run = async (task: () => Promise<void>) => {
+    if (running) {
+      return;
+    }
+    running = true;
     setBusy(true);
     try {
       await task();
     } catch (e) {
       props.onFail(e);
     } finally {
+      running = false;
       setBusy(false);
     }
   };
@@ -553,6 +626,9 @@ function PhoneRow(props: { device: RemoteDevice; label: string; onFail: (e: unkn
       }
       await setRemoteScope({ id: d().id, scope: d().scope, approveDangerous: on });
       showToast({ message: on ? rs("dangerousOnSaved", { name: d().name }) : rs("dangerousOffSaved", { name: d().name }), severity: on ? "info" : "success" });
+    }).then(() => {
+      // Back to the box after the confirmation dialog took the focus away.
+      queueMicrotask(() => document.getElementById(`pm-rm-danger-${d().id}-box`)?.focus());
     });
 
   const rename = async () => {
@@ -565,7 +641,8 @@ function PhoneRow(props: { device: RemoteDevice; label: string; onFail: (e: unkn
       cancelLabel: rs("cancel"),
       requireValue: true,
       requireChange: true,
-      maxLength: 64,
+      // Not 64: the browser counts UTF-16 units and would cut a long paste silently; the check below says so instead.
+      maxLength: 256,
       submit: async (raw) => {
         const problem = deviceNameProblem(raw);
         if (problem === "long") {
@@ -593,18 +670,21 @@ function PhoneRow(props: { device: RemoteDevice; label: string; onFail: (e: unkn
     if (!ok) {
       return;
     }
+    const name = d().name;
     await run(async () => {
-      await revokeRemoteDevice(d().id);
-      showToast({ message: rs("revoked", { name: d().name }), severity: "success" });
+      const declined = await revokeRemoteDevice(d().id);
+      showToast({ message: declined > 0 ? rs("revokedWithRequest", { name }) : rs("revoked", { name }), severity: "success" });
     });
+    // The row is gone: keep the keyboard on the card instead of dropping it to the page start.
+    queueMicrotask(() => document.getElementById("pm-rm-pair-btn")?.focus());
   };
 
-  const seen = () => (d().online ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen"));
+  const seen = () => (online() ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen"));
 
   return (
-    <div class="pm-rm-phone" data-testid="remote-phone" data-device={d().id} data-online={d().online ? "" : undefined} aria-busy={busy() ? "true" : undefined}>
+    <div class="pm-rm-phone" data-testid="remote-phone" data-device={d().id} data-online={online() ? "" : undefined} aria-busy={busy() ? "true" : undefined}>
       <div class="pm-rm-phone__head">
-        <span class={["pm-rm-dot", { "pm-rm-dot--on": d().online }]} role="img" aria-label={d().online ? rs("phoneOnline") : seen()} />
+        <span class={["pm-rm-dot", { "pm-rm-dot--on": online() }]} role="img" aria-label={online() ? rs("phoneOnline") : seen()} />
         <span class="pm-rm-phone__name">{props.label}</span>
         <span class="pm-acc-chip">{rs("devViaRelay")}</span>
         <Show when={d().approveDangerous}>

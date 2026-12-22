@@ -236,7 +236,10 @@ export class RelayClient {
     try {
       return await this.call<T>(method, path, body, token);
     } catch (e) {
-      if (e instanceof RelayError && e.code === "TOKEN_EXPIRED") {
+      // An expired token, or one the relay no longer knows (its database was reset, the session ended elsewhere): refresh
+      // once. When the refresh is refused too, `refresh` drops the session and `onSignedOut` sends the user to sign in,
+      // instead of leaving a "you are signed out" banner with no way on.
+      if (e instanceof RelayError && (e.code === "TOKEN_EXPIRED" || e.code === "UNAUTHORIZED")) {
         const s = await this.refresh();
         return this.call<T>(method, path, body, s.accessToken);
       }
@@ -275,13 +278,17 @@ export class RelayClient {
     return { status: r.status === "slow_down" ? "slow_down" : "pending", interval: r.interval ?? 5 };
   }
 
-  async logout(): Promise<void> {
+  /** Ends the session here in any case; resolves to false when the relay could not be told (it then expires there). */
+  async logout(): Promise<boolean> {
+    let told = true;
     try {
       await this.authed("POST", "/v1/auth/logout");
-    } catch {
-      /* the local drop below is what matters */
+    } catch (e) {
+      // A session the relay no longer knows is as good as logged out there.
+      told = e instanceof RelayError && (e.status === 401 || e.status === 404);
     }
     await this.drop("logout");
+    return told;
   }
 
   async acceptTerms(version: string) {

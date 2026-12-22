@@ -4,6 +4,7 @@ import { createEffect, createMemo, createSignal, Show, onSettled } from "solid-j
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { QrCode } from "../../components/solid/qr-code.tsx";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { copyToClipboard } from "../../lib/clipboard.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
   type PairingOffer,
@@ -18,6 +19,7 @@ import {
   pairApproveName,
   dangerousFlagApplies,
   countdownText,
+  isDisconnectedError,
   isTerminalPairState,
   msLeft,
   nextPollDelayMs,
@@ -122,8 +124,10 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
     }
   }
 
+  // A plain flag, not `verifying()`: Enter and a click in the same tick both read the signal before its write lands.
+  let verifyingNow = false;
   async function verify(): Promise<void> {
-    if (verifying()) {
+    if (verifyingNow) {
       return;
     }
     const digits = codeDigits(code());
@@ -131,6 +135,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
       setVerifyError(rs("siCodeInvalid"));
       return;
     }
+    verifyingNow = true;
     setVerifying(true);
     setVerifyError(null);
     try {
@@ -138,7 +143,16 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
     } catch (e) {
       setVerifyError(remoteErrorText(e));
     } finally {
+      verifyingNow = false;
       setVerifying(false);
+    }
+  }
+
+  const [copied, setCopied] = createSignal(false);
+  async function copyCode(value: string | null): Promise<void> {
+    if (value && (await copyToClipboard(value))) {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 2000);
     }
   }
 
@@ -199,7 +213,7 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
               when={p().method === "github"}
               fallback={
                 <div class="pm-rm-stack">
-                  <p class="pm-acc-hint">{rs("siEmailSent", { email: props.email.trim() })}</p>
+                  <p class="pm-acc-hint pm-rm-wrap">{rs("siEmailSent", { email: props.email.trim() })}</p>
                   <p class="pm-acc-hint">{rs("siEmailStep")}</p>
                   <form
                     class="pm-rm-inline"
@@ -216,6 +230,8 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
                       aria-label={rs("siCodeInput")}
                       placeholder="00000000"
                       maxlength="12"
+                      // The field the user needs next: focused as soon as it appears.
+                      ref={(el) => queueMicrotask(() => el.focus())}
                       value={code()}
                       onInput={(e) => setCode(e.currentTarget.value)}
                     />
@@ -234,6 +250,9 @@ export function SignInDialog(props: { method: "github" | "email"; email: string;
                   <span class="pm-rm-bigcode__value" data-testid="remote-signin-code">
                     {p().userCode}
                   </span>
+                  <button type="button" class="btn btn--sm btn--ghost" onClick={() => void copyCode(p().userCode)}>
+                    {copied() ? rs("copied") : rs("copy")}
+                  </button>
                 </div>
                 <Show when={p().verificationUri}>
                   {(href) => (
@@ -276,10 +295,19 @@ export function PairDialog(props: { onClose: () => void }) {
   let currentPair: string | null = null;
   let terminal = false;
   let wake: (() => void) | undefined;
+  /** The mode asked for last, read by the mode switch: a signal read right after `setMode` would still be the old one. */
+  let currentMode: PairMode = "qr";
+  /** Approve or Deny is on its way (plain flag: two clicks in one tick both see `busy()` as false). */
+  let acting = false;
 
   const state = () => status()?.state ?? "waiting";
   const deadline = () => status()?.expiresAtMs ?? offer()?.expiresAtMs ?? 0;
-  const left = createMemo(() => msLeft(deadline(), remoteNow()));
+  const ttlMs = () => {
+    const secs = offer()?.ttlSecs;
+    return secs ? secs * 1000 : PAIRING_TTL_MS;
+  };
+  // Never more than the code's lifetime: the 1 s clock can lag behind the moment the offer was made ("5:01").
+  const left = createMemo(() => Math.min(msLeft(deadline(), remoteNow()), ttlMs()));
   // `expiredLocal` is set together with `terminal` (the desktop no longer knows the offer), so it must win over it:
   // otherwise the dead QR code stays up with no way to get a new one.
   const timedOut = () =>
@@ -297,6 +325,7 @@ export function PairDialog(props: { onClose: () => void }) {
     const needCancel = previous !== null && !terminal;
     currentPair = null;
     terminal = false;
+    currentMode = next;
     setMode(next);
     setOffer(null);
     setStatus(null);
@@ -319,7 +348,11 @@ export function PairDialog(props: { onClose: () => void }) {
     } catch (e) {
       if (mine === run && !disposed) {
         const code = remoteErrorCode(e);
-        if (code === "REMOTE_LIMIT_REACHED") {
+        if (isDisconnectedError(e)) {
+          // This window lost its own connection: a new code cannot help until it is back.
+          setError(rs("errNotConnected"));
+          setErrorRetry(false);
+        } else if (code === "REMOTE_LIMIT_REACHED") {
           setError(rs("pairLimit"));
           setErrorRetry(false);
         } else if (code === "REMOTE_UNAVAILABLE" || code === "REMOTE_NOT_SIGNED_IN") {
@@ -387,7 +420,7 @@ export function PairDialog(props: { onClose: () => void }) {
   async function approve(): Promise<void> {
     const s = status();
     const o = offer();
-    if (!s || !o || busy()) {
+    if (!s || !o || acting) {
       return;
     }
     const chosen = pairApproveName(name(), s.candidate?.name);
@@ -397,6 +430,7 @@ export function PairDialog(props: { onClose: () => void }) {
       setError(problem === "long" ? rs("renameTooLong") : rs("renameInvalid"));
       return;
     }
+    acting = true;
     setBusy(true);
     setError(null);
     try {
@@ -414,15 +448,17 @@ export function PairDialog(props: { onClose: () => void }) {
     } catch (e) {
       setError(remoteErrorCode(e) === "REMOTE_LIMIT_REACHED" ? rs("pairLimitApprove") : remoteErrorText(e));
     } finally {
+      acting = false;
       setBusy(false);
     }
   }
 
   async function deny(): Promise<void> {
     const o = offer();
-    if (!o || busy()) {
+    if (!o || acting) {
       return;
     }
+    acting = true;
     setBusy(true);
     try {
       await remoteCall("polymind.remote.pairing.deny", { pairId: o.pairId });
@@ -432,6 +468,7 @@ export function PairDialog(props: { onClose: () => void }) {
     } catch (e) {
       setError(remoteErrorText(e));
     } finally {
+      acting = false;
       setBusy(false);
     }
   }
@@ -456,8 +493,18 @@ export function PairDialog(props: { onClose: () => void }) {
   onSettled(() => {
     const release = acquireClock();
     void start("qr");
+    // A reload or a closed window never unmounts the dialog: give the open offer up then too, so a phone holding the code
+    // cannot still ask to pair (best effort, the request may not leave before the page is gone).
+    const leave = () => {
+      if (currentPair && !terminal) {
+        terminal = true;
+        cancelOffer(currentPair);
+      }
+    };
+    window.addEventListener("pagehide", leave);
     return () => {
       disposed = true;
+      window.removeEventListener("pagehide", leave);
       release();
       wake?.();
       if (currentPair && !terminal) {
@@ -473,8 +520,14 @@ export function PairDialog(props: { onClose: () => void }) {
   );
 
   const needsApproval = () => state() === "needs_approval" && !terminal;
+  // Approved in another window (the offer is shared): say so and stop, instead of showing the dead code again.
+  const pairedName = () => status()?.device?.name ?? status()?.candidate?.name ?? null;
   const endMessage = () => {
     switch (state()) {
+      case "approved": {
+        const n = pairedName();
+        return n ? rs("pairApproved", { name: n }) : rs("pairApprovedPlain");
+      }
       case "denied":
         return rs("pairDenied");
       case "cancelled":
@@ -499,8 +552,8 @@ export function PairDialog(props: { onClose: () => void }) {
           when={needsApproval()}
           fallback={
             <>
-              <Show when={timedOut() || endMessage() !== null || (error() !== null && errorRetry())}>
-                <button type="button" class="btn" onClick={() => void start(mode())}>
+              <Show when={state() !== "approved" && (timedOut() || endMessage() !== null || (error() !== null && errorRetry()))}>
+                <button type="button" class="btn" onClick={() => void start(currentMode)}>
                   {rs("pairNewCode")}
                 </button>
               </Show>
@@ -527,7 +580,7 @@ export function PairDialog(props: { onClose: () => void }) {
             {(o) => (
               <Show
                 when={!timedOut() && endMessage() === null}
-                fallback={<InlineAlert tone="warning">{endMessage() ?? rs("pairExpired")}</InlineAlert>}
+                fallback={<InlineAlert tone={state() === "approved" ? "success" : "warning"}>{endMessage() ?? rs("pairExpired")}</InlineAlert>}
               >
                 <div class="pm-rm-stack">
                   <Show
@@ -551,7 +604,7 @@ export function PairDialog(props: { onClose: () => void }) {
                   </Show>
                   <div class="pm-rm-countdown" role="timer" aria-label={rs("pairExpiresIn", { t: countdownText(left()) })}>
                     <div class="pm-rm-countdown__bar" aria-hidden="true">
-                      <div class="pm-rm-countdown__fill" style={{ width: `${Math.round(remainingShare(deadline(), remoteNow(), o().ttlSecs ? o().ttlSecs * 1000 : PAIRING_TTL_MS) * 100)}%` }} />
+                      <div class="pm-rm-countdown__fill" style={{ width: `${Math.round(remainingShare(deadline(), remoteNow(), ttlMs()) * 100)}%` }} />
                     </div>
                     <span class="pm-rm-countdown__text">{rs("pairExpiresIn", { t: countdownText(left()) })}</span>
                   </div>
@@ -560,7 +613,7 @@ export function PairDialog(props: { onClose: () => void }) {
                     {state() === "connecting" ? rs("pairConnecting") : rs("pairWaiting")}
                   </p>
                   <p class="pm-acc-hint">{mode() === "qr" ? rs("pairSecret") : rs("pairSecretShort")}</p>
-                  <button type="button" class="btn btn--sm btn--ghost pm-rm-alt" onClick={() => void start(mode() === "qr" ? "short_code" : "qr")}>
+                  <button type="button" class="btn btn--sm btn--ghost pm-rm-alt" onClick={() => void start(currentMode === "qr" ? "short_code" : "qr")}>
                     {mode() === "qr" ? rs("pairUseCode") : rs("pairUseQr")}
                   </button>
                 </div>
@@ -570,6 +623,10 @@ export function PairDialog(props: { onClose: () => void }) {
         }
       >
         <div class="pm-rm-stack">
+          {/* At the top: the time left must be in view while deciding, not below the scope cards. */}
+          <div class="pm-rm-countdown" role="timer">
+            <span class="pm-rm-countdown__text">{rs("pairExpiresIn", { t: countdownText(left()) })}</span>
+          </div>
           <Show when={status()?.candidate}>
             {(c) => (
               <>
@@ -597,7 +654,9 @@ export function PairDialog(props: { onClose: () => void }) {
               id="pm-rm-pair-name"
               class="input pm-rm-fullinput"
               type="text"
-              maxlength="64"
+              // Not 64: the browser counts UTF-16 units (32 emoji) and would cut a pasted name silently. Approve checks
+              // the length in characters and says so.
+              maxlength="256"
               value={name() ?? status()?.candidate?.name ?? ""}
               onInput={(e) => setName(e.currentTarget.value)}
             />
@@ -621,9 +680,6 @@ export function PairDialog(props: { onClose: () => void }) {
             help={rs("dangerousHelpNew")}
             helpOn={rs("dangerousHelpNewOn")}
           />
-          <div class="pm-rm-countdown">
-            <span class="pm-rm-countdown__text">{rs("pairExpiresIn", { t: countdownText(left()) })}</span>
-          </div>
         </div>
       </Show>
     </RemoteDialog>

@@ -73,9 +73,59 @@ pub fn new_code() -> String {
     format!("{n:08}")
 }
 
+/// An IP network (`10.0.0.0/8`, `172.31.240.1/32`, `fd00::/8`) a trusted proxy connects from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IpNet {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+impl IpNet {
+    /// `a.b.c.d/n` or `x::y/n`; a bare address is a single host.
+    pub fn parse(s: &str) -> Option<IpNet> {
+        let s = s.trim();
+        let (a, p) = match s.split_once('/') {
+            Some((a, p)) => (a, Some(p)),
+            None => (s, None),
+        };
+        let addr: IpAddr = a.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = match p {
+            Some(p) => p.parse::<u8>().ok().filter(|p| *p <= max)?,
+            None => max,
+        };
+        Some(IpNet { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: IpAddr) -> bool {
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+            v4 => v4,
+        };
+        match (self.addr, ip) {
+            (IpAddr::V4(n), IpAddr::V4(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(self.prefix)) };
+                u32::from(n) & mask == u32::from(i) & mask
+            }
+            (IpAddr::V6(n), IpAddr::V6(i)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
+                u128::from(n) & mask == u128::from(i) & mask
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Client IP. `CF-Connecting-IP` is trusted only when the TCP peer is loopback (the tunnel).
 pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    if peer.ip().is_loopback() {
+    client_ip_with(headers, peer, &[])
+}
+
+/// [`client_ip`] that also trusts `CF-Connecting-IP` from the peers in `trusted` (the Docker bridge gateway when the
+/// tunnel reaches the relay through a published port: without it every user would share that one address, and the per-IP
+/// limits would become global ones).
+pub fn client_ip_with(headers: &HeaderMap, peer: SocketAddr, trusted: &[IpNet]) -> IpAddr {
+    if peer.ip().is_loopback() || trusted.iter().any(|n| n.contains(peer.ip())) {
         if let Some(ip) = headers
             .get("cf-connecting-ip")
             .and_then(|v| v.to_str().ok())
@@ -139,16 +189,16 @@ pub fn normalize_email(s: &str) -> String {
 #[derive(Debug, Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
-impl<S: Send + Sync> axum::extract::FromRequestParts<S> for ClientIp {
+impl axum::extract::FromRequestParts<std::sync::Arc<crate::AppState>> for ClientIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &S) -> Result<Self, Self::Rejection> {
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, st: &std::sync::Arc<crate::AppState>) -> Result<Self, Self::Rejection> {
         let peer = parts
             .extensions
             .get::<axum::extract::ConnectInfo<SocketAddr>>()
             .map(|c| c.0)
             .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 0)));
-        Ok(ClientIp(client_ip(&parts.headers, peer)))
+        Ok(ClientIp(client_ip_with(&parts.headers, peer, &st.cfg.trusted_proxies)))
     }
 }
 
@@ -161,7 +211,43 @@ impl<S: Send + Sync, T: serde::de::DeserializeOwned> axum::extract::FromRequest<
     async fn from_request(req: axum::extract::Request, state: &S) -> Result<Self, Self::Rejection> {
         match <axum::Json<T> as axum::extract::FromRequest<S>>::from_request(req, state).await {
             Ok(axum::Json(v)) => Ok(ApiJson(v)),
+            Err(e) if e.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE => Err(crate::error::ApiError::new(
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                "PAYLOAD_TOO_LARGE",
+                format!("the request body is larger than {} KiB", crate::app::BODY_LIMIT / 1024),
+            )),
             Err(_) => Err(crate::error::ApiError::bad_request("request body is not the expected JSON")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_trusted_proxy_may_name_the_client() {
+        let mut h = HeaderMap::new();
+        h.insert("cf-connecting-ip", "203.0.113.7".parse().unwrap());
+        let bridge: SocketAddr = "172.31.240.1:40000".parse().unwrap();
+        let stranger: SocketAddr = "198.51.100.9:40000".parse().unwrap();
+        let trusted = [IpNet::parse("172.31.240.1/32").unwrap()];
+        assert_eq!(client_ip_with(&h, bridge, &trusted).to_string(), "203.0.113.7");
+        assert_eq!(client_ip_with(&h, bridge, &[]).to_string(), "172.31.240.1", "not trusted by default");
+        assert_eq!(client_ip_with(&h, stranger, &trusted).to_string(), "198.51.100.9", "anyone else cannot claim an address");
+        assert_eq!(client_ip(&h, "127.0.0.1:1".parse().unwrap()).to_string(), "203.0.113.7");
+    }
+
+    #[test]
+    fn networks_parse_and_match() {
+        let n = IpNet::parse("172.16.0.0/12").unwrap();
+        assert!(n.contains("172.20.1.2".parse().unwrap()) && !n.contains("172.32.0.1".parse().unwrap()));
+        assert!(n.contains("::ffff:172.20.1.2".parse().unwrap()), "v4-mapped v6 peers count as v4");
+        assert!(IpNet::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(IpNet::parse("10.0.0.1").unwrap().contains("10.0.0.1".parse().unwrap()));
+        for bad in ["", "x/8", "10.0.0.0/33", "::/129", "10.0.0.0/-1"] {
+            assert!(IpNet::parse(bad).is_none(), "{bad}");
+        }
+        assert!(IpNet::parse("0.0.0.0/0").unwrap().contains("8.8.8.8".parse().unwrap()));
     }
 }

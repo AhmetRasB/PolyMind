@@ -26,6 +26,33 @@ async fn healthz_and_error_format() {
 }
 
 #[tokio::test]
+async fn unknown_paths_methods_and_big_bodies_answer_in_the_error_format() {
+    let h = Harness::start().await;
+    let (s, v) = h.get("/does-not-exist", None).await;
+    assert_eq!((s, code_of(&v)), (404, "NOT_FOUND"));
+    let (s, v) = h.delete("/healthz", None).await;
+    assert_eq!((s, code_of(&v)), (405, "METHOD_NOT_ALLOWED"));
+    let (s, v) = h.get("/v1/ws?role=phone", None).await;
+    assert_eq!((s, code_of(&v)), (400, "BAD_REQUEST"), "no upgrade: the error format, not the framework's text");
+    let big = json!({ "refresh_token": "x".repeat(70 * 1024) });
+    let (s, v) = h.post("/v1/auth/refresh", None, big).await;
+    assert_eq!((s, code_of(&v)), (413, "PAYLOAD_TOO_LARGE"));
+
+    let resp = h.http.get(format!("{}/healthz", h.base)).send().await.unwrap();
+    assert_eq!(resp.headers().get("strict-transport-security").and_then(|v| v.to_str().ok()), Some("max-age=31536000"));
+    let v = resp.json::<Value>().await.unwrap();
+    assert!(v["build"].is_string() && v.get("version").is_none(), "{v}");
+}
+
+#[tokio::test]
+async fn the_link_page_marks_both_languages_and_follows_dark_mode() {
+    let h = Harness::start().await;
+    let body = h.http.get(format!("{}/v1/auth/email/link", h.base)).send().await.unwrap().text().await.unwrap();
+    assert!(body.contains("<p lang=\"tr\">Bu bağlantı geçerli değil.</p>") && body.contains("<p lang=\"en\">This link is not valid.</p>"), "{body}");
+    assert!(body.contains("prefers-color-scheme:dark") && !body.contains("<html lang=\"en\">"));
+}
+
+#[tokio::test]
 async fn github_device_flow_with_fake_github() {
     let h = Harness::start().await;
     // wrong terms version is refused up front

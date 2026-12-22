@@ -104,6 +104,34 @@ pub(crate) async fn revoke_local(inner: &Arc<Inner>, id: &str, _why: &str) {
     inner.emit("status");
 }
 
+/// The activity rows for a grant change: the scope and the dangerous flag each get their own row.
+pub(crate) fn grant_audit_events(scope_changed: bool, flag_changed: bool, dangerous_now: bool) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if scope_changed {
+        v.push("scope_changed");
+    }
+    if flag_changed {
+        v.push(if dangerous_now { "dangerous_allowed" } else { "dangerous_blocked" });
+    }
+    v
+}
+
+/// How often looking at the phone list may ask the relay for phones removed there.
+const REVOKE_SYNC_EVERY: Duration = Duration::from_secs(60);
+
+/// True (and the clock restarts) when the link is up and the last comparison with the relay is old enough.
+fn should_sync_revocations(inner: &Inner) -> bool {
+    if lk(&inner.link).state != pm_ui_server::LinkState::Connected || !lk(&inner.acct).signed_in {
+        return false;
+    }
+    let mut at = lk(&inner.revoke_sync_at);
+    if at.is_some_and(|t| t.elapsed() < REVOKE_SYNC_EVERY) {
+        return false;
+    }
+    *at = Some(std::time::Instant::now());
+    true
+}
+
 /// The sign-in request id from a relay answer; without one the dialog could never poll.
 fn request_id_of(v: &Value) -> RemoteResult<String> {
     match v["request_id"].as_str().filter(|s| !s.is_empty()) {
@@ -395,6 +423,12 @@ impl RemoteControl for RemoteLink {
     // ------------------------------------------------------------------ devices
 
     async fn list_devices(&self) -> RemoteResult<Vec<RemoteDevice>> {
+        // A phone that removed itself on the relay (its own settings page) had no session to tell us: look at the relay's
+        // list now and then while somebody is looking at ours. Runs in the background; the answer below is the local one.
+        if should_sync_revocations(&self.inner) {
+            let inner = self.inner.clone();
+            tokio::spawn(async move { crate::link::sync_revoked_from_relay(&inner).await });
+        }
         let g = self.inner.devices.read().unwrap_or_else(|e| e.into_inner());
         Ok(g.iter().filter(|d| d.revoked_ms.is_none()).map(|d| self.inner.dev_to_public(d)).collect())
     }
@@ -426,7 +460,8 @@ impl RemoteControl for RemoteLink {
         let Some(before) = inner.find_device(id).filter(|d| d.revoked_ms.is_none()) else {
             return Err(RemoteError::new(codes::DEVICE_NOT_FOUND, "no such phone"));
         };
-        let changed = before.grant() != grant;
+        let scope_changed = before.scope != grant.scope;
+        let flag_changed = before.approve_dangerous != grant.approve_dangerous;
         let Some(d) = inner.update_device(id, |d| {
             d.scope = grant.scope;
             d.approve_dangerous = grant.approve_dangerous;
@@ -435,8 +470,10 @@ impl RemoteControl for RemoteLink {
         else {
             return Err(RemoteError::new(codes::DEVICE_NOT_FOUND, "no such phone"));
         };
-        if changed {
-            inner.audit("scope_changed", Some((&d.id, &d.name)));
+        // The dangerous flag is logged on its own: "access level changed" alone would hide that a phone may now approve
+        // dangerous actions without the computer.
+        for event in grant_audit_events(scope_changed, flag_changed, grant.approve_dangerous) {
+            inner.audit(event, Some((&d.id, &d.name)));
         }
         inner.emit("devices");
         Ok(inner.dev_to_public(&d))
@@ -527,6 +564,12 @@ impl RemoteControl for RemoteLink {
         }
     }
 
+    fn device_revoked(&self, device_id: &str) -> bool {
+        // Revoked here, or no longer known at all (account switched or deleted): never serve another request.
+        let g = self.inner.devices.read().unwrap_or_else(|e| e.into_inner());
+        !g.iter().any(|d| d.id == device_id && d.revoked_ms.is_none())
+    }
+
     fn live_grant(&self, device_id: &str) -> Option<DeviceGrant> {
         // A phone that is revoked or no longer known (account switched, account deleted) gets the lowest grant, never the
         // one its session started with: its session is being closed, and a request that slips in before the close must not
@@ -536,5 +579,18 @@ impl RemoteControl for RemoteLink {
             Some(d) => d.grant(),
             None => DeviceGrant::new(pm_remote_proto::Scope::Read, false),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_dangerous_flag_is_logged_on_its_own() {
+        assert!(grant_audit_events(false, false, false).is_empty());
+        assert_eq!(grant_audit_events(true, false, false), vec!["scope_changed"]);
+        assert_eq!(grant_audit_events(false, true, true), vec!["dangerous_allowed"]);
+        assert_eq!(grant_audit_events(true, true, false), vec!["scope_changed", "dangerous_blocked"]);
     }
 }

@@ -76,6 +76,8 @@ export type AuditEvent =
   | "approval_declined"
   | "approval_confirm_expired"
   | "scope_changed"
+  | "dangerous_allowed"
+  | "dangerous_blocked"
   | "paired"
   | "revoked";
 
@@ -174,7 +176,15 @@ export function remoteRelayCode(error: unknown): string {
   return "";
 }
 
-/** A phone name the user may type: 1 to 64 characters after trimming, no control characters. */
+/**
+ * Characters a device name may not hold (same rule as the desktop service and the relay): control characters, bidi
+ * overrides and isolates ("\u202Eenohp" shows as "phone") and invisible spaces that make a name look like another one.
+ * Emoji joiners (U+200D) stay allowed.
+ */
+// eslint-disable-next-line no-control-regex, no-misleading-character-class
+const REFUSED_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b\u200e\u200f\u061c\ufeff]/;
+
+/** A phone name the user may type: 1 to 64 characters after trimming, none of the refused characters. */
 export function deviceNameProblem(raw: string): "empty" | "long" | "invalid" | null {
   const name = raw.trim();
   if (name === "") {
@@ -183,8 +193,19 @@ export function deviceNameProblem(raw: string): "empty" | "long" | "invalid" | n
   if ([...name].length > 64) {
     return "long";
   }
-  // eslint-disable-next-line no-control-regex
-  return /[\u0000-\u001f\u007f-\u009f]/.test(name) ? "invalid" : null;
+  return REFUSED_NAME_CHARS.test(name) ? "invalid" : null;
+}
+
+/** Most phones one account may pair (the relay's limit; the desktop answers `REMOTE_LIMIT_REACHED` beyond it). */
+export const PHONE_LIMIT = 3;
+
+/**
+ * The local connection to Polymind's own service is down (not a remote-access problem): the store's "not connected", the
+ * gateway client's "gateway not connected", a socket that closed under a request, or a client that was stopped.
+ */
+export function isDisconnectedError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : "";
+  return /^(gateway )?not connected$|^gateway closed\b|^gateway client stopped$|^gateway request aborted\b/.test(message);
 }
 
 /**
@@ -207,7 +228,8 @@ export function distinctDeviceNames(devices: readonly Pick<RemoteDevice, "id" | 
       }
       const when = day(d.createdMs);
       const sameDay = days.filter((x) => x === when).length > 1;
-      out.set(d.id, sameDay ? `${d.name} (${when}, ${d.id.slice(0, 4)})` : `${d.name} (${when})`);
+      // The end of the id: ids are random, and their start can be shared (ids that count up share it).
+      out.set(d.id, sameDay ? `${d.name} (${when}, ${d.id.slice(-4)})` : `${d.name} (${when})`);
     }
   }
   return out;
@@ -233,7 +255,7 @@ const AUDIT_GROUPS: Record<Exclude<AuditFilter, "all">, readonly string[]> = {
   connections: ["connected", "disconnected"],
   approvals: ["approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired"],
   denied: ["method_denied", "rate_limited"],
-  changes: ["scope_changed", "paired", "revoked"],
+  changes: ["scope_changed", "dangerous_allowed", "dangerous_blocked", "paired", "revoked"],
 };
 
 export function auditGroup(event: string): Exclude<AuditFilter, "all"> | null {

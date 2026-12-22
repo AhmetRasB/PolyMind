@@ -120,12 +120,16 @@ export function parseApproval(kind: "exec" | "plugin", payload: unknown): Approv
   const r = p.request;
   const str = (v: unknown) => (typeof v === "string" ? v : "");
   const dangerous = str(r.risk).toLowerCase() === "dangerous" || str(r.severity).toLowerCase() === "critical";
+  const title = str(r.command) || str(r.title) || str(r.toolName) || p.id;
+  const tool = str(r.toolName) || str(r.description);
   return {
     id: p.id,
     kind,
-    title: str(r.command) || str(r.title) || str(r.toolName) || p.id,
-    detail: str(r.detail) || str(r.warningText) || str(r.description),
-    tool: str(r.toolName) || str(r.description),
+    title,
+    // The server's warning text is English and only says "dangerous", which the card already shows in the phone's language.
+    detail: str(r.detail) || (dangerous ? "" : str(r.warningText)) || str(r.description),
+    // Not the same word twice (heading and body): the card then shows its own heading.
+    tool: tool === title ? "" : tool,
     agentId: str(r.agentId),
     dangerous,
     expiresAtMs: typeof p.expiresAtMs === "number" ? p.expiresAtMs : 0,

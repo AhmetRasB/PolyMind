@@ -59,8 +59,15 @@ fn app_host(inner: &Inner) -> String {
     }
 }
 
+/// Characters a device name may not hold: control characters, the bidi overrides and isolates the relay refuses too
+/// (they make a name read as something else, "\u{202E}enohp" shows as "phone"), and invisible spaces that make a name
+/// look like another one. Emoji joiners (U+200D) stay allowed.
+pub(crate) fn name_char_refused(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}')
+}
+
 fn sanitize_name(raw: &str) -> String {
-    let n: String = raw.chars().filter(|c| !c.is_control()).collect::<String>().trim().chars().take(64).collect();
+    let n: String = raw.chars().filter(|c| !name_char_refused(*c)).collect::<String>().trim().chars().take(64).collect();
     if n.is_empty() {
         "Phone".to_string()
     } else {
@@ -70,7 +77,7 @@ fn sanitize_name(raw: &str) -> String {
 
 pub(crate) fn valid_name(raw: &str) -> Option<String> {
     let n = raw.trim();
-    (!n.is_empty() && n.chars().count() <= 64 && !n.chars().any(|c| c.is_control())).then(|| n.to_string())
+    (!n.is_empty() && n.chars().count() <= 64 && !n.chars().any(name_char_refused)).then(|| n.to_string())
 }
 
 pub(crate) async fn start(inner: &Inner, mode: PairMode) -> RemoteResult<PublicOffer> {
@@ -530,6 +537,12 @@ mod tests {
         assert_eq!(valid_name("a\nb"), None);
         assert_eq!(valid_name("   "), None);
         assert_eq!(sanitize_name("\u{7}Pixel\u{1b} 8"), "Pixel 8");
+        // bidi overrides and invisible spaces would let a name pose as another one (the relay refuses them too)
+        for spoof in ["\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2066}b", "\u{FEFF}Mac"] {
+            assert_eq!(valid_name(spoof), None, "{spoof:?}");
+        }
+        assert_eq!(sanitize_name("\u{202E}Pix\u{200B}el"), "Pixel");
+        assert_eq!(valid_name("👩\u{200D}💻 laptop").as_deref(), Some("👩\u{200D}💻 laptop"), "emoji joiners stay");
         assert_eq!(sanitize_name(""), "Phone");
         assert_eq!(sanitize_name(&"é".repeat(100)).chars().count(), 64);
         assert!(is_loopback("127.0.0.1:8100") && is_loopback("localhost") && is_loopback("[::1]:9"));

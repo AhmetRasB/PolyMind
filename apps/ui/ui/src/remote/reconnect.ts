@@ -40,9 +40,13 @@ export type CloseKind =
   | "going-away"
   | "network";
 
-/** Close kinds that must NOT be retried automatically: the user has to act (re-pair, sign in, accept terms). */
+/**
+ * Close kinds that must NOT be retried automatically: the user has to act (re-pair, sign in, accept terms). `replaced`
+ * too: the computer keeps one session per phone, so two tabs that both retry would take it from each other forever; the
+ * tab that lost stays parked and offers "Try again" to take it back.
+ */
 export function isFatalClose(kind: CloseKind): boolean {
-  return kind === "revoked" || kind === "unauthorized" || kind === "terms" || kind === "account-deleted" || kind === "local";
+  return kind === "revoked" || kind === "unauthorized" || kind === "terms" || kind === "account-deleted" || kind === "local" || kind === "replaced";
 }
 
 export function retryFloorMs(kind: CloseKind): number {

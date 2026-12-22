@@ -110,6 +110,7 @@ export function DangerousToggle(props: {
     <div class="pm-rm-danger" data-on={props.checked ? "" : undefined}>
       <label class="pm-rm-danger__label">
         <input
+          id={`${props.idPrefix}-box`}
           type="checkbox"
           class="oc-checkbox"
           checked={props.checked}

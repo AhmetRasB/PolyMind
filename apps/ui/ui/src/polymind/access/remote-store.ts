@@ -39,8 +39,11 @@ const [pairingRevision, setPairingRevision] = createSignal(0);
 const [loadError, setLoadError] = createSignal<string | null>(null);
 const [loaded, setLoaded] = createSignal(false);
 const [now, setNow] = createSignal(Date.now());
-/** One-line results of events nobody asked for (a request expired, was answered elsewhere): the shell shows them as toasts. */
-const [lastEvent, setLastEvent] = createSignal<{ seq: number; confirmation: ConfirmationEvent; was: Confirmation | null } | null>(null);
+/**
+ * One-line results of events nobody asked for (a request expired, was answered elsewhere): the shell shows them as toasts.
+ * `mine` = this window answered it (or revoked its phone), so it already said what happened.
+ */
+const [lastEvent, setLastEvent] = createSignal<{ seq: number; confirmation: ConfirmationEvent; was: Confirmation | null; mine: boolean } | null>(null);
 
 export {
   status as remoteStatus,
@@ -63,6 +66,10 @@ let lastClient: unknown;
 let latestConfirmations: Confirmation[] = [];
 let latestAudit: AuditEntry[] = [];
 let eventSeq = 0;
+/** Confirmations this window ended itself (answered, or declined by revoking their phone). */
+const endedHere = new Set<string>();
+/** When the last full read started: a view that mounts right after the store loaded does not read everything again. */
+let lastFullRefresh = 0;
 /** Counts applied confirmation events: a list read that started before one of them is stale and is dropped. */
 let confirmationEvents = 0;
 const pendingRefresh = new Set<string>();
@@ -76,9 +83,35 @@ let safetyTimer: ReturnType<typeof setInterval> | undefined;
 let clockTimer: ReturnType<typeof setInterval> | undefined;
 let clockUsers = 0;
 
+/** A remote call that gets no answer in this long fails with `REMOTE_TIMEOUT` (the control is released, the user told). */
+export const REMOTE_CALL_TIMEOUT_MS = 20_000;
+
+export class RemoteTimeoutError extends Error {
+  readonly details = { code: "REMOTE_TIMEOUT" };
+  constructor(method: string) {
+    super(`${method}: no answer in time`);
+    this.name = "RemoteTimeoutError";
+  }
+}
+
+/** `promise`, or a `RemoteTimeoutError` when it takes longer than `ms`. Exported for tests. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, method: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new RemoteTimeoutError(method)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 function call<T>(method: string, params: unknown = {}): Promise<T> {
   const client = app?.gateway.snapshot.client;
-  return client ? client.request<T>(method, params) : Promise.reject(new Error("not connected"));
+  return client ? withTimeout(client.request<T>(method, params), REMOTE_CALL_TIMEOUT_MS, method) : Promise.reject(new Error("not connected"));
+}
+
+/** The local service is reachable right now (reactive: re-evaluates on every gateway change). */
+export function remoteLocalUp(): boolean {
+  gatewayRevision();
+  return app?.gateway.snapshot.phase === "connected";
 }
 
 /** True when this server has remote access behind it (desktop app) and says so. */
@@ -118,10 +151,11 @@ function putConfirmations(next: Confirmation[]): void {
   latestConfirmations = next;
   setConfirmations(next);
   const ids = new Set(next.map((c) => c.approvalId));
-  const kept = [...hidden()].filter((id) => ids.has(id));
-  if (kept.length !== hidden().size) {
-    setHidden(new Set(kept));
-  }
+  // Updater form: a "Decide later" in the same tick must not be lost to a stale read.
+  setHidden((prev) => {
+    const kept = [...prev].filter((id) => ids.has(id));
+    return kept.length === prev.size ? prev : new Set(kept);
+  });
 }
 
 export async function refreshStatus(): Promise<void> {
@@ -204,7 +238,16 @@ export async function refreshConfirmations(): Promise<void> {
 }
 
 export async function refreshAll(): Promise<void> {
+  lastFullRefresh = Date.now();
   await Promise.all([refreshStatus(), refreshSettings(), refreshDevices(), refreshAudit(), refreshConfirmations()]);
+}
+
+/** `refreshAll` unless one started a moment ago (a view mounting right after the store's own first read). */
+export async function refreshAllIfStale(maxAgeMs = 1500): Promise<void> {
+  if (Date.now() - lastFullRefresh < maxAgeMs) {
+    return;
+  }
+  await refreshAll();
 }
 
 function scheduleRefresh(what: string): void {
@@ -261,7 +304,8 @@ function onFrame(frame: { event?: string; payload?: unknown }): void {
     putConfirmations(applyConfirmationEvent(latestConfirmations, ev));
     if (ev.state !== "pending") {
       eventSeq += 1;
-      setLastEvent({ seq: eventSeq, confirmation: ev, was });
+      const mine = endedHere.delete(ev.approvalId);
+      setLastEvent({ seq: eventSeq, confirmation: ev, was, mine });
       scheduleRefresh("audit");
       scheduleRefresh("status");
     }
@@ -312,19 +356,34 @@ export async function setRemoteSettings(patch: Partial<RemoteSettings>): Promise
   return r.settings;
 }
 
-export async function revokeRemoteDevice(id: string): Promise<void> {
-  await call("polymind.remote.devices.revoke", { id });
+/** Revokes the phone. Returns how many of its requests were waiting for the user's OK (the desktop declines them). */
+export async function revokeRemoteDevice(id: string): Promise<number> {
+  // Its waiting confirmations end with this revoke: this window says so itself, not as "handled elsewhere".
+  const waiting = latestConfirmations.filter((c) => c.deviceId === id).map((c) => c.approvalId);
+  for (const approvalId of waiting) {
+    endedHere.add(approvalId);
+  }
+  try {
+    await call("polymind.remote.devices.revoke", { id });
+  } catch (e) {
+    for (const approvalId of waiting) {
+      endedHere.delete(approvalId);
+    }
+    throw e;
+  }
   reads.devices += 1;
-  setDevices(devices().filter((d) => d.id !== id));
+  setDevices((list) => list.filter((d) => d.id !== id));
   void refreshDevices();
   void refreshStatus();
   void refreshAudit();
+  void refreshConfirmations();
+  return waiting.length;
 }
 
 export async function setRemoteScope(params: { id: string; scope: RemoteScope; approveDangerous?: boolean }): Promise<RemoteDevice> {
   const r = await call<{ device: RemoteDevice }>("polymind.remote.devices.setScope", params);
   reads.devices += 1;
-  setDevices(devices().map((d) => (d.id === r.device.id ? r.device : d)));
+  setDevices((list) => list.map((d) => (d.id === r.device.id ? r.device : d)));
   void refreshAudit();
   return r.device;
 }
@@ -332,7 +391,7 @@ export async function setRemoteScope(params: { id: string; scope: RemoteScope; a
 export async function renameRemoteDevice(id: string, name: string): Promise<RemoteDevice> {
   const r = await call<{ device: RemoteDevice }>("polymind.remote.devices.rename", { id, name });
   reads.devices += 1;
-  setDevices(devices().map((d) => (d.id === r.device.id ? r.device : d)));
+  setDevices((list) => list.map((d) => (d.id === r.device.id ? r.device : d)));
   return r.device;
 }
 
@@ -356,6 +415,7 @@ export async function remoteDeleteAccount(): Promise<void> {
 }
 
 export async function answerConfirmation(approvalId: string, confirm: boolean): Promise<void> {
+  endedHere.add(approvalId);
   try {
     await call(REMOTE_METHOD.confirm, { approvalId, confirm });
   } finally {
@@ -368,11 +428,11 @@ export async function answerConfirmation(approvalId: string, confirm: boolean): 
 }
 
 export function hideConfirmation(approvalId: string): void {
-  setHidden(new Set([...hidden(), approvalId]));
+  setHidden((prev) => new Set([...prev, approvalId]));
 }
 
 export function showConfirmationAgain(approvalId: string): void {
-  setHidden(new Set([...hidden()].filter((id) => id !== approvalId)));
+  setHidden((prev) => new Set([...prev].filter((id) => id !== approvalId)));
 }
 
 export function remoteCall<T>(method: string, params: unknown = {}): Promise<T> {

@@ -19,9 +19,14 @@ services:
     mem_limit: 512m
     pids_limit: 256
     ports: ["127.0.0.1:8100:8080"]          # Cloudflare Tunnel points at http://127.0.0.1:8100
+    # The tunnel's requests reach the container through the bridge gateway, not loopback. The network below has a fixed
+    # subnet so that gateway is known and trusted to pass on CF-Connecting-IP; without it every user would share one IP
+    # and the per-IP limits (unauthenticated sockets, sign-in, link confirm) would become global ones.
+    networks: [relay-net]
     volumes: ["relay-data:/data"]            # SQLite (WAL) lives here
     environment:
       PM_RELAY_LISTEN: "0.0.0.0:8080"
+      PM_RELAY_TRUSTED_PROXIES: ${PM_RELAY_TRUSTED_PROXIES:-172.31.240.1/32}   # the relay-net gateway below
       PM_RELAY_DB_PATH: /data/relay.db
       PM_RELAY_PUBLIC_URL: ${PM_RELAY_PUBLIC_URL:-https://polymind-relay.agotasoft.com}
       PM_RELAY_ALLOWED_ORIGINS: ${PM_RELAY_ALLOWED_ORIGINS:-https://polymind-app.agotasoft.com}
@@ -43,6 +48,13 @@ services:
     logging:
       driver: json-file
       options: { max-size: "10m", max-file: "3" }
+
+networks:
+  relay-net:
+    ipam:
+      config:
+        - subnet: 172.31.240.0/24
+          gateway: 172.31.240.1
 
 volumes:
   relay-data: {}

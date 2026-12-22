@@ -470,7 +470,17 @@ pub struct WsQuery {
     role: Option<String>,
 }
 
-pub async fn upgrade(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, Query(q): Query<WsQuery>, headers: HeaderMap, ws: WebSocketUpgrade) -> Response {
+pub async fn upgrade(
+    State(st): State<Arc<AppState>>,
+    ClientIp(ip): ClientIp,
+    Query(q): Query<WsQuery>,
+    headers: HeaderMap,
+    ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
+) -> Response {
+    // A plain GET (or a broken upgrade) gets the documented error format, not the framework's text.
+    let Ok(ws) = ws else {
+        return ApiError::bad_request("this endpoint only accepts a WebSocket upgrade").into_response();
+    };
     if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
         if !st.origin_allowed(origin) {
             return ApiError::forbidden("ORIGIN_NOT_ALLOWED", "this origin may not open a relay socket").into_response();

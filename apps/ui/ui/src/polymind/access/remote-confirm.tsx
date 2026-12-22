@@ -44,10 +44,13 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
   const c = () => props.c;
   const left = createMemo(() => msLeft(c().expiresAtMs, remoteNow()));
 
+  // A plain flag, not `busy()`: two clicks in the same tick both read the signal before its write lands.
+  let answering = false;
   async function answer(confirm: boolean): Promise<void> {
-    if (busy()) {
+    if (answering) {
       return;
     }
+    answering = true;
     setBusy(confirm ? "allow" : "decline");
     setError(null);
     try {
@@ -61,6 +64,7 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
         setError(rs("cfFailed", { error: remoteErrorText(e) }));
       }
     } finally {
+      answering = false;
       setBusy(null);
     }
   }
@@ -110,7 +114,8 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
           <dt>{rs("cfWhat")}</dt>
           <dd>
             <span class="pm-rm-kind">{c().kind === "plugin" ? rs("cfKindPlugin") : rs("cfKindExec")}</span>
-            <Show when={c().toolName}>
+            {/* The tool name only when it adds something: "demo_cleanup" three times in a row says nothing more. */}
+            <Show when={c().toolName && c().toolName !== what() ? c().toolName : null}>
               {(tool) => <span class="pm-rm-kind pm-rm-kind--tool">{tool()}</span>}
             </Show>
             <pre class="pm-rm-code" data-testid="remote-confirm-detail">
@@ -194,6 +199,9 @@ function ConfirmHostInner() {
     (ev) => {
       if (ev && ev.confirmation.state === "expired") {
         showToast({ message: rs("cfExpired", { device: ev.was?.deviceName ?? "" }), severity: "warning" });
+      } else if (ev && !ev.mine && ev.was && (ev.confirmation.state === "confirmed" || ev.confirmation.state === "declined")) {
+        // Answered in another window (or its phone was revoked there): the dialog here must not just vanish.
+        showToast({ message: rs("cfElsewhere", { device: ev.was.deviceName }), severity: "info" });
       }
     },
   );

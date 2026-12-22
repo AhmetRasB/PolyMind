@@ -1,12 +1,17 @@
 # Polymind relay image. Build from the repository root (the crate lives in a Cargo workspace):
 #
-#   docker build -f crates/pm-relay/Dockerfile -t polymind-relay:$(git rev-parse --short HEAD) .
+#   docker build -f crates/pm-relay/Dockerfile --build-arg GIT_SHA=$(git rev-parse --short HEAD) \
+#     -t polymind-relay:$(git rev-parse --short HEAD) .
 #
 # Multi-stage: a Rust builder, then a distroless runtime (glibc + CA certificates, no shell, no
 # package manager) running as the non-root uid 10001. One binary, `relay`, three subcommands:
 # `serve` (default), `healthcheck`, `send-test-mail <address>`.
 
 FROM rust:1-bookworm AS builder
+# The commit the image is built from; `/healthz` reports it as `build` so a stale deployment shows.
+#   docker build --build-arg GIT_SHA=$(git rev-parse --short HEAD) ...
+ARG GIT_SHA=unknown
+ENV PM_RELAY_BUILD=$GIT_SHA
 RUN apt-get update && apt-get install -y --no-install-recommends cmake clang && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .

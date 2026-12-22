@@ -204,6 +204,9 @@ pub(crate) struct Inner {
     pub conn_out: Mutex<Option<OutHandle>>,
     pub audit_tx: mpsc::UnboundedSender<AuditRecord>,
     pub push_last: Mutex<HashMap<String, Instant>>,
+    /// When the phone list was last compared with the relay's (a phone removed on the relay side, for example by
+    /// itself, has no live session that could tell this computer).
+    pub revoke_sync_at: Mutex<Option<Instant>>,
     pub me: std::sync::Weak<Inner>,
 }
 
@@ -289,6 +292,7 @@ impl Inner {
             conn_out: Mutex::new(None),
             audit_tx,
             push_last: Mutex::new(HashMap::new()),
+            revoke_sync_at: Mutex::new(None),
             me: me.clone(),
         })
     }

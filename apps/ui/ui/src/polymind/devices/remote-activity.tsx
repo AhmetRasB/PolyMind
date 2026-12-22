@@ -7,7 +7,7 @@ import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { AUDIT_FILTERS, type AuditFilter, distinctDeviceNames, filterAudit } from "../access/remote-logic.ts";
 import {
-  refreshAll,
+  refreshAllIfStale,
   remoteAudit,
   remoteAuditHasMore,
   remoteAvailable,
@@ -39,23 +39,32 @@ export function RemoteDevices() {
   const app = useApplication();
   startRemoteStore(app);
   onSettled(() => {
-    void refreshAll();
+    void refreshAllIfStale();
   });
   const [filter, setFilter] = createSignal<AuditFilter>("all");
   const [picked, setDevice] = createSignal("");
   // One audit read at a time: a second click on Reload or "Load more" while one runs would only repeat it.
+  // A plain flag guards it: two clicks in the same tick both read `auditBusy()` before its write lands.
   const [auditBusy, setAuditBusy] = createSignal(false);
+  let auditLoading = false;
   async function loadAudit(older: boolean) {
-    if (auditBusy()) {
+    if (auditLoading) {
       return;
     }
+    auditLoading = true;
     setAuditBusy(true);
     try {
       await refreshAudit(older);
     } finally {
+      auditLoading = false;
       setAuditBusy(false);
     }
   }
+  // No phone is online while the link to the relay is down, whatever the last list said.
+  const linkUp = () => {
+    const st = remoteStatus();
+    return st?.enabled === true && st.link === "connected";
+  };
   // A phone removed while it was picked leaves no option to show; fall back to all phones instead of an empty list
   // whose selector already reads "All phones".
   const device = createMemo(() => {
@@ -96,7 +105,7 @@ export function RemoteDevices() {
                     </Show>
                   </div>
                   <div class="pm-rm-devrow__status">
-                    <SettingsStatus kind={d().online ? "ok" : "muted"} label={d().online ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen")} />
+                    <SettingsStatus kind={d().online && linkUp() ? "ok" : "muted"} label={d().online && linkUp() ? rs("phoneOnline") : d().lastSeenMs ? rs("phoneLastSeen", { t: formatRelativeTimestamp(d().lastSeenMs) }) : rs("phoneNeverSeen")} />
                   </div>
                 </div>
               )}
@@ -142,7 +151,7 @@ export function RemoteDevices() {
                     <time class="pm-rm-audit__time" datetime={isoTime(e().tsMs)}>
                       {dateText(e().tsMs, "short")}
                     </time>
-                    <span class="pm-rm-audit__what" title={e().method ?? undefined}>
+                    <span class="pm-rm-audit__what">
                       <strong>{nameOf(e().deviceId, e().deviceName)}</strong> {auditEventText(e().event, e().method)}
                     </span>
                   </li>

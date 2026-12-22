@@ -97,6 +97,9 @@ pub struct Config {
     pub offers_per_account_hour: usize,
     pub janitor_interval: Duration,
     pub ws: WsLimits,
+    /// Peers besides loopback whose `CF-Connecting-IP` header is believed (`PM_RELAY_TRUSTED_PROXIES`, comma separated
+    /// networks): the Docker bridge gateway when the tunnel reaches the container through a published port.
+    pub trusted_proxies: Vec<crate::util::IpNet>,
 }
 
 impl Config {
@@ -122,6 +125,7 @@ impl Config {
             offers_per_account_hour: 10,
             janitor_interval: Duration::from_secs(3600),
             ws: WsLimits::default(),
+            trusted_proxies: Vec::new(),
         }
     }
 
@@ -165,6 +169,14 @@ impl Config {
         num("PM_RELAY_MAIL_PER_IP_HOUR", &mut c.mail_per_ip_hour)?;
         num("PM_RELAY_MAX_PHONES", &mut c.max_phones_per_account)?;
         num("PM_RELAY_UNPAIRED_PHONE_TTL_SECS", &mut c.unpaired_phone_ttl_secs)?;
+        if let Some(v) = var("PM_RELAY_TRUSTED_PROXIES") {
+            c.trusted_proxies = v
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| crate::util::IpNet::parse(s).ok_or_else(|| anyhow::anyhow!("PM_RELAY_TRUSTED_PROXIES: {s} is not an address or network")))
+                .collect::<anyhow::Result<Vec<_>>>()?;
+        }
 
         if let Some(host) = var("PM_RELAY_SMTP_HOST") {
             let port: u16 = match var("PM_RELAY_SMTP_PORT") {
@@ -226,6 +238,14 @@ mod tests {
         assert_eq!(b.password_file, PathBuf::from("/run/secrets/b"));
         assert_eq!(b.tls, SmtpTls::Implicit);
         assert_eq!(b.port, 465);
+    }
+
+    #[test]
+    fn trusted_proxies_are_read_and_checked() {
+        let c = Config::from_lookup(|k| (k == "PM_RELAY_TRUSTED_PROXIES").then(|| "172.31.240.1/32, fd00::/8".to_string())).unwrap();
+        assert_eq!(c.trusted_proxies.len(), 2);
+        assert!(Config::from_lookup(|k| (k == "PM_RELAY_TRUSTED_PROXIES").then(|| "everyone".to_string())).is_err());
+        assert!(Config::defaults().trusted_proxies.is_empty(), "only loopback by default");
     }
 
     #[test]

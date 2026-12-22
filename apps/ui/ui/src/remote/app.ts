@@ -35,6 +35,32 @@ export async function loadConfig(fetchImpl: typeof fetch = fetch): Promise<Remot
 
 export type ActivityEntry = { at: number; kind: string; detail?: string };
 
+/** A reconnect within this long of the last "connected" row for the same computer adds no new row. */
+export const CONNECTED_LOG_QUIET_MS = 10 * 60_000;
+
+/**
+ * True when a "connected" row would only repeat the newest one: every reload or reconnect used to add a row, and the
+ * log filled with "Connected · Office PC". The newest "connected" row counts while nothing else happened since.
+ */
+export function isRepeatConnect(activity: readonly ActivityEntry[], detail: string, nowMs: number): boolean {
+  const last = activity[0];
+  return !!last && last.kind === "connected" && last.detail === detail && nowMs - last.at < CONNECTED_LOG_QUIET_MS;
+}
+
+/**
+ * The computers to show when the relay cannot be asked: the ones pinned on this phone, never shown as online. A list
+ * the relay gave before keeps its entries, also marked offline (the relay being unreachable says nothing good about them).
+ */
+export function offlineComputers(previous: readonly RelayDevice[], pinned: readonly PinnedComputer[]): RelayDevice[] {
+  const out = previous.map((d) => ({ ...d, online: false }));
+  for (const c of pinned) {
+    if (!out.some((d) => d.id === c.id)) {
+      out.push({ id: c.id, name: c.name, kind: "desktop", ed25519_pub: c.ed25519Pub, x25519_pub: c.x25519Pub, created_at: Math.floor(c.pairedAt / 1000), last_seen: c.lastConnectedAt ? Math.floor(c.lastConnectedAt / 1000) : null, revoked_at: null, online: false });
+    }
+  }
+  return out;
+}
+
 export type AppState = {
   ready: boolean;
   session: StoredSession | null;
@@ -169,6 +195,7 @@ export class App extends EventTarget {
   }
 
   async log(kind: string, detail?: string): Promise<void> {
+    if (kind === "connected" && isRepeatConnect(this.activity, detail ?? "", Date.now())) return;
     this.activity.unshift({ at: Date.now(), kind, ...(detail ? { detail } : {}) });
     this.activity.length = Math.min(this.activity.length, 50);
     await this.keys.setSetting(`activity:${this.origin}`, this.activity).catch(() => {});
@@ -234,11 +261,16 @@ export class App extends EventTarget {
     await this.refreshSession();
   }
 
-  async signOut(): Promise<void> {
+  /**
+   * Signs out on this phone. Resolves to false when the relay could not be told (offline): this phone is signed out
+   * anyway, but the relay session stays valid until it expires, so the page can say so.
+   */
+  async signOut(): Promise<boolean> {
     this.stopGateway();
-    await this.client.logout();
+    const told = await this.client.logout();
     await this.log("sign_out");
     this.set({ session: null, identity: null, devices: [] });
+    return told;
   }
 
   async forgetEverything(): Promise<void> {
@@ -249,7 +281,17 @@ export class App extends EventTarget {
   }
 
   async refreshDevices(): Promise<RelayDevice[]> {
-    const devices = await this.client.listDevices();
+    let devices: RelayDevice[];
+    try {
+      devices = await this.client.listDevices();
+    } catch (e) {
+      // The relay is unreachable (or broken): the pinned computers stay listed, none of them online. A refused session
+      // is different: the session is gone and the sign-in page takes over.
+      if (!(e instanceof RelayError) || e.status === 0 || e.status >= 500) {
+        this.set({ devices: offlineComputers(this.state.devices, this.state.computers) });
+      }
+      throw e;
+    }
     this.set({ devices });
     return devices;
   }

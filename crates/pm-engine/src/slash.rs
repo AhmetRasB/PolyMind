@@ -167,7 +167,10 @@ impl Engine {
                     let al = self.config().aliases.iter().map(|a| format!("@{}", a.handle.trim_start_matches('@'))).collect::<Vec<_>>().join(", ");
                     return Slash::Note(NoticeLevel::Info, format!("Usage: /model <alias or provider/model>. Aliases: {al}"));
                 }
-                match self.resolve_target_str(args).await {
+                // back to the default (Auto unless the user changed the default model)
+                let reset = matches!(args.trim_start_matches('@').to_lowercase().as_str(), "default" | "reset");
+                let resolved = if reset { Ok(self.config().default_target.clone()) } else { self.resolve_target_str(args).await };
+                match resolved {
                     Ok(target) => {
                         // a provider/model the catalog does not know would only fail on the next message
                         if let RouteTarget::Model { model, .. } = &target {
@@ -178,6 +181,7 @@ impl Engine {
                         }
                         let shown = match &target {
                             RouteTarget::Model { model, .. } => model.to_string(),
+                            RouteTarget::Auto { .. } if reset => "auto".to_string(),
                             _ => args.to_string(),
                         };
                         let mut s = session.clone();
@@ -190,6 +194,11 @@ impl Engine {
                             }
                             Err(e) => Slash::Note(NoticeLevel::Error, e.to_string()),
                         }
+                    }
+                    // an @alias or name nobody knows: the same coded answer as an unknown provider/model
+                    Err(PmError::Invalid(m)) if m.starts_with("unknown model or alias") => {
+                        let known = self.deps.router.list_models().await;
+                        Slash::Note(NoticeLevel::Error, format!("{UNKNOWN_MODEL} '{args}'. {}", model_suggestions(&known, args)))
                     }
                     Err(e) => Slash::Note(NoticeLevel::Error, e.to_string()),
                 }

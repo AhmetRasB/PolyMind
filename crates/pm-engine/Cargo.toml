@@ -15,3 +15,6 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] } # local date in the system prompt
+
+[dev-dependencies]
+pm-tools.workspace = true

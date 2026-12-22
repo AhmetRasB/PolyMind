@@ -4586,6 +4586,7 @@ dependencies = [
  "chrono",
  "futures",
  "pm-compact",
+ "pm-tools",
  "pm-types",
  "serde",
  "serde_json",
@@ -4819,6 +4820,7 @@ name = "pm-store"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "pm-router",
  "pm-types",
  "rusqlite",
  "serde",

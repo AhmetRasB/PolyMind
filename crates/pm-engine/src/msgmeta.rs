@@ -15,6 +15,8 @@ pub const PREFIX: &str = "msgmeta/";
 pub const STOP: &str = "stop";
 /// Field: the model that answered is not the one asked for. Value: `{from, to, reasonCode}`.
 pub const ROUTE: &str = "route";
+/// Field: how the answer was produced. Value: `{inputTokens, outputTokens, ttftMs?, durationMs}`.
+pub const STATS: &str = "stats";
 
 fn session_prefix(session_id: &str) -> String {
     format!("{PREFIX}{session_id}/")
@@ -39,10 +41,10 @@ pub async fn mark_stopped(store: &dyn Store, session_id: &str, message_id: &str)
     put(store, session_id, message_id, STOP, json!("aborted")).await;
 }
 
-/// The facts of one message as one object (`{stop?, route?}`), `None` when there are none.
+/// The facts of one message as one object (`{stop?, route?, stats?}`), `None` when there are none.
 pub async fn load_one(store: &dyn Store, session_id: &str, message_id: &str) -> Option<Value> {
     let mut out = Map::new();
-    for field in [STOP, ROUTE] {
+    for field in [STOP, ROUTE, STATS] {
         if let Ok(Some(v)) = store.kv_get(&key(session_id, message_id, field)).await {
             out.insert(field.to_string(), v);
         }

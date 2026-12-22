@@ -4,6 +4,7 @@
 //! injected as trait objects through [`EngineDeps`].
 
 mod agentloop;
+mod budget;
 mod compact;
 mod context;
 mod mentions;

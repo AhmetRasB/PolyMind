@@ -323,6 +323,19 @@ fn setup(
     window: u32,
     tools_cap: bool,
 ) -> H {
+    setup_with(script, decision, cfg_edit, hang, window, tools_cap, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_with(
+    script: impl Fn(&RouteTarget, &ChatRequest, usize) -> Vec<StreamEvent> + Send + Sync + 'static,
+    decision: PermissionDecision,
+    cfg_edit: impl FnOnce(&mut EngineConfig),
+    hang: bool,
+    window: u32,
+    tools_cap: bool,
+    registry: Option<Arc<dyn ToolRegistry>>,
+) -> H {
     let router = Arc::new(FakeRouter {
         script: Box::new(script),
         calls: Mutex::new(vec![]),
@@ -333,13 +346,13 @@ fn setup(
     let events = Arc::new(Mutex::new(Vec::new()));
     let ev2 = events.clone();
     let tool_calls = Arc::new(Mutex::new(vec![]));
-    let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![
+    let tools: Arc<dyn ToolRegistry> = registry.unwrap_or_else(|| Arc::new(StaticTools(vec![
         Arc::new(FakeTool { name: "write_file", risk: RiskLevel::Write, calls: tool_calls.clone() }),
         Arc::new(FakeTool { name: "read_file", risk: RiskLevel::ReadOnly, calls: Arc::new(Mutex::new(vec![])) }),
         Arc::new(ScopedTool { name: "scoped_exec", risk: RiskLevel::Execute, calls: tool_calls.clone() }),
         Arc::new(FakeTool { name: "screenshot", risk: RiskLevel::Browser, calls: tool_calls.clone() }),
         Arc::new(FakeTool { name: "danger", risk: RiskLevel::Dangerous, calls: tool_calls.clone() }),
-    ]));
+    ])));
     let gate = Arc::new(ScriptGate { decision, asked: AtomicUsize::new(0) });
     let mut cfg = EngineConfig::default();
     cfg.default_target = model_target("anthropic/claude");
@@ -861,7 +874,7 @@ async fn a_stopped_partial_answer_is_stored_as_stopped() {
     let s2 = new_session(&h2).await;
     let r2 = h2.engine.send(SendArgs::text(&s2.id, "hi")).await.unwrap();
     wait_finished(&h2, &r2).await;
-    assert!(crate::msgmeta::load_session(&*h2.store, &s2.id).await.is_empty());
+    assert!(crate::msgmeta::load_session(&*h2.store, &s2.id).await.values().all(|m| m.get("stop").is_none()));
     crate::msgmeta::clear_session(&*h.store, &s.id).await;
     assert!(crate::msgmeta::load_session(&*h.store, &s.id).await.is_empty());
 }
@@ -1858,4 +1871,100 @@ fn binary_and_cut_attachments_say_so() {
     let cut = attachment_text(b"hello", 900_000);
     assert!(cut.starts_with("hello") && cut.contains("was cut") && cut.contains("900000 bytes"), "{cut}");
     assert_eq!(attachment_text("plain text ğüş".as_bytes(), 16), "plain text ğüş");
+}
+
+// ------------------------------------------------------------------ default turn size (S1-10)
+
+/// An MCP-style tool with a long description and schema (real MCP servers often send 300+ tokens per tool).
+struct BigTool(String);
+
+#[async_trait::async_trait]
+impl Tool for BigTool {
+    fn spec(&self) -> ToolSpec {
+        let props: serde_json::Map<String, Value> =
+            (0..8).map(|i| (format!("field_{i}"), json!({"type": "string", "description": "A parameter of this tool that the server describes at length."}))).collect();
+        ToolSpec { name: self.0.clone(), description: "Does one thing on a connected service. ".repeat(12), input_schema: json!({"type": "object", "properties": props}) }
+    }
+    fn risk(&self, _: &Value, _: &std::path::Path) -> RiskLevel {
+        RiskLevel::ReadExternal
+    }
+    async fn call(&self, _input: Value, _ctx: &ToolContext) -> ToolOutput {
+        ToolOutput::ok("ok")
+    }
+}
+
+/// Size (engine estimate, tool specs counted as JSON) and tool names of the first model request of an ordinary
+/// chat turn with the real built-in tools, 20 MCP-style tools and a 30 kB rules file, on a model with `window`.
+async fn ordinary_turn_tokens(window: u32) -> (u64, Vec<String>) {
+    let mut sets: Vec<Arc<dyn ToolRegistry>> = vec![Arc::new(pm_tools::builtin_tools(Default::default()))];
+    let mcp: Vec<Arc<dyn Tool>> = (0..20).map(|i| Arc::new(BigTool(format!("mcp__svc__tool_{i}"))) as Arc<dyn Tool>).collect();
+    sets.push(Arc::new(StaticTools(mcp)));
+    let reg: Arc<dyn ToolRegistry> = Arc::new(CompositeTools(sets));
+    let h = setup_with(|_, req, _| if is_title(req) { text_events("t") } else { text_events("ok") }, PermissionDecision::Allow, |_| {}, false, window, true, Some(reg));
+    let dir = tmpdir();
+    std::fs::write(dir.join("AGENTS.md"), "Project rule: keep functions short and tested.\n".repeat(600)).unwrap();
+    let s = h.engine.create_session(CreateSessionArgs { cwd: Some(dir.display().to_string()), ..Default::default() }).await.unwrap();
+    let run = h.engine.send(SendArgs::text(&s.id, "hi, what can you do?")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let req = h.router.recorded().into_iter().map(|(_, r)| r).find(|r| !is_title(r)).expect("a request");
+    let tools: u64 = req.tools.iter().map(|t| (serde_json::to_string(t).unwrap().len() as u64).div_ceil(4)).sum();
+    let est = compact::estimate_request(req.system.as_deref().unwrap_or(""), &req.messages, &[]) + tools;
+    (est, req.tools.iter().map(|t| t.name.clone()).collect())
+}
+
+#[tokio::test]
+async fn an_ordinary_turn_fits_a_small_window_model() {
+    for window in [8_192u32, 16_384, 32_768] {
+        let (n, names) = ordinary_turn_tokens(window).await;
+        assert!(n < 8_000, "an ordinary chat turn is ~{n} tokens on a {window}-token model: {names:?}");
+        for core in ["read_file", "edit_file", "bash", "grep", "ask_model"] {
+            assert!(names.iter().any(|x| x == core), "{core} must stay on a {window} model: {names:?}");
+        }
+    }
+    // a large window keeps every tool and the whole rules file
+    let (big, all) = ordinary_turn_tokens(1_000_000).await;
+    assert!(big > 8_000, "the fixture must be big enough to need the cut (~{big} tokens)");
+    assert!(all.iter().any(|x| x == "mcp__svc__tool_19") && all.iter().any(|x| x == "spawn_agent"), "{all:?}");
+}
+
+// ------------------------------------------------------------------ /model default and unknown aliases (S2-30)
+
+#[tokio::test]
+async fn model_default_returns_to_auto_and_an_unknown_alias_is_named() {
+    let h = setup(|_, _, _| text_events("ok"), PermissionDecision::Allow, |c| c.default_target = RouteTarget::Auto { tags: vec!["free".into()] }, false, 128_000, true);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "/model @gpt")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.engine.load_session(&s.id).await.unwrap().target, model_target("openai/gpt-x"));
+    let run = h.engine.send(SendArgs::text(&s.id, "/model default")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.engine.load_session(&s.id).await.unwrap().target, RouteTarget::Auto { tags: vec!["free".into()] }, "back to Auto");
+    let run = h.engine.send(SendArgs::text(&s.id, "/model @nobody")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let notes: Vec<String> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { level: NoticeLevel::Error, message } => Some(message.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(notes.iter().any(|m| m.starts_with(crate::slash_text::UNKNOWN_MODEL) && m.contains("'@nobody'")), "{notes:?}");
+    assert_eq!(h.engine.load_session(&s.id).await.unwrap().target, RouteTarget::Auto { tags: vec!["free".into()] }, "unchanged");
+    assert!(h.router.recorded().iter().all(|(_, r)| is_title(r)), "no model call for a slash command");
+}
+
+#[tokio::test]
+async fn an_answer_keeps_its_tokens_and_timing() {
+    let h = simple(|_, req, _| if is_title(req) { text_events("t") } else { text_events("hello") });
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let answer = msgs(&h, &s.id).await.into_iter().find(|m| m.role == Role::Assistant).unwrap();
+    let meta = crate::msgmeta::load_one(&*h.store, &s.id, &answer.id).await.expect("stats");
+    assert_eq!(meta["stats"]["inputTokens"], 10);
+    assert_eq!(meta["stats"]["outputTokens"], 5);
+    assert!(meta["stats"]["ttftMs"].is_u64() && meta["stats"]["durationMs"].is_u64(), "{meta}");
 }

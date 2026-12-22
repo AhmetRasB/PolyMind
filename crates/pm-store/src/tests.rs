@@ -626,3 +626,9 @@ async fn migration_v4_scrubs_account_ids_from_stored_errors() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// S2-160: the store scrubs errors under the router's key prefix; a renamed prefix in either crate must fail here.
+#[test]
+fn router_keys_prefix_matches_the_router() {
+    assert_eq!(crate::ROUTER_KEYS_PREFIX, pm_router::KEYS_PREFIX);
+}

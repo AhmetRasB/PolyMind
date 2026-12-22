@@ -14,3 +14,4 @@ tokio.workspace = true
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["full"] }
+pm-router.workspace = true # S2-160: the key prefix is checked against the router's

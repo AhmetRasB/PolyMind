@@ -144,7 +144,7 @@ const MIGRATIONS: &[&str] = &[
 const SCRUB_MIGRATION: i64 = 4;
 
 /// kv prefix of the router's stored keys (each key keeps its `last_error`). Matches `pm_router::KEYS_PREFIX`.
-const ROUTER_KEYS_PREFIX: &str = "router/keys/";
+pub const ROUTER_KEYS_PREFIX: &str = "router/keys/";
 
 /// Runs every string under a field named `error`, `last_error` or `lastError` (at any depth) through the redactor.
 /// Returns whether anything changed.

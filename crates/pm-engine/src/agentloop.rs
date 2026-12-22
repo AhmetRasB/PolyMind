@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::context::{self, clip, DiskContext};
 use crate::prompt::{build_system_prompt, PromptInput};
-use crate::{compact, lock, orchestrate, Engine, MAX_AGENT_DEPTH};
+use crate::{budget, compact, lock, orchestrate, Engine, MAX_AGENT_DEPTH};
 
 #[derive(Clone)]
 pub(crate) struct RunParams {
@@ -276,18 +276,30 @@ impl Engine {
             // model that still asks for one (history from Act mode) gets the explicit "Plan mode is active" refusal.
             let plan_mode = session.mode == AgentMode::Plan;
             let mut specs: Vec<ToolSpec> = tools.iter().filter(|t| !(plan_mode && Self::refused_in_plan(t))).map(|t| t.spec()).collect();
-            let window = info.as_ref().and_then(|i| i.context_window).unwrap_or(128_000) as u64;
+            let window = match &target {
+                RouteTarget::Model { .. } => budget::target_window(&target, info.as_ref(), &[]),
+                _ => budget::target_window(&target, None, &self.deps.router.list_models().await),
+            };
+            // Small-window models: the fixed part of the request (rules, memory bank, tool specs) is cut to a budget
+            // so an ordinary turn stays small (an 8k model gets ~2.5k tokens of it).
+            let base = budget::base_budget(window);
+            let fitted = budget::fit_disk(&disk, (base as usize).saturating_mul(4) / 2);
+            let disk_t: &DiskContext = fitted.as_ref().unwrap_or(&disk);
 
             // history + summary (+ compaction when close to the window)
             let mut summary = compact::load_summary(&self.deps.store, &session.id).await;
             let mut messages = self.deps.store.list_messages(&session.id).await?;
-            let mut system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
+            let mut system = self.system_for(&session, disk_t, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
             let mut history = compact::build_history(&messages, summary.as_ref());
             let token_saver = self.compaction_for(&target).await; // POLYMIND: compact
             if let Some((c, ccfg)) = &token_saver {
                 (system, history) = apply_token_saver(c, ccfg, system, history);
             }
             drop_unneeded_recover_tool(&mut specs, &history);
+            let dropped = budget::fit_specs(&mut specs, compact::estimate_tokens_str(&system), base);
+            if !dropped.is_empty() {
+                tracing::debug!(window, ?dropped, "tool specs left out to fit a small context window");
+            }
             let mut est = compact::estimate_request(&system, &history, &specs);
             if est * 4 > window * 3 && compactions < 3 {
                 compactions += 1;
@@ -295,7 +307,7 @@ impl Engine {
                     Ok(true) => {
                         summary = compact::load_summary(&self.deps.store, &session.id).await;
                         messages = self.deps.store.list_messages(&session.id).await?;
-                        system = self.system_for(&session, &disk, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
+                        system = self.system_for(&session, disk_t, profile.as_ref(), tools_ok, summary.as_ref().map(|s| s.text.as_str()), rp, &agents, &target);
                         history = compact::build_history(&messages, summary.as_ref());
                         if let Some((c, ccfg)) = &token_saver {
                             (system, history) = apply_token_saver(c, ccfg, system, history);
@@ -396,6 +408,14 @@ impl Engine {
                 // (written before the message, so whoever reads the message also sees the mark).
                 if res.cancelled {
                     crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &message_id).await;
+                }
+                // tokens, time to first token and duration of this answer, for the message footer
+                if res.model.is_some() || res.usage.is_some() {
+                    let mut stats = serde_json::json!({ "inputTokens": usage.input_tokens, "outputTokens": usage.output_tokens, "durationMs": res.duration_ms });
+                    if let Some(t) = res.ttft_ms {
+                        stats["ttftMs"] = serde_json::json!(t);
+                    }
+                    crate::msgmeta::put(&*self.deps.store, &session.id, &message_id, crate::msgmeta::STATS, stats).await;
                 }
                 self.deps.store.append_message(&session.id, &m).await?;
                 self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });

@@ -4,6 +4,7 @@ import type { RelayDevice } from "../../remote/relay-client.ts";
 import { h, relTime, replace } from "./dom.ts";
 import { banner, relayErrorText, topBar, type Nav, type Page } from "./common.ts";
 import { installHint } from "./install.ts";
+import { computerCardState } from "../../remote/page-logic.ts";
 
 export function renderComputers(app: App, nav: Nav): Page {
   const list = h("div", { class: "r-list" });
@@ -32,20 +33,25 @@ export function renderComputers(app: App, nav: Nav): Page {
 
   const card = (d: RelayDevice) => {
     const pinned = app.state.computers.find((c) => c.id === d.id);
+    const st = computerCardState(d, pinned);
+    const pill = st.status === "removed" ? h("span", { class: "r-pill danger" }, tr("computers.removed")) : h("span", { class: `r-pill ${st.status === "online" ? "ok" : ""}` }, st.status === "online" ? tr("computers.online") : tr("computers.offline"));
     return h(
       "div",
-      { class: "r-card", "data-testid": "computer-card", "data-online": String(d.online) },
-      h("div", { class: "r-row" }, h("span", { class: `r-dot ${d.online ? "on" : ""}`, "aria-hidden": "true" }), h("strong", { class: "grow" }, d.name), h("span", { class: `r-pill ${d.online ? "ok" : ""}` }, d.online ? tr("computers.online") : tr("computers.offline"))),
-      d.online ? null : h("div", { class: "r-muted" }, d.last_seen ? tr("computers.lastSeen", { when: relTime(d.last_seen * 1000, Date.now(), currentLang()) }) : tr("computers.neverSeen")),
-      !d.online ? h("div", { class: "r-muted" }, tr("computers.offlineHint")) : null,
-      pinned
+      { class: "r-card", "data-testid": "computer-card", "data-online": String(st.status === "online"), "data-removed": String(st.status === "removed") },
+      h("div", { class: "r-row" }, h("span", { class: `r-dot ${st.status === "online" ? "on" : ""}`, "aria-hidden": "true" }), h("strong", { class: "grow" }, d.name), pill),
+      st.status === "removed" ? h("div", { class: "r-muted" }, tr("computers.removedHint")) : null,
+      st.status === "offline" ? h("div", { class: "r-muted" }, d.last_seen ? tr("computers.lastSeen", { when: relTime(d.last_seen * 1000, Date.now(), currentLang()) }) : tr("computers.neverSeen")) : null,
+      st.status === "offline" ? h("div", { class: "r-muted" }, tr("computers.offlineHint")) : null,
+      st.action === "chat"
         ? h(
             "div",
             { class: "r-actions" },
             h("a", { class: "r-btn primary", href: `#/c/${d.id}`, "data-testid": "open-chat" }, tr("computers.chat")),
             h("a", { class: "r-btn", href: `#/c/${d.id}/approvals`, "data-testid": "open-approvals" }, tr("computers.approvals")),
           )
-        : h("button", { class: "r-btn block", type: "button", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairThis")),
+        : st.action === "pairAgain"
+          ? h("button", { class: "r-btn primary block", type: "button", "data-testid": "pair-again", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairAgain"))
+          : h("button", { class: "r-btn block", type: "button", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairThis")),
       pinned ? h("button", { class: "r-btn ghost", type: "button", onclick: () => void forget(d.id) }, tr("computers.forget")) : null,
     );
   };
@@ -68,7 +74,8 @@ export function renderComputers(app: App, nav: Nav): Page {
       return;
     }
     const last = (d: RelayDevice) => app.state.computers.find((c) => c.id === d.id)?.lastConnectedAt ?? 0;
-    replace(list, ...[...computers].sort((a, b) => Number(b.online) - Number(a.online) || last(b) - last(a)).map(card));
+    const live = (d: RelayDevice) => Number(computerCardState(d, app.state.computers.find((c) => c.id === d.id)).status === "online");
+    replace(list, ...[...computers].sort((a, b) => live(b) - live(a) || last(b) - last(a)).map(card));
   };
 
   // One polling loop: a load started while another runs (after "forget") only marks that a fresh one is due.

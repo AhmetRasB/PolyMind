@@ -79,6 +79,8 @@ export type PinnedComputer = {
   ed25519Pub: string;
   pairedAt: number;
   lastConnectedAt?: number;
+  /** When this computer closed the session as "revoked" (it removed this phone). Pairing again replaces the record. */
+  removedAt?: number;
 };
 
 export type DeviceRecord = { deviceId: string; accountId: string; name: string };
@@ -162,8 +164,32 @@ export class KeyStore {
     const c = list.find((x) => x.id === id);
     if (c) {
       c.lastConnectedAt = at;
+      // A connection that worked proves the computer still knows this phone.
+      delete c.removedAt;
       await this.kv.set(`computers:${origin}`, list);
     }
+  }
+  /** Marks a computer as having removed this phone; false when it is not pinned here. */
+  async markComputerRemoved(origin: string, id: string, at: number): Promise<boolean> {
+    const list = await this.listComputers(origin);
+    const c = list.find((x) => x.id === id);
+    if (!c) return false;
+    c.removedAt = at;
+    await this.kv.set(`computers:${origin}`, list);
+    return true;
+  }
+  /** Marks every pinned computer as removed (this phone's key was revoked on the relay); returns how many changed. */
+  async markAllComputersRemoved(origin: string, at: number): Promise<number> {
+    const list = await this.listComputers(origin);
+    let n = 0;
+    for (const c of list) {
+      if (!c.removedAt) {
+        c.removedAt = at;
+        n++;
+      }
+    }
+    if (n) await this.kv.set(`computers:${origin}`, list);
+    return n;
   }
   async forgetComputer(origin: string, id: string): Promise<void> {
     await this.kv.set(`computers:${origin}`, (await this.listComputers(origin)).filter((x) => x.id !== id));

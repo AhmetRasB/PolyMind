@@ -290,6 +290,8 @@ export class App extends EventTarget {
 
   async refreshDevices(): Promise<RelayDevice[]> {
     let devices: RelayDevice[];
+    // Taken before the request: pairing may enrol a new key meanwhile, and that one is not in this list yet.
+    const me = this.state.identity?.deviceId ?? null;
     try {
       devices = await this.client.listDevices();
     } catch (e) {
@@ -301,6 +303,14 @@ export class App extends EventTarget {
       throw e;
     }
     this.set({ devices });
+    // The relay lists only devices that are not revoked. This phone missing from the list means its key was revoked
+    // (removed on a computer or in account settings): no computer can be reached with it any more.
+    if (me && this.state.identity?.deviceId === me && !devices.some((d) => d.id === me)) {
+      if (await this.keys.markAllComputersRemoved(this.origin, Date.now())) {
+        void this.log("removed");
+        this.set({ computers: await this.keys.listComputers(this.origin) });
+      }
+    }
     return devices;
   }
 
@@ -353,6 +363,15 @@ export class App extends EventTarget {
     this.set({ computers: await this.keys.listComputers(this.origin) });
   }
 
+  /**
+   * The computer closed the session as "revoked": it removed this phone. Computers then shows it as removed, with
+   * "Pair again" instead of Online and Chat, until the phone pairs with it again or a connection to it works.
+   */
+  async noteComputerRemoved(id: string): Promise<void> {
+    if (!(await this.keys.markComputerRemoved(this.origin, id, Date.now()))) return;
+    this.set({ computers: await this.keys.listComputers(this.origin) });
+  }
+
   // ---- live gateway session to one computer
   onGatewayEvent(fn: (event: string, payload: unknown) => void): () => void {
     this.gatewayListeners.add(fn);
@@ -391,12 +410,17 @@ export class App extends EventTarget {
         }),
       onStatus: (status, detail) => {
         this.set({ gateway: status, gatewayDetail: detail });
-        if (status === "fatal") void this.log("connection_refused", detail.kind);
+        if (status === "fatal") {
+          void this.log("connection_refused", detail.kind);
+          if (detail.kind === "revoked" && this.gateway === g) void this.noteComputerRemoved(id);
+        }
       },
       onEvent: (e, p) => this.gatewayListeners.forEach((fn) => fn(e, p)),
       onReady: (h, reconnect) => {
         this.set({ hello: h });
-        void this.keys.touchComputer(this.origin, id, Date.now());
+        void this.keys.touchComputer(this.origin, id, Date.now()).then(async () => {
+          if (this.state.computers.some((c) => c.id === id && c.removedAt)) this.set({ computers: await this.keys.listComputers(this.origin) });
+        });
         if (!reconnect) void this.log("connected", comp.name);
         this.readyListeners.forEach((fn) => fn(h, reconnect));
       },

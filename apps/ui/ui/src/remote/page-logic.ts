@@ -71,3 +71,16 @@ export function cardDeadline(c: { expiresAtMs: number; phase: string; confirmBy?
   if (c.phase === "waiting-desktop" && c.confirmBy) return { at: c.confirmBy, confirm: true };
   return { at: c.expiresAtMs, confirm: false };
 }
+
+export type ComputerCardState = {
+  /** The status pill: removed wins over online, so a computer that removed this phone never shows as Online. */
+  status: "online" | "offline" | "removed";
+  /** chat: Chat and Approvals; pairAgain: the computer removed this phone; pair: not paired on this phone. */
+  action: "chat" | "pairAgain" | "pair";
+};
+
+/** What a card on Computers shows for one relay device and its pinned record on this phone (if any). */
+export function computerCardState(d: { online: boolean }, pinned: { removedAt?: number } | undefined): ComputerCardState {
+  if (pinned?.removedAt) return { status: "removed", action: "pairAgain" };
+  return { status: d.online ? "online" : "offline", action: pinned ? "chat" : "pair" };
+}

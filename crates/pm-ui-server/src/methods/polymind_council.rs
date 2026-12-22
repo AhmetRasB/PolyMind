@@ -250,8 +250,18 @@ fn sink_for(ctx: &Arc<UiCtx>, run_id: &str) -> EventSink {
     })
 }
 
-fn register_run(rec: RunRec) {
+/// Registers a run. The project lock is re-checked under the same lock that inserts the run, so two runs started
+/// at the same moment for one project cannot both pass [`claim_project`].
+fn register_run(rec: RunRec) -> Result<(), RpcError> {
     let mut s = st();
+    if s.runs.contains_key(&rec.run_id) {
+        return Err(RpcError::invalid("runId already used"));
+    }
+    let key = project_key(&rec.project_path);
+    if let Some(b) = s.runs.values().find(|r| r.finished_at.is_none() && project_key(&r.project_path) == key) {
+        let blocker = Blocker { run_id: b.run_id.clone(), mode: b.mode, started_at: b.started_at, waiting: b.open_approvals > 0, orphaned: b.orphaned, token: b.cancel.clone() };
+        return Err(busy_error(&blocker));
+    }
     s.order.push_back(rec.run_id.clone());
     s.runs.insert(rec.run_id.clone(), rec);
     while s.order.len() > MAX_RUNS {
@@ -261,6 +271,7 @@ fn register_run(rec: RunRec) {
             s.runs.remove(&id);
         }
     }
+    Ok(())
 }
 
 fn run_summary(r: &RunRec) -> Value {
@@ -516,6 +527,26 @@ fn default_roles(av: &Availability) -> RoleConfig {
     RoleConfig::defaults_for(&usable_cli, &ids)
 }
 
+/// A short "cannot run" reason in the language of the page (the UI shows it as is).
+fn reason_text(reason: &str, lang: Lang) -> String {
+    if lang != Lang::Tr {
+        return reason.to_string();
+    }
+    match reason {
+        "Command-line agents are turned off here." => "Komut satırı ajanları burada kapalı.",
+        "Unknown agent." => "Bilinmeyen ajan.",
+        "Not installed." => "Yüklü değil.",
+        "Installed, but it does not start. Reinstall it." => "Yüklü ama başlamıyor. Yeniden yükleyin.",
+        "Not signed in." => "Oturum açılmamış.",
+        "It did not answer when checked." => "Denetlenirken yanıt vermedi.",
+        "Not set up. Add its key or sign in under Settings." => "Kurulmamış. Ayarlar'dan anahtarını ekleyin ya da oturum açın.",
+        "Not a valid model." => "Geçerli bir model değil.",
+        "Unknown alias." => "Bilinmeyen takma ad.",
+        other => other,
+    }
+    .to_string()
+}
+
 /// The active `roles` of `cfg` whose member cannot run, as `{ role, roleTitle, member, memberName, reason }`.
 fn unusable_roles(av: &Availability, env: &CouncilEnv, cfg: &RoleConfig, roles: &[&str], lang: Lang) -> Vec<Value> {
     let table = roles_table(cfg, lang);
@@ -524,7 +555,7 @@ fn unusable_roles(av: &Availability, env: &CouncilEnv, cfg: &RoleConfig, roles: 
         .filter(|r| cfg.is_active(r))
         .filter_map(|role| {
             let id = cfg.member_for(role)?;
-            let reason = av.check(env, id).err()?;
+            let reason = reason_text(&av.check(env, id).err()?, lang);
             let row = table.iter().find(|t| t.role == *role);
             Some(json!({
                 "role": role,
@@ -1030,7 +1061,7 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cancelled: false,
         orphaned: false,
         open_approvals: 0,
-    });
+    })?;
     spawn_watchdog(ctx, &run_id);
 
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
@@ -1109,6 +1140,14 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let session_id = p_str(p, "sessionId").map(str::to_string);
     let env = env_with_min(build_env(ctx).await, p);
     let (mut plan, mut prompt) = (p_str(p, "plan").map(str::to_string), p_str(p, "prompt").map(str::to_string));
+    if let Some(id) = &session_id {
+        // A plan discussed for one project must never be carried out in another one.
+        if let Some(sess) = st().sessions.get(id) {
+            if project_key(&sess.project_path) != project_key(path_s) {
+                return Err(RpcError::invalid("session belongs to another project"));
+            }
+        }
+    }
     if plan.is_none() {
         if let Some(id) = &session_id {
             let s = st();
@@ -1171,7 +1210,7 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cancelled: false,
         orphaned: false,
         open_approvals: 0,
-    });
+    })?;
     spawn_watchdog(ctx, &run_id);
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
     let work = {
@@ -1305,4 +1344,70 @@ async fn history_resume(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         "turns": turns, "rounds": turns.len(), "plan": plan, "ready": ready,
         "roles": roles_payload(&cfg, lang, scope),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_cannot_run_reason_has_a_turkish_text() {
+        // every reason literal produced by `cli_usable` / `Availability::check`
+        let reasons = [
+            "Command-line agents are turned off here.",
+            "Unknown agent.",
+            "Not installed.",
+            "Installed, but it does not start. Reinstall it.",
+            "Not signed in.",
+            "It did not answer when checked.",
+            "Not set up. Add its key or sign in under Settings.",
+            "Not a valid model.",
+            "Unknown alias.",
+        ];
+        for r in reasons {
+            let tr = reason_text(r, Lang::Tr);
+            assert_ne!(tr, r, "{r} has no Turkish text");
+            assert_eq!(reason_text(r, Lang::En), r);
+        }
+        assert_eq!(reason_text("something new", Lang::Tr), "something new");
+    }
+
+    fn rec(id: &str, path: &str, finished: bool) -> RunRec {
+        RunRec {
+            run_id: id.into(),
+            mode: "discuss",
+            project_name: "p".into(),
+            project_path: path.into(),
+            session_id: String::new(),
+            started_at: 1,
+            finished_at: finished.then_some(2),
+            success: None,
+            cancel: CancellationToken::new(),
+            events: vec![],
+            outcome: None,
+            held_finished: None,
+            status: None,
+            cancelled: false,
+            orphaned: false,
+            open_approvals: 0,
+        }
+    }
+
+    #[test]
+    fn one_running_run_per_project() {
+        let dir = format!("/tmp/polymind-council-unit-{}", new_id());
+        let a = format!("unit-a-{}", new_id());
+        let b = format!("unit-b-{}", new_id());
+        register_run(rec(&a, &dir, false)).unwrap();
+        let e = register_run(rec(&b, &dir, false)).unwrap_err();
+        assert_eq!(e.details.as_ref().and_then(|d| d["code"].as_str()), Some("COUNCIL_BUSY"));
+        assert!(register_run(rec(&a, &format!("{dir}-other"), false)).is_err(), "a run id is used once");
+        st().runs.get_mut(&a).unwrap().finished_at = Some(3);
+        register_run(rec(&b, &dir, false)).unwrap();
+        let mut s = st();
+        for id in [&a, &b] {
+            s.runs.remove(id);
+            s.order.retain(|x| x != id);
+        }
+    }
 }

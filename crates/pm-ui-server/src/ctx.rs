@@ -190,6 +190,8 @@ pub struct UiCtx {
     pub(crate) confirm_timeout_ms: std::sync::atomic::AtomicU64,
     /// Open sessions of paired phones (separate from `conns`, which counts local windows).
     pub(crate) remote_conns: std::sync::atomic::AtomicUsize,
+    /// `true` while `UiServer::stop` runs and after it: open connections (windows and phones) close, new ones are refused.
+    pub(crate) closing: tokio::sync::watch::Sender<bool>,
 }
 
 pub(crate) fn lk<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -226,6 +228,7 @@ impl UiCtx {
             confirmations: Mutex::new(HashMap::new()),
             confirm_timeout_ms: std::sync::atomic::AtomicU64::new(crate::remote::CONFIRM_TIMEOUT_MS),
             remote_conns: std::sync::atomic::AtomicUsize::new(0),
+            closing: tokio::sync::watch::Sender::new(false),
         })
     }
 

@@ -803,3 +803,19 @@ async fn a_scope_change_applies_to_a_live_session_at_once() {
     assert_eq!(error_code(&r), "REMOTE_METHOD_DENIED");
     let _ = &h.token;
 }
+
+#[tokio::test]
+async fn a_phone_cannot_start_a_session_in_a_free_folder() {
+    let h = harness().await;
+    let (mut phone, _) = Phone::open(&h, dev("t-cwd", Scope::Full, false)).await;
+    let outside = h.dir.path().join("elsewhere").display().to_string();
+    for k in ["cwd", "workspaceDir"] {
+        let r = phone.request_raw("sessions.create", json!({ k: outside, "label": "x" })).await;
+        assert_eq!(error_code(&r), "REMOTE_METHOD_DENIED", "{k}: {r}");
+        assert_eq!(r["error"]["details"]["reason"], "param_cwd");
+    }
+    // without a folder it is an ordinary chat-scope call
+    let ok = phone.request("sessions.create", json!({ "label": "from the phone" })).await;
+    assert!(ok["key"].is_string(), "{ok}");
+    assert!(h.remote.audit_events().iter().any(|e| e == "method_denied"));
+}

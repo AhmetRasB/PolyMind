@@ -233,6 +233,10 @@ fn parse_clock(s: &str) -> Option<u64> {
     if parts.len() < 2 || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || p.len() > 3 || !p.chars().all(|c| c.is_ascii_digit())) {
         return None;
     }
+    // Only digits after the dot: anything else is not a clock (and slicing a multi-byte letter would panic).
+    if !frac.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
     let nums: Vec<u64> = parts.iter().map(|p| p.parse::<u64>().unwrap_or(0)).collect();
     let secs = if nums.len() == 3 { nums[0] * 3600 + nums[1] * 60 + nums[2] } else { nums[0] * 60 + nums[1] };
     let ms = if frac.is_empty() { 0 } else { format!("{:0<3}", &frac[..frac.len().min(3)]).parse::<u64>().unwrap_or(0) };
@@ -280,33 +284,44 @@ fn split_speaker(line: &str) -> (Option<String>, &str) {
 
 /// Splits a long block of text into sentence-aligned chunks of at most `max` characters.
 fn chunk_sentences(text: &str, max: usize) -> Vec<String> {
+    // Character counts are tracked alongside the strings: counting them again for every character made a long
+    // transcript without sentence punctuation quadratic (minutes of CPU for a 2 MB paste).
     let mut out: Vec<String> = vec![];
     let mut cur = String::new();
+    let mut cur_n = 0usize;
     let mut sentence = String::new();
-    let flush_sentence = |sentence: &mut String, cur: &mut String, out: &mut Vec<String>| {
+    let mut sentence_n = 0usize;
+    let flush_sentence = |sentence: &mut String, sentence_n: &mut usize, cur: &mut String, cur_n: &mut usize, out: &mut Vec<String>| {
         let s = sentence.trim();
         if s.is_empty() {
             sentence.clear();
+            *sentence_n = 0;
             return;
         }
-        if !cur.is_empty() && cur.chars().count() + 1 + s.chars().count() > max {
+        let s_n = s.chars().count();
+        if !cur.is_empty() && *cur_n + 1 + s_n > max {
             out.push(std::mem::take(cur));
+            *cur_n = 0;
         }
         if !cur.is_empty() {
             cur.push(' ');
+            *cur_n += 1;
         }
         cur.push_str(s);
+        *cur_n += s_n;
         sentence.clear();
+        *sentence_n = 0;
     };
     let chars: Vec<char> = text.chars().collect();
     for (i, c) in chars.iter().enumerate() {
         sentence.push(*c);
+        sentence_n += 1;
         let end = matches!(c, '.' | '!' | '?' | '\u{2026}') && chars.get(i + 1).map(|n| n.is_whitespace()).unwrap_or(true);
-        if end || sentence.chars().count() >= max {
-            flush_sentence(&mut sentence, &mut cur, &mut out);
+        if end || sentence_n >= max {
+            flush_sentence(&mut sentence, &mut sentence_n, &mut cur, &mut cur_n, &mut out);
         }
     }
-    flush_sentence(&mut sentence, &mut cur, &mut out);
+    flush_sentence(&mut sentence, &mut sentence_n, &mut cur, &mut cur_n, &mut out);
     if !cur.is_empty() {
         out.push(cur);
     }
@@ -812,6 +827,9 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     if m.status == "transcribing" {
         return Err(RpcError::invalid("this meeting is already being transcribed"));
     }
+    if rec::is_active(ctx, &m.id) {
+        return Err(RpcError::invalid("this meeting is being recorded; stop the recording first"));
+    }
     let hub = media(ctx)?;
     let models: Vec<ModelRef> = {
         let mut v = vec![];
@@ -987,8 +1005,11 @@ async fn check_project(ctx: &UiCtx, id: &str) -> Result<(), RpcError> {
 }
 
 fn parse_date(p: &Value) -> Option<i64> {
-    p.get("date").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).filter(|d| *d > 0)
+    // Up to the year 9999: a larger value would overflow the date arithmetic of the exports.
+    p.get("date").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))).filter(|d| *d > 0 && *d < MAX_DATE_MS)
 }
+
+const MAX_DATE_MS: i64 = 253_402_300_799_999;
 
 fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
     if let Some(t) = p.get("transcript").and_then(Value::as_str) {
@@ -996,7 +1017,8 @@ fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
             return Err(RpcError::invalid("the transcript is too long"));
         }
         m.segments = parse_transcript(t);
-        if m.status != "transcribing" {
+        // A running transcription or recording keeps its state (it ends by itself and sets the final one).
+        if m.status != "transcribing" && m.status != "recording" {
             m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
         }
         if !m.segments.is_empty() && m.source == "manual" {
@@ -1036,6 +1058,10 @@ async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
 }
 
 async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
+    // Same lock as the live recording's segment writer: an edit saved during a call must not drop the segments
+    // that arrived between this load and save.
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
     let mut m = load(ctx, need(p, "id")?).await?;
     if let Some(t) = p_str(p, "title") {
         let t = t.trim();
@@ -1102,6 +1128,9 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
 async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
     let m = load(ctx, id).await?;
+    if rec::is_active(ctx, id) {
+        return Err(RpcError::invalid("this meeting is being recorded; stop the recording before deleting it"));
+    }
     if let (Some(job), Ok(hub)) = (&m.job, media(ctx)) {
         for j in &job.job_ids {
             hub.cancel(j);
@@ -1116,9 +1145,15 @@ async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
 }
 
 async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let mut m = load(ctx, need(p, "id")?).await?;
+    let id = need(p, "id")?;
+    let m = load(ctx, id).await?;
     let language = p_str(p, "language").unwrap_or("en").to_string();
     let mut s = run_summary(ctx, &m, p_str(p, "model"), &language).await?;
+    // The model call can take minutes: the record is read again under the write lock, so segments recorded and
+    // edits saved meanwhile are kept.
+    let rec = rec::recorder(ctx);
+    let _w = rec.write.lock().await;
+    let mut m = load(ctx, id).await?;
     // Only the AI items are replaced: hand-added ones stay and done states carry over (matched by text).
     if let Some(old) = &m.summary {
         s.action_items = merge_regenerated_items(&old.action_items, std::mem::take(&mut s.action_items));
@@ -1312,7 +1347,7 @@ fn transcripts_get_value(m: &Meeting, include: bool, offset: usize, limit: usize
         }
     }
     if include {
-        let end = (offset + limit).min(m.segments.len());
+        let end = offset.saturating_add(limit).min(m.segments.len());
         let page: Vec<Value> = m.segments[offset.min(end)..end]
             .iter()
             .map(|seg| {
@@ -1345,7 +1380,7 @@ async fn transcripts_list(ctx: &UiCtx, p: &Value) -> RpcResult {
     let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
     all.retain(|m| q.as_ref().map(|q| m.title.to_lowercase().contains(q) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q))).unwrap_or(true));
     all.sort_by(|a, b| b.date.cmp(&a.date));
-    let end = (offset + limit).min(all.len());
+    let end = offset.saturating_add(limit).min(all.len());
     let sessions: Vec<Value> = all[offset.min(end)..end].iter().map(session_summary).collect();
     Ok(json!({ "sessions": sessions, "nextCursor": if end < all.len() { json!(end.to_string()) } else { Value::Null } }))
 }
@@ -1550,6 +1585,35 @@ mod tests {
         assert_eq!(texts, ["send deck", "Book room", "Manual item"]);
         assert!(merged[0].done, "done state carries over");
         assert!(!merged.iter().any(|a| a.text == "Call vendor"), "stale AI items are replaced");
+    }
+
+    #[test]
+    fn odd_timestamps_never_panic() {
+        // A multi-byte letter after the dot used to be sliced in the middle.
+        assert_eq!(parse_clock("00:12.éé"), None);
+        assert_eq!(parse_clock("00:12.5"), Some(12_500));
+        let segs = parse_transcript("[00:12.ğü] Ayse: merhaba\n00:12.ş Can: selam");
+        assert!(!segs.is_empty());
+        assert!(segs.iter().all(|s| s.start_ms.is_none()));
+    }
+
+    #[test]
+    fn huge_unpunctuated_text_is_chunked_quickly() {
+        let blob = "kelime ".repeat(200_000);
+        let t = std::time::Instant::now();
+        let chunks = chunk_sentences(&blob, CHUNK_CHARS);
+        assert!(t.elapsed() < std::time::Duration::from_secs(5), "took {:?}", t.elapsed());
+        assert!(chunks.iter().all(|c| c.chars().count() <= CHUNK_CHARS));
+        assert!(chunks.len() >= blob.chars().count() / CHUNK_CHARS);
+    }
+
+    #[test]
+    fn out_of_range_pages_and_dates_are_safe() {
+        let m = Meeting { id: "m".into(), segments: parse_transcript("a\n\nb"), ..Default::default() };
+        let v = transcripts_get_value(&m, true, usize::MAX, 50);
+        assert_eq!(v["utterances"].as_array().map(Vec::len), Some(0));
+        assert!(parse_date(&json!({ "date": 1e300 })).is_none());
+        assert_eq!(parse_date(&json!({ "date": 1_766_275_200_000i64 })), Some(1_766_275_200_000));
     }
 
     #[test]

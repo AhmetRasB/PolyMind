@@ -30,6 +30,55 @@ async fn row_with_category(ctx: &UiCtx, meta: &SessionMeta, agents: &[AgentProfi
     r
 }
 
+/// Council member runs: internal throw-away sessions, never shown in the list or in search results.
+fn is_internal(s: &SessionMeta) -> bool {
+    s.kind == SessionKind::SubAgent && s.title.starts_with(pm_council::INTERNAL_SESSION_TITLE)
+}
+
+/// Lower-cased `s` for matching, with the byte offset in `s` of every byte of the result (plus one past the end).
+/// Folds per character so offsets stay exact, and maps the Turkish dotted capital `İ` to a plain `i` (Rust's
+/// `to_lowercase` gives `i` + a combining dot, which would neither match "istanbul" nor keep offsets aligned).
+fn fold_case(s: &str) -> (String, Vec<usize>) {
+    let mut out = String::with_capacity(s.len());
+    let mut map = Vec::with_capacity(s.len() + 1);
+    for (i, c) in s.char_indices() {
+        let before = out.len();
+        if c == 'İ' {
+            out.push('i');
+        } else {
+            out.extend(c.to_lowercase());
+        }
+        map.extend(std::iter::repeat(i).take(out.len() - before));
+    }
+    map.push(s.len());
+    (out, map)
+}
+
+/// ~60 bytes of context either side of the first case-insensitive match of `q_folded` (already folded), on char
+/// boundaries, newlines flattened. None when the text does not contain the query.
+fn snippet_around(text: &str, q_folded: &str) -> Option<String> {
+    let (lower, map) = fold_case(text);
+    let at_l = lower.find(q_folded)?;
+    let at = map[at_l];
+    let match_end = map[at_l + q_folded.len()];
+    let start = text.char_indices().map(|(i, _)| i).find(|&i| i + 60 >= at).unwrap_or(0);
+    let end = text.char_indices().map(|(i, _)| i).find(|&i| i >= match_end + 60).unwrap_or(text.len());
+    let mut snippet = text[start..end].replace('\n', " ");
+    if start > 0 {
+        snippet.insert(0, '…');
+    }
+    if end < text.len() {
+        snippet.push('…');
+    }
+    Some(snippet)
+}
+
+/// The wire key of `meta`'s parent chat (for `spawnedBy`), None for a top-level chat.
+async fn parent_key_of(ctx: &UiCtx, meta: &SessionMeta, agents: &[AgentProfile]) -> Option<String> {
+    let pid = meta.parent_id.as_deref()?;
+    ctx.deps.store.get_session(pid).await.ok().flatten().map(|pm| ctx.key_of(&pm, agents))
+}
+
 pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let store = &ctx.deps.store;
     let archived = p.get("archived");
@@ -37,7 +86,7 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let only_archived = matches!(archived, Some(Value::Bool(true)));
     let mut sessions = store.list_sessions(p_str(p, "projectId"), include_archived).await?;
     // Council member runs are internal throw-away sessions: never part of the user's chat list.
-    sessions.retain(|s| !(s.kind == SessionKind::SubAgent && s.title.starts_with(pm_council::INTERNAL_SESSION_TITLE)));
+    sessions.retain(|s| !is_internal(s));
     let agents = ctx.load_agents().await;
 
     let by_id: std::collections::HashMap<String, SessionMeta> = sessions.iter().map(|s| (s.id.clone(), s.clone())).collect();
@@ -116,12 +165,12 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let limit = p_u64(p, "limit").unwrap_or(25).clamp(1, 25) as usize;
     let hits = ctx.deps.store.search_messages(query, 200).await?;
     let agents = ctx.load_agents().await;
-    let q = query.to_lowercase();
+    let q = fold_case(query).0;
     let mut results = Vec::new();
     let mut rows: Vec<Value> = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for (meta, msg) in hits {
-        if meta.archived || results.len() >= limit {
+        if meta.archived || results.len() >= limit || is_internal(&meta) {
             continue;
         }
         let role = match msg.role {
@@ -129,19 +178,7 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Role::Assistant => "assistant",
             _ => continue,
         };
-        let text = msg.text();
-        let lower = text.to_lowercase();
-        let Some(at) = lower.find(&q) else { continue };
-        // snippet: ~60 chars either side of the first match, on char boundaries
-        let start = text.char_indices().map(|(i, _)| i).filter(|&i| i + 60 >= at).next().unwrap_or(0);
-        let end = text.char_indices().map(|(i, _)| i).find(|&i| i >= at + q.len() + 60).unwrap_or(text.len());
-        let mut snippet = text[start..end].replace('\n', " ");
-        if start > 0 {
-            snippet.insert(0, '…');
-        }
-        if end < text.len() {
-            snippet.push('…');
-        }
+        let Some(snippet) = snippet_around(&msg.text(), &q) else { continue };
         let key = ctx.key_of(&meta, &agents);
         results.push(json!({
             "sessionKey": key,
@@ -287,7 +324,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     }
     let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
     ctx.emit_session_changed(&meta, "created").await;
-    let row = row_with_category(ctx, &meta, &agents, None).await;
+    let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
     let mut out = json!({ "ok": true, "key": row["key"], "sessionId": row["sessionId"], "entry": row, "runStarted": false });
     let message = p.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
     let attachments = p.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -371,7 +408,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     let agents = ctx.load_agents().await;
-    let row = row_with_category(ctx, &meta, &agents, None).await;
+    let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
     ctx.emit_event(
         "sessions.changed",
         json!({ "sessionKey": row["key"], "sessionId": row["sessionId"], "agentId": row["agentId"], "reason": "patch", "session": row, "ts": now() }),
@@ -417,13 +454,27 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 /// Clear the transcript and rotate the wire `sessionId`.
-/// (Workaround for the missing `Store::clear_messages`: delete + re-insert the session row; child sessions are dropped.)
+/// (Workaround for the missing `Store::clear_messages`: delete + re-insert the session row. `delete_session` also
+/// deletes child chats, so forks and sub-chats are detached first and re-attached afterwards: a reset only clears
+/// this chat's own transcript.)
 pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     abort_session(ctx, &meta.id, None, true);
+    ctx.deps.engine.cancel_session(&meta.id);
     let store = &ctx.deps.store;
-    store.delete_session(&meta.id).await?;
+    let children = store.child_sessions(&meta.id).await?;
+    for c in &children {
+        let mut detached = c.clone();
+        detached.parent_id = None;
+        store.upsert_session(&detached).await?;
+    }
+    let deleted = store.delete_session(&meta.id).await;
+    // re-attach even when the delete failed, so a failed reset never orphans the child chats
+    for c in &children {
+        store.upsert_session(c).await?;
+    }
+    deleted?;
     let mut fresh = meta.clone();
     fresh.updated_at = now();
     fresh.total_tokens = 0;
@@ -434,7 +485,7 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     crate::ctx::lk(&ctx.status).remove(&meta.id);
     crate::ctx::lk(&ctx.seq).remove(&meta.id);
     let agents = ctx.load_agents().await;
-    let row = row_with_category(ctx, &fresh, &agents, None).await;
+    let row = row_with_category(ctx, &fresh, &agents, parent_key_of(ctx, &fresh, &agents).await).await;
     let reason = p_str(p, "reason").unwrap_or("reset");
     ctx.emit_event(
         "sessions.changed",
@@ -469,7 +520,8 @@ pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     if let Some(short) = p_str(p, "shortId") {
         let short = short.to_lowercase().replace('-', "");
-        let hits: Vec<&SessionMeta> = all.iter().filter(|m| m.id.starts_with(&short)).collect();
+        // an empty prefix ("-") would match every chat
+        let hits: Vec<&SessionMeta> = if short.is_empty() { Vec::new() } else { all.iter().filter(|m| m.id.starts_with(&short)).collect() };
         match hits.len() {
             1 => return Ok(found(hits[0])),
             n if n > 1 => {
@@ -523,6 +575,18 @@ pub(crate) async fn groups_list(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(v)
 }
 
+/// Trimmed, non-empty, first occurrence kept (renaming a group onto an existing name merges the two).
+fn clean_names(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(names.len());
+    for n in names {
+        let n = n.trim();
+        if !n.is_empty() && !out.iter().any(|x| x == n) {
+            out.push(n.to_string());
+        }
+    }
+    out
+}
+
 fn group_name(p: &Value) -> Result<String, RpcError> {
     p_str(p, "name").map(str::to_string).ok_or_else(|| RpcError::invalid("name required"))
 }
@@ -547,6 +611,7 @@ pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             *n = to.clone();
         }
     }
+    g.names = clean_names(std::mem::take(&mut g.names));
     for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
         if v.as_str() == Some(name.as_str()) {
             ctx.deps.store.kv_set(&k, &json!(to)).await?;
@@ -574,7 +639,7 @@ pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 pub(crate) async fn groups_put(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut g = load_groups(ctx).await;
     if p_has(p, "names") {
-        g.names = p_str_list(p, "names");
+        g.names = clean_names(p_str_list(p, "names"));
     }
     if p_has(p, "sectionOrder") {
         g.section_order = p_str_list(p, "sectionOrder");
@@ -618,3 +683,27 @@ async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, 
     Ok(target)
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snippets_match_turkish_case_and_stay_aligned() {
+        let q = fold_case("istanbul").0;
+        assert_eq!(fold_case("İSTANBUL").0, q, "the dotted capital folds to a plain i");
+        let text = format!("{}İstanbul'a gittik", "İ".repeat(100));
+        let s = snippet_around(&text, &q).expect("match");
+        assert!(s.contains("İstanbul'a gittik"), "{s}");
+        assert!(s.starts_with('…') && !s.ends_with('…'), "{s}");
+        assert!(snippet_around("nothing here", &q).is_none());
+        // a match at the very end, multi-byte text around it, never panics
+        assert_eq!(snippet_around("çok güzel ğ", &fold_case("Ğ").0).as_deref(), Some("çok güzel ğ"));
+    }
+
+    #[test]
+    fn group_names_are_trimmed_and_unique() {
+        let n = clean_names(vec!["Work".into(), " Work ".into(), "".into(), "Home".into(), "Work".into()]);
+        assert_eq!(n, vec!["Work".to_string(), "Home".to_string()]);
+    }
+}

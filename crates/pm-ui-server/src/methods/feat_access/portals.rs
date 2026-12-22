@@ -330,14 +330,32 @@ pub(super) async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let dir = export_dir(ctx);
     tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the export folder: {e}")))?;
     let base = format!("{kind}-{}-{}", slug(&rendered.title), stamp(now()));
+    let content = if format == "html" { &rendered.html } else { &rendered.markdown };
+    // `create_new` claims the name atomically: two exports in the same second never overwrite each other.
     let mut name = format!("{base}.{format}");
     let mut n = 2;
-    while tokio::fs::try_exists(dir.join(&name)).await.unwrap_or(false) {
-        name = format!("{base}-{n}.{format}");
-        n += 1;
+    loop {
+        match tokio::fs::OpenOptions::new().write(true).create_new(true).open(dir.join(&name)).await {
+            Ok(mut f) => {
+                use tokio::io::AsyncWriteExt;
+                let written = async {
+                    f.write_all(content.as_bytes()).await?;
+                    f.flush().await
+                }
+                .await;
+                if let Err(e) = written {
+                    let _ = tokio::fs::remove_file(dir.join(&name)).await;
+                    return Err(RpcError::unavailable(format!("cannot write the file: {e}")));
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && n < 1000 => {
+                name = format!("{base}-{n}.{format}");
+                n += 1;
+            }
+            Err(e) => return Err(RpcError::unavailable(format!("cannot write the file: {e}"))),
+        }
     }
-    let content = if format == "html" { &rendered.html } else { &rendered.markdown };
-    tokio::fs::write(dir.join(&name), content).await.map_err(|e| RpcError::unavailable(format!("cannot write the file: {e}")))?;
     let mut idx = kv_object(ctx, KV_INDEX).await;
     idx.insert(name.clone(), json!({ "kind": kind, "title": rendered.title, "source": source, "createdAt": now() }));
     // Keep the index in step with the folder: forget entries whose file is gone.

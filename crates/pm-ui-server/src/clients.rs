@@ -70,8 +70,9 @@ pub fn label_for(display_name: Option<&str>, user_agent: Option<&str>, platform:
     } else {
         ""
     };
+    let turkish = locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
     let app = if ua.contains("Tauri") || ua.contains("Polymind") {
-        "Polymind desktop"
+        if turkish { "Polymind masaüstü" } else { "Polymind desktop" }
     } else if ua.contains("Edg/") {
         "Edge"
     } else if ua.contains("OPR/") || ua.contains("Opera") {
@@ -83,11 +84,12 @@ pub fn label_for(display_name: Option<&str>, user_agent: Option<&str>, platform:
     } else if ua.contains("Safari/") {
         "Safari"
     } else if mode == "webchat" || mode == "ui" || mode.is_empty() {
-        "Browser"
+        if turkish { "Tarayıcı" } else { "Browser" }
+    } else if turkish {
+        "İstemci"
     } else {
         "Client"
     };
-    let turkish = locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
     if os.is_empty() {
         app.to_string()
     } else if turkish {
@@ -245,6 +247,9 @@ mod tests {
         assert_eq!(label_for(Some("Work laptop"), Some(ff), "Win32", "webchat", None), "Work laptop");
         assert_eq!(label_for(None, None, "", "webchat", None), "Browser");
         assert_eq!(label_for(None, Some(chrome), "MacIntel", "webchat", Some("tr-TR")), "macOS üzerinde Chrome");
+        assert_eq!(label_for(None, None, "", "webchat", Some("tr")), "Tarayıcı");
+        assert_eq!(label_for(None, None, "", "cli", Some("tr-TR")), "İstemci");
+        assert_eq!(label_for(None, Some("Polymind/1.0 Tauri"), "MacIntel", "ui", Some("tr-TR")), "macOS üzerinde Polymind masaüstü");
     }
 
     #[tokio::test]

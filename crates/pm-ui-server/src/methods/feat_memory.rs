@@ -649,6 +649,8 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let scopes = project_scopes(ctx, &all).await;
     let (mut imported, mut duplicates) = (0usize, 0usize);
     let mut failed: Vec<Value> = Vec::new();
+    // `(scope key, content)` saved earlier in this same import: a repeat is a duplicate, not a new memory
+    let mut saved_now: HashSet<(Option<String>, String)> = HashSet::new();
     for (i, it) in items.iter().enumerate() {
         let content = it.get("content").and_then(Value::as_str).unwrap_or("").trim();
         let tags = clean_tags(&p_str_list(it, "tags"));
@@ -671,9 +673,14 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     _ => false,
                 }
         });
+        let marker = (project.clone(), content.to_string());
+        let repeat = saved_now.contains(&marker);
         match k.remember(project.as_deref(), content, &tags).await {
-            Ok(_) if before => duplicates += 1,
-            Ok(_) => imported += 1,
+            Ok(_) if before || repeat => duplicates += 1,
+            Ok(_) => {
+                saved_now.insert(marker);
+                imported += 1;
+            }
             Err(e) => failed.push(json!({ "index": i, "error": e.to_string() })),
         }
     }

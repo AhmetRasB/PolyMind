@@ -114,6 +114,15 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
     msg.to_string()
 }
 
+/// The warning shown when the router moved a run to another model.
+fn fallback_notice(from: &str, to: &str, reason: &str, tr: bool) -> String {
+    if tr {
+        format!("{from} yerine {to} modeline geçildi: {}", friendly_error(reason, true))
+    } else {
+        format!("Switched {from} -> {to}: {reason}")
+    }
+}
+
 fn tags_of(msg: &str) -> Vec<String> {
     let Some(start) = msg.find('[') else { return vec![] };
     let Some(end) = msg[start..].find(']') else { return vec![] };
@@ -317,8 +326,8 @@ impl RunState {
 
 // --------------------------------------------------------------- run loop
 
-/// Consume events until the hub is dropped. Spawned by `UiServer::start`.
-pub(crate) async fn run_loop(ctx: Arc<UiCtx>, mut rx: UnboundedReceiver<AgentEvent>) {
+/// Consume events until the hub is dropped. Spawned by `UiServer::start` (which cancels it on stop and keeps `rx`).
+pub(crate) async fn run_loop(ctx: Arc<UiCtx>, rx: &mut UnboundedReceiver<AgentEvent>) {
     loop {
         let due = {
             let runs = lk(&ctx.runs);
@@ -606,11 +615,12 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
         }
         AgentEvent::ModelFallback { run_id, from, to, reason, .. } => {
             let mut frames = Vec::new();
+            let tr = prefers_turkish(ctx);
             {
                 let mut runs = lk(&ctx.runs);
                 if let Some(r) = runs.get_mut(&run_id) {
                     frames.push(r.lifecycle("fallback", json!({ "from": from.to_string(), "to": to.to_string(), "reason": reason })));
-                    frames.push(r.agent("notice", json!({ "phase": "warning", "message": format!("Switched {from} -> {to}: {reason}") })));
+                    frames.push(r.agent("notice", json!({ "phase": "warning", "message": fallback_notice(&from.to_string(), &to.to_string(), &reason, tr) })));
                     r.model = Some(to);
                 }
             }
@@ -927,7 +937,8 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
 async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, stop: StopReason, error: Option<String>, usage: Option<Usage>) {
     ensure_run(ctx, &run_id, &session_id, None).await;
     lk(slash_runs()).remove(&run_id);
-    let error = error.map(|e| friendly_error(&e, prefers_turkish(ctx)));
+    let tr = prefers_turkish(ctx);
+    let error = error.map(|e| friendly_error(&e, tr));
     let mut frames = Vec::new();
     let oc_run;
     let parent;
@@ -963,7 +974,12 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
         if stop == StopReason::Cancelled || error.is_some() {
             for c in std::mem::take(&mut r.open_tools) {
                 let name = r.tools.get(&c).cloned().unwrap_or_default();
-                let why = if stop == StopReason::Cancelled { "aborted" } else { "run failed" };
+                let why = match (stop == StopReason::Cancelled, tr) {
+                    (true, false) => "aborted",
+                    (true, true) => "durduruldu",
+                    (false, false) => "run failed",
+                    (false, true) => "çalışma başarısız oldu",
+                };
                 frames.push(r.agent("tool", json!({ "phase": "result", "toolCallId": c, "name": name, "isError": true, "result": { "content": [{ "type": "text", "text": why }] } })));
             }
         }
@@ -1063,6 +1079,13 @@ mod tests {
         assert!(slash_notice_text("Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task", true).contains("Örnek: /team"));
         assert_eq!(slash_notice_text("Switched to PLAN mode", true), "PLAN moduna geçildi");
         assert_eq!(slash_notice_text("something else", true), "something else");
+    }
+
+    #[test]
+    fn fallback_notice_follows_the_language() {
+        assert_eq!(fallback_notice("a/x", "b/y", "rate limited", false), "Switched a/x -> b/y: rate limited");
+        let t = fallback_notice("a/x", "b/y", "rate limited", true);
+        assert!(t.starts_with("a/x yerine b/y modeline geçildi") && !t.contains("Switched"), "{t}");
     }
 
     #[test]

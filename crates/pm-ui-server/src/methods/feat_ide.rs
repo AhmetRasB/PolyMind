@@ -253,6 +253,15 @@ fn refuse_git(comps: &[String]) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// The resolved target (symlinks followed) may not be inside a `.git` folder of the project either.
+fn refuse_git_real(root: &Path, real: &Path) -> Result<(), RpcError> {
+    let rel = real.strip_prefix(root).map_err(|_| outside())?;
+    if rel.components().any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git")) {
+        return Err(RpcError::invalid("the .git folder cannot be changed here"));
+    }
+    Ok(())
+}
+
 fn outside() -> RpcError {
     RpcError::invalid("path not found in this project")
 }
@@ -270,6 +279,7 @@ fn resolve_entry(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
     let parent = resolve_under(root, &parents.join("/")).filter(|d| d.is_dir()).ok_or_else(outside)?;
     let full = parent.join(last);
     std::fs::symlink_metadata(&full).map_err(|_| outside())?;
+    refuse_git_real(root, &full)?;
     Ok(full)
 }
 
@@ -290,6 +300,7 @@ fn resolve_new(root: &Path, rel: &str, create_dirs: bool) -> Result<PathBuf, Rpc
         }
         keep -= 1;
     };
+    refuse_git_real(root, &base)?;
     if keep == comps.len() {
         return Ok(base);
     }
@@ -547,6 +558,7 @@ fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, creat
             if !real.is_file() {
                 return Err(RpcError::invalid("not a file"));
             }
+            refuse_git_real(root, &real)?;
             let expected = expected.ok_or_else(|| RpcError::invalid("expectedHash required"))?;
             let current = std::fs::read(&real).map_err(|e| RpcError::invalid(format!("could not read the file: {e}")))?;
             let current_hash = sha_hex(&current);
@@ -604,6 +616,12 @@ async fn file_create_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let rel = req_str(p, "path")?;
     let kind = p_str(p, "kind").unwrap_or("file").to_string();
     let content = p.get("content").and_then(Value::as_str).unwrap_or("").to_string();
+    if content.len() > MAX_WRITE {
+        return Err(RpcError::invalid("content is larger than 8 MB"));
+    }
+    if !matches!(kind.as_str(), "file" | "directory") {
+        return Err(RpcError::invalid("kind must be file or directory"));
+    }
     let root = sc.root.clone();
     let path = blocking(move || {
         let full = resolve_new(&root, &rel, true)?;
@@ -687,17 +705,21 @@ fn trash_put(trash: &Path, root: &Path, src: &Path, keep: bool) -> Result<String
     let dir = trash.join(&id);
     std::fs::create_dir_all(&dir).map_err(|e| RpcError::invalid(format!("trash is not available: {e}")))?;
     let is_dir = std::fs::symlink_metadata(src).map(|m| m.is_dir()).unwrap_or(false);
+    let meta = json!({
+        "root": clean(root), "rel": rel_of(root, src), "deletedAtMs": now() as u64,
+        "kind": if is_dir { "directory" } else { "file" },
+    });
+    // The record first: an item moved into the trash without it could never be listed or restored.
+    if let Err(e) = std::fs::write(dir.join("meta.json"), meta.to_string()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(RpcError::invalid(format!("trash is not available: {e}")));
+    }
     let item = dir.join("item");
     let res = if keep { copy_recursive(src, &item) } else { move_path(src, &item) };
     if let Err(e) = res {
         let _ = std::fs::remove_dir_all(&dir);
         return Err(RpcError::invalid(format!("could not move to the trash: {e}")));
     }
-    let meta = json!({
-        "root": clean(root), "rel": rel_of(root, src), "deletedAtMs": now() as u64,
-        "kind": if is_dir { "directory" } else { "file" },
-    });
-    let _ = std::fs::write(dir.join("meta.json"), meta.to_string());
     Ok(id)
 }
 
@@ -892,7 +914,8 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
     if truncated {
         let _ = child.kill().await;
     } else if let Ok(Ok(st)) = tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
-        if st.code() == Some(2) && matches.is_empty() {
+        // exit 2 is also "some file could not be read": only a regex pattern can be the reason for an empty answer
+        if st.code() == Some(2) && matches.is_empty() && regex_mode {
             return Err(RpcError::invalid("invalid search pattern"));
         }
     }
@@ -1054,10 +1077,21 @@ async fn git_status_rpc(root: &Path) -> RpcResult {
     })
 }
 
+/// Added/removed lines of a unified diff. Only lines inside a hunk count, so a removed line whose text starts with
+/// "--" (or an added "++" line) is counted, while the `---`/`+++` file headers are not.
 fn count_changes(diff: &str) -> (u32, u32) {
     let (mut add, mut del) = (0u32, 0u32);
+    let mut in_hunk = false;
     for l in diff.lines() {
-        if l.starts_with("+++") || l.starts_with("---") {
+        if l.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if l.starts_with("diff ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if l.starts_with('+') {
@@ -1679,8 +1713,9 @@ async fn term_open(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
                             let mut r = lock(&ring);
                             r.seq += 1;
                             r.buf.extend(&buf[..n]);
-                            while r.buf.len() > RING_MAX {
-                                r.buf.pop_front();
+                            let over = r.buf.len().saturating_sub(RING_MAX);
+                            if over > 0 {
+                                r.buf.drain(..over);
                             }
                             r.seq
                         };
@@ -1812,5 +1847,48 @@ mod tests {
         let p = resolve_new(&root, "a/b/c.txt", true).unwrap();
         assert_eq!(p, root.join("a/b/c.txt"));
         assert!(root.join("a/b").is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_dot_git_is_not_a_way_to_change_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir_all(root.join(".git/hooks")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("g")).unwrap();
+        std::os::unix::fs::symlink(root.join(".git/config"), root.join("cfg")).unwrap();
+        let cfg_hash = sha_hex(b"[core]\n");
+        assert!(resolve_new(&root, "g/hooks/pre-commit", true).is_err());
+        assert!(resolve_entry(&root, "g/config").is_err());
+        assert!(do_write(&root, "cfg", "x", Some(&cfg_hash), false).is_err());
+        assert!(do_write(&root, "g/new", "x", None, true).is_err());
+        assert_eq!(std::fs::read_to_string(root.join(".git/config")).unwrap(), "[core]\n");
+        assert!(!root.join(".git/hooks/pre-commit").exists() && !root.join(".git/new").exists());
+        // the link itself is a plain entry of the project and may be removed
+        assert!(resolve_entry(&root, "cfg").is_ok());
+    }
+
+    #[test]
+    fn trash_keeps_the_item_only_with_its_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let trash = tempfile::tempdir().unwrap();
+        std::fs::write(root.join("f.txt"), "x").unwrap();
+        let id = trash_put(trash.path(), &root, &root.join("f.txt"), false).unwrap();
+        assert!(!root.join("f.txt").exists());
+        let list = trash_list(trash.path(), &root).unwrap();
+        assert_eq!(list["items"][0]["trashId"], id.as_str());
+        assert_eq!(list["items"][0]["path"], "f.txt");
+        // a source that cannot be moved leaves no half entry behind
+        assert!(trash_put(trash.path(), &root, &root.join("missing.txt"), false).is_err());
+        assert_eq!(std::fs::read_dir(trash.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn diff_counts_ignore_headers_but_not_dash_lines() {
+        let d = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n keep\n---- old\n+++ new\n-gone\n+added\n";
+        assert_eq!(count_changes(d), (2, 2));
+        assert_eq!(count_changes(&new_file_diff("n.txt", "a\n--b\n")), (2, 0));
     }
 }

@@ -98,11 +98,14 @@ struct Active {
 
 pub(super) struct Recorder {
     active: Mutex<Option<Active>>,
-    /// Serialises writes of the meeting record while segments arrive from two workers.
-    write: tokio::sync::Mutex<()>,
+    /// Serialises writes of the meeting record while segments arrive from two workers (also taken by the meeting
+    /// edits and summaries in the parent module, so their saves never drop a segment).
+    pub(super) write: tokio::sync::Mutex<()>,
     detected: Mutex<Vec<Detected>>,
     snoozed: Mutex<HashMap<String, i64>>,
     detector: AtomicBool,
+    /// Set while `start` is opening the capture, so a double click cannot open two sessions.
+    starting: AtomicBool,
     browser_note: Mutex<Option<String>>,
     warned: Mutex<HashSet<String>>,
 }
@@ -120,6 +123,7 @@ pub(super) fn recorder(ctx: &UiCtx) -> Arc<Recorder> {
                 detected: Mutex::new(vec![]),
                 snoozed: Mutex::new(HashMap::new()),
                 detector: AtomicBool::new(false),
+                starting: AtomicBool::new(false),
                 browser_note: Mutex::new(None),
                 warned: Mutex::new(HashSet::new()),
             })
@@ -391,6 +395,16 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if lock(&rec.active).is_some() {
         return Err(RpcError::invalid("a recording is already running (or still being finished)"));
     }
+    if rec.starting.swap(true, Ordering::SeqCst) {
+        return Err(RpcError::invalid("a recording is already being started"));
+    }
+    struct Starting<'a>(&'a AtomicBool);
+    impl Drop for Starting<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _starting = Starting(&rec.starting);
     let settings = load_settings(ctx).await;
     let sources = parse_sources(p.get("sources"), &settings.sources)?;
     let mode = BackendMode::from_env();
@@ -432,9 +446,18 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         m.source = "recording".into();
     }
     m.updated_at = started_at;
-    {
+    let saved = {
         let _w = rec.write.lock().await;
-        save(ctx, &m).await?;
+        save(ctx, &m).await
+    };
+    if let Err(e) = saved {
+        // Nothing may keep the microphone open when the recording could not be registered.
+        for t in &tasks {
+            t.abort();
+        }
+        let _ = tokio::task::spawn_blocking(move || session.stop()).await;
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        return Err(e);
     }
     let started_sources = session.sources();
     *lock(&rec.active) = Some(Active {
@@ -502,7 +525,22 @@ async fn stop(ctx: &Arc<UiCtx>) -> RpcResult {
         (s, a.meeting_id.clone())
     };
     state_event(ctx, &id, "finalizing", json!({ "stage": "stopping" }));
-    let summary = tokio::task::spawn_blocking(move || session.stop()).await.map_err(|e| RpcError::new("INTERNAL", e.to_string()))?;
+    let summary = match tokio::task::spawn_blocking(move || session.stop()).await {
+        Ok(s) => s,
+        Err(e) => {
+            // The capture crashed while stopping: free the recorder (it would refuse every new recording forever)
+            // and let the crash recovery attach whatever audio reached the disk.
+            let tasks = lock(&rec.active).take().map(|a| a.tasks).unwrap_or_default();
+            for t in tasks {
+                t.abort();
+            }
+            if let Ok(mut m) = load(ctx, &id).await {
+                recover_interrupted(ctx, &mut m).await;
+            }
+            state_event(ctx, &id, "stopped", json!({ "error": e.to_string() }));
+            return Err(RpcError::new("INTERNAL", format!("the recording could not be stopped cleanly: {e}")));
+        }
+    };
     let (c, r) = (ctx.clone(), rec.clone());
     tokio::spawn(async move { finalize(c, r, summary).await });
     Ok(json!({ "meetingId": id, "state": "finalizing" }))
@@ -558,6 +596,11 @@ async fn retranscribe(ctx: &Arc<UiCtx>, engine: &Arc<Engine>, files: &[pm_audio_
     (segs, failed, total)
 }
 
+/// Which existing segments survive when the final model replaces this recording's live transcript.
+fn kept_by_retranscribe(s: &Segment, offset_ms: u64) -> bool {
+    s.start_ms.is_none_or(|t| t < offset_ms)
+}
+
 async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
     let (tasks, meeting_id, dir, counters, engine, final_model, language, offset_ms, auto, sum_lang) = {
         let mut g = lock(&rec.active);
@@ -592,8 +635,9 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
         if !segs.is_empty() && failed * 2 <= total.max(1) {
             let _w = rec.write.lock().await;
             if let Ok(mut m) = load(&ctx, &meeting_id).await {
-                // Keep what an earlier recording of this meeting contributed (before this one's offset).
-                let mut keep: Vec<Segment> = m.segments.iter().filter(|s| s.start_ms.unwrap_or(0) < offset_ms).cloned().collect();
+                // Keep what an earlier recording of this meeting contributed (before this one's offset) and every
+                // line without a timestamp (typed or pasted: the live recording always stamps its segments).
+                let mut keep: Vec<Segment> = m.segments.iter().filter(|s| kept_by_retranscribe(s, offset_ms)).cloned().collect();
                 keep.extend(segs);
                 for (i, s) in keep.iter_mut().enumerate() {
                     s.seq = i as u32;
@@ -822,4 +866,20 @@ pub(super) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Optio
         "polymind.meetings.record.simulateDetected" => simulate(ctx, p).await,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retranscribe_keeps_typed_lines_and_earlier_recordings() {
+        let seg = |start: Option<u64>| Segment { start_ms: start, text: "x".into(), ..Default::default() };
+        // A pasted transcript without timestamps, then a first recording (offset 0): the pasted lines stay.
+        assert!(kept_by_retranscribe(&seg(None), 0));
+        assert!(!kept_by_retranscribe(&seg(Some(0)), 0));
+        // A second recording starting at 60 s replaces only its own part.
+        assert!(kept_by_retranscribe(&seg(Some(59_000)), 60_000));
+        assert!(!kept_by_retranscribe(&seg(Some(61_000)), 60_000));
+    }
 }

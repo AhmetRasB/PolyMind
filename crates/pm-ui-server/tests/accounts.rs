@@ -320,3 +320,64 @@ async fn cli_detection_shape() {
     }
     assert!(list.iter().any(|e| e["command"] == "claude" && e["loginSteps"][0] == "claude auth login"));
 }
+
+#[tokio::test]
+async fn config_writes_keep_alias_fallbacks() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.aliases.set", json!({ "aliases": [{ "handle": "fast", "target": "groq/llama-3.1-8b-instant", "fallbacks": ["ovh/gpt-oss-120b"] }] })).await;
+    // An unrelated settings write (the UI language) goes through the whole config document.
+    let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
+    c.request("config.patch", json!({ "raw": "{\"ui\":{\"prefs\":{\"locale\":\"tr\"}}}", "baseHash": hash })).await;
+    let a = c.request("polymind.aliases.list", json!({})).await;
+    assert_eq!(a["aliases"][0]["fallbacks"], json!(["ovh/gpt-oss-120b"]), "{a}");
+    // Editing aliases through the document normalises handles and refuses bad ones.
+    let hash = c.request("config.get", json!({})).await["hash"].as_str().unwrap().to_string();
+    let bad = c.request_raw("config.patch", json!({ "raw": "{\"polymind\":{\"aliases\":{\"a b\":\"x/y\"}}}", "baseHash": hash })).await;
+    assert_eq!(bad["ok"], false);
+}
+
+#[tokio::test]
+async fn auth_set_api_key_follows_the_key_rules() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let cli = c.request("polymind.providers.list", json!({})).await["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["auth"] == "cli_login")
+        .map(|p| p["id"].as_str().unwrap().to_string())
+        .expect("a CLI provider in the catalog");
+    for params in [
+        json!({ "provider": "groq", "apiKey": "gsk-AAAAAAAAAAAAAAAAAAAA", "profileId": "env" }),
+        json!({ "provider": "groq", "apiKey": "gsk-AAAA AAAA" }),
+        json!({ "provider": "no-such-provider", "apiKey": "gsk-AAAAAAAAAAAAAAAAAAAA" }),
+        json!({ "provider": cli, "apiKey": "gsk-AAAAAAAAAAAAAAAAAAAA" }),
+    ] {
+        let r = c.request_raw("models.authSetApiKey", params.clone()).await;
+        assert_eq!(r["ok"], false, "{params}");
+        assert!(!r.to_string().contains("gsk-AAAA"), "an error must not echo the key: {r}");
+    }
+    let ok = c.request("models.authSetApiKey", json!({ "provider": "groq", "apiKey": "gsk-AAAAAAAAAAAAAAAAAAAA" })).await;
+    assert_eq!(ok["profileId"], "key-1");
+    c.event("polymind.accounts.changed").await;
+}
+
+#[tokio::test]
+async fn user_prefs_are_bounded_but_removals_make_room() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let mut many = serde_json::Map::new();
+    for i in 0..256 {
+        many.insert(format!("k{i}"), json!(i));
+    }
+    c.request("users.prefs.set", json!({ "entries": many })).await;
+    let over = c.request_raw("users.prefs.set", json!({ "entries": { "extra": 1 } })).await;
+    assert_eq!(over["ok"], false);
+    // swapping one key for another at the limit works
+    c.request("users.prefs.set", json!({ "entries": { "k0": null, "extra": 1 } })).await;
+    let got = c.request("users.prefs.get", json!({ "keys": ["extra", "k0"] })).await;
+    assert_eq!(got["entries"], json!({ "extra": 1 }));
+    assert_eq!(c.request_raw("users.prefs.set", json!({ "entries": { "": 1 } })).await["ok"], false);
+    assert_eq!(c.request_raw("users.prefs.set", json!({ "entries": { "big": "x".repeat(300 * 1024) } })).await["ok"], false);
+}

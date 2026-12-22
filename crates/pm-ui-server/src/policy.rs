@@ -354,6 +354,8 @@ fn denied(method: &str, reason: &str, class: Option<Class>) -> RpcError {
         "unclassified" => format!("{method} is not available from a remote device"),
         "never_remote" => format!("{method} can only be used on the computer itself"),
         "scope" => format!("{method} needs a higher scope than this device has"),
+        "param_permission_mode" => format!("{method}: the permission mode can only be changed on the computer itself"),
+        "param_cwd" => format!("{method}: a remote device can only start sessions in a registered project"),
         _ => format!("{method} was refused for this remote device"),
     };
     RpcError::new("REMOTE_METHOD_DENIED", message).with_details(d)
@@ -377,6 +379,9 @@ fn check_params(method: &str, p: &Value) -> Result<(), RpcError> {
     match method {
         // A session's permission mode is the approval policy: it is changed on the computer, never from a phone.
         "sessions.patch" | "sessions.create" if p.get("permissionMode").is_some() => Err(denied(method, "param_permission_mode", None)),
+        // A free working folder would let a phone point an agent (and its "read in the project" auto-approval) at any
+        // folder of this computer. Phones start sessions in registered projects (`projectId`) or the default place.
+        "sessions.create" if ["cwd", "workspaceDir"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) => Err(denied(method, "param_cwd", None)),
         "polymind.ide.file.write" | "polymind.ide.file.create" => {
             let n = p.get("content").and_then(Value::as_str).map(str::len).unwrap_or(0);
             if n > MAX_REMOTE_WRITE_BYTES {
@@ -442,7 +447,8 @@ pub struct TokenBucket {
 
 impl TokenBucket {
     pub fn new(rate_per_sec: u32, burst: u32, now: Instant) -> Self {
-        Self { capacity: burst as f64, rate: rate_per_sec as f64, tokens: burst as f64, last: now }
+        // A rate of 0 would make the wait infinite (and `Duration::from_secs_f64` panic): at least 1 per second.
+        Self { capacity: burst.max(1) as f64, rate: rate_per_sec.max(1) as f64, tokens: burst.max(1) as f64, last: now }
     }
 
     /// Take one token, or say how long until one is available.
@@ -542,6 +548,22 @@ mod tests {
         let e = authorize(&full, "polymind.ide.file.write", &json!({ "path": "a", "content": big })).unwrap_err();
         assert_eq!(e.details.as_ref().unwrap()["code"], "REMOTE_WRITE_TOO_LARGE");
         assert!(authorize(&full, "polymind.ide.file.write", &json!({ "path": "a", "content": "ok" })).is_ok());
+        // a phone cannot point a new session at an arbitrary folder of this computer
+        for k in ["cwd", "workspaceDir"] {
+            let e = authorize(&full, "sessions.create", &json!({ k: "/Users/someone/.ssh" })).unwrap_err();
+            assert_eq!(e.details.as_ref().unwrap()["reason"], "param_cwd", "{k}");
+            assert!(authorize(&Principal::Local, "sessions.create", &json!({ k: "/tmp/x" })).is_ok());
+        }
+        assert!(authorize(&dev(Scope::Chat), "sessions.create", &json!({ "projectId": "p1", "cwd": null })).is_ok());
+    }
+
+    #[test]
+    fn a_zero_rate_bucket_does_not_panic() {
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(0, 0, t0);
+        assert!(b.take(t0).is_ok());
+        let wait = b.take(t0).unwrap_err();
+        assert!(wait <= Duration::from_secs(1), "{wait:?}");
     }
 
     #[test]

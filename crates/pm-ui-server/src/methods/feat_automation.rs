@@ -52,7 +52,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
     if let Some(gw) = ctx.deps.gateway.clone() {
         watch_changes(ctx, gw);
     }
-    Some(match method {
+    let r = match method {
         "cron.list" => list(ctx, p).await,
         "cron.get" => get(ctx, p).await,
         "cron.status" => status(ctx).await,
@@ -68,7 +68,81 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.automation.board" => board(ctx).await,
         "polymind.automation.preview" => preview(p),
         _ => return None,
+    };
+    // Messages the user reads (errors, the preview's schedule error) follow the UI language.
+    if !crate::translate::prefers_turkish(ctx) {
+        return Some(r);
+    }
+    Some(match r {
+        Err(mut e) => {
+            e.message = tr_message(&e.message);
+            Err(e)
+        }
+        Ok(mut v) if method == "polymind.automation.preview" => {
+            if let Some(s) = v.get("error").and_then(Value::as_str).map(tr_message) {
+                v["error"] = json!(s);
+            }
+            Ok(v)
+        }
+        ok => ok,
     })
+}
+
+// ------------------------------------------------------------------ Turkish messages
+
+/// English message -> Turkish. `{}` stands for the one variable part (a name, a time, an id ...).
+const TR_MESSAGES: &[(&str, &str)] = &[
+    ("Automations are not available: the scheduler is not running in this build.", "Otomasyonlar kullanılamıyor: zamanlayıcı bu sürümde çalışmıyor."),
+    ("a cron expression is required", "Bir cron ifadesi gerekli."),
+    ("the interval must be at least 1 minute", "Aralık en az 1 dakika olmalı."),
+    ("interval must be at least 1 minute", "Aralık en az 1 dakika olmalı."),
+    ("'{}' is not a valid date and time", "'{}' geçerli bir tarih ve saat değil."),
+    ("'{}' schedules are not supported in Polymind; use a cron expression, an interval or a single time", "'{}' zamanlamaları Polymind'da desteklenmiyor; bir cron ifadesi, bir aralık ya da tek bir zaman kullanın."),
+    ("unknown schedule kind '{}'", "Bilinmeyen zamanlama türü: '{}'."),
+    ("invalid cron expression {}", "Geçersiz cron ifadesi: {}"),
+    ("active hours must look like 09:00 to 18:00", "Etkin saatler 09:00 - 18:00 biçiminde olmalı."),
+    ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
+    ("the project folder '{}' does not exist", "'{}' proje klasörü bulunamadı."),
+    ("id required", "Kimlik gerekli."),
+    ("cron job not found: {}", "Otomasyon bulunamadı: {}"),
+    ("choose the chat this automation should continue", "Bu otomasyonun devam edeceği sohbeti seçin."),
+    ("unknown session target '{}'", "Bilinmeyen oturum hedefi: '{}'."),
+    ("a webhook address is required", "Bir webhook adresi gerekli."),
+    ("the webhook address must start with http:// or https://", "Webhook adresi http:// veya https:// ile başlamalı."),
+    ("unknown delivery mode '{}'", "Bilinmeyen teslim biçimi: '{}'."),
+    ("the channel '{}' no longer exists; choose another one", "'{}' kanalı artık yok; başka bir kanal seçin."),
+    ("no {} channel is set up yet; add one on the Channels page", "Henüz bir {} kanalı kurulmadı; Kanallar sayfasından ekleyin."),
+    ("unknown channel '{}'", "Bilinmeyen kanal: '{}'."),
+    ("'{}' jobs are not supported in Polymind; use an agent prompt", "'{}' işleri Polymind'da desteklenmiyor; bir ajan istemi kullanın."),
+    ("the prompt is required", "İstem gerekli."),
+    ("'{}' is not a model (use provider/model, polymind/free or polymind/auto)", "'{}' bir model değil (sağlayıcı/model, polymind/free ya da polymind/auto kullanın)."),
+    ("a name or a prompt is required", "Bir ad ya da istem gerekli."),
+    ("trigger scripts are not supported in Polymind", "Tetikleyici betikler Polymind'da desteklenmiyor."),
+    ("patch required", "Değişiklik bilgisi gerekli."),
+    ("this automation was changed elsewhere; reload it and try again", "Bu otomasyon başka bir yerde değiştirildi; yeniden yükleyip tekrar deneyin."),
+    ("a name is required", "Bir ad gerekli."),
+    ("that agent does not exist", "Bu ajan yok."),
+    ("automation is already running", "Otomasyon zaten çalışıyor."),
+];
+
+fn tr_message(msg: &str) -> String {
+    tr_lookup(TR_MESSAGES, msg).unwrap_or_else(|| msg.to_string())
+}
+
+/// Shared by the Channels screen: finds `msg` in a table of `{}` patterns and returns the Turkish form.
+pub(crate) fn tr_lookup(table: &[(&str, &str)], msg: &str) -> Option<String> {
+    for (en, tr) in table {
+        match en.split_once("{}") {
+            None if *en == msg => return Some(tr.to_string()),
+            None => {}
+            Some((pre, post)) if msg.len() >= pre.len() + post.len() && msg.starts_with(pre) && msg.ends_with(post) => {
+                let mid = &msg[pre.len()..msg.len() - post.len()];
+                return Some(tr.replacen("{}", mid, 1));
+            }
+            Some(_) => {}
+        }
+    }
+    None
 }
 
 // ------------------------------------------------------------------ side record
@@ -151,7 +225,8 @@ pub(crate) fn parse_at(s: &str) -> Option<i64> {
     }
     for f in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M"] {
         if let Ok(n) = chrono::NaiveDateTime::parse_from_str(s, f) {
-            return Local.from_local_datetime(&n).single().map(|d| d.timestamp_millis());
+            // A time repeated by the autumn clock change is read as its first occurrence (not refused).
+            return Local.from_local_datetime(&n).earliest().map(|d| d.timestamp_millis());
         }
     }
     None
@@ -468,11 +543,121 @@ struct Snapshot {
     runs: Vec<AutomationRun>,
     meta: HashMap<String, Meta>,
     running: HashMap<String, i64>,
+    channels: Vec<ChannelRef>,
 }
 
 async fn snapshot(ctx: &UiCtx, gw: &Gateway) -> Snapshot {
-    let automations: Vec<Automation> = gw.list_automations().await.into_iter().filter(is_scheduled).collect();
-    Snapshot { automations, runs: gw.list_automation_runs(None).await, meta: load_all_meta(ctx).await, running: gw.running_automations() }
+    let mut automations: Vec<Automation> = gw.list_automations().await.into_iter().filter(is_scheduled).collect();
+    let mut runs = gw.list_automation_runs(None).await;
+    let mut meta = load_all_meta(ctx).await;
+    let running = gw.running_automations();
+    let reaped = reap_one_shots(ctx, gw, &automations, &runs, &meta, &running).await;
+    if !reaped.is_empty() {
+        automations.retain(|a| !reaped.contains(&a.id));
+        runs.retain(|r| !reaped.contains(&r.automation_id));
+        meta.retain(|id, _| !reaped.contains(id));
+    }
+    Snapshot { automations, runs, meta, running, channels: channel_refs(gw).await }
+}
+
+/// A one-shot job marked "delete after run" goes away once its scheduled run succeeded (a manual "Run now" or a
+/// failed run keeps it, so the user can look at it and try again).
+fn should_reap(a: &Automation, meta: Option<&Meta>, newest_run: Option<&AutomationRun>, running: bool) -> bool {
+    matches!(a.schedule, Schedule::At { .. })
+        && !a.enabled
+        && !running
+        && meta.is_some_and(|m| m.delete_after_run == Some(true))
+        && newest_run.is_some_and(|r| r.status == "ok" && r.trigger == "schedule")
+}
+
+/// Deletes the ended one-shot jobs that asked for it; returns their ids.
+async fn reap_one_shots(ctx: &UiCtx, gw: &Gateway, automations: &[Automation], runs: &[AutomationRun], meta: &HashMap<String, Meta>, running: &HashMap<String, i64>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for a in automations {
+        // runs are newest first
+        let newest = runs.iter().find(|r| r.automation_id == a.id);
+        if should_reap(a, meta.get(&a.id), newest, running.contains_key(&a.id)) && gw.delete_automation(&a.id).await.is_ok() {
+            let _ = ctx.deps.store.kv_delete(&format!("{META_PREFIX}{}", a.id)).await;
+            out.insert(a.id.clone());
+        }
+    }
+    if !out.is_empty() {
+        changed(ctx);
+    }
+    out
+}
+
+// ------------------------------------------------------------------ channel delivery
+
+/// A chat channel as the delivery picker knows it: id, platform ("telegram" ...), enabled.
+#[derive(Debug, Clone)]
+struct ChannelRef {
+    id: String,
+    kind: &'static str,
+    enabled: bool,
+}
+
+fn channel_kind_id(k: ChannelKind) -> &'static str {
+    match k {
+        ChannelKind::Telegram => "telegram",
+        ChannelKind::Discord => "discord",
+        ChannelKind::Slack => "slack",
+        ChannelKind::Webhook => "webhook",
+    }
+}
+
+fn channel_kind_label(k: &str) -> &str {
+    match k {
+        "telegram" => "Telegram",
+        "discord" => "Discord",
+        "slack" => "Slack",
+        "webhook" => "Webhook",
+        other => other,
+    }
+}
+
+async fn channel_refs(gw: &Gateway) -> Vec<ChannelRef> {
+    gw.list_channels().await.into_iter().map(|c| ChannelRef { kind: channel_kind_id(c.config.kind), enabled: c.config.enabled, id: c.config.id }).collect()
+}
+
+/// The stored delivery names a channel by its id; the UI names the platform (`channel: "telegram"`, as
+/// `channels.status` lists them) and the account (`accountId`: the channel id).
+fn wire_channel(job: &mut Value, channels: &[ChannelRef]) {
+    let d = &mut job["delivery"];
+    if d["mode"] != "announce" {
+        return;
+    }
+    let Some(id) = d["channel"].as_str().filter(|c| *c != "last").map(str::to_string) else { return };
+    if let Some(c) = channels.iter().find(|c| c.id == id) {
+        d["channel"] = json!(c.kind);
+        d["accountId"] = json!(c.id);
+    }
+}
+
+/// UI `channel` (platform, a channel id or "last") + `accountId` -> the channel id to deliver to.
+/// `Ok(None)`: "last" / no channel = an app notification.
+fn pick_channel(channels: &[ChannelRef], channel: Option<&str>, account: Option<&str>) -> Result<Option<String>, String> {
+    let channel = channel.filter(|c| *c != "last");
+    if let Some(acc) = account {
+        match channels.iter().find(|c| c.id == acc) {
+            // an account of another platform is a leftover of the previous choice: the platform decides
+            Some(c) if channel.is_none_or(|k| k == c.kind || k == c.id) => return Ok(Some(c.id.clone())),
+            Some(_) => {}
+            None => return Err(format!("the channel '{acc}' no longer exists; choose another one")),
+        }
+    }
+    let Some(want) = channel else { return Ok(None) };
+    if let Some(c) = channels.iter().find(|c| c.id == want) {
+        return Ok(Some(c.id.clone()));
+    }
+    let of_kind = || channels.iter().filter(|c| c.kind == want);
+    if let Some(c) = of_kind().find(|c| c.enabled).or_else(|| of_kind().next()) {
+        return Ok(Some(c.id.clone()));
+    }
+    if ["telegram", "discord", "slack", "webhook"].contains(&want) {
+        return Err(format!("no {} channel is set up yet; add one on the Channels page", channel_kind_label(want)));
+    }
+    Err(format!("unknown channel '{want}'"))
 }
 
 impl Snapshot {
@@ -502,7 +687,9 @@ async fn build_job(ctx: &UiCtx, snap: &Snapshot, a: &Automation) -> Value {
     let runs = snap.runs_of(&a.id);
     let st = run_state(a, &runs, snap.running.get(&a.id).copied());
     let (target, key) = session_target_of(ctx, a).await;
-    job_json(a, &meta, &st, &target, key.as_deref())
+    let mut job = job_json(a, &meta, &st, &target, key.as_deref());
+    wire_channel(&mut job, &snap.channels);
+    job
 }
 
 async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -585,7 +772,9 @@ async fn one(ctx: &Arc<UiCtx>, gw: &Gateway, id: &str) -> RpcResult {
     let refs: Vec<&AutomationRun> = runs.iter().collect();
     let st = run_state(&a, &refs, gw.running_automations().get(id).copied());
     let (target, key) = session_target_of(ctx, &a).await;
-    Ok(job_json(&a, &meta, &st, &target, key.as_deref()))
+    let mut job = job_json(&a, &meta, &st, &target, key.as_deref());
+    wire_channel(&mut job, &channel_refs(gw).await);
+    Ok(job)
 }
 
 async fn get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -634,13 +823,22 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
     let channel = d.get("channel").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty());
     Ok(match mode {
         "none" => Delivery::None,
-        "announce" => match channel {
-            Some(c) if c != "last" => Delivery::Channel { channel_id: c.to_string(), to: to.map(str::to_string) },
-            _ => Delivery::Notification,
-        },
+        "announce" => {
+            let account = d.get("accountId").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty());
+            let channels = match &ctx.deps.gateway {
+                Some(gw) => channel_refs(gw).await,
+                None => vec![],
+            };
+            match pick_channel(&channels, channel, account).map_err(RpcError::invalid)? {
+                Some(id) => Delivery::Channel { channel_id: id, to: to.map(str::to_string) },
+                None => Delivery::Notification,
+            }
+        }
         "webhook" => {
             let url = to.ok_or_else(|| RpcError::invalid("a webhook address is required"))?;
-            if !(url.starts_with("http://") || url.starts_with("https://")) {
+            let l = url.to_ascii_lowercase();
+            let no_host = url.split_once("://").is_none_or(|(_, rest)| rest.trim_start_matches('/').is_empty());
+            if !(l.starts_with("http://") || l.starts_with("https://")) || no_host || url.contains(char::is_whitespace) {
                 return Err(RpcError::invalid("the webhook address must start with http:// or https://"));
             }
             Delivery::Webhook { url: url.to_string() }
@@ -811,7 +1009,7 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let target = patch.get("sessionTarget").and_then(|t| t.as_str()).map(str::to_string).unwrap_or(current_target.0);
         let key = patch.get("sessionKey").and_then(|k| k.as_str()).map(str::to_string).or(current_target.1);
         // a delivery patch only has the changed keys: start from what is stored
-        let delivery_in = merge_delivery(&a, patch.get("delivery"));
+        let delivery_in = merge_delivery(&a, patch.get("delivery"), &channel_refs(&gw).await);
         a.delivery = resolve_delivery(ctx, &target, key.as_deref(), Some(&delivery_in)).await?;
     }
     meta.updated_at_ms = now_ms().max(meta.updated_at_ms + 1);
@@ -821,14 +1019,27 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     one(ctx, &gw, &saved.id).await
 }
 
-/// Current delivery as the wire object, with the patch keys applied (null removes a key).
-fn merge_delivery(a: &Automation, patch: Option<&Value>) -> Value {
+/// Current delivery as the wire object, with the patch keys applied (null removes a key). A patch that switches
+/// the mode starts from scratch, so a webhook address never becomes a chat recipient (or the other way round).
+fn merge_delivery(a: &Automation, patch: Option<&Value>, channels: &[ChannelRef]) -> Value {
     let mut cur = match &a.delivery {
         Delivery::Session { .. } | Delivery::None => json!({ "mode": "none" }),
         Delivery::Notification => json!({ "mode": "announce", "channel": "last" }),
-        Delivery::Channel { channel_id, to } => json!({ "mode": "announce", "channel": channel_id, "to": to }),
+        Delivery::Channel { channel_id, to } => {
+            let mut d = json!({ "mode": "announce", "channel": channel_id, "to": to });
+            if let Some(c) = channels.iter().find(|c| &c.id == channel_id) {
+                d["channel"] = json!(c.kind);
+                d["accountId"] = json!(c.id);
+            }
+            d
+        }
         Delivery::Webhook { url } => json!({ "mode": "webhook", "to": url }),
     };
+    if let Some(mode) = patch.and_then(|p| p.get("mode")).and_then(Value::as_str) {
+        if cur["mode"].as_str() != Some(mode) {
+            cur = json!({ "mode": mode });
+        }
+    }
     if let Some(Value::Object(m)) = patch {
         let o = cur.as_object_mut().expect("object");
         for (k, v) in m {
@@ -869,8 +1080,12 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if a.prompt.trim().is_empty() {
         return Ok(json!({ "ok": true, "ran": false, "reason": "invalid-spec" }));
     }
-    gw.start_automation_now(&id)?;
-    Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() }))
+    match gw.start_automation_now(&id) {
+        Ok(()) => Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() })),
+        // started by the scheduler between the check above and this call
+        Err(PmError::Invalid(m)) if m.contains("already running") => Ok(json!({ "ok": true, "ran": false, "reason": "already-running" })),
+        Err(e) => Err(e.into()),
+    }
 }
 
 /// Legacy inbox import: answers with the time of the job's last failure (the dismissals themselves live in the browser).
@@ -1281,6 +1496,124 @@ mod tests {
         let c = compact_json(&j);
         assert_eq!(c["scheduleKind"], "cron");
         assert_eq!(c["lastRunStatus"], "error");
+    }
+
+    fn chans() -> Vec<ChannelRef> {
+        vec![
+            ChannelRef { id: "c-off".into(), kind: "telegram", enabled: false },
+            ChannelRef { id: "c-tg".into(), kind: "telegram", enabled: true },
+            ChannelRef { id: "c-dc".into(), kind: "discord", enabled: true },
+        ]
+    }
+
+    #[test]
+    fn channel_delivery_resolves_platform_and_account() {
+        let c = chans();
+        // the UI names the platform: the enabled channel of that platform is picked
+        assert_eq!(pick_channel(&c, Some("telegram"), None).unwrap().as_deref(), Some("c-tg"));
+        // an explicit account wins
+        assert_eq!(pick_channel(&c, Some("telegram"), Some("c-off")).unwrap().as_deref(), Some("c-off"));
+        // a stored channel id still works
+        assert_eq!(pick_channel(&c, Some("c-dc"), None).unwrap().as_deref(), Some("c-dc"));
+        // an account left over from another platform does not win over the chosen platform
+        assert_eq!(pick_channel(&c, Some("discord"), Some("c-tg")).unwrap().as_deref(), Some("c-dc"));
+        // "last" / nothing = app notification
+        assert_eq!(pick_channel(&c, Some("last"), None).unwrap(), None);
+        assert_eq!(pick_channel(&c, None, None).unwrap(), None);
+        // a platform without a channel and a deleted account say so
+        assert!(pick_channel(&c, Some("slack"), None).unwrap_err().contains("no Slack channel"));
+        assert!(pick_channel(&c, Some("telegram"), Some("gone")).unwrap_err().contains("no longer exists"));
+        assert!(pick_channel(&c, Some("carrier-pigeon"), None).unwrap_err().contains("unknown channel"));
+    }
+
+    fn auto(delivery: Delivery, schedule: Schedule, enabled: bool) -> Automation {
+        Automation {
+            id: "j".into(),
+            name: "n".into(),
+            enabled,
+            schedule,
+            prompt: "p".into(),
+            agent_profile_id: None,
+            target: None,
+            cwd: None,
+            delivery,
+            active_hours: None,
+            allow_silent: true,
+            last_run_at: None,
+            next_run_at: None,
+            last_result: None,
+            permissions: None,
+            webhook_secret: None,
+        }
+    }
+
+    #[test]
+    fn channel_delivery_goes_out_as_platform_and_account() {
+        let a = auto(Delivery::Channel { channel_id: "c-dc".into(), to: Some("#general".into()) }, Schedule::Every { minutes: 5 }, true);
+        let mut j = job_json(&a, &Meta::default(), &RunState::default(), "isolated", None);
+        wire_channel(&mut j, &chans());
+        assert_eq!((j["delivery"]["channel"].clone(), j["delivery"]["accountId"].clone(), j["delivery"]["to"].clone()), (json!("discord"), json!("c-dc"), json!("#general")));
+        // the merged patch keeps the account when only the recipient changes
+        let m = merge_delivery(&a, Some(&json!({ "to": "#ops" })), &chans());
+        assert_eq!((m["channel"].clone(), m["accountId"].clone(), m["to"].clone()), (json!("discord"), json!("c-dc"), json!("#ops")));
+    }
+
+    #[test]
+    fn switching_delivery_mode_drops_the_old_fields() {
+        let a = auto(Delivery::Webhook { url: "https://example.com/hook".into() }, Schedule::Every { minutes: 5 }, true);
+        let m = merge_delivery(&a, Some(&json!({ "mode": "announce", "channel": "telegram" })), &chans());
+        assert_eq!(m, json!({ "mode": "announce", "channel": "telegram" }), "the webhook URL must not become the chat recipient");
+        let same = merge_delivery(&a, Some(&json!({ "mode": "webhook", "to": null })), &chans());
+        assert_eq!(same, json!({ "mode": "webhook" }));
+    }
+
+    #[test]
+    fn one_shots_are_reaped_only_after_a_successful_scheduled_run() {
+        let a = auto(Delivery::None, Schedule::At { at_ms: 1 }, false);
+        let keep = Meta { delete_after_run: Some(true), ..Default::default() };
+        let run = |status: &str, trigger: &str| AutomationRun {
+            id: "r".into(),
+            automation_id: "j".into(),
+            automation_name: "n".into(),
+            started_at: 1,
+            finished_at: 2,
+            duration_ms: 1,
+            status: status.into(),
+            trigger: trigger.into(),
+            error: None,
+            summary: None,
+            session_id: None,
+            model: None,
+            tokens: 0,
+            delivered: false,
+            delivery_error: None,
+        };
+        assert!(should_reap(&a, Some(&keep), Some(&run("ok", "schedule")), false));
+        assert!(!should_reap(&a, Some(&keep), Some(&run("error", "schedule")), false), "a failed run stays visible");
+        assert!(!should_reap(&a, Some(&keep), Some(&run("ok", "manual")), false), "Run now is a test, not the one-shot");
+        assert!(!should_reap(&a, Some(&keep), Some(&run("ok", "schedule")), true));
+        assert!(!should_reap(&a, Some(&Meta::default()), Some(&run("ok", "schedule")), false));
+        assert!(!should_reap(&a, Some(&keep), None, false));
+        let every = auto(Delivery::None, Schedule::Every { minutes: 5 }, false);
+        assert!(!should_reap(&every, Some(&keep), Some(&run("ok", "schedule")), false));
+    }
+
+    #[test]
+    fn turkish_messages_keep_the_variable_part() {
+        assert_eq!(tr_message("cron job not found: abc"), "Otomasyon bulunamadı: abc");
+        assert_eq!(tr_message("'tomorrow' is not a valid date and time"), "'tomorrow' geçerli bir tarih ve saat değil.");
+        assert_eq!(tr_message("the prompt is required"), "İstem gerekli.");
+        assert_eq!(tr_message("something new"), "something new");
+        // a pattern never matches a message shorter than its fixed parts
+        assert_eq!(tr_lookup(&[("ab{}ba", "x{}")], "aba"), None);
+        assert_eq!(tr_lookup(&[("ab{}ba", "x{}")], "abba").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn local_times_parse() {
+        assert!(parse_at("2030-01-02T03:04").is_some());
+        assert!(parse_at("2030-01-02 03:04").is_some());
+        assert!(parse_at("2030-13-02T03:04").is_none());
     }
 
     #[test]

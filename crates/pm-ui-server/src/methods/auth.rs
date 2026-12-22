@@ -91,20 +91,44 @@ fn provider_param(p: &Value) -> Result<&str, RpcError> {
     p_str(p, "provider").ok_or_else(|| RpcError::invalid("provider required"))
 }
 
+/// Same rule as `polymind.keys.add`.
+fn valid_label(l: &str) -> bool {
+    l != "env" && l.len() <= 40 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+}
+
 fn refresh_models_later(ctx: &Arc<UiCtx>) {
     let c = ctx.clone();
     tokio::spawn(async move {
         let _ = <pm_router::Router as ModelRouter>::refresh(&c.deps.router).await;
         c.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
+        c.emit_event("polymind.accounts.changed", json!({ "scope": "models", "ts": now() }));
     });
+}
+
+/// The Accounts page listens for this; keys changed here must show there too.
+fn keys_changed(ctx: &Arc<UiCtx>) {
+    ctx.emit_event("polymind.accounts.changed", json!({ "scope": "keys", "ts": now() }));
 }
 
 pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    let existing = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).map(|s| s.keys).unwrap_or_default();
+    if key.len() > 4096 || key.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(RpcError::invalid("that does not look like an API key (no spaces or line breaks allowed)"));
+    }
+    let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
+    if st.config.auth == AuthMethod::CliLogin {
+        return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
+    }
+    let existing = st.keys;
     let label = match p_str(p, "profileId") {
-        Some(l) => l.to_string(),
+        Some(l) => {
+            // "env" is the key read from the environment variable; a saved key must not take its place.
+            if !valid_label(l) {
+                return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
+            }
+            l.to_string()
+        }
         None => {
             let mut n = existing.len() + 1;
             while existing.iter().any(|k| k.label == format!("key-{n}")) {
@@ -115,6 +139,7 @@ pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let info = ctx.deps.router.add_key(provider, &label, key).await?;
     refresh_models_later(ctx);
+    keys_changed(ctx);
     Ok(json!({ "provider": provider, "profileId": info.label }))
 }
 
@@ -130,6 +155,7 @@ pub(crate) async fn logout(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         removed.push(l);
     }
     refresh_models_later(ctx);
+    keys_changed(ctx);
     Ok(json!({ "provider": provider, "removedProfiles": removed, "abortedRunIds": [] }))
 }
 
@@ -139,6 +165,7 @@ pub(crate) async fn order_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     for (i, l) in ids.iter().enumerate() {
         ctx.deps.router.set_key_priority(provider, l, (i as i32) * 10).await?;
     }
+    keys_changed(ctx);
     Ok(json!({ "provider": provider, "profileIds": ids }))
 }
 
@@ -165,4 +192,17 @@ pub(crate) async fn probe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         out["error"] = json!(e);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_label;
+
+    #[test]
+    fn saved_keys_cannot_take_the_env_label() {
+        assert!(valid_label("key-1") && valid_label("work key.2"));
+        for bad in ["env", "a/b", "x\ny", &"k".repeat(41)] {
+            assert!(!valid_label(bad), "{bad}");
+        }
+    }
 }

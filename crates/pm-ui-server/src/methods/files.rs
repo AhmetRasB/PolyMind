@@ -19,6 +19,10 @@ pub const METHODS: &[&str] = &["sessions.files.list", "sessions.files.get", "ses
 const MAX_TEXT: u64 = 1024 * 1024;
 const MAX_ENTRIES: usize = 500;
 const MAX_SEARCH_HITS: usize = 200;
+/// Directory entries a search looks at before it gives up (a session folder may be a whole home folder).
+const MAX_SEARCH_VISITS: usize = 50_000;
+/// Entries of one folder read before sorting; only the first `MAX_ENTRIES` of the sorted list are sent.
+const MAX_SCAN: usize = 20_000;
 /// Folders never listed or searched (huge or internal).
 const SKIP: &[&str] = &[".git", "node_modules", "target", ".DS_Store"];
 
@@ -63,6 +67,33 @@ pub(crate) fn resolve_under(root: &Path, rel: &str) -> Option<PathBuf> {
     real.starts_with(root).then_some(real)
 }
 
+/// The path the panel asked for, relative to `root`. The panel may send back the absolute path `list` / `get`
+/// reported: that is accepted only when it really lies under the root (compared by path components, so a sibling
+/// folder such as `<root>-old` does not count). None for an absolute path outside the folder.
+fn requested_rel(root: &Path, raw: &str) -> Option<String> {
+    let p = Path::new(raw);
+    if !p.is_absolute() {
+        return Some(raw.trim_start_matches(['/', '\\']).to_string());
+    }
+    if let Ok(r) = p.strip_prefix(root) {
+        return Some(r.to_string_lossy().into_owned());
+    }
+    // a non-canonical spelling of the root (macOS /tmp vs /private/tmp)
+    let real = std::fs::canonicalize(p).ok()?;
+    real.strip_prefix(root).ok().map(|r| r.to_string_lossy().into_owned())
+}
+
+fn not_found(tr: bool, what: &str) -> RpcError {
+    RpcError::invalid(match (what, tr) {
+        ("folder", true) => "Bu oturumun klasöründe böyle bir klasör yok",
+        ("folder", false) => "folder not found in this session",
+        ("file", true) => "Bu oturumun klasöründe böyle bir dosya yok",
+        ("file", false) => "file not found in this session",
+        (_, true) => "Bu sohbetin bir proje klasörü yok",
+        (_, false) => "this chat has no project folder",
+    })
+}
+
 fn rel_of(root: &Path, p: &Path) -> String {
     p.strip_prefix(root).map(|r| r.to_string_lossy().replace('\\', "/")).unwrap_or_default()
 }
@@ -97,15 +128,22 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let rel = p.get("path").and_then(Value::as_str).unwrap_or("").trim_matches('/').to_string();
     let search = p_str(p, "search").map(str::to_lowercase);
+    let tr = crate::translate::prefers_turkish(ctx);
     tokio::task::spawn_blocking(move || -> RpcResult {
-        let dir = resolve_under(&root, &rel).filter(|d| d.is_dir()).ok_or_else(|| RpcError::invalid("folder not found in this session"))?;
+        let dir = resolve_under(&root, &rel).filter(|d| d.is_dir()).ok_or_else(|| not_found(tr, "folder"))?;
         let mut entries: Vec<Value> = Vec::new();
         let mut truncated = false;
         if let Some(q) = &search {
             let mut stack = vec![dir.clone()];
+            let mut visited = 0usize;
             'walk: while let Some(d) = stack.pop() {
                 let Ok(rd) = std::fs::read_dir(&d) else { continue };
                 for e in rd.flatten() {
+                    visited += 1;
+                    if visited > MAX_SEARCH_VISITS {
+                        truncated = true;
+                        break 'walk;
+                    }
                     let name = e.file_name().to_string_lossy().into_owned();
                     if skipped(&name) {
                         continue;
@@ -135,19 +173,22 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     continue;
                 }
                 let Ok(md) = std::fs::metadata(&real) else { continue };
-                let mut v = entry_json(&root, &e.path(), &md);
-                v["path"] = json!(rel_of(&root, &e.path()));
-                entries.push(v);
-                if entries.len() >= MAX_ENTRIES {
+                entries.push(entry_json(&root, &e.path(), &md));
+                if entries.len() >= MAX_SCAN {
                     truncated = true;
                     break;
                 }
             }
         }
+        // sort first, then cut: a big folder shows its folders and the alphabetically first files, not a random part
         entries.sort_by(|a, b| {
             let dir = |v: &Value| v["kind"] == "directory";
             dir(b).cmp(&dir(a)).then_with(|| a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase()))
         });
+        if search.is_none() && entries.len() > MAX_ENTRIES {
+            entries.truncate(MAX_ENTRIES);
+            truncated = true;
+        }
         let here = rel_of(&root, &dir);
         let mut browser = json!({ "path": here, "entries": entries });
         if !here.is_empty() {
@@ -217,12 +258,11 @@ fn file_json(root: &Path, path: &Path, with_content: bool) -> Value {
 
 async fn get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (key, root) = root_of(ctx, p).await?;
-    let root = root.ok_or_else(|| RpcError::invalid("this chat has no project folder"))?;
+    let tr = crate::translate::prefers_turkish(ctx);
+    let root = root.ok_or_else(|| not_found(tr, "root"))?;
     let raw = p_str(p, "path").ok_or_else(|| RpcError::invalid("path required"))?.to_string();
-    // The panel may send the absolute path it was given by `list`/`stat`: strip the project root first.
-    let rel = raw.strip_prefix(&root.display().to_string()).unwrap_or(&raw).trim_start_matches('/').to_string();
     tokio::task::spawn_blocking(move || -> RpcResult {
-        let path = resolve_under(&root, &rel).filter(|f| f.is_file()).ok_or_else(|| RpcError::invalid("file not found in this session"))?;
+        let path = requested_rel(&root, &raw).and_then(|rel| resolve_under(&root, &rel)).filter(|f| f.is_file()).ok_or_else(|| not_found(tr, "file"))?;
         Ok(json!({ "sessionKey": key, "root": root.display().to_string(), "file": file_json(&root, &path, true) }))
     })
     .await
@@ -236,22 +276,23 @@ async fn stat(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(|f| f.get("path").and_then(Value::as_str)).map(str::to_string).collect())
         .unwrap_or_default();
-    let files: Vec<Value> = wanted
-        .into_iter()
-        .map(|path| {
-            let status = match &root {
-                None => "unknown",
-                Some(r) => {
-                    let rel = path.strip_prefix(&r.display().to_string()).map(|s| s.trim_start_matches('/')).unwrap_or(path.trim_start_matches('/'));
-                    match resolve_under(r, rel) {
+    let files = tokio::task::spawn_blocking(move || -> Vec<Value> {
+        wanted
+            .into_iter()
+            .map(|path| {
+                let status = match &root {
+                    None => "unknown",
+                    Some(r) => match requested_rel(r, &path).and_then(|rel| resolve_under(r, &rel)) {
                         Some(f) if f.is_file() => "file",
                         _ => "missing",
-                    }
-                }
-            };
-            json!({ "path": path, "status": status })
-        })
-        .collect();
+                    },
+                };
+                json!({ "path": path, "status": status })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|e| RpcError::unavailable(e.to_string()))?;
     Ok(json!({ "sessionKey": key, "files": files }))
 }
 
@@ -278,6 +319,19 @@ mod tests {
             std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
             assert!(resolve_under(&root, "link/secret").is_none(), "a symlink must not lead out of the project");
         }
+    }
+
+    #[test]
+    fn requested_paths_are_relative_to_the_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap().join("proj");
+        std::fs::create_dir(&root).unwrap();
+        assert_eq!(requested_rel(&root, "src/a.rs").as_deref(), Some("src/a.rs"));
+        assert_eq!(requested_rel(&root, &root.join("src/a.rs").display().to_string()).as_deref(), Some("src/a.rs"));
+        // a sibling folder whose name starts with the root's name is not inside it
+        assert_eq!(requested_rel(&root, &format!("{}-old/x", root.display())), None);
+        #[cfg(unix)]
+        assert_eq!(requested_rel(&root, "/etc/passwd"), None);
     }
 
     #[test]

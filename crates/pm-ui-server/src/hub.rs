@@ -83,4 +83,10 @@ impl UiEventHub {
     pub(crate) fn take_receiver(&self) -> Option<mpsc::UnboundedReceiver<AgentEvent>> {
         self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()).take()
     }
+
+    /// Hand the receiver back after the translator stopped, so a later `UiServer::start` translates events again
+    /// (events emitted meanwhile wait in the channel).
+    pub(crate) fn restore_receiver(&self, rx: mpsc::UnboundedReceiver<AgentEvent>) {
+        *self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    }
 }

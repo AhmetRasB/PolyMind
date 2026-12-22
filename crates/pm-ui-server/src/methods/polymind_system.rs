@@ -24,7 +24,8 @@ pub const METHODS: &[&str] = &[
 /// Only these schemes ever leave the app.
 pub(crate) fn openable(url: &str) -> bool {
     let u = url.trim().to_ascii_lowercase();
-    (u.starts_with("https://") || u.starts_with("http://") || u.starts_with("mailto:")) && !u.contains(char::is_whitespace)
+    let rest = ["https://", "http://", "mailto:"].iter().find_map(|s| u.strip_prefix(s));
+    rest.is_some_and(|r| !r.is_empty()) && !u.contains(|c: char| c.is_whitespace() || c.is_control())
 }
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
@@ -67,7 +68,7 @@ mod tests {
     #[test]
     fn only_web_and_mail_addresses_open() {
         assert!(openable("https://github.com/login/device") && openable("http://example.com") && openable("mailto:a@b.c"));
-        for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://x", "https://a b", "tel:123", "/relative", ""] {
+        for bad in ["file:///etc/passwd", "javascript:alert(1)", "ftp://x", "https://a b", "tel:123", "/relative", "", "https://a\u{0}b", "mailto:"] {
             assert!(!openable(bad), "{bad}");
         }
     }

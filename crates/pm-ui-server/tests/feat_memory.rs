@@ -298,6 +298,10 @@ async fn import_preview_flags_duplicates_long_and_bad_input() {
     let r = c.request("polymind.memory.import", json!({ "items": [{ "content": "ok" }, { "content": "p", "scope": "project" }, { "content": "" }] })).await;
     assert_eq!(r["imported"], 1);
     assert_eq!(r["failed"].as_array().unwrap().len(), 2);
+    // the same text twice in one import is saved once and counted once
+    let r = c.request("polymind.memory.import", json!({ "items": [{ "content": "twice" }, { "content": "twice" }] })).await;
+    assert_eq!(r["imported"], 1);
+    assert_eq!(r["duplicates"], 1);
     assert_eq!(c.request_raw("polymind.memory.import", json!({})).await["ok"], false);
     h.server.stop().await;
 }

@@ -439,8 +439,26 @@ async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
     if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() {
         return Err(RpcError::invalid("the confirmed command line does not match the one that will run; review it again"));
     }
+    // Demo servers never start real programs: a command server is saved switched off (same as `mcp.import`).
+    if demo_no_spawn() && matches!(plan.entry.transport, McpTransport::Stdio { .. }) {
+        let cfg = demo_install_config(&plan);
+        let st = ctx.deps.mcp.clone().save(cfg).await?;
+        return Ok(json!({ "server": server_json(&st) }));
+    }
     let st = ctx.deps.mcp.clone().install_from_catalog(&plan.entry.id, plan.params.clone()).await?;
     Ok(json!({ "server": server_json(&st) }))
+}
+
+/// The config `install_from_catalog` would save, switched off (demo mode: stored, never started).
+fn demo_install_config(plan: &InstallPlan) -> McpServerConfig {
+    McpServerConfig {
+        name: plan.entry.id.clone(),
+        transport: resolve_transport(&plan.entry.transport, &plan.params),
+        enabled: false,
+        auto_approve: vec![],
+        timeout_secs: None,
+        catalog_id: Some(plan.entry.id.clone()),
+    }
 }
 
 fn import_entry(cfg: &McpServerConfig, existing: &HashSet<String>) -> Value {
@@ -467,7 +485,7 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
 }
 
 /// `PM_UI_DEMO_NO_SPAWN=1` (set by the demo server): imported command servers are stored but not started.
-fn demo_no_spawn() -> bool {
+pub(crate) fn demo_no_spawn() -> bool {
     std::env::var("PM_UI_DEMO_NO_SPAWN").is_ok_and(|v| v == "1")
 }
 
@@ -1008,5 +1026,19 @@ mod tests {
     fn command_lines_are_quoted() {
         let t = McpTransport::Stdio { command: "npx".into(), args: vec!["-y".into(), "pkg".into(), "C:\\My Docs".into()], env: Default::default() };
         assert_eq!(transport_view(&t).1, "npx -y pkg \"C:\\My Docs\"");
+    }
+
+    #[test]
+    fn demo_install_config_is_switched_off_and_resolved() {
+        let entry = catalog_entries().into_iter().find(|e| matches!(e.transport, McpTransport::Stdio { .. })).expect("a command catalog entry");
+        let params: serde_json::Map<String, Value> = entry.params.keys().map(|k| (k.clone(), json!("/tmp/x"))).collect();
+        let plan = plan_install(&json!({ "catalogId": entry.id, "params": params })).unwrap();
+        let cfg = demo_install_config(&plan);
+        assert!(!cfg.enabled);
+        assert_eq!(cfg.catalog_id.as_deref(), Some(entry.id.as_str()));
+        let (_, line, _, _, _) = transport_view(&cfg.transport);
+        for k in entry.params.keys() {
+            assert!(!line.contains(&format!("{{{k}}}")), "placeholder {k} left in {line}");
+        }
     }
 }

@@ -337,7 +337,9 @@ async fn fetch_text(link: &str) -> Result<String, String> {
 fn calendar_name(text: &str) -> Option<String> {
     text.lines().find_map(|l| {
         let l = l.trim_end_matches('\r');
-        (l.len() > 14 && l[..13].eq_ignore_ascii_case("X-WR-CALNAME:")).then(|| l[13..].replace("\\,", ",").trim().to_string()).filter(|n| !n.is_empty())
+        // `get`: a line that starts with a multi-byte letter must not be sliced inside it.
+        let head = l.get(..13)?;
+        (l.len() > 14 && head.eq_ignore_ascii_case("X-WR-CALNAME:")).then(|| l[13..].replace("\\,", ",").trim().to_string()).filter(|n| !n.is_empty())
     })
 }
 
@@ -688,7 +690,8 @@ async fn sources_test(p: &Value) -> RpcResult {
 }
 
 async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let link = p_str(p, "url").ok_or_else(|| RpcError::invalid("paste the calendar link first"))?.to_string();
+    // Trimmed before it is stored, so the duplicate check below matches a link pasted with a trailing space.
+    let link = p_str(p, "url").ok_or_else(|| RpcError::invalid("paste the calendar link first"))?.trim().to_string();
     let url = normalize_url(&link).map_err(RpcError::invalid)?;
     let store = secrets(ctx);
     for s in all_sources(ctx).await.into_iter().filter(|s| s.kind == "ics-url") {
@@ -781,13 +784,13 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut s = settings(ctx).await;
     let before = (s.use_google_mcp, s.use_microsoft_mcp, s.google_email.clone());
     if let Some(n) = p_u64(p, "intervalMinutes") {
-        s.interval_minutes = (n as u32).clamp(5, 1440);
+        s.interval_minutes = n.clamp(5, 1440) as u32;
     }
     if let Some(b) = p_bool(p, "notify") {
         s.notify = b;
     }
     if let Some(n) = p_u64(p, "leadMinutes") {
-        s.lead_minutes = (n as u32).clamp(1, 60);
+        s.lead_minutes = n.clamp(1, 60) as u32;
     }
     if let Some(b) = p_bool(p, "useGoogleMcp") {
         s.use_google_mcp = b;
@@ -820,7 +823,7 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn events(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let from = p.get("fromMs").and_then(Value::as_i64).unwrap_or_else(|| local_midnight_ms(0));
-    let to = p.get("toMs").and_then(Value::as_i64).unwrap_or(from + 30 * DAY_MS);
+    let to = p.get("toMs").and_then(Value::as_i64).unwrap_or(from.saturating_add(30 * DAY_MS));
     let limit = p_u64(p, "limit").unwrap_or(300).clamp(1, 2000) as usize;
     let st = settings(ctx).await;
     let mut out: Vec<(Event, String, String)> = vec![];
@@ -980,5 +983,11 @@ mod tests {
         let m = json!({ "properties": { "startDateTime": {"type":"string"}, "endDateTime": {"type":"string"} }, "required": ["startDateTime", "endDateTime"] });
         assert!(build_input(&m, 0, 1000, "").is_ok());
         assert_eq!(norm_tool("mcp__microsoft-365__get-calendar-view"), "get_calendar_view");
+    }
+
+    #[test]
+    fn calendar_name_survives_non_ascii_lines() {
+        assert_eq!(calendar_name("BEGIN:VCALENDAR\r\nÇalışma takvimi ve toplantılar\r\nX-WR-CALNAME:İş\\, ekip\r\n").as_deref(), Some("İş, ekip"));
+        assert_eq!(calendar_name("ÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄÄ"), None);
     }
 }

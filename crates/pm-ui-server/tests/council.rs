@@ -213,7 +213,8 @@ fn project() -> (tempfile::TempDir, PathBuf) {
     let root = tempfile::tempdir().unwrap();
     let p = root.path().join("demo-app");
     std::fs::create_dir_all(&p).unwrap();
-    std::fs::write(p.join("package.json"), "{\"name\":\"demo\"}").unwrap();
+    // real `test` / `build` scripts: the pipeline only runs scripts a project defines
+    std::fs::write(p.join("package.json"), "{\"name\":\"demo\",\"scripts\":{\"test\":\"node test.js\",\"build\":\"node build.js\"}}").unwrap();
     std::fs::write(p.join("deploy.sh"), "#!/bin/sh\necho prod\n").unwrap();
     std::fs::create_dir_all(root.path().join("other-lib")).unwrap();
     std::fs::write(root.path().join("other-lib").join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();

@@ -198,11 +198,7 @@ impl Client {
                 }
                 self.events.push_back(f);
             }
-        }
-        #[allow(unreachable_code)]
-        {
             let _ = what;
-            unreachable!()
         }
     }
 
@@ -548,5 +544,35 @@ async fn approval_history_and_always_allow_grants() {
     assert_eq!(c.request("exec.approval.grants.revoke", json!({ "grantId": gid })).await["outcome"], "not-found");
     assert_eq!(c.request("exec.approval.grants.list", json!({})).await["grants"].as_array().unwrap().len(), 0);
     assert!(h._store.list_session_grants().await.unwrap().is_empty());
+    h.server.stop().await;
+}
+
+/// `stop` closes open windows at once (they run outside axum's graceful shutdown) and returns quickly; a later
+/// `start` still turns engine events into chat frames.
+#[tokio::test]
+async fn stop_closes_sockets_and_restart_keeps_translating() {
+    let mut h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let t = std::time::Instant::now();
+    h.server.stop().await;
+    assert!(t.elapsed() < Duration::from_millis(1000), "stop took {:?}", t.elapsed());
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match c.ws.next().await {
+                Some(Ok(WsMsg::Close(_))) | None | Some(Err(_)) => return,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the open socket was not closed by stop");
+
+    let addr = h.server.start().await.unwrap();
+    h.port = addr.port();
+    h.url = format!("ws://127.0.0.1:{}/", addr.port());
+    let (mut c, _) = Client::open(&h).await;
+    c.request("chat.send", json!({ "sessionKey": "agent:main:main", "message": "hello again", "idempotencyKey": "run-restart" })).await;
+    let evs = c.collect_run("run-restart").await;
+    assert!(evs.iter().any(|e| e["event"] == "chat" && e["payload"]["state"] == "final"), "{:?}", summarize(&evs));
     h.server.stop().await;
 }

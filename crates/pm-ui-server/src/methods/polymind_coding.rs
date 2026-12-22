@@ -223,22 +223,28 @@ async fn mode_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn mode_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut meta = session_of(ctx, p).await?;
-    if let Some(m) = p_str(p, "mode") {
-        let mode = match m {
-            "plan" => AgentMode::Plan,
-            "act" => AgentMode::Act,
-            other => return Err(RpcError::invalid(format!("invalid mode: {other} (plan | act)"))),
-        };
-        ctx.deps.engine.set_mode(&meta.id, mode).await?;
-        meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
-    }
-    if p_has(p, "planModel") {
-        let target = match p.get("planModel") {
+    // Validate everything before changing anything: a bad plan model must not leave the mode half-applied.
+    let mode = match p_str(p, "mode") {
+        Some("plan") => Some(AgentMode::Plan),
+        Some("act") => Some(AgentMode::Act),
+        Some(other) => return Err(RpcError::invalid(format!("invalid mode: {other} (plan | act)"))),
+        None => None,
+    };
+    let plan_target = if p_has(p, "planModel") {
+        Some(match p.get("planModel") {
             Some(Value::String(s)) if !s.trim().is_empty() => {
                 Some(resolve_model_target(ctx, s).ok_or_else(|| RpcError::invalid(format!("unknown model: {s} (use provider/model or an @alias)")))?)
             }
             _ => None,
-        };
+        })
+    } else {
+        None
+    };
+    if let Some(mode) = mode {
+        ctx.deps.engine.set_mode(&meta.id, mode).await?;
+        meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
+    }
+    if let Some(target) = plan_target {
         meta.plan_target = target;
         meta.updated_at = now();
         ctx.deps.store.upsert_session(&meta).await?;
@@ -379,10 +385,21 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 // -------------------------------------------------------------- checkpoints
 
+/// Added/removed lines of a unified diff. Only lines inside a hunk count, so a removed line whose text starts with
+/// "--" (or an added "++" line) is counted, while the `---`/`+++` file headers are not.
 fn count_changes(diff: &str) -> (u32, u32) {
     let (mut add, mut del) = (0u32, 0u32);
+    let mut in_hunk = false;
     for l in diff.lines() {
-        if l.starts_with("+++") || l.starts_with("---") {
+        if l.starts_with("@@") {
+            in_hunk = true;
+            continue;
+        }
+        if l.starts_with("diff ") {
+            in_hunk = false;
+            continue;
+        }
+        if !in_hunk {
             continue;
         }
         if l.starts_with('+') {
@@ -659,4 +676,34 @@ async fn users_mentionable(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let truncated = entries.len() > MAX;
     let users: Vec<Value> = entries.into_iter().take(MAX).map(|(pid, h)| json!({ "profileId": pid, "displayName": h, "online": false })).collect();
     Ok(json!({ "users": users, "truncated": truncated }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn diff_counts_ignore_headers_but_not_dash_lines() {
+        let d = "diff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1,3 +1,3 @@\n keep\n---- old rule\n+++ new rule\n-gone\n+added\n";
+        assert_eq!(count_changes(d), (2, 2));
+        let two = format!("{d}diff --git a/y b/y\n--- a/y\n+++ b/y\n@@ -1 +1 @@\n-a\n+b\n");
+        assert_eq!(count_changes(&two), (3, 3));
+        assert_eq!(count_changes(""), (0, 0));
+    }
+
+    #[test]
+    fn excerpt_collapses_whitespace_and_cuts_on_chars() {
+        assert_eq!(excerpt("  a\n\tb  c ", 10), "a b c");
+        assert_eq!(excerpt("çğüşöıİ", 3), "çğü…");
+    }
+
+    #[test]
+    fn aa_patch_rejects_unknown_and_wrong_types() {
+        let base = safe_defaults();
+        assert!(apply_aa_patch(&base, &json!({ "readAll": true })).unwrap().read_all);
+        assert!(apply_aa_patch(&base, &json!({ "readAll": "yes" })).is_err());
+        assert!(apply_aa_patch(&base, &json!({ "nope": true })).is_err());
+        assert!(apply_aa_patch(&base, &json!({ "mcpToolAllowlist": [1] })).is_err());
+        assert!(apply_aa_patch(&base, &json!([])).is_err());
+    }
 }

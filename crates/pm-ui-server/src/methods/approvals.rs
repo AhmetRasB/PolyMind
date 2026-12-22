@@ -204,9 +204,22 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(timeout.max(0) as u64)).await;
         let Some(ctx) = weak.upgrade() else { return };
-        let Some(c) = lk(&ctx.confirmations).remove(&approval_id) else { return };
-        // no answer at the computer: deny
-        ctx.deps.gate.respond(&approval_id, PermissionDecision::Deny { reason: Some("no confirmation at the computer".into()) });
+        let c = {
+            let mut m = lk(&ctx.confirmations);
+            // only the confirmation this timer was started for (a later one for the same id has its own timer)
+            if m.get(&approval_id).map(|c| c.requested_ms) != Some(t) {
+                return;
+            }
+            let Some(c) = m.remove(&approval_id) else { return };
+            c
+        };
+        // no answer at the computer: deny (remembered when the engine has not reached the gate yet)
+        let deny = PermissionDecision::Deny { reason: Some("no confirmation at the computer".into()) };
+        if ctx.deps.gate.is_pending(&approval_id) {
+            ctx.deps.gate.respond(&approval_id, deny);
+        } else if lk(&ctx.approvals).contains_key(&approval_id) {
+            ctx.deps.gate.respond_or_remember(&approval_id, deny);
+        }
         audit(&ctx, Some((&c.device_id, &c.device_name)), "approval_confirm_expired", None, Some(&approval_id));
         emit_confirmation(&ctx, &approval_id, ConfirmEnd::Expired.as_str(), None);
     });

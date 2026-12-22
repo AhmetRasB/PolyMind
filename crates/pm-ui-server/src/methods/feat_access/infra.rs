@@ -111,7 +111,14 @@ async fn database(ctx: &UiCtx) -> Vec<Value> {
             let mut ck = check("checkpoints", "ok", None, false);
             let cp = dir.join("checkpoints");
             ck["path"] = json!(cp.display().to_string());
-            ck["sizeBytes"] = json!(if cp.is_dir() { Some(dir_size(&cp, 0)) } else { None });
+            // A big checkpoint folder takes a while to walk: off the async worker threads.
+            let size = if cp.is_dir() {
+                let walk = cp.clone();
+                tokio::task::spawn_blocking(move || dir_size(&walk, 0)).await.ok()
+            } else {
+                None
+            };
+            ck["sizeBytes"] = json!(size);
             out.push(ck);
         }
         None => {

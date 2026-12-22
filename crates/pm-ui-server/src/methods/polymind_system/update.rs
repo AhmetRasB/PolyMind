@@ -348,15 +348,20 @@ async fn check(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
 }
 
 async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
-    if matches!(rt_get(ctx).phase, Phase::Downloading | Phase::Restarting) {
-        return Err(RpcError::invalid("An update is already being installed."));
-    }
-    let mut st = load(ctx).await;
     let current = u.current_version();
-    let Some(release) = st.available.clone().filter(|a| a.version != current) else {
+    let Some(release) = load(ctx).await.available.filter(|a| a.version != current) else {
         return Err(RpcError::invalid("There is no newer version to install. Check for updates first."));
     };
-    let rt = rt_set(ctx, |r| *r = Runtime { phase: Phase::Downloading, version: Some(release.version.clone()), ..Default::default() });
+    // Claim the install in one step: two clicks (two windows) must not start two downloads.
+    let rt = {
+        let mut m = lk(runtimes());
+        let r = m.entry(rt_key(ctx)).or_default();
+        if matches!(r.phase, Phase::Downloading | Phase::Restarting) {
+            return Err(RpcError::invalid("An update is already being installed."));
+        }
+        *r = Runtime { phase: Phase::Downloading, version: Some(release.version.clone()), ..Default::default() };
+        r.clone()
+    };
     emit_progress(ctx, &rt);
 
     let gate = Mutex::new(ProgressGate::new());
@@ -373,6 +378,8 @@ async fn install(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
     });
     match u.install(cb).await {
         Ok(()) => {
+            // Re-read: the download can take minutes, and a skip / snooze / auto-check choice made meanwhile must survive.
+            let mut st = load(ctx).await;
             st.installed = Some(release);
             save(ctx, &st).await;
             let rt = rt_set(ctx, |r| {
@@ -413,7 +420,19 @@ async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcR
         snap["blocked"] = json!(true);
         return Ok(snap);
     }
-    let rt = rt_set(ctx, |r| r.phase = Phase::Restarting);
+    // Claim the restart in one step so a double click never schedules two relaunches.
+    let claimed = {
+        let mut m = lk(runtimes());
+        let r = m.entry(rt_key(ctx)).or_default();
+        if r.phase == Phase::Restarting {
+            None
+        } else {
+            r.phase = Phase::Restarting;
+            r.error = None;
+            Some(r.clone())
+        }
+    };
+    let Some(rt) = claimed else { return Ok(snapshot(ctx, u).await) };
     emit_progress(ctx, &rt);
     let u2 = u.clone();
     // Let this reply and the event reach the window before the process goes away.

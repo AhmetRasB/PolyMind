@@ -67,7 +67,8 @@ fn parse_day(s: &str) -> Option<i64> {
     let y: i64 = it.next()?.parse().ok()?;
     let m: i64 = it.next()?.parse().ok()?;
     let d: i64 = it.next()?.parse().ok()?;
-    if it.next().is_some() || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    // the year is bounded so the day arithmetic can never overflow on odd input
+    if it.next().is_some() || !(1..=9999).contains(&y) || !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
     Some(days_from_civil(y, m, d))
@@ -86,7 +87,12 @@ fn parse_offset(s: &str) -> Option<i64> {
     };
     let body = &rest[1..];
     let (h, m) = body.split_once(':').unwrap_or((body, "0"));
-    Some(sign * (h.parse::<i64>().ok()? * 60 + m.parse::<i64>().ok()?))
+    let (h, m) = (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?);
+    // real offsets are -12:00 ..= +14:00; anything else is not a time zone (and must not overflow)
+    if !(0..=14).contains(&h) || !(0..=59).contains(&m) {
+        return None;
+    }
+    Some(sign * (h * 60 + m))
 }
 
 /// Calendar of one request: minutes east of UTC used for every day / hour bucket.
@@ -831,4 +837,42 @@ async fn logs(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         })
         .collect();
     Ok(json!({ "logs": logs }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offsets_are_parsed_and_bounded() {
+        assert_eq!(parse_offset("UTC"), Some(0));
+        assert_eq!(parse_offset("UTC+3"), Some(180));
+        assert_eq!(parse_offset("UTC-5:30"), Some(-330));
+        assert_eq!(parse_offset("UTC+14"), Some(840));
+        for bad in ["UTC+99999999999999999", "UTC+15", "UTC+3:75", "UTC+-3", "GMT+1", "UTC3", "UTC+"] {
+            assert_eq!(parse_offset(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn days_round_trip_and_odd_years_are_refused() {
+        let d = parse_day("2026-12-22").unwrap();
+        assert_eq!(fmt_day(d), "2026-12-22");
+        assert_eq!(fmt_day(parse_day("2000-01-01").unwrap()), "2000-01-01");
+        for bad in ["9223372036854775807-01-01", "0-01-01", "2026-13-01", "2026-01-32", "2026-01", "x-y-z"] {
+            assert_eq!(parse_day(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn query_terms() {
+        let t = split_terms("provider:groq \"two words\" model:\"llama 3\"");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[0].key.as_deref(), Some("provider"));
+        assert_eq!(t[1].value, "two words");
+        assert_eq!(t[2].value, "llama 3");
+        assert_eq!(parse_count("2k"), Some(2000.0));
+        assert_eq!(parse_count("1.5m"), Some(1_500_000.0));
+        assert_eq!(parse_count("nope"), None);
+    }
 }

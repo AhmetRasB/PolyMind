@@ -250,7 +250,23 @@ fn tool_entry(spec: &ToolSpec, source: &str) -> Value {
     v
 }
 
+/// Tool group labels and MCP notices are shown as sent: in the language of the connected screen.
+fn tools_text(tr: bool, en: &'static str) -> &'static str {
+    if !tr {
+        return en;
+    }
+    match en {
+        "Built-in tools" => "Yerleşik araçlar",
+        "MCP servers" => "MCP sunucuları",
+        "MCP servers are still starting." => "MCP sunucuları hâlâ başlatılıyor.",
+        "failed to start" => "başlatılamadı",
+        "Full" => "Tam",
+        _ => en,
+    }
+}
+
 pub(crate) async fn tools_effective(ctx: &Arc<UiCtx>) -> RpcResult {
+    let tr = crate::translate::prefers_turkish(ctx);
     let specs = tool_registry(ctx).specs();
     let statuses = ctx.deps.mcp.list().await;
     let mut core = Vec::new();
@@ -261,10 +277,10 @@ pub(crate) async fn tools_effective(ctx: &Arc<UiCtx>) -> RpcResult {
             None => core.push(tool_entry(s, "core")),
         }
     }
-    let mut groups = vec![json!({ "id": "core", "label": "Built-in tools", "source": "core", "tools": core })];
+    let mut groups = vec![json!({ "id": "core", "label": tools_text(tr, "Built-in tools"), "source": "core", "tools": core })];
     if !by_server.is_empty() {
         let tools: Vec<Value> = by_server.into_values().flatten().collect();
-        groups.push(json!({ "id": "mcp", "label": "MCP servers", "source": "mcp", "tools": tools }));
+        groups.push(json!({ "id": "mcp", "label": tools_text(tr, "MCP servers"), "source": "mcp", "tools": tools }));
     }
     let mut notices = Vec::new();
     let mut pending = Vec::new();
@@ -273,25 +289,31 @@ pub(crate) async fn tools_effective(ctx: &Arc<UiCtx>) -> RpcResult {
             McpServerState::Error => notices.push(json!({
                 "id": format!("mcp-server-diagnostic:{}", st.config.name),
                 "severity": "warning",
-                "message": format!("MCP server \"{}\": {}", st.config.name, st.error.clone().unwrap_or_else(|| "failed to start".into())),
+                "message": format!(
+                    "{} \"{}\": {}",
+                    if tr { "MCP sunucusu" } else { "MCP server" },
+                    st.config.name,
+                    st.error.clone().unwrap_or_else(|| tools_text(tr, "failed to start").into())
+                ),
             })),
             McpServerState::Starting => pending.push(st.config.name.clone()),
             _ => {}
         }
     }
     if !pending.is_empty() {
-        notices.push(json!({ "id": "mcp-not-yet-connected", "severity": "info", "message": "MCP servers are still starting.", "servers": pending }));
+        notices.push(json!({ "id": "mcp-not-yet-connected", "severity": "info", "message": tools_text(tr, "MCP servers are still starting."), "servers": pending }));
     }
     Ok(json!({ "agentId": MAIN_AGENT, "profile": "full", "groups": groups, "notices": notices }))
 }
 
 pub(crate) async fn tools_catalog(ctx: &Arc<UiCtx>) -> RpcResult {
+    let tr = crate::translate::prefers_turkish(ctx);
     let specs = tool_registry(ctx).specs();
     let core: Vec<Value> = specs.iter().filter(|s| split_mcp(&s.name).is_none()).map(|s| tool_entry(s, "core")).collect();
     let mcp: Vec<Value> = specs.iter().filter(|s| split_mcp(&s.name).is_some()).map(|s| tool_entry(s, "plugin")).collect();
-    let mut groups = vec![json!({ "id": "core", "label": "Built-in tools", "source": "core", "tools": core })];
+    let mut groups = vec![json!({ "id": "core", "label": tools_text(tr, "Built-in tools"), "source": "core", "tools": core })];
     if !mcp.is_empty() {
-        groups.push(json!({ "id": "mcp", "label": "MCP servers", "source": "plugin", "pluginId": "mcp", "tools": mcp }));
+        groups.push(json!({ "id": "mcp", "label": tools_text(tr, "MCP servers"), "source": "plugin", "pluginId": "mcp", "tools": mcp }));
     }
-    Ok(json!({ "agentId": MAIN_AGENT, "profiles": [{ "id": "full", "label": "Full" }], "groups": groups }))
+    Ok(json!({ "agentId": MAIN_AGENT, "profiles": [{ "id": "full", "label": tools_text(tr, "Full") }], "groups": groups }))
 }

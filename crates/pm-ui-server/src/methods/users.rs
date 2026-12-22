@@ -11,6 +11,9 @@ use crate::wire::*;
 
 const PROFILE_ID: &str = "local";
 const PREFS_LIMIT: usize = 256;
+const PREF_KEY_MAX: usize = 200;
+/// One preference value, serialized (layouts and pinned lists are small; this keeps a runaway client from filling the store).
+const PREF_VALUE_MAX: usize = 256 * 1024;
 
 const KV_DISPLAY_NAME: &str = "polymind/display-name";
 
@@ -88,17 +91,20 @@ pub(crate) async fn prefs_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         }
     }
-    let existing = store.kv_list(KV_PREFS).await?.len();
-    let new_keys = {
-        let mut n = 0;
-        for (k, v) in &entries {
-            if !v.is_null() && store.kv_get(&format!("{KV_PREFS}{k}")).await?.is_none() {
-                n += 1;
-            }
+    for (k, v) in &entries {
+        if k.trim().is_empty() || k.len() > PREF_KEY_MAX {
+            return Err(RpcError::invalid(format!("preference names must be 1..{PREF_KEY_MAX} characters")));
         }
-        n
-    };
-    if existing + new_keys > PREFS_LIMIT {
+        if serde_json::to_string(v).map(|s| s.len()).unwrap_or(usize::MAX) > PREF_VALUE_MAX {
+            return Err(RpcError::invalid(format!("preference '{k}' is too large")));
+        }
+    }
+    let present: std::collections::HashSet<String> = store.kv_list(KV_PREFS).await?.into_iter().map(|(k, _)| k).collect();
+    let existing = present.len();
+    // Count what the store holds after this call: removals free room for additions in the same call.
+    let after = existing + entries.iter().filter(|(k, v)| !v.is_null() && !present.contains(&format!("{KV_PREFS}{k}"))).count()
+        - entries.iter().filter(|(k, v)| v.is_null() && present.contains(&format!("{KV_PREFS}{k}"))).count();
+    if after > PREFS_LIMIT && after > existing {
         return Err(RpcError::invalid("too many preferences").with_details(json!({ "code": "USER_PREFS_LIMIT_EXCEEDED", "limit": PREFS_LIMIT, "currentCount": existing })));
     }
     let mut keys = Vec::new();

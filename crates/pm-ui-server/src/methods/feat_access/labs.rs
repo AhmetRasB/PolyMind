@@ -12,6 +12,8 @@ use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
 
 const KV_FLAGS: &str = "labs/flags";
+/// The four flags that together make the token saver's configuration.
+const SAVER_IDS: &[&str] = &["tokenSaver", "toolCompaction", "terse", "historyCompaction"];
 
 struct Def {
     id: &'static str,
@@ -84,6 +86,13 @@ fn tool_of(s: &str) -> ToolCompaction {
 /// app keeps its own per-provider-tier defaults.
 fn push_token_saver(ctx: &UiCtx, flags: &serde_json::Map<String, Value>) {
     let get = |id: &str| flags.get(id).cloned().unwrap_or_else(|| default_value(def(id).expect("known flag")));
+    if !SAVER_IDS.iter().any(|id| flags.contains_key(*id)) {
+        // Nothing switched (or all reset): back to what the app starts with, the per-provider-tier defaults.
+        let mut c = CompactConfig::free_tier();
+        c.persist_dir = Some(super::data_subdir(ctx, "compact").to_string_lossy().into_owned());
+        ctx.deps.engine.set_compaction(Some((Compactor::from_config(&c), CompactSettings::default())));
+        return;
+    }
     if !get("tokenSaver").as_bool().unwrap_or(true) {
         ctx.deps.engine.set_compaction(None);
         return;

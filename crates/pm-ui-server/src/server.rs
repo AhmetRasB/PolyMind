@@ -71,11 +71,22 @@ impl UiServer {
             tracing::warn!("could not create the main session: {e}");
         }
 
+        self.ctx.closing.send_replace(false);
         let (tx, rx) = oneshot::channel::<()>();
         *self.shutdown.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx);
         let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(events) = self.ctx.deps.hub.take_receiver() {
-            tasks.push(tokio::spawn(crate::translate::run_loop(self.ctx.clone(), events)));
+        if let Some(mut events) = self.ctx.deps.hub.take_receiver() {
+            // The translator never ends on its own (the hub keeps its sender): it stops with the server and gives the
+            // receiver back, so `stop` does not wait for it and a later `start` translates again.
+            let ctx = self.ctx.clone();
+            let mut closing = self.ctx.closing.subscribe();
+            tasks.push(tokio::spawn(async move {
+                tokio::select! {
+                    _ = crate::translate::run_loop(ctx.clone(), &mut events) => {}
+                    _ = async { let _ = closing.wait_for(|c| *c).await; } => {}
+                }
+                ctx.deps.hub.restore_receiver(events);
+            }));
         }
         let app = AxumRouter::new().fallback(any(handler)).with_state(self.ctx.clone());
         tasks.push(tokio::spawn(async move {
@@ -134,6 +145,8 @@ impl UiServer {
 
     /// Stop serving and drop all connections.
     pub async fn stop(&self) {
+        // open WebSocket / phone sessions run in their own tasks, outside axum's graceful shutdown: tell them to close
+        self.ctx.closing.send_replace(true);
         if let Some(tx) = self.shutdown.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let _ = tx.send(());
         }
@@ -261,10 +274,12 @@ fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 + 1 && i + 3 <= b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
+        // byte-wise: slicing the `str` at i+1..i+3 panics when a multi-byte character follows the '%'
+        if b[i] == b'%' && i + 3 <= b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h << 4 | l);
                 i += 3;
                 continue;
             }
@@ -392,6 +407,18 @@ mod tests {
         assert!(safe_join(root, "/C:/Windows/win.ini").is_none());
         assert!(safe_join(root, "/a%00b").is_none());
         assert_eq!(safe_join(root, "/assets/x.js"), Some(root.join("assets").join("x.js")));
+    }
+
+    #[test]
+    fn percent_decoding_never_panics_on_multibyte_input() {
+        assert_eq!(percent_decode("a%20b"), "a b");
+        assert_eq!(percent_decode("%C3%A9"), "é");
+        assert_eq!(percent_decode("%aé"), "%aé");
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("x%"), "x%");
+        assert_eq!(percent_decode("x%4"), "x%4");
+        assert_eq!(percent_decode("%zz"), "%zz");
+        assert!(safe_join(Path::new("/srv/ui"), "/%a\u{e9}/x").is_some());
     }
 
     #[tokio::test]

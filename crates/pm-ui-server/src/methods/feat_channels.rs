@@ -47,6 +47,27 @@ const PAIRING_PER_CHANNEL: u64 = 20;
 const PAIRING_TTL_MS: u64 = 600_000;
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    let r = route(ctx, method, p).await?;
+    // Errors (and the simulated test's detail) are read by the user: they follow the UI language.
+    if !crate::translate::prefers_turkish(ctx) {
+        return Some(r);
+    }
+    Some(match r {
+        Err(mut e) => {
+            e.message = tr_message(&e.message);
+            Err(e)
+        }
+        Ok(mut v) if method == "polymind.channels.test" && v["simulated"] == true => {
+            if let Some(s) = v["detail"].as_str().map(tr_message) {
+                v["detail"] = json!(s);
+            }
+            Ok(v)
+        }
+        ok => ok,
+    })
+}
+
+async fn route(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     Some(match method {
         "polymind.channels.list" => list(ctx).await,
         "polymind.channels.save" => save(ctx, p).await,
@@ -63,6 +84,49 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "channels.logout" => upstream_logout(ctx, p).await,
         _ => return None,
     })
+}
+
+// ------------------------------------------------------------ Turkish messages
+
+/// English message -> Turkish. `{}` stands for the one variable part.
+const TR_MESSAGES: &[(&str, &str)] = &[
+    ("kind required", "Kanal türü gerekli."),
+    ("unknown channel type: {}", "Bilinmeyen kanal türü: {}"),
+    ("the type of an existing channel cannot be changed", "Var olan bir kanalın türü değiştirilemez."),
+    ("name must be 1-80 characters", "Ad 1-80 karakter olmalı."),
+    ("name required", "Ad gerekli."),
+    ("that agent does not exist", "Bu ajan yok."),
+    ("model must look like provider/model, polymind/auto or polymind/free", "Model sağlayıcı/model, polymind/auto ya da polymind/free biçiminde olmalı."),
+    ("an allowed sender is not valid", "İzin verilen gönderenlerden biri geçerli değil."),
+    ("at most {} allowed senders", "En fazla {} izinli gönderen eklenebilir."),
+    ("the outgoing URL must start with http:// or https://", "Giden adres http:// veya https:// ile başlamalı."),
+    ("the default destination is not valid", "Varsayılan hedef geçerli değil."),
+    ("That token is not valid: it must not contain spaces or line breaks.", "Bu anahtar geçerli değil: boşluk ya da satır sonu içermemeli."),
+    ("That app token is not valid: it must not contain spaces or line breaks.", "Bu uygulama anahtarı geçerli değil: boşluk ya da satır sonu içermemeli."),
+    ("{} must be text", "{} metin olmalı."),
+    ("a token is required before this channel can be turned on", "Bu kanalı açmadan önce bir anahtar (token) girin."),
+    ("Slack also needs the app-level token (xapp-...) for Socket Mode", "Slack, Socket Mode için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
+    ("the channel was not saved", "Kanal kaydedilemedi."),
+    ("that channel no longer exists", "Bu kanal artık yok."),
+    ("id required", "Kimlik gerekli."),
+    ("enabled required", "Açık/kapalı bilgisi gerekli."),
+    ("channelId required", "Kanal kimliği gerekli."),
+    ("code required", "Eşleştirme kodu gerekli."),
+    ("accountId required", "Hesap kimliği gerekli."),
+    ("requestId required", "İstek kimliği gerekli."),
+    ("The channel runtime is not attached to this server, so there are no pairing requests.", "Kanal çalışma ortamı bu sunucuya bağlı değil; bu yüzden eşleştirme isteği yok."),
+    ("This pairing request expired or was already handled.", "Bu eşleştirme isteğinin süresi doldu ya da zaten yanıtlandı."),
+    ("Simulated check (demo server): the token is stored, nothing was sent to the platform.", "Simülasyon denemesi (demo sunucusu): anahtar kayıtlı, platforma hiçbir şey gönderilmedi."),
+    ("No token is stored for this channel.", "Bu kanal için kayıtlı bir anahtar yok."),
+    ("Slack also needs the app-level token (xapp-...) before it can connect.", "Slack bağlanabilmek için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
+];
+
+fn tr_message(msg: &str) -> String {
+    // "<Platform> is not available: <reason>" (a kind Polymind does not ship)
+    if let Some(i) = KINDS.iter().find(|i| i.kind.is_none() && msg == format!("{} is not available: {}", i.label, i.reason)) {
+        return format!("{} kullanılamıyor: Polymind'da bu platform için bir bağlayıcı yok.", i.label);
+    }
+    super::feat_automation::tr_lookup(TR_MESSAGES, msg).unwrap_or_else(|| msg.to_string())
 }
 
 // ------------------------------------------------------------------ kinds
@@ -333,7 +397,8 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
 
 fn http_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
-    (l.starts_with("http://") || l.starts_with("https://")) && !l.contains(char::is_whitespace) && s.len() <= 2048
+    let host = l.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
+    (l.starts_with("http://") || l.starts_with("https://")) && !host.is_empty() && !l.contains(char::is_whitespace) && s.len() <= 2048
 }
 
 async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Result<SaveArgs, RpcError> {
@@ -520,9 +585,12 @@ async fn test(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Ok(json!({ "ok": r.ok, "detail": r.detail, "identity": r.identity, "simulated": false, "ms": t0.elapsed().as_millis() as u64, "testedAt": now() }));
     }
     // No channel runtime: a simulation that never touches the network.
-    let ok = row.token_hint.is_some() || row.cfg.kind == ChannelKind::Webhook;
+    let slack_app_missing = row.cfg.kind == ChannelKind::Slack && row.app_hint.is_none();
+    let ok = (row.token_hint.is_some() && !slack_app_missing) || row.cfg.kind == ChannelKind::Webhook;
     let detail = if ok {
         "Simulated check (demo server): the token is stored, nothing was sent to the platform."
+    } else if row.token_hint.is_some() {
+        "Slack also needs the app-level token (xapp-...) before it can connect."
     } else {
         "No token is stored for this channel."
     };
@@ -725,5 +793,17 @@ mod tests {
         assert!(http_url("https://example.com/hook"));
         assert!(!http_url("file:///etc/passwd"));
         assert!(!http_url("javascript:alert(1)"));
+        assert!(!http_url("https://"), "an address needs a host");
+        assert!(!http_url("http:///path"));
+        assert!(http_url("HTTP://example.com"));
+    }
+
+    #[test]
+    fn turkish_errors() {
+        assert_eq!(tr_message("that channel no longer exists"), "Bu kanal artık yok.");
+        assert_eq!(tr_message("at most 200 allowed senders"), "En fazla 200 izinli gönderen eklenebilir.");
+        let e = parse_kind("whatsapp").unwrap_err();
+        assert!(tr_message(&e.message).starts_with("WhatsApp kullanılamıyor"), "{}", tr_message(&e.message));
+        assert_eq!(tr_message("gateway exploded"), "gateway exploded");
     }
 }

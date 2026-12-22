@@ -320,3 +320,59 @@ async fn jobs_survive_a_restart_of_the_scheduler() {
     assert!(gw2.list_automations().await.iter().any(|a| a.name == "Keep"));
     assert_eq!(gw2.list_automation_runs(None).await.len(), 1);
 }
+
+#[tokio::test]
+async fn channel_delivery_one_shot_cleanup_and_turkish_errors() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+
+    // a (disabled, so nothing connects) Telegram channel; the UI names the platform, not the channel id
+    let ch = c.request("polymind.channels.save", json!({ "kind": "telegram", "name": "Team bot", "enabled": false })).await;
+    let cid = ch["channel"]["id"].as_str().unwrap().to_string();
+    let job = c
+        .request("cron.add", json!({
+            "name": "To Telegram", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "sessionTarget": "isolated", "wakeMode": "now",
+            "payload": { "kind": "agentTurn", "message": "hi" }, "delivery": { "mode": "announce", "channel": "telegram", "to": "42" },
+        }))
+        .await;
+    assert_eq!((job["delivery"]["channel"].clone(), job["delivery"]["accountId"].clone(), job["delivery"]["to"].clone()), (json!("telegram"), json!(cid), json!("42")));
+    // a platform with no channel is refused up front (it would only fail at delivery time)
+    let r = c.request_raw("cron.add", json!({ "name": "x", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" }, "delivery": { "mode": "announce", "channel": "slack" } })).await;
+    assert_eq!(r["ok"], false);
+    assert!(r["error"]["message"].as_str().unwrap().contains("no Slack channel"), "{r}");
+    // switching to a webhook does not keep the chat fields
+    let upd = c.request("cron.update", json!({ "id": job["id"], "patch": { "delivery": { "mode": "webhook", "to": "https://example.invalid/hook" } } })).await;
+    assert_eq!(upd["delivery"], json!({ "mode": "webhook", "to": "https://example.invalid/hook" }));
+
+    // a one-shot marked "delete after run" goes away after its scheduled run
+    let once = c
+        .request("cron.add", json!({ "name": "Once", "deleteAfterRun": true, "schedule": { "kind": "at", "at": "2020-01-01T00:00:00.000Z" }, "sessionTarget": "isolated", "payload": { "kind": "agentTurn", "message": "once" } }))
+        .await;
+    let oid = once["id"].as_str().unwrap().to_string();
+    wait_runs(&mut c, &oid, 1).await;
+    let mut gone = false;
+    for _ in 0..50 {
+        let l = c.request("cron.list", json!({ "query": "Once" })).await;
+        if l["total"] == 0 {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(gone, "the one-shot was not removed after its run");
+    assert_eq!(c.request_raw("cron.get", json!({ "id": oid })).await["ok"], false);
+
+    // a Turkish screen reads the errors in Turkish
+    let mut req = h.url.as_str().into_client_request().unwrap();
+    req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut tr = Client { ws, events: VecDeque::new(), next_id: 0 };
+    tr.read().await;
+    tr.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": "tr-TR", "auth": { "token": h.token } })).await;
+    let r = tr.request_raw("cron.get", json!({ "id": "nope" })).await;
+    assert_eq!(r["error"]["message"], "Otomasyon bulunamadı: nope");
+    let pv = tr.request("polymind.automation.preview", json!({ "schedule": { "kind": "every", "everyMs": 1000 } })).await;
+    assert_eq!(pv["error"], "Aralık en az 1 dakika olmalı.");
+    let r = tr.request_raw("polymind.channels.delete", json!({ "id": "nope" })).await;
+    assert_eq!(r["error"]["message"], "Bu kanal artık yok.");
+}

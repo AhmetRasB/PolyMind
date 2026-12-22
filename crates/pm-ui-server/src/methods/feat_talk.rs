@@ -117,8 +117,9 @@ impl Settings {
             self.mode = "continuous".into();
         }
         self.silence_ms = self.silence_ms.clamp(400, 4000);
-        self.voice.truncate(120);
-        self.session_key.truncate(200);
+        // By characters: `String::truncate` panics inside a multi-byte letter.
+        self.voice = self.voice.chars().take(120).collect();
+        self.session_key = self.session_key.chars().take(200).collect();
         self.style = self.style.chars().filter(|c| !matches!(c, '[' | ']' | '\n' | '\r')).take(200).collect();
     }
 
@@ -608,7 +609,8 @@ async fn transcribe_file(ctx: &UiCtx, path: &std::path::Path, language: Option<S
     let hub = media(ctx)?;
     let settings = load_settings(ctx).await;
     let chosen = model_override.unwrap_or(settings.stt_model);
-    let cands = candidates(ctx, MediaKind::Transcription, &chosen, ui_language.as_deref().or(language.as_deref())).await?;
+    // The spoken language (when known) decides which models fit; the page language is only the fallback.
+    let cands = candidates(ctx, MediaKind::Transcription, &chosen, language.as_deref().or(ui_language.as_deref())).await?;
     if cands.is_empty() {
         return Err(RpcError::unavailable(if chosen.is_empty() { "no transcription model is usable: add a free Gemini (Google AI Studio) or Groq key in Accounts & models, or start a local whisper server".to_string() } else { format!("{chosen} cannot be used for transcription right now") }));
     }
@@ -881,6 +883,13 @@ mod tests {
     fn style_is_cleaned() {
         let s = Settings::from_value(&json!({ "speechStyle": " [[cheerful]]\nslow " }));
         assert_eq!(s.style, "cheerfulslow");
+    }
+
+    #[test]
+    fn long_non_ascii_values_are_cut_by_characters() {
+        let s = Settings::from_value(&json!({ "voice": "ş".repeat(300), "sessionKey": "ğ".repeat(500) }));
+        assert_eq!(s.voice.chars().count(), 120);
+        assert_eq!(s.session_key.chars().count(), 200);
     }
 
     #[test]

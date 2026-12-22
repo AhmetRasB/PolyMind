@@ -124,8 +124,24 @@ async fn endpoints(ctx: &Arc<UiCtx>, p: &Value) -> Endpoints {
 
 fn is_loopback_url(u: &str) -> bool {
     let Some(rest) = u.strip_prefix("http://") else { return false };
-    let host = rest.split(['/', ':']).next().unwrap_or("");
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]")
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    // `http://localhost:1@other.host/` reaches `other.host`: user info is never accepted.
+    if authority.contains('@') {
+        return false;
+    }
+    // `[::1]:11434` / `[::1]` or `host:port` / `host`; `port` keeps its leading ':' (or is empty)
+    let (host, port) = match authority.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some(hp) => hp,
+            None => return false,
+        },
+        None => match authority.find(':') {
+            Some(i) => authority.split_at(i),
+            None => (authority, ""),
+        },
+    };
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    port_ok && matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 async fn hardware_cached(refresh: bool) -> pm_local::HardwareInfo {
@@ -177,11 +193,17 @@ fn publish(ctx: &UiCtx, payload: Value) {
     ctx.emit_event(EV_PROGRESS, payload);
 }
 
-fn register_job(kind: &'static str, runtime: &str, model: Option<&str>) -> (String, CancellationToken) {
+/// Registers a job unless the same work (same kind + runtime, and same model for pulls) is already running.
+/// Check and insert happen under one lock, so two quick clicks cannot start the same download twice.
+fn register_job(kind: &'static str, runtime: &str, model: Option<&str>) -> Option<(String, CancellationToken)> {
+    let mut s = st();
+    if s.jobs.values().any(|j| j.kind == kind && j.runtime == runtime && j.model.as_deref() == model) {
+        return None;
+    }
     let id = format!("{kind}-{}", uuid::Uuid::new_v4().simple());
     let cancel = CancellationToken::new();
-    st().jobs.insert(id.clone(), Job { kind, runtime: runtime.into(), model: model.map(String::from), cancel: cancel.clone(), last: Value::Null });
-    (id, cancel)
+    s.jobs.insert(id.clone(), Job { kind, runtime: runtime.into(), model: model.map(String::from), cancel: cancel.clone(), last: Value::Null });
+    Some((id, cancel))
 }
 
 fn jobs_json() -> Vec<Value> {
@@ -300,7 +322,7 @@ async fn pull(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     } else {
         None
     };
-    let (id, cancel) = register_job("pull", &runtime, Some(&model));
+    let (id, cancel) = register_job("pull", &runtime, Some(&model)).ok_or_else(|| RpcError::invalid(format!("{model} is already downloading")))?;
     let c = ctx.clone();
     let (jid, rt, m) = (id.clone(), runtime.clone(), model.clone());
     tokio::spawn(async move {
@@ -349,10 +371,7 @@ async fn install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid(plan.reason.clone().unwrap_or_else(|| "install it manually".into()))
             .with_details(json!({ "code": "MANUAL_INSTALL", "reason": "MANUAL_INSTALL", "url": plan.url })));
     };
-    if st().jobs.values().any(|j| j.kind == "install" && j.runtime == runtime) {
-        return Err(RpcError::invalid("an install is already in progress"));
-    }
-    let (id, cancel) = register_job("install", &runtime, None);
+    let (id, cancel) = register_job("install", &runtime, None).ok_or_else(|| RpcError::invalid("an install is already in progress"))?;
     let approval_id = new_id();
     let c = ctx.clone();
     let (jid, rt, cmd, name, aid) = (id.clone(), runtime.clone(), command.clone(), info.name.clone(), approval_id.clone());
@@ -442,4 +461,43 @@ async fn tune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = pm_local::tune::ollama_create_tuned(&ep.ollama, model, p_str(p, "name"), num_ctx, None).await.map_err(map_err)?;
     refresh_router(ctx).await;
     Ok(json!({ "ok": true, "name": name, "from": model, "numCtx": num_ctx, "modelfile": pm_local::tune::build_modelfile(model, num_ctx, None) }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_urls_only() {
+        for ok in ["http://localhost:11434", "http://127.0.0.1:1234/v1", "http://[::1]:11434", "http://LOCALHOST", "http://[::1]/api"] {
+            assert!(is_loopback_url(ok), "{ok}");
+        }
+        for bad in [
+            "https://localhost:11434",
+            "http://localhost:1@evil.example/",
+            "http://localhost@evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://evil.example/localhost",
+            "http://[::1",
+            "http://localhost:99999",
+            "http://localhost:",
+            "http://10.0.0.5:11434",
+        ] {
+            assert!(!is_loopback_url(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_same_job_cannot_be_registered_twice() {
+        let rt = "ollama";
+        let model = format!("test-model-{}", uuid::Uuid::new_v4().simple());
+        let (id, _) = register_job("pull", rt, Some(&model)).expect("first registration");
+        assert!(register_job("pull", rt, Some(&model)).is_none());
+        // another model of the same runtime is fine
+        let other = format!("{model}-b");
+        let (id2, _) = register_job("pull", rt, Some(&other)).expect("other model");
+        st().jobs.remove(&id);
+        st().jobs.remove(&id2);
+        assert!(register_job("pull", rt, Some(&model)).map(|(i, _)| st().jobs.remove(&i)).is_some());
+    }
 }

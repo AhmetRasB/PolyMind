@@ -870,9 +870,11 @@ fn is_marketplace_root(dir: &Path) -> bool {
 
 async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
-    let result = if let Some(rf) = p_str(p, "ref") {
+    // `{url, ref?}`: `ref` is then the git branch / tag, not a catalog entry, so the URL form is checked first.
+    let url_given = p_str(p, "url").is_some();
+    let result = if let Some(rf) = p_str(p, "ref").filter(|_| !url_given) {
         install_catalog_entry(ctx, &r, split_ref(rf)).await?.plugin
-    } else if let Some(path) = p_str(p, "path") {
+    } else if let Some(path) = p_str(p, "path").filter(|_| !url_given) {
         let dir = PathBuf::from(path);
         if !dir.is_dir() {
             return Err(RpcError::invalid(format!("folder not found: {path}")));
@@ -1071,7 +1073,8 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             errors.push(json!({ "name": c.name, "message": "a server with this name already exists (pass overwrite to replace it)" }));
             continue;
         }
-        c.enabled = true;
+        // Demo servers never start real programs: command servers are saved switched off.
+        c.enabled = !(super::polymind_studio::demo_no_spawn() && matches!(c.transport, McpTransport::Stdio { .. }));
         match ctx.deps.mcp.save(c).await {
             Ok(st) => {
                 imported.push(n.clone());

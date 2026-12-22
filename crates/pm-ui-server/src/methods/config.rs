@@ -128,6 +128,72 @@ fn aliases_value(a: &[ModelAlias]) -> Value {
     Value::Object(a.iter().map(|x| (x.handle.clone(), json!(target_to_string(&x.target)))).collect())
 }
 
+/// `polymind.aliases` (handle -> target string) back to aliases. An entry whose string still names the alias' current
+/// target keeps that target as is (its fallbacks are not shown in the document).
+fn aliases_from_doc(v: &Value, current: &[ModelAlias]) -> Result<Vec<ModelAlias>, RpcError> {
+    let obj = v.as_object().ok_or_else(|| issue("polymind.aliases", "expected an object handle -> model"))?;
+    let mut list: Vec<ModelAlias> = Vec::new();
+    for (h, t) in obj {
+        let path = format!("polymind.aliases.{h}");
+        let handle = h.trim().trim_start_matches('@').to_ascii_lowercase();
+        if handle.is_empty() || handle.len() > 32 || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            return Err(issue(&path, "alias handles may only use letters, digits, '-' and '_'"));
+        }
+        if list.iter().any(|a| a.handle == handle) {
+            return Err(issue(&path, format!("duplicate alias @{handle}")));
+        }
+        let s = t.as_str().ok_or_else(|| issue(&path, "expected a string"))?;
+        let target = match current.iter().find(|a| a.handle == handle && target_to_string(&a.target) == s.trim()) {
+            Some(a) => a.target.clone(),
+            None => parse_target(s).ok_or_else(|| issue(&path, format!("'{s}' is not provider/model")))?,
+        };
+        list.push(ModelAlias { handle, target });
+    }
+    Ok(list)
+}
+
+/// The engine settings the config document, the model picker and the routing page persist (`KV_SETTINGS`).
+pub(crate) const PERSISTED_ENGINE_KEYS: &[&str] = &["defaultTarget", "defaultPlanTarget", "routing", "autoApprove", "aliases", "globalInstructions", "checkpointsEnabled", "maxTurns"];
+
+/// Put the saved engine settings back into the running engine. Call once at start-up, before the first chat:
+/// without it the default model, routing, aliases, auto-approve, global instructions and checkpoints the user chose
+/// are lost on every restart. A value that no longer parses is skipped (the built-in default stays). Returns how many
+/// settings were applied.
+pub(crate) async fn restore_saved_settings(ctx: &UiCtx) -> usize {
+    let saved = match ctx.deps.store.kv_get(KV_SETTINGS).await {
+        Ok(Some(Value::Object(m))) => m,
+        _ => return 0,
+    };
+    let _g = ctx.config_lock.lock().await;
+    let (cfg, n) = settings_onto(ctx.deps.engine.config(), &saved);
+    if n > 0 {
+        ctx.deps.engine.update_config(cfg);
+    }
+    n
+}
+
+/// Overlay the saved settings on `cfg`, one key at a time.
+pub(crate) fn settings_onto(cfg: EngineConfig, saved: &Map<String, Value>) -> (EngineConfig, usize) {
+    let Ok(Value::Object(mut base)) = serde_json::to_value(&cfg) else { return (cfg, 0) };
+    let mut n = 0;
+    for k in PERSISTED_ENGINE_KEYS {
+        let Some(v) = saved.get(*k) else { continue };
+        let mut trial = base.clone();
+        trial.insert((*k).to_string(), v.clone());
+        match serde_json::from_value::<EngineConfig>(Value::Object(trial.clone())) {
+            Ok(c) if *k != "maxTurns" || (1..=1000).contains(&c.max_turns) => {
+                base = trial;
+                n += 1;
+            }
+            _ => tracing::warn!("ignoring saved setting '{k}': it no longer matches the current format"),
+        }
+    }
+    match serde_json::from_value::<EngineConfig>(Value::Object(base)) {
+        Ok(c) => (c, n),
+        Err(_) => (cfg, 0),
+    }
+}
+
 pub async fn build_doc(ctx: &UiCtx) -> ConfigDoc {
     let cfg = ctx.deps.engine.config();
     let mcp = ctx.deps.mcp.list().await;
@@ -205,6 +271,8 @@ pub(crate) fn restore_redacted(new: &mut Value, old: &Value) {
                     }
                 }
             }
+            // A sentinel with no saved secret behind it (renamed server or key) must never be stored as the value.
+            m.retain(|_, v| !is_sentinel(v));
         }
     }
 }
@@ -291,8 +359,11 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         return Err(issue("agents.entries", "agent profiles are managed in Polymind (Agents), not through the config document"));
     }
     let mut cfg: EngineConfig = ctx.deps.engine.config();
+    // Only sections that changed are parsed back: the document shows some values in a lossy string form (an alias'
+    // fallbacks, a plan model's fallbacks), so re-reading an untouched section would silently drop them.
+    let differs = |ptr: &str| old.pointer(ptr) != new.pointer(ptr);
 
-    if let Some(m) = new.pointer("/agents/defaults/model") {
+    if let Some(m) = new.pointer("/agents/defaults/model").filter(|_| differs("/agents/defaults/model")) {
         let (primary, fallbacks) = match m {
             Value::String(s) => (Some(s.clone()), vec![]),
             Value::Object(o) => (o.get("primary").and_then(Value::as_str).map(str::to_string), o.get("fallbacks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()),
@@ -306,34 +377,32 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             cfg.default_target = t;
         }
     }
-    cfg.default_plan_target = match new.pointer("/agents/defaults/planModel").and_then(Value::as_str) {
-        Some(s) if !s.is_empty() => Some(parse_target(s).ok_or_else(|| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
-        _ => None,
-    };
+    if differs("/agents/defaults/planModel") {
+        cfg.default_plan_target = match new.pointer("/agents/defaults/planModel") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => Some(parse_target(s).ok_or_else(|| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
+            Some(_) => return Err(issue("agents.defaults.planModel", "expected a string")),
+        };
+    }
     if let Some(pm) = new.get("polymind") {
-        if let Some(v) = pm.get("routing") {
+        let field = |k: &str| pm.get(k).filter(|_| differs(&format!("/polymind/{k}")));
+        if let Some(v) = field("routing") {
             cfg.routing = serde_json::from_value(v.clone()).map_err(|e| issue("polymind.routing", e.to_string()))?;
         }
-        if let Some(v) = pm.get("autoApprove") {
+        if let Some(v) = field("autoApprove") {
             cfg.auto_approve = serde_json::from_value(v.clone()).map_err(|e| issue("polymind.autoApprove", e.to_string()))?;
         }
-        if let Some(v) = pm.get("aliases") {
-            let obj = v.as_object().ok_or_else(|| issue("polymind.aliases", "expected an object handle -> model"))?;
-            let mut list = Vec::new();
-            for (h, t) in obj {
-                let s = t.as_str().ok_or_else(|| issue(&format!("polymind.aliases.{h}"), "expected a string"))?;
-                let target = parse_target(s).ok_or_else(|| issue(&format!("polymind.aliases.{h}"), format!("'{s}' is not provider/model")))?;
-                list.push(ModelAlias { handle: h.clone(), target });
-            }
-            cfg.aliases = list;
+        if let Some(v) = field("aliases") {
+            cfg.aliases = aliases_from_doc(v, &cfg.aliases)?;
         }
-        if let Some(b) = pm.get("checkpointsEnabled") {
+        if let Some(b) = field("checkpointsEnabled") {
             cfg.checkpoints_enabled = b.as_bool().ok_or_else(|| issue("polymind.checkpointsEnabled", "expected boolean"))?;
         }
-        if let Some(s) = pm.get("globalInstructions") {
+        if let Some(s) = field("globalInstructions") {
             cfg.global_instructions = s.as_str().ok_or_else(|| issue("polymind.globalInstructions", "expected string"))?.to_string();
         }
-        if let Some(n) = pm.get("maxTurns") {
+        if let Some(n) = field("maxTurns") {
             cfg.max_turns = n.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(|| issue("polymind.maxTurns", "expected 1..1000"))? as u32;
         }
     }
@@ -374,7 +443,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         _ => Map::new(),
     };
     if let Ok(Value::Object(c)) = serde_json::to_value(&cfg) {
-        for k in ["defaultTarget", "defaultPlanTarget", "routing", "autoApprove", "aliases", "globalInstructions", "checkpointsEnabled"] {
+        for &k in PERSISTED_ENGINE_KEYS {
             if let Some(v) = c.get(k) {
                 settings.insert(k.to_string(), v.clone());
             }
@@ -637,6 +706,57 @@ mod tests {
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["env"]["K"], "secret");
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["headers"]["A"], "b");
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["env"]["NEW"], "plain");
+    }
+
+    #[test]
+    fn echoed_sentinel_without_a_saved_secret_is_dropped() {
+        let old = json!({"mcp":{"servers":{"a":{"env":{"K":"secret"}}}}});
+        // the UI renamed the server: there is no saved value behind the sentinel any more
+        let mut new = json!({"mcp":{"servers":{"b":{"env":{"K":REDACTED,"P":"plain"}}}}});
+        restore_redacted(&mut new, &old);
+        assert_eq!(new["mcp"]["servers"]["b"]["env"], json!({"P":"plain"}));
+    }
+
+    #[test]
+    fn saved_settings_are_restored_key_by_key() {
+        let saved = json!({
+            "defaultTarget": {"type":"model","model":"groq/llama-3","fallbacks":["ovh/gpt-oss-120b"]},
+            "globalInstructions": "Be brief",
+            "checkpointsEnabled": false,
+            "maxTurns": 0,
+            "routing": "not an object",
+            "unrelated": 5,
+        });
+        let saved = saved.as_object().unwrap();
+        let (cfg, n) = settings_onto(EngineConfig::default(), saved);
+        assert_eq!(n, 3, "bad routing and an out-of-range maxTurns are skipped");
+        assert_eq!(cfg.global_instructions, "Be brief");
+        assert!(!cfg.checkpoints_enabled);
+        assert_eq!(cfg.max_turns, 60);
+        match &cfg.default_target {
+            RouteTarget::Model { model, fallbacks } => {
+                assert_eq!(model.to_string(), "groq/llama-3");
+                assert_eq!(fallbacks.len(), 1);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let (_, n) = settings_onto(EngineConfig::default(), &Map::new());
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn aliases_keep_their_fallbacks_and_handles_are_checked() {
+        let model: ModelRef = "anthropic/claude-x".parse().unwrap();
+        let fb: ModelRef = "openai/gpt-x".parse().unwrap();
+        let cur = vec![ModelAlias { handle: "claude".into(), target: RouteTarget::Model { model, fallbacks: vec![fb] } }];
+        let out = aliases_from_doc(&json!({"claude":"anthropic/claude-x","@Fast":"groq/llama"}), &cur).unwrap();
+        let get = |h: &str| out.iter().find(|a| a.handle == h).unwrap_or_else(|| panic!("{h} missing"));
+        assert!(matches!(&get("claude").target, RouteTarget::Model { fallbacks, .. } if fallbacks.len() == 1), "unchanged alias keeps fallbacks");
+        assert!(matches!(&get("fast").target, RouteTarget::Model { .. }), "'@Fast' is stored as 'fast'");
+        let changed = aliases_from_doc(&json!({"claude":"anthropic/claude-y"}), &cur).unwrap();
+        assert!(matches!(&changed[0].target, RouteTarget::Model { fallbacks, .. } if fallbacks.is_empty()));
+        assert!(aliases_from_doc(&json!({"bad handle":"a/b"}), &[]).is_err());
+        assert!(aliases_from_doc(&json!({"x":"a/b","@X":"a/c"}), &[]).is_err(), "duplicate after normalising");
     }
 
     #[test]

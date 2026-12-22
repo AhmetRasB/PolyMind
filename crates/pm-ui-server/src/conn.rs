@@ -34,7 +34,8 @@ const SCOPES: [&str; 6] = ["operator.admin", "operator.read", "operator.write", 
 /// Constant-time byte comparison.
 pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
-    let mut diff = (a.len() ^ b.len()) as u8;
+    // `(a.len() ^ b.len()) as u8` would drop the high bits: lengths 64 and 320 would compare "equal" on length.
+    let mut diff = u8::from(a.len() != b.len());
     for i in 0..a.len().max(b.len()) {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
@@ -164,6 +165,11 @@ pub(crate) async fn serve(ctx: Arc<UiCtx>, socket: WebSocket) {
 /// connection cap is reached.
 pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principal: Principal) {
     let io: &mut dyn FrameIo = &mut *io;
+    let mut closing = ctx.closing.subscribe();
+    if *closing.borrow_and_update() {
+        close(io, 1001, "server stopping").await;
+        return;
+    }
     let is_device = principal.is_device();
     let (counter, cap) = if is_device { (&ctx.remote_conns, MAX_REMOTE_SESSIONS) } else { (&ctx.conns, MAX_CONNECTIONS) };
     if counter.fetch_add(1, Ordering::SeqCst) >= cap {
@@ -226,7 +232,8 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     // POLYMIND: devices (list of connected UI clients; the Devices page can ask one to leave)
     let mut info = crate::clients::info_from_connect(&conn_id, &params, None, now());
     if let Principal::Device { id: device_id, name, .. } = &principal {
-        info.label = format!("{name} (via relay)");
+        let turkish = info.locale.as_deref().is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+        info.label = if turkish { format!("{name} (aktarıcı üzerinden)") } else { format!("{name} (via relay)") };
         info.mode = "remote".into();
         info.device_id = device_id.clone();
     }
@@ -341,6 +348,10 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                 close(io, 1001, "idle timeout").await;
                 break;
             }
+            _ = async { let _ = closing.wait_for(|c| *c).await; } => {
+                close(io, 1001, "server stopping").await;
+                break;
+            }
         }
     }
     // POLYMIND: devices (the screen is gone: tell the other pages)
@@ -359,6 +370,11 @@ mod tests {
         assert!(!ct_eq("abc", "abd"));
         assert!(!ct_eq("abc", "abcd"));
         assert!(!ct_eq("", "a"));
+        // a length difference that is a multiple of 256 must still differ (NUL padding after the real token)
+        let token = "0123456789abcdef0123456789abcdef";
+        let padded = format!("{token}{}", "\0".repeat(256));
+        assert!(!ct_eq(&padded, token));
+        assert!(!ct_eq(token, &padded));
     }
 
     #[test]

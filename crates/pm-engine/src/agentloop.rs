@@ -333,9 +333,13 @@ impl Engine {
             let message_id = new_id();
             let prefs = self.routing_for(&session);
             let usage_ctx = pm_types::usage_ctx::UsageCtx { session_id: Some(session.id.clone()), source: if rp.headless { "automation" } else { "chat" }.into() };
-            let res = pm_types::usage_ctx::scope(
-                usage_ctx,
-                self.stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel),
+            // the run id lets the router put it on the fallback events it emits for this call
+            let res = pm_types::usage_ctx::run_scope(
+                rp.run_id.clone(),
+                pm_types::usage_ctx::scope(
+                    usage_ctx,
+                    self.stream_turn(Some(EvCtx { run_id: &rp.run_id, session_id: &session.id, message_id: &message_id }), &target, &prefs, req, &rp.cancel),
+                ),
             )
             .await;
 
@@ -577,7 +581,7 @@ impl Engine {
                     session_id: ev.session_id.to_string(),
                     from: want.clone(),
                     to: model.clone(),
-                    reason: "router fallback".into(),
+                    reason: "unavailable: the router answered with another model".into(),
                 });
             }
         }

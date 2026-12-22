@@ -176,6 +176,21 @@ impl HeadlessRunner for EngineRunner {
     ) -> PmResult<(String, String)> {
         self.engine.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, policy).await
     }
+
+    /// The engine says itself whether the run was stopped, so the scheduler records a stopped automation as
+    /// cancelled without matching sessions or titles.
+    async fn run_outcome(
+        &self,
+        prompt: &str,
+        target: Option<RouteTarget>,
+        agent_profile_id: Option<&str>,
+        cwd: Option<PathBuf>,
+        session_id: Option<String>,
+        policy: Option<AutoApprove>,
+    ) -> PmResult<pm_gateway::HeadlessRunOutcome> {
+        let o = self.engine.run_headless_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
+    }
 }
 
 /// Build the core and start the loopback server. `static_dir` must contain the built UI (`index.html`).

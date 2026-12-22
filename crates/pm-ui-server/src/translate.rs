@@ -92,6 +92,14 @@ pub(crate) fn prefers_turkish(ctx: &UiCtx) -> bool {
 
 /// A slash command's English notice, in the user's language.
 pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
+    // failures quote the provider: redact them whatever the language
+    let scrubbed;
+    let msg = if ["Model error: ", "Compaction failed: ", "Automation '", "Could not restore files"].iter().any(|p| msg.starts_with(p)) {
+        scrubbed = pm_types::scrub_account_ids(msg);
+        scrubbed.as_str()
+    } else {
+        msg
+    };
     if !tr {
         return msg.to_string();
     }
@@ -305,6 +313,18 @@ pub(crate) fn localize_approval_payload(payload: &Value, turkish: bool) -> Value
     p
 }
 
+/// `f` with its payload also in the other language: `edit` turns a copy of the payload (in Turkish when `tr`) into
+/// the other language. Each connection then gets the one in its own language (S2-77).
+pub(crate) fn in_both(f: OutFrame, tr: bool, edit: impl FnOnce(&mut Value)) -> OutFrame {
+    let mut other = f.payload.clone();
+    edit(&mut other);
+    if other == f.payload {
+        f
+    } else {
+        f.with_other_language(tr, other)
+    }
+}
+
 /// The model switch of a run: asked-for model, the one answering now, why.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct RouteNote {
@@ -372,8 +392,12 @@ fn tags_of(msg: &str) -> Vec<String> {
     msg[start + 1..start + end].split(',').map(|t| t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()).collect()
 }
 
-/// Engine / router error text without internal jargon, with a hint on what to do.
+/// Engine / router error text without internal jargon, with a hint on what to do. Provider text that did not pass
+/// through the router (a CLI agent, a local runtime, a compaction call) is redacted here too: no account ids, e-mails,
+/// key fragments or billing links reach a screen or the history.
 pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
+    let scrubbed = pm_types::scrub_account_ids(msg);
+    let msg = scrubbed.as_str();
     if tr {
         if let Some(n) = turn_limit_of(msg) {
             return format!("{n} turdan sonra durduruldu (sınıra ulaşıldı). Devam etmek için yeni bir mesaj gönderin.");
@@ -713,7 +737,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     frames.push(r.chat("status", json!({ "phase": "starting_model" })));
                     if !slash {
                         for (_, m) in &early {
-                            frames.push(r.agent("notice", json!({ "phase": "warning", "message": slash_notice_text(m, tr), "code": notice_code(m) })));
+                            let f = r.agent("notice", json!({ "phase": "warning", "message": slash_notice_text(m, tr), "code": notice_code(m) }));
+                            frames.push(in_both(f, tr, |p| p["data"]["message"] = json!(slash_notice_text(m, !tr))));
                         }
                     }
                 }
@@ -908,6 +933,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             }
         }
         AgentEvent::Notice { level, message } => {
+            // a warning or error may quote a provider ("Model error: ...", "Compaction failed: ...")
+            let message = if level == NoticeLevel::Info { message } else { pm_types::scrub_account_ids(&message) };
             // `/model provider/x` to a provider without a key: say so now, not when the next message fails
             let message = match message.strip_prefix("Model switched to ").and_then(|r| r.split_once('/')) {
                 Some((provider, _)) => {
@@ -939,13 +966,14 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     Some((_, r)) => {
                         let shown = slash_notice_text(&message, tr);
                         let code = notice_code(&message);
-                        out = Some(if lower.contains("compact") {
+                        let f = if lower.contains("compact") {
                             r.agent("compaction", json!({ "phase": "end", "message": shown, "code": code }))
                         } else if level == NoticeLevel::Info {
                             r.agent("notice", json!({ "phase": "info", "message": shown, "code": code }))
                         } else {
                             r.agent("notice", json!({ "phase": "warning", "message": shown, "code": code }))
-                        });
+                        };
+                        out = Some(in_both(f, tr, |p| p["data"]["message"] = json!(slash_notice_text(&message, !tr))));
                     }
                     None => stash = true,
                 }
@@ -1189,8 +1217,9 @@ fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static 
         let n = r.route.clone().unwrap_or_else(|| RouteNote::new(from, to, code));
         let (f, t) = (n.from.to_string(), n.to.to_string());
         let wire = route_wire(&n.stored(), tr);
+        let other_wire = route_wire(&n.stored(), !tr);
         let hops = wire.as_ref().map(|w| w["hops"].clone()).unwrap_or(Value::Null);
-        frames.push(r.lifecycle(
+        let life = r.lifecycle(
             "fallback",
             json!({
                 "from": f, "to": t,
@@ -1199,9 +1228,15 @@ fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static 
                 "reasonCode": n.code, "reason": fallback_reason_text(n.code, tr),
                 "fallbacks": n.hops.len().max(1), "hops": hops,
             }),
-        ));
+        );
+        frames.push(in_both(life, tr, |p| {
+            p["data"]["reason"] = json!(fallback_reason_text(n.code, !tr));
+            p["data"]["hops"] = other_wire.as_ref().map(|w| w["hops"].clone()).unwrap_or(Value::Null);
+        }));
         let message = wire.and_then(|w| w["message"].as_str().map(str::to_string)).unwrap_or_else(|| fallback_notice(&f, &t, n.code, tr));
-        frames.push(r.agent("notice", json!({ "phase": "warning", "message": message })));
+        let other = other_wire.and_then(|w| w["message"].as_str().map(str::to_string)).unwrap_or_else(|| fallback_notice(&f, &t, n.code, !tr));
+        let notice = r.agent("notice", json!({ "phase": "warning", "message": message }));
+        frames.push(in_both(notice, tr, |p| p["data"]["message"] = json!(other)));
     }
     r.model = Some(to.clone());
 }
@@ -1301,7 +1336,15 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     if let Some(f) = wait {
         ctx.emit(f);
     }
-    ctx.emit(OutFrame::new(&format!("{}.approval.requested", kind.prefix()), payload));
+    // the other language: the warning line, and the title of a local install card
+    let mut other = localize_approval_payload(&payload, !tr);
+    if req.tool == LOCAL_INSTALL_TOOL {
+        let title = local_install_title(&req.input, !tr);
+        other["request"]["title"] = json!(title);
+        other["request"]["detail"] = json!(title);
+    }
+    let requested = OutFrame::new(&format!("{}.approval.requested", kind.prefix()), payload);
+    ctx.emit(in_both(requested, tr, |p| *p = other));
     // push hint for paired phones (no content, see docs/REMOTE_ACCESS.md section 6)
     ctx.remote().notify("approval");
 }
@@ -1425,6 +1468,7 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
     ensure_run(ctx, &run_id, &session_id, None).await;
     lk(slash_runs()).remove(&run_id);
     let tr = prefers_turkish(ctx);
+    let other_error = error.as_deref().map(|e| friendly_error(e, !tr));
     let error = error.map(|e| friendly_error(&e, tr));
     let mut frames = Vec::new();
     let oc_run;
@@ -1472,12 +1516,18 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
         }
         if let Some(e) = &error {
             status = "failed";
-            frames.push(r.lifecycle("error", json!({ "message": e, "error": e })));
+            let other = other_error.clone().unwrap_or_default();
+            let life = r.lifecycle("error", json!({ "message": e, "error": e }));
+            frames.push(in_both(life, tr, |p| {
+                p["data"]["message"] = json!(other);
+                p["data"]["error"] = json!(other);
+            }));
             let mut extra = json!({ "errorMessage": e, "errorKind": error_kind(e), "stopReason": "error" });
             if !r.text.is_empty() {
                 extra["message"] = live_assistant(&r.text, now());
             }
-            frames.push(r.chat("error", extra));
+            let chat = r.chat("error", extra);
+            frames.push(in_both(chat, tr, |p| p["errorMessage"] = json!(other)));
         } else if stop == StopReason::Cancelled {
             status = "killed";
             frames.push(r.lifecycle("end", json!({ "aborted": true })));
@@ -1505,6 +1555,7 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
                 m["usage"] = usage_json(&usage);
             }
             // which model answered, and why the one asked for did not
+            let other_route = r.route.as_ref().and_then(|n| route_wire(&n.stored(), !tr));
             if let Some(route) = r.route.as_ref().and_then(|n| route_wire(&n.stored(), tr)) {
                 if let Some(m) = msg.as_mut() {
                     m["polymindRoute"] = route.clone();
@@ -1514,7 +1565,15 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
             if let Some(m) = msg {
                 extra["message"] = m;
             }
-            frames.push(r.chat("final", extra));
+            let fin = r.chat("final", extra);
+            frames.push(in_both(fin, tr, |p| {
+                if let Some(o) = other_route {
+                    if p["message"].is_object() {
+                        p["message"]["polymindRoute"] = o.clone();
+                    }
+                    p["polymindRoute"] = o;
+                }
+            }));
         }
         r.terminal_sent = true;
     }
@@ -1727,6 +1786,34 @@ mod tests {
         assert!(t.starts_with("Yerel model bulunamadı") && !t.contains("[\""), "{t}");
         assert!(friendly_error(local, false).starts_with("No local model"));
         assert_eq!(friendly_error("boom", true), "boom");
+    }
+
+    #[test]
+    fn fallback_frames_carry_both_languages() {
+        let mut r = RunState::new("R".into(), "s".into(), "agent:main:main".into(), "main".into(), None);
+        let (a, b): (ModelRef, ModelRef) = ("groq/a".parse().unwrap(), "cerebras/b".parse().unwrap());
+        let mut frames = Vec::new();
+        apply_route(&mut r, &a, &b, "rate_limit", true, &mut frames);
+        let notice = frames.iter().find(|f| f.payload["stream"] == "notice").unwrap();
+        assert!(notice.payload_for(true)["data"]["message"].as_str().unwrap().starts_with("Yanıtı cerebras/b veriyor"));
+        assert!(notice.payload_for(false)["data"]["message"].as_str().unwrap().starts_with("cerebras/b is answering"));
+        let life = frames.iter().find(|f| f.payload["data"]["phase"] == "fallback").unwrap();
+        assert_eq!(life.payload_for(false)["data"]["reason"], fallback_reason_text("rate_limit", false));
+        assert_eq!(life.payload_for(false)["seq"], life.payload_for(true)["seq"]);
+    }
+
+    #[test]
+    fn provider_text_outside_the_router_is_redacted() {
+        // a CLI agent or local runtime error that never passed through the router
+        let raw = "Rate limit reached in organization org_01HZX9ABCDEF2345 for key sk-proj-********************wxyz9";
+        for tr in [false, true] {
+            let t = friendly_error(raw, tr);
+            assert!(!t.contains("org_01HZX9ABCDEF2345") && !t.contains("wxyz9") && !t.contains("sk-proj"), "{t}");
+            assert!(t.contains("[id]") && t.contains("[key]"), "{t}");
+            // the engine's "Model error: ..." notice goes the same way, in both languages
+            let n = slash_notice_text(&format!("Model error: {raw}"), tr);
+            assert!(!n.contains("org_01HZX9ABCDEF2345") && !n.contains("wxyz9"), "{n}");
+        }
     }
 
     #[test]

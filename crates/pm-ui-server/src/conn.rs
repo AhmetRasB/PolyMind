@@ -23,6 +23,16 @@ pub(crate) const MAX_PAYLOAD: usize = 26_214_400;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets that send nothing (no request, no ping) for this long are closed; the UI reconnects on its own.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// A frame the peer has not taken within this time ends the connection: a stuck or very slow reader must not keep a
+/// connection task (and everything queued for it) alive.
+#[cfg(not(test))]
+const WRITE_TIMEOUT: Duration = Duration::from_secs(20);
+#[cfg(test)]
+const WRITE_TIMEOUT: Duration = Duration::from_millis(300);
+/// Replies per connection that are being worked on or wait to be written. When it is full the connection reads no new
+/// request until a reply is written, so a client that sends fast but reads slowly cannot make the server buffer
+/// without limit.
+const SEND_QUEUE: usize = 64;
 /// Maximum simultaneous WebSocket connections.
 pub(crate) const MAX_CONNECTIONS: usize = 16;
 /// Failed `approval.resolve` calls tolerated per connection before it is closed.
@@ -107,11 +117,18 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
 }
 
 async fn close(io: &mut dyn FrameIo, code: u16, reason: &str) {
-    io.close(code, reason).await;
+    let _ = tokio::time::timeout(WRITE_TIMEOUT, io.close(code, reason)).await;
 }
 
+/// Send one frame; `false` when the peer is gone or did not take it within [`WRITE_TIMEOUT`].
 async fn send_text(io: &mut dyn FrameIo, s: String) -> bool {
-    io.send_text(s).await
+    match tokio::time::timeout(WRITE_TIMEOUT, io.send_text(s)).await {
+        Ok(ok) => ok,
+        Err(_) => {
+            tracing::warn!("UI connection did not take a frame within {WRITE_TIMEOUT:?}; closing it");
+            false
+        }
+    }
 }
 
 fn parse_req(text: &str) -> Option<(String, String, Value)> {
@@ -329,7 +346,9 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     audit(&ctx, &principal, "connected");
 
     // ---- main loop
-    let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+    // never full: at most SEND_QUEUE replies are in flight (`queued`), and no request is read while that many are
+    let (done_tx, mut done_rx) = mpsc::channel::<Done>(SEND_QUEUE);
+    let mut queued = 0usize;
     let mut tick = tokio::time::interval(Duration::from_millis(ctx.cfg.tick_interval_ms.max(50)));
     tick.tick().await;
     let mut approval_failures = 0u32;
@@ -339,7 +358,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     tokio::pin!(idle);
     loop {
         tokio::select! {
-            incoming = io.recv() => {
+            incoming = io.recv(), if queued < SEND_QUEUE => {
                 idle.as_mut().reset(tokio::time::Instant::now() + IDLE_TIMEOUT);
                 match incoming {
                     Inbound::Text(t) => {
@@ -351,7 +370,8 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                             Frame::Req(id, method, params) => (id, method, params),
                             Frame::BadReq(id) => {
                                 let e = RpcError::invalid("malformed request: a request needs type \"req\", an id and a method").with_detail_code("malformed_request");
-                                let _ = done_tx.send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
+                                queued += 1;
+                                let _ = done_tx.try_send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
                                 continue;
                             }
                             Frame::Other => continue,
@@ -380,18 +400,22 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                     last_rate_audit = Some(Instant::now());
                                     audit(&ctx, &principal, "rate_limited");
                                 }
-                                let _ = done_tx.send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
+                                queued += 1;
+                                let _ = done_tx.try_send(Done { frame: res_err(&id, &e), release: None, bad_approval: false });
                                 continue;
                             }
                         }
                         let ctx2 = ctx.clone();
                         let tx = done_tx.clone();
+                        queued += 1;
                         let who = effective_principal(&ctx, &principal);
                         tokio::spawn(async move {
                             let is_approval = method == "approval.resolve";
-                            let d = match crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params)).await {
+                            let d = match crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params.clone())).await {
                                 Ok(r) => {
                                     crate::logcap::note_rpc_ok(&ctx2.boot_id); // POLYMIND: logs (Debug page)
+                                    // other windows learn about the change (grants, templates, worktrees)
+                                    crate::changes::after_method(&ctx2, &method, &params, &r.payload);
                                     Done { frame: res_ok(&id, r.payload), release: r.release, bad_approval: false }
                                 }
                                 Err(e) => {
@@ -400,7 +424,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                     Done { frame: res_err(&id, &e), release: None, bad_approval: is_approval && e.code != codes::NEEDS_DESKTOP_CONFIRM }
                                 }
                             };
-                            if let Err(mpsc::error::SendError(d)) = tx.send(d) {
+                            if let Err(mpsc::error::SendError(d)) = tx.send(d).await {
                                 // connection is gone: still release held run frames
                                 if let Some(k) = d.release {
                                     ctx2.release_hold(&k);
@@ -408,12 +432,15 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                             }
                         });
                     }
-                    Inbound::Ping(p) => { io.send_pong(p).await; }
+                    Inbound::Ping(p) => {
+                        if tokio::time::timeout(WRITE_TIMEOUT, io.send_pong(p)).await.is_err() { break; }
+                    }
                     Inbound::Closed => break,
                     Inbound::Pong | Inbound::Other => {}
                 }
             }
             Some(d) = done_rx.recv() => {
+                queued = queued.saturating_sub(1);
                 let ok = send_text(io, d.frame).await;
                 if let Some(k) = d.release {
                     ctx.release_hold(&k);
@@ -431,7 +458,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                 match ev {
                     Ok(f) => {
                         if !policy::event_allowed(&principal, &f.event) { continue; }
-                        if !send_text(io, event_frame(&f.event, &f.payload)).await { break; }
+                        if !send_text(io, event_frame(&f.event, f.payload_for(turkish))).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
                         tracing::warn!("UI connection lagged by {n} events; closing so the UI resyncs");
@@ -475,6 +502,208 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Mutex;
+
+    /// Providers that offer their catalog models and refuse every chat (these tests make no model call).
+    struct Offline(pm_types::ProviderConfig);
+    #[async_trait::async_trait]
+    impl pm_types::Provider for Offline {
+        fn config(&self) -> &pm_types::ProviderConfig {
+            &self.0
+        }
+        async fn list_models(&self) -> Result<Vec<pm_types::ModelInfo>, pm_types::ProviderError> {
+            Ok(self.0.default_models.clone())
+        }
+        async fn chat_stream(&self, _req: pm_types::ChatRequest, _c: pm_types::CancellationToken) -> Result<pm_types::ChatStream, pm_types::ProviderError> {
+            Err(pm_types::ProviderError::Network { message: "offline test provider".into() })
+        }
+    }
+    struct NoProviders;
+    impl pm_types::ProviderFactory for NoProviders {
+        fn build(&self, cfg: &pm_types::ProviderConfig, _key: Option<String>) -> Arc<dyn pm_types::Provider> {
+            Arc::new(Offline(cfg.clone()))
+        }
+    }
+
+    async fn test_ctx() -> Arc<UiCtx> {
+        let store = pm_store::SqliteStore::open_in_memory().unwrap();
+        let hub = crate::UiEventHub::new();
+        let gate = Arc::new(crate::UiPermissionGate::new());
+        let router = pm_router::Router::new(store.clone(), Arc::new(pm_router::MemorySecrets::new()), Arc::new(NoProviders), pm_router::Router::builtin_catalog()).await.unwrap();
+        let tools: Arc<dyn pm_types::ToolRegistry> = Arc::new(pm_types::StaticTools(vec![]));
+        let engine = pm_engine::Engine::new(
+            pm_engine::EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+            pm_engine::EngineConfig::default(),
+        );
+        let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+        let deps = crate::UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+        UiCtx::new(deps, crate::UiConfig { tick_interval_ms: 60_000, ..Default::default() }, "probe-token".into())
+    }
+
+    /// How the probe's peer reads: at once, slowly, or not at all once the handshake is done.
+    #[derive(Clone, Copy)]
+    enum Reader {
+        Slow(Duration),
+        Stuck,
+    }
+
+    #[derive(Default)]
+    struct Seen {
+        received: AtomicUsize,
+        replies: AtomicUsize,
+        max_outstanding: AtomicUsize,
+        closed: Mutex<Option<u16>>,
+        frames: Mutex<Vec<String>>,
+    }
+
+    /// A transport whose reader is slow or stuck after `hello-ok`, counting requests read and replies written.
+    struct ProbeIo {
+        rx: mpsc::Receiver<String>,
+        reader: Reader,
+        sent: usize,
+        seen: Arc<Seen>,
+    }
+
+    #[async_trait::async_trait]
+    impl FrameIo for ProbeIo {
+        async fn recv(&mut self) -> Inbound {
+            match self.rx.recv().await {
+                Some(t) => {
+                    self.seen.received.fetch_add(1, Ordering::SeqCst);
+                    Inbound::Text(t)
+                }
+                None => std::future::pending().await,
+            }
+        }
+        async fn send_text(&mut self, text: String) -> bool {
+            self.sent += 1;
+            self.seen.frames.lock().unwrap().push(text.clone());
+            // challenge and hello-ok go through at once
+            if self.sent > 2 {
+                match self.reader {
+                    Reader::Slow(d) => tokio::time::sleep(d).await,
+                    Reader::Stuck => std::future::pending::<()>().await,
+                }
+                if text.contains("\"type\":\"res\"") {
+                    let replies = self.seen.replies.fetch_add(1, Ordering::SeqCst) + 1;
+                    // requests of the probe (the connect is not counted in either) read but not yet answered
+                    let open = self.seen.received.load(Ordering::SeqCst).saturating_sub(1 + replies);
+                    self.seen.max_outstanding.fetch_max(open, Ordering::SeqCst);
+                }
+            }
+            true
+        }
+        async fn send_pong(&mut self, _payload: Vec<u8>) {}
+        async fn close(&mut self, code: u16, _reason: &str) {
+            self.seen.closed.lock().unwrap().get_or_insert(code);
+        }
+    }
+
+    fn probe(reader: Reader, requests: usize) -> (ProbeIo, Arc<Seen>, mpsc::Sender<String>) {
+        probe_in(reader, requests, "en")
+    }
+
+    fn probe_in(reader: Reader, requests: usize, locale: &str) -> (ProbeIo, Arc<Seen>, mpsc::Sender<String>) {
+        let (tx, rx) = mpsc::channel(requests + 2);
+        let seen = Arc::new(Seen::default());
+        let connect = json!({ "type": "req", "id": "c", "method": "connect", "params": { "minProtocol": 4, "maxProtocol": 4, "locale": locale, "auth": { "token": "probe-token" } } });
+        tx.try_send(connect.to_string()).unwrap();
+        for i in 0..requests {
+            tx.try_send(json!({ "type": "req", "id": format!("r{i}"), "method": "health", "params": {} }).to_string()).unwrap();
+        }
+        (ProbeIo { rx, reader, sent: 0, seen: seen.clone() }, seen, tx)
+    }
+
+    /// A client that sends many requests and reads slowly: the server stops reading at SEND_QUEUE replies in flight
+    /// instead of buffering every reply, and still answers all of them.
+    #[tokio::test]
+    async fn a_slow_reader_gets_backpressure_not_a_growing_queue() {
+        let ctx = test_ctx().await;
+        let n = 300;
+        let (io, seen, _tx) = probe(Reader::Slow(Duration::from_millis(2)), n);
+        let task = tokio::spawn(serve_io(ctx, Box::new(io), Principal::Local));
+        for _ in 0..1000 {
+            if seen.replies.load(Ordering::SeqCst) >= n {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(seen.replies.load(Ordering::SeqCst), n, "every request is answered");
+        let max = seen.max_outstanding.load(Ordering::SeqCst);
+        assert!(max <= SEND_QUEUE + 1, "{max} replies were waiting (limit {SEND_QUEUE})");
+        task.abort();
+    }
+
+    /// A change in one window reaches the others: tab A deletes a template, tab B is told without asking.
+    #[tokio::test]
+    async fn a_template_deleted_in_one_window_is_announced_to_the_other() {
+        let ctx = test_ctx().await;
+        let (b_io, b_seen, _b_tx) = probe(Reader::Slow(Duration::ZERO), 0);
+        let b = tokio::spawn(serve_io(ctx.clone(), Box::new(b_io), Principal::Local));
+        let (a_io, a_seen, a_tx) = probe(Reader::Slow(Duration::ZERO), 0);
+        let a = tokio::spawn(serve_io(ctx, Box::new(a_io), Principal::Local));
+        for _ in 0..200 {
+            if a_seen.frames.lock().unwrap().len() >= 2 && b_seen.frames.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        a_tx.send(json!({ "type": "req", "id": "d", "method": "polymind.templates.delete", "params": { "id": "t1" } }).to_string()).await.unwrap();
+        let mut told = None;
+        for _ in 0..300 {
+            told = b_seen.frames.lock().unwrap().iter().find(|f| f.contains(&format!("\"event\":\"{}\"", crate::changes::TEMPLATES_CHANGED))).cloned();
+            if told.is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let told: Value = serde_json::from_str(&told.expect("window B was not told")).unwrap();
+        assert_eq!(told["event"], crate::changes::TEMPLATES_CHANGED, "{told}");
+        assert_eq!((told["payload"]["reason"].as_str(), told["payload"]["id"].as_str()), (Some("delete"), Some("t1")));
+        a.abort();
+        b.abort();
+    }
+
+    /// A Turkish window stays Turkish after an English one connects: each gets a broadcast in its own language.
+    #[tokio::test]
+    async fn broadcasts_follow_each_windows_language() {
+        let ctx = test_ctx().await;
+        let (tr_io, tr_seen, _t) = probe_in(Reader::Slow(Duration::ZERO), 0, "tr-TR");
+        let tr_task = tokio::spawn(serve_io(ctx.clone(), Box::new(tr_io), Principal::Local));
+        let (en_io, en_seen, _e) = probe_in(Reader::Slow(Duration::ZERO), 0, "en-US");
+        let en_task = tokio::spawn(serve_io(ctx.clone(), Box::new(en_io), Principal::Local));
+        for _ in 0..200 {
+            if tr_seen.frames.lock().unwrap().len() >= 2 && en_seen.frames.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // a broadcast built in English (as when the English window connected last): the Turkish one still reads Turkish
+        let f = crate::OutFrame::new("agent", json!({ "data": { "message": "Checkpoint restored" } }));
+        ctx.emit(crate::translate::in_both(f, false, |p| p["data"]["message"] = json!("Kontrol noktası geri yüklendi")));
+        let got = |seen: &Seen| seen.frames.lock().unwrap().iter().find(|f| f.contains("\"event\":\"agent\"")).cloned();
+        for _ in 0..200 {
+            if got(&tr_seen).is_some() && got(&en_seen).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(got(&tr_seen).expect("TR window got nothing").contains("Kontrol noktası geri yüklendi"));
+        assert!(got(&en_seen).expect("EN window got nothing").contains("Checkpoint restored"));
+        tr_task.abort();
+        en_task.abort();
+    }
+
+    /// A client that stops reading: the connection ends after the write timeout instead of living on.
+    #[tokio::test]
+    async fn a_stuck_reader_is_dropped_after_the_write_timeout() {
+        let ctx = test_ctx().await;
+        let (io, seen, _tx) = probe(Reader::Stuck, 500);
+        let task = tokio::spawn(serve_io(ctx, Box::new(io), Principal::Local));
+        tokio::time::timeout(Duration::from_secs(10), task).await.expect("connection still open with a stuck reader").unwrap();
+        assert!(seen.received.load(Ordering::SeqCst) <= SEND_QUEUE + 2, "kept reading requests nobody will get answers to");
+    }
 
     #[test]
     fn constant_time_compare() {

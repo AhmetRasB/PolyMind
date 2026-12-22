@@ -1968,3 +1968,56 @@ async fn an_answer_keeps_its_tokens_and_timing() {
     assert_eq!(meta["stats"]["outputTokens"], 5);
     assert!(meta["stats"]["ttftMs"].is_u64() && meta["stats"]["durationMs"].is_u64(), "{meta}");
 }
+
+/// A router that switches models itself (like pm-router on Auto) and reports it the way pm-router does: run and
+/// session id from the caller's usage scopes.
+struct SwitchingRouter {
+    events: Arc<Mutex<Vec<AgentEvent>>>,
+}
+
+#[async_trait::async_trait]
+impl ModelRouter for SwitchingRouter {
+    async fn chat_stream(&self, _: &RouteTarget, _: &RoutingPrefs, req: ChatRequest, _: CancellationToken) -> Result<(ModelRef, ChatStream), ProviderError> {
+        if !is_title(&req) {
+            let run_id = pm_types::usage_ctx::current_run_id().unwrap_or_default();
+            let session_id = pm_types::usage_ctx::current().and_then(|c| c.session_id).unwrap_or_default();
+            self.events.lock().unwrap().push(AgentEvent::ModelFallback { run_id, session_id, from: mref("a/one"), to: mref("b/two"), reason: "rate limited".into() });
+        }
+        Ok((mref("b/two"), Box::pin(futures::stream::iter(text_events("ok").into_iter().map(Ok)))))
+    }
+    async fn list_models(&self) -> Vec<ModelInfo> {
+        vec![info("a/one", 128_000, true), info("b/two", 128_000, true)]
+    }
+    async fn get_model(&self, m: &ModelRef) -> Option<ModelInfo> {
+        self.list_models().await.into_iter().find(|i| i.model_ref() == *m)
+    }
+    async fn refresh(&self) -> Result<(), ProviderError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn router_fallback_events_carry_the_run_id() {
+    let store = Arc::new(MemStore::default());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let engine = engine_with(Arc::new(SwitchingRouter { events: events.clone() }), None, store, events.clone());
+    let s = engine.create_session(CreateSessionArgs::default()).await.unwrap();
+    let run = engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
+    for _ in 0..500 {
+        if events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunFinished { run_id, .. } if *run_id == run)) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let evs = events.lock().unwrap();
+    let fb: Vec<_> = evs.iter().filter_map(|e| if let AgentEvent::ModelFallback { run_id, session_id, .. } = e { Some((run_id.clone(), session_id.clone())) } else { None }).collect();
+    assert!(!fb.is_empty());
+    assert!(fb.iter().all(|(r, sid)| *r == run && *sid == s.id), "{fb:?} run {run}");
+    // the engine's own event for the switch (asked for anthropic/claude, b/two answered) has no internal jargon
+    let engine_reason = evs.iter().find_map(|e| match e {
+        AgentEvent::ModelFallback { from, reason, .. } if *from == mref("anthropic/claude") => Some(reason.clone()),
+        _ => None,
+    });
+    let engine_reason = engine_reason.expect("the engine reports the switch");
+    assert!(!engine_reason.contains("router fallback") && engine_reason.starts_with("unavailable"), "{engine_reason}");
+}

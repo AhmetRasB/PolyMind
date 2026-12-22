@@ -176,6 +176,12 @@ impl pm_gateway::HeadlessRunner for DevRunner {
     async fn run_with_policy(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>) -> PmResult<(String, String)> {
         self.engine.run_headless_with(prompt, target, agent_profile_id, cwd, session_id, policy).await
     }
+
+    /// The engine's own outcome: a stopped automation is recorded as cancelled (S2-139).
+    async fn run_outcome(&self, prompt: &str, target: Option<RouteTarget>, agent_profile_id: Option<&str>, cwd: Option<PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>) -> PmResult<pm_gateway::HeadlessRunOutcome> {
+        let o = self.engine.run_headless_outcome(prompt, target, agent_profile_id, cwd, session_id, policy).await?;
+        Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
+    }
 }
 
 // ------------------------------------------------------------------ --demo

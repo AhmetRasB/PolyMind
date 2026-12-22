@@ -13,15 +13,30 @@ pub struct OutFrame {
     pub payload: Value,
     /// Run this frame belongs to (used to hold run frames back until the `chat.send` ack is written).
     pub run_key: Option<String>,
+    /// The same payload in the other UI language, for a frame that carries text for people: `(payload_is_turkish,
+    /// other)`. Each connection sends the one in its own language (S2-77). `None` = the payload has no such text.
+    pub other_language: Option<(bool, Value)>,
 }
 
 impl OutFrame {
     pub fn new(event: &str, payload: Value) -> Self {
-        Self { event: event.to_string(), payload, run_key: None }
+        Self { event: event.to_string(), payload, run_key: None, other_language: None }
     }
     pub fn for_run(mut self, run: &str) -> Self {
         self.run_key = Some(run.to_string());
         self
+    }
+    /// Attach the payload in the other language: `payload_is_turkish` says which one `self.payload` is.
+    pub fn with_other_language(mut self, payload_is_turkish: bool, other: Value) -> Self {
+        self.other_language = Some((payload_is_turkish, other));
+        self
+    }
+    /// The payload for a reader of `turkish`.
+    pub fn payload_for(&self, turkish: bool) -> &Value {
+        match &self.other_language {
+            Some((payload_tr, other)) if *payload_tr != turkish => other,
+            _ => &self.payload,
+        }
     }
 }
 
@@ -88,5 +103,20 @@ impl UiEventHub {
     /// (events emitted meanwhile wait in the channel).
     pub(crate) fn restore_receiver(&self, rx: mpsc::UnboundedReceiver<AgentEvent>) {
         *self.shared.rx.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn each_reader_gets_its_own_language() {
+        let f = OutFrame::new("agent", json!({ "m": "Merhaba" })).with_other_language(true, json!({ "m": "Hello" }));
+        assert_eq!(f.payload_for(true)["m"], "Merhaba");
+        assert_eq!(f.payload_for(false)["m"], "Hello");
+        let plain = OutFrame::new("tick", json!({ "ts": 1 }));
+        assert_eq!(plain.payload_for(true), plain.payload_for(false));
     }
 }

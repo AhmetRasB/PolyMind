@@ -627,7 +627,7 @@ impl UiCtx {
     /// `sessions.changed` for a session whose row exists.
     pub async fn emit_session_changed(&self, meta: &SessionMeta, reason: &str) {
         let row = self.row_for(meta).await;
-        self.emit(OutFrame::new(
+        let frame = OutFrame::new(
             "sessions.changed",
             json!({
                 "sessionKey": row["key"],
@@ -637,7 +637,24 @@ impl UiCtx {
                 "session": row,
                 "ts": now(),
             }),
-        ));
+        );
+        // a seeded title ("Main", "New chat") in the other language for windows that run in it (S2-77)
+        let tr = crate::translate::prefers_turkish(self);
+        let other_title = if self.is_main(&meta.id) && meta.title == MAIN_TITLE {
+            Some(main_title(!tr).to_string())
+        } else if seeded_title(&meta.title, tr).is_some() || seeded_title(&meta.title, !tr).is_some() {
+            Some(seeded_title(&meta.title, !tr).unwrap_or_else(|| meta.title.clone()))
+        } else {
+            None
+        };
+        let frame = match other_title {
+            Some(t) => crate::translate::in_both(frame, tr, |p| {
+                p["session"]["displayName"] = json!(t);
+                p["session"]["derivedTitle"] = json!(t);
+            }),
+            None => frame,
+        };
+        self.emit(frame);
     }
 
     pub fn is_default_gateway(&self) -> bool {

@@ -270,6 +270,9 @@ fn unique_suffix() -> String {
     format!("{}-{}-{nanos}", std::process::id(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Held while an install swaps its staging folder in and reads the result back.
+static SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Puts the finished `staging` folder in place of `target`. The previous `target` is moved aside first and only
 /// deleted once the new one is in place; if the swap fails it is put back, so a failed reinstall never loses the
 /// installed copy.
@@ -893,6 +896,8 @@ pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
+    // two installs of the same plugin at once: the swap and the read-back must not interleave
+    let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
     replace_dir(&staging, &target)?;
     read_plugin(&target)
 }
@@ -939,7 +944,6 @@ pub fn install_skill_dir_with(roots: &Roots, src: &Path, replace: bool) -> PmRes
     }
     // Two installs of the same skill at once: the swap and the read-back must not interleave, or one of them reads
     // the folder while the other has it moved away.
-    static SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
     replace_dir(&staging, &target)?;
     read_skill_dir(&target, SkillSource::User, None).ok_or_else(|| PmError::other("install failed"))
@@ -1309,6 +1313,40 @@ mod tests {
         install_skill_dir(&roots, &s1).unwrap();
         assert!(install_skill_dir(&roots, &s2).unwrap_err().to_string().contains(NAME_TAKEN));
         assert_eq!(install_skill_dir_with(&roots, &s2, true).unwrap().description, "two");
+    }
+
+    #[test]
+    fn installs_at_the_same_time_all_succeed() {
+        let home = tmp("h6");
+        let roots = Roots { cwd: None, home: Some(home), bundled: None };
+        let mut srcs = Vec::new();
+        for i in 0..4 {
+            let d = tmp(&format!("par{i}"));
+            write(&d.join("SKILL.md"), &format!("---\nname: par{i}\ndescription: d{i}\n---\nbody"));
+            write(&d.join("ref/big.md"), &"x".repeat(200_000));
+            srcs.push(d);
+        }
+        std::thread::scope(|sc| {
+            let mut hs = Vec::new();
+            // four different plugins, and the first one twice more from the same source
+            for (i, d) in srcs.iter().enumerate() {
+                let roots = &roots;
+                hs.push(sc.spawn(move || install_plugin_dir(roots, d, Some(&format!("par{i}")), &format!("folder:{i}"))));
+            }
+            for _ in 0..2 {
+                let (roots, d) = (&roots, &srcs[0]);
+                hs.push(sc.spawn(move || install_plugin_dir(roots, d, Some("par0"), "folder:0")));
+            }
+            for h in hs {
+                let info = h.join().unwrap().unwrap();
+                assert!(info.dir.join("ref/big.md").is_file());
+            }
+        });
+        let dir = roots.plugins_dir().unwrap();
+        for i in 0..4 {
+            assert!(dir.join(format!("par{i}")).join("SKILL.md").is_file());
+        }
+        assert!(!fs::read_dir(&dir).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with(".staging")));
     }
 
     #[test]

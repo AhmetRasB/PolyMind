@@ -605,6 +605,29 @@ async fn a_refused_transcription_leaves_the_meeting_as_it_was() {
     assert!(texts.iter().any(|t| t.contains("launch on Friday")), "{m}");
 }
 
+/// The lines of an edited transcript are matched outside the write lock: changes saved meanwhile are kept, also to the
+/// transcript itself (the later save wins as a whole, never a mix).
+#[tokio::test]
+async fn changes_saved_during_a_transcript_edit_are_kept() {
+    let h = harness(true).await;
+    let (mut a, mut b, mut c) = (Client::open(&h).await, Client::open(&h).await, Client::open(&h).await);
+    let text = |mark: &str| (0..400).map(|n| format!("[{:02}:{:02}] {mark} line number {n}", n / 60, n % 60)).collect::<Vec<_>>().join("\n");
+    let id = a.request("polymind.meetings.create", json!({ "title": "Start", "transcript": text("first") })).await["meeting"]["id"].as_str().unwrap().to_string();
+    for round in 0..5 {
+        let title = format!("Title {round}");
+        let (x, y, z) = tokio::join!(
+            a.request("polymind.meetings.update", json!({ "id": id, "transcript": text("mine") })),
+            b.request("polymind.meetings.update", json!({ "id": id, "title": title })),
+            c.request("polymind.meetings.update", json!({ "id": id, "transcript": text("other") })),
+        );
+        assert!([&x, &y, &z].iter().all(|r| r["meeting"]["segments"].as_array().unwrap().len() == 400));
+        let m = a.request("polymind.meetings.get", json!({ "id": id })).await["meeting"].clone();
+        assert_eq!(m["title"], title);
+        let lines: Vec<&str> = m["segments"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+        assert!(["mine", "other"].iter().any(|w| lines.iter().all(|l| l.starts_with(w))), "{lines:?}");
+    }
+}
+
 #[tokio::test]
 async fn deleting_a_meeting_deletes_its_transcripts_in_studio() {
     let h = harness(true).await;

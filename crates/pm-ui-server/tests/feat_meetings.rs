@@ -380,6 +380,43 @@ async fn files_that_are_not_audio_are_refused_and_saved_audio_can_be_transcribed
     let again = c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
     assert_eq!(again["meeting"]["status"], "transcribing");
     assert_eq!(again["meeting"]["audio"]["name"], "call.wav");
+
+    // no known ending: the content says what it is, and data nobody knows is refused without naming a folder
+    let id = c.request("polymind.meetings.create", json!({ "title": "Endings" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let r = c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": wav, "fileName": "Yeni kayıt" })).await;
+    assert!(r["meeting"]["audio"]["name"].as_str().unwrap().ends_with(".wav"), "{r}");
+    let x = c.request("polymind.meetings.cancelTranscription", json!({ "id": id })).await;
+    assert_eq!(x["cancelled"], true);
+    let odd = base64::engine::general_purpose::STANDARD.encode([1u8, 2, 3, 4, 5, 6]);
+    let r = c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": odd, "fileName": "x.bin" })).await;
+    assert_eq!(r["error"]["details"]["code"], "NOT_AUDIO", "{r}");
+}
+
+#[tokio::test]
+async fn a_cancel_during_the_start_stops_the_transcription() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    let mut other = Client::open(&h).await;
+    use base64::Engine as _;
+    let wav = base64::engine::general_purpose::STANDARD.encode([b"RIFF\x24\0\0\0WAVEfmt ".to_vec(), vec![7u8; 4_000_000]].concat());
+    // The cancel lands before, during or after the start; whenever it says it cancelled, nothing runs on.
+    for _ in 0..6 {
+        let id = c.request("polymind.meetings.create", json!({ "title": "Cancel" })).await["meeting"]["id"].as_str().unwrap().to_string();
+        let (started, _) = tokio::join!(
+            c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": wav, "fileName": "a.wav" })),
+            async {
+                while other.request("polymind.meetings.cancelTranscription", json!({ "id": id })).await["cancelled"] != true {
+                    tokio::task::yield_now().await;
+                }
+            }
+        );
+        let m = c.request("polymind.meetings.get", json!({ "id": id })).await;
+        assert_eq!(m["meeting"]["status"], "empty", "{m}");
+        if started["ok"] != true {
+            assert_eq!(started["error"]["details"]["code"], "TRANSCRIPTION_CANCELLED", "{started}");
+            assert!(file_names(&h._dir.path().join("meetings").join(&id)).is_empty());
+        }
+    }
 }
 
 /// A silent recording (16 kHz mono, two seconds of zeros) as a WAV file.

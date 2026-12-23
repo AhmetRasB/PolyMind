@@ -675,7 +675,7 @@ async fn valid_branch_name(root: &Path, name: &str) -> bool {
 
 /// A name for a branch made here. Branches that exist already are taken as they are.
 async fn valid_new_branch_name(root: &Path, name: &str) -> bool {
-    !name.chars().any(super::users::hidden_name_char) && valid_branch_name(root, name).await
+    !pm_remote_proto::names::has_hidden(name) && !super::feat_channels::nothing_to_see(name) && valid_branch_name(root, name).await
 }
 
 /// The folders `create_dir_all(dir)` would create, deepest first, so a failed create can take them away again.
@@ -915,7 +915,7 @@ fn custom_worktree_path(custom: &str) -> Result<PathBuf, RpcError> {
         let Some(name) = base.file_name().map(|n| n.to_os_string()) else {
             return Err(bad("The worktree folder is on a disk that does not exist."));
         };
-        if name.to_string_lossy().chars().any(super::users::hidden_name_char) {
+        if pm_remote_proto::names::has_hidden(&name.to_string_lossy()) || super::feat_channels::nothing_to_see(&name.to_string_lossy()) {
             return Err(bad("The worktree folder's name contains line breaks or invisible characters."));
         }
         new_names.push(name);
@@ -1151,7 +1151,8 @@ fn str_field(p: &Value, k: &str, max: usize) -> String {
 }
 
 fn template_from(p: &Value, id: &str, created: i64) -> Result<Value, RpcError> {
-    let name = str_field(p, "name", MAX_TEMPLATE_NAME);
+    // (an imported one is cleaned; the form's was checked before)
+    let name = pm_remote_proto::names::clean_name(p_str(p, "name").unwrap_or(""), MAX_TEMPLATE_NAME).unwrap_or_default();
     // trimmed before and after the cut, so a prompt clipped at the limit does not end in spaces
     let prompt = p_str(p, "prompt").unwrap_or("").trim().chars().take(20_000).collect::<String>().trim_end().to_string();
     if name.is_empty() {
@@ -1218,6 +1219,10 @@ async fn templates_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             (new_id(), now(), None)
         }
     };
+    let typed = p_str(p, "name").unwrap_or("");
+    if !typed.is_empty() && (pm_remote_proto::names::has_hidden(typed) || super::feat_channels::nothing_to_see(typed)) {
+        return Err(super::users::hidden_chars_error(crate::translate::prefers_turkish(ctx)));
+    }
     let mut t = template_from(p, &id, created)?;
     // A new template whose name was cut at the limit (a copy of an 80-character name: "… (copy)") would get the
     // very same name as the one it came from: number it instead.

@@ -443,6 +443,15 @@ fn history_dir(ctx: &UiCtx) -> PathBuf {
         .unwrap_or_else(|| std::env::temp_dir().join("polymind-council-history"))
 }
 
+/// A folder as an error message names it: a huge path is cut.
+fn short_path(path: &str) -> String {
+    let n = path.chars().count();
+    if n <= 200 {
+        return path.to_string();
+    }
+    format!("...{}", path.chars().skip(n - 197).collect::<String>())
+}
+
 fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
     if path.is_empty() {
         return Err(RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"));
@@ -450,7 +459,7 @@ fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
     let p = PathBuf::from(path);
     // a relative path would be read against the server's own working folder
     if !p.is_absolute() || !p.is_dir() {
-        return Err(RpcError::invalid(format!("project folder not found: {path}")).with_detail_code("COUNCIL_PROJECT_NOT_FOUND"));
+        return Err(RpcError::invalid(format!("project folder not found: {}", short_path(path))).with_detail_code("COUNCIL_PROJECT_NOT_FOUND"));
     }
     if is_root(&p) {
         return Err(RpcError::invalid("The whole disk cannot be a project. Choose a folder in it.").with_detail_code("COUNCIL_PROJECT_IS_ROOT"));
@@ -463,10 +472,12 @@ fn is_root(p: &Path) -> bool {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).parent().is_none()
 }
 
-/// The `projectPath` of a saved choice: absent or null means the default for every project.
+/// The `projectPath` of a saved choice: absent or null means the default for every project. Blank text is no project:
+/// it must not change the default of all of them.
 fn project_param(p: &Value) -> Result<Option<&str>, RpcError> {
     match p.get("projectPath") {
-        None | Some(Value::Null | Value::String(_)) => Ok(p_str(p, "projectPath")),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if !s.trim().is_empty() => Ok(Some(s.trim())),
         Some(_) => Err(RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED")),
     }
 }
@@ -478,7 +489,7 @@ fn project_name_of(path: &Path, given: Option<&str>) -> String {
 /// A member id is valid when it names a known CLI agent, a well-formed `model:` or a known `alias:`.
 fn validate_member(env: &CouncilEnv, id: &str) -> Result<(), String> {
     // not repeated in the message: it may be huge or unreadable
-    if id.chars().count() > MAX_MEMBER_CHARS || id.chars().any(|c| c.is_whitespace() || super::feat_channels::unsafe_text_char(c)) {
+    if id.chars().count() > MAX_MEMBER_CHARS || id.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) {
         return Err("invalid member id".into());
     }
     match MemberRef::parse(id) {
@@ -1046,7 +1057,7 @@ async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some(Value::String(s)) => s.trim(),
         Some(_) => return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL")),
     };
-    if model.chars().count() > MAX_PIN_CHARS || model.chars().any(|c| c.is_whitespace() || super::feat_channels::unsafe_text_char(c)) {
+    if model.chars().count() > MAX_PIN_CHARS || model.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) {
         return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL"));
     }
     let _writing = PREFS_WRITES.lock().await;
@@ -1132,13 +1143,15 @@ async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let dir = match p_str(p, "sourceDir") {
         Some(d) => PathBuf::from(d),
-        None => match kv_get(ctx, KV_SOURCE_DIR).await.and_then(|v| v.as_str().map(PathBuf::from)) {
+        // (a relative one was stored by an earlier version)
+        None => match kv_get(ctx, KV_SOURCE_DIR).await.and_then(|v| v.as_str().map(PathBuf::from)).filter(|d| d.is_absolute()) {
             Some(d) => d,
             None => pm_council::default_source_dir(),
         },
     };
-    if !dir.is_dir() {
-        return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
+    // a relative path would be read against the server's own working folder
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(RpcError::invalid(format!("folder not found: {}", short_path(&dir.to_string_lossy()))).with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
     }
     if is_root(&dir) {
         return Err(RpcError::invalid("The whole disk cannot be scanned for projects. Choose a folder in it.").with_detail_code("COUNCIL_FOLDER_IS_ROOT"));

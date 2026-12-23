@@ -734,11 +734,30 @@ async fn config_writes_keep_the_free_limit_and_check_provider_ids() {
     assert_eq!(patch(&mut c, json!({ "polymind": { "routing": { "only": ["GEMİNİ"] } } })).await["ok"], true);
     assert_eq!(c.request("polymind.routing.get", json!({})).await["prefs"]["only"], json!(["gemini"]));
 
-    // a setting nobody reads is refused instead of "saved"
-    for (doc, path) in [(json!({ "nope": { "x": 1 } }), "nope"), (json!({ "polymind": { "maxTurn": 5 } }), "polymind.maxTurn")] {
+    // a model or preset nobody knows is refused here too, and changes nothing
+    let before = c.request("polymind.models.defaults.get", json!({})).await;
+    for doc in [
+        json!({ "agents": { "defaults": { "model": { "primary": "preset/nope" } } } }),
+        json!({ "agents": { "defaults": { "model": { "primary": "groq/openai/gpt-oss-120b", "fallbacks": ["ghost/m"] } } } }),
+        json!({ "agents": { "defaults": { "planModel": "groq/nope" } } }),
+        json!({ "polymind": { "aliases": { "nope": "preset/nope" } } }),
+    ] {
+        let r = patch(&mut c, doc).await;
+        assert_eq!(r["error"]["details"]["code"], "unknown_model", "{r}");
+    }
+    assert_eq!(c.request("polymind.models.defaults.get", json!({})).await, before);
+    // a setting taken out goes back to its default
+    assert_eq!(patch(&mut c, json!({ "polymind": { "maxTurns": 7 } })).await["ok"], true);
+    assert_eq!(patch(&mut c, json!({ "polymind": { "maxTurns": null } })).await["ok"], true);
+    assert_eq!(c.request("config.get", json!({})).await["config"]["polymind"]["maxTurns"], 60);
+
+    // a setting nobody reads is refused instead of "saved", and a wrong type does not clear what is there
+    assert_eq!(patch(&mut c, json!({ "ui": { "prefs": { "locale": "tr" } } })).await["ok"], true);
+    for (doc, path) in [(json!({ "ui": 5 }), "ui"), (json!({ "nope": { "x": 1 } }), "nope"), (json!({ "polymind": { "maxTurn": 5 } }), "polymind.maxTurn")] {
         let r = patch(&mut c, doc).await;
         assert_eq!(r["error"]["details"]["issues"][0]["path"], path, "{r}");
     }
+    assert_eq!(c.request("config.get", json!({})).await["config"]["ui"]["prefs"]["locale"], "tr");
 }
 
 #[tokio::test]
@@ -869,6 +888,36 @@ async fn deleting_a_preset_in_use_puts_the_defaults_back_to_auto() {
     }
 }
 
+/// qa9 B 2: the default model of a deleted server would fail every new chat.
+#[tokio::test]
+async fn deleting_a_custom_provider_in_use_puts_the_defaults_back_to_auto() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
+    c.request("polymind.models.defaults.set", json!({ "model": "lab/m", "planModel": "lab/m" })).await;
+    let r = c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    assert_eq!(r["defaultsReset"], json!(["model", "planModel"]));
+    let d = c.request("polymind.models.defaults.get", json!({})).await;
+    assert_eq!((&d["model"]["target"]["tags"], &d["planModel"]), (&json!(["free"]), &Value::Null), "{d}");
+}
+
+/// qa9 B 1: an alias whose preset or server is gone does not stop the other rows from being saved.
+#[tokio::test]
+async fn an_alias_of_a_deleted_preset_does_not_block_the_others() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let model = "groq/openai/gpt-oss-120b";
+    c.request("polymind.routing.presets.save", json!({ "slug": "gone", "models": [model] })).await;
+    let dead = json!({ "handle": "dead", "kind": "preset", "target": "gone" });
+    c.request("polymind.aliases.set", json!({ "aliases": [dead] })).await;
+    c.request("polymind.routing.presets.delete", json!({ "slug": "gone" })).await;
+    let r = c.request("polymind.aliases.set", json!({ "aliases": [dead, { "handle": "yeni", "target": model }] })).await;
+    assert_eq!(r["aliases"].as_array().unwrap().len(), 2);
+    // a new row with the dead target is still refused, and the error names the row
+    let r = c.request_raw("polymind.aliases.set", json!({ "aliases": [dead, { "handle": "yeni", "kind": "preset", "target": "gone" }] })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["details"]["field"].as_str()), (Some("unknown_model"), Some("alias @yeni")), "{r}");
+}
+
 #[tokio::test]
 async fn custom_providers_refuse_reserved_ids_and_passwords_in_the_address() {
     let h = harness().await;
@@ -886,7 +935,12 @@ async fn custom_providers_refuse_reserved_ids_and_passwords_in_the_address() {
     h.router.save_custom_provider(old).await.unwrap();
     let list = c.request("polymind.providers.list", json!({})).await;
     assert!(!list.to_string().contains("fakepass"));
-    assert_eq!(provider(&list, "old")["baseUrl"], "https://•••@example.com/v1");
+    assert_eq!(provider(&list, "old")["baseUrl"], json!(pm_mcp::mask_url("https://user:fakepass@example.com/v1")));
+    // a key in the query is as visible as a password, and the mask is not an address
+    for bad in ["https://example.com/v1?api_key=fakepass", provider(&list, "old")["baseUrl"].as_str().unwrap()] {
+        let r = c.request_raw("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "url_has_password", "{r}");
+    }
 }
 
 #[tokio::test]
@@ -953,7 +1007,7 @@ async fn names_lengths_and_types_are_checked() {
         assert_eq!(r["error"]["details"]["code"], "text_too_long", "{k}: {}", r["error"]["message"]);
         assert!(tr.request_raw("polymind.routing.presets.save", p).await["error"]["message"].as_str().unwrap().contains("çok uzun"));
     }
-    for bad in [json!({ "temperature": "1" }), json!({ "maxTokens": -5 }), json!({ "maxTokens": "9" }), json!({ "models": "abc" }), json!({ "name": 5 })] {
+    for bad in [json!({ "temperature": "1" }), json!({ "maxTokens": -5 }), json!({ "maxTokens": 1.5 }), json!({ "name": "\u{3164}" }), json!({ "name": "\u{200D}" }), json!({ "maxTokens": "9" }), json!({ "models": "abc" }), json!({ "name": 5 })] {
         let mut p = json!({ "slug": "x", "models": [model] });
         p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
         assert_eq!(c.request_raw("polymind.routing.presets.save", p).await["ok"], false, "{bad}");
@@ -972,6 +1026,9 @@ async fn names_lengths_and_types_are_checked() {
         json!({ "models": "abc" }),
         json!({ "models": [1] }),
         json!({ "models": ["\u{202E}x"] }),
+        json!({ "models": ["x\u{3164}"] }),
+        json!({ "displayName": "\u{3164}" }),
+        json!({ "displayName": "N".repeat(81) }),
         json!({ "models": ["../../x"] }),
         json!({ "models": (0..1_001).map(|i| format!("m{i}")).collect::<Vec<_>>() }),
         json!({ "description": "D".repeat(2_001) }),
@@ -982,7 +1039,7 @@ async fn names_lengths_and_types_are_checked() {
     assert_eq!(r["displayName"], "Sunucu İşgnp.exe 🚀");
     assert_eq!(r["modelCount"], 2);
 
-    for bad in [json!({ "kind": "auto", "tags": ["\u{202E}"] }), json!({ "kind": "auto", "tags": ["x".repeat(5_000)] }), json!({ "kind": "weird", "target": model })] {
+    for bad in [json!({ "kind": "auto", "tags": ["\u{202E}"] }), json!({ "kind": "auto", "tags": ["x".repeat(5_000)] }), json!({ "kind": "auto", "tags": ["\u{3164}"] }), json!({ "target": model, "fallbacks": ["junk"] }), json!({ "target": model, "fallbacks": "a/b" }), json!({ "kind": "weird", "target": model })] {
         let mut a = json!({ "handle": "a" });
         a.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
         assert_eq!(c.request_raw("polymind.aliases.set", json!({ "aliases": [a] })).await["ok"], false);

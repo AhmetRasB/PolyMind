@@ -19,14 +19,15 @@
 //! * `uninstall {name, removeServers?}`   answers with the imported MCP servers that stay (`mcpServersLeft`)
 //! * `marketplaceAdd {url|path}` / `marketplaceRemove {id}`
 //! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true, confirmedCommands[]}`  plugin `.mcp.json`
-//!   servers; nothing starts until the user confirmed the exact command lines. Auto-approvals in the file are ignored,
+//!   servers; nothing starts until the user confirmed the exact command lines, and only what this window's last
+//!   `mcpPreview` showed (commands, addresses, variables) can be imported. Auto-approvals in the file are ignored,
 //!   and a server the file switches off stays off
 //!
 //! Plugin hooks are never executed (reported in `hooksIgnored`). Scripts bundled with a skill are only ever read.
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use pm_engine::skills::{self as sk, MarketPlugin, Marketplace, PluginInfo, PluginSource, Roots, SkillRecord, SkillSource};
@@ -82,6 +83,7 @@ const ERRORS: &[(&str, &str, &str)] = &[
     ("not found: plugin '{}'", "Eklenti kurulu değil: {}", "plugin_not_installed"),
     ("unknown catalog entry: {}", "Katalogda böyle bir kayıt yok: {}", "unknown_entry"),
     ("the plugin is too large to install (limit 20000 files / 120 MB)", "Eklenti kurulamayacak kadar büyük (sınır 20000 dosya / 120 MB).", "too_large"),
+    (INSTALLED_COPY, "Bu, kurulu bir eklentinin kopyası. Eklentinin geldiği klasörü seçin.", "installed_copy"),
     (CONTAINS_PLUGINS, "Bu klasör, eklentilerin kurulduğu klasörü içeriyor. Yalnızca eklentinin kendi klasörünü seçin.", "contains_plugins_folder"),
     ("the sub-folder must be a relative path", "Alt klasör göreli bir yol olmalı.", "bad_subfolder"),
     ("sub-folder not found in the repository: {}", "Alt klasör bulunamadı: {}", "bad_subfolder"),
@@ -90,7 +92,16 @@ const ERRORS: &[(&str, &str, &str)] = &[
     (STALE_COMMANDS, "Onaylanan komutlar çalışacak olanlarla aynı değil; yeniden inceleyin.", "commands_changed"),
 ];
 const CONTAINS_PLUGINS: &str = "this folder contains the folder plugins are installed in; choose the plugin's own folder";
+const INSTALLED_COPY: &str = "this folder is the installed copy of a plugin; choose the folder the plugin came from";
 const STALE_COMMANDS: &str = "the confirmed commands do not match the ones that will run; review them again";
+
+/// Held while the switches (`skills-state.json`) or the marketplace list is read, changed and written: two windows
+/// changing different entries at once would otherwise lose one of the changes.
+static FILES: Mutex<()> = Mutex::new(());
+
+fn files_lock() -> std::sync::MutexGuard<'static, ()> {
+    FILES.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// `e` with its stable code and, for a Turkish window, its Turkish text (see [`ERRORS`]).
 fn worded(mut e: RpcError, tr: bool) -> RpcError {
@@ -255,7 +266,31 @@ fn status_entry(r: &SkillRecord, plugin_meta: Option<&sk::InstallMeta>) -> Value
     v
 }
 
-fn plugin_json(info: &PluginInfo, state: &sk::SkillsState) -> Value {
+/// Whether the MCP server `s` was imported from `plugin`. A server of the same name the user added after deleting that
+/// one is not the plugin's. Servers imported before they were marked are known by what they run: `entries` is the
+/// plugin's `.mcp.json`.
+fn is_plugins_server(s: &McpServerConfig, plugin: &str, entries: &[McpEntry]) -> bool {
+    match &s.catalog_id {
+        Some(id) => *id == super::polymind_studio::plugin_mark(plugin),
+        None => entries.iter().filter_map(|(_, c)| c.as_ref().ok()).any(|c| c.name == s.name && same_transport(&c.transport, &s.transport)),
+    }
+}
+
+fn same_transport(a: &McpTransport, b: &McpTransport) -> bool {
+    serde_json::to_value(a).ok() == serde_json::to_value(b).ok()
+}
+
+/// The servers named in the plugin's install record that exist and are still the plugin's.
+fn imported_servers(info: &PluginInfo, recorded: &[String], servers: &[McpServerConfig]) -> Vec<String> {
+    let entries = info.mcp_json.as_deref().and_then(|t| mcp_entries(t).ok()).unwrap_or_default();
+    recorded.iter().filter(|n| servers.iter().any(|s| s.name == **n && is_plugins_server(s, &info.name, &entries))).cloned().collect()
+}
+
+async fn mcp_configs(ctx: &UiCtx) -> Vec<McpServerConfig> {
+    ctx.deps.mcp.list().await.into_iter().map(|s| s.config).collect()
+}
+
+fn plugin_json(info: &PluginInfo, state: &sk::SkillsState, servers: &[McpServerConfig]) -> Value {
     let meta = sk::read_install_meta(&info.dir).unwrap_or_default();
     json!({
         "name": info.name,
@@ -268,7 +303,7 @@ fn plugin_json(info: &PluginInfo, state: &sk::SkillsState) -> Value {
         "skills": info.skill_dirs.len(),
         "commands": info.command_files.len(),
         "mcpServers": info.mcp_server_names,
-        "mcpImported": meta.mcp_imported,
+        "mcpImported": imported_servers(info, &meta.mcp_imported, servers),
         "hooksIgnored": info.hooks_ignored,
         "enabled": !state.disabled_plugins.contains(&info.name),
         "source": meta.source,
@@ -398,6 +433,10 @@ fn valid_git_url(raw: &str) -> Result<String, RpcError> {
         return Err(RpcError::invalid("invalid git URL"));
     }
     if let Some(rest) = t.strip_prefix("https://") {
+        // no git address needs them, and a token there would be kept and shown the same way
+        if rest.contains(['?', '#']) {
+            return Err(RpcError::invalid("invalid git URL (`?` and `#` are not supported; give a branch as `ref`)"));
+        }
         let host = rest.split(['/', '?', '#']).next().unwrap_or("");
         // `https://user:token@host/...` would keep a password in the saved marketplace list and in git's error text
         if host.is_empty() || host.contains('@') {
@@ -546,8 +585,8 @@ fn warnings_for(info: &PluginInfo) -> Vec<String> {
     w
 }
 
-fn install_result(info: &PluginInfo, state: &sk::SkillsState) -> Value {
-    json!({ "kind": "plugin", "plugin": plugin_json(info, state), "warnings": warnings_for(info) })
+fn install_result(info: &PluginInfo, state: &sk::SkillsState, servers: &[McpServerConfig]) -> Value {
+    json!({ "kind": "plugin", "plugin": plugin_json(info, state, servers), "warnings": warnings_for(info) })
 }
 
 // ------------------------------------------------------------------ OpenClaw methods
@@ -599,8 +638,9 @@ async fn set_skill_enabled(ctx: &Arc<UiCtx>, key: &str, enabled: bool) -> Result
         let has = |r: &Roots| sk::discover(r).iter().any(|s| s.key == key);
         if !enabled && !has(&r) && !dirs.iter().filter(|d| d.is_dir()).any(|d| has(&Roots::new(Some(d), home.as_deref()))) {
             let shown: String = key.chars().take(80).collect();
-            return Err(RpcError::invalid(format!("skill not found: {}", super::polymind_studio::visible(&shown))));
+            return Err(RpcError::invalid(format!("skill not found: {}", pm_mcp::escape_hidden(&shown))));
         }
+        let _files = files_lock();
         let mut st = sk::load_state(&r);
         if enabled {
             st.disabled_skills.remove(&key);
@@ -885,10 +925,11 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let cwd = cwd_of(ctx, p).await;
     let r = roots(ctx, cwd.as_deref());
     let rr = r.clone();
+    let servers = mcp_configs(ctx).await;
     let out = tokio::task::spawn_blocking(move || {
         let st = sk::load_state(&rr);
         let skills: Vec<Value> = sk::discover(&rr).iter().map(skill_json).collect();
-        let plugins: Vec<Value> = installed_plugins(&rr).iter().map(|i| plugin_json(i, &st)).collect();
+        let plugins: Vec<Value> = installed_plugins(&rr).iter().map(|i| plugin_json(i, &st, &servers)).collect();
         let cols = load_collections(&rr);
         let markets: Vec<Value> = cols.iter().map(|c| json!({ "id": c.id, "name": c.name, "owner": c.owner, "origin": c.origin, "url": c.url, "plugins": c.market.plugins.len() })).collect();
         json!({
@@ -938,6 +979,7 @@ async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 if !sk::installed_plugin_dirs(&r).iter().any(|d| sk::read_plugin(d).map(|i| i.name == k).unwrap_or(false)) {
                     return Err(RpcError::invalid(format!("plugin not installed: {k}")));
                 }
+                let _files = files_lock();
                 let mut st = sk::load_state(&r);
                 if enabled {
                     st.disabled_plugins.remove(&k);
@@ -990,6 +1032,10 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if r.home.as_ref().is_some_and(|h| canon(h).join(".polymind").join("plugins").starts_with(canon(&dir))) {
             return Err(RpcError::invalid(CONTAINS_PLUGINS));
         }
+        // the copy would become its own source: the link to the real one is lost, and an update finds nothing
+        if r.home.as_ref().is_some_and(|h| canon(&dir).starts_with(canon(&h.join(".polymind").join("plugins")))) {
+            return Err(RpcError::invalid(INSTALLED_COPY));
+        }
         if is_marketplace_root(&dir) {
             return register_marketplace(ctx, &r, "folder", None, dir).await;
         }
@@ -1012,25 +1058,27 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     relink_servers(ctx, &result).await;
     changed(ctx);
     let st = sk::load_state(&r);
-    Ok(install_result(&result, &st))
+    Ok(install_result(&result, &st, &mcp_configs(ctx).await))
 }
 
 async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?.to_string();
     let r = roots(ctx, None);
     let n2 = name.clone();
-    let meta = tokio::task::spawn_blocking(move || -> Result<sk::InstallMeta, RpcError> {
+    let servers = mcp_configs(ctx).await;
+    let (source, mut left) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), RpcError> {
         let dir = sk::installed_plugin_dirs(&r).into_iter().find(|d| d.file_name().and_then(|n| n.to_str()) == Some(&n2) || sk::read_plugin(d).is_ok_and(|i| i.name == n2));
-        let meta = dir.and_then(|d| sk::read_install_meta(&d)).unwrap_or_default();
+        let meta = dir.as_ref().and_then(|d| sk::read_install_meta(d)).unwrap_or_default();
+        // read before the plugin's files go: they tell which servers are still its own
+        let left = dir.and_then(|d| sk::read_plugin(&d).ok()).map(|i| imported_servers(&i, &meta.mcp_imported, &servers)).unwrap_or_default();
+        let _files = files_lock();
         sk::uninstall_plugin(&r, &n2)?;
-        Ok(meta)
+        Ok((meta.source, left))
     })
     .await
     .map_err(blocking_err)??;
     // The MCP servers imported from the plugin are the user's: they go only when asked, and the answer names those
-    // that stay (they may still be switched on).
-    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
-    let mut left: Vec<String> = meta.mcp_imported.iter().filter(|n| existing.contains(*n)).cloned().collect();
+    // that stay (they may still be switched on). A server of the user's own with the same name is neither.
     let mut removed = vec![];
     if p_bool(p, "removeServers") == Some(true) {
         let mut kept = vec![];
@@ -1046,7 +1094,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         left = kept;
     }
     if !left.is_empty() {
-        let link = json!({ "source": meta.source, "names": left });
+        let link = json!({ "source": source, "names": left });
         if let Err(e) = ctx.deps.store.kv_set(&format!("{KV_MCP_LINK}{name}"), &link).await {
             tracing::warn!("uninstall: could not remember the plugin's MCP servers: {e}");
         }
@@ -1063,8 +1111,7 @@ const KV_MCP_LINK: &str = "polymind/skills/mcp-servers/";
 async fn relink_servers(ctx: &Arc<UiCtx>, info: &PluginInfo) {
     let kv = format!("{KV_MCP_LINK}{}", info.name);
     let Ok(Some(link)) = ctx.deps.store.kv_get(&kv).await else { return };
-    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
-    let names: Vec<String> = p_str_list(&link, "names").into_iter().filter(|n| existing.contains(n)).collect();
+    let names = imported_servers(info, &p_str_list(&link, "names"), &mcp_configs(ctx).await);
     let source = link["source"].as_str().unwrap_or("").to_string();
     let dir = info.dir.clone();
     let _ = tokio::task::spawn_blocking(move || {
@@ -1090,6 +1137,7 @@ async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Op
     let r2 = r.clone();
     let (origin, dir2, url2, id2) = (origin.to_string(), dir.clone(), url.clone(), id.clone());
     tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let _files = files_lock();
         let mut list = read_index(&r2);
         list.retain(|e| e["id"].as_str() != Some(&id2));
         list.push(json!({ "id": id2, "origin": origin, "url": url2, "path": dir2.display().to_string(), "addedAt": now() }));
@@ -1154,6 +1202,7 @@ async fn marketplace_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
     let id2 = id.clone();
     tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let _files = files_lock();
         let mut list = read_index(&r);
         let Some(pos) = list.iter().position(|e| e["id"].as_str() == Some(&id2)) else {
             return Err(RpcError::invalid("marketplace not found (bundled collections cannot be removed)"));
@@ -1184,11 +1233,35 @@ async fn marketplace_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 /// hidden and bidi characters escaped, so the review can never look different from what runs.
 fn transport_line(t: &McpTransport) -> (&'static str, String, Vec<String>) {
     let (kind, line, _, env, headers) = super::polymind_studio::transport_view(t);
-    (kind, line, env.iter().chain(&headers).map(|k| super::polymind_studio::visible(k)).collect())
+    (kind, line, env.iter().chain(&headers).map(|k| pm_mcp::escape_hidden(k)).collect())
 }
 
 /// One server of a plugin's `.mcp.json`: parsed config, or why it cannot be used (e.g. an empty URL placeholder).
-type McpEntry = (String, Result<McpServerConfig, String>);
+type McpEntry = (String, Result<McpServerConfig, pm_mcp::BadServer>);
+
+fn mcp_entries(text: &str) -> Result<Vec<McpEntry>, RpcError> {
+    let v: Value = serde_json::from_str(text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
+    let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
+    // wrapped, so that a server with a name like "mcp" is not taken for the list
+    Ok(pm_mcp::parse_import_each(&json!({ "mcpServers": servers }).to_string())?)
+}
+
+/// What a window was shown by its last `mcpPreview` of a plugin: each server's whole configuration, never sent
+/// anywhere. An address or a variable that changed since is caught this way, not only a command line.
+type Shown = BTreeMap<String, String>;
+/// The window, the home folder and the plugin.
+type PreviewKey = (Option<String>, Option<PathBuf>, String);
+/// Newest last.
+static PREVIEWS: Mutex<Vec<(PreviewKey, Shown)>> = Mutex::new(Vec::new());
+const PREVIEWS_KEPT: usize = 64;
+
+fn preview_key(ctx: &UiCtx, plugin: &str) -> PreviewKey {
+    (crate::translate::request_connection(), ctx.deps.engine.home_dir(), plugin.to_string())
+}
+
+fn shown_of(entries: &[McpEntry]) -> Shown {
+    entries.iter().filter_map(|(n, c)| c.as_ref().ok().map(|c| (n.clone(), serde_json::to_string(c).unwrap_or_default()))).collect()
+}
 
 async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, Vec<McpEntry>), RpcError> {
     let r = roots(ctx, None);
@@ -1200,35 +1273,35 @@ async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, Vec<McpEntry>),
     })
     .await
     .map_err(blocking_err)??;
-    let v: Value = serde_json::from_str(&text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
-    let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
-    // each server on its own so one placeholder entry does not hide the others
-    let entries = servers
-        .iter()
-        .map(|(k, cfg)| {
-            let one = json!({ "mcpServers": { k.clone(): cfg.clone() } }).to_string();
-            let parsed = pm_mcp::parse_import(&one).map_err(|e| e.to_string()).and_then(|mut l| l.pop().ok_or_else(|| "empty".to_string()));
-            let parsed = parsed.map_err(|m| m.trim_start_matches("invalid: ").to_string());
-            (k.clone(), parsed)
-        })
-        .collect();
-    Ok((dir, entries))
+    Ok((dir, mcp_entries(&text)?))
 }
 
 async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "plugin").ok_or_else(|| RpcError::invalid("plugin required"))?;
     let (dir, entries) = plugin_mcp(ctx, name).await?;
-    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
-    let imported = sk::read_install_meta(&dir).map(|m| m.mcp_imported).unwrap_or_default();
+    let servers = mcp_configs(ctx).await;
+    let recorded = sk::read_install_meta(&dir).map(|m| m.mcp_imported).unwrap_or_default();
+    let tr = crate::translate::prefers_turkish(ctx);
+    let key = preview_key(ctx, name);
+    {
+        let mut kept = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
+        kept.retain(|(k, _)| *k != key);
+        if kept.len() >= PREVIEWS_KEPT {
+            kept.remove(0);
+        }
+        kept.push((key, shown_of(&entries)));
+    }
     Ok(json!({
         "plugin": name,
         "servers": entries.iter().map(|(n, c)| match c {
             Ok(c) => {
                 let (kind, line, keys) = transport_line(&c.transport);
-                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "exists": existing.contains(n), "imported": imported.contains(n), "enabled": c.enabled, "problem": Value::Null, "ignoredAutoApprove": c.auto_approve })
+                let current = servers.iter().find(|s| s.name == c.name);
+                let imported = recorded.contains(n) && current.is_some_and(|s| is_plugins_server(s, name, &entries));
+                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "env": super::polymind_studio::env_review(&c.transport), "exists": current.is_some(), "imported": imported, "enabled": c.enabled, "problem": Value::Null, "ignoredAutoApprove": c.auto_approve })
             }
             // (it cannot be imported, so its name is only ever shown)
-            Err(why) => json!({ "name": super::polymind_studio::visible(n), "transport": "", "commandLine": "", "keys": [], "exists": false, "imported": false, "enabled": false, "problem": why }),
+            Err(why) => json!({ "name": pm_mcp::escape_hidden(n), "transport": "", "commandLine": "", "keys": [], "env": [], "exists": false, "imported": false, "enabled": false, "problem": super::polymind_studio::bad_server_text(why, tr), "problemCode": why.code() }),
         }).collect::<Vec<_>>(),
     }))
 }
@@ -1251,7 +1324,15 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut seen = p_str_list(p, "confirmedCommands");
     will_run.sort();
     seen.sort();
-    if will_run != seen {
+    // ... and an address or a variable (NODE_OPTIONS, a proxy) must be the one this window was shown, too.
+    let key = preview_key(ctx, name);
+    let now_is = shown_of(&entries);
+    let reviewed = {
+        let kept = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
+        let shown = kept.iter().find(|(k, _)| *k == key).map(|(_, s)| s);
+        now_is.iter().filter(|(n, _)| names.contains(*n)).all(|(n, c)| shown.and_then(|s| s.get(n)) == Some(c))
+    };
+    if will_run != seen || !reviewed {
         return Err(RpcError::invalid(STALE_COMMANDS));
     }
     let tr = crate::translate::prefers_turkish(ctx);
@@ -1262,7 +1343,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let mut c = match c {
             Ok(c) => c,
             Err(why) => {
-                errors.push(json!({ "name": n, "message": why }));
+                errors.push(json!({ "name": n, "code": why.code(), "message": super::polymind_studio::bad_server_text(&why, tr) }));
                 continue;
             }
         };
@@ -1273,6 +1354,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         // As in `polymind.mcp.import`: approvals are given in Polymind, never taken from a file.
         c.auto_approve.clear();
+        c.catalog_id = Some(super::polymind_studio::plugin_mark(name));
         // Demo servers never start programs or connect anywhere: every server is saved switched off. Elsewhere a
         // server the plugin marks as disabled stays off until the user switches it on.
         if super::polymind_studio::demo_no_spawn() {
@@ -1311,7 +1393,7 @@ mod tests {
     fn git_urls_are_restricted() {
         assert!(valid_git_url("https://github.com/a/b.git").is_ok());
         assert_eq!(valid_git_url("anthropics/knowledge-work-plugins").unwrap(), "https://github.com/anthropics/knowledge-work-plugins.git");
-        for bad in ["https://user:secret@github.com/a/b.git", "https://@github.com/a/b", "https:///a/b", "file:///etc", "ssh://git@x/y", "git@github.com:a/b.git", "-oProxyCommand=x", "ext::sh -c id", "http://x/y", "https://a b/c", "a/b/c", "", "../x"] {
+        for bad in ["https://user:secret@github.com/a/b.git", "https://@github.com/a/b", "https:///a/b", "file:///etc", "ssh://git@x/y", "git@github.com:a/b.git", "-oProxyCommand=x", "ext::sh -c id", "http://x/y", "https://h/a/b.git?token=x", "https://h/a/b#t", "https://a b/c", "a/b/c", "", "../x"] {
             assert!(valid_git_url(bad).is_err(), "{bad}");
         }
         assert!(valid_ref("main").is_ok() && valid_ref("v1.2/x").is_ok());

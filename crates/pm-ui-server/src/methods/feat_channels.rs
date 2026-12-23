@@ -126,6 +126,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("No token is stored for this channel.", "Bu kanal için kayıtlı bir anahtar yok."),
     ("Slack also needs the app-level token (xapp-...) before it can connect.", "Slack bağlanabilmek için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
     ("The name must not contain line breaks, control or text-direction characters.", "Ad satır sonu, kontrol ya da yazı yönü karakteri içermemeli."),
+    ("The outgoing address has a hidden part. Type the whole address again.", "Giden adresin bir bölümü gizli. Adresin tamamını yeniden yazın."),
     ("not found: channel {}", "Bu kanal artık yok."),
     // results of a real connection test (pm-gateway)
     ("no token is stored for this channel", "Bu kanal için kayıtlı bir anahtar yok."),
@@ -311,7 +312,7 @@ fn row_json(ctx: &Arc<UiCtx>, r: &Row, base: Option<&str>) -> Value {
     let mut settings = Map::new();
     for k in ["default_to", "url"] {
         if let Some(v) = r.cfg.settings.get(k).filter(|v| !v.trim().is_empty()) {
-            settings.insert(k.into(), json!(v));
+            settings.insert(k.into(), json!(if k == "url" { mask_address(v) } else { v.clone() }));
         }
     }
     let webhook_path = (r.cfg.kind == ChannelKind::Webhook).then(|| format!("/channels/webhook/{}", r.cfg.id));
@@ -411,12 +412,9 @@ fn secret_word(k: &str) -> &'static str {
     }
 }
 
-/// Characters a name or id typed by the user must not contain: control characters (NUL, line breaks), the invisible
-/// text-direction marks and overrides that can make a name read as something else (U+202E turns "ab\u{202E}evil" into
-/// "ablive"), and invisible spaces that make two names look the same. The zero-width joiner stays allowed: emoji
-/// sequences use it. The same characters as the UI's name rule (lib/name-rule.ts).
-pub(super) fn unsafe_text_char(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+/// Whether nothing of `s` can be seen: only spaces, invisible characters and accents without a letter.
+pub(super) fn nothing_to_see(s: &str) -> bool {
+    pm_remote_proto::names::clean_name(s, usize::MAX).is_none()
 }
 
 fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
@@ -428,7 +426,7 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
                 Ok(None)
             } else if t.chars().count() > MAX_SECRET {
                 Err(RpcError::invalid(format!("That {} is too long: at most {MAX_SECRET} characters.", secret_word(k))))
-            } else if t.chars().any(|c| c.is_whitespace() || c.is_control() || unsafe_text_char(c)) {
+            } else if t.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) {
                 let what = secret_word(k);
                 Err(RpcError::invalid(format!("That {what} is not valid: it must not contain spaces or line breaks.")))
             } else {
@@ -451,36 +449,92 @@ pub(super) fn url_has_login(s: &str) -> bool {
     reqwest::Url::parse(s).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
+/// Stands for a secret part of an address that is shown or sent back.
+pub(super) const ADDRESS_MASK: &str = "••••••";
+pub(super) const ADDRESS_MASKED_CODE: &str = "address_masked";
+
+/// `name` of a `name=value` pair in an address whose value is a secret (`?token=...`, a signature).
+fn secret_query_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["key", "token", "secret", "pass", "pwd", "auth", "signature", "credential"].iter().any(|w| n.contains(w)) || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac")
+}
+
+/// An address as it is shown: a login (`user:password@`) and the values of secret query settings are masked.
+pub(super) fn mask_address(url: &str) -> String {
+    let (head, query) = match url.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (url, None),
+    };
+    let mut out = head.to_string();
+    if let Some((scheme, rest)) = head.split_once("://") {
+        let end = rest.find(['/', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+            out = format!("{scheme}://{ADDRESS_MASK}{}", &rest[at..]);
+        }
+    }
+    if let Some(q) = query {
+        let shown: Vec<String> = q
+            .split('&')
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) if !v.is_empty() && secret_query_name(k) => format!("{k}={ADDRESS_MASK}"),
+                _ => kv.to_string(),
+            })
+            .collect();
+        out = format!("{out}?{}", shown.join("&"));
+    }
+    out
+}
+
+/// The address a form sent: the masked form of the stored one (nobody edited it) means the stored one.
+pub(super) fn unmask_address<'a>(typed: &'a str, stored: Option<&'a str>) -> &'a str {
+    stored.filter(|s| typed.contains(ADDRESS_MASK) && mask_address(s) == typed).unwrap_or(typed)
+}
+
 /// Whether an outgoing address points into this computer or a private network: loopback, private, link-local (cloud
-/// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, and names
-/// like `localhost`, `*.local` and `*.internal`. Read with the same parser the sender uses, so `http://2852039166/`
-/// and `http://0xa9fea9fe/` count as 169.254.169.254. An address that does not parse counts as private (refused).
+/// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, reserved,
+/// and names like `localhost`, `*.local` and `*.internal`. Read with the same parser the sender uses, so
+/// `http://2852039166/` and `http://0xa9fea9fe/` count as 169.254.169.254. An IPv6 address that carries an IPv4 one
+/// (mapped, compatible, translated, NAT64, 6to4) counts as that one. An address that does not parse counts as private
+/// (refused). A public name that leads to a private address (`127.0.0.1.nip.io`) is found when the result is sent:
+/// saving asks no name server.
 pub(super) fn private_network_url(s: &str) -> bool {
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::IpAddr;
     let Ok(u) = reqwest::Url::parse(s) else { return true };
     let Some(host) = u.host_str() else { return true };
     let host = host.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.').to_ascii_lowercase();
-    let v4_private = |ip: Ipv4Addr| {
-        let o = ip.octets();
-        ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation()
-            || o[0] == 0
-            || (o[0] == 100 && (o[1] & 0xC0) == 64)
-            || (o[0] == 198 && (o[1] & 0xFE) == 18)
-    };
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => v4_private(ip),
-        Ok(IpAddr::V6(ip)) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                return v4_private(v4);
-            }
-            let first = ip.segments()[0];
-            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80
-        }
+        Ok(IpAddr::V4(ip)) => private_v4(ip),
+        Ok(IpAddr::V6(ip)) => private_v6(ip),
         Err(_) => {
             host == "localhost"
                 || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|suf| host.ends_with(suf))
                 || !host.contains('.')
         }
+    }
+}
+
+fn private_v4(ip: std::net::Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation()
+        || o[0] == 0
+        || o[0] >= 240
+        || (o[0] == 100 && (o[1] & 0xC0) == 64)
+        || (o[0] == 198 && (o[1] & 0xFE) == 18)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+}
+
+fn private_v6(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    let v4 = |a: u16, b: u16| private_v4(std::net::Ipv4Addr::from((u32::from(a) << 16) | u32::from(b)));
+    match s {
+        // ::a.b.c.d (also :: and ::1), ::ffff:a.b.c.d, ::ffff:0:a.b.c.d, 64:ff9b::a.b.c.d
+        [0, 0, 0, 0, 0, 0, a, b] | [0, 0, 0, 0, 0, 0xFFFF, a, b] | [0, 0, 0, 0, 0xFFFF, 0, a, b] | [0x64, 0xFF9B, 0, 0, 0, 0, a, b] => v4(a, b),
+        // 6to4
+        [0x2002, a, b, ..] => v4(a, b),
+        // NAT64 of the own network, Teredo, documentation, discard
+        [0x64, 0xFF9B, 1, ..] | [0x2001, 0, ..] | [0x2001, 0xDB8, ..] | [0x100, 0, 0, 0, ..] => true,
+        // multicast, unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10
+        [first, ..] => ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80 || (first & 0xFFC0) == 0xFEC0,
     }
 }
 
@@ -527,8 +581,8 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
         if n.is_empty() || n.chars().count() > 80 {
             return Err(RpcError::invalid("The name must be 1 to 80 characters."));
         }
-        if n.chars().any(unsafe_text_char) {
-            return Err(RpcError::invalid("The name must not contain line breaks, control or text-direction characters."));
+        if pm_remote_proto::names::has_hidden(n) || nothing_to_see(n) {
+            return Err(RpcError::invalid("The name must not contain line breaks, control or text-direction characters.").with_detail_code(super::users::HIDDEN_CHARS_CODE));
         }
         cfg.name = n.to_string();
     }
@@ -567,7 +621,7 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
             if s.is_empty() || list.iter().any(|x| norm(x) == norm(&s)) {
                 continue;
             }
-            if s.chars().count() > 128 || s.chars().any(unsafe_text_char) {
+            if s.chars().count() > 128 || pm_remote_proto::names::has_hidden(&s) || nothing_to_see(&s) {
                 return Err(RpcError::invalid("An allowed sender is not valid: at most 128 characters, without control or text-direction characters."));
             }
             // checked while reading, so a huge list is refused before the duplicate check gets slow
@@ -585,6 +639,11 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                 if v.is_empty() {
                     cfg.settings.remove(k);
                 } else {
+                    let v = if k == "url" { unmask_address(v, cfg.settings.get(k).map(String::as_str)) } else { v }.to_string();
+                    let v = v.as_str();
+                    if k == "url" && v.contains(ADDRESS_MASK) {
+                        return Err(RpcError::invalid("The outgoing address has a hidden part. Type the whole address again.").with_detail_code(ADDRESS_MASKED_CODE));
+                    }
                     if k == "url" && !http_url(v) {
                         return Err(RpcError::invalid("The outgoing address must start with http:// or https:// and name a host."));
                     }
@@ -594,7 +653,7 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                     if k == "url" && private_network_url(v) {
                         return Err(RpcError::invalid("The outgoing address must be on the public internet, not this computer or a private network.").with_detail_code("private_network_url"));
                     }
-                    if k == "default_to" && (v.chars().count() > 128 || v.chars().any(unsafe_text_char)) {
+                    if k == "default_to" && (v.chars().count() > 128 || pm_remote_proto::names::has_hidden(v) || nothing_to_see(v)) {
                         return Err(RpcError::invalid("The default destination is not valid: at most 128 characters, without control or text-direction characters."));
                     }
                     cfg.settings.insert(k.into(), v.to_string());
@@ -659,7 +718,12 @@ async fn persist(ctx: &Arc<UiCtx>, mut a: SaveArgs) -> Result<(Row, Option<Strin
     Ok((row, generated))
 }
 
+/// Held while a channel is saved, switched or deleted. Each change reads the stored channel and writes all of it back:
+/// without the lock two windows overwrite each other, and a channel deleted in one comes back from the other.
+static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let _writing = WRITES.lock().await;
     let existing = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?),
         None => None,
@@ -674,6 +738,7 @@ async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
+    let _writing = WRITES.lock().await;
     let existing = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?;
     let args = build_cfg(ctx, &json!({ "enabled": enabled }), Some(&existing)).await?;
     let (row, _) = persist(ctx, args).await?;
@@ -683,6 +748,7 @@ async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    let _writing = WRITES.lock().await;
     if find_row(ctx, id).await.is_none() {
         return Err(RpcError::invalid("That channel no longer exists."));
     }
@@ -946,10 +1012,25 @@ mod tests {
             "http://metadata.google.internal/",
             "http://intranet/",
             "http://user@10.1.1.1/",
+            // IPv4 addresses inside IPv6 ones, and the other private ranges
+            "http://[::127.0.0.1]/",
+            "http://[::a9fe:a9fe]/",
+            "http://[::ffff:0:10.0.0.1]/",
+            "http://[64:ff9b::a9fe:a9fe]/",
+            "http://[64:ff9b::7f00:1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[2002:7f00:1::]/",
+            "http://[2002:a9fe:a9fe::1]/",
+            "http://[2001:0:4136:e378:8000:63bf:3fff:fdd2]/",
+            "http://[2001:db8::1]/",
+            "http://[fec0::1]/",
+            "http://[ff02::1]/",
+            "http://[::]/",
+            "http://240.0.0.1/",
         ] {
             assert!(private_network_url(bad), "{bad}");
         }
-        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/"] {
+        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/", "https://[64:ff9b::5db8:d70e]/", "https://[2002:5db8:d70e::1]/"] {
             assert!(!private_network_url(ok), "{ok}");
         }
     }
@@ -972,13 +1053,27 @@ mod tests {
     }
 
     #[test]
-    fn names_refuse_control_and_text_direction_characters() {
-        for c in ['\0', '\n', '\u{202E}', '\u{202A}', '\u{2066}', '\u{2069}', '\u{200F}', '\u{061C}'] {
-            assert!(unsafe_text_char(c), "{:?} must be refused", c);
+    fn a_name_of_marks_or_blanks_has_nothing_to_see() {
+        for s in ["", "  ", "\u{301}\u{302}", "\u{200D}", "\u{2800}", "\u{3164}"] {
+            assert!(nothing_to_see(s), "{s:?}");
         }
-        // emoji sequences (zero-width joiner), Arabic, Hebrew and Turkish letters stay allowed
-        for s in ["👩\u{200D}💻", "مرحبا", "שלום", "Çağrı İş"] {
-            assert!(!s.chars().any(unsafe_text_char), "{s} must be allowed");
+        for s in ["👩\u{200D}💻", "مرحبا", "שלום", "Çağrı İş", "e\u{301}"] {
+            assert!(!nothing_to_see(s) && !pm_remote_proto::names::has_hidden(s), "{s} must be allowed");
+        }
+    }
+
+    #[test]
+    fn secrets_in_an_address_are_masked_and_come_back() {
+        let url = "https://hooks.example.org/in?room=5&access_token=abc%20d&sig=9";
+        let shown = mask_address(url);
+        assert_eq!(shown, format!("https://hooks.example.org/in?room=5&access_token={ADDRESS_MASK}&sig={ADDRESS_MASK}"));
+        assert_eq!(unmask_address(&shown, Some(url)), url);
+        assert_eq!(unmask_address(&shown, None), shown);
+        let edited = shown.replace("room=5", "room=6");
+        assert_eq!(unmask_address(&edited, Some(url)), edited, "an edited address is not the stored one");
+        assert_eq!(mask_address("https://me:p@ss@example.org/a@b"), format!("https://{ADDRESS_MASK}@example.org/a@b"));
+        for plain in ["https://example.org/a@b?room=1", "https://example.org", "https://example.org/?token="] {
+            assert_eq!(mask_address(plain), plain);
         }
     }
 

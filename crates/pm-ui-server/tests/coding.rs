@@ -365,6 +365,54 @@ async fn auto_approve_global_session_and_yolo_guard() {
     h.server.stop().await;
 }
 
+/// Two windows change different switches of one chat at the same moment: a YOLO switched off stays off.
+#[tokio::test]
+async fn settings_of_one_chat_changed_from_two_windows_are_all_kept() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let (key, meta) = new_session(&mut a, &h).await;
+    for i in 0..15 {
+        a.request("polymind.autoApprove.set", json!({ "sessionKey": key, "acknowledgeYolo": true, "patch": { "yolo": true, "browser": false } })).await;
+        let target = format!("fake/plan-{i}");
+        let engine = h.engine.clone();
+        let id = meta.id.clone();
+        tokio::join!(
+            a.request("polymind.autoApprove.set", json!({ "sessionKey": key, "patch": { "yolo": false } })),
+            b.request("polymind.autoApprove.set", json!({ "sessionKey": key, "patch": { "browser": true } })),
+            async { engine.update_session(&id, |m| m.title = target.clone()).await.unwrap() },
+        );
+        let now = h.store.get_session(&meta.id).await.unwrap().unwrap();
+        let aa = now.auto_approve.unwrap();
+        assert_eq!((aa.yolo, aa.browser, now.title.as_str()), (false, true, target.as_str()), "round {i}");
+    }
+    // a refused patch changes nothing
+    a.error_of("polymind.autoApprove.set", json!({ "sessionKey": key, "patch": { "browser": false, "everything": true } })).await;
+    assert!(h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve.unwrap().browser);
+    for bad in ["a\u{301}\u{202E}b", "\u{2800}", "x\u{3164}"] {
+        a.error_of("polymind.autoApprove.set", json!({ "sessionKey": key, "patch": { "mcpToolAllowlist": [bad] } })).await;
+    }
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn forks_made_at_the_same_moment_get_their_own_numbers() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let (key, meta) = new_session(&mut a, &h).await;
+    let m = Message::assistant_text("answer");
+    h.store.append_message(&meta.id, &m).await.unwrap();
+    for _ in 0..5 {
+        let p = json!({ "sessionKey": key, "entryId": m.id });
+        tokio::join!(a.request("sessions.fork", p.clone()), b.request("sessions.fork", p.clone()));
+    }
+    let titles: Vec<String> = h.store.list_sessions(None, true).await.unwrap().into_iter().filter(|s| s.parent_id.as_deref() == Some(meta.id.as_str())).map(|s| s.title).collect();
+    let distinct: std::collections::HashSet<&String> = titles.iter().collect();
+    assert_eq!((titles.len(), distinct.len()), (10, 10), "{titles:?}");
+    h.server.stop().await;
+}
+
 #[tokio::test]
 async fn checkpoints_list_diff_restore() {
     let h = harness().await;

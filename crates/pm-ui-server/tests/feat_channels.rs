@@ -52,6 +52,7 @@ struct Harness {
     token: String,
     port: u16,
     gw: Option<Arc<Gateway>>,
+    store: Arc<dyn Store>,
 }
 
 async fn harness(attached: bool) -> Harness {
@@ -67,7 +68,7 @@ async fn harness(attached: bool) -> Harness {
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: gw.clone(), tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, static_dir: std::env::var_os("PM_UI_STATIC").map(Into::into), port: std::env::var("PM_UI_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(0), ..Default::default() });
     let addr = server.start().await.unwrap();
-    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, gw }
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, gw, store }
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -226,6 +227,27 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     let wid = w["channel"]["id"].as_str().unwrap().to_string();
     assert_eq!(w["channel"]["webhookPath"], format!("/channels/webhook/{wid}"));
     assert!(!c.request("polymind.channels.list", json!({})).await.to_string().contains(gen));
+    // a token in the outgoing address is masked, and the form may send the masked address back
+    let url = "https://example.com/in?token=abc";
+    let t = c.request("polymind.channels.save", json!({ "id": wid, "settings": { "url": url } })).await;
+    assert_eq!(t["channel"]["settings"]["url"], "https://example.com/in?token=••••••");
+    c.request("polymind.channels.save", json!({ "id": wid, "settings": { "url": t["channel"]["settings"]["url"] } })).await;
+    assert_eq!(h.store.kv_get(&format!("gateway/channels/{wid}")).await.unwrap().unwrap()["settings"]["url"], url);
+    let r = c.request_raw("polymind.channels.save", json!({ "id": wid, "settings": { "url": "https://example.net/in?token=••••••" } })).await;
+    assert_eq!(r["error"]["details"]["code"], "address_masked", "{r}");
+    let r = c.request_raw("polymind.channels.save", json!({ "id": wid, "name": "\u{301}\u{302}" })).await;
+    assert_eq!(r["error"]["details"]["code"], "name_hidden_chars", "{r}");
+    // two windows at once: both changes stay
+    let (mut other, _) = Client::open(&h).await;
+    for i in 0..10 {
+        tokio::join!(
+            c.request("polymind.channels.save", json!({ "id": wid, "name": format!("Hook {i}") })),
+            other.request("polymind.channels.setEnabled", json!({ "id": wid, "enabled": i % 2 == 0 })),
+        );
+        let list = c.request("polymind.channels.list", json!({})).await;
+        let row = channel(&list, &wid);
+        assert_eq!((row["name"].as_str(), row["enabled"].as_bool()), (Some(format!("Hook {i}").as_str()), Some(i % 2 == 0)), "round {i}");
+    }
     let again = c.request("polymind.channels.save", json!({ "id": wid, "name": "Hook 2" })).await;
     assert!(again["generatedSecret"].is_null());
     let rot = c.request("polymind.channels.save", json!({ "id": wid, "rotateSecret": true })).await;

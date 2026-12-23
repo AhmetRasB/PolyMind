@@ -785,7 +785,7 @@ async fn web_search_status(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             "ready": running,
             "tools": tool_names,
             "error": s.error,
-            "catalogId": s.config.catalog_id,
+            "catalogId": super::polymind_studio::catalog_id_of(&s.config),
         }));
     }
     let installed_ids: HashSet<String> = servers.iter().filter_map(|s| s.config.catalog_id.clone()).chain(servers.iter().map(|s| s.config.name.clone())).collect();

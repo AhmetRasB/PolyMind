@@ -65,6 +65,8 @@ impl std::fmt::Display for RpcError {
 impl From<PmError> for RpcError {
     fn from(e: PmError) -> Self {
         match e {
+            // a chat deleted meanwhile: the same code as a call that comes after the delete, without the internal id
+            PmError::NotFound(m) if m.starts_with("session ") => RpcError::invalid("session not found").with_detail_code("session_not_found"),
             PmError::NotFound(m) => RpcError::invalid(format!("not found: {m}")),
             other => RpcError::invalid(other.to_string()),
         }

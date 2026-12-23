@@ -288,17 +288,17 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn set_sessions_policy(ctx: &UiCtx, sessions: Vec<SessionMeta>, aa: Option<&AutoApprove>, only_if_equal: Option<&AutoApprove>) -> usize {
     let mut n = 0;
-    for mut s in sessions {
-        if let Some(eq) = only_if_equal {
-            if s.auto_approve.as_ref() != Some(eq) {
-                continue;
+    for s in sessions {
+        // decided on the record as it is now: the list was read before
+        let set = |m: &mut SessionMeta| {
+            let current = m.auto_approve.as_ref();
+            if only_if_equal.is_some_and(|eq| current != Some(eq)) || current == aa {
+                return false;
             }
-        }
-        if s.auto_approve.as_ref() == aa {
-            continue;
-        }
-        s.auto_approve = aa.cloned();
-        if ctx.deps.store.upsert_session(&s).await.is_ok() {
+            m.auto_approve = aa.cloned();
+            true
+        };
+        if let Ok((s, true)) = ctx.deps.engine.update_session(&s.id, set).await {
             ctx.emit_session_changed(&s, "patch").await;
             n += 1;
         }
@@ -474,7 +474,7 @@ pub(super) async fn unassign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 /// A session was just created: give it the role policy of its agent (first) or project. A session that already has
 /// its own matrix (made with an explicit permission mode) is left alone.
 pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
-    let Ok(Some(mut meta)) = ctx.deps.store.get_session(session_id).await else { return };
+    let Ok(Some(meta)) = ctx.deps.store.get_session(session_id).await else { return };
     if meta.auto_approve.is_some() {
         return;
     }
@@ -489,8 +489,14 @@ pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
         .map(str::to_string);
     let Some(role_id) = role_id else { return };
     let Some(role) = role_by_id(ctx, &role_id).await else { return };
-    meta.auto_approve = Some(role.aa);
-    if ctx.deps.store.upsert_session(&meta).await.is_ok() {
+    let set = move |m: &mut SessionMeta| {
+        let free = m.auto_approve.is_none();
+        if free {
+            m.auto_approve = Some(role.aa);
+        }
+        free
+    };
+    if let Ok((meta, true)) = ctx.deps.engine.update_session(session_id, set).await {
         ctx.emit_session_changed(&meta, "patch").await;
     }
 }

@@ -110,14 +110,17 @@ pub(super) struct Recorder {
     warned: Mutex<HashSet<String>>,
     /// The summary being written per meeting id, to cancel it (S2-112).
     summaries: Mutex<HashMap<String, CancellationToken>>,
-    /// Meetings whose transcription of a file is being started right now.
-    transcribing: Mutex<HashSet<String>>,
+    /// Meetings whose transcription of a file is being started right now, to cancel it before it has a job.
+    transcribing: Mutex<HashMap<String, CancellationToken>>,
+    /// Held while the recording settings are read, changed and saved.
+    settings: tokio::sync::Mutex<()>,
 }
 
 /// The right to start a transcription of one meeting. Dropping it lets the next one start.
 pub(super) struct TranscriptionClaim {
     rec: Arc<Recorder>,
     id: String,
+    pub(super) stop: CancellationToken,
 }
 
 impl Drop for TranscriptionClaim {
@@ -142,7 +145,18 @@ impl Drop for RunningSummary {
 impl Recorder {
     /// Claim the start of a transcription of meeting `id`; `None` when another call is starting one.
     pub(super) fn claim_transcription(self: &Arc<Self>, id: &str) -> Option<TranscriptionClaim> {
-        lock(&self.transcribing).insert(id.to_string()).then(|| TranscriptionClaim { rec: self.clone(), id: id.to_string() })
+        let mut g = lock(&self.transcribing);
+        if g.contains_key(id) {
+            return None;
+        }
+        let stop = CancellationToken::new();
+        g.insert(id.to_string(), stop.clone());
+        Some(TranscriptionClaim { rec: self.clone(), id: id.to_string(), stop })
+    }
+
+    /// Cancel the transcription of `id` that is being started; false when none is.
+    pub(super) fn cancel_transcription_start(&self, id: &str) -> bool {
+        lock(&self.transcribing).get(id).map(CancellationToken::cancel).is_some()
     }
 
     /// Start a summary of meeting `id`; `None` when one is already running.
@@ -185,7 +199,8 @@ pub(super) fn recorder(ctx: &UiCtx) -> Arc<Recorder> {
                 browser_note: Mutex::new(None),
                 warned: Mutex::new(HashSet::new()),
                 summaries: Mutex::new(HashMap::new()),
-                transcribing: Mutex::new(HashSet::new()),
+                transcribing: Mutex::new(HashMap::new()),
+                settings: tokio::sync::Mutex::new(()),
             })
         })
         .clone()
@@ -393,6 +408,8 @@ async fn settings_get(ctx: &UiCtx) -> RpcResult {
 }
 
 async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let rec = recorder(ctx);
+    let _write = rec.settings.lock().await;
     let mut s = load_settings(ctx).await;
     if let Some(b) = p_bool(p, "detectProcesses") {
         s.detect_processes = b;

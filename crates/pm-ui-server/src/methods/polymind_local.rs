@@ -98,6 +98,7 @@ fn runtime_param(p: &Value) -> Result<&str, RpcError> {
 
 fn map_err(e: LocalError) -> RpcError {
     match e {
+        LocalError::Invalid(m) if m.ends_with(pm_local::tune::NAME_TAKEN) => RpcError::invalid(m).with_detail_code("MODEL_NAME_TAKEN"),
         LocalError::Invalid(m) => RpcError::invalid(m),
         LocalError::Unsupported(m) => RpcError::invalid(m).with_detail_code("UNSUPPORTED"),
         LocalError::Cancelled => RpcError::invalid("cancelled"),
@@ -747,6 +748,8 @@ async fn tune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let from = st().demo.models.iter().find(|m| m.runtime == "ollama" && m.id == model).map(|m| m.size_bytes);
         let size = from.ok_or_else(|| map_err(LocalError::Failed(format!("model not found: {model}"))))?;
         let name = pm_local::tune::target_name(model, p_str(p, "name")).map_err(map_err)?;
+        let installed: Vec<String> = st().demo.models.iter().filter(|m| m.runtime == "ollama").map(|m| m.id.clone()).collect();
+        pm_local::tune::check_free(model, &name, installed.iter().map(String::as_str)).map_err(map_err)?;
         demo_add_model("ollama", &name, size);
         name
     } else {

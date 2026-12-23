@@ -57,7 +57,7 @@ use sha2::{Digest, Sha256};
 
 use super::feat_system::{missing_dirs, remove_new_dirs};
 use super::files::{colon_refused, resolve_under};
-use super::users::{hidden_chars_error, hidden_name_char, HIDDEN_CHARS_CODE};
+use super::users::{hidden_chars_error, HIDDEN_CHARS_CODE};
 use crate::ctx::UiCtx;
 use crate::wire::*;
 
@@ -310,7 +310,11 @@ fn resolve_new(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
     let path = resolve_target(root, rel)?;
     let on_disk = path.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()).unwrap_or(root);
     let new_names = path.strip_prefix(on_disk).map_err(|_| outside())?;
-    if new_names.to_string_lossy().chars().any(hidden_name_char) {
+    let bad = |n: std::path::Component| {
+        let n = n.as_os_str().to_string_lossy();
+        pm_remote_proto::names::has_hidden(&n) || super::feat_channels::nothing_to_see(&n)
+    };
+    if new_names.components().any(bad) {
         return Err(hidden_chars_error(false));
     }
     Ok(path)
@@ -986,6 +990,96 @@ fn turkish_case_pattern(query: &str) -> Option<String> {
     Some(out)
 }
 
+/// The same pairing for a typed pattern: its literal letters `i`, `I`, `ı` and `İ` also find their Turkish partner.
+/// Escapes, group names, character ranges and class names stay as typed. None when nothing changes, when the pattern
+/// sets its own case or free-spacing flags, or when the result is no pattern (the typed one is used then).
+fn turkish_case_regex(pattern: &str) -> Option<String> {
+    let s: Vec<char> = pattern.chars().collect();
+    let mut out = String::new();
+    let (mut at, mut classes, mut changed) = (0, 0usize, false);
+    // copies up to and including `end`
+    let copy_to = |out: &mut String, at: &mut usize, end: &[char]| {
+        while let Some(&c) = s.get(*at) {
+            out.push(c);
+            *at += 1;
+            if end.contains(&c) {
+                break;
+            }
+        }
+    };
+    while let Some(&c) = s.get(at) {
+        let next = s.get(at + 1).copied();
+        match c {
+            '\\' => {
+                out.push(c);
+                out.extend(next);
+                at += 2;
+                if s.get(at) == Some(&'{') {
+                    copy_to(&mut out, &mut at, &['}']);
+                } else if let Some(n) = next.and_then(|n| match n { 'p' | 'P' => Some(1), 'x' => Some(2), 'u' => Some(4), 'U' => Some(8), _ => None }) {
+                    out.extend(s.iter().skip(at).take(n));
+                    at += n;
+                }
+            }
+            '(' if classes == 0 && next == Some('?') => {
+                let named = matches!(s.get(at + 2), Some('P' | '<'));
+                let from = out.len();
+                copy_to(&mut out, &mut at, if named { &['>'] } else { &[':', ')'] });
+                if !named && out[from..].contains(['-', 'x']) {
+                    return None;
+                }
+            }
+            '[' => {
+                if classes > 0 && next == Some(':') {
+                    copy_to(&mut out, &mut at, &[']']);
+                    continue;
+                }
+                classes += 1;
+                out.push(c);
+                at += 1;
+                if s.get(at) == Some(&'^') {
+                    out.push('^');
+                    at += 1;
+                }
+                // a `]` or `-` right after the opening is a character of the class
+                while let Some(&c) = s.get(at).filter(|c| matches!(c, ']' | '-')) {
+                    out.push(c);
+                    at += 1;
+                }
+            }
+            ']' if classes > 0 => {
+                classes -= 1;
+                out.push(c);
+                at += 1;
+            }
+            'i' | 'I' | '\u{130}' | '\u{131}' => {
+                let letters = match c {
+                    'i' => "iI\u{130}",
+                    'I' => "Ii\u{131}",
+                    '\u{130}' => "\u{130}i",
+                    _ => "\u{131}I",
+                };
+                let in_range = at.checked_sub(1).and_then(|b| s.get(b)) == Some(&'-') || next == Some('-');
+                if classes == 0 {
+                    out.push_str(&format!("(?-i:[{letters}])"));
+                    changed = true;
+                } else if in_range {
+                    out.push(c);
+                } else {
+                    out.push_str(letters);
+                    changed = true;
+                }
+                at += 1;
+            }
+            c => {
+                out.push(c);
+                at += 1;
+            }
+        }
+    }
+    (changed && regex::Regex::new(&out).is_ok()).then_some(out)
+}
+
 async fn search(root: &Path, p: &Value) -> RpcResult {
     let query = p.get("query").and_then(Value::as_str).unwrap_or("").to_string();
     if query.is_empty() {
@@ -1024,7 +1118,11 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
     if let Some(g) = glob {
         cmd.arg("--glob").arg(g);
     }
-    let folded = if regex_mode || case_sensitive { None } else { turkish_case_pattern(query) };
+    let folded = match (case_sensitive, regex_mode) {
+        (true, _) => None,
+        (false, true) => turkish_case_regex(query),
+        (false, false) => turkish_case_pattern(query),
+    };
     if !regex_mode && folded.is_none() {
         cmd.arg("-F");
     }
@@ -1076,7 +1174,7 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
 
 fn search_walk(root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, case_sensitive: bool, limit: usize) -> RpcResult {
     let pattern = if regex_mode {
-        query.to_string()
+        (!case_sensitive).then(|| turkish_case_regex(query)).flatten().unwrap_or_else(|| query.to_string())
     } else {
         (!case_sensitive).then(|| turkish_case_pattern(query)).flatten().unwrap_or_else(|| regex::escape(query))
     };
@@ -1396,6 +1494,10 @@ async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     if !tracked && !untracked {
         return Err(RpcError::invalid("file is not tracked by git"));
     }
+    // One discard at a time: two windows that revert together would meet at git's index lock, and one would be told that
+    // git cannot restore the file.
+    static DISCARDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _discarding = DISCARDS.lock().await;
     // A staged file with no version in HEAD (`git add` of a new file, the new name of a `git mv`, any file of a
     // repository without commits) has nothing to go back to: reverting it removes it from the index and the disk, and a
     // rename gets its old name back. Decided before anything is touched.
@@ -2164,6 +2266,25 @@ mod tests {
         assert_eq!(col("filexrs", false), None, "the query is still plain text");
         assert_eq!(col("istanbul", true), None, "a case-sensitive search does not fold");
         assert_eq!(turkish_case_pattern("a.b"), None);
+    }
+
+    #[test]
+    fn a_search_pattern_pairs_the_turkish_letters_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("tr.txt"), "\u{130}stanbul \u{131}\u{15f}\u{131}k ISPARTA file.rs\n").unwrap();
+        let col = |q: &str, case: bool| search_walk(&root, q, None, true, case, 10).unwrap()["matches"][0]["col"].as_u64();
+        assert_eq!(col("istan.*l", false), Some(1));
+        assert_eq!(col("^i\\w+", false), Some(1));
+        assert_eq!(col("I\u{15e}[I]K", false), Some(10));
+        assert_eq!(col("(?P<city>\u{131}sparta|izmir)", false), Some(15));
+        assert_eq!(col("[^a-hj-z ]stan", false), Some(1));
+        assert_eq!(col("istan.*l", true), None, "a case-sensitive search does not fold");
+        // what is no literal letter stays as typed
+        for same in [r"\p{Lu}\x{49}", r"\pI", "[a-i]", "[[:digit:]]", "(?-i)istanbul", "(?x) i b", "a.b", "i(", "[i"] {
+            assert_eq!(turkish_case_regex(same), None, "{same}");
+        }
+        assert!(search_walk(&root, "i(", None, true, false, 10).is_err());
     }
 
     #[cfg(unix)]

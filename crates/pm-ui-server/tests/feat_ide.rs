@@ -818,6 +818,10 @@ async fn lost_delete_and_restore_races_say_so_and_failed_creates_leave_nothing()
     }
     let e = c.ide_err("polymind.ide.file.create", json!({ "path": "bidi\u{202E}txt.exe" })).await;
     assert_eq!(e["details"]["code"], "name_hidden_chars");
+    for bad in ["\u{301}\u{302}", "ok/\u{2800}", "a\u{3164}.txt"] {
+        let e = c.ide_err("polymind.ide.file.create", json!({ "path": bad })).await;
+        assert_eq!(e["details"]["code"], "name_hidden_chars", "{bad:?}");
+    }
     h.server.stop().await;
 }
 

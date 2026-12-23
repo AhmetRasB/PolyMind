@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::Reply;
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_GROUPS};
-use crate::send::{send_message, stop_and_wait, SendRequest};
+use crate::send::{send_message, session_lock, stop_and_wait, SendRequest};
 use crate::wire::*;
 
 const KV_CAT: &str = "oc/cat/";
@@ -43,8 +43,9 @@ fn say(ctx: &UiCtx, en: &str, tr: &str) -> String {
     if crate::translate::prefers_turkish(ctx) { tr.to_string() } else { en.to_string() }
 }
 
-/// One `sessions.create` with a given idempotency key at a time: a double click must make one chat, not two.
-fn create_lock() -> &'static tokio::sync::Mutex<()> {
+/// One `sessions.create` with a given idempotency key at a time: a double click must make one chat, not two. Every fork
+/// takes it too: its number is counted from the forks that exist, so two at once would get the same one.
+pub(crate) fn create_lock() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
@@ -333,22 +334,18 @@ fn check_permission_mode(p: &Value) -> Result<(), RpcError> {
 
 async fn apply_permission_mode(ctx: &UiCtx, id: &str, mode: &str) -> Result<(), RpcError> {
     let (agent_mode, aa) = parse_permission_mode(mode).ok_or_else(|| RpcError::invalid(format!("invalid permissionMode: {mode}")))?;
-    ctx.deps.engine.set_mode(id, agent_mode).await?;
-    if let Some(mut m) = ctx.deps.store.get_session(id).await? {
-        m.auto_approve = aa;
-        ctx.deps.store.upsert_session(&m).await?;
-    }
+    ctx.deps.engine.set_permissions(id, agent_mode, aa).await?;
     Ok(())
 }
 
 pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
     let store = &ctx.deps.store;
     let idem_key = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key"));
+    let fork = p_bool(p, "fork").unwrap_or(false);
     // idempotent creation: the check and the write of the key are one step, or two clicks make two chats
-    let _create_guard = match idem_key {
-        Some(_) => Some(create_lock().lock().await),
-        None => None,
-    };
+    let _create_guard = if idem_key.is_some() || fork { Some(create_lock().lock().await) } else { None };
+    // the "fork from here" of the message menu numbers its forks the same way
+    let _forking = if fork { Some(super::polymind_coding::FORKS.lock().await) } else { None };
     if let Some(k) = idem_key {
         if let Some(Value::String(id)) = store.kv_get(&format!("{KV_CREATE_IDEM}{k}")).await? {
             if let Some(meta) = store.get_session(&id).await? {
@@ -384,7 +381,6 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         Some(k) => Some(ctx.resolve_session(k, None, false).await?),
         None => None,
     };
-    let fork = p_bool(p, "fork").unwrap_or(false);
     if fork && parent.is_none() {
         return Err(RpcError::invalid(say(ctx, "A fork needs the chat it is made from.", "Çatal için kaynak sohbet belirtilmeli.")).with_detail_code("fork_needs_parent"));
     }
@@ -400,16 +396,19 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     let forked = if fork {
         match &parent {
             Some(par) => {
+                // a delete of the parent holds this until the chat is gone: no fork of a chat that is half deleted
+                let lock = session_lock(ctx, &par.id);
+                let _sends = lock.lock().await;
+                let par = &store.get_session(&par.id).await?.ok_or_else(|| crate::ctx::session_not_found(p_str(p, "parentSessionKey").unwrap_or_default()))?;
                 let msgs = store.list_messages(&par.id).await?;
                 // while a run is active, fork from the last completed message (not a half written answer)
                 let cut = if p_str(p, "forkFrom") == Some("last-completed") { msgs.iter().rev().find(|m| m.role == Role::Assistant || m.role == Role::User) } else { msgs.last() };
                 match cut {
                     Some(m) => {
                         let auto_title = super::polymind_coding::fork_title(ctx, par).await;
-                        let mut child = ctx.deps.engine.fork(&par.id, &m.id).await?;
-                        child.title = title.clone().unwrap_or(auto_title);
-                        store.upsert_session(&child).await?;
-                        Some(child)
+                        let child = ctx.deps.engine.fork(&par.id, &m.id).await?;
+                        let name = title.clone().unwrap_or(auto_title);
+                        Some(ctx.deps.engine.update_session(&child.id, |c| c.title = name).await?.0)
                     }
                     // nothing to copy yet: still named as a fork of its parent, not as one more "New chat"
                     None => {
@@ -505,67 +504,64 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let store = &ctx.deps.store;
     // checked first, so a refused mode does not leave the rest of the patch half applied
     check_permission_mode(p)?;
-    let mut meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
+    let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     // The pinned Main session is where new work lands: archiving it would hide it. Refused before anything changes.
     if p_bool(p, "archived") == Some(true) && ctx.is_main(&meta.id) {
         return Err(main_archive_refused(crate::translate::prefers_turkish(ctx)));
     }
     let label = p.get("label").and_then(Value::as_str).map(|l| typed_label(ctx, l)).transpose()?;
     let category = p.get("category").and_then(Value::as_str).map(|c| typed_label(ctx, c)).transpose()?;
-    let mut touch = false;
-    let mut mutated = false;
-
-    if p_has(p, "label") {
-        let t = label.unwrap_or_default();
-        if !t.is_empty() && t != meta.title {
-            meta.title = t;
-            touch = true;
-            mutated = true;
-        }
-    }
-    if let Some(a) = p_bool(p, "archived") {
-        if a != meta.archived {
-            meta.archived = a;
-            mutated = true;
-        }
-    }
-    if let Some(pin) = p_bool(p, "pinned") {
-        if pin != meta.pinned {
-            meta.pinned = pin;
-            mutated = true;
-        }
-    }
-    if p_has(p, "model") {
+    let target = match p.get("model") {
+        None => None,
         // null / "" = back to the default; anything else must name a model (a number or a typo is refused, not
         // silently turned into the default)
-        let raw = match p.get("model") {
-            Some(Value::Null) => "",
-            Some(Value::String(m)) => m.as_str(),
-            _ => return Err(RpcError::invalid(say(ctx, "model must be text", "model metin olmalı"))),
-        };
-        meta.target = patch_model_target(ctx, raw).await?;
-        mutated = true;
-    }
-    if mutated {
-        if touch {
-            meta.updated_at = now();
-        }
-        store.upsert_session(&meta).await?;
-    }
+        Some(Value::Null) => Some(patch_model_target(ctx, "").await?),
+        Some(Value::String(m)) => Some(patch_model_target(ctx, m).await?),
+        Some(_) => return Err(RpcError::invalid(say(ctx, "model must be text", "model metin olmalı"))),
+    };
+    // Everything is checked: change only the named fields of the record as it is now. Another window or the running
+    // reply may have changed the others since it was read, and a chat deleted meanwhile must not come back.
+    let (archived, pinned) = (p_bool(p, "archived"), p_bool(p, "pinned"));
+    ctx.deps
+        .engine
+        .update_session(&meta.id, |m| {
+            if let Some(t) = label.filter(|t| !t.is_empty() && *t != m.title) {
+                m.title = t;
+                m.updated_at = now();
+            }
+            if let Some(a) = archived {
+                m.archived = a;
+            }
+            if let Some(pin) = pinned {
+                m.pinned = pin;
+            }
+            if let Some(t) = target {
+                m.target = t;
+            }
+        })
+        .await?;
     if let Some(mode) = p_str(p, "permissionMode") {
         apply_permission_mode(ctx, &meta.id, mode).await?;
-        meta = store.get_session(&meta.id).await?.unwrap_or(meta);
     }
-    if let Some(u) = p_bool(p, "unread") {
-        ctx.set_unread(&meta.id, u).await;
-    }
-    if p_has(p, "category") {
-        let kv = format!("{KV_CAT}{}", meta.id);
-        match category.filter(|s| !s.is_empty()) {
-            Some(c) => store.kv_set(&kv, &json!(c)).await?,
-            None => store.kv_delete(&kv).await?,
+    if p_has(p, "unread") || p_has(p, "category") {
+        // kept apart from the record, and removed with the chat: not written for one that is gone
+        let _rows = ctx.deps.engine.lock_session_rows().await;
+        if store.get_session(&meta.id).await?.is_none() {
+            return Err(crate::ctx::session_not_found(key));
+        }
+        if let Some(u) = p_bool(p, "unread") {
+            ctx.set_unread(&meta.id, u).await;
+        }
+        if p_has(p, "category") {
+            let kv = format!("{KV_CAT}{}", meta.id);
+            match category.filter(|s| !s.is_empty()) {
+                Some(c) => store.kv_set(&kv, &json!(c)).await?,
+                None => store.kv_delete(&kv).await?,
+            }
         }
     }
+    // the row every window gets is the one stored now, with what the other window changed in the meantime
+    let meta = store.get_session(&meta.id).await?.ok_or_else(|| crate::ctx::session_not_found(key))?;
     let agents = ctx.load_agents().await;
     let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
     ctx.emit_event(
@@ -609,6 +605,8 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ids: Vec<String> = std::iter::once(&meta).chain(kids.iter()).map(|s| s.id.clone()).collect();
     // held until the chats are gone, so nothing starts a run in them meanwhile
     let _locks = stop_and_wait(ctx, &ids).await;
+    // and no other window changes a record meanwhile: it would write the deleted chat back
+    let rows = ctx.deps.engine.lock_session_rows().await;
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
         for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {
@@ -619,6 +617,7 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         crate::ctx::lk(&ctx.seq).remove(&s.id);
         crate::ctx::lk(&ctx.send_locks).remove(&s.id);
     }
+    drop(rows);
     for (key, kid_agent) in kid_keys {
         ctx.emit_event("sessions.changed", json!({ "sessionKey": key, "agentId": kid_agent, "reason": "delete", "ts": now() }));
     }
@@ -651,8 +650,10 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     let _locks = stop_and_wait(ctx, std::slice::from_ref(&meta.id)).await;
     let store = &ctx.deps.store;
-    // the stopped reply may have changed the row (its token counts) while it ended
-    let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
+    // Read again with the records locked: the stopped reply (its token counts) or another window (a new name) may have
+    // changed the row, and nothing may change it between here and the write below.
+    let rows = ctx.deps.engine.lock_session_rows().await;
+    let meta = store.get_session(&meta.id).await?.ok_or_else(|| crate::ctx::session_not_found(key))?;
     let children = store.child_sessions(&meta.id).await?;
     for (i, c) in children.iter().enumerate() {
         let mut detached = c.clone();
@@ -680,6 +681,7 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     for c in &children {
         store.upsert_session(c).await?;
     }
+    drop(rows);
     let _ = store.kv_delete(&format!("engine:summary:{}", meta.id)).await;
     ctx.bump_epoch(&meta.id).await;
     crate::ctx::lk(&ctx.status).remove(&meta.id);
@@ -980,6 +982,7 @@ mod tests {
         assert_eq!(clean_label("a\0b\nc\u{2066}d\u{2069}"), "ab cd");
         assert_eq!(clean_label("   "), "");
         assert_eq!(clean_label("\u{200B}\u{2060}\u{3164}"), "", "nothing anybody can see");
+        assert_eq!(clean_label("\u{301}\u{301}"), "", "an accent without a letter");
         assert_eq!(clean_label("Aile 👨\u{200D}👩\u{200D}👧"), "Aile 👨\u{200D}👩\u{200D}👧", "joined emoji stay whole");
         let long = "ş".repeat(10_000);
         assert_eq!(clean_label(&long).chars().count(), MAX_LABEL_CHARS);

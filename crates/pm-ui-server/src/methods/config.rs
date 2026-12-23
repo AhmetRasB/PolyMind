@@ -2,7 +2,8 @@
 //!
 //! Sections: `agents.defaults.*` (default model), `mcp.servers.*` (MCP manager), `polymind.*`
 //! (routing prefs, auto-approve, aliases, checkpoints, global instructions). Secrets (MCP env/headers)
-//! are redacted with the OpenClaw sentinel and restored on write.
+//! are redacted with the OpenClaw sentinel and restored on write; the secret parts of an MCP address or argument are
+//! masked the way the MCP page masks them.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::polymind_accounts::{check_providers_known, default_param, prefs_from};
+use super::polymind_accounts::{check_aliases_known, check_providers_known, check_target_known, default_param, fallback_refs, first_default, prefs_from};
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -254,6 +255,16 @@ pub(crate) fn redact(doc: &Value) -> Value {
                     }
                 }
             }
+            if let Some(u) = s.get_mut("url") {
+                if let Some(shown) = u.as_str().map(pm_mcp::mask_url) {
+                    *u = json!(shown);
+                }
+            }
+            for a in s.get_mut("args").and_then(Value::as_array_mut).into_iter().flatten() {
+                if let Some(shown) = a.as_str().map(pm_mcp::mask_urls_in) {
+                    *a = json!(shown);
+                }
+            }
         }
     }
     d
@@ -278,6 +289,22 @@ pub(crate) fn restore_redacted(new: &mut Value, old: &Value) {
             }
             // A sentinel with no saved secret behind it (renamed server or key) must never be stored as the value.
             m.retain(|_, v| !is_sentinel(v));
+        }
+        // An address or argument sent back as it was shown is the saved one. (One changed around the mask is refused
+        // in `apply`: the real value cannot be put back in the right place.)
+        let Some(prev) = old.pointer(&format!("/mcp/servers/{}", ptr_esc(name))) else { continue };
+        if let (Some(u), Some(o)) = (s.get_mut("url"), prev.get("url")) {
+            if u.as_str().is_some_and(|u| o.as_str().is_some_and(|o| u == pm_mcp::mask_url(o))) {
+                *u = o.clone();
+            }
+        }
+        if let (Some(args), Some(olds)) = (s.get_mut("args").and_then(Value::as_array_mut), prev.get("args").and_then(Value::as_array)) {
+            for (i, a) in args.iter_mut().enumerate() {
+                let same = |o: &&Value| a.as_str().is_some_and(|a| a.contains(pm_mcp::MASK) && o.as_str().is_some_and(|o| a == pm_mcp::mask_urls_in(o)));
+                if let Some(o) = olds.get(i).filter(same).or_else(|| olds.iter().find(same)).cloned() {
+                    *a = o;
+                }
+            }
         }
     }
 }
@@ -348,7 +375,68 @@ pub(crate) fn changed_paths(old: &Value, new: &Value) -> Vec<String> {
 
 fn issue(path: &str, message: impl Into<String>) -> RpcError {
     let m: String = message.into();
-    RpcError::invalid(format!("invalid config: {path}: {m}")).with_details(json!({ "issues": [{ "path": path, "message": m }] }))
+    RpcError::invalid(format!("invalid config: {path}: {m}"))
+        .with_details(json!({ "code": "invalid_config", "reason": "invalid_config", "issues": [{ "path": path, "message": m }] }))
+}
+
+/// Refuses a changed part of the document that does not have the form the schema gives it: a value of the wrong type
+/// (`{"ui": 5}` would clear the interface settings) or a setting nobody reads, which would be "saved" without an effect.
+/// `null` and a missing setting mean "not set". A server entry may hold more than Polymind reads (other apps' fields).
+fn check_form(path: &str, schema: &Value, old: &Value, new: &Value) -> Result<(), RpcError> {
+    if old == new || new.is_null() {
+        return Ok(());
+    }
+    let is = |t: &str| match t {
+        "object" => new.is_object(),
+        "array" => new.is_array(),
+        "string" => new.is_string(),
+        "boolean" => new.is_boolean(),
+        "number" => new.is_number(),
+        "integer" => new.is_u64() || new.is_i64(),
+        _ => true,
+    };
+    let types: Vec<&str> = match &schema["type"] {
+        Value::String(t) => vec![t],
+        Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+        _ => vec![],
+    };
+    if !types.is_empty() && !types.iter().any(|t| is(t)) {
+        return Err(issue(path, format!("expected {}", types.join(" or "))));
+    }
+    let at = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
+    match new {
+        Value::Object(m) => {
+            let props = schema["properties"].as_object();
+            for (k, v) in m {
+                let inner = match props.and_then(|p| p.get(k)) {
+                    Some(s) => s,
+                    None if props.is_some() && old.get(k) != Some(v) && !path.starts_with("mcp.servers.") => {
+                        let shown: String = k.chars().take(80).collect();
+                        return Err(issue(&at(&shown), "unknown setting"));
+                    }
+                    None => &schema["additionalProperties"],
+                };
+                check_form(&at(k), inner, old.get(k).unwrap_or(&Value::Null), v)?;
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                check_form(path, &schema["items"], &Value::Null, v)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// The form of the whole document: the published schema plus the parts it does not describe.
+fn document_schema() -> Value {
+    let mut s = config_schema()["schema"].take();
+    s["properties"]["ui"] = json!({ "type": "object", "properties": { "prefs": { "type": "object" } } });
+    // the default model may be given as its ref alone
+    s["properties"]["agents"]["properties"]["defaults"]["properties"]["model"]["type"] = json!(["object", "string"]);
+    s["properties"]["$schema"] = json!({ "type": "string" });
+    s
 }
 
 /// Validate `new` and apply the differences to Polymind. Returns the changed paths.
@@ -360,13 +448,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     if !new.is_object() {
         return Err(issue("", "config must be an object"));
     }
-    // A section or setting nobody reads would be "saved" without an effect.
-    for (at, known) in [("", &["ui", "agents", "mcp", "polymind", "$schema"][..]), ("/polymind", &["routing", "autoApprove", "aliases", "checkpointsEnabled", "globalInstructions", "maxTurns"][..])] {
-        if let Some(k) = new.pointer(at).and_then(Value::as_object).and_then(|m| m.keys().find(|k| !known.contains(&k.as_str()))) {
-            let shown: String = k.chars().take(80).collect();
-            return Err(issue(&format!("{at}/{shown}").trim_start_matches('/').replace('/', "."), "unknown setting"));
-        }
-    }
+    check_form("", &document_schema(), old, new)?;
     if old.pointer("/agents/entries") != new.pointer("/agents/entries") {
         return Err(issue("agents.entries", "agent profiles are managed in Polymind (Agents), not through the config document"));
     }
@@ -375,20 +457,23 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     // fallbacks, a plan model's fallbacks), so re-reading an untouched section would silently drop them.
     let differs = |ptr: &str| old.pointer(ptr) != new.pointer(ptr);
 
-    if let Some(m) = new.pointer("/agents/defaults/model").filter(|_| differs("/agents/defaults/model")) {
-        let (primary, fallbacks) = match m {
-            Value::String(s) => (Some(s.clone()), vec![]),
-            Value::Object(o) => (o.get("primary").and_then(Value::as_str).map(str::to_string), o.get("fallbacks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()),
-            _ => return Err(issue("agents.defaults.model", "expected string or {primary,fallbacks}")),
-        };
-        if let Some(p) = primary {
-            // "polymind/auto" keeps the kind of Auto that is set (or the free one of a fresh install)
-            let mut t = default_param(&json!(p), "model", Some(&cfg.default_target)).map_err(|_| issue("agents.defaults.model.primary", format!("'{p}' is not provider/model")))?;
-            if let RouteTarget::Model { fallbacks: fb, .. } = &mut t {
-                *fb = fallbacks.iter().filter_map(|f| f.parse::<ModelRef>().ok()).collect();
+    // A setting taken out of the document goes back to its default: ignoring that would answer "saved" for no change.
+    let defaults = EngineConfig::default();
+    if differs("/agents/defaults/model") {
+        let m = new.pointer("/agents/defaults/model").unwrap_or(&Value::Null);
+        let primary = if m.is_string() { m.as_str() } else { m.get("primary").and_then(Value::as_str) };
+        cfg.default_target = match primary {
+            Some(p) => {
+                // "polymind/auto" keeps the kind of Auto that is set (or the free one of a fresh install)
+                let mut t = default_param(&json!(p), "model", Some(&cfg.default_target)).map_err(|_| issue("agents.defaults.model.primary", format!("'{p}' is not provider/model")))?;
+                if let RouteTarget::Model { fallbacks, .. } = &mut t {
+                    *fallbacks = fallback_refs(m, "fallbacks", "agents.defaults.model.fallbacks")?;
+                }
+                check_target_known(ctx, &t, "agents.defaults.model").await?;
+                t
             }
-            cfg.default_target = t;
-        }
+            None => first_default(),
+        };
     }
     if differs("/agents/defaults/planModel") {
         cfg.default_plan_target = match new.pointer("/agents/defaults/planModel") {
@@ -397,20 +482,38 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             Some(Value::String(s)) => Some(default_param(&json!(s), "planModel", cfg.default_plan_target.as_ref()).map_err(|_| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
             Some(_) => return Err(issue("agents.defaults.planModel", "expected a string")),
         };
+        if let Some(t) = &cfg.default_plan_target {
+            check_target_known(ctx, t, "agents.defaults.planModel").await?;
+        }
     }
-    if let Some(pm) = new.get("polymind") {
-        let field = |k: &str| pm.get(k).filter(|_| differs(&format!("/polymind/{k}")));
+    {
+        let default_values = json!({
+            "routing": defaults.routing,
+            "autoApprove": defaults.auto_approve,
+            "aliases": {},
+            "checkpointsEnabled": defaults.checkpoints_enabled,
+            "globalInstructions": defaults.global_instructions,
+            "maxTurns": defaults.max_turns,
+        });
+        let field = |k: &str| {
+            let ptr = format!("/polymind/{k}");
+            differs(&ptr).then(|| new.pointer(&ptr).filter(|v| !v.is_null()).unwrap_or(&default_values[k]).clone())
+        };
         if let Some(v) = field("routing") {
             // the same rules as the Routing page: ids are normalised, unknown providers refused
-            let prefs = prefs_from(v)?;
+            let prefs = prefs_from(&v)?;
             check_providers_known(ctx, &prefs, Some(&cfg.routing)).await?;
             cfg.routing = prefs;
         }
         if let Some(v) = field("autoApprove") {
-            cfg.auto_approve = serde_json::from_value(v.clone()).map_err(|e| issue("polymind.autoApprove", e.to_string()))?;
+            // the same rules as the Approvals page
+            super::polymind_coding::check_allowlist(v.get("mcpToolAllowlist").unwrap_or(&json!([])))?;
+            cfg.auto_approve = serde_json::from_value(v).map_err(|e| issue("polymind.autoApprove", e.to_string()))?;
         }
         if let Some(v) = field("aliases") {
-            cfg.aliases = aliases_from_doc(v, &cfg.aliases)?;
+            let list = aliases_from_doc(&v, &cfg.aliases)?;
+            check_aliases_known(ctx, &list, &cfg.aliases).await?;
+            cfg.aliases = list;
         }
         if let Some(b) = field("checkpointsEnabled") {
             cfg.checkpoints_enabled = b.as_bool().ok_or_else(|| issue("polymind.checkpointsEnabled", "expected boolean"))?;
@@ -439,7 +542,12 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             continue;
         }
         let prev = existing.iter().find(|s| &s.config.name == name).map(|s| &s.config);
-        let cfg_new = mcp_from_entry(name, entry, prev).map_err(|m| issue(&format!("mcp.servers.{name}"), m))?;
+        let shown = pm_mcp::escape_hidden(name);
+        let masked = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.contains(pm_mcp::MASK));
+        if masked(entry.get("url")) || entry.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| masked(Some(x)))) {
+            return Err(RpcError::invalid(format!("mcp.servers.{shown}: enter the hidden parts of the address or arguments again")).with_detail_code("MCP_VALUE_NEEDED"));
+        }
+        let cfg_new = mcp_from_entry(name, entry, prev).map_err(|m| issue(&format!("mcp.servers.{shown}"), m))?;
         match prev {
             Some(p) if p.transport == cfg_new.transport && p.auto_approve == cfg_new.auto_approve && p.timeout_secs == cfg_new.timeout_secs => {
                 toggles.push((name.clone(), cfg_new.enabled));
@@ -450,6 +558,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     let removed: Vec<String> = old_servers.keys().filter(|k| !new_servers.contains_key(*k)).cloned().collect();
 
     if old.pointer("/ui/prefs") != new.pointer("/ui/prefs") {
+        // missing or null: the user took the settings out (any other type was refused above)
         let prefs = match new.pointer("/ui/prefs") {
             Some(v @ Value::Object(_)) => v.clone(),
             _ => json!({}),
@@ -666,6 +775,8 @@ pub(crate) fn config_schema() -> Value {
                                 "maxPriceInput": { "type": "number" },
                                 "maxPriceOutput": { "type": "number" },
                                 "freeOnly": { "type": "boolean", "default": false },
+                                "autoSubscriptions": { "type": "boolean", "default": false },
+                                "autoTrial": { "type": "boolean", "default": false },
                             },
                         },
                         "autoApprove": {
@@ -757,6 +868,33 @@ mod tests {
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["env"]["K"], "secret");
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["headers"]["A"], "b");
         assert_eq!(echoed["mcp"]["servers"]["s/1"]["env"]["NEW"], "plain");
+    }
+
+    #[test]
+    fn secrets_in_a_server_address_are_masked_and_come_back() {
+        let doc = json!({"mcp":{"servers":{
+            "web":{"url":"https://me:pw1@x.io/mcp?v=2&api_key=k1","headers":{}},
+            "cmd":{"command":"npx","args":["-y","mcp-remote","https://x.io/sse?token=k2"],"env":{}}}}});
+        let red = redact(&doc);
+        for secret in ["pw1", "k1", "k2"] {
+            assert!(!red.to_string().contains(secret), "{red}");
+        }
+        let mut echoed = red.clone();
+        restore_redacted(&mut echoed, &doc);
+        assert_eq!(echoed, doc);
+    }
+
+    /// Every setting Polymind saves is in the schema: otherwise changing it here would be refused as unknown.
+    #[test]
+    fn the_schema_knows_every_setting_of_the_document() {
+        let cfg = EngineConfig::default();
+        let prefs = RoutingPrefs { max_price_input: Some(1.0), max_price_output: Some(1.0), ..cfg.routing };
+        let doc = json!({ "polymind": { "routing": prefs, "autoApprove": cfg.auto_approve, "aliases": {"a": "b/c"}, "checkpointsEnabled": true, "globalInstructions": "", "maxTurns": 5 }, "ui": { "prefs": { "any": 1 } } });
+        check_form("", &document_schema(), &json!({}), &doc).unwrap();
+        for (bad, path) in [(json!({"ui": 5}), "ui"), (json!({"ui": {"prefs": []}}), "ui.prefs"), (json!({"ui": {"theme": "x"}}), "ui.theme"), (json!({"polymind": "x"}), "polymind"), (json!({"mcp": {"servers": {"a": {"args": "x"}}}}), "mcp.servers.a.args"), (json!({"agents": {"defaults": {"model": 5}}}), "agents.defaults.model")] {
+            let e = check_form("", &document_schema(), &json!({}), &bad).unwrap_err().details.unwrap();
+            assert_eq!((e["code"].as_str(), e["issues"][0]["path"].as_str()), (Some("invalid_config"), Some(path)), "{e}");
+        }
     }
 
     #[test]

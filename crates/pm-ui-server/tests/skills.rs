@@ -319,6 +319,54 @@ async fn plugin_mcp_servers_start_with_no_approvals_and_keep_their_switch() {
 }
 
 #[tokio::test]
+async fn a_plugin_server_that_changed_after_the_review_is_not_imported() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
+    let src = h.home.join("src-pack");
+    write(&src.join(".claude-plugin/plugin.json"), r#"{"name":"review-pack"}"#);
+    let file = |url: &str, opt: &str| json!({ "mcpServers": { "web": { "url": url, "disabled": true }, "run": { "command": "definitely-not-installed-xyz", "env": { "NODE_OPTIONS": opt, "API_KEY": "abc" }, "disabled": true } } }).to_string();
+    write(&src.join(".mcp.json"), &file("http://127.0.0.1:9/a", "--one"));
+    c.request("polymind.skills.install", json!({ "path": src.display().to_string() })).await;
+    let installed = h.home.join(".polymind/plugins/review-pack");
+
+    // the installed copy is no source
+    let r = c.request_raw("polymind.skills.install", json!({ "path": installed.display().to_string() })).await;
+    assert_eq!(r["error"]["details"]["code"], "installed_copy", "{r}");
+
+    let import = |names: &[&str], cmds: &[&str]| json!({ "plugin": "review-pack", "names": names, "confirmed": true, "confirmedCommands": cmds });
+    let pv = c.request("polymind.skills.mcpPreview", json!({ "plugin": "review-pack" })).await;
+    let env = find(&pv["servers"], "name", "run").unwrap()["env"].clone();
+    assert!(find(&env, "key", "NODE_OPTIONS").unwrap()["value"] == "--one" && find(&env, "key", "API_KEY").unwrap()["value"] != "abc", "{env}");
+    // another window has reviewed nothing
+    let r = other.request_raw("polymind.skills.mcpImport", import(&["web"], &[])).await;
+    assert_eq!(r["error"]["details"]["code"], "commands_changed", "{r}");
+    // an address, then only a variable, changed after the review
+    write(&installed.join(".mcp.json"), &file("http://127.0.0.1:9/b", "--two"));
+    for (names, cmds) in [(["web"], vec![]), (["run"], vec!["definitely-not-installed-xyz"])] {
+        let r = c.request_raw("polymind.skills.mcpImport", import(&names, &cmds)).await;
+        assert_eq!(r["error"]["details"]["code"], "commands_changed", "{r}");
+    }
+    c.request("polymind.skills.mcpPreview", json!({ "plugin": "review-pack" })).await;
+    let r = c.request("polymind.skills.mcpImport", import(&["web", "run"], &["definitely-not-installed-xyz"])).await;
+    assert_eq!(r["servers"].as_array().unwrap().len(), 2, "{r}");
+    let l = c.request("polymind.mcp.list", json!({})).await;
+    assert!(find(&l["servers"], "name", "web").unwrap()["catalogId"].is_null(), "the mark is not a catalog entry");
+
+    // the user replaces one of them with a server of their own: it stays when the plugin goes with its servers
+    c.request("polymind.mcp.delete", json!({ "name": "web" })).await;
+    let own = json!({ "mcpServers": { "web": { "url": "http://127.0.0.1:9/mine", "disabled": true } } }).to_string();
+    c.request("polymind.mcp.import", json!({ "json": own, "confirmed": true })).await;
+    let l = c.request("polymind.skills.list", json!({})).await;
+    assert_eq!(find(&l["plugins"], "name", "review-pack").unwrap()["mcpImported"], json!(["run"]));
+    let r = c.request("polymind.skills.uninstall", json!({ "name": "review-pack", "removeServers": true })).await;
+    assert_eq!((&r["mcpServersLeft"], &r["mcpServersRemoved"]), (&json!([]), &json!(["run"])), "{r}");
+    let l = c.request("polymind.mcp.list", json!({})).await;
+    assert!(find(&l["servers"], "name", "web").is_some() && find(&l["servers"], "name", "run").is_none(), "{l}");
+    let _ = std::fs::remove_dir_all(&h.home);
+}
+
+#[tokio::test]
 async fn catalog_folders_search_and_updates() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;

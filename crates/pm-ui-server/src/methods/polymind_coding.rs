@@ -286,9 +286,14 @@ async fn mode_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
     }
     if let Some(target) = plan_target {
-        meta.plan_target = target;
-        meta.updated_at = now();
-        ctx.deps.store.upsert_session(&meta).await?;
+        (meta, ()) = ctx
+            .deps
+            .engine
+            .update_session(&meta.id, move |m| {
+                m.plan_target = target;
+                m.updated_at = now();
+            })
+            .await?;
     }
     ctx.emit_session_changed(&meta, "patch").await;
     Ok(mode_payload(&meta, ctx.deps.engine.config().default_plan_target.as_ref()))
@@ -367,14 +372,14 @@ const MAX_ALLOWLIST: usize = 2000;
 const MAX_ALLOWLIST_NAME: usize = 256;
 
 /// The MCP allowlist decides what runs without asking: a bounded list of plain names, nothing hidden in them.
-fn check_allowlist(v: &Value) -> Result<(), RpcError> {
+pub(crate) fn check_allowlist(v: &Value) -> Result<(), RpcError> {
     let bad = |m: String| RpcError::invalid(m).with_detail_code("bad_allowlist");
     let names: Option<Vec<&str>> = v.as_array().and_then(|a| a.iter().map(Value::as_str).collect());
     let names = names.ok_or_else(|| bad("mcpToolAllowlist must be a list of strings".into()))?;
     if names.len() > MAX_ALLOWLIST {
         return Err(bad(format!("mcpToolAllowlist can hold at most {MAX_ALLOWLIST} tools")));
     }
-    if names.iter().any(|n| n.trim().is_empty() || n.chars().count() > MAX_ALLOWLIST_NAME || n.chars().any(super::users::hidden_name_char)) {
+    if names.iter().any(|n| n.trim().is_empty() || n.chars().count() > MAX_ALLOWLIST_NAME || pm_remote_proto::names::has_hidden(n)) {
         return Err(bad(format!("a tool name in mcpToolAllowlist is empty, longer than {MAX_ALLOWLIST_NAME} characters or has invisible characters")));
     }
     Ok(())
@@ -413,11 +418,19 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let scope = p_str(p, "scope").unwrap_or(if p_str(p, "sessionKey").is_some() { "session" } else { "global" });
     match scope {
         "session" => {
-            let mut meta = session_of(ctx, p).await?;
+            let id = session_of(ctx, p).await?.id;
             let global = ctx.deps.engine.config().auto_approve;
-            meta.auto_approve = if reset { None } else { Some(apply_aa_patch(meta.auto_approve.as_ref().unwrap_or(&global), &patch)?) };
-            meta.updated_at = now();
-            ctx.deps.store.upsert_session(&meta).await?;
+            // the patch goes onto what is stored now: another window may have changed a switch since this one read them
+            let (meta, changed) = ctx
+                .deps
+                .engine
+                .update_session(&id, |m| {
+                    m.auto_approve = if reset { None } else { Some(apply_aa_patch(m.auto_approve.as_ref().unwrap_or(&global), &patch)?) };
+                    m.updated_at = now();
+                    Ok::<(), RpcError>(())
+                })
+                .await?;
+            changed?;
             ctx.emit_session_changed(&meta, "patch").await;
             Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
         }
@@ -640,6 +653,10 @@ pub(crate) fn strip_fork_suffix(title: &str) -> &str {
     t
 }
 
+/// Held while a fork is numbered and made (also by `sessions.create` with a fork): two at the same moment would get the
+/// same number.
+pub(crate) static FORKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
@@ -648,6 +665,7 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let entry = entry.split(':').next().unwrap_or(entry);
     let msgs = ctx.deps.store.list_messages(&meta.id).await?;
     let idx = msgs.iter().position(|m| m.id == entry).ok_or_else(|| RpcError::invalid(format!("message not found: {entry}")))?;
+    let _forking = FORKS.lock().await;
     // computed before the fork exists (it counts the earlier forks of this chat)
     let wanted = fork_title(ctx, &meta).await;
     let (child, editor_text) = if msgs[idx].role == Role::User {
@@ -673,8 +691,7 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // the engine names a fork "X (fork)" in English: give it the title in the user's language, numbered
     let mut child = child;
     if child.title != wanted && strip_fork_suffix(&child.title) == strip_fork_suffix(&meta.title) {
-        child.title = wanted;
-        ctx.deps.store.upsert_session(&child).await?;
+        (child, ()) = ctx.deps.engine.update_session(&child.id, move |m| m.title = wanted).await?;
     }
     let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
     ctx.emit_session_changed(&child, "created").await;

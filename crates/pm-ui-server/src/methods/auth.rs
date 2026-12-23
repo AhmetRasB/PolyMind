@@ -108,10 +108,10 @@ fn valid_key(k: &str) -> bool {
     key_problem(k).is_none()
 }
 
-/// Characters that cannot be seen but end up in a pasted key: zero-width space / joiners (U+200B to U+200D), word
-/// joiner (U+2060), byte-order mark (U+FEFF), soft hyphen, and the text-direction marks.
-pub(crate) fn invisible_char(c: char) -> bool {
-    matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Characters that cannot be seen but end up in a pasted key (the shared rule: zero-width spaces and joiners, fillers,
+/// text-direction marks...). Control characters and line breaks have their own code.
+fn invisible_char(c: char) -> bool {
+    !c.is_control() && pm_remote_proto::names::is_hidden_char(c)
 }
 
 /// Why a pasted key is refused, as a stable code: `key_empty`, `key_too_long`, `key_has_spaces` (spaces, line breaks,
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn invisible_characters_and_long_keys_get_their_own_codes() {
-        for c in ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}'] {
+        for c in ['\u{200B}', '\u{200C}', '\u{200D}', '\u{2060}', '\u{FEFF}', '\u{3164}', '\u{E0041}'] {
             let k = format!("sk-abc{c}def");
             assert!(!valid_key(&k), "{k:?}");
             assert_eq!(key_problem(&k), Some("key_invisible_chars"), "{:?}", c);

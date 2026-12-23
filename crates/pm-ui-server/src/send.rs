@@ -91,8 +91,13 @@ pub(crate) const fn attachment_bytes_in(max_frame: usize) -> usize {
     if fits < MAX_ATTACHMENT_BYTES { fits } else { MAX_ATTACHMENT_BYTES }
 }
 
-fn attachment_error(code: &str, message: impl Into<String>) -> RpcError {
-    RpcError::invalid(message).with_detail_code(code)
+/// `tr`: in Turkish.
+fn attachment_error(code: &str, tr: bool, en_text: impl Into<String>, tr_text: impl Into<String>) -> RpcError {
+    RpcError::invalid(if tr { tr_text.into() } else { en_text.into() }).with_detail_code(code)
+}
+
+fn too_large(tr: bool) -> RpcError {
+    attachment_error("attachment_too_large", tr, "An attachment is too large: at most 20 MB per file.", "Eklerden biri çok büyük: dosya başına en çok 20 MB.")
 }
 
 /// What [`build_attachments`] made of a message's attachments.
@@ -108,7 +113,7 @@ pub(crate) struct BuiltAttachments {
 /// Images become inline `ImageInput`s; every other file is written to a temp dir and passed as a path. Refuses more
 /// than [`MAX_ATTACHMENTS`] files, a file over [`MAX_ATTACHMENT_BYTES`] and content that is not base64, each with a
 /// `details.code` the UI can translate (`attachment_too_many`, `attachment_too_large`, `attachment_invalid`).
-pub(crate) async fn build_attachments(atts: &[Value]) -> Result<BuiltAttachments, RpcError> {
+pub(crate) async fn build_attachments(atts: &[Value], tr: bool) -> Result<BuiltAttachments, RpcError> {
     let mut out = BuiltAttachments::default();
     let real: Vec<(&Value, String)> = atts
         .iter()
@@ -122,18 +127,25 @@ pub(crate) async fn build_attachments(atts: &[Value]) -> Result<BuiltAttachments
         })
         .collect();
     if real.len() > MAX_ATTACHMENTS {
-        return Err(attachment_error("attachment_too_many", format!("Too many attachments: at most {MAX_ATTACHMENTS} files per message.")));
+        return Err(attachment_error(
+            "attachment_too_many",
+            tr,
+            format!("Too many attachments: at most {MAX_ATTACHMENTS} files per message."),
+            format!("Çok fazla ek: bir mesajda en çok {MAX_ATTACHMENTS} dosya olabilir."),
+        ));
     }
     let result = async {
         for (a, content) in &real {
             let mime = mime_of(a, content);
             // base64 is 4/3 of the data: refuse an obviously huge file before decoding it
             if content.len() / 4 * 3 > MAX_ATTACHMENT_BYTES + 3 {
-                return Err(attachment_error("attachment_too_large", "An attachment is too large: at most 20 MB per file."));
+                return Err(too_large(tr));
             }
-            let bytes = decode_b64(content).ok_or_else(|| attachment_error("attachment_invalid", "An attachment could not be read (its content is not valid base64)."))?;
+            let bytes = decode_b64(content).ok_or_else(|| {
+                attachment_error("attachment_invalid", tr, "An attachment could not be read (its content is not valid base64).", "Eklerden biri okunamadı (içeriği geçerli base64 değil).")
+            })?;
             if bytes.len() > MAX_ATTACHMENT_BYTES {
-                return Err(attachment_error("attachment_too_large", "An attachment is too large: at most 20 MB per file."));
+                return Err(too_large(tr));
             }
             if mime.starts_with("image/") {
                 out.images.push(ImageInput { media_type: mime, data_base64: base64::engine::general_purpose::STANDARD.encode(&bytes) });
@@ -149,7 +161,7 @@ pub(crate) async fn build_attachments(atts: &[Value]) -> Result<BuiltAttachments
                 })
                 .await
                 .map_err(|e| RpcError::invalid(e.to_string()))?
-                .map_err(|e| attachment_error("attachment_store_failed", format!("Could not store an attachment: {e}")))?;
+                .map_err(|e| attachment_error("attachment_store_failed", tr, format!("Could not store an attachment: {e}"), format!("Ek kaydedilemedi: {e}")))?;
                 out.files.push(path.display().to_string());
             }
         }
@@ -229,11 +241,13 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
             text = format!("{} {}", prefix.join(" "), text);
         }
     }
-    let built = build_attachments(&req.attachments).await?;
+    let tr = crate::translate::prefers_turkish(ctx);
+    let built = build_attachments(&req.attachments, tr).await?;
     if text.trim().is_empty() && built.images.is_empty() && built.files.is_empty() {
-        return Err(RpcError::invalid("message is empty").with_detail_code("message_empty"));
+        return Err(RpcError::invalid(if tr { "Mesaj boş." } else { "message is empty" }).with_detail_code("message_empty"));
     }
     let mut args = SendArgs::text(session.id.clone(), text.clone());
+    args.turkish = tr;
     args.images = built.images;
     args.attachments = built.files;
     let temp_dirs = built.temp_dirs;
@@ -245,11 +259,23 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
         remove_temp_dirs(temp_dirs).await;
         return Ok(s);
     }
+    // the chat may have been deleted while this send waited for the lock
+    match ctx.deps.store.get_session(&session.id).await {
+        Ok(Some(_)) => {}
+        gone => {
+            remove_temp_dirs(temp_dirs).await;
+            return Err(match gone {
+                Err(e) => e.into(),
+                _ => crate::ctx::session_not_found(&ctx.key_of(session, &ctx.load_agents().await)),
+            });
+        }
+    }
     let mode = req.queue_mode.as_deref().unwrap_or("followup");
     // messages may still wait for a drain that is about to run: a new one goes behind them
     let waiting = lk(&ctx.queue).get(&session.id).is_some_and(|q| !q.is_empty());
-    if is_busy(ctx, &session.id) && args.images.is_empty() && args.attachments.is_empty() && pm_engine::slash_text::is_stop_command(&text) {
-        // `/stop` typed as a message: waiting behind the reply it should stop would make it useless
+    if is_busy(ctx, &session.id) && pm_engine::slash_text::is_stop_command(&text) {
+        // `/stop` typed as a message (with or without a file): waiting behind the reply it should stop would make it
+        // useless
         let session_id = session.id.clone();
         dispatch(ctx, &session_id, req.run_id.clone(), args, temp_dirs, hold).await?;
         ctx.deps.gate.cancel_all_for_session(&session_id);
@@ -485,7 +511,7 @@ mod tests {
             json!({"mimeType":"image/png","content":"data:image/png;base64,aGk="}),
             json!({"mimeType":"text/plain","fileName":"n.txt","content":"aGk="}),
         ];
-        let b = build_attachments(&atts).await.unwrap();
+        let b = build_attachments(&atts, false).await.unwrap();
         assert_eq!(b.images.len(), 1);
         assert_eq!(b.images[0].data_base64, "aGk=");
         assert_eq!(b.files.len(), 1);
@@ -500,17 +526,18 @@ mod tests {
         let code = |e: RpcError| e.details.and_then(|d| d["code"].as_str().map(str::to_string)).unwrap_or_default();
         let one = json!({"mimeType":"text/plain","fileName":"n.txt","content":"aGk="});
         let nine: Vec<Value> = (0..9).map(|_| one.clone()).collect();
-        assert_eq!(code(build_attachments(&nine).await.err().unwrap()), "attachment_too_many");
+        assert_eq!(code(build_attachments(&nine, false).await.err().unwrap()), "attachment_too_many");
         let big = base64::engine::general_purpose::STANDARD.encode(vec![0u8; MAX_ATTACHMENT_BYTES + 10]);
-        let e = build_attachments(&[json!({"mimeType":"application/zip","fileName":"a.zip","content": big})]).await.err().unwrap();
+        let e = build_attachments(&[json!({"mimeType":"application/zip","fileName":"a.zip","content": big})], false).await.err().unwrap();
         assert_eq!(code(e), "attachment_too_large");
         // a bad file after a good one leaves no temp folder behind
-        let e = build_attachments(&[one.clone(), json!({"mimeType":"text/plain","content":"***"})]).await.err().unwrap();
+        let e = build_attachments(&[one.clone(), json!({"mimeType":"text/plain","content":"***"})], true).await.err().unwrap();
+        assert!(e.message.starts_with("Eklerden biri okunamadı"), "{}", e.message);
         assert_eq!(code(e), "attachment_invalid");
         // empty entries do not count
         let mut eight: Vec<Value> = (0..8).map(|_| one.clone()).collect();
         eight.push(json!({"mimeType":"text/plain","content":""}));
-        let b = build_attachments(&eight).await.unwrap();
+        let b = build_attachments(&eight, false).await.unwrap();
         assert_eq!(b.files.len(), 8);
         remove_temp_dirs(b.temp_dirs).await;
     }

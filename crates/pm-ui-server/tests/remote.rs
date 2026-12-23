@@ -1037,6 +1037,12 @@ async fn assert_declined(h: &Harness, local: &mut Client, run: &str, id: &str) {
     assert_eq!(detail_code(&late), "REMOTE_CONFIRMATION_NOT_FOUND", "{late}");
     assert!(!h.gate.is_pending(id));
     assert!(tool_result_is_error(&local.collect_run(run).await), "the action must not run");
+    // nobody at the computer said no: every record says the request was closed by the system
+    let row = local.request("approval.history", json!({})).await["items"][0].clone();
+    assert_eq!((row["id"].as_str(), row["status"].as_str(), row["reason"].as_str()), (Some(id), Some("denied"), Some("no-route")), "{row}");
+    assert_eq!(row["resolver"], json!({ "kind": "system" }));
+    let ends: Vec<String> = h.remote.audit_rows().into_iter().filter(|a| a.approval_id.as_deref() == Some(id) && a.event != "approval_needs_confirm").map(|a| a.event).collect();
+    assert_eq!(ends, ["approval_confirm_closed"]);
 }
 
 #[tokio::test]

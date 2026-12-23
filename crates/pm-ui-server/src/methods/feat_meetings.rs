@@ -12,6 +12,7 @@
 //! - `transcripts.*`: the upstream archive protocol (`list`, `get`, `summarize`, `export`, `status`), a read view
 //!   over the same records, so the upstream schema-validated callers keep working.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -87,8 +88,8 @@ pub struct Segment {
     /// Only set when the transcript names speakers (the timeline works without them).
     pub speaker: Option<String>,
     pub text: String,
-    /// The audio this line was heard in ([`AudioRef::id`]); none for typed, pasted or hand-edited lines. Transcribing
-    /// that audio again replaces these lines only. Stays on the server (see `full_view`).
+    /// The audio this line was heard in ([`AudioRef::id`]); none for typed or pasted lines. A heard line keeps it
+    /// when the user corrects it (see `keep_sources`). Transcribing that audio again replaces these lines only. Stays on the server (see `full_view`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub src: Option<String>,
 }
@@ -277,11 +278,13 @@ fn changed(ctx: &UiCtx, m: &Meeting, reason: &str) {
     ctx.emit_event(rec::EVENT, json!({ "kind": "changed", "meetingId": m.id, "reason": reason, "updatedAt": m.updated_at, "ts": now() }));
 }
 
-/// Text for one line (a title, a participant): no control characters, line breaks or marks that change how the text
-/// around them is drawn.
+/// Text for one line (a title, a participant): without line breaks and without the characters the shared name rule
+/// refuses. Empty when nothing one can see is left.
 pub(crate) fn clean_line(s: &str) -> String {
-    let hidden = |c: &char| !c.is_whitespace() && (c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}'));
-    s.chars().filter(|c| !hidden(c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clean = pm_remote_proto::names::clean_name(&one_line, usize::MAX).unwrap_or_default();
+    // a dropped character between two spaces leaves both
+    clean.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Text for searching: case and accents do not matter, and the Turkish i letters are one letter ("iş" finds "İŞ").
@@ -1098,7 +1101,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
     let rec = rec::recorder(ctx);
     // One start at a time per meeting: the second click (or window) is refused before it writes a file or starts a job.
-    let Some(_claim) = rec.claim_transcription(id) else { return Err(already_transcribing()) };
+    let Some(claim) = rec.claim_transcription(id) else { return Err(already_transcribing()) };
     let m = load(ctx, id).await?;
     refuse_busy(ctx, &m)?;
     let hub = media(ctx)?;
@@ -1120,7 +1123,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
             .filter(|a| std::path::Path::new(&a.path).is_file())
             .cloned()
             .ok_or_else(|| RpcError::invalid("this meeting has no saved audio to transcribe").with_detail_code("NO_AUDIO"))?;
-        return start_transcription(ctx, &hub, id, p, models, a, false).await;
+        return start_transcription(ctx, &hub, id, p, models, a, false, &claim.stop).await;
     }
     // Every added file gets a folder of its own, so it never overwrites audio the meeting already has. A refused call
     // leaves nothing behind.
@@ -1131,7 +1134,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         Ok((path, name)) => {
             let size = tokio::fs::metadata(&path).await.map(|md| md.len()).unwrap_or(0);
             let audio = AudioRef { id: up, path: path.to_string_lossy().to_string(), name, size, offset_ms: None };
-            start_transcription(ctx, &hub, id, p, models, audio, true).await
+            start_transcription(ctx, &hub, id, p, models, audio, true, &claim.stop).await
         }
         Err(e) => Err(e),
     };
@@ -1154,9 +1157,9 @@ async fn store_upload(ctx: &UiCtx, p: &Value, dir: &std::path::Path) -> Result<(
         // Checked here, before anything is sent to a cloud model: a text or image file renamed to .wav only wastes
         // a request and comes back as a provider error.
         if !looks_like_media(&bytes[..bytes.len().min(64)]) {
-            return Err(RpcError::invalid("this file is not audio or video").with_detail_code("NOT_AUDIO"));
+            return Err(not_audio());
         }
-        let name = safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm"));
+        let name = media_file_name(safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm")), &bytes[..bytes.len().min(64)]).ok_or_else(not_audio)?;
         let target = dir.join(&name);
         make_dir().await?;
         tokio::fs::write(&target, &bytes).await.map_err(|e| RpcError::unavailable(format!("cannot save the file: {e}")))?;
@@ -1173,12 +1176,15 @@ async fn store_upload(ctx: &UiCtx, p: &Value, dir: &std::path::Path) -> Result<(
     };
     // One answer for "missing", "not allowed here" and "not audio", so the call cannot be used to probe which
     // files exist on this computer.
-    let src = tokio::task::spawn_blocking(move || allowed_audio_source(&raw, &user_file_roots()))
-        .await
-        .ok()
-        .flatten()
-        .ok_or_else(|| RpcError::invalid(refused).with_detail_code("FILE_NOT_ALLOWED"))?;
-    let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let (src, name) = tokio::task::spawn_blocking(move || {
+        let (src, head) = allowed_audio_source(&raw, &user_file_roots())?;
+        let name = media_file_name(safe_file_name(&src.file_name()?.to_string_lossy()), &head)?;
+        Some((src, name))
+    })
+    .await
+    .ok()
+    .flatten()
+    .ok_or_else(|| RpcError::invalid(refused).with_detail_code("FILE_NOT_ALLOWED"))?;
     let target = dir.join(&name);
     make_dir().await?;
     tokio::fs::copy(&src, &target).await.map_err(|e| RpcError::unavailable(format!("cannot copy the file: {e}")))?;
@@ -1186,8 +1192,12 @@ async fn store_upload(ctx: &UiCtx, p: &Value, dir: &std::path::Path) -> Result<(
 }
 
 /// Starts the media jobs for `audio` and marks the meeting "transcribing". `added`: the user added this file now, so
-/// it becomes the meeting's audio and its text the whole transcript.
-async fn start_transcription(ctx: &UiCtx, hub: &Arc<pm_media::MediaHub>, id: &str, p: &Value, models: Vec<ModelRef>, audio: AudioRef, added: bool) -> RpcResult {
+/// it becomes the meeting's audio and its text the whole transcript. `stop`: the user cancelled before it had started.
+#[allow(clippy::too_many_arguments)] // one caller, everything it has prepared
+async fn start_transcription(ctx: &UiCtx, hub: &Arc<pm_media::MediaHub>, id: &str, p: &Value, models: Vec<ModelRef>, audio: AudioRef, added: bool, stop: &CancellationToken) -> RpcResult {
+    if stop.is_cancelled() {
+        return Err(transcription_cancelled());
+    }
     let req = MediaRequest {
         kind: Some(MediaKind::Transcription),
         models: models.clone(),
@@ -1201,7 +1211,8 @@ async fn start_transcription(ctx: &UiCtx, hub: &Arc<pm_media::MediaHub>, id: &st
     // saved meanwhile is kept, and a meeting deleted or being recorded meanwhile is left alone.
     let rec = rec::recorder(ctx);
     let w = rec.write.lock().await;
-    let fresh = load(ctx, id).await.and_then(|f| refuse_busy(ctx, &f).map(|_| f));
+    // (a cancel takes the same lock: it is either seen here or finds the saved job)
+    let fresh = load(ctx, id).await.and_then(|f| if stop.is_cancelled() { Err(transcription_cancelled()) } else { refuse_busy(ctx, &f).map(|_| f) });
     let mut m = match fresh {
         Ok(f) => f,
         Err(e) => {
@@ -1242,6 +1253,35 @@ fn replace_upload(m: &mut Meeting, audio: AudioRef) -> Vec<AudioRef> {
     stale
 }
 
+fn transcription_cancelled() -> RpcError {
+    RpcError::invalid("transcription was cancelled").with_detail_code("TRANSCRIPTION_CANCELLED")
+}
+
+fn not_audio() -> RpcError {
+    RpcError::invalid("this file is not audio or video").with_detail_code("NOT_AUDIO")
+}
+
+/// The name an added file is saved under. The media hub and the providers tell the format by the ending, so a file
+/// without a known one ("Yeni kayıt", "call.bin") gets the ending of what it holds; `None` when that is unknown too.
+fn media_file_name(name: String, head: &[u8]) -> Option<String> {
+    let known = |n: &str| std::path::Path::new(n).extension().and_then(|e| e.to_str()).is_some_and(pm_media::can_transcribe_ext);
+    if known(&name) {
+        return Some(name);
+    }
+    let ext = match pm_media::util::sniff(head) {
+        Some((ext, _)) => ext,
+        None if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"AVI ") => "avi",
+        None if head.starts_with(b"RIFF") => "wav",
+        None if head.starts_with(b"FORM") => "aiff",
+        None if head.starts_with(b"caff") => "caf",
+        None if head.starts_with(b"#!AMR") => "amr",
+        None if head.starts_with(&[0x30, 0x26, 0xB2, 0x75]) => "wma",
+        None => return None,
+    };
+    let name = format!("{name}.{ext}");
+    known(&name).then_some(name)
+}
+
 fn already_transcribing() -> RpcError {
     RpcError::invalid("this meeting is already being transcribed").with_detail_code("MEETING_TRANSCRIBING")
 }
@@ -1257,6 +1297,7 @@ fn too_large() -> RpcError {
 fn transcribe_refused(e: pm_media::GenerateError) -> RpcError {
     match e {
         pm_media::GenerateError::Invalid(i) if i.code == "no_speech" => RpcError::invalid(i.message).with_detail_code("NO_SPEECH"),
+        pm_media::GenerateError::Invalid(i) if i.code == "input_not_audio" => not_audio(),
         pm_media::GenerateError::Invalid(i) => RpcError::invalid(i.message).with_details(json!({ "code": i.code, "reason": i.code })),
         pm_media::GenerateError::Other(e) => e.into(),
     }
@@ -1295,13 +1336,13 @@ pub(crate) fn allowed_user_file(path: &std::path::Path, roots: &[PathBuf]) -> Op
 
 /// The real path of a recording picked by path, or `None` when it must not be used: missing, not a regular file,
 /// outside `roots` (compared after resolving `..` and symlinks), inside a hidden folder such as `~/.ssh`, or not audio
-/// or video by its first bytes.
-fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<PathBuf> {
+/// or video by its first bytes. Comes with those bytes.
+fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<(PathBuf, Vec<u8>)> {
     use std::io::Read as _;
     let real = allowed_user_file(path, roots)?;
     let mut head = [0u8; 64];
     let n = std::fs::File::open(&real).ok()?.read(&mut head).ok()?;
-    looks_like_media(&head[..n]).then_some(real)
+    looks_like_media(&head[..n]).then(|| (real, head[..n].to_vec()))
 }
 
 /// Whether the first bytes of a file can be audio or video. Known containers pass; an image, an empty file or plain
@@ -1348,7 +1389,10 @@ async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
             hub.cancel(id);
         }
     }
+    // One that is still being prepared (a large file is being copied) has no job yet: it stops before it is saved.
+    let mut cancelled = rec.cancel_transcription_start(&m.id);
     if m.status == "transcribing" {
+        cancelled = true;
         m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
         m.job = None;
         m.clear_error();
@@ -1356,7 +1400,7 @@ async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
         save(ctx, &m).await?;
         changed(ctx, &m, "updated");
     }
-    Ok(json!({ "meeting": full_view(&m) }))
+    Ok(json!({ "meeting": full_view(&m), "cancelled": cancelled }))
 }
 
 // ------------------------------------------------------------------ views
@@ -1481,12 +1525,63 @@ fn parse_date(p: &Value) -> Option<i64> {
 
 const MAX_DATE_MS: i64 = 253_402_300_799_999;
 
+/// How far below the last matched line `keep_sources` looks for the line an edited one was.
+const EDIT_WINDOW: usize = 50;
+
+/// The transcript is saved as one text, which does not say which audio a line came from. `new` gets the marks (and the
+/// exact start times) of the lines of `old` it still holds, unchanged or corrected, so that transcribing the audio
+/// again replaces them instead of adding everything a second time. Lines the user added or wrote anew have none.
+fn keep_sources(old: &[Segment], new: &mut [Segment]) {
+    let second = |s: &Segment| s.start_ms.map(|t| t / 1000);
+    let same = |a: &Segment, b: &Segment| a.text == b.text && a.speaker == b.speaker && (second(a) == second(b) || b.start_ms.is_none());
+    let mut from: Vec<Option<usize>> = vec![None; new.len()];
+    // most edits touch one place: what is before and after it is the same
+    let shorter = old.len().min(new.len());
+    let head = (0..shorter).take_while(|&i| same(&old[i], &new[i])).count();
+    let tail = (1..=shorter - head).take_while(|&k| same(&old[old.len() - k], &new[new.len() - k])).count();
+    let (old_end, new_end) = (old.len() - tail, new.len() - tail);
+    for (i, f) in from.iter_mut().enumerate() {
+        if i < head {
+            *f = Some(i);
+        } else if i >= new_end {
+            *f = Some(i - new_end + old_end);
+        }
+    }
+    let words = |s: &str| -> HashSet<String> { s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(folded).collect() };
+    let old_words: Vec<HashSet<String>> = old[head..old_end].iter().map(|s| words(&s.text)).collect();
+    let mut next = head;
+    for i in head..new_end {
+        let line = &new[i];
+        let mine = words(&line.text);
+        let corrected = |j: &usize| {
+            let shared = mine.intersection(&old_words[j - head]).count();
+            (line.start_ms.is_some() && second(&old[*j]) == second(line)) || (shared >= 2 && shared * 2 >= mine.len())
+        };
+        let window = next..old_end.min(next + EDIT_WINDOW);
+        // a long part was cut: a line below the window counts only when it is too long to be there by chance
+        let far = || (window.end..old_end).filter(|_| line.text.chars().count() >= 20).find(|&j| same(&old[j], line));
+        if let Some(j) = window.clone().find(|&j| same(&old[j], line)).or_else(|| window.clone().find(corrected)).or_else(far) {
+            from[i] = Some(j);
+            next = j + 1;
+        }
+    }
+    for (line, j) in new.iter_mut().zip(from) {
+        let Some(o) = j.map(|j| &old[j]) else { continue };
+        line.src = o.src.clone();
+        if second(o) == second(line) {
+            line.start_ms = o.start_ms;
+        }
+    }
+}
+
 fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
     if let Some(t) = p.get("transcript").and_then(Value::as_str) {
         if t.chars().count() > MAX_TRANSCRIPT_CHARS {
             return Err(RpcError::invalid("the transcript is too long").with_detail_code("TRANSCRIPT_TOO_LONG"));
         }
-        m.segments = parse_transcript(t);
+        let mut lines = parse_transcript(t);
+        keep_sources(&m.segments, &mut lines);
+        m.segments = lines;
         m.transcript_updated_at = Some(now());
         // A running transcription or recording keeps its state (it ends by itself and sets the final one).
         if m.status != "transcribing" && m.status != "recording" {
@@ -2077,7 +2172,7 @@ mod tests {
         let roots = vec![home.path().to_path_buf()];
         let wav = home.path().join("call.wav");
         std::fs::write(&wav, b"RIFF\x24\x00\x00\x00WAVEfmt ").unwrap();
-        assert_eq!(allowed_audio_source(&wav, &roots), std::fs::canonicalize(&wav).ok());
+        assert_eq!(allowed_audio_source(&wav, &roots).map(|(p, _)| p), std::fs::canonicalize(&wav).ok());
         // the same audio outside the user's folders, in a hidden folder, or reached through `..` from one
         let outside = other.path().join("call.wav");
         std::fs::copy(&wav, &outside).unwrap();
@@ -2144,6 +2239,46 @@ mod tests {
     }
 
     #[test]
+    fn hand_edits_keep_the_link_to_the_audio() {
+        let old = vec![
+            line("Hello and welcome to the weekly call", Some(1_200), Some("rec-1")),
+            line("We ship the new version on Friday", Some(4_700), Some("rec-1")),
+            line("Yes", Some(9_100), Some("rec-1")),
+            line("typed note", None, None),
+        ];
+        let edit = |text: &str| {
+            let mut m = Meeting { segments: old.clone(), ..Default::default() };
+            apply_transcript(&mut m, &json!({ "transcript": text })).unwrap();
+            m
+        };
+        let srcs = |m: &Meeting| m.segments.iter().map(|s| s.src.is_some()).collect::<Vec<_>>();
+        // one word corrected, saved with and without times
+        let mut m = edit("[00:01] Hello and welcome to the weekly call\n[00:04] We ship the new version on Monday\n[00:09] Yes\ntyped note");
+        assert_eq!(srcs(&m), [true, true, true, false]);
+        assert_eq!(m.segments[1].start_ms, Some(4_700), "the exact time stays");
+        assert_eq!(srcs(&edit("Hello and welcome to the weekly call\n\nWe ship the new version on Monday\n\nYes\n\ntyped note")), [true, true, true, false]);
+        // a line of the user's own between them, and a deleted one
+        let n = edit("[00:01] Hello and welcome to the weekly call\nremember the milk\n[00:09] Yes\ntyped note");
+        assert_eq!(srcs(&n), [true, false, true, false]);
+        // text that has nothing to do with the old one is the user's
+        assert_eq!(srcs(&edit("Something else entirely.")), [false]);
+        // transcribing the audio again replaces its lines, the typed one stays, nothing is there twice
+        m.job = Some(JobRef { audio_id: Some("rec-1".into()), ..Default::default() });
+        apply_outcome(&mut m, Outcome::Text("all of it, heard again".into()));
+        assert_eq!(texts(&m), ["all of it, heard again", "typed note"]);
+    }
+
+    #[test]
+    fn a_file_without_a_known_ending_gets_the_one_of_its_content() {
+        let name = |n: &str, head: &[u8]| media_file_name(n.into(), head);
+        assert_eq!(name("call.wav", b"\x01\x02").as_deref(), Some("call.wav"));
+        assert_eq!(name("Yeni kayıt", b"RIFF\x24\0\0\0WAVEfmt ").as_deref(), Some("Yeni kayıt.wav"));
+        assert_eq!(name("call.bin", b"OggS\0\x02").as_deref(), Some("call.bin.ogg"));
+        assert_eq!(name("call", b"caff\0\x01").as_deref(), Some("call.caf"));
+        assert_eq!(name("call.bin", b"\x01\x02\x03"), None);
+    }
+
+    #[test]
     fn a_record_from_before_audio_had_ids_keeps_its_lines() {
         let mut m: Meeting = serde_json::from_value(json!({ "id": "m", "segments": [{ "seq": 0, "text": "old" }], "audio": { "path": "/m/rec-1/recording.wav", "name": "recording.wav", "size": 3 } })).unwrap();
         let key = m.audio.as_ref().unwrap().key().to_string();
@@ -2172,7 +2307,10 @@ mod tests {
     fn one_line_texts_and_language_codes_are_cleaned() {
         assert_eq!(clean_line("  Weekly\n\u{202E}sync\0\u{200B}  now "), "Weekly sync now");
         assert_eq!(clean_line("Aile 👨\u{200D}👩\u{200D}👧 İş"), "Aile 👨\u{200D}👩\u{200D}👧 İş");
-        assert_eq!(clean_line("\u{202E}\n"), "");
+        for nothing in ["\u{202E}\n", "\u{3164}", "\u{200D}\u{FE0F}", "\u{0301}"] {
+            assert_eq!(clean_line(nothing), "", "{nothing:?}");
+        }
+        assert_eq!(clean_line("a \u{2060} b\u{E0041}\u{AD}c"), "a bc");
         assert_eq!(clean_list(&json!(["Ay\u{202E}se", "Ayse", "\u{200B}"])), ["Ayse"]);
         for (given, want) in [("tr", "tr"), ("pt-BR", "pt-BR"), ("\u{202E}<script>", "en"), ("", "en"), ("turkish", "en")] {
             assert_eq!(language_param(&json!({ "language": given }), "language"), want, "{given}");

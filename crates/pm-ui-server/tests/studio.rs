@@ -300,6 +300,32 @@ async fn mcp_catalog_preview_confirm_and_import() {
 }
 
 #[tokio::test]
+async fn one_bad_server_does_not_block_an_import_and_addresses_hide_their_password() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let doc = json!({ "mcpServers": {
+        "good": { "url": "https://me:hunter2@example.invalid/mcp?token=abc", "disabled": true },
+        "b\u{202E}d": { "command": "echo" },
+        "empty": {},
+    } }).to_string();
+    let pv = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
+    assert_eq!(pv["servers"].as_array().unwrap().len(), 1, "{pv}");
+    let codes: Vec<&str> = pv["invalid"].as_array().unwrap().iter().map(|i| i["code"].as_str().unwrap()).collect();
+    assert!(codes.len() == 2 && codes.contains(&"server_name_hidden") && codes.contains(&"server_no_command_or_url"), "{pv}");
+    assert!(!pv.to_string().contains("hunter2") && !pv.to_string().contains('\u{202E}'), "{pv}");
+    // the bad ones matter only when they are chosen
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true })).await;
+    assert!(r["error"]["details"]["code"].as_str().unwrap().starts_with("server_n"), "{r}");
+    let r = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["good"] })).await;
+    assert_eq!(r["servers"].as_array().unwrap().len(), 1, "{r}");
+    let l = c.request("polymind.mcp.list", json!({})).await;
+    assert!(!l.to_string().contains("hunter2") && !l.to_string().contains("me:"), "{l}");
+    // only bad ones: refused with the reason
+    let r = c.request_raw("polymind.mcp.importPreview", json!({ "json": r#"{"mcpServers":{"x":{}}}"# })).await;
+    assert_eq!(r["error"]["details"]["code"], "server_no_command_or_url", "{r}");
+}
+
+#[tokio::test]
 async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     // S2-157: edit a server without removing it; nothing starts (both servers are switched off)
     let h = harness().await;

@@ -200,6 +200,8 @@ async fn templates_crud_export_import() {
     assert_eq!(c.request("polymind.templates.list", json!({})).await["templates"], json!([]));
     let bad = c.request_raw("polymind.templates.save", json!({ "name": "", "prompt": "x" })).await;
     assert_eq!(bad["ok"], false);
+    let bad = c.request_raw("polymind.templates.save", json!({ "name": "\u{301}\u{302}", "prompt": "x" })).await;
+    assert_eq!(bad["error"]["details"]["code"], "name_hidden_chars", "{bad}");
     let bad = c.request_raw("polymind.templates.save", json!({ "name": "x", "prompt": "  " })).await;
     assert_eq!(bad["ok"], false);
     let saved = c.request("polymind.templates.save", json!({ "name": "Review", "prompt": "Review my diff", "mode": "plan", "description": "d" })).await;
@@ -412,8 +414,10 @@ async fn a_failed_worktree_create_leaves_no_branch_and_no_folder() {
     let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "up", "path": up.to_string_lossy() })).await;
     assert_eq!(r["error"]["details"]["code"], "BAD_PATH", "{r}");
     assert!(!repo.join("inside").exists());
-    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "x\u{202E}y" })).await;
-    assert_eq!(r["error"]["details"]["code"], "BAD_BRANCH", "{r}");
+    for bad in ["x\u{202E}y", "x\u{2800}y", "\u{301}\u{302}"] {
+        let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "BAD_BRANCH", "{r}");
+    }
 
     // A custom folder is echoed as git reports it, so the new row is found.
     let custom = wt_dir.join(".").join("own");

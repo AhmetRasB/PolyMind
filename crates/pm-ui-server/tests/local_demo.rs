@@ -224,6 +224,10 @@ async fn demo_install_pull_tune_delete_are_scripted() {
     let t = c.request("polymind.local.tune", json!({ "model": "qwen3:8b", "numCtx": 32768 })).await;
     assert_eq!(t["name"], "qwen3-8b-pm");
     assert_eq!(c.request_raw("polymind.local.tune", json!({ "model": "qwen3:8b", "numCtx": 10 })).await["ok"], false);
+    // tuning again replaces the tuned copy; another installed model is never replaced
+    c.request("polymind.local.tune", json!({ "model": "qwen3:8b", "numCtx": 16384 })).await;
+    let r = c.request_raw("polymind.local.tune", json!({ "model": "qwen3-8b-pm", "name": "Qwen3:8B", "numCtx": 16384 })).await;
+    assert_eq!(r["error"]["details"]["code"], "MODEL_NAME_TAKEN", "{r}");
     c.request("polymind.local.delete", json!({ "runtime": "ollama", "model": "qwen3:8b" })).await;
     let ids: Vec<String> = c.request("polymind.local.models", json!({})).await["models"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect();
     assert_eq!(ids, ["qwen3-8b-pm"]);

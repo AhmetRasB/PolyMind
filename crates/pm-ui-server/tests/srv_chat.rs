@@ -122,14 +122,16 @@ impl Client {
     }
 
     async fn answer(&mut self, id: &str) -> Value {
+        // answers of requests sent ahead may come in any order: kept like the events
+        if let Some(i) = self.events.iter().position(|f| f["type"] == "res" && f["id"] == id) {
+            return self.events.remove(i).unwrap();
+        }
         loop {
             let f = self.read().await;
             if f["type"] == "res" && f["id"] == id {
                 return f;
             }
-            if f["type"] == "event" {
-                self.events.push_back(f);
-            }
+            self.events.push_back(f);
         }
     }
 
@@ -144,9 +146,7 @@ impl Client {
             match tokio::time::timeout(left, self.ws.next()).await {
                 Ok(Some(Ok(WsMsg::Text(t)))) => {
                     let f: Value = serde_json::from_str(&t).unwrap();
-                    if f["type"] == "event" {
-                        self.events.push_back(f);
-                    }
+                    self.events.push_back(f);
                 }
                 Ok(Some(Ok(_))) => continue,
                 _ => return None,
@@ -862,4 +862,95 @@ async fn a_dropped_queued_message_is_announced_and_a_key_belongs_to_one_chat() {
     wait_idle(&mut c, &b).await;
     let (sa, sb) = (session_id_titled(&h.store, "A").await, session_id_titled(&h.store, "B").await);
     assert_eq!((user_texts(&h, &sa).await, user_texts(&h, &sb).await), (vec!["take your time".to_string()], vec!["in b".to_string()]));
+}
+
+/// qa9 A 3: two windows that change one chat at the same moment both keep their change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_from_two_windows_at_once_are_both_kept() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open_in(&h, "tr").await;
+    let key = new_chat(&mut a, "Shared").await;
+    let sid = session_id_titled(&h.store, "Shared").await;
+    for i in 0..25 {
+        let (name, pin) = (format!("name {i}"), i % 2 == 0);
+        let ra = a.post("sessions.patch", json!({ "key": key, "label": name })).await;
+        let rb = b.post("sessions.patch", json!({ "key": key, "pinned": pin })).await;
+        assert_eq!((&a.answer(&ra).await["ok"], &b.answer(&rb).await["ok"]), (&json!(true), &json!(true)));
+        let s = h.store.get_session(&sid).await.unwrap().unwrap();
+        assert_eq!((s.title, s.pinned), (name, pin), "round {i}");
+
+        let name = format!("after reset {i}");
+        let ra = a.post("sessions.reset", json!({ "key": key })).await;
+        let rb = b.post("sessions.patch", json!({ "key": key, "label": name })).await;
+        assert_eq!((&a.answer(&ra).await["ok"], &b.answer(&rb).await["ok"]), (&json!(true), &json!(true)));
+        assert_eq!(h.store.get_session(&sid).await.unwrap().unwrap().title, name, "round {i}");
+    }
+}
+
+/// qa9 A 2 and 6: once a delete answered, nothing the other window sends brings the chat back, and what it sends too
+/// late is refused with the code of a chat that is gone, without the internal id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_chat_stays_deleted_whatever_the_other_window_sends() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    for i in 0..8 {
+        let label = format!("Gone {i}");
+        let key = new_chat(&mut a, &label).await;
+        let sid = session_id_titled(&h.store, &label).await;
+        a.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": format!("g{i}") })).await;
+        let del = a.post("sessions.delete", json!({ "key": key })).await;
+        let mut sent = Vec::new();
+        for n in 0..5 {
+            sent.push(b.post("sessions.patch", json!({ "key": key, "label": format!("back {n}") })).await);
+            sent.push(b.post("chat.send", json!({ "sessionKey": key, "message": "hi", "idempotencyKey": format!("late{i}-{n}") })).await);
+            sent.push(b.post("sessions.create", json!({ "parentSessionKey": key, "fork": true })).await);
+        }
+        assert_eq!(a.answer(&del).await["payload"]["deleted"], true);
+        for id in sent {
+            let r = b.answer(&id).await;
+            assert!(r["ok"] == true || r["error"]["details"]["code"] == "session_not_found", "{r}");
+            assert!(r["ok"] == true || !r["error"]["message"].as_str().unwrap().contains(&sid), "{r}");
+        }
+        assert!(h.store.get_session(&sid).await.unwrap().is_none(), "round {i}");
+    }
+    let left: Vec<String> = h.store.list_sessions(None, true).await.unwrap().into_iter().map(|s| s.title).filter(|t| t.contains("Gone") || t.contains("back")).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// qa9 A 4: forks made at the same moment get their own numbers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forks_made_at_once_get_distinct_names() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let key = new_chat(&mut a, "Family").await;
+    let sid = session_id_titled(&h.store, "Family").await;
+    h.store.append_message(&sid, &Message::user_text("q")).await.unwrap();
+    let mut ids = Vec::new();
+    for _ in 0..4 {
+        let p = json!({ "parentSessionKey": key, "fork": true });
+        ids.push((a.post("sessions.create", p.clone()).await, b.post("sessions.create", p).await));
+    }
+    for (x, y) in ids {
+        assert_eq!((&a.answer(&x).await["ok"], &b.answer(&y).await["ok"]), (&json!(true), &json!(true)));
+    }
+    let mut names: Vec<String> = h.store.child_sessions(&sid).await.unwrap().into_iter().map(|s| s.title).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(names.len(), 8, "{names:?}");
+}
+
+/// qa9 A 5: a file sent along does not make `/stop` wait behind the reply.
+#[tokio::test]
+async fn a_typed_stop_with_a_file_stops_the_reply() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = new_chat(&mut c, "StopFile").await;
+    c.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "slow" })).await;
+    let file = json!([{ "mimeType": "text/plain", "fileName": "a.txt", "content": "aGk=" }]);
+    c.request("chat.send", json!({ "sessionKey": key, "message": "/stop", "attachments": file, "idempotencyKey": "stop" })).await;
+    assert_eq!(chat_end(&mut c, "slow").await["payload"]["state"], "aborted");
+    chat_end(&mut c, "stop").await;
 }

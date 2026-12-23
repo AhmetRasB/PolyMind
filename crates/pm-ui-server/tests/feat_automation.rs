@@ -488,6 +488,35 @@ async fn edits_from_two_windows_do_not_overwrite_each_other() {
     }
 }
 
+/// The root of the disk the tests run on.
+fn h_root() -> String {
+    std::env::temp_dir().ancestors().last().unwrap().display().to_string()
+}
+
+/// A token in a webhook address is not sent back to the windows, and saving the form again keeps it.
+#[tokio::test]
+async fn the_token_of_a_webhook_address_is_masked_and_kept() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let url = "https://hooks.example.org/in?room=1&token=abc";
+    let job = c
+        .request("cron.add", json!({ "name": "x", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" }, "delivery": { "mode": "webhook", "to": url } }))
+        .await;
+    let shown = "https://hooks.example.org/in?room=1&token=••••••";
+    assert_eq!(job["delivery"]["to"], shown);
+    let id = job["id"].as_str().unwrap().to_string();
+    let key = format!("gateway/automations/{id}");
+    c.request("cron.update", json!({ "id": id, "patch": { "name": "y", "delivery": { "mode": "webhook", "to": shown } } })).await;
+    assert!(h._store.kv_get(&key).await.unwrap().unwrap().to_string().contains(url));
+    assert!(!c.request("cron.list", json!({})).await.to_string().contains("abc"));
+    // an edited address that still has the hidden part cannot be put together again
+    let r = tr.request_raw("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": shown.replace("room=1", "room=2") } } })).await;
+    assert_eq!(r["error"]["details"]["code"], "address_masked", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("Webhook adresinin"), "{r}");
+    assert!(h._store.kv_get(&key).await.unwrap().unwrap().to_string().contains(url));
+}
+
 #[tokio::test]
 async fn bad_settings_are_refused_when_saved() {
     let h = harness().await;
@@ -508,6 +537,17 @@ async fn bad_settings_are_refused_when_saved() {
         with("delivery", json!("webhook")),
         with("delivery", json!({ "mode": "webhook", "to": "http://169.254.169.254/latest/meta-data" })),
         with("payload", json!({ "kind": "agentTurn", "message": "m", "model": "nope/nope" })),
+        with("payload", json!({ "kind": 7, "message": "m" })),
+        with("payload", json!({ "kind": "agentTurn", "message": "m", "lightContext": "yes" })),
+        with("permissions", json!("all")),
+        with("permissions", json!({ "network": "true" })),
+        with("projectDir", json!(5)),
+        with("sessionTarget", json!(5)),
+        with("deleteAfterRun", json!("yes")),
+        with("activeHours", json!("09:00-18:00")),
+        with("name", json!("\u{301}\u{302}")),
+        with("name", json!("a\u{2800}b")),
+        with("delivery", json!({ "mode": "webhook", "to": "http://[64:ff9b::a9fe:a9fe]/" })),
     ] {
         let en = c.request_raw("cron.add", bad.clone()).await;
         let t = tr.request_raw("cron.add", bad.clone()).await;
@@ -519,6 +559,19 @@ async fn bad_settings_are_refused_when_saved() {
     for bad in [json!({ "enabled": "false" }), json!({ "name": 5 }), json!({ "delivery": "none" }), json!({ "agentId": "ghost" }), json!({ "payload": { "kind": "agentTurn", "model": "nope/nope" } })] {
         assert_eq!(c.request_raw("cron.update", json!({ "id": job["id"], "patch": bad })).await["ok"], false, "{bad}");
     }
+    let whole_disk = h_root();
+    let r = tr.request_raw("cron.update", json!({ "id": job["id"], "patch": { "projectDir": whole_disk } })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("CRON_BAD_FIELD"), Some("Diskin tamamı proje klasörü olamaz; içinden bir klasör seçin.")));
+    for bad in [json!({ "permissions": [] }), json!({ "permissions": { "editProject": 1 } }), json!({ "sessionTarget": 1 }), json!({ "sessionKey": {} }), json!({ "deleteAfterRun": 1 })] {
+        let r = c.request_raw("cron.update", json!({ "id": job["id"], "patch": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{bad}: {r}");
+    }
+    // a revision that cannot be read does not switch the check off
+    for rev in [json!(1), json!(""), json!({}), json!(true)] {
+        let r = c.request_raw("cron.update", json!({ "id": job["id"], "expectedConfigRevision": rev, "patch": { "name": "lost" } })).await;
+        assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{rev}: {r}");
+    }
+    assert_eq!(c.request("cron.get", json!({ "id": job["id"] })).await["name"], "x");
     let r = tr.request_raw("polymind.workers.stop", json!({ "kind": "zzz", "id": "x" })).await;
     assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("BACKGROUND_RUN_KIND"), Some("Tür run ya da council olmalı.")));
     // the council takes only models Polymind knows as members (this server has no member runner of its own)

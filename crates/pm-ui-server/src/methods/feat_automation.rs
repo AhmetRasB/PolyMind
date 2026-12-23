@@ -130,6 +130,9 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("the interval must be a whole number of minutes", "Aralık tam dakika olmalı (örneğin 2 dakika ya da 1,5 saat)."),
     ("active hours must look like 09:00 to 18:00", "Etkin saatler 09:00 - 18:00 biçiminde olmalı."),
     ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
+    ("the whole disk cannot be the project folder; choose a folder in it", "Diskin tamamı proje klasörü olamaz; içinden bir klasör seçin."),
+    ("the permissions are not valid", "İzinler geçerli değil."),
+    ("the webhook address has a hidden part; type the whole address again", "Webhook adresinin bir bölümü gizli; adresin tamamını yeniden yazın."),
     ("the project folder '{}' does not exist", "'{}' proje klasörü bulunamadı."),
     ("id required", "Kimlik gerekli."),
     ("cron job not found: {}", "Otomasyon bulunamadı: {}"),
@@ -420,6 +423,9 @@ fn active_hours_from_json(v: &Value) -> Result<Option<String>, String> {
     if v.is_null() {
         return Ok(None);
     }
+    if !v.is_object() {
+        return Err("active hours must look like 09:00 to 18:00".into());
+    }
     let start = v.get("start").and_then(|s| s.as_str()).unwrap_or("");
     let end = v.get("end").and_then(|s| s.as_str()).unwrap_or("");
     let end = if end == "24:00" { "00:00" } else { end };
@@ -453,8 +459,16 @@ fn permissions_from_json(v: &Value) -> Result<Option<AutoApprove>, String> {
     if v.is_null() {
         return Ok(None);
     }
-    let b = |k: &str| v.get(k).and_then(|x| x.as_bool()).unwrap_or(false);
-    let (edit, exec, net) = (b("editProject"), b("executeSafe"), b("network"));
+    if !v.is_object() {
+        return Err("the permissions are not valid".into());
+    }
+    // a wrong type must not pass for "off": the caller would believe the automation may do it
+    let b = |k: &str| match v.get(k) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(format!("{k} must be true or false")),
+    };
+    let (edit, exec, net) = (b("editProject")?, b("executeSafe")?, b("network")?);
     if !(edit || exec || net) {
         return Ok(None);
     }
@@ -469,6 +483,9 @@ fn permissions_to_json(p: &Option<AutoApprove>) -> Value {
 }
 
 fn project_dir_from(v: &Value) -> Result<Option<String>, String> {
+    if !v.is_null() && !v.is_string() {
+        return Err("projectDir must be text".into());
+    }
     let s = v.as_str().unwrap_or("").trim();
     if s.is_empty() {
         return Ok(None);
@@ -478,7 +495,10 @@ fn project_dir_from(v: &Value) -> Result<Option<String>, String> {
         return Err("the project folder must be an absolute path".into());
     }
     if !p.is_dir() {
-        return Err(format!("the project folder '{s}' does not exist"));
+        return Err(format!("the project folder '{}' does not exist", truncate_chars(s, 200)));
+    }
+    if std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).parent().is_none() {
+        return Err("the whole disk cannot be the project folder; choose a folder in it".into());
     }
     Ok(Some(s.to_string()))
 }
@@ -663,7 +683,7 @@ fn job_json(a: &Automation, meta: &Meta, st: &RunState, session_target: &str, se
             }
             d
         }
-        Delivery::Webhook { url } => json!({ "mode": "webhook", "to": url }),
+        Delivery::Webhook { url } => json!({ "mode": "webhook", "to": super::feat_channels::mask_address(url) }),
     };
     let mut job = json!({
         "id": a.id,
@@ -1059,7 +1079,10 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
 /// The address a run's result is sent to. The same rules as an outgoing address on the Channels page, checked when the
 /// automation is saved and not only when its first run fails to deliver.
 fn check_webhook_url(url: &str) -> Result<(), RpcError> {
-    use super::feat_channels::{http_url, private_network_url, unsafe_text_char, url_has_login};
+    use super::feat_channels::{http_url, private_network_url, url_has_login, ADDRESS_MASK, ADDRESS_MASKED_CODE};
+    if url.contains(ADDRESS_MASK) {
+        return Err(RpcError::invalid("the webhook address has a hidden part; type the whole address again").with_detail_code(ADDRESS_MASKED_CODE));
+    }
     let l = url.to_ascii_lowercase();
     if !(l.starts_with("http://") || l.starts_with("https://")) {
         return Err(RpcError::invalid("the webhook address must start with http:// or https://"));
@@ -1067,7 +1090,7 @@ fn check_webhook_url(url: &str) -> Result<(), RpcError> {
     if !http_url(url) {
         return Err(RpcError::invalid("the webhook address must name a host"));
     }
-    if url.chars().any(unsafe_text_char) {
+    if url.chars().any(pm_remote_proto::names::is_hidden_char) {
         return Err(RpcError::invalid("the webhook address is not a valid URL"));
     }
     if url_has_login(url) {
@@ -1079,12 +1102,19 @@ fn check_webhook_url(url: &str) -> Result<(), RpcError> {
     Ok(())
 }
 
+/// Code of a setting that has the wrong type.
+const BAD_FIELD: &str = "CRON_BAD_FIELD";
+
+fn bad_field(m: String) -> RpcError {
+    RpcError::invalid(m).with_detail_code(BAD_FIELD)
+}
+
 /// A text setting: `None` when absent or null. Another type is refused: it used to count as "clear this setting".
 fn text_param<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, RpcError> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) => Ok(Some(s.trim())),
-        Some(_) => Err(RpcError::invalid(format!("{k} must be text"))),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be text")).with_detail_code(BAD_FIELD)),
     }
 }
 
@@ -1093,7 +1123,7 @@ fn bool_param(p: &Value, k: &str) -> Result<Option<bool>, RpcError> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::Bool(b)) => Ok(Some(*b)),
-        Some(_) => Err(RpcError::invalid(format!("{k} must be true or false"))),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be true or false")).with_detail_code(BAD_FIELD)),
     }
 }
 
@@ -1117,7 +1147,10 @@ async fn check_known(ctx: &Arc<UiCtx>, a: &Automation, old: Option<&Automation>)
 
 /// Payload -> (prompt, target, extras written into the side record).
 fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -> Result<(), RpcError> {
-    let kind = pl.get("kind").and_then(|k| k.as_str()).unwrap_or("agentTurn");
+    if !pl.is_null() && !pl.is_object() {
+        return Err(RpcError::invalid("the prompt is required").with_detail_code(BAD_FIELD));
+    }
+    let kind = text_param(pl, "kind")?.unwrap_or("agentTurn");
     let text = match kind {
         "agentTurn" => {
             meta.system_event = false;
@@ -1168,29 +1201,24 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
         meta.timeout_seconds = n;
     }
     for (k, slot) in [("lightContext", &mut meta.light_context), ("includeReasoning", &mut meta.include_reasoning), ("skipIfScratchEmpty", &mut meta.skip_if_scratch_empty)] {
-        if let Some(v) = pl.get(k) {
-            *slot = v.as_bool();
+        if pl.get(k).is_some() {
+            *slot = bool_param(pl, k)?;
         }
     }
     Ok(())
 }
 
-/// Whether nothing of `s` can be seen: only spaces and zero-width joiners.
-fn looks_empty(s: &str) -> bool {
-    s.chars().all(|c| c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
-}
-
 /// A typed name: trimmed, one line, visible, at most [`MAX_NAME`] characters.
 fn clean_name(n: &str) -> Result<String, RpcError> {
     let n = n.trim();
-    if looks_empty(n) {
+    if super::feat_channels::nothing_to_see(n) {
         return Err(RpcError::invalid("a name is required"));
     }
     if n.chars().any(char::is_control) {
         return Err(RpcError::invalid("the name must not contain line breaks"));
     }
-    if n.chars().any(super::feat_channels::unsafe_text_char) {
-        return Err(RpcError::invalid("the name must not contain invisible or text-direction characters"));
+    if pm_remote_proto::names::has_hidden(n) {
+        return Err(RpcError::invalid("the name must not contain invisible or text-direction characters").with_detail_code(super::users::HIDDEN_CHARS_CODE));
     }
     if n.chars().count() > MAX_NAME {
         return Err(RpcError::invalid(format!("the name must be at most {MAX_NAME} characters")));
@@ -1201,10 +1229,13 @@ fn clean_name(n: &str) -> Result<String, RpcError> {
 /// The name of an automation saved without one: the first line of its prompt, without the characters a typed name must
 /// not contain.
 fn name_from_prompt(text: &str) -> Option<String> {
-    text.lines()
-        .map(|l| l.chars().filter(|c| !super::feat_channels::unsafe_text_char(*c)).collect::<String>().trim().to_string())
-        .find(|l| !looks_empty(l))
-        .map(|l| truncate_chars(&l, 60))
+    use pm_remote_proto::names::clean_name;
+    let line = text.lines().find_map(|l| clean_name(l, usize::MAX))?;
+    if line.chars().count() <= 60 {
+        return Some(line);
+    }
+    // cut by the same rule, so that no half of a joined emoji stays at the end
+    clean_name(&line, 60).map(|l| format!("{l}..."))
 }
 
 fn clean_description(d: &str) -> Result<String, RpcError> {
@@ -1242,27 +1273,27 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         prompt: String::new(),
         agent_profile_id: agent_profile(p)?,
         target: None,
-        cwd: project_dir_from(p.get("projectDir").unwrap_or(&Value::Null)).map_err(RpcError::invalid)?,
+        cwd: project_dir_from(p.get("projectDir").unwrap_or(&Value::Null)).map_err(bad_field)?,
         delivery: Delivery::None,
         active_hours: None,
         allow_silent: true,
         last_run_at: None,
         next_run_at: None,
         last_result: None,
-        permissions: permissions_from_json(p.get("permissions").unwrap_or(&Value::Null)).map_err(RpcError::invalid)?,
+        permissions: permissions_from_json(p.get("permissions").unwrap_or(&Value::Null)).map_err(bad_field)?,
         webhook_secret: None,
     };
     let mut meta = Meta { created_at_ms: now_ms(), updated_at_ms: now_ms(), ..Default::default() };
     apply_payload(p.get("payload").unwrap_or(&Value::Null), &mut a, &mut meta, false)?;
     meta.description = clean_description(text_param(p, "description")?.unwrap_or(""))?;
-    meta.delete_after_run = p.get("deleteAfterRun").and_then(|d| d.as_bool());
+    meta.delete_after_run = bool_param(p, "deleteAfterRun")?;
     if let Some(h) = p.get("activeHours").filter(|h| !h.is_null()) {
         a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
     check_known(ctx, &a, None).await?;
-    let session_target = p_str(p, "sessionTarget").unwrap_or("isolated");
-    a.delivery = resolve_delivery(ctx, session_target, p_str(p, "sessionKey"), p.get("delivery")).await?;
+    let session_target = text_param(p, "sessionTarget")?.filter(|s| !s.is_empty()).unwrap_or("isolated");
+    a.delivery = resolve_delivery(ctx, session_target, text_param(p, "sessionKey")?, p.get("delivery")).await?;
     let _writing = WRITES.lock().await;
     let saved = gw.save_automation(a).await?;
     if let Err(e) = save_meta(ctx, &saved.id, &meta).await {
@@ -1282,7 +1313,13 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut a = gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
     let before = a.clone();
     let mut meta = load_meta(ctx, &id).await;
-    if let Some(rev) = p_str(p, "expectedConfigRevision") {
+    // a revision that cannot be read must not switch the check off
+    let rev = match p.get("expectedConfigRevision") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim()),
+        Some(_) => return Err(RpcError::invalid("expectedConfigRevision must be text").with_detail_code(BAD_FIELD)),
+    };
+    if let Some(rev) = rev {
         let cur = if meta.updated_at_ms > 0 { meta.updated_at_ms } else { a.last_run_at.unwrap_or(1) };
         if rev != cur.to_string() {
             return Err(RpcError::invalid("this automation was changed elsewhere; reload it and try again").with_detail_code("CRON_CONFIG_REVISION_MISMATCH"));
@@ -1306,8 +1343,8 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(e) = enabled_patch {
         a.enabled = e;
     }
-    if let Some(d) = patch.get("deleteAfterRun") {
-        meta.delete_after_run = d.as_bool();
+    if patch.get("deleteAfterRun").is_some() {
+        meta.delete_after_run = bool_param(patch, "deleteAfterRun")?;
     }
     if patch.get("agentId").is_some() {
         a.agent_profile_id = agent_profile(patch)?;
@@ -1334,10 +1371,10 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
     if let Some(v) = patch.get("projectDir") {
-        a.cwd = project_dir_from(v).map_err(RpcError::invalid)?;
+        a.cwd = project_dir_from(v).map_err(bad_field)?;
     }
     if let Some(v) = patch.get("permissions") {
-        a.permissions = permissions_from_json(v).map_err(RpcError::invalid)?;
+        a.permissions = permissions_from_json(v).map_err(bad_field)?;
     }
     if let Some(pl) = patch.get("payload") {
         apply_payload(pl, &mut a, &mut meta, true)?;
@@ -1349,8 +1386,8 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     if patch.get("sessionTarget").is_some() || patch.get("delivery").is_some() || patch.get("sessionKey").is_some() {
         let current_target = session_target_of(ctx, &a).await;
-        let target = patch.get("sessionTarget").and_then(|t| t.as_str()).map(str::to_string).unwrap_or(current_target.0);
-        let key = patch.get("sessionKey").and_then(|k| k.as_str()).map(str::to_string).or(current_target.1);
+        let target = text_param(patch, "sessionTarget")?.filter(|s| !s.is_empty()).map(str::to_string).unwrap_or(current_target.0);
+        let key = text_param(patch, "sessionKey")?.map(str::to_string).or(current_target.1);
         // a delivery patch only has the changed keys: start from what is stored
         let delivery_in = merge_delivery(&a, patch.get("delivery"), &channel_refs(&gw).await);
         a.delivery = resolve_delivery(ctx, &target, key.as_deref(), Some(&delivery_in)).await?;
@@ -1392,6 +1429,11 @@ fn merge_delivery(a: &Automation, patch: Option<&Value>, channels: &[ChannelRef]
                 o.insert(k.clone(), v.clone());
             }
         }
+    }
+    // the form sends the address back as it was shown to it
+    if let (Delivery::Webhook { url }, Some(to)) = (&a.delivery, cur["to"].as_str()) {
+        let to = super::feat_channels::unmask_address(to.trim(), Some(url)).to_string();
+        cur["to"] = json!(to);
     }
     cur
 }

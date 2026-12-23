@@ -26,15 +26,6 @@ fn say(tr: bool, en_text: impl Into<String>, tr_text: impl Into<String>) -> Stri
     if tr { tr_text.into() } else { en_text.into() }
 }
 
-/// Characters a new file, branch or tool name may not hold (names of people, devices and projects follow the stricter
-/// `pm_remote_proto::names`): control characters and line breaks, text-direction marks and overrides (a name
-/// with them can read as another one) and invisible spaces. The two joiners (U+200C, U+200D) stay allowed: emoji
-/// sequences and some scripts need them.
-pub(crate) fn hidden_name_char(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{00AD}' | '\u{061C}' | '\u{180E}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-}
-
 pub(crate) const HIDDEN_CHARS_CODE: &str = "name_hidden_chars";
 
 pub(crate) fn hidden_chars_error(tr: bool) -> RpcError {
@@ -77,7 +68,7 @@ fn wrong_type(k: &str, tr: bool, en_kind: &str, tr_kind: &str) -> RpcError {
 }
 
 fn project_not_found(id: &str, tr: bool) -> RpcError {
-    let id: String = id.chars().filter(|c| !hidden_name_char(*c)).take(80).collect();
+    let id: String = id.chars().filter(|c| !pm_remote_proto::names::is_hidden_char(*c)).take(80).collect();
     RpcError::invalid(say(tr, format!("project not found: {id}"), format!("Proje bulunamadı: {id}"))).with_detail_code("project_not_found")
 }
 

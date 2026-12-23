@@ -42,7 +42,9 @@ const MAX_UPLOAD_BYTES: usize = super::feat_meetings::MAX_UPLOAD_BYTES;
 const DICTATION_RATE_HZ: u32 = 8000;
 const DICTATION_MAX_BYTES: usize = DICTATION_RATE_HZ as usize * 60 * 10; // ten minutes of g711 audio
 const DICTATION_TTL: Duration = Duration::from_secs(20 * 60);
+/// Open dictations of one window, and of all windows together (each may hold [`DICTATION_MAX_BYTES`]).
 const DICTATION_MAX_OPEN: usize = 8;
+const DICTATION_MAX_TOTAL: usize = 64;
 /// With all places taken, a session that got no audio for this long gives its place to a new one (an open microphone
 /// sends audio all the time, so such a session was left behind by a closed window).
 const DICTATION_IDLE: Duration = Duration::from_secs(60);
@@ -163,7 +165,12 @@ async fn load_settings(ctx: &UiCtx) -> Settings {
     }
 }
 
+/// Held while the settings are read, changed and saved: two windows changing different settings at once would
+/// otherwise lose one of the changes.
+static SETTINGS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let _write = SETTINGS_WRITE.lock().await;
     let patch = p.get("settings").unwrap_or(p);
     let mut cur = load_settings(ctx).await.to_value();
     if let (Some(obj), Some(upd)) = (cur.as_object_mut(), patch.as_object()) {
@@ -730,6 +737,8 @@ async fn transcribe_upload(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 // ================================================================== dictation sessions (composer microphone)
 
 struct Dictation {
+    /// The window that dictates. The text goes back to it alone, so no other one may add audio or close it.
+    owner: Option<String>,
     audio: Vec<u8>,
     language: Option<String>,
     ui_language: Option<String>,
@@ -743,13 +752,19 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Dictation>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops expired sessions and, when all places are taken, those left without audio. False when there is still no room.
-fn make_room(s: &mut HashMap<String, Dictation>, now: Instant) -> bool {
+/// Drops expired sessions and, when all places (of `owner`, or of all windows) are taken, those left without audio.
+/// False when there is still no room for `owner`.
+fn make_room(s: &mut HashMap<String, Dictation>, owner: &Option<String>, now: Instant) -> bool {
+    let full = |s: &HashMap<String, Dictation>| s.len() >= DICTATION_MAX_TOTAL || s.values().filter(|d| d.owner == *owner).count() >= DICTATION_MAX_OPEN;
     s.retain(|_, d| now.saturating_duration_since(d.created) < DICTATION_TTL);
-    if s.len() >= DICTATION_MAX_OPEN {
+    if full(s) {
         s.retain(|_, d| now.saturating_duration_since(d.last_audio) < DICTATION_IDLE);
     }
-    s.len() < DICTATION_MAX_OPEN
+    !full(s)
+}
+
+fn unknown_dictation() -> RpcError {
+    RpcError::invalid("unknown dictation session").with_detail_code("DICTATION_NOT_FOUND")
 }
 
 fn session_create(p: &Value) -> RpcResult {
@@ -760,10 +775,11 @@ fn session_create(p: &Value) -> RpcResult {
     let id = new_id();
     let mut s = sessions();
     let now = Instant::now();
-    if !make_room(&mut s, now) {
+    let owner = crate::translate::request_connection();
+    if !make_room(&mut s, &owner, now) {
         return Err(RpcError::unavailable("too many open dictation sessions").with_detail_code("TOO_MANY_DICTATIONS"));
     }
-    s.insert(id.clone(), Dictation { audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
+    s.insert(id.clone(), Dictation { owner, audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
     Ok(json!({
         "sessionId": id, "mode": "transcription", "transport": "gateway-relay", "brain": "none", "transcriptionSessionId": id,
         "audio": { "inputEncoding": "g711_ulaw", "inputSampleRateHz": DICTATION_RATE_HZ, "outputEncoding": "g711_ulaw", "outputSampleRateHz": DICTATION_RATE_HZ },
@@ -775,7 +791,7 @@ fn session_append(p: &Value) -> RpcResult {
     let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
     let chunk = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| bad_audio_data())?;
     let mut s = sessions();
-    let d = s.get_mut(id).ok_or_else(|| RpcError::invalid("unknown dictation session").with_detail_code("DICTATION_NOT_FOUND"))?;
+    let d = s.get_mut(id).filter(|d| d.owner == crate::translate::request_connection()).ok_or_else(unknown_dictation)?;
     if d.audio.len() + chunk.len() > DICTATION_MAX_BYTES {
         return Err(RpcError::invalid("the recording is too long (limit 10 minutes)").with_detail_code("RECORDING_TOO_LONG"));
     }
@@ -808,7 +824,13 @@ fn decode_ulaw(audio: &[u8]) -> (Vec<u8>, i32) {
 async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?.to_string();
     let discard = p_bool(p, "discard").unwrap_or(false);
-    let session = sessions().remove(&id);
+    let session = {
+        let mut s = sessions();
+        if s.get(&id).is_some_and(|d| d.owner != crate::translate::request_connection()) {
+            return Err(unknown_dictation());
+        }
+        s.remove(&id)
+    };
     // dictated text goes to the window that dictated it, not to every open one
     let emit = |payload: Value| ctx.emit(crate::hub::OutFrame::new("talk.event", payload).for_requester());
     let Some(d) = session else {
@@ -947,16 +969,18 @@ mod tests {
     #[test]
     fn a_dictation_left_behind_gives_its_place_to_a_new_one() {
         let t0 = Instant::now();
-        let session = || Dictation { audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let me = Some("w1".to_string());
+        let session = || Dictation { owner: Some("w1".into()), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
         let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_OPEN).map(|i| (i.to_string(), session())).collect();
-        assert!(!make_room(&mut s, t0 + DICTATION_IDLE / 2), "all of them may still be in use");
+        assert!(!make_room(&mut s, &me, t0 + DICTATION_IDLE / 2), "all of them may still be in use");
+        assert!(make_room(&mut s, &Some("w2".into()), t0 + DICTATION_IDLE / 2) && s.len() == DICTATION_MAX_OPEN, "another window has its own places");
         let later = t0 + DICTATION_IDLE * 2;
         s.get_mut("3").unwrap().last_audio = later;
-        assert!(make_room(&mut s, later));
+        assert!(make_room(&mut s, &me, later));
         assert_eq!(s.keys().collect::<Vec<_>>(), ["3"], "the one that still gets audio stays");
         // with room left, a quiet session is not touched before it expires
-        assert!(make_room(&mut s, later + DICTATION_IDLE * 2) && s.len() == 1);
-        assert!(make_room(&mut s, t0 + DICTATION_TTL) && s.is_empty());
+        assert!(make_room(&mut s, &me, later + DICTATION_IDLE * 2) && s.len() == 1);
+        assert!(make_room(&mut s, &me, t0 + DICTATION_TTL) && s.is_empty());
     }
 
     #[test]

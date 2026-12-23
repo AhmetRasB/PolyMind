@@ -52,6 +52,8 @@ enum Resolver<'a> {
     Remote { device_id: &'a str, device_name: &'a str },
     /// A phone's decision that the user confirmed at the computer.
     RemoteConfirmed { device_id: &'a str, device_name: &'a str },
+    /// Nobody: the phone that asked lost its access, so the request was refused without an answer.
+    System,
 }
 
 impl Resolver<'_> {
@@ -61,6 +63,7 @@ impl Resolver<'_> {
     fn to_value(&self) -> Value {
         match self {
             Resolver::Local => json!({ "kind": "device" }),
+            Resolver::System => json!({ "kind": "system" }),
             Resolver::Remote { device_id, device_name } | Resolver::RemoteConfirmed { device_id, device_name } if !device_id.is_empty() => {
                 let mut v = json!({ "kind": "device", "id": device_id });
                 // the schema wants a non-empty string; a name is at most 80 characters (the rename rule)
@@ -160,13 +163,13 @@ fn answered(ctx: &UiCtx, id: &str) -> bool {
 fn claim(ctx: &UiCtx, id: &str, info: &crate::translate::ApprovalInfo, row: &Value, resolver: Value) -> bool {
     let mut item = row.clone();
     let req = &info.payload["request"];
-    let agent = req["agentId"].as_str().filter(|a| !a.is_empty()).map(str::to_string);
-    let mut src = json!({ "sessionKey": info.session_key });
-    if let (Some(a), true) = (&agent, !info.session_key.is_empty()) {
-        src["agentId"] = json!(a);
-    }
-    if !info.session_key.is_empty() {
-        item["source"] = src;
+    // the request names no chat when it belongs to none (a council run, a local install): then the row has no source,
+    // a link to it would open a chat that does not exist
+    if !req["sessionKey"].is_null() && !info.session_key.is_empty() {
+        item["source"] = json!({ "sessionKey": info.session_key });
+        if let Some(a) = req["agentId"].as_str().filter(|a| !a.is_empty()) {
+            item["source"]["agentId"] = json!(a);
+        }
     }
     item["resolver"] = resolver;
     let mut log = lk(&ctx.approval_log);
@@ -193,7 +196,8 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
     let mut approval = snapshot(id, &info);
     approval["status"] = json!(if allowed { "allowed" } else { "denied" });
     approval["decision"] = json!(wire);
-    approval["reason"] = json!("user");
+    // a denied row of the closed history schema may say "user" or "no-route" (nobody could be asked)
+    approval["reason"] = json!(if matches!(resolver, Resolver::System) { "no-route" } else { "user" });
     if !claim(ctx, id, &info, &approval, resolver.to_value()) {
         return Err(stale(id));
     }
@@ -425,6 +429,27 @@ pub(crate) fn pending_confirmations(ctx: &UiCtx) -> Vec<Value> {
         .collect()
 }
 
+/// The phone behind a waiting request (already taken off the list) may not have it allowed any more: the action is denied
+/// and every record says that the request was closed, not that the user declined it.
+async fn refuse_for_lost_access(ctx: &Arc<UiCtx>, c: &Confirmation) {
+    let id = c.approval_id.as_str();
+    let _ = apply(ctx, id, "deny", Some("the phone no longer has access"), Resolver::System).await;
+    audit(ctx, Some((&c.device_id, &c.device_name)), CONFIRM_CLOSED, None, Some(id));
+    emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
+}
+
+/// A phone lost its access (`None`: all of them): what it asked for is refused, so it cannot be allowed afterwards.
+pub(crate) async fn refuse_requests_of(ctx: &Arc<UiCtx>, device_id: Option<&str>) {
+    let gone: Vec<Confirmation> = {
+        let mut m = lk(&ctx.confirmations);
+        let ids: Vec<String> = m.values().filter(|c| device_id.is_none_or(|d| c.device_id == d)).map(|c| c.approval_id.clone()).collect();
+        ids.iter().filter_map(|id| m.remove(id)).collect()
+    };
+    for c in &gone {
+        refuse_for_lost_access(ctx, c).await;
+    }
+}
+
 /// `polymind.remote.confirmApproval` (local principal only): the user at the computer answers a phone's dangerous allow.
 pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcResult {
     let not_waiting = || RpcError::invalid("no phone confirmation is waiting for this approval").with_detail_code("REMOTE_CONFIRMATION_NOT_FOUND");
@@ -439,9 +464,7 @@ pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcRes
         return r.map(|_| json!({ "declined": true }));
     }
     if !phone_may_ask(ctx, &c.device_id).await {
-        let _ = apply(ctx, id, "deny", Some("the phone no longer has access"), Resolver::Local).await;
-        audit(ctx, who, CONFIRM_CLOSED, None, Some(id));
-        emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
+        refuse_for_lost_access(ctx, &c).await;
         return Err(not_waiting());
     }
     let r = apply(ctx, id, &c.decision, c.note.as_deref(), Resolver::RemoteConfirmed { device_id: &c.device_id, device_name: &c.device_name }).await;

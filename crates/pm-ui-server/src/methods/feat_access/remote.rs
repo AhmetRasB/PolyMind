@@ -104,13 +104,10 @@ async fn end_all_phones(ctx: &Arc<UiCtx>) {
     decline_confirmations_of(ctx, None).await;
 }
 
-/// A revoked phone (or a deleted account) takes its waiting desktop confirmations with it: they are declined, so a stolen
+/// A revoked phone (or a deleted account) takes its waiting desktop confirmations with it: they are refused, so a stolen
 /// phone's request cannot be allowed after its access was removed. `None` = every phone.
 async fn decline_confirmations_of(ctx: &Arc<UiCtx>, device_id: Option<&str>) {
-    let ids: Vec<String> = crate::ctx::lk(&ctx.confirmations).values().filter(|c| device_id.is_none_or(|d| c.device_id == d)).map(|c| c.approval_id.clone()).collect();
-    for id in ids {
-        let _ = super::super::approvals::confirm(ctx, &id, false).await;
-    }
+    super::super::approvals::refuse_requests_of(ctx, device_id).await;
 }
 
 /// `settings.set` with no field at all changes nothing (and tells nobody).

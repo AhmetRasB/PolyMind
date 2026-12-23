@@ -290,6 +290,11 @@ async fn dictation_session_transcribes_on_close_and_ignores_silence() {
     // 0.5 s of loud u-law audio.
     let loud: Vec<u8> = (0..4000).map(|i| if i % 2 == 0 { 0x00 } else { 0x80 }).collect();
     c.request("talk.session.appendAudio", json!({ "sessionId": id, "audioBase64": base64_encode(&loud) })).await;
+    // another window can neither add to it nor end it
+    for (method, params) in [("talk.session.appendAudio", json!({ "sessionId": id, "audioBase64": "AAAA" })), ("talk.session.close", json!({ "sessionId": id, "discard": true }))] {
+        let r = other.request_raw(method, params).await;
+        assert_eq!(r["error"]["details"]["code"], "DICTATION_NOT_FOUND", "{r}");
+    }
     c.request("talk.session.close", json!({ "sessionId": id })).await;
     let ev = c.event(|e| e["event"] == "talk.event" && e["payload"]["type"] == "transcript").await;
     assert_eq!(ev["payload"]["final"], true);
@@ -401,8 +406,10 @@ async fn silence_and_text_are_not_sent_to_a_model() {
     assert_eq!((r["text"].clone(), r["empty"].clone()), (json!(""), json!(true)), "{r}");
     let r = c.request_raw("polymind.talk.transcribe", json!({ "audioBase64": base64_encode("just some words ".repeat(20).as_bytes()) })).await;
     assert_eq!(r["error"]["details"]["code"], "NOT_AUDIO", "{r}");
-    let r = c.request_raw("talk.speak", json!({ "text": "\u{202E}\u{0}\u{7} " })).await;
-    assert_eq!(r["error"]["details"]["code"], "NOTHING_TO_SAY", "{r}");
+    for nothing in ["\u{202E}\u{0}\u{7} ", "\u{200D}\u{FE0F}", "\u{3164}\u{2800}", "\u{0301}"] {
+        let r = c.request_raw("talk.speak", json!({ "text": nothing })).await;
+        assert_eq!(r["error"]["details"]["code"], "NOTHING_TO_SAY", "{nothing:?}: {r}");
+    }
     h.server.stop().await;
 }
 
@@ -436,5 +443,15 @@ async fn a_settings_change_reaches_the_other_window() {
     a.request("polymind.talk.settings.set", json!({ "settings": { "speed": 1.5 } })).await;
     b.event(|e| e["event"] == "talk.event" && e["payload"]["type"] == "settings").await;
     assert_eq!(b.request("polymind.talk.state", json!({})).await["settings"]["speed"], 1.5);
+    // two windows saving different settings at the same moment: both changes stay
+    for i in 0..10 {
+        let (speed, style) = (if i % 2 == 0 { 1.0 } else { 1.5 }, format!("style {i}"));
+        tokio::join!(
+            a.request("polymind.talk.settings.set", json!({ "settings": { "speed": speed } })),
+            b.request("polymind.talk.settings.set", json!({ "settings": { "speechStyle": style } }))
+        );
+        let s = a.request("polymind.talk.state", json!({})).await["settings"].clone();
+        assert_eq!((&s["speed"], &s["speechStyle"]), (&json!(speed), &json!(style)));
+    }
     h.server.stop().await;
 }

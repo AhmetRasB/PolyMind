@@ -479,6 +479,11 @@ impl UiCtx {
                     if let Some(m) = self.deps.store.get_session(&id).await? {
                         return Ok(m);
                     }
+                    // in the middle of a reset (see below): a second Main session must not be made
+                    drop(self.deps.engine.lock_session_rows().await);
+                    if let Some(m) = self.deps.store.get_session(&id).await? {
+                        return Ok(m);
+                    }
                 }
                 if create_main {
                     self.create_main_session(&agent).await
@@ -487,10 +492,16 @@ impl UiCtx {
                 }
             }
             Some(id) => {
-                // tolerate "<id>-<epoch>" wire session ids
                 if let Some(m) = self.deps.store.get_session(&id).await? {
                     return Ok(m);
                 }
+                // A reset takes the record out and puts it back: wait for it, then look again. (Never called with the
+                // records locked.)
+                drop(self.deps.engine.lock_session_rows().await);
+                if let Some(m) = self.deps.store.get_session(&id).await? {
+                    return Ok(m);
+                }
+                // tolerate "<id>-<epoch>" wire session ids
                 if let Some((base, e)) = id.rsplit_once('-') {
                     if e.chars().all(|c| c.is_ascii_digit()) {
                         if let Some(m) = self.deps.store.get_session(base).await? {

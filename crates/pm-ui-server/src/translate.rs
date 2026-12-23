@@ -519,6 +519,13 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
             "The provider of this model is not set up in Polymind. Pick another model.".into()
         };
     }
+    if l.contains("that provider is switched off or its app is not installed") {
+        return if tr {
+            "Bu modelin sağlayıcısı kapalı ya da uygulaması bu bilgisayarda kurulu değil. Hesaplar ve modeller'den açın ya da başka bir model seçin.".into()
+        } else {
+            "The provider of this model is switched off, or its app is not installed on this computer. Turn it on under Accounts & models or pick another model.".into()
+        };
+    }
     // S1-30: a key is saved but the keychain did not give it back (pm-router routing.rs); never "add a key"
     if l.contains("could not be read from the system keychain") {
         return if tr {
@@ -1065,7 +1072,10 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             on_run_finished(ctx, run_id, session_id, stop_reason, error, usage).await;
         }
         AgentEvent::SessionUpdated { session } => {
-            ctx.emit_session_changed(&session, "patch").await;
+            // as stored now: the event may be older than another window's change, or than the delete of the chat
+            if let Ok(Some(session)) = ctx.deps.store.get_session(&session.id).await {
+                ctx.emit_session_changed(&session, "patch").await;
+            }
         }
         AgentEvent::Status { topic, payload } => {
             // POLYMIND: studio (live MCP server status / media job progress for the Studio page)
@@ -2203,6 +2213,8 @@ mod tests {
         assert!(friendly_error(local, false).starts_with("No local model"));
         assert_eq!(friendly_error("boom", true), "boom");
         // a deleted or unknown provider (pm-router): no advice about keys or tags
+        let off = "model not found: all 0 attempt(s) failed. Skipped 1 model(s) (the provider is switched off: 1). That provider is switched off or its app is not installed; turn it on in Settings or pick another model.";
+        assert!(friendly_error(off, false).starts_with("The provider of this model is switched off") && friendly_error(off, true).starts_with("Bu modelin sağlayıcısı kapalı"));
         let gone = "model not found: lab/m. That provider is not set up in Polymind; pick another model.";
         assert_eq!(friendly_error(gone, false), "The provider of this model is not set up in Polymind. Pick another model.");
         assert_eq!(friendly_error(gone, true), "Bu modelin sağlayıcısı Polymind'de kurulu değil. Başka bir model seçin.");

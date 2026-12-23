@@ -802,7 +802,7 @@ impl Router {
         if r.installed == Some(true) && r.logged_in == Some(true) {
             st.provider_cooldown.remove(provider_id);
             if st.health.get(provider_id).is_some_and(|h| matches!(h.0, ProviderHealth::AuthError | ProviderHealth::NotInstalled)) {
-                st.health.remove(provider_id);
+                st.health.insert(provider_id.to_string(), (ProviderHealth::Ok, None));
             }
         }
         st.cli_ready.insert(provider_id.to_string(), r);

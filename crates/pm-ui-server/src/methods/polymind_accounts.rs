@@ -509,6 +509,13 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 // ------------------------------------------------------------------ subscription CLIs
 
+/// Tells the router what a check of a sign-in CLI found. Routing, the model list and the Dashboard must agree with the
+/// page that checked: a CLI found not installed or signed out is not offered.
+pub(super) fn note_cli_check(ctx: &UiCtx, provider: &str, i: &pm_providers::CliInfo) {
+    let logged_in = if i.installed { i.logged_in } else { None };
+    ctx.deps.router.note_cli_detection(provider, Some(i.installed), logged_in, i.problem.as_deref(), i.signed_in_at);
+}
+
 async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
     let list = ctx.deps.router.list_providers().await;
     // `which`-level answer from the router: used when the full check does not finish in time
@@ -520,15 +527,8 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
         let cmd = c.cli_command.clone().unwrap_or_else(|| c.id.clone());
         let on_path = on_path && !demo;
         let info = if demo { None } else { tokio::time::timeout(Duration::from_secs(20), pm_providers::detect_cli(&cmd, &cmd)).await.ok() };
-        // Routing must agree with this page: a CLI found not installed or signed out is not offered.
         match &info {
-            Some(i) => ctx.deps.router.note_cli_detection(
-                &c.id,
-                Some(i.installed),
-                if i.installed { i.logged_in } else { None },
-                i.problem.as_deref(),
-                i.signed_in_at,
-            ),
+            Some(i) => note_cli_check(ctx, &c.id, i),
             None => ctx.deps.router.set_cli_readiness(&c.id, None, None),
         }
         // an expired login or an ineligible account (from this check or from a real run) wins over a sign-in file
@@ -555,6 +555,8 @@ async fn cli_detect(ctx: &Arc<UiCtx>) -> RpcResult {
         })
     });
     let clis = futures::future::join_all(futs).await;
+    // Council keeps its own answers for a while: it must not go on telling what was true before this check (S1-24)
+    super::polymind_council::forget_cli_checks();
     Ok(json!({ "ts": now(), "clis": clis, "demo": demo }))
 }
 

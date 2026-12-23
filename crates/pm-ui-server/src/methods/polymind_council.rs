@@ -582,8 +582,20 @@ async fn load_roles(ctx: &Arc<UiCtx>, project_path: Option<&str>) -> (RoleConfig
 static CLI_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Result<(), String>)>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 const CLI_CACHE_TTL: Duration = Duration::from_secs(20);
 
-/// Can this CLI agent run right now? `Err` is a short plain reason.
-async fn cli_usable(env: &CouncilEnv, id: &str) -> Result<(), String> {
+/// The next question about a CLI agent checks it again: another page just checked, or Council's own list is asked for.
+pub(super) fn forget_cli_checks() {
+    CLI_CACHE.lock().unwrap_or_else(|e| e.into_inner()).clear();
+}
+
+/// The provider that runs the same program as this agent: by its command name, or by the path Council found it at.
+fn bridge_of<'a>(env: &CouncilEnv, bridges: &'a [(String, String)], id: &str) -> Option<&'a str> {
+    let found = discover_bin(id, &env.bin_overrides).filter(|l| l.found);
+    bridges.iter().find(|(cmd, _)| cmd == id || found.as_ref().is_some_and(|l| l.path == Path::new(cmd))).map(|(_, prov)| prov.as_str())
+}
+
+/// Can this CLI agent run right now? `Err` is a short plain reason. What the check finds is told to the router under
+/// `provider`, so the Dashboard and the chat picker follow it.
+async fn cli_usable(ctx: &UiCtx, env: &CouncilEnv, id: &str, provider: Option<&str>) -> Result<(), String> {
     if !env.cli_enabled {
         return Err("Command-line agents are turned off here.".into());
     }
@@ -599,7 +611,11 @@ async fn cli_usable(env: &CouncilEnv, id: &str) -> Result<(), String> {
     }
     let path_s = loc.path.display().to_string();
     let res = if matches!(id, "claude" | "codex") {
-        match tokio::time::timeout(Duration::from_secs(12), pm_providers::detect_cli(id, &path_s)).await {
+        let info = tokio::time::timeout(Duration::from_secs(12), pm_providers::detect_cli(id, &path_s)).await;
+        if let (Ok(i), Some(prov)) = (&info, provider) {
+            super::polymind_accounts::note_cli_check(ctx, prov, i);
+        }
+        match info {
             Ok(info) if !info.installed => Err("Installed, but it does not start. Reinstall it.".to_string()),
             Ok(info) if info.logged_in == Some(false) => Err("Not signed in.".to_string()),
             Ok(_) => Ok(()),
@@ -630,18 +646,6 @@ struct Availability {
 
 async fn availability(ctx: &Arc<UiCtx>, env: &CouncilEnv) -> Availability {
     let check_models = ctx.deps.extras.council.as_ref().is_none_or(|e| e.runner.is_none());
-    let (choices, _) = super::agents::model_choices(ctx).await;
-    let mut models = ModelAvail { providers: Default::default(), models: vec![] };
-    for m in &choices {
-        let (Some(prov), Some(id)) = (m["provider"].as_str(), m["id"].as_str()) else { continue };
-        if prov == "polymind" || prov == "preset" || m["available"] != true {
-            continue;
-        }
-        models.providers.insert(prov.to_string());
-        let free = m["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "free"));
-        models.models.push((format!("model:{prov}/{id}"), free, m["local"] == true));
-    }
-    let cli = futures::future::join_all(agent_metas().iter().map(|m| async move { (m.id.to_string(), cli_usable(env, m.id).await) })).await;
     // The router's own check of the same CLI (Accounts, the chat picker) knows an expired login or an account that may
     // not use it: Council says the same, so the pages cannot disagree (S1-24).
     let bridges: Vec<(String, String)> = ctx
@@ -653,14 +657,26 @@ async fn availability(ctx: &Arc<UiCtx>, env: &CouncilEnv) -> Availability {
         .filter(|st| st.config.auth == AuthMethod::CliLogin)
         .map(|st| (st.config.cli_command.clone().unwrap_or_else(|| st.config.id.clone()), st.config.id))
         .collect();
-    let cli = cli
-        .into_iter()
-        .map(|(id, r)| {
-            let problem = bridges.iter().find(|(cmd, _)| *cmd == id).and_then(|(_, prov)| ctx.deps.router.cli_problem(prov));
-            let r = with_router_problem(r, problem);
-            (id, r)
-        })
-        .collect();
+    // before the models are listed: the check also decides whether the CLI's models are offered
+    let cli = futures::future::join_all(agent_metas().iter().map(|m| {
+        let provider = bridge_of(env, &bridges, m.id);
+        async move {
+            let own = cli_usable(ctx, env, m.id, provider).await;
+            (m.id.to_string(), with_router_problem(own, provider.and_then(|p| ctx.deps.router.cli_problem(p))))
+        }
+    }))
+    .await;
+    let (choices, _) = super::agents::model_choices(ctx).await;
+    let mut models = ModelAvail { providers: Default::default(), models: vec![] };
+    for m in &choices {
+        let (Some(prov), Some(id)) = (m["provider"].as_str(), m["id"].as_str()) else { continue };
+        if prov == "polymind" || prov == "preset" || m["available"] != true {
+            continue;
+        }
+        models.providers.insert(prov.to_string());
+        let free = m["tags"].as_array().is_some_and(|t| t.iter().any(|x| x == "free"));
+        models.models.push((format!("model:{prov}/{id}"), free, m["local"] == true));
+    }
     Availability { check_models, models, cli }
 }
 
@@ -670,7 +686,8 @@ fn with_router_problem(own: Result<(), String>, problem: Option<&str>) -> Result
     match (own, problem) {
         (Ok(()), Some("sign_in_again")) => Err("Sign in again.".into()),
         (Ok(()), Some(_)) => Err("Not available for this account.".into()),
-        (Err(e), Some("sign_in_again")) if e == "Not signed in." => Err("Sign in again.".into()),
+        // "not signed in" is all the own check can tell; the router knows why
+        (Err(e), Some(p)) if e == "Not signed in." => with_router_problem(Ok(()), Some(p)),
         (r, _) => r,
     }
 }
@@ -1013,6 +1030,8 @@ async fn env_snapshot(ctx: &Arc<UiCtx>) -> Arc<CouncilEnv> {
 }
 
 async fn agents(ctx: &Arc<UiCtx>, _p: &Value) -> RpcResult {
+    // the page asks for this list when it opens and on "refresh": look again instead of repeating an old answer
+    forget_cli_checks();
     let env = env_snapshot(ctx).await;
     let list = if env.cli_enabled { detect_agents(&env.bin_overrides).await } else { vec![] };
     let av = availability(ctx, &env).await;
@@ -1714,6 +1733,7 @@ mod tests {
         assert_eq!(with_router_problem(Ok(()), Some("sign_in_again")), Err("Sign in again.".to_string()));
         assert_eq!(with_router_problem(Ok(()), Some("not_eligible")), Err("Not available for this account.".to_string()));
         assert_eq!(with_router_problem(Err("Not signed in.".into()), Some("sign_in_again")), Err("Sign in again.".to_string()));
+        assert_eq!(with_router_problem(Err("Not signed in.".into()), Some("not_eligible")), Err("Not available for this account.".to_string()));
         // a CLI that is missing or does not start keeps its own, more basic reason
         assert_eq!(with_router_problem(Err("Not installed.".into()), Some("not_eligible")), Err("Not installed.".to_string()));
     }

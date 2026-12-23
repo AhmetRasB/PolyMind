@@ -75,7 +75,7 @@ export function renderSettings(app: App, nav: Nav): Page {
     h(
       "div",
       { class: "r-main" },
-      installHint(),
+      installHint(app.keys, { dismissible: false }),
       h(
         "div",
         { class: "r-card" },

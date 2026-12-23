@@ -12,7 +12,7 @@ export function renderComputers(app: App, nav: Nav): Page {
   const root = h(
     "div",
     { class: "r-main" },
-    installHint(),
+    installHint(app.keys),
     note,
     list,
     h("button", { class: "r-btn primary block", type: "button", "data-testid": "pair-new", onclick: () => nav.go({ name: "pair" }) }, tr("computers.pairNew")),

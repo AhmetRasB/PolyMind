@@ -1,5 +1,6 @@
 // Minimal gateway v4 client for the dedicated mobile screens (chat, approvals). It speaks the same req/res/event JSON frames
 // as the desktop UI over a RemoteSocket, reconnects with backoff (reconnect.ts) and tells its owner when to resync.
+import { currentLang } from "./i18n.ts";
 import { ConnectionDriver, type CloseKind, type ConnState } from "./reconnect.ts";
 import type { RemoteSocket } from "./remote-socket.ts";
 
@@ -51,6 +52,8 @@ export type GatewaySessionOptions = {
   makeSocket: () => RemoteSocket;
   client?: { id: string; version: string; platform: string; mode: string };
   scopes?: string[];
+  /** language sent with connect, so the computer writes approval texts and arguments in it; default: the phone's language */
+  locale?: () => string;
   requestTimeoutMs?: number;
   /** from relay socket open to hello-ok (connect.challenge + connect); default GATEWAY_HANDSHAKE_TIMEOUT_MS */
   handshakeTimeoutMs?: number;
@@ -188,6 +191,9 @@ export class GatewaySession {
       minProtocol: 4,
       maxProtocol: 4,
       client: c,
+      // The computer picks the language of approval cards (warning, arguments) and events per connection from this.
+      // A language change on the phone reloads the page, so the next connect carries the new one.
+      locale: (this.o.locale ?? currentLang)(),
       role: "operator",
       scopes: this.o.scopes ?? ["operator.read", "operator.write", "operator.approvals"],
       auth: {},

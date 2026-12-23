@@ -8,6 +8,7 @@ import { b64u, fromB64u, loadProto, type ProtoModule } from "./proto.ts";
 import type { CloseKind } from "./reconnect.ts";
 import { RelayClient, RelayError, relayWsUrl, type RelayDevice, type StoredSession } from "./relay-client.ts";
 import { RemoteSocket } from "./remote-socket.ts";
+import { nameProblem } from "../lib/name-rule.ts";
 
 export type RemoteConfig = {
   relayUrl: string;
@@ -241,7 +242,10 @@ export class App extends EventTarget {
   /** The name this phone shows on the computer. Before pairing it is kept here and used when the phone enrols. */
   async renameThisPhone(raw: string): Promise<string> {
     const name = raw.trim();
-    if (!name || [...name].length > 64) throw new RelayError(400, "BAD_NAME", "1 to 64 characters");
+    // The shared name rule (S2-18): besides 1 to 64 characters, no control, direction-changing or invisible characters.
+    const problem = nameProblem(name, 64);
+    if (problem === "invalid") throw new RelayError(400, "BAD_NAME_CHARS", "hidden or direction-changing character");
+    if (problem) throw new RelayError(400, "BAD_NAME", "1 to 64 characters");
     const id = this.state.identity;
     if (id) {
       await this.client.renameDevice(id.deviceId, name);

@@ -126,7 +126,8 @@ export function parseApproval(kind: "exec" | "plugin", payload: unknown): Approv
     id: p.id,
     kind,
     title,
-    // The server's warning text is English and only says "dangerous", which the card already shows in the phone's language.
+    // Detail and warning come in the phone's language (connect sends `locale`, S2-144). For a dangerous action the
+    // warning only says "dangerous", which the card already shows with its own banner.
     detail: str(r.detail) || (dangerous ? "" : str(r.warningText)) || str(r.description),
     // Not the same word twice (heading and body): the card then shows its own heading.
     tool: tool === title ? "" : tool,

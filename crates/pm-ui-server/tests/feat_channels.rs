@@ -127,6 +127,45 @@ fn channel<'a>(list: &'a Value, id: &str) -> &'a Value {
     list["channels"].as_array().unwrap().iter().find(|c| c["id"] == id).unwrap_or_else(|| panic!("channel {id} missing in {list}"))
 }
 
+/// A value of the wrong type is refused with a code and changes nothing: it used to clear what was stored.
+#[tokio::test]
+async fn a_wrong_type_never_clears_a_channel_setting() {
+    let h = harness(false).await;
+    let (mut c, _) = Client::open(&h).await;
+    let set = json!({ "kind": "telegram", "name": "Bot", "enabled": false, "allowFrom": ["ali"], "model": "polymind/free", "settings": { "default_to": "42" } });
+    let id = c.request("polymind.channels.save", set).await["channel"]["id"].clone();
+    let key = format!("gateway/channels/{}", id.as_str().unwrap());
+    let before = h.store.kv_get(&key).await.unwrap();
+    for bad in [
+        json!({ "allowFrom": "ali" }),
+        json!({ "allowFrom": [5, {}] }),
+        json!({ "allowFrom": null }),
+        json!({ "model": 5 }),
+        json!({ "agentProfileId": 5 }),
+        json!({ "settings": { "url": 5 } }),
+        json!({ "settings": { "default_to": 42 } }),
+        json!({ "settings": "x" }),
+        json!({ "enabled": "no" }),
+        json!({ "requireMention": "x" }),
+        json!({ "rotateSecret": 1 }),
+        json!({ "name": 5 }),
+        json!({ "kind": 5 }),
+        json!({ "token": 5 }),
+    ] {
+        let mut p = bad.clone();
+        p["id"] = id.clone();
+        let r = c.request_raw("polymind.channels.save", p).await;
+        assert_eq!(r["error"]["details"]["code"], "wrong_type", "{bad}: {r}");
+    }
+    let r = c.request_raw("polymind.channels.save", json!({ "id": 5, "kind": "webhook", "name": "New" })).await;
+    assert_eq!(r["error"]["details"]["code"], "wrong_type", "an id that is not text must not make a new channel: {r}");
+    assert_eq!(h.store.kv_get(&key).await.unwrap(), before);
+    assert_eq!(c.request("polymind.channels.list", json!({})).await["channels"].as_array().unwrap().len(), 1);
+    // null and empty text still clear what may be cleared
+    let e = c.request("polymind.channels.save", json!({ "id": id, "model": null, "settings": { "default_to": "" }, "allowFrom": [] })).await;
+    assert_eq!((&e["channel"]["model"], &e["channel"]["allowFrom"], &e["channel"]["settings"]), (&Value::Null, &json!([]), &json!({})));
+}
+
 #[tokio::test]
 async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     let h = harness(false).await;
@@ -237,6 +276,12 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     assert_eq!(r["error"]["details"]["code"], "address_masked", "{r}");
     let r = c.request_raw("polymind.channels.save", json!({ "id": wid, "name": "\u{301}\u{302}" })).await;
     assert_eq!(r["error"]["details"]["code"], "name_hidden_chars", "{r}");
+    // a secret in the path (the usual place of webhook services) is masked the same way
+    let url = ["https://hooks.example.com/services/T0/B0/", "abc", "DEF", "123"].concat();
+    let t = c.request("polymind.channels.save", json!({ "id": wid, "settings": { "url": url } })).await;
+    assert_eq!(t["channel"]["settings"]["url"], "https://hooks.example.com/services/••••••/••••••/••••••");
+    c.request("polymind.channels.save", json!({ "id": wid, "settings": { "url": t["channel"]["settings"]["url"] } })).await;
+    assert_eq!(h.store.kv_get(&format!("gateway/channels/{wid}")).await.unwrap().unwrap()["settings"]["url"], url);
     // two windows at once: both changes stay
     let (mut other, _) = Client::open(&h).await;
     for i in 0..10 {

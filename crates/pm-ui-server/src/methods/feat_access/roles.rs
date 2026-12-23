@@ -15,6 +15,8 @@ use serde_json::{json, Map, Value};
 
 use super::{kv_object, kv_put};
 use crate::ctx::{UiCtx, KV_SETTINGS};
+use crate::methods::feat_channels::{hidden_in_text, nothing_to_see, WRONG_TYPE};
+use crate::translate::prefers_turkish;
 use crate::wire::*;
 
 const KV_ROLES: &str = "access/roles";
@@ -22,6 +24,18 @@ const KV_ASSIGN: &str = "access/role-assign";
 
 const READ_TOOLS: &[&str] = &["read_file", "list_dir", "glob", "grep", "todo_write"];
 const CODER_EXTRA: &[&str] = &["write_file", "edit_file", "bash", "bash_output", "kill_job", "web_fetch", "web_search", "spawn_agent", "run_parallel"];
+
+/// Most characters in the name of a role.
+const NAME_MAX: usize = 60;
+
+/// A refusal in the language of the window that asked, with its stable code.
+fn refuse(ctx: &UiCtx, code: &'static str, en: impl Into<String>, tr: impl Into<String>) -> RpcError {
+    RpcError::invalid(if prefers_turkish(ctx) { tr.into() } else { en.into() }).with_detail_code(code)
+}
+
+fn unknown_role(ctx: &UiCtx) -> RpcError {
+    refuse(ctx, "ROLE_NOT_FOUND", "unknown role", "Bu rol artık yok.")
+}
 
 #[derive(Clone)]
 pub(crate) struct Role {
@@ -102,9 +116,11 @@ async fn custom_roles(ctx: &UiCtx) -> Vec<Role> {
         .values()
         .filter_map(|v| {
             let aa: AutoApprove = serde_json::from_value(v.get("autoApprove")?.clone()).ok()?;
+            let id = v.get("id")?.as_str()?.to_string();
             Some(Role {
-                id: v.get("id")?.as_str()?.to_string(),
-                name: v.get("name")?.as_str()?.to_string(),
+                // a name saved before the name rule: what can be seen of it
+                name: pm_remote_proto::names::clean_name(v.get("name")?.as_str()?, NAME_MAX).unwrap_or_else(|| format!("({})", if nothing_to_see(&id) { "?" } else { &id })),
+                id,
                 description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
                 builtin: false,
                 aa: no_yolo(aa),
@@ -189,15 +205,37 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
     }))
 }
 
+fn wrong_type(ctx: &UiCtx, k: &str) -> RpcError {
+    refuse(ctx, WRONG_TYPE, format!("{k} has a value of the wrong type"), format!("{k} türü yanlış bir değer içeriyor"))
+}
+
+/// A setting of the wrong type is refused. For the tools this matters most: a list that could not be read counted as
+/// empty, and an empty list means every tool.
+fn check_types(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
+    let wrong = |k: &str| {
+        p.get(k).is_some_and(|v| match k {
+            "tools" => !v.as_array().is_some_and(|a| a.iter().all(Value::is_string)),
+            "autoApprove" => !v.is_object(),
+            _ => !v.is_null() && !v.is_string(),
+        })
+    };
+    ["id", "name", "description", "tools", "autoApprove"].into_iter().find(|k| wrong(k)).map_or(Ok(()), |k| Err(wrong_type(ctx, k)))
+}
+
 pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?;
-    if name.chars().count() > 60 {
-        return Err(RpcError::invalid("name is too long (60 characters at most)"));
+    check_types(ctx, p)?;
+    let name = p_str(p, "name").ok_or_else(|| refuse(ctx, "name_required", "name required", "Bir ad yazın."))?;
+    if name.chars().count() > NAME_MAX {
+        return Err(refuse(ctx, "name_too_long", format!("The name is too long ({NAME_MAX} characters at most)."), format!("Ad çok uzun (en çok {NAME_MAX} karakter).")));
     }
-    if name.chars().any(char::is_control) {
-        return Err(RpcError::invalid("the name cannot contain control characters"));
+    if pm_remote_proto::names::valid_name(name, NAME_MAX).is_none() {
+        return Err(crate::methods::users::hidden_chars_error(prefers_turkish(ctx)));
     }
-    let description: String = p_str(p, "description").unwrap_or("").chars().take(300).collect();
+    let description = p_str(p, "description").unwrap_or("");
+    if hidden_in_text(description) {
+        return Err(refuse(ctx, "ROLE_BAD_DESCRIPTION", "The description contains invisible or text-direction characters.", "Açıklamada görünmeyen ya da yazı yönünü değiştiren karakterler var."));
+    }
+    let description: String = description.chars().take(300).collect();
     // Switches not mentioned stay off (the default matrix only has "read in the project" on).
     let mut base = serde_json::to_value(AutoApprove { read_project: false, ..AutoApprove::default() }).unwrap_or(Value::Null);
     if let (Some(b), Some(given)) = (base.as_object_mut(), p.get("autoApprove").and_then(Value::as_object)) {
@@ -205,21 +243,22 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             b.insert(k.clone(), v.clone());
         }
     }
-    let aa: AutoApprove = serde_json::from_value(base).map_err(|e| RpcError::invalid(format!("autoApprove: {e}")))?;
+    let aa: AutoApprove = serde_json::from_value(base).map_err(|_| wrong_type(ctx, "autoApprove"))?;
     let aa = no_yolo(aa);
     let tools: Vec<String> = p_str_list(p, "tools");
-    if tools.len() > 300 || tools.iter().any(|t| t.is_empty() || t.chars().count() > 120) {
-        return Err(RpcError::invalid("invalid tool list"));
+    let unreadable = |t: &String| t.chars().count() > 120 || pm_remote_proto::names::has_hidden(t) || nothing_to_see(t);
+    if tools.len() > 300 || tools.iter().chain(&aa.mcp_tool_allowlist).any(unreadable) {
+        return Err(refuse(ctx, "ROLE_BAD_TOOLS", "invalid tool list", "Araç listesi geçerli değil."));
     }
     let existing_id = p_str(p, "id");
     if existing_id.is_some_and(|i| builtin_roles().iter().any(|b| b.id == i)) {
-        return Err(RpcError::invalid("built-in roles cannot be changed, make a copy instead").with_detail_code("ROLE_BUILTIN"));
+        return Err(refuse(ctx, "ROLE_BUILTIN", "built-in roles cannot be changed, make a copy instead", "Hazır roller değiştirilemez; bir kopyasını oluşturun."));
     }
     let _g = ctx.config_lock.lock().await;
     let mut m = kv_object(ctx, KV_ROLES).await;
     let id = match existing_id {
         Some(i) if m.contains_key(i) => i.to_string(),
-        Some(_) => return Err(RpcError::invalid("unknown role")),
+        Some(_) => return Err(unknown_role(ctx)),
         None => {
             let base = slug(name);
             let base = if base.is_empty() { "role".to_string() } else { base };
@@ -233,7 +272,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     };
     if custom_roles(ctx).await.iter().any(|r| same_name(&r.name, name) && r.id != id) {
-        return Err(RpcError::invalid("a role with this name exists already"));
+        return Err(refuse(ctx, "ROLE_NAME_TAKEN", "a role with this name exists already", "Bu adda bir rol zaten var."));
     }
     m.insert(id.clone(), json!({ "id": id, "name": name, "description": description, "autoApprove": serde_json::to_value(&aa).unwrap_or(Value::Null), "tools": tools }));
     kv_put(ctx, KV_ROLES, m).await?;
@@ -248,10 +287,10 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
     if builtin_roles().iter().any(|b| b.id == id) {
-        return Err(RpcError::invalid("built-in roles cannot be deleted").with_detail_code("ROLE_BUILTIN"));
+        return Err(refuse(ctx, "ROLE_BUILTIN", "built-in roles cannot be deleted", "Hazır roller silinemez."));
     }
     let _g = ctx.config_lock.lock().await;
-    let role = role_by_id(ctx, id).await.ok_or_else(|| RpcError::invalid("unknown role"))?;
+    let role = role_by_id(ctx, id).await.ok_or_else(|| unknown_role(ctx))?;
     // Detach it first so no agent is left with the tool list of a role that no longer exists.
     let asg = assignments(ctx).await;
     for (kind, key) in [("agent", "agents"), ("project", "projects")] {
@@ -452,7 +491,7 @@ pub(super) async fn assign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let kind = p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required (agent | project | global)"))?;
     let target = if kind == "global" { "" } else { p_str(p, "target").ok_or_else(|| RpcError::invalid("target required"))? };
     let _g = ctx.config_lock.lock().await;
-    let role = role_by_id(ctx, role_id).await.ok_or_else(|| RpcError::invalid("unknown role"))?;
+    let role = role_by_id(ctx, role_id).await.ok_or_else(|| unknown_role(ctx))?;
     let mut asg = assignments(ctx).await;
     let n = attach(ctx, &role, kind, target, &mut asg).await?;
     kv_put(ctx, KV_ASSIGN, asg).await?;

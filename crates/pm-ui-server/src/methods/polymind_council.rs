@@ -461,15 +461,41 @@ fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
     if !p.is_absolute() || !p.is_dir() {
         return Err(RpcError::invalid(format!("project folder not found: {}", short_path(path))).with_detail_code("COUNCIL_PROJECT_NOT_FOUND"));
     }
-    if is_root(&p) {
+    if is_whole_disk(&p) {
         return Err(RpcError::invalid("The whole disk cannot be a project. Choose a folder in it.").with_detail_code("COUNCIL_PROJECT_IS_ROOT"));
     }
     Ok(p)
 }
 
-/// Whether `p` is the root of a disk (also through a link or `..`): members would get write access to everything.
-fn is_root(p: &Path) -> bool {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).parent().is_none()
+/// Whether `p` holds a whole disk (also through a link or `..`): whoever may work there may write to everything. That is
+/// the root of a drive or a share, but also the places where the system disk shows up a second time: the data volume of
+/// macOS, a bind mount of `/` on Linux, a Windows system disk mounted in a folder (`/mnt/c` in WSL).
+pub(super) fn is_whole_disk(p: &Path) -> bool {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if p.parent().is_none() || p.join("Windows").join("System32").is_dir() {
+        return true;
+    }
+    // `/System` and `/System/Volumes` hold the data volume
+    if cfg!(target_os = "macos") && Path::new("/System/Volumes/Data").starts_with(&p) {
+        return true;
+    }
+    shows_the_system_disk(&p)
+}
+
+/// Whether the folder of all users or of all programs is found in `p` too: the same folder, not a link to it.
+#[cfg(unix)]
+fn shows_the_system_disk(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    ["Users", "home", "usr"].iter().any(|d| {
+        let real = std::fs::metadata(Path::new("/").join(d)).ok().filter(|m| m.is_dir());
+        let here = std::fs::symlink_metadata(p.join(d)).ok().filter(|m| m.is_dir());
+        real.zip(here).is_some_and(|(a, b)| (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    })
+}
+
+#[cfg(not(unix))]
+fn shows_the_system_disk(_: &Path) -> bool {
+    false
 }
 
 /// The `projectPath` of a saved choice: absent or null means the default for every project. Blank text is no project:
@@ -482,6 +508,15 @@ fn project_param(p: &Value) -> Result<Option<&str>, RpcError> {
     }
 }
 
+/// An optional text of a request: absent or null is `None`, and so is blank text. Another type is refused with `code`:
+/// it must not count as "not given".
+fn text_param<'a>(p: &'a Value, k: &str, code: &str) -> Result<Option<&'a str>, RpcError> {
+    if p.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+        return Err(RpcError::invalid(format!("{k} must be text")).with_detail_code(code));
+    }
+    Ok(p_str(p, k))
+}
+
 fn project_name_of(path: &Path, given: Option<&str>) -> String {
     given.map(str::to_string).or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "project".into())
 }
@@ -489,7 +524,8 @@ fn project_name_of(path: &Path, given: Option<&str>) -> String {
 /// A member id is valid when it names a known CLI agent, a well-formed `model:` or a known `alias:`.
 fn validate_member(env: &CouncilEnv, id: &str) -> Result<(), String> {
     // not repeated in the message: it may be huge or unreadable
-    if id.chars().count() > MAX_MEMBER_CHARS || id.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) {
+    let unseen = id.split([':', '/']).any(|part| !part.is_empty() && super::feat_channels::nothing_to_see(part));
+    if id.chars().count() > MAX_MEMBER_CHARS || id.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) || unseen {
         return Err("invalid member id".into());
     }
     match MemberRef::parse(id) {
@@ -536,6 +572,9 @@ fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, RpcError
         }
     }
     if let Some(steps) = obj.get("activeSteps").and_then(Value::as_array) {
+        if !steps.iter().all(Value::is_string) {
+            return Err(RpcError::invalid("a role must name a member, and activeSteps must be a list").with_detail_code("COUNCIL_INVALID_ROLES"));
+        }
         let wanted: Vec<&str> = steps.iter().filter_map(Value::as_str).collect();
         cfg.active_steps = ROLE_ORDER.iter().filter(|r| wanted.contains(r)).map(|s| s.to_string()).collect();
         if cfg.active_steps.is_empty() {
@@ -729,6 +768,7 @@ fn default_roles(av: &Availability) -> RoleConfig {
 /// Refusals of the council methods: English message -> Turkish (`{}` is the one variable part). The page has its own
 /// sentence for most codes; every other reader gets the text from here.
 const TR_MESSAGES: &[(&str, &str)] = &[
+    ("{} must be text", "{} metin olmalı"),
     ("runId already used", "Bu çalıştırma kimliği zaten kullanıldı."),
     ("invalid runId", "Çalıştırma kimliği geçerli değil."),
     ("runId required", "Çalıştırma kimliği gerekli."),
@@ -736,6 +776,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("runId or projectPath required", "Çalıştırma kimliği ya da proje klasörü gerekli."),
     ("projectPath required", "Proje klasörü gerekli."),
     ("project folder not found: {}", "Proje klasörü bulunamadı: {}"),
+    ("sourceDir must be a folder", "sourceDir bir klasör olmalı."),
     ("folder not found: {}", "Klasör bulunamadı: {}"),
     ("The whole disk cannot be a project. Choose a folder in it.", "Diskin tamamı proje olamaz. İçinden bir klasör seçin."),
     ("The whole disk cannot be scanned for projects. Choose a folder in it.", "Diskin tamamı projeler için taranamaz. İçinden bir klasör seçin."),
@@ -1076,7 +1117,7 @@ async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some(Value::String(s)) => s.trim(),
         Some(_) => return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL")),
     };
-    if model.chars().count() > MAX_PIN_CHARS || model.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) {
+    if model.chars().count() > MAX_PIN_CHARS || model.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c)) || (!model.is_empty() && super::feat_channels::nothing_to_see(model)) {
         return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL"));
     }
     let _writing = PREFS_WRITES.lock().await;
@@ -1125,7 +1166,7 @@ async fn members(ctx: &Arc<UiCtx>) -> RpcResult {
 }
 
 async fn roles_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let (cfg, scope) = load_roles(ctx, p_str(p, "projectPath")).await;
+    let (cfg, scope) = load_roles(ctx, project_param(p)?).await;
     let env = env_snapshot(ctx).await;
     let av = availability(ctx, &env).await;
     let mut out = roles_payload(&cfg, lang_of(p), scope);
@@ -1160,6 +1201,10 @@ async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    // blank or another type is no folder: it scanned the default one as if nothing had been given
+    if p.get("sourceDir").is_some_and(|v| !v.is_null()) && p_str(p, "sourceDir").is_none() {
+        return Err(RpcError::invalid("sourceDir must be a folder").with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
+    }
     let dir = match p_str(p, "sourceDir") {
         Some(d) => PathBuf::from(d),
         // (a relative one was stored by an earlier version)
@@ -1172,7 +1217,7 @@ async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(RpcError::invalid(format!("folder not found: {}", short_path(&dir.to_string_lossy()))).with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
     }
-    if is_root(&dir) {
+    if is_whole_disk(&dir) {
         return Err(RpcError::invalid("The whole disk cannot be scanned for projects. Choose a folder in it.").with_detail_code("COUNCIL_FOLDER_IS_ROOT"));
     }
     let mut projects = scan_projects(&dir).await;
@@ -1356,7 +1401,7 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
 
-    let (session_id, new_session, previous) = match p_str(p, "sessionId") {
+    let (session_id, new_session, previous) = match text_param(p, "sessionId", "COUNCIL_SESSION_ID_REQUIRED")? {
         Some(id) => {
             let mut s = st();
             let rec = s.sessions.get_mut(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
@@ -1485,7 +1530,7 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = check_project_dir(path_s)?;
     let lang = lang_of(p);
     let name = project_name_of(&path, p_str(p, "projectName"));
-    let session_id = p_str(p, "sessionId").map(str::to_string);
+    let session_id = text_param(p, "sessionId", "COUNCIL_SESSION_ID_REQUIRED")?.map(str::to_string);
     let env = env_with_min(build_env(ctx).await, p);
     let (mut plan, mut prompt) = (p_str(p, "plan").map(str::to_string), p_str(p, "prompt").map(str::to_string));
     if let Some(id) = &session_id {
@@ -1600,7 +1645,8 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 /// Stop a run by `runId`, or every active run of a project by `projectPath` (works for runs whose UI is gone).
 async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    if let Some(id) = p_str(p, "runId") {
+    // a run id that cannot be read must not stop every run of the project instead
+    if let Some(id) = text_param(p, "runId", "COUNCIL_INVALID_RUN_ID")? {
         let (token, running) = {
             let s = st();
             let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run").with_detail_code("COUNCIL_UNKNOWN_RUN"))?;
@@ -1620,7 +1666,7 @@ async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 fn runs(p: &Value) -> RpcResult {
-    let key = p_str(p, "projectPath").map(project_key);
+    let key = project_param(p)?.map(project_key);
     let s = st();
     let mut list: Vec<&RunRec> = s.runs.values().filter(|r| key.as_ref().is_none_or(|k| project_key(&r.project_path) == *k)).collect();
     list.sort_by_key(|r| std::cmp::Reverse(r.started_at));
@@ -1648,7 +1694,7 @@ fn session_get(ctx: &UiCtx, p: &Value) -> RpcResult {
 }
 
 async fn history_list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let entries = list_history(&history_dir(ctx), p_str(p, "project")).await;
+    let entries = list_history(&history_dir(ctx), text_param(p, "project", "COUNCIL_PROJECT_REQUIRED")?).await;
     Ok(json!({ "entries": entries }))
 }
 
@@ -1716,6 +1762,34 @@ async fn history_resume(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_disk_is_recognised_in_other_places_too() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(is_whole_disk(dir.path().ancestors().last().unwrap()));
+        assert!(!is_whole_disk(dir.path()));
+        // a project may have folders with these names
+        for d in ["Users", "home", "usr", "Windows"] {
+            std::fs::create_dir_all(dir.path().join("proj").join(d)).unwrap();
+        }
+        assert!(!is_whole_disk(&dir.path().join("proj")));
+        // a Windows system disk mounted in a folder
+        std::fs::create_dir_all(dir.path().join("c/Windows/System32")).unwrap();
+        assert!(is_whole_disk(&dir.path().join("c")) && !is_whole_disk(&dir.path().join("c/Windows")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/", dir.path().join("link")).unwrap();
+            assert!(is_whole_disk(&dir.path().join("link")));
+            // a project with a link to the system's folder is not the system disk
+            std::fs::create_dir(dir.path().join("p2")).unwrap();
+            std::os::unix::fs::symlink("/usr", dir.path().join("p2/usr")).unwrap();
+            assert!(!is_whole_disk(&dir.path().join("p2")));
+        }
+        #[cfg(target_os = "macos")]
+        for d in ["/System/Volumes/Data", "/System/Volumes/Data/", "/System/Volumes", "/System"] {
+            assert!(is_whole_disk(Path::new(d)), "{d}");
+        }
+    }
 
     #[test]
     fn a_finished_event_the_adapter_makes_follows_each_windows_language() {

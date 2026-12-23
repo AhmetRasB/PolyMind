@@ -550,6 +550,19 @@ async fn bad_settings_are_refused_when_saved() {
         with("activeHours", json!("09:00-18:00")),
         with("name", json!("\u{301}\u{302}")),
         with("name", json!("a\u{2800}b")),
+        with("permissions", json!({ "yolo": true })),
+        with("permissions", json!({ "executeAll": true })),
+        with("schedule", json!({ "kind": "every", "everyMs": 3_600_000, "tz": "Mars/X" })),
+        with("schedule", json!({ "kind": "every", "everyMs": 3_600_000, "tz": 5 })),
+        with("delivery", json!({ "mode": "announce", "channel": 5 })),
+        with("delivery", json!({ "mode": "announce", "accountId": 5 })),
+        with("delivery", json!({ "mode": "webhook", "to": 5 })),
+        with("delivery", json!({ "mode": 5 })),
+        with("wakeMode", json!(5)),
+        with("wakeMode", json!("later")),
+        with("description", json!("a\u{202E}b")),
+        with("description", json!("ring\u{7}")),
+        with("delivery", json!({ "mode": "webhook", "to": "http://router.corp/hook" })),
         with("delivery", json!({ "mode": "webhook", "to": "http://[64:ff9b::a9fe:a9fe]/" })),
     ] {
         let en = c.request_raw("cron.add", bad.clone()).await;
@@ -565,10 +578,19 @@ async fn bad_settings_are_refused_when_saved() {
     let whole_disk = h_root();
     let r = tr.request_raw("cron.update", json!({ "id": job["id"], "patch": { "projectDir": whole_disk } })).await;
     assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("CRON_BAD_FIELD"), Some("Diskin tamamı proje klasörü olamaz; içinden bir klasör seçin.")));
-    for bad in [json!({ "permissions": [] }), json!({ "permissions": { "editProject": 1 } }), json!({ "sessionTarget": 1 }), json!({ "sessionKey": {} }), json!({ "deleteAfterRun": 1 })] {
+    for bad in [json!({ "permissions": [] }), json!({ "permissions": { "editProject": 1 } }), json!({ "sessionTarget": 1 }), json!({ "sessionKey": {} }), json!({ "deleteAfterRun": 1 }),
+        json!({ "permissions": { "yolo": true } }), json!({ "schedule": { "kind": "every", "everyMs": 3_600_000, "tz": 5 } }), json!({ "delivery": { "mode": "announce", "channel": 5 } }), json!({ "delivery": { "accountId": 5 } }),
+        json!({ "wakeMode": 5 }), json!({ "description": "a\u{202E}b" })] {
         let r = c.request_raw("cron.update", json!({ "id": job["id"], "patch": bad })).await;
         assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{bad}: {r}");
     }
+    // a run mode nobody knows does not start a run
+    for mode in [json!(5), json!("dew")] {
+        let r = c.request_raw("cron.run", json!({ "id": job["id"], "mode": mode })).await;
+        assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{mode}: {r}");
+    }
+    let lines = c.request("cron.update", json!({ "id": job["id"], "patch": { "description": "one\n\ttwo", "wakeMode": "next-heartbeat" } })).await;
+    assert_eq!(lines["description"], "one\n\ttwo", "a description may have several lines");
     // a revision that cannot be read does not switch the check off
     for rev in [json!(1), json!(""), json!({}), json!(true)] {
         let r = c.request_raw("cron.update", json!({ "id": job["id"], "expectedConfigRevision": rev, "patch": { "name": "lost" } })).await;

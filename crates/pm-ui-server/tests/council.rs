@@ -528,6 +528,14 @@ async fn unanswered_approval_is_denied_on_timeout() {
     let past = c.request("approval.history", json!({ "limit": 20 })).await;
     // a council card belongs to no chat: a link to one would open nothing
     assert!(past["items"].as_array().unwrap().iter().all(|i| i.get("source").is_none()), "{past}");
+    // the history is in each window's language too
+    let past_tr = tr.request("approval.history", json!({ "limit": 20 })).await;
+    let asked = |h: &Value| h["items"][0]["presentation"]["commandText"].as_str().unwrap().to_string();
+    assert!(asked(&past_tr).starts_with("Konsey: bir ajanın dosya düzenlemesine izin ver: ") && asked(&past_tr).contains("YAZMA izni alacak"), "{past_tr}");
+    assert!(asked(&past).starts_with("Council: let an agent edit files: ") && asked(&past).contains("WRITE access"), "{past}");
+    assert!(!past.to_string().contains("presentationTr") && !past_tr.to_string().contains("presentationTr"));
+    let one = tr.request("approval.get", json!({ "id": past_tr["items"][0]["id"] })).await;
+    assert_eq!(one["approval"], past_tr["items"][0]);
     assert!(past.to_string().contains("\"expired\"") && !past.to_string().contains("run-aborted"), "{past}");
     assert!(h.shell.ran.lock().unwrap().is_empty());
     assert!(h.runner.prompts.lock().unwrap().is_empty(), "no member was started without write access");
@@ -995,7 +1003,7 @@ async fn role_and_pin_changes_reach_every_window_and_bad_ones_change_nothing() {
     assert_eq!(e["payload"]["agentId"], "codex");
 
     // a wrong type or an unreadable name is refused and keeps the pin
-    for bad in [json!(7), json!({}), json!("gpt\u{202E}x"), json!("x".repeat(201))] {
+    for bad in [json!(7), json!({}), json!("gpt\u{202E}x"), json!("x".repeat(201)), json!("\u{301}")] {
         let r = a.request_raw("polymind.council.agents.pin", json!({ "agentId": "codex", "model": bad })).await;
         assert_eq!(r["error"]["details"]["code"], "COUNCIL_INVALID_MODEL", "{r}");
     }
@@ -1011,6 +1019,8 @@ async fn role_and_pin_changes_reach_every_window_and_bad_ones_change_nothing() {
         (json!({ "projectPath": "  ", "roles": { "activeSteps": ["coder"] } }), "COUNCIL_PROJECT_REQUIRED"),
         (json!({ "projectPath": proj_s, "roles": { "coder": format!("model:a/{}", "x".repeat(400)) } }), "COUNCIL_MEMBER_UNAVAILABLE"),
         (json!({ "projectPath": proj_s, "roles": { "coder": "model:a/b\u{202E}c" } }), "COUNCIL_MEMBER_UNAVAILABLE"),
+        (json!({ "projectPath": proj_s, "roles": { "coder": "model:a/\u{301}" } }), "COUNCIL_MEMBER_UNAVAILABLE"),
+        (json!({ "projectPath": proj_s, "roles": { "activeSteps": ["coder", 5] } }), "COUNCIL_INVALID_ROLES"),
         (json!({ "projectPath": proj_s, "roles": { "coder": 7 } }), "COUNCIL_INVALID_ROLES"),
         (json!({ "projectPath": proj_s, "roles": { "activeSteps": "coder" } }), "COUNCIL_INVALID_ROLES"),
     ] {
@@ -1034,6 +1044,14 @@ async fn a_discussion_is_not_started_for_the_whole_disk_or_with_unbounded_rounds
         ("polymind.council.discuss", json!({ "projectPath": ".", "prompt": "x" }), "COUNCIL_PROJECT_NOT_FOUND"),
         ("polymind.council.projects.scan", json!({ "sourceDir": "." }), "COUNCIL_FOLDER_NOT_FOUND"),
         ("polymind.council.projects.scan", json!({ "sourceDir": ".." }), "COUNCIL_FOLDER_NOT_FOUND"),
+        // not text, or blank: it answered with the default folder, the default roles or the runs of every project
+        ("polymind.council.projects.scan", json!({ "sourceDir": 7 }), "COUNCIL_FOLDER_NOT_FOUND"),
+        ("polymind.council.projects.scan", json!({ "sourceDir": "  " }), "COUNCIL_FOLDER_NOT_FOUND"),
+        ("polymind.council.roles.get", json!({ "projectPath": 7 }), "COUNCIL_PROJECT_REQUIRED"),
+        ("polymind.council.runs", json!({ "projectPath": 7 }), "COUNCIL_PROJECT_REQUIRED"),
+        ("polymind.council.history.list", json!({ "project": 7 }), "COUNCIL_PROJECT_REQUIRED"),
+        ("polymind.council.abort", json!({ "runId": 7, "projectPath": proj_s }), "COUNCIL_INVALID_RUN_ID"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "sessionId": 7 }), "COUNCIL_SESSION_ID_REQUIRED"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "runId": 12345678 }), "COUNCIL_INVALID_RUN_ID"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": vec![round; 101] }), "COUNCIL_TOO_MANY_ROUNDS"),
     ] {

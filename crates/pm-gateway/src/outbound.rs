@@ -39,6 +39,7 @@ pub(crate) fn private_ip(ip: IpAddr) -> bool {
             || o[0] == 0
             || o[0] >= 240
             || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+            || (o[0] == 192 && o[1] == 88 && o[2] == 99)
             || (o[0] == 100 && (o[1] & 0xC0) == 64)
             || (o[0] == 198 && (o[1] & 0xFE) == 18)
     };
@@ -52,9 +53,9 @@ pub(crate) fn private_ip(ip: IpAddr) -> bool {
                 // 6to4
                 [0x2002, a, b, ..] => inner(a, b),
                 // NAT64 of the own network, Teredo, documentation, discard
-                [0x64, 0xFF9B, 1, ..] | [0x2001, 0, ..] | [0x2001, 0xDB8, ..] | [0x100, 0, 0, 0, ..] => true,
-                // unique-local, link-local, site-local
-                [first, ..] => ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80 || (first & 0xFFC0) == 0xFEC0,
+                [0x64, 0xFF9B, 1, ..] | [0x2001, 0..=0x1FF, ..] | [0x2001, 0xDB8, ..] | [0x3FFF, 0..=0xFFF, ..] | [0x100, 0, 0, 0, ..] => true,
+                // only 2000::/3 is public internet space
+                [first, ..] => (first & 0xE000) != 0x2000,
             }
         }
     }

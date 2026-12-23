@@ -132,6 +132,11 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
     ("the whole disk cannot be the project folder; choose a folder in it", "Diskin tamamı proje klasörü olamaz; içinden bir klasör seçin."),
     ("the permissions are not valid", "İzinler geçerli değil."),
+    ("an automation cannot be given the permission '{}'", "Bir otomasyona '{}' izni verilemez."),
+    ("the permission name is not valid", "İzin adı geçerli değil."),
+    ("unknown wake mode '{}'", "Bilinmeyen uyandırma biçimi: '{}'."),
+    ("unknown run mode '{}'", "Bilinmeyen çalıştırma biçimi: '{}'."),
+    ("the description must not contain invisible or text-direction characters", "Açıklama görünmeyen karakter ya da yazı yönü karakteri içermemeli."),
     ("the webhook address has a hidden part; type the whole address again", "Webhook adresinin bir bölümü gizli; adresin tamamını yeniden yazın."),
     ("the project folder '{}' does not exist", "'{}' proje klasörü bulunamadı."),
     ("id required", "Kimlik gerekli."),
@@ -322,10 +327,10 @@ fn zone_name_ok(tz: &str) -> bool {
     tz.chars().count() <= MAX_ZONE && !tz.contains("..") && tz.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '+' | '-' | '/' | '.' | ':' | '(' | ')'))
 }
 
-/// `tz` of a schedule or of the active hours: empty or this computer's own zone. `foreign` is the refusal of another one.
-fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
+/// The time zone under `key`: text that names a real zone, or empty (this computer's).
+fn zone_param<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     let tz = match v.get(key) {
-        None | Some(Value::Null) => return Ok(()),
+        None | Some(Value::Null) => return Ok(""),
         Some(Value::String(s)) => s.trim(),
         Some(_) => return Err("the time zone is not valid".into()),
     };
@@ -336,6 +341,12 @@ fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
     if named && !pm_calendar::is_known_zone(tz) {
         return Err(format!("there is no time zone named '{tz}'"));
     }
+    Ok(tz)
+}
+
+/// `tz` of a schedule or of the active hours: empty or this computer's own zone. `foreign` is the refusal of another one.
+fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
+    let tz = zone_param(v, key)?;
     if !is_local_zone(tz) {
         return Err(format!("{foreign} (UTC{}); leave the time zone empty", local_offset()));
     }
@@ -344,6 +355,8 @@ fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
 
 pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
     let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+    // an interval does not depend on the zone, but a wrong one is a mistake whatever the kind of schedule
+    zone_param(v, "tz")?;
     let s = match kind {
         "cron" => {
             let expr = v.get("expr").and_then(|e| e.as_str()).unwrap_or("").trim();
@@ -389,6 +402,10 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
         }
         "at" => {
             let at = v.get("at").and_then(|e| e.as_str()).unwrap_or("");
+            // a time without an offset is read in this computer's zone
+            if DateTime::parse_from_rfc3339(at.trim()).is_err() {
+                check_zone(v, "tz", "the schedule runs in this computer's time zone")?;
+            }
             Schedule::At { at_ms: parse_at(at).ok_or_else(|| format!("'{at}' is not a valid date and time"))? }
         }
         "event" | "on-exit" | "stream" => {
@@ -459,8 +476,11 @@ fn permissions_from_json(v: &Value) -> Result<Option<AutoApprove>, String> {
     if v.is_null() {
         return Ok(None);
     }
-    if !v.is_object() {
-        return Err("the permissions are not valid".into());
+    let Some(given) = v.as_object() else { return Err("the permissions are not valid".into()) };
+    // a permission an automation cannot have must not be dropped without a word (`yolo: true` answered ok)
+    if let Some((k, _)) = given.iter().find(|(k, v)| !matches!(k.as_str(), "editProject" | "executeSafe" | "network") && !matches!(v, Value::Null | Value::Bool(false))) {
+        let readable = pm_remote_proto::names::valid_name(k, 40);
+        return Err(readable.map_or_else(|| "the permission name is not valid".into(), |k| format!("an automation cannot be given the permission '{k}'")));
     }
     // a wrong type must not pass for "off": the caller would believe the automation may do it
     let b = |k: &str| match v.get(k) {
@@ -497,7 +517,7 @@ fn project_dir_from(v: &Value) -> Result<Option<String>, String> {
     if !p.is_dir() {
         return Err(format!("the project folder '{}' does not exist", truncate_chars(s, 200)));
     }
-    if std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).parent().is_none() {
+    if super::polymind_council::is_whole_disk(p) {
         return Err("the whole disk cannot be the project folder; choose a folder in it".into());
     }
     Ok(Some(s.to_string()))
@@ -1035,8 +1055,32 @@ async fn status(ctx: &Arc<UiCtx>) -> RpcResult {
 
 // ------------------------------------------------------------------ writing
 
+/// The delivery setting as given: an object (or absent), with text where text belongs. A wrong type used to count as "not
+/// given": `channel: 5` was saved as "the last channel".
+fn check_delivery(d: Option<&Value>) -> Result<(), RpcError> {
+    let Some(d) = d.filter(|d| !d.is_null()) else { return Ok(()) };
+    if !d.is_object() || d.get("mode").is_some_and(|m| !m.is_null() && !m.is_string()) {
+        return Err(bad_field("the delivery setting is not valid".into()));
+    }
+    for k in ["to", "channel", "accountId"] {
+        if d.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(bad_field(format!("delivery.{k} must be text")));
+        }
+    }
+    Ok(())
+}
+
+/// When a run starts after it is due. Polymind always starts it at once; other values the protocol knows are accepted.
+fn check_wake_mode(p: &Value) -> Result<(), RpcError> {
+    match text_param(p, "wakeMode")? {
+        None | Some("" | "now" | "next-heartbeat") => Ok(()),
+        Some(other) => Err(bad_field(format!("unknown wake mode '{}'", truncate_chars(other, 40)))),
+    }
+}
+
 /// Resolve the UI's session target into the gateway delivery (a stored session) or leave it to the delivery mode.
 async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option<&str>, delivery: Option<&Value>) -> Result<Delivery, RpcError> {
+    check_delivery(delivery)?;
     match session_target {
         "isolated" => {}
         "main" => {
@@ -1055,9 +1099,6 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
         }
     }
     let Some(d) = delivery.filter(|d| !d.is_null()) else { return Ok(Delivery::None) };
-    if !d.is_object() || d.get("mode").is_some_and(|m| !m.is_string()) {
-        return Err(RpcError::invalid("the delivery setting is not valid"));
-    }
     let mode = d.get("mode").and_then(|m| m.as_str()).unwrap_or("none");
     let to = d.get("to").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty());
     let channel = d.get("channel").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty());
@@ -1250,6 +1291,9 @@ fn clean_description(d: &str) -> Result<String, RpcError> {
     if d.chars().count() > MAX_DESCRIPTION {
         return Err(RpcError::invalid(format!("the description must be at most {MAX_DESCRIPTION} characters")));
     }
+    if super::feat_channels::hidden_in_text(d) {
+        return Err(bad_field("the description must not contain invisible or text-direction characters".into()));
+    }
     Ok(d.to_string())
 }
 
@@ -1268,7 +1312,8 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             name_from_prompt(text).ok_or_else(|| RpcError::invalid("a name or a prompt is required"))?
         }
     };
-    let schedule = schedule_from_json(p.get("schedule").unwrap_or(&Value::Null)).map_err(RpcError::invalid)?;
+    let schedule = schedule_from_json(p.get("schedule").unwrap_or(&Value::Null)).map_err(bad_field)?;
+    check_wake_mode(p)?;
     if p.get("trigger").is_some_and(|t| !t.is_null()) {
         return Err(RpcError::invalid("trigger scripts are not supported in Polymind"));
     }
@@ -1295,7 +1340,7 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     meta.description = clean_description(text_param(p, "description")?.unwrap_or(""))?;
     meta.delete_after_run = bool_param(p, "deleteAfterRun")?;
     if let Some(h) = p.get("activeHours").filter(|h| !h.is_null()) {
-        a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
+        a.active_hours = active_hours_from_json(h).map_err(bad_field)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
     check_known(ctx, &a, None).await?;
@@ -1344,8 +1389,12 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     if let Some(d) = text_param(patch, "description")? {
-        meta.description = clean_description(d)?;
+        // the form sends the stored text along with every change: one saved by an earlier version must not block it
+        if d != meta.description.trim() {
+            meta.description = clean_description(d)?;
+        }
     }
+    check_wake_mode(patch)?;
     let enabled_patch = bool_param(patch, "enabled")?;
     if let Some(e) = enabled_patch {
         a.enabled = e;
@@ -1359,7 +1408,7 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(s) = patch.get("schedule") {
         let was_ended_one_shot = matches!(a.schedule, Schedule::At { .. }) && !a.enabled && a.last_run_at.is_some();
         let old = a.schedule.clone();
-        a.schedule = schedule_from_json(s).map_err(RpcError::invalid)?;
+        a.schedule = schedule_from_json(s).map_err(bad_field)?;
         if matches!(a.schedule, Schedule::At { .. }) && a.schedule != old {
             // A new time is a new one-shot: it runs then (or right away when that time has passed), even if an
             // earlier time already ran. Rescheduling an ended one-shot turns it back on unless the patch says otherwise.
@@ -1374,7 +1423,7 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("this one-time automation already ran; pick a new time to run it again"));
     }
     if let Some(h) = patch.get("activeHours") {
-        a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
+        a.active_hours = active_hours_from_json(h).map_err(bad_field)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
     if let Some(v) = patch.get("projectDir") {
@@ -1388,9 +1437,8 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         // `model: null` clears the model (handled above through opt_str); nothing else to do
     }
     check_known(ctx, &a, Some(&before)).await?;
-    if patch.get("delivery").is_some_and(|d| !d.is_null() && !d.is_object()) {
-        return Err(RpcError::invalid("the delivery setting is not valid"));
-    }
+    // before it is merged: the merge drops what it cannot read
+    check_delivery(patch.get("delivery"))?;
     if patch.get("sessionTarget").is_some() || patch.get("delivery").is_some() || patch.get("sessionKey").is_some() {
         let current_target = session_target_of(ctx, &a).await;
         let target = text_param(patch, "sessionTarget")?.filter(|s| !s.is_empty()).map(str::to_string).unwrap_or(current_target.0);
@@ -1497,7 +1545,12 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if gw.running_automations().contains_key(&id) {
         return Ok(json!({ "ok": true, "ran": false, "reason": "already-running" }));
     }
-    let mode = p_str(p, "mode").unwrap_or("force");
+    let mode = match text_param(p, "mode")? {
+        None | Some("") => "force",
+        Some(m @ ("force" | "due" | "if-enabled")) => m,
+        // it used to run at once, whatever was asked
+        Some(other) => return Err(bad_field(format!("unknown run mode '{}'", truncate_chars(other, 40)))),
+    };
     if mode == "due" && !a.next_run_at.is_some_and(|n| n <= now_ms()) {
         return Ok(json!({ "ok": true, "ran": false, "reason": "not-due" }));
     }
@@ -1893,6 +1946,32 @@ mod tests {
         ] {
             assert!(schedule_from_json(&bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_time_zone_is_checked_for_every_kind_of_schedule() {
+        for tz in [json!("Mars/X"), json!(5)] {
+            for mut s in [json!({ "kind": "every", "everyMs": 900_000 }), json!({ "kind": "at", "at": "2030-01-02T03:04:05Z" }), json!({ "kind": "cron", "expr": "0 9 * * *" })] {
+                s["tz"] = tz.clone();
+                let e = schedule_from_json(&s).unwrap_err();
+                assert!(e.contains("time zone"), "{s}: {e}");
+                assert_ne!(tr_message(&e), e);
+            }
+        }
+        // a zone elsewhere changes nothing about an interval or an exact moment, but it does about a wall-clock time
+        let far = if local_offset() == "+14:00" { "Pacific/Honolulu" } else { "Pacific/Kiritimati" };
+        assert!(schedule_from_json(&json!({ "kind": "every", "everyMs": 900_000, "tz": far })).is_ok());
+        assert!(schedule_from_json(&json!({ "kind": "at", "at": "2030-01-02T03:04:05Z", "tz": far })).is_ok());
+        assert!(schedule_from_json(&json!({ "kind": "at", "at": "2030-01-02T03:04", "tz": far })).is_err());
+    }
+
+    #[test]
+    fn a_permission_an_automation_cannot_have_is_refused() {
+        for bad in [json!({ "yolo": true }), json!({ "executeAll": true }), json!({ "editProject": true, "readAll": 1 }), json!({ "a\u{202E}b": true })] {
+            let e = permissions_from_json(&bad).unwrap_err();
+            assert!(tr_message(&e) != e && !e.contains('\u{202E}'), "{bad}: {e}");
+        }
+        assert_eq!(permissions_from_json(&json!({ "yolo": false, "executeAll": null })).unwrap(), None, "off is what it gets");
     }
 
     #[test]

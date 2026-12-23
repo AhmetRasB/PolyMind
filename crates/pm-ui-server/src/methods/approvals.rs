@@ -125,11 +125,12 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     request_confirmation(ctx, device_id, device_name, id, wire, note)
 }
 
-/// The history row of an approval (`status`, `decision`, `reason` are set by the caller), as resolved now.
-fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
-    let req = &info.payload["request"];
-    let presentation = match info.kind {
-        ApprovalKind::Exec => json!({ "kind": "exec", "commandText": req["command"], "allowedDecisions": req["allowedDecisions"], "agentId": req["agentId"] }),
+/// What an approval asked for, as a reader in `turkish` (or English) sees it.
+fn presentation(info: &crate::translate::ApprovalInfo, turkish: bool) -> Value {
+    let payload = info.payload_in(turkish);
+    let req = &payload["request"];
+    match info.kind {
+        ApprovalKind::Exec => json!({ "kind": "exec", "commandText": command_text(req), "allowedDecisions": req["allowedDecisions"], "agentId": req["agentId"] }),
         ApprovalKind::Plugin => {
             let severity = req["severity"].as_str().filter(|s| matches!(*s, "info" | "warning" | "critical")).unwrap_or("warning");
             let mut v = json!({
@@ -142,13 +143,40 @@ fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
             }
             v
         }
-    };
+    }
+}
+
+/// The one line of a command in the history. A council step is written as "[agent_write] <English sentence>", which the
+/// Council page reads; its card has a title (and, in Turkish, the sentence) for people, so the history shows those.
+fn command_text(req: &Value) -> Value {
+    let step = req["toolName"].as_str().and_then(|t| req["command"].as_str()?.strip_prefix(&format!("[{t}] ")));
+    let (Some(rest), Some(title)) = (step, req["title"].as_str()) else { return req["command"].clone() };
+    let sentence = req["detail"].as_str().filter(|d| !d.trim().is_empty()).unwrap_or(rest);
+    json!(format!("{title}: {sentence}"))
+}
+
+/// Where a stored row keeps its text for the other reader. Never sent: see [`row_for`].
+const TURKISH: &str = "presentationTr";
+
+/// A stored history row as the window that asks reads it.
+fn row_for(row: &Value, turkish: bool) -> Value {
+    let mut row = row.clone();
+    if let Some(tr) = row.as_object_mut().and_then(|o| o.remove(TURKISH)).filter(|_| turkish) {
+        row["presentation"] = tr;
+    }
+    row
+}
+
+/// The history row of an approval (`status`, `decision`, `reason` are set by the caller), as resolved now. It holds the
+/// text in both languages; send it through [`row_for`].
+fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
     json!({
         "id": id,
         "urlPath": format!("/approval/{id}"),
         "createdAtMs": info.created_at,
         "expiresAtMs": info.expires_at,
-        "presentation": presentation,
+        "presentation": presentation(info, false),
+        TURKISH: presentation(info, true),
         "resolvedAtMs": now(),
     })
 }
@@ -204,7 +232,7 @@ async fn apply(ctx: &Arc<UiCtx>, id: &str, wire: &str, note: Option<&str>, resol
     // Waiting at the gate: answered now. Not there yet: remembered for when the engine arrives.
     // "allow-always" grants are kept by the engine (and its store) once the gate answer reaches it.
     ctx.deps.gate.respond_or_remember(id, decision);
-    Ok(json!({ "applied": true, "approval": approval }))
+    Ok(json!({ "applied": true, "approval": row_for(&approval, crate::translate::prefers_turkish(ctx)) }))
 }
 
 /// An approval that ended without an answer from anyone (the gate's time ran out, or its run was stopped): write
@@ -503,12 +531,13 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Optio
 /// whole diff (the card shows at most 16 KB of it).
 fn get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    let tr = crate::translate::prefers_turkish(ctx);
     // answered first: for a moment after the answer the engine still lists the request
     if let Some(row) = lk(&ctx.approval_log).iter().find(|a| a["id"].as_str() == Some(id)) {
-        return Ok(json!({ "approval": row }));
+        return Ok(json!({ "approval": row_for(row, tr) }));
     }
     let info = lk(&ctx.approvals).get(id).cloned().ok_or_else(|| stale(id))?;
-    let mut approval = snapshot(id, &info);
+    let mut approval = row_for(&snapshot(id, &info), tr);
     if let Some(o) = approval.as_object_mut() {
         o.remove("resolvedAtMs");
     }
@@ -530,6 +559,7 @@ fn history(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let limit = p_u64(p, "limit").unwrap_or(50).clamp(1, 100) as usize;
     let kind = p_str(p, "kind");
     let cursor = p_str(p, "cursor");
+    let tr = crate::translate::prefers_turkish(ctx);
     let log = lk(&ctx.approval_log);
     let all: Vec<&Value> = log.iter().filter(|a| kind.map(|k| a["presentation"]["kind"].as_str() == Some(k)).unwrap_or(true)).collect();
     let start = match cursor {
@@ -539,7 +569,7 @@ fn history(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             None => all.len(),
         },
     };
-    let page: Vec<Value> = all.iter().skip(start).take(limit).map(|v| (*v).clone()).collect();
+    let page: Vec<Value> = all.iter().skip(start).take(limit).map(|v| row_for(v, tr)).collect();
     let mut out = json!({ "items": page });
     if start + limit < all.len() {
         if let Some(last) = out["items"].as_array().and_then(|a| a.last()).and_then(|a| a["id"].as_str()).map(str::to_string) {
@@ -667,6 +697,27 @@ mod tests {
             dangerous: true,
             turkish: false,
             payload_other: tr,
+        }
+    }
+
+    #[test]
+    fn the_history_row_follows_the_reader() {
+        let command = "[agent_write] A will get WRITE access to folder /p";
+        let en = json!({ "request": { "command": command, "toolName": "agent_write", "title": "Council: let an agent edit files", "allowedDecisions": ["deny"] } });
+        let mut tr = en.clone();
+        tr["request"]["title"] = json!("Konsey: izin ver");
+        tr["request"]["detail"] = json!("A, /p klasöründe YAZMA izni alacak");
+        let stored = snapshot("a1", &info(ApprovalKind::Exec, en, tr));
+        let (e, t) = (row_for(&stored, false), row_for(&stored, true));
+        assert_eq!(e["presentation"]["commandText"], "Council: let an agent edit files: A will get WRITE access to folder /p");
+        assert_eq!(t["presentation"]["commandText"], "Konsey: izin ver: A, /p klasöründe YAZMA izni alacak");
+        // the history schema is closed: the second text is never sent
+        assert!(e.get(TURKISH).is_none() && t.get(TURKISH).is_none());
+
+        // an ordinary command, and an install whose card has a title, keep the command that ran
+        for req in [json!({ "command": "ls", "toolName": "bash" }), json!({ "command": "brew install x", "toolName": "local_install", "title": "Install x" })] {
+            let p = json!({ "request": req });
+            assert_eq!(row_for(&snapshot("a1", &info(ApprovalKind::Exec, p.clone(), p.clone())), true)["presentation"]["commandText"], req["command"]);
         }
     }
 

@@ -244,6 +244,30 @@ async fn roles_apply_to_agents_projects_and_the_global_default() {
     assert_eq!(saved["role"]["autoApprove"]["yolo"], false);
     assert_eq!(c.request_raw("polymind.roles.save", json!({ "name": "reviewer BOT", "autoApprove": aa })).await["ok"], false, "names are unique");
 
+    // the shared name rule, and no setting of a wrong type: a tool list that is not a list meant "every tool"
+    for hidden in ["\u{200C}", "\u{3164}", "\u{34F}", "\u{E0041}", "\u{2060}", "\u{2800}", "\u{202E}"] {
+        for name in [hidden.to_string(), format!("Rev{hidden}iew")] {
+            let r = c.request_raw("polymind.roles.save", json!({ "name": name, "autoApprove": aa })).await;
+            assert_eq!(r["error"]["details"]["code"], "name_hidden_chars", "{name:?}: {r}");
+        }
+    }
+    for (bad, code) in [
+        (json!({ "name": "\u{301}" }), "name_hidden_chars"),
+        (json!({ "name": "x".repeat(61) }), "name_too_long"),
+        (json!({ "name": " " }), "name_required"),
+        (json!({ "name": "R", "tools": "grep" }), "wrong_type"),
+        (json!({ "name": "R", "tools": ["grep", 5] }), "wrong_type"),
+        (json!({ "name": "R", "tools": ["\u{301}"] }), "ROLE_BAD_TOOLS"),
+        (json!({ "name": "R", "autoApprove": "all" }), "wrong_type"),
+        (json!({ "name": "R", "autoApprove": { "network": "yes" } }), "wrong_type"),
+        (json!({ "name": "R", "id": 5 }), "wrong_type"),
+        (json!({ "name": "R", "description": "a\u{202E}b" }), "ROLE_BAD_DESCRIPTION"),
+    ] {
+        let r = c.request_raw("polymind.roles.save", bad.clone()).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{bad}: {r}");
+    }
+    assert_eq!(c.request("polymind.roles.list", json!({})).await["roles"].as_array().unwrap().len(), 4, "nothing was saved");
+
     // an agent with an existing session
     let s1 = c.request("sessions.create", json!({ "agentId": "zetabot", "label": "old" })).await;
     let a = c.request("polymind.roles.assign", json!({ "roleId": "read-only", "kind": "agent", "target": "ag1" })).await;

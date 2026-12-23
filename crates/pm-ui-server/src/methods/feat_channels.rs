@@ -109,7 +109,10 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("That app token is too long: at most 4096 characters.", "Bu uygulama anahtarı çok uzun: en fazla 4096 karakter olabilir."),
     ("That token is not valid: it must not contain spaces or line breaks.", "Bu anahtar geçerli değil: boşluk ya da satır sonu içermemeli."),
     ("That app token is not valid: it must not contain spaces or line breaks.", "Bu uygulama anahtarı geçerli değil: boşluk ya da satır sonu içermemeli."),
-    ("{} must be text.", "{} metin olmalı."),
+    ("{} must be text", "{} metin olmalı"),
+    ("{} must be true or false", "{} true ya da false olmalı"),
+    ("{} must be a list of texts", "{} bir metin listesi olmalı"),
+    ("{} must be an object", "{} bir nesne olmalı"),
     ("A token is required before this channel can be turned on.", "Bu kanalı açmadan önce bir anahtar (token) girin."),
     ("Slack also needs the app-level token (xapp-...) for Socket Mode.", "Slack, Socket Mode için uygulama düzeyindeki anahtarı (xapp-...) da istiyor."),
     ("The channel was not saved.", "Kanal kaydedilemedi."),
@@ -417,6 +420,12 @@ pub(super) fn nothing_to_see(s: &str) -> bool {
     pm_remote_proto::names::clean_name(s, usize::MAX).is_none()
 }
 
+/// Whether a text of several lines (a description) holds a character nobody can see or that turns the text around.
+/// Line breaks and tabs are fine there.
+pub(super) fn hidden_in_text(s: &str) -> bool {
+    s.split(['\n', '\r', '\t']).any(pm_remote_proto::names::has_hidden)
+}
+
 fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
     match p.get(k) {
         None | Some(Value::Null) => Ok(None),
@@ -433,7 +442,7 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
                 Ok(Some(t.to_string()))
             }
         }
-        Some(_) => Err(RpcError::invalid(format!("{k} must be text."))),
+        Some(_) => Err(wrong_type(k, "text")),
     }
 }
 
@@ -453,34 +462,130 @@ pub(super) fn url_has_login(s: &str) -> bool {
 pub(super) const ADDRESS_MASK: &str = "••••••";
 pub(super) const ADDRESS_MASKED_CODE: &str = "address_masked";
 
-/// `name` of a `name=value` pair in an address whose value is a secret (`?token=...`, a signature).
-fn secret_query_name(name: &str) -> bool {
-    let n = name.to_ascii_lowercase();
-    ["key", "token", "secret", "pass", "pwd", "auth", "signature", "credential"].iter().any(|w| n.contains(w)) || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac")
+/// `%74oken` -> `token`, also when it was escaped more than once. For looking at a part of an address, never for sending.
+fn unescape(s: &str) -> String {
+    let mut cur = s.to_string();
+    for _ in 0..3 {
+        let b = cur.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            let hex = |at: usize| b.get(at).and_then(|c| char::from(*c).to_digit(16));
+            match (b[i], hex(i + 1), hex(i + 2)) {
+                (b'%', Some(h), Some(l)) => {
+                    out.push((h * 16 + l) as u8);
+                    i += 3;
+                }
+                (c, ..) => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+        }
+        let next = String::from_utf8_lossy(&out).into_owned();
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    cur
 }
 
-/// An address as it is shown: a login (`user:password@`) and the values of secret query settings are masked.
-pub(super) fn mask_address(url: &str) -> String {
-    let (head, query) = match url.split_once('?') {
-        Some((h, q)) => (h, Some(q)),
-        None => (url, None),
+/// `name` of a `name=value` pair in an address whose value is a secret (`?token=...`, a signature).
+fn secret_query_name(name: &str) -> bool {
+    let n = unescape(name).to_lowercase();
+    [
+        "key", "token", "secret", "pass", "pwd", "auth", "signature", "credential", "jwt", "bearer", "access", "session", "cookie", "ticket", "parola", "sifre", "şifre", "anahtar",
+    ]
+    .iter()
+    .any(|w| n.contains(w))
+        || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac" | "sid" | "otp" | "pin" | "hash")
+}
+
+/// Whether a value under a harmless name reads like a key: a long run of letters and digits, not words or a date.
+fn looks_random(v: &str) -> bool {
+    v.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_')).any(|run| {
+        let run: Vec<char> = run.chars().filter(|c| c.is_alphanumeric()).collect();
+        let digit = run.iter().any(char::is_ascii_digit);
+        let letter = run.iter().any(|c| c.is_alphabetic());
+        let capitals = run.iter().skip(1).filter(|c| c.is_uppercase()).count();
+        run.len() >= 32 || (run.len() >= 16 && letter && (digit || capitals >= 3))
+    })
+}
+
+/// One `name=value` setting of an address (or a part without `=`) as it is shown. A value that holds more settings
+/// (`a=1;token=x`) is read on.
+fn mask_param(piece: &str) -> String {
+    let Some((name, value)) = piece.split_once('=').filter(|(_, v)| !v.is_empty()) else {
+        return if looks_random(piece) { ADDRESS_MASK.to_string() } else { piece.to_string() };
     };
-    let mut out = head.to_string();
-    if let Some((scheme, rest)) = head.split_once("://") {
-        let end = rest.find(['/', '#']).unwrap_or(rest.len());
-        if let Some(at) = rest[..end].rfind('@') {
-            out = format!("{scheme}://{ADDRESS_MASK}{}", &rest[at..]);
-        }
+    if looks_random(name) {
+        return ADDRESS_MASK.to_string();
     }
-    if let Some(q) = query {
-        let shown: Vec<String> = q
-            .split('&')
-            .map(|kv| match kv.split_once('=') {
-                Some((k, v)) if !v.is_empty() && secret_query_name(k) => format!("{k}={ADDRESS_MASK}"),
-                _ => kv.to_string(),
-            })
-            .collect();
-        out = format!("{out}?{}", shown.join("&"));
+    let plain = unescape(value);
+    // another address, or settings packed into the value, can carry a login or a key of its own
+    let packed = plain.contains("://") || (plain != value && plain.contains('='));
+    if secret_query_name(name) || packed || looks_random(value) {
+        return format!("{name}={ADDRESS_MASK}");
+    }
+    match value.find([';', '?']) {
+        Some(i) => format!("{name}={}{}", &value[..=i], mask_param(&value[i + 1..])),
+        None => piece.to_string(),
+    }
+}
+
+/// Whether a path segment is made of words (`api`, `v1`, `prod-orders`), so that it can be shown.
+fn plain_segment(seg: &str) -> bool {
+    seg.chars().count() <= 40
+        && seg.chars().filter(char::is_ascii_digit).count() <= 2
+        && seg.split(|c: char| !c.is_alphanumeric()).all(|w| w.chars().count() <= 15 && !w.chars().skip(1).any(char::is_uppercase))
+}
+
+/// The path of an address as it is shown. Most webhook services put the secret there (`/services/T../B../<secret>`,
+/// `/api/webhooks/<id>/<token>`): all that follows a hook word is hidden, and elsewhere every segment that is not words.
+fn mask_path(path: &str) -> String {
+    let mut out = String::new();
+    let (mut after_hook, mut after_key) = (false, false);
+    for part in path.split_inclusive(['/', '\\']) {
+        let seg = part.trim_end_matches(['/', '\\']);
+        if !seg.is_empty() {
+            let (head, params) = seg.split_once(';').map_or((seg, None), |(h, p)| (h, Some(p)));
+            if after_hook || after_key || !plain_segment(head) {
+                out.push_str(ADDRESS_MASK);
+            } else {
+                out.push_str(&mask_param(head));
+            }
+            for p in params.into_iter().flat_map(|p| p.split(';')) {
+                out.push(';');
+                out.push_str(&mask_param(p));
+            }
+            let word = unescape(head).to_lowercase();
+            after_hook |= word.contains("hook") || matches!(word.as_str(), "services" | "catch");
+            after_key = matches!(word.as_str(), "key" | "keys" | "apikey" | "api-key" | "api_key" | "token" | "tokens" | "secret" | "secrets");
+        }
+        out.push_str(&part[seg.len()..]);
+    }
+    out
+}
+
+/// An address as it is shown: a login (`user:password@`), the parts of the path that can be a key and the values of
+/// secret settings (in the query, after `;` or `#`) are masked. When in doubt a part is hidden: the form keeps the
+/// stored address as long as nobody edits it.
+pub(super) fn mask_address(url: &str) -> String {
+    let (scheme, rest) = url.find("://").map_or(("", url), |i| url.split_at(i + 3));
+    let (host, tail) = rest.split_at(rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len()));
+    let mut out = scheme.to_string();
+    match host.rfind('@') {
+        Some(at) => out.push_str(&format!("{ADDRESS_MASK}{}", &host[at..])),
+        None => out.push_str(host),
+    }
+    let (before, fragment) = tail.split_once('#').map_or((tail, None), |(b, f)| (b, Some(f)));
+    let (path, query) = before.split_once('?').map_or((before, None), |(p, q)| (p, Some(q)));
+    out.push_str(&mask_path(path));
+    for (sign, settings) in [('?', query), ('#', fragment)] {
+        let Some(settings) = settings else { continue };
+        out.push(sign);
+        out.push_str(&settings.split('&').map(mask_param).collect::<Vec<_>>().join("&"));
     }
     out
 }
@@ -492,7 +597,7 @@ pub(super) fn unmask_address<'a>(typed: &'a str, stored: Option<&'a str>) -> &'a
 
 /// Whether an outgoing address points into this computer or a private network: loopback, private, link-local (cloud
 /// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, reserved,
-/// and names like `localhost`, `*.local` and `*.internal`. Read with the same parser the sender uses, so
+/// and names that only a local network or a test knows (`localhost`, `*.local`, `*.internal`, `*.home`, `*.test`). Read with the same parser the sender uses, so
 /// `http://2852039166/` and `http://0xa9fea9fe/` count as 169.254.169.254. An IPv6 address that carries an IPv4 one
 /// (mapped, compatible, translated, NAT64, 6to4) counts as that one. An address that does not parse counts as private
 /// (refused). A public name that leads to a private address (`127.0.0.1.nip.io`) is found when the result is sent:
@@ -507,11 +612,17 @@ pub(super) fn private_network_url(s: &str) -> bool {
         Ok(IpAddr::V6(ip)) => private_v6(ip),
         Err(_) => {
             host == "localhost"
-                || [".localhost", ".local", ".internal", ".lan", ".home.arpa"].iter().any(|suf| host.ends_with(suf))
+                || LOCAL_NAMES.iter().any(|suf| host.ends_with(suf))
                 || !host.contains('.')
         }
     }
 }
+
+/// Endings of names that never lead to a public host: reserved for local use or tests, or never given out because so many
+/// routers and company networks use them (RFC 2606, 6761, 6762 appendix G, 7686, 9476).
+const LOCAL_NAMES: &[&str] = &[
+    ".localhost", ".localdomain", ".local", ".internal", ".intranet", ".private", ".lan", ".home", ".home.arpa", ".corp", ".mail", ".test", ".onion", ".alt",
+];
 
 fn private_v4(ip: std::net::Ipv4Addr) -> bool {
     let o = ip.octets();
@@ -521,6 +632,8 @@ fn private_v4(ip: std::net::Ipv4Addr) -> bool {
         || (o[0] == 100 && (o[1] & 0xC0) == 64)
         || (o[0] == 198 && (o[1] & 0xFE) == 18)
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        // the old 6to4 relays
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
 }
 
 fn private_v6(ip: std::net::Ipv6Addr) -> bool {
@@ -531,10 +644,11 @@ fn private_v6(ip: std::net::Ipv6Addr) -> bool {
         [0, 0, 0, 0, 0, 0, a, b] | [0, 0, 0, 0, 0, 0xFFFF, a, b] | [0, 0, 0, 0, 0xFFFF, 0, a, b] | [0x64, 0xFF9B, 0, 0, 0, 0, a, b] => v4(a, b),
         // 6to4
         [0x2002, a, b, ..] => v4(a, b),
-        // NAT64 of the own network, Teredo, documentation, discard
-        [0x64, 0xFF9B, 1, ..] | [0x2001, 0, ..] | [0x2001, 0xDB8, ..] | [0x100, 0, 0, 0, ..] => true,
-        // multicast, unique-local fc00::/7, link-local fe80::/10, site-local fec0::/10
-        [first, ..] => ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80 || (first & 0xFFC0) == 0xFEC0,
+        // Teredo and the other special ranges of 2001::/23, both documentation ranges
+        [0x2001, 0..=0x1FF, ..] | [0x2001, 0xDB8, ..] | [0x3FFF, 0..=0xFFF, ..] => true,
+        // public addresses are all in 2000::/3: this leaves out unique-local, link-local, site-local, multicast, discard,
+        // the NAT64 of the own network, segment routing (5f00::/16) and what nobody was given yet
+        [first, ..] => (first & 0xE000) != 0x2000,
     }
 }
 
@@ -563,6 +677,42 @@ async fn save_warnings(ctx: &Arc<UiCtx>, cfg: &ChannelConfig) -> Vec<&'static st
     v
 }
 
+/// Code of a setting that has the wrong type (the UI words it).
+pub(super) const WRONG_TYPE: &str = "wrong_type";
+
+/// A setting of the wrong type is refused. It used to be ignored, or to count as "clear this": `allowFrom: "ali"` emptied
+/// the allowed senders and answered ok.
+pub(super) fn wrong_type(k: &str, wanted: &str) -> RpcError {
+    RpcError::invalid(format!("{k} must be {wanted}")).with_detail_code(WRONG_TYPE)
+}
+
+fn check_types(p: &Value) -> Result<(), RpcError> {
+    for k in ["id", "kind", "name", "agentProfileId", "model"] {
+        if p.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err(wrong_type(k, "text"));
+        }
+    }
+    for k in ["enabled", "requireMention", "rotateSecret"] {
+        if p.get(k).is_some_and(|v| !v.is_null() && !v.is_boolean()) {
+            return Err(wrong_type(k, "true or false"));
+        }
+    }
+    // null too: an empty list has to be said, it decides who may write to the agent
+    if p.get("allowFrom").is_some_and(|v| !v.as_array().is_some_and(|a| a.iter().all(Value::is_string))) {
+        return Err(wrong_type("allowFrom", "a list of texts"));
+    }
+    match p.get("settings") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(s)) => {
+            if let Some(k) = ["default_to", "url"].into_iter().find(|k| s.get(*k).is_some_and(|v| !v.is_null() && !v.is_string())) {
+                return Err(wrong_type(&format!("settings.{k}"), "text"));
+            }
+        }
+        Some(_) => return Err(wrong_type("settings", "an object")),
+    }
+    Ok(())
+}
+
 async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Result<SaveArgs, RpcError> {
     let mut cfg = match existing {
         Some(r) => r.cfg.clone(),
@@ -576,7 +726,7 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
             return Err(RpcError::invalid("The type of an existing channel cannot be changed."));
         }
     }
-    if let Some(n) = p_str(p, "name") {
+    if let Some(n) = p.get("name").and_then(Value::as_str) {
         let n = n.trim();
         if n.is_empty() || n.chars().count() > 80 {
             return Err(RpcError::invalid("The name must be 1 to 80 characters."));
@@ -723,6 +873,8 @@ async fn persist(ctx: &Arc<UiCtx>, mut a: SaveArgs) -> Result<(Row, Option<Strin
 static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    // before the id is read: an id that is not text must not make a new channel
+    check_types(p)?;
     let _writing = WRITES.lock().await;
     let existing = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?),
@@ -737,7 +889,7 @@ async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
-    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required"))?;
+    let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("enabled required").with_detail_code(WRONG_TYPE))?;
     let _writing = WRITES.lock().await;
     let existing = find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?;
     let args = build_cfg(ctx, &json!({ "enabled": enabled }), Some(&existing)).await?;
@@ -1027,10 +1179,25 @@ mod tests {
             "http://[ff02::1]/",
             "http://[::]/",
             "http://240.0.0.1/",
+            "http://192.88.99.1/",
+            "http://[5f00::1]/",
+            "http://[3fff::1]/",
+            "http://[2001:2::1]/",
+            "http://[2001:20::1]/",
+            "http://[100::1]/",
+            "http://[4000::1]/",
+            // names that only a local network or a test knows
+            "http://foo.localdomain/",
+            "http://x.home/",
+            "http://router.corp/",
+            "http://a.test/",
+            "http://A.TEST./",
+            "http://nas.home.arpa/",
+            "http://wiki.intranet/",
         ] {
             assert!(private_network_url(bad), "{bad}");
         }
-        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/", "https://[64:ff9b::5db8:d70e]/", "https://[2002:5db8:d70e::1]/"] {
+        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/", "https://[64:ff9b::5db8:d70e]/", "https://[2002:5db8:d70e::1]/", "https://[2001:4860:4860::8888]/", "https://192.88.98.1/", "https://test.example.com/", "https://home.example.org/"] {
             assert!(!private_network_url(ok), "{ok}");
         }
     }
@@ -1073,6 +1240,40 @@ mod tests {
         assert_eq!(unmask_address(&edited, Some(url)), edited, "an edited address is not the stored one");
         assert_eq!(mask_address("https://me:p@ss@example.org/a@b"), format!("https://{ADDRESS_MASK}@example.org/a@b"));
         for plain in ["https://example.org/a@b?room=1", "https://example.org", "https://example.org/?token="] {
+            assert_eq!(mask_address(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_secret_in_any_part_of_an_address_is_masked() {
+        let m = ADDRESS_MASK;
+        // built from pieces: nothing here may look like a real key
+        let random = ["a1B2c3", "D4e5F6", "g7H8i9"].concat();
+        for (url, shown) in [
+            // the usual place of webhook services: the path
+            (format!("https://hooks.example.com/services/T/B/{random}"), format!("https://hooks.example.com/services/{m}/{m}/{m}")),
+            (format!("https://chat.example.com/api/webhooks/123/{random}"), format!("https://chat.example.com/api/webhooks/{m}/{m}")),
+            ("https://flow.example.com/hooks/catch/55/abc/".into(), format!("https://flow.example.com/hooks/{m}/{m}/{m}/")),
+            ("https://example.com/trigger/new-order/with/key/abc".into(), format!("https://example.com/trigger/new-order/with/key/{m}")),
+            (format!("https://example.com/{random}"), format!("https://example.com/{m}")),
+            (format!("https://example.com\\{random}"), format!("https://example.com\\{m}")),
+            // other names, escaped names, other separators
+            ("https://example.com/in?jwt=abc&bearer=def&access=ghi&room=5".into(), format!("https://example.com/in?jwt={m}&bearer={m}&access={m}&room=5")),
+            ("https://example.com/in?%74oken=abc&%2574oken=abc".into(), format!("https://example.com/in?%74oken={m}&%2574oken={m}")),
+            ("https://example.com/in;token=abc?a=1;token=abc".into(), format!("https://example.com/in;token={m}?a=1;token={m}")),
+            ("https://example.com/in#token=abc".into(), format!("https://example.com/in#token={m}")),
+            // a slash or a semicolon does not end the secret
+            ("https://example.com/in?token=ab/cd;ef".into(), format!("https://example.com/in?token={m}")),
+            // a key under a harmless name or none, and an address inside the address
+            (format!("https://example.com/in?x={random}&{random}"), format!("https://example.com/in?x={m}&{m}")),
+            ("https://example.com/in?next=https://u:pw@h.example/".into(), format!("https://example.com/in?next={m}")),
+            ("https://example.com/in?next=https%3A%2F%2Fh.example%3Ftoken%3Dabc".into(), format!("https://example.com/in?next={m}")),
+        ] {
+            assert_eq!(mask_address(&url), shown, "{url}");
+            assert_eq!(mask_address(&shown), shown, "masking twice changes nothing");
+            assert_eq!(unmask_address(&shown, Some(&url)), url);
+        }
+        for plain in ["https://example.com/api/v1/prod-orders?room=5&lang=tr", "https://example.com/in?since=2026-01-02T03:04:05Z", "https://example.com/api/hook", "https://example.com/a//b/#top"] {
             assert_eq!(mask_address(plain), plain);
         }
     }

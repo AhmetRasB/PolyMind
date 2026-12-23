@@ -18,7 +18,8 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use pm_knowledge::{InstructionOptions, Memory};
+use pm_knowledge::{text::strip_unreadable, InstructionOptions, Memory};
+use pm_types::PmError;
 use serde_json::{json, Value};
 
 use crate::ctx::UiCtx;
@@ -61,6 +62,31 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
 
 fn knowledge(ctx: &UiCtx) -> Result<Arc<pm_knowledge::KnowledgeStore>, RpcError> {
     ctx.deps.extras.knowledge.clone().ok_or_else(|| RpcError::unavailable("the memory store is not configured"))
+}
+
+/// Refusals of the knowledge store the user reads: English text (`{}` = the variable part), Turkish text, stable
+/// `details.code`.
+const KNOWLEDGE_ERRORS: &[(&str, &str, &str)] = &[
+    ("memory content is empty", "Bellek metni boş.", "empty"),
+    ("memory too long (max 2000 characters); store a concise fact", "Bellek metni çok uzun (en çok 2000 karakter); kısa bir bilgi yazın.", "too_long"),
+    ("memory content must be 1-2000 characters", "Bellek metni 1-2000 karakter olmalı.", "too_long"),
+    (pm_knowledge::store::DUPLICATE_MEMORY, "Aynı metinde başka bir bellek zaten var.", "duplicate"),
+];
+
+/// A store error in the language of the window that asked, with a code the page can act on.
+fn knowledge_error(e: PmError, tr: bool) -> RpcError {
+    if let PmError::Invalid(m) = &e {
+        for (en, trm, code) in KNOWLEDGE_ERRORS {
+            if let Some(t) = super::feat_automation::tr_lookup(&[(en, trm)], m) {
+                return RpcError::invalid(if tr { t } else { m.clone() }).with_detail_code(code);
+            }
+        }
+    }
+    e.into()
+}
+
+fn unknown_project(ctx: &UiCtx) -> RpcError {
+    RpcError::invalid(if crate::translate::prefers_turkish(ctx) { "Böyle bir proje yok." } else { "unknown project" }).with_detail_code("unknown_project")
 }
 
 // ------------------------------------------------------------------ scopes
@@ -113,6 +139,14 @@ fn scope_of<'a>(scopes: &'a [ProjectScope], project_id: &str) -> Option<&'a Proj
 
 fn scope_by_key<'a>(scopes: &'a [ProjectScope], key: &str) -> Option<&'a ProjectScope> {
     scopes.iter().find(|s| s.key == key || s.id.as_deref() == Some(key) || s.aliases.iter().any(|a| a == key))
+}
+
+/// Every key the memories of one project may be saved under, the folder first (new ones are saved under it). `None`
+/// for a project nobody registered and no memory uses.
+async fn project_aliases(ctx: &UiCtx, k: &pm_knowledge::KnowledgeStore, key: &str) -> Result<Option<Vec<String>>, RpcError> {
+    let all = k.list_all_memories().await?;
+    let scopes = project_scopes(ctx, &all).await;
+    Ok(scope_by_key(&scopes, key).map(|s| s.aliases.clone()))
 }
 
 struct Flags {
@@ -228,7 +262,7 @@ async fn entries(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let wanted = p_str(p, "scope").unwrap_or("all");
     let key = p_str(p, "projectKey");
     let project = match (wanted, key) {
-        ("project", Some(key)) => Some(scope_by_key(&scopes, key).ok_or_else(|| RpcError::invalid("unknown project"))?),
+        ("project", Some(key)) => Some(scope_by_key(&scopes, key).ok_or_else(|| unknown_project(ctx))?),
         _ => None,
     };
     // folded like the search index: "istanbul", "ISTANBUL" and "İstanbul" all match
@@ -281,11 +315,11 @@ async fn set_scope_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some("personal") => k.set_scope_enabled("", enabled).await?,
         Some("project") => {
             let key = p_str(p, "projectKey").ok_or_else(|| RpcError::invalid("`projectKey` is required"))?;
-            let all = k.list_all_memories().await?;
-            let scopes = project_scopes(ctx, &all).await;
-            let aliases = match scope_by_key(&scopes, key) {
-                Some(s) => s.aliases.clone(),
-                None => vec![key.to_string()],
+            let aliases = match project_aliases(ctx, &k, key).await? {
+                Some(a) => a,
+                // a project that is gone, with no memories left, may still be switched off: that can be undone
+                None if enabled && k.scopes_off().await?.iter().any(|s| s == key) => vec![key.to_string()],
+                None => return Err(unknown_project(ctx)),
             };
             for a in aliases {
                 k.set_scope_enabled(&a, enabled).await?;
@@ -302,12 +336,7 @@ async fn clear(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some("personal") => k.clear_memories(None).await?,
         Some("project") => {
             let key = p_str(p, "projectKey").ok_or_else(|| RpcError::invalid("`projectKey` is required"))?;
-            let all = k.list_all_memories().await?;
-            let scopes = project_scopes(ctx, &all).await;
-            let aliases = match scope_by_key(&scopes, key) {
-                Some(s) => s.aliases.clone(),
-                None => vec![key.to_string()],
-            };
+            let aliases = project_aliases(ctx, &k, key).await?.unwrap_or_else(|| vec![key.to_string()]);
             let mut n = 0;
             for a in aliases {
                 n += k.clear_memories(Some(&a)).await?;
@@ -322,7 +351,8 @@ async fn clear(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 // ------------------------------------------------------------------ export
 
 fn md_one_line(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    // (memories saved by older versions may still hold control or bidi characters)
+    strip_unreadable(s).split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 async fn export(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -597,6 +627,9 @@ async fn import_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if default_scope == "project" && default_key.is_none() {
         return Err(RpcError::invalid("choose a project to import into"));
     }
+    if default_scope == "project" && default_key.is_some_and(|k| scope_by_key(&scopes, k).is_none()) {
+        return Err(unknown_project(ctx));
+    }
     let existing: HashSet<(Option<String>, String)> = all
         .iter()
         .map(|m| {
@@ -616,7 +649,8 @@ async fn import_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             break;
         }
         let (scope, key) = resolve_target(it.scope_hint.as_deref(), default_scope, default_key, &scopes);
-        let content = it.content.trim().to_string();
+        // as the store saves it, so duplicates are recognised
+        let content = strip_unreadable(&it.content).trim().to_string();
         let marker = (key.clone(), content.clone());
         let chars = content.chars().count();
         let (status, note) = if content.is_empty() {
@@ -665,17 +699,25 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut failed: Vec<Value> = Vec::new();
     // `(scope key, content)` saved earlier in this same import: a repeat is a duplicate, not a new memory
     let mut saved_now: HashSet<(Option<String>, String)> = HashSet::new();
+    let tr = crate::translate::prefers_turkish(ctx);
+    let fail = |i: usize, e: RpcError| json!({ "index": i, "error": e.message, "code": e.details.as_ref().map(|d| d["code"].clone()) });
     for (i, it) in items.iter().enumerate() {
-        let content = it.get("content").and_then(Value::as_str).unwrap_or("").trim();
+        let content = strip_unreadable(it.get("content").and_then(Value::as_str).unwrap_or(""));
+        let content = content.trim();
         let tags = clean_tags(&p_str_list(it, "tags"));
         let project = match it.get("scope").and_then(Value::as_str) {
             Some("project") => {
                 let key = it.get("projectKey").and_then(Value::as_str).unwrap_or("");
                 if key.is_empty() {
-                    failed.push(json!({ "index": i, "error": "no project chosen" }));
+                    failed.push(fail(i, RpcError::invalid(if tr { "Proje seçilmedi." } else { "no project chosen" }).with_detail_code("no_project")));
                     continue;
                 }
-                Some(scope_by_key(&scopes, key).map(|s| s.key.clone()).unwrap_or_else(|| key.to_string()))
+                // as in `memory.add`: a project nobody registered and no memory uses is never created by an import
+                let Some(s) = scope_by_key(&scopes, key) else {
+                    failed.push(fail(i, unknown_project(ctx)));
+                    continue;
+                };
+                Some(s.key.clone())
             }
             _ => None,
         };
@@ -705,7 +747,7 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 saved_now.insert(marker);
                 imported += 1;
             }
-            Err(e) => failed.push(json!({ "index": i, "error": e.to_string() })),
+            Err(e) => failed.push(fail(i, knowledge_error(e, tr))),
         }
     }
     Ok(json!({ "imported": imported, "duplicates": duplicates, "failed": failed }))
@@ -872,6 +914,16 @@ mod tests {
         assert_eq!(resolve_target(Some("project:acme"), "personal", None, &scopes), ("project".into(), Some("/w/acme".into())));
         assert_eq!(resolve_target(Some("project:nope"), "personal", None, &scopes), ("personal".into(), None));
         assert_eq!(resolve_target(None, "project", Some("p1"), &scopes), ("project".into(), Some("/w/acme".into())));
+    }
+
+    #[test]
+    fn store_refusals_are_coded_and_follow_the_language() {
+        let e = || PmError::Invalid("memory too long (max 2000 characters); store a concise fact".into());
+        assert_eq!(knowledge_error(e(), false).message, "memory too long (max 2000 characters); store a concise fact");
+        let tr = knowledge_error(e(), true);
+        assert!(tr.message.starts_with("Bellek metni çok uzun"), "{tr}");
+        assert_eq!(tr.details.unwrap()["code"], "too_long");
+        assert!(knowledge_error(PmError::Invalid("something else".into()), true).details.is_none());
     }
 
     #[test]

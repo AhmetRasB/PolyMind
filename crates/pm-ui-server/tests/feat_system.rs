@@ -355,6 +355,155 @@ async fn worktree_create_checks_names_before_touching_the_disk() {
 }
 
 #[tokio::test]
+async fn two_creates_of_one_worktree_folder_make_one_working_worktree_and_one_branch() {
+    if !git_ok() {
+        eprintln!("git not installed, skipping");
+        return;
+    }
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    let repo = temp_dir("race");
+    for i in 0..40 {
+        std::fs::write(repo.join(format!("f{i}.txt")), "x").unwrap();
+    }
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "first"]);
+    let id = a.request("projects.register", json!({ "path": repo.to_string_lossy() })).await["id"].as_str().unwrap().to_string();
+    let wt_dir = repo.with_file_name(format!("{}-worktrees", repo.file_name().unwrap().to_string_lossy()));
+    for round in 0..4 {
+        let name = format!("dbl{round}");
+        let params = |s: &str| json!({ "projectId": id, "name": name, "newBranch": format!("{name}-{s}") });
+        let (x, y) = tokio::join!(a.request_raw("worktrees.create", params("a")), b.request_raw("worktrees.create", params("b")));
+        let (won, lost) = if x["ok"] == true { (&x, &y) } else { (&y, &x) };
+        assert_eq!((won["ok"].as_bool(), lost["ok"].as_bool()), (Some(true), Some(false)), "{x} {y}");
+        assert_eq!(lost["error"]["details"]["code"], "EXISTS_NOT_EMPTY", "{lost}");
+        assert_eq!(won["payload"]["worktree"]["prunable"], false, "{won}");
+        assert_eq!(won["payload"]["worktree"]["dirtyCount"], 0, "no file is missing: {won}");
+        let folder = wt_dir.join(&name);
+        assert!(folder.join(".git").exists() && folder.join("f39.txt").exists());
+    }
+    // one branch per round plus main: the refused calls made none
+    let list = a.request("worktrees.branches", json!({ "projectId": id })).await;
+    assert_eq!(list["branches"].as_array().unwrap().len(), 5, "{list}");
+    let _ = std::fs::remove_dir_all(&repo);
+    let _ = std::fs::remove_dir_all(&wt_dir);
+}
+
+#[tokio::test]
+async fn a_failed_worktree_create_leaves_no_branch_and_no_folder() {
+    if !git_ok() {
+        eprintln!("git not installed, skipping");
+        return;
+    }
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let repo = temp_dir("fail");
+    std::fs::write(repo.join("a.txt"), "a").unwrap();
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "first"]);
+    let id = c.request("projects.register", json!({ "path": repo.to_string_lossy() })).await["id"].as_str().unwrap().to_string();
+    let wt_dir = repo.with_file_name(format!("{}-worktrees", repo.file_name().unwrap().to_string_lossy()));
+
+    // `..` is refused before anything is made; so are hidden characters in a new branch name
+    let up = repo.join("inside").join("..").join("..").join("escape-wt");
+    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "up", "path": up.to_string_lossy() })).await;
+    assert_eq!(r["error"]["details"]["code"], "BAD_PATH", "{r}");
+    assert!(!repo.join("inside").exists());
+    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "x\u{202E}y" })).await;
+    assert_eq!(r["error"]["details"]["code"], "BAD_BRANCH", "{r}");
+
+    // A custom folder is echoed as git reports it, so the new row is found.
+    let custom = wt_dir.join(".").join("own");
+    let made = c.request("worktrees.create", json!({ "projectId": id, "name": "own", "newBranch": "own", "path": custom.to_string_lossy() })).await;
+    assert_eq!(made["worktree"]["branch"], "own", "{made}");
+    c.request("worktrees.remove", json!({ "projectId": id, "path": made["path"], "deleteBranch": true })).await;
+    let _ = std::fs::remove_dir_all(&wt_dir);
+
+    // git makes the branch first and then fails on its own `worktrees` folder (a file is in the way)
+    let _ = std::fs::remove_dir_all(repo.join(".git").join("worktrees"));
+    std::fs::write(repo.join(".git").join("worktrees"), "in the way").unwrap();
+    let r = c.request_raw("worktrees.create", json!({ "projectId": id, "name": "w", "newBranch": "left" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    let list = c.request("worktrees.branches", json!({ "projectId": id })).await;
+    let names: Vec<&str> = list["branches"].as_array().unwrap().iter().map(|b| b["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["main"]);
+    assert!(!wt_dir.exists());
+    let _ = std::fs::remove_dir_all(&repo);
+}
+
+#[tokio::test]
+async fn parallel_template_uses_are_all_counted_and_a_missing_one_is_not_deleted() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let id = a.request("polymind.templates.save", json!({ "name": "T", "prompt": "p" })).await["id"].as_str().unwrap().to_string();
+    let mut waiting = std::collections::HashSet::new();
+    for i in 0..20 {
+        let rid = format!("u{i}");
+        a.ws.send(WsMsg::Text(json!({ "type": "req", "id": rid, "method": "polymind.templates.used", "params": { "id": id } }).to_string().into())).await.unwrap();
+        waiting.insert(rid);
+    }
+    while !waiting.is_empty() {
+        let f = a.read().await;
+        if f["type"] == "res" {
+            assert_eq!(f["ok"], true, "{f}");
+            waiting.remove(f["id"].as_str().unwrap());
+        }
+    }
+    assert_eq!(a.request("polymind.templates.list", json!({})).await["templates"][0]["useCount"], 20);
+    assert_eq!(a.request("polymind.templates.delete", json!({ "id": "nope" })).await["deleted"], false);
+    assert_eq!(a.request("polymind.templates.delete", json!({ "id": id })).await["deleted"], true);
+}
+
+#[tokio::test]
+async fn project_and_profile_changes_reach_the_other_window_and_wrong_types_are_refused() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    async fn wait_for(b: &mut Client, reason: &str) {
+        loop {
+            if let Some(i) = b.events.iter().position(|e| e["event"] == "sessions.changed" && e["payload"]["reason"] == reason) {
+                b.events.remove(i);
+                return;
+            }
+            let f = b.read().await;
+            b.events.push_back(f);
+        }
+    }
+    let dir = temp_dir("proj");
+    let id = a.request("projects.register", json!({ "path": dir.to_string_lossy() })).await["id"].clone();
+    wait_for(&mut b, "projects").await;
+    a.request("projects.rename", json!({ "projectId": id, "name": "Yeni" })).await;
+    wait_for(&mut b, "projects").await;
+    a.request("users.setDisplayName", json!({ "displayName": "Ayşe" })).await;
+    wait_for(&mut b, "profile-identity").await;
+
+    let code = |r: &Value| r["error"]["details"]["code"].as_str().unwrap_or("").to_string();
+    for bad in [json!(5), json!(["x"]), json!({})] {
+        let r = a.request_raw("users.setDisplayName", json!({ "displayName": bad })).await;
+        assert_eq!(code(&r), "wrong_type", "{r}");
+    }
+    assert_eq!(a.request_raw("users.setDisplayName", json!({})).await["ok"], false);
+    assert_eq!(code(&a.request_raw("users.setDisplayName", json!({ "displayName": "a".repeat(81) })).await), "name_too_long");
+    assert_eq!(a.request("users.self", json!({})).await["profile"]["displayName"], "Ayşe", "a refused call keeps the name");
+    let r = a.request_raw("users.prefs.set", json!({ "entries": { "qa.x": 2 }, "expectedEntries": "bad" })).await;
+    assert_eq!(code(&r), "wrong_type", "{r}");
+    assert_eq!(a.request("users.prefs.get", json!({ "keys": ["qa.x"] })).await["entries"], json!({}));
+    let r = a.request_raw("projects.rename", json!({ "projectId": id, "name": "gnp\u{202E}exe" })).await;
+    assert_eq!(code(&r), "name_hidden_chars", "{r}");
+    let r = a.request_raw("projects.rename", json!({ "projectId": "zz", "name": "x" })).await;
+    assert_eq!(code(&r), "project_not_found", "{r}");
+
+    a.request("users.setDisplayName", json!({ "displayName": null })).await;
+    assert!(a.request("users.self", json!({})).await["profile"]["displayName"].is_null());
+    a.request("projects.remove", json!({ "id": id })).await;
+    wait_for(&mut b, "projects").await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
 async fn templates_copy_long_names_and_keep_import_order() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;

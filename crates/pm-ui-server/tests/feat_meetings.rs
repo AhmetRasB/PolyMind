@@ -499,3 +499,114 @@ async fn a_long_summary_reports_its_parts_and_can_be_cancelled() {
     // and the meeting is free for the next summary
     assert_eq!(b.request("polymind.meetings.cancelSummary", json!({ "id": id })).await["cancelled"], false);
 }
+
+fn changed_event(id: &str, reason: &str) -> impl Fn(&Value) -> bool {
+    let (id, reason) = (id.to_string(), reason.to_string());
+    move |f: &Value| f["event"] == "polymind.meetings.event" && f["payload"]["kind"] == "changed" && f["payload"]["meetingId"] == id.as_str() && f["payload"]["reason"] == reason.as_str()
+}
+
+/// Files below `dir`, by name.
+fn file_names(dir: &std::path::Path) -> Vec<String> {
+    let mut out = vec![];
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if e.path().is_dir() {
+            out.extend(file_names(&e.path()));
+        } else {
+            out.push(e.file_name().to_string_lossy().to_string());
+        }
+    }
+    out.sort();
+    out
+}
+
+async fn transcribed(c: &mut Client, id: &str) -> Value {
+    for _ in 0..200 {
+        let g = c.request("polymind.meetings.get", json!({ "id": id })).await;
+        if g["meeting"]["status"] != "transcribing" {
+            return g["meeting"].clone();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the transcription did not end");
+}
+
+#[tokio::test]
+async fn a_refused_transcription_leaves_the_meeting_as_it_was() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    let mut other = Client::open(&h).await;
+    let id = c.request("polymind.meetings.create", json!({ "title": "Kept" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let folder = h._dir.path().join("meetings").join(&id);
+    use base64::Engine as _;
+    let enc = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let good = enc(b"RIFF\x24\0\0\0WAVEfmt ");
+    let call = |b64: &str, model: &str| json!({ "id": id, "models": [model], "audioBase64": b64, "fileName": "a.wav" });
+
+    // refused before anything started: no file, no job
+    let r = c.request_raw("polymind.meetings.transcribe", call(&good, "mocktx/nope")).await;
+    assert_eq!(r["error"]["details"]["code"], "unknown_model", "{r}");
+    assert!(file_names(&folder).is_empty());
+
+    // two windows at once: one file and one job
+    let (a, b) = tokio::join!(c.request_raw("polymind.meetings.transcribe", call(&good, "mocktx/whisper")), other.request_raw("polymind.meetings.transcribe", call(&good, "mocktx/whisper")));
+    assert_eq!([&a, &b].iter().filter(|r| r["ok"] == true).count(), 1, "{a}\n{b}");
+    assert_eq!(transcribed(&mut c, &id).await["status"], "ready");
+    other.event_where(changed_event(&id, "transcribed")).await;
+    assert_eq!(file_names(&folder), ["a.wav"]);
+    assert_eq!(c.request("polymind.media.jobs", json!({})).await["jobs"].as_array().unwrap().len(), 1);
+
+    // a silent file of the same name is refused and does not take the place of the good one
+    let r = c.request_raw("polymind.meetings.transcribe", call(&enc(&silent_wav()), "mocktx/whisper")).await;
+    assert_eq!(r["error"]["details"]["code"], "NO_SPEECH", "{r}");
+    assert_eq!(file_names(&folder), ["a.wav"]);
+    // a line typed since then stays when the saved audio is transcribed again
+    c.request("polymind.meetings.update", json!({ "id": id, "transcript": "Typed by hand." })).await;
+    c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
+    let m = transcribed(&mut c, &id).await;
+    let texts: Vec<&str> = m["segments"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
+    assert_eq!(texts.first(), Some(&"Typed by hand."), "{m}");
+    assert!(texts.iter().any(|t| t.contains("launch on Friday")), "{m}");
+}
+
+#[tokio::test]
+async fn deleting_a_meeting_deletes_its_transcripts_in_studio() {
+    let h = harness(true).await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\0\0\0WAVEfmt ");
+    let mut ids = vec![];
+    for title in ["Private", "Other"] {
+        let id = a.request("polymind.meetings.create", json!({ "title": title })).await["meeting"]["id"].as_str().unwrap().to_string();
+        a.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": b64, "fileName": "call.wav" })).await;
+        transcribed(&mut a, &id).await;
+        ids.push(id);
+    }
+    b.event_where(changed_event(&ids[0], "created")).await;
+    let jobs = a.request("polymind.media.jobs", json!({})).await["jobs"].as_array().unwrap().clone();
+    let of = |id: &str| jobs.iter().find(|j| j["prompt"].as_str().unwrap().contains(id)).unwrap()["assets"][0]["path"].as_str().unwrap().to_string();
+    let (gone, kept) = (of(&ids[0]), of(&ids[1]));
+    a.request("polymind.meetings.delete", json!({ "id": ids[0] })).await;
+    b.event_where(changed_event(&ids[0], "deleted")).await;
+    assert_eq!(a.request_raw("polymind.media.read", json!({ "path": gone })).await["ok"], false);
+    assert!(!std::path::Path::new(&gone).exists());
+    assert!(!h._dir.path().join("meetings").join(&ids[0]).exists());
+    // the other meeting's transcript is not touched
+    assert_eq!(a.request("polymind.media.jobs", json!({})).await["jobs"].as_array().unwrap().len(), 1);
+    assert!(std::path::Path::new(&kept).exists());
+}
+
+#[tokio::test]
+async fn meeting_search_reads_turkish_letters_and_titles_are_one_clean_line() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    let m = c.request("polymind.meetings.create", json!({ "title": "Haftalık İş\n\u{202E}Planı\u{0}", "transcript": "IŞIK açık kaldı." })).await["meeting"].clone();
+    assert_eq!(m["title"], "Haftalık İş Planı");
+    for q in ["iş", "İŞ", "haftalık", "HAFTALIK", "planı", "PLANI", "ışık", "Işık"] {
+        assert_eq!(c.request("polymind.meetings.list", json!({ "query": q })).await["meetings"].as_array().unwrap().len(), 1, "{q}");
+        assert_eq!(c.request("transcripts.list", json!({ "query": q })).await["sessions"].as_array().unwrap().len(), 1, "{q}");
+    }
+    assert!(c.request("polymind.meetings.list", json!({ "query": "yok" })).await["meetings"].as_array().unwrap().is_empty());
+    let r = c.request_raw("polymind.meetings.update", json!({ "id": m["id"], "title": "  " })).await;
+    assert_eq!(r["error"]["details"]["code"], "TITLE_EMPTY", "{r}");
+}

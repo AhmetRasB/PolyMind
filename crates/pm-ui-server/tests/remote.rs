@@ -142,13 +142,17 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> (Client, Value) {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
-        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         (c, hello)
     }
 
@@ -463,7 +467,7 @@ async fn a_dangerous_approval_stays_pending_until_the_desktop_confirms() {
 
     // a retry does not create a second dialog and does not count as a failed attempt
     for _ in 0..12 {
-        let again = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+        let again = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
         assert_eq!(error_code(&again), "REMOTE_NEEDS_DESKTOP_CONFIRM");
     }
     assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"].as_array().unwrap().len(), 1);
@@ -505,7 +509,7 @@ async fn a_declined_confirmation_denies_the_engine() {
     let (mut local, _) = Client::open(&h).await;
     let (mut phone, _) = Phone::open(&h, dev("t-approve", Scope::Full, false)).await;
     let id = start_danger_run(&mut local, "run-no").await;
-    let r = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+    let r = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
     assert_eq!(error_code(&r), "REMOTE_NEEDS_DESKTOP_CONFIRM");
     let out = local.request("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": false })).await;
     assert_eq!(out["declined"], true);
@@ -1011,4 +1015,191 @@ async fn revoking_a_phone_declines_its_pending_confirmation() {
     let late = local.request_raw("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await;
     assert_eq!(detail_code(&late), "REMOTE_CONFIRMATION_NOT_FOUND", "{late}");
     assert_eq!(phone.closed_with().await.map(|c| c.0), Some(1008));
+}
+
+// ---------------------------------------------------------------- qa7: access, devices, approvals
+
+const IPHONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2";
+
+/// The fake service's "iPhone 15" (scope approve) asks to allow a dangerous action; the approval's id.
+async fn iphone_asks(h: &Harness, local: &mut Client, run: &str) -> (Phone, String) {
+    let (mut phone, _) = Phone::open(h, Principal::device(IPHONE, "iPhone 15", grant(Scope::Approve, false))).await;
+    let id = start_danger_run(local, run).await;
+    let r = phone.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
+    assert_eq!(error_code(&r), "REMOTE_NEEDS_DESKTOP_CONFIRM", "{r}");
+    (phone, id)
+}
+
+/// What a phone asked for was declined: nothing waits, Allow is refused and the action did not run.
+async fn assert_declined(h: &Harness, local: &mut Client, run: &str, id: &str) {
+    assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"], json!([]));
+    let late = local.request_raw("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await;
+    assert_eq!(detail_code(&late), "REMOTE_CONFIRMATION_NOT_FOUND", "{late}");
+    assert!(!h.gate.is_pending(id));
+    assert!(tool_result_is_error(&local.collect_run(run).await), "the action must not run");
+}
+
+#[tokio::test]
+async fn switching_off_and_signing_out_decline_what_phones_asked_and_end_their_sessions() {
+    for (run, method, params) in [("run-off", "polymind.remote.settings.set", json!({ "enabled": false })), ("run-out", "polymind.remote.signOut", json!({}))] {
+        let h = harness().await;
+        let (mut local, _) = Client::open(&h).await;
+        let (phone, id) = iphone_asks(&h, &mut local, run).await;
+        local.request(method, params).await;
+        assert_declined(&h, &mut local, run, &id).await;
+        assert!(phone.closed_with().await.is_some(), "{method} ends the phone's session");
+        let devices = local.request("polymind.remote.devices.list", json!({})).await;
+        assert!(devices["devices"].as_array().unwrap().iter().all(|d| d["online"] == false), "{devices}");
+    }
+}
+
+#[tokio::test]
+async fn a_setting_that_leaves_remote_access_on_keeps_the_request_waiting() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let (_phone, id) = iphone_asks(&h, &mut local, "run-keep").await;
+    local.request("polymind.remote.settings.set", json!({ "keepAwake": true })).await;
+    assert_eq!(local.request("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await["applied"], true);
+}
+
+#[tokio::test]
+async fn access_lost_without_a_call_from_the_page_still_stops_the_allow() {
+    // the service itself signs out (its saved sign-in expired): no RPC declines the request, so Allow has to look
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let (_phone, id) = iphone_asks(&h, &mut local, "run-expired").await;
+    pm_ui_server::RemoteControl::sign_out(h.remote.as_ref()).await.unwrap();
+    let r = local.request_raw("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await;
+    assert_eq!(detail_code(&r), "REMOTE_CONFIRMATION_NOT_FOUND", "{r}");
+    assert_declined(&h, &mut local, "run-expired", &id).await;
+}
+
+#[tokio::test]
+async fn a_scope_that_cannot_approve_declines_the_waiting_request() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let (_phone, id) = iphone_asks(&h, &mut local, "run-scope").await;
+    // full may still approve: nothing changes
+    local.request("polymind.remote.devices.setScope", json!({ "id": IPHONE, "scope": "full" })).await;
+    assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"].as_array().unwrap().len(), 1);
+    local.request("polymind.remote.devices.setScope", json!({ "id": IPHONE, "scope": "read" })).await;
+    assert_declined(&h, &mut local, "run-scope", &id).await;
+}
+
+#[tokio::test]
+async fn a_renamed_phone_has_its_new_name_everywhere_at_once() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr-TR").await;
+    let (mut phone, id) = iphone_asks(&h, &mut local, "run-name").await;
+    let name = "Ayşe'nin telefonu";
+    for c in [&mut local, &mut tr] {
+        let first = c.next_event_where(|e| e["event"] == "polymind.remote.confirmation").await;
+        assert_eq!(first["payload"]["confirmation"]["deviceName"], "iPhone 15");
+        c.events.clear();
+    }
+    local.request("polymind.remote.devices.rename", json!({ "id": IPHONE, "name": name })).await;
+
+    // the open dialog, in the event and in the list
+    let ev = tr.next_event_where(|e| e["event"] == "polymind.remote.confirmation").await;
+    assert_eq!((ev["payload"]["state"].as_str(), ev["payload"]["confirmation"]["deviceName"].as_str()), (Some("pending"), Some(name)));
+    assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"][0]["deviceName"], name);
+    // the screens, in each window's language
+    for (c, label) in [(&mut local, format!("{name} (via relay)")), (&mut tr, format!("{name} (aktarıcı üzerinden)"))] {
+        let host = |list: &Value| list.as_array().unwrap().iter().find(|e| e["deviceId"] == IPHONE).unwrap()["host"].clone();
+        let ev = c.next_event_where(|e| e["event"] == "presence").await;
+        assert_eq!(host(&ev["payload"]["presence"]), label.as_str());
+        assert_eq!(host(&c.request("system-presence", json!({})).await), label.as_str());
+        assert_eq!(host(&c.request("system-presence", json!({ "snapshot": true })).await["presence"]), label.as_str());
+        let paired = c.request("device.pair.list", json!({})).await["paired"].clone();
+        assert_eq!(paired.as_array().unwrap().iter().find(|d| d["deviceId"] == IPHONE).unwrap()["displayName"], label.as_str());
+    }
+    // history and activity of this request and of the next one, from the same live session
+    local.request("polymind.remote.confirmApproval", json!({ "approvalId": id, "confirm": true })).await;
+    local.collect_run("run-name").await;
+    let next = start_danger_run(&mut local, "run-name-2").await;
+    phone.request("approval.resolve", json!({ "id": next, "decision": "deny" })).await;
+    let items = local.request("approval.history", json!({})).await["items"].clone();
+    assert_eq!((items[0]["resolver"]["label"].as_str(), items[1]["resolver"]["label"].as_str()), (Some(name), Some(name)), "{items}");
+    let last = h.remote.audit_rows().pop().unwrap();
+    assert_eq!((last.event.as_str(), last.device_name.as_deref()), ("approval_resolved_remote", Some(name)));
+}
+
+#[tokio::test]
+async fn a_decision_the_approval_does_not_offer_is_refused_and_changes_nothing() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let (mut trusted, _) = Phone::open(&h, dev("t-trusted", Scope::Approve, true)).await;
+    let (_phone, id) = iphone_asks(&h, &mut local, "run-always").await;
+    let r = local.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+    assert_eq!(detail_code(&r), "APPROVAL_DECISION_NOT_OFFERED", "{r}");
+    let r = trusted.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+    assert_eq!(detail_code(&r), "APPROVAL_DECISION_NOT_OFFERED", "{r}");
+    assert!(h.gate.is_pending(&id));
+    assert_eq!(local.request("approval.history", json!({})).await["items"], json!([]));
+    assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"].as_array().unwrap().len(), 1, "the phone's request still waits");
+    // an edit does offer it
+    local.request("approval.resolve", json!({ "id": id, "decision": "deny" })).await;
+    local.collect_run("run-always").await;
+    local.request("chat.send", json!({ "sessionKey": "agent:main:main", "message": "write it", "idempotencyKey": "run-edit-always" })).await;
+    let edit = local.next_event_where(|e| e["event"] == "plugin.approval.requested").await["payload"]["id"].as_str().unwrap().to_string();
+    assert_eq!(local.request("approval.resolve", json!({ "id": edit, "decision": "allow-always" })).await["approval"]["decision"], "allow-always");
+}
+
+#[tokio::test]
+async fn the_activity_log_says_how_every_phone_request_ended() {
+    let h = harness().await;
+    let (mut local, _) = Client::open(&h).await;
+    let ends = |h: &Harness, id: &str| -> Vec<String> { h.remote.audit_rows().into_iter().filter(|a| a.approval_id.as_deref() == Some(id) && a.event != "approval_needs_confirm").map(|a| a.event).collect() };
+    // answered on the approval card instead of the dialog
+    for (run, decision, event) in [("run-card-no", "deny", "approval_declined"), ("run-card-yes", "allow-once", "approval_confirmed")] {
+        let (_phone, id) = iphone_asks(&h, &mut local, run).await;
+        local.request("approval.resolve", json!({ "id": id, "decision": decision })).await;
+        local.collect_run(run).await;
+        assert_eq!(ends(&h, &id), [event], "{run}");
+    }
+    // the chat was stopped
+    let (_phone, id) = iphone_asks(&h, &mut local, "run-stopped").await;
+    local.request("chat.abort", json!({ "sessionKey": "agent:main:main" })).await;
+    local.next_event_where(|e| e["event"] == "polymind.remote.confirmation" && e["payload"]["approvalId"] == id.as_str() && e["payload"]["state"] == "closed").await;
+    assert_eq!(ends(&h, &id), ["approval_confirm_closed"]);
+}
+
+#[tokio::test]
+async fn missing_and_wrong_fields_come_back_with_a_stable_code() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    for (m, p) in [
+        ("polymind.remote.devices.rename", json!({ "id": IPHONE, "name": "" })),
+        ("polymind.remote.devices.setScope", json!({ "id": IPHONE })),
+        ("polymind.remote.confirmApproval", json!({})),
+        ("polymind.remote.confirmApproval", json!({ "approvalId": "x" })),
+        ("polymind.remote.pairing.status", json!({})),
+        ("polymind.remote.signIn.start", json!({})),
+        ("polymind.remote.signIn.start", json!({ "method": "email", "email": 5 })),
+        ("polymind.remote.settings.set", json!({ "enabled": "yes" })),
+    ] {
+        let r = c.request_raw(m, p.clone()).await;
+        assert_eq!(detail_code(&r), "REMOTE_BAD_REQUEST", "{m} {p}: {r}");
+    }
+    let r = c.request_raw("polymind.remote.signIn.start", json!({ "method": "owner@example.org" })).await;
+    assert!(!r.to_string().contains("owner@example.org"), "what was typed is not repeated: {r}");
+}
+
+#[tokio::test]
+async fn approval_get_serves_a_waiting_edit_with_its_whole_diff_and_an_answered_one_from_the_history() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("chat.send", json!({ "sessionKey": "agent:main:main", "message": "write it", "idempotencyKey": "run-get" })).await;
+    let id = c.next_event_where(|e| e["event"] == "plugin.approval.requested").await["payload"]["id"].as_str().unwrap().to_string();
+    let r = c.request("approval.get", json!({ "id": id, "includeReviewEvidence": true })).await;
+    let a = &r["approval"];
+    assert_eq!((a["id"].as_str(), a["status"].as_str(), a["presentation"]["kind"].as_str()), (Some(id.as_str()), Some("pending"), Some("plugin")));
+    assert_eq!(a["presentation"]["hasReviewEvidence"], true);
+    assert!(a.get("resolvedAtMs").is_none(), "the schema of a waiting approval is closed: {a}");
+    assert!(r["reviewEvidence"].as_str().unwrap().contains("+hello"));
+    assert!(c.request("approval.get", json!({ "id": id })).await.get("reviewEvidence").is_none());
+    c.request("approval.resolve", json!({ "id": id, "decision": "deny" })).await;
+    assert_eq!(c.request("approval.get", json!({ "id": id, "includeReviewEvidence": true })).await["approval"]["status"], "denied");
+    assert_eq!(detail_code(&c.request_raw("approval.get", json!({ "id": "nope" })).await), "APPROVAL_NOT_FOUND");
 }

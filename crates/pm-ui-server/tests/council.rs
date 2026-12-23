@@ -127,6 +127,10 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> (Client, Value) {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
@@ -136,7 +140,7 @@ impl Client {
         let hello = c
             .request(
                 "connect",
-                json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } }),
+                json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } }),
             )
             .await;
         (c, hello)
@@ -508,6 +512,13 @@ async fn unanswered_approval_is_denied_on_timeout() {
     assert_eq!(outcome["outcome"]["writeDenied"], true);
     assert_eq!(outcome["outcome"]["status"], "failed");
     assert_eq!(evs.last().unwrap()["status"], "failed");
+    // nobody said no: the closing message says so
+    assert!(outcome["outcome"]["message"].as_str().unwrap().starts_with("Nobody answered the request for write access"), "{outcome}");
+    // the card carried the council's own deadline, and the history has it as expired
+    let card = c.next_where(|f| is_approval(f, "agent_write")).await["payload"].clone();
+    assert_eq!(card["expiresAtMs"].as_i64().unwrap() - card["createdAtMs"].as_i64().unwrap(), 400, "{card}");
+    let past = c.request("approval.history", json!({ "limit": 20 })).await;
+    assert!(past.to_string().contains("\"expired\"") && !past.to_string().contains("run-aborted"), "{past}");
     assert!(h.shell.ran.lock().unwrap().is_empty());
     assert!(h.runner.prompts.lock().unwrap().is_empty(), "no member was started without write access");
     // the card was closed again
@@ -928,6 +939,93 @@ async fn resuming_a_saved_session_returns_rounds_plan_and_roles_and_continues_it
     }
 }
 
+
+/// Each window reads the council's events in its own language, live and from the run log, and never sees the copy.
+#[tokio::test]
+async fn council_events_and_plans_follow_each_windows_language() {
+    let h = harness().await;
+    let (mut en, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    en.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    let started = en.request("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "Add a login page", "lang": "en", "runId": "run-lang-1" })).await;
+    let (en_evs, tr_evs) = (en.council_until_finished("run-lang-1").await, tr.council_until_finished("run-lang-1").await);
+    let one = |evs: &[Value], kind: &str| evs.iter().find(|e| e["kind"] == kind).cloned().unwrap();
+    assert_eq!(one(&en_evs, "planReady")["message"], "The council result is ready.");
+    assert_eq!(one(&tr_evs, "planReady")["message"], "Konsey sonucu hazır.");
+    assert!(one(&en_evs, "planReady")["plan"].as_str().unwrap().contains("(Architect & System Analyst)"));
+    assert!(one(&tr_evs, "planReady")["plan"].as_str().unwrap().contains("(Mimar & Sistem Analisti)"));
+    assert_ne!(one(&en_evs, "finished")["message"], one(&tr_evs, "finished")["message"]);
+    let log = tr.request("polymind.council.run.get", json!({ "runId": "run-lang-1" })).await;
+    assert_eq!(log["events"], json!(tr_evs), "the run log reads like the live events");
+    assert_eq!(en.request("polymind.council.run.get", json!({ "runId": "run-lang-1" })).await["events"], json!(en_evs));
+    for all in [json!(en_evs), json!(tr_evs), log] {
+        assert!(!all.to_string().contains("otherLanguage"), "{all}");
+    }
+    let session = tr.request("polymind.council.session.get", json!({ "sessionId": started["sessionId"] })).await;
+    assert!(session["plan"].as_str().unwrap().contains("(Mimar & Sistem Analisti)"));
+    // refusals too
+    let r = tr.request_raw("polymind.council.agents.pin", json!({ "agentId": "claude", "model": "a b" })).await;
+    assert_eq!((r["error"]["message"].as_str(), r["error"]["details"]["code"].as_str()), (Some("Model adı geçerli değil."), Some("COUNCIL_INVALID_MODEL")));
+}
+
+#[tokio::test]
+async fn role_and_pin_changes_reach_every_window_and_bad_ones_change_nothing() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    a.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
+    let e = b.next_where(|f| f["payload"]["kind"] == "rolesChanged").await;
+    assert_eq!((e["event"].as_str(), e["payload"]["projectPath"].as_str()), (Some("polymind.council.event"), Some(proj_s.as_str())));
+    a.request("polymind.council.agents.pin", json!({ "agentId": "codex", "model": "gpt-x" })).await;
+    let e = b.next_where(|f| f["payload"]["kind"] == "agentsChanged").await;
+    assert_eq!(e["payload"]["agentId"], "codex");
+
+    // a wrong type or an unreadable name is refused and keeps the pin
+    for bad in [json!(7), json!({}), json!("gpt\u{202E}x"), json!("x".repeat(201))] {
+        let r = a.request_raw("polymind.council.agents.pin", json!({ "agentId": "codex", "model": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "COUNCIL_INVALID_MODEL", "{r}");
+    }
+    let members = a.request("polymind.council.members", json!({})).await;
+    assert_eq!(members["cli"].as_array().unwrap().iter().find(|m| m["id"] == "codex").unwrap()["modelPin"], "gpt-x");
+
+    let ghost = proj.join("ghost").display().to_string();
+    for (params, code) in [
+        (json!({ "projectPath": ghost, "roles": { "activeSteps": ["coder"] } }), "COUNCIL_PROJECT_NOT_FOUND"),
+        (json!({ "projectPath": 5, "roles": { "activeSteps": ["coder"] } }), "COUNCIL_PROJECT_REQUIRED"),
+        (json!({ "projectPath": proj_s, "roles": { "coder": format!("model:a/{}", "x".repeat(400)) } }), "COUNCIL_MEMBER_UNAVAILABLE"),
+        (json!({ "projectPath": proj_s, "roles": { "coder": "model:a/b\u{202E}c" } }), "COUNCIL_MEMBER_UNAVAILABLE"),
+        (json!({ "projectPath": proj_s, "roles": { "coder": 7 } }), "COUNCIL_INVALID_ROLES"),
+        (json!({ "projectPath": proj_s, "roles": { "activeSteps": "coder" } }), "COUNCIL_INVALID_ROLES"),
+    ] {
+        let r = a.request_raw("polymind.council.roles.set", params).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{r}");
+    }
+}
+
+#[tokio::test]
+async fn a_discussion_is_not_started_for_the_whole_disk_or_with_unbounded_rounds() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (_root, proj) = project();
+    let proj_s = proj.display().to_string();
+    let disk = proj.ancestors().last().unwrap().display().to_string();
+    let round = json!({ "userPrompt": "q", "responses": [] });
+    for (method, params, code) in [
+        ("polymind.council.discuss", json!({ "projectPath": disk, "prompt": "x" }), "COUNCIL_PROJECT_IS_ROOT"),
+        ("polymind.council.execute", json!({ "projectPath": disk, "plan": "x" }), "COUNCIL_PROJECT_IS_ROOT"),
+        ("polymind.council.projects.scan", json!({ "sourceDir": disk }), "COUNCIL_FOLDER_IS_ROOT"),
+        ("polymind.council.discuss", json!({ "projectPath": ".", "prompt": "x" }), "COUNCIL_PROJECT_NOT_FOUND"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "runId": 12345678 }), "COUNCIL_INVALID_RUN_ID"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": vec![round; 101] }), "COUNCIL_TOO_MANY_ROUNDS"),
+    ] {
+        let r = c.request_raw(method, params).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{method}: {r}");
+    }
+}
 
 #[tokio::test]
 async fn council_member_sessions_are_hidden_from_the_chat_list() {

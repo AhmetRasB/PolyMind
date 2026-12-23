@@ -31,40 +31,42 @@ fn slash_runs() -> &'static Mutex<HashSet<String>> {
     S.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// A server-made text in both UI languages.
+#[derive(Debug, Clone, Default)]
+struct BothTexts {
+    en: String,
+    tr: String,
+}
+
+impl BothTexts {
+    fn get(&self, turkish: bool) -> &str {
+        if turkish { &self.tr } else { &self.en }
+    }
+}
+
 /// Answer text of slash command runs (by UI run id), sent as a stored-style chat message when the run ends.
-fn slash_notes() -> &'static Mutex<std::collections::HashMap<String, String>> {
-    static S: std::sync::OnceLock<Mutex<std::collections::HashMap<String, String>>> = std::sync::OnceLock::new();
+fn slash_notes() -> &'static Mutex<std::collections::HashMap<String, BothTexts>> {
+    static S: std::sync::OnceLock<Mutex<std::collections::HashMap<String, BothTexts>>> = std::sync::OnceLock::new();
     S.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// Notices the engine raised before its run existed (`/team` usage, `/model` hints, the file-restore warning of an
-/// edited message ...), with their time and level.
-fn pending_notices() -> &'static Mutex<Vec<(i64, NoticeLevel, String)>> {
-    static S: std::sync::OnceLock<Mutex<Vec<(i64, NoticeLevel, String)>>> = std::sync::OnceLock::new();
-    S.get_or_init(|| Mutex::new(Vec::new()))
+/// Notices the engine raised for a run before that run started (the file-restore warning of an edited message), by
+/// engine run id, with their time and level.
+type PendingNotices = std::collections::HashMap<String, Vec<(i64, NoticeLevel, String)>>;
+fn pending_notices() -> &'static Mutex<PendingNotices> {
+    static S: std::sync::OnceLock<Mutex<PendingNotices>> = std::sync::OnceLock::new();
+    S.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-/// How old a stashed notice may be when a slash command's run picks it up.
-const SLASH_NOTICE_WINDOW_MS: i64 = 5_000;
-/// How old a stashed warning may be when an ordinary run picks it up (`edit_and_resend` warns, then starts its run).
-const RUN_NOTICE_WINDOW_MS: i64 = 2_000;
+/// A notice kept for a run that has not started after this long is dropped: the run never came.
+const RUN_NOTICE_WINDOW_MS: i64 = 60_000;
 
-/// Take the stashed notices a run that starts now should show. A slash command's run takes every fresh notice (they
-/// are its answer); an ordinary top-level run takes only fresh warnings and errors, so a restore warning raised just
-/// before it is not lost; a sub-agent's run takes nothing. Expired notices are dropped either way.
-fn take_pending_notices(slash: bool, top_level: bool, now_ms: i64) -> Vec<(NoticeLevel, String)> {
-    let within = |t: i64, window: i64| (0..window).contains(&(now_ms - t));
+/// Take the notices kept for the run that starts now. Expired ones of other runs are dropped.
+fn take_pending_notices(run_id: &str, now_ms: i64) -> Vec<(NoticeLevel, String)> {
     let mut p = lk(pending_notices());
-    if slash {
-        return std::mem::take(&mut *p).into_iter().filter(|(t, _, _)| within(*t, SLASH_NOTICE_WINDOW_MS)).map(|(_, l, m)| (l, m)).collect();
-    }
-    p.retain(|(t, _, _)| within(*t, SLASH_NOTICE_WINDOW_MS));
-    if !top_level {
-        return Vec::new();
-    }
-    let (take, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *p).into_iter().partition(|(t, l, _)| within(*t, RUN_NOTICE_WINDOW_MS) && *l != NoticeLevel::Info);
-    *p = keep;
-    take.into_iter().map(|(_, l, m)| (l, m)).collect()
+    let mine = p.remove(run_id).unwrap_or_default();
+    p.retain(|_, v| v.iter().any(|(t, _, _)| now_ms - t < RUN_NOTICE_WINDOW_MS));
+    mine.into_iter().map(|(_, l, m)| (l, m)).collect()
 }
 
 /// Added to "Model switched to <ref>" when the provider of that model has no key yet.
@@ -117,6 +119,9 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         (pm_engine::slash_text::STOPPED, "Çalışan yanıt durduruldu."),
         (pm_engine::slash_text::NOTHING_TO_STOP, "Bu sohbette çalışan bir yanıt yok."),
     ];
+    if let Some(name) = msg.strip_prefix(pm_engine::slash_text::UNKNOWN_COMMAND).and_then(|r| r.strip_suffix(". Type /help to see the commands.")) {
+        return format!("Bilinmeyen komut: /{name}. Komutları görmek için /help yazın.");
+    }
     for (en, trm) in exact {
         if msg == en {
             return trm.to_string();
@@ -267,6 +272,9 @@ pub(crate) fn notice_code(msg: &str) -> Option<&'static str> {
     ];
     if bare.starts_with(pm_engine::slash_text::NO_PROJECT) {
         return Some("no_project_folder");
+    }
+    if bare.starts_with(pm_engine::slash_text::UNKNOWN_COMMAND) {
+        return Some("unknown_command");
     }
     if bare.starts_with(pm_engine::slash_text::UNKNOWN_MODEL) {
         return Some("unknown_model");
@@ -483,6 +491,14 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
         }
     }
     let l = msg.to_lowercase();
+    // a preset that was deleted while a chat, an alias or the default still named it (pm-router)
+    if let Some(slug) = msg.split_once("preset '").and_then(|(_, r)| r.split_once("' not found")).map(|(s, _)| s) {
+        return if tr {
+            format!("'{slug}' adlı model ön ayarı artık yok. Bu sohbet için başka bir model ya da Otomatik'i seçin.")
+        } else {
+            format!("The model preset '{slug}' no longer exists. Pick another model or Auto for this chat.")
+        };
+    }
     // S1-30: a key is saved but the keychain did not give it back (pm-router routing.rs); never "add a key"
     if l.contains("could not be read from the system keychain") {
         return if tr {
@@ -775,7 +791,8 @@ async fn ensure_run(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, parent: Op
     if runs.contains_key(run_id) {
         return;
     }
-    let oc = if parent.is_none() { lk(&ctx.pending).get_mut(session_id).and_then(|q| q.pop_front()) } else { None };
+    // the id the client gave this very run: two runs of one chat may start in another order than they were sent
+    let oc = lk(&ctx.pending).get_mut(session_id).and_then(|q| q.iter().position(|(e, _)| e == run_id).and_then(|i| q.remove(i))).map(|(_, oc)| oc);
     runs.insert(run_id.to_string(), RunState::new(oc.unwrap_or_else(|| run_id.to_string()), session_id.to_string(), key, agent, parent.cloned()));
 }
 
@@ -839,14 +856,14 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             if slash {
                 lk(slash_runs()).insert(run_id.clone());
             }
-            let early = take_pending_notices(slash, parent_run_id.is_none(), now());
+            let early = take_pending_notices(&run_id, now());
             let mut frames = Vec::new();
             {
                 let mut runs = lk(&ctx.runs);
                 if let Some(r) = runs.get_mut(&run_id) {
                     if slash {
                         for (_, m) in &early {
-                            append_note(r, &slash_notice_text(m, tr));
+                            append_note(r, m);
                         }
                     }
                     r.model = model.clone();
@@ -1043,6 +1060,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             }
         }
         AgentEvent::Notice { level, message } => {
+            // asked for with the text as it was sent
+            let origin = ctx.deps.engine.take_notice_origin(&message);
             // a warning or error may quote a provider ("Model error: ...", "Compaction failed: ...")
             let message = if level == NoticeLevel::Info { message } else { pm_types::scrub_account_ids(&message) };
             // `/model provider/x` to a provider without a key: say so now, not when the next message fails
@@ -1063,17 +1082,28 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 }
                 None => message,
             };
+            // A notice nobody can place (an automation's result, the MCP manager) belongs to no chat: showing it in
+            // whichever chat is answering would put it among somebody else's messages.
+            let Some(origin) = origin else {
+                tracing::info!("notice outside a chat: {message}");
+                return;
+            };
+            let run = match origin.run_id {
+                Some(r) => r,
+                // about the chat, not one run (a restored checkpoint): shown while something runs there
+                None => match run_id_for_session(ctx, &origin.session_id) {
+                    Some(r) => r,
+                    None => return,
+                },
+            };
             let lower = message.to_lowercase();
             let tr = prefers_turkish(ctx);
             let mut out = None;
-            let mut stash = false;
             {
                 let mut runs = lk(&ctx.runs);
-                let slash = lk(slash_runs()).clone();
-                let target = runs.iter_mut().filter(|(_, r)| !r.terminal_sent).max_by_key(|(_, r)| r.started_at);
-                match target {
-                    Some((k, r)) if slash.contains(k) => append_note(r, &slash_notice_text(&message, tr)),
-                    Some((_, r)) => {
+                match runs.get_mut(&run) {
+                    Some(r) if lk(slash_runs()).contains(&run) => append_note(r, &message),
+                    Some(r) => {
                         let shown = slash_notice_text(&message, tr);
                         let code = notice_code(&message);
                         let f = if lower.contains("compact") {
@@ -1085,14 +1115,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                         };
                         out = Some(in_both(f, tr, |p| p["data"]["message"] = json!(slash_notice_text(&message, !tr))));
                     }
-                    None => stash = true,
-                }
-            }
-            if stash {
-                let mut p = lk(pending_notices());
-                p.push((now(), level, message));
-                if p.len() > 8 {
-                    p.remove(0);
+                    // raised before its run started
+                    None => lk(pending_notices()).entry(run).or_default().push((now(), level, message)),
                 }
             }
             if let Some(f) = out {
@@ -1104,13 +1128,16 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
 
 /// Add a slash command's notice to the answer of its run. It is not streamed: when the run ends it is sent as one
 /// message marked `__polymindNote`, which the chat keeps on screen although it is not part of the transcript.
+/// `note` is the English notice; each window later gets the answer in its own language.
 fn append_note(r: &mut RunState, note: &str) {
     let mut notes = lk(slash_notes());
-    let text = notes.entry(r.oc_run_id.clone()).or_default();
-    if !text.is_empty() {
-        text.push_str("\n\n");
+    let texts = notes.entry(r.oc_run_id.clone()).or_default();
+    for (text, tr) in [(&mut texts.en, false), (&mut texts.tr, true)] {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(&slash_notice_text(note, tr));
     }
-    text.push_str(note);
 }
 
 /// What an edit asks for when the engine could not preview it: the file could not be read, or the text to replace
@@ -1150,7 +1177,12 @@ fn failed_edit_preview(input: &Value, tr: bool) -> Option<String> {
 
 /// The input of a tool that is not a shell command, as `key=value` pairs, so an approval says what it will act on
 /// (a dangerous `cleanup` must show which folder). Values the summary already shows are left out.
-fn args_suffix(summary: &str, input: &Value) -> String {
+/// A council step says everything in its summary and an install card shows exactly the command that will run: neither
+/// gets anything added.
+fn args_suffix(tool: &str, summary: &str, input: &Value) -> String {
+    if tool == LOCAL_INSTALL_TOOL || is_council(input) {
+        return String::new();
+    }
     let Some(obj) = input.as_object() else { return String::new() };
     let mut parts = Vec::new();
     for (k, v) in obj.iter().take(8) {
@@ -1356,10 +1388,22 @@ fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static 
 /// install of a local runtime (each install is its own decision) or a council step (a council run has no chat to
 /// remember it for): not offered (S2-142).
 fn approval_scope(req: &PermissionRequest) -> (Value, bool) {
-    let council = req.input.get("council").and_then(Value::as_bool) == Some(true);
+    let council = is_council(&req.input);
     let once_only = council || req.risk == RiskLevel::Dangerous || req.tool == LOCAL_INSTALL_TOOL;
     let allowed = if once_only { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
     (allowed, council || req.tool == LOCAL_INSTALL_TOOL)
+}
+
+/// A step of a council run (`UiGate` in methods/polymind_council.rs marks its requests).
+fn is_council(input: &Value) -> bool {
+    input.get("council").and_then(Value::as_bool) == Some(true)
+}
+
+/// How long a card stays open: the gate's limit, or the shorter one the asking side set (`timeoutMs` of a council
+/// step). A card that says "6 hours" and closes after 15 minutes is misread, and its end is recorded as a stop.
+fn approval_ttl_ms(gate_ttl: i64, input: &Value) -> i64 {
+    let own = if is_council(input) { input.get("timeoutMs").and_then(Value::as_i64) } else { None };
+    own.filter(|t| *t > 0).map_or(gate_ttl, |t| t.min(gate_ttl))
 }
 
 async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
@@ -1377,13 +1421,13 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
         }
     };
     let created = now();
-    let expires = created + ctx.deps.gate.ttl_ms();
+    let expires = created + approval_ttl_ms(ctx.deps.gate.ttl_ms(), &req.input);
     let tr = prefers_turkish(ctx);
     let has_diff = req.diff.as_ref().is_some_and(|d| !d.trim().is_empty());
     let command = if req.summary.trim().is_empty() {
         format!("{} {}", req.tool, req.input)
     } else if !has_diff && !is_shell_tool(&req.tool) && !matches!(req.tool.as_str(), "edit_file" | "write_file") {
-        format!("{}{}", req.summary, args_suffix(&req.summary, &req.input))
+        format!("{}{}", req.summary, args_suffix(&req.tool, &req.summary, &req.input))
     } else {
         req.summary.clone()
     };
@@ -1479,7 +1523,7 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
     let seq = seq_for(ctx, &session_id, &message).await;
     // owning run: latest active run of this session; user echoes belong to the pending send.
     let run_engine = run_id_for_session(ctx, &session_id);
-    let pending_idem = lk(&ctx.pending).get(&session_id).and_then(|q| q.front().cloned());
+    let pending_idem = lk(&ctx.pending).get(&session_id).and_then(|q| q.front().map(|(_, k)| k.clone()));
     let known = {
         let runs = lk(&ctx.runs);
         run_engine.as_ref().and_then(|r| runs.get(r)).map(|r| (r.session_key.clone(), r.agent_id.clone(), r.oc_run_id.clone()))
@@ -1587,13 +1631,48 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
     }
 }
 
+/// Marks a session whose finished run is still being reported (see `UiCtx::finishing`).
+struct Finishing<'a>(&'a UiCtx, String);
+impl<'a> Finishing<'a> {
+    fn new(ctx: &'a UiCtx, session_id: &str) -> Self {
+        lk(&ctx.finishing).push(session_id.to_string());
+        Self(ctx, session_id.to_string())
+    }
+}
+impl Drop for Finishing<'_> {
+    fn drop(&mut self) {
+        let mut v = lk(&self.0.finishing);
+        if let Some(i) = v.iter().position(|s| s == &self.1) {
+            v.swap_remove(i);
+        }
+    }
+}
+
+/// The text of a run with the answer of its slash command after it.
+fn with_note(text: &str, note: &BothTexts, turkish: bool) -> String {
+    let note = note.get(turkish);
+    match (text.is_empty(), note.is_empty()) {
+        (_, true) => text.to_string(),
+        (true, false) => note.to_string(),
+        (false, false) => format!("{text}\n\n{note}"),
+    }
+}
+
 async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, stop: StopReason, error: Option<String>, usage: Option<Usage>) {
     ensure_run(ctx, &run_id, &session_id, None).await;
     lk(slash_runs()).remove(&run_id);
     let tr = prefers_turkish(ctx);
+    // The chat was deleted while it was answering: the run could not store its text and reports a database error
+    // nobody can act on. It was stopped, nothing failed.
+    let gone = error.is_some() && matches!(ctx.deps.store.get_session(&session_id).await, Ok(None));
+    let (stop, error) = if gone { (StopReason::Cancelled, None) } else { (stop, error) };
     let other_error = error.as_deref().map(|e| friendly_error(e, !tr));
     let error = error.map(|e| friendly_error(&e, tr));
+    // a delete or reset that waits for this run also waits for the events below
+    let finishing = Finishing::new(ctx, &session_id);
     let mut frames = Vec::new();
+    // the answer of a slash command that failed or was stopped: part of the last message, in each window's language
+    let mut unsent_note = BothTexts::default();
     let oc_run;
     let parent;
     let status: &'static str;
@@ -1606,20 +1685,19 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
             if error.is_none() && stop != StopReason::Cancelled {
                 // like a `chat.inject` message: kept by the chat across history reloads (see __polymindNote)
                 let id = uuid::Uuid::new_v4().simple().to_string();
-                let mut m = live_assistant(&note, now());
-                m["__polymindNote"] = json!(true);
-                m["__openclaw"] = json!({ "id": id });
-                frames.push(OutFrame::new(
+                let message = |turkish: bool| {
+                    let mut m = live_assistant(note.get(turkish), now());
+                    m["__polymindNote"] = json!(true);
+                    m["__openclaw"] = json!({ "id": id });
+                    m
+                };
+                let f = OutFrame::new(
                     "chat",
-                    json!({ "runId": format!("inject-{id}"), "sessionKey": r.session_key, "agentId": r.agent_id, "seq": 0, "state": "final", "message": m }),
-                ));
+                    json!({ "runId": format!("inject-{id}"), "sessionKey": r.session_key, "agentId": r.agent_id, "seq": 0, "state": "final", "message": message(tr) }),
+                );
+                frames.push(in_both(f, tr, |p| p["message"] = message(!tr)));
             } else {
-                if !r.text.is_empty() {
-                    r.text.push_str("\n\n");
-                    r.pending_text.push_str("\n\n");
-                }
-                r.text.push_str(&note);
-                r.pending_text.push_str(&note);
+                unsent_note = note;
             }
         }
         frames.extend(r.flush_text());
@@ -1646,21 +1724,37 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
                 p["data"]["error"] = json!(other);
             }));
             let mut extra = json!({ "errorMessage": e, "errorKind": error_kind(e), "stopReason": "error" });
-            if !r.text.is_empty() {
-                extra["message"] = live_assistant(&r.text, now());
+            let text = with_note(&r.text, &unsent_note, tr);
+            if !text.is_empty() {
+                extra["message"] = live_assistant(&text, now());
             }
+            let other_text = with_note(&r.text, &unsent_note, !tr);
             let chat = r.chat("error", extra);
-            frames.push(in_both(chat, tr, |p| p["errorMessage"] = json!(other)));
+            frames.push(in_both(chat, tr, |p| {
+                p["errorMessage"] = json!(other);
+                if other_text != text {
+                    p["message"] = live_assistant(&other_text, now());
+                }
+            }));
         } else if stop == StopReason::Cancelled {
             status = "killed";
             frames.push(r.lifecycle("end", json!({ "aborted": true })));
             let mut extra = json!({ "stopReason": "aborted" });
-            if !r.text.is_empty() {
-                let mut m = live_assistant(&r.text, now());
+            let stopped = |text: &str| {
+                let mut m = live_assistant(text, now());
                 m["stopReason"] = json!("aborted");
-                extra["message"] = m;
+                m
+            };
+            let text = with_note(&r.text, &unsent_note, tr);
+            if !text.is_empty() {
+                extra["message"] = stopped(&text);
             }
-            frames.push(r.chat("aborted", extra));
+            let other_text = with_note(&r.text, &unsent_note, !tr);
+            frames.push(in_both(r.chat("aborted", extra), tr, |p| {
+                if other_text != text {
+                    p["message"] = stopped(&other_text);
+                }
+            }));
         } else {
             status = "done";
             frames.push(r.lifecycle("end", json!({})));
@@ -1704,7 +1798,7 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
     // A failed run's key is not remembered: the same message sent again (a retry, or a send the UI made with the key
     // it had before the failure) must start a new run instead of being answered "ok" and silently dropped.
     if error.is_none() {
-        ctx.remember_done(&oc_run);
+        ctx.remember_done(&session_id, &oc_run);
     }
     lk(&ctx.seq).remove(&session_id);
     for f in frames {
@@ -1713,8 +1807,12 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
     if let Ok(Some(meta)) = ctx.deps.store.get_session(&session_id).await {
         ctx.emit_session_changed(&meta, "run-end").await;
     }
+    drop(finishing);
     if parent.is_none() {
-        crate::send::drain_queue(ctx, &session_id).await;
+        // Not awaited: the send lock may be held by a delete that waits for more events of this chat, and this task is
+        // the one that handles them.
+        let ctx = ctx.clone();
+        tokio::spawn(async move { crate::send::drain_queue(&ctx, &session_id).await });
     }
 }
 
@@ -1825,24 +1923,19 @@ mod tests {
     }
 
     #[test]
-    fn stashed_notices_reach_the_next_run() {
-        // far from the real clock, so notices other tests stash meanwhile (stamped with `now()`) never match
+    fn a_kept_notice_reaches_its_own_run_only() {
         let t0 = 1_000_000;
-        let stash = |at: i64, l: NoticeLevel, m: &str| lk(pending_notices()).push((at, l, m.to_string()));
-        lk(pending_notices()).clear();
-        // `edit_and_resend` warns, then starts an ordinary run right away: the warning must not be dropped
-        stash(t0, NoticeLevel::Warn, "restore warning");
-        stash(t0, NoticeLevel::Info, "Checkpoint restored");
-        assert!(take_pending_notices(false, false, t0 + 10).is_empty(), "a sub-agent's run takes nothing");
-        let got = take_pending_notices(false, true, t0 + 10);
+        let stash = |run: &str, m: &str| lk(pending_notices()).entry(run.into()).or_default().push((t0, NoticeLevel::Warn, m.to_string()));
+        // `edit_and_resend` warns, then starts its run: the warning must not be dropped, nor shown in another chat
+        stash("kept-run-1", "restore warning");
+        assert!(take_pending_notices("kept-run-2", t0 + 10).is_empty(), "another run takes nothing");
+        let got = take_pending_notices("kept-run-1", t0 + 20);
         assert_eq!(got.iter().map(|(_, m)| m.as_str()).collect::<Vec<_>>(), ["restore warning"]);
-        assert!(take_pending_notices(false, true, t0 + 20).is_empty(), "taken once");
-        // the info notice stays for a slash command's run, which takes everything fresh
-        assert_eq!(take_pending_notices(true, true, t0 + 30).len(), 1);
-        // old notices are dropped
-        stash(t0, NoticeLevel::Error, "old");
-        assert!(take_pending_notices(false, true, t0 + RUN_NOTICE_WINDOW_MS + 1).is_empty());
-        assert!(take_pending_notices(true, true, t0 + SLASH_NOTICE_WINDOW_MS + 1).is_empty());
+        assert!(take_pending_notices("kept-run-1", t0 + 30).is_empty(), "taken once");
+        // the notice of a run that never came is dropped
+        stash("kept-run-3", "old");
+        take_pending_notices("kept-run-4", t0 + RUN_NOTICE_WINDOW_MS + 1);
+        assert!(!lk(pending_notices()).contains_key("kept-run-3"));
     }
 
     #[test]
@@ -2117,10 +2210,23 @@ mod tests {
 
     #[test]
     fn non_shell_approvals_show_their_input() {
-        assert_eq!(args_suffix("demo_cleanup", &json!({ "path": "target" })), " path=target");
-        assert_eq!(args_suffix("Delete target", &json!({ "path": "target" })), "", "already in the summary");
-        assert_eq!(args_suffix("x", &json!({ "n": 3, "skip": null })), " n=3");
-        assert!(args_suffix("x", &json!({ "s": "a".repeat(500) })).chars().count() < 220);
+        assert_eq!(args_suffix("cleanup", "demo_cleanup", &json!({ "path": "target" })), " path=target");
+        assert_eq!(args_suffix("cleanup", "Delete target", &json!({ "path": "target" })), "", "already in the summary");
+        assert_eq!(args_suffix("t", "x", &json!({ "n": 3, "skip": null })), " n=3");
+        assert!(args_suffix("t", "x", &json!({ "s": "a".repeat(500) })).chars().count() < 220);
+        // an install card shows the command that runs and nothing else; a council step has no inner flags in its text
+        assert_eq!(args_suffix(LOCAL_INSTALL_TOOL, "brew install --cask lm-studio", &json!({ "runtime": "lmstudio" })), "");
+        assert_eq!(args_suffix("test", "[test] cargo test", &json!({ "action": "test", "council": true, "timeoutMs": 900_000 })), "");
+    }
+
+    #[test]
+    fn a_council_card_expires_when_the_council_gives_up() {
+        let six_hours = 6 * 3_600_000;
+        assert_eq!(approval_ttl_ms(six_hours, &json!({ "council": true, "timeoutMs": 900_000 })), 900_000);
+        assert_eq!(approval_ttl_ms(60_000, &json!({ "council": true, "timeoutMs": 900_000 })), 60_000, "the gate still gives up first");
+        assert_eq!(approval_ttl_ms(six_hours, &json!({ "council": true })), six_hours);
+        // a tool's own argument of that name means something else
+        assert_eq!(approval_ttl_ms(six_hours, &json!({ "timeoutMs": 5 })), six_hours);
         assert!(is_shell_tool("bash") && !is_shell_tool("demo_cleanup"));
     }
 

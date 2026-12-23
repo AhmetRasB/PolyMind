@@ -64,6 +64,12 @@ pub(crate) fn change_event(method: &str, params: &Value, payload: &Value) -> Opt
 
 /// Broadcast the change event of a successful call, if it has one.
 pub(crate) fn after_method(ctx: &UiCtx, method: &str, params: &Value, payload: &Value) {
+    if method == "polymind.remote.devices.rename" {
+        // the phone's live sessions carry the new name from now on (approval cards, activity log, connected screens)
+        if let (Some(id), Some(name)) = (payload["device"]["id"].as_str(), payload["device"]["name"].as_str()) {
+            crate::clients::rename_phone(&ctx.boot_id, id, name);
+        }
+    }
     if let Some((event, body)) = change_event(method, params, payload) {
         ctx.emit_event(event, body);
     }

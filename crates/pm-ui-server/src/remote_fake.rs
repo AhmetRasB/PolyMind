@@ -22,6 +22,8 @@ struct State {
     revoked: Vec<String>,
     events: Option<RemoteEvents>,
     notified: u32,
+    /// Gateway sessions open right now, by device id: what makes a phone "online" once it has connected here.
+    sessions: std::collections::HashMap<String, u32>,
     /// Ids handed to paired phones so far: never reused, not even after a revoke.
     next_device: u32,
     next_offer: u32,
@@ -47,6 +49,19 @@ impl State {
             let extra = self.audit.len() - MAX_AUDIT;
             self.audit.drain(..extra);
         }
+    }
+}
+
+/// Remote access went off (switched off or signed out). As with the real service, no phone stays connected and a phone
+/// that waits for approval is gone.
+fn link_down(s: &mut State) {
+    let t = now();
+    for d in s.devices.iter_mut().filter(|d| d.online) {
+        d.online = false;
+        d.last_seen_ms = Some(t);
+    }
+    if let Some((_, _, st)) = s.offer.as_mut().filter(|(_, _, st)| !is_final(*st)) {
+        *st = PairingState::Failed;
     }
 }
 
@@ -89,6 +104,7 @@ impl FakeRemote {
             revoked: Vec::new(),
             events: None,
             notified: 0,
+            sessions: Default::default(),
             next_device: 3,
             next_offer: 0,
             known_devices_only: false,
@@ -174,19 +190,10 @@ impl Default for FakeRemote {
     }
 }
 
-/// Control characters, bidi overrides and isolates, invisible spaces: a name with them can pose as another one (same rule
-/// as the real service and the relay; emoji joiners stay allowed).
-fn name_char_refused(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}')
-}
-
-/// 1 to 64 characters after trimming, none of [`name_char_refused`] (same rule as the real service).
+/// 1 to 64 characters after trimming, nothing invisible: the shared rule, as in the real service.
 fn valid_name(name: &str) -> RemoteResult<String> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(name_char_refused) {
-        return Err(RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters"));
-    }
-    Ok(name.to_string())
+    use pm_remote_proto::names;
+    names::valid_name(name, names::DEVICE_NAME_MAX).ok_or_else(|| RemoteError::new(codes::BAD_REQUEST, "the name must be 1 to 64 printable characters"))
 }
 
 fn is_final(st: PairingState) -> bool {
@@ -326,6 +333,7 @@ impl RemoteControl for FakeRemote {
             s.signed_in = false;
             s.enabled = false;
             s.settings.enabled = false;
+            link_down(&mut s);
         }
         Ok(())
     }
@@ -378,6 +386,9 @@ impl RemoteControl for FakeRemote {
         if let Some(v) = p.enabled {
             s.enabled = v;
             s.settings.enabled = v;
+            if !v {
+                link_down(&mut s);
+            }
         }
         if let Some(v) = device_name {
             s.settings.device_name = v;
@@ -433,13 +444,18 @@ impl RemoteControl for FakeRemote {
         let mut s = self.st();
         let d = s.devices.iter_mut().find(|d| d.id == id).ok_or_else(|| RemoteError::new(codes::DEVICE_NOT_FOUND, "no such device"))?;
         d.name = name;
-        Ok(d.clone())
+        let d = d.clone();
+        let link_up = s.signed_in && s.enabled;
+        Ok(shown(&d, link_up))
     }
 
     async fn pairing_start(&self, mode: PairMode) -> RemoteResult<PairingOffer> {
         let mut s = self.st();
         if !s.signed_in {
             return Err(not_signed_in());
+        }
+        if !s.enabled {
+            return Err(RemoteError::new(codes::UNAVAILABLE, "this computer is not connected to the relay"));
         }
         if s.devices.len() >= 3 {
             return Err(RemoteError::new(codes::LIMIT_REACHED, "3 phones per account"));
@@ -495,7 +511,8 @@ impl RemoteControl for FakeRemote {
         }
         let n = s.next_device;
         s.next_device += 1;
-        let d = device(&format!("{n:a>32}"), &name, grant.scope, grant.approve_dangerous, true, 0);
+        // paired, but it has not connected yet
+        let d = RemoteDevice { last_seen_ms: None, ..device(&format!("{n:a>32}"), &name, grant.scope, grant.approve_dangerous, false, 0) };
         s.devices.push(d.clone());
         if let Some((_, _, st)) = s.offer.as_mut() {
             *st = PairingState::Approved;
@@ -534,7 +551,27 @@ impl RemoteControl for FakeRemote {
     }
 
     fn record_audit(&self, rec: AuditRecord) {
-        self.st().push_audit(rec.device_id, rec.device_name, rec.event, rec.method, rec.approval_id);
+        let mut session_changed = false;
+        {
+            let mut s = self.st();
+            if let (Some(id), "connected" | "disconnected") = (&rec.device_id, rec.event) {
+                let open = s.sessions.entry(id.clone()).or_default();
+                *open = if rec.event == "connected" { *open + 1 } else { open.saturating_sub(1) };
+                let online = *open > 0;
+                if let Some(d) = s.devices.iter_mut().find(|d| &d.id == id) {
+                    d.online = online;
+                    d.last_seen_ms = Some(now());
+                    session_changed = true;
+                }
+            }
+            s.push_audit(rec.device_id, rec.device_name, rec.event, rec.method, rec.approval_id);
+        }
+        // the real service tells the page about both, too
+        self.changed("audit");
+        if session_changed {
+            self.changed("devices");
+            self.changed("status");
+        }
     }
 
     fn notify(&self, _kind: &str) {
@@ -667,7 +704,7 @@ mod tests {
     async fn names_are_validated() {
         let f = FakeRemote::new();
         let id = f.list_devices().await.unwrap()[0].id.clone();
-        for bad in ["", "   ", "a\u{7}b", "\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2067}b"] {
+        for bad in ["", "   ", "a\u{7}b", "\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2067}b", "\u{2060}", "\u{200C}", "\u{200D}", "\u{3164}", "iPhone\u{2060}15"] {
             assert_eq!(f.rename_device(&id, bad).await.unwrap_err().code, codes::BAD_REQUEST, "{bad:?}");
         }
         let long = "x".repeat(65);
@@ -733,5 +770,34 @@ mod tests {
         f.set_device_grant(&id, DeviceGrant::new(Scope::Full, false)).await.unwrap();
         let ev = f.audit_events();
         assert_eq!(&ev[ev.len() - 2..], ["scope_changed", "dangerous_blocked"]);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_pairing_ends_with_the_link_and_a_new_phone_is_offline_until_it_connects() {
+        let f = FakeRemote::new();
+        let offer = f.pairing_start(PairMode::Qr).await.unwrap();
+        for _ in 0..3 {
+            f.pairing_status(&offer.pair_id).await.unwrap();
+        }
+        f.sign_out().await.unwrap();
+        let e = f.pairing_approve(&offer.pair_id, DeviceGrant::new(Scope::Full, true), None).await.unwrap_err();
+        assert_eq!(e.code, codes::PAIRING_NOT_FOUND);
+        assert_eq!(f.pairing_status(&offer.pair_id).await.unwrap().state, PairingState::Failed);
+
+        let f = FakeRemote::new();
+        let d = pair(&f, None).await.unwrap();
+        assert_eq!((d.online, d.last_seen_ms), (false, None));
+        let session = |event| AuditRecord { device_id: Some(d.id.clone()), device_name: Some(d.name.clone()), event, method: None, approval_id: None };
+        let online = || async { f.list_devices().await.unwrap().iter().find(|x| x.id == d.id).unwrap().online };
+        // two sessions at once: online until the last one ends
+        f.record_audit(session("connected"));
+        f.record_audit(session("connected"));
+        f.record_audit(session("disconnected"));
+        assert!(online().await);
+        f.record_audit(session("disconnected"));
+        assert!(!online().await);
+        // switched off: no new offer either
+        f.update_settings(RemoteSettingsPatch { enabled: Some(false), ..Default::default() }).await.unwrap();
+        assert_eq!(f.pairing_start(PairMode::Qr).await.unwrap_err().code, codes::UNAVAILABLE);
     }
 }

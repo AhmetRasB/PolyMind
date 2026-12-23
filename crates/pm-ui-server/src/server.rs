@@ -97,7 +97,7 @@ impl UiServer {
         let app = AxumRouter::new().fallback(any(handler)).with_state(self.ctx.clone());
         tasks.push(tokio::spawn(async move {
             // every socket gets a read budget that applies between the WebSocket upgrade and the token check (S2-76)
-            let listener = crate::read_gate::GatedListener(listener);
+            let listener = crate::read_gate::GatedListener::new(listener);
             let _ = axum::serve(listener, app.into_make_service_with_connect_info::<crate::read_gate::ConnGate>())
                 .with_graceful_shutdown(async move {
                     let _ = rx.await;
@@ -366,7 +366,9 @@ async fn serve_static(root: PathBuf, url_path: String, head: bool) -> Response {
     .await;
     match res {
         Ok(Some((bytes, mime, csp))) => {
-            let mut r = secure(Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, mime), if head { Body::empty() } else { Body::from(bytes) });
+            // HEAD names the length GET would send
+            let builder = Response::builder().status(StatusCode::OK).header(header::CONTENT_TYPE, mime).header(header::CONTENT_LENGTH, bytes.len());
+            let mut r = secure(builder, if head { Body::empty() } else { Body::from(bytes) });
             if let Some(v) = csp.and_then(|c| HeaderValue::from_str(&c).ok()) {
                 r.headers_mut().insert(header::CONTENT_SECURITY_POLICY, v);
             }
@@ -379,6 +381,19 @@ async fn serve_static(root: PathBuf, url_path: String, head: bool) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// qa7 system 10: HEAD names the length GET would send.
+    #[tokio::test]
+    async fn head_has_the_length_of_get() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "<html><head></head><body>hi</body></html>").unwrap();
+        let get = serve_static(dir.path().into(), "/".into(), false).await;
+        let head = serve_static(dir.path().into(), "/".into(), true).await;
+        assert_eq!(get.headers()[header::CONTENT_LENGTH], head.headers()[header::CONTENT_LENGTH]);
+        let body = axum::body::to_bytes(get.into_body(), 1 << 20).await.unwrap();
+        assert_eq!(head.headers()[header::CONTENT_LENGTH], body.len().to_string().as_str());
+        assert!(axum::body::to_bytes(head.into_body(), 1 << 20).await.unwrap().is_empty());
+    }
 
     #[test]
     fn origin_policy() {

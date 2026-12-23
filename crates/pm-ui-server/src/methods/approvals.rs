@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use pm_remote_proto::Scope;
 use pm_types::{PermissionDecision, SessionMeta};
 use serde_json::{json, Value};
 
@@ -14,6 +15,7 @@ use crate::remote::{codes, AuditRecord, ConfirmEnd, Confirmation};
 use crate::translate::ApprovalKind;
 use crate::wire::*;
 
+// `approval.get` is answered here too; `empties::METHODS` advertises it.
 pub const METHODS: &[&str] = &["exec.approval.grants.list", "exec.approval.grants.revoke", "approval.history"];
 
 const HISTORY_MAX: usize = 300;
@@ -29,6 +31,16 @@ fn clip(s: &str, max: usize) -> String {
 
 fn stale(id: &str) -> RpcError {
     RpcError::invalid(format!("unknown or expired approval id: {id}")).with_details(json!({ "reason": "APPROVAL_NOT_FOUND", "code": "APPROVAL_NOT_FOUND" }))
+}
+
+/// A decision the request does not offer ("Always allow" of a dangerous action) is refused: the engine would run the
+/// action once, but the history would record a permission nobody has. Deny is always possible.
+fn check_offered(info: &crate::translate::ApprovalInfo, wire: &str) -> Result<(), RpcError> {
+    let offered = info.payload["request"]["allowedDecisions"].as_array();
+    if wire == "deny" || offered.is_none_or(|o| o.iter().any(|d| d == wire)) {
+        return Ok(());
+    }
+    Err(RpcError::invalid(format!("this approval does not offer {wire}")).with_detail_code("APPROVAL_DECISION_NOT_OFFERED"))
 }
 
 /// Who answered an approval (`resolver` of the history row).
@@ -73,12 +85,30 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     let wire = p_str(p, "decision").ok_or_else(|| RpcError::invalid("decision required"))?;
     decision_from_wire(wire, p_str(p, "note")).ok_or_else(|| RpcError::invalid(format!("invalid decision: {wire}")))?;
     let note = p_str(p, "note");
+    let info = lk(&ctx.approvals).get(id).cloned();
+    if let Some(info) = &info {
+        check_offered(info, wire)?;
+    }
     let Principal::Device { id: device_id, name: device_name, approve_dangerous, .. } = principal else {
-        // the user answers at the computer: a phone confirmation waiting for this approval is moot
-        close_confirmation(ctx, id, ConfirmEnd::Closed);
-        return apply(ctx, id, wire, note, Resolver::Local).await;
+        // the user answers at the computer: a phone confirmation waiting for this approval is moot. It is taken first
+        // (the engine's own "resolved" event would close it without saying who answered).
+        let waiting = lk(&ctx.confirmations).remove(id);
+        let out = apply(ctx, id, wire, note, Resolver::Local).await;
+        if let Some(c) = waiting {
+            let event = match (&out, wire) {
+                (Err(_), _) => CONFIRM_CLOSED,
+                (Ok(_), "deny") => "approval_declined",
+                (Ok(_), _) => "approval_confirmed",
+            };
+            audit(ctx, Some((&c.device_id, &c.device_name)), event, None, Some(id));
+            emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
+        }
+        return out;
     };
-    let dangerous = lk(&ctx.approvals).get(id).is_some_and(|i| i.dangerous);
+    // the name the user gave the phone since it connected
+    let renamed = crate::clients::phone_name(&ctx.boot_id, device_id);
+    let device_name = renamed.as_deref().unwrap_or(device_name);
+    let dangerous = info.is_some_and(|i| i.dangerous);
     if wire == "deny" || !dangerous || *approve_dangerous {
         let out = apply(ctx, id, wire, note, Resolver::Remote { device_id, device_name }).await;
         if out.is_ok() {
@@ -91,7 +121,7 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     request_confirmation(ctx, device_id, device_name, id, wire, note)
 }
 
-/// The history row of an approval (`status`, `decision`, `reason` are set by the caller).
+/// The history row of an approval (`status`, `decision`, `reason` are set by the caller), as resolved now.
 fn snapshot(id: &str, info: &crate::translate::ApprovalInfo) -> Value {
     let req = &info.payload["request"];
     let presentation = match info.kind {
@@ -198,6 +228,10 @@ fn unanswered_reason(now_ms: i64, expires_at: i64) -> &'static str {
 }
 
 // ------------------------------------------------------------------ desktop confirmation of phone decisions
+
+/// Activity row: a phone's request ended without an answer to it (the chat was stopped, another phone answered, or the
+/// phone lost its access).
+const CONFIRM_CLOSED: &str = "approval_confirm_closed";
 
 fn audit(ctx: &UiCtx, device: Option<(&str, &str)>, event: &'static str, method: Option<&str>, approval_id: Option<&str>) {
     ctx.remote().record_audit(AuditRecord {
@@ -336,11 +370,40 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
     Err(needs_confirm(id, expires))
 }
 
-/// Drop the confirmation of `id` (if any) and tell the desktop UI. No audit row: the caller says why.
+/// Drop the confirmation of `id` (if any), write how the phone's request ended and tell the desktop UI. For an approval
+/// that ended without the user answering the phone's request (see [`resolve_as`] and [`confirm`] for those).
 pub(crate) fn close_confirmation(ctx: &UiCtx, id: &str, end: ConfirmEnd) -> Option<Confirmation> {
     let c = lk(&ctx.confirmations).remove(id)?;
+    audit(ctx, Some((&c.device_id, &c.device_name)), CONFIRM_CLOSED, None, Some(id));
     emit_confirmation(ctx, id, end.as_str(), None);
     Some(c)
+}
+
+/// A phone was renamed: its waiting confirmations name it anew, in every open dialog.
+pub(crate) fn rename_phone(ctx: &UiCtx, device_id: &str, name: &str) {
+    let renamed: Vec<Confirmation> = lk(&ctx.confirmations)
+        .values_mut()
+        .filter(|c| c.device_id == device_id && c.device_name != name)
+        .map(|c| {
+            c.device_name = name.to_string();
+            c.clone()
+        })
+        .collect();
+    for c in renamed {
+        let Some(info) = lk(&ctx.approvals).get(&c.approval_id).cloned() else { continue };
+        emit_pending(ctx, &c.approval_id, confirmation_value_from(&info, &c, false), confirmation_value_from(&info, &c, true));
+    }
+}
+
+/// May this phone still have a dangerous action allowed? Not when it was removed, may no longer answer approvals, or
+/// remote access was switched off (or signed out) by the service itself since it asked.
+async fn phone_may_ask(ctx: &UiCtx, device_id: &str) -> bool {
+    let remote = ctx.remote();
+    if remote.device_revoked(device_id) || remote.live_grant(device_id).is_some_and(|g| g.scope < Scope::Approve) {
+        return false;
+    }
+    let st = remote.status().await;
+    !st.available || (st.signed_in && st.enabled)
 }
 
 pub(crate) fn pending_confirmation_count(ctx: &UiCtx) -> usize {
@@ -363,8 +426,9 @@ pub(crate) fn pending_confirmations(ctx: &UiCtx) -> Vec<Value> {
 
 /// `polymind.remote.confirmApproval` (local principal only): the user at the computer answers a phone's dangerous allow.
 pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcResult {
+    let not_waiting = || RpcError::invalid("no phone confirmation is waiting for this approval").with_detail_code("REMOTE_CONFIRMATION_NOT_FOUND");
     let Some(c) = lk(&ctx.confirmations).remove(id) else {
-        return Err(RpcError::invalid("no phone confirmation is waiting for this approval").with_detail_code("REMOTE_CONFIRMATION_NOT_FOUND"));
+        return Err(not_waiting());
     };
     let who = Some((c.device_id.as_str(), c.device_name.as_str()));
     if !confirm {
@@ -373,12 +437,19 @@ pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcRes
         emit_confirmation(ctx, id, ConfirmEnd::Declined.as_str(), None);
         return r.map(|_| json!({ "declined": true }));
     }
+    if !phone_may_ask(ctx, &c.device_id).await {
+        let _ = apply(ctx, id, "deny", Some("the phone no longer has access"), Resolver::Local).await;
+        audit(ctx, who, CONFIRM_CLOSED, None, Some(id));
+        emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
+        return Err(not_waiting());
+    }
     let r = apply(ctx, id, &c.decision, c.note.as_deref(), Resolver::RemoteConfirmed { device_id: &c.device_id, device_name: &c.device_name }).await;
     if r.is_ok() {
         audit(ctx, who, "approval_confirmed", None, Some(id));
         emit_confirmation(ctx, id, ConfirmEnd::Confirmed.as_str(), None);
     } else {
         // the approval is gone (answered or expired meanwhile)
+        audit(ctx, who, CONFIRM_CLOSED, None, Some(id));
         emit_confirmation(ctx, id, ConfirmEnd::Closed.as_str(), None);
     }
     r
@@ -387,10 +458,36 @@ pub(crate) async fn confirm(ctx: &Arc<UiCtx>, id: &str, confirm: bool) -> RpcRes
 pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     match method {
         "approval.history" => Some(history(ctx, p)),
+        "approval.get" => Some(get(ctx, p)),
         "exec.approval.grants.list" => Some(grants_list(ctx).await),
         "exec.approval.grants.revoke" => Some(grants_revoke(ctx, p).await),
         _ => None,
     }
+}
+
+/// `approval.get`: one approval, waiting or already answered. With `includeReviewEvidence` a waiting edit also carries its
+/// whole diff (the card shows at most 16 KB of it).
+fn get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    // answered first: for a moment after the answer the engine still lists the request
+    if let Some(row) = lk(&ctx.approval_log).iter().find(|a| a["id"].as_str() == Some(id)) {
+        return Ok(json!({ "approval": row }));
+    }
+    let info = lk(&ctx.approvals).get(id).cloned().ok_or_else(|| stale(id))?;
+    let mut approval = snapshot(id, &info);
+    if let Some(o) = approval.as_object_mut() {
+        o.remove("resolvedAtMs");
+    }
+    approval["status"] = json!("pending");
+    let diff = info.full_diff.as_deref().filter(|d| !d.trim().is_empty());
+    if diff.is_some() && info.kind == ApprovalKind::Plugin {
+        approval["presentation"]["hasReviewEvidence"] = json!(true);
+    }
+    let mut out = json!({ "approval": approval, "canDecide": true });
+    if let (Some(d), true) = (diff, p_bool(p, "includeReviewEvidence") == Some(true)) {
+        out["reviewEvidence"] = json!(d);
+    }
+    Ok(out)
 }
 
 /// `approval.history`: newest first, `limit` rows (1-100, default 50) per page. `nextCursor` is the id of the last row

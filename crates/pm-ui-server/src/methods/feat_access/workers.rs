@@ -39,7 +39,7 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
     if let Some(gw) = &ctx.deps.gateway {
         for (id, started) in gw.running_automations() {
             let session = gw.running_automation_session(&id);
-            let name = gw.get_automation(&id).map(|a| a.name).unwrap_or_else(|| id.clone());
+            let name = gw.get_automation(&id).map(|a| a.name).or_else(|| super::super::feat_automation::removed_name(&id)).unwrap_or_default();
             autos.push(RunningAutomation { id, name, started, session });
         }
     }
@@ -56,7 +56,10 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
         let mut row = json!({ "kind": "run", "id": run_id, "title": title, "sessionId": session_id, "sessionKey": key_of(ctx, &agents, &session_id).await, "depth": depth, "startedAt": Value::Null });
         if let Some(i) = owner {
             claimed[i] = true;
-            row["title"] = json!(autos[i].name);
+            // a run whose automation is gone keeps its chat's title
+            if !autos[i].name.is_empty() {
+                row["title"] = json!(autos[i].name);
+            }
             row["automationId"] = json!(autos[i].id);
             row["startedAt"] = json!(autos[i].started);
         }
@@ -104,17 +107,21 @@ pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "ts": now(), "running": running, "automations": automations, "recent": recent }))
 }
 
+/// A refused stop, with a stable code and in the language of the window that asked.
+fn refused(ctx: &UiCtx, code: &str, en: &str, tr: &str) -> RpcError {
+    RpcError::invalid(if crate::translate::prefers_turkish(ctx) { tr } else { en }).with_detail_code(code)
+}
+
 /// Stop one run: `{kind:"run", id}` (a run with no window) or `{kind:"council", id}`.
 pub(super) async fn stop(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let kind = p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required (run | council)"))?;
-    let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id required"))?;
+    let kind = p_str(p, "kind").ok_or_else(|| refused(ctx, "BACKGROUND_RUN_KIND", "kind required (run or council)", "Tür gerekli (run ya da council)."))?;
+    let id = p_str(p, "id").ok_or_else(|| refused(ctx, "BACKGROUND_RUN_ID_REQUIRED", "id required", "Kimlik gerekli."))?;
     match kind {
         "run" => {
             // Only runs that really are windowless can be stopped from here.
             if !ctx.deps.engine.headless_runs().iter().any(|(r, _, _)| r == id) {
                 // usually the run just finished on its own while the user confirmed the stop
-                let msg = if crate::translate::prefers_turkish(ctx) { "Bu çalıştırma zaten bitti." } else { "This run has already finished." };
-                return Err(RpcError::invalid(msg));
+                return Err(refused(ctx, "BACKGROUND_RUN_ENDED", "This run has already finished.", "Bu çalıştırma zaten bitti."));
             }
             // The engine ends the run as cancelled; an automation's history then records it as stopped
             // (`Engine::run_headless_outcome`).
@@ -122,10 +129,10 @@ pub(super) async fn stop(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Ok(json!({ "kind": kind, "id": id, "stopped": true }))
         }
         "council" => {
-            let r = super::super::polymind_council::dispatch(ctx, "polymind.council.abort", &json!({ "runId": id })).await.ok_or_else(|| RpcError::unavailable("council is not available"))??;
+            let r = super::super::polymind_council::dispatch(ctx, "polymind.council.abort", &json!({ "runId": id })).await.ok_or_else(|| refused(ctx, "BACKGROUND_RUN_KIND", "kind must be run or council", "Tür run ya da council olmalı."))??;
             Ok(json!({ "kind": kind, "id": id, "stopped": r.get("aborted").and_then(Value::as_bool).unwrap_or(false) }))
         }
-        _ => Err(RpcError::invalid("kind must be run or council")),
+        _ => Err(refused(ctx, "BACKGROUND_RUN_KIND", "kind must be run or council", "Tür run ya da council olmalı.")),
     }
 }
 

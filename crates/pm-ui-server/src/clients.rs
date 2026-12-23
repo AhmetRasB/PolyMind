@@ -35,6 +35,8 @@ pub struct ClientInfo {
 
 struct Entry {
     info: ClientInfo,
+    /// The phone's name, for a phone session (its label is this name with "via relay").
+    phone: Option<String>,
     kick: Arc<Notify>,
 }
 
@@ -47,8 +49,32 @@ fn with<R>(f: impl FnOnce(&mut HashMap<String, HashMap<String, Entry>>) -> R) ->
     f(&mut registry().lock().unwrap_or_else(|e| e.into_inner()))
 }
 
-fn s(v: &Value, k: &str) -> Option<String> {
-    v.get(k).and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(|x| x.chars().take(200).collect())
+/// Longest text kept of what a client says about itself.
+const MAX_TEXT: usize = 200;
+
+/// A text the client sent about itself, as one readable line: it goes to the log and to every other window, so line
+/// breaks, escape codes and invisible or direction-changing characters are dropped.
+pub(crate) fn clean(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).and_then(|x| pm_remote_proto::names::clean_name(x, MAX_TEXT))
+}
+
+fn is_turkish(locale: Option<&str>) -> bool {
+    locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"))
+}
+
+impl Entry {
+    /// The screen's name for a reader in Turkish or English.
+    fn label(&self, turkish: bool) -> String {
+        match &self.phone {
+            Some(name) if turkish => format!("{name} (aktarıcı üzerinden)"),
+            Some(name) => format!("{name} (via relay)"),
+            None => label_for(self.info.display_name.as_deref(), self.info.user_agent.as_deref(), &self.info.platform, &self.info.mode, Some(if turkish { "tr" } else { "en" })),
+        }
+    }
+
+    fn relabel(&mut self) {
+        self.info.label = self.label(is_turkish(self.info.locale.as_deref()));
+    }
 }
 
 /// A readable name for a client: "Chrome on macOS", "Polymind desktop", ...
@@ -70,7 +96,7 @@ pub fn label_for(display_name: Option<&str>, user_agent: Option<&str>, platform:
     } else {
         ""
     };
-    let turkish = locale.is_some_and(|l| l.to_ascii_lowercase().starts_with("tr"));
+    let turkish = is_turkish(locale);
     let app = if ua.contains("Tauri") || ua.contains("Polymind") {
         if turkish { "Polymind masaüstü" } else { "Polymind desktop" }
     } else if ua.contains("Edg/") {
@@ -102,24 +128,24 @@ pub fn label_for(display_name: Option<&str>, user_agent: Option<&str>, platform:
 /// Parse the `connect` request params into a [`ClientInfo`].
 pub fn info_from_connect(conn_id: &str, params: &Value, remote_ip: Option<String>, now_ms: i64) -> ClientInfo {
     let c = params.get("client").cloned().unwrap_or(Value::Null);
-    let platform = s(&c, "platform").unwrap_or_default();
-    let mode = s(&c, "mode").unwrap_or_default();
-    let display_name = s(&c, "displayName");
-    let user_agent = s(params, "userAgent");
-    let device_id = s(&c, "instanceId").unwrap_or_else(|| conn_id.to_string());
+    let platform = clean(&c, "platform").unwrap_or_default();
+    let mode = clean(&c, "mode").unwrap_or_default();
+    let display_name = clean(&c, "displayName");
+    let user_agent = clean(params, "userAgent");
+    let device_id = clean(&c, "instanceId").unwrap_or_else(|| conn_id.to_string());
     ClientInfo {
         conn_id: conn_id.to_string(),
         device_id,
-        client_id: s(&c, "id").unwrap_or_else(|| "ui".into()),
-        label: label_for(display_name.as_deref(), user_agent.as_deref(), &platform, &mode, s(params, "locale").as_deref()),
+        client_id: clean(&c, "id").unwrap_or_else(|| "ui".into()),
+        label: label_for(display_name.as_deref(), user_agent.as_deref(), &platform, &mode, clean(params, "locale").as_deref()),
         display_name,
         platform,
-        device_family: s(&c, "deviceFamily"),
-        version: s(&c, "version").unwrap_or_default(),
+        device_family: clean(&c, "deviceFamily"),
+        version: clean(&c, "version").unwrap_or_default(),
         mode,
         user_agent,
-        locale: s(params, "locale"),
-        time_zone: s(&c, "timeZone"),
+        locale: clean(params, "locale"),
+        time_zone: clean(&c, "timeZone"),
         remote_ip,
         connected_at: now_ms,
     }
@@ -137,6 +163,16 @@ impl ClientGuard {
     /// Completes when the user removed this client on the Devices page. Cancel-safe.
     pub async fn kicked(&self) {
         self.kick.notified().await;
+    }
+
+    /// The window shows another language now.
+    pub(crate) fn set_locale(&self, locale: &str) {
+        with(|r| {
+            if let Some(e) = r.get_mut(&self.server).and_then(|m| m.get_mut(&self.conn_id)) {
+                e.info.locale = Some(locale.to_string());
+                e.relabel();
+            }
+        });
     }
 }
 
@@ -156,12 +192,21 @@ impl Drop for ClientGuard {
 
 /// Add a connection to `server`'s list (`server` = `UiCtx::boot_id`).
 pub fn register(server: &str, info: ClientInfo) -> ClientGuard {
+    register_as(server, info, None)
+}
+
+/// [`register`], for a phone session with the phone's name.
+pub(crate) fn register_as(server: &str, info: ClientInfo, phone: Option<String>) -> ClientGuard {
     let kick = Arc::new(Notify::new());
-    let conn_id = info.conn_id.clone();
-    let label = info.label.clone();
-    tracing::info!(target: "pm_ui_server::clients", "screen connected: {} (version {}, {})", info.label, info.version, info.platform);
+    let mut entry = Entry { info, phone, kick: kick.clone() };
+    if entry.phone.is_some() {
+        entry.relabel();
+    }
+    let conn_id = entry.info.conn_id.clone();
+    let label = entry.info.label.clone();
+    tracing::info!(target: "pm_ui_server::clients", "screen connected: {} (version {}, {})", label, entry.info.version, entry.info.platform);
     with(|r| {
-        r.entry(server.to_string()).or_default().insert(conn_id.clone(), Entry { info, kick: kick.clone() });
+        r.entry(server.to_string()).or_default().insert(conn_id.clone(), entry);
     });
     ClientGuard { server: server.to_string(), conn_id, label, kick }
 }
@@ -171,6 +216,21 @@ pub fn list(server: &str) -> Vec<ClientInfo> {
     let mut v: Vec<ClientInfo> = with(|r| r.get(server).map(|m| m.values().map(|e| e.info.clone()).collect()).unwrap_or_default());
     v.sort_by(|a, b| a.connected_at.cmp(&b.connected_at).then_with(|| a.conn_id.cmp(&b.conn_id)));
     v
+}
+
+/// A phone was renamed: its live sessions carry the new name from now on.
+pub(crate) fn rename_phone(server: &str, device_id: &str, name: &str) {
+    with(|r| {
+        for e in r.get_mut(server).into_iter().flat_map(|m| m.values_mut()).filter(|e| e.phone.is_some() && e.info.device_id == device_id) {
+            e.phone = Some(name.to_string());
+            e.relabel();
+        }
+    });
+}
+
+/// The current name of a connected phone.
+pub(crate) fn phone_name(server: &str, device_id: &str) -> Option<String> {
+    with(|r| r.get(server)?.values().find(|e| e.info.device_id == device_id).and_then(|e| e.phone.clone()))
 }
 
 /// Ask every connection of `device_id` to close. Returns how many were asked.
@@ -228,9 +288,23 @@ pub fn presence_reset(server: &str, now_ms: i64, bump: bool) -> Value {
     json!({ "reset": true, "version": version, "keys": keys, "presence": presence })
 }
 
-/// Tell every open page that the list of connected screens changed.
+/// `presence` with the screen names in one language.
+fn named(server: &str, mut presence: Value, turkish: bool) -> Value {
+    for e in presence["presence"].as_array_mut().into_iter().flatten() {
+        let id = e["connectionId"].as_str().unwrap_or_default().to_string();
+        let Some(label) = with(|r| r.get(server)?.get(&id).map(|c| c.label(turkish))) else { continue };
+        e["text"] = json!(if turkish { format!("{label} bağlandı") } else { format!("{label} connected") });
+        e["host"] = json!(label);
+    }
+    presence
+}
+
+/// Tell every open page, in its own language, that the list of connected screens changed.
 pub(crate) fn broadcast_presence(ctx: &UiCtx) {
-    ctx.deps.hub.broadcast(OutFrame::new("presence", presence_reset(&ctx.boot_id, chrono::Utc::now().timestamp_millis(), true)));
+    let list = presence_reset(&ctx.boot_id, chrono::Utc::now().timestamp_millis(), true);
+    let tr = named(&ctx.boot_id, list.clone(), true);
+    let en = named(&ctx.boot_id, list, false);
+    ctx.deps.hub.broadcast(crate::translate::in_both(OutFrame::new("presence", en), false, |p| *p = tr));
 }
 
 #[cfg(test)]
@@ -271,6 +345,31 @@ mod tests {
         drop(b);
         assert!(list("srv-c").is_empty());
         assert_eq!(list("srv-d").len(), 1);
+    }
+
+    /// qa7 system 7: what a client says about itself cannot forge a log line or hide characters.
+    #[test]
+    fn client_texts_are_one_clean_line() {
+        let i = info_from_connect("c", &json!({ "client": { "displayName": "Good\n2026 ERROR forged\u{202e} line", "platform": "p\u{1b}[31m", "version": "1\r\n2" }, "locale": "tr\n" }), None, 1);
+        for t in [&i.label, i.display_name.as_ref().unwrap(), &i.platform, &i.version, i.locale.as_ref().unwrap()] {
+            assert!(!t.chars().any(|c| c.is_control() || c == '\u{202e}'), "{t:?}");
+        }
+        assert!(i.label.starts_with("Good") && i.label.ends_with("line"), "{}", i.label);
+    }
+
+    /// qa7 access 3 and 8: a renamed phone has its new name at once, and each reader gets the list in its language.
+    #[test]
+    fn a_phone_is_named_by_its_current_name_in_each_language() {
+        let mut info = info_from_connect("conn-ph", &json!({ "locale": "tr" }), None, 5);
+        info.device_id = "phone-1".into();
+        let g = register_as("srv-ph", info, Some("Old".into()));
+        assert_eq!(list("srv-ph")[0].label, "Old (aktarıcı üzerinden)");
+        rename_phone("srv-ph", "phone-1", "New");
+        assert_eq!(phone_name("srv-ph", "phone-1").as_deref(), Some("New"));
+        let text = |tr| named("srv-ph", presence_reset("srv-ph", 1, false), tr)["presence"][0]["text"].clone();
+        assert_eq!((text(true), text(false)), (json!("New (aktarıcı üzerinden) bağlandı"), json!("New (via relay) connected")));
+        g.set_locale("en-US");
+        assert_eq!(list("srv-ph")[0].label, "New (via relay)");
     }
 
     #[test]

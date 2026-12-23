@@ -19,6 +19,7 @@ use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::users::name_key;
 use crate::convert::{parse_target, target_to_ref};
 use crate::ctx::UiCtx;
 use crate::wire::*;
@@ -682,8 +683,13 @@ async fn valid_branch_name(root: &Path, name: &str) -> bool {
     plain_branch_name(name) && git(root, &["check-ref-format", "--branch", name]).await.is_ok()
 }
 
+/// A name for a branch made here. Branches that exist already are taken as they are.
+async fn valid_new_branch_name(root: &Path, name: &str) -> bool {
+    !name.chars().any(super::users::hidden_name_char) && valid_branch_name(root, name).await
+}
+
 /// The folders `create_dir_all(dir)` would create, deepest first, so a failed create can take them away again.
-fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
+pub(super) fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut cur = Some(dir);
     while let Some(d) = cur {
@@ -697,11 +703,13 @@ fn missing_dirs(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Removes the folders a failed create made, deepest first. `remove_dir` only removes empty folders, so nothing a
-/// user or git put there is ever lost.
-fn remove_new_dirs(dirs: &[PathBuf]) {
+/// user or git put there is ever lost. A folder that was never made (the create failed half way) is passed over.
+pub(super) fn remove_new_dirs(dirs: &[PathBuf]) {
     for d in dirs {
-        if std::fs::remove_dir(d).is_err() {
-            break;
+        match std::fs::remove_dir(d) {
+            Ok(()) => {}
+            Err(_) if !d.exists() => {}
+            Err(_) => break,
         }
     }
 }
@@ -889,6 +897,54 @@ async fn worktrees_branches(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(out)
 }
 
+/// One create, remove or prune at a time: git itself does not keep two of them apart. Two creates of one folder both
+/// pass the "is it empty" check, and the loser's cleanup then deletes the files of the winner. The folder can belong to
+/// two registered repositories, so there is one lock for all of them.
+fn worktree_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
+/// A folder given by the caller as git will report it: absolute, without `..`, links in the part that exists resolved.
+fn custom_worktree_path(custom: &str) -> Result<PathBuf, RpcError> {
+    use std::path::Component;
+    let bad = |m: &str| RpcError::invalid(m.to_string()).with_detail_code("BAD_PATH");
+    let given = Path::new(custom);
+    if !given.is_absolute() {
+        return Err(bad("The worktree folder must be an absolute path."));
+    }
+    if given.components().any(|c| c == Component::ParentDir) {
+        return Err(bad("The worktree folder must not contain '..'."));
+    }
+    let mut base: PathBuf = given.components().collect();
+    let mut new_names = Vec::new();
+    let mut path = loop {
+        if let Ok(real) = std::fs::canonicalize(&base) {
+            break super::users::clean_path(real);
+        }
+        let Some(name) = base.file_name().map(|n| n.to_os_string()) else {
+            return Err(bad("The worktree folder is on a disk that does not exist."));
+        };
+        if name.to_string_lossy().chars().any(super::users::hidden_name_char) {
+            return Err(bad("The worktree folder's name contains line breaks or invisible characters."));
+        }
+        new_names.push(name);
+        base.pop();
+    };
+    path.extend(new_names.iter().rev());
+    Ok(path)
+}
+
+/// Deletes the branch a failed `git worktree add -b` left behind: only while it still points at the commit it was made
+/// from (no work on it). git refuses by itself when the branch is checked out somewhere.
+async fn drop_unused_branch(root: &Path, branch: &str, start: &str) {
+    let commit = |r: String| async move { git(root, &["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]).await.ok() };
+    let tip = commit(format!("refs/heads/{branch}")).await;
+    if tip.is_some() && tip == commit(start.to_string()).await {
+        let _ = git(root, &["branch", "-D", "--", branch]).await;
+    }
+}
+
 async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (proj, root) = project_repo(ctx, p).await?;
     let name = req_str(p, "name")?;
@@ -902,24 +958,22 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("Pick either an existing branch to check out or a new branch name.").with_detail_code("PICK_BRANCH"));
     }
     let path: PathBuf = match p_str(p, "path").map(str::trim).filter(|s| !s.is_empty()) {
-        Some(custom) => {
-            let c = PathBuf::from(custom);
-            if !c.is_absolute() {
-                return Err(RpcError::invalid("The worktree folder must be an absolute path."));
-            }
-            c
-        }
+        Some(custom) => custom_worktree_path(custom)?,
         None => {
             let repo_name = root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "repo".into());
             let parent = root.parent().ok_or_else(|| RpcError::invalid("The repository has no parent folder to put worktrees in."))?;
             parent.join(format!("{repo_name}-worktrees")).join(name)
         }
     };
+    // Held to the end: the checks below must still be true when git runs.
+    let _one = worktree_lock().lock().await;
     if path.exists() && std::fs::read_dir(&path).map(|mut d| d.next().is_some()).unwrap_or(true) {
         return Err(RpcError::invalid(format!("{} already exists and is not empty.", path.display())).with_detail_code("EXISTS_NOT_EMPTY"));
     }
     let path_s = path.display().to_string();
     let used: Vec<RawWorktree> = raw_worktrees(&root).await.map_err(git_error)?;
+    // The branch this call makes and where it starts, to take it away again when git fails after making it.
+    let mut new_ref: Option<(String, String)> = None;
     // Every check runs before anything is written to disk; only then is the parent folder made.
     let add_args: Vec<String> = if let Some(b) = existing {
         if b.starts_with('-') || b.chars().any(|c| c.is_control()) || (!valid_branch_name(&root, b).await && !b.contains('/')) {
@@ -938,10 +992,14 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             if !remote_ok || !valid_branch_name(&root, local).await {
                 return Err(RpcError::invalid(format!("'{b}' is not a known branch.")).with_detail_code("UNKNOWN_BRANCH"));
             }
+            if git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{local}")]).await.is_ok() {
+                return Err(RpcError::invalid(format!("A branch named '{local}' already exists.")).with_detail_code("BRANCH_EXISTS"));
+            }
+            new_ref = Some((local.to_string(), format!("refs/remotes/{b}")));
             vec!["worktree".into(), "add".into(), "--track".into(), "-b".into(), local.into(), "--".into(), path_s.clone(), b.into()]
         }
     } else if let Some(nb) = new_branch {
-        if !valid_branch_name(&root, nb).await {
+        if !valid_new_branch_name(&root, nb).await {
             return Err(RpcError::invalid(format!("'{nb}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.")).with_detail_code("BAD_BRANCH"));
         }
         if git(&root, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{nb}")]).await.is_ok() {
@@ -951,6 +1009,7 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             let code = if base == "HEAD" { "NO_COMMITS" } else { "UNKNOWN_BASE" };
             return Err(RpcError::invalid(format!("'{base}' is not a known commit or branch.")).with_detail_code(code));
         }
+        new_ref = Some((nb.to_string(), base.to_string()));
         vec!["worktree".into(), "add".into(), "-b".into(), nb.into(), "--".into(), path_s.clone(), base.into()]
     } else {
         return Err(RpcError::invalid("Pick either an existing branch to check out or a new branch name."));
@@ -964,6 +1023,13 @@ async fn worktrees_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let args: Vec<&str> = add_args.iter().map(String::as_str).collect();
     if let Err(e) = git(&root, &args).await {
+        // git cleans up after its own failures, but not when it was stopped half way
+        if matches!(e, GitErr::Timeout) && !used.iter().any(|w| same_path(&w.path, &path_s)) {
+            let _ = git(&root, &["worktree", "remove", "--force", "--force", "--", &path_s]).await;
+        }
+        if let Some((branch, start)) = &new_ref {
+            drop_unused_branch(&root, branch, start).await;
+        }
         remove_new_dirs(&made);
         return Err(git_error(e));
     }
@@ -978,6 +1044,7 @@ async fn worktrees_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (_, root) = project_repo(ctx, p).await?;
     let target = req_str(p, "path")?;
     let force = p_bool(p, "force").unwrap_or(false);
+    let _one = worktree_lock().lock().await;
     let raw = raw_worktrees(&root).await.map_err(git_error)?;
     let Some((idx, w)) = raw.iter().enumerate().find(|(_, w)| same_path(&w.path, target)) else {
         return Err(RpcError::invalid("That folder is not a worktree of this repository.").with_detail_code("NOT_WORKTREE"));
@@ -1032,6 +1099,7 @@ async fn worktrees_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn worktrees_prune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (_, root) = project_repo(ctx, p).await?;
+    let _one = worktree_lock().lock().await;
     let before = raw_worktrees(&root).await.map_err(git_error)?.len();
     git(&root, &["worktree", "prune"]).await.map_err(git_error)?;
     let after = raw_worktrees(&root).await.map_err(git_error)?.len();
@@ -1047,10 +1115,18 @@ const MAX_IMPORT_PROBLEMS: usize = 10;
 /// Longest template name, in characters.
 const MAX_TEMPLATE_NAME: usize = 80;
 
-/// `name`, or `name (2)`, `name (3)`, ... when another template already uses it (case-insensitive). The base is
+/// Every change of the templates is a read followed by a write: one at a time, so parallel uses are all counted, an edit
+/// cannot bring back a template that is being deleted, and the limit holds.
+fn templates_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(Default::default)
+}
+
+/// `name`, or `name (2)`, `name (3)`, ... when another template already uses it (letter case ignored, also the
+/// Turkish one: `taken` holds `name_key`s). The base is
 /// shortened so the result still fits in the name limit.
 fn unique_name(name: &str, taken: &HashSet<String>) -> String {
-    if name.is_empty() || !taken.contains(&name.to_lowercase()) {
+    if name.is_empty() || !taken.contains(&name_key(name)) {
         return name.to_string();
     }
     // at most MAX_TEMPLATES names exist, so one of these numbers is always free
@@ -1059,7 +1135,7 @@ fn unique_name(name: &str, taken: &HashSet<String>) -> String {
         let room = MAX_TEMPLATE_NAME.saturating_sub(suffix.chars().count());
         let base: String = name.chars().take(room).collect();
         let cand = format!("{}{suffix}", base.trim_end());
-        if !taken.contains(&cand.to_lowercase()) {
+        if !taken.contains(&name_key(&cand)) {
             return cand;
         }
     }
@@ -1137,6 +1213,7 @@ async fn templates_list(ctx: &Arc<UiCtx>) -> RpcResult {
 
 async fn templates_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let store = &ctx.deps.store;
+    let _one = templates_lock().lock().await;
     let (id, created, prev) = match p_str(p, "id").map(str::trim).filter(|s| !s.is_empty()) {
         Some(id) => {
             let Some(prev) = store.kv_get(&format!("{KV_TEMPLATES}{id}")).await? else {
@@ -1156,7 +1233,7 @@ async fn templates_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // very same name as the one it came from: number it instead.
     let raw_name_len = p_str(p, "name").unwrap_or("").trim().chars().count();
     if prev.is_none() && raw_name_len > MAX_TEMPLATE_NAME {
-        let taken: HashSet<String> = load_templates(ctx).await?.iter().filter_map(|t| t["name"].as_str().map(str::to_lowercase)).collect();
+        let taken: HashSet<String> = load_templates(ctx).await?.iter().filter_map(|t| t["name"].as_str().map(name_key)).collect();
         t["name"] = json!(unique_name(t["name"].as_str().unwrap_or(""), &taken));
     }
     if let Some(prev) = prev {
@@ -1172,13 +1249,19 @@ async fn templates_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn templates_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?;
-    ctx.deps.store.kv_delete(&format!("{KV_TEMPLATES}{id}")).await?;
-    Ok(json!({ "id": id, "deleted": true }))
+    let key = format!("{KV_TEMPLATES}{id}");
+    let _one = templates_lock().lock().await;
+    let existed = ctx.deps.store.kv_get(&key).await?.is_some();
+    if existed {
+        ctx.deps.store.kv_delete(&key).await?;
+    }
+    Ok(json!({ "id": id, "deleted": existed }))
 }
 
 async fn templates_used(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?;
     let key = format!("{KV_TEMPLATES}{id}");
+    let _one = templates_lock().lock().await;
     let Some(mut t) = ctx.deps.store.kv_get(&key).await? else { return Err(RpcError::invalid("That template no longer exists.").with_detail_code("not_found")) };
     t["lastUsedAt"] = json!(now());
     t["useCount"] = json!(t["useCount"].as_u64().unwrap_or(0) + 1);
@@ -1224,9 +1307,10 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         _ => return Err(RpcError::invalid("This file has no templates.").with_detail_code("no_templates")),
     };
     let store = &ctx.deps.store;
+    let _one = templates_lock().lock().await;
     let projects = store.list_projects().await?;
     let existing = load_templates(ctx).await?;
-    let mut names: HashSet<String> = existing.iter().filter_map(|t| t["name"].as_str().map(|s| s.to_lowercase())).collect();
+    let mut names: HashSet<String> = existing.iter().filter_map(|t| t["name"].as_str().map(name_key)).collect();
     let mut room = MAX_TEMPLATES.saturating_sub(existing.len());
     // One time stamp per import, stepping down by a millisecond per item, so the list shows the file's order.
     let batch_at = now();
@@ -1264,7 +1348,7 @@ async fn templates_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         match template_from(&item, &new_id(), at) {
             Ok(mut t) => {
                 t["updatedAt"] = json!(at);
-                names.insert(name.to_lowercase());
+                names.insert(name_key(&name));
                 store.kv_set(&format!("{KV_TEMPLATES}{}", t["id"].as_str().unwrap_or_default()), &t).await?;
                 imported += 1;
                 room -= 1;
@@ -1363,6 +1447,8 @@ mod tests {
         assert!(u.ends_with(" (2)") && u.chars().count() == MAX_TEMPLATE_NAME, "{u}");
         assert_eq!(unique_name("Review", &taken), "Review (3)");
         assert_eq!(unique_name("Other", &taken), "Other");
+        let taken: HashSet<String> = [name_key("İstanbul ışık")].into_iter().collect();
+        assert_eq!(unique_name("İSTANBUL IŞIK", &taken), "İSTANBUL IŞIK (2)");
     }
 
     #[test]

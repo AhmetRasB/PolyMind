@@ -64,8 +64,11 @@ fn mime_of(att: &Value, content: &str) -> String {
     "application/octet-stream".into()
 }
 
+/// The file name an attachment is stored and shown under: the last part of the path, without characters a file system
+/// refuses and without marks that cannot be seen (`gnp<U+202E>exe.txt` would read as "gnptxt.exe").
 fn safe_name(n: &str) -> String {
     let base = n.rsplit(['/', '\\']).next().unwrap_or(n);
+    let base = pm_remote_proto::names::clean_name(base, MAX_FILE_NAME).unwrap_or_default();
     let s: String = base.chars().map(|c| if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') { '_' } else { c }).collect();
     let s = s.trim().trim_matches('.').to_string();
     if s.is_empty() {
@@ -75,10 +78,18 @@ fn safe_name(n: &str) -> String {
     }
 }
 
+/// Longest attachment name kept (characters; 4 bytes each still fit the 255 bytes of common file systems).
+const MAX_FILE_NAME: usize = 60;
 /// Most attachments one message may carry (also advertised in `hello-ok.policy.attachments`).
 pub(crate) const MAX_ATTACHMENTS: usize = 8;
 /// Largest decoded attachment (also advertised in `hello-ok.policy.attachments`).
 pub(crate) const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// The attachment size to advertise: a file travels as base64 (4/3 of its size) inside one frame, so a frame limit can
+/// be the smaller one. 64 KB are left for the rest of the request.
+pub(crate) const fn attachment_bytes_in(max_frame: usize) -> usize {
+    let fits = (max_frame - 64 * 1024) / 4 * 3;
+    if fits < MAX_ATTACHMENT_BYTES { fits } else { MAX_ATTACHMENT_BYTES }
+}
 
 fn attachment_error(code: &str, message: impl Into<String>) -> RpcError {
     RpcError::invalid(message).with_detail_code(code)
@@ -167,32 +178,33 @@ pub(crate) async fn remove_temp_dirs(dirs: Vec<PathBuf>) {
     .await;
 }
 
-fn is_busy(ctx: &UiCtx, session_id: &str) -> bool {
+pub(crate) fn is_busy(ctx: &UiCtx, session_id: &str) -> bool {
     ctx.deps.engine.active_runs().iter().any(|(_, s)| s == session_id) || !ctx.active_runs_of(session_id).is_empty()
 }
 
 /// The lock that keeps sends (and queue drains) of one session in order.
-fn session_lock(ctx: &UiCtx, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn session_lock(ctx: &UiCtx, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     lk(&ctx.send_locks).entry(session_id.to_string()).or_default().clone()
 }
 
 /// Releases a claimed idempotency key when the send is handled (or its future is dropped).
-struct Claim<'a>(&'a UiCtx, String);
+struct Claim<'a>(&'a UiCtx, (String, String));
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
         lk(&self.0.sending).remove(&self.1);
     }
 }
 
-/// Is this idempotency key already started, waiting, queued or done?
+/// Is this idempotency key already started, waiting, queued or done in this chat? A key belongs to its chat: the same
+/// one in another chat is another message.
 fn known_status(ctx: &UiCtx, session_id: &str, run_id: &str) -> Option<SendStatus> {
-    if ctx.run_active(run_id)
+    if ctx.run_active(session_id, run_id)
         || lk(&ctx.queue).get(session_id).is_some_and(|q| q.iter().any(|x| x.run_id == run_id))
-        || lk(&ctx.pending).values().any(|q| q.iter().any(|k| k == run_id))
+        || lk(&ctx.pending).get(session_id).is_some_and(|q| q.iter().any(|(_, k)| k == run_id))
     {
         return Some(SendStatus::InFlight);
     }
-    ctx.run_known_done(run_id).then_some(SendStatus::Done)
+    ctx.run_known_done(session_id, run_id).then_some(SendStatus::Done)
 }
 
 /// Start (or queue) a run for `session`. When `hold` is set, frames of the run are held back until
@@ -202,10 +214,11 @@ fn known_status(ctx: &UiCtx, session_id: &str, run_id: &str) -> Option<SendStatu
 /// one session are handled one at a time: a second send that arrives while the first is still starting its run is
 /// queued behind it instead of starting a parallel run.
 pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: SendRequest, hold: bool) -> Result<SendStatus, RpcError> {
-    if !lk(&ctx.sending).insert(req.run_id.clone()) {
+    let claim = (session.id.clone(), req.run_id.clone());
+    if !lk(&ctx.sending).insert(claim.clone()) {
         return Ok(SendStatus::InFlight);
     }
-    let _claim = Claim(ctx, req.run_id.clone());
+    let _claim = Claim(ctx, claim);
     if let Some(s) = known_status(ctx, &session.id, &req.run_id) {
         return Ok(s);
     }
@@ -233,7 +246,16 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
         return Ok(s);
     }
     let mode = req.queue_mode.as_deref().unwrap_or("followup");
-    if is_busy(ctx, &session.id) {
+    // messages may still wait for a drain that is about to run: a new one goes behind them
+    let waiting = lk(&ctx.queue).get(&session.id).is_some_and(|q| !q.is_empty());
+    if is_busy(ctx, &session.id) && args.images.is_empty() && args.attachments.is_empty() && pm_engine::slash_text::is_stop_command(&text) {
+        // `/stop` typed as a message: waiting behind the reply it should stop would make it useless
+        let session_id = session.id.clone();
+        dispatch(ctx, &session_id, req.run_id.clone(), args, temp_dirs, hold).await?;
+        ctx.deps.gate.cancel_all_for_session(&session_id);
+        return Ok(SendStatus::Started);
+    }
+    if waiting || is_busy(ctx, &session.id) {
         if req.require_idle {
             remove_temp_dirs(temp_dirs).await;
             return Err(RpcError::invalid("session busy").with_details(json!({ "reason": "session_active", "code": "session_active" })));
@@ -242,7 +264,7 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
             ctx.deps.engine.cancel_session(&session.id);
             ctx.deps.gate.cancel_all_for_session(&session.id);
         }
-        lk(&ctx.queue).entry(session.id.clone()).or_default().push_back(QueuedSend { run_id: req.run_id.clone(), args, text, temp_dirs });
+        lk(&ctx.queue).entry(session.id.clone()).or_default().push_back(QueuedSend { run_id: req.run_id.clone(), args, text, temp_dirs, queued_at: crate::wire::now() });
         // The run may have finished (and drained an empty queue) between the busy check and the push: nothing would
         // start this message until the next run of the session ends, so start it now.
         if !is_busy(ctx, &session.id) {
@@ -258,15 +280,16 @@ async fn dispatch(ctx: &Arc<UiCtx>, session_id: &str, run_id: String, args: Send
     if hold {
         ctx.hold(&run_id);
     }
-    lk(&ctx.pending).entry(session_id.to_string()).or_default().push_back(run_id.clone());
-    let res = ctx.deps.engine.send(args).await;
+    let engine_run = pm_types::new_id();
+    lk(&ctx.pending).entry(session_id.to_string()).or_default().push_back((engine_run.clone(), run_id.clone()));
+    let res = ctx.deps.engine.send_as(args, engine_run.clone()).await;
     // the engine has read the files into the message (or failed): the copies are not needed any more
     remove_temp_dirs(temp_dirs).await;
     match res {
         Ok(_engine_run) => Ok(()),
         Err(e) => {
             if let Some(q) = lk(&ctx.pending).get_mut(session_id) {
-                q.retain(|k| k != &run_id);
+                q.retain(|(e, _)| e != &engine_run);
             }
             if hold {
                 ctx.release_hold(&run_id);
@@ -314,8 +337,18 @@ async fn drain_locked(ctx: &Arc<UiCtx>, session_id: &str) {
     }
 }
 
-/// Abort active runs of a session (optionally just `run_id`). Returns the aborted OpenClaw run ids.
-pub(crate) fn abort_session(ctx: &Arc<UiCtx>, session_id: &str, run_id: Option<&str>, clear_queued: bool) -> Vec<String> {
+/// What [`abort_session`] stopped.
+#[derive(Debug, Default)]
+pub(crate) struct Aborted {
+    /// Runs told to stop (the ids the client knows).
+    pub runs: Vec<String>,
+    /// Queued messages dropped before they started.
+    pub dropped: Vec<String>,
+}
+
+/// Abort active runs of a session (optionally just `run_id`). The caller holds the session's send lock, so no run is
+/// half started: it is either known to the engine or not sent.
+pub(crate) async fn abort_session(ctx: &Arc<UiCtx>, session_id: &str, run_id: Option<&str>, clear_queued: bool) -> Aborted {
     let mut targets: Vec<(String, String)> = {
         let runs = lk(&ctx.runs);
         runs.iter()
@@ -323,10 +356,17 @@ pub(crate) fn abort_session(ctx: &Arc<UiCtx>, session_id: &str, run_id: Option<&
             .map(|(k, r)| (k.clone(), r.oc_run_id.clone()))
             .collect()
     };
-    // runs the hub has not seen yet
-    for (eid, sid) in ctx.deps.engine.active_runs() {
-        if sid == session_id && !targets.iter().any(|(k, _)| k == &eid) && run_id.is_none_or(|id| id == eid) {
-            targets.push((eid.clone(), eid));
+    // Runs the hub has not seen yet. The client was already told "started" for its own id, which waits in `pending`
+    // until the hub sees the run.
+    let unseen: Vec<String> = {
+        let known = lk(&ctx.runs);
+        ctx.deps.engine.active_runs().into_iter().filter(|(eid, sid)| sid == session_id && !known.contains_key(eid)).map(|(eid, _)| eid).collect()
+    };
+    let waiting: Vec<(String, String)> = lk(&ctx.pending).get(session_id).map(|q| q.iter().cloned().collect()).unwrap_or_default();
+    for eid in unseen {
+        let oc = waiting.iter().find(|(e, _)| *e == eid).map_or_else(|| eid.clone(), |(_, oc)| oc.clone());
+        if run_id.is_none_or(|id| id == eid || id == oc) {
+            targets.push((eid, oc));
         }
     }
     for (eid, _) in &targets {
@@ -351,17 +391,59 @@ pub(crate) fn abort_session(ctx: &Arc<UiCtx>, session_id: &str, run_id: Option<&
         }
         out
     };
-    let dirs: Vec<PathBuf> = dropped.into_iter().flat_map(|q| q.temp_dirs).collect();
+    let mut out = Aborted { runs: targets.into_iter().map(|(_, oc)| oc).collect(), dropped: Vec::new() };
+    if dropped.is_empty() {
+        return out;
+    }
+    // every window shows the message as waiting: tell them it will not run
+    let key = ctx.key_for_id(session_id).await;
+    let mut dirs = Vec::new();
+    for q in dropped {
+        ctx.emit(crate::hub::OutFrame::new("chat", json!({ "runId": q.run_id, "sessionKey": key, "seq": 0, "state": "aborted", "stopReason": "aborted" })));
+        out.dropped.push(q.run_id);
+        dirs.extend(q.temp_dirs);
+    }
     if !dirs.is_empty() {
         tokio::spawn(remove_temp_dirs(dirs));
     }
-    targets.into_iter().map(|(_, oc)| oc).collect()
+    out
+}
+
+/// How long a delete or reset waits for the replies it stopped.
+const STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Stop everything in these chats, drop their queued messages and wait until the last run has left: a stopped run
+/// still stores its partial answer, which must not land in a chat that was deleted or cleared meanwhile. Returns the
+/// send locks of the chats; while they are held no new run starts there.
+pub(crate) async fn stop_and_wait(ctx: &Arc<UiCtx>, session_ids: &[String]) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    // always locked in the same order, so two deletes of overlapping trees never wait for each other
+    let mut ids = session_ids.to_vec();
+    ids.sort();
+    ids.dedup();
+    let mut guards = Vec::with_capacity(ids.len());
+    for id in &ids {
+        guards.push(session_lock(ctx, id).lock_owned().await);
+    }
+    for id in &ids {
+        abort_session(ctx, id, None, true).await;
+        ctx.deps.engine.cancel_session(id);
+    }
+    let until = tokio::time::Instant::now() + STOP_WAIT;
+    let busy = |id: &String| is_busy(ctx, id) || lk(&ctx.finishing).contains(id);
+    while ids.iter().any(busy) {
+        if tokio::time::Instant::now() >= until {
+            tracing::warn!("a stopped reply did not end within {STOP_WAIT:?}");
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    guards
 }
 
 pub(crate) fn queued_items(ctx: &UiCtx, session_id: &str) -> Vec<Value> {
     lk(&ctx.queue)
         .get(session_id)
-        .map(|q| q.iter().map(|x| json!({ "runId": x.run_id, "text": x.text, "queuedAt": crate::wire::now() })).collect())
+        .map(|q| q.iter().map(|x| json!({ "runId": x.run_id, "text": x.text, "queuedAt": x.queued_at })).collect())
         .unwrap_or_default()
 }
 
@@ -382,6 +464,19 @@ mod tests {
         assert_eq!(safe_name("../../etc/passwd"), "passwd");
         assert_eq!(safe_name("a:b?.txt"), "a_b_.txt");
         assert_eq!(safe_name(".."), "attachment");
+        // marks that turn the shown name around, or cannot be seen at all
+        assert_eq!(safe_name("gnp\u{202E}exe.txt"), "gnpexe.txt");
+        assert_eq!(safe_name("\u{200B}\u{2060}"), "attachment");
+        assert_eq!(safe_name("Şirket planı 👩\u{200D}💻.txt"), "Şirket planı 👩\u{200D}💻.txt");
+        assert!(safe_name(&"ş".repeat(300)).len() <= 255);
+    }
+
+    #[test]
+    fn the_advertised_size_fits_one_frame() {
+        let max = attachment_bytes_in(crate::conn::MAX_PAYLOAD);
+        assert!(max.div_ceil(3) * 4 + 32 * 1024 < crate::conn::MAX_PAYLOAD, "base64 and the request around it: {max}");
+        assert!(max > 18 * 1024 * 1024);
+        assert_eq!(attachment_bytes_in(1 << 30), MAX_ATTACHMENT_BYTES);
     }
 
     #[tokio::test]

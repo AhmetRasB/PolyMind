@@ -101,6 +101,8 @@ fn map_err(e: LocalError) -> RpcError {
         LocalError::Invalid(m) => RpcError::invalid(m),
         LocalError::Unsupported(m) => RpcError::invalid(m).with_detail_code("UNSUPPORTED"),
         LocalError::Cancelled => RpcError::invalid("cancelled"),
+        // asking again does not bring the model back
+        LocalError::Failed(m) if m.starts_with("model not found") => RpcError::invalid(m).with_detail_code("MODEL_NOT_FOUND"),
         LocalError::Failed(m) => RpcError::unavailable(m),
     }
 }
@@ -170,7 +172,32 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("{} is already installed", "{} zaten kurulu."),
     ("{} is not installed", "{} kurulu değil."),
     ("{} required", "{} gerekli."),
+    (pm_local::tune::SAME_NAME, "Yeni modelin kendi adı olmalı; kaynak modelin adı kullanılamaz."),
 ];
+
+/// Turkish forms of the progress lines this module writes itself (an installer's own output stays as it is).
+const TR_PROGRESS: &[(&str, &str)] = &[
+    ("(demo) would run: {}", "(demo) çalışacak komut: {}"),
+    ("(demo) nothing is downloaded or installed on this computer", "(demo) bu bilgisayara hiçbir şey indirilmez ya da kurulmaz"),
+    ("(demo) {} is ready", "(demo) {} hazır"),
+    ("{} installed", "{} kuruldu"),
+];
+
+/// A progress payload for a Turkish window: the failure text, or a progress line of ours.
+fn progress_in_turkish(v: &mut Value) {
+    if let Some(e) = v.get("error").and_then(Value::as_str).map(tr_message) {
+        v["error"] = json!(e);
+        v["message"] = json!(e);
+        return;
+    }
+    let msg = v["message"].as_str().unwrap_or_default();
+    // "... installed" is ours only at the end; before that the line may come from the installer
+    if v["status"] == "done" || msg.starts_with("(demo) ") {
+        if let Some(t) = super::feat_automation::tr_lookup(TR_PROGRESS, msg) {
+            v["message"] = json!(t);
+        }
+    }
+}
 
 fn tr_message(msg: &str) -> String {
     super::feat_automation::tr_lookup(TR_MESSAGES, msg).unwrap_or_else(|| msg.to_string())
@@ -237,6 +264,17 @@ async fn hardware_cached(refresh: bool) -> pm_local::HardwareInfo {
     hw
 }
 
+/// The hardware as the page gets it: the demo does not show where the real home folder of this computer is.
+fn shown_hardware(mut hw: pm_local::HardwareInfo, demo: bool) -> pm_local::HardwareInfo {
+    if demo {
+        let home = pm_media::expand_home("~");
+        if let Some(rest) = hw.disk.path.strip_prefix(&home).filter(|_| home != "~") {
+            hw.disk.path = format!("~{rest}");
+        }
+    }
+    hw
+}
+
 fn ts() -> i64 {
     now()
 }
@@ -259,15 +297,10 @@ fn progress_payload(id: &str, kind: &str, runtime: &str, model: Option<&str>, st
     v
 }
 
-/// The progress frame of a job: its failure text is read on the page, so each window gets it in its own language
+/// The progress frame of a job: its texts are read on the page, so each window gets them in its own language
 /// (S2-174). `payload` is in English.
 fn progress_frame(payload: Value) -> crate::hub::OutFrame {
-    crate::translate::in_both(crate::hub::OutFrame::new(EV_PROGRESS, payload), false, |v| {
-        if let Some(e) = v.get("error").and_then(Value::as_str).map(tr_message) {
-            v["error"] = json!(e);
-            v["message"] = json!(e);
-        }
-    })
+    crate::translate::in_both(crate::hub::OutFrame::new(EV_PROGRESS, payload), false, progress_in_turkish)
 }
 
 fn publish(ctx: &UiCtx, payload: Value) {
@@ -297,13 +330,16 @@ fn register_job(kind: &'static str, runtime: &str, model: Option<&str>) -> Optio
     Some((id, cancel))
 }
 
-fn jobs_json() -> Vec<Value> {
+fn jobs_json(tr: bool) -> Vec<Value> {
     let s = st();
     let mut v: Vec<Value> = s
         .jobs
         .iter()
         .map(|(id, j)| {
             let mut last = if j.last.is_null() { json!({ "status": "running" }) } else { j.last.clone() };
+            if tr {
+                progress_in_turkish(&mut last);
+            }
             last["id"] = json!(id);
             last["kind"] = json!(j.kind);
             last["runtime"] = json!(j.runtime);
@@ -330,7 +366,7 @@ async fn refresh_router(ctx: &Arc<UiCtx>) {
 
 async fn hardware(p: &Value) -> RpcResult {
     let hw = hardware_cached(p_bool(p, "refresh").unwrap_or(false)).await;
-    Ok(json!({ "ts": ts(), "hardware": hw }))
+    Ok(json!({ "ts": ts(), "hardware": shown_hardware(hw, fake()) }))
 }
 
 async fn recommend(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -341,7 +377,7 @@ async fn recommend(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let set = pm_local::recommend_with(&hw, p_u64(p, "ctx").map(|c| c.min(u32::MAX as u64) as u32), &installed, &opts);
     let mut v = serde_json::to_value(&set)?;
     v["ts"] = json!(ts());
-    v["hardware"] = serde_json::to_value(&hw)?;
+    v["hardware"] = serde_json::to_value(shown_hardware(hw, fake()))?;
     v["showUncensored"] = json!(opts.include_uncensored);
     Ok(v)
 }
@@ -349,13 +385,13 @@ async fn recommend(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn runtimes(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ep = endpoints(ctx, p).await;
     let rt = detect(&ep).await;
-    Ok(json!({ "ts": ts(), "runtimes": rt, "jobs": jobs_json() }))
+    Ok(json!({ "ts": ts(), "runtimes": rt, "jobs": jobs_json(crate::translate::prefers_turkish(ctx)) }))
 }
 
 async fn models(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ep = endpoints(ctx, p).await;
     let list = installed_models(&ep).await;
-    Ok(json!({ "ts": ts(), "models": list, "jobs": jobs_json() }))
+    Ok(json!({ "ts": ts(), "models": list, "jobs": jobs_json(crate::translate::prefers_turkish(ctx)) }))
 }
 
 /// Runtime status: probed on this machine, or the scripted one in the demo sandbox.
@@ -522,7 +558,7 @@ async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let before = s.demo.models.len();
         s.demo.models.retain(|m| !(m.runtime == runtime && m.id == model));
         if s.demo.models.len() == before {
-            return Err(RpcError::unavailable(format!("model not found: {model}")));
+            return Err(map_err(LocalError::Failed(format!("model not found: {model}"))));
         }
     } else {
         pm_local::delete_model(runtime, model, &ep).await.map_err(map_err)?;
@@ -709,8 +745,8 @@ async fn tune(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             return Err(RpcError::invalid("numCtx must be between 2048 and 1048576"));
         }
         let from = st().demo.models.iter().find(|m| m.runtime == "ollama" && m.id == model).map(|m| m.size_bytes);
-        let size = from.ok_or_else(|| RpcError::unavailable(format!("model not found: {model}")))?;
-        let name = p_str(p, "name").filter(|n| pm_local::pull::valid_model_name(n)).map(str::to_string).unwrap_or_else(|| pm_local::tune::tuned_name(model));
+        let size = from.ok_or_else(|| map_err(LocalError::Failed(format!("model not found: {model}"))))?;
+        let name = pm_local::tune::target_name(model, p_str(p, "name")).map_err(map_err)?;
         demo_add_model("ollama", &name, size);
         name
     } else {
@@ -733,6 +769,33 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn progress_lines_of_ours_follow_the_language() {
+        let f = |status: &str, m: &str| progress_frame(json!({ "id": "j1", "status": status, "message": m }));
+        assert_eq!(f("done", "Ollama installed").payload_for(true)["message"], "Ollama kuruldu");
+        assert_eq!(f("running", "(demo) would run: brew install ollama").payload_for(true)["message"], "(demo) çalışacak komut: brew install ollama");
+        assert_eq!(f("running", "(demo) LM Studio is ready").payload_for(false)["message"], "(demo) LM Studio is ready");
+        // the installer's own output is never reworded
+        assert_eq!(f("running", "ollama 0.9 installed").payload_for(true)["message"], "ollama 0.9 installed");
+    }
+
+    #[test]
+    fn a_missing_model_is_not_worth_a_retry() {
+        let e = map_err(LocalError::Failed("model not found: x".into()));
+        assert_eq!((e.retryable, e.details.unwrap()["code"].as_str()), (None, Some("MODEL_NOT_FOUND")));
+        assert_eq!(map_err(LocalError::Failed("Ollama did not answer within 25 s".into())).retryable, Some(true));
+    }
+
+    #[test]
+    fn the_demo_hides_the_real_home_folder() {
+        let home = pm_media::expand_home("~");
+        let mut hw = pm_local::HardwareInfo::profile(16_384, vec![], 100.0);
+        hw.disk.path = format!("{home}/.ollama/models");
+        assert_eq!(shown_hardware(hw.clone(), false).disk.path, hw.disk.path);
+        let shown = shown_hardware(hw, true).disk.path;
+        assert!(shown.starts_with('~') && shown.ends_with("/.ollama/models"), "{shown}");
+    }
 
     #[test]
     fn loopback_urls_only() {

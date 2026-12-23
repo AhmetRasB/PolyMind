@@ -37,6 +37,8 @@ pub const METHODS: &[&str] = &[
 /// `conn.rs` calls `logcap::note_rpc_ok` / `note_rpc_error` for every request it answers, and it is the only
 /// transport that dispatches methods, so request tracking is part of every build of this server.
 const RPC_TRACKING_INSTALLED: bool = true;
+/// Most characters in a screen's label (the rename dialog has the same limit).
+const DEVICE_LABEL_MAX: usize = 80;
 const KV_DEVICE_LABELS: &str = "oc/device-labels";
 const LOG_FILE_LABEL: &str = "Polymind (RAM)";
 const SCOPES: [&str; 6] = ["operator.admin", "operator.read", "operator.write", "operator.approvals", "operator.pairing", "operator.talk.secrets"];
@@ -344,7 +346,34 @@ fn mode_of(c: &ClientInfo) -> &str {
     }
 }
 
+/// The name of a phone from the label `conn.rs` gave its session, in either language.
+fn phone_of_label(label: &str) -> Option<&str> {
+    label.strip_suffix(" (via relay)").or_else(|| label.strip_suffix(" (aktarıcı üzerinden)"))
+}
+
+/// A connected screen's name for a reader in `turkish` (or English). The stored label is in the language of the screen
+/// itself, and a phone's has the name it connected with.
+fn screen_label(ctx: &UiCtx, c: &ClientInfo, turkish: bool) -> String {
+    if let (Some(name), "remote") = (phone_of_label(&c.label), c.mode.as_str()) {
+        let name = clients::phone_name(&ctx.boot_id, &c.device_id).unwrap_or_else(|| name.to_string());
+        return if turkish { format!("{name} (aktarıcı üzerinden)") } else { format!("{name} (via relay)") };
+    }
+    clients::label_for(c.display_name.as_deref(), c.user_agent.as_deref(), &c.platform, &c.mode, Some(if turkish { "tr" } else { "en" }))
+}
+
+/// Presence entries (as `clients.rs` builds them) with the screen names in the reader's language.
+fn name_screens(ctx: &UiCtx, entries: &mut [Value], turkish: bool) {
+    let screens = connected_clients(ctx);
+    for e in entries {
+        let Some(c) = screens.iter().find(|c| e["connectionId"] == c.conn_id.as_str()) else { continue };
+        let label = screen_label(ctx, c, turkish);
+        e["text"] = json!(if turkish { format!("{label} bağlandı") } else { format!("{label} connected") });
+        e["host"] = json!(label);
+    }
+}
+
 async fn device_pair_list(ctx: &Arc<UiCtx>) -> RpcResult {
+    let turkish = crate::translate::prefers_turkish(ctx);
     let labels = device_labels(ctx).await;
     let t = now();
     let paired: Vec<Value> = distinct_devices(connected_clients(ctx))
@@ -352,7 +381,7 @@ async fn device_pair_list(ctx: &Arc<UiCtx>) -> RpcResult {
         .map(|(c, _)| {
             let mut d = json!({
                 "deviceId": c.device_id,
-                "displayName": c.label,
+                "displayName": screen_label(ctx, &c, turkish),
                 "clientId": c.client_id,
                 "clientMode": mode_of(&c),
                 "platform": c.platform,
@@ -388,31 +417,51 @@ async fn device_pair_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "deviceId": id, "removed": true, "disconnected": n }))
 }
 
+fn label_error(message: &str) -> RpcError {
+    RpcError::invalid(message).with_detail_code("DEVICE_LABEL_INVALID")
+}
+
 async fn device_pair_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "deviceId").ok_or_else(|| RpcError::invalid("deviceId required"))?;
-    // one line: control characters (line breaks, tabs, escapes) become spaces before trimming and clipping
-    let label: String = p.get("label").and_then(Value::as_str).unwrap_or("").chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>().trim().chars().take(80).collect();
+    // an empty label clears it; anything that is not a string is refused, so a broken call cannot erase a name
+    let label = p.get("label").and_then(Value::as_str).map(str::trim).ok_or_else(|| label_error("the label must be a string"))?;
+    if !label.is_empty() && pm_remote_proto::names::valid_name(label, DEVICE_LABEL_MAX).is_none() {
+        return Err(label_error("the label must be at most 80 characters, without line breaks or hidden characters"));
+    }
     if !connected_clients(ctx).iter().any(|c| c.device_id == id) {
         return Err(RpcError::invalid("this device is not connected any more"));
     }
     let _g = ctx.pref_lock.lock().await;
     let mut labels = device_labels(ctx).await;
+    let before = labels.get(id).cloned();
     if label.is_empty() {
         labels.remove(id);
     } else {
         labels.insert(id.to_string(), json!(label));
     }
+    let changed = labels.get(id) != before.as_ref();
     ctx.deps.store.kv_set(KV_DEVICE_LABELS, &Value::Object(labels)).await?;
+    if changed {
+        // the Devices page of every other window reads the list again
+        ctx.emit_event("device.pair.changed", json!({ "deviceId": id, "reason": "renamed", "ts": now() }));
+    }
     Ok(json!({ "deviceId": id, "label": label }))
 }
 
 /// `system-presence`: the connected screens. `{ snapshot: true }` asks for the full-list form the UI's presence observer
 /// keeps; the Devices page asks without it and gets a plain array.
 async fn presence(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let turkish = crate::translate::prefers_turkish(ctx);
     if p_bool(p, "snapshot") == Some(true) {
-        return Ok(clients::presence_reset(&ctx.boot_id, now(), false));
+        let mut v = clients::presence_reset(&ctx.boot_id, now(), false);
+        if let Some(list) = v["presence"].as_array_mut() {
+            name_screens(ctx, list, turkish);
+        }
+        return Ok(v);
     }
-    Ok(Value::Array(clients::presence_entries(&ctx.boot_id, now()).into_iter().map(|(_, e)| e).collect()))
+    let mut list: Vec<Value> = clients::presence_entries(&ctx.boot_id, now()).into_iter().map(|(_, e)| e).collect();
+    name_screens(ctx, &mut list, turkish);
+    Ok(Value::Array(list))
 }
 
 // ----------------------------------------------------------------- this computer (node.list)

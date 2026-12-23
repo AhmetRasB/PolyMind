@@ -80,7 +80,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.mcp.delete" => mcp_delete(ctx, p).await,
         "polymind.mcp.setAutoApprove" => mcp_set_auto_approve(ctx, p).await,
         "polymind.mcp.catalog" => mcp_catalog(ctx).await,
-        "polymind.mcp.installPreview" => mcp_install_preview(p),
+        "polymind.mcp.installPreview" => mcp_install_preview(ctx, p).await,
         "polymind.mcp.install" => mcp_install(ctx, p).await,
         "polymind.mcp.importPreview" => mcp_import_preview(ctx, p).await,
         "polymind.mcp.import" => mcp_import(ctx, p).await,
@@ -149,8 +149,7 @@ const MASK: &str = "••••••";
 /// Characters that change how the text around them is drawn (bidi overrides and isolates, zero-width marks) or that
 /// break a line. Shown escaped, so a confirm screen can never display something other than what will run.
 fn is_hidden_or_bidi(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{180E}')
+    pm_mcp::is_hidden_char(c)
 }
 
 fn quote_arg(a: &str) -> String {
@@ -174,7 +173,7 @@ fn quote_arg(a: &str) -> String {
 }
 
 /// A server name or address for display, with hidden and bidi characters escaped (see `quote_arg`).
-fn visible(s: &str) -> String {
+pub(super) fn visible(s: &str) -> String {
     if !s.chars().any(is_hidden_or_bidi) {
         return s.to_string();
     }
@@ -194,7 +193,7 @@ fn mask_url(url: &str) -> String {
 }
 
 /// Display form of a transport (secrets masked). `(kind, command line, url, env/header names)`.
-fn transport_view(t: &McpTransport) -> (&'static str, String, Option<String>, Vec<String>, Vec<String>) {
+pub(super) fn transport_view(t: &McpTransport) -> (&'static str, String, Option<String>, Vec<String>, Vec<String>) {
     match t {
         McpTransport::Stdio { command, args, env } => {
             let mut parts = vec![quote_arg(command)];
@@ -211,6 +210,8 @@ fn server_json(st: &McpServerStatus) -> Value {
     let (kind, line, url, env_keys, header_keys) = transport_view(&c.transport);
     json!({
         "name": c.name,
+        // the name to show: a server saved by an older version may have hidden characters in it
+        "label": visible(&c.name),
         "enabled": c.enabled,
         "state": serde_json::to_value(st.state).unwrap_or(Value::Null),
         "transport": kind,
@@ -300,16 +301,17 @@ async fn mcp_approve_changed(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn mcp_set_auto_approve(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
-    let st = status_of(ctx, name).await?;
-    let mut cfg = st.config.clone();
-    let mut tools = p_str_list(p, "tools");
-    tools.sort();
-    tools.dedup();
-    if cfg.auto_approve == tools {
-        return Ok(json!({ "server": server_json(&st) }));
-    }
-    cfg.auto_approve = tools;
-    let st = ctx.deps.mcp.clone().save(cfg).await?;
+    status_of(ctx, name).await?;
+    // a list that is not all names is refused instead of read as a shorter one
+    let list = p.get("tools").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("`tools` must be a list of tool names"))?;
+    let tools = list.iter().map(|t| t.as_str().map(str::to_string).ok_or_else(|| RpcError::invalid("`tools` must be a list of tool names"))).collect::<Result<Vec<_>, _>>()?;
+    let st = ctx.deps.mcp.clone().set_auto_approve(name, &tools).await.map_err(|e| match e {
+        PmError::Invalid(m) if m == pm_mcp::UNKNOWN_TOOL => {
+            let tr = crate::translate::prefers_turkish(ctx);
+            RpcError::invalid(if tr { "Sunucu bu aracı listelemiyor; bu yüzden otomatik onaylanamaz. Sunucuyu açıp yeniden deneyin.".to_string() } else { m }).with_detail_code("MCP_UNKNOWN_TOOL")
+        }
+        other => other.into(),
+    })?;
     Ok(json!({ "server": server_json(&st) }))
 }
 
@@ -486,8 +488,12 @@ fn install_preview_value(plan: &InstallPlan) -> Value {
     })
 }
 
-fn mcp_install_preview(p: &Value) -> RpcResult {
-    Ok(install_preview_value(&plan_install(p)?))
+async fn mcp_install_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let plan = plan_install(p)?;
+    let mut v = install_preview_value(&plan);
+    // installing takes the place of a server with this name (its settings and approvals go), as in `import_entry`
+    v["replaces"] = json!(ctx.deps.mcp.list().await.iter().any(|s| s.config.name == plan.entry.id));
+    Ok(v)
 }
 
 async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
@@ -595,8 +601,8 @@ fn keep_masked_url(new: &str, old: &str) -> Result<String, RpcError> {
 
 /// The server `name` as it will be after the edit in `p`, plus the values of the secret catalog parameters (masked in
 /// the preview). Command servers take `command`, `args`, `env`; HTTP and SSE servers `url`, `headers`; a server from
-/// the catalog may instead take the catalog's `params` again. Name, switch, auto-approvals, catalog id and timeout
-/// are kept.
+/// the catalog may instead take the catalog's `params` again. Name, switch, catalog id and timeout are kept; when the
+/// edit changes what runs, no tool is auto-approved any more (`mcp_update`).
 fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<String>), RpcError> {
     let old = &st.config;
     let mut cfg = old.clone();
@@ -673,6 +679,8 @@ fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig, secrets: &[
         "env": env_view(&cfg.transport, secrets),
         "commandAvailable": match &cfg.transport { McpTransport::Stdio { command, .. } => Some(on_path(command)), _ => None },
         "changed": cfg.transport != st.config.transport,
+        // approvals were given to the old program or address: the edited server starts without them
+        "clearsAutoApprove": cfg.transport != st.config.transport && !st.config.auto_approve.is_empty(),
         // the server starts again with the new settings only when it is switched on
         "restarts": cfg.enabled && !demo_no_spawn(),
     })
@@ -706,6 +714,8 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     if cfg.transport == st.config.transport {
         return Ok(json!({ "server": server_json(&st), "changed": false }));
     }
+    // see `update_preview_value`: another program may offer a tool with the same name
+    cfg.auto_approve.clear();
     // Demo servers never start programs or connect anywhere: the edit is saved switched off (as `mcp.import`).
     if demo_no_spawn() {
         cfg.enabled = false;
@@ -845,6 +855,28 @@ fn parse_kind(s: &str) -> Result<MediaKind, RpcError> {
     serde_json::from_value(json!(s)).map_err(|_| RpcError::invalid(format!("unknown media kind: {s}")))
 }
 
+/// The input file of a generation: its real path when it is a file the studio made or one in the user's own folders.
+/// It is sent to the provider, so system files and files in hidden folders (`~/.ssh`) are refused. A missing file or a
+/// folder passes: the media hub says which it is.
+async fn generation_input(ctx: &UiCtx, raw: &str) -> Result<String, RpcError> {
+    let path = PathBuf::from(pm_media::expand_home(raw));
+    if !path.is_file() {
+        return Ok(path.to_string_lossy().into_owned());
+    }
+    let real = studio_or_user_file(ctx, path).await.ok_or_else(|| file_not_allowed(ctx))?;
+    Ok(canon(&real).unwrap_or(real).to_string_lossy().into_owned())
+}
+
+/// `count` as sent: absent, or a whole number (the hub checks the range). Anything else is refused, not ignored.
+fn count_param(p: &Value) -> Result<Option<u32>, RpcError> {
+    match p.get("count") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => (v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64)))
+            .map(|c| Some(c.min(u32::MAX as u64) as u32))
+            .ok_or_else(|| RpcError::invalid("count must be between 1 and 8").with_details(json!({ "code": "bad_count", "reason": "bad_count" }))),
+    }
+}
+
 async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
     let hub = media(ctx)?;
     let kind = parse_kind(need(p, "kind")?)?;
@@ -852,22 +884,27 @@ async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
     for m in p_str_list(p, "models") {
         models.push(m.parse::<ModelRef>().map_err(RpcError::invalid)?);
     }
+    let count = count_param(p)?;
+    let input_path = match p_str(p, "inputPath") {
+        Some(raw) => Some(generation_input(ctx, raw).await?),
+        None => None,
+    };
     let req = MediaRequest {
         kind: Some(kind),
         prompt: p.get("prompt").and_then(Value::as_str).unwrap_or("").to_string(),
         negative_prompt: p_str(p, "negativePrompt").map(str::to_string),
         models,
         size: p_str(p, "size").map(str::to_string),
-        count: p_u64(p, "count").map(|c| c.min(u32::MAX as u64) as u32),
+        count,
         voice: p_str(p, "voice").map(str::to_string),
         duration_secs: p.get("durationSecs").and_then(Value::as_f64).map(|d| d as f32),
         seed: p_u64(p, "seed"),
-        input_path: p_str(p, "inputPath").map(str::to_string),
+        input_path,
         language: p_str(p, "language").map(str::to_string),
     };
     let jobs = hub.generate_checked(req).await.map_err(|e| match e {
         // a stable code the UI translates (the message stays English for logs and API callers)
-        pm_media::GenerateError::Invalid(i) => RpcError::invalid(i.message).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
+        pm_media::GenerateError::Invalid(i) => RpcError::invalid(if i.code == "input_not_image" && crate::translate::prefers_turkish(ctx) { "Bu dosya bir görsel değil: PNG, JPEG, WebP ya da GIF gibi bir görsel seçin".to_string() } else { i.message }).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
         pm_media::GenerateError::Other(e) => e.into(),
     })?;
     // `jobs_json` leaves out `costUsd`: the app shows no pricing
@@ -981,19 +1018,55 @@ async fn k_collections(ctx: &UiCtx) -> RpcResult {
     Ok(json!({ "collections": v, "embedder": k.embedder().map(|e| e.id()) }))
 }
 
+/// A refusal in the language of the window that asked, with a stable code.
+fn refusal(ctx: &UiCtx, code: &str, en: String, tr: String) -> RpcError {
+    RpcError::invalid(if crate::translate::prefers_turkish(ctx) { tr } else { en }).with_detail_code(code)
+}
+
+/// What the knowledge store refuses, for the user: a code and the text in the window's language, without the internal
+/// "invalid:" prefix. Anything else (a database error) stays as it is.
+fn library_error(ctx: &UiCtx, e: PmError) -> RpcError {
+    let PmError::Invalid(m) = e else { return e.into() };
+    let (code, tr) = match m.as_str() {
+        "memory content is empty" => ("empty", "Bellek metni boş.".to_string()),
+        "memory too long (max 2000 characters); store a concise fact" => ("too_long", "Bellek metni çok uzun (en çok 2000 karakter); kısa bir bilgi yazın.".into()),
+        "memory content must be 1-2000 characters" => ("too_long", "Bellek metni 1-2000 karakter olmalı.".into()),
+        pm_knowledge::store::DUPLICATE_MEMORY => ("duplicate", "Aynı metinde başka bir bellek zaten var.".into()),
+        "collection name must be 1-80 characters" => ("collection_name", "Koleksiyon adı 1-80 karakter olmalı.".into()),
+        _ => match m.strip_prefix("collection `").and_then(|x| x.strip_suffix("` already exists")) {
+            Some(name) => ("collection_exists", format!("\"{name}\" adlı bir koleksiyon zaten var.")),
+            None => return PmError::Invalid(m).into(),
+        },
+    };
+    refusal(ctx, code, m, tr)
+}
+
+/// The collection with this id or name.
+async fn collection_of(ctx: &UiCtx, k: &pm_knowledge::KnowledgeStore, key: &str) -> Result<pm_knowledge::Collection, RpcError> {
+    let found = k.list_collections().await?.into_iter().find(|c| c.id == key || c.name == key);
+    found.ok_or_else(|| refusal(ctx, "unknown_collection", format!("unknown collection: {key}"), format!("Böyle bir koleksiyon yok: {key}")))
+}
+
+/// Other windows read the collections again. It is the indexing event with a state that is no indexing result.
+fn collection_changed(ctx: &UiCtx, c: &pm_knowledge::Collection, reason: &str) {
+    ctx.emit_event("polymind.knowledge.ingest", json!({ "collection": c.id, "name": c.name, "state": "changed", "reason": reason, "ts": now() }));
+}
+
 async fn k_create_collection(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    let c = k.create_collection(need(p, "name")?, p.get("description").and_then(Value::as_str).unwrap_or("").trim()).await?;
+    let c = k.create_collection(need(p, "name")?, p.get("description").and_then(Value::as_str).unwrap_or("").trim()).await.map_err(|e| library_error(ctx, e))?;
+    collection_changed(ctx, &c, "created");
     Ok(json!({ "collection": c }))
 }
 
 async fn k_delete_collection(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    let id = need(p, "collection")?;
-    if let Some(t) = ingests().lock().unwrap_or_else(|e| e.into_inner()).get(id) {
+    let c = collection_of(ctx, &k, need(p, "collection")?).await?;
+    if let Some(t) = ingests().lock().unwrap_or_else(|e| e.into_inner()).get(&c.id) {
         t.cancel();
     }
-    k.delete_collection(id).await?;
+    k.delete_collection(&c.id).await?;
+    collection_changed(ctx, &c, "deleted");
     Ok(json!({ "ok": true }))
 }
 
@@ -1004,21 +1077,20 @@ async fn k_documents(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn k_remove_document(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    let removed = k.remove_document(need(p, "collection")?, need(p, "document")?).await?;
+    let c = collection_of(ctx, &k, need(p, "collection")?).await?;
+    let removed = k.remove_document(&c.id, need(p, "document")?).await?;
+    // while the collection is indexed, the end of that tells the other windows (and "changed" would end their spinner)
+    if removed && !ingest_running().contains(&c.id) {
+        collection_changed(ctx, &c, "document_removed");
+    }
     Ok(json!({ "removed": removed }))
 }
 
 /// Start (or re-start) indexing in the background; progress is reported with `polymind.knowledge.ingest` events.
 async fn k_add_path(ctx: &UiCtx, p: &Value, reindex: bool) -> RpcResult {
     let k = knowledge(ctx)?;
-    let coll = need(p, "collection")?.to_string();
     // Resolve to the collection id so running state and events use a stable key.
-    let collection = k
-        .list_collections()
-        .await?
-        .into_iter()
-        .find(|c| c.id == coll || c.name == coll)
-        .ok_or_else(|| RpcError::invalid(format!("unknown collection: {coll}")))?;
+    let collection = collection_of(ctx, &k, need(p, "collection")?).await?;
     let path = if reindex {
         None
     } else {
@@ -1033,7 +1105,7 @@ async fn k_add_path(ctx: &UiCtx, p: &Value, reindex: bool) -> RpcResult {
     {
         let mut g = ingests().lock().unwrap_or_else(|e| e.into_inner());
         if g.contains_key(&collection.id) {
-            return Err(RpcError::invalid("this collection is already being indexed"));
+            return Err(refusal(ctx, "collection_indexing", "this collection is already being indexed".into(), "Bu koleksiyon zaten dizine ekleniyor.".into()));
         }
         g.insert(collection.id.clone(), token.clone());
     }
@@ -1132,42 +1204,78 @@ fn scope_project(p: &Value) -> Option<&str> {
     p_str(p, "projectId")
 }
 
-async fn memory_list(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let k = knowledge(ctx)?;
-    Ok(json!({ "memories": k.list_memories(scope_project(p), false).await?, "projectId": scope_project(p) }))
+/// Every key the memories of project `id` (its folder or its id) may be saved under, the folder first: the agent's
+/// `remember` tool and the Memory page save under the folder.
+async fn memory_keys(ctx: &UiCtx, id: &str) -> Vec<String> {
+    let registered = ctx.deps.store.list_projects().await.unwrap_or_default();
+    for pr in registered {
+        let path = pr.path.to_string_lossy().to_string();
+        if pr.id == id || path == id {
+            return if path.is_empty() { vec![pr.id] } else { vec![path, pr.id] };
+        }
+    }
+    vec![id.to_string()]
 }
 
-/// A project id a memory may be saved under: a registered project (its folder or its id) or a project that already
-/// owns memories (its folder may be gone). Anything else is a typo or a stale page and is refused.
-async fn known_memory_project(ctx: &UiCtx, k: &pm_knowledge::KnowledgeStore, id: &str) -> Result<bool, RpcError> {
-    let registered = ctx.deps.store.list_projects().await.unwrap_or_default();
-    if registered.iter().any(|pr| pr.id == id || pr.path.to_string_lossy() == id) {
-        return Ok(true);
+fn in_scope(m: &pm_knowledge::Memory, keys: &[String]) -> bool {
+    match &m.project_id {
+        Some(p) => keys.contains(p),
+        None => keys.is_empty(),
     }
-    Ok(k.list_memories(Some(id), false).await?.iter().any(|m| m.project_id.as_deref() == Some(id)))
+}
+
+async fn memory_list(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let k = knowledge(ctx)?;
+    let keys = match scope_project(p) {
+        Some(id) => memory_keys(ctx, id).await,
+        None => vec![],
+    };
+    let mut all = k.list_all_memories().await?;
+    all.retain(|m| in_scope(m, &keys));
+    Ok(json!({ "memories": all, "projectId": scope_project(p) }))
 }
 
 async fn memory_add(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    if let Some(id) = scope_project(p) {
-        if !known_memory_project(ctx, &k, id).await? {
-            return Err(RpcError::invalid("unknown project").with_detail_code("unknown_project"));
+    let content = need(p, "content")?;
+    let all = k.list_all_memories().await?;
+    let keys = match scope_project(p) {
+        Some(id) => {
+            let keys = memory_keys(ctx, id).await;
+            // A registered project, or one that already owns memories (its folder may be gone). Anything else is a
+            // typo or a stale page and is refused.
+            if keys.len() == 1 && !all.iter().any(|m| in_scope(m, &keys)) && !ctx.deps.store.list_projects().await.unwrap_or_default().iter().any(|pr| pr.id == id) {
+                return Err(refusal(ctx, "unknown_project", "unknown project".into(), "Böyle bir proje yok.".into()));
+            }
+            keys
         }
-    }
-    let tags = p_str_list(p, "tags");
-    let m = k.remember(scope_project(p), need(p, "content")?, &tags).await?;
-    // `remember` refreshes an identical memory instead of storing it twice: say so, the page tells the user
-    let existed = m.created_at != m.updated_at;
-    Ok(json!({ "memory": m, "existed": existed }))
+        None => vec![],
+    };
+    // `remember` refreshes an identical memory instead of storing it twice, but it knows one key at a time: the same
+    // text under the project's other key is found here. The page tells the user.
+    let text = pm_knowledge::text::strip_unreadable(content);
+    let twin = all.iter().find(|m| in_scope(m, &keys) && m.content == text.trim());
+    let key = twin.map_or(keys.first().cloned(), |m| m.project_id.clone());
+    let m = k.remember(key.as_deref(), content, &p_str_list(p, "tags")).await.map_err(|e| library_error(ctx, e))?;
+    Ok(json!({ "memory": m, "existed": twin.is_some() }))
 }
 
 async fn memory_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     let k = knowledge(ctx)?;
-    let m = k.update_memory(need(p, "id")?, need(p, "content")?).await.map_err(|e| match e {
+    let (id, content) = (need(p, "id")?, need(p, "content")?);
+    // the same text under the project's other key is a duplicate too (the store compares within one key)
+    let all = k.list_all_memories().await?;
+    if let Some(project) = all.iter().find(|m| m.id == id).and_then(|m| m.project_id.as_deref()) {
+        let keys = memory_keys(ctx, project).await;
+        let text = pm_knowledge::text::strip_unreadable(content);
+        if all.iter().any(|m| m.id != id && in_scope(m, &keys) && m.content == text.trim()) {
+            return Err(library_error(ctx, PmError::Invalid(pm_knowledge::store::DUPLICATE_MEMORY.into())));
+        }
+    }
+    let m = k.update_memory(id, content).await.map_err(|e| match e {
         // stable codes: the page closes the editor of a memory deleted elsewhere, and words the duplicate case
         PmError::NotFound(m) => RpcError::invalid(format!("not found: {m}")).with_detail_code("not_found"),
-        PmError::Invalid(m) if m == pm_knowledge::store::DUPLICATE_MEMORY => RpcError::invalid(m).with_detail_code("duplicate"),
-        other => other.into(),
+        other => library_error(ctx, other),
     })?;
     Ok(json!({ "memory": m }))
 }
@@ -1227,16 +1335,18 @@ fn openable(p: &Path) -> bool {
 /// missing files and files in hidden folders all get the same FILE_NOT_ALLOWED answer, so the call cannot be used to
 /// probe which files exist.
 async fn resolve_for_files(ctx: &UiCtx, p: &Value) -> Result<PathBuf, RpcError> {
-    let raw = need(p, "path")?.trim().to_string();
-    if let Some(t) = is_studio_file(ctx, Path::new(&raw)).await {
-        return Ok(t);
+    let path = PathBuf::from(need(p, "path")?.trim());
+    studio_or_user_file(ctx, path).await.ok_or_else(|| file_not_allowed(ctx))
+}
+
+async fn studio_or_user_file(ctx: &UiCtx, path: PathBuf) -> Option<PathBuf> {
+    if let Some(t) = is_studio_file(ctx, &path).await {
+        return Some(t);
     }
-    let path = PathBuf::from(raw);
     tokio::task::spawn_blocking(move || super::feat_meetings::allowed_user_file(&path, &super::feat_meetings::user_file_roots()))
         .await
         .ok()
         .flatten()
-        .ok_or_else(|| file_not_allowed(ctx))
 }
 
 fn file_not_allowed(ctx: &UiCtx) -> RpcError {

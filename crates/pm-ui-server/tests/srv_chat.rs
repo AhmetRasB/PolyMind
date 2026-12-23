@@ -84,13 +84,17 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> Client {
+        Client::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> Client {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
-        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         c
     }
 
@@ -104,13 +108,23 @@ impl Client {
         }
     }
 
-    async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+    /// Send a request without waiting for its answer.
+    async fn post(&mut self, method: &str, params: Value) -> String {
         self.next_id += 1;
         let id = format!("r{}", self.next_id);
         self.ws.send(WsMsg::Text(json!({ "type": "req", "id": id, "method": method, "params": params }).to_string().into())).await.unwrap();
+        id
+    }
+
+    async fn request_raw(&mut self, method: &str, params: Value) -> Value {
+        let id = self.post(method, params).await;
+        self.answer(&id).await
+    }
+
+    async fn answer(&mut self, id: &str) -> Value {
         loop {
             let f = self.read().await;
-            if f["type"] == "res" && f["id"] == id.as_str() {
+            if f["type"] == "res" && f["id"] == id {
                 return f;
             }
             if f["type"] == "event" {
@@ -715,4 +729,137 @@ async fn the_main_session_cannot_be_archived() {
     assert_ne!(again["label"], "Renamed", "nothing of the refused patch was applied");
     // un-archiving (a no-op) and other edits still work
     c.request("sessions.patch", json!({ "key": main["key"], "archived": false, "pinned": true })).await;
+}
+
+// ------------------------------------------------------------------ qa7-chat-sessions
+
+async fn new_chat(c: &mut Client, label: &str) -> String {
+    c.request("sessions.create", json!({ "label": label })).await["key"].as_str().unwrap().to_string()
+}
+
+async fn chat_end(c: &mut Client, run: &str) -> Value {
+    c.wait_event(|e| e["event"] == "chat" && e["payload"]["runId"] == run && matches!(e["payload"]["state"].as_str(), Some("final" | "error" | "aborted"))).await.unwrap_or_else(|| panic!("run {run} never ended"))
+}
+
+async fn user_texts(h: &Harness, sid: &str) -> Vec<String> {
+    h.store.list_messages(sid).await.unwrap().iter().filter(|m| m.role == Role::User).map(|m| m.text()).collect()
+}
+
+/// qa7 chat 1 and 6: a command's answer appears in its own chat only, in the language of each window.
+#[tokio::test]
+async fn a_command_answer_stays_in_its_chat_and_follows_each_window_language() {
+    let h = harness().await;
+    let mut tr = Client::open_in(&h, "tr").await;
+    let mut en = Client::open(&h).await; // connected last
+    let busy = new_chat(&mut en, "Busy").await;
+    let quiet = new_chat(&mut en, "Quiet").await;
+    en.request("chat.send", json!({ "sessionKey": busy, "message": "take your time", "idempotencyKey": "busy" })).await;
+    tr.request("chat.send", json!({ "sessionKey": quiet, "message": "/nosuch", "idempotencyKey": "cmd" })).await;
+    let note = |e: &Value| e["event"] == "chat" && e["payload"]["message"]["__polymindNote"] == true;
+    let (a, b) = (en.wait_event(note).await.expect("EN answer"), tr.wait_event(note).await.expect("TR answer"));
+    assert_eq!((&a["payload"]["sessionKey"], &b["payload"]["sessionKey"]), (&json!(quiet), &json!(quiet)));
+    assert!(a.to_string().contains("Unknown command /nosuch"), "{a}");
+    assert!(b.to_string().contains("/nosuch") && !b.to_string().contains("Unknown command"), "{b}");
+    let end = chat_end(&mut en, "busy").await;
+    assert!(!end.to_string().contains("nosuch"), "{end}");
+    assert!(!en.events.iter().chain(&tr.events).any(|e| e["payload"]["sessionKey"] == busy.as_str() && e.to_string().contains("nosuch")), "nothing in the busy chat");
+}
+
+/// qa7 chat 2 and 3: deleting or clearing a chat stops its reply first.
+#[tokio::test]
+async fn delete_and_reset_during_a_reply_stop_it_cleanly() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let gone = new_chat(&mut c, "Gone").await;
+    c.request("chat.send", json!({ "sessionKey": gone, "message": "take your time", "idempotencyKey": "g" })).await;
+    c.request("sessions.delete", json!({ "key": gone })).await;
+    let end = chat_end(&mut c, "g").await;
+    assert_eq!(end["payload"]["state"], "aborted", "{end}");
+    assert!(!c.events.iter().any(|e| e.to_string().contains("FOREIGN KEY")));
+
+    let cleared = new_chat(&mut c, "Cleared").await;
+    let sid = session_id_titled(&h.store, "Cleared").await;
+    c.request("chat.send", json!({ "sessionKey": cleared, "message": "take your time", "idempotencyKey": "r" })).await;
+    c.request("sessions.reset", json!({ "key": cleared })).await;
+    assert_eq!(chat_end(&mut c, "r").await["payload"]["state"], "aborted");
+    wait_idle(&mut c, &cleared).await;
+    assert!(h.store.list_messages(&sid).await.unwrap().is_empty(), "the cleared chat stays empty");
+}
+
+/// qa7 chat 4 and 5: frames of one window about one chat take effect in the order they were sent.
+#[tokio::test]
+async fn a_window_can_send_ahead_and_keeps_its_order() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = new_chat(&mut c, "Ahead").await;
+    let sid = session_id_titled(&h.store, "Ahead").await;
+    // Stop sent together with the message it stops
+    c.post("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "s" })).await;
+    let stop = c.request("chat.abort", json!({ "sessionKey": key, "runId": "s" })).await;
+    assert_eq!((&stop["aborted"], &stop["runIds"]), (&json!(true), &json!(["s"])), "{stop}");
+    assert_eq!(chat_end(&mut c, "s").await["payload"]["state"], "aborted");
+
+    for i in 0..8 {
+        c.post("chat.send", json!({ "sessionKey": key, "message": format!("m{i}"), "idempotencyKey": format!("o{i}") })).await;
+    }
+    chat_end(&mut c, "o7").await;
+    let sent: Vec<String> = user_texts(&h, &sid).await.into_iter().filter(|t| t.starts_with('m')).collect();
+    assert_eq!(sent, (0..8).map(|i| format!("m{i}")).collect::<Vec<_>>());
+}
+
+/// qa7 chat 7: `/stop` typed while a reply is running stops it instead of waiting for its end.
+#[tokio::test]
+async fn a_typed_stop_stops_the_running_reply() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = new_chat(&mut c, "TypedStop").await;
+    c.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "slow" })).await;
+    c.request("chat.send", json!({ "sessionKey": key, "message": "/stop", "idempotencyKey": "stop" })).await;
+    assert_eq!(chat_end(&mut c, "slow").await["payload"]["state"], "aborted");
+    chat_end(&mut c, "stop").await;
+}
+
+/// qa7 chat 8, 9, 15 and 16.
+#[tokio::test]
+async fn main_stays_errors_keep_their_code_and_archived_chats_are_searchable() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let list = c.request("sessions.list", json!({})).await;
+    let main = list["sessions"].as_array().unwrap().iter().find(|s| s["isMain"] == true).cloned().expect("a Main session");
+    let r = c.request_raw("sessions.delete", json!({ "key": main["key"] })).await;
+    assert_eq!(r["error"]["details"]["code"], "main_session_not_deletable", "{r}");
+
+    let bad = json!({ "label": "Bad file", "message": "x", "attachments": [{ "mimeType": "text/plain", "fileName": "a.txt", "content": "***" }] });
+    let r = c.request("sessions.create", bad).await;
+    assert!(r["runError"]["details"]["code"].is_string(), "{r}");
+
+    let r = c.request_raw("sessions.create", json!({ "label": "F", "fork": true })).await;
+    assert_eq!(r["error"]["details"]["code"], "fork_needs_parent", "{r}");
+
+    let old = new_chat(&mut c, "Old").await;
+    let sid = session_id_titled(&h.store, "Old").await;
+    h.store.append_message(&sid, &Message::user_text("pineapple notes")).await.unwrap();
+    c.request("sessions.patch", json!({ "key": old, "archived": true })).await;
+    let found = |v: Value| v["results"].as_array().unwrap().len();
+    assert_eq!(found(c.request("sessions.search", json!({ "query": "pineapple" })).await), 0);
+    assert_eq!(found(c.request("sessions.search", json!({ "query": "pineapple", "archived": true })).await), 1);
+}
+
+/// qa7 chat 12, 17 and 18.
+#[tokio::test]
+async fn a_dropped_queued_message_is_announced_and_a_key_belongs_to_one_chat() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (a, b) = (new_chat(&mut c, "A").await, new_chat(&mut c, "B").await);
+    c.request("chat.send", json!({ "sessionKey": a, "message": "take your time", "idempotencyKey": "same" })).await;
+    let r = c.request("chat.send", json!({ "sessionKey": b, "message": "in b", "idempotencyKey": "same" })).await;
+    assert_eq!(r["status"], "started", "{r}");
+    c.request("chat.send", json!({ "sessionKey": a, "message": "waiting", "idempotencyKey": "wait" })).await;
+    let stop = c.request("chat.abort", json!({ "sessionKey": a, "runId": "wait" })).await;
+    assert_eq!(stop["aborted"], true, "{stop}");
+    assert_eq!(chat_end(&mut c, "wait").await["payload"]["state"], "aborted");
+    wait_idle(&mut c, &a).await;
+    wait_idle(&mut c, &b).await;
+    let (sa, sb) = (session_id_titled(&h.store, "A").await, session_id_titled(&h.store, "B").await);
+    assert_eq!((user_texts(&h, &sa).await, user_texts(&h, &sb).await), (vec!["take your time".to_string()], vec!["in b".to_string()]));
 }

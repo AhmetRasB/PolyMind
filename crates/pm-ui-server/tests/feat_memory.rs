@@ -292,6 +292,45 @@ async fn import_preview_flags_duplicates_long_and_bad_input() {
 }
 
 #[tokio::test]
+async fn an_unknown_project_is_never_created_and_unreadable_characters_are_dropped() {
+    let h = harness().await;
+    add_project(&h, "p1", "Acme API", "/w/acme").await;
+    h.knowledge.remember(Some("/gone/old"), "Old project fact", &[]).await.unwrap();
+    let (mut c, _) = Client::open(&h).await;
+    let long = "x".repeat(2001);
+    let r = c
+        .request(
+            "polymind.memory.import",
+            json!({ "items": [
+                { "content": "evil", "scope": "project", "projectKey": "/etc/passwd" },
+                { "content": "by id", "scope": "project", "projectKey": "p1" },
+                { "content": "old one", "scope": "project", "projectKey": "/gone/old" },
+                { "content": long },
+                { "content": "nul\u{0} bidi\u{202E} ok" },
+            ] }),
+        )
+        .await;
+    assert_eq!(r["imported"], 3, "{r}");
+    let failed: Vec<(u64, &str)> = r["failed"].as_array().unwrap().iter().map(|f| (f["index"].as_u64().unwrap(), f["code"].as_str().unwrap())).collect();
+    assert_eq!(failed, [(0, "unknown_project"), (3, "too_long")]);
+    let ov = c.request("polymind.memory.overview", json!({})).await;
+    assert!(!ov.to_string().contains("passwd"), "{ov}");
+    let all = c.request("polymind.memory.entries", json!({ "scope": "personal" })).await;
+    assert_eq!(all["memories"][0]["content"], "nul bidi ok");
+    // the same text again, characters included, is the same memory
+    let r = c.request("polymind.memory.import", json!({ "items": [{ "content": "nul\u{0} bidi\u{202E} ok" }] })).await;
+    assert_eq!((&r["imported"], &r["duplicates"]), (&json!(0), &json!(1)));
+    for (method, params) in [
+        ("polymind.memory.importPreview", json!({ "text": "x", "scope": "project", "projectKey": "/nope" })),
+        ("polymind.memory.setScopeEnabled", json!({ "scope": "project", "projectKey": "/nope", "enabled": false })),
+        ("polymind.memory.entries", json!({ "scope": "project", "projectKey": "/nope" })),
+    ] {
+        let r = c.request_raw(method, params).await;
+        assert_eq!(r["error"]["details"]["code"], "unknown_project", "{method}: {r}");
+    }
+}
+
+#[tokio::test]
 async fn web_search_status_lists_free_options_from_the_catalog() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;

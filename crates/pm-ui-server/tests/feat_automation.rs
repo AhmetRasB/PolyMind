@@ -31,7 +31,10 @@ impl Provider for FakeProvider {
         }
         Ok(self.cfg.default_models.clone())
     }
-    async fn chat_stream(&self, _req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+    async fn chat_stream(&self, req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
+        if format!("{:?}", req.messages).contains("NEVER ENDS") {
+            return Ok(Box::pin(futures::stream::pending()));
+        }
         Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
     }
 }
@@ -71,6 +74,21 @@ impl pm_gateway::HeadlessRunner for FakeRunner {
     }
 }
 
+/// Runs through the engine and reports its chat, like the desktop app's runner.
+struct EngineRunner(Arc<Engine>);
+
+#[async_trait::async_trait]
+impl pm_gateway::HeadlessRunner for EngineRunner {
+    async fn run(&self, prompt: &str, target: Option<RouteTarget>, agent: Option<&str>, cwd: Option<std::path::PathBuf>, session_id: Option<String>) -> PmResult<(String, String)> {
+        self.0.run_headless(prompt, target, agent, cwd, session_id).await
+    }
+
+    async fn run_outcome_reporting(&self, prompt: &str, target: Option<RouteTarget>, agent: Option<&str>, cwd: Option<std::path::PathBuf>, session_id: Option<String>, policy: Option<AutoApprove>, on_session: pm_gateway::SessionReport) -> PmResult<pm_gateway::HeadlessRunOutcome> {
+        let o = self.0.run_headless_outcome_reporting(prompt, target, agent, cwd, session_id, policy, on_session).await?;
+        Ok(pm_gateway::HeadlessRunOutcome { session_id: o.session_id, text: o.text, cancelled: o.cancelled })
+    }
+}
+
 struct Harness {
     _server: UiServer,
     url: String,
@@ -81,6 +99,11 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(false).await
+}
+
+/// `through_engine`: runs go through the engine (with a key for one provider) instead of the scripted runner.
+async fn harness_with(through_engine: bool) -> Harness {
     let store = SqliteStore::open_in_memory().unwrap();
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
@@ -89,7 +112,12 @@ async fn harness() -> Harness {
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let runner: Arc<dyn pm_gateway::HeadlessRunner> = Arc::new(FakeRunner { store: store.clone() });
+    let runner: Arc<dyn pm_gateway::HeadlessRunner> = if through_engine {
+        router.add_key("groq", "key-1", "test-key-0001").await.unwrap();
+        Arc::new(EngineRunner(engine.clone()))
+    } else {
+        Arc::new(FakeRunner { store: store.clone() })
+    };
     let gateway = pm_gateway::Gateway::new(router.clone(), store.clone(), Arc::new(MemorySecrets::new()), hub.event_sink(), runner);
     gateway.init().await.unwrap();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: Some(gateway), tools: Some(tools), gate, hub, extras: Default::default() };
@@ -108,13 +136,17 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> (Client, Value) {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
-        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         (c, hello)
     }
 
@@ -214,14 +246,14 @@ async fn job_lifecycle_run_history_and_board() {
             "projectDir": dir, "permissions": { "editProject": false },
             // all day: "Run now" below follows the active hours (see `run_now_follows_the_active_hours`)
             "activeHours": { "start": "00:00", "end": "24:00" },
-            "payload": { "kind": "agentTurn", "message": "summarise the repo", "model": "groq/llama-3.3-70b-versatile" },
+            "payload": { "kind": "agentTurn", "message": "summarise the repo", "model": "groq/openai/gpt-oss-120b" },
             "delivery": { "mode": "none" },
         }))
         .await;
     let id = job["id"].as_str().unwrap().to_string();
     assert_eq!(job["name"], "Morning report");
     assert_eq!(job["schedule"], json!({ "kind": "cron", "expr": "0 9 * * *" }));
-    assert_eq!(job["payload"]["model"], "groq/llama-3.3-70b-versatile");
+    assert_eq!(job["payload"]["model"], "groq/openai/gpt-oss-120b");
     assert_eq!(job["projectDir"], dir);
     assert_eq!((job["activeHours"]["start"].clone(), job["activeHours"]["end"].clone()), (json!("00:00"), json!("24:00")));
     assert!(job["state"]["nextRunAtMs"].as_i64().unwrap() > now_ms());
@@ -427,6 +459,106 @@ async fn ended_one_shots_are_rescheduled_not_silently_left_on() {
     assert_eq!(r["ok"], false);
     c.request("cron.update", json!({ "id": id, "patch": { "name": "İstanbul raporu" } })).await;
     assert_eq!(c.request("cron.list", json!({ "query": "istanbul" })).await["total"], 1);
+}
+
+/// Two windows saving at the same moment: both changes stay, and only one of two edits of the same revision wins.
+#[tokio::test]
+async fn edits_from_two_windows_do_not_overwrite_each_other() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    let job = a.request("cron.add", json!({ "name": "Shared", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" } })).await;
+    let id = job["id"].as_str().unwrap().to_string();
+    for i in 0..10 {
+        let every = 60_000 * (i + 2);
+        tokio::join!(
+            a.request("cron.update", json!({ "id": id, "patch": { "name": format!("name-{i}") } })),
+            b.request("cron.update", json!({ "id": id, "patch": { "description": format!("desc-{i}"), "schedule": { "kind": "every", "everyMs": every } } })),
+        );
+        let got = a.request("cron.get", json!({ "id": id })).await;
+        assert_eq!((got["name"].clone(), got["description"].clone(), got["schedule"]["everyMs"].clone()), (json!(format!("name-{i}")), json!(format!("desc-{i}")), json!(every)), "round {i}");
+        let edit = |name: &str| json!({ "id": id, "expectedConfigRevision": got["configRevision"], "patch": { "name": name } });
+        let (x, y) = tokio::join!(a.request_raw("cron.update", edit("from a")), b.request_raw("cron.update", edit("from b")));
+        let lost = match (x["ok"] == true, y["ok"] == true) {
+            (true, false) => y,
+            (false, true) => x,
+            _ => panic!("one edit must win: {x} {y}"),
+        };
+        assert_eq!(lost["error"]["details"]["code"], "CRON_CONFIG_REVISION_MISMATCH", "{lost}");
+    }
+}
+
+#[tokio::test]
+async fn bad_settings_are_refused_when_saved() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let base = json!({ "name": "x", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" } });
+    let with = |k: &str, v: Value| {
+        let mut p = base.clone();
+        p[k] = v;
+        p
+    };
+    let before = c.request("cron.list", json!({})).await["total"].clone();
+    for bad in [
+        with("enabled", json!("false")),
+        with("name", json!(123)),
+        with("name", json!({})),
+        with("agentId", json!("ghost-agent")),
+        with("delivery", json!("webhook")),
+        with("delivery", json!({ "mode": "webhook", "to": "http://169.254.169.254/latest/meta-data" })),
+        with("payload", json!({ "kind": "agentTurn", "message": "m", "model": "nope/nope" })),
+    ] {
+        let en = c.request_raw("cron.add", bad.clone()).await;
+        let t = tr.request_raw("cron.add", bad.clone()).await;
+        assert_eq!((en["ok"].as_bool(), t["ok"].as_bool()), (Some(false), Some(false)), "{bad}");
+        assert_ne!(en["error"]["message"], t["error"]["message"], "{bad}");
+    }
+    assert_eq!(c.request("cron.list", json!({})).await["total"], before, "nothing was saved");
+    let job = c.request("cron.add", base.clone()).await;
+    for bad in [json!({ "enabled": "false" }), json!({ "name": 5 }), json!({ "delivery": "none" }), json!({ "agentId": "ghost" }), json!({ "payload": { "kind": "agentTurn", "model": "nope/nope" } })] {
+        assert_eq!(c.request_raw("cron.update", json!({ "id": job["id"], "patch": bad })).await["ok"], false, "{bad}");
+    }
+    let r = tr.request_raw("polymind.workers.stop", json!({ "kind": "zzz", "id": "x" })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("BACKGROUND_RUN_KIND"), Some("Tür run ya da council olmalı.")));
+    // the council takes only models Polymind knows as members (this server has no member runner of its own)
+    let r = c.request_raw("polymind.council.roles.set", json!({ "roles": { "coder": "model:groq/ghost" } })).await;
+    assert_eq!(r["error"]["details"]["code"], "COUNCIL_MEMBER_UNAVAILABLE", "{r}");
+    c.request("polymind.council.roles.set", json!({ "roles": { "coder": "model:groq/openai/gpt-oss-120b" } })).await;
+}
+
+/// Deleting an automation stops its run, and until it ended Background runs shows it under its name.
+#[tokio::test]
+async fn deleting_a_running_automation_stops_the_run() {
+    let h = harness_with(true).await;
+    let (mut c, _) = Client::open(&h).await;
+    let job = c
+        .request("cron.add", json!({ "name": "Long one", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "NEVER ENDS", "model": "groq/openai/gpt-oss-120b" } }))
+        .await;
+    let id = job["id"].as_str().unwrap().to_string();
+    c.request("cron.run", json!({ "id": id })).await;
+    let running = |l: &Value| l["running"].as_array().unwrap().iter().find(|r| r["automationId"] == id.as_str()).cloned();
+    let mut seen = None;
+    for _ in 0..200 {
+        seen = running(&c.request("polymind.workers.list", json!({})).await);
+        if seen.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.expect("the run is listed")["title"], "Long one");
+    c.request("cron.remove", json!({ "id": id })).await;
+    let mut left = true;
+    for _ in 0..200 {
+        let l = c.request("polymind.workers.list", json!({})).await;
+        assert!(!l["running"].as_array().unwrap().iter().chain(l["automations"].as_array().unwrap()).any(|r| r["title"] == id.as_str() || r["name"] == id.as_str()), "the raw id is shown: {l}");
+        left = !l["running"].as_array().unwrap().is_empty() || !l["automations"].as_array().unwrap().is_empty();
+        if !left {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!left, "the run of a deleted automation goes on");
 }
 
 #[tokio::test]

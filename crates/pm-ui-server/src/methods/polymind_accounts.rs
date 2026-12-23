@@ -10,10 +10,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pm_router::KeySlot;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
-use super::auth::{check_order, key_error, valid_label, ENV_LABEL};
+use super::auth::{check_order, invisible_char, key_error, opt_text, save_key, stamp_key, unstamp_key, unstamp_provider, ENV_LABEL};
 use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -83,6 +84,64 @@ fn req_str<'a>(p: &'a Value, k: &str) -> Result<&'a str, RpcError> {
 
 fn enum_str<T: serde::Serialize>(v: T) -> Value {
     serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+/// An error message in the language of the screen that asked.
+fn say(ctx: &UiCtx, en: impl Into<String>, tr: impl Into<String>) -> String {
+    if crate::translate::prefers_turkish(ctx) { tr.into() } else { en.into() }
+}
+
+/// Longest name (custom provider, preset), description and system prompt, in characters.
+const MAX_NAME: usize = 80;
+const MAX_DESCRIPTION: usize = 2_000;
+const MAX_SYSTEM_PROMPT: usize = 100_000;
+/// Most models of one custom provider or preset, aliases, tags of an alias, entries of a provider list.
+const MAX_MODELS: usize = 1_000;
+const MAX_ALIASES: usize = 500;
+const MAX_TAGS: usize = 20;
+const MAX_PROVIDER_LIST: usize = 500;
+
+/// Characters a name must not hold: they cannot be seen or change how the text around them reads (bidi overrides turn
+/// "gnp.exe" into "exe.png"). The zero-width joiner stays: emoji sequences use it.
+fn hidden_in_name(c: char) -> bool {
+    c.is_control() || (invisible_char(c) && c != '\u{200D}') || c == '\u{061C}'
+}
+
+/// A one-line text without hidden characters (line breaks and tabs become spaces).
+fn clean_line(s: &str) -> String {
+    s.chars().map(|c| if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c }).filter(|c| !hidden_in_name(*c)).collect::<String>().trim().to_string()
+}
+
+/// Refuses a text over `max` characters instead of storing part of it. `what` names it in English and Turkish.
+fn check_length(ctx: &UiCtx, s: &str, max: usize, what: (&str, &str)) -> Result<(), RpcError> {
+    if s.chars().count() <= max {
+        return Ok(());
+    }
+    Err(RpcError::invalid(say(ctx, format!("{} is too long (at most {max} characters)", what.0), format!("{} çok uzun (en çok {max} karakter)", what.1))).with_detail_code("text_too_long"))
+}
+
+/// A list of texts that may be left out or null. Anything else is refused, not read as an empty list.
+fn text_list(p: &Value, k: &str) -> Result<Vec<String>, RpcError> {
+    let bad = || RpcError::invalid(format!("{k} must be a list of strings"));
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(vec![]),
+        Some(Value::Array(a)) => a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(bad)).collect(),
+        Some(_) => Err(bad()),
+    }
+}
+
+/// Model names of a custom provider or preset: trimmed, each once, none with hidden characters or `.` / `..` parts.
+fn model_names(ctx: &UiCtx, p: &Value) -> Result<Vec<String>, RpcError> {
+    let mut seen = HashSet::new();
+    let list: Vec<String> = text_list(p, "models")?.into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && seen.insert(m.clone())).collect();
+    if list.len() > MAX_MODELS {
+        return Err(RpcError::invalid(say(ctx, format!("too many models (at most {MAX_MODELS})"), format!("çok fazla model (en çok {MAX_MODELS})"))).with_detail_code("too_many_models"));
+    }
+    if let Some(bad) = list.iter().find(|m| m.chars().count() > 200 || m.chars().any(|c| hidden_in_name(c) || c == '\u{200D}') || m.split('/').any(|part| part == "." || part == "..")) {
+        let shown: String = clean_line(bad).chars().take(60).collect();
+        return Err(RpcError::invalid(say(ctx, format!("'{shown}' is not a model name"), format!("'{shown}' bir model adı değil"))).with_detail_code("bad_model_name"));
+    }
+    Ok(list)
 }
 
 async fn status_of(ctx: &Arc<UiCtx>, id: &str) -> Result<ProviderStatus, RpcError> {
@@ -175,7 +234,7 @@ fn provider_value(st: &ProviderStatus) -> Value {
         "kind": enum_str(c.kind),
         "tier": enum_str(c.tier),
         "auth": enum_str(c.auth),
-        "baseUrl": c.base_url,
+        "baseUrl": c.base_url.as_deref().map(hide_userinfo),
         "signupUrl": c.signup_url,
         "docsUrl": c.docs_url,
         "description": c.description,
@@ -225,6 +284,20 @@ async fn test_provider(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "provider": provider_out(ctx, &st), "ok": st.health == ProviderHealth::Ok, "latencyMs": ms, "error": st.last_error }))
 }
 
+/// The `user:password@` part of a URL, when it has one.
+fn userinfo(url: &str) -> Option<&str> {
+    let rest = url.split_once("://").map(|(_, r)| r)?;
+    rest.split(['/', '\\', '?', '#']).next()?.rsplit_once('@').map(|(u, _)| u)
+}
+
+/// A server address for display: an older version saved addresses with a password in them, which no window may show.
+fn hide_userinfo(url: &str) -> String {
+    match userinfo(url) {
+        Some(u) => url.replacen(&format!("{u}@"), "•••@", 1),
+        None => url.to_string(),
+    }
+}
+
 /// The host of an http(s) URL, lower-cased, without user info, port or IPv6 brackets.
 /// `None` when the URL has no host.
 fn url_host(url: &str) -> Option<String> {
@@ -261,11 +334,22 @@ fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 48 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
+/// Ids that mean something else in a model ref (`polymind/auto`, `preset/<slug>`), and ids made only of dots.
+fn reserved_id(id: &str) -> bool {
+    matches!(id, "polymind" | "preset" | "auto") || id.chars().all(|c| c == '.')
+}
+
 async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?.to_ascii_lowercase();
     if !valid_id(&id) {
         return Err(RpcError::invalid("id may only contain letters, digits, '-', '_' and '.'"));
     }
+    if reserved_id(&id) {
+        let msg = say(ctx, format!("the id '{id}' is reserved; pick another id"), format!("'{id}' kimliği ayrılmıştır; başka bir kimlik seçin"));
+        return Err(RpcError::invalid(msg).with_detail_code("provider_id_reserved"));
+    }
+    // Held from "is the id free?" to the save, so two windows adding one id cannot both succeed.
+    let guard = ctx.config_lock.lock().await;
     let existing = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == id);
     if existing.as_ref().is_some_and(|s| s.config.builtin) {
         return Err(RpcError::invalid(format!("'{id}' is a built-in provider id; pick another id")));
@@ -278,8 +362,19 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if !(base.starts_with("http://") || base.starts_with("https://")) || base.len() < 10 || base.len() > 2048 || base.contains(|c: char| c.is_whitespace() || c.is_control()) {
         return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
     }
-    let name = p_str(p, "displayName").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&id).chars().filter(|c| !c.is_control()).take(80).collect::<String>();
-    let api_key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    // A password in the address would go around the keychain and be shown on every screen.
+    if userinfo(&base).is_some() {
+        let msg = say(
+            ctx,
+            "the address may not contain a user name or password; put the key in the API key field",
+            "adres kullanıcı adı ya da parola içeremez; anahtarı API anahtarı alanına yazın",
+        );
+        return Err(RpcError::invalid(msg).with_detail_code("url_has_password"));
+    }
+    let name = opt_text(p, "displayName")?.map(|n| clean_line(n).chars().take(MAX_NAME).collect::<String>()).filter(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+    let description = opt_text(p, "description")?.map(clean_line).filter(|d| !d.is_empty());
+    check_length(ctx, description.as_deref().unwrap_or(""), MAX_DESCRIPTION, ("the description", "açıklama"))?;
+    let api_key = opt_text(p, "apiKey")?.map(str::to_string);
     if let Some(e) = api_key.as_deref().and_then(|k| key_error(ctx, k)) {
         return Err(e);
     }
@@ -295,10 +390,8 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         _ => ProviderTier::Paid,
     };
     let has_key = api_key.is_some() || existing.as_ref().is_some_and(|s| !s.keys.is_empty());
-    let models: Vec<ModelInfo> = p_str_list(p, "models")
+    let models: Vec<ModelInfo> = model_names(ctx, p)?
         .into_iter()
-        .map(|m| m.trim().to_string())
-        .filter(|m| !m.is_empty())
         .map(|m| {
             let free = tier == ProviderTier::Local;
             serde_json::from_value::<ModelInfo>(json!({
@@ -321,14 +414,16 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cli_command: None,
         signup_url: None,
         docs_url: None,
-        description: p_str(p, "description").map(str::to_string).or_else(|| Some("Custom OpenAI-compatible endpoint".into())),
+        description: description.or_else(|| Some("Custom OpenAI-compatible endpoint".into())),
         default_models: models,
         builtin: false,
     };
     ctx.deps.router.save_custom_provider(cfg).await?;
+    drop(guard);
     if let Some(k) = api_key {
         let label = existing.as_ref().and_then(|s| s.keys.first().map(|k| k.label.clone())).unwrap_or_else(|| "key-1".into());
         ctx.deps.router.add_key(&id, &label, &k).await?;
+        stamp_key(ctx, &id, &label).await;
     } else if existing.is_none() {
         ctx.deps.router.set_provider_enabled(&id, true).await?;
     }
@@ -344,6 +439,7 @@ async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("built-in providers cannot be deleted (disable them instead)"));
     }
     ctx.deps.router.delete_custom_provider(id).await?;
+    unstamp_provider(ctx, id).await;
     refresh_models_later(ctx);
     changed(ctx, "providers");
     Ok(json!({ "id": id, "deleted": true }))
@@ -363,37 +459,15 @@ fn refresh_models_later(ctx: &Arc<UiCtx>) {
 async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "provider")?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if let Some(e) = key_error(ctx, key) {
-        return Err(e);
-    }
-    let st = status_of(ctx, id).await?;
-    if st.config.auth == AuthMethod::CliLogin {
-        return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
-    }
-    let label = match p_str(p, "label").map(str::trim) {
-        Some(l) => {
-            if !valid_label(l) {
-                return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
-            }
-            // An "add" form (`isNew: true`) must not silently replace a saved key; "replace" leaves the flag out.
-            if p_bool(p, "isNew") == Some(true) && st.keys.iter().any(|k| k.label == l) {
-                return Err(RpcError::invalid(format!("a key named '{l}' already exists")).with_detail_code("key_exists"));
-            }
-            l.to_string()
-        }
-        None => {
-            let mut n = st.keys.len() + 1;
-            while st.keys.iter().any(|k| k.label == format!("key-{n}")) {
-                n += 1;
-            }
-            format!("key-{n}")
-        }
+    let slot = match opt_text(p, "label")? {
+        None => KeySlot::Next,
+        // An "add" form (`isNew: true`) must not silently replace a saved key. "Replace" on the Secrets page
+        // (`replace: true`) must not bring back a key deleted in another window.
+        Some(l) if p_bool(p, "isNew") == Some(true) => KeySlot::New(l),
+        Some(l) if p_bool(p, "replace") == Some(true) => KeySlot::Existing(l),
+        Some(l) => KeySlot::Any(l),
     };
-    let info = ctx.deps.router.add_key(id, &label, key).await?;
-    // The router lists this provider's models itself after a new key (in the background); a full refresh here
-    // would list it a second time and probe every other provider too.
-    ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
-    changed(ctx, "keys");
+    let info = save_key(ctx, id, key, slot).await?;
     Ok(json!({ "provider": id, "key": key_value(&info) }))
 }
 
@@ -404,6 +478,7 @@ async fn keys_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
     }
     ctx.deps.router.remove_key(id, label).await?;
+    unstamp_key(ctx, id, label).await;
     refresh_models_later(ctx);
     changed(ctx, "keys");
     Ok(json!({ "provider": id, "label": label, "removed": true }))
@@ -415,9 +490,7 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let order = p_str_list(p, "order");
     if !order.is_empty() {
         check_order(&order, &status_of(ctx, id).await?.keys)?;
-        for (i, l) in order.iter().enumerate() {
-            ctx.deps.router.set_key_priority(id, l, (i as i32) * 10).await?;
-        }
+        ctx.deps.router.set_key_order(id, &order).await?;
     } else {
         let label = req_str(p, "label")?;
         let prio = p.get("priority").and_then(Value::as_i64).ok_or_else(|| RpcError::invalid("priority required"))?;
@@ -675,12 +748,30 @@ async fn persist_engine_settings(ctx: &Arc<UiCtx>, keys: &[&str]) -> Result<(), 
     Ok(())
 }
 
+/// "Auto" picked for a default means the Auto Polymind starts with (free models), whose ref is also `polymind/auto`:
+/// read literally the ref has no tags, and picking Auto again would quietly drop the free-only limit. When the setting
+/// is some kind of Auto already, it stays as it is.
+fn default_param(v: &Value, field: &str, current: Option<&RouteTarget>) -> Result<RouteTarget, RpcError> {
+    if v.as_str().is_some_and(|s| matches!(s.trim(), "auto" | "polymind/auto")) {
+        return Ok(match current {
+            Some(t @ RouteTarget::Auto { .. }) => t.clone(),
+            _ => first_default(),
+        });
+    }
+    parse_target_param(v, field)
+}
+
+/// The default model of a fresh install.
+fn first_default() -> RouteTarget {
+    pm_engine::EngineConfig::default().default_target
+}
+
 async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // Same lock as `config.*`: a config document save running at the same time must not undo this change.
     let _g = ctx.config_lock.lock().await;
     let mut cfg = ctx.deps.engine.config();
     if let Some(v) = p.get("model").filter(|v| !v.is_null()) {
-        let mut t = parse_target_param(v, "model")?;
+        let mut t = default_param(v, "model", Some(&cfg.default_target))?;
         if let (RouteTarget::Model { fallbacks, .. }, Some(fb)) = (&mut t, p.get("fallbacks").and_then(Value::as_array)) {
             *fallbacks = fb.iter().filter_map(Value::as_str).filter_map(|s| s.parse::<ModelRef>().ok()).collect();
         }
@@ -691,7 +782,7 @@ async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         cfg.default_plan_target = match p.get("planModel") {
             Some(Value::Null) | None => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(v) => Some(parse_target_param(v, "planModel")?),
+            Some(v) => Some(default_param(v, "planModel", cfg.default_plan_target.as_ref())?),
         };
         if let Some(t) = &cfg.default_plan_target {
             check_target_known(ctx, t, "planModel").await?;
@@ -699,10 +790,14 @@ async fn defaults_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     ctx.deps.engine.update_config(cfg);
     persist_engine_settings(ctx, &["defaultTarget", "defaultPlanTarget"]).await?;
+    defaults_changed(ctx);
+    Ok(defaults_value(ctx))
+}
+
+fn defaults_changed(ctx: &Arc<UiCtx>) {
     ctx.emit_event("config.changed", json!({ "paths": ["agents.defaults.model", "agents.defaults.planModel"], "changedPaths": ["agents.defaults.model", "agents.defaults.planModel"] }));
     ctx.emit_event("agent.identity.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "models");
-    Ok(defaults_value(ctx))
 }
 
 // ------------------------------------------------------------------ aliases
@@ -730,14 +825,25 @@ async fn aliases_list(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "aliases": out, "defaults": pm_router::Router::default_aliases().iter().map(|a| a.handle.clone()).collect::<Vec<_>>() }))
 }
 
-fn alias_from_param(v: &Value) -> Result<ModelAlias, RpcError> {
+fn alias_from_param(ctx: &UiCtx, v: &Value) -> Result<ModelAlias, RpcError> {
     let handle = v.get("handle").and_then(Value::as_str).unwrap_or("").trim().trim_start_matches('@').to_ascii_lowercase();
     if handle.is_empty() || handle.len() > 32 || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(RpcError::invalid(format!("alias handle '{handle}' may only use letters, digits, '-' and '_'")));
     }
-    let kind = v.get("kind").and_then(Value::as_str).unwrap_or("model");
+    let kind = opt_text(v, "kind")?.unwrap_or("model");
     let target = match kind {
-        "auto" => RouteTarget::Auto { tags: v.get("tags").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()).unwrap_or_default() },
+        "auto" => {
+            let tags: Vec<String> = text_list(v, "tags")?.into_iter().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+            if tags.len() > MAX_TAGS || tags.iter().any(|t| t.chars().count() > 40 || t.chars().any(hidden_in_name)) {
+                let msg = say(
+                    ctx,
+                    format!("alias @{handle}: at most {MAX_TAGS} tags of up to 40 visible characters"),
+                    format!("@{handle} takma adı: en çok {MAX_TAGS} etiket, her biri en çok 40 görünür karakter olabilir"),
+                );
+                return Err(RpcError::invalid(msg).with_detail_code("bad_alias_tags"));
+            }
+            RouteTarget::Auto { tags }
+        }
         "preset" => {
             let slug = v.get("target").and_then(Value::as_str).unwrap_or("").trim().trim_start_matches("preset/").to_string();
             if slug.is_empty() {
@@ -745,12 +851,13 @@ fn alias_from_param(v: &Value) -> Result<ModelAlias, RpcError> {
             }
             RouteTarget::Preset { slug }
         }
-        _ => {
+        "model" => {
             let s = v.get("target").and_then(Value::as_str).unwrap_or("").trim();
             let model: ModelRef = s.parse().map_err(|_| RpcError::invalid(format!("alias @{handle}: '{s}' is not provider/model")))?;
             let fallbacks = v.get("fallbacks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).filter_map(|f| f.trim().parse::<ModelRef>().ok()).collect()).unwrap_or_default();
             RouteTarget::Model { model, fallbacks }
         }
+        _ => return Err(RpcError::invalid(format!("alias @{handle}: kind must be model, auto or preset"))),
     };
     Ok(ModelAlias { handle, target })
 }
@@ -770,9 +877,12 @@ async fn apply_aliases(ctx: &Arc<UiCtx>, list: Vec<ModelAlias>) -> RpcResult {
 
 async fn aliases_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let arr = p.get("aliases").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("aliases (array) required"))?;
+    if arr.len() > MAX_ALIASES {
+        return Err(RpcError::invalid(say(ctx, format!("too many aliases (at most {MAX_ALIASES})"), format!("çok fazla takma ad (en çok {MAX_ALIASES})"))).with_detail_code("too_many_aliases"));
+    }
     let mut list: Vec<ModelAlias> = Vec::new();
     for v in arr {
-        let a = alias_from_param(v)?;
+        let a = alias_from_param(ctx, v)?;
         if list.iter().any(|x| x.handle == a.handle) {
             return Err(RpcError::invalid(format!("duplicate alias @{}", a.handle)));
         }
@@ -795,10 +905,11 @@ async fn routing_get(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "prefs": prefs, "presets": presets, "providers": providers }))
 }
 
-/// Provider ids are lower case without spaces: "Groq" or "groq cerebras" typed in a list field mean `groq` (and `cerebras`).
+/// Provider ids are lower case without spaces: "Groq" or "groq cerebras" typed in a list field mean `groq` (and
+/// `cerebras`), and "GEMİNİ" typed on a Turkish keyboard means `gemini`.
 fn normalize_ids(list: &mut Vec<String>) {
     let mut out: Vec<String> = Vec::new();
-    for id in list.iter().flat_map(|x| x.split(|c: char| c.is_whitespace() || c == ',' || c == ';')).map(|x| x.trim().to_lowercase()).filter(|x| !x.is_empty()) {
+    for id in list.iter().flat_map(|x| x.split(|c: char| c.is_whitespace() || c == ',' || c == ';')).map(pm_router::fold_provider_id).filter(|x| !x.is_empty()) {
         if !out.contains(&id) {
             out.push(id);
         }
@@ -808,9 +919,12 @@ fn normalize_ids(list: &mut Vec<String>) {
 
 fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
     let mut prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid(format!("invalid routing prefs: {e}")))?;
-    normalize_ids(&mut prefs.only);
-    normalize_ids(&mut prefs.ignore);
-    normalize_ids(&mut prefs.order);
+    for list in [&mut prefs.only, &mut prefs.ignore, &mut prefs.order] {
+        if list.len() > MAX_PROVIDER_LIST {
+            return Err(RpcError::invalid(format!("a provider list may hold at most {MAX_PROVIDER_LIST} entries")));
+        }
+        normalize_ids(list);
+    }
     for (name, p) in [("maxPriceInput", prefs.max_price_input), ("maxPriceOutput", prefs.max_price_output)] {
         if p.is_some_and(|x| x < 0.0 || !x.is_finite()) {
             return Err(RpcError::invalid(format!("{name} must be a positive number")));
@@ -819,11 +933,41 @@ fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
     Ok(prefs)
 }
 
+/// Refuses a provider list that names a provider Polymind does not have: with a typo in "only" every chat would fail.
+/// Ids `saved` already holds stay valid (a custom provider deleted since), so the rest of the form can still be saved.
+async fn check_providers_known(ctx: &Arc<UiCtx>, prefs: &RoutingPrefs, saved: Option<&RoutingPrefs>) -> Result<(), RpcError> {
+    let mut known: HashSet<String> = ctx.deps.router.list_providers().await.iter().map(|s| pm_router::fold_provider_id(&s.config.id)).collect();
+    if let Some(s) = saved {
+        known.extend(s.only.iter().chain(&s.ignore).chain(&s.order).map(|x| pm_router::fold_provider_id(x)));
+    }
+    let mut unknown: Vec<String> = Vec::new();
+    for id in prefs.only.iter().chain(&prefs.ignore).chain(&prefs.order).filter(|id| !known.contains(*id)) {
+        let shown: String = clean_line(id).chars().take(48).collect();
+        if !unknown.contains(&shown) {
+            unknown.push(shown);
+        }
+        if unknown.len() == 10 {
+            break;
+        }
+    }
+    if unknown.is_empty() {
+        return Ok(());
+    }
+    let names = unknown.join(", ");
+    let msg = say(
+        ctx,
+        format!("unknown provider: {names}. Use the provider ids, for example groq or gemini."),
+        format!("bilinmeyen sağlayıcı: {names}. Sağlayıcı kimliklerini kullanın, örneğin groq ya da gemini."),
+    );
+    Err(RpcError::invalid(msg).with_details(json!({ "code": "unknown_provider", "reason": "unknown_provider", "providers": unknown })))
+}
+
 async fn routing_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let prefs = prefs_from(p.get("prefs").ok_or_else(|| RpcError::invalid("prefs required"))?)?;
     {
         let _g = ctx.config_lock.lock().await;
         let mut cfg = ctx.deps.engine.config();
+        check_providers_known(ctx, &prefs, Some(&cfg.routing)).await?;
         cfg.routing = prefs;
         ctx.deps.engine.update_config(cfg);
         persist_engine_settings(ctx, &["routing"]).await?;
@@ -839,10 +983,15 @@ async fn presets_list(ctx: &Arc<UiCtx>) -> RpcResult {
 
 async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let slug = req_str(p, "slug")?.to_string();
-    let name = p_str(p, "name").unwrap_or(&slug).to_string();
-    let models: Vec<ModelRef> = p_str_list(p, "models")
+    let name = opt_text(p, "name")?.map(clean_line).filter(|n| !n.is_empty()).unwrap_or_else(|| slug.clone());
+    check_length(ctx, &name, MAX_NAME, ("the preset name", "ön ayar adı"))?;
+    let description = opt_text(p, "description")?.map(clean_line).filter(|d| !d.is_empty());
+    check_length(ctx, description.as_deref().unwrap_or(""), MAX_DESCRIPTION, ("the description", "açıklama"))?;
+    let system_prompt = opt_text(p, "systemPrompt")?.map(str::to_string);
+    check_length(ctx, system_prompt.as_deref().unwrap_or(""), MAX_SYSTEM_PROMPT, ("the system prompt", "sistem istemi"))?;
+    let models: Vec<ModelRef> = model_names(ctx, p)?
         .iter()
-        .map(|s| s.trim().parse::<ModelRef>().map_err(RpcError::invalid))
+        .map(|s| s.parse::<ModelRef>().map_err(RpcError::invalid))
         .collect::<Result<_, _>>()?;
     if !models.is_empty() {
         let t = RouteTarget::Model { model: models[0].clone(), fallbacks: models[1..].to_vec() };
@@ -853,16 +1002,24 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         // the documented defaults (free first, fallbacks on), not the all-off `Default`
         _ => prefs_from(&json!({}))?,
     };
+    // Held to the save: neither a second "new preset" nor a delete in another window comes between check and save.
+    let guard = ctx.config_lock.lock().await;
+    let saved = ctx.deps.router.list_presets().await?.into_iter().find(|x| x.slug == slug);
     // "New preset" must not silently replace a saved one with the same slug
-    if p.get("isNew").and_then(Value::as_bool) == Some(true) && ctx.deps.router.list_presets().await?.iter().any(|x| x.slug == slug.trim()) {
-        return Err(RpcError::invalid(format!("a preset named '{}' already exists", slug.trim())));
+    if p_bool(p, "isNew") == Some(true) && saved.is_some() {
+        return Err(RpcError::invalid(format!("a preset named '{slug}' already exists")));
     }
-    let temperature = p.get("temperature").and_then(Value::as_f64);
+    check_providers_known(ctx, &routing, saved.as_ref().map(|x| &x.routing)).await?;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    let temperature = given("temperature").and_then(Value::as_f64);
+    if temperature.is_none() && given("temperature").is_some() {
+        return Err(RpcError::invalid("temperature must be a number between 0 and 2"));
+    }
     if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
         return Err(RpcError::invalid("temperature must be between 0 and 2"));
     }
     let max_tokens = p_u64(p, "maxTokens");
-    if max_tokens == Some(0) {
+    if max_tokens == Some(0) || (max_tokens.is_none() && given("maxTokens").is_some()) {
         return Err(RpcError::invalid("maxTokens must be at least 1"));
     }
     if slug.trim().chars().count() > 48 {
@@ -871,16 +1028,17 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let preset = Preset {
         slug,
         name,
-        description: p_str(p, "description").map(str::to_string),
+        description,
         models,
         routing,
-        system_prompt: p_str(p, "systemPrompt").map(str::to_string),
+        system_prompt,
         temperature: temperature.map(|t| t as f32),
         max_tokens: max_tokens.map(|n| n.min(u32::MAX as u64) as u32),
         version: 0,
         updated_at: now(),
     };
     let saved = ctx.deps.router.save_preset(preset).await?;
+    drop(guard);
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "routing");
     Ok(json!({ "preset": saved }))
@@ -888,15 +1046,42 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn presets_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let slug = req_str(p, "slug")?;
-    ctx.deps.router.delete_preset(slug).await?;
+    let mut reset: Vec<&str> = Vec::new();
+    {
+        let _g = ctx.config_lock.lock().await;
+        if !ctx.deps.router.list_presets().await?.iter().any(|x| x.slug == slug) {
+            let shown: String = clean_line(slug).chars().take(48).collect();
+            return Err(RpcError::invalid(format!("not found: preset '{shown}'")).with_detail_code("not_found"));
+        }
+        // A default that names a deleted preset fails every new chat: the default goes back to Auto, the Plan model to
+        // "same as the default". (Aliases keep their target and read as not usable until the user picks another one.)
+        let mut cfg = ctx.deps.engine.config();
+        let named = |t: &RouteTarget| matches!(t, RouteTarget::Preset { slug: s } if s == slug);
+        if named(&cfg.default_target) {
+            cfg.default_target = first_default();
+            reset.push("model");
+        }
+        if cfg.default_plan_target.as_ref().is_some_and(named) {
+            cfg.default_plan_target = None;
+            reset.push("planModel");
+        }
+        if !reset.is_empty() {
+            ctx.deps.engine.update_config(cfg);
+            persist_engine_settings(ctx, &["defaultTarget", "defaultPlanTarget"]).await?;
+        }
+        ctx.deps.router.delete_preset(slug).await?;
+    }
+    if !reset.is_empty() {
+        defaults_changed(ctx);
+    }
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "routing");
-    Ok(json!({ "slug": slug, "deleted": true }))
+    Ok(json!({ "slug": slug, "deleted": true, "defaultsReset": reset }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{delisted_of, is_local_host, provider_terms, provider_with, url_host};
+    use super::{clean_line, delisted_of, hide_userinfo, reserved_id, userinfo, is_local_host, provider_terms, provider_with, url_host};
     use pm_types::*;
     use serde_json::json;
 
@@ -939,6 +1124,26 @@ mod tests {
         assert_eq!(url_host("https://Api.Example.com:443/v1"), Some("api.example.com".into()));
         assert_eq!(url_host("https:///v1"), None);
         assert_eq!(url_host("no-scheme"), None);
+    }
+
+    #[test]
+    fn a_password_in_an_address_is_found_and_hidden() {
+        assert_eq!(userinfo("https://user:pass@example.com/v1"), Some("user:pass"));
+        assert_eq!(userinfo("https://a@b:pw@example.com"), Some("a@b:pw"));
+        assert_eq!(userinfo("https://example.com/v1/@user"), None);
+        assert_eq!(userinfo("https://example.com?x=a@b"), None);
+        assert_eq!(hide_userinfo("https://user:pass@example.com/v1"), "https://•••@example.com/v1");
+        assert_eq!(hide_userinfo("https://example.com/v1"), "https://example.com/v1");
+    }
+
+    #[test]
+    fn reserved_ids_and_hidden_characters() {
+        for id in ["polymind", "preset", "auto", ".", "..", "..."] {
+            assert!(reserved_id(id), "{id}");
+        }
+        assert!(!reserved_id("my.lab") && !reserved_id("presets"));
+        assert_eq!(clean_line("İş\u{202E}txt.exe\u{7}\nx"), "İştxt.exe x");
+        assert_eq!(clean_line("👩\u{200D}💻 Lab"), "👩\u{200D}💻 Lab", "emoji sequences stay whole");
     }
 
     fn status(id: &str, tier: ProviderTier, builtin: bool) -> ProviderStatus {

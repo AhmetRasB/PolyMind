@@ -232,7 +232,9 @@ async fn install_streams_progress_then_restart_shows_the_notice() {
     let mut phases = vec![];
     while let Some(pos) = c.events.iter().position(|e| e["event"] == "polymind.update.progress") {
         let e = c.events.remove(pos).unwrap();
-        phases.push(e["payload"]["phase"].as_str().unwrap().to_string());
+        // no phase: "read the state again" after the check above
+        let Some(phase) = e["payload"]["phase"].as_str() else { continue };
+        phases.push(phase.to_string());
         if e["payload"]["phase"] == "downloading" {
             if let Some(p) = e["payload"]["percent"].as_u64() {
                 percents.push(p);
@@ -309,4 +311,35 @@ async fn a_second_window_cannot_start_a_second_download_and_choices_made_meanwhi
     for bad in [json!({}), json!({ "version": "  " }), json!({ "version": "9".repeat(65) }), json!({ "version": "1.0\n" })] {
         assert_eq!(b.request_raw("polymind.update.snooze", bad.clone()).await["ok"], false, "{bad}");
     }
+}
+
+#[tokio::test]
+async fn choices_made_in_one_window_tell_the_other_to_read_the_state_again() {
+    let u = Scripted::new();
+    let h = harness(u.clone()).await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    for (method, params, reason) in [
+        ("polymind.update.check", json!({}), "check"),
+        ("polymind.update.skip", json!({ "version": "2.0.0" }), "skip"),
+        ("polymind.update.snooze", json!({ "version": "2.0.0" }), "snooze"),
+        ("polymind.update.setAuto", json!({ "enabled": false }), "auto"),
+    ] {
+        a.request(method, params).await;
+        let e = loop {
+            if let Some(e) = b.events.pop_front() {
+                if e["event"] == "polymind.update.progress" {
+                    break e;
+                }
+                continue;
+            }
+            let f = b.read().await;
+            b.events.push_back(f);
+        };
+        assert_eq!(e["payload"]["reason"], reason);
+        // without a phase the page asks for the state instead of overwriting its own
+        assert!(e["payload"].get("phase").is_none(), "{e}");
+    }
+    let s = b.request("polymind.update.status", json!({})).await;
+    assert_eq!((s["autoCheck"].clone(), s["skippedVersion"].clone()), (json!(false), json!("2.0.0")));
 }

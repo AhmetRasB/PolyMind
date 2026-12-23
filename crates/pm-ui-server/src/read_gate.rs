@@ -6,35 +6,61 @@
 //! WebSocket it may read only [`PRE_AUTH_READ_BUDGET`] bytes until the `connect` frame proved the token. A peer that
 //! sends more (one big frame, or a stream of pings) gets a read error and the socket ends, so the server never buffers
 //! more than the budget for a socket it does not know.
+//!
+//! A socket that does not upgrade is limited too: it is closed after [`HTTP_IDLE`] without a byte in either direction,
+//! and at most [`MAX_HTTP_SOCKETS`] are open at once; one more closes the one that was quiet for longest. So a program
+//! that opens connections and sends nothing cannot use up the files this process may open.
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::task::{ready, Context, Poll};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::task::{ready, Context, Poll, Waker};
+use std::time::Duration;
 
 use axum::extract::connect_info::Connected;
 use axum::serve::{IncomingStream, Listener};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::{Instant, Sleep};
+
+use crate::ctx::lk;
 
 /// Bytes a WebSocket may read before the token is proved: the largest `connect` frame plus room for frame headers,
 /// pings and what the HTTP layer read ahead.
 pub(crate) const PRE_AUTH_READ_BUDGET: usize = crate::conn::MAX_HANDSHAKE_FRAME + 16 * 1024;
 
-const OPEN: u8 = 0;
+/// How long a socket that speaks plain HTTP may stay silent. The browser opens a new one when it needs it.
+pub(crate) const HTTP_IDLE: Duration = Duration::from_secs(8);
+/// Most sockets that speak plain HTTP at once (a browser uses about six per page load).
+pub(crate) const MAX_HTTP_SOCKETS: usize = 64;
+
+const HTTP: u8 = 0;
 const PRE_AUTH: u8 = 1;
 const SPENT: u8 = 2;
+const OPEN: u8 = 3;
 
 /// Sockets cut because they spent the pre-auth budget (process-wide; tests read it).
 pub(crate) static PRE_AUTH_CUTS: AtomicUsize = AtomicUsize::new(0);
 
 /// Shared state of one accepted socket: the HTTP handler starts the budget, the connection opens it after the token.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct ReadGate {
     state: AtomicU8,
     read: AtomicUsize,
+    /// Last byte in either direction while it speaks HTTP.
+    active: Mutex<Instant>,
+    /// Closed to make room for a newer socket; the waker ends a read that waits.
+    evicted: AtomicBool,
+    reader: Mutex<Option<Waker>>,
+}
+
+impl Default for ReadGate {
+    fn default() -> Self {
+        Self { state: AtomicU8::new(HTTP), read: AtomicUsize::new(0), active: Mutex::new(Instant::now()), evicted: AtomicBool::new(false), reader: Mutex::new(None) }
+    }
 }
 
 impl ReadGate {
@@ -47,6 +73,23 @@ impl ReadGate {
     /// The token is proved: no budget any more (the WebSocket frame limit still applies).
     pub(crate) fn open(&self) {
         let _ = self.state.compare_exchange(PRE_AUTH, OPEN, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn speaks_http(&self) -> bool {
+        self.state.load(Ordering::SeqCst) == HTTP
+    }
+
+    fn touch(&self) {
+        if self.speaks_http() {
+            *lk(&self.active) = Instant::now();
+        }
+    }
+
+    fn evict(&self) {
+        self.evicted.store(true, Ordering::SeqCst);
+        if let Some(w) = lk(&self.reader).take() {
+            w.wake();
+        }
     }
 
     /// Whether the socket was cut for reading past the budget.
@@ -63,12 +106,20 @@ pub(crate) struct ConnGate(pub Arc<ReadGate>);
 pub(crate) struct GatedStream<S> {
     inner: S,
     gate: Arc<ReadGate>,
+    /// Wakes the read when the socket was silent for [`HTTP_IDLE`].
+    idle: Option<Pin<Box<Sleep>>>,
+    /// [`HTTP_IDLE`]; shorter in tests.
+    idle_limit: Duration,
 }
 
 impl<S> GatedStream<S> {
     pub(crate) fn new(inner: S) -> Self {
-        Self { inner, gate: Arc::new(ReadGate::default()) }
+        Self { inner, gate: Arc::new(ReadGate::default()), idle: None, idle_limit: HTTP_IDLE }
     }
+}
+
+fn silent_too_long() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "no request")
 }
 
 fn budget_spent() -> io::Error {
@@ -80,6 +131,28 @@ impl<S: AsyncRead + Unpin> AsyncRead for GatedStream<S> {
         let this = &mut *self;
         match this.gate.state.load(Ordering::SeqCst) {
             OPEN => Pin::new(&mut this.inner).poll_read(cx, buf),
+            HTTP => {
+                if let Poll::Ready(r) = Pin::new(&mut this.inner).poll_read(cx, buf) {
+                    this.gate.touch();
+                    return Poll::Ready(r);
+                }
+                // registered before the check, so an eviction in between is not missed
+                *lk(&this.gate.reader) = Some(cx.waker().clone());
+                if this.gate.evicted.load(Ordering::SeqCst) {
+                    return Poll::Ready(Err(silent_too_long()));
+                }
+                loop {
+                    let deadline = *lk(&this.gate.active) + this.idle_limit;
+                    if Instant::now() >= deadline {
+                        return Poll::Ready(Err(silent_too_long()));
+                    }
+                    let idle = this.idle.get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+                    if idle.deadline() != deadline {
+                        idle.as_mut().reset(deadline);
+                    }
+                    ready!(idle.as_mut().poll(cx));
+                }
+            }
             SPENT => Poll::Ready(Err(budget_spent())),
             _ => {
                 let left = PRE_AUTH_READ_BUDGET.saturating_sub(this.gate.read.load(Ordering::SeqCst));
@@ -105,9 +178,11 @@ impl<S: AsyncRead + Unpin> AsyncRead for GatedStream<S> {
 
 impl<S: AsyncWrite + Unpin> AsyncWrite for GatedStream<S> {
     fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        self.gate.touch();
         Pin::new(&mut self.inner).poll_write(cx, data)
     }
     fn poll_write_vectored(mut self: Pin<&mut Self>, cx: &mut Context<'_>, bufs: &[io::IoSlice<'_>]) -> Poll<io::Result<usize>> {
+        self.gate.touch();
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
     }
     fn is_write_vectored(&self) -> bool {
@@ -122,19 +197,47 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for GatedStream<S> {
 }
 
 /// The loopback listener: every accepted socket is a [`GatedStream`].
-pub(crate) struct GatedListener(pub TcpListener);
+pub(crate) struct GatedListener {
+    tcp: TcpListener,
+    http: HttpSockets,
+}
+
+impl GatedListener {
+    pub(crate) fn new(tcp: TcpListener) -> Self {
+        Self { tcp, http: HttpSockets::default() }
+    }
+}
+
+/// The open sockets that speak plain HTTP.
+#[derive(Default)]
+struct HttpSockets(Vec<Weak<ReadGate>>);
+
+impl HttpSockets {
+    /// Add a socket; when there are too many, the one that was quiet for longest ends.
+    fn add(&mut self, gate: &Arc<ReadGate>) {
+        self.0.retain(|g| g.upgrade().is_some_and(|g| g.speaks_http() && !g.evicted.load(Ordering::SeqCst)));
+        if self.0.len() >= MAX_HTTP_SOCKETS {
+            if let Some(quiet) = self.0.iter().filter_map(Weak::upgrade).min_by_key(|g| *lk(&g.active)) {
+                quiet.evict();
+            }
+        }
+        self.0.push(Arc::downgrade(gate));
+    }
+}
 
 impl Listener for GatedListener {
     type Io = GatedStream<TcpStream>;
     type Addr = SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
-        let (s, a) = Listener::accept(&mut self.0).await;
-        (GatedStream::new(s), a)
+        let (s, a) = Listener::accept(&mut self.tcp).await;
+        let s = GatedStream::new(s);
+        self.http.add(&s.gate);
+        (s, a)
     }
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        self.0.local_addr()
+        self.tcp.local_addr()
     }
 }
 
@@ -202,6 +305,50 @@ mod tests {
             assert_eq!((read, failed), (size, false));
             assert!(!s.gate.spent());
         }
+    }
+
+    /// qa7 system 1: a connection that sends no request ends on its own; one that upgraded does not.
+    #[tokio::test]
+    async fn a_silent_http_socket_ends_and_a_websocket_does_not() {
+        for (upgraded, ends) in [(false, true), (true, false)] {
+            let (mut peer, server) = tokio::io::duplex(1024);
+            let mut s = GatedStream::new(server);
+            s.idle_limit = Duration::from_millis(50);
+            let mut buf = [0u8; 8];
+            peer.write_all(b"GET").await.unwrap();
+            assert_eq!(s.read(&mut buf).await.unwrap(), 3);
+            if upgraded {
+                s.gate.start_pre_auth();
+                s.gate.open();
+            }
+            let r = tokio::time::timeout(if ends { Duration::from_secs(30) } else { Duration::from_millis(300) }, s.read(&mut buf)).await;
+            assert_eq!(r.is_ok_and(|r| r.is_err_and(|e| e.kind() == io::ErrorKind::TimedOut)), ends);
+        }
+    }
+
+    /// qa7 system 1: the number of silent connections is capped; the quietest one makes room.
+    #[tokio::test]
+    async fn too_many_http_sockets_close_the_quietest() {
+        let mut open = HttpSockets::default();
+        let mut sockets = Vec::new();
+        for _ in 0..MAX_HTTP_SOCKETS {
+            let (peer, server) = tokio::io::duplex(64);
+            let s = GatedStream::new(server);
+            open.add(&s.gate);
+            sockets.push((peer, s));
+        }
+        let start = Instant::now();
+        for (i, (_, s)) in sockets.iter().enumerate() {
+            *lk(&s.gate.active) = start + Duration::from_millis(if i == 5 { 0 } else { 1 + i as u64 });
+        }
+        let (_peer, server) = tokio::io::duplex(64);
+        let newest = GatedStream::new(server);
+        open.add(&newest.gate);
+        let (_, quiet) = &mut sockets[5];
+        assert!(quiet.read(&mut [0u8; 8]).await.is_err(), "the quietest socket ends");
+        assert!(!newest.gate.evicted.load(Ordering::SeqCst) && !sockets[0].1.gate.evicted.load(Ordering::SeqCst));
+        open.add(&newest.gate);
+        assert!(open.0.len() <= MAX_HTTP_SOCKETS + 1);
     }
 
     struct NoChat(pm_types::ProviderConfig);

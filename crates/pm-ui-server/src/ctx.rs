@@ -154,6 +154,8 @@ pub(crate) struct QueuedSend {
     pub text: String,
     /// Temp folders holding this message's file attachments (removed once the engine read them).
     pub temp_dirs: Vec<PathBuf>,
+    /// When it was queued (shown next to the waiting message).
+    pub queued_at: i64,
 }
 
 /// Shared by the HTTP server, every connection and the event translator.
@@ -169,22 +171,28 @@ pub struct UiCtx {
     pub(crate) unread: RwLock<HashSet<String>>,
     pub(crate) runs: Mutex<HashMap<String, RunState>>,
     pub(crate) status: Mutex<HashMap<String, SessionStatus>>,
-    pub(crate) pending: Mutex<HashMap<String, VecDeque<String>>>,
+    /// Runs given to the engine and not seen in its events yet, by chat: (engine run id, the client's id for it).
+    pub(crate) pending: Mutex<HashMap<String, VecDeque<(String, String)>>>,
     /// user message id -> `chat.send` idempotency key, so history rows match the optimistic bubble after a reload
     pub(crate) user_idem: Mutex<HashMap<String, String>>,
     pub(crate) queue: Mutex<HashMap<String, VecDeque<QueuedSend>>>,
     /// One `chat.send` at a time per session (session id -> lock), so two quick sends never both start a run.
     pub(crate) send_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    /// Idempotency keys of `chat.send` calls being handled right now (claimed before the first await).
-    pub(crate) sending: Mutex<HashSet<String>>,
+    /// `(session id, idempotency key)` of `chat.send` calls being handled right now (claimed before the first await).
+    pub(crate) sending: Mutex<HashSet<(String, String)>>,
+    /// Sessions whose finished run is still being reported (its last events are on their way).
+    pub(crate) finishing: Mutex<Vec<String>>,
     pub(crate) holds: Mutex<HashMap<String, Vec<OutFrame>>>,
-    pub(crate) done_keys: Mutex<VecDeque<String>>,
+    /// `(session id, idempotency key)` of runs that ended well.
+    pub(crate) done_keys: Mutex<VecDeque<(String, String)>>,
     pub(crate) seq: Mutex<HashMap<String, SeqCache>>,
     pub(crate) approvals: Mutex<HashMap<String, ApprovalInfo>>,
     pub(crate) main_lock: tokio::sync::Mutex<()>,
     pub(crate) pref_lock: tokio::sync::Mutex<()>,
     pub(crate) config_lock: tokio::sync::Mutex<()>,
     pub(crate) conns: std::sync::atomic::AtomicUsize,
+    /// Local sockets that have not proved the token yet.
+    pub(crate) pre_auth: crate::conn::PreAuthSlots,
     /// Resolved approvals, newest first (the `approval.history` answer). The "Always allow" grants they minted are
     /// kept by the engine and its store.
     pub(crate) approval_log: Mutex<VecDeque<Value>>,
@@ -244,6 +252,7 @@ impl UiCtx {
             queue: Mutex::new(HashMap::new()),
             send_locks: Mutex::new(HashMap::new()),
             sending: Mutex::new(HashSet::new()),
+            finishing: Mutex::new(Vec::new()),
             holds: Mutex::new(HashMap::new()),
             done_keys: Mutex::new(VecDeque::new()),
             seq: Mutex::new(HashMap::new()),
@@ -252,6 +261,7 @@ impl UiCtx {
             pref_lock: tokio::sync::Mutex::new(()),
             config_lock: tokio::sync::Mutex::new(()),
             conns: std::sync::atomic::AtomicUsize::new(0),
+            pre_auth: Default::default(),
             approval_log: Mutex::new(VecDeque::new()),
             remote: RwLock::new(Arc::new(NullRemote)),
             confirmations: Mutex::new(HashMap::new()),
@@ -319,7 +329,8 @@ impl UiCtx {
 
     /// Start holding back frames of run `key`; they are released by [`release_hold`].
     pub(crate) fn hold(self: &Arc<Self>, key: &str) {
-        lk(&self.holds).insert(key.to_string(), Vec::new());
+        // two chats may use the same key: the second hold must not drop the frames of the first
+        lk(&self.holds).entry(key.to_string()).or_default();
         // Safety net: never hold frames forever if the connection dies before the ack is written.
         let me = Arc::downgrade(self);
         let k = key.to_string();
@@ -663,18 +674,18 @@ impl UiCtx {
 
     // ---------------------------------------------------- idempotency helpers
 
-    /// Is a run with this OpenClaw run id (idempotency key) currently active?
-    pub fn run_active(&self, oc_run_id: &str) -> bool {
-        lk(&self.runs).values().any(|r| r.oc_run_id == oc_run_id && !r.terminal_sent)
+    /// Is a run of this session with this OpenClaw run id (idempotency key) currently active?
+    pub fn run_active(&self, session_id: &str, oc_run_id: &str) -> bool {
+        lk(&self.runs).values().any(|r| r.session_id == session_id && r.oc_run_id == oc_run_id && !r.terminal_sent)
     }
 
-    pub fn run_known_done(&self, oc_run_id: &str) -> bool {
-        lk(&self.done_keys).iter().any(|k| k == oc_run_id)
+    pub fn run_known_done(&self, session_id: &str, oc_run_id: &str) -> bool {
+        lk(&self.done_keys).iter().any(|(s, k)| s == session_id && k == oc_run_id)
     }
 
-    pub(crate) fn remember_done(&self, oc_run_id: &str) {
+    pub(crate) fn remember_done(&self, session_id: &str, oc_run_id: &str) {
         let mut d = lk(&self.done_keys);
-        d.push_back(oc_run_id.to_string());
+        d.push_back((session_id.to_string(), oc_run_id.to_string()));
         while d.len() > 512 {
             d.pop_front();
         }

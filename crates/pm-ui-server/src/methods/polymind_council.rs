@@ -13,14 +13,14 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use pm_council::{
     agent_meta, agent_metas, canonical_project_path, detect_agents, discover_bin, find_project, is_ready, list_history, plan_from_responses, probe_version,
-    project_key, role_info, roles_table, save_session, scan_projects, session_status, task_title, AgentResponse, Council, CouncilEnv, CouncilEnvelope,
+    project_key, role_info, roles_table, save_session, scan_projects, session_status, take_other_language, task_title, AgentResponse, Council, CouncilEnv, CouncilEnvelope,
     CouncilEvents, CouncilTurn, ExecutionGate, Lang, ModelMemberRunner, PlanExecutor, RoleConfig, ROLE_ORDER,
 };
 use pm_council::member::MemberRef;
@@ -57,6 +57,14 @@ const KV_ROLES: &str = "council/roles";
 const KV_PINS: &str = "council/pins";
 const KV_SOURCE_DIR: &str = "council/source-dir";
 const MAX_RUNS: usize = 24;
+/// Discussions kept in memory (each holds all its rounds). An older one is still in the saved reports.
+const MAX_SESSIONS: usize = 48;
+/// Earlier rounds a client may hand over with a new discussion: number and size.
+const MAX_SEED_ROUNDS: usize = 100;
+const MAX_SEED_BYTES: usize = 2_000_000;
+/// Longest member id and model pin (characters).
+const MAX_MEMBER_CHARS: usize = 300;
+const MAX_PIN_CHARS: usize = 200;
 const MAX_EVENTS: usize = 4000;
 const MAX_PROMPT_CHARS: usize = 60_000;
 /// How long an approval card may stay open before the action is denied.
@@ -105,6 +113,13 @@ struct SessionRec {
     roles: Option<RoleConfig>,
     /// Report files written by the last save (replaced on the next one).
     saved: Vec<PathBuf>,
+    /// Order of last use ([`next_use`]): the least recently used session is dropped first.
+    used: u64,
+}
+
+fn next_use() -> u64 {
+    static USES: AtomicU64 = AtomicU64::new(1);
+    USES.fetch_add(1, Ordering::Relaxed)
 }
 
 #[derive(Default)]
@@ -113,6 +128,22 @@ struct State {
     order: VecDeque<String>,
     sessions: HashMap<String, SessionRec>,
 }
+
+impl State {
+    /// Keeps `rec`, and drops the least recently used sessions above [`MAX_SESSIONS`] (never one a run still works on).
+    fn add_session(&mut self, rec: SessionRec) {
+        let new = rec.id.clone();
+        self.sessions.insert(new.clone(), rec);
+        while self.sessions.len() > MAX_SESSIONS {
+            let busy = |id: &str| id == new || self.runs.values().any(|r| r.finished_at.is_none() && r.session_id == id);
+            let Some(oldest) = self.sessions.values().filter(|s| !busy(&s.id)).min_by_key(|s| s.used).map(|s| s.id.clone()) else { break };
+            self.sessions.remove(&oldest);
+        }
+    }
+}
+
+/// Held while the stored roles or pins are read, changed and written, so two windows do not undo each other's change.
+static PREFS_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(|| Mutex::new(State::default()));
 fn st() -> std::sync::MutexGuard<'static, State> {
@@ -165,11 +196,52 @@ fn spawn_watchdog(ctx: &Arc<UiCtx>, run_id: &str) {
     });
 }
 
-/// Record the event in the run log and broadcast it.
+/// Record the event in the run log and broadcast it, to each window in its own language.
 fn publish(ctx: &UiCtx, run_id: &str, payload: Value) {
     if record_event(run_id, &payload) {
-        ctx.emit(OutFrame::new(EVENT, payload));
+        ctx.emit(frame_of(payload));
     }
+}
+
+/// The frame of a council payload. The copy in the other language that `pm-council` puts inside
+/// ([`pm_council::OTHER_LANGUAGE`]) becomes the frame's own: a window gets one language, never both (S2-174).
+fn frame_of(mut payload: Value) -> OutFrame {
+    match take_other_language(&mut payload) {
+        Some((turkish, other)) => OutFrame::new(EVENT, payload).with_other_language(turkish, other),
+        None => OutFrame::new(EVENT, payload),
+    }
+}
+
+/// A payload the adapter makes itself, in `lang`, carrying its copy in the other language like the council's own events.
+fn in_languages(lang: Lang, make: impl Fn(Lang) -> Value) -> Value {
+    let (mut payload, other) = (make(lang), make(lang.toggled()));
+    if payload.is_object() && other != payload {
+        payload[pm_council::OTHER_LANGUAGE] = json!({ "lang": lang.toggled(), "payload": other });
+    }
+    payload
+}
+
+/// A logged event as a reader in `lang` sees it.
+fn logged_event(event: &Value, lang: Lang) -> Value {
+    let mut payload = event.clone();
+    match take_other_language(&mut payload) {
+        Some((turkish, other)) if turkish != lang.is_tr() => other,
+        _ => payload,
+    }
+}
+
+/// The language of the reader of an answer: what the page asked for, else the language of its window.
+fn reader_lang(ctx: &UiCtx, p: &Value) -> Lang {
+    p_str(p, "lang").and_then(Lang::parse).unwrap_or(if crate::translate::prefers_turkish(ctx) { Lang::Tr } else { Lang::En })
+}
+
+/// Tells every window that saved council choices changed, so an open Council page reads them again. The event has no
+/// `runId`: it belongs to no run.
+fn prefs_changed(ctx: &UiCtx, kind: &str, extra: Value) {
+    let mut payload = extra;
+    payload["kind"] = json!(kind);
+    payload["ts"] = json!(now());
+    ctx.emit(OutFrame::new(EVENT, payload));
 }
 
 /// Keeps `payload` in the run log; false when it must not be sent now (held `finished`, or the run already ended).
@@ -193,8 +265,8 @@ fn record_event(run_id: &str, payload: &Value) -> bool {
     true
 }
 
-/// A failed or stopped `finished` event the adapter makes itself (`message` in English): the run log keeps it in the
-/// page's language, and each window gets it in its own (S2-174).
+/// A failed or stopped `finished` event the adapter makes itself (`message` in English): what the run log keeps (the
+/// page's language, with its copy in the other one) and the frame that gives each window its own (S2-174).
 fn adapter_finished(run_id: &str, mode: &str, message: &str, status: &str, lang: Lang) -> (Value, OutFrame) {
     let make = |lang: Lang| {
         serde_json::to_value(CouncilEnvelope {
@@ -203,8 +275,8 @@ fn adapter_finished(run_id: &str, mode: &str, message: &str, status: &str, lang:
         })
         .unwrap_or(Value::Null)
     };
-    let frame = crate::translate::in_both(OutFrame::new(EVENT, make(Lang::En)), false, |v| *v = make(Lang::Tr));
-    (make(lang), frame)
+    let payload = in_languages(lang, make);
+    (payload.clone(), frame_of(payload))
 }
 
 /// Send the run's `finished` event (the held one, or a synthesized one when the work ended without it).
@@ -217,8 +289,7 @@ fn release_finished(ctx: &Arc<UiCtx>, run_id: &str, mode: &str, crashed: bool) {
         }
         let lang = r.lang;
         let (payload, frame) = match r.held_finished.take() {
-            // the council's own event: its text is in the page's language already
-            Some(p) => (p.clone(), OutFrame::new(EVENT, p)),
+            Some(p) => (p.clone(), frame_of(p)),
             None => {
                 let message = if crashed { "internal error" } else { "ended without result" };
                 adapter_finished(run_id, mode, message, if r.cancelled { "cancelled" } else { "failed" }, lang)
@@ -377,10 +448,27 @@ fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
         return Err(RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"));
     }
     let p = PathBuf::from(path);
-    if !p.is_dir() {
+    // a relative path would be read against the server's own working folder
+    if !p.is_absolute() || !p.is_dir() {
         return Err(RpcError::invalid(format!("project folder not found: {path}")).with_detail_code("COUNCIL_PROJECT_NOT_FOUND"));
     }
+    if is_root(&p) {
+        return Err(RpcError::invalid("The whole disk cannot be a project. Choose a folder in it.").with_detail_code("COUNCIL_PROJECT_IS_ROOT"));
+    }
     Ok(p)
+}
+
+/// Whether `p` is the root of a disk (also through a link or `..`): members would get write access to everything.
+fn is_root(p: &Path) -> bool {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).parent().is_none()
+}
+
+/// The `projectPath` of a saved choice: absent or null means the default for every project.
+fn project_param(p: &Value) -> Result<Option<&str>, RpcError> {
+    match p.get("projectPath") {
+        None | Some(Value::Null | Value::String(_)) => Ok(p_str(p, "projectPath")),
+        Some(_) => Err(RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED")),
+    }
 }
 
 fn project_name_of(path: &Path, given: Option<&str>) -> String {
@@ -389,6 +477,10 @@ fn project_name_of(path: &Path, given: Option<&str>) -> String {
 
 /// A member id is valid when it names a known CLI agent, a well-formed `model:` or a known `alias:`.
 fn validate_member(env: &CouncilEnv, id: &str) -> Result<(), String> {
+    // not repeated in the message: it may be huge or unreadable
+    if id.chars().count() > MAX_MEMBER_CHARS || id.chars().any(|c| c.is_whitespace() || super::feat_channels::unsafe_text_char(c)) {
+        return Err("invalid member id".into());
+    }
     match MemberRef::parse(id) {
         MemberRef::Cli(c) => agent_meta(&c).map(|_| ()).ok_or_else(|| format!("unknown agent: {id}")),
         MemberRef::Model(m) => match m.split_once('/') {
@@ -399,11 +491,34 @@ fn validate_member(env: &CouncilEnv, id: &str) -> Result<(), String> {
     }
 }
 
+/// Refuses a newly chosen `model:` member that Polymind does not know (the picker lists only known ones). One that was
+/// already saved stays: the preflight reports it when it cannot run.
+async fn check_new_members(ctx: &Arc<UiCtx>, cfg: &RoleConfig, base: &RoleConfig) -> Result<(), RpcError> {
+    // a host with its own member runner does not use the router's models
+    if ctx.deps.extras.council.as_ref().is_some_and(|e| e.runner.is_some()) {
+        return Ok(());
+    }
+    for role in ROLE_ORDER {
+        let Some(id) = cfg.member_for(role).filter(|id| base.member_for(role) != Some(*id)) else { continue };
+        let MemberRef::Model(m) = MemberRef::parse(id) else { continue };
+        let Some((provider, model)) = m.split_once('/') else { continue };
+        let target = RouteTarget::Model { model: ModelRef::new(provider, model), fallbacks: vec![] };
+        if super::polymind_accounts::check_target_known(ctx, &target, "model").await.is_err() {
+            return Err(RpcError::invalid(format!("unknown model: {id}")).with_detail_code("COUNCIL_MEMBER_UNAVAILABLE"));
+        }
+    }
+    Ok(())
+}
+
 /// Reads `roles` over `base`. Refusals carry a stable code: COUNCIL_NO_ACTIVE_STEP when every step was turned off,
 /// COUNCIL_INVALID_ROLES for a malformed value.
 fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, RpcError> {
     let mut cfg = base.clone();
     let obj = v.as_object().ok_or_else(|| RpcError::invalid("roles must be an object").with_detail_code("COUNCIL_INVALID_ROLES"))?;
+    let malformed = |k: &str| obj.get(k).is_some_and(|v| !v.is_null() && if k == "activeSteps" { !v.is_array() } else { !v.is_string() });
+    if ROLE_ORDER.iter().any(|r| malformed(r)) || malformed("activeSteps") {
+        return Err(RpcError::invalid("a role must name a member, and activeSteps must be a list").with_detail_code("COUNCIL_INVALID_ROLES"));
+    }
     for role in ROLE_ORDER {
         if let Some(id) = obj.get(role).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             cfg.set_member(role, id);
@@ -583,6 +698,46 @@ fn default_roles(av: &Availability) -> RoleConfig {
     RoleConfig::defaults_for(&usable_cli, &ids)
 }
 
+/// Refusals of the council methods: English message -> Turkish (`{}` is the one variable part). The page has its own
+/// sentence for most codes; every other reader gets the text from here.
+const TR_MESSAGES: &[(&str, &str)] = &[
+    ("runId already used", "Bu çalıştırma kimliği zaten kullanıldı."),
+    ("invalid runId", "Çalıştırma kimliği geçerli değil."),
+    ("runId required", "Çalıştırma kimliği gerekli."),
+    ("unknown run", "Bu çalıştırma bulunamadı."),
+    ("runId or projectPath required", "Çalıştırma kimliği ya da proje klasörü gerekli."),
+    ("projectPath required", "Proje klasörü gerekli."),
+    ("project folder not found: {}", "Proje klasörü bulunamadı: {}"),
+    ("folder not found: {}", "Klasör bulunamadı: {}"),
+    ("The whole disk cannot be a project. Choose a folder in it.", "Diskin tamamı proje olamaz. İçinden bir klasör seçin."),
+    ("The whole disk cannot be scanned for projects. Choose a folder in it.", "Diskin tamamı projeler için taranamaz. İçinden bir klasör seçin."),
+    ("invalid member id", "Üye kimliği geçerli değil."),
+    ("unknown agent: {}", "Bilinmeyen ajan: {}"),
+    ("unknown alias: {}", "Bilinmeyen takma ad: {}"),
+    ("unknown model: {}", "Bilinmeyen model: {}"),
+    ("invalid model member: {} (expected model:<provider>/<model>)", "Geçersiz model üyesi: {} (model:<sağlayıcı>/<model> biçiminde olmalı)"),
+    ("roles required", "Roller gerekli."),
+    ("roles must be an object", "Roller geçerli değil."),
+    ("a role must name a member, and activeSteps must be a list", "Roller geçerli değil."),
+    ("at least one step must stay active", "En az bir adım açık kalmalı."),
+    ("Some roles cannot run: {}. Pick another member for them and try again.", "Bazı roller çalışamıyor: {}. Bu roller için başka bir üye seçip yeniden deneyin."),
+    ("agentId required", "Ajan kimliği gerekli."),
+    ("invalid model slug", "Model adı geçerli değil."),
+    ("A council run is already active for this project. Stop it, or start again with takeover to replace it.", "Bu projede zaten süren bir konsey çalışması var. Onu durdurun ya da yerine geçerek yeniden başlatın."),
+    ("prompt required", "Görev metni gerekli."),
+    ("prompt too long", "Görev metni çok uzun."),
+    ("too many earlier rounds", "Önceki turlar çok fazla. Yeni bir konsey oturumu başlatın."),
+    ("unknown council session", "Bu konsey oturumu artık yok."),
+    ("session belongs to another project", "Bu oturum başka bir projeye ait."),
+    ("The last discussion did not get enough answers to build a plan from. Run it again first.", "Son tartışmada plan çıkarmaya yetecek kadar yanıt alınamadı. Önce yeniden çalıştırın."),
+    ("no plan: run a discussion first", "Plan yok: önce bir tartışma çalıştırın."),
+    ("sessionId required", "Oturum kimliği gerekli."),
+    ("fileName required", "Dosya adı gerekli."),
+    ("invalid fileName", "Dosya adı geçerli değil."),
+    ("history entry not found", "Bu kayıt bulunamadı."),
+    ("This report has no rounds to continue.", "Bu raporda sürdürülecek tur yok."),
+];
+
 /// The adapter's own run messages (the page shows them as is) in the language of the page.
 fn adapter_text(msg: &str, lang: Lang) -> String {
     if lang != Lang::Tr {
@@ -728,11 +883,13 @@ pub struct UiGate {
     timeout: Duration,
     /// Set when a card was denied because no UI was connected: every later card is denied at once (no pile of cards).
     auto_deny: AtomicBool,
+    /// The last refusal came from nobody (time ran out, or no window was open).
+    unanswered: AtomicBool,
 }
 
 impl UiGate {
     pub fn new(ctx: Arc<UiCtx>, run_id: &str, cancel: CancellationToken) -> Arc<Self> {
-        Arc::new(Self { ctx, run_id: run_id.to_string(), cancel, timeout: approval_timeout(), auto_deny: AtomicBool::new(false) })
+        Arc::new(Self { ctx, run_id: run_id.to_string(), cancel, timeout: approval_timeout(), auto_deny: AtomicBool::new(false), unanswered: AtomicBool::new(false) })
     }
 
     fn open_cards(&self, delta: i32) {
@@ -745,6 +902,7 @@ impl UiGate {
         if self.auto_deny.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
             return false;
         }
+        self.unanswered.store(false, Ordering::SeqCst);
         let id = new_id();
         let risk = if action == "deploy" { RiskLevel::Dangerous } else { RiskLevel::Execute };
         let req = PermissionRequest {
@@ -752,7 +910,8 @@ impl UiGate {
             session_id: format!("council:{}", self.run_id),
             run_id: self.run_id.clone(),
             tool: action.to_string(),
-            input: json!({ "action": action, "detail": detail, "council": true }),
+            // `council` and `timeoutMs` are read by the approval card: once only, no chat, and when it really expires
+            input: json!({ "action": action, "detail": detail, "council": true, "timeoutMs": self.timeout.as_millis() as u64 }),
             risk,
             summary: format!("[{action}] {detail}"),
             diff: None,
@@ -771,13 +930,16 @@ impl UiGate {
                 fut.await
             }
             _ = tokio::time::sleep(self.timeout) => {
-                gate.respond(&id, PermissionDecision::Deny { reason: Some("approval timed out".into()) });
+                // false when an answer came in at the same moment: that answer counts
+                let timed_out = gate.respond(&id, PermissionDecision::Deny { reason: Some("approval timed out".into()) });
+                self.unanswered.store(timed_out, Ordering::SeqCst);
                 fut.await
             }
             // the page that would answer is gone (closed / reloaded and not back): deny instead of holding the project
             _ = clients_gone_for(&self.ctx, orphan_grace()) => {
                 self.auto_deny.store(true, Ordering::SeqCst);
-                gate.respond(&id, PermissionDecision::Deny { reason: Some("no client connected".into()) });
+                let nobody = gate.respond(&id, PermissionDecision::Deny { reason: Some("no client connected".into()) });
+                self.unanswered.store(nobody, Ordering::SeqCst);
                 fut.await
             }
         };
@@ -792,6 +954,10 @@ impl UiGate {
 impl ExecutionGate for UiGate {
     async fn confirm(&self, action: &str, detail: &str) -> bool {
         self.ask(action, detail).await
+    }
+
+    fn unanswered(&self) -> bool {
+        self.unanswered.load(Ordering::SeqCst)
     }
 }
 
@@ -809,14 +975,22 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.council.execute" => execute(ctx, p).await,
         "polymind.council.abort" => abort(ctx, p).await,
         "polymind.council.runs" => runs(p),
-        "polymind.council.run.get" => run_get(p),
-        "polymind.council.session.get" => session_get(p),
+        "polymind.council.run.get" => run_get(ctx, p),
+        "polymind.council.session.get" => session_get(ctx, p),
         "polymind.council.history.list" => history_list(ctx, p).await,
         "polymind.council.history.get" => history_get(ctx, p).await,
         "polymind.council.history.resume" => history_resume(ctx, p).await,
         _ => return None,
     };
-    Some(r)
+    // refusals follow the window that asked
+    Some(r.map_err(|mut e| {
+        if crate::translate::prefers_turkish(ctx) {
+            if let Some(tr) = super::feat_automation::tr_lookup(TR_MESSAGES, &e.message) {
+                e.message = tr;
+            }
+        }
+        e
+    }))
 }
 
 async fn env_snapshot(ctx: &Arc<UiCtx>) -> Arc<CouncilEnv> {
@@ -862,10 +1036,16 @@ async fn agents(ctx: &Arc<UiCtx>, _p: &Value) -> RpcResult {
 async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "agentId").ok_or_else(|| RpcError::invalid("agentId required").with_detail_code("COUNCIL_AGENT_REQUIRED"))?;
     agent_meta(id).ok_or_else(|| RpcError::invalid(format!("unknown agent: {id}")).with_detail_code("COUNCIL_UNKNOWN_AGENT"))?;
-    let model = p.get("model").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if model.len() > 200 || model.chars().any(char::is_whitespace) {
+    // absent, null or empty clears the pin; another type is a mistake, not a wish to clear it
+    let model = match p.get("model") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL")),
+    };
+    if model.chars().count() > MAX_PIN_CHARS || model.chars().any(|c| c.is_whitespace() || super::feat_channels::unsafe_text_char(c)) {
         return Err(RpcError::invalid("invalid model slug").with_detail_code("COUNCIL_INVALID_MODEL"));
     }
+    let _writing = PREFS_WRITES.lock().await;
     let mut pins = load_pins(ctx).await;
     if model.is_empty() {
         pins.remove(id);
@@ -873,6 +1053,7 @@ async fn agents_pin(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         pins.insert(id.to_string(), model.to_string());
     }
     ctx.deps.store.kv_set(KV_PINS, &json!(pins)).await?;
+    prefs_changed(ctx, "agentsChanged", json!({ "agentId": id }));
     Ok(json!({ "agentId": id, "modelPin": if model.is_empty() { Value::Null } else { json!(model) } }))
 }
 
@@ -921,7 +1102,11 @@ async fn roles_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let roles = p.get("roles").ok_or_else(|| RpcError::invalid("roles required").with_detail_code("COUNCIL_ROLES_REQUIRED"))?;
-    let path = p_str(p, "projectPath");
+    let path = project_param(p)?;
+    if let Some(pp) = path {
+        check_project_dir(pp)?;
+    }
+    let _writing = PREFS_WRITES.lock().await;
     let (base, _) = load_roles(ctx, path).await;
     let cfg = roles_from_value(roles, &base)?;
     let env = env_snapshot(ctx).await;
@@ -930,11 +1115,13 @@ async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             validate_member(&env, id).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_MEMBER_UNAVAILABLE"))?;
         }
     }
+    check_new_members(ctx, &cfg, &base).await?;
     let key = match path {
         Some(pp) => roles_key(pp),
         None => KV_ROLES.to_string(),
     };
     ctx.deps.store.kv_set(&key, &serde_json::to_value(&cfg).unwrap_or(Value::Null)).await?;
+    prefs_changed(ctx, "rolesChanged", json!({ "projectPath": path }));
     Ok(roles_payload(&cfg, lang_of(p), if path.is_some() { "project" } else { "default" }))
 }
 
@@ -948,6 +1135,9 @@ async fn projects_scan(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     if !dir.is_dir() {
         return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("COUNCIL_FOLDER_NOT_FOUND"));
+    }
+    if is_root(&dir) {
+        return Err(RpcError::invalid("The whole disk cannot be scanned for projects. Choose a folder in it.").with_detail_code("COUNCIL_FOLDER_IS_ROOT"));
     }
     let mut projects = scan_projects(&dir).await;
     // Polymind's own data folders (meetings, media, checkpoints, ...) are never projects, even when the scan is
@@ -1060,6 +1250,10 @@ async fn claim_project(ctx: &Arc<UiCtx>, project_path: &str, takeover: bool) -> 
 }
 
 fn pick_run_id(p: &Value) -> Result<String, RpcError> {
+    // a run id that is not text is refused too: with a new id the page could not follow its own run
+    if p.get("runId").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        return Err(RpcError::invalid("invalid runId").with_detail_code("COUNCIL_INVALID_RUN_ID"));
+    }
     match p_str(p, "runId") {
         Some(id) if valid_id(id) => {
             if st().runs.contains_key(id) {
@@ -1070,6 +1264,16 @@ fn pick_run_id(p: &Value) -> Result<String, RpcError> {
         Some(_) => Err(RpcError::invalid("invalid runId").with_detail_code("COUNCIL_INVALID_RUN_ID")),
         None => Ok(new_id()),
     }
+}
+
+/// The earlier rounds a client hands over with a new discussion (a saved report it continues), bounded: they are sent to
+/// every member and saved again.
+fn seed_rounds(p: &Value) -> Result<Vec<CouncilTurn>, RpcError> {
+    let Some(v) = p.get("turns").filter(|v| !v.is_null()) else { return Ok(vec![]) };
+    if v.as_array().is_some_and(|a| a.len() > MAX_SEED_ROUNDS) || v.to_string().len() > MAX_SEED_BYTES {
+        return Err(RpcError::invalid("too many earlier rounds").with_detail_code("COUNCIL_TOO_MANY_ROUNDS"));
+    }
+    Ok(serde_json::from_value(v.clone()).unwrap_or_default())
 }
 
 /// `minStages` (optional): members that must answer for a discussion to count as ready.
@@ -1116,27 +1320,27 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
 
-    let session_id = match p_str(p, "sessionId") {
+    let (session_id, new_session, previous) = match p_str(p, "sessionId") {
         Some(id) => {
-            let s = st();
-            let rec = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
+            let mut s = st();
+            let rec = s.sessions.get_mut(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
             if project_key(&rec.project_path) != project_key(path_s) {
                 return Err(RpcError::invalid("session belongs to another project").with_detail_code("COUNCIL_SESSION_OTHER_PROJECT"));
             }
-            id.to_string()
+            rec.used = next_use();
+            (id.to_string(), None, rec.turns.clone())
         }
         None => {
             let id = new_id();
             // a saved report can seed the new session with its earlier rounds
-            let seed: Vec<CouncilTurn> = p.get("turns").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
-            st().sessions.insert(
-                id.clone(),
-                SessionRec { id: id.clone(), project_name: name.clone(), project_path: path_s.to_string(), lang, turns: seed, roles: None, min_stages: env.min_stages, saved: vec![] },
-            );
-            id
+            let seed = seed_rounds(p)?;
+            let rec = SessionRec {
+                id: id.clone(), project_name: name.clone(), project_path: path_s.to_string(), lang, turns: seed.clone(), roles: None, min_stages: env.min_stages, saved: vec![], used: next_use(),
+            };
+            (id, Some(rec), seed)
         }
     };
-    let previous: Vec<CouncilTurn> = st().sessions.get(&session_id).map(|s| s.turns.clone()).unwrap_or_default();
+    let turn = previous.len() + 1;
 
     claim_project(ctx, path_s, takeover).await?;
     let cancel = CancellationToken::new();
@@ -1159,6 +1363,10 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         open_approvals: 0,
         lang,
     })?;
+    // only now: a refused start (the project is busy) leaves no session behind
+    if let Some(rec) = new_session {
+        st().add_session(rec);
+    }
     spawn_watchdog(ctx, &run_id);
 
     let events = CouncilEvents::new(sink_for(ctx, &run_id), run_id.clone());
@@ -1178,7 +1386,7 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let crashed = tokio::spawn(work).await.is_err();
         release_finished(&ctx2, &rid, "discuss", crashed);
     });
-    Ok(json!({ "runId": run_id, "sessionId": session_id, "projectName": name, "turn": st().sessions.get(&session_id).map(|s| s.turns.len() + 1).unwrap_or(1) }))
+    Ok(json!({ "runId": run_id, "sessionId": session_id, "projectName": name, "turn": turn }))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1192,7 +1400,10 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
     let succeeded = responses.iter().filter(|r| r.usable()).count();
     let required = pm_council::required_successes(min_stages, responses.len());
     // A failed or stopped discussion is not a plan: the UI must not offer "Execute Plan" for it.
-    let plan = if ready { plan_from_responses(&responses) } else { String::new() };
+    let plan_in = {
+        let responses = responses.clone();
+        move |l: Lang| if ready { plan_from_responses(&responses, l) } else { String::new() }
+    };
     let (turns, name, path, old_files) = {
         let mut s = st();
         let Some(sess) = s.sessions.get_mut(session_id) else { return };
@@ -1220,18 +1431,17 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
         }
     }
     let message = if ready {
-        adapter_text("The council result is ready.", lang)
+        "The council result is ready.".to_string()
     } else {
-        adapter_text(&format!("Not enough members answered ({succeeded} of {required} needed), so there is no plan to execute. Fix the members that failed and run it again."), lang)
+        format!("Not enough members answered ({succeeded} of {required} needed), so there is no plan to execute. Fix the members that failed and run it again.")
     };
-    publish(
-        ctx,
-        run_id,
+    let event = in_languages(lang, |l| {
         json!({
-            "runId": run_id, "kind": "planReady", "sessionId": session_id, "plan": plan, "historyFile": file, "turns": turns.len(),
-            "ready": ready, "succeeded": succeeded, "required": required, "status": session_status(&turns), "message": message,
-        }),
-    );
+            "runId": run_id, "kind": "planReady", "sessionId": session_id, "plan": plan_in(l), "historyFile": file, "turns": turns.len(),
+            "ready": ready, "succeeded": succeeded, "required": required, "status": session_status(&turns), "message": adapter_text(&message, l),
+        })
+    });
+    publish(ctx, run_id, event);
 }
 
 async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -1258,7 +1468,7 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 if !is_ready(&last.responses, env.min_stages) {
                     return Err(RpcError::invalid("The last discussion did not get enough answers to build a plan from. Run it again first.").with_detail_code("COUNCIL_NOT_READY"));
                 }
-                plan = Some(plan_from_responses(&last.responses));
+                plan = Some(plan_from_responses(&last.responses, lang));
                 prompt = prompt.or_else(|| Some(last.user_prompt.clone()));
             }
         }
@@ -1323,10 +1533,24 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             let mut exec = PlanExecutor::new(env, gate.clone() as Arc<dyn ExecutionGate>, cfg.clone());
             let outcome = exec.execute_plan(&name, &path_s, &plan, &prompt, Some(&cfg), lang, &events, &cancel).await;
             let ov = serde_json::to_value(&outcome).unwrap_or(Value::Null);
-            if let Some(r) = st().runs.get_mut(&run_id) {
-                r.outcome = Some(ov.clone());
-            }
-            publish(&ctx, &run_id, json!({ "runId": run_id, "kind": "outcome", "outcome": ov }));
+            // the closing message in the other language comes with the pipeline's own `finished` event
+            let other_message = {
+                let mut s = st();
+                let r = s.runs.get_mut(&run_id);
+                let other = r.as_ref().and_then(|r| r.held_finished.as_ref()).map(|f| logged_event(f, lang.toggled())["message"].clone());
+                if let Some(r) = r {
+                    r.outcome = Some(ov.clone());
+                }
+                other.filter(Value::is_string)
+            };
+            let event = in_languages(lang, |l| {
+                let mut outcome = ov.clone();
+                if let Some(m) = other_message.as_ref().filter(|_| l != lang) {
+                    outcome["message"] = m.clone();
+                }
+                json!({ "runId": run_id, "kind": "outcome", "outcome": outcome })
+            });
+            publish(&ctx, &run_id, event);
         }
     };
     let ctx2 = ctx.clone();
@@ -1367,20 +1591,23 @@ fn runs(p: &Value) -> RpcResult {
     Ok(json!({ "runs": list.into_iter().map(run_summary).collect::<Vec<_>>() }))
 }
 
-fn run_get(p: &Value) -> RpcResult {
+fn run_get(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = p_str(p, "runId").ok_or_else(|| RpcError::invalid("runId required").with_detail_code("COUNCIL_RUN_ID_REQUIRED"))?;
     let s = st();
     let r = s.runs.get(id).ok_or_else(|| RpcError::invalid("unknown run").with_detail_code("COUNCIL_UNKNOWN_RUN"))?;
     let after = p_u64(p, "after").unwrap_or(0) as usize;
-    Ok(json!({ "run": run_summary(r), "events": r.events.iter().skip(after).collect::<Vec<_>>(), "total": r.events.len(), "outcome": r.outcome }))
+    let lang = reader_lang(ctx, p);
+    let events: Vec<Value> = r.events.iter().skip(after).map(|e| logged_event(e, lang)).collect();
+    let outcome = r.events.iter().rev().find(|e| e["kind"] == "outcome").map(|e| logged_event(e, lang)["outcome"].clone()).or_else(|| r.outcome.clone());
+    Ok(json!({ "run": run_summary(r), "events": events, "total": r.events.len(), "outcome": outcome }))
 }
 
-fn session_get(p: &Value) -> RpcResult {
+fn session_get(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("sessionId required").with_detail_code("COUNCIL_SESSION_ID_REQUIRED"))?;
     let s = st();
     let r = s.sessions.get(id).ok_or_else(|| RpcError::invalid("unknown council session").with_detail_code("COUNCIL_UNKNOWN_SESSION"))?;
     let ready = r.turns.last().is_some_and(|t| is_ready(&t.responses, r.min_stages));
-    let plan = r.turns.last().map(|t| if ready { plan_from_responses(&t.responses) } else { String::new() });
+    let plan = r.turns.last().map(|t| if ready { plan_from_responses(&t.responses, reader_lang(ctx, p)) } else { String::new() });
     Ok(json!({ "sessionId": r.id, "projectName": r.project_name, "projectPath": r.project_path, "lang": r.lang, "turns": r.turns, "plan": plan, "ready": ready, "roles": r.roles }))
 }
 
@@ -1433,13 +1660,14 @@ async fn history_resume(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let env = build_env(ctx).await;
     let min_stages = env.min_stages;
     let ready = turns.last().is_some_and(|t| is_ready(&t.responses, min_stages));
-    let plan = if ready { turns.last().map(|t| plan_from_responses(&t.responses)).unwrap_or_default() } else { String::new() };
+    // the plan is worded for the reader; without a stated language, like the report
+    let plan_lang = p_str(p, "lang").and_then(Lang::parse).unwrap_or(lang);
+    let plan = if ready { turns.last().map(|t| plan_from_responses(&t.responses, plan_lang)).unwrap_or_default() } else { String::new() };
     let saved: Vec<PathBuf> = [dir.join(&file_name), dir.join(file_name.trim_end_matches(".md")).with_extension("json")].into_iter().filter(|f| f.is_file()).collect();
     let id = new_id();
-    st().sessions.insert(
-        id.clone(),
-        SessionRec { id: id.clone(), project_name: project.clone(), project_path: project_path.clone(), lang, turns: turns.clone(), roles: Some(cfg.clone()), min_stages, saved },
-    );
+    st().add_session(SessionRec {
+        id: id.clone(), project_name: project.clone(), project_path: project_path.clone(), lang, turns: turns.clone(), roles: Some(cfg.clone()), min_stages, saved, used: next_use(),
+    });
     let title = data["title"].as_str().map(str::to_string).unwrap_or_else(|| task_title(&turns[0].user_prompt));
     Ok(json!({
         "sessionId": id, "fileName": file_name, "project": project, "projectName": project, "projectPath": project_path, "canonicalPath": canonical_project_path(&project_path),
@@ -1538,6 +1766,45 @@ mod tests {
         let s = st();
         let r = s.runs.get(&id).unwrap();
         assert!(r.events.is_empty() && r.held_finished.is_none());
+    }
+
+    #[test]
+    fn old_sessions_are_dropped_but_never_one_in_use() {
+        let mut s = State::default();
+        let sess = |id: &str| SessionRec {
+            id: id.into(), project_name: "p".into(), project_path: "/p".into(), lang: Lang::En, turns: vec![], min_stages: 1, roles: None, saved: vec![], used: next_use(),
+        };
+        let mut run = rec("r", "/p", false);
+        run.session_id = "s0".into();
+        s.runs.insert("r".into(), run);
+        for i in 0..MAX_SESSIONS {
+            s.add_session(sess(&format!("s{i}")));
+        }
+        s.sessions.get_mut("s1").unwrap().used = next_use();
+        s.add_session(sess("new"));
+        assert_eq!(s.sessions.len(), MAX_SESSIONS);
+        assert!(s.sessions.contains_key("s0"), "a run still works on it");
+        assert!(s.sessions.contains_key("s1"), "used again a moment ago");
+        assert!(!s.sessions.contains_key("s2") && s.sessions.contains_key("new"));
+    }
+
+    #[test]
+    fn every_refusal_has_a_turkish_text() {
+        // every message literal given to `RpcError::invalid` in this file
+        let code = include_str!("polymind_council.rs").split("#[cfg(test)]").next().unwrap();
+        let mut n = 0;
+        for part in code.split("RpcError::invalid(").skip(1) {
+            let part = part.strip_prefix("format!(").unwrap_or(part);
+            let Some(text) = part.strip_prefix('"').and_then(|t| t.split('"').next()) else { continue };
+            // `{path}` stands for the variable part
+            let shown = match (text.find('{'), text.find('}')) {
+                (Some(a), Some(b)) => format!("{}x{}", &text[..a], &text[b + 1..]),
+                _ => text.to_string(),
+            };
+            assert!(super::super::feat_automation::tr_lookup(TR_MESSAGES, &shown).is_some(), "no Turkish text: {text}");
+            n += 1;
+        }
+        assert!(n > 20, "{n}");
     }
 
     #[test]

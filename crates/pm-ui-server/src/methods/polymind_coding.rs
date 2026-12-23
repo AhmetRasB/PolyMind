@@ -250,21 +250,36 @@ async fn mode_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn mode_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut meta = session_of(ctx, p).await?;
     // Validate everything before changing anything: a bad plan model must not leave the mode half-applied.
-    let mode = match p_str(p, "mode") {
-        Some("plan") => Some(AgentMode::Plan),
-        Some("act") => Some(AgentMode::Act),
-        Some(other) => return Err(RpcError::invalid(format!("invalid mode: {other} (plan | act)"))),
-        None => None,
+    // A value of the wrong type is refused: it must not pass for "leave as it is" or "clear".
+    let tr = crate::translate::prefers_turkish(ctx);
+    let mode = match p.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim() == "plan" => Some(AgentMode::Plan),
+        Some(Value::String(s)) if s.trim() == "act" => Some(AgentMode::Act),
+        Some(other) => {
+            let shown = excerpt(&other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string()), 80);
+            let msg = if tr { format!("geçersiz mod: {shown} (plan | act)") } else { format!("invalid mode: {shown} (plan | act)") };
+            return Err(RpcError::invalid(msg).with_detail_code("bad_mode"));
+        }
     };
-    let plan_target = if p_has(p, "planModel") {
-        Some(match p.get("planModel") {
-            Some(Value::String(s)) if !s.trim().is_empty() => {
-                Some(resolve_model_target(ctx, s).ok_or_else(|| RpcError::invalid(format!("unknown model: {s} (use provider/model or an @alias)")))?)
-            }
-            _ => None,
-        })
-    } else {
-        None
+    let plan_target = match p.get("planModel") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(s)) if s.trim().is_empty() => Some(None),
+        Some(other) => {
+            let target = other.as_str().and_then(|s| resolve_model_target(ctx, s)).ok_or_else(|| {
+                let shown = excerpt(&other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string()), 80);
+                let msg = if tr {
+                    format!("bilinmeyen model: {shown} (sağlayıcı/model ya da bir @takma ad yazın)")
+                } else {
+                    format!("unknown model: {shown} (use provider/model or an @alias)")
+                };
+                RpcError::invalid(msg).with_detail_code("unknown_model")
+            })?;
+            // a model nobody lists would only fail on the next message
+            super::polymind_accounts::check_target_known(ctx, &target, "planModel").await?;
+            Some(Some(target))
+        }
     };
     if let Some(mode) = mode {
         ctx.deps.engine.set_mode(&meta.id, mode).await?;
@@ -347,6 +362,24 @@ async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(aa_payload("global", &global, None))
 }
 
+/// Most MCP tools the allowlist holds, and the longest name (characters).
+const MAX_ALLOWLIST: usize = 2000;
+const MAX_ALLOWLIST_NAME: usize = 256;
+
+/// The MCP allowlist decides what runs without asking: a bounded list of plain names, nothing hidden in them.
+fn check_allowlist(v: &Value) -> Result<(), RpcError> {
+    let bad = |m: String| RpcError::invalid(m).with_detail_code("bad_allowlist");
+    let names: Option<Vec<&str>> = v.as_array().and_then(|a| a.iter().map(Value::as_str).collect());
+    let names = names.ok_or_else(|| bad("mcpToolAllowlist must be a list of strings".into()))?;
+    if names.len() > MAX_ALLOWLIST {
+        return Err(bad(format!("mcpToolAllowlist can hold at most {MAX_ALLOWLIST} tools")));
+    }
+    if names.iter().any(|n| n.trim().is_empty() || n.chars().count() > MAX_ALLOWLIST_NAME || n.chars().any(super::users::hidden_name_char)) {
+        return Err(bad(format!("a tool name in mcpToolAllowlist is empty, longer than {MAX_ALLOWLIST_NAME} characters or has invisible characters")));
+    }
+    Ok(())
+}
+
 /// Overlay the recognised keys of `patch` on `base`. Booleans only (plus the MCP allowlist).
 fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcError> {
     let obj = patch.as_object().ok_or_else(|| RpcError::invalid("patch must be an object"))?;
@@ -361,10 +394,7 @@ fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcE
             }
             cur.insert(k.clone(), v.clone());
         } else if k == "mcpToolAllowlist" {
-            let ok = v.as_array().is_some_and(|a| a.iter().all(Value::is_string));
-            if !ok {
-                return Err(RpcError::invalid("mcpToolAllowlist must be a list of strings"));
-            }
+            check_allowlist(v)?;
             cur.insert(k.clone(), v.clone());
         } else {
             return Err(RpcError::invalid(format!("unknown auto-approve setting: {k}")));
@@ -550,16 +580,49 @@ async fn checkpoints_restore(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 // ---------------------------------------------------------------- sub-chat
 
 /// Title of a new fork of `parent`, in the user's language: "X (fork)", then "X (fork 2)", "X (fork 3)" for later
-/// forks of the same chat, so they can be told apart. A fork of a fork does not stack the suffix.
+/// forks, so they can be told apart. The number counts all forks of one chat family (forks of forks too) and goes on
+/// from the highest one, so a deleted fork's number is not given to a second chat. A fork of a fork does not stack the
+/// suffix.
 pub(crate) async fn fork_title(ctx: &UiCtx, parent: &SessionMeta) -> String {
     let word = if crate::translate::prefers_turkish(ctx) { "çatal" } else { "fork" };
     let base = strip_fork_suffix(&parent.title);
-    let siblings = ctx.deps.store.list_sessions(None, true).await.unwrap_or_default();
-    let taken = siblings
-        .iter()
-        .filter(|s| s.parent_id.as_deref() == Some(parent.id.as_str()) && strip_fork_suffix(&s.title) == base && s.title != base)
-        .count();
-    if taken == 0 { format!("{base} ({word})") } else { format!("{base} ({word} {})", taken + 1) }
+    let all = ctx.deps.store.list_sessions(None, true).await.unwrap_or_default();
+    match next_fork_number(&all, parent) {
+        1 => format!("{base} ({word})"),
+        n => format!("{base} ({word} {n})"),
+    }
+}
+
+/// The chat at the top of `id`'s parent chain. Cycle-safe.
+fn family_root<'a>(parents: &std::collections::HashMap<&'a str, Option<&'a str>>, id: &'a str) -> &'a str {
+    let mut cur = id;
+    for _ in 0..parents.len() {
+        match parents.get(cur).copied().flatten().filter(|p| parents.contains_key(p)) {
+            Some(p) => cur = p,
+            None => break,
+        }
+    }
+    cur
+}
+
+fn next_fork_number(all: &[SessionMeta], parent: &SessionMeta) -> u32 {
+    let mut parents: std::collections::HashMap<&str, Option<&str>> = all.iter().map(|s| (s.id.as_str(), s.parent_id.as_deref())).collect();
+    parents.entry(parent.id.as_str()).or_insert(parent.parent_id.as_deref());
+    let root = family_root(&parents, &parent.id);
+    let base = strip_fork_suffix(&parent.title);
+    std::iter::once(parent)
+        .chain(all)
+        .filter(|s| strip_fork_suffix(&s.title) == base && family_root(&parents, &s.id) == root)
+        .filter_map(|s| fork_number(&s.title))
+        .max()
+        .map_or(1, |n| n.saturating_add(1))
+}
+
+/// "X (fork)" -> 1, "X (fork 2)" -> 2, "X" -> None.
+fn fork_number(title: &str) -> Option<u32> {
+    let suffix = &title.trim_end()[strip_fork_suffix(title).len()..];
+    let digits: String = suffix.chars().filter(char::is_ascii_digit).collect();
+    (!suffix.is_empty()).then(|| digits.parse().unwrap_or(1))
 }
 
 /// "X (fork)", "X (fork 2)", "X (çatal 3)" -> "X".
@@ -719,7 +782,7 @@ async fn compare_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 /// `@` menu entries: agent profiles and model aliases (the engine parses `@handle` from the text itself).
 async fn users_mentionable(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     const MAX: usize = 50;
-    let query = p_str(p, "query").unwrap_or("").to_lowercase();
+    let query = super::users::name_key(p_str(p, "query").unwrap_or(""));
     let only = p_str(p, "profileId");
     let agents = ctx.deps.store.list_agents().await?;
     let mut entries: Vec<(String, String)> = Vec::new(); // (profileId, handle)
@@ -738,8 +801,8 @@ async fn users_mentionable(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(id) = only {
         entries.retain(|(pid, _)| pid == id);
     } else if !query.is_empty() {
-        entries.retain(|(_, h)| h.to_lowercase().contains(&query));
-        entries.sort_by_key(|(_, h)| !h.to_lowercase().starts_with(&query));
+        entries.retain(|(_, h)| super::users::name_key(h).contains(&query));
+        entries.sort_by_key(|(_, h)| !super::users::name_key(h).starts_with(&query));
     }
     let truncated = entries.len() > MAX;
     let users: Vec<Value> = entries.into_iter().take(MAX).map(|(pid, h)| json!({ "profileId": pid, "displayName": h, "online": false })).collect();
@@ -758,6 +821,30 @@ mod tests {
         assert_eq!(strip_fork_suffix("Plan (forked)"), "Plan (forked)");
         assert_eq!(strip_fork_suffix("Plan (fork x)"), "Plan (fork x)");
         assert_eq!(strip_fork_suffix("Plan"), "Plan");
+    }
+
+    #[test]
+    fn forks_of_forks_get_their_own_number() {
+        let chat = |id: &str, parent: Option<&str>, title: &str| {
+            let v = json!({
+                "id": id, "parentId": parent, "title": title, "kind": SessionKind::SubChat, "target": RouteTarget::Auto { tags: vec![] },
+                "createdAt": 1, "updatedAt": 1,
+            });
+            serde_json::from_value::<SessionMeta>(v).unwrap()
+        };
+        let p = chat("p", None, "Plan");
+        assert_eq!(next_fork_number(std::slice::from_ref(&p), &p), 1);
+        let f1 = chat("f1", Some("p"), "Plan (fork)");
+        let other = chat("o", None, "Plan (fork 9)");
+        let all = vec![p.clone(), f1.clone(), other];
+        assert_eq!(next_fork_number(&all, &f1), 2, "a fork of a fork is not a second \"Plan (fork)\"");
+        assert_eq!(next_fork_number(&all, &p), 2, "a chat of another family does not count");
+        // the first fork was deleted, the third is still there
+        let all = vec![p.clone(), chat("f3", Some("p"), "Plan (çatal 3)")];
+        assert_eq!(next_fork_number(&all, &p), 4);
+        // a broken parent chain (a cycle) ends
+        let (a, b) = (chat("a", Some("b"), "X"), chat("b", Some("a"), "X"));
+        assert!(next_fork_number(&[a.clone(), b], &a) >= 1);
     }
 
     #[test]
@@ -796,5 +883,13 @@ mod tests {
         assert!(apply_aa_patch(&base, &json!({ "nope": true })).is_err());
         assert!(apply_aa_patch(&base, &json!({ "mcpToolAllowlist": [1] })).is_err());
         assert!(apply_aa_patch(&base, &json!([])).is_err());
+        // the MCP allowlist decides what runs without asking: bounded, no hidden characters
+        let list = |v: Value| apply_aa_patch(&base, &json!({ "mcpToolAllowlist": v }));
+        assert_eq!(list(json!(["srv__tool"])).unwrap().mcp_tool_allowlist, vec!["srv__tool".to_string()]);
+        assert!(list(json!(vec!["t"; MAX_ALLOWLIST + 1])).is_err());
+        assert!(list(json!(["x".repeat(MAX_ALLOWLIST_NAME + 1)])).is_err());
+        for bad in ["", " ", "srv__\u{202E}loot", "a\nb"] {
+            assert!(list(json!([bad])).is_err(), "{bad:?}");
+        }
     }
 }

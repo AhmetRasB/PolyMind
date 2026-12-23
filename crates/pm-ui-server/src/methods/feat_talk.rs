@@ -36,14 +36,20 @@ pub const METHODS: &[&str] = &[
 const KV_SETTINGS: &str = "polymind/talk/settings";
 const MODEL_CACHE_TTL: Duration = Duration::from_secs(20);
 const MAX_SPEECH_CHARS: usize = 4000;
-const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
+/// What still fits in one WebSocket frame once base64-encoded: a bigger one closes the connection instead of getting
+/// an answer.
+const MAX_UPLOAD_BYTES: usize = super::feat_meetings::MAX_UPLOAD_BYTES;
 const DICTATION_RATE_HZ: u32 = 8000;
 const DICTATION_MAX_BYTES: usize = DICTATION_RATE_HZ as usize * 60 * 10; // ten minutes of g711 audio
 const DICTATION_TTL: Duration = Duration::from_secs(20 * 60);
+const DICTATION_MAX_OPEN: usize = 8;
+/// With all places taken, a session that got no audio for this long gives its place to a new one (an open microphone
+/// sends audio all the time, so such a session was left behind by a closed window).
+const DICTATION_IDLE: Duration = Duration::from_secs(60);
 const WAKE_REASON: &str = "Wake word needs a microphone that is always listening, which a browser tab cannot do safely. It is not supported in Polymind yet.";
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
-    Some(match method {
+    let answer: RpcResult = match method {
         "voicewake.get" => Ok(json!({ "triggers": [], "enabled": false, "supported": false, "reason": WAKE_REASON })),
         "talk.catalog" => catalog(ctx).await,
         "talk.config" => config(ctx).await,
@@ -56,7 +62,19 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "talk.session.close" => session_close(ctx, p).await,
         "talk.dictation.recovery" => Ok(json!({ "status": "unavailable" })),
         _ => return None,
-    })
+    };
+    Some(answer.map_err(|e| in_reader_language(ctx, e)))
+}
+
+/// The errors of this file are written in English (events carry both languages, see `talk_error_frame`); the answer
+/// to a request is in the language of the window that asked. The code is the same in both.
+fn in_reader_language(ctx: &UiCtx, mut e: RpcError) -> RpcError {
+    if crate::translate::prefers_turkish(ctx) {
+        if let Some(t) = talk_error_tr(&e.message) {
+            e.message = t;
+        }
+    }
+    e
 }
 
 // ================================================================== settings
@@ -170,6 +188,8 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     ctx.deps.store.kv_set(KV_SETTINGS, &next.to_value()).await.map_err(|e| RpcError::new("INTERNAL", e.to_string()))?;
+    // the Talk page and the composer of other windows read the settings again
+    ctx.emit_event("talk.event", json!({ "type": "settings", "ts": crate::wire::now() }));
     Ok(json!({ "settings": next.to_value() }))
 }
 
@@ -547,7 +567,8 @@ fn clean_for_speech(text: &str) -> String {
 
 async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let raw = p.get("text").and_then(Value::as_str).unwrap_or("");
-    let cleaned = clean_for_speech(raw);
+    // without the characters nobody can hear (control characters, text direction marks)
+    let cleaned = super::feat_meetings::clean_line(&clean_for_speech(raw));
     // Longer text is cut at MAX_SPEECH_CHARS; the answer says so (`truncated`, `totalChars`) so the page can tell.
     let total_chars = cleaned.chars().count();
     let truncated = total_chars > MAX_SPEECH_CHARS;
@@ -672,19 +693,32 @@ async fn write_tmp(ext: &str, bytes: &[u8]) -> Result<std::path::PathBuf, RpcErr
     Ok(path)
 }
 
+fn bad_audio_data() -> RpcError {
+    RpcError::invalid("the audio data is not valid base64").with_detail_code("BAD_AUDIO_DATA")
+}
+
 async fn transcribe_upload(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
     if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
-        return Err(RpcError::invalid("the recording is too long (limit 25 MB)").with_detail_code("RECORDING_TOO_LONG"));
+        return Err(RpcError::invalid(format!("the recording is too long (limit {} MB)", MAX_UPLOAD_BYTES / 1_000_000)).with_detail_code("RECORDING_TOO_LONG"));
     }
-    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| RpcError::invalid("`audioBase64` is not valid base64"))?;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| bad_audio_data())?;
     if bytes.len() < 200 {
         return Ok(json!({ "text": "", "empty": true }));
+    }
+    if !super::feat_meetings::looks_like_media(&bytes[..64]) {
+        return Err(RpcError::invalid("this is not an audio recording").with_detail_code("NOT_AUDIO"));
     }
     let ext = ext_for_mime(p_str(p, "mimeType").unwrap_or(""));
     let settings = load_settings(ctx).await;
     let language = p_str(p, "language").map(str::to_string).filter(|l| l != "auto").or_else(|| settings.language_code());
     let path = write_tmp(ext, &bytes).await?;
+    // Silence is "nothing was said", not a failure (and no model is asked: they answer silence with made-up text).
+    let quiet = path.clone();
+    if tokio::task::spawn_blocking(move || pm_media::silence::wav_is_silent(&quiet)).await.ok().flatten() == Some(true) {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Ok(json!({ "text": "", "empty": true }));
+    }
     let started = Instant::now();
     let ui_language = rank_language(&settings, p);
     let result = transcribe_file(ctx, &path, language, ui_language, p_str(p, "model").map(str::to_string)).await;
@@ -700,6 +734,7 @@ struct Dictation {
     language: Option<String>,
     ui_language: Option<String>,
     created: Instant,
+    last_audio: Instant,
 }
 
 static SESSIONS: OnceLock<Mutex<HashMap<String, Dictation>>> = OnceLock::new();
@@ -708,18 +743,27 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Dictation>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Drops expired sessions and, when all places are taken, those left without audio. False when there is still no room.
+fn make_room(s: &mut HashMap<String, Dictation>, now: Instant) -> bool {
+    s.retain(|_, d| now.saturating_duration_since(d.created) < DICTATION_TTL);
+    if s.len() >= DICTATION_MAX_OPEN {
+        s.retain(|_, d| now.saturating_duration_since(d.last_audio) < DICTATION_IDLE);
+    }
+    s.len() < DICTATION_MAX_OPEN
+}
+
 fn session_create(p: &Value) -> RpcResult {
     let mode = p_str(p, "mode").unwrap_or("transcription");
     if mode != "transcription" {
-        return Err(RpcError::unavailable("only microphone dictation and the speech conversation are available; realtime voice providers are not supported"));
+        return Err(RpcError::unavailable("only microphone dictation and the speech conversation are available; realtime voice providers are not supported").with_detail_code("REALTIME_NOT_SUPPORTED"));
     }
     let id = new_id();
     let mut s = sessions();
-    s.retain(|_, d| d.created.elapsed() < DICTATION_TTL);
-    if s.len() >= 8 {
-        return Err(RpcError::unavailable("too many open dictation sessions"));
+    let now = Instant::now();
+    if !make_room(&mut s, now) {
+        return Err(RpcError::unavailable("too many open dictation sessions").with_detail_code("TOO_MANY_DICTATIONS"));
     }
-    s.insert(id.clone(), Dictation { audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: Instant::now() });
+    s.insert(id.clone(), Dictation { audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
     Ok(json!({
         "sessionId": id, "mode": "transcription", "transport": "gateway-relay", "brain": "none", "transcriptionSessionId": id,
         "audio": { "inputEncoding": "g711_ulaw", "inputSampleRateHz": DICTATION_RATE_HZ, "outputEncoding": "g711_ulaw", "outputSampleRateHz": DICTATION_RATE_HZ },
@@ -729,13 +773,14 @@ fn session_create(p: &Value) -> RpcResult {
 fn session_append(p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?;
     let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
-    let chunk = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| RpcError::invalid("`audioBase64` is not valid base64"))?;
+    let chunk = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| bad_audio_data())?;
     let mut s = sessions();
-    let d = s.get_mut(id).ok_or_else(|| RpcError::invalid("unknown dictation session"))?;
+    let d = s.get_mut(id).ok_or_else(|| RpcError::invalid("unknown dictation session").with_detail_code("DICTATION_NOT_FOUND"))?;
     if d.audio.len() + chunk.len() > DICTATION_MAX_BYTES {
         return Err(RpcError::invalid("the recording is too long (limit 10 minutes)").with_detail_code("RECORDING_TOO_LONG"));
     }
     d.audio.extend_from_slice(&chunk);
+    d.last_audio = Instant::now();
     Ok(json!({ "ok": true }))
 }
 
@@ -817,8 +862,45 @@ fn talk_error_frame(id: &str, e: &RpcError) -> crate::hub::OutFrame {
     })
 }
 
-/// The Turkish text of a dictation error this file words in English (the part after a prefix is kept as is).
+/// The Turkish text of an error this file words in English (the part after a prefix is kept as is).
 fn talk_error_tr(msg: &str) -> Option<String> {
+    let exact = match msg {
+        "voice needs the media service, which is not configured here" => "Ses özelliği medya hizmetine gerek duyar; bu hizmet burada kurulu değil",
+        "there is nothing to say once code and formatting are removed" => "Kod ve biçimlendirme çıkarılınca okunacak bir şey kalmıyor",
+        "the browser voice is selected: the page speaks with the browser, not the server" => "Tarayıcının sesi seçili: metni sunucu değil, sayfa okur",
+        "no speech model is usable: add a key in Accounts & models, start a local speech server, or use the browser voice" => {
+            "Kullanılabilir bir ses modeli yok: Hesaplar ve modeller sayfasında bir anahtar ekleyin, yerel bir ses sunucusu başlatın ya da tarayıcının sesini kullanın"
+        }
+        "the audio data is not valid base64" => "Ses verisi bozuk (base64 olarak okunamadı)",
+        "this is not an audio recording" => "Bu bir ses kaydı değil",
+        "only microphone dictation and the speech conversation are available; realtime voice providers are not supported" => {
+            "Yalnızca mikrofonla yazdırma ve sesli sohbet kullanılabilir; gerçek zamanlı ses sağlayıcıları desteklenmiyor"
+        }
+        "too many open dictation sessions" => "Çok fazla açık yazdırma oturumu var; birini kapatıp yeniden deneyin",
+        "unknown dictation session" => "Bu yazdırma oturumu artık yok; yeniden başlatın",
+        "the recording is too long (limit 10 minutes)" => "Kayıt çok uzun (sınır 10 dakika)",
+        _ => "",
+    };
+    if !exact.is_empty() {
+        return Some(exact.into());
+    }
+    if let Some(mb) = msg.strip_prefix("the recording is too long (limit ").and_then(|m| m.strip_suffix(" MB)")) {
+        return Some(format!("Kayıt çok uzun (sınır {mb} MB)"));
+    }
+    if msg.starts_with("no usable speech model speaks ") {
+        return Some("Bu dili konuşan kullanılabilir bir ses modeli yok: Hesaplar ve modeller sayfasında bir Google AI Studio (Gemini) anahtarı ekleyin ya da tarayıcının sesini kullanın".into());
+    }
+    for (kind, tr) in [("transcription", "yazıya dökme"), ("speech", "seslendirme")] {
+        if let Some(model) = msg.strip_suffix(&format!(" cannot be used for {kind} right now (add its key in Accounts & models, or pick another model)")) {
+            return Some(format!("{model} şu anda {tr} için kullanılamıyor (Hesaplar ve modeller sayfasında anahtarını ekleyin ya da başka bir model seçin)"));
+        }
+    }
+    if let Some(model) = msg.strip_suffix(" cannot be used for speech right now") {
+        return Some(format!("{model} şu anda seslendirme için kullanılamıyor"));
+    }
+    if let Some(rest) = msg.strip_prefix("speech failed ") {
+        return Some(format!("Seslendirme başarısız oldu {rest}"));
+    }
     if msg.starts_with("no transcription model is usable") {
         return Some("Kullanılabilir bir yazıya dökme modeli yok: Hesaplar ve modeller sayfasında bir Gemini (Google AI Studio) ya da Groq anahtarı ekleyin veya yerel bir whisper sunucusu başlatın".into());
     }
@@ -859,6 +941,21 @@ mod tests {
         // an unknown text stays English in both
         let other = RpcError::new("INTERNAL", "odd");
         assert_eq!(talk_error_frame("s1", &other).payload_for(true)["message"], "odd");
+    }
+
+    #[test]
+    fn a_dictation_left_behind_gives_its_place_to_a_new_one() {
+        let t0 = Instant::now();
+        let session = || Dictation { audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_OPEN).map(|i| (i.to_string(), session())).collect();
+        assert!(!make_room(&mut s, t0 + DICTATION_IDLE / 2), "all of them may still be in use");
+        let later = t0 + DICTATION_IDLE * 2;
+        s.get_mut("3").unwrap().last_audio = later;
+        assert!(make_room(&mut s, later));
+        assert_eq!(s.keys().collect::<Vec<_>>(), ["3"], "the one that still gets audio stays");
+        // with room left, a quiet session is not touched before it expires
+        assert!(make_room(&mut s, later + DICTATION_IDLE * 2) && s.len() == 1);
+        assert!(make_room(&mut s, t0 + DICTATION_TTL) && s.is_empty());
     }
 
     #[test]

@@ -462,26 +462,17 @@ impl LogBuffer {
         let mut next = start.max(first_seq);
         let from = next.saturating_sub(first_seq) as usize;
         if reset {
-            // newest `limit` matching lines
-            let mut picked: Vec<&LogEntry> = Vec::new();
+            // newest matching lines, counted from the newest one backwards, as many as fit in both limits
             for e in g.entries.iter().rev().filter(|e| matches(e)) {
-                if picked.len() >= limit {
+                let line = e.to_line();
+                if lines.len() >= limit || (bytes + line.len() > max_bytes && !lines.is_empty()) {
                     truncated = true;
                     break;
-                }
-                picked.push(e);
-            }
-            picked.reverse();
-            for e in picked {
-                let line = e.to_line();
-                if bytes + line.len() > max_bytes && !lines.is_empty() {
-                    truncated = true;
-                    lines.clear();
-                    bytes = 0;
                 }
                 bytes += line.len();
                 lines.push(line);
             }
+            lines.reverse();
             next = g.next_seq;
         } else {
             for e in g.entries.iter().skip(from) {
@@ -765,6 +756,10 @@ mod tests {
         let target = b.tail(&TailQuery { search: Some("pm_c".into()), ..q.clone() });
         assert_eq!(target.lines.len(), 1);
         // a cursor from another process run
+        // the newest lines that fit in the byte limit, not what is left after an overflow
+        let two = b.snapshot().iter().rev().take(2).map(|e| e.to_line()).collect::<Vec<_>>();
+        let fit = b.tail(&TailQuery { max_bytes: two.iter().map(String::len).sum::<usize>() + 1, ..q.clone() });
+        assert_eq!((fit.lines, fit.truncated), (vec![two[1].clone(), two[0].clone()], true));
         let foreign = b.tail(&TailQuery { cursor: Some(9_999), ..q.clone() });
         assert!(foreign.reset);
         // the page's JSON shape

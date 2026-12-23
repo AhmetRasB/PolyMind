@@ -55,7 +55,9 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+use super::feat_system::{missing_dirs, remove_new_dirs};
 use super::files::{colon_refused, resolve_under};
+use super::users::{hidden_chars_error, hidden_name_char, HIDDEN_CHARS_CODE};
 use crate::ctx::UiCtx;
 use crate::wire::*;
 
@@ -108,7 +110,11 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
     if !METHODS.contains(&method) {
         return None;
     }
-    Some(run(ctx, method, p).await)
+    Some(run(ctx, method, p).await.map_err(|e| {
+        // the disk work runs on a blocking thread, which does not know the language of the request
+        let hidden = e.details.as_ref().is_some_and(|d| d["code"] == HIDDEN_CHARS_CODE);
+        if hidden { hidden_chars_error(crate::translate::prefers_turkish(ctx)) } else { e }
+    }))
 }
 
 async fn run(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> RpcResult {
@@ -298,8 +304,31 @@ fn resolve_entry(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
     Ok(full)
 }
 
-/// A path that may not exist yet: nearest existing ancestor (resolved) plus plain new names.
-fn resolve_new(root: &Path, rel: &str, create_dirs: bool) -> Result<PathBuf, RpcError> {
+/// A path that may not exist yet: nearest existing ancestor (resolved) plus plain new names. Nothing is created here
+/// (see `with_parents`). Names that are on disk already are taken as they are: such a file can still be edited or renamed.
+fn resolve_new(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
+    let path = resolve_target(root, rel)?;
+    let on_disk = path.ancestors().find(|a| std::fs::symlink_metadata(a).is_ok()).unwrap_or(root);
+    let new_names = path.strip_prefix(on_disk).map_err(|_| outside())?;
+    if new_names.to_string_lossy().chars().any(hidden_name_char) {
+        return Err(hidden_chars_error(false));
+    }
+    Ok(path)
+}
+
+/// Makes the missing folders above `path`, then runs `write`; when anything fails, the folders made here go again.
+fn with_parents<T>(path: &Path, write: impl FnOnce() -> Result<T, RpcError>) -> Result<T, RpcError> {
+    let Some(parent) = path.parent() else { return write() };
+    let made = missing_dirs(parent);
+    let done = std::fs::create_dir_all(parent).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}"))).and_then(|()| write());
+    if done.is_err() {
+        remove_new_dirs(&made);
+    }
+    done
+}
+
+/// `resolve_new` without the check of the new names (the trash puts a file back under the name it had).
+fn resolve_target(root: &Path, rel: &str) -> Result<PathBuf, RpcError> {
     let comps = components(rel)?;
     if comps.is_empty() {
         return Err(RpcError::invalid("path required"));
@@ -323,9 +352,6 @@ fn resolve_new(root: &Path, rel: &str, create_dirs: bool) -> Result<PathBuf, Rpc
         return Err(RpcError::invalid("parent is not a folder"));
     }
     let rest = &comps[keep..];
-    if rest.len() > 1 && !create_dirs {
-        return Err(RpcError::invalid("parent folder does not exist"));
-    }
     for (i, name) in rest.iter().enumerate() {
         base.push(name);
         // a dangling symlink would lead the write elsewhere
@@ -333,11 +359,6 @@ fn resolve_new(root: &Path, rel: &str, create_dirs: bool) -> Result<PathBuf, Rpc
             if md.file_type().is_symlink() || i + 1 < rest.len() {
                 return Err(outside());
             }
-        }
-    }
-    if create_dirs {
-        if let Some(parent) = base.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}")))?;
         }
     }
     Ok(base)
@@ -400,7 +421,14 @@ fn tree(root: &Path, rel: &str) -> RpcResult {
     Ok(json!({ "path": rel_of(root, &dir), "entries": entries, "truncated": truncated }))
 }
 
-fn walk_files(root: &Path, mut each: impl FnMut(&Path) -> bool) {
+/// Whether `p` is a symlink to a file inside the project (what the tree shows as a linked file).
+fn links_to_inner_file(root: &Path, p: &Path) -> bool {
+    std::fs::canonicalize(p).is_ok_and(|real| real.starts_with(root) && real.is_file())
+}
+
+/// Every file below `root`. With `links` also the symlinks to files inside the project (a search leaves them out: it
+/// would find the same text twice).
+fn walk_files(root: &Path, links: bool, mut each: impl FnMut(&Path) -> bool) {
     let mut stack = vec![root.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
@@ -412,7 +440,7 @@ fn walk_files(root: &Path, mut each: impl FnMut(&Path) -> bool) {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() {
                 stack.push(e.path());
-            } else if ft.is_file() && !each(&e.path()) {
+            } else if (ft.is_file() || (links && ft.is_symlink() && links_to_inner_file(root, &e.path()))) && !each(&e.path()) {
                 return;
             }
         }
@@ -422,7 +450,7 @@ fn walk_files(root: &Path, mut each: impl FnMut(&Path) -> bool) {
 fn file_list(root: &Path) -> RpcResult {
     let mut files: Vec<String> = Vec::new();
     let mut truncated = false;
-    walk_files(root, |p| {
+    walk_files(root, true, |p| {
         if files.len() >= MAX_FILE_LIST {
             truncated = true;
             return false;
@@ -563,8 +591,9 @@ struct Written {
 }
 
 /// Held from the hash check (or the "does it exist" check) to the rename, so two writes that both expected the same
-/// hash cannot both succeed, and two creates of one name cannot both succeed. Writes run on blocking threads and are
-/// short (at most 8 MB), so one lock for all of them is enough.
+/// hash cannot both succeed, and two creates of one name cannot both succeed. Renames, deletes and restores hold it too:
+/// the second of two finds the file gone and says so. All of these run on blocking threads and are short (a write is at
+/// most 8 MB, a move is a rename), so one lock for all of them is enough.
 fn write_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
@@ -605,7 +634,7 @@ fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, creat
             if !create {
                 return Err(RpcError::invalid("file not found (pass create:true to create it)"));
             }
-            (resolve_new(root, rel, true)?, "create", "lf", false)
+            (resolve_new(root, rel)?, "create", "lf", false)
         }
     };
     let normalized = content.replace("\r\n", "\n");
@@ -618,7 +647,7 @@ fn do_write(root: &Path, rel: &str, content: &str, expected: Option<&str>, creat
     } else {
         bytes.extend_from_slice(normalized.as_bytes());
     }
-    atomic_write(&real, &bytes).map_err(|e| RpcError::invalid(format!("could not write the file: {e}")))?;
+    with_parents(&real, || atomic_write(&real, &bytes).map_err(|e| RpcError::invalid(format!("could not write the file: {e}"))))?;
     let md = std::fs::metadata(&real).ok();
     Ok(Written {
         path: rel_of(root, &real),
@@ -652,16 +681,16 @@ async fn file_create_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     }
     let root = sc.root.clone();
     let path = blocking(move || {
-        let full = resolve_new(&root, &rel, true)?;
         let _w = write_lock();
+        let full = resolve_new(&root, &rel)?;
         if std::fs::symlink_metadata(&full).is_ok() {
             return Err(RpcError::invalid("already exists").with_detail_code("EXISTS"));
         }
-        match kind.as_str() {
-            "directory" => std::fs::create_dir(&full).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}")))?,
-            "file" => atomic_write(&full, content.as_bytes()).map_err(|e| RpcError::invalid(format!("could not create the file: {e}")))?,
-            _ => return Err(RpcError::invalid("kind must be file or directory")),
-        }
+        with_parents(&full, || match kind.as_str() {
+            "directory" => std::fs::create_dir(&full).map_err(|e| RpcError::invalid(format!("could not create the folder: {e}"))),
+            "file" => atomic_write(&full, content.as_bytes()).map_err(|e| RpcError::invalid(format!("could not create the file: {e}"))),
+            _ => Err(RpcError::invalid("kind must be file or directory")),
+        })?;
         Ok(rel_of(&root, &full))
     })
     .await?;
@@ -674,12 +703,13 @@ async fn file_rename_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let to = req_str(p, "to")?;
     let root = sc.root.clone();
     let (f, t) = blocking(move || {
+        let _w = write_lock();
         refuse_git(&components(&from)?)?;
         let src = resolve_entry(&root, &from)?;
         if src == root {
             return Err(RpcError::invalid("the project folder cannot be renamed"));
         }
-        let mut dst = resolve_new(&root, &to, true)?;
+        let mut dst = resolve_new(&root, &to)?;
         if std::fs::symlink_metadata(&dst).is_ok() {
             // A case-only rename ("padded.txt" -> "Padded.txt") on a case-insensitive disk finds the file itself.
             let new_name = components(&to)?.pop().unwrap_or_default();
@@ -692,7 +722,7 @@ async fn file_rename_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
         } else if dst.starts_with(&src) {
             return Err(RpcError::invalid("cannot move a folder into itself"));
         }
-        std::fs::rename(&src, &dst).map_err(|e| RpcError::invalid(format!("could not rename: {e}")))?;
+        with_parents(&dst, || std::fs::rename(&src, &dst).map_err(|e| RpcError::invalid(format!("could not rename: {e}"))))?;
         Ok((rel_of(&root, &src), rel_of(&root, &dst)))
     })
     .await?;
@@ -725,6 +755,28 @@ fn trash_dir(ctx: &UiCtx) -> PathBuf {
     ctx.cfg.data_dir.clone().unwrap_or_else(|| std::env::temp_dir().join("polymind-ide-trash-root")).join("ide-trash")
 }
 
+/// The link itself, with the same target: never a copy of what it points to.
+fn copy_link(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let target = std::fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)
+    }
+    #[cfg(windows)]
+    {
+        if std::fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) {
+            std::os::windows::fs::symlink_dir(target, dst)
+        } else {
+            std::os::windows::fs::symlink_file(target, dst)
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (target, dst);
+        Err(std::io::Error::other("links are not supported here"))
+    }
+}
+
 fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     let md = std::fs::symlink_metadata(src)?;
     if md.is_dir() {
@@ -734,18 +786,27 @@ fn copy_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
             copy_recursive(&e.path(), &dst.join(e.file_name()))?;
         }
     } else if md.file_type().is_symlink() {
-        // never copy what a link points to
+        copy_link(src, dst)?;
     } else {
         std::fs::copy(src, dst)?;
     }
     Ok(())
 }
 
+/// Moves `src` to `dst`, which does not exist yet (across disks: copy, then remove the source).
 fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
     if std::fs::rename(src, dst).is_ok() {
         return Ok(());
     }
-    copy_recursive(src, dst)?;
+    if let Err(e) = copy_recursive(src, dst) {
+        // the source is untouched: do not leave half a copy next to it
+        if std::fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir()) {
+            let _ = std::fs::remove_dir_all(dst);
+        } else {
+            let _ = std::fs::remove_file(dst);
+        }
+        return Err(e);
+    }
     if std::fs::symlink_metadata(src)?.is_dir() {
         std::fs::remove_dir_all(src)
     } else {
@@ -782,6 +843,7 @@ async fn file_delete_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let root = sc.root.clone();
     let trash = trash_dir(ctx);
     let (id, path) = blocking(move || {
+        let _w = write_lock();
         refuse_git(&components(&rel)?)?;
         let src = resolve_entry(&root, &rel)?;
         if src == root {
@@ -800,6 +862,10 @@ fn trash_item(trash: &Path, id: &str) -> Result<(PathBuf, Value), RpcError> {
     }
     let dir = trash.join(id);
     let meta: Value = std::fs::read_to_string(dir.join("meta.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).ok_or_else(|| RpcError::invalid("trash item not found"))?;
+    // a record without its item (restored a moment ago, or left by an older version) cannot be put back
+    if std::fs::symlink_metadata(dir.join("item")).is_err() {
+        return Err(RpcError::invalid("trash item not found"));
+    }
     Ok((dir, meta))
 }
 
@@ -824,16 +890,17 @@ async fn trash_restore_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult
     let root = sc.root.clone();
     let trash = trash_dir(ctx);
     let path = blocking(move || {
+        let _w = write_lock();
         let (dir, meta) = trash_item(&trash, &id)?;
         if meta["root"].as_str() != Some(clean(&root).as_str()) {
             return Err(RpcError::invalid("trash item belongs to another project"));
         }
         let rel = meta["rel"].as_str().unwrap_or("").to_string();
-        let target = resolve_new(&root, &rel, true)?;
+        let target = resolve_target(&root, &rel)?;
         if std::fs::symlink_metadata(&target).is_ok() {
             return Err(RpcError::invalid("target exists"));
         }
-        move_path(&dir.join("item"), &target).map_err(|e| RpcError::invalid(format!("could not restore: {e}")))?;
+        with_parents(&target, || move_path(&dir.join("item"), &target).map_err(|e| RpcError::invalid(format!("could not restore: {e}"))))?;
         let _ = std::fs::remove_dir_all(&dir);
         Ok(rel_of(&root, &target))
     })
@@ -899,6 +966,26 @@ fn trim_line(s: &str) -> String {
     t
 }
 
+/// A plain-text query as a pattern that also pairs the Turkish letters `I`/`ı` and `İ`/`i` when letter case is ignored
+/// (neither engine does: "istanbul" would miss "İstanbul", "IŞIK" would miss "ışık"). None when the query has none of
+/// these letters and can be searched as it is.
+fn turkish_case_pattern(query: &str) -> Option<String> {
+    if query.contains(['\n', '\r']) || !query.contains(['i', 'I', '\u{130}', '\u{131}']) {
+        return None;
+    }
+    let mut out = String::new();
+    for c in query.chars() {
+        match c {
+            'i' => out.push_str("(?-i:[iI\u{130}])"),
+            'I' => out.push_str("(?-i:[Ii\u{131}])"),
+            '\u{130}' => out.push_str("(?-i:[\u{130}i])"),
+            '\u{131}' => out.push_str("(?-i:[\u{131}I])"),
+            c => out.push_str(&regex::escape(c.encode_utf8(&mut [0u8; 4]))),
+        }
+    }
+    Some(out)
+}
+
 async fn search(root: &Path, p: &Value) -> RpcResult {
     let query = p.get("query").and_then(Value::as_str).unwrap_or("").to_string();
     if query.is_empty() {
@@ -937,11 +1024,12 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
     if let Some(g) = glob {
         cmd.arg("--glob").arg(g);
     }
-    if !regex_mode {
+    let folded = if regex_mode || case_sensitive { None } else { turkish_case_pattern(query) };
+    if !regex_mode && folded.is_none() {
         cmd.arg("-F");
     }
     cmd.arg(if case_sensitive { "-s" } else { "-i" });
-    cmd.arg("-e").arg(query).arg("--").arg(".");
+    cmd.arg("-e").arg(folded.as_deref().unwrap_or(query)).arg("--").arg(".");
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
     let mut child = cmd.spawn().map_err(|e| RpcError::unavailable(e.to_string()))?;
     let stdout = child.stdout.take().ok_or_else(|| RpcError::unavailable("no output"))?;
@@ -987,7 +1075,11 @@ async fn search_rg(rg: &Path, root: &Path, query: &str, glob: Option<&str>, rege
 }
 
 fn search_walk(root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, case_sensitive: bool, limit: usize) -> RpcResult {
-    let pattern = if regex_mode { query.to_string() } else { regex::escape(query) };
+    let pattern = if regex_mode {
+        query.to_string()
+    } else {
+        (!case_sensitive).then(|| turkish_case_pattern(query)).flatten().unwrap_or_else(|| regex::escape(query))
+    };
     let re = regex::RegexBuilder::new(&pattern)
         .case_insensitive(!case_sensitive)
         .size_limit(2 << 20)
@@ -1001,7 +1093,7 @@ fn search_walk(root: &Path, query: &str, glob: Option<&str>, regex_mode: bool, c
     let mut matches: Vec<Value> = Vec::new();
     let mut scanned = 0usize;
     let mut truncated = false;
-    walk_files(root, |path| {
+    walk_files(root, false, |path| {
         if Instant::now() > deadline {
             truncated = true;
             return false;
@@ -1319,9 +1411,12 @@ async fn git_discard_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResult {
     let root = sc.root.clone();
     let trash = trash_dir(ctx);
     let rel2 = rel.clone();
-    let trash_id = blocking(move || match resolve_entry(&root, &rel2) {
-        Ok(src) => trash_put(&trash, &root, &src, !remove).map(Some),
-        Err(_) => Ok(None), // already deleted on disk
+    let trash_id = blocking(move || {
+        let _w = write_lock();
+        match resolve_entry(&root, &rel2) {
+            Ok(src) => trash_put(&trash, &root, &src, !remove).map(Some),
+            Err(_) => Ok(None), // already deleted on disk
+        }
     })
     .await?;
     if staged_new {
@@ -2024,12 +2119,67 @@ mod tests {
     fn new_paths_are_validated() {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
-        assert!(resolve_new(&root, "../x", true).is_err());
-        assert!(resolve_new(&root, "a/b/c.txt", false).is_err());
-        assert!(resolve_new(&root, ".git/config", true).is_err());
-        let p = resolve_new(&root, "a/b/c.txt", true).unwrap();
+        assert!(resolve_new(&root, "../x").is_err());
+        assert!(resolve_new(&root, ".git/config").is_err());
+        let p = resolve_new(&root, "a/b/c.txt").unwrap();
         assert_eq!(p, root.join("a/b/c.txt"));
+        assert!(!root.join("a").exists(), "resolving creates nothing");
+        with_parents(&p, || Ok(())).unwrap();
         assert!(root.join("a/b").is_dir());
+        // a failed write takes the folders it made away again, and only those
+        let p = resolve_new(&root, "a/new1/new2/x").unwrap();
+        assert!(with_parents(&p, || Err::<(), _>(outside())).is_err());
+        assert!(!root.join("a/new1").exists() && root.join("a/b").is_dir());
+        // the second folder cannot be made (the name is too long): the first one goes too
+        let p = resolve_new(&root, &format!("a/new1/{}/x", "y".repeat(300))).unwrap();
+        assert!(with_parents(&p, || Ok(())).is_err());
+        assert!(!root.join("a/new1").exists());
+    }
+
+    #[test]
+    fn new_names_hold_no_hidden_characters_but_old_ones_can_be_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        for bad in ["nl\nname.txt", "ctl\u{1}\u{1b}[31m.txt", "bidi\u{202E}txt.exe", "zw\u{200B}.txt", "new\u{202E}dir/a.txt"] {
+            let e = resolve_new(&root, bad).unwrap_err();
+            assert_eq!(e.details.unwrap()["code"], HIDDEN_CHARS_CODE, "{bad:?}");
+        }
+        assert!(resolve_new(&root, "\u{131}\u{15f}\u{131}k \u{1F680}.txt").is_ok());
+        let old = "old\u{202E}name.txt";
+        std::fs::write(root.join(old), "x").unwrap();
+        assert!(resolve_new(&root, old).is_ok());
+    }
+
+    #[test]
+    fn search_pairs_the_turkish_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::write(root.join("tr.txt"), "\u{130}stanbul \u{131}\u{15f}\u{131}k ISPARTA file.rs\n").unwrap();
+        let col = |q: &str, case: bool| search_walk(&root, q, None, false, case, 10).unwrap()["matches"][0]["col"].as_u64();
+        assert_eq!(col("istanbul", false), Some(1));
+        assert_eq!(col("\u{130}STANBUL", false), Some(1));
+        assert_eq!(col("I\u{15e}IK", false), Some(10));
+        assert_eq!(col("\u{131}sparta", false), Some(15));
+        assert_eq!(col("FILE.RS", false), Some(23));
+        assert_eq!(col("filexrs", false), None, "the query is still plain text");
+        assert_eq!(col("istanbul", true), None, "a case-sensitive search does not fold");
+        assert_eq!(turkish_case_pattern("a.b"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_copied_across_disks_keeps_its_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/a.txt"), "a").unwrap();
+        std::os::unix::fs::symlink("sub/a.txt", src.join("in")).unwrap();
+        std::os::unix::fs::symlink("/nowhere/at/all", src.join("dangling")).unwrap();
+        let dst = dir.path().join("dst");
+        copy_recursive(&src, &dst).unwrap();
+        assert_eq!(std::fs::read_link(dst.join("in")).unwrap(), Path::new("sub/a.txt"));
+        assert_eq!(std::fs::read_link(dst.join("dangling")).unwrap(), Path::new("/nowhere/at/all"));
+        assert_eq!(std::fs::read_to_string(dst.join("sub/a.txt")).unwrap(), "a");
     }
 
     #[cfg(unix)]
@@ -2042,7 +2192,7 @@ mod tests {
         std::os::unix::fs::symlink(root.join(".git"), root.join("g")).unwrap();
         std::os::unix::fs::symlink(root.join(".git/config"), root.join("cfg")).unwrap();
         let cfg_hash = sha_hex(b"[core]\n");
-        assert!(resolve_new(&root, "g/hooks/pre-commit", true).is_err());
+        assert!(resolve_new(&root, "g/hooks/pre-commit").is_err());
         assert!(resolve_entry(&root, "g/config").is_err());
         assert!(do_write(&root, "cfg", "x", Some(&cfg_hash), false).is_err());
         assert!(do_write(&root, "g/new", "x", None, true).is_err());

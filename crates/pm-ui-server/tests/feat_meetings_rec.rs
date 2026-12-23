@@ -308,6 +308,29 @@ async fn a_recording_produces_a_live_labelled_transcript_a_mixed_file_and_a_summ
     let (samples, rate) = pm_audio_capture::wav::read_mono16(&wavs[0]).unwrap();
     assert_eq!(rate, 16_000);
     assert!(samples.len() > 3 * 16_000);
+
+    // a second recording in the same meeting, then "transcribe the saved audio again": the first recording's lines stay
+    let text = |m: &Value| m["segments"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+    let first = text(m);
+    c.request("polymind.meetings.record.start", json!({ "meetingId": id, "sources": ["mic"], "language": "en" })).await;
+    c.wait_event(|p| p["kind"] == "segment" && p["segment"]["startMs"].as_u64().unwrap() > *starts.last().unwrap(), 14).await;
+    c.request("polymind.meetings.record.stop", json!({})).await;
+    c.wait_event(|p| p["kind"] == "state" && p["state"] == "done", 20).await;
+    let both = c.request("polymind.meetings.get", json!({ "id": id })).await["meeting"].clone();
+    assert_eq!(both["recordings"].as_array().unwrap().len(), 2, "{both}");
+    assert!(text(&both).len() > first.len());
+    c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
+    let mut again = Value::Null;
+    for _ in 0..200 {
+        again = c.request("polymind.meetings.get", json!({ "id": id })).await["meeting"].clone();
+        if again["status"] != "transcribing" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(again["status"], "ready", "{again}");
+    assert_eq!(text(&again)[..first.len()], first[..], "{again}");
+    assert!(text(&again)[first.len()..].concat().contains("launch on Friday"), "{again}");
 }
 
 fn walk(dir: &std::path::Path) -> Vec<std::path::PathBuf> {

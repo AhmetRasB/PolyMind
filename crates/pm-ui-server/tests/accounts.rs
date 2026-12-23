@@ -81,13 +81,17 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> (Client, Value) {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
-        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        let hello = c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         (c, hello)
     }
 
@@ -641,9 +645,19 @@ async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
     let prefs = RoutingPrefs { allow_fallbacks: false, ..serde_json::from_str("{}").unwrap() };
     let req = ChatRequest { messages: vec![], ..Default::default() };
     assert!(h.router.chat_stream(&t, &prefs, req, CancellationToken::new()).await.is_err());
-    h.router.note_cli_detection("claude-cli", Some(true), Some(false), Some("sign_in_again"), None);
-    h.router.note_cli_detection("codex-cli", Some(true), Some(false), Some("not_eligible"), None);
-    let models = c.request("models.list", json!({})).await;
+    // The router's first background listing may still be running; its own CLI check would then replace what is noted
+    // here (only on a machine that has the CLIs), so note it again until the listing shows it.
+    let mut models = Value::Null;
+    for _ in 0..200 {
+        h.router.note_cli_detection("claude-cli", Some(true), Some(false), Some("sign_in_again"), None);
+        h.router.note_cli_detection("codex-cli", Some(true), Some(false), Some("not_eligible"), None);
+        models = c.request("models.list", json!({})).await;
+        let settled = models["models"].as_array().unwrap().iter().filter(|m| m["provider"] == "claude-cli" || m["provider"] == "codex-cli").all(|m| m["available"] == false);
+        if settled {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
     let list = models["models"].as_array().unwrap();
     let find = |p: &str, id: &str| list.iter().find(|m| m["provider"] == p && m["id"] == id).unwrap_or_else(|| panic!("{p}/{id} not listed")).clone();
     let gone = find("groq", "openai/gpt-oss-20b");
@@ -692,4 +706,244 @@ async fn routing_provider_lists_are_normalised() {
     let r = c.request("polymind.routing.set", json!({ "prefs": prefs })).await;
     assert_eq!(r["prefs"]["only"], json!(["groq", "cerebras"]), "{r}");
     assert_eq!(r["prefs"]["ignore"], json!(["openrouter"]));
+}
+
+// ---------------------------------------------------------------- QA7
+
+#[tokio::test]
+async fn routing_understands_turkish_capitals_and_refuses_unknown_providers() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let r = tr.request("polymind.routing.set", json!({ "prefs": { "only": ["GEMİNİ"], "ignore": ["NVİDİA"] } })).await;
+    assert_eq!((&r["prefs"]["only"], &r["prefs"]["ignore"]), (&json!(["gemini"]), &json!(["nvidia"])), "{r}");
+
+    for list in ["only", "ignore", "order"] {
+        let r = c.request_raw("polymind.routing.set", json!({ "prefs": { list: ["groq", "groqq"] } })).await;
+        assert_eq!(r["error"]["details"]["code"], "unknown_provider", "{list}: {r}");
+        assert_eq!(r["error"]["details"]["providers"], json!(["groqq"]));
+    }
+    let r = tr.request_raw("polymind.routing.set", json!({ "prefs": { "only": ["groqq"] } })).await;
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("bilinmeyen sağlayıcı: groqq"), "{r}");
+    let r = c.request_raw("polymind.routing.set", json!({ "prefs": { "only": ["\u{202E}groq"] } })).await;
+    assert_eq!(r["ok"], false);
+    let many: Vec<String> = (0..20_000).map(|i| format!("p{i}")).collect();
+    assert_eq!(c.request_raw("polymind.routing.set", json!({ "prefs": { "only": many } })).await["ok"], false);
+    let r = c.request_raw("polymind.routing.presets.save", json!({ "slug": "p", "models": ["groq/openai/gpt-oss-120b"], "routing": { "only": ["groqq"] } })).await;
+    assert_eq!(r["error"]["details"]["code"], "unknown_provider", "{r}");
+    assert_eq!(c.request("polymind.routing.get", json!({})).await["prefs"]["only"], json!(["gemini"]), "refused saves change nothing");
+
+    // a custom provider deleted after it was listed does not lock the form
+    c.request("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
+    c.request("polymind.routing.set", json!({ "prefs": { "ignore": ["lab"] } })).await;
+    c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    let r = c.request("polymind.routing.set", json!({ "prefs": { "ignore": ["lab"], "freeOnly": true } })).await;
+    assert_eq!(r["prefs"]["freeOnly"], true);
+}
+
+#[tokio::test]
+async fn picking_auto_again_keeps_the_free_limit() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let first = c.request("polymind.models.defaults.get", json!({})).await["model"].clone();
+    assert_eq!(first["target"]["tags"], json!(["free"]));
+    c.request("polymind.models.defaults.set", json!({ "model": "groq/openai/gpt-oss-120b" })).await;
+    let r = c.request("polymind.models.defaults.set", json!({ "model": first["ref"] })).await;
+    assert_eq!(r["model"], first, "{r}");
+    // an Auto the user set up otherwise is not changed by picking Auto
+    let any = json!({ "type": "auto", "tags": ["coding"] });
+    c.request("polymind.models.defaults.set", json!({ "model": any })).await;
+    let r = c.request("polymind.models.defaults.set", json!({ "model": "polymind/auto" })).await;
+    assert_eq!(r["model"]["target"]["tags"], json!(["coding"]), "{r}");
+}
+
+#[tokio::test]
+async fn two_windows_adding_one_label_do_not_both_succeed() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    for i in 0..8 {
+        let add = |k: &str| json!({ "provider": "sambanova", "apiKey": format!("fake-qa-{k}-{i}"), "label": format!("dbl{i}"), "isNew": true });
+        let (ra, rb) = tokio::join!(a.request_raw("polymind.keys.add", add("one")), b.request_raw("polymind.keys.add", add("two")));
+        let ok = [&ra, &rb].iter().filter(|r| r["ok"] == true).count();
+        assert_eq!(ok, 1, "{ra} {rb}");
+        let refused = if ra["ok"] == true { &rb } else { &ra };
+        assert_eq!(refused["error"]["details"]["code"], "key_exists", "{refused}");
+    }
+    // unnamed keys (the setup wizard) all get their own name
+    let add = |k: &str| json!({ "provider": "mistral", "apiKey": format!("fake-qa-{k}"), "isNew": true });
+    let (ra, rb) = tokio::join!(a.request("polymind.keys.add", add("one")), b.request("polymind.keys.add", add("two")));
+    assert_ne!(ra["key"]["label"], rb["key"]["label"]);
+}
+
+#[tokio::test]
+async fn deleting_a_preset_in_use_puts_the_defaults_back_to_auto() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
+    for slug in ["gone", "kept"] {
+        c.request("polymind.routing.presets.save", json!({ "slug": slug, "models": ["groq/openai/gpt-oss-20b"] })).await;
+    }
+    c.request("polymind.models.defaults.set", json!({ "model": "preset/gone", "planModel": "preset/gone" })).await;
+    let r = c.request("polymind.routing.presets.delete", json!({ "slug": "kept" })).await;
+    assert_eq!(r["defaultsReset"], json!([]));
+    assert_eq!(c.request("polymind.models.defaults.get", json!({})).await["model"]["ref"], "preset/gone");
+    other.request("polymind.models.defaults.get", json!({})).await;
+    other.events.clear();
+
+    let r = c.request("polymind.routing.presets.delete", json!({ "slug": "gone" })).await;
+    assert_eq!(r["defaultsReset"], json!(["model", "planModel"]), "{r}");
+    let d = c.request("polymind.models.defaults.get", json!({})).await;
+    assert_eq!(d["model"]["target"], json!({ "type": "auto", "tags": ["free"] }), "{d}");
+    assert!(d["planModel"].is_null());
+    other.event("config.changed").await;
+    let saved = h._store.kv_get("app/settings").await.unwrap().unwrap();
+    assert_eq!(saved["defaultTarget"]["type"], "auto", "also after a restart: {saved}");
+
+    for slug in ["gone", "nope", "../../etc"] {
+        let r = c.request_raw("polymind.routing.presets.delete", json!({ "slug": slug })).await;
+        assert_eq!(r["error"]["details"]["code"], "not_found", "{slug}: {r}");
+    }
+}
+
+#[tokio::test]
+async fn custom_providers_refuse_reserved_ids_and_passwords_in_the_address() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    for id in ["polymind", "Preset", "auto", ".", ".."] {
+        let r = c.request_raw("polymind.providers.saveCustom", json!({ "id": id, "baseUrl": "http://127.0.0.1:9/v1", "models": ["m"], "isNew": true })).await;
+        assert_eq!(r["error"]["details"]["code"], "provider_id_reserved", "{id}: {r}");
+    }
+    let r = c.request_raw("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": "https://user:fakepass@example.com/v1" })).await;
+    assert_eq!(r["error"]["details"]["code"], "url_has_password", "{r}");
+    assert!(!r.to_string().contains("fakepass"));
+
+    // one saved by an older version is not shown
+    let old: ProviderConfig = serde_json::from_value(json!({ "id": "old", "displayName": "Old", "kind": "openai_compatible", "tier": "paid", "auth": "none", "baseUrl": "https://user:fakepass@example.com/v1" })).unwrap();
+    h.router.save_custom_provider(old).await.unwrap();
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert!(!list.to_string().contains("fakepass"));
+    assert_eq!(provider(&list, "old")["baseUrl"], "https://•••@example.com/v1");
+}
+
+#[tokio::test]
+async fn the_secrets_page_shows_when_the_current_key_was_set() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let stamp = "polymind/secrets/updated/mistral/s1";
+    let old = json!(1_000);
+    let add = json!({ "provider": "mistral", "apiKey": "fake-qa-sec1", "label": "s1", "isNew": true });
+    for (method, params) in [
+        ("polymind.keys.remove", json!({ "provider": "mistral", "label": "s1" })),
+        ("polymind.secrets.remove", json!({ "provider": "mistral", "label": "s1" })),
+        ("models.authLogout", json!({ "provider": "mistral" })),
+    ] {
+        c.request("polymind.secrets.set", add.clone()).await;
+        h._store.kv_set(stamp, &old).await.unwrap();
+        c.request(method, params).await;
+        assert_eq!(h._store.kv_get(stamp).await.unwrap(), None, "{method} leaves no old time");
+        c.request("polymind.keys.add", add.clone()).await;
+        let list = c.request("polymind.secrets.list", json!({})).await;
+        let at = provider_row(&list, "mistral")["keys"][0]["updatedAt"].as_i64();
+        assert!(at.is_some_and(|t| t > 1_000), "{method}: {at:?}");
+        c.request("polymind.keys.remove", json!({ "provider": "mistral", "label": "s1" })).await;
+    }
+    // replacing a key on the Accounts side updates the time too
+    c.request("polymind.keys.add", add).await;
+    h._store.kv_set(stamp, &old).await.unwrap();
+    c.request("models.authSetApiKey", json!({ "provider": "mistral", "apiKey": "fake-qa-sec2", "profileId": "s1" })).await;
+    assert_ne!(h._store.kv_get(stamp).await.unwrap(), Some(old));
+    // "Replace" does not bring back a key another window removed
+    let r = c.request_raw("polymind.keys.add", json!({ "provider": "mistral", "apiKey": "fake-qa-sec3", "label": "ghost", "replace": true })).await;
+    assert_eq!(r["error"]["details"]["code"], "not_found", "{r}");
+}
+
+fn provider_row<'a>(list: &'a Value, id: &str) -> &'a Value {
+    list["providers"].as_array().unwrap().iter().find(|p| p["provider"] == id).unwrap()
+}
+
+#[tokio::test]
+async fn a_partial_key_order_puts_the_other_keys_after_it() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    for l in ["s1", "s2", "s3"] {
+        c.request("polymind.keys.add", json!({ "provider": "mistral", "apiKey": "fake-qa-order", "label": l })).await;
+    }
+    let order = |v: &Value| v["keys"].as_array().unwrap().iter().map(|k| (k["label"].as_str().unwrap().to_string(), k["priority"].as_i64().unwrap())).collect::<Vec<_>>();
+    let r = c.request("polymind.keys.setPriority", json!({ "provider": "mistral", "order": ["s2"] })).await;
+    assert_eq!(order(&r), [("s2".into(), 0), ("s1".into(), 10), ("s3".into(), 20)]);
+    c.request("models.authOrderSet", json!({ "provider": "mistral", "profileIds": ["s3"] })).await;
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(order(provider(&list, "mistral")), [("s3".into(), 0), ("s2".into(), 10), ("s1".into(), 20)]);
+}
+
+#[tokio::test]
+async fn names_lengths_and_types_are_checked() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let model = "groq/openai/gpt-oss-120b";
+    for (k, v) in [("name", "N".repeat(81)), ("description", "D".repeat(2_001)), ("systemPrompt", "S".repeat(100_001))] {
+        let mut p = json!({ "slug": "x", "models": [model] });
+        p[k] = json!(v);
+        let r = c.request_raw("polymind.routing.presets.save", p.clone()).await;
+        assert_eq!(r["error"]["details"]["code"], "text_too_long", "{k}: {}", r["error"]["message"]);
+        assert!(tr.request_raw("polymind.routing.presets.save", p).await["error"]["message"].as_str().unwrap().contains("çok uzun"));
+    }
+    for bad in [json!({ "temperature": "1" }), json!({ "maxTokens": -5 }), json!({ "maxTokens": "9" }), json!({ "models": "abc" }), json!({ "name": 5 })] {
+        let mut p = json!({ "slug": "x", "models": [model] });
+        p.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(c.request_raw("polymind.routing.presets.save", p).await["ok"], false, "{bad}");
+    }
+    // the UI sends null for an empty number field
+    let r = c.request("polymind.routing.presets.save", json!({ "slug": "x", "name": "İş\u{202E}txt.exe\u{7}", "models": [model, model], "temperature": null, "maxTokens": null })).await;
+    assert_eq!(r["preset"]["name"], "İştxt.exe");
+    assert_eq!(r["preset"]["models"].as_array().unwrap().len(), 1);
+
+    let custom = |extra: Value| {
+        let mut p = json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1" });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    for bad in [
+        json!({ "models": "abc" }),
+        json!({ "models": [1] }),
+        json!({ "models": ["\u{202E}x"] }),
+        json!({ "models": ["../../x"] }),
+        json!({ "models": (0..1_001).map(|i| format!("m{i}")).collect::<Vec<_>>() }),
+        json!({ "description": "D".repeat(2_001) }),
+    ] {
+        assert_eq!(c.request_raw("polymind.providers.saveCustom", custom(bad)).await["ok"], false);
+    }
+    let r = c.request("polymind.providers.saveCustom", custom(json!({ "displayName": "Sunucu İş\u{202E}gnp.exe 🚀", "models": ["dup", "dup", "org/m"] }))).await;
+    assert_eq!(r["displayName"], "Sunucu İşgnp.exe 🚀");
+    assert_eq!(r["modelCount"], 2);
+
+    for bad in [json!({ "kind": "auto", "tags": ["\u{202E}"] }), json!({ "kind": "auto", "tags": ["x".repeat(5_000)] }), json!({ "kind": "weird", "target": model })] {
+        let mut a = json!({ "handle": "a" });
+        a.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        assert_eq!(c.request_raw("polymind.aliases.set", json!({ "aliases": [a] })).await["ok"], false);
+    }
+}
+
+#[tokio::test]
+async fn keys_that_could_never_be_used_are_refused() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let r = tr.request_raw("polymind.keys.add", json!({ "provider": "sambanova", "apiKey": "fake🔑İşğ", "label": "uni" })).await;
+    assert_eq!(r["error"]["details"]["code"], "key_not_ascii", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("API anahtarına benzemiyor"));
+    assert_eq!(c.request_raw("polymind.keys.add", json!({ "provider": "sambanova", "apiKey": "fake-qa-1", "label": 5 })).await["ok"], false);
+    for method in ["polymind.keys.add", "models.authSetApiKey"] {
+        let r = c.request_raw(method, json!({ "provider": "ollama", "apiKey": "fake-qa-1" })).await;
+        assert_eq!(r["error"]["details"]["code"], "key_not_used", "{method}: {r}");
+    }
+    // hosted providers that also work without a key take one (higher limits, Studio)
+    c.request("polymind.keys.add", json!({ "provider": "pollinations", "apiKey": "fake-qa-1" })).await;
+    // a custom server saved without a key starts to use the one added later
+    c.request("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
+    c.request("polymind.keys.add", json!({ "provider": "lab", "apiKey": "fake-qa-1" })).await;
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(provider(&list, "lab")["auth"], "api_key");
 }

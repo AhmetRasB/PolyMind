@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use pm_router::{KeySlot, KeySlotError};
 use pm_types::*;
 use serde_json::{json, Value};
 
@@ -109,12 +110,12 @@ fn valid_key(k: &str) -> bool {
 
 /// Characters that cannot be seen but end up in a pasted key: zero-width space / joiners (U+200B to U+200D), word
 /// joiner (U+2060), byte-order mark (U+FEFF), soft hyphen, and the text-direction marks.
-fn invisible_char(c: char) -> bool {
+pub(crate) fn invisible_char(c: char) -> bool {
     matches!(c, '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}' | '\u{00AD}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Why a pasted key is refused, as a stable code: `key_empty`, `key_too_long`, `key_has_spaces` (spaces, line breaks,
-/// control characters) or `key_invisible_chars`.
+/// control characters), `key_invisible_chars` or `key_not_ascii` (a letter or emoji no request header can carry).
 pub(crate) fn key_problem(k: &str) -> Option<&'static str> {
     if k.is_empty() {
         Some("key_empty")
@@ -124,6 +125,8 @@ pub(crate) fn key_problem(k: &str) -> Option<&'static str> {
         Some("key_invisible_chars")
     } else if k.chars().any(|c| c.is_whitespace() || c.is_control()) {
         Some("key_has_spaces")
+    } else if !k.is_ascii() {
+        Some("key_not_ascii")
     } else {
         None
     }
@@ -139,6 +142,8 @@ pub(crate) fn key_error(ctx: &UiCtx, k: &str) -> Option<RpcError> {
         "key_too_long" => "that does not look like an API key (at most 4096 characters)",
         "key_invisible_chars" if tr => "Bu anahtarda görünmeyen karakterler var (ör. sıfır genişlikli boşluk); anahtarı sağlayıcının sayfasından yeniden kopyalayın.",
         "key_invisible_chars" => "that key contains invisible characters (such as a zero-width space); copy it again from the provider's page",
+        "key_not_ascii" if tr => "Bu bir API anahtarına benzemiyor: yalnızca İngilizce harfler, rakamlar ve işaretler içerebilir (ş, ğ, ı veya emoji olamaz).",
+        "key_not_ascii" => "that does not look like an API key (only plain English letters, digits and signs are allowed)",
         "key_empty" => "apiKey required",
         _ => "that does not look like an API key (no spaces or line breaks allowed)",
     };
@@ -159,6 +164,83 @@ pub(crate) fn check_order(order: &[String], keys: &[KeyInfo]) -> Result<(), RpcE
     Ok(())
 }
 
+/// When a key was last set, for the Secrets page (`feat_system.rs` reads it): `<prefix><provider>/<label>` -> unix ms.
+const KV_KEY_SET_AT: &str = "polymind/secrets/updated/";
+
+/// Every way to save a key goes through here or [`save_key`], so the page never shows the time of an older key.
+pub(crate) async fn stamp_key(ctx: &UiCtx, provider: &str, label: &str) {
+    if let Err(e) = ctx.deps.store.kv_set(&format!("{KV_KEY_SET_AT}{provider}/{label}"), &json!(now())).await {
+        tracing::warn!("saving the time a key was set failed: {e}");
+    }
+}
+
+/// The key is gone: so is its time.
+pub(crate) async fn unstamp_key(ctx: &UiCtx, provider: &str, label: &str) {
+    let _ = ctx.deps.store.kv_delete(&format!("{KV_KEY_SET_AT}{provider}/{label}")).await;
+}
+
+/// The provider is deleted with all its keys.
+pub(crate) async fn unstamp_provider(ctx: &UiCtx, provider: &str) {
+    for (k, _) in ctx.deps.store.kv_list(&format!("{KV_KEY_SET_AT}{provider}/")).await.unwrap_or_default() {
+        let _ = ctx.deps.store.kv_delete(&k).await;
+    }
+}
+
+/// Checks and saves one key: the rules of `polymind.keys.add` and `models.authSetApiKey`.
+pub(crate) async fn save_key(ctx: &Arc<UiCtx>, provider: &str, key: &str, slot: KeySlot<'_>) -> Result<KeyInfo, RpcError> {
+    if let Some(e) = key_error(ctx, key) {
+        return Err(e);
+    }
+    let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
+    if st.config.auth == AuthMethod::CliLogin {
+        return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
+    }
+    // The router never sends a key to a built-in local runtime, so saving one would only look as if it did something.
+    // (A hosted provider that works without a key may still take one: it raises the limits or serves Studio.)
+    if st.config.builtin && st.config.auth == AuthMethod::None && st.config.tier == ProviderTier::Local {
+        let msg = if crate::translate::prefers_turkish(ctx) {
+            "Bu yerel çalışma ortamı anahtar kullanmaz. Sunucunuz anahtar istiyorsa onu özel sağlayıcı olarak ekleyin."
+        } else {
+            "This local runtime uses no key. If your server asks for one, add it as a custom provider."
+        };
+        return Err(RpcError::invalid(msg).with_detail_code("key_not_used"));
+    }
+    if let KeySlot::New(l) | KeySlot::Existing(l) | KeySlot::Any(l) = slot {
+        // "env" is the key read from the environment variable; a saved key must not take its place.
+        if !valid_label(l) {
+            return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
+        }
+    }
+    let info = match ctx.deps.router.save_key(provider, slot, key).await? {
+        Ok(info) => info,
+        Err(KeySlotError::Taken) => {
+            let KeySlot::New(l) = slot else { return Err(RpcError::invalid("a key with this name already exists").with_detail_code("key_exists")) };
+            return Err(RpcError::invalid(format!("a key named '{l}' already exists")).with_detail_code("key_exists"));
+        }
+        Err(KeySlotError::Missing) => return Err(RpcError::invalid("This key no longer exists.").with_detail_code("not_found")),
+    };
+    stamp_key(ctx, provider, &info.label).await;
+    // A custom server saved without a key: from now on its key has to be sent.
+    if !st.config.builtin && st.config.auth == AuthMethod::None {
+        ctx.deps.router.save_custom_provider(ProviderConfig { auth: AuthMethod::ApiKey, ..st.config }).await?;
+        refresh_models_later(ctx);
+    }
+    // The router lists this provider's models itself after a new key (in the background); a full refresh here would
+    // list it a second time and probe every other provider too.
+    ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
+    keys_changed(ctx);
+    Ok(info)
+}
+
+/// A text parameter that may be left out (or null, or blank), but not be of another type.
+pub(crate) fn opt_text<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim()).filter(|s| !s.is_empty())),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be a string"))),
+    }
+}
+
 fn refresh_models_later(ctx: &Arc<UiCtx>) {
     let c = ctx.clone();
     tokio::spawn(async move {
@@ -176,34 +258,8 @@ fn keys_changed(ctx: &Arc<UiCtx>) {
 pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let key = p.get("apiKey").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("apiKey required"))?;
-    if let Some(e) = key_error(ctx, key) {
-        return Err(e);
-    }
-    let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
-    if st.config.auth == AuthMethod::CliLogin {
-        return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
-    }
-    let existing = st.keys;
-    let label = match p_str(p, "profileId").map(str::trim) {
-        Some(l) => {
-            // "env" is the key read from the environment variable; a saved key must not take its place.
-            if !valid_label(l) {
-                return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
-            }
-            l.to_string()
-        }
-        None => {
-            let mut n = existing.len() + 1;
-            while existing.iter().any(|k| k.label == format!("key-{n}")) {
-                n += 1;
-            }
-            format!("key-{n}")
-        }
-    };
-    let info = ctx.deps.router.add_key(provider, &label, key).await?;
-    // The router lists this provider's models itself after a new key; a full refresh here would list it twice.
-    ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
-    keys_changed(ctx);
+    let slot = opt_text(p, "profileId")?.map_or(KeySlot::Next, KeySlot::Any);
+    let info = save_key(ctx, provider, key, slot).await?;
     Ok(json!({ "provider": provider, "profileId": info.label }))
 }
 
@@ -220,7 +276,10 @@ pub(crate) async fn logout(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut failed = None;
     for l in labels {
         match ctx.deps.router.remove_key(provider, &l).await {
-            Ok(()) => removed.push(l),
+            Ok(()) => {
+                unstamp_key(ctx, provider, l.trim()).await;
+                removed.push(l);
+            }
             Err(e) => {
                 failed = Some(e);
                 break;
@@ -243,8 +302,9 @@ pub(crate) async fn order_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let ids = p_str_list(p, "profileIds");
     let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
     check_order(&ids, &st.keys)?;
-    for (i, l) in ids.iter().enumerate() {
-        ctx.deps.router.set_key_priority(provider, l, (i as i32) * 10).await?;
+    // an empty list names no order: nothing changes
+    if !ids.is_empty() {
+        ctx.deps.router.set_key_order(provider, &ids).await?;
     }
     keys_changed(ctx);
     Ok(json!({ "provider": provider, "profileIds": ids }))
@@ -307,6 +367,7 @@ mod tests {
         assert_eq!(key_problem("sk abc"), Some("key_has_spaces"));
         assert_eq!(key_problem("sk\nabc"), Some("key_has_spaces"));
         assert_eq!(key_problem(""), Some("key_empty"));
+        assert_eq!(key_problem("fake🔑İşğ"), Some("key_not_ascii"));
         assert_eq!(key_problem(&"k".repeat(4096)), None);
     }
 

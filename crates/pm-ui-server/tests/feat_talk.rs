@@ -102,6 +102,10 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> (Client, Value) {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
@@ -109,7 +113,7 @@ impl Client {
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
         let hello = c
-            .request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } }))
+            .request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } }))
             .await;
         (c, hello)
     }
@@ -375,5 +379,54 @@ async fn state_is_language_aware_and_explains_the_local_whisper_install() {
     assert!(s["language"].is_null());
     let r = c.request("polymind.talk.settings.set", json!({ "settings": { "speechStyle": "warm and calm" } })).await;
     assert_eq!(r["settings"]["speechStyle"], "warm and calm");
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn silence_and_text_are_not_sent_to_a_model() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    pick_fake_models(&mut c).await;
+    // two seconds of silence: nothing was said, and that is not an error
+    let silent = pm_media::util::pcm_to_wav(&vec![0u8; 32_000], 8000);
+    let r = c.request("polymind.talk.transcribe", json!({ "audioBase64": base64_encode(&silent), "mimeType": "audio/wav" })).await;
+    assert_eq!((r["text"].clone(), r["empty"].clone()), (json!(""), json!(true)), "{r}");
+    let r = c.request_raw("polymind.talk.transcribe", json!({ "audioBase64": base64_encode("just some words ".repeat(20).as_bytes()) })).await;
+    assert_eq!(r["error"]["details"]["code"], "NOT_AUDIO", "{r}");
+    let r = c.request_raw("talk.speak", json!({ "text": "\u{202E}\u{0}\u{7} " })).await;
+    assert_eq!(r["error"]["details"]["code"], "NOTHING_TO_SAY", "{r}");
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn errors_are_coded_and_in_the_language_of_the_window() {
+    let h = harness().await;
+    let (mut en, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    for (method, params, code, turkish) in [
+        ("talk.speak", json!({ "text": "```\ncode\n```" }), "NOTHING_TO_SAY", "okunacak bir şey kalmıyor"),
+        ("talk.speak", json!({ "text": "Hi", "modelId": "openai/tts-1" }), "MODEL_NOT_USABLE", "openai/tts-1 şu anda seslendirme"),
+        ("polymind.talk.settings.set", json!({ "settings": { "sttModel": "openai/nope" } }), "MODEL_NOT_USABLE", "openai/nope şu anda yazıya dökme"),
+        ("polymind.talk.transcribe", json!({ "audioBase64": "***" }), "BAD_AUDIO_DATA", "Ses verisi bozuk"),
+        ("talk.session.create", json!({ "mode": "realtime" }), "REALTIME_NOT_SUPPORTED", "gerçek zamanlı"),
+        ("talk.session.appendAudio", json!({ "sessionId": "nope", "audioBase64": "AAAA" }), "DICTATION_NOT_FOUND", "Bu yazdırma oturumu artık yok"),
+    ] {
+        let e = en.request_raw(method, params.clone()).await["error"].clone();
+        let t = tr.request_raw(method, params).await["error"].clone();
+        assert_eq!((e["details"]["code"].as_str(), t["details"]["code"].as_str()), (Some(code), Some(code)), "{e} {t}");
+        assert!(t["message"].as_str().unwrap().contains(turkish), "{t}");
+        assert_ne!(e["message"], t["message"]);
+    }
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_settings_change_reaches_the_other_window() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    a.request("polymind.talk.settings.set", json!({ "settings": { "speed": 1.5 } })).await;
+    b.event(|e| e["event"] == "talk.event" && e["payload"]["type"] == "settings").await;
+    assert_eq!(b.request("polymind.talk.state", json!({})).await["settings"]["speed"], 1.5);
     h.server.stop().await;
 }

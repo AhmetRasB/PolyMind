@@ -110,6 +110,20 @@ pub(super) struct Recorder {
     warned: Mutex<HashSet<String>>,
     /// The summary being written per meeting id, to cancel it (S2-112).
     summaries: Mutex<HashMap<String, CancellationToken>>,
+    /// Meetings whose transcription of a file is being started right now.
+    transcribing: Mutex<HashSet<String>>,
+}
+
+/// The right to start a transcription of one meeting. Dropping it lets the next one start.
+pub(super) struct TranscriptionClaim {
+    rec: Arc<Recorder>,
+    id: String,
+}
+
+impl Drop for TranscriptionClaim {
+    fn drop(&mut self) {
+        lock(&self.rec.transcribing).remove(&self.id);
+    }
 }
 
 /// A running summary: its cancel token. Dropping it frees the meeting for the next summary.
@@ -126,6 +140,11 @@ impl Drop for RunningSummary {
 }
 
 impl Recorder {
+    /// Claim the start of a transcription of meeting `id`; `None` when another call is starting one.
+    pub(super) fn claim_transcription(self: &Arc<Self>, id: &str) -> Option<TranscriptionClaim> {
+        lock(&self.transcribing).insert(id.to_string()).then(|| TranscriptionClaim { rec: self.clone(), id: id.to_string() })
+    }
+
     /// Start a summary of meeting `id`; `None` when one is already running.
     pub(super) fn start_summary(self: &Arc<Self>, id: &str) -> Option<RunningSummary> {
         let mut g = lock(&self.summaries);
@@ -166,6 +185,7 @@ pub(super) fn recorder(ctx: &UiCtx) -> Arc<Recorder> {
                 browser_note: Mutex::new(None),
                 warned: Mutex::new(HashSet::new()),
                 summaries: Mutex::new(HashMap::new()),
+                transcribing: Mutex::new(HashSet::new()),
             })
         })
         .clone()
@@ -213,9 +233,11 @@ fn problems_json(p: &[SourceProblem]) -> Value {
 }
 
 fn parse_sources(v: Option<&Value>, fallback: &[String]) -> Result<Vec<Source>, RpcError> {
-    let raw: Vec<String> = match v.and_then(Value::as_array) {
-        Some(a) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
-        None => fallback.to_vec(),
+    let raw: Vec<String> = match v {
+        Some(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect(),
+        None | Some(Value::Null) => fallback.to_vec(),
+        // Never guessed: "mic" sent as plain text must not record the other side too.
+        Some(_) => return Err(RpcError::invalid("the audio sources must be a list (mic, system)").with_detail_code("UNKNOWN_SOURCE")),
     };
     let mut out: Vec<Source> = vec![];
     for s in raw {
@@ -248,7 +270,7 @@ async fn append_segment(ctx: &UiCtx, rec: &Recorder, meeting_id: &str, seg: Segm
     }
     m.updated_at = now();
     m.transcript_updated_at = Some(m.updated_at);
-    let seg = m.segments[idx].clone();
+    let seg = Segment { src: None, ..m.segments[idx].clone() };
     if save(ctx, &m).await.is_ok() {
         emit(ctx, json!({ "kind": "segment", "meetingId": meeting_id, "index": idx, "segment": seg, "segmentCount": m.segments.len(), "pending": pending, "ts": now() }));
     }
@@ -257,7 +279,7 @@ async fn append_segment(ctx: &UiCtx, rec: &Recorder, meeting_id: &str, seg: Segm
 // ------------------------------------------------------------------ workers
 
 #[allow(clippy::too_many_arguments)] // one transcription worker per source; all inputs are owned by the task
-async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meeting_id: String, offset_ms: u64, mut rx: UnboundedReceiver<SpeechChunk>, counters: Arc<Counters>, tmp: PathBuf) {
+async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meeting_id: String, src: String, offset_ms: u64, mut rx: UnboundedReceiver<SpeechChunk>, counters: Arc<Counters>, tmp: PathBuf) {
     let mut tail = String::new();
     while let Some(chunk) = rx.recv().await {
         let res = engine.transcribe(&chunk, &tmp).await;
@@ -276,7 +298,7 @@ async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meetin
                 if !text.is_empty() && !stt::is_hallucination(&text) {
                     tail = stt::tail_words(&format!("{tail} {text}"), 24);
                     counters.segments.fetch_add(1, Ordering::Relaxed);
-                    let seg = Segment { seq: 0, start_ms: Some(offset_ms + start), speaker: Some(chunk.source.label().to_string()), text };
+                    let seg = Segment { seq: 0, start_ms: Some(offset_ms + start), speaker: Some(chunk.source.label().to_string()), text, src: Some(src.clone()) };
                     append_segment(&ctx, &rec, &meeting_id, seg, counters.pending.load(Ordering::Relaxed).saturating_sub(1)).await;
                 }
             }
@@ -294,13 +316,13 @@ async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meetin
 }
 
 #[allow(clippy::too_many_arguments)] // wires the recorder, engine and per-source workers together in one place
-fn spawn_pipeline(ctx: &Arc<UiCtx>, rec: &Arc<Recorder>, engine: &Arc<Engine>, meeting_id: &str, offset_ms: u64, sources: &[Source], mut chunks: UnboundedReceiver<SpeechChunk>, counters: &Arc<Counters>, tmp: PathBuf) -> Vec<JoinHandle<()>> {
+fn spawn_pipeline(ctx: &Arc<UiCtx>, rec: &Arc<Recorder>, engine: &Arc<Engine>, meeting_id: &str, src: &str, offset_ms: u64, sources: &[Source], mut chunks: UnboundedReceiver<SpeechChunk>, counters: &Arc<Counters>, tmp: PathBuf) -> Vec<JoinHandle<()>> {
     let mut senders: HashMap<Source, UnboundedSender<SpeechChunk>> = HashMap::new();
     let mut tasks = vec![];
     for s in sources {
         let (tx, rx) = unbounded_channel();
         senders.insert(*s, tx);
-        tasks.push(tokio::spawn(worker(ctx.clone(), rec.clone(), engine.clone(), meeting_id.to_string(), offset_ms, rx, counters.clone(), tmp.clone())));
+        tasks.push(tokio::spawn(worker(ctx.clone(), rec.clone(), engine.clone(), meeting_id.to_string(), src.to_string(), offset_ms, rx, counters.clone(), tmp.clone())));
     }
     let c = counters.clone();
     tasks.push(tokio::spawn(async move {
@@ -396,6 +418,8 @@ async fn settings_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     ctx.deps.store.kv_set(KV_SETTINGS, &serde_json::to_value(&s)?).await?;
     ensure_detector(ctx);
+    // other windows show the same settings
+    emit(ctx, json!({ "kind": "settings", "ts": now() }));
     Ok(json!({ "settings": s, "browserTabsSupported": cfg!(target_os = "macos") }))
 }
 
@@ -448,7 +472,7 @@ fn default_title(language: &str) -> String {
 
 /// Marks the meeting as recording. An existing meeting is read again first (under the caller's write lock), so an
 /// edit saved while the capture was opening is kept and a file transcription started meanwhile is not overrun.
-async fn mark_recording(ctx: &UiCtx, mut m: Meeting, existing: bool, at: i64) -> Result<Meeting, RpcError> {
+async fn mark_recording(ctx: &UiCtx, mut m: Meeting, existing: bool, at: i64, offset_ms: u64) -> Result<Meeting, RpcError> {
     if existing {
         m = load(ctx, &m.id).await?;
         if m.status == "transcribing" {
@@ -456,6 +480,7 @@ async fn mark_recording(ctx: &UiCtx, mut m: Meeting, existing: bool, at: i64) ->
         }
     }
     m.status = "recording".into();
+    m.rec_offset_ms = Some(offset_ms);
     m.clear_error();
     if m.segments.is_empty() {
         m.source = "recording".into();
@@ -469,6 +494,11 @@ fn problem_error(StartError(list): StartError) -> RpcError {
     let permission = list.iter().any(|(_, e)| matches!(e, pm_audio_capture::CaptureError::Permission(_)));
     let msg = list.iter().map(|(s, e)| format!("{}: {e}", s.label())).collect::<Vec<_>>().join(" | ");
     RpcError::new(if permission { "PERMISSION" } else { "UNAVAILABLE" }, msg)
+}
+
+/// The id of a recording's audio: the name of its `rec-...` folder.
+fn audio_id(dir: &Path) -> String {
+    dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
 }
 
 async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -494,7 +524,7 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let sources = parse_sources(p.get("sources"), &settings.sources)?;
     let mode = BackendMode::from_env();
 
-    let summary_language = p_str(p, "summaryLanguage").unwrap_or("en").to_string();
+    let summary_language = language_param(p, "summaryLanguage");
     let existing = p_str(p, "meetingId").filter(|s| !s.is_empty());
     let m = match existing {
         Some(id) => {
@@ -507,7 +537,7 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         None => {
             let t = now();
-            let title = p_str(p, "title").map(|s| s.trim().chars().take(200).collect::<String>()).filter(|s| !s.is_empty()).unwrap_or_else(|| default_title(&summary_language));
+            let title = p_str(p, "title").map(|s| clean_line(s).chars().take(200).collect::<String>()).filter(|s| !s.is_empty()).unwrap_or_else(|| default_title(&summary_language));
             Meeting { id: new_id(), title, date: t, source: "recording".into(), status: "empty".into(), created_at: t, updated_at: t, ..Default::default() }
         }
     };
@@ -531,7 +561,7 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         problems.push(SourceProblem { source: sources[0], kind: "stt".into(), message: "No transcription model is usable, so no live transcript will appear. The audio is still recorded and can be transcribed afterwards: add a Groq or Gemini key in Accounts & models or start a local whisper server.".into() });
     }
     let counters = Arc::new(Counters::default());
-    let tasks = spawn_pipeline(ctx, &rec, &engine, &m.id, offset_ms, &session.sources(), chunks, &counters, dir.join(".chunks"));
+    let tasks = spawn_pipeline(ctx, &rec, &engine, &m.id, &audio_id(&dir), offset_ms, &session.sources(), chunks, &counters, dir.join(".chunks"));
 
     let started_at = now();
     let started_sources = session.sources();
@@ -558,7 +588,7 @@ async fn start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // The record is marked and the recorder registered under one write lock: a list or get that runs in between
     // would otherwise see "recording" with no active recorder and treat it as a crashed recording.
     let w = rec.write.lock().await;
-    let m = match mark_recording(ctx, m, existing.is_some(), started_at).await {
+    let m = match mark_recording(ctx, m, existing.is_some(), started_at, offset_ms).await {
         Ok(m) => m,
         Err(e) => {
             drop(w);
@@ -680,7 +710,7 @@ async fn retranscribe(ctx: &Arc<UiCtx>, engine: &Arc<Engine>, files: &[pm_audio_
                     }
                     if !text.is_empty() && !stt::is_hallucination(&text) {
                         tail = stt::tail_words(&format!("{tail} {text}"), 24);
-                        segs.push(Segment { seq: 0, start_ms: Some(offset_ms + start), speaker: Some(f.source.label().to_string()), text });
+                        segs.push(Segment { seq: 0, start_ms: Some(offset_ms + start), speaker: Some(f.source.label().to_string()), text, src: None });
                     }
                 }
                 Err(_) => failed += 1,
@@ -690,11 +720,6 @@ async fn retranscribe(ctx: &Arc<UiCtx>, engine: &Arc<Engine>, files: &[pm_audio_
     let _ = ctx;
     segs.sort_by_key(|s| s.start_ms.unwrap_or(0));
     (segs, failed, total)
-}
-
-/// Which existing segments survive when the final model replaces this recording's live transcript.
-fn kept_by_retranscribe(s: &Segment, offset_ms: u64) -> bool {
-    s.start_ms.is_none_or(|t| t < offset_ms)
 }
 
 async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
@@ -731,14 +756,8 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
         if !segs.is_empty() && failed * 2 <= total.max(1) {
             let _w = rec.write.lock().await;
             if let Ok(mut m) = load(&ctx, &meeting_id).await {
-                // Keep what an earlier recording of this meeting contributed (before this one's offset) and every
-                // line without a timestamp (typed or pasted: the live recording always stamps its segments).
-                let mut keep: Vec<Segment> = m.segments.iter().filter(|s| kept_by_retranscribe(s, offset_ms)).cloned().collect();
-                keep.extend(segs);
-                for (i, s) in keep.iter_mut().enumerate() {
-                    s.seq = i as u32;
-                }
-                m.segments = keep;
+                // Only this recording's live lines are replaced: earlier recordings and typed lines stay.
+                m.put_heard(&audio_id(&dir), Some(offset_ms), segs);
                 m.transcript_updated_at = Some(now());
                 let _ = save(&ctx, &m).await;
                 replaced = true;
@@ -753,8 +772,9 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
             m.status = if m.segments.is_empty() { "empty".into() } else { "ready".into() };
             if mixed_ok {
                 let size = tokio::fs::metadata(&mixed_path).await.map(|x| x.len()).unwrap_or(0);
-                m.audio = Some(AudioRef { path: mixed_path.to_string_lossy().to_string(), name: "recording.wav".into(), size });
+                m.add_audio(AudioRef { id: audio_id(&dir), path: mixed_path.to_string_lossy().to_string(), name: "recording.wav".into(), size, offset_ms: Some(offset_ms) });
             }
+            m.rec_offset_ms = None;
             let failed = counters.failed.load(Ordering::Relaxed);
             let last_error = lock(&counters.last_error).clone();
             match last_error.filter(|_| m.segments.is_empty() && failed > 0) {
@@ -926,7 +946,7 @@ pub(super) async fn recover_interrupted(ctx: &UiCtx, m: &mut Meeting) {
         if out.is_file() {
             // Already mixed by an earlier pass whose save did not land.
             let size = tokio::fs::metadata(&out).await.map(|x| x.len()).unwrap_or(0);
-            audio = Some(AudioRef { path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size });
+            audio = Some(AudioRef { id: audio_id(&dir), path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size, offset_ms: None });
         } else {
             if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
                 while let Ok(Some(e)) = rd.next_entry().await {
@@ -941,7 +961,7 @@ pub(super) async fn recover_interrupted(ctx: &UiCtx, m: &mut Meeting) {
                 let (i, o) = (wavs.clone(), out.clone());
                 if tokio::task::spawn_blocking(move || pm_audio_capture::wav::mix_files(&i, &o)).await.map(|r| r.is_ok()).unwrap_or(false) {
                     let size = tokio::fs::metadata(&out).await.map(|x| x.len()).unwrap_or(0);
-                    audio = Some(AudioRef { path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size });
+                    audio = Some(AudioRef { id: audio_id(&dir), path: out.to_string_lossy().to_string(), name: "recording-recovered.wav".into(), size, offset_ms: None });
                 }
             }
         }
@@ -955,17 +975,22 @@ pub(super) async fn recover_interrupted(ctx: &UiCtx, m: &mut Meeting) {
         *m = cur;
         return;
     }
-    if audio.is_some() {
-        cur.audio = audio;
+    let offset_ms = cur.rec_offset_ms.take();
+    let saved = audio.is_some();
+    if let Some(a) = audio {
+        cur.add_audio(AudioRef { offset_ms, ..a });
     }
     cur.status = if cur.segments.is_empty() { "empty".into() } else { "ready".into() };
-    if cur.audio.is_some() {
+    // An earlier recording's audio is not this one's: transcribing it would not bring the lost part back.
+    if saved {
         cur.set_error("RECORDING_INTERRUPTED", "the recording was interrupted (the app closed); the audio up to the last few seconds was saved and can be transcribed");
     } else {
         cur.set_error("RECORDING_INTERRUPTED_NO_AUDIO", "the recording was interrupted before any audio was saved");
     }
     cur.updated_at = now();
-    let _ = save(ctx, &cur).await;
+    if save(ctx, &cur).await.is_ok() {
+        changed(ctx, &cur, "updated");
+    }
     *m = cur;
 }
 
@@ -1005,13 +1030,11 @@ mod tests {
     }
 
     #[test]
-    fn retranscribe_keeps_typed_lines_and_earlier_recordings() {
-        let seg = |start: Option<u64>| Segment { start_ms: start, text: "x".into(), ..Default::default() };
-        // A pasted transcript without timestamps, then a first recording (offset 0): the pasted lines stay.
-        assert!(kept_by_retranscribe(&seg(None), 0));
-        assert!(!kept_by_retranscribe(&seg(Some(0)), 0));
-        // A second recording starting at 60 s replaces only its own part.
-        assert!(kept_by_retranscribe(&seg(Some(59_000)), 60_000));
-        assert!(!kept_by_retranscribe(&seg(Some(61_000)), 60_000));
+    fn sources_must_be_a_list() {
+        let both = ["mic".to_string(), "system".to_string()];
+        assert_eq!(parse_sources(None, &both).unwrap().len(), 2);
+        assert_eq!(parse_sources(Some(&json!(["mic"])), &both).unwrap(), [Source::Mic]);
+        assert_eq!(parse_sources(Some(&json!("mic")), &both).unwrap_err().details.unwrap()["code"], "UNKNOWN_SOURCE");
+        assert_eq!(parse_sources(Some(&json!([])), &both).unwrap_err().details.unwrap()["code"], "NO_SOURCE");
     }
 }

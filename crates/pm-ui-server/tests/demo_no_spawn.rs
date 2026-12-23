@@ -60,7 +60,7 @@ async fn request(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
 }
 
 #[tokio::test]
-async fn demo_opens_no_program_and_checks_no_cli() {
+async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     // SAFETY of the test: set before the server starts, in a test binary of its own
     unsafe { std::env::set_var("PM_UI_DEMO_NO_SPAWN", "1") };
     let store = SqliteStore::open_in_memory().unwrap();
@@ -69,7 +69,9 @@ async fn demo_opens_no_program_and_checks_no_cli() {
     let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(NoFactory), Router::builtin_catalog()).await.unwrap();
     let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
+    let home = tempfile::tempdir().unwrap();
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
+    engine.set_home_dir(Some(home.path().to_path_buf()));
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
     let deps = UiDeps { engine, router: router.clone(), store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
@@ -105,5 +107,23 @@ async fn demo_opens_no_program_and_checks_no_cli() {
         assert_eq!((c["installed"].as_bool(), c["checkTimedOut"].as_bool()), (Some(false), Some(false)), "{c}");
         assert!(c["version"].is_null());
     }
+
+    // MCP servers of a plugin are saved switched off: none is contacted, HTTP ones included
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let plugin = home.path().join("pack");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let servers = json!({ "mcpServers": { "web": { "url": format!("{base}/mcp") }, "off": { "url": format!("{base}/off"), "disabled": true }, "cmd": { "command": "echo" } } });
+    std::fs::write(plugin.join(".mcp.json"), servers.to_string()).unwrap();
+    let r = request(&mut ws, "p1", "polymind.skills.install", json!({ "path": plugin.to_string_lossy() })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let r = request(&mut ws, "p2", "polymind.skills.mcpImport", json!({ "plugin": "pack", "names": ["web", "off", "cmd"], "confirmed": true })).await;
+    assert_eq!(r["payload"]["servers"].as_array().unwrap().len(), 3, "{r}");
+    let r = request(&mut ws, "p3", "polymind.mcp.list", json!({})).await;
+    for s in r["payload"]["servers"].as_array().unwrap() {
+        assert_eq!((s["enabled"].as_bool(), s["state"].as_str()), (Some(false), Some("disabled")), "{s}");
+    }
+    assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     server.stop().await;
 }

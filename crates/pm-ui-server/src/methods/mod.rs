@@ -170,6 +170,7 @@ pub(crate) fn advertised_methods_for_principal(ctx: &UiCtx, principal: &Principa
 
 /// Events the server may emit (advertised in `hello-ok.features.events`).
 pub const EVENTS: &[&str] = &[
+    "device.pair.changed",
     "connect.challenge",
     "tick",
     "chat",

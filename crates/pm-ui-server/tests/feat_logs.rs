@@ -80,6 +80,10 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness, instance: &str) -> (Client, Value) {
+        Self::open_in(h, instance, "en").await
+    }
+
+    async fn open_in(h: &Harness, instance: &str, locale: &str) -> (Client, Value) {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
@@ -93,7 +97,7 @@ impl Client {
                     "minProtocol": 4, "maxProtocol": 4,
                     "client": { "id": "test", "version": "9.9", "platform": "MacIntel", "mode": "webchat", "instanceId": instance },
                     "userAgent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/130.0 Safari/537.36",
-                    "role": "operator", "auth": { "token": h.token },
+                    "role": "operator", "locale": locale, "auth": { "token": h.token },
                 }),
             )
             .await;
@@ -125,6 +129,18 @@ impl Client {
             if f["type"] == "res" && f["id"] == id.as_str() {
                 return f;
             }
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+
+    async fn next_event(&mut self, name: &str) -> Value {
+        loop {
+            if let Some(i) = self.events.iter().position(|e| e["event"] == name) {
+                return self.events.remove(i).unwrap();
+            }
+            let f = self.read().await;
             if f["type"] == "event" {
                 self.events.push_back(f);
             }
@@ -295,8 +311,19 @@ async fn connected_screens_are_listed_renamed_and_disconnected() {
     let again = me.request("device.pair.list", json!({})).await;
     let d = again["paired"].as_array().unwrap().iter().find(|d| d["deviceId"] == "screen-other").unwrap().clone();
     assert_eq!(d["operatorLabel"], "Desk monitor");
-    // a label stays on one line
-    let r = me.request("device.pair.rename", json!({ "deviceId": "screen-other", "label": "Çalışma\nmasası\t" })).await;
+    // the other window is told, so its list follows
+    let ev = other.next_event("device.pair.changed").await;
+    assert_eq!(ev["payload"]["deviceId"], "screen-other");
+    // a call without a usable label neither erases nor changes the saved one
+    let long = "x".repeat(81);
+    for bad in [json!(42), Value::Null, json!("Çalışma\nmasası"), json!("a\u{202E}gnp.exe"), json!("\u{200B}"), json!(long)] {
+        let r = me.request_raw("device.pair.rename", json!({ "deviceId": "screen-other", "label": bad })).await;
+        assert_eq!(r["error"]["details"]["code"], "DEVICE_LABEL_INVALID", "{bad}: {r}");
+    }
+    assert_eq!(me.request_raw("device.pair.rename", json!({ "deviceId": "screen-other" })).await["ok"], false);
+    let kept = me.request("device.pair.list", json!({})).await;
+    assert!(kept["paired"].as_array().unwrap().iter().any(|d| d["operatorLabel"] == "Desk monitor"), "{kept}");
+    let r = me.request("device.pair.rename", json!({ "deviceId": "screen-other", "label": " Çalışma masası " })).await;
     assert_eq!(r["label"], "Çalışma masası");
     me.request("device.pair.rename", json!({ "deviceId": "screen-other", "label": "  " })).await;
     let cleared = me.request("device.pair.list", json!({})).await;
@@ -316,6 +343,25 @@ async fn connected_screens_are_listed_renamed_and_disconnected() {
     assert_eq!(left["paired"].as_array().unwrap().len(), 1);
     assert_eq!(left["paired"][0]["deviceId"], "screen-me");
     assert_eq!(me.request("status", json!({})).await["connections"], 1);
+}
+
+#[tokio::test]
+async fn each_window_reads_the_screen_names_in_its_own_language() {
+    let h = harness().await;
+    let (mut en, _) = Client::open_in(&h, "screen-en", "en-US").await;
+    let (mut tr, _) = Client::open_in(&h, "screen-tr", "tr-TR").await;
+    for (c, name) in [(&mut en, "Chrome on macOS"), (&mut tr, "macOS üzerinde Chrome")] {
+        for (method, params, list, key) in [
+            ("system-presence", json!({}), "", "host"),
+            ("system-presence", json!({ "snapshot": true }), "/presence", "host"),
+            ("device.pair.list", json!({}), "/paired", "displayName"),
+        ] {
+            let r = c.request(method, params).await;
+            let rows = r.pointer(list).unwrap().as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|e| e[key] == name), "{method} for {name}: {r}");
+        }
+    }
 }
 
 #[tokio::test]

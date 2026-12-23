@@ -62,6 +62,8 @@ struct Harness {
     port: u16,
     docs: PathBuf,
     tmp: tempfile::TempDir,
+    store: Arc<SqliteStore>,
+    knowledge: Arc<pm_knowledge::KnowledgeStore>,
 }
 
 async fn harness() -> Harness {
@@ -80,16 +82,17 @@ async fn harness() -> Harness {
     media.register(Arc::new(FakeImages));
     let docs = tmp.path().join("documents");
     std::fs::create_dir_all(&docs).unwrap();
+    let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open_in_memory().unwrap());
     let extras = UiExtras {
         media: Some(media),
-        knowledge: Some(Arc::new(pm_knowledge::KnowledgeStore::open_in_memory().unwrap())),
+        knowledge: Some(knowledge.clone()),
         artifacts_dir: Some(docs.clone()),
         ..Default::default()
     };
-    let deps = UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras };
+    let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
-    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), docs, server, tmp }
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), docs, server, tmp, store, knowledge }
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -176,6 +179,50 @@ async fn methods_and_events_are_advertised_and_capabilities_reported() {
     h.server.stop().await;
 }
 
+/// A real MCP server on the loopback address (Polymind's own tools over HTTP); returns its address.
+async fn tool_server() -> String {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let router = Router::new(store, Arc::new(MemorySecrets::new()), Arc::new(pm_providers::DefaultProviderFactory), Router::builtin_catalog()).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, pm_mcp::polymind_mcp_service(router)).await });
+    url
+}
+
+#[tokio::test]
+async fn only_tools_the_server_lists_are_auto_approved_and_an_edit_drops_them() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let url = tool_server().await;
+    let doc = json!({ "mcpServers": { "live": { "url": url } } }).to_string();
+    let live = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": [] })).await["servers"][0].clone();
+    assert_eq!(live["state"], "running", "{live}");
+    let tool = live["tools"][0]["name"].clone();
+
+    for bad in [json!("delete_everything"), json!(""), json!("\u{202E}")] {
+        let r = c.request_raw("polymind.mcp.setAutoApprove", json!({ "name": "live", "tools": [tool, bad] })).await;
+        assert_eq!(r["error"]["details"]["code"], "MCP_UNKNOWN_TOOL", "{r}");
+    }
+    let auto = c.request("polymind.mcp.setAutoApprove", json!({ "name": "live", "tools": [tool, tool] })).await;
+    assert_eq!(auto["server"]["autoApprove"], json!([tool]));
+    assert_eq!(auto["server"]["state"], "running", "the server keeps running");
+    // an approved tool can be kept and removed while the server is off
+    c.request("polymind.mcp.setEnabled", json!({ "name": "live", "enabled": false })).await;
+    let auto = c.request("polymind.mcp.setAutoApprove", json!({ "name": "live", "tools": [tool] })).await;
+    assert_eq!(auto["server"]["autoApprove"], json!([tool]));
+
+    // approvals were given to this address: a changed one starts without them, and the preview says so
+    let edit = json!({ "name": "live", "url": "http://127.0.0.1:9/other" });
+    let pv = c.request("polymind.mcp.updatePreview", edit.clone()).await;
+    assert_eq!(pv["clearsAutoApprove"], true, "{pv}");
+    let mut r = edit;
+    r["confirmed"] = json!(true);
+    r["confirmedCommand"] = pv["commandLine"].clone();
+    let up = c.request("polymind.mcp.update", r).await;
+    assert_eq!(up["server"]["autoApprove"], json!([]), "{up}");
+    h.server.stop().await;
+}
+
 #[tokio::test]
 async fn mcp_catalog_preview_confirm_and_import() {
     let h = harness().await;
@@ -231,8 +278,9 @@ async fn mcp_catalog_preview_confirm_and_import() {
     assert_eq!(servers[0]["autoApprove"], json!([]));
     assert_eq!(prev["servers"][0]["ignoredAutoApprove"], json!(["t1"]));
 
-    let auto = c.request("polymind.mcp.setAutoApprove", json!({ "name": "alpha", "tools": ["a", "b", "a"] })).await;
-    assert_eq!(auto["server"]["autoApprove"], json!(["a", "b"]));
+    assert_eq!(servers[0]["label"], "alpha");
+    // a server that lists no tools has nothing to approve
+    assert_eq!(c.request_raw("polymind.mcp.setAutoApprove", json!({ "name": "alpha", "tools": ["a", "b"] })).await["ok"], false);
     let en = c.request("polymind.mcp.setEnabled", json!({ "name": "alpha", "enabled": false })).await;
     assert_eq!(en["server"]["enabled"], false);
     assert_eq!(c.request("polymind.mcp.delete", json!({ "name": "alpha" })).await["ok"], true);
@@ -245,6 +293,9 @@ async fn mcp_catalog_preview_confirm_and_import() {
     let dw = cat["entries"].as_array().unwrap().iter().find(|e| e["id"] == "deepwiki").expect("deepwiki entry");
     assert_eq!(dw["installed"], false);
     assert_eq!(dw["nameTaken"], true);
+    // the install preview says that it takes the place of that server
+    assert_eq!(c.request("polymind.mcp.installPreview", json!({ "catalogId": "deepwiki" })).await["replaces"], true);
+    assert_eq!(c.request("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" } })).await["replaces"], false);
     h.server.stop().await;
 }
 
@@ -255,7 +306,6 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let (mut c, _) = Client::open(&h).await;
     let doc = r#"{"mcpServers":{"editme":{"command":"definitely-not-installed","args":["--old"],"env":{"API_KEY":"top-secret","ROOT":"/a"},"disabled":true},"web":{"url":"https://example.invalid/mcp?token=abc&x=1","headers":{"Authorization":"Bearer hdr-secret"},"disabled":true}}}"#;
     c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["definitely-not-installed --old"] })).await;
-    c.request("polymind.mcp.setAutoApprove", json!({ "name": "editme", "tools": ["read"] })).await;
     let list = c.request("polymind.mcp.list", json!({})).await;
     let s0 = list["servers"].as_array().unwrap().iter().find(|s| s["name"] == "editme").unwrap().clone();
     // the edit form gets command, args and env with the secret masked
@@ -280,7 +330,6 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let up = c.request("polymind.mcp.update", r).await;
     assert_eq!(up["changed"], true);
     assert_eq!(up["server"]["edit"]["args"], json!(["--new", "two words"]));
-    assert_eq!(up["server"]["autoApprove"], json!(["read"]), "auto-approvals are kept");
     assert_eq!(up["server"]["enabled"], false);
     assert_eq!(up["server"]["envKeys"], json!(["API_KEY", "ROOT"]));
     // the secret is still the old one: preview with the mask again shows no change to it
@@ -491,5 +540,99 @@ async fn open_and_reveal_refuse_system_files_without_saying_whether_they_exist()
     assert_eq!(r["error"]["details"]["code"], "FILE_TYPE_NOT_OPENABLE", "{r}");
     let l = c.request("polymind.artifacts.list", json!({})).await;
     assert_eq!(l["files"].as_array().unwrap().iter().find(|f| f["name"] == "page.html").unwrap()["openable"], false);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_generation_takes_only_pictures_from_the_users_folders_and_whole_counts() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    // the default temp folder name starts with a dot, and hidden folders are refused
+    let mine = tempfile::Builder::new().prefix("pictures-").tempdir().unwrap();
+    let ask = |extra: Value| {
+        let mut p = json!({ "kind": "image", "prompt": "x", "models": ["fakeimg/tiny"] });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let pic = mine.path().join("cat.png");
+    std::fs::write(&pic, PNG).unwrap();
+    let text = mine.path().join("notes.png");
+    std::fs::write(&text, "a private note").unwrap();
+    let hidden = mine.path().join(".keys");
+    std::fs::create_dir(&hidden).unwrap();
+    std::fs::write(hidden.join("cat.png"), PNG).unwrap();
+    let mut refused = vec![(text, "input_not_image"), (hidden.join("cat.png"), "FILE_NOT_ALLOWED"), (mine.path().join("gone.png"), "input_not_found"), (mine.path().to_path_buf(), "input_is_folder")];
+    if cfg!(unix) {
+        refused.push(("/etc/passwd".into(), "FILE_NOT_ALLOWED"));
+    }
+    for (path, code) in refused {
+        let r = c.request_raw("polymind.media.generate", ask(json!({ "inputPath": path.to_string_lossy() }))).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{}: {r}", path.display());
+    }
+    for bad in [json!("3"), json!(-1), json!(1.5), json!(0)] {
+        let r = c.request_raw("polymind.media.generate", ask(json!({ "count": bad }))).await;
+        assert_eq!(r["error"]["details"]["code"], "bad_count", "{bad}: {r}");
+    }
+    assert!(c.request("polymind.media.jobs", json!({})).await["jobs"].as_array().unwrap().is_empty(), "no job was started");
+    c.request("polymind.media.generate", ask(json!({ "inputPath": pic.to_string_lossy(), "count": 1 }))).await;
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn library_changes_reach_the_other_window_and_refusals_are_coded() {
+    let h = harness().await;
+    let (mut a, _) = Client::open(&h).await;
+    let (mut b, _) = Client::open(&h).await;
+    let changed = |reason: &'static str| move |e: &Value| e["event"] == "polymind.knowledge.ingest" && e["payload"]["state"] == "changed" && e["payload"]["reason"] == reason;
+    let col = a.request("polymind.knowledge.createCollection", json!({ "name": "Notlar" })).await["collection"]["id"].as_str().unwrap().to_string();
+    assert_eq!(b.event(changed("created")).await["payload"]["collection"], col.as_str());
+    let doc = h.tmp.path().join("plan.md");
+    std::fs::write(&doc, "# Plan\nA short text about the plan.\n").unwrap();
+    a.request("polymind.knowledge.addPath", json!({ "collection": col, "path": doc.to_string_lossy() })).await;
+    a.event(|e| e["event"] == "polymind.knowledge.ingest" && e["payload"]["state"] == "done").await;
+    // the running mark is cleared right after that event
+    while a.request("polymind.knowledge.collections", json!({})).await["collections"][0]["ingesting"] == true {
+        tokio::task::yield_now().await;
+    }
+    let id = a.request("polymind.knowledge.documents", json!({ "collection": col })).await["documents"][0]["id"].clone();
+    a.request("polymind.knowledge.removeDocument", json!({ "collection": col, "document": id })).await;
+    b.event(changed("document_removed")).await;
+
+    for (method, params, code) in [
+        ("polymind.knowledge.createCollection", json!({ "name": "Notlar" }), "collection_exists"),
+        ("polymind.knowledge.createCollection", json!({ "name": "x".repeat(200) }), "collection_name"),
+        ("polymind.knowledge.deleteCollection", json!({ "collection": "nope" }), "unknown_collection"),
+        ("polymind.knowledge.addPath", json!({ "collection": "nope", "path": doc.to_string_lossy() }), "unknown_collection"),
+        ("polymind.memory.add", json!({ "content": "x".repeat(3000) }), "too_long"),
+    ] {
+        let r = a.request_raw(method, params).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{method}: {r}");
+        assert!(!r["error"]["message"].as_str().unwrap().starts_with("invalid:"), "{r}");
+    }
+    a.request("polymind.knowledge.deleteCollection", json!({ "collection": col })).await;
+    b.event(changed("deleted")).await;
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_project_has_one_memory_list_whether_named_by_id_or_folder() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let dir = h.tmp.path().join("proj");
+    std::fs::create_dir_all(&dir).unwrap();
+    let id = c.request("projects.register", json!({ "path": dir.to_string_lossy() })).await["id"].as_str().unwrap().to_string();
+    let folder = h.store.list_projects().await.unwrap().iter().find(|p| p.id == id).unwrap().path.to_string_lossy().to_string();
+    let first = c.request("polymind.memory.add", json!({ "content": "Uses cargo", "projectId": id })).await;
+    assert_eq!(first["existed"], false);
+    // what an older version saved under the id stays part of the project
+    h.knowledge.remember(Some(&id), "Old fact", &[]).await.unwrap();
+    assert_eq!(c.request("polymind.memory.add", json!({ "content": " Uses cargo ", "projectId": folder })).await["existed"], true);
+    assert_eq!(c.request("polymind.memory.add", json!({ "content": "Old fact", "projectId": folder })).await["existed"], true);
+    for key in [&id, &folder] {
+        assert_eq!(c.request("polymind.memory.list", json!({ "projectId": key })).await["memories"].as_array().unwrap().len(), 2, "{key}");
+    }
+    let r = c.request_raw("polymind.memory.update", json!({ "id": first["memory"]["id"], "content": "Old fact" })).await;
+    assert_eq!(r["error"]["details"]["code"], "duplicate", "{r}");
+    assert!(c.request("polymind.memory.list", json!({})).await["memories"].as_array().unwrap().is_empty(), "personal memories are apart");
     h.server.stop().await;
 }

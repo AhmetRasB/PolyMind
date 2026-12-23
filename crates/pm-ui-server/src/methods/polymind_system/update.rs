@@ -343,6 +343,12 @@ fn emit_progress(ctx: &Arc<UiCtx>, rt: &Runtime) {
     ctx.emit(progress_frame(rt));
 }
 
+/// Something other than the install changed (a check, a skip, a snooze, the automatic-check switch, the notice): every
+/// window reads the state again. Sent as the progress event without a `phase`, which the page takes as "ask again".
+fn emit_choice(ctx: &Arc<UiCtx>, reason: &str) {
+    ctx.emit_event("polymind.update.progress", json!({ "reason": reason }));
+}
+
 pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: &str, p: &Value) -> RpcResult {
     match method {
         "polymind.update.status" => Ok(snapshot(ctx, u).await),
@@ -357,6 +363,7 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
                 st.skip(&v, p_bool(p, "skip").unwrap_or(true));
                 save(ctx, &st).await;
             }
+            emit_choice(ctx, "skip");
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.snooze" => {
@@ -372,6 +379,7 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
                 }
                 save(ctx, &st).await;
             }
+            emit_choice(ctx, "snooze");
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.setAuto" => {
@@ -382,6 +390,7 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
                 st.auto = Some(on);
                 save(ctx, &st).await;
             }
+            emit_choice(ctx, "auto");
             Ok(snapshot(ctx, u).await)
         }
         "polymind.update.ackUpdated" => {
@@ -395,6 +404,7 @@ pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: 
                 if matches!(rt_get(ctx).phase, Phase::Restarting | Phase::Ready | Phase::Downloading) {
                     rt_set(ctx, |r| *r = Runtime::default());
                 }
+                emit_choice(ctx, "acknowledged");
             }
             drop(_g);
             Ok(snapshot(ctx, u).await)
@@ -423,6 +433,7 @@ async fn check(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> RpcResult {
     }
     save(ctx, &st).await;
     drop(_g);
+    emit_choice(ctx, "check");
     Ok(snapshot(ctx, u).await)
 }
 

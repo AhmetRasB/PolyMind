@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use super::Reply;
 use crate::convert::*;
 use crate::ctx::{lk, UiCtx};
-use crate::send::{abort_session, queued_items, send_message, SendRequest};
+use crate::send::{abort_session, queued_items, send_message, session_lock, Aborted, SendRequest};
 use crate::wire::*;
 
 pub(crate) async fn send(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
@@ -37,21 +37,39 @@ pub(crate) async fn send(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError>
     Ok(Reply { payload: json!({ "runId": idem, "status": status.wire() }), release: Some(idem) })
 }
 
+/// Stop the runs of a chat once no send of it is half way: a Stop that follows a "started" at once finds the run.
+async fn abort_now(ctx: &Arc<UiCtx>, session_id: &str, run_id: Option<&str>, clear_queued: bool) -> Aborted {
+    let lock = session_lock(ctx, session_id);
+    let _g = lock.lock().await;
+    abort_session(ctx, session_id, run_id, clear_queued).await
+}
+
+/// The ids a Stop answers with. A queued message named by its own id was removed, which is what was asked for; ones
+/// that went with `discardPendingInput` are only listed as removed.
+fn stopped_ids(done: &Aborted, run_id: Option<&str>) -> Vec<String> {
+    let mut ids = done.runs.clone();
+    ids.extend(done.dropped.iter().filter(|d| Some(d.as_str()) == run_id).cloned());
+    ids
+}
+
 pub(crate) async fn abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
     let session = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
-    let ids = abort_session(ctx, &session.id, p_str(p, "runId"), p_bool(p, "discardPendingInput").unwrap_or(false));
-    Ok(json!({ "ok": true, "aborted": !ids.is_empty(), "runIds": ids }))
+    let done = abort_now(ctx, &session.id, p_str(p, "runId"), p_bool(p, "discardPendingInput").unwrap_or(false)).await;
+    let ids = stopped_ids(&done, p_str(p, "runId"));
+    Ok(json!({ "ok": true, "aborted": !ids.is_empty(), "runIds": ids, "removedRunIds": done.dropped }))
 }
 
 pub(crate) async fn sessions_abort(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").or_else(|| p_str(p, "sessionKey")).ok_or_else(|| RpcError::invalid("key required"))?;
     let session = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
-    let ids = abort_session(ctx, &session.id, p_str(p, "runId"), p_bool(p, "clearQueued").unwrap_or(false));
+    let done = abort_now(ctx, &session.id, p_str(p, "runId"), p_bool(p, "clearQueued").unwrap_or(false)).await;
+    let ids = stopped_ids(&done, p_str(p, "runId"));
     Ok(json!({
         "ok": true,
         "abortedRunId": ids.first(),
         "status": if ids.is_empty() { "no-active-run" } else { "aborted" },
+        "removedRunIds": done.dropped,
     }))
 }
 

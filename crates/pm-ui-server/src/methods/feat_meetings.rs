@@ -69,7 +69,7 @@ const PROVIDER_ID: &str = "polymind-meetings";
 /// The largest file `transcribe` takes as `audioBase64`: what still fits in one WebSocket frame once base64-encoded,
 /// with room for the rest of the request. A bigger frame closes the connection before this method sees it (S2-80);
 /// bigger files are picked by path.
-const MAX_UPLOAD_BYTES: usize = (crate::conn::MAX_PAYLOAD - 65_536) * 3 / 4;
+pub(crate) const MAX_UPLOAD_BYTES: usize = (crate::conn::MAX_PAYLOAD - 65_536) * 3 / 4;
 const MAX_TRANSCRIPT_CHARS: usize = 2_000_000;
 /// Transcripts longer than this are summarized in pieces first (small models have small context windows).
 const CHUNK_CHARS: usize = 14_000;
@@ -87,6 +87,10 @@ pub struct Segment {
     /// Only set when the transcript names speakers (the timeline works without them).
     pub speaker: Option<String>,
     pub text: String,
+    /// The audio this line was heard in ([`AudioRef::id`]); none for typed, pasted or hand-edited lines. Transcribing
+    /// that audio again replaces these lines only. Stays on the server (see `full_view`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub src: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -145,9 +149,25 @@ pub struct Summary {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AudioRef {
+    /// Names this audio inside the meeting: its folder (`rec-...` for a recording, `up-...` for an added file).
+    /// Empty in records saved before the field existed.
+    pub id: String,
     pub path: String,
     pub name: String,
     pub size: u64,
+    /// Where a recording starts on the meeting's timeline (a second recording follows the first).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset_ms: Option<u64>,
+}
+
+impl AudioRef {
+    fn key(&self) -> &str {
+        if self.id.is_empty() {
+            &self.path
+        } else {
+            &self.id
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -156,6 +176,12 @@ pub struct JobRef {
     pub job_ids: Vec<String>,
     pub models: Vec<String>,
     pub started_at: i64,
+    /// The audio being transcribed ([`AudioRef::id`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_id: Option<String>,
+    /// The text replaces the whole transcript (a file the user added). Otherwise only the lines of that audio.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub replace_all: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -181,7 +207,14 @@ pub struct Meeting {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<String>,
     pub segments: Vec<Segment>,
+    /// The newest audio.
     pub audio: Option<AudioRef>,
+    /// Every audio file kept for this meeting, oldest first (`audio` included).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recordings: Vec<AudioRef>,
+    /// Timeline offset of the recording that runs now, so crash recovery knows where its audio belongs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rec_offset_ms: Option<u64>,
     pub job: Option<JobRef>,
     pub summary: Option<Summary>,
     /// When the transcript last changed (pasted, edited, transcribed, recorded). A summary written before that is
@@ -202,6 +235,64 @@ impl Meeting {
         self.error = None;
         self.error_code = None;
     }
+
+    /// Make `audio` the meeting's newest audio; the earlier ones stay in `recordings`.
+    fn add_audio(&mut self, audio: AudioRef) {
+        if let Some(prev) = self.audio.take() {
+            if !self.recordings.iter().any(|a| a.key() == prev.key()) {
+                self.recordings.push(prev);
+            }
+        }
+        self.recordings.retain(|a| a.key() != audio.key());
+        self.recordings.push(audio.clone());
+        self.audio = Some(audio);
+    }
+
+    /// Put the lines heard in audio `id` into the transcript: they take the place of the lines that came from the
+    /// same audio before. Everything else (earlier recordings, typed lines) stays.
+    fn put_heard(&mut self, id: &str, offset_ms: Option<u64>, mut heard: Vec<Segment>) {
+        let from_here = |s: &Segment| s.src.as_deref() == Some(id);
+        let at = (self.segments.iter().position(from_here))
+            // nothing of it yet: before the first line of a later recording, else at the end
+            .or_else(|| offset_ms.and_then(|o| self.segments.iter().position(|s| s.start_ms.is_some_and(|t| t > o))))
+            .unwrap_or(self.segments.len());
+        for s in heard.iter_mut() {
+            s.src = Some(id.to_string());
+        }
+        let mut all = std::mem::take(&mut self.segments);
+        let mut rest = all.split_off(at);
+        rest.retain(|s| !from_here(s));
+        all.extend(heard);
+        all.extend(rest);
+        for (i, s) in all.iter_mut().enumerate() {
+            s.seq = i as u32;
+        }
+        self.segments = all;
+    }
+}
+
+/// Tell every window that a meeting was created, changed or deleted (`updatedAt` lets the window that made the change
+/// skip its own).
+fn changed(ctx: &UiCtx, m: &Meeting, reason: &str) {
+    ctx.emit_event(rec::EVENT, json!({ "kind": "changed", "meetingId": m.id, "reason": reason, "updatedAt": m.updated_at, "ts": now() }));
+}
+
+/// Text for one line (a title, a participant): no control characters, line breaks or marks that change how the text
+/// around them is drawn.
+pub(crate) fn clean_line(s: &str) -> String {
+    let hidden = |c: &char| !c.is_whitespace() && (c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}'));
+    s.chars().filter(|c| !hidden(c)).collect::<String>().split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Text for searching: case and accents do not matter, and the Turkish i letters are one letter ("iş" finds "İŞ").
+fn folded(s: &str) -> String {
+    super::sessions::fold_with(s, true).0
+}
+
+/// A language code from the page ("tr", "pt-BR"); English when it is missing or not a code.
+fn language_param(p: &Value, key: &str) -> String {
+    let ok = |l: &str| l.len() <= 16 && l.split(['-', '_']).next().is_some_and(|b| (2..=3).contains(&b.len())) && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    p_str(p, key).filter(|l| ok(l)).unwrap_or("en").to_string()
 }
 
 fn kv_key(id: &str) -> String {
@@ -232,9 +323,9 @@ fn clean_list(v: &Value) -> Vec<String> {
     if let Some(a) = v.as_array() {
         for x in a {
             if let Some(s) = x.as_str() {
-                let s = s.trim();
-                if !s.is_empty() && s.chars().count() <= 120 && !out.iter().any(|o| o == s) {
-                    out.push(s.to_string());
+                let s = clean_line(s);
+                if !s.is_empty() && s.chars().count() <= 120 && !out.contains(&s) {
+                    out.push(s);
                 }
             }
         }
@@ -384,7 +475,7 @@ pub fn parse_transcript(text: &str) -> Vec<Segment> {
             return;
         }
         for piece in chunk_sentences(body, 600) {
-            segs.push(Segment { seq: segs.len() as u32, start_ms: start, speaker: speaker.clone(), text: piece });
+            segs.push(Segment { seq: segs.len() as u32, start_ms: start, speaker: speaker.clone(), text: piece, src: None });
         }
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -925,81 +1016,89 @@ async fn reconcile(ctx: &UiCtx, m: &mut Meeting) {
     if m.status != "transcribing" {
         return;
     }
-    let mut next = m.clone();
-    if !reconcile_jobs(ctx, &mut next).await {
-        return;
-    }
-    // Committed on the current record under the write lock: an edit, a cancel or another reader's pass saved
+    let job = m.job.clone();
+    let Some(outcome) = job_outcome(ctx, job.as_ref()).await else { return };
+    // Applied to the current record under the write lock: an edit, a cancel or another reader's pass saved
     // meanwhile is never overwritten with this older copy.
     let rec = rec::recorder(ctx);
     let _w = rec.write.lock().await;
     let Ok(mut cur) = load(ctx, &m.id).await else { return };
-    if cur.status != "transcribing" || cur.job != m.job {
-        *m = cur;
-        return;
+    if cur.status == "transcribing" && cur.job == job {
+        apply_outcome(&mut cur, outcome);
+        if save(ctx, &cur).await.is_ok() {
+            changed(ctx, &cur, "transcribed");
+        }
     }
-    cur.segments = next.segments;
-    cur.transcript_updated_at = next.transcript_updated_at;
-    cur.status = next.status;
-    cur.error = next.error;
-    cur.error_code = next.error_code;
-    cur.job = next.job;
-    cur.updated_at = next.updated_at;
-    let _ = save(ctx, &cur).await;
     *m = cur;
 }
 
-/// Applies the state of the media jobs to `m`. False when nothing changed (still running, or no media service).
-async fn reconcile_jobs(ctx: &UiCtx, m: &mut Meeting) -> bool {
-    let Some(job) = m.job.clone() else {
-        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
-        m.set_error("TRANSCRIPTION_NO_JOB", "no transcription job is attached to this meeting");
-        m.updated_at = now();
-        return true;
+/// How a meeting's transcription ended.
+enum Outcome {
+    Text(String),
+    /// (stable code, English text)
+    Failed(&'static str, String),
+}
+
+/// The result of the meeting's media jobs. `None` while they still run (or there is no media service).
+async fn job_outcome(ctx: &UiCtx, job: Option<&JobRef>) -> Option<Outcome> {
+    let Some(job) = job else {
+        return Some(Outcome::Failed("TRANSCRIPTION_NO_JOB", "no transcription job is attached to this meeting".into()));
     };
-    let Ok(hub) = media(ctx) else {
-        return false;
-    };
+    let hub = media(ctx).ok()?;
     let jobs: Vec<MediaJob> = hub.list_jobs(500).await.into_iter().filter(|j| job.job_ids.contains(&j.id)).collect();
     if jobs.is_empty() {
-        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
-        m.set_error("TRANSCRIPTION_LOST", "the transcription job was lost (the app was restarted); add the file again");
-        m.job = None;
-        m.updated_at = now();
-        return true;
+        return Some(Outcome::Failed("TRANSCRIPTION_LOST", "the transcription job was lost (the app was restarted); add the file again".into()));
     }
-    let active = jobs.iter().any(|j| matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running));
-    if active {
-        return false;
+    if jobs.iter().any(|j| matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running)) {
+        return None;
     }
     // Silence or music often comes back as "Thanks for watching!": that is no transcript.
     let real_text = |t: &str| !t.trim().is_empty() && !stt::is_hallucination(t);
     let done = jobs.iter().find(|j| j.status == MediaJobStatus::Succeeded && j.assets.iter().any(|a| a.text.as_deref().is_some_and(real_text)));
     if let Some(j) = done {
         let text = j.assets.iter().filter_map(|a| a.text.clone()).filter(|t| real_text(t)).collect::<Vec<_>>().join("\n\n");
-        let text: String = text.chars().take(MAX_TRANSCRIPT_CHARS).collect();
-        m.segments = parse_transcript(&text);
-        m.status = "ready".into();
-        m.transcript_updated_at = Some(now());
-        m.clear_error();
-    } else {
-        m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
-        if jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled) {
-            m.set_error("TRANSCRIPTION_CANCELLED", "transcription was cancelled");
-        } else {
-            match jobs.iter().filter_map(|j| j.error.clone()).next() {
-                Some(e) => m.set_error("TRANSCRIPTION_FAILED", e),
-                None => m.set_error("TRANSCRIPTION_EMPTY", "the transcription returned no text"),
+        return Some(Outcome::Text(text.chars().take(MAX_TRANSCRIPT_CHARS).collect()));
+    }
+    if jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled) {
+        return Some(Outcome::Failed("TRANSCRIPTION_CANCELLED", "transcription was cancelled".into()));
+    }
+    Some(match jobs.iter().find_map(|j| j.error.clone()) {
+        Some(e) => Outcome::Failed("TRANSCRIPTION_FAILED", e),
+        None => Outcome::Failed("TRANSCRIPTION_EMPTY", "the transcription returned no text".into()),
+    })
+}
+
+fn apply_outcome(m: &mut Meeting, outcome: Outcome) {
+    let job = m.job.take().unwrap_or_default();
+    match outcome {
+        Outcome::Text(text) => {
+            let id = job.audio_id.unwrap_or_default();
+            let offset = m.recordings.iter().chain(&m.audio).find(|a| a.key() == id).and_then(|a| a.offset_ms);
+            let mut heard = parse_transcript(&text);
+            for s in heard.iter_mut() {
+                s.start_ms = s.start_ms.map(|t| t.saturating_add(offset.unwrap_or(0)));
             }
+            if job.replace_all {
+                m.segments.clear();
+            }
+            m.put_heard(&id, offset, heard);
+            m.status = "ready".into();
+            m.transcript_updated_at = Some(now());
+            m.clear_error();
+        }
+        Outcome::Failed(code, message) => {
+            m.status = if m.segments.is_empty() { "failed".into() } else { "ready".into() };
+            m.set_error(code, message);
         }
     }
-    m.job = None;
     m.updated_at = now();
-    true
 }
 
 async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
+    let rec = rec::recorder(ctx);
+    // One start at a time per meeting: the second click (or window) is refused before it writes a file or starts a job.
+    let Some(_claim) = rec.claim_transcription(id) else { return Err(already_transcribing()) };
     let m = load(ctx, id).await?;
     refuse_busy(ctx, &m)?;
     let hub = media(ctx)?;
@@ -1013,17 +1112,45 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     if models.is_empty() {
         return Err(RpcError::invalid("choose a transcription model").with_detail_code("NO_MODEL_CHOSEN"));
     }
-    let dir = meetings_dir(ctx).join(id);
-    tokio::fs::create_dir_all(&dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the meeting folder: {e}")))?;
-    let (path, name): (PathBuf, String) = if p_bool(p, "existingAudio") == Some(true) {
-        // The audio Polymind already keeps for this meeting (a recording, or the file saved after a crash).
-        let a = m.audio.clone().filter(|a| std::path::Path::new(&a.path).is_file()).ok_or_else(|| RpcError::invalid("this meeting has no saved audio to transcribe").with_detail_code("NO_AUDIO"))?;
-        (PathBuf::from(&a.path), a.name)
-    } else if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
+    if p_bool(p, "existingAudio") == Some(true) {
+        // Audio Polymind already keeps for this meeting: the newest, or the one named by `audioId`.
+        let wanted = p_str(p, "audioId");
+        let a = (m.recordings.iter().chain(&m.audio))
+            .rfind(|a| wanted.is_none_or(|w| a.key() == w))
+            .filter(|a| std::path::Path::new(&a.path).is_file())
+            .cloned()
+            .ok_or_else(|| RpcError::invalid("this meeting has no saved audio to transcribe").with_detail_code("NO_AUDIO"))?;
+        return start_transcription(ctx, &hub, id, p, models, a, false).await;
+    }
+    // Every added file gets a folder of its own, so it never overwrites audio the meeting already has. A refused call
+    // leaves nothing behind.
+    let meeting_dir = meetings_dir(ctx).join(id);
+    let up = format!("up-{}", new_id());
+    let dir = meeting_dir.join(&up);
+    let started = match store_upload(ctx, p, &dir).await {
+        Ok((path, name)) => {
+            let size = tokio::fs::metadata(&path).await.map(|md| md.len()).unwrap_or(0);
+            let audio = AudioRef { id: up, path: path.to_string_lossy().to_string(), name, size, offset_ms: None };
+            start_transcription(ctx, &hub, id, p, models, audio, true).await
+        }
+        Err(e) => Err(e),
+    };
+    if started.is_err() {
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        // only when it is empty, so nothing else goes
+        let _ = tokio::fs::remove_dir(&meeting_dir).await;
+    }
+    started
+}
+
+/// Saves the file of a `transcribe` call (`audioBase64` + `fileName`, or a `path`) in `dir`: (path, name).
+async fn store_upload(ctx: &UiCtx, p: &Value, dir: &std::path::Path) -> Result<(PathBuf, String), RpcError> {
+    let make_dir = || async { tokio::fs::create_dir_all(dir).await.map_err(|e| RpcError::unavailable(format!("cannot create the meeting folder: {e}"))) };
+    if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
         if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
             return Err(too_large());
         }
-        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64"))?;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64").with_detail_code("BAD_FILE_DATA"))?;
         // Checked here, before anything is sent to a cloud model: a text or image file renamed to .wav only wastes
         // a request and comes back as a provider error.
         if !looks_like_media(&bytes[..bytes.len().min(64)]) {
@@ -1031,65 +1158,92 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         }
         let name = safe_file_name(p_str(p, "fileName").unwrap_or("recording.webm"));
         let target = dir.join(&name);
+        make_dir().await?;
         tokio::fs::write(&target, &bytes).await.map_err(|e| RpcError::unavailable(format!("cannot save the file: {e}")))?;
-        (target, name)
-    } else if let Some(src) = p_str(p, "path").filter(|s| !s.trim().is_empty()) {
-        let raw = PathBuf::from(src.trim());
-        let refused = if crate::translate::prefers_turkish(ctx) {
-            "Bu dosya kullanılamaz: kendi klasörlerinizden bir ses ya da video dosyası seçin"
-        } else {
-            "this file cannot be used: pick an audio or video file from your own folders"
-        };
-        // One answer for "missing", "not allowed here" and "not audio", so the call cannot be used to probe which
-        // files exist on this computer.
-        let src = tokio::task::spawn_blocking(move || allowed_audio_source(&raw, &user_file_roots()))
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| RpcError::invalid(refused).with_detail_code("FILE_NOT_ALLOWED"))?;
-        let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        let target = dir.join(&name);
-        tokio::fs::copy(&src, &target).await.map_err(|e| RpcError::unavailable(format!("cannot copy the file: {e}")))?;
-        (target, name)
-    } else {
+        return Ok((target, name));
+    }
+    let Some(src) = p_str(p, "path").filter(|s| !s.trim().is_empty()) else {
         return Err(RpcError::invalid("give a file (audioBase64 + fileName) or a path"));
     };
-    let size = tokio::fs::metadata(&path).await.map(|md| md.len()).unwrap_or(0);
+    let raw = PathBuf::from(src.trim());
+    let refused = if crate::translate::prefers_turkish(ctx) {
+        "Bu dosya kullanılamaz: kendi klasörlerinizden bir ses ya da video dosyası seçin"
+    } else {
+        "this file cannot be used: pick an audio or video file from your own folders"
+    };
+    // One answer for "missing", "not allowed here" and "not audio", so the call cannot be used to probe which
+    // files exist on this computer.
+    let src = tokio::task::spawn_blocking(move || allowed_audio_source(&raw, &user_file_roots()))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| RpcError::invalid(refused).with_detail_code("FILE_NOT_ALLOWED"))?;
+    let name = safe_file_name(&src.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    let target = dir.join(&name);
+    make_dir().await?;
+    tokio::fs::copy(&src, &target).await.map_err(|e| RpcError::unavailable(format!("cannot copy the file: {e}")))?;
+    Ok((target, name))
+}
+
+/// Starts the media jobs for `audio` and marks the meeting "transcribing". `added`: the user added this file now, so
+/// it becomes the meeting's audio and its text the whole transcript.
+async fn start_transcription(ctx: &UiCtx, hub: &Arc<pm_media::MediaHub>, id: &str, p: &Value, models: Vec<ModelRef>, audio: AudioRef, added: bool) -> RpcResult {
     let req = MediaRequest {
         kind: Some(MediaKind::Transcription),
         models: models.clone(),
-        input_path: Some(path.to_string_lossy().to_string()),
+        input_path: Some(audio.path.clone()),
         language: p_str(p, "language").map(str::to_string).filter(|s| s != "auto"),
         ..Default::default()
     };
     let jobs = hub.generate_checked(req).await.map_err(transcribe_refused)?;
+    let job_ids: Vec<String> = jobs.iter().map(|j| j.id.clone()).collect();
     // Copying a large file and queueing take a while: the record is read again under the write lock, so an edit
-    // saved meanwhile is kept, and a second transcription started meanwhile (double click) is not doubled.
+    // saved meanwhile is kept, and a meeting deleted or being recorded meanwhile is left alone.
     let rec = rec::recorder(ctx);
-    let _w = rec.write.lock().await;
-    let fresh = match load(ctx, id).await {
-        Ok(f) => refuse_busy(ctx, &f).map(|_| f),
-        Err(e) => Err(e),
-    };
+    let w = rec.write.lock().await;
+    let fresh = load(ctx, id).await.and_then(|f| refuse_busy(ctx, &f).map(|_| f));
     let mut m = match fresh {
         Ok(f) => f,
         Err(e) => {
-            for j in &jobs {
-                hub.cancel(&j.id);
-            }
+            drop(w);
+            hub.discard_jobs(&job_ids).await;
             return Err(e);
         }
     };
-    m.audio = Some(AudioRef { path: path.to_string_lossy().to_string(), name, size });
-    m.job = Some(JobRef { job_ids: jobs.iter().map(|j| j.id.clone()).collect(), models: models.iter().map(|x| x.to_string()).collect(), started_at: now() });
+    m.job = Some(JobRef { job_ids: job_ids.clone(), models: models.iter().map(|x| x.to_string()).collect(), started_at: now(), audio_id: Some(audio.key().to_string()), replace_all: added });
+    let stale = if added { replace_upload(&mut m, audio) } else { vec![] };
     m.status = "transcribing".into();
     m.clear_error();
     if m.source == "manual" || m.segments.is_empty() {
         m.source = "audio".into();
     }
     m.updated_at = now();
-    save(ctx, &m).await?;
+    if let Err(e) = save(ctx, &m).await {
+        drop(w);
+        hub.discard_jobs(&job_ids).await;
+        return Err(e);
+    }
+    drop(w);
+    for a in stale {
+        let _ = tokio::fs::remove_dir_all(meetings_dir(ctx).join(id).join(&a.id)).await;
+    }
+    changed(ctx, &m, "transcribing");
     Ok(json!({ "meeting": full_view(&m), "jobs": pm_media::jobs_json(&jobs) }))
+}
+
+/// Makes the added file the meeting's audio and returns the copies of earlier added files that are no longer of use:
+/// not the previous audio, and no line of the transcript came from them. Recordings are always kept.
+fn replace_upload(m: &mut Meeting, audio: AudioRef) -> Vec<AudioRef> {
+    let current = [audio.key().to_string(), m.audio.as_ref().map(|a| a.key().to_string()).unwrap_or_default()];
+    m.add_audio(audio);
+    let used = |a: &AudioRef| !a.id.starts_with("up-") || current.contains(&a.id) || m.segments.iter().any(|s| s.src.as_deref() == Some(a.key()));
+    let (keep, stale): (Vec<_>, Vec<_>) = m.recordings.iter().cloned().partition(used);
+    m.recordings = keep;
+    stale
+}
+
+fn already_transcribing() -> RpcError {
+    RpcError::invalid("this meeting is already being transcribed").with_detail_code("MEETING_TRANSCRIBING")
 }
 
 /// The refusal of an upload over [`MAX_UPLOAD_BYTES`] (the limit in MB is in the text and in `details.max`).
@@ -1152,7 +1306,7 @@ fn allowed_audio_source(path: &std::path::Path, roots: &[PathBuf]) -> Option<Pat
 
 /// Whether the first bytes of a file can be audio or video. Known containers pass; an image, an empty file or plain
 /// text is refused. Unknown binary data passes (an unusual codec is the model's call, not ours).
-fn looks_like_media(head: &[u8]) -> bool {
+pub(crate) fn looks_like_media(head: &[u8]) -> bool {
     if head.is_empty() {
         return false;
     }
@@ -1176,7 +1330,7 @@ fn looks_like_media(head: &[u8]) -> bool {
 /// A meeting that is being transcribed or recorded cannot start another transcription.
 fn refuse_busy(ctx: &UiCtx, m: &Meeting) -> Result<(), RpcError> {
     if m.status == "transcribing" {
-        return Err(RpcError::invalid("this meeting is already being transcribed").with_detail_code("MEETING_TRANSCRIBING"));
+        return Err(already_transcribing());
     }
     // The recorder's own state, not the stored status: a meeting left "recording" by a crash is not busy.
     if rec::is_active(ctx, &m.id) {
@@ -1200,6 +1354,7 @@ async fn cancel_transcription(ctx: &UiCtx, p: &Value) -> RpcResult {
         m.clear_error();
         m.updated_at = now();
         save(ctx, &m).await?;
+        changed(ctx, &m, "updated");
     }
     Ok(json!({ "meeting": full_view(&m) }))
 }
@@ -1221,10 +1376,23 @@ fn full_view(m: &Meeting) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.insert("segmentCount".into(), json!(m.segments.len()));
         // The audio path is shown as a file name only.
-        if let Some(a) = o.get_mut("audio") {
-            if let Some(ao) = a.as_object_mut() {
-                ao.remove("path");
+        let kept = o.get_mut("recordings").and_then(Value::as_array_mut).map(|a| a.iter_mut().collect::<Vec<_>>()).unwrap_or_default();
+        for ao in kept.into_iter().filter_map(Value::as_object_mut) {
+            if ao.get("id").and_then(Value::as_str) == Some("") {
+                // saved before audio had ids: the path names it, and paths stay here
+                ao.remove("id");
             }
+            ao.remove("path");
+        }
+        if let Some(ao) = o.get_mut("audio").and_then(Value::as_object_mut) {
+            ao.remove("path");
+        }
+        if let Some(jo) = o.get_mut("job").and_then(Value::as_object_mut) {
+            jo.remove("audioId");
+        }
+        o.remove("recOffsetMs");
+        for seg in o.get_mut("segments").and_then(Value::as_array_mut).into_iter().flatten().filter_map(Value::as_object_mut) {
+            seg.remove("src");
         }
     }
     v
@@ -1266,13 +1434,13 @@ async fn list(ctx: &UiCtx, p: &Value) -> RpcResult {
     for m in all.iter_mut() {
         reconcile(ctx, m).await;
     }
-    let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
+    let q = p_str(p, "query").map(folded).filter(|s| !s.is_empty());
     let project = p_str(p, "projectId").filter(|s| !s.is_empty());
     let names = project_names(ctx).await;
     all.retain(|m| {
         project.map(|pid| m.project_id.as_deref() == Some(pid)).unwrap_or(true)
             && q.as_ref()
-                .map(|q| m.title.to_lowercase().contains(q) || m.participants.iter().any(|x| x.to_lowercase().contains(q)) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q)) || m.notes.to_lowercase().contains(q))
+                .map(|q| folded(&m.title).contains(q) || m.participants.iter().any(|x| folded(x).contains(q)) || m.segments.iter().any(|s| folded(&s.text).contains(q)) || folded(&m.notes).contains(q))
                 .unwrap_or(true)
     });
     all.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| b.created_at.cmp(&a.created_at)));
@@ -1332,8 +1500,15 @@ fn apply_transcript(m: &mut Meeting, p: &Value) -> Result<(), RpcError> {
     Ok(())
 }
 
+fn title_empty() -> RpcError {
+    RpcError::invalid("the title cannot be empty").with_detail_code("TITLE_EMPTY")
+}
+
 async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let title = need(p, "title")?.trim().to_string();
+    let title = clean_line(need(p, "title")?);
+    if title.is_empty() {
+        return Err(title_empty());
+    }
     if title.chars().count() > 200 {
         return Err(RpcError::invalid("the title is too long (200 characters)").with_detail_code("TITLE_TOO_LONG"));
     }
@@ -1357,6 +1532,7 @@ async fn create(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.calendar_event_id = p_str(p, "calendarEventId").filter(|s| !s.is_empty()).map(|s| s.chars().take(500).collect());
     apply_transcript(&mut m, p)?;
     save(ctx, &m).await?;
+    changed(ctx, &m, "created");
     Ok(json!({ "meeting": full_view(&m) }))
 }
 
@@ -1432,10 +1608,11 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
     if p.get("transcript").is_some() && rec::is_active(ctx, &m.id) {
         return Err(RpcError::invalid("this meeting is being recorded; stop the recording first").with_detail_code("MEETING_RECORDING"));
     }
-    if let Some(t) = p_str(p, "title") {
-        let t = t.trim();
+    // read as is: `p_str` treats a blank title as missing, and the change would be dropped without a word
+    if let Some(t) = p.get("title").and_then(Value::as_str) {
+        let t = clean_line(t);
         if t.is_empty() {
-            return Err(RpcError::invalid("the title cannot be empty").with_detail_code("TITLE_EMPTY"));
+            return Err(title_empty());
         }
         m.title = t.chars().take(200).collect();
         // The recording banner (on every page) shows the new name too.
@@ -1505,6 +1682,7 @@ async fn update(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     m.updated_at = now();
     save(ctx, &m).await?;
+    changed(ctx, &m, "updated");
     Ok(json!({ "meeting": full_view(&m) }))
 }
 
@@ -1512,28 +1690,31 @@ async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
     // Under the write lock: an edit or a summary that is saving right now must not bring the record back.
     let rec = rec::recorder(ctx);
-    let _w = rec.write.lock().await;
-    let m = load(ctx, id).await?;
+    let w = rec.write.lock().await;
+    let mut m = load(ctx, id).await?;
     if rec::is_active(ctx, id) {
         return Err(RpcError::invalid("this meeting is being recorded; stop the recording before deleting it").with_detail_code("MEETING_RECORDING"));
     }
-    if let (Some(job), Ok(hub)) = (&m.job, media(ctx)) {
-        for j in &job.job_ids {
-            hub.cancel(j);
-        }
-    }
     ctx.deps.store.kv_delete(&kv_key(id)).await?;
+    drop(w);
+    rec.cancel_summary(id);
     let dir = meetings_dir(ctx).join(id);
+    // The transcripts live in the media jobs too (Studio lists them): they go with the meeting.
+    if let Ok(hub) = media(ctx) {
+        hub.discard_transcriptions_in(&dir).await;
+    }
     if dir.is_dir() {
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
+    m.updated_at = now();
+    changed(ctx, &m, "deleted");
     Ok(json!({ "ok": true }))
 }
 
 async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
     let m = load(ctx, id).await?;
-    let language = p_str(p, "language").unwrap_or("en").to_string();
+    let language = language_param(p, "language");
     let rec = rec::recorder(ctx);
     // one summary per meeting at a time; `cancelSummary` stops it
     let Some(running) = rec.start_summary(id) else {
@@ -1568,6 +1749,7 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.updated_at = now();
     save(ctx, &m).await?;
     summary_progress(ctx, id, "done", 0, 0);
+    changed(ctx, &m, "summary");
     Ok(json!({ "meeting": full_view(&m) }))
 }
 
@@ -1793,8 +1975,8 @@ async fn transcripts_list(ctx: &UiCtx, p: &Value) -> RpcResult {
     for m in all.iter_mut() {
         reconcile(ctx, m).await;
     }
-    let q = p_str(p, "query").map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty());
-    all.retain(|m| q.as_ref().map(|q| m.title.to_lowercase().contains(q) || m.segments.iter().any(|s| s.text.to_lowercase().contains(q))).unwrap_or(true));
+    let q = p_str(p, "query").map(folded).filter(|s| !s.is_empty());
+    all.retain(|m| q.as_ref().map(|q| folded(&m.title).contains(q) || m.segments.iter().any(|s| folded(&s.text).contains(q))).unwrap_or(true));
     all.sort_by_key(|m| std::cmp::Reverse(m.date));
     let end = offset.saturating_add(limit).min(all.len());
     let sessions: Vec<Value> = all[offset.min(end)..end].iter().map(session_summary).collect();
@@ -1918,6 +2100,82 @@ mod tests {
             assert_eq!(allowed_audio_source(std::path::Path::new("/etc/passwd"), &user_file_roots()), None);
             std::os::unix::fs::symlink(&outside, home.path().join("link.wav")).unwrap();
             assert_eq!(allowed_audio_source(&home.path().join("link.wav"), &roots), None, "a link out of the folder is judged by its target");
+        }
+    }
+
+    fn line(text: &str, start_ms: Option<u64>, src: Option<&str>) -> Segment {
+        Segment { text: text.into(), start_ms, src: src.map(Into::into), ..Default::default() }
+    }
+
+    fn texts(m: &Meeting) -> Vec<&str> {
+        assert!(m.segments.iter().enumerate().all(|(i, s)| s.seq as usize == i));
+        m.segments.iter().map(|s| s.text.as_str()).collect()
+    }
+
+    #[test]
+    fn transcribing_saved_audio_replaces_only_its_own_lines() {
+        let rec = |id: &str, offset_ms| AudioRef { id: id.into(), path: format!("/m/{id}/recording.wav"), offset_ms: Some(offset_ms), ..Default::default() };
+        let mut m = Meeting { segments: vec![line("typed", None, None), line("first", Some(0), Some("rec-1")), line("second", Some(60_000), Some("rec-2")), line("added later", None, None)], ..Default::default() };
+        m.add_audio(rec("rec-1", 0));
+        m.add_audio(rec("rec-2", 60_000));
+        assert_eq!(m.recordings.len(), 2, "both recordings stay");
+        assert_eq!(m.audio.as_ref().map(|a| a.id.as_str()), Some("rec-2"));
+        let job = |id: &str, replace_all| Some(JobRef { audio_id: Some(id.into()), replace_all, ..Default::default() });
+        m.job = job("rec-2", false);
+        apply_outcome(&mut m, Outcome::Text("[00:05] second, better".into()));
+        assert_eq!(texts(&m), ["typed", "first", "second, better", "added later"]);
+        assert_eq!(m.segments[2].start_ms, Some(65_000), "the time counts from where that recording starts");
+        // again, and the other recording: still no copies, nothing lost
+        m.job = job("rec-2", false);
+        apply_outcome(&mut m, Outcome::Text("second, best".into()));
+        m.job = job("rec-1", false);
+        apply_outcome(&mut m, Outcome::Text("first, better".into()));
+        assert_eq!(texts(&m), ["typed", "first, better", "second, best", "added later"]);
+        // a file the user adds replaces the transcript (the page asks first); a failed one changes nothing
+        m.job = job("up-1", true);
+        apply_outcome(&mut m, Outcome::Failed("TRANSCRIPTION_FAILED", "x".into()));
+        assert_eq!(m.segments.len(), 4);
+        m.job = job("up-1", true);
+        apply_outcome(&mut m, Outcome::Text("from the file".into()));
+        assert_eq!(texts(&m), ["from the file"]);
+        // the server's own fields stay on the server
+        let v = full_view(&m).to_string();
+        assert!(!v.contains("/m/") && !v.contains("\"src\"") && v.contains("recordings"), "{v}");
+    }
+
+    #[test]
+    fn a_record_from_before_audio_had_ids_keeps_its_lines() {
+        let mut m: Meeting = serde_json::from_value(json!({ "id": "m", "segments": [{ "seq": 0, "text": "old" }], "audio": { "path": "/m/rec-1/recording.wav", "name": "recording.wav", "size": 3 } })).unwrap();
+        let key = m.audio.as_ref().unwrap().key().to_string();
+        m.job = Some(JobRef { audio_id: Some(key), ..Default::default() });
+        apply_outcome(&mut m, Outcome::Text("new".into()));
+        assert_eq!(texts(&m), ["old", "new"]);
+        m.add_audio(AudioRef { id: "rec-2".into(), path: "/m/rec-2/recording.wav".into(), ..Default::default() });
+        assert_eq!(m.recordings.len(), 2);
+    }
+
+    #[test]
+    fn copies_of_replaced_files_go_and_recordings_stay() {
+        let a = |id: &str| AudioRef { id: id.into(), path: format!("/m/{id}/a.wav"), ..Default::default() };
+        let mut m = Meeting::default();
+        m.add_audio(a("rec-1"));
+        assert!(replace_upload(&mut m, a("up-1")).is_empty());
+        m.segments = vec![line("x", None, Some("up-1"))];
+        assert!(replace_upload(&mut m, a("up-2")).is_empty(), "the transcript came from up-1");
+        m.segments = vec![line("y", None, Some("up-2"))];
+        let gone: Vec<String> = replace_upload(&mut m, a("up-3")).into_iter().map(|x| x.id).collect();
+        assert_eq!(gone, ["up-1"]);
+        assert_eq!(m.recordings.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(), ["rec-1", "up-2", "up-3"]);
+    }
+
+    #[test]
+    fn one_line_texts_and_language_codes_are_cleaned() {
+        assert_eq!(clean_line("  Weekly\n\u{202E}sync\0\u{200B}  now "), "Weekly sync now");
+        assert_eq!(clean_line("Aile 👨\u{200D}👩\u{200D}👧 İş"), "Aile 👨\u{200D}👩\u{200D}👧 İş");
+        assert_eq!(clean_line("\u{202E}\n"), "");
+        assert_eq!(clean_list(&json!(["Ay\u{202E}se", "Ayse", "\u{200B}"])), ["Ayse"]);
+        for (given, want) in [("tr", "tr"), ("pt-BR", "pt-BR"), ("\u{202E}<script>", "en"), ("", "en"), ("turkish", "en")] {
+            assert_eq!(language_param(&json!({ "language": given }), "language"), want, "{given}");
         }
     }
 
@@ -2099,7 +2357,7 @@ mod tests {
 
     #[test]
     fn utterance_times_never_overflow() {
-        let m = Meeting { id: "m".into(), date: MAX_DATE_MS, segments: vec![Segment { seq: 0, start_ms: Some(u64::MAX), speaker: None, text: "x".into() }], ..Default::default() };
+        let m = Meeting { id: "m".into(), date: MAX_DATE_MS, segments: vec![Segment { seq: 0, start_ms: Some(u64::MAX), speaker: None, text: "x".into(), src: None }], ..Default::default() };
         let v = transcripts_get_value(&m, true, 0, 10);
         assert!(v["utterances"][0]["startedAt"].as_str().is_some());
     }

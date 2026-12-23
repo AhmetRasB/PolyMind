@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::Reply;
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_GROUPS};
-use crate::send::{abort_session, send_message, SendRequest};
+use crate::send::{send_message, stop_and_wait, SendRequest};
 use crate::wire::*;
 
 const KV_CAT: &str = "oc/cat/";
@@ -20,22 +20,22 @@ const MAX_LABEL_CHARS: usize = 200;
 /// Most chat groups kept.
 const MAX_GROUPS: usize = 200;
 
-/// A name the user sees in one line (chat title, category, group): no control characters (NUL, newlines), no
-/// bidi override/isolate marks (a title must not read "exe.png" when it is "gnp.exe"), trimmed and capped.
+/// A name the user sees in one line (chat title, category, group), trimmed and capped: no control characters (NUL,
+/// newlines), no bidi marks (a title must not read "exe.png" when it is "gnp.exe") and nothing invisible, by the shared
+/// name rule. Empty when nothing visible is left.
 pub(crate) fn clean_label(s: &str) -> String {
-    let mut out = String::with_capacity(s.len().min(MAX_LABEL_CHARS * 4));
-    for c in s.chars() {
-        let c = if matches!(c, '\n' | '\r' | '\t') { ' ' } else { c };
-        if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}') {
-            continue;
-        }
-        out.push(c);
+    let one_line = s.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ");
+    pm_remote_proto::names::clean_name(&one_line, MAX_LABEL_CHARS).unwrap_or_default()
+}
+
+/// [`clean_label`] of a name somebody typed. One made only of invisible characters is refused: saved it would look
+/// empty, and dropped without a word it would look like a rename that did nothing.
+fn typed_label(ctx: &UiCtx, raw: &str) -> Result<String, RpcError> {
+    let name = clean_label(raw);
+    if name.is_empty() && !raw.trim().is_empty() {
+        return Err(RpcError::invalid(say(ctx, "The name has no visible characters.", "Adda görünen bir karakter yok.")).with_detail_code("name_invisible"));
     }
-    let t = out.trim();
-    match t.char_indices().nth(MAX_LABEL_CHARS) {
-        Some((cut, _)) => t[..cut].trim_end().to_string(),
-        None => t.to_string(),
-    }
+    Ok(name)
 }
 
 /// An error message in the language of the screen.
@@ -247,6 +247,10 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Ok(json!({ "results": [], "sessions": [] }));
     }
     let limit = p_u64(p, "limit").unwrap_or(25).clamp(1, 25) as usize;
+    // like `sessions.list`: true = archived chats only, "all" = both
+    let archived = p.get("archived");
+    let include_archived = !matches!(archived, None | Some(Value::Bool(false)) | Some(Value::Null));
+    let only_archived = matches!(archived, Some(Value::Bool(true)));
     let hits = ctx.deps.store.search_messages(query, 200).await?;
     let agents = ctx.load_agents().await;
     let mut results = Vec::new();
@@ -256,7 +260,7 @@ pub(crate) async fn search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if results.len() >= limit {
             break;
         }
-        if meta.archived || is_internal(&meta) {
+        if (meta.archived && !include_archived) || (!meta.archived && only_archived) || is_internal(&meta) {
             continue;
         }
         let role = match msg.role {
@@ -380,14 +384,20 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         Some(k) => Some(ctx.resolve_session(k, None, false).await?),
         None => None,
     };
-    let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(clean_label).filter(|t| !t.is_empty());
+    let fork = p_bool(p, "fork").unwrap_or(false);
+    if fork && parent.is_none() {
+        return Err(RpcError::invalid(say(ctx, "A fork needs the chat it is made from.", "Çatal için kaynak sohbet belirtilmeli.")).with_detail_code("fork_needs_parent"));
+    }
+    let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(|t| typed_label(ctx, t)).transpose()?.filter(|t| !t.is_empty());
+    let category = p_str(p, "category").map(|c| typed_label(ctx, c)).transpose()?.filter(|c| !c.is_empty());
     let kind = match (&parent, p_u64(p, "spawnDepth")) {
         (Some(_), Some(d)) if d > 0 => Some(SessionKind::SubAgent),
         (Some(_), _) => Some(SessionKind::SubChat),
         _ => None,
     };
     // "Fork" (session menu, /fork): a child chat that starts with a copy of the parent's history.
-    let forked = if p_bool(p, "fork").unwrap_or(false) {
+    let mut fork_name = None;
+    let forked = if fork {
         match &parent {
             Some(par) => {
                 let msgs = store.list_messages(&par.id).await?;
@@ -401,7 +411,11 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
                         store.upsert_session(&child).await?;
                         Some(child)
                     }
-                    None => None,
+                    // nothing to copy yet: still named as a fork of its parent, not as one more "New chat"
+                    None => {
+                        fork_name = Some(super::polymind_coding::fork_title(ctx, par).await);
+                        None
+                    }
                 }
             }
             None => None,
@@ -417,7 +431,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         .create_session(CreateSessionArgs {
             project_id: p_str(p, "projectId").map(str::to_string),
             parent_id: parent.as_ref().map(|m| m.id.clone()),
-            title,
+            title: title.or(fork_name),
             kind,
             target: target.or_else(|| profile.map(|a| a.target.clone())),
             agent_profile_id: profile.map(|a| a.id.clone()),
@@ -429,7 +443,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     if let Some(mode) = p_str(p, "permissionMode") {
         apply_permission_mode(ctx, &meta.id, mode).await?;
     }
-    if let Some(c) = p_str(p, "category").map(clean_label).filter(|c| !c.is_empty()) {
+    if let Some(c) = category {
         store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
     }
     if let Some(k) = idem_key {
@@ -464,6 +478,10 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             }
             Err(e) => {
                 out["runError"] = json!({ "code": e.code, "message": e.message });
+                // `details.code` lets the UI word it, as for a refused `chat.send`
+                if let Some(d) = e.details {
+                    out["runError"]["details"] = d;
+                }
             }
         }
     }
@@ -476,6 +494,12 @@ fn main_archive_refused(turkish: bool) -> RpcError {
     RpcError::invalid(msg).with_detail_code("main_session_protected")
 }
 
+/// `sessions.delete` on the Main session.
+fn main_delete_refused(turkish: bool) -> RpcError {
+    let msg = if turkish { "Ana oturum silinemez. Boşaltmak için sıfırlayın." } else { "The Main session cannot be deleted. Reset it to clear it." };
+    RpcError::invalid(msg).with_detail_code("main_session_not_deletable")
+}
+
 pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let store = &ctx.deps.store;
@@ -486,11 +510,13 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if p_bool(p, "archived") == Some(true) && ctx.is_main(&meta.id) {
         return Err(main_archive_refused(crate::translate::prefers_turkish(ctx)));
     }
+    let label = p.get("label").and_then(Value::as_str).map(|l| typed_label(ctx, l)).transpose()?;
+    let category = p.get("category").and_then(Value::as_str).map(|c| typed_label(ctx, c)).transpose()?;
     let mut touch = false;
     let mut mutated = false;
 
     if p_has(p, "label") {
-        let t = p.get("label").and_then(Value::as_str).map(clean_label).unwrap_or_default();
+        let t = label.unwrap_or_default();
         if !t.is_empty() && t != meta.title {
             meta.title = t;
             touch = true;
@@ -535,7 +561,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     if p_has(p, "category") {
         let kv = format!("{KV_CAT}{}", meta.id);
-        match p.get("category").and_then(Value::as_str).map(clean_label).filter(|s| !s.is_empty()) {
+        match category.filter(|s| !s.is_empty()) {
             Some(c) => store.kv_set(&kv, &json!(c)).await?,
             None => store.kv_delete(&kv).await?,
         }
@@ -566,6 +592,10 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Ok(m) => m,
         Err(_) => return Ok(json!({ "ok": true, "key": key, "deleted": false, "archived": [] })),
     };
+    // The pinned Main session (and every fork under it) is not one click away from being gone.
+    if ctx.is_main(&meta.id) {
+        return Err(main_delete_refused(crate::translate::prefers_turkish(ctx)));
+    }
     let agents = ctx.load_agents().await;
     let canonical = ctx.key_of(&meta, &agents);
     let agent = ctx.agent_id_of(&meta, &agents);
@@ -576,22 +606,18 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // The chats deleted with this one, named, so the UI can say which forks and sub-chats went too. Nothing is kept
     // as an archived copy: `archived` stays empty and the UI must not promise one.
     let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
-    for s in std::iter::once(&meta).chain(kids.iter()) {
-        abort_session(ctx, &s.id, None, true);
-        ctx.deps.engine.cancel_session(&s.id);
-    }
+    let ids: Vec<String> = std::iter::once(&meta).chain(kids.iter()).map(|s| s.id.clone()).collect();
+    // held until the chats are gone, so nothing starts a run in them meanwhile
+    let _locks = stop_and_wait(ctx, &ids).await;
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
-        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id)] {
+        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {
             let _ = ctx.deps.store.kv_delete(&kv).await;
         }
         ctx.set_unread(&s.id, false).await;
         crate::ctx::lk(&ctx.status).remove(&s.id);
         crate::ctx::lk(&ctx.seq).remove(&s.id);
-    }
-    if ctx.is_main(&meta.id) {
-        ctx.mains.write().unwrap_or_else(|e| e.into_inner()).retain(|_, id| *id != meta.id);
-        let _ = ctx.deps.store.kv_delete(&format!("{}{agent}", crate::ctx::KV_MAIN)).await;
+        crate::ctx::lk(&ctx.send_locks).remove(&s.id);
     }
     for (key, kid_agent) in kid_keys {
         ctx.emit_event("sessions.changed", json!({ "sessionKey": key, "agentId": kid_agent, "reason": "delete", "ts": now() }));
@@ -623,9 +649,10 @@ async fn descendants(ctx: &UiCtx, id: &str) -> Vec<SessionMeta> {
 pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
-    abort_session(ctx, &meta.id, None, true);
-    ctx.deps.engine.cancel_session(&meta.id);
+    let _locks = stop_and_wait(ctx, std::slice::from_ref(&meta.id)).await;
     let store = &ctx.deps.store;
+    // the stopped reply may have changed the row (its token counts) while it ended
+    let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
     let children = store.child_sessions(&meta.id).await?;
     for (i, c) in children.iter().enumerate() {
         let mut detached = c.clone();
@@ -770,8 +797,17 @@ fn clean_names(names: Vec<String>) -> Vec<String> {
     out
 }
 
-fn group_name(p: &Value) -> Result<String, RpcError> {
-    p_str(p, "name").map(clean_label).filter(|n| !n.is_empty()).ok_or_else(|| RpcError::invalid("name required"))
+fn group_name(ctx: &UiCtx, p: &Value, field: &str) -> Result<String, RpcError> {
+    let name = p_str(p, field).map(|n| typed_label(ctx, n)).transpose()?.filter(|n| !n.is_empty());
+    name.ok_or_else(|| RpcError::invalid(format!("{field} required")))
+}
+
+/// Whether a stored group is the one a request names: as stored, or by its cleaned name. A group saved by an older
+/// version may have a name [`clean_label`] would empty, and must still be removable.
+fn names_group(p: &Value) -> Result<impl Fn(&str) -> bool, RpcError> {
+    let raw = p_str(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| RpcError::invalid("name required"))?.to_string();
+    let clean = clean_label(&raw);
+    Ok(move |n: &str| n == raw || (!clean.is_empty() && n == clean))
 }
 
 /// A list param that must be a list of text when present (a string or a number would otherwise read as "empty"
@@ -785,7 +821,7 @@ fn str_list_param(p: &Value, k: &str) -> Result<Option<Vec<String>>, RpcError> {
 }
 
 pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let name = group_name(p)?;
+    let name = group_name(ctx, p, "name")?;
     let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     if !g.names.contains(&name) {
@@ -797,18 +833,18 @@ pub(crate) async fn groups_create(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let name = group_name(p)?;
-    let to = p_str(p, "to").map(clean_label).filter(|t| !t.is_empty()).ok_or_else(|| RpcError::invalid("to required"))?;
+    let is_named = names_group(p)?;
+    let to = group_name(ctx, p, "to")?;
     let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
     for n in &mut g.names {
-        if *n == name {
+        if is_named(n) {
             *n = to.clone();
         }
     }
     g.names = clean_names(std::mem::take(&mut g.names));
     for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
-        if v.as_str() == Some(name.as_str()) {
+        if v.as_str().is_some_and(&is_named) {
             ctx.deps.store.kv_set(&k, &json!(to)).await?;
         }
     }
@@ -818,12 +854,12 @@ pub(crate) async fn groups_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 pub(crate) async fn groups_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let name = group_name(p)?;
+    let is_named = names_group(p)?;
     let _guard = groups_lock().lock().await;
     let mut g = load_groups(ctx).await;
-    g.names.retain(|n| *n != name);
+    g.names.retain(|n| !is_named(n));
     for (k, v) in ctx.deps.store.kv_list(KV_CAT).await? {
-        if v.as_str() == Some(name.as_str()) {
+        if v.as_str().is_some_and(&is_named) {
             ctx.deps.store.kv_delete(&k).await?;
         }
     }
@@ -943,6 +979,8 @@ mod tests {
         assert_eq!(clean_label("\u{202E}gnp.exe\u{202C} RTL spoof"), "gnp.exe RTL spoof");
         assert_eq!(clean_label("a\0b\nc\u{2066}d\u{2069}"), "ab cd");
         assert_eq!(clean_label("   "), "");
+        assert_eq!(clean_label("\u{200B}\u{2060}\u{3164}"), "", "nothing anybody can see");
+        assert_eq!(clean_label("Aile 👨\u{200D}👩\u{200D}👧"), "Aile 👨\u{200D}👩\u{200D}👧", "joined emoji stay whole");
         let long = "ş".repeat(10_000);
         assert_eq!(clean_label(&long).chars().count(), MAX_LABEL_CHARS);
         // ordinary right-to-left text stays as it is

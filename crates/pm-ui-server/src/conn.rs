@@ -3,13 +3,14 @@
 //! The transport is a [`FrameIo`] (the loopback WebSocket, or a channel pair for a phone session that arrives through the
 //! relay tunnel) and the caller is a [`Principal`]. `Principal::Local` behaves exactly as before.
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::WebSocket;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot, Notify};
 
 use crate::ctx::UiCtx;
 use crate::frameio::{FrameIo, Inbound, WsIo};
@@ -20,6 +21,11 @@ use crate::wire::*;
 
 const PROTOCOL: u64 = 4;
 pub(crate) const MAX_PAYLOAD: usize = 26_214_400;
+/// The largest file one `chat.send` frame can carry: files travel as base64 inside the frame.
+const ATTACHMENT_BYTES: usize = crate::send::attachment_bytes_in(MAX_PAYLOAD);
+/// A window tells which language it shows now (`{ locale }`). Answered here, because the language belongs to the
+/// connection: `connect` names the first one.
+pub(crate) const SET_LANGUAGE: &str = "polymind.window.setLanguage";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Sockets that send nothing (no request, no ping) for this long are closed; the UI reconnects on its own.
 const IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -70,6 +76,8 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
     let default_agent = ctx.default_agent_id();
     let addr = ctx.local_addr();
     let state_dir = ctx.cfg.data_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default();
+    let mut advertised = methods::advertised_methods_for_principal(ctx, principal);
+    advertised.push(SET_LANGUAGE);
     let mut v = json!({
         "type": "hello-ok",
         "protocol": PROTOCOL,
@@ -79,7 +87,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
             "connId": conn_id,
             "controlUiBuildSource": "configured",
         },
-        "features": { "methods": methods::advertised_methods_for_principal(ctx, principal), "events": methods::EVENTS, "capabilities": [] },
+        "features": { "methods": advertised, "events": methods::EVENTS, "capabilities": [] },
         "snapshot": {
             "presence": [],
             "health": methods::health_snapshot(ctx),
@@ -102,7 +110,7 @@ fn hello_ok(ctx: &UiCtx, conn_id: &str, principal: &Principal) -> Value {
             "maxPayload": MAX_PAYLOAD,
             "maxBufferedBytes": 52_428_800,
             "tickIntervalMs": ctx.cfg.tick_interval_ms,
-            "attachments": { "maxCount": 8, "maxBytes": 20_971_520, "maxImageBytes": 20_971_520 },
+            "attachments": { "maxCount": crate::send::MAX_ATTACHMENTS, "maxBytes": ATTACHMENT_BYTES, "maxImageBytes": ATTACHMENT_BYTES },
         },
     });
     if let Principal::Device { scope, .. } = principal {
@@ -186,44 +194,85 @@ impl ConnGuard {
     }
 }
 
-/// Local sockets that have not proved the token yet, over all servers of this process. They do not count against
-/// [`MAX_CONNECTIONS`] (S2-75: idle sockets of another program must not lock the real window out), so they have a cap of
-/// their own; each one is also closed after [`HANDSHAKE_TIMEOUT`].
-static PRE_AUTH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-pub(crate) const MAX_PRE_AUTH: usize = 256;
+/// Most local sockets that have not proved the token yet. They do not count against [`MAX_CONNECTIONS`] (S2-75: idle
+/// sockets of another program must not lock the real window out). When the cap is reached the oldest one is closed, so a
+/// program that keeps opening sockets cannot keep the real window out either; each one is also closed after
+/// [`HANDSHAKE_TIMEOUT`]. Low enough for a process that may open only 256 files.
+pub(crate) const MAX_PRE_AUTH: usize = 64;
+/// How long a socket closed for a newer one may take to read the reason.
+const EVICTED_CLOSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// Largest `connect` frame read before the token is checked (a real one is a few hundred bytes).
 pub(crate) const MAX_HANDSHAKE_FRAME: usize = 64 * 1024;
 
-struct PreAuthGuard;
+/// The sockets of one server that wait for the token, oldest first.
+#[derive(Default)]
+pub(crate) struct PreAuthSlots(Mutex<VecDeque<Arc<Notify>>>);
+
+struct PreAuthGuard {
+    ctx: Arc<UiCtx>,
+    evicted: Arc<Notify>,
+}
 impl PreAuthGuard {
-    fn take() -> Option<PreAuthGuard> {
-        if PRE_AUTH.fetch_add(1, Ordering::SeqCst) >= MAX_PRE_AUTH {
-            PRE_AUTH.fetch_sub(1, Ordering::SeqCst);
-            return None;
+    fn take(ctx: &Arc<UiCtx>) -> PreAuthGuard {
+        let evicted = Arc::new(Notify::new());
+        let mut slots = crate::ctx::lk(&ctx.pre_auth.0);
+        while slots.len() >= MAX_PRE_AUTH {
+            if let Some(oldest) = slots.pop_front() {
+                oldest.notify_one();
+            }
         }
-        Some(PreAuthGuard)
+        slots.push_back(evicted.clone());
+        drop(slots);
+        PreAuthGuard { ctx: ctx.clone(), evicted }
     }
 }
 impl Drop for PreAuthGuard {
     fn drop(&mut self) {
-        PRE_AUTH.fetch_sub(1, Ordering::SeqCst);
+        crate::ctx::lk(&self.ctx.pre_auth.0).retain(|n| !Arc::ptr_eq(n, &self.evicted));
     }
 }
 
-/// The grant the remote-access service holds for this device right now (a scope change applies at once); the one the
-/// session started with when it has no opinion.
+/// Requests of one connection that change one chat run in the order they were sent: a Stop sent right after a message
+/// must find that message, and two messages keep their order. Requests about other chats do not wait.
+#[derive(Default)]
+struct ChatOrder(HashMap<String, oneshot::Receiver<()>>);
+
+impl ChatOrder {
+    fn chat_of(method: &str, params: &Value) -> Option<String> {
+        let ordered = matches!(method, "chat.send" | "chat.abort" | "sessions.abort" | "sessions.patch" | "sessions.reset" | "sessions.delete");
+        let key = ["sessionKey", "key"].iter().find_map(|k| params.get(*k).and_then(Value::as_str)).filter(|_| ordered)?.trim();
+        // the short and the full form of a key name the same chat
+        Some(key.strip_prefix("agent:").and_then(|r| r.split_once(':')).map_or(key, |(_, rest)| rest).to_string())
+    }
+
+    /// The request's turn: wait for the first part, then keep the second one until the request is answered.
+    fn turn(&mut self, method: &str, params: &Value) -> Option<(Option<oneshot::Receiver<()>>, oneshot::Sender<()>)> {
+        let chat = Self::chat_of(method, params)?;
+        if self.0.len() >= SEND_QUEUE {
+            self.0.retain(|_, done| matches!(done.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        }
+        let (tx, rx) = oneshot::channel();
+        Some((self.0.insert(chat, rx), tx))
+    }
+}
+
+/// The grant the remote-access service holds for this device right now (a scope change applies at once), or the one the
+/// session started with when it has no opinion. The name is the current one too: a phone can be renamed while connected.
 fn effective_principal(ctx: &UiCtx, principal: &Principal) -> Principal {
     match principal {
-        Principal::Device { id, name, .. } => match ctx.remote().live_grant(id) {
-            Some(g) => Principal::device(id.clone(), name.clone(), g),
-            None => principal.clone(),
-        },
+        Principal::Device { id, name, scope, approve_dangerous } => {
+            let name = crate::clients::phone_name(&ctx.boot_id, id).unwrap_or_else(|| name.clone());
+            match ctx.remote().live_grant(id) {
+                Some(g) => Principal::device(id.clone(), name, g),
+                None => Principal::Device { id: id.clone(), name, scope: *scope, approve_dangerous: *approve_dangerous },
+            }
+        }
         Principal::Local => Principal::Local,
     }
 }
 
 fn audit(ctx: &UiCtx, principal: &Principal, event: &'static str) {
-    if let Principal::Device { id, name, .. } = principal {
+    if let Principal::Device { id, name, .. } = &effective_principal(ctx, principal) {
         ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event, method: None, approval_id: None });
     }
 }
@@ -260,11 +309,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         };
         _guard = Some(g);
     } else {
-        let Some(g) = PreAuthGuard::take() else {
-            close(io, 1013, "too many connections").await;
-            return;
-        };
-        pre_auth = Some(g);
+        pre_auth = Some(PreAuthGuard::take(&ctx));
     }
     let conn_id = uuid::Uuid::new_v4().to_string();
     // Subscribe before hello so no event is missed between hello-ok and the first loop iteration.
@@ -276,16 +321,24 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     }
 
     // ---- handshake
-    let first = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-        loop {
-            match io.recv().await {
-                Inbound::Text(t) => return Some(t),
-                Inbound::Ping(_) | Inbound::Pong => continue,
-                Inbound::Other | Inbound::Closed => return None,
+    let evicted = pre_auth.as_ref().map(|g| g.evicted.clone());
+    let first = tokio::select! {
+        first = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                match io.recv().await {
+                    Inbound::Text(t) => return Some(t),
+                    Inbound::Ping(_) | Inbound::Pong => continue,
+                    Inbound::Other | Inbound::Closed => return None,
+                }
             }
-        }
-    })
-    .await;
+        }) => Some(first),
+        _ = async { match &evicted { Some(n) => n.notified().await, None => std::future::pending().await } } => None,
+    };
+    let Some(first) = first else {
+        // not 1013: the UI words that as "too many windows are open", which is not what happened
+        let _ = tokio::time::timeout(EVICTED_CLOSE_TIMEOUT, io.close(1001, "too many unfinished connections")).await;
+        return;
+    };
     let Ok(Some(text)) = first else {
         if io.cut_before_auth() {
             // more than the pre-auth read budget (read_gate.rs): best effort, the peer may already see the socket end
@@ -337,14 +390,16 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     ctx.load_agents().await;
     // POLYMIND: devices (list of connected UI clients; the Devices page can ask one to leave)
     let mut info = crate::clients::info_from_connect(&conn_id, &params, None, now());
+    let mut turkish = connection_turkish(info.locale.as_deref());
+    let mut phone = None;
     if let Principal::Device { id: device_id, name, .. } = &principal {
-        let turkish = connection_turkish(info.locale.as_deref());
-        info.label = if turkish { format!("{name} (aktarıcı üzerinden)") } else { format!("{name} (via relay)") };
+        // the name the computer has for it now: the session may still carry the one from its pairing
+        let known = ctx.remote().list_devices().await.unwrap_or_default().into_iter().find(|d| d.id == *device_id).map(|d| d.name);
+        phone = Some(known.filter(|n| !n.is_empty()).unwrap_or_else(|| name.clone()));
         info.mode = "remote".into();
         info.device_id = device_id.clone();
     }
-    let turkish = connection_turkish(info.locale.as_deref());
-    let client = crate::clients::register(&ctx.boot_id, info);
+    let client = crate::clients::register_as(&ctx.boot_id, info, phone);
     if !send_text(io, res_ok(&id, hello_ok(&ctx, &conn_id, &principal))).await {
         return;
     }
@@ -360,6 +415,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
     let mut approval_failures = 0u32;
     let mut bucket = is_device.then(|| TokenBucket::new(policy::RATE_PER_SEC, policy::RATE_BURST, Instant::now()));
     let mut last_rate_audit: Option<Instant> = None;
+    let mut order = ChatOrder::default();
     let idle = tokio::time::sleep(IDLE_TIMEOUT);
     tokio::pin!(idle);
     loop {
@@ -411,11 +467,35 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                 continue;
                             }
                         }
+                        if method == SET_LANGUAGE {
+                            let frame = match crate::clients::clean(&params, "locale") {
+                                Some(locale) => {
+                                    turkish = connection_turkish(Some(&locale));
+                                    client.set_locale(&locale);
+                                    crate::clients::broadcast_presence(&ctx);
+                                    res_ok(&id, json!({ "locale": locale }))
+                                }
+                                None => res_err(&id, &RpcError::invalid("locale required").with_detail_code("locale_required")),
+                            };
+                            queued += 1;
+                            let _ = done_tx.try_send(Done { frame, release: None, bad_approval: false });
+                            continue;
+                        }
+                        let turn = order.turn(&method, &params);
                         let ctx2 = ctx.clone();
                         let tx = done_tx.clone();
                         queued += 1;
                         let who = effective_principal(&ctx, &principal);
                         tokio::spawn(async move {
+                            let _turn = match turn {
+                                Some((before, mine)) => {
+                                    if let Some(before) = before {
+                                        let _ = before.await;
+                                    }
+                                    Some(mine)
+                                }
+                                None => None,
+                            };
                             let is_approval = method == "approval.resolve";
                             let d = match crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params.clone())).await {
                                 Ok(r) => {
@@ -500,9 +580,9 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
         }
     }
     // POLYMIND: devices (the screen is gone: tell the other pages)
+    audit(&ctx, &principal, "disconnected");
     drop(client);
     crate::clients::broadcast_presence(&ctx);
-    audit(&ctx, &principal, "disconnected");
 }
 
 #[cfg(test)]
@@ -699,6 +779,84 @@ mod tests {
         assert!(got(&en_seen).expect("EN window got nothing").contains("Checkpoint restored"));
         tr_task.abort();
         en_task.abort();
+    }
+
+    /// Waits until a frame that contains all of `parts` was sent to the probe.
+    async fn frame_with(seen: &Seen, parts: &[&str]) -> Value {
+        for _ in 0..1000 {
+            if let Some(f) = seen.frames.lock().unwrap().iter().find(|f| parts.iter().all(|p| f.contains(p))) {
+                return serde_json::from_str(f).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no frame with {parts:?}: {:?}", seen.frames.lock().unwrap());
+    }
+
+    fn req(id: &str, method: &str, params: Value) -> String {
+        json!({ "type": "req", "id": id, "method": method, "params": params }).to_string()
+    }
+
+    /// qa7 system 5: a window that switches its language gets the server's texts in the new one on the same socket.
+    #[tokio::test]
+    async fn a_language_switch_applies_to_the_open_connection() {
+        let ctx = test_ctx().await;
+        let (io, seen, tx) = probe(Reader::Slow(Duration::ZERO), 0);
+        let task = tokio::spawn(serve_io(ctx.clone(), Box::new(io), Principal::Local));
+        let hello = frame_with(&seen, &["hello-ok"]).await;
+        assert!(hello["payload"]["features"]["methods"].as_array().unwrap().contains(&json!(SET_LANGUAGE)));
+        tx.send(req("a", "sessions.create", json!({}))).await.unwrap();
+        frame_with(&seen, &["\"id\":\"a\"", "New chat"]).await;
+        tx.send(req("bad", SET_LANGUAGE, json!({ "locale": 5 }))).await.unwrap();
+        assert_eq!(frame_with(&seen, &["\"id\":\"bad\""]).await["ok"], false);
+        tx.send(req("l", SET_LANGUAGE, json!({ "locale": "tr" }))).await.unwrap();
+        tx.send(req("b", "sessions.create", json!({}))).await.unwrap();
+        assert_eq!(frame_with(&seen, &["\"id\":\"l\""]).await["ok"], true);
+        frame_with(&seen, &["\"id\":\"b\"", "Yeni sohbet"]).await;
+        let f = crate::OutFrame::new("agent", json!({ "data": { "message": "Checkpoint restored" } }));
+        ctx.emit(crate::translate::in_both(f, false, |p| p["data"]["message"] = json!("Kontrol noktası geri yüklendi")));
+        frame_with(&seen, &["\"event\":\"agent\"", "Kontrol noktası"]).await;
+        task.abort();
+    }
+
+    /// qa7 system 2: sockets that never prove the token cannot keep a window with the token out.
+    #[tokio::test]
+    async fn the_oldest_unproved_socket_makes_room_for_a_new_one() {
+        let ctx = test_ctx().await;
+        let mut waiting = Vec::new();
+        for _ in 0..MAX_PRE_AUTH + 3 {
+            let (io, mut peer) = crate::frameio::ChannelIo::pair(8);
+            let task = tokio::spawn(serve_io(ctx.clone(), Box::new(io), Principal::Local));
+            peer.outbound.recv().await.expect("challenge");
+            waiting.push((peer, task));
+        }
+        for (peer, task) in waiting.drain(..3) {
+            task.await.unwrap();
+            assert_eq!(peer.close_reason().map(|r| r.0), Some(1001), "the oldest ones are closed, not as too many windows");
+        }
+        let (io, seen, _tx) = probe(Reader::Slow(Duration::ZERO), 0);
+        let window = tokio::spawn(serve_io(ctx.clone(), Box::new(io), Principal::Local));
+        frame_with(&seen, &["hello-ok"]).await;
+        window.abort();
+        waiting.iter().for_each(|(_, t)| t.abort());
+    }
+
+    /// qa7 chat 5: requests about one chat take turns in the order they came, whatever form of the key they use.
+    #[tokio::test]
+    async fn requests_about_one_chat_take_turns() {
+        let mut o = ChatOrder::default();
+        let (none, first) = o.turn("chat.send", &json!({ "sessionKey": "agent:main:x" })).unwrap();
+        assert!(none.is_none());
+        let (before, _second) = o.turn("chat.abort", &json!({ "sessionKey": "x" })).unwrap();
+        let mut before = before.expect("waits for the send");
+        assert!(before.try_recv().is_err_and(|e| e == oneshot::error::TryRecvError::Empty));
+        assert!(o.turn("chat.send", &json!({ "sessionKey": "agent:main:y" })).unwrap().0.is_none(), "another chat does not wait");
+        assert!(o.turn("chat.history", &json!({ "sessionKey": "agent:main:x" })).is_none());
+        drop(first);
+        assert!(before.await.is_err(), "the first request is answered");
+        for i in 0..SEND_QUEUE * 3 {
+            drop(o.turn("chat.send", &json!({ "sessionKey": format!("k{i}") })));
+        }
+        assert!(o.0.len() <= SEND_QUEUE, "finished turns are forgotten");
     }
 
     /// A client that stops reading: the connection ends after the write timeout instead of living on.

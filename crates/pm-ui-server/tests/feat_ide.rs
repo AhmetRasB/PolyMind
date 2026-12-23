@@ -740,6 +740,87 @@ async fn a_bad_plan_model_leaves_the_mode_unchanged() {
     h.server.stop().await;
 }
 
+#[tokio::test]
+async fn a_model_nobody_lists_and_wrong_types_are_refused_for_plan_mode() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = c.key.clone();
+    let model = "ovh/gpt-oss-20b";
+    assert_eq!(c.request("polymind.mode.set", json!({ "sessionKey": key, "planModel": model })).await["planModel"], model);
+    for (params, code) in [
+        (json!({ "mode": "plan", "planModel": "nope/nope" }), "unknown_model"),
+        (json!({ "planModel": 123 }), "unknown_model"),
+        (json!({ "planModel": ["x"] }), "unknown_model"),
+        (json!({ "mode": 5 }), "bad_mode"),
+    ] {
+        let mut p = params.clone();
+        p["sessionKey"] = json!(key);
+        let r = c.raw("polymind.mode.set", p).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{params}: {r}");
+        let now = c.request("polymind.mode.get", json!({ "sessionKey": key })).await;
+        assert_eq!((now["mode"].as_str(), now["planModel"].as_str()), (Some("act"), Some(model)), "{params} changed something");
+    }
+    assert!(c.request("polymind.mode.set", json!({ "sessionKey": key, "planModel": null })).await["planModel"].is_null());
+    h.server.stop().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_reverted_symlink_can_be_restored_and_the_file_list_shows_links() {
+    if !git_available() {
+        return;
+    }
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    std::os::unix::fs::symlink("a.txt", dir.join("sl")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", dir.join("outside")).unwrap();
+    git(&dir, &["init", "-q", "-b", "main"]);
+    git(&dir, &["add", "."]);
+    git(&dir, &["commit", "-q", "-m", "first"]);
+    assert_eq!(c.ide("polymind.ide.fileList", json!({})).await["files"], json!(["a.txt", "b.txt", "sl"]), "a link out of the project stays out");
+
+    std::fs::remove_file(dir.join("sl")).unwrap();
+    std::os::unix::fs::symlink("b.txt", dir.join("sl")).unwrap();
+    let r = c.ide("polymind.ide.git.discard", json!({ "path": "sl", "confirm": true })).await;
+    assert_eq!(std::fs::read_link(dir.join("sl")).unwrap(), std::path::Path::new("a.txt"));
+    std::fs::remove_file(dir.join("sl")).unwrap();
+    c.ide("polymind.ide.trash.restore", json!({ "trashId": r["trashId"] })).await;
+    assert_eq!(std::fs::read_link(dir.join("sl")).unwrap(), std::path::Path::new("b.txt"));
+    assert_eq!(c.ide("polymind.ide.trash.list", json!({})).await["items"], json!([]));
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn lost_delete_and_restore_races_say_so_and_failed_creates_leave_nothing() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let dir = std::fs::canonicalize(h.project.path()).unwrap();
+    std::fs::create_dir_all(dir.join("folder/sub")).unwrap();
+    std::fs::write(dir.join("folder/sub/a.txt"), "a").unwrap();
+    let split = |answers: Vec<Value>| -> (Vec<Value>, Vec<String>) {
+        let (ok, lost): (Vec<Value>, Vec<Value>) = answers.into_iter().partition(|a| a["ok"] == true);
+        (ok, lost.iter().map(|a| a["error"]["message"].as_str().unwrap().to_string()).collect())
+    };
+    let (ok, lost) = split(burst(&mut c, "polymind.ide.file.delete", json!({ "path": "folder" }), 6).await);
+    assert_eq!((ok.len(), lost), (1, vec!["path not found in this project".to_string(); 5]));
+    let id = ok[0]["payload"]["trashId"].clone();
+    let (ok, lost) = split(burst(&mut c, "polymind.ide.trash.restore", json!({ "trashId": id }), 6).await);
+    assert_eq!((ok.len(), lost), (1, vec!["trash item not found".to_string(); 5]));
+    assert_eq!(std::fs::read_to_string(dir.join("folder/sub/a.txt")).unwrap(), "a");
+
+    for kind in ["file", "directory"] {
+        let long = format!("left1/left2/{}", "y".repeat(300));
+        c.ide_err("polymind.ide.file.create", json!({ "path": long, "kind": kind })).await;
+        assert!(!dir.join("left1").exists(), "{kind}");
+    }
+    let e = c.ide_err("polymind.ide.file.create", json!({ "path": "bidi\u{202E}txt.exe" })).await;
+    assert_eq!(e["details"]["code"], "name_hidden_chars");
+    h.server.stop().await;
+}
+
 /// Sends `n` copies of a request at once (the server answers them in parallel) and returns the answers.
 async fn burst(c: &mut Client, method: &str, params: Value, n: usize) -> Vec<Value> {
     let mut ids = vec![];

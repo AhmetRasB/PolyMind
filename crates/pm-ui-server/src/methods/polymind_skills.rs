@@ -16,10 +16,11 @@
 //! * `setEnabled {kind:"skill"|"plugin", key, enabled}`
 //! * `catalog {query?}`       collections with their plugins
 //! * `install {ref}|{path}|{url, subdir?, ref?}`   from the catalog, a local folder or a git URL (git clone, no scripts run)
-//! * `uninstall {name}`
+//! * `uninstall {name, removeServers?}`   answers with the imported MCP servers that stay (`mcpServersLeft`)
 //! * `marketplaceAdd {url|path}` / `marketplaceRemove {id}`
-//! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true}`  plugin `.mcp.json` servers; nothing starts
-//!   until the user confirmed the exact command lines
+//! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true, confirmedCommands?}`  plugin `.mcp.json`
+//!   servers; nothing starts until the user confirmed the exact command lines. Auto-approvals in the file are ignored,
+//!   and a server the file switches off stays off
 //!
 //! Plugin hooks are never executed (reported in `hooksIgnored`). Scripts bundled with a skill are only ever read.
 
@@ -67,7 +68,48 @@ pub fn handles(method: &str) -> bool {
     METHODS.contains(&method)
 }
 
+/// Errors of these methods the user reads: English text (`{}` = the variable part), Turkish text, stable
+/// `details.code`. The page words the reasons it knows by code; the rest is shown as sent, so it follows the language.
+const ERRORS: &[(&str, &str, &str)] = &[
+    (
+        "already installed: a plugin named '{}' is already installed from another source; remove it first or replace it",
+        "'{}' adlı bir eklenti başka bir kaynaktan zaten kurulu; önce onu kaldırın ya da yerine geçmesini seçin.",
+        "NAME_TAKEN",
+    ),
+    ("folder not found: {}", "Klasör bulunamadı: {}", "folder_not_found"),
+    ("skill not found: {}", "Beceri bulunamadı: {}", "skill_not_found"),
+    ("plugin not installed: {}", "Eklenti kurulu değil: {}", "plugin_not_installed"),
+    ("not found: plugin '{}'", "Eklenti kurulu değil: {}", "plugin_not_installed"),
+    ("unknown catalog entry: {}", "Katalogda böyle bir kayıt yok: {}", "unknown_entry"),
+    ("the plugin is too large to install (limit 20000 files / 120 MB)", "Eklenti kurulamayacak kadar büyük (sınır 20000 dosya / 120 MB).", "too_large"),
+    (CONTAINS_PLUGINS, "Bu klasör, eklentilerin kurulduğu klasörü içeriyor. Yalnızca eklentinin kendi klasörünü seçin.", "contains_plugins_folder"),
+    ("the sub-folder must be a relative path", "Alt klasör göreli bir yol olmalı.", "bad_subfolder"),
+    ("sub-folder not found in the repository: {}", "Alt klasör bulunamadı: {}", "bad_subfolder"),
+    ("marketplace not found (bundled collections cannot be removed)", "Koleksiyon bulunamadı (hazır gelen koleksiyonlar kaldırılamaz).", "unknown_marketplace"),
+    ("this plugin has no MCP servers", "Bu eklentide MCP sunucusu yok.", "no_mcp_servers"),
+    (STALE_COMMANDS, "Onaylanan komutlar çalışacak olanlarla aynı değil; yeniden inceleyin.", "commands_changed"),
+];
+const CONTAINS_PLUGINS: &str = "this folder contains the folder plugins are installed in; choose the plugin's own folder";
+const STALE_COMMANDS: &str = "the confirmed commands do not match the ones that will run; review them again";
+
+/// `e` with its stable code and, for a Turkish window, its Turkish text (see [`ERRORS`]).
+fn worded(mut e: RpcError, tr: bool) -> RpcError {
+    let msg = e.message.strip_prefix("invalid: ").unwrap_or(&e.message).to_string();
+    for (en, trm, code) in ERRORS {
+        if let Some(t) = super::feat_automation::tr_lookup(&[(en, trm)], &msg) {
+            e.message = if tr { t } else { msg };
+            return if e.details.is_none() { e.with_detail_code(code) } else { e };
+        }
+    }
+    e
+}
+
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    let r = dispatch_inner(ctx, method, p).await?;
+    Some(r.map_err(|e| worded(e, crate::translate::prefers_turkish(ctx))))
+}
+
+async fn dispatch_inner(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     Some(match method {
         "skills.status" => skills_status(ctx, p).await,
         "skills.update" => skills_update(ctx, p).await,
@@ -97,6 +139,26 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
 
 fn roots(ctx: &UiCtx, cwd: Option<&Path>) -> Roots {
     Roots::new(cwd, ctx.deps.engine.home_dir().as_deref())
+}
+
+/// Search form of a text: the case is ignored, also for the Turkish i's ("İ" and "I" find "i"), as the page does.
+fn fold(s: &str) -> String {
+    pm_knowledge::text::fold(s)
+}
+
+/// `~/...` under the home folder this server works with (the demo has its own, not the user's real one).
+fn expand_home(ctx: &UiCtx, path: &str) -> PathBuf {
+    let rest = path.strip_prefix("~/").or_else(|| if cfg!(windows) { path.strip_prefix("~\\") } else { None }).or((path == "~").then_some(""));
+    match (rest, ctx.deps.engine.home_dir()) {
+        (Some(""), Some(h)) => h,
+        (Some(r), Some(h)) => h.join(r),
+        _ => PathBuf::from(pm_media::expand_home(path)),
+    }
+}
+
+/// The folder with its links and `.`/trailing separators resolved, to compare two spellings of one folder.
+fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect())
 }
 
 fn blocking_err(e: tokio::task::JoinError) -> RpcError {
@@ -310,7 +372,7 @@ fn entry_json(c: &Collection, p: &MarketPlugin, installed: &HashSet<String>) -> 
 
 fn collections_json(roots: &Roots, cols: &[Collection], query: Option<&str>) -> Vec<Value> {
     let installed: HashSet<String> = installed_plugins(roots).into_iter().map(|i| i.name).collect();
-    let q = query.map(str::to_lowercase);
+    let q = query.map(fold);
     cols.iter()
         .map(|c| {
             let mut ordered: Vec<&MarketPlugin> = c.market.plugins.iter().collect();
@@ -318,7 +380,7 @@ fn collections_json(roots: &Roots, cols: &[Collection], query: Option<&str>) -> 
             let plugins: Vec<Value> = ordered
                 .into_iter()
                 .filter(|p| match &q {
-                    Some(q) => p.name.to_lowercase().contains(q) || p.display_name.to_lowercase().contains(q) || p.description.to_lowercase().contains(q) || p.category.as_deref().unwrap_or("").to_lowercase().contains(q),
+                    Some(q) => fold(&p.name).contains(q) || fold(&p.display_name).contains(q) || fold(&p.description).contains(q) || fold(p.category.as_deref().unwrap_or("")).contains(q),
                     None => true,
                 })
                 .map(|p| entry_json(c, p, &installed))
@@ -523,7 +585,22 @@ async fn skills_update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn set_skill_enabled(ctx: &Arc<UiCtx>, key: &str, enabled: bool) -> Result<(), RpcError> {
     let r = roots(ctx, None);
     let key = key.to_string();
+    // Only a skill that exists can be switched off. A project's own skills are found from its folder, and the page does
+    // not say which project it shows, so every known project and chat folder is looked at (home first).
+    let mut dirs: Vec<PathBuf> = vec![];
+    if !enabled {
+        dirs.extend(ctx.deps.store.list_projects().await.unwrap_or_default().into_iter().map(|p| p.path));
+        dirs.extend(ctx.deps.store.list_sessions(None, false).await.unwrap_or_default().into_iter().filter_map(|s| s.cwd));
+        dirs.sort();
+        dirs.dedup();
+    }
+    let home = ctx.deps.engine.home_dir();
     tokio::task::spawn_blocking(move || -> Result<(), RpcError> {
+        let has = |r: &Roots| sk::discover(r).iter().any(|s| s.key == key);
+        if !enabled && !has(&r) && !dirs.iter().filter(|d| d.is_dir()).any(|d| has(&Roots::new(Some(d), home.as_deref()))) {
+            let shown: String = key.chars().take(80).collect();
+            return Err(RpcError::invalid(format!("skill not found: {}", super::polymind_studio::visible(&shown))));
+        }
         let mut st = sk::load_state(&r);
         if enabled {
             st.disabled_skills.remove(&key);
@@ -544,7 +621,8 @@ async fn reinstall_plugins(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let want = p_str(p, "slug").map(|s| s.rsplit('/').next().unwrap_or(s).to_string());
     let rr = r.clone();
     let plugins = tokio::task::spawn_blocking(move || installed_plugins(&rr)).await.map_err(blocking_err)?;
-    let (mut done, mut failed) = (vec![], vec![]);
+    let tr = crate::translate::prefers_turkish(ctx);
+    let (mut done, mut failed, mut skipped) = (vec![], vec![], vec![]);
     for info in plugins {
         if let Some(w) = &want {
             if &info.name != w {
@@ -554,19 +632,29 @@ async fn reinstall_plugins(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             continue;
         }
         let meta = sk::read_install_meta(&info.dir).unwrap_or_default();
+        // "update all" is about the catalog: a plugin from a folder or a git URL has nothing to update from
+        if want.is_none() && !meta.source.starts_with("catalog:") {
+            skipped.push(info.name);
+            continue;
+        }
         let res = match meta.source.strip_prefix("catalog:") {
             // an update comes from the same source: never a same-name conflict
             Some(rf) => install_catalog_entry(ctx, &r, rf, false).await.map(|_| ()),
-            None => Err(RpcError::invalid(format!("{} was imported from {}; import it again to update", info.name, meta.source))),
+            None => Err(RpcError::invalid(if tr { "bir klasörden ya da adresten eklendi; güncellemek için yeniden içe aktarın" } else { "it was imported from a folder or URL; import it again to update" })),
         };
         match res {
             Ok(()) => done.push(info.name),
-            Err(e) => failed.push(format!("{}: {}", info.name, e.message)),
+            Err(e) => failed.push(format!("{}: {}", info.name, worded(e, tr).message)),
         }
     }
     changed(ctx);
-    let message = if failed.is_empty() { format!("Updated {} plugin(s).", done.len()) } else { format!("Updated {}; {}", done.len(), failed.join("; ")) };
-    Ok(json!({ "ok": failed.is_empty(), "message": message, "updated": done }))
+    let message = match (failed.is_empty(), tr) {
+        (true, false) => format!("Updated {} plugin(s).", done.len()),
+        (true, true) => format!("{} eklenti güncellendi.", done.len()),
+        (false, false) => format!("Updated {}; {}", done.len(), failed.join("; ")),
+        (false, true) => format!("{} eklenti güncellendi; {}", done.len(), failed.join("; ")),
+    };
+    Ok(json!({ "ok": failed.is_empty(), "message": message, "updated": done, "skipped": skipped }))
 }
 
 async fn skills_skill_card(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -591,7 +679,7 @@ fn split_ref(rf: &str) -> &str {
 
 async fn skills_search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
-    let query = p_str(p, "query").map(str::to_lowercase);
+    let query = p_str(p, "query").map(fold);
     let category = p_str(p, "category").map(String::from);
     let offset: usize = p_str(p, "cursor").and_then(|c| c.parse().ok()).unwrap_or(0);
     let limit = p_u64(p, "limit").unwrap_or(20).clamp(1, 100) as usize;
@@ -603,15 +691,15 @@ async fn skills_search(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             continue;
         }
         for pl in &c.market.plugins {
-            let name = pl.name.to_lowercase();
+            let name = fold(&pl.name);
             let score = match &query {
                 None => 1.0,
                 Some(q) => {
                     if name == *q {
                         10.0
-                    } else if name.contains(q) || pl.display_name.to_lowercase().contains(q) {
+                    } else if name.contains(q) || fold(&pl.display_name).contains(q) {
                         5.0
-                    } else if pl.description.to_lowercase().contains(q) || pl.category.as_deref().unwrap_or("").to_lowercase().contains(q) {
+                    } else if fold(&pl.description).contains(q) || fold(pl.category.as_deref().unwrap_or("")).contains(q) {
                         2.0
                     } else {
                         continue;
@@ -749,6 +837,7 @@ async fn skills_install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let rf = split_ref(p_str(p, "slug").ok_or_else(|| RpcError::invalid("slug required"))?).to_string();
     let r = roots(ctx, None);
     let inst = install_catalog_entry(ctx, &r, &rf, p_bool(p, "replace") == Some(true)).await?;
+    relink_servers(ctx, &inst.plugin).await;
     changed(ctx);
     let warnings = warnings_for(&inst.plugin);
     Ok(json!({
@@ -892,12 +981,15 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         install_catalog_entry(ctx, &r, split_ref(rf), replace).await?.plugin
     } else if let Some(path) = p_str(p, "path").filter(|_| !url_given) {
         // `~/skills/my-skill` (the hint the page shows) means the home folder: there is no shell to expand it
-        let path = pm_media::expand_home(path);
-        let dir = PathBuf::from(&path);
+        let dir = expand_home(ctx, path);
         if !dir.is_dir() {
-            return Err(RpcError::invalid(format!("folder not found: {path}")).with_detail_code("folder_not_found"));
+            return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("folder_not_found"));
         }
         let dir = join_subdir(&dir, p_str(p, "subdir"))?;
+        // copying such a folder into itself would never end
+        if r.home.as_ref().is_some_and(|h| canon(h).join(".polymind").join("plugins").starts_with(canon(&dir))) {
+            return Err(RpcError::invalid(CONTAINS_PLUGINS));
+        }
         if is_marketplace_root(&dir) {
             return register_marketplace(ctx, &r, "folder", None, dir).await;
         }
@@ -917,6 +1009,7 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     } else {
         return Err(RpcError::invalid("one of `ref`, `path` or `url` is required"));
     };
+    relink_servers(ctx, &result).await;
     changed(ctx);
     let st = sk::load_state(&r);
     Ok(install_result(&result, &st))
@@ -926,9 +1019,68 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?.to_string();
     let r = roots(ctx, None);
     let n2 = name.clone();
-    tokio::task::spawn_blocking(move || sk::uninstall_plugin(&r, &n2)).await.map_err(blocking_err)??;
+    let meta = tokio::task::spawn_blocking(move || -> Result<sk::InstallMeta, RpcError> {
+        let dir = sk::installed_plugin_dirs(&r).into_iter().find(|d| d.file_name().and_then(|n| n.to_str()) == Some(&n2) || sk::read_plugin(d).is_ok_and(|i| i.name == n2));
+        let meta = dir.and_then(|d| sk::read_install_meta(&d)).unwrap_or_default();
+        sk::uninstall_plugin(&r, &n2)?;
+        Ok(meta)
+    })
+    .await
+    .map_err(blocking_err)??;
+    // The MCP servers imported from the plugin are the user's: they go only when asked, and the answer names those
+    // that stay (they may still be switched on).
+    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
+    let mut left: Vec<String> = meta.mcp_imported.iter().filter(|n| existing.contains(*n)).cloned().collect();
+    let mut removed = vec![];
+    if p_bool(p, "removeServers") == Some(true) {
+        let mut kept = vec![];
+        for n in left {
+            match ctx.deps.mcp.delete(&n).await {
+                Ok(()) => removed.push(n),
+                Err(e) => {
+                    tracing::warn!("uninstall: could not remove an MCP server of the plugin: {e}");
+                    kept.push(n);
+                }
+            }
+        }
+        left = kept;
+    }
+    if !left.is_empty() {
+        let link = json!({ "source": meta.source, "names": left });
+        if let Err(e) = ctx.deps.store.kv_set(&format!("{KV_MCP_LINK}{name}"), &link).await {
+            tracing::warn!("uninstall: could not remember the plugin's MCP servers: {e}");
+        }
+    }
     changed(ctx);
-    Ok(json!({ "ok": true, "name": name }))
+    Ok(json!({ "ok": true, "name": name, "mcpServersLeft": left, "mcpServersRemoved": removed }))
+}
+
+/// kv prefix: MCP servers that stayed when a plugin was uninstalled, `{source, names}` by plugin name.
+const KV_MCP_LINK: &str = "polymind/skills/mcp-servers/";
+
+/// A plugin installed again from the same source gets back the link to the servers imported from it earlier (those
+/// that still exist), so the page shows them as imported instead of as someone else's.
+async fn relink_servers(ctx: &Arc<UiCtx>, info: &PluginInfo) {
+    let kv = format!("{KV_MCP_LINK}{}", info.name);
+    let Ok(Some(link)) = ctx.deps.store.kv_get(&kv).await else { return };
+    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
+    let names: Vec<String> = p_str_list(&link, "names").into_iter().filter(|n| existing.contains(n)).collect();
+    let source = link["source"].as_str().unwrap_or("").to_string();
+    let dir = info.dir.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut m = sk::read_install_meta(&dir).unwrap_or_default();
+        if !sk::same_install_source(&m.source, &source) {
+            return;
+        }
+        for n in names {
+            if !m.mcp_imported.contains(&n) {
+                m.mcp_imported.push(n);
+            }
+        }
+        let _ = sk::write_install_meta(&dir, &m);
+    })
+    .await;
+    let _ = ctx.deps.store.kv_delete(&kv).await;
 }
 
 async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Option<String>, dir: PathBuf) -> RpcResult {
@@ -951,12 +1103,16 @@ async fn register_marketplace(ctx: &Arc<UiCtx>, r: &Roots, origin: &str, url: Op
 
 /// The id a newly added marketplace is listed under. A bundled collection keeps its id (the catalog would hide an
 /// added marketplace with the same id, and both would share list keys): an added one gets `-2`, `-3`, ... The same
-/// folder added again keeps its earlier id, so it replaces its own entry.
+/// folder added again (however its path is written) keeps its earlier id, so it replaces its own entry.
 fn marketplace_id(r: &Roots, base: &str, dir: &Path) -> String {
     let bundled: HashSet<String> = r.bundled.as_ref().map(|b| sk::bundled_collections(b).into_iter().map(|(id, _, _)| id).collect()).unwrap_or_default();
     let index = read_index(r);
-    let path = dir.display().to_string();
-    let taken = |id: &str| bundled.contains(id) || index.iter().any(|e| e["id"].as_str() == Some(id) && e["path"].as_str() != Some(path.as_str()));
+    let path = canon(dir);
+    let same = |e: &Value| e["path"].as_str().is_some_and(|p| canon(Path::new(p)) == path);
+    if let Some(id) = index.iter().find(|e| same(e)).and_then(|e| e["id"].as_str()).filter(|id| !id.is_empty() && !bundled.contains(*id)) {
+        return id.to_string();
+    }
+    let taken = |id: &str| bundled.contains(id) || index.iter().any(|e| e["id"].as_str() == Some(id));
     if !taken(base) {
         return base.to_string();
     }
@@ -966,7 +1122,7 @@ fn marketplace_id(r: &Roots, base: &str, dir: &Path) -> String {
 async fn marketplace_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
     if let Some(path) = p_str(p, "path") {
-        let dir = PathBuf::from(pm_media::expand_home(path));
+        let dir = expand_home(ctx, path);
         if !dir.is_dir() {
             return Err(RpcError::invalid(format!("folder not found: {}", dir.display())).with_detail_code("folder_not_found"));
         }
@@ -1024,16 +1180,11 @@ async fn marketplace_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 // ------------------------------------------------------------------ plugin MCP servers
 
+/// `(kind, command line or address, env / header names)` as `polymind.mcp.importPreview` shows them: secrets masked,
+/// hidden and bidi characters escaped, so the review can never look different from what runs.
 fn transport_line(t: &McpTransport) -> (&'static str, String, Vec<String>) {
-    match t {
-        McpTransport::Stdio { command, args, env } => {
-            let mut parts = vec![command.clone()];
-            parts.extend(args.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }));
-            ("stdio", parts.join(" "), env.keys().cloned().collect())
-        }
-        McpTransport::StreamableHttp { url, headers } => ("http", url.split('?').next().unwrap_or(url).to_string(), headers.keys().cloned().collect()),
-        McpTransport::Sse { url, headers } => ("sse", url.split('?').next().unwrap_or(url).to_string(), headers.keys().cloned().collect()),
-    }
+    let (kind, line, _, env, headers) = super::polymind_studio::transport_view(t);
+    (kind, line, env.iter().chain(&headers).map(|k| super::polymind_studio::visible(k)).collect())
 }
 
 /// One server of a plugin's `.mcp.json`: parsed config, or why it cannot be used (e.g. an empty URL placeholder).
@@ -1074,9 +1225,10 @@ async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         "servers": entries.iter().map(|(n, c)| match c {
             Ok(c) => {
                 let (kind, line, keys) = transport_line(&c.transport);
-                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "exists": existing.contains(n), "imported": imported.contains(n), "enabled": c.enabled, "problem": Value::Null })
+                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "exists": existing.contains(n), "imported": imported.contains(n), "enabled": c.enabled, "problem": Value::Null, "ignoredAutoApprove": c.auto_approve })
             }
-            Err(why) => json!({ "name": n, "transport": "", "commandLine": "", "keys": [], "exists": false, "imported": false, "enabled": false, "problem": why }),
+            // (it cannot be imported, so its name is only ever shown)
+            Err(why) => json!({ "name": super::polymind_studio::visible(n), "transport": "", "commandLine": "", "keys": [], "exists": false, "imported": false, "enabled": false, "problem": why }),
         }).collect::<Vec<_>>(),
     }))
 }
@@ -1093,6 +1245,18 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (dir, entries) = plugin_mcp(ctx, name).await?;
     let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
     let overwrite = p_bool(p, "overwrite") == Some(true);
+    // The command lines the user saw, when the page sends them back: the plugin's file may have changed since.
+    if p_has(p, "confirmedCommands") {
+        let mut will_run: Vec<String> =
+            entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| matches!(c.transport, McpTransport::Stdio { .. })).map(|c| transport_line(&c.transport).1).collect();
+        let mut seen = p_str_list(p, "confirmedCommands");
+        will_run.sort();
+        seen.sort();
+        if will_run != seen {
+            return Err(RpcError::invalid(STALE_COMMANDS));
+        }
+    }
+    let tr = crate::translate::prefers_turkish(ctx);
     let mut servers = vec![];
     let mut errors = vec![];
     let mut imported = vec![];
@@ -1105,11 +1269,17 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         };
         if existing.contains(&c.name) && !overwrite {
-            errors.push(json!({ "name": c.name, "message": "a server with this name already exists (pass overwrite to replace it)" }));
+            let message = if tr { "bu adda bir sunucu zaten var" } else { "a server with this name already exists (pass overwrite to replace it)" };
+            errors.push(json!({ "name": c.name, "code": "exists", "message": message }));
             continue;
         }
-        // Demo servers never start real programs: command servers are saved switched off.
-        c.enabled = !(super::polymind_studio::demo_no_spawn() && matches!(c.transport, McpTransport::Stdio { .. }));
+        // As in `polymind.mcp.import`: approvals are given in Polymind, never taken from a file.
+        c.auto_approve.clear();
+        // Demo servers never start programs or connect anywhere: every server is saved switched off. Elsewhere a
+        // server the plugin marks as disabled stays off until the user switches it on.
+        if super::polymind_studio::demo_no_spawn() {
+            c.enabled = false;
+        }
         match ctx.deps.mcp.save(c).await {
             Ok(st) => {
                 imported.push(n.clone());
@@ -1148,6 +1318,18 @@ mod tests {
         }
         assert!(valid_ref("main").is_ok() && valid_ref("v1.2/x").is_ok());
         assert!(valid_ref("--upload-pack=x").is_err() && valid_ref("a b").is_err());
+    }
+
+    #[test]
+    fn errors_follow_the_language_and_carry_a_code() {
+        let e = || RpcError::from(PmError::Invalid(format!("{}: a plugin named 'x' is already installed from another source; remove it first or replace it", sk::NAME_TAKEN)));
+        let en = worded(e(), false);
+        assert!(en.message.starts_with("already installed"), "{en}");
+        assert_eq!(en.details.unwrap()["code"], "NAME_TAKEN");
+        assert_eq!(worded(e(), true).message, "'x' adlı bir eklenti başka bir kaynaktan zaten kurulu; önce onu kaldırın ya da yerine geçmesini seçin.");
+        // an unknown text and an existing code stay as they are
+        assert_eq!(worded(RpcError::invalid("something else"), true).message, "something else");
+        assert_eq!(worded(RpcError::invalid("folder not found: /x").with_detail_code("mine"), true).details.unwrap()["code"], "mine");
     }
 
     #[test]

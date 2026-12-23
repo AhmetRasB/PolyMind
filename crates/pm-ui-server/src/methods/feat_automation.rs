@@ -11,8 +11,8 @@
 //! `polymind.automation.preview` validates a schedule and returns its next run times.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
 use pm_gateway::Gateway;
@@ -48,6 +48,26 @@ const PREVIEW_COUNT: usize = 5;
 const MAX_NAME: usize = 200;
 const MAX_DESCRIPTION: usize = 2_000;
 const MAX_PROMPT: usize = 200_000;
+const MAX_CRON_EXPR: usize = 200;
+const MAX_ZONE: usize = 64;
+const MAX_THINKING: usize = 64;
+/// Longest interval between two runs: ten years.
+const MAX_INTERVAL_MINUTES: u32 = 3650 * 24 * 60;
+/// Longest stored time limit of a run: 30 days.
+const MAX_TIMEOUT_SECONDS: f64 = 2_592_000.0;
+
+/// Held while an automation is added, changed or removed. Each change reads the stored automation and its side record,
+/// then writes both: without the lock two windows saving at once overwrite each other, and both pass the revision check.
+static WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Names of automations deleted while they may still be running, by id: the Background runs list keeps showing the name
+/// until the run ended.
+static REMOVED_NAMES: LazyLock<Mutex<HashMap<String, String>>> = LazyLock::new(Default::default);
+
+/// The name an automation had when it was deleted, while its last run is still ending.
+pub(super) fn removed_name(id: &str) -> Option<String> {
+    REMOVED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(id).cloned()
+}
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     if !METHODS.contains(&method) {
@@ -117,6 +137,14 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("unknown session target '{}'", "Bilinmeyen oturum hedefi: '{}'."),
     ("a webhook address is required", "Bir webhook adresi gerekli."),
     ("the webhook address must start with http:// or https://", "Webhook adresi http:// veya https:// ile başlamalı."),
+    ("the webhook address must name a host", "Webhook adresi bir sunucu adı içermeli."),
+    ("the webhook address must not contain a user name or password", "Webhook adresi kullanıcı adı ya da parola içermemeli."),
+    ("the webhook address must be on the public internet, not this computer or a private network", "Webhook adresi bu bilgisayarda ya da özel bir ağda değil, genel internette olmalı."),
+    // delivery errors of a run (pm-gateway outbound.rs)
+    ("the webhook address is on this computer or a private network", "Webhook adresi bu bilgisayarda ya da özel bir ağda."),
+    ("the webhook address is not a valid URL", "Webhook adresi geçerli bir adres değil."),
+    ("the webhook address has no host", "Webhook adresinde sunucu adı yok."),
+    ("the delivery setting is not valid", "Teslim ayarı geçerli değil."),
     ("unknown delivery mode '{}'", "Bilinmeyen teslim biçimi: '{}'."),
     ("the channel '{}' no longer exists; choose another one", "'{}' kanalı artık yok; başka bir kanal seçin."),
     ("no {} channel is set up yet; add one on the Channels page", "Henüz bir {} kanalı kurulmadı; Kanallar sayfasından ekleyin."),
@@ -124,6 +152,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("'{}' jobs are not supported in Polymind; use an agent prompt", "'{}' işleri Polymind'da desteklenmiyor; bir ajan istemi kullanın."),
     ("the prompt is required", "İstem gerekli."),
     ("'{}' is not a model (use provider/model, polymind/free or polymind/auto)", "'{}' bir model değil (sağlayıcı/model, polymind/free ya da polymind/auto kullanın)."),
+    ("that model is not known to Polymind; pick one from the list", "Bu model Polymind'da tanımlı değil; listeden bir model seçin."),
     ("a name or a prompt is required", "Bir ad ya da istem gerekli."),
     ("trigger scripts are not supported in Polymind", "Tetikleyici betikler Polymind'da desteklenmiyor."),
     ("patch required", "Değişiklik bilgisi gerekli."),
@@ -136,6 +165,14 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("this one-time automation already ran; pick a new time to run it again", "Bu tek seferlik otomasyon zaten çalıştı; yeniden çalıştırmak için yeni bir zaman seçin."),
     ("the name must be at most {} characters", "Ad en fazla {} karakter olabilir."),
     ("the name must not contain line breaks", "Ad satır sonu içermemeli."),
+    ("the name must not contain invisible or text-direction characters", "Ad görünmeyen karakter ya da yazı yönü karakteri içermemeli."),
+    ("the cron expression must be at most {} characters", "Cron ifadesi en fazla {} karakter olabilir."),
+    ("the interval must be at most {} days", "Aralık en fazla {} gün olabilir."),
+    ("the time zone is not valid", "Saat dilimi geçerli değil."),
+    ("the thinking level is not valid", "Düşünme düzeyi geçerli değil."),
+    ("the time limit must be a number of seconds from 0 to {}", "Süre sınırı 0 ile {} saniye arasında bir sayı olmalı."),
+    ("{} must be text", "{} metin olmalı."),
+    ("{} must be true or false", "{} true ya da false olmalı."),
     ("the description must be at most {} characters", "Açıklama en fazla {} karakter olabilir."),
     ("the prompt must be at most {} characters", "İstem en fazla {} karakter olabilir."),
 ];
@@ -276,6 +313,27 @@ fn is_local_zone(tz: &str) -> bool {
     })
 }
 
+/// Does `tz` look like a time zone name ("Europe/Istanbul", "Turkey Standard Time", "Etc/GMT+12")?
+fn zone_name_ok(tz: &str) -> bool {
+    tz.chars().count() <= MAX_ZONE && !tz.contains("..") && tz.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '_' | '+' | '-' | '/' | '.' | ':' | '(' | ')'))
+}
+
+/// `tz` of a schedule or of the active hours: empty or this computer's own zone. `foreign` is the refusal of another one.
+fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
+    let tz = match v.get(key) {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(s)) => s.trim(),
+        Some(_) => return Err("the time zone is not valid".into()),
+    };
+    if !zone_name_ok(tz) {
+        return Err("the time zone is not valid".into());
+    }
+    if !is_local_zone(tz) {
+        return Err(format!("{foreign} (UTC{}); leave the time zone empty", local_offset()));
+    }
+    Ok(())
+}
+
 pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
     let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
     let s = match kind {
@@ -284,18 +342,21 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
             if expr.is_empty() {
                 return Err("a cron expression is required".into());
             }
-            if !is_local_zone(v.get("tz").and_then(Value::as_str).unwrap_or("")) {
-                return Err(format!("the schedule runs in this computer's time zone (UTC{}); leave the time zone empty", local_offset()));
+            if expr.chars().count() > MAX_CRON_EXPR {
+                return Err(format!("the cron expression must be at most {MAX_CRON_EXPR} characters"));
             }
+            check_zone(v, "tz", "the schedule runs in this computer's time zone")?;
             let s = Schedule::Cron { expr: expr.to_string() };
             // The parser's own text ("Component error: Number out of bounds") means nothing to the user and has no
             // translation: say what a cron expression looks like instead.
             match pm_gateway::validate_schedule(&s) {
                 Err(e) if e.contains("more than once a minute") => return Err(e),
-                Err(_) => {
+                // The parser also takes a sixth field (seconds first), which shifts every other field by one: a value
+                // the page never explains. Only five fields, or a nickname such as @daily.
+                Ok(()) if expr.starts_with('@') || expr.split_whitespace().count() == 5 => {}
+                _ => {
                     return Err(format!("'{expr}' is not a valid cron expression: use five fields (minute hour day month weekday), such as 0 9 * * 1-5"))
                 }
-                Ok(()) => {}
             }
             // A valid expression that matches no date (30 February) would be saved as "on" and never run.
             if pm_gateway::compute_next(&s, now_ms(), None).is_none() {
@@ -313,7 +374,10 @@ pub(crate) fn schedule_from_json(v: &Value) -> Result<Schedule, String> {
             if minutes.fract().abs() > 1e-9 {
                 return Err("the interval must be a whole number of minutes".into());
             }
-            Schedule::Every { minutes: minutes.round().clamp(1.0, u32::MAX as f64) as u32 }
+            if minutes > f64::from(MAX_INTERVAL_MINUTES) {
+                return Err(format!("the interval must be at most {} days", MAX_INTERVAL_MINUTES / (24 * 60)));
+            }
+            Schedule::Every { minutes: minutes.round() as u32 }
         }
         "at" => {
             let at = v.get("at").and_then(|e| e.as_str()).unwrap_or("");
@@ -358,9 +422,7 @@ fn active_hours_from_json(v: &Value) -> Result<Option<String>, String> {
     if pm_gateway::parse_active_hours(&spec).is_none() {
         return Err("active hours must look like 09:00 to 18:00".into());
     }
-    if !is_local_zone(v.get("timezone").and_then(Value::as_str).unwrap_or("")) {
-        return Err(format!("active hours follow this computer's time zone (UTC{}); leave the time zone empty", local_offset()));
-    }
+    check_zone(v, "timezone", "active hours follow this computer's time zone")?;
     Ok(Some(spec))
 }
 
@@ -475,6 +537,16 @@ fn next_run_in_hours(a: &Automation) -> Option<i64> {
         }
     }
     Some(n)
+}
+
+/// Why a delivery failed, for the reader: without the error-kind prefix, and in Turkish for a Turkish window.
+fn delivery_error_text(e: &str, turkish: bool) -> String {
+    let e = e.strip_prefix("invalid: ").unwrap_or(e);
+    if turkish {
+        tr_message(e)
+    } else {
+        e.to_string()
+    }
 }
 
 fn run_state(a: &Automation, runs: &[&AutomationRun], running_at: Option<i64>) -> RunState {
@@ -774,11 +846,13 @@ async fn session_target_of(ctx: &UiCtx, a: &Automation) -> (String, Option<Strin
 async fn build_job(ctx: &UiCtx, snap: &Snapshot, a: &Automation) -> Value {
     let meta = snap.meta.get(&a.id).cloned().unwrap_or_default();
     let runs = snap.runs_of(&a.id);
-    let st = run_state(a, &runs, snap.running.get(&a.id).copied());
+    let mut st = run_state(a, &runs, snap.running.get(&a.id).copied());
+    let turkish = crate::translate::prefers_turkish(ctx);
+    st.last_delivery_error = st.last_delivery_error.map(|e| delivery_error_text(&e, turkish));
     let (target, key) = session_target_of(ctx, a).await;
     let mut job = job_json(a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &snap.channels);
-    localize_seeded_name(&mut job, a, crate::translate::prefers_turkish(ctx));
+    localize_seeded_name(&mut job, a, turkish);
     job
 }
 
@@ -837,9 +911,10 @@ async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     });
     let sort_by = p_str(p, "sortBy").unwrap_or("nextRunAtMs");
     let desc = p_str(p, "sortDir") == Some("desc");
+    let turkish = crate::translate::prefers_turkish(ctx);
     jobs.sort_by(|a, b| {
         let ord = match sort_by {
-            "name" => a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase()),
+            "name" => name_key(a["name"].as_str().unwrap_or(""), turkish).cmp(&name_key(b["name"].as_str().unwrap_or(""), turkish)),
             "updatedAtMs" => a["updatedAtMs"].as_i64().cmp(&b["updatedAtMs"].as_i64()),
             // jobs without a next run go last in ascending order
             _ => a["nextRunAtMs"].as_i64().unwrap_or(i64::MAX).cmp(&b["nextRunAtMs"].as_i64().unwrap_or(i64::MAX)),
@@ -878,11 +953,13 @@ async fn one(ctx: &Arc<UiCtx>, gw: &Gateway, id: &str) -> RpcResult {
     let meta = load_meta(ctx, id).await;
     let runs = gw.list_automation_runs(Some(id)).await;
     let refs: Vec<&AutomationRun> = runs.iter().collect();
-    let st = run_state(&a, &refs, gw.running_automations().get(id).copied());
+    let mut st = run_state(&a, &refs, gw.running_automations().get(id).copied());
+    let turkish = crate::translate::prefers_turkish(ctx);
+    st.last_delivery_error = st.last_delivery_error.map(|e| delivery_error_text(&e, turkish));
     let (target, key) = session_target_of(ctx, &a).await;
     let mut job = job_json(&a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &channel_refs(gw).await);
-    localize_seeded_name(&mut job, &a, crate::translate::prefers_turkish(ctx));
+    localize_seeded_name(&mut job, &a, turkish);
     Ok(job)
 }
 
@@ -927,6 +1004,9 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
         }
     }
     let Some(d) = delivery.filter(|d| !d.is_null()) else { return Ok(Delivery::None) };
+    if !d.is_object() || d.get("mode").is_some_and(|m| !m.is_string()) {
+        return Err(RpcError::invalid("the delivery setting is not valid"));
+    }
     let mode = d.get("mode").and_then(|m| m.as_str()).unwrap_or("none");
     let to = d.get("to").and_then(|t| t.as_str()).map(str::trim).filter(|t| !t.is_empty());
     let channel = d.get("channel").and_then(|c| c.as_str()).map(str::trim).filter(|c| !c.is_empty());
@@ -945,15 +1025,70 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
         }
         "webhook" => {
             let url = to.ok_or_else(|| RpcError::invalid("a webhook address is required"))?;
-            let l = url.to_ascii_lowercase();
-            let no_host = url.split_once("://").is_none_or(|(_, rest)| rest.trim_start_matches('/').is_empty());
-            if !(l.starts_with("http://") || l.starts_with("https://")) || no_host || url.contains(char::is_whitespace) {
-                return Err(RpcError::invalid("the webhook address must start with http:// or https://"));
-            }
+            check_webhook_url(url)?;
             Delivery::Webhook { url: url.to_string() }
         }
         other => return Err(RpcError::invalid(format!("unknown delivery mode '{other}'"))),
     })
+}
+
+/// The address a run's result is sent to. The same rules as an outgoing address on the Channels page, checked when the
+/// automation is saved and not only when its first run fails to deliver.
+fn check_webhook_url(url: &str) -> Result<(), RpcError> {
+    use super::feat_channels::{http_url, private_network_url, unsafe_text_char, url_has_login};
+    let l = url.to_ascii_lowercase();
+    if !(l.starts_with("http://") || l.starts_with("https://")) {
+        return Err(RpcError::invalid("the webhook address must start with http:// or https://"));
+    }
+    if !http_url(url) {
+        return Err(RpcError::invalid("the webhook address must name a host"));
+    }
+    if url.chars().any(unsafe_text_char) {
+        return Err(RpcError::invalid("the webhook address is not a valid URL"));
+    }
+    if url_has_login(url) {
+        return Err(RpcError::invalid("the webhook address must not contain a user name or password"));
+    }
+    if private_network_url(url) {
+        return Err(RpcError::invalid("the webhook address must be on the public internet, not this computer or a private network").with_detail_code("private_network_url"));
+    }
+    Ok(())
+}
+
+/// A text setting: `None` when absent or null. Another type is refused: it used to count as "clear this setting".
+fn text_param<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.trim())),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be text"))),
+    }
+}
+
+/// An on/off setting: `None` when absent or null. `"false"` is refused: it used to save the automation as turned on.
+fn bool_param(p: &Value, k: &str) -> Result<Option<bool>, RpcError> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(RpcError::invalid(format!("{k} must be true or false"))),
+    }
+}
+
+/// Refuses a model or an agent Polymind does not know, when it differs from what is stored (an automation whose model
+/// was delisted can still be renamed or turned off).
+async fn check_known(ctx: &Arc<UiCtx>, a: &Automation, old: Option<&Automation>) -> Result<(), RpcError> {
+    if let Some(t) = a.target.as_ref().filter(|t| old.and_then(|o| o.target.as_ref()) != Some(*t)) {
+        super::polymind_accounts::check_target_known(ctx, t, "model")
+            .await
+            .map_err(|_| RpcError::invalid("that model is not known to Polymind; pick one from the list").with_detail_code("unknown_model"))?;
+    }
+    if let Some(id) = a.agent_profile_id.as_deref().filter(|id| old.and_then(|o| o.agent_profile_id.as_deref()) != Some(*id)) {
+        // by profile id or handle, as the engine looks it up
+        let plain = |s: &str| s.trim().trim_start_matches('@').to_lowercase();
+        if !ctx.load_agents().await.iter().any(|x| x.id == id || plain(&x.handle) == plain(id) || crate::convert::sanitize_agent_id(&x.handle) == id) {
+            return Err(RpcError::invalid("that agent does not exist"));
+        }
+    }
+    Ok(())
 }
 
 /// Payload -> (prompt, target, extras written into the side record).
@@ -970,6 +1105,9 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
         }
         other => return Err(RpcError::invalid(format!("'{other}' jobs are not supported in Polymind; use an agent prompt"))),
     };
+    if text.is_some_and(|t| !t.is_null() && !t.is_string()) {
+        return Err(RpcError::invalid("the prompt is required"));
+    }
     if let Some(t) = text.and_then(|t| t.as_str()) {
         if t.trim().is_empty() {
             return Err(RpcError::invalid("the prompt is required"));
@@ -981,20 +1119,29 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
     } else if !patch {
         return Err(RpcError::invalid("the prompt is required"));
     }
-    let opt_str = |k: &str| -> Option<Option<String>> {
-        pl.get(k).map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+    // absent: unchanged; null or empty: cleared
+    let opt_str = |k: &str| -> Result<Option<Option<String>>, RpcError> {
+        let v = text_param(pl, k)?.filter(|s| !s.is_empty()).map(str::to_string);
+        Ok(pl.get(k).map(|_| v))
     };
-    if let Some(m) = opt_str("model") {
+    if let Some(m) = opt_str("model")? {
         a.target = match m {
             None => None,
             Some(s) => Some(parse_target(&s).ok_or_else(|| RpcError::invalid(format!("'{s}' is not a model (use provider/model, polymind/free or polymind/auto)")))?),
         };
     }
-    if let Some(x) = opt_str("thinking") {
+    if let Some(x) = opt_str("thinking")? {
+        if x.as_deref().is_some_and(|s| s.chars().count() > MAX_THINKING || s.chars().any(char::is_control)) {
+            return Err(RpcError::invalid("the thinking level is not valid"));
+        }
         meta.thinking = x;
     }
     if let Some(v) = pl.get("timeoutSeconds") {
-        meta.timeout_seconds = v.as_f64();
+        let n = v.as_f64();
+        if !v.is_null() && !n.is_some_and(|n| (0.0..=MAX_TIMEOUT_SECONDS).contains(&n)) {
+            return Err(RpcError::invalid(format!("the time limit must be a number of seconds from 0 to {MAX_TIMEOUT_SECONDS}")));
+        }
+        meta.timeout_seconds = n;
     }
     for (k, slot) in [("lightContext", &mut meta.light_context), ("includeReasoning", &mut meta.include_reasoning), ("skipIfScratchEmpty", &mut meta.skip_if_scratch_empty)] {
         if let Some(v) = pl.get(k) {
@@ -1004,19 +1151,36 @@ fn apply_payload(pl: &Value, a: &mut Automation, meta: &mut Meta, patch: bool) -
     Ok(())
 }
 
-/// A typed name: trimmed, one line, at most [`MAX_NAME`] characters.
+/// Whether nothing of `s` can be seen: only spaces and zero-width joiners.
+fn looks_empty(s: &str) -> bool {
+    s.chars().all(|c| c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}'))
+}
+
+/// A typed name: trimmed, one line, visible, at most [`MAX_NAME`] characters.
 fn clean_name(n: &str) -> Result<String, RpcError> {
     let n = n.trim();
-    if n.is_empty() {
+    if looks_empty(n) {
         return Err(RpcError::invalid("a name is required"));
     }
     if n.chars().any(char::is_control) {
         return Err(RpcError::invalid("the name must not contain line breaks"));
     }
+    if n.chars().any(super::feat_channels::unsafe_text_char) {
+        return Err(RpcError::invalid("the name must not contain invisible or text-direction characters"));
+    }
     if n.chars().count() > MAX_NAME {
         return Err(RpcError::invalid(format!("the name must be at most {MAX_NAME} characters")));
     }
     Ok(n.to_string())
+}
+
+/// The name of an automation saved without one: the first line of its prompt, without the characters a typed name must
+/// not contain.
+fn name_from_prompt(text: &str) -> Option<String> {
+    text.lines()
+        .map(|l| l.chars().filter(|c| !super::feat_channels::unsafe_text_char(*c)).collect::<String>().trim().to_string())
+        .find(|l| !looks_empty(l))
+        .map(|l| truncate_chars(&l, 60))
 }
 
 fn clean_description(d: &str) -> Result<String, RpcError> {
@@ -1027,23 +1191,19 @@ fn clean_description(d: &str) -> Result<String, RpcError> {
     Ok(d.to_string())
 }
 
-fn agent_profile(v: &Value) -> Option<String> {
-    v.as_str().map(str::trim).filter(|s| !s.is_empty() && *s != "main").map(str::to_string)
+fn agent_profile(p: &Value) -> Result<Option<String>, RpcError> {
+    Ok(text_param(p, "agentId")?.filter(|s| !s.is_empty() && *s != "main").map(str::to_string))
 }
 
 async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     // The UI leaves the name out when the user did not type one: it is taken from the prompt.
-    let name = match p_str(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+    let name = match text_param(p, "name")?.filter(|n| !n.is_empty()) {
         Some(n) => clean_name(n)?,
         None => {
             let pl = p.get("payload").unwrap_or(&Value::Null);
             let text = pl.get("message").or_else(|| pl.get("text")).and_then(|t| t.as_str()).unwrap_or("");
-            let line = text.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-            if line.is_empty() {
-                return Err(RpcError::invalid("a name or a prompt is required"));
-            }
-            truncate_chars(line, 60)
+            name_from_prompt(text).ok_or_else(|| RpcError::invalid("a name or a prompt is required"))?
         }
     };
     let schedule = schedule_from_json(p.get("schedule").unwrap_or(&Value::Null)).map_err(RpcError::invalid)?;
@@ -1053,10 +1213,10 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut a = Automation {
         id: String::new(),
         name,
-        enabled: p.get("enabled").and_then(|e| e.as_bool()).unwrap_or(true),
+        enabled: bool_param(p, "enabled")?.unwrap_or(true),
         schedule,
         prompt: String::new(),
-        agent_profile_id: p.get("agentId").and_then(agent_profile),
+        agent_profile_id: agent_profile(p)?,
         target: None,
         cwd: project_dir_from(p.get("projectDir").unwrap_or(&Value::Null)).map_err(RpcError::invalid)?,
         delivery: Delivery::None,
@@ -1070,14 +1230,16 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let mut meta = Meta { created_at_ms: now_ms(), updated_at_ms: now_ms(), ..Default::default() };
     apply_payload(p.get("payload").unwrap_or(&Value::Null), &mut a, &mut meta, false)?;
-    meta.description = clean_description(p_str(p, "description").unwrap_or(""))?;
+    meta.description = clean_description(text_param(p, "description")?.unwrap_or(""))?;
     meta.delete_after_run = p.get("deleteAfterRun").and_then(|d| d.as_bool());
     if let Some(h) = p.get("activeHours").filter(|h| !h.is_null()) {
         a.active_hours = active_hours_from_json(h).map_err(RpcError::invalid)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
+    check_known(ctx, &a, None).await?;
     let session_target = p_str(p, "sessionTarget").unwrap_or("isolated");
     a.delivery = resolve_delivery(ctx, session_target, p_str(p, "sessionKey"), p.get("delivery")).await?;
+    let _writing = WRITES.lock().await;
     let saved = gw.save_automation(a).await?;
     if let Err(e) = save_meta(ctx, &saved.id, &meta).await {
         // half a job (no side record) would lose its description and "delete after run": take it back
@@ -1092,7 +1254,9 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     let id = id_param(p)?;
     let patch = p.get("patch").filter(|v| v.is_object()).ok_or_else(|| RpcError::invalid("patch required"))?;
+    let _writing = WRITES.lock().await;
     let mut a = gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
+    let before = a.clone();
     let mut meta = load_meta(ctx, &id).await;
     if let Some(rev) = p_str(p, "expectedConfigRevision") {
         let cur = if meta.updated_at_ms > 0 { meta.updated_at_ms } else { a.last_run_at.unwrap_or(1) };
@@ -1103,26 +1267,26 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if patch.get("trigger").is_some_and(|t| !t.is_null()) {
         return Err(RpcError::invalid("trigger scripts are not supported in Polymind"));
     }
-    if let Some(n) = patch.get("name").and_then(|n| n.as_str()) {
+    if let Some(n) = text_param(patch, "name")? {
         a.name = clean_name(n)?;
     }
-    if let Some(n) = patch.get("displayName").and_then(|n| n.as_str()) {
-        if !n.trim().is_empty() {
+    if let Some(n) = text_param(patch, "displayName")? {
+        if !n.is_empty() {
             a.name = clean_name(n)?;
         }
     }
-    if let Some(d) = patch.get("description").and_then(|d| d.as_str()) {
+    if let Some(d) = text_param(patch, "description")? {
         meta.description = clean_description(d)?;
     }
-    let enabled_patch = patch.get("enabled").and_then(|e| e.as_bool());
+    let enabled_patch = bool_param(patch, "enabled")?;
     if let Some(e) = enabled_patch {
         a.enabled = e;
     }
     if let Some(d) = patch.get("deleteAfterRun") {
         meta.delete_after_run = d.as_bool();
     }
-    if let Some(v) = patch.get("agentId") {
-        a.agent_profile_id = agent_profile(v);
+    if patch.get("agentId").is_some() {
+        a.agent_profile_id = agent_profile(patch)?;
     }
     if let Some(s) = patch.get("schedule") {
         let was_ended_one_shot = matches!(a.schedule, Schedule::At { .. }) && !a.enabled && a.last_run_at.is_some();
@@ -1154,6 +1318,10 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if let Some(pl) = patch.get("payload") {
         apply_payload(pl, &mut a, &mut meta, true)?;
         // `model: null` clears the model (handled above through opt_str); nothing else to do
+    }
+    check_known(ctx, &a, Some(&before)).await?;
+    if patch.get("delivery").is_some_and(|d| !d.is_null() && !d.is_object()) {
+        return Err(RpcError::invalid("the delivery setting is not valid"));
     }
     if patch.get("sessionTarget").is_some() || patch.get("delivery").is_some() || patch.get("sessionKey").is_some() {
         let current_target = session_target_of(ctx, &a).await;
@@ -1207,11 +1375,46 @@ fn merge_delivery(a: &Automation, patch: Option<&Value>, channels: &[ChannelRef]
 async fn remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     let id = id_param(p)?;
-    gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
-    gw.delete_automation(&id).await?;
+    let _writing = WRITES.lock().await;
+    let a = gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
+    REMOVED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(id.clone(), a.name);
+    // deleted first, so no new run starts; then the run that is going on is stopped
+    if let Err(e) = gw.delete_automation(&id).await {
+        REMOVED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+        return Err(e.into());
+    }
+    tokio::spawn(stop_removed_run(ctx.clone(), gw.clone(), id.clone()));
     let _ = ctx.deps.store.kv_delete(&format!("{META_PREFIX}{id}")).await;
     changed(ctx);
     Ok(json!({ "ok": true, "removed": true }))
+}
+
+/// Stops the run of an automation that was just deleted: it would go on working (and spending requests) for something
+/// the user removed. The run is found by the chat its runner reported, which can take a moment after it started; a run
+/// that was only asked for just before the delete gets a second to show up.
+async fn stop_removed_run(ctx: Arc<UiCtx>, gw: Arc<Gateway>, id: String) {
+    let since = Instant::now();
+    let mut seen = false;
+    loop {
+        if gw.running_automations().contains_key(&id) {
+            seen = true;
+            if let Some(sid) = gw.running_automation_session(&id) {
+                for (run, session, depth) in ctx.deps.engine.headless_runs() {
+                    if depth == 0 && session == sid {
+                        ctx.deps.engine.cancel(&run);
+                    }
+                }
+            }
+        } else if seen || since.elapsed() > Duration::from_secs(1) {
+            break;
+        }
+        // a runner that never reports its chat cannot be stopped from here; do not watch it for ever
+        if since.elapsed() > Duration::from_secs(600) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    REMOVED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
 async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -1290,7 +1493,7 @@ async fn run_entry(ctx: &UiCtx, r: &AutomationRun, next: Option<i64>, requested:
         o.insert("summary".into(), json!(x));
     }
     if let Some(x) = &r.delivery_error {
-        o.insert("deliveryError".into(), json!(x));
+        o.insert("deliveryError".into(), json!(delivery_error_text(x, crate::translate::prefers_turkish(ctx))));
     }
     if let Some(x) = &r.model {
         o.insert("model".into(), json!(x));
@@ -1451,9 +1654,33 @@ async fn board(ctx: &Arc<UiCtx>) -> RpcResult {
     Ok(json!({ "available": true, "now": now_ms(), "columns": { "scheduled": scheduled, "running": running, "done": done, "failed": failed }, "counts": counts }))
 }
 
-/// Search folding: lower case, and "İ" matches a typed "i" (Unicode lowers it to "i" plus a combining dot).
+/// Search folding: lower case, and the four Turkish i letters (İ, I, ı, i) match each other, so "ILIK" finds "ılık"
+/// and "istanbul" finds "İSTANBUL" whichever keyboard typed them.
 fn fold(s: &str) -> String {
-    s.to_lowercase().chars().filter(|c| *c != '\u{307}').collect()
+    s.chars()
+        .filter(|c| *c != '\u{307}')
+        .flat_map(|c| if matches!(c, 'İ' | 'I' | 'ı') { 'i'.to_lowercase() } else { c.to_lowercase() })
+        .collect()
+}
+
+/// Sort key of a name in alphabet order: ç after c, ı before i, ş after s ... Other accented letters sort with their
+/// plain letter, digits and signs before the letters, other scripts after them. "I" is ı for a Turkish reader.
+fn name_key(s: &str, turkish: bool) -> Vec<u32> {
+    const LETTERS: &str = "abcçdefgğhıijklmnoöpqrsştuüvwxyz";
+    let place = |c: char| LETTERS.chars().position(|l| l == c).map(|i| 1_000 + i as u32);
+    let mut out = Vec::with_capacity(s.len());
+    for c in s.chars() {
+        let lower: Vec<char> = match c {
+            'İ' => vec!['i'],
+            'I' if turkish => vec!['ı'],
+            c => c.to_lowercase().collect(),
+        };
+        for l in lower {
+            let plain = || super::sessions::fold_with(l.encode_utf8(&mut [0; 4]), true).0.chars().next().and_then(place);
+            out.push(place(l).or_else(plain).unwrap_or(if l < 'a' { l as u32 } else { 2_000 + l as u32 }));
+        }
+    }
+    out
 }
 
 fn truncate_chars(s: &str, n: usize) -> String {
@@ -1900,7 +2127,69 @@ mod tests {
     }
 
     #[test]
+    fn a_name_taken_from_the_prompt_follows_the_name_rules() {
+        assert_eq!(name_from_prompt("\u{7}bell\u{1b}[31mred").as_deref(), Some("bell[31mred"));
+        assert_eq!(name_from_prompt("\u{200B}\n\u{202E}\n  second line  \nthird").as_deref(), Some("second line"));
+        assert_eq!(name_from_prompt(" \u{200B}\u{200D} \n"), None);
+        assert_eq!(name_from_prompt("Çalışma özeti 👩‍💻").as_deref(), Some("Çalışma özeti 👩‍💻"));
+        for bad in ["\u{200B}\u{200B}", "\u{200D}", "a\u{202E}b", "a\u{FEFF}b"] {
+            assert!(clean_name(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(clean_name("👩‍💻 işler").unwrap(), "👩‍💻 işler", "emoji joiners stay");
+    }
+
+    #[test]
+    fn a_webhook_address_is_checked_when_saved() {
+        for bad in ["http://169.254.169.254/latest", "http://localhost:18964/", "http://127.0.0.1/x", "http://[::1]/", "http://10.0.0.1/", "http://2852039166/", "http://0/", "http://[::ffff:127.0.0.1]/", "http://x.localhost/"] {
+            let e = check_webhook_url(bad).unwrap_err();
+            assert_eq!(e.details.as_ref().and_then(|d| d["code"].as_str()), Some("private_network_url"), "{bad}");
+            assert_ne!(tr_message(&e.message), e.message);
+        }
+        for bad in ["http:///etc/passwd", "ftp://example.com/", "https://user:pw@example.com/", "https://exa\u{202E}mple.com/", "https://"] {
+            let e = check_webhook_url(bad).unwrap_err();
+            assert_ne!(tr_message(&e.message), e.message, "{bad}");
+        }
+        assert!(check_webhook_url("https://example.com/hook?x=1").is_ok());
+        assert_eq!(delivery_error_text("invalid: the webhook address is on this computer or a private network", true), "Webhook adresi bu bilgisayarda ya da özel bir ağda.");
+        assert_eq!(delivery_error_text("the webhook answered 500", true), "the webhook answered 500");
+    }
+
+    #[test]
+    fn odd_schedules_and_payloads_are_refused_with_a_text_in_both_languages() {
+        let long = format!("0 9 * * {}", "1,".repeat(200));
+        for bad in [
+            json!({ "kind": "cron", "expr": "0 0 9 * * *" }),
+            json!({ "kind": "cron", "expr": long }),
+            json!({ "kind": "cron", "expr": "0 9 * * *", "tz": "../../etc" }),
+            json!({ "kind": "cron", "expr": "0 9 * * *", "tz": 3 }),
+            json!({ "kind": "every", "everyMs": 1e300 }),
+        ] {
+            let e = schedule_from_json(&bad).unwrap_err();
+            assert_ne!(tr_message(&e), e, "{bad}");
+        }
+        assert!(schedule_from_json(&json!({ "kind": "every", "everyMs": 365i64 * 86_400_000 })).is_ok());
+        for bad in [json!({ "timeoutSeconds": -100 }), json!({ "timeoutSeconds": "5" }), json!({ "thinking": "x".repeat(65) }), json!({ "model": 7 })] {
+            let mut p = bad.clone();
+            (p["kind"], p["message"]) = (json!("agentTurn"), json!("m"));
+            let mut a = auto(Delivery::None, Schedule::Every { minutes: 5 }, true);
+            let e = apply_payload(&p, &mut a, &mut Meta::default(), true).unwrap_err();
+            assert_ne!(tr_message(&e.message), e.message, "{bad}");
+        }
+    }
+
+    #[test]
+    fn names_sort_in_alphabet_order() {
+        let mut v = vec!["Zebra", "ılık su", "Çay", "izin", "Cam", "ISPARTA", "9 iş", "Dağ", "Éclair", "Ελλάδα"];
+        v.sort_by_key(|s| name_key(s, true));
+        assert_eq!(v, ["9 iş", "Cam", "Çay", "Dağ", "Éclair", "ılık su", "ISPARTA", "izin", "Zebra", "Ελλάδα"]);
+        let mut v = vec!["Item", "Idea", "ice"];
+        v.sort_by_key(|s| name_key(s, false));
+        assert_eq!(v, ["ice", "Idea", "Item"]);
+    }
+
+    #[test]
     fn search_folds_turkish_dotted_i() {
+        assert!(fold("ılık su").contains(&fold("ILIK")) && fold("ISPARTA").contains(&fold("ıSPARTA")));
         assert!(fold("İstanbul raporu").contains(&fold("istanbul")));
         assert!(fold("ISTANBUL").contains("istanbul"));
     }

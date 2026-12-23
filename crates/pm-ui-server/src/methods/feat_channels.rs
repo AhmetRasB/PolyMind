@@ -101,6 +101,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("An allowed sender is not valid: at most 128 characters, without control or text-direction characters.", "İzinli gönderenlerden biri geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
     ("At most {} allowed senders.", "En fazla {} izinli gönderen eklenebilir."),
     ("The outgoing address must start with http:// or https:// and name a host.", "Giden adres http:// veya https:// ile başlamalı ve bir sunucu adı içermeli."),
+    ("The outgoing address must not contain a user name or password.", "Giden adres kullanıcı adı ya da parola içermemeli."),
     ("That model is not known to Polymind. Pick one from the list.", "Bu model Polymind'da tanımlı değil. Listeden bir model seçin."),
     ("The outgoing address must be on the public internet, not this computer or a private network.", "Giden adres bu bilgisayarda ya da özel bir ağda değil, genel internette olmalı."),
     ("The default destination is not valid: at most 128 characters, without control or text-direction characters.", "Varsayılan hedef geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
@@ -410,11 +411,12 @@ fn secret_word(k: &str) -> &'static str {
     }
 }
 
-/// Characters a name or id typed by the user must not contain: control characters (NUL, line breaks) and the
-/// invisible text-direction marks and overrides that can make a name read as something else (U+202E turns
-/// "ab\u{202E}evil" into "ablive"). The zero-width joiner stays allowed: emoji sequences use it.
-fn unsafe_text_char(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+/// Characters a name or id typed by the user must not contain: control characters (NUL, line breaks), the invisible
+/// text-direction marks and overrides that can make a name read as something else (U+202E turns "ab\u{202E}evil" into
+/// "ablive"), and invisible spaces that make two names look the same. The zero-width joiner stays allowed: emoji
+/// sequences use it. The same characters as the UI's name rule (lib/name-rule.ts).
+pub(super) fn unsafe_text_char(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{061C}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
 }
 
 fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
@@ -437,17 +439,23 @@ fn clean_secret(p: &Value, k: &str) -> Result<Option<String>, RpcError> {
     }
 }
 
-fn http_url(s: &str) -> bool {
+pub(super) fn http_url(s: &str) -> bool {
     let l = s.to_ascii_lowercase();
     let host = l.split_once("://").map(|(_, rest)| rest.split(['/', '?', '#']).next().unwrap_or("")).unwrap_or("");
     (l.starts_with("http://") || l.starts_with("https://")) && !host.is_empty() && !l.contains(char::is_whitespace) && s.len() <= 2048
+}
+
+/// Whether an address carries a user name or password (`https://user:pw@host/`): it would be stored and shown in plain
+/// text, so it is refused when saved.
+pub(super) fn url_has_login(s: &str) -> bool {
+    reqwest::Url::parse(s).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
 /// Whether an outgoing address points into this computer or a private network: loopback, private, link-local (cloud
 /// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, and names
 /// like `localhost`, `*.local` and `*.internal`. Read with the same parser the sender uses, so `http://2852039166/`
 /// and `http://0xa9fea9fe/` count as 169.254.169.254. An address that does not parse counts as private (refused).
-fn private_network_url(s: &str) -> bool {
+pub(super) fn private_network_url(s: &str) -> bool {
     use std::net::{IpAddr, Ipv4Addr};
     let Ok(u) = reqwest::Url::parse(s) else { return true };
     let Some(host) = u.host_str() else { return true };
@@ -579,6 +587,9 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                 } else {
                     if k == "url" && !http_url(v) {
                         return Err(RpcError::invalid("The outgoing address must start with http:// or https:// and name a host."));
+                    }
+                    if k == "url" && url_has_login(v) {
+                        return Err(RpcError::invalid("The outgoing address must not contain a user name or password."));
                     }
                     if k == "url" && private_network_url(v) {
                         return Err(RpcError::invalid("The outgoing address must be on the public internet, not this computer or a private network.").with_detail_code("private_network_url"));
@@ -909,6 +920,8 @@ mod tests {
         assert!(!http_url("https://"), "an address needs a host");
         assert!(!http_url("http:///path"));
         assert!(http_url("HTTP://example.com"));
+        assert!(url_has_login("https://user:pw@example.com/") && url_has_login("https://user@example.com/"));
+        assert!(!url_has_login("https://example.com/a@b"));
     }
 
     #[test]

@@ -457,7 +457,7 @@ fn split_terms(q: &str) -> Vec<Term> {
         }
         let raw = std::mem::take(cur);
         match raw.split_once(':') {
-            Some((k, v)) if !k.is_empty() => out.push(Term { key: Some(k.to_lowercase()), value: v.trim_matches('"').to_string() }),
+            Some((k, v)) if !k.is_empty() => out.push(Term { key: Some(super::sessions::fold_with(k, false).0), value: v.trim_matches('"').to_string() }),
             _ => out.push(Term { key: None, value: raw.trim_matches('"').to_string() }),
         }
     };
@@ -487,8 +487,37 @@ fn parse_count(v: &str) -> Option<f64> {
     num.parse::<f64>().ok().map(|n| n * mul)
 }
 
-/// Returns the matching sessions and the warnings for terms that were not understood.
-fn filter_sessions(sessions: Vec<SessionInfo>, query: &str) -> (Vec<SessionInfo>, Vec<String>) {
+/// Case and accents do not matter, and `İ` is an `i`: "model:OPENAİ" finds openai.
+fn fold(s: &str) -> String {
+    super::sessions::fold_with(s, true).0
+}
+
+/// A filter term the query language does not understand, in the reader's language.
+enum QueryWarning<'a> {
+    MissingValue(&'a str),
+    UnknownFilter(&'a str),
+    UnknownHas(&'a str),
+    BadNumber(&'a str),
+}
+
+impl QueryWarning<'_> {
+    fn text(&self, tr: bool) -> String {
+        let clip = |s: &str| s.chars().take(60).collect::<String>();
+        match (self, tr) {
+            (Self::MissingValue(k), false) => format!("Missing value for {k}"),
+            (Self::MissingValue(k), true) => format!("{k} filtresinin değeri eksik"),
+            (Self::UnknownFilter(k), false) => format!("Unknown filter: {}", clip(k)),
+            (Self::UnknownFilter(k), true) => format!("Bilinmeyen filtre: {}", clip(k)),
+            (Self::UnknownHas(v), false) => format!("Unknown has:{}", clip(v)),
+            (Self::UnknownHas(v), true) => format!("Bilinmeyen değer: has:{}", clip(v)),
+            (Self::BadNumber(k), false) => format!("Invalid number for {k}"),
+            (Self::BadNumber(k), true) => format!("{k} filtresinde geçersiz sayı"),
+        }
+    }
+}
+
+/// Returns the matching sessions and the warnings for terms that were not understood (in Turkish when `tr`).
+fn filter_sessions(sessions: Vec<SessionInfo>, query: &str, tr: bool) -> (Vec<SessionInfo>, Vec<String>) {
     let terms = split_terms(query);
     if terms.is_empty() {
         return (sessions, vec![]);
@@ -498,41 +527,41 @@ fn filter_sessions(sessions: Vec<SessionInfo>, query: &str) -> (Vec<SessionInfo>
     let mut grouped: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut single: Vec<(String, String)> = vec![];
     for t in &terms {
-        let v = t.value.to_lowercase();
+        let v = fold(&t.value);
         match t.key.as_deref() {
             None => single.push((String::new(), v)),
             Some(k @ ("channel" | "provider" | "model" | "tool")) => {
                 if v.is_empty() {
-                    warnings.push(format!("Missing value for {k}"));
+                    warnings.push(QueryWarning::MissingValue(k).text(tr));
                 } else {
                     grouped.entry(k.to_string()).or_default().push(v);
                 }
             }
             Some(k @ ("agent" | "chat" | "label" | "key" | "session" | "id" | "has" | "mintokens" | "maxtokens" | "minmessages" | "maxmessages")) => {
                 if v.is_empty() {
-                    warnings.push(format!("Missing value for {k}"));
+                    warnings.push(QueryWarning::MissingValue(k).text(tr));
                 } else {
                     single.push((k.to_string(), v));
                 }
             }
-            Some(k) => warnings.push(format!("Unknown filter: {k}")),
+            Some(k) => warnings.push(QueryWarning::UnknownFilter(k).text(tr)),
         }
     }
     for (k, v) in &single {
         match k.as_str() {
-            "has" if !["errors", "tools", "context", "usage", "model", "provider"].contains(&v.as_str()) => warnings.push(format!("Unknown has:{v}")),
-            "mintokens" | "maxtokens" | "minmessages" | "maxmessages" if parse_count(v).is_none() => warnings.push(format!("Invalid number for {k}")),
+            "has" if !["errors", "tools", "context", "usage", "model", "provider"].contains(&v.as_str()) => warnings.push(QueryWarning::UnknownHas(v).text(tr)),
+            "mintokens" | "maxtokens" | "minmessages" | "maxmessages" if parse_count(v).is_none() => warnings.push(QueryWarning::BadNumber(k).text(tr)),
             _ => {}
         }
     }
     let keep = |s: &SessionInfo| -> bool {
         for (k, v) in &single {
             let ok = match k.as_str() {
-                "" => s.label.to_lowercase().contains(v) || s.key.to_lowercase().contains(v),
-                "agent" => s.agent_id.as_deref().unwrap_or("").to_lowercase().contains(v),
+                "" => fold(&s.label).contains(v.as_str()) || fold(&s.key).contains(v.as_str()),
+                "agent" => fold(s.agent_id.as_deref().unwrap_or("")).contains(v.as_str()),
                 "chat" => false,
-                "label" => s.label.to_lowercase().contains(v),
-                "key" | "session" | "id" => s.key.to_lowercase().contains(v) || s.session_id.as_deref().unwrap_or("").to_lowercase().contains(v),
+                "label" => fold(&s.label).contains(v.as_str()),
+                "key" | "session" | "id" => fold(&s.key).contains(v.as_str()) || fold(s.session_id.as_deref().unwrap_or("")).contains(v.as_str()),
                 "has" => match v.as_str() {
                     "errors" => s.errors() > 0,
                     "tools" | "context" => false,
@@ -551,9 +580,9 @@ fn filter_sessions(sessions: Vec<SessionInfo>, query: &str) -> (Vec<SessionInfo>
         }
         for (k, vals) in &grouped {
             let any = vals.iter().any(|v| match k.as_str() {
-                "channel" => s.recs.iter().any(|r| r.source.to_lowercase().contains(v)),
-                "provider" => s.providers().iter().any(|p| p.to_lowercase().contains(v)),
-                "model" => s.models().iter().any(|m| m.to_lowercase().contains(v)),
+                "channel" => s.recs.iter().any(|r| fold(&r.source).contains(v.as_str())),
+                "provider" => s.providers().iter().any(|p| fold(p).contains(v.as_str())),
+                "model" => s.models().iter().any(|m| fold(m).contains(v.as_str())),
                 _ => false,
             });
             if !any {
@@ -631,7 +660,7 @@ async fn sessions_usage(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (matched, warnings) = if let Some(k) = &single_key {
         (unfiltered.into_iter().filter(|s| &s.key == k).collect::<Vec<_>>(), vec![])
     } else {
-        filter_sessions(unfiltered, &query)
+        filter_sessions(unfiltered, &query, crate::translate::prefers_turkish(ctx))
     };
     let selected: BTreeSet<String> = p_str_list(p, "selectedSessions").into_iter().collect();
     let scoped: Vec<&SessionInfo> = matched.iter().filter(|s| selected.is_empty() || selected.contains(&s.key)).collect();
@@ -651,7 +680,7 @@ async fn sessions_usage(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // calendar: every day, scoped to the same sessions (the page keeps the chart steady while days are picked)
     let cal_owned: Vec<UsageRecord> = match &calendar_sessions {
         Some(all) => {
-            let (m, _) = filter_sessions(all.iter().map(clone_info).collect(), &query);
+            let (m, _) = filter_sessions(all.iter().map(clone_info).collect(), &query, false);
             m.into_iter().filter(|s| selected.is_empty() || selected.contains(&s.key)).flat_map(|s| s.recs).collect()
         }
         None => vec![],
@@ -910,5 +939,40 @@ mod tests {
         assert_eq!(parse_count("2k"), Some(2000.0));
         assert_eq!(parse_count("1.5m"), Some(1_500_000.0));
         assert_eq!(parse_count("nope"), None);
+    }
+
+    #[test]
+    fn turkish_capitals_match_and_warnings_follow_the_language() {
+        let session = |id: &str, model: &str| SessionInfo {
+            key: id.into(),
+            label: "İŞ planı".into(),
+            session_id: None,
+            agent_id: None,
+            channel: "chat".into(),
+            updated_at: 0,
+            recs: vec![UsageRecord {
+                id: id.into(),
+                session_id: None,
+                model: model.parse().unwrap(),
+                input_tokens: 1,
+                output_tokens: 1,
+                cost_usd: 0.0,
+                ttft_ms: None,
+                duration_ms: 1,
+                ok: true,
+                error: None,
+                source: "chat".into(),
+                created_at: 0,
+            }],
+        };
+        let all = || vec![session("a", "groq/openai/gpt-oss-20b"), session("b", "gemini/gemini-flash")];
+        let found = |q: &str| filter_sessions(all(), q, false).0.into_iter().map(|s| s.key).collect::<Vec<_>>();
+        assert_eq!(found("model:OPENAİ"), ["a"]);
+        assert_eq!(found("PROVİDER:GEMİNİ"), ["b"]);
+        assert_eq!(found("\"iş PLANI\"").len(), 2);
+
+        let q = "foo:bar has:nonsense mintokens:abc provider:";
+        assert_eq!(filter_sessions(all(), q, false).1, ["Unknown filter: foo", "Missing value for provider", "Unknown has:nonsense", "Invalid number for mintokens"]);
+        assert_eq!(filter_sessions(all(), q, true).1, ["Bilinmeyen filtre: foo", "provider filtresinin değeri eksik", "Bilinmeyen değer: has:nonsense", "mintokens filtresinde geçersiz sayı"]);
     }
 }

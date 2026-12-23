@@ -286,3 +286,48 @@ export function mcpErrorHeadline(error: string): McpErrorHeadline {
   }
   return "other";
 }
+
+/** Why a folder typed for a catalog server (Filesystem and the like) cannot be used as it is (S2-157). */
+export type PathProblem = "flag" | "tilde" | "relative" | "windows" | "control";
+
+/**
+ * Checks a folder path before it goes on a server's command line. The server is started without a shell, so `~` is
+ * not expanded, a value that starts with "-" is read as an option, and a relative path is taken from the app's own
+ * working folder. Empty is not a problem here (required fields are checked on their own).
+ */
+export function pathParamProblem(value: string, windows: boolean): PathProblem | null {
+  const v = value.trim();
+  if (!v) {
+    return null;
+  }
+  // eslint-disable-next-line no-control-regex
+  if (/[\u0000-\u001f\u007f]/.test(v)) {
+    return "control";
+  }
+  if (v.startsWith("-")) {
+    return "flag";
+  }
+  if (v === "~" || v.startsWith("~/") || v.startsWith("~\\")) {
+    return "tilde";
+  }
+  const drive = /^[A-Za-z]:[\\/]/.test(v) || v.startsWith("\\\\");
+  if (windows) {
+    return drive ? null : "relative";
+  }
+  if (drive) {
+    return "windows";
+  }
+  return v.startsWith("/") ? null : "relative";
+}
+
+/** The `?view=` part of the Studio MCP address for a view: the marketplace is kept, the installed list is the default. */
+export function mcpViewSearch(search: string, view: "installed" | "market"): string {
+  const q = new URLSearchParams(search);
+  if (view === "market") {
+    q.set("view", "market");
+  } else {
+    q.delete("view");
+  }
+  const s = q.toString();
+  return s ? `?${s}` : "";
+}

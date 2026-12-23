@@ -7,7 +7,7 @@ import {
   snoozeVersion, startUpdateWatcher, updateBusy, updateCallError, updateState, updateWarning,
 } from "./store.ts";
 import { clampPercent, notesPreview, popupMode, runningBreakdown } from "./logic.ts";
-import { createPopupFocus, isPopupEscape } from "./popup-focus.ts";
+import { createPopupFocus, isPopupEscape, openInTopLayer } from "./popup-focus.ts";
 import { errorWords, kindLabel, percentText, sizeText, tu } from "./strings.ts";
 import "./update.css";
 
@@ -192,9 +192,16 @@ export function UpdateToast() {
         {(w) => {
           const running = () => w().running;
           let cancel: HTMLButtonElement | undefined;
-          let dialog: HTMLDivElement | undefined;
-          onSettled(() => cancel?.focus());
-          // aria-modal: Tab and Shift+Tab stay inside the dialog
+          let dialog: HTMLDialogElement | undefined;
+          onSettled(() => {
+            // Top layer: stays above any open modal (S2-137).
+            if (dialog) {
+              openInTopLayer(dialog);
+            }
+            cancel?.focus();
+          });
+          // Tab and Shift+Tab stay inside the dialog (showModal makes the page inert, but Tab can still reach the
+          // browser's own controls, and the fallback path has no inert page at all).
           const trapTab = (e: KeyboardEvent) => {
             if (e.key !== "Tab" || !dialog) {
               return;
@@ -215,26 +222,34 @@ export function UpdateToast() {
             }
           };
           return (
-            <div
-              class="pm-upd-backdrop"
-              onClick={cancelWarning}
+            <dialog
+              ref={dialog}
+              class="pm-upd-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="pm-upd-warn-title"
+              data-testid="update-warning"
+              // A click on the dimmed area lands on the <dialog> itself; clicks on the content land on the inner box.
+              onClick={(e) => {
+                if (e.target === dialog) {
+                  cancelWarning();
+                }
+              }}
+              // Esc on a modal <dialog> fires "cancel" and would close it natively; the store decides instead.
+              onCancel={(e) => {
+                e.preventDefault();
+                cancelWarning();
+              }}
               onKeyDown={(e) => {
                 if (e.key === "Escape") {
+                  e.preventDefault();
                   cancelWarning();
                 } else {
                   trapTab(e);
                 }
               }}
             >
-              <div
-                ref={dialog}
-                class="pm-upd-dialog"
-                role="alertdialog"
-                aria-modal="true"
-                aria-labelledby="pm-upd-warn-title"
-                data-testid="update-warning"
-                onClick={(e) => e.stopPropagation()}
-              >
+              <div class="pm-upd-dialog__box">
                 <h3 id="pm-upd-warn-title" class="pm-upd__title">
                   {running().total === 1 ? tu("warnTitleOne") : tu("warnTitle", { count: running().total })}
                 </h3>
@@ -252,7 +267,7 @@ export function UpdateToast() {
                   </button>
                 </div>
               </div>
-            </div>
+            </dialog>
           );
         }}
       </Show>

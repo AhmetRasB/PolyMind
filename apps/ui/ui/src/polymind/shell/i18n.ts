@@ -16,14 +16,16 @@ const en = {
     "The access token is wrong or from an earlier run. Polymind creates a new one every time it starts.",
   "link.step.desktop":
     "Desktop app: quit Polymind and start it again. It opens with the right link by itself.",
+  // The desktop app never prints an address (S0-11): only a server started from a terminal does, and a debug desktop
+  // build after the user allows its QA link.
   "link.step.browser":
-    "In a browser: open the exact address Polymind printed when it started, the whole link including the part after #token=.",
+    "In a browser: open the whole link, including the part after #token=, that the Polymind server printed in the terminal it was started from. The desktop app prints no link (a debug build does only after you allow it).",
   "link.step.then": "Then reload this page. You can also paste the token into the field above and press Connect.",
   "link.network.title": "Polymind cannot be reached",
   "link.network.summary": "Nothing answered at {host}. Polymind may have been closed.",
   "link.network.step.desktop": "Desktop app: start Polymind again.",
   "link.network.step.browser":
-    "In a browser: make sure Polymind is running, then open the address it printed when it started.",
+    "In a browser: make sure the Polymind server is running, then open the link it printed in its terminal.",
   "link.help.title": "How do I get in?",
 };
 
@@ -43,14 +45,14 @@ const tr: Record<keyof typeof en, string> = {
   "link.step.desktop":
     "Masaüstü uygulaması: Polymind'i kapatıp yeniden açın. Doğru bağlantıyla kendiliğinden açılır.",
   "link.step.browser":
-    "Tarayıcıda: Polymind başlarken yazdırdığı adresi, #token= sonrasındaki kısım dahil olduğu gibi açın.",
+    "Tarayıcıda: Polymind sunucusunun başlatıldığı terminale yazdığı bağlantıyı, #token= sonrasındaki kısım dahil tamamıyla açın. Masaüstü uygulaması bağlantı yazdırmaz (hata ayıklama sürümü yalnızca siz izin verince yazdırır).",
   "link.step.then":
     "Sonra bu sayfayı yenileyin. Gizli anahtarı yukarıdaki alana yapıştırıp Bağlan'a da basabilirsiniz.",
   "link.network.title": "Polymind'e ulaşılamıyor",
   "link.network.summary": "{host} adresinden yanıt gelmedi. Polymind kapatılmış olabilir.",
   "link.network.step.desktop": "Masaüstü uygulaması: Polymind'i yeniden başlatın.",
   "link.network.step.browser":
-    "Tarayıcıda: Polymind'in çalıştığından emin olun, sonra başlarken yazdırdığı adresi açın.",
+    "Tarayıcıda: Polymind sunucusunun çalıştığından emin olun, sonra terminaline yazdığı bağlantıyı açın.",
   "link.help.title": "Nasıl giriş yaparım?",
 };
 

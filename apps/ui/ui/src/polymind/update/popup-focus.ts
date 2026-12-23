@@ -51,3 +51,27 @@ export function createPopupFocus(opts: {
 export function isPopupEscape(event: Pick<KeyboardEvent, "key" | "defaultPrevented" | "isComposing">): boolean {
   return event.key === "Escape" && !event.defaultPrevented && !event.isComposing;
 }
+
+type TopLayerDialog = { open: boolean; showModal?: () => void; setAttribute(name: string, value: string): void };
+
+/**
+ * Opens the running-tasks warning in the browser's top layer. A plain fixed `<div>` with a z-index was drawn under any
+ * open `<dialog>` modal (those sit in the top layer, and the page behind them is inert), so the warning could not be
+ * seen or used. A dialog opened with showModal() later than the other one is drawn above it.
+ * Returns false when showModal is missing (old engines, tests): the dialog is then just marked open.
+ */
+export function openInTopLayer(dialog: TopLayerDialog): boolean {
+  if (dialog.open) {
+    return true;
+  }
+  if (typeof dialog.showModal === "function") {
+    try {
+      dialog.showModal();
+      return true;
+    } catch {
+      // not connected yet, or another engine refused: fall through
+    }
+  }
+  dialog.setAttribute("open", "");
+  return false;
+}

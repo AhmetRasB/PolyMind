@@ -35,12 +35,14 @@ import {
   cleanFreeTierNote,
   coolingUntil,
   customEndpointProblem,
+  delistedSummary,
   keyFormProblem,
   movedKeyOrder,
   needsKey,
   nextCooldownEnd,
   providerAllowance,
   providerExperimental,
+  providerMediaOnly,
   providerStatus,
   sanitizeDescription,
   searchMatches,
@@ -470,6 +472,9 @@ function ProviderRow(props: { p: ProviderView }) {
             <Show when={providerExperimental(props.p, models())}>
               <span class="pm-acc-badge pm-acc-badge--experimental" title={ta("experimentalNote")}>{ta("badgeExperimental")}</span>
             </Show>
+            <Show when={providerMediaOnly(props.p)}>
+              <span class="pm-acc-badge" title={ta("studioOnlyNote")}>{ta("badgeStudioOnly")}</span>
+            </Show>
             <Show when={props.p.auth === "none" && props.p.tier !== "local" && props.p.keys.length === 0}>
               <span class="pm-acc-badge pm-acc-badge--best-effort" title={ta("bestEffortNote")}>{ta("badgeBestEffort")}</span>
             </Show>
@@ -480,6 +485,15 @@ function ProviderRow(props: { p: ProviderView }) {
           </Show>
           <Show when={providerExperimental(props.p, models())}>
             <span class="settings-row__desc">{ta("experimentalNote")}</span>
+          </Show>
+          <Show when={delistedSummary(props.p)}>
+            {(d) => (
+              <span class="settings-row__desc pm-acc-meta">
+                {ta("delistedModels", {
+                  models: d().more > 0 ? `${d().names.join(", ")}, ${ta("delistedMore", { n: d().more })}` : d().names.join(", "),
+                })}
+              </span>
+            )}
           </Show>
           <span class="settings-row__desc pm-acc-meta">
             <Show when={usesKeys()}>

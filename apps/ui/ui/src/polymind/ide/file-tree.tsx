@@ -2,7 +2,9 @@
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { pi, type IdeKey } from "./i18n.ts";
-import { basename, dirname, folderStatuses, gitLetterClass, entryNameProblem, type EntryNameProblem } from "./logic.ts";
+import { getLocale } from "../../lib/reactive/i18n.ts";
+import { basename, dirname, folderStatuses, gitLetterClass, entryNameProblem, type EntryNameProblem, type TrashItem } from "./logic.ts";
+import { errorText } from "./api.ts";
 import type { IdeStore } from "./store.ts";
 import { IdeDialog } from "./ui.tsx";
 
@@ -13,6 +15,7 @@ export function FileTree(props: { store: IdeStore }) {
   const s = props.store;
   const [menu, setMenu] = createSignal<MenuState | null>(null);
   const [nameReq, setNameReq] = createSignal<NameRequest | null>(null);
+  const [trashOpen, setTrashOpen] = createSignal(false);
   const gitMap = createMemo(() => new Map(s.git().files.map((f) => [f.path, f.status])));
   const folderMap = createMemo(() => folderStatuses(s.git().files));
   let host: HTMLDivElement | undefined;
@@ -177,6 +180,9 @@ export function FileTree(props: { store: IdeStore }) {
         <button type="button" class="ide-iconbtn" title={pi("common.refresh")} onClick={() => void s.refreshAll()}>
           <Icon name="refresh" />
         </button>
+        <button type="button" class="ide-iconbtn" title={pi("trash.open")} aria-label={pi("trash.open")} onClick={() => setTrashOpen(true)}>
+          <Icon name="archiveRestore" />
+        </button>
       </div>
       <div class="ide-tree__rows">
         <Rows dir="" depth={0} />
@@ -228,7 +234,107 @@ export function FileTree(props: { store: IdeStore }) {
           />
         )}
       </Show>
+      <Show when={trashOpen()}>
+        <TrashDialog store={s} onClose={() => setTrashOpen(false)} />
+      </Show>
     </div>
+  );
+}
+
+/** Polymind trash of this project (S2-53): deleted and reverted items, restorable after the Undo toast is gone. */
+function TrashDialog(props: { store: IdeStore; onClose: () => void }) {
+  const [items, setItems] = createSignal<TrashItem[] | null>(null);
+  const [error, setError] = createSignal<string | null>(null);
+  // plain set, not a signal read: Solid batches writes, so a double click in one tick would see the old state
+  const restoring = new Set<string>();
+  const [busyIds, setBusyIds] = createSignal<ReadonlySet<string>>(new Set<string>());
+  const load = async () => {
+    setError(null);
+    try {
+      setItems(await props.store.listTrash());
+    } catch (e) {
+      setError(pi("trash.loadFailed", { error: errorText(e) }));
+      setItems((prev) => prev ?? []);
+    }
+  };
+  onSettled(() => {
+    void load();
+  });
+  const restore = async (item: TrashItem) => {
+    if (restoring.has(item.trashId)) {
+      return;
+    }
+    restoring.add(item.trashId);
+    setBusyIds(new Set(restoring));
+    const ok = await props.store.restoreTrash(item);
+    restoring.delete(item.trashId);
+    setBusyIds(new Set(restoring));
+    if (ok) {
+      setItems((prev) => (prev ?? []).filter((x) => x.trashId !== item.trashId));
+    } else {
+      void load(); // it may have gone elsewhere (another window restored it)
+    }
+  };
+  const when = (ms: number | null) => {
+    if (ms === null) {
+      return "";
+    }
+    try {
+      return new Intl.DateTimeFormat(String(getLocale()), { dateStyle: "short", timeStyle: "short" }).format(new Date(ms));
+    } catch {
+      return new Date(ms).toISOString();
+    }
+  };
+  return (
+    <IdeDialog
+      label={pi("trash.title")}
+      description={pi("trash.hint")}
+      width={560}
+      onClose={props.onClose}
+      footer={
+        <>
+          <button type="button" class="btn btn--sm" onClick={() => void load()}>
+            {pi("common.refresh")}
+          </button>
+          <button type="button" class="btn btn--sm primary" onClick={props.onClose}>
+            {pi("trash.close")}
+          </button>
+        </>
+      }
+    >
+      <Show when={error()}>{(m) => <p class="ide-hint ide-hint--error" role="alert">{m()}</p>}</Show>
+      <Show when={items() !== null} fallback={<p class="ide-hint" role="status">{pi("common.loading")}</p>}>
+        <Show when={(items() ?? []).length > 0} fallback={<p class="ide-hint">{pi("trash.empty")}</p>}>
+          <ul class="ide-trash" data-testid="ide-trash-list">
+            <For each={items() ?? []} keyed={(i) => i.trashId}>
+              {(item) => (
+                <li class="ide-trash__row">
+                  <span class="ide-trash__icon">
+                    <Icon name={item().kind === "directory" ? "folder" : "fileText"} />
+                  </span>
+                  <span class="ide-trash__path" title={item().path}>
+                    {item().path}
+                    <Show when={item().kind === "directory"}>
+                      <span class="ide-row__tag">{pi("trash.folder")}</span>
+                    </Show>
+                  </span>
+                  <span class="ide-trash__when">{when(item().deletedAtMs)}</span>
+                  <button
+                    type="button"
+                    class="btn btn--sm"
+                    disabled={busyIds().has(item().trashId)}
+                    aria-label={pi("trash.restoreAria", { name: basename(item().path) })}
+                    onClick={() => void restore(item())}
+                  >
+                    {pi("trash.restore")}
+                  </button>
+                </li>
+              )}
+            </For>
+          </ul>
+        </Show>
+      </Show>
+    </IdeDialog>
   );
 }
 

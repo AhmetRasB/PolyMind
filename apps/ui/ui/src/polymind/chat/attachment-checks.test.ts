@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import type { GatewayHelloOk } from "../../api/gateway.ts";
 
 const locale = vi.hoisted(() => ({ value: "en" }));
 vi.mock("../../lib/reactive/i18n.ts", () => ({ getLocale: () => locale.value }));
@@ -55,5 +56,16 @@ describe("chat attachment checks (S2-153)", () => {
     expect(attachmentCountRejection([...files(8), { selectionAnnotation: {} }, { workContext: {} }], policy)).toBeUndefined();
     expect(attachmentCountRejection(files(50), { attachments: { maxBytes: 1 } })).toBeUndefined();
     expect(attachmentCountRejection(files(50), undefined)).toBeUndefined();
+  });
+
+  it("reads maxCount from a hello policy typed by the protocol schema (S2-170)", () => {
+    const policy: NonNullable<GatewayHelloOk["policy"]> = {
+      maxPayload: 1,
+      maxBufferedBytes: 1,
+      tickIntervalMs: 1,
+      attachments: { maxCount: 2, maxBytes: 10 },
+    };
+    expect(attachmentCountRejection([{}, {}, {}], policy)).toBe("Too many attachments: at most 2 files per message.");
+    expect(attachmentCountRejection([{}, {}], policy)).toBeUndefined();
   });
 });

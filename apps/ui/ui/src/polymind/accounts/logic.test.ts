@@ -16,8 +16,10 @@ import {
   notReadyReason,
   parseDecimal,
   presetProblem,
+  delistedSummary,
   providerAllowance,
   providerExperimental,
+  providerMediaOnly,
   providerStatus,
   sameRouting,
   sanitizeDescription,
@@ -322,5 +324,32 @@ describe("presetUsers (S2-95)", () => {
     expect(presetUsers("speedy", aliases, defaults)).toEqual({ aliases: ["@fast", "@backup"], defaultModel: true, planModel: false });
     expect(presetUsers("unused", aliases, defaults)).toEqual({ aliases: [], defaultModel: false, planModel: false });
     expect(presetUsers("speedy", null, null)).toEqual({ aliases: [], defaultModel: false, planModel: false });
+  });
+});
+
+describe("S1-60 provider facts with no listed models", () => {
+  it("keeps the trial and experimental badges when the provider lists no models", () => {
+    expect(providerAllowance({ id: "trial-only", tier: "free", allowance: "trial" }, [])).toBe("trial");
+    expect(providerExperimental({ id: "bridge", experimental: true }, [])).toBe(true);
+  });
+  it("summarises delisted models newest first, with a hidden count", () => {
+    expect(delistedSummary({})).toBeNull();
+    expect(delistedSummary({ delisted: [] })).toBeNull();
+    expect(delistedSummary({ delisted: [{ id: "old", since: 1 }, { id: "new", since: 9 }] })).toEqual({ names: ["new", "old"], more: 0 });
+    const many = Array.from({ length: 7 }, (_, i) => ({ id: `m${i}`, since: i }));
+    expect(delistedSummary({ delisted: many })).toEqual({ names: ["m6", "m5", "m4", "m3", "m2"], more: 2 });
+  });
+});
+
+describe("S2-127 media-only providers", () => {
+  it("marks the built-in Studio-only providers, from the server flag or the catalog ids", () => {
+    for (const id of ["fal", "replicate", "runway", "elevenlabs"]) {
+      expect(providerMediaOnly({ id, builtin: true })).toBe(true);
+    }
+    expect(providerMediaOnly({ id: "groq", builtin: true })).toBe(false);
+    // a custom endpoint that happens to use the same id is not the catalog entry
+    expect(providerMediaOnly({ id: "fal", builtin: false })).toBe(false);
+    expect(providerMediaOnly({ id: "x", builtin: false, mediaOnly: true })).toBe(true);
+    expect(providerMediaOnly({ id: "fal", builtin: true, mediaOnly: false })).toBe(false);
   });
 });

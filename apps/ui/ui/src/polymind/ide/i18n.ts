@@ -67,7 +67,16 @@ const en = {
   "tree.createFailed": "Could not create it: {error}",
   "tree.renameFailed": "Could not rename it: {error}",
   "tree.deleteTitle": "Delete this?",
-  "tree.deleteMessage": "{name} is moved to the Polymind trash. You can undo it right after.",
+  "tree.deleteMessage": "{name} is moved to the Polymind trash. You can undo it right after, or restore it later from Trash in the Files toolbar.",
+  "trash.open": "Trash",
+  "trash.title": "Polymind trash",
+  "trash.hint": "Files and folders deleted or reverted in this project. Restore puts an item back where it was. Items stay here until you restore them.",
+  "trash.empty": "Nothing from this project is in the trash.",
+  "trash.restore": "Restore",
+  "trash.restoreAria": "Restore {name}",
+  "trash.folder": "folder",
+  "trash.loadFailed": "Could not read the trash: {error}",
+  "trash.close": "Close",
   "tree.deleteUnsaved": "Unsaved edits in open tabs ({n}) are lost: undo brings back only what is on disk.",
   "tree.deleted": "{name} deleted",
   "tree.undo": "Undo",
@@ -248,6 +257,10 @@ const en = {
   "err.terminalExited": "The terminal has ended.",
   "err.inputTooLarge": "The input is too large.",
   "err.trashGone": "This item is not in the Polymind trash any more.",
+  "err.unknownCause": "the system reported an error",
+  "err.details": "Details",
+  "err.generic": "Something went wrong.",
+  "review.markFailed": "Could not save the review mark: {error}",
   "err.searchPattern": "The search pattern is not valid.",
   "err.checkpoint": "A safety checkpoint could not be taken, so nothing was changed.",
   "err.parentMissing": "The parent folder does not exist.",
@@ -320,7 +333,16 @@ const tr: Record<Key, string> = {
   "tree.createFailed": "Oluşturulamadı: {error}",
   "tree.renameFailed": "Yeniden adlandırılamadı: {error}",
   "tree.deleteTitle": "Silinsin mi?",
-  "tree.deleteMessage": "{name} Polymind çöp kutusuna taşınır. Hemen ardından geri alabilirsin.",
+  "tree.deleteMessage": "{name} Polymind çöp kutusuna taşınır. Hemen ardından geri alabilir ya da daha sonra Dosyalar araç çubuğundaki Çöp kutusundan geri getirebilirsin.",
+  "trash.open": "Çöp kutusu",
+  "trash.title": "Polymind çöp kutusu",
+  "trash.hint": "Bu projede silinen ya da geri döndürülen dosya ve klasörler. Geri getir, öğeyi eski yerine koyar. Öğeler sen geri getirene kadar burada kalır.",
+  "trash.empty": "Bu projeden çöp kutusunda bir şey yok.",
+  "trash.restore": "Geri getir",
+  "trash.restoreAria": "{name} öğesini geri getir",
+  "trash.folder": "klasör",
+  "trash.loadFailed": "Çöp kutusu okunamadı: {error}",
+  "trash.close": "Kapat",
   "tree.deleteUnsaved": "Açık sekmelerdeki kaydedilmemiş düzenlemeler ({n}) kaybolur: geri alma yalnızca diskteki hâli geri getirir.",
   "tree.deleted": "{name} silindi",
   "tree.undo": "Geri al",
@@ -501,6 +523,10 @@ const tr: Record<Key, string> = {
   "err.terminalExited": "Terminal sona erdi.",
   "err.inputTooLarge": "Girdi çok büyük.",
   "err.trashGone": "Bu öğe artık Polymind çöp kutusunda değil.",
+  "err.unknownCause": "sistem bir hata bildirdi",
+  "err.details": "Ayrıntılar",
+  "err.generic": "Bir şeyler ters gitti.",
+  "review.markFailed": "İnceleme işareti kaydedilemedi: {error}",
   "err.searchPattern": "Arama kalıbı geçerli değil.",
   "err.checkpoint": "Güvenlik kontrol noktası alınamadı, bu yüzden hiçbir şey değiştirilmedi.",
   "err.parentMissing": "Üst klasör yok.",
@@ -546,6 +572,17 @@ const SERVER_ERRORS: [RegExp, Key][] = [
   [/^could not take a safety checkpoint/i, "err.checkpoint"],
   [/^parent folder does not exist$/i, "err.parentMissing"],
 ];
+
+/**
+ * A failed call split for display (S2-05): `known` is true when the message became UI text in the reader's language.
+ * An unknown git or OS message is not translated: the UI shows a translated headline and keeps the raw text folded
+ * under it.
+ */
+export function serverErrorParts(message: string): { text: string; known: boolean } {
+  const m = message.trim();
+  const text = serverErrorText(m);
+  return { text, known: text !== m };
+}
 
 /** The UI text for a server error message (English server text never reaches a Turkish screen for known errors). */
 export function serverErrorText(message: string): string {

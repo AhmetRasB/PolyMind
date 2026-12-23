@@ -176,3 +176,31 @@ export function utcOffsetAt(ms: number): string {
 export function hiddenCards(total: number | undefined, shown: number): number {
   return typeof total === "number" && total > shown ? total - shown : 0;
 }
+
+type JobCardLike = { jobId?: string; runningAtMs?: number | null };
+
+/** Whether the board still shows job `jobId` running (a card in Running, or a job card with a start time). */
+export function jobRunning(
+  board: { columns: Record<"scheduled" | "running" | "done" | "failed", readonly JobCardLike[]> } | null,
+  jobId: string,
+): boolean {
+  if (!board) {
+    return true;
+  }
+  const { columns } = board;
+  return (
+    columns.running.some((c) => c.jobId === jobId) ||
+    [...columns.scheduled, ...columns.done, ...columns.failed].some((c) => c.jobId === jobId && c.runningAtMs != null)
+  );
+}
+
+/**
+ * An "already running" note is about one job: it goes away once the board no longer shows that job running
+ * (S2-140). Other notes stay until dismissed or replaced.
+ */
+export function noticeAfterLoad<N extends { text: string; whileRunning?: string }>(
+  notice: N | null,
+  board: Parameters<typeof jobRunning>[0],
+): N | null {
+  return notice?.whileRunning && !jobRunning(board, notice.whileRunning) ? null : notice;
+}

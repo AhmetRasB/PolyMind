@@ -4,7 +4,7 @@ import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
 import { Icon } from "../../components/solid/icon.tsx";
 import { errorCode, errorText } from "./api.ts";
 import { pi } from "./i18n.ts";
-import { createTermFeed, type TermFeed } from "./logic.ts";
+import { createTermFeed, restoreActiveTerminal, restoreTerminalTitles, type TermFeed } from "./logic.ts";
 import type { IdeStore } from "./store.ts";
 import type { TermHandle } from "./terminal.ts";
 
@@ -32,7 +32,58 @@ function b64ToBytes(b64: string): Uint8Array {
 export function TerminalPanel(props: { store: IdeStore }) {
   const s = props.store;
   const [terms, setTerms] = createSignal<Term[]>([]);
-  const [active, setActive] = createSignal<string | null>(null);
+  const [active, setActiveSig] = createSignal<string | null>(null);
+  // The active terminal survives a reload (S2-58): the shells live on in the server, so the same one is shown again.
+  const activeKey = () => {
+    const r = s.root()?.root;
+    return r ? `polymind.ide.terminalActive.${r}` : null;
+  };
+  const setActive = (id: string | null) => {
+    setActiveSig(id);
+    const key = activeKey();
+    if (key) {
+      try {
+        if (id) {
+          sessionStorage.setItem(key, id);
+        } else {
+          sessionStorage.removeItem(key);
+        }
+      } catch {
+        // best effort
+      }
+    }
+  };
+  // Tab names stay the same after a reload or hide/show ("zsh 2" stays "zsh 2").
+  const titlesKey = () => {
+    const r = s.root()?.root;
+    return r ? `polymind.ide.terminalTitles.${r}` : null;
+  };
+  const saveTitles = (list: Term[]) => {
+    const key = titlesKey();
+    try {
+      if (key) {
+        sessionStorage.setItem(key, JSON.stringify(Object.fromEntries(list.map((t) => [t.id, t.title]))));
+      }
+    } catch {
+      // best effort
+    }
+  };
+  const savedTitles = (): unknown => {
+    const key = titlesKey();
+    try {
+      return key ? JSON.parse(sessionStorage.getItem(key) ?? "null") : null;
+    } catch {
+      return null;
+    }
+  };
+  const savedActive = () => {
+    const key = activeKey();
+    try {
+      return key ? sessionStorage.getItem(key) : null;
+    } catch {
+      return null;
+    }
+  };
   const [error, setError] = createSignal<string | null>(null);
   /** Terminals that printed something: until then the screen says the shell is starting (a login shell can be slow). */
   const [started, setStarted] = createSignal<Record<string, true>>({});
@@ -183,7 +234,11 @@ export function TerminalPanel(props: { store: IdeStore }) {
       }
       feedFor(r.terminalId);
       const title = `${shellName(r.shell)} ${++counter}`;
-      setTerms((list) => [...list, { id: r.terminalId, title, exited: false }]);
+      setTerms((list) => {
+        const next = [...list, { id: r.terminalId, title, exited: false }];
+        saveTitles(next);
+        return next;
+      });
       setActive(r.terminalId);
     } catch (e) {
       setError(errorCode(e).code === "TERMINAL_LIMIT" ? pi("terminal.limit") : errorText(e));
@@ -205,6 +260,7 @@ export function TerminalPanel(props: { store: IdeStore }) {
     setError(null);
     const rest = terms().filter((t) => t.id !== id);
     setTerms(rest);
+    saveTitles(rest);
     if (active() === id) {
       setActive(rest.at(-1)?.id ?? null);
     }
@@ -238,8 +294,11 @@ export function TerminalPanel(props: { store: IdeStore }) {
           for (const t of mine) {
             feedFor(t.terminalId);
           }
-          setTerms(mine.map((t) => ({ id: t.terminalId, title: `${shellName(t.shell)} ${++counter}`, exited: false })));
-          setActive(mine[0]?.terminalId ?? null);
+          const named = restoreTerminalTitles(mine.map((t) => ({ id: t.terminalId, shell: shellName(t.shell) })), savedTitles());
+          counter = named.counter;
+          setTerms(named.list.map((t) => ({ ...t, exited: false })));
+          saveTitles(named.list.map((t) => ({ ...t, exited: false })));
+          setActive(restoreActiveTerminal(mine.map((t) => t.terminalId), savedActive()));
         } else {
           await open();
         }

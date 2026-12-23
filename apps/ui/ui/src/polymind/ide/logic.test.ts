@@ -22,6 +22,10 @@ import {
   lineDiffCounts,
   movedPath,
   normalizeLinkedPath,
+  parseSideTab,
+  parseTrashList,
+  restoreActiveTerminal,
+  restoreTerminalTitles,
   parseUnifiedDiff,
   reverseApplyDiff,
   revertHunk,
@@ -343,5 +347,57 @@ describe("createTermFeed", () => {
     f.push(null, "a");
     f.push(null, "a");
     expect(out).toEqual(["a", "a"]);
+  });
+});
+
+describe("parseTrashList (S2-53)", () => {
+  it("keeps valid rows, newest first, and reads folders", () => {
+    const rows = parseTrashList({
+      items: [
+        { trashId: "a", path: "old.txt", deletedAtMs: 10, kind: "file" },
+        { trashId: "b", path: "dir", deletedAtMs: 20, kind: "directory" },
+        { trashId: "", path: "x" },
+        { trashId: "c" },
+        { trashId: "d", path: "no-time.txt", deletedAtMs: "soon" },
+      ],
+    });
+    expect(rows).toEqual([
+      { trashId: "b", path: "dir", deletedAtMs: 20, kind: "directory" },
+      { trashId: "a", path: "old.txt", deletedAtMs: 10, kind: "file" },
+      { trashId: "d", path: "no-time.txt", deletedAtMs: null, kind: "file" },
+    ]);
+  });
+  it("gives an empty list for odd answers", () => {
+    expect(parseTrashList(null)).toEqual([]);
+    expect(parseTrashList({ items: "x" })).toEqual([]);
+  });
+});
+
+describe("panel state after a reload (S2-58)", () => {
+  it("reads only known side tabs", () => {
+    expect(parseSideTab("changes")).toBe("changes");
+    expect(parseSideTab("search")).toBe("search");
+    expect(parseSideTab("trash")).toBeNull();
+    expect(parseSideTab(null)).toBeNull();
+  });
+  it("shows the terminal that was active when it still runs", () => {
+    expect(restoreActiveTerminal(["a", "b", "c"], "b")).toBe("b");
+    expect(restoreActiveTerminal(["a", "c"], "b")).toBe("a");
+    expect(restoreActiveTerminal([], "b")).toBeNull();
+    expect(restoreActiveTerminal(["a"], null)).toBe("a");
+  });
+});
+
+describe("terminal tab names after a reload (S2-58)", () => {
+  it("keeps saved names and numbers new ones after the highest", () => {
+    const r = restoreTerminalTitles(
+      [{ id: "a", shell: "zsh" }, { id: "b", shell: "zsh" }, { id: "c", shell: "bash" }],
+      { a: "zsh 2", b: "zsh 5" },
+    );
+    expect(r.list).toEqual([{ id: "a", title: "zsh 2" }, { id: "b", title: "zsh 5" }, { id: "c", title: "bash 6" }]);
+    expect(r.counter).toBe(6);
+  });
+  it("numbers from 1 with nothing saved", () => {
+    expect(restoreTerminalTitles([{ id: "a", shell: "zsh" }], null)).toEqual({ list: [{ id: "a", title: "zsh 1" }], counter: 1 });
   });
 });

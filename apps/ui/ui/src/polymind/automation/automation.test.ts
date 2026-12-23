@@ -12,6 +12,8 @@ import {
   durationText,
   formatWhen,
   hiddenCards,
+  jobRunning,
+  noticeAfterLoad,
   runRefusal,
   scheduleSummary,
   utcOffsetAt,
@@ -234,5 +236,25 @@ describe("Runs in: automation run chats", () => {
   it("cuts long prompts at 60 characters like the server", () => {
     const long = "x".repeat(80);
     expect(automationRunMatcher([long])("x".repeat(60))).toBe(true);
+  });
+});
+
+describe("the \"already running\" note (S2-140)", () => {
+  const board = (running: { jobId?: string; runningAtMs?: number | null }[], scheduled: { jobId?: string; runningAtMs?: number | null }[] = []) => ({
+    columns: { scheduled, running, done: [], failed: [] },
+  });
+  it("tells whether a job still runs", () => {
+    expect(jobRunning(board([{ jobId: "a" }]), "a")).toBe(true);
+    expect(jobRunning(board([], [{ jobId: "a", runningAtMs: 5 }]), "a")).toBe(true);
+    expect(jobRunning(board([], [{ jobId: "a", runningAtMs: null }]), "a")).toBe(false);
+    expect(jobRunning(board([{ jobId: "b" }]), "a")).toBe(false);
+  });
+  it("goes away once its job is no longer running, and other notes stay", () => {
+    const note = { tone: "danger", text: "already running", whileRunning: "a" };
+    expect(noticeAfterLoad(note, board([{ jobId: "a" }]))).toBe(note);
+    expect(noticeAfterLoad(note, board([]))).toBeNull();
+    const other = { tone: "danger", text: "outside active hours" };
+    expect(noticeAfterLoad(other, board([]))).toBe(other);
+    expect(noticeAfterLoad(null, board([]))).toBeNull();
   });
 });

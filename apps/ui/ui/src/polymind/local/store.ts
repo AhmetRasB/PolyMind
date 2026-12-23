@@ -44,7 +44,11 @@ export type RecModel = {
   embedding: boolean;
   uncensored: boolean;
   license: string;
+  /** `license` in Turkish (pm-local recommend.rs); missing on an older server. */
+  licenseTr?: string;
   note: string;
+  /** `note` in Turkish ("" when there is no note); missing on an older server. */
+  noteTr?: string;
   useCases: UseCaseId[];
   quality: number;
   fit: Fit;

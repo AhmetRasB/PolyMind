@@ -463,6 +463,32 @@ export function providerExperimental(
   return p.experimental === true || (models ?? []).some((m) => m.provider === p.id && (m.tags ?? []).includes("experimental"));
 }
 
+/** Built-in catalog providers marked `"mediaOnly": true` (catalog/providers.json), for servers that do not say so. */
+const MEDIA_ONLY_IDS: ReadonlySet<string> = new Set(["fal", "replicate", "runway", "elevenlabs"]);
+
+/** A provider for Studio only (S2-127): the server says so, or it is one of the built-in media-only catalog entries. */
+export function providerMediaOnly(p: { id: string; builtin: boolean; mediaOnly?: boolean | null }): boolean {
+  return p.mediaOnly === true || (p.mediaOnly == null && p.builtin && MEDIA_ONLY_IDS.has(p.id));
+}
+
+/** How many delisted model names the provider card shows before "N more". */
+const DELISTED_SHOWN = 5;
+
+/**
+ * The models a provider no longer lists (S1-60), newest first, as one short line: the first DELISTED_SHOWN names
+ * and how many more are hidden. Null when there are none or the server does not send them.
+ */
+export function delistedSummary(
+  p: { delisted?: readonly { id: string; since: number }[] | null },
+): { names: string[]; more: number } | null {
+  const list = (p.delisted ?? []).filter((d) => typeof d?.id === "string" && d.id.trim() !== "");
+  if (list.length === 0) {
+    return null;
+  }
+  const sorted = [...list].sort((a, b) => (b.since ?? 0) - (a.since ?? 0) || a.id.localeCompare(b.id));
+  return { names: sorted.slice(0, DELISTED_SHOWN).map((d) => d.id), more: Math.max(0, sorted.length - DELISTED_SHOWN) };
+}
+
 /**
  * What still points at preset `slug` (aliases, the default and plan models), so deleting it can warn first: those
  * would stop working. Targets read `preset/<slug>` (convert.rs target_to_string).

@@ -18,7 +18,8 @@ import {
   type TreeEntry,
 } from "./api.ts";
 import { pi } from "./i18n.ts";
-import { ancestors, basename, dirname, diskAction, ideTabId, joinPath, movedPath, reverseApplyDiff, diffIsTruncated } from "./logic.ts";
+import { showErrorToast } from "./error-toast.ts";
+import { ancestors, basename, dirname, diskAction, ideTabId, joinPath, movedPath, parseSideTab, parseTrashList, reverseApplyDiff, diffIsTruncated, type TrashItem } from "./logic.ts";
 import type { TextEditor } from "./editor.ts";
 
 export type SideTab = "files" | "search" | "changes";
@@ -84,7 +85,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
   const [tabs, setTabs] = sig<IdeTab[]>([]);
   const [activeId, setActiveId] = sig<string | null>(null);
   const [files, setFiles] = sig<Record<string, FileState>>({});
-  const [sideTab, setSideTab] = sig<SideTab>("files");
+  const [sideTab, setSideTabSig] = sig<SideTab>("files");
   const [changes, setChanges] = sig<ChangesResult | null>(null);
   const [changesError, setChangesError] = sig<string | null>(null);
   const [changeSource, setChangeSource] = sig<ChangeSource>("session");
@@ -132,6 +133,19 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
 
   // The terminal panel stays open across a reload or a reconnect (its shells live on in the server).
   const terminalKey = (r: string) => `polymind.ide.terminal.${r}`;
+  // The side tab (Files, Search, Changes) of each project survives a reload too (S2-58).
+  const sideKey = (r: string) => `polymind.ide.side.${r}`;
+  function setSideTab(tab: SideTab) {
+    setSideTabSig(tab);
+    const r = root();
+    if (r) {
+      try {
+        localStorage.setItem(sideKey(r.root), tab);
+      } catch {
+        // best effort
+      }
+    }
+  }
   function setTerminalOpen(open: boolean) {
     setTerminalOpenSig(open);
     const r = root();
@@ -155,6 +169,10 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       try {
         if (localStorage.getItem(terminalKey(info.root)) === "1") {
           setTerminalOpenSig(true);
+        }
+        const side = parseSideTab(localStorage.getItem(sideKey(info.root)));
+        if (side) {
+          setSideTabSig(side);
         }
       } catch {
         // best effort
@@ -498,7 +516,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         toast("warning", pi("conflict.saveRefused"));
       } else {
         patchFile(path, { saving: false });
-        toast("error", pi("save.failed", { error: errorText(e) }));
+        showErrorToast("save.failed", e);
       }
       return false;
     }
@@ -562,7 +580,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       void ensureFileList(true);
       void loadGit();
     } catch (e) {
-      toast("error", pi("tree.createFailed", { error: errorText(e) }));
+      showErrorToast("tree.createFailed", e);
     }
   }
 
@@ -618,7 +636,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       void loadGit();
       persistTabs();
     } catch (e) {
-      toast("error", pi("tree.renameFailed", { error: errorText(e) }));
+      showErrorToast("tree.renameFailed", e);
     }
   }
 
@@ -653,7 +671,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
         onAction: () => void undoDelete(r.trashId, path),
       });
     } catch (e) {
-      toast("error", pi("tree.deleteFailed", { error: errorText(e) }));
+      showErrorToast("tree.deleteFailed", e);
     }
   }
 
@@ -665,7 +683,27 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       void loadGit();
       toast("success", pi("tree.restored", { name: basename(path) }));
     } catch (e) {
-      toast("error", pi("tree.restoreFailed", { error: errorText(e) }));
+      showErrorToast("tree.restoreFailed", e);
+    }
+  }
+
+  /** The project's Polymind trash (S2-53): items deleted or reverted here, restorable after the Undo toast is gone. */
+  async function listTrash(): Promise<TrashItem[]> {
+    return parseTrashList(await call<unknown>("polymind.ide.trash.list"));
+  }
+
+  /** Puts one trash item back; true when it worked (the failure is shown as a toast). */
+  async function restoreTrash(item: TrashItem): Promise<boolean> {
+    try {
+      await call("polymind.ide.trash.restore", { trashId: item.trashId });
+      await loadDir(dirname(item.path));
+      void ensureFileList(true);
+      void loadGit();
+      toast("success", pi("tree.restored", { name: basename(item.path) }));
+      return true;
+    } catch (e) {
+      showErrorToast("tree.restoreFailed", e);
+      return false;
     }
   }
 
@@ -681,7 +719,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     try {
       await call("polymind.ide.openIn", { app, path, ...(line ? { line } : {}) });
     } catch (e) {
-      toast("error", pi("openIn.failed", { error: errorText(e) }));
+      showErrorToast("openIn.failed", e);
     }
   }
 
@@ -767,7 +805,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       const r = await call<{ reviewed?: Record<string, string> }>("polymind.ide.reviewed.set", { ...(key ? { sessionKey: key } : {}), path, hash });
       setReviewedMap(r.reviewed ?? {});
     } catch (e) {
-      toast("error", errorText(e));
+      showErrorToast("review.markFailed", e);
     }
   }
 
@@ -781,7 +819,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       await call("polymind.ide.checkpoint.take", { sessionKey: key, label });
       return true;
     } catch (e) {
-      toast("error", pi("review.checkpointFailed", { error: errorText(e) }));
+      showErrorToast("review.checkpointFailed", e);
       return false;
     }
   }
@@ -806,7 +844,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       toast("success", pi("review.revertedAll", { n: cp.number }));
       await refreshAll(true);
     } catch (e) {
-      toast("error", pi("review.revertFailed", { error: errorText(e) }));
+      showErrorToast("review.revertFailed", e);
     }
   }
 
@@ -891,7 +929,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
           }
           await refreshAll(true);
         } catch (e) {
-          toast("error", pi("review.undoFailed", { error: errorText(e) }));
+          showErrorToast("review.undoFailed", e);
         }
       };
       const canUndo = trashId !== null || beforeText !== null;
@@ -908,7 +946,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
       await refreshAll(true);
       return true;
     } catch (e) {
-      toast("error", pi("review.revertFailed", { error: errorText(e) }));
+      showErrorToast("review.revertFailed", e);
       return false;
     }
   }
@@ -1124,6 +1162,8 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     createEntry,
     renameEntry,
     deleteEntry,
+    listTrash,
+    restoreTrash,
     copyPath,
     openExternally,
     loadChanges,

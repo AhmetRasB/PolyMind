@@ -11,6 +11,7 @@ type Entry = readonly [en: string, tr: string];
 const S = {
   unavailable: ["Local models are not available on this gateway.", "Yerel modeller bu ağ geçidinde kullanılamıyor."],
   reconnecting: ["Connecting to Polymind… Local models show again when the connection is back.", "Polymind'e bağlanılıyor… Bağlantı gelince yerel modeller yeniden görünür."],
+  reconnectingInline: ["Reconnecting to Polymind… What you typed stays here; actions work again once the connection is back.", "Polymind'e yeniden bağlanılıyor… Yazdıklarınız burada kalır; bağlantı gelince işlemler yeniden çalışır."],
   loading: ["Detecting your hardware…", "Donanımınız algılanıyor…"],
   retry: ["Retry", "Yeniden dene"],
   refresh: ["Refresh", "Yenile"],
@@ -218,26 +219,11 @@ const S = {
 
 export type LocalStringKey = keyof typeof S;
 
-// Catalog notes and licences come from pm-local in English; their Turkish forms (unknown text stays as it is).
-const CATALOG_TR: Record<string, string> = {
-  "mixture of experts: big-model quality at small-model speed": "uzmanlar karışımı: küçük model hızında büyük model kalitesi",
-  "mixture of experts: fast for its size": "uzmanlar karışımı: boyutuna göre hızlı",
-  "workstation class": "iş istasyonu sınıfı",
-  "agentic coding model: tool calling, long context": "ajan tipi kodlama modeli: araç çağırma, uzun bağlam",
-  "good at OCR / documents": "metin tanıma (OCR) ve belgelerde iyi",
-  "tiny, English": "çok küçük, İngilizce",
-  "default choice for RAG, English": "RAG için varsayılan seçim, İngilizce",
-  "multilingual (good for Turkish), long inputs": "çok dilli (Türkçe için iyi), uzun girdiler",
-  "multilingual, 100+ languages": "çok dilli, 100'den fazla dil",
-  "multilingual, best retrieval quality here": "çok dilli, buradaki en iyi arama kalitesi",
-  "community model without safety refusals": "güvenlik retleri kaldırılmış topluluk modeli",
-  "see model page": "model sayfasına bakın",
-  "community / see model page": "topluluk / model sayfasına bakın",
-};
-
+// Catalog notes and licences come from pm-local in both languages (`note` / `noteTr`, `license` / `licenseTr`, see
+// pm-local recommend.rs). A server without the Turkish field falls back to the English text.
 /** A catalog note or licence in the UI language. */
-export function catalogText(text: string): string {
-  return getLocale() === "tr" ? (CATALOG_TR[text] ?? text) : text;
+export function catalogText(en: string, tr?: string | null): string {
+  return getLocale() === "tr" && tr ? tr : en;
 }
 
 export function tl(key: LocalStringKey, params?: Record<string, string | number>): string {

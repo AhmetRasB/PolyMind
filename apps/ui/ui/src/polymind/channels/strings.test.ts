@@ -37,3 +37,14 @@ describe("channel warning and code texts (S2-151, S2-172)", () => {
     }
   });
 });
+
+describe("discard-changes dialog texts (S2-21)", () => {
+  it("exist in English and Turkish", () => {
+    for (const key of ["discardTitle", "discardBody", "discardConfirm", "keepEditing"] as const) {
+      locale.value = "en";
+      const en = tc(key);
+      locale.value = "tr";
+      expect(tc(key)).not.toBe(en);
+    }
+  });
+});

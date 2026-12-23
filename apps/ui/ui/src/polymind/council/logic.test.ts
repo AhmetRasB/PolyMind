@@ -80,7 +80,10 @@ describe("errors", () => {
     expect(councilErrorText(coded("unknown run", "COUNCIL_UNKNOWN_RUN"))).not.toMatch(/unknown run/u);
     expect(councilErrorText(coded("prompt too long", "COUNCIL_PROMPT_TOO_LONG"))).toContain("60");
     expect(councilErrorText(coded("project folder not found: /x", "COUNCIL_PROJECT_NOT_FOUND"))).not.toMatch(/^project folder/u);
-    expect(councilErrorText(coded("at least one step must stay active", "COUNCIL_INVALID_ROLES"))).not.toMatch(/^at least/u);
+    expect(councilErrorText(coded("at least one step must stay active", "COUNCIL_NO_ACTIVE_STEP"))).not.toMatch(/^at least/u);
+    // S2-180: only COUNCIL_NO_ACTIVE_STEP reads "at least one role must stay active"
+    expect(councilErrorKey(coded("at least one step must stay active", "COUNCIL_NO_ACTIVE_STEP"))).toBe("errNoActiveStep");
+    expect(councilErrorKey(coded("roles must be an object", "COUNCIL_INVALID_ROLES"))).toBe("errInvalidRoles");
     // a Turkish (or any other) server text with a known code reads the same
     expect(councilErrorText(coded("bilinmeyen çalıştırma", "COUNCIL_UNKNOWN_RUN"))).toBe(councilErrorText(coded("unknown run", "COUNCIL_UNKNOWN_RUN")));
     expect(councilErrorText(coded("no plan: run a discussion first", "COUNCIL_NO_PLAN"))).not.toMatch(/^no plan/u);

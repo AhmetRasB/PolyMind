@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { allowListText, allowsEveryone, channelErrorKey, isOfflineError, modelPresetKey, parseAllowList, saveWarnings, secretFields, stateKey, stateTone, subscriptionModelPublic, testLine } from "./logic.ts";
+import { allowListText, allowsEveryone, channelErrorKey, channelFormChanged, isOfflineError, modelPresetKey, parseAllowList, revealSecretPanel, saveWarnings, secretFields, stateKey, stateTone, subscriptionModelPublic, testLine } from "./logic.ts";
 
 describe("parseAllowList", () => {
   it("splits lines, commas and semicolons, trims, and drops duplicates ignoring case and a leading @", () => {
@@ -103,5 +103,38 @@ describe("channel save warnings and codes (S2-151, S2-172)", () => {
     expect(channelErrorKey("private_network_url")).toBe("errPrivateUrl");
     expect(channelErrorKey("other")).toBeNull();
     expect(channelErrorKey(null)).toBeNull();
+  });
+});
+
+describe("revealSecretPanel (S2-119)", () => {
+  const spy = () => {
+    const calls: string[] = [];
+    return { calls, el: { focus: () => calls.push("focus"), scrollIntoView: () => calls.push("scroll") } };
+  };
+  it("scrolls the panel into view and focuses Copy", () => {
+    const panel = spy();
+    const copy = spy();
+    expect(revealSecretPanel(panel.el, copy.el)).toBe(copy.el);
+    expect(panel.calls).toEqual(["scroll"]);
+    expect(copy.calls).toEqual(["focus"]);
+  });
+  it("focuses the panel when there is no Copy button", () => {
+    const panel = spy();
+    expect(revealSecretPanel(panel.el, undefined)).toBe(panel.el);
+    expect(panel.calls).toEqual(["scroll", "focus"]);
+  });
+});
+
+describe("channelFormChanged (S2-21)", () => {
+  const base = { name: "Team", token: "", appToken: "", agent: "", model: "", allow: "a", mention: true, enabled: true, defaultTo: "", url: "", rotate: false };
+  it("is false for an untouched form and for whitespace-only edits", () => {
+    expect(channelFormChanged(base, { ...base })).toBe(false);
+    expect(channelFormChanged(base, { ...base, name: " Team " })).toBe(false);
+  });
+  it("is true when a text, choice or switch changed, or a secret was typed", () => {
+    expect(channelFormChanged(base, { ...base, name: "Other" })).toBe(true);
+    expect(channelFormChanged(base, { ...base, token: "x" })).toBe(true);
+    expect(channelFormChanged(base, { ...base, mention: false })).toBe(true);
+    expect(channelFormChanged(base, { ...base, rotate: true })).toBe(true);
   });
 });

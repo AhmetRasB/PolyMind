@@ -15,7 +15,6 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { registerRouteSubtitlesEnglish } from "../../i18n/locales/en-route-subtitles.ts";
-import { formatUiError } from "../../lib/format-error.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import {
@@ -24,6 +23,7 @@ import {
   bindApp,
   collections,
   dirs,
+  errorText,
   fail,
   importFrom,
   installRef,
@@ -345,7 +345,7 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
   onSettled(() => {
     void mcpPreview(props.plugin)
       .then((r) => setServers(r.servers))
-      .catch((e) => setError(formatUiError(e)));
+      .catch((e) => setError(errorText(e)));
     return undefined;
   });
   const toggle = (name: string, on: boolean) => {

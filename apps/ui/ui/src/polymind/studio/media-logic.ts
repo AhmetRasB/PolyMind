@@ -272,3 +272,28 @@ export function retryParams(job: RetryJob): Record<string, unknown> {
 export function isDeletedJobEvent(payload: Record<string, unknown>): boolean {
   return payload.deleted === true && typeof payload.id === "string";
 }
+
+/**
+ * Splits one Generate of a type into calls whose size every model in it supports (S1-44). The chosen size goes to the
+ * models that list it; every other model gets its own first size; a model with no size list gets none. Picks keep
+ * their order, and models that share a size share one call.
+ */
+export function sizeRequests(
+  picks: readonly string[],
+  models: readonly { id: string; sizes: readonly string[] }[],
+  choice: string | undefined,
+): { models: string[]; size?: string }[] {
+  const byId = new Map(models.map((m) => [m.id, m]));
+  const groups: { models: string[]; size?: string }[] = [];
+  for (const id of picks) {
+    const sizes = byId.get(id)?.sizes ?? [];
+    const size = sizes.length === 0 ? undefined : choice !== undefined && sizes.includes(choice) ? choice : sizes[0];
+    const group = groups.find((g) => g.size === size);
+    if (group) {
+      group.models.push(id);
+    } else {
+      groups.push(size === undefined ? { models: [id] } : { models: [id], size });
+    }
+  }
+  return groups;
+}

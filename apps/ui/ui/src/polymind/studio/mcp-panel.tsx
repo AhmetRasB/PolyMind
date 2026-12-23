@@ -28,6 +28,8 @@ import {
   addPending,
   endPending,
   mcpErrorHeadline,
+  mcpViewSearch,
+  pathParamProblem,
   switchBlocked,
   type ParsedImport,
 } from "./mcp-logic.ts";
@@ -126,9 +128,25 @@ const STATE_KIND = {
 export function McpPanel(props: { gateway: StudioGateway }) {
   const gw = props.gateway;
   // POLYMIND: ?view=market opens the marketplace directly (Search > "Open Marketplace")
-  const [view, setView] = createSignal<"installed" | "market">(
+  const [view, setViewSig] = createSignal<"installed" | "market">(
     typeof window !== "undefined" && new URLSearchParams(window.location.search).get("view") === "market" ? "market" : "installed",
   );
+  // The address follows the view (S2-157), so a reload or a shared link opens the same one ("?view=market" used to
+  // stay after switching back to Installed).
+  const setView = (v: "installed" | "market") => {
+    setViewSig(v);
+    if (typeof window === "undefined") {
+      return;
+    }
+    const search = mcpViewSearch(window.location.search, v);
+    if (search !== window.location.search) {
+      try {
+        window.history.replaceState(window.history.state, "", `${window.location.pathname}${search}${window.location.hash}`);
+      } catch {
+        // best effort
+      }
+    }
+  };
   const [servers, setServers] = createSignal<McpServer[] | null>(null);
   // the server list and the marketplace load separately: one succeeding must not hide the other's failure
   const [error, setError] = createSignal<string | null>(null);
@@ -765,6 +783,15 @@ function InstallDialog(props: {
   }
   const missingRequired = () =>
     e().params.some((p) => !p.optional && !(values()[p.name] ?? "").trim());
+  // Folder fields are checked before review: no shell runs the server, so "~", "-x" and relative paths do not work.
+  const windows = typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent);
+  const pathProblem = (name: string) => {
+    const param = e().params.find((p) => p.name === name);
+    return param?.kind === "path" ? pathParamProblem(values()[name] ?? "", windows) : null;
+  };
+  const anyPathProblem = () => e().params.some((p) => pathProblem(p.name) !== null);
+  const canReview = () => !working() && !missingRequired() && !anyPathProblem();
+  let fields: HTMLFormElement | undefined;
   const setValue = (name: string, v: string) => setValues((prev) => ({ ...prev, [name]: v }));
   const missingCommand = () => {
     const p = preview();
@@ -785,6 +812,8 @@ function InstallDialog(props: {
       }
       busy={working()}
       onClose={props.onClose}
+      // focus lands in the first field, not on the dialog or on Cancel (S2-157)
+      initialFocus={() => fields?.querySelector<HTMLElement>("input, textarea") ?? null}
       footer={
         <>
           <Show when={preview() && e().params.length > 0}>
@@ -801,7 +830,7 @@ function InstallDialog(props: {
               <button
                 type="button"
                 class="btn primary"
-                disabled={working() || missingRequired()}
+                disabled={!canReview()}
                 onClick={() => void review()}
               >
                 {ps("mcp.preview")}
@@ -825,6 +854,17 @@ function InstallDialog(props: {
         when={preview()}
         fallback={
           <Show when={e().params.length > 0}>
+            {/* a form, so Enter in a field goes on to the review like the Preview button */}
+            <form
+              ref={(el) => (fields = el)}
+              class="studio-param-form"
+              onSubmit={(event) => {
+                event.preventDefault();
+                if (canReview()) {
+                  void review();
+                }
+              }}
+            >
             <For each={e().params} keyed={(p) => p.name}>
               {(param) => (
                 <Field
@@ -841,6 +881,7 @@ function InstallDialog(props: {
                         spellcheck={false}
                         placeholder={param().kind === "path" ? ps("mcp.pathPlaceholder") : ""}
                         value={values()[param().name] ?? ""}
+                        aria-invalid={pathProblem(param().name) ? "true" : undefined}
                         onInput={(event) => setValue(param().name, event.currentTarget.value)}
                       />
                     }
@@ -855,9 +896,15 @@ function InstallDialog(props: {
                       onToggle={() => setShown((prev) => ({ ...prev, [param().name]: !prev[param().name] }))}
                     />
                   </Show>
+                  <Show when={pathProblem(param().name)}>
+                    {(why) => <span class="studio-field__error" role="alert">{ps(`mcp.path.${why()}` as StudioKey)}</span>}
+                  </Show>
                 </Field>
               )}
             </For>
+            {/* Enter submits a form only when it has a submit button */}
+            <button type="submit" hidden tabindex="-1" aria-hidden="true" />
+            </form>
           </Show>
         }
       >
@@ -960,6 +1007,34 @@ function ImportDialog(props: {
       setWorking(false);
     }
   }
+  // Esc, the backdrop or X used to drop a long paste without asking (S2-157). Ask first when there is text that was
+  // not imported. A plain flag: a second Esc while the question is open must not ask twice.
+  let asking = false;
+  async function requestClose() {
+    if (asking) {
+      return;
+    }
+    if (!text().trim()) {
+      props.onClose();
+      return;
+    }
+    asking = true;
+    try {
+      const ok = await showConfirmDialog({
+        title: ps("mcp.discardTitle"),
+        message: ps("mcp.discardMessage"),
+        confirmLabel: ps("mcp.discardConfirm"),
+        cancelLabel: ps("common.cancel"),
+        danger: true,
+      });
+      if (ok) {
+        props.onClose();
+      }
+    } finally {
+      asking = false;
+    }
+  }
+  let box: HTMLTextAreaElement | undefined;
   async function pasteFromClipboard() {
     try {
       const clip = await navigator.clipboard.readText();
@@ -978,7 +1053,8 @@ function ImportDialog(props: {
       description={ps("mcp.importLead")}
       width={620}
       busy={working()}
-      onClose={props.onClose}
+      onClose={() => void requestClose()}
+      initialFocus={() => box ?? null}
       footer={
         <>
           <Show when={entries()}>
@@ -986,7 +1062,7 @@ function ImportDialog(props: {
               {ps("mcp.back")}
             </button>
           </Show>
-          <button type="button" class="btn" disabled={working()} onClick={props.onClose}>
+          <button type="button" class="btn" disabled={working()} onClick={() => void requestClose()}>
             {ps("common.cancel")}
           </button>
           <Show
@@ -1024,6 +1100,7 @@ function ImportDialog(props: {
         fallback={
           <>
             <textarea
+              ref={(el) => (box = el)}
               class="settings-input studio-textarea"
               aria-label={ps("mcp.importTitle")}
               spellcheck={false}

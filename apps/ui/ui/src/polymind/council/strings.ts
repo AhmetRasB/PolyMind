@@ -245,6 +245,10 @@ const S = {
     "At least one role must stay active. Turn one on under Roles.",
     "En az bir rol etkin kalmalı. Roller bölümünden birini açın.",
   ],
+  errInvalidRoles: [
+    "The roles could not be saved. Reload the page and try again.",
+    "Roller kaydedilemedi. Sayfayı yenileyip yeniden deneyin.",
+  ],
   errPromptRequired: ["Write a task first.", "Önce bir görev yazın."],
   errUnknownSession: [
     "This council session is no longer known to the server. Start a new discussion.",

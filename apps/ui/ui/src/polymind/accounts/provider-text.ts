@@ -56,6 +56,10 @@ const TR: Record<string, Pair> = {
   "copilot-cli": ["Kendi kurulu GitHub Copilot CLI'ınızı kullanın. GitHub hesabınızda Copilot erişimi gerekir."],
   requesty: ["Tek anahtarla 800'den fazla model sunan LLM ağ geçidi.", "Bazı modellerde günlük istek sınırı vardır."],
   kilo: ["Kilo Code'un ağ geçidi. Bazı modeller anahtarsız çalışır; anahtar sınırları yükseltir.", "Anahtarsız IP başına saatte yaklaşık 200 istek. Anahtarsız küme dönüşümlüdür; sağlayıcıları istemleri kaydedebilir."],
+  fal: ["Studio için görsel ve video modelleri. Sohbet modeli yok."],
+  replicate: ["Studio için görsel, video ve müzik modelleri. Sohbet modeli yok."],
+  runway: ["Studio için video modelleri. Sohbet modeli yok."],
+  elevenlabs: ["Studio, Sesli konuşma ve Toplantılar için konuşma, yazıya dökme ve müzik modelleri. Sohbet modeli yok."],
   opencode: ["OpenCode'un ağ geçidi; sınırlı süre sunulan, dönüşümlü bir model kümesi.", "Bu modellerin hız sınırları açıklanmamıştır ve istemleri eğitimde kullanabilir: gizli veri göndermeyin."],
 };
 

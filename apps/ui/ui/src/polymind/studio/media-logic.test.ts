@@ -17,6 +17,7 @@ import {
   retryParams,
   runnablePicks,
   withPrompt,
+  sizeRequests,
 } from "./media-logic.ts";
 
 const models = [
@@ -186,5 +187,38 @@ describe("retry and delete", () => {
   it("tells a deleted-job event from a normal one", () => {
     expect(isDeletedJobEvent({ id: "j1", deleted: true })).toBe(true);
     expect(isDeletedJobEvent({ id: "j1", status: "succeeded" })).toBe(false);
+  });
+});
+
+describe("sizeRequests (S1-44)", () => {
+  const models = [
+    { id: "sana", sizes: ["1024x1024", "1024x768"] },
+    { id: "flux", sizes: ["1024x1024", "768x1344"] },
+    { id: "pollen", sizes: ["512x512"] },
+    { id: "nosize", sizes: [] },
+  ];
+  it("each model receives a size it lists", () => {
+    const calls = sizeRequests(["sana", "flux", "pollen", "nosize"], models, "1024x768");
+    expect(calls).toEqual([
+      { models: ["sana"], size: "1024x768" },
+      { models: ["flux"], size: "1024x1024" },
+      { models: ["pollen"], size: "512x512" },
+      { models: ["nosize"] },
+    ]);
+    for (const c of calls) {
+      for (const id of c.models) {
+        const listed = models.find((m) => m.id === id)!.sizes;
+        expect(c.size === undefined ? listed.length === 0 : listed.includes(c.size)).toBe(true);
+      }
+    }
+  });
+  it("models that share the chosen size share one call", () => {
+    expect(sizeRequests(["sana", "flux"], models, "1024x1024")).toEqual([{ models: ["sana", "flux"], size: "1024x1024" }]);
+  });
+  it("no choice: each model's first size", () => {
+    expect(sizeRequests(["flux", "pollen"], models, undefined)).toEqual([
+      { models: ["flux"], size: "1024x1024" },
+      { models: ["pollen"], size: "512x512" },
+    ]);
   });
 });

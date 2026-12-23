@@ -3,6 +3,7 @@ import { MEETINGS_STRING_KEYS, MEETINGS_TR_KEYS, pm } from "./i18n.ts";
 import { pmr, RECORD_STRING_KEYS } from "./record-i18n.ts";
 import { cal, CALENDAR_EN_KEYS } from "./calendar-i18n.ts";
 import {
+  audioUploadLimit,
   clock,
   extensionForMime,
   foldText,
@@ -178,5 +179,23 @@ describe("meeting summary state", () => {
     });
     const free = Object.fromEntries(opts.map((o) => [o.name, o.free]));
     expect(free).toEqual({ Llama: true, Opus: false, GPT: false });
+  });
+});
+
+describe("audio upload size and the frame limit (S2-80)", () => {
+  it("a 30 MB file is over the limit of a 25 MiB frame, before anything is read or sent", () => {
+    const limit = audioUploadLimit(26_214_400);
+    expect(limit).toBeLessThan(30 * 1000 * 1000);
+    // the base64 of a file at the limit, plus the JSON around it, still fits in one frame
+    expect(Math.ceil(limit / 3) * 4 + 64 * 1024).toBeLessThanOrEqual(26_214_400);
+    expect(limit).toBeGreaterThan(18 * 1024 * 1024);
+  });
+  it("never goes above the server's own 64 MB, and falls back to it when the gateway names no frame limit", () => {
+    expect(audioUploadLimit(500 * 1024 * 1024)).toBe(64 * 1024 * 1024);
+    expect(audioUploadLimit(undefined)).toBe(64 * 1024 * 1024);
+    expect(audioUploadLimit("big")).toBe(64 * 1024 * 1024);
+  });
+  it("says the limit in the message, in both languages", () => {
+    expect(pm("audio.tooBig", { max: "19.9 MB" })).toContain("19.9 MB");
   });
 });

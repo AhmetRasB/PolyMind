@@ -2,7 +2,7 @@
 import { createSignal, onSettled } from "solid-js";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
-import { serverErrorText } from "./i18n.ts";
+import { serverErrorParts, serverErrorText } from "./i18n.ts";
 
 export type Target = { sessionKey?: string; projectId?: string };
 
@@ -80,6 +80,11 @@ export type GitLogCommit = { hash: string; short: string; author: string; dateMs
 /** The message of a failed call, in the UI language when it is one of the known server errors. */
 export function errorText(error: unknown): string {
   return serverErrorText(rawErrorText(error));
+}
+
+/** Like errorText, but says whether the text was translated (see serverErrorParts). */
+export function errorParts(error: unknown): { text: string; known: boolean } {
+  return serverErrorParts(rawErrorText(error));
 }
 
 function rawErrorText(error: unknown): string {

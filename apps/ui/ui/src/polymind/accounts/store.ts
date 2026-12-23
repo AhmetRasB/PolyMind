@@ -30,6 +30,10 @@ export type ProviderView = {
   allowance?: "free" | "trial" | "paid" | null;
   /** An experimental CLI bridge. Sent by newer servers only; see logic.providerExperimental. */
   experimental?: boolean;
+  /** Models this provider listed before and no longer lists, newest first (ms since epoch). Newer servers only. */
+  delisted?: { id: string; since: number }[] | null;
+  /** Catalog providers for Studio only (image, video, speech): no chat models. Newer servers only; see logic.providerMediaOnly. */
+  mediaOnly?: boolean;
   auth: "api_key" | "none" | "cli_login";
   baseUrl: string | null;
   signupUrl: string | null;

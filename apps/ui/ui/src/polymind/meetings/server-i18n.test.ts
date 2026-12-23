@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { codeText, localizeServerError, localizeServerText, serverCode } from "./server-i18n.ts";
 
@@ -95,5 +96,19 @@ describe("coded errors (S2-163)", () => {
   });
   it("the English server text alone also reads in Turkish", () => {
     expect(tr("this file cannot be used: pick an audio or video file from your own folders")).toMatch(/^Bu dosya kullanılamaz/);
+  });
+});
+
+describe("every calendar error is Turkish in a Turkish window (S2-02)", () => {
+  // the plain error texts of the calendar server, read from its source so a new one cannot slip through untranslated
+  const rust = readFileSync(new URL("../../../../../../crates/pm-ui-server/src/methods/feat_calendar.rs", import.meta.url), "utf8");
+  const texts = [...rust.matchAll(/(?:Err|invalid|RpcError::(?:invalid|unavailable))\("([^"\\]+)"/g)].map((m) => m[1]!);
+  it("finds the texts", () => {
+    expect(texts.length).toBeGreaterThan(25);
+    expect(texts).toContain("this calendar has no events from the last 30 days or the next 6 months");
+  });
+  it("maps each of them", () => {
+    const untranslated = [...new Set(texts)].filter((t) => localizeServerText(t, "tr") === t);
+    expect(untranslated).toEqual([]);
   });
 });

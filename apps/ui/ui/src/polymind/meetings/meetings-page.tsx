@@ -21,6 +21,7 @@ import { isThisMeeting } from "./record-logic.ts";
 import { serverCode, serverError, serverText } from "./server-i18n.ts";
 import { plainTitle } from "../chat/titles.ts";
 import {
+  audioUploadLimit,
   clock,
   downloadText,
   extensionForMime,
@@ -48,7 +49,6 @@ import "../../styles/sessions.css";
 import "../studio/studio.css";
 import "./meetings.css";
 
-const MAX_UPLOAD = 64 * 1024 * 1024;
 const MAX_TRANSCRIPT_CHARS = 2_000_000;
 
 /** Language and time zone for exports and messages the server writes: the UI language and this computer's date. */
@@ -1207,8 +1207,10 @@ function TranscriptSection(props: {
       showToast({ message: pm("audio.pickModelFirst"), severity: "error" });
       return;
     }
-    if (file.size > MAX_UPLOAD) {
-      showToast({ message: pm("audio.tooBig"), severity: "error" });
+    // the frame limit of the connection, not only the server's 64 MB: a bigger frame closes the socket (S2-80)
+    const limit = audioUploadLimit((gw.app.gateway.snapshot.hello as { policy?: { maxPayload?: unknown } } | null | undefined)?.policy?.maxPayload);
+    if (file.size > limit) {
+      showToast({ message: pm("audio.tooBig", { max: formatBytes(limit) }), severity: "error" });
       return;
     }
     if (m().segments.length > 0) {

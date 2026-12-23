@@ -6,6 +6,7 @@ import { Icon } from "../../components/solid/icon.tsx";
 import { errorCode, errorText } from "./api.ts";
 import type { DiffEditor } from "./editor.ts";
 import { askAgent } from "./handoff.ts";
+import { showErrorToast } from "./error-toast.ts";
 import { pi } from "./i18n.ts";
 import { editorLabels } from "./labels.ts";
 import { basename, countDiffLines, lineDiffCounts } from "./logic.ts";
@@ -179,7 +180,7 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
       if (errorCode(e).code === "CONFLICT") {
         setConflict(true);
       } else {
-        s.toast("error", pi("save.failed", { error: errorText(e) }));
+        showErrorToast("save.failed", e);
       }
     } finally {
       writing = false;

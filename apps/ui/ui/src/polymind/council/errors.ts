@@ -80,8 +80,9 @@ const SERVER_CODES: Readonly<Record<string, CouncilStringKey>> = {
   COUNCIL_FOLDER_NOT_FOUND: "errFolderMissing",
   COUNCIL_PROJECT_NOT_FOUND: "errFolderMissing",
   COUNCIL_PROJECT_REQUIRED: "errFolderMissing",
-  // The page always sends `roles` as an object, so the one refusal it can meet is "no step left active".
-  COUNCIL_INVALID_ROLES: "errNoActiveStep",
+  COUNCIL_NO_ACTIVE_STEP: "errNoActiveStep",
+  // A malformed roles value (the page always sends an object): a plain "could not save the roles" (S2-180).
+  COUNCIL_INVALID_ROLES: "errInvalidRoles",
   COUNCIL_BUSY: "errBusy",
   COUNCIL_UNKNOWN_SESSION: "errUnknownSession",
   COUNCIL_SESSION_OTHER_PROJECT: "errSessionOtherProject",

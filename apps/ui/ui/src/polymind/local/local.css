@@ -248,3 +248,24 @@
     text-align: left;
   }
 }
+
+/* S2-20: the reconnect line, notices and the load error stay in view while the page is scrolled. */
+.pm-local-alerts {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: grid;
+  gap: var(--space-2, 8px);
+}
+.pm-local-alerts:empty {
+  display: none;
+}
+.pm-local-reconnecting {
+  margin: 0;
+  padding: 6px 10px;
+  border-radius: var(--radius-md, 8px);
+  background: var(--bg-elevated, var(--card, #fff));
+  border: 1px solid color-mix(in srgb, var(--warn, #b54708) 45%, transparent);
+  color: var(--text);
+  font-size: var(--control-ui-text-sm);
+}

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   addPending,
@@ -6,8 +7,10 @@ import {
   foldSearch,
   isDestructiveTool,
   mcpErrorHeadline,
+  mcpViewSearch,
   newToolNames,
   parseMcpImport,
+  pathParamProblem,
   serverDomId,
   switchBlocked,
   toolWords,
@@ -155,5 +158,53 @@ describe("mcpErrorHeadline", () => {
     expect(mcpErrorHeadline("tools/list failed: timeout")).toBe("tools");
     expect(mcpErrorHeadline("connection closed (Cancelled); last stderr: x")).toBe("closed");
     expect(mcpErrorHeadline("something new")).toBe("other");
+  });
+});
+
+describe("MCP install folder check (S2-157)", () => {
+  it("refuses what a shell-less start cannot use", () => {
+    expect(pathParamProblem("-rf", false)).toBe("flag");
+    expect(pathParamProblem("~/Documents", false)).toBe("tilde");
+    expect(pathParamProblem("~", false)).toBe("tilde");
+    expect(pathParamProblem("../../..", false)).toBe("relative");
+    expect(pathParamProblem("Documents", false)).toBe("relative");
+    expect(pathParamProblem("C:\\Users\\x", false)).toBe("windows");
+    expect(pathParamProblem("/tmp/a\tb", false)).toBe("control");
+  });
+  it("accepts full paths of this system, and an empty field", () => {
+    expect(pathParamProblem("/Users/ayse/Belgeler", false)).toBeNull();
+    expect(pathParamProblem("  /srv/data  ", false)).toBeNull();
+    expect(pathParamProblem("", false)).toBeNull();
+    expect(pathParamProblem("C:\\Users\\x", true)).toBeNull();
+    expect(pathParamProblem("\\\\server\\share", true)).toBeNull();
+    expect(pathParamProblem("Users\\x", true)).toBe("relative");
+  });
+});
+
+describe("MCP view in the address (S2-157)", () => {
+  it("keeps ?view=market only for the marketplace and leaves other params alone", () => {
+    expect(mcpViewSearch("", "market")).toBe("?view=market");
+    expect(mcpViewSearch("?view=market", "installed")).toBe("");
+    expect(mcpViewSearch("?tab=mcp&view=market", "installed")).toBe("?tab=mcp");
+    expect(mcpViewSearch("?tab=mcp", "market")).toBe("?tab=mcp&view=market");
+  });
+});
+
+describe("MCP dialogs and the keyboard (S2-157)", () => {
+  const panel = readFileSync(new URL("./mcp-panel.tsx", import.meta.url), "utf8");
+  const i18n = readFileSync(new URL("./i18n.ts", import.meta.url), "utf8");
+  it("Enter in an install field goes to the review, and focus starts in the first field", () => {
+    expect(panel).toMatch(/<form\s+ref=\{\(el\) => \(fields = el\)\}[\s\S]*?onSubmit=/);
+    expect(panel).toContain('<button type="submit" hidden');
+    expect(panel).toContain('initialFocus={() => fields?.querySelector<HTMLElement>("input, textarea") ?? null}');
+  });
+  it("closing the import dialog with pasted text asks first", () => {
+    expect(panel).toContain("onClose={() => void requestClose()}");
+    expect(panel).toContain('title: ps("mcp.discardTitle")');
+  });
+  it("has every new text in English and Turkish", () => {
+    for (const key of ["mcp.path.flag", "mcp.path.tilde", "mcp.path.relative", "mcp.path.windows", "mcp.path.control", "mcp.discardTitle", "mcp.discardMessage", "mcp.discardConfirm"]) {
+      expect(i18n.split(`"${key}":`).length - 1).toBe(2);
+    }
   });
 });

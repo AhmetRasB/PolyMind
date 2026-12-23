@@ -29,7 +29,9 @@ import {
   allowsEveryone,
   MODEL_PRESETS,
   modelPresetKey,
+  channelFormChanged,
   parseAllowList,
+  revealSecretPanel,
   saveWarnings,
   secretFields,
   stateKey,
@@ -190,12 +192,9 @@ function WebhookAddress(props: { channel: ChannelRow }) {
 
 function SecretOnce(props: { channelId: string; name: string; secret: string }) {
   const channel = () => data()?.channels.find((c) => c.id === props.channelId);
-  // Shown only this once: bring it to where the user is (the add form may be far below) and move focus to it.
-  const reveal = (el: HTMLDivElement) =>
-    queueMicrotask(() => {
-      el.scrollIntoView?.({ block: "center", behavior: "smooth" });
-      el.focus?.({ preventScroll: true });
-    });
+  // Shown only this once: bring it to where the user is (the add form may be far below) and focus its Copy button.
+  let copyButton: HTMLButtonElement | undefined;
+  const reveal = (el: HTMLDivElement) => queueMicrotask(() => revealSecretPanel(el, copyButton));
   return (
     <div class="pm-ch-secret-wrap" tabindex={-1} ref={reveal} data-testid="channel-secret-panel">
     <InlineAlert tone="warning" title={`${tc("secretOnceTitle")} (${props.name})`} onDismiss={() => setSecretOnce(null)} dismissLabel={tc("close")}>
@@ -203,7 +202,7 @@ function SecretOnce(props: { channelId: string; name: string; secret: string }) 
         <span>{tc("secretOnceBody")}</span>
         <span class="pm-ch-code">
           <code data-testid="channel-secret-once">{props.secret}</code>
-          <CopyButton text={props.secret} idleLabel={tc("copy")} />
+          <CopyButton text={props.secret} idleLabel={tc("copy")} ref={(el) => (copyButton = el)} />
         </span>
         <Show when={channel()}>{(c) => <WebhookAddress channel={c()} />}</Show>
       </div>
@@ -516,6 +515,58 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
   const [error, setError] = createSignal<string | null>(null);
   // Plain flag, not the `busy` signal: Solid batches the write, so a second submit in the same tick would read it stale.
   let submitting = false;
+  const values = () => ({
+    name: name(),
+    token: token(),
+    appToken: appToken(),
+    agent: agent(),
+    model: model(),
+    allow: allow(),
+    mention: mention(),
+    enabled: enabled(),
+    defaultTo: defaultTo(),
+    url: url(),
+    rotate: rotate(),
+  });
+  // what the form showed when it opened (the same values the signals start with)
+  const opened = {
+    name: init?.name ?? "",
+    token: "",
+    appToken: "",
+    agent: init?.agentProfileId ?? "",
+    model: init?.model ?? "",
+    allow: allowListText(init?.allowFrom ?? []),
+    mention: init?.requireMention ?? true,
+    enabled: init ? init.enabled : true,
+    defaultTo: init?.settings.default_to ?? "",
+    url: init?.settings.url ?? "",
+    rotate: false,
+  };
+  // Cancel and Esc ask before throwing edits away (S2-21). A plain flag stops a second Esc from opening a second dialog.
+  let asking = false;
+  const leave = async () => {
+    if (asking || busy()) {
+      return;
+    }
+    if (channelFormChanged(opened, values())) {
+      asking = true;
+      try {
+        const discard = await showConfirmDialog({
+          title: tc("discardTitle"),
+          message: tc("discardBody"),
+          confirmLabel: tc("discardConfirm"),
+          cancelLabel: tc("keepEditing"),
+          danger: true,
+        });
+        if (!discard) {
+          return;
+        }
+      } finally {
+        asking = false;
+      }
+    }
+    props.onDone();
+  };
   const kindLabel = () => props.channel?.kindLabel ?? props.kindLabel ?? kind;
   const modelOptions = createMemo(() => {
     const list: { value: string; label: string }[] = [
@@ -600,11 +651,12 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
       onInput={() => setError(null)}
       onChange={() => setError(null)}
       onKeyDown={(e) => {
-        // Esc closes the form (a native select or the browser may already have used the key)
+        // Esc closes the form (a native select or the browser may already have used the key), asking first when
+        // something was edited
         if (e.key === "Escape" && !e.defaultPrevented && !busy()) {
           e.preventDefault();
           e.stopPropagation();
-          props.onDone();
+          void leave();
         }
       }}
       autocomplete="off"
@@ -714,7 +766,7 @@ function ChannelForm(props: { channel?: ChannelRow; kindId: string; kindLabel?: 
         <button type="submit" class="btn primary" disabled={busy() || !name().trim()}>
           {init ? tc("save") : tc("saveAdd")}
         </button>
-        <button type="button" class="btn" disabled={busy()} onClick={() => props.onDone()}>
+        <button type="button" class="btn" disabled={busy()} onClick={() => void leave()}>
           {tc("cancel")}
         </button>
         <Show when={error()}>

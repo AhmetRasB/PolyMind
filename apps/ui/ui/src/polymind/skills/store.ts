@@ -166,7 +166,8 @@ export async function load(quiet = false) {
   } catch (e) {
     // a quiet reload keeps the list on screen; with nothing loaded yet its failure must still show
     if ((!quiet || plugins() === null) && mine === loadSeq) {
-      setLoadError(formatUiError(e));
+      // known reasons in the UI language (S2-06), anything else with the server's text
+      setLoadError(errorText(e));
     }
   } finally {
     if (mine === loadSeq) {

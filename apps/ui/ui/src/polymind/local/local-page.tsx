@@ -121,6 +121,15 @@ export function LocalModelsPage() {
   // which also clears downloads whose final event was lost. The memo stops reloads on every other snapshot change:
   // an effect's apply runs each time its compute runs, even for an equal value.
   const ready = createMemo(() => advertised(METHOD.recommend) && connected());
+  // Once shown, the page stays mounted through a dropped connection (S2-19): the `hello` is cleared while reconnecting,
+  // and unmounting would lose a half-filled form and show "not available". A status line says what is going on.
+  let seen = false;
+  const shown = createMemo(() => {
+    if (advertised(METHOD.recommend)) {
+      seen = true;
+    }
+    return seen;
+  });
   createEffect(ready, (ok) => {
     if (ok) {
       void load();
@@ -131,7 +140,7 @@ export function LocalModelsPage() {
       <SettingsPageHeader title={t("tabs.localModels")} subtitle={t("subtitles.localModels")} />
       <SettingsWorkspace>
         <Show
-          when={advertised(METHOD.recommend)}
+          when={shown()}
           fallback={
             // Before the `hello` frame it is unknown whether the gateway has local models: load, do not say "not available".
             <Show when={connected()} fallback={<SettingsUnavailable message={tl("reconnecting")} />}>
@@ -143,6 +152,13 @@ export function LocalModelsPage() {
         >
           <div class="pm-local-stack">
             <p class="pm-local-hint">{tl("intro")}</p>
+            {/* Sticky: messages stay in view however far the page is scrolled (S2-20). */}
+            <div class="pm-local-alerts">
+            <Show when={!connected()}>
+              <p class="pm-local-reconnecting" role="status" data-testid="local-reconnecting">
+                {tl("reconnectingInline")}
+              </p>
+            </Show>
             <Show when={notice()}>
               {(n) => (
                 <InlineAlert tone={n().tone} onDismiss={() => setNotice(null)} dismissLabel={tl("close")}>
@@ -157,6 +173,7 @@ export function LocalModelsPage() {
                 </InlineAlert>
               )}
             </Show>
+            </div>
             <Show
               when={data() !== null && runtimes() !== null}
               fallback={
@@ -726,11 +743,11 @@ function ModelRow(props: { m: RecModel; tier?: string; tierDesc?: string; runtim
       <Show when={open()}>
         <div class="pm-local-panel">
           <Show when={props.m.note}>
-            <p class="pm-local-hint">{catalogText(props.m.note)}</p>
+            <p class="pm-local-hint">{catalogText(props.m.note, props.m.noteTr)}</p>
           </Show>
           <div class="pm-local-meta">
             <span>
-              {tl("license")}: {catalogText(props.m.license)}
+              {tl("license")}: {catalogText(props.m.license, props.m.licenseTr)}
             </span>
           </div>
           <CommandLine command={pullCommand()} />

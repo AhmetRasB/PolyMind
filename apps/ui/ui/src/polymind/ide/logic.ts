@@ -651,3 +651,64 @@ export function formatSize(bytes: number, locale = "en"): string {
 export function clamp(n: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, n));
 }
+
+// ------------------------------------------------------------------------------------------ trash (S2-53)
+
+export type TrashItem = { trashId: string; path: string; deletedAtMs: number | null; kind: "file" | "directory" };
+
+/** The rows of `polymind.ide.trash.list`, newest first; rows without an id or a path are left out. */
+export function parseTrashList(raw: unknown): TrashItem[] {
+  const items = (raw as { items?: unknown } | null)?.items;
+  if (!Array.isArray(items)) {
+    return [];
+  }
+  const out: TrashItem[] = [];
+  for (const it of items) {
+    const o = it as Record<string, unknown> | null;
+    const trashId = typeof o?.trashId === "string" ? o.trashId : "";
+    const path = typeof o?.path === "string" ? o.path : "";
+    if (!trashId || !path) {
+      continue;
+    }
+    const at = Number(o?.deletedAtMs);
+    out.push({ trashId, path, deletedAtMs: Number.isFinite(at) && at > 0 ? at : null, kind: o?.kind === "directory" || o?.kind === "dir" ? "directory" : "file" });
+  }
+  return out.sort((a, b) => (b.deletedAtMs ?? 0) - (a.deletedAtMs ?? 0));
+}
+
+// ------------------------------------------------------------------------------------------ panel state (S2-58)
+
+const SIDE_TABS = ["files", "search", "changes"] as const;
+
+/** A saved side tab ("files", "search", "changes"), or null for anything else. */
+export function parseSideTab(raw: string | null | undefined): (typeof SIDE_TABS)[number] | null {
+  return SIDE_TABS.find((t) => t === raw) ?? null;
+}
+
+/** The terminal to show after a reload: the one that was active if it still runs, else the first one. */
+export function restoreActiveTerminal(ids: readonly string[], saved: string | null | undefined): string | null {
+  return saved && ids.includes(saved) ? saved : (ids[0] ?? null);
+}
+
+/**
+ * Tab names of the terminals listed again after a reload: the saved name of each one ("zsh 2") when there is one,
+ * otherwise the next free number. `counter` is the highest number in use, for the next new terminal.
+ */
+export function restoreTerminalTitles(
+  terms: readonly { id: string; shell: string }[],
+  saved: unknown,
+): { list: { id: string; title: string }[]; counter: number } {
+  const map = saved && typeof saved === "object" ? (saved as Record<string, unknown>) : {};
+  const numberOf = (title: string) => Number(/ (\d+)$/.exec(title)?.[1] ?? 0);
+  let counter = 0;
+  const kept = new Map<string, string>();
+  for (const t of terms) {
+    const title = map[t.id];
+    if (typeof title === "string" && title.length > 0 && title.length <= 80) {
+      kept.set(t.id, title);
+      counter = Math.max(counter, numberOf(title));
+    }
+  }
+  const list = terms.map((t) => ({ id: t.id, title: kept.get(t.id) ?? `${t.shell} ${++counter}` }));
+  return { list, counter };
+}

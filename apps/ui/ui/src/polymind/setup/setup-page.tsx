@@ -12,30 +12,65 @@ import { sanitizeDescription } from "../accounts/logic.ts";
 import { GENERIC_STEPS, GUIDES } from "./guides.ts";
 import { markSetupDone } from "./first-run.ts";
 import { gatewayRevision } from "../shell/gateway-revision.ts";
-import { addedKeyLabel, orderPicked, pickedForMore } from "./logic.ts";
+import { addedKeyLabel, decodeWizard, encodeWizard, orderPicked, pickedForMore, WIZARD_STORAGE_KEY, wizardBack } from "./logic.ts";
 import { apiKeyProblem, cleanSecretValue, knownServerError } from "../secrets/logic.ts";
 import { tsec } from "../secrets/strings.ts";
 import { L, SS } from "./strings.ts";
 import "./setup.css";
 
 type Step = "welcome" | "pick" | "key" | "done";
+
+// sessionStorage: a reload (or the page being opened again in the same window) keeps the step and the picks.
+function readSaved() {
+  try {
+    return decodeWizard(sessionStorage.getItem(WIZARD_STORAGE_KEY));
+  } catch {
+    return null;
+  }
+}
+function writeSaved(raw: string | null) {
+  try {
+    if (raw === null) {
+      sessionStorage.removeItem(WIZARD_STORAGE_KEY);
+    } else {
+      sessionStorage.setItem(WIZARD_STORAGE_KEY, raw);
+    }
+  } catch {
+    // private mode or storage full: a reload then starts again, which is harmless
+  }
+}
 type Outcome = { state: "ok"; latencyMs: number } | { state: "failed"; error: string } | { state: "skipped" };
 
 const rankOf = (p: ProviderView) => GUIDES[p.id]?.rank ?? 50;
+/** Media-only providers (fal, Replicate, Runway, ElevenLabs) hold keys for Studio, not chat models: not listed here
+ * (S2-127). The server flag is read when it sends one. */
+const mediaOnly = (p: ProviderView) => (p as ProviderView & { mediaOnly?: unknown }).mediaOnly === true;
 
 export function SetupPage() {
   const app = useApplication();
   bindApp(app);
   const connected = () => (gatewayRevision(), app.gateway.snapshot.phase === "connected");
-  const [step, setStep] = createSignal<Step>("welcome");
-  const [picked, setPicked] = createSignal<string[]>([]);
-  const [index, setIndex] = createSignal(0);
-  const [outcomes, setOutcomes] = createSignal<Record<string, Outcome>>({});
+  const saved = readSaved();
+  const [step, setStep] = createSignal<Step>(saved?.step ?? "welcome");
+  const [picked, setPicked] = createSignal<string[]>(saved?.picked ?? []);
+  const [index, setIndex] = createSignal(saved?.index ?? 0);
+  const [outcomes, setOutcomes] = createSignal<Record<string, Outcome>>(saved?.outcomes ?? {});
   const [secret, setSecret] = createSignal("");
   const [visible, setVisible] = createSignal(false);
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal<string | null>(null);
-  let seeded = false;
+  // restored picks are the user's own choice: do not overwrite them with the preselection
+  let seeded = saved !== null;
+  // A plain flag: finishing clears the saved state, and the effect below must not write it back afterwards.
+  let finished = false;
+  createEffect(
+    () => encodeWizard({ step: step(), picked: picked(), index: index(), outcomes: outcomes() }),
+    (raw) => {
+      if (!finished) {
+        writeSaved(raw);
+      }
+    },
+  );
   // A plain flag, not `busy()`: Solid batches signal writes, so a second click in the same tick would read the old value.
   let saveInFlight = false;
 
@@ -54,9 +89,19 @@ export function SetupPage() {
 
   const keyless = createMemo(() => (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "none"));
   const keyed = createMemo(() =>
-    (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "api_key").sort((a, b) => rankOf(a) - rankOf(b)),
+    (providers() ?? []).filter((p) => p.tier === "free" && p.auth === "api_key" && !mediaOnly(p)).sort((a, b) => rankOf(a) - rankOf(b)),
   );
   const current = createMemo(() => (providers() ?? []).find((p) => p.id === picked()[index()]));
+  // A restored key step whose provider is gone (or no longer listed) would show an empty page: go back to the list.
+  createEffect(
+    () => step() === "key" && providers() !== null && !current(),
+    (lost) => {
+      if (lost) {
+        setIndex(0);
+        setStep("pick");
+      }
+    },
+  );
   const hasKey = (p: ProviderView) => p.keys.length > 0;
 
   // Preselect the simple ones (no card, no extra account data, no key yet) once, when the list first arrives.
@@ -160,11 +205,25 @@ export function SetupPage() {
   }
 
   const outcome = () => (current() ? outcomes()[current()!.id] : undefined);
+  const goBack = () => {
+    const b = wizardBack(step(), index());
+    setSecret("");
+    setVisible(false);
+    setMessage(null);
+    setIndex(b.index);
+    setStep(b.step);
+  };
+  const forget = () => {
+    finished = true;
+    writeSaved(null);
+  };
   const finish = () => {
+    forget();
     markSetupDone("done");
     openDefaultAgentMainChat(app); // POLYMIND: a bare /chat has no session and logs a not-found navigation error
   };
   const later = () => {
+    forget();
     markSetupDone("skipped");
     openDefaultAgentMainChat(app); // POLYMIND: a bare /chat has no session and logs a not-found navigation error
   };
@@ -260,7 +319,7 @@ export function SetupPage() {
               <button class="btn primary" type="button" onClick={begin}>
                 {picked().length ? L(SS.continue) : L(SS.noneSelected)}
               </button>
-              <button class="btn btn--ghost" type="button" onClick={() => setStep("welcome")}>
+              <button class="btn btn--ghost" type="button" onClick={goBack}>
                 {L(SS.back)}
               </button>
             </div>
@@ -352,11 +411,17 @@ export function SetupPage() {
                         <button class="btn btn--ghost" type="button" disabled={busy()} onClick={skip}>
                           {L(SS.skip)}
                         </button>
+                        <button class="btn btn--ghost" type="button" disabled={busy()} onClick={goBack}>
+                          {L(SS.back)}
+                        </button>
                       </>
                     }
                   >
                     <button class="btn primary" type="button" onClick={advance}>
                       {index() + 1 >= picked().length ? L(SS.finish) : L(SS.next)}
+                    </button>
+                    <button class="btn btn--ghost" type="button" onClick={goBack}>
+                      {L(SS.back)}
                     </button>
                   </Show>
                 </div>

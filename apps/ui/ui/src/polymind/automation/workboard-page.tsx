@@ -18,6 +18,7 @@ import {
   durationText,
   formatWhen,
   hiddenCards,
+  noticeAfterLoad,
   runRefusal,
   scheduleSummary,
   withDeliveryFailures,
@@ -80,7 +81,8 @@ export function WorkboardPage() {
   const [error, setError] = createSignal<string | null>(null);
   // The outcome of the last button press. Kept apart from `error` so the reload that follows a refused run does not
   // wipe the reason before anyone can read it.
-  const [notice, setNotice] = createSignal<{ tone: "danger" | "success"; text: string } | null>(null);
+  // `whileRunning`: an "already running" note for that job, cleared once the job is no longer running.
+  const [notice, setNotice] = createSignal<{ tone: "danger" | "success"; text: string; whileRunning?: string } | null>(null);
   // Jobs whose "Run now" is in flight; several cards can be started at once.
   const [busy, setBusy] = createSignal<ReadonlySet<string>>(new Set());
   const isBusy = (jobId: string | undefined) => Boolean(jobId && busy().has(jobId));
@@ -102,7 +104,9 @@ export function WorkboardPage() {
       const next = await client.request<Board>("polymind.automation.board", {});
       if (seq === loadSeq) {
         // a run whose answer was not delivered counts as failed
-        setBoard(withDeliveryFailures(next));
+        const shown = withDeliveryFailures(next);
+        setBoard(shown);
+        setNotice((n) => noticeAfterLoad(n, shown));
         setError(null);
       }
     } catch (e) {
@@ -155,7 +159,11 @@ export function WorkboardPage() {
       });
       const next =
         res?.ran === false
-          ? ({ tone: "danger", text: runRefusal(res.reason, res.activeHours) } as const)
+          ? ({
+              tone: "danger",
+              text: runRefusal(res.reason, res.activeHours),
+              whileRunning: res.reason === "already-running" ? jobId : undefined,
+            } as const)
           : ({ tone: "success", text: paused ? ta("runStartedPaused") : ta("runStarted") } as const);
       setNotice(next);
       if (next.tone === "success") {

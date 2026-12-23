@@ -30,6 +30,7 @@ import {
   promptFor,
   retryParams,
   runnablePicks,
+  sizeRequests,
   withPrompt,
 } from "./media-logic.ts";
 import { Badge, ErrorNote, Field } from "./ui.tsx";
@@ -284,24 +285,21 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     const failures: string[] = [];
     try {
       for (const k of plan.run) {
+        const picks = runnablePicks(picked()[k], models() ?? [], k);
         const params: Record<string, unknown> = {
           kind: k,
-          models: runnablePicks(picked()[k], models() ?? [], k),
+          models: picks,
           prompt: prompts()[k] ?? "",
         };
-        if (k === "image") {
-          params.count = count();
-          const s = effectiveOption(size()[k], sizesFor(k));
-          if (s) {
-            params.size = s;
+        // Each model gets a size it lists (S1-44): models that do not list the chosen size go in their own call.
+        let sized: { models: string[]; size?: string }[] = [{ models: picks }];
+        if (k === "image" || k === "video" || k === "music") {
+          if (k === "image") {
+            params.count = count();
+          } else {
+            params.durationSecs = clampDuration(duration());
           }
-        }
-        if (k === "video" || k === "music") {
-          params.durationSecs = clampDuration(duration());
-          const s = effectiveOption(size()[k], sizesFor(k));
-          if (s) {
-            params.size = s;
-          }
+          sized = sizeRequests(picks, selectedModels(k), effectiveOption(size()[k], sizesFor(k)));
         }
         if (k === "speech" && voice() && voicesFor().includes(voice())) {
           params.voice = voice();
@@ -313,14 +311,20 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
           }
           params.prompt = "";
         }
-        try {
-          const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", params);
-          started += res.jobs.length;
-          // a job that already failed or finished (its event came first) must not fall back to "queued"
-          setJobs((prev) => prependJobs(prev, res.jobs));
-        } catch (e) {
-          // one type's refusal does not stop the next type
-          failures.push(`${kindLabel(k)}: ${requestErrorText(e)}`);
+        for (const group of sized) {
+          const call: Record<string, unknown> = { ...params, models: group.models };
+          if (group.size !== undefined) {
+            call.size = group.size;
+          }
+          try {
+            const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", call);
+            started += res.jobs.length;
+            // a job that already failed or finished (its event came first) must not fall back to "queued"
+            setJobs((prev) => prependJobs(prev, res.jobs));
+          } catch (e) {
+            // one type's refusal does not stop the next type
+            failures.push(`${kindLabel(k)}: ${requestErrorText(e)}`);
+          }
         }
       }
       const skipped = [...plan.blocked, ...plan.unpicked];

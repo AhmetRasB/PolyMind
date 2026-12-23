@@ -1,6 +1,7 @@
 // POLYMIND: checks on chat attachments before they are sent (S2-153): a toast that names the file that is too large,
 // a file that only claims to be an image (by its name or type) is refused, and the server's file count limit
 // (`policy.attachments.maxCount` in hello, crates/pm-ui-server conn.rs) is checked before sending.
+import type { GatewayHelloOk } from "../../api/gateway.ts";
 import { ct } from "./i18n.ts";
 
 /** Names shown in one toast; the rest are counted. */
@@ -74,10 +75,12 @@ export function claimsImageButIsNot(mimeType: string | null | undefined, dataUrl
 
 type CountedAttachment = { selectionAnnotation?: unknown; workContext?: unknown };
 
+/** The hello policy as the gateway protocol schema types it (schema/frames.ts, S2-170). */
+type HelloPolicy = Pick<NonNullable<GatewayHelloOk["policy"]>, "attachments">;
+
 /** The server's per-message file limit from hello (`policy.attachments.maxCount`), when it sends one. */
-function attachmentMaxCount(policy: unknown): number | null {
-  const attachments = (policy as { attachments?: unknown } | null | undefined)?.attachments;
-  const n = (attachments as { maxCount?: unknown } | null | undefined)?.maxCount;
+function attachmentMaxCount(policy: Partial<HelloPolicy> | null | undefined): number | null {
+  const n = policy?.attachments?.maxCount;
   return typeof n === "number" && Number.isInteger(n) && n > 0 ? n : null;
 }
 
@@ -87,7 +90,7 @@ function attachmentMaxCount(policy: unknown): number | null {
  */
 export function attachmentCountRejection<A extends CountedAttachment>(
   attachments: readonly A[],
-  policy: unknown,
+  policy: Partial<HelloPolicy> | null | undefined,
   isPastedText: (attachment: A) => boolean = () => false,
 ): string | undefined {
   const max = attachmentMaxCount(policy);

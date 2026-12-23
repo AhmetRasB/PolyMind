@@ -134,3 +134,43 @@ export function subscriptionModelPublic(
 export function channelErrorKey(code: string | null): "errUnknownModel" | "errPrivateUrl" | null {
   return code === "unknown_model" ? "errUnknownModel" : code === "private_network_url" ? "errPrivateUrl" : null;
 }
+
+type Focusable = {
+  focus?: (options?: FocusOptions) => void;
+  scrollIntoView?: (options?: ScrollIntoViewOptions) => void;
+};
+
+/**
+ * Brings the one-time secret panel into view and focuses its Copy button (S2-119), or the panel itself when the
+ * button is not there. Returns what got focus.
+ */
+export function revealSecretPanel(panel: Focusable, copy: Focusable | undefined): Focusable {
+  panel.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  const target = copy ?? panel;
+  target.focus?.({ preventScroll: true });
+  return target;
+}
+
+/** The channel form's editable values, to tell whether leaving would lose edits (S2-21). */
+export type ChannelFormValues = {
+  name: string;
+  token: string;
+  appToken: string;
+  agent: string;
+  model: string;
+  allow: string;
+  mention: boolean;
+  enabled: boolean;
+  defaultTo: string;
+  url: string;
+  rotate: boolean;
+};
+
+/** True when any field differs from when the form opened. Whitespace at the ends of text does not count. */
+export function channelFormChanged(initial: ChannelFormValues, current: ChannelFormValues): boolean {
+  return (Object.keys(initial) as (keyof ChannelFormValues)[]).some((k) => {
+    const a = initial[k];
+    const b = current[k];
+    return typeof a === "string" && typeof b === "string" ? a.trim() !== b.trim() : a !== b;
+  });
+}

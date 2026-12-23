@@ -14,6 +14,10 @@ const S = {
   refresh: ["Refresh", "Yenile"],
   close: ["Close", "Kapat"],
   cancel: ["Cancel", "Vazgeç"],
+  discardTitle: ["Discard changes?", "Değişiklikler silinsin mi?"],
+  discardBody: ["The changes in this form are not saved yet.", "Bu formdaki değişiklikler henüz kaydedilmedi."],
+  discardConfirm: ["Discard", "Sil"],
+  keepEditing: ["Keep editing", "Düzenlemeye devam et"],
   show: ["Show", "Göster"],
   hide: ["Hide", "Gizle"],
   intro: [

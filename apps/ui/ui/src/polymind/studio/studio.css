@@ -726,3 +726,13 @@
 .studio-warn-text {
   color: var(--warn);
 }
+
+/* MCP install dialog: the catalog parameters (S2-157) */
+.studio-param-form {
+  display: grid;
+  gap: var(--space-3, 12px);
+}
+.studio-field__error {
+  color: var(--danger, #b42318);
+  font-size: var(--control-ui-text-xs);
+}

@@ -76,6 +76,20 @@ fn catalog_with_cli(program: &std::path::Path) -> String {
 }
 
 async fn harness_with(catalog: &str) -> Harness {
+    harness_full(catalog, false).await
+}
+
+/// Answers every automation run without a model.
+struct QuietRunner;
+#[async_trait::async_trait]
+impl pm_gateway::HeadlessRunner for QuietRunner {
+    async fn run(&self, _prompt: &str, _target: Option<RouteTarget>, _agent: Option<&str>, _cwd: Option<std::path::PathBuf>, session_id: Option<String>) -> PmResult<(String, String)> {
+        Ok((session_id.unwrap_or_default(), String::new()))
+    }
+}
+
+/// `scheduler`: with automations and channels (nothing is started and no channel is switched on).
+async fn harness_full(catalog: &str, scheduler: bool) -> Harness {
     let store = SqliteStore::open_in_memory().unwrap();
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
@@ -84,7 +98,8 @@ async fn harness_with(catalog: &str) -> Harness {
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let deps = UiDeps { engine, router: router.clone(), store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let gateway = scheduler.then(|| pm_gateway::Gateway::new(router.clone(), store.clone(), Arc::new(MemorySecrets::new()), hub.event_sink(), Arc::new(QuietRunner)));
+    let deps = UiDeps { engine, router: router.clone(), store: store.clone(), mcp, gateway, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let addr = server.start().await.unwrap();
     Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, _store: store, router }
@@ -927,6 +942,7 @@ async fn deleting_a_custom_provider_takes_it_out_of_every_setting() {
         json!({
             "id": "lab", "deleted": true, "defaultsReset": ["planModel"], "routingCleaned": ["only", "order"], "fallbacksCleaned": ["model"],
             "aliasesChanged": ["next", "tail"], "aliasesRemoved": ["only"], "presetsChanged": ["mixed"], "presetsWithoutModel": ["dead"],
+            "automationsUsing": [], "channelsUsing": [], "templatesUsing": [], "agentsUsing": [],
         })
     );
     let routing = c.request("polymind.routing.get", json!({})).await;
@@ -952,6 +968,35 @@ async fn deleting_a_custom_provider_takes_it_out_of_every_setting() {
     assert!(!saved.to_string().contains("lab/m"), "{saved}");
     // what the page has now can be saved again
     c.request("polymind.routing.set", json!({ "prefs": p })).await;
+}
+
+/// qa13 A 5: what is saved with a model of its own keeps it, and the answer says where.
+#[tokio::test]
+async fn deleting_a_custom_provider_names_what_still_uses_it() {
+    let h = harness_full(Router::builtin_catalog(), true).await;
+    let (mut c, _) = Client::open(&h).await;
+    for id in ["lab", "lab2"] {
+        c.request("polymind.providers.saveCustom", json!({ "id": id, "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
+    }
+    c.request("polymind.routing.presets.save", json!({ "slug": "dead", "models": ["lab/m"] })).await;
+    c.request("polymind.routing.presets.save", json!({ "slug": "mixed", "models": ["lab/m", "groq/openai/gpt-oss-120b"] })).await;
+    for (name, model) in [("Özet", "lab/m"), ("By preset", "preset/dead"), ("Goes on", "preset/mixed"), ("Near", "lab2/m"), ("Free", "polymind/free")] {
+        c.request("cron.add", json!({ "name": name, "schedule": { "kind": "every", "everyMs": 3_600_000 }, "sessionTarget": "isolated", "payload": { "kind": "agentTurn", "message": "hi", "model": model } })).await;
+        c.request("polymind.channels.save", json!({ "kind": "telegram", "name": format!("{name} bot"), "enabled": false, "model": model })).await;
+        c.request("polymind.templates.save", json!({ "name": format!("{name} text"), "prompt": "x", "model": model })).await;
+    }
+    c.request("polymind.templates.save", json!({ "name": "No model", "prompt": "x" })).await;
+    let agent: AgentProfile = serde_json::from_value(json!({ "id": "a1", "handle": "helper", "name": "Helper", "target": { "type": "model", "model": "lab/m" } })).unwrap();
+    h._store.upsert_agent(&agent).await.unwrap();
+
+    let r = c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    assert_eq!(r["automationsUsing"], json!(["By preset", "Özet"]), "{r}");
+    assert_eq!(r["channelsUsing"], json!(["By preset bot", "Özet bot"]), "{r}");
+    assert_eq!(r["templatesUsing"], json!(["By preset text", "Özet text"]), "{r}");
+    assert_eq!(r["agentsUsing"], json!(["Helper"]), "{r}");
+    // nothing of theirs was changed
+    let jobs = c.request("cron.list", json!({})).await;
+    assert_eq!(jobs["jobs"].as_array().unwrap().iter().find(|j| j["name"] == "Özet").unwrap()["payload"]["model"], "lab/m", "{jobs}");
 }
 
 /// qa11 A 6 and 7: ids and addresses with parts nobody can see, routing settings nobody reads.
@@ -1233,5 +1278,34 @@ async fn key_labels_take_unicode_letters_and_refuse_hidden_characters() {
         let r = tr.request_raw("polymind.keys.add", json!({ "provider": "groq", "apiKey": fake, "label": l })).await;
         assert_eq!(r["error"]["details"]["code"], "key_label_invalid", "{l:?}: {r}");
         assert!(r["error"]["message"].as_str().unwrap().contains("Anahtarın adı"), "{r}");
+    }
+}
+
+/// qa13 C 4: "ş" typed as one character or as two gives one name, on every way to save a key.
+#[tokio::test]
+async fn key_labels_that_look_the_same_are_one_label() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
+    let (one, two) = ("kişisel", "kis\u{327}isel");
+    let add = |label: &str, key: &str| json!({ "provider": "groq", "apiKey": key, "label": label, "isNew": true });
+    c.request("polymind.keys.add", add(one, "fake-qa-look-1")).await;
+    let r = c.request_raw("polymind.keys.add", add(two, "fake-qa-look-2")).await;
+    assert_eq!(r["error"]["details"]["code"], "key_exists", "{r}");
+
+    // replacing by the other spelling replaces that key and keeps its name
+    let r = c.request("polymind.secrets.set", json!({ "provider": "groq", "apiKey": "fake-qa-look-3", "label": two, "replace": true })).await;
+    assert!(!r.to_string().contains("fake-qa-look-3"), "{r}");
+    assert_eq!(c.request("models.authSetApiKey", json!({ "provider": "groq", "apiKey": "fake-qa-look-4", "profileId": two })).await["profileId"], one);
+    c.request("polymind.keys.add", add("İŞ", "fake-qa-look-5")).await;
+    c.request("polymind.keys.add", add("iş", "fake-qa-look-6")).await;
+    let keys = h.router.list_providers().await.into_iter().find(|s| s.config.id == "groq").unwrap().keys;
+    assert_eq!(keys.iter().map(|k| k.label.as_str()).collect::<Vec<_>>(), [one, "İŞ", "iş"], "letter case still makes two names");
+
+    // two windows at once, one spelling each
+    for i in 0..8 {
+        let (la, lb) = (format!("ğ{i}"), format!("g\u{306}{i}"));
+        let (ra, rb) = tokio::join!(c.request_raw("polymind.keys.add", add(&la, "fake-qa-look-7")), other.request_raw("polymind.keys.add", add(&lb, "fake-qa-look-8")));
+        assert_eq!([&ra, &rb].iter().filter(|r| r["ok"] == true).count(), 1, "{ra} {rb}");
     }
 }

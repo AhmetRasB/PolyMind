@@ -14,6 +14,11 @@ export type DeleteResult = {
   aliasesRemoved?: string[];
   presetsChanged?: string[];
   presetsWithoutModel?: string[];
+  /** Names of what still uses its models and was left as it is. */
+  automationsUsing?: string[];
+  channelsUsing?: string[];
+  templatesUsing?: string[];
+  agentsUsing?: string[];
 };
 
 type Entry = readonly [en: string, tr: string];
@@ -28,6 +33,10 @@ const TEXT = {
   aliasesRemoved: ["These aliases had no other model and were removed: {names}.", "Bu takma adların başka modeli yoktu, kaldırıldılar: {names}."],
   presetsChanged: ["These presets were changed too: {names}.", "Bu ön ayarlar da değişti: {names}."],
   presetsWithoutModel: ["These presets have no usable model now; edit them: {names}.", "Bu ön ayarların artık kullanılabilir modeli yok; onları düzenleyin: {names}."],
+  automationsUsing: ["These automations still use its models; pick another model for them: {names}.", "Bu otomasyonlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
+  channelsUsing: ["These channels still use its models; pick another model for them: {names}.", "Bu kanallar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
+  templatesUsing: ["These templates still use its models; pick another model for them: {names}.", "Bu şablonlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
+  agentsUsing: ["These agents still use its models; pick another model for them: {names}.", "Bu ajanlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
   askAliases: [
     "Aliases that use it go on with their other models, or are removed when they have none: {names}.",
     "Onu kullanan takma adlar öteki modelleriyle devam eder; başka modeli olmayanlar kaldırılır: {names}.",
@@ -55,7 +64,18 @@ function nameList(names: readonly string[]): string {
 export function deleteNotice(name: string, result: DeleteResult | null | undefined, only: readonly string[] | undefined): string | null {
   const reset = list(result?.defaultsReset);
   const routing = list(result?.routingCleaned);
-  const named = (key: "aliasesChanged" | "aliasesRemoved" | "presetsChanged" | "presetsWithoutModel", mark = "") => {
+  const named = (
+    key:
+      | "aliasesChanged"
+      | "aliasesRemoved"
+      | "presetsChanged"
+      | "presetsWithoutModel"
+      | "automationsUsing"
+      | "channelsUsing"
+      | "templatesUsing"
+      | "agentsUsing",
+    mark = "",
+  ) => {
     const names = list(result?.[key]);
     return names.length > 0 ? [say(key, { names: nameList(names.map((n) => mark + n)) })] : [];
   };
@@ -69,6 +89,10 @@ export function deleteNotice(name: string, result: DeleteResult | null | undefin
     ...named("aliasesRemoved", "@"),
     ...named("presetsChanged"),
     ...named("presetsWithoutModel"),
+    ...named("automationsUsing"),
+    ...named("channelsUsing"),
+    ...named("templatesUsing"),
+    ...named("agentsUsing"),
   ];
   return notes.length > 0 ? [say("deleted", { name }), ...notes].join(" ") : null;
 }

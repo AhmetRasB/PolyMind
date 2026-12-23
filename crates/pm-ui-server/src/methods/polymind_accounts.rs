@@ -466,7 +466,9 @@ async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if st.config.builtin {
             return Err(RpcError::invalid("built-in providers cannot be deleted (disable them instead)"));
         }
-        (reset, cleaned) = forget_provider(ctx, id).await?;
+        // read first: when that fails, nothing has changed yet
+        let users = model_users(ctx).await?;
+        (reset, cleaned) = forget_provider(ctx, id, users).await?;
         ctx.deps.router.delete_custom_provider(id).await?;
     }
     if !reset.is_empty() {
@@ -512,6 +514,40 @@ struct Cleaned {
     presets_changed: Vec<String>,
     /// Presets all of whose models were on it: kept as they are for the user to edit, since a preset needs a model.
     presets_without_model: Vec<String>,
+    /// Names of the automations, channels, templates and agents whose model was on it, or is one of
+    /// `presets_without_model`. They keep it, for the user to pick another one: only the user knows which model may
+    /// answer there.
+    automations_using: Vec<String>,
+    channels_using: Vec<String>,
+    templates_using: Vec<String>,
+    agents_using: Vec<String>,
+}
+
+/// Everything outside the settings that is saved with a model of its own: its name and that model.
+#[derive(Default)]
+struct ModelUsers {
+    automations: Vec<(String, RouteTarget)>,
+    channels: Vec<(String, RouteTarget)>,
+    templates: Vec<(String, RouteTarget)>,
+    agents: Vec<(String, RouteTarget)>,
+}
+
+/// Where channels (the gateway and `feat_channels.rs`) and templates (`feat_system.rs`) are saved. Only read here.
+const KV_CHANNELS: &str = "gateway/channels/";
+const KV_TEMPLATES: &str = "polymind/templates/";
+
+async fn model_users(ctx: &Arc<UiCtx>) -> Result<ModelUsers, RpcError> {
+    let store = &ctx.deps.store;
+    let mut users = ModelUsers::default();
+    if let Some(gw) = &ctx.deps.gateway {
+        users.automations = gw.list_automations().await.into_iter().filter_map(|a| Some((a.name, a.target?))).collect();
+    }
+    let channels = store.kv_list(KV_CHANNELS).await?.into_iter().filter_map(|(_, v)| serde_json::from_value::<ChannelConfig>(v).ok());
+    users.channels = channels.filter_map(|c| Some((c.name, c.target?))).collect();
+    let templates = store.kv_list(KV_TEMPLATES).await?.into_iter();
+    users.templates = templates.filter_map(|(_, t)| Some((t["name"].as_str()?.to_string(), parse_target(t["model"].as_str()?)?))).collect();
+    users.agents = store.list_agents().await?.into_iter().map(|a| (a.name, a.target)).collect();
+    Ok(users)
 }
 
 /// Takes `id` out of the provider lists; returns the names of the lists that had it.
@@ -530,8 +566,8 @@ fn drop_from_lists(prefs: &mut RoutingPrefs, id: &str) -> Vec<&'static str> {
 
 /// Takes a custom provider that is about to be deleted out of every setting that names it: left in an `only` list it
 /// fails every chat, as a model of a default or an alias every chat that uses that. Returns the defaults that were
-/// reset and the rest that changed. Call it with the config lock held.
-async fn forget_provider(ctx: &Arc<UiCtx>, id: &str) -> Result<(Vec<&'static str>, Cleaned), RpcError> {
+/// reset and the rest that changed, with the names of the `users` that still have it. Call it with the config lock held.
+async fn forget_provider(ctx: &Arc<UiCtx>, id: &str, users: ModelUsers) -> Result<(Vec<&'static str>, Cleaned), RpcError> {
     let mut done = Cleaned::default();
     let on_it = |m: &ModelRef| m.provider == id;
     // Deleting a server that hides a built-in provider with its id brings that one back: the lists then stay right.
@@ -551,6 +587,19 @@ async fn forget_provider(ctx: &Arc<UiCtx>, id: &str) -> Result<(Vec<&'static str
             presets.push(preset);
         }
     }
+
+    let using = |list: Vec<(String, RouteTarget)>| {
+        let uses = |t: &RouteTarget| match t {
+            RouteTarget::Model { model, fallbacks } => on_it(model) || fallbacks.iter().any(on_it),
+            RouteTarget::Preset { slug } => done.presets_without_model.contains(slug),
+            RouteTarget::Auto { .. } => false,
+        };
+        let mut names: Vec<String> = list.into_iter().filter(|(_, t)| uses(t)).map(|(name, _)| name).collect();
+        names.sort();
+        names
+    };
+    let (automations, channels, templates, agents) = (using(users.automations), using(users.channels), using(users.templates), using(users.agents));
+    (done.automations_using, done.channels_using, done.templates_using, done.agents_using) = (automations, channels, templates, agents);
 
     let reset = reset_defaults(ctx, |t| match t {
         RouteTarget::Model { model, .. } => on_it(model),

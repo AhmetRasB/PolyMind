@@ -304,6 +304,15 @@ async fn agents_roles_and_members() {
         let r = c.request_raw("polymind.council.roles.set", json!({ "roles": bad_roles })).await;
         assert_eq!(r["ok"], false, "{bad_roles}");
     }
+    // every step off has its own code, a malformed value keeps the generic one (S2-180)
+    for (bad_roles, code) in [
+        (json!({ "activeSteps": [] }), "COUNCIL_NO_ACTIVE_STEP"),
+        (json!({ "activeSteps": ["nope"] }), "COUNCIL_NO_ACTIVE_STEP"),
+        (json!(["coder"]), "COUNCIL_INVALID_ROLES"),
+    ] {
+        let r = c.request_raw("polymind.council.roles.set", json!({ "roles": bad_roles })).await;
+        assert_eq!(r["error"]["details"]["code"], code, "{bad_roles}: {r}");
+    }
 }
 
 #[tokio::test]

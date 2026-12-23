@@ -362,17 +362,8 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                         "__openclaw": openclaw_meta(&id, o.seq_start.max(1) + i as u64, o, false),
                     });
                     // Why the tool did not run, same field the live `tool` result event carries.
-                    if *is_error {
-                        let outcome = if content.starts_with("The user denied permission") {
-                            Some("denied")
-                        } else if content.starts_with("Plan mode is active") {
-                            Some("plan-blocked")
-                        } else {
-                            None
-                        };
-                        if let Some(oc) = outcome {
-                            v["details"] = json!({ "polymindOutcome": oc });
-                        }
+                    if let Some(oc) = crate::translate::tool_outcome(content, *is_error) {
+                        v["details"] = json!({ "polymindOutcome": oc });
                     }
                     v
                 })
@@ -704,6 +695,25 @@ mod tests {
         assert_eq!(out[1]["__openclaw"]["seq"], 6);
         assert_eq!(out[1]["isError"], true);
         assert_eq!(converted_count(&m), 2);
+    }
+
+    #[test]
+    fn a_reloaded_tool_result_keeps_its_stopped_or_timed_out_outcome() {
+        let r = |id: &str, content: &str| ContentPart::ToolResult { call_id: id.into(), name: "bash".into(), content: content.into(), is_error: true };
+        let m = Message::new(
+            Role::Tool,
+            vec![
+                r("a", "The user denied permission to run `bash`. Reason: run cancelled"),
+                r("b", "The user denied permission to run `bash`. Reason: approval expired"),
+                r("c", "The user denied permission to run `bash`."),
+                r("d", "exit 1"),
+            ],
+        );
+        let out = convert_message(&m, &ConvertOpts::default());
+        assert_eq!(out[0]["details"]["polymindOutcome"], "stopped");
+        assert_eq!(out[1]["details"]["polymindOutcome"], "timed-out");
+        assert_eq!(out[2]["details"]["polymindOutcome"], "denied");
+        assert!(out[3].get("details").is_none());
     }
 
     #[test]

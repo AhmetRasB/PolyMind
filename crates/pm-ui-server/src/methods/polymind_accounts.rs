@@ -116,6 +116,46 @@ fn key_value(k: &KeyInfo) -> Value {
     })
 }
 
+/// Catalog fields `ProviderConfig` does not carry (allowance, experimental), read once from the catalog the router
+/// is built from (every host passes `Router::builtin_catalog()`).
+fn builtin_extras() -> &'static std::collections::BTreeMap<String, CatalogExtras> {
+    static EXTRAS: std::sync::OnceLock<std::collections::BTreeMap<String, CatalogExtras>> = std::sync::OnceLock::new();
+    EXTRAS.get_or_init(|| pm_types::catalog_extras(pm_router::Router::builtin_catalog()))
+}
+
+/// The allowance and experimental flag of a provider, the same way the router labels its models: catalog extras
+/// apply to builtin providers only, the allowance falls back to what the tier implies.
+fn provider_terms(extras: &std::collections::BTreeMap<String, CatalogExtras>, cfg: &ProviderConfig) -> (Allowance, bool) {
+    let x = if cfg.builtin { extras.get(&cfg.id) } else { None };
+    (x.and_then(|x| x.allowance).unwrap_or_else(|| Allowance::of_tier(cfg.tier)), x.is_some_and(|x| x.experimental))
+}
+
+/// Models a live listing of this provider stopped showing: `[{ id, ref, since }]`, newest first.
+fn delisted_of(delisted: &[(String, i64)], provider: &str) -> Vec<Value> {
+    delisted
+        .iter()
+        .filter_map(|(r, t)| {
+            let (p, id) = r.split_once('/')?;
+            (p == provider).then(|| json!({ "id": id, "ref": r, "since": t }))
+        })
+        .collect()
+}
+
+/// A provider as the Accounts page reads it, with its allowance, experimental flag and delisted models, so a
+/// provider with no listed models still gets its badge.
+fn provider_out(ctx: &UiCtx, st: &ProviderStatus) -> Value {
+    provider_with(st, &ctx.deps.router.delisted_models())
+}
+
+fn provider_with(st: &ProviderStatus, delisted: &[(String, i64)]) -> Value {
+    let mut v = provider_value(st);
+    let (allowance, experimental) = provider_terms(builtin_extras(), &st.config);
+    v["allowance"] = enum_str(allowance);
+    v["experimental"] = json!(experimental);
+    v["delistedModels"] = json!(delisted_of(delisted, &st.config.id));
+    v
+}
+
 fn provider_value(st: &ProviderStatus) -> Value {
     let c = &st.config;
     let mut keys = st.keys.clone();
@@ -153,7 +193,8 @@ fn provider_value(st: &ProviderStatus) -> Value {
 
 async fn providers_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let list = ctx.deps.router.list_providers().await;
-    Ok(json!({ "ts": now(), "providers": list.iter().map(provider_value).collect::<Vec<_>>() }))
+    let delisted = ctx.deps.router.delisted_models();
+    Ok(json!({ "ts": now(), "providers": list.iter().map(|st| provider_with(st, &delisted)).collect::<Vec<_>>() }))
 }
 
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -162,7 +203,7 @@ async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     ctx.deps.router.set_provider_enabled(id, enabled).await?;
     changed(ctx, "providers");
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
-    Ok(provider_value(&status_of(ctx, id).await?))
+    Ok(provider_out(ctx, &status_of(ctx, id).await?))
 }
 
 async fn test_provider(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -171,7 +212,7 @@ async fn test_provider(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let st = ctx.deps.router.test_provider(id).await?;
     let ms = t0.elapsed().as_millis() as u64;
     changed(ctx, "providers");
-    Ok(json!({ "provider": provider_value(&st), "ok": st.health == ProviderHealth::Ok, "latencyMs": ms, "error": st.last_error }))
+    Ok(json!({ "provider": provider_out(ctx, &st), "ok": st.health == ProviderHealth::Ok, "latencyMs": ms, "error": st.last_error }))
 }
 
 /// The host of an http(s) URL, lower-cased, without user info, port or IPv6 brackets.
@@ -283,7 +324,7 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     refresh_models_later(ctx);
     changed(ctx, "providers");
-    Ok(provider_value(&status_of(ctx, &id).await?))
+    Ok(provider_out(ctx, &status_of(ctx, &id).await?))
 }
 
 async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -339,7 +380,9 @@ async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     };
     let info = ctx.deps.router.add_key(id, &label, key).await?;
-    refresh_models_later(ctx);
+    // The router lists this provider's models itself after a new key (in the background); a full refresh here
+    // would list it a second time and probe every other provider too.
+    ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "keys");
     Ok(json!({ "provider": id, "key": key_value(&info) }))
 }
@@ -371,7 +414,7 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         ctx.deps.router.set_key_priority(id, label, prio.clamp(-10_000, 10_000) as i32).await?;
     }
     changed(ctx, "keys");
-    Ok(provider_value(&status_of(ctx, id).await?))
+    Ok(provider_out(ctx, &status_of(ctx, id).await?))
 }
 
 // ------------------------------------------------------------------ subscription CLIs
@@ -494,6 +537,7 @@ async fn models_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let by_id: HashMap<&str, &ProviderStatus> = providers.iter().map(|s| (s.config.id.as_str(), s)).collect();
     let stats: HashMap<String, ModelStats> = ctx.deps.router.model_stats().await.into_iter().filter_map(|s| s.model.clone().map(|m| (m.to_string(), s))).collect();
     let gone: HashMap<String, i64> = ctx.deps.router.unavailable_models().into_iter().collect();
+    let delisted: HashMap<String, i64> = ctx.deps.router.delisted_models().into_iter().collect();
     // Live/cached models of enabled providers win over catalog defaults.
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Value> = Vec::new();
@@ -509,7 +553,12 @@ async fn models_list(ctx: &Arc<UiCtx>) -> RpcResult {
         if !seen.insert(r.clone()) {
             continue;
         }
-        out.push(model_value(m, by_id.get(m.provider.as_str()).copied(), stats.get(&r), gone.get(&r).copied()));
+        let mut v = model_value(m, by_id.get(m.provider.as_str()).copied(), stats.get(&r), gone.get(&r).copied());
+        // a catalog default the provider's live listing no longer shows
+        if let Some(t) = delisted.get(&r) {
+            v["delistedSince"] = json!(t);
+        }
+        out.push(v);
     }
     out.sort_by(|a, b| {
         let key = |v: &Value| (!v["usable"].as_bool().unwrap_or(false), v["provider"].as_str().unwrap_or("").to_string(), v["name"].as_str().unwrap_or("").to_lowercase());
@@ -837,7 +886,9 @@ async fn presets_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_local_host, url_host};
+    use super::{delisted_of, is_local_host, provider_terms, provider_with, url_host};
+    use pm_types::*;
+    use serde_json::json;
 
     fn local(url: &str) -> bool {
         url_host(url).is_some_and(|h| is_local_host(&h))
@@ -878,5 +929,45 @@ mod tests {
         assert_eq!(url_host("https://Api.Example.com:443/v1"), Some("api.example.com".into()));
         assert_eq!(url_host("https:///v1"), None);
         assert_eq!(url_host("no-scheme"), None);
+    }
+
+    fn status(id: &str, tier: ProviderTier, builtin: bool) -> ProviderStatus {
+        let cfg: ProviderConfig = serde_json::from_value(json!({ "id": id, "displayName": id, "kind": "openai_compatible", "tier": tier, "auth": "api_key" })).unwrap();
+        ProviderStatus {
+            config: ProviderConfig { builtin, ..cfg },
+            enabled: false,
+            health: ProviderHealth::NoKey,
+            keys: vec![],
+            model_count: 0,
+            requests_today: 0,
+            tokens_today: 0,
+            last_error: None,
+        }
+    }
+
+    // S1-60: the badge comes from the catalog, not from the models, so a provider with none still gets it
+    #[test]
+    fn allowance_and_experimental_come_from_the_catalog_even_without_models() {
+        let extras = catalog_extras(r#"[
+            { "id": "trial-co", "allowance": "trial" },
+            { "id": "bridge", "experimental": true }
+        ]"#);
+        assert_eq!(provider_terms(&extras, &status("trial-co", ProviderTier::Free, true).config), (Allowance::Trial, false));
+        assert_eq!(provider_terms(&extras, &status("bridge", ProviderTier::Subscription, true).config), (Allowance::Paid, true));
+        assert_eq!(provider_terms(&extras, &status("plain", ProviderTier::Free, true).config), (Allowance::Free, false));
+        // a custom provider that reuses a catalog id gets none of the catalog's terms
+        assert_eq!(provider_terms(&extras, &status("trial-co", ProviderTier::Paid, false).config), (Allowance::Paid, false));
+    }
+
+    #[test]
+    fn delisted_models_are_given_per_provider() {
+        let delisted = vec![("groq/old-a".to_string(), 20), ("groq/old-b".to_string(), 10), ("other/x".to_string(), 30)];
+        let v = delisted_of(&delisted, "groq");
+        assert_eq!(v, vec![json!({ "id": "old-a", "ref": "groq/old-a", "since": 20 }), json!({ "id": "old-b", "ref": "groq/old-b", "since": 10 })]);
+        let p = provider_with(&status("groq", ProviderTier::Free, true), &delisted);
+        assert_eq!(p["allowance"], "free");
+        assert_eq!(p["experimental"], false);
+        assert_eq!(p["delistedModels"].as_array().unwrap().len(), 2);
+        assert!(delisted_of(&delisted, "gro").is_empty());
     }
 }

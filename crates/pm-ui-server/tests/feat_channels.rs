@@ -159,7 +159,10 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     assert_eq!(w["warnings"], json!(["subscription_model_public"]), "{w}");
     let w2 = c.request("polymind.channels.save", json!({ "kind": "telegram", "name": "Private", "enabled": false, "model": "claude-cli/sonnet", "allowFrom": ["alice"] })).await;
     assert_eq!(w2["warnings"], json!([]));
-    for id in [&w["channel"]["id"], &w2["channel"]["id"]] {
+    // a webhook has no allow list (its secret guards it): no warning it cannot act on (S2-181)
+    let w3 = c.request("polymind.channels.save", json!({ "kind": "webhook", "name": "Hook", "enabled": false, "model": "claude-cli/sonnet" })).await;
+    assert_eq!(w3["warnings"], json!([]), "{w3}");
+    for id in [&w["channel"]["id"], &w2["channel"]["id"], &w3["channel"]["id"]] {
         c.request("polymind.channels.delete", json!({ "id": id })).await;
     }
     // a link-local (cloud metadata) or loopback outgoing address is refused with a code

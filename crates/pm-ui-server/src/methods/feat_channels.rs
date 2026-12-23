@@ -487,6 +487,11 @@ async fn check_target_known(ctx: &Arc<UiCtx>, t: &RouteTarget) -> Result<(), Rpc
 /// can write to spends the owner's own subscription on strangers.
 async fn save_warnings(ctx: &Arc<UiCtx>, cfg: &ChannelConfig) -> Vec<&'static str> {
     let mut v = vec![];
+    // A webhook has no allow list to fill: its callers prove themselves with the channel's secret, so the warning
+    // would ask for something the user cannot do (the page hides it there too).
+    if cfg.kind == ChannelKind::Webhook {
+        return v;
+    }
     if let Some(RouteTarget::Model { model, .. }) = &cfg.target {
         let subscription = ctx.deps.router.list_providers().await.iter().any(|s| s.config.id == model.provider && s.config.tier == ProviderTier::Subscription);
         if subscription && cfg.allow_from.is_empty() {

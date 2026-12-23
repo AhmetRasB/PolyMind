@@ -784,7 +784,7 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = match write_tmp("wav", &wav).await {
         Ok(p) => p,
         Err(e) => {
-            emit(json!({ "type": "error", "message": e.message, "code": detail_code(&e), "transcriptionSessionId": id }));
+            ctx.emit(talk_error_frame(&id, &e));
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
             return Ok(json!({ "ok": true }));
         }
@@ -800,11 +800,38 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
         }
         Err(e) => {
-            emit(json!({ "type": "error", "message": e.message, "code": detail_code(&e), "transcriptionSessionId": id }));
+            ctx.emit(talk_error_frame(&id, &e));
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
         }
     }
     Ok(json!({ "ok": true }))
+}
+
+/// A dictation `error` event: English, plus a Turkish copy for Turkish windows (S2-174). The code stays the same.
+fn talk_error_frame(id: &str, e: &RpcError) -> crate::hub::OutFrame {
+    let payload = json!({ "type": "error", "message": e.message, "code": detail_code(e), "transcriptionSessionId": id });
+    crate::translate::in_both(crate::hub::OutFrame::new("talk.event", payload), false, |v| {
+        if let Some(t) = talk_error_tr(&e.message) {
+            v["message"] = json!(t);
+        }
+    })
+}
+
+/// The Turkish text of a dictation error this file words in English (the part after a prefix is kept as is).
+fn talk_error_tr(msg: &str) -> Option<String> {
+    if msg.starts_with("no transcription model is usable") {
+        return Some("Kullanılabilir bir yazıya dökme modeli yok: Hesaplar ve modeller sayfasında bir Gemini (Google AI Studio) ya da Groq anahtarı ekleyin veya yerel bir whisper sunucusu başlatın".into());
+    }
+    if let Some(model) = msg.strip_suffix(" cannot be used for transcription right now") {
+        return Some(format!("{model} şu anda yazıya dökme için kullanılamıyor"));
+    }
+    if let Some(rest) = msg.strip_prefix("transcription failed ") {
+        return Some(format!("Yazıya dökme başarısız oldu {rest}"));
+    }
+    if let Some(rest) = msg.strip_prefix("cannot create the temporary folder: ") {
+        return Some(format!("Geçici klasör oluşturulamadı: {rest}"));
+    }
+    msg.strip_prefix("cannot write the temporary audio file: ").map(|rest| format!("Geçici ses dosyası yazılamadı: {rest}"))
 }
 
 /// The stable code of an error (its detail code, else its protocol code), for the page to translate.
@@ -815,6 +842,24 @@ fn detail_code(e: &RpcError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // S2-174: a broadcast dictation error follows each window's language
+    #[test]
+    fn dictation_errors_reach_each_window_in_its_language() {
+        let e = RpcError::new("UNAVAILABLE", "transcription failed (groq/whisper: timed out)").with_detail_code("TRANSCRIPTION_FAILED");
+        let f = talk_error_frame("s1", &e);
+        assert_eq!(f.payload_for(false)["message"], "transcription failed (groq/whisper: timed out)");
+        assert_eq!(f.payload_for(true)["message"], "Yazıya dökme başarısız oldu (groq/whisper: timed out)");
+        assert_eq!(f.payload_for(true)["code"], "TRANSCRIPTION_FAILED");
+        assert_eq!(f.payload_for(true)["transcriptionSessionId"], "s1");
+        let none = RpcError::unavailable("no transcription model is usable: add a key").with_detail_code("NO_STT_MODEL");
+        assert!(talk_error_frame("s1", &none).payload_for(true)["message"].as_str().unwrap().starts_with("Kullanılabilir"));
+        assert_eq!(talk_error_tr("groq/x cannot be used for transcription right now").as_deref(), Some("groq/x şu anda yazıya dökme için kullanılamıyor"));
+        assert_eq!(talk_error_tr("cannot write the temporary audio file: disk full").as_deref(), Some("Geçici ses dosyası yazılamadı: disk full"));
+        // an unknown text stays English in both
+        let other = RpcError::new("INTERNAL", "odd");
+        assert_eq!(talk_error_frame("s1", &other).payload_for(true)["message"], "odd");
+    }
 
     #[test]
     fn speech_text_drops_code_and_marks() {

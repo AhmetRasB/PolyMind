@@ -399,9 +399,11 @@ fn validate_member(env: &CouncilEnv, id: &str) -> Result<(), String> {
     }
 }
 
-fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, String> {
+/// Reads `roles` over `base`. Refusals carry a stable code: COUNCIL_NO_ACTIVE_STEP when every step was turned off,
+/// COUNCIL_INVALID_ROLES for a malformed value.
+fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, RpcError> {
     let mut cfg = base.clone();
-    let obj = v.as_object().ok_or("roles must be an object")?;
+    let obj = v.as_object().ok_or_else(|| RpcError::invalid("roles must be an object").with_detail_code("COUNCIL_INVALID_ROLES"))?;
     for role in ROLE_ORDER {
         if let Some(id) = obj.get(role).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
             cfg.set_member(role, id);
@@ -411,7 +413,7 @@ fn roles_from_value(v: &Value, base: &RoleConfig) -> Result<RoleConfig, String> 
         let wanted: Vec<&str> = steps.iter().filter_map(Value::as_str).collect();
         cfg.active_steps = ROLE_ORDER.iter().filter(|r| wanted.contains(r)).map(|s| s.to_string()).collect();
         if cfg.active_steps.is_empty() {
-            return Err("at least one step must stay active".into());
+            return Err(RpcError::invalid("at least one step must stay active").with_detail_code("COUNCIL_NO_ACTIVE_STEP"));
         }
     }
     Ok(cfg)
@@ -889,7 +891,7 @@ async fn roles_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let roles = p.get("roles").ok_or_else(|| RpcError::invalid("roles required").with_detail_code("COUNCIL_ROLES_REQUIRED"))?;
     let path = p_str(p, "projectPath");
     let (base, _) = load_roles(ctx, path).await;
-    let cfg = roles_from_value(roles, &base).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
+    let cfg = roles_from_value(roles, &base)?;
     let env = env_snapshot(ctx).await;
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {
@@ -1065,7 +1067,7 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
-        cfg = roles_from_value(r, &cfg).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
+        cfg = roles_from_value(r, &cfg)?;
     }
     let env = env_with_min(build_env(ctx).await, p);
     for role in ROLE_ORDER {
@@ -1237,7 +1239,7 @@ async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
     let (mut cfg, _) = load_roles(ctx, Some(path_s)).await;
     if let Some(r) = p.get("roles") {
-        cfg = roles_from_value(r, &cfg).map_err(|e| RpcError::invalid(e).with_detail_code("COUNCIL_INVALID_ROLES"))?;
+        cfg = roles_from_value(r, &cfg)?;
     }
     for role in ROLE_ORDER {
         if let Some(id) = cfg.member_for(role) {

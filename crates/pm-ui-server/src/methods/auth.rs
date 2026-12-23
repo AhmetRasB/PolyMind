@@ -201,7 +201,8 @@ pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     };
     let info = ctx.deps.router.add_key(provider, &label, key).await?;
-    refresh_models_later(ctx);
+    // The router lists this provider's models itself after a new key; a full refresh here would list it twice.
+    ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     keys_changed(ctx);
     Ok(json!({ "provider": provider, "profileId": info.label }))
 }

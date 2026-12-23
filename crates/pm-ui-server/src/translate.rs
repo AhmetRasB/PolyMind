@@ -492,6 +492,17 @@ pub(crate) struct ApprovalInfo {
     pub full_diff: Option<String>,
     /// Risk is Dangerous (event severity `critical`): a phone without `approveDangerous` needs the desktop to confirm.
     pub dangerous: bool,
+    /// `payload` is in Turkish.
+    pub turkish: bool,
+    /// The same payload in the other language (warning line, install title, the note on an edit that will fail).
+    pub payload_other: Value,
+}
+
+impl ApprovalInfo {
+    /// The requested-event payload as a reader in `turkish` (or English) sees it.
+    pub(crate) fn payload_in(&self, turkish: bool) -> Value {
+        if turkish == self.turkish { self.payload.clone() } else { self.payload_other.clone() }
+    }
 }
 
 pub(crate) struct RunState {
@@ -849,15 +860,7 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                         result["details"] = m;
                     }
                     // Why the tool did not run, so the UI can say "Denied" / "Blocked in Plan mode" instead of "failed".
-                    let outcome = if !is_error {
-                        None
-                    } else if output.starts_with("The user denied permission") {
-                        Some("denied")
-                    } else if output.starts_with("Plan mode is active") {
-                        Some("plan-blocked")
-                    } else {
-                        None
-                    };
+                    let outcome = tool_outcome(&output, is_error);
                     if let Some(o) = outcome {
                         if !result["details"].is_object() {
                             result["details"] = json!({});
@@ -1323,33 +1326,38 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
         }
     };
     let payload = json!({ "id": req.id, "createdAtMs": created, "expiresAtMs": expires, "canDecide": true, "request": request });
-    lk(&ctx.approvals).insert(
-        req.id.clone(),
-        ApprovalInfo {
-            id: req.id.clone(),
-            kind,
-            payload: payload.clone(),
-            engine_run_id: req.run_id.clone(),
-            session_key: key.clone(),
-            created_at: created,
-            expires_at: expires,
-            full_diff: req.diff.clone(),
-            dangerous: req.risk == RiskLevel::Dangerous,
-        },
-    );
+    // the other language: the warning line, the title of a local install card, and the note on an edit that will fail
+    let mut other = localize_approval_payload(&payload, !tr);
+    if req.tool == LOCAL_INSTALL_TOOL {
+        let title = local_install_title(&req.input, !tr);
+        other["request"]["title"] = json!(title);
+        other["request"]["detail"] = json!(title);
+    } else if kind == ApprovalKind::Exec && req.tool == "edit_file" {
+        if let Some(d) = failed_edit_preview(&req.input, !tr) {
+            other["request"]["detail"] = json!(clip_detail(&d));
+        }
+    }
+    let info = ApprovalInfo {
+        id: req.id.clone(),
+        kind,
+        payload: payload.clone(),
+        engine_run_id: req.run_id.clone(),
+        session_key: key.clone(),
+        created_at: created,
+        expires_at: expires,
+        full_diff: req.diff.clone(),
+        dangerous: req.risk == RiskLevel::Dangerous,
+        turkish: tr,
+        payload_other: other,
+    };
+    let other = info.payload_in(!tr);
+    lk(&ctx.approvals).insert(req.id.clone(), info);
     let wait = {
         let mut runs = lk(&ctx.runs);
         runs.get_mut(&req.run_id).map(|r| r.lifecycle("waiting-approval", json!({ "approvalId": req.id })))
     };
     if let Some(f) = wait {
         ctx.emit(f);
-    }
-    // the other language: the warning line, and the title of a local install card
-    let mut other = localize_approval_payload(&payload, !tr);
-    if req.tool == LOCAL_INSTALL_TOOL {
-        let title = local_install_title(&req.input, !tr);
-        other["request"]["title"] = json!(title);
-        other["request"]["detail"] = json!(title);
     }
     let requested = OutFrame::new(&format!("{}.approval.requested", kind.prefix()), payload);
     ctx.emit(in_both(requested, tr, |p| *p = other));
@@ -1603,9 +1611,51 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
     }
 }
 
+/// Why a tool did not run, read from the engine's error text. A closed approval always reads "The user denied
+/// permission to run `x`. Reason: r"; when nobody answered, the reason the gate or the engine wrote says whether the
+/// run was stopped or the time ran out, so the card does not read as the user's "Denied". Keep the lists in step with
+/// gate.rs, pm-engine agentloop.rs and the UI's polymind/chat/tool-outcome.ts.
+pub(crate) fn tool_outcome(output: &str, is_error: bool) -> Option<&'static str> {
+    const STOPPED: [&str; 4] = ["cancelled", "run cancelled", "application closing", "permission request dropped"];
+    const TIMED_OUT: [&str; 2] = ["approval expired", "approval timed out"];
+    if !is_error {
+        return None;
+    }
+    if output.starts_with("The user denied permission") {
+        let reason = output.rsplit_once("Reason: ").map(|(_, r)| r.trim().to_lowercase());
+        return Some(match reason.as_deref() {
+            Some(r) if TIMED_OUT.contains(&r) => "timed-out",
+            Some(r) if STOPPED.contains(&r) => "stopped",
+            _ => "denied",
+        });
+    }
+    if output.starts_with("Plan mode is active") {
+        return Some("plan-blocked");
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_outcome_tells_stopped_and_timed_out_apart_from_denied() {
+        // the texts pm-engine agentloop.rs writes for a closed approval, with the reasons the gate and engine use
+        let denied = |r: &str| format!("The user denied permission to run `bash`. Reason: {r}");
+        assert_eq!(tool_outcome("The user denied permission to run `bash`.", true), Some("denied"));
+        assert_eq!(tool_outcome(&denied("not now"), true), Some("denied"));
+        for r in ["cancelled", "run cancelled", "application closing", "permission request dropped"] {
+            assert_eq!(tool_outcome(&denied(r), true), Some("stopped"), "{r}");
+        }
+        for r in ["approval expired", "approval timed out"] {
+            assert_eq!(tool_outcome(&denied(r), true), Some("timed-out"), "{r}");
+        }
+        assert_eq!(tool_outcome("Plan mode is active: edits are blocked.", true), Some("plan-blocked"));
+        assert_eq!(tool_outcome("command failed", true), None);
+        // a normal result is never an outcome, whatever its text
+        assert_eq!(tool_outcome(&denied("cancelled"), false), None);
+    }
 
     #[test]
     fn deltas_are_cumulative_and_seq_increases() {
@@ -1712,6 +1762,31 @@ mod tests {
         assert_eq!(localize_approval_payload(&p, false)["request"]["warningText"], "This action is classified as dangerous.");
         let plain = json!({ "id": "b", "request": { "command": "ls" } });
         assert_eq!(localize_approval_payload(&plain, true), plain);
+    }
+
+    #[test]
+    fn an_approval_is_kept_in_both_languages_for_each_reader() {
+        // S2-144: the note on an edit that will fail is language text too, not only the warning line
+        let input = json!({ "path": "a.txt", "old_string": "x", "new_string": "y" });
+        let en = json!({ "id": "a", "request": { "detail": failed_edit_preview(&input, false).unwrap() } });
+        let tr = json!({ "id": "a", "request": { "detail": failed_edit_preview(&input, true).unwrap() } });
+        let info = ApprovalInfo {
+            id: "a".into(),
+            kind: ApprovalKind::Exec,
+            payload: en.clone(),
+            engine_run_id: "r".into(),
+            session_key: String::new(),
+            created_at: 0,
+            expires_at: 0,
+            full_diff: None,
+            dangerous: false,
+            turkish: false,
+            payload_other: tr.clone(),
+        };
+        assert_eq!(info.payload_in(false), en);
+        assert_eq!(info.payload_in(true), tr);
+        assert!(info.payload_in(true)["request"]["detail"].as_str().unwrap().contains("Değiştirilecek metin:"));
+        assert!(info.payload_in(false)["request"]["detail"].as_str().unwrap().contains("Text to replace:"));
     }
 
     #[test]

@@ -240,6 +240,37 @@ async fn webhook_channel_and_automation_hook() {
 }
 
 #[tokio::test]
+async fn allow_lists_match_sender_ids_not_names() {
+    // S2-120: a user name can be changed or taken over, so only the stable sender id lets a message in
+    let (gw, _, _, runner) = mk(vec![]);
+    let cfg = |allow: &[&str]| ChannelConfig {
+        id: "tg".into(),
+        kind: ChannelKind::Telegram,
+        name: "tg".into(),
+        enabled: false,
+        agent_profile_id: None,
+        target: None,
+        allow_from: allow.iter().map(|a| a.to_string()).collect(),
+        require_mention: false,
+        settings: Default::default(),
+    };
+    gw.save_channel(cfg(&["@alice", "7", ""]), Some("123:abc".into())).await.unwrap();
+    let ctx = gw.channels.lock().unwrap().get("tg").cloned().unwrap();
+    assert!(ctx.is_allowed("7") && ctx.is_allowed(" 7 "));
+    // "@alice" is a user name: the sender "alice" (id 8) is not let in by it, whatever its name
+    assert!(!ctx.is_allowed("8"));
+    assert!(!ctx.is_allowed(""), "a blank entry never lets in a message without a sender id");
+    let inc = |sender: &'static str| channels::Incoming { chat: "42", sender, is_dm: false, mentioned: true, text: "hi" };
+    assert_eq!(ctx.handle(inc("8")).await, channels::Reply::Ignore);
+    assert!(runner.calls.lock().unwrap().is_empty());
+    assert_eq!(ctx.handle(inc("7")).await, channels::Reply::Text("echo: hi".into()));
+    // "*" still means anyone
+    gw.save_channel(cfg(&["*"]), None).await.unwrap();
+    let ctx = gw.channels.lock().unwrap().get("tg").cloned().unwrap();
+    assert!(ctx.is_allowed("8"));
+}
+
+#[tokio::test]
 async fn pairing_flow() {
     let (gw, _, store, runner) = mk(vec![]);
     gw.save_channel(
@@ -262,7 +293,6 @@ async fn pairing_flow() {
     let inc = |sender: &'static str, dm: bool, mention: bool, text: &'static str| channels::Incoming {
         chat: "42",
         sender,
-        sender_name: None,
         is_dm: dm,
         mentioned: mention,
         text,

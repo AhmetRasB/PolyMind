@@ -1,5 +1,5 @@
 //! Change events after a method call that changed shared state, so every other window (and tab) updates without a
-//! reload: standing grants, chat templates and worktrees. Session changes already go out as `sessions.changed` from
+//! reload: standing grants (also dropped by a chat delete or reset), chat templates and worktrees. Session changes already go out as `sessions.changed` from
 //! the session methods themselves.
 //!
 //! The connection loop calls [`after_method`] once a method answered without error. Only local windows receive these
@@ -40,6 +40,15 @@ pub(crate) fn change_event(method: &str, params: &Value, payload: &Value) -> Opt
         "approval.resolve" if params["decision"] == "allow-always" && payload["applied"] == true => {
             Some((GRANTS_CHANGED, json!({ "reason": "grant", "approvalId": text(params, "id"), "ts": ts })))
         }
+        // the computer confirmed a phone's "Always allow": the grant is made here, not by `approval.resolve`
+        "polymind.remote.confirmApproval" if payload["applied"] == true && payload["approval"]["decision"] == "allow-always" => {
+            Some((GRANTS_CHANGED, json!({ "reason": "grant", "approvalId": text(params, "approvalId"), "ts": ts })))
+        }
+        // deleting or clearing a chat drops its stored grants, so another window's grants list must re-read
+        "sessions.delete" if payload["deleted"] == true => {
+            Some((GRANTS_CHANGED, json!({ "reason": "session-delete", "sessionKey": text(payload, "key"), "ts": ts })))
+        }
+        "sessions.reset" => Some((GRANTS_CHANGED, json!({ "reason": "session-reset", "sessionKey": text(params, "key"), "ts": ts }))),
         "polymind.templates.save" | "polymind.templates.delete" | "polymind.templates.import" => {
             let reason = method.rsplit('.').next().unwrap_or("save");
             let id = payload.get("id").and_then(Value::as_str).map(|s| json!(s)).unwrap_or_else(|| text(params, "id"));
@@ -82,6 +91,15 @@ mod tests {
         assert_eq!(p["id"], "new-id");
         let (e, p) = change_event("worktrees.remove", &json!({ "projectId": "p1", "path": "/x" }), &json!({})).unwrap();
         assert_eq!((e, p["reason"].as_str(), p["projectId"].as_str()), (WORKTREES_CHANGED, Some("remove"), Some("p1")));
+        // S2-10: a chat delete or reset drops its grants, and the computer's confirmation of a phone's allow-always makes one
+        let (e, p) = change_event("sessions.delete", &json!({ "key": "x" }), &json!({ "ok": true, "key": "agent:main:x", "deleted": true })).unwrap();
+        assert_eq!((e, p["reason"].as_str(), p["sessionKey"].as_str()), (GRANTS_CHANGED, Some("session-delete"), Some("agent:main:x")));
+        assert!(change_event("sessions.delete", &json!({ "key": "x" }), &json!({ "ok": true, "deleted": false })).is_none());
+        assert_eq!(change_event("sessions.reset", &json!({ "key": "agent:main:x" }), &json!({ "ok": true })).unwrap().0, GRANTS_CHANGED);
+        let confirmed = |d: &str| json!({ "applied": true, "approval": { "decision": d } });
+        assert_eq!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": true }), &confirmed("allow-always")).unwrap().1["approvalId"], "a1");
+        assert!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": true }), &confirmed("allow-once")).is_none());
+        assert!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": false }), &json!({ "declined": true })).is_none());
         for read in ["exec.approval.grants.list", "polymind.templates.list", "polymind.templates.used", "worktrees.list", "sessions.list"] {
             assert!(change_event(read, &json!({}), &json!({})).is_none(), "{read}");
         }

@@ -237,7 +237,7 @@ impl Drop for InstallGuard {
             let rt = rt_set(&self.ctx, |r| {
                 if r.phase == Phase::Downloading {
                     r.phase = Phase::Failed;
-                    r.error = Some(("other".to_string(), "The download stopped unexpectedly.".to_string()));
+                    r.error = Some(("other".to_string(), DETAIL_STOPPED.to_string()));
                 }
             });
             emit_progress(&self.ctx, &rt);
@@ -314,14 +314,33 @@ async fn snapshot(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>) -> Value {
     snapshot_of(&p, &rt, &current, running, now())
 }
 
+/// Details this file writes itself (the updater's own texts stay as they are; the page words the code).
+const DETAIL_STOPPED: &str = "The download stopped unexpectedly.";
+const DETAIL_NO_RESTART: &str = "Polymind did not restart.";
+
+fn detail_tr(detail: &str) -> Option<&'static str> {
+    match detail {
+        DETAIL_STOPPED => Some("İndirme beklenmedik biçimde durdu."),
+        DETAIL_NO_RESTART => Some("Polymind yeniden başlamadı."),
+        _ => None,
+    }
+}
+
+/// The progress event: English, plus a Turkish copy of the error detail for Turkish windows (S2-174).
+fn progress_frame(rt: &Runtime) -> crate::hub::OutFrame {
+    let payload = json!({
+        "phase": rt.phase.name(), "version": rt.version, "downloaded": rt.downloaded, "total": rt.total,
+        "percent": percent(rt.downloaded, rt.total), "error": err_json(&rt.error),
+    });
+    crate::translate::in_both(crate::hub::OutFrame::new("polymind.update.progress", payload), false, |v| {
+        if let Some(t) = v["error"]["detail"].as_str().and_then(detail_tr) {
+            v["error"]["detail"] = json!(t);
+        }
+    })
+}
+
 fn emit_progress(ctx: &Arc<UiCtx>, rt: &Runtime) {
-    ctx.emit_event(
-        "polymind.update.progress",
-        json!({
-            "phase": rt.phase.name(), "version": rt.version, "downloaded": rt.downloaded, "total": rt.total,
-            "percent": percent(rt.downloaded, rt.total), "error": err_json(&rt.error),
-        }),
-    );
+    ctx.emit(progress_frame(rt));
 }
 
 pub(crate) async fn dispatch(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, method: &str, p: &Value) -> RpcResult {
@@ -522,7 +541,7 @@ async fn restart(ctx: &Arc<UiCtx>, u: &Arc<dyn AppUpdater>, force: bool) -> RpcR
         if u2.current_version() == before && rt_get(&ctx2).phase == Phase::Restarting {
             let rt = rt_set(&ctx2, |r| {
                 r.phase = Phase::Failed;
-                r.error = Some(("other".to_string(), "Polymind did not restart.".to_string()));
+                r.error = Some(("other".to_string(), DETAIL_NO_RESTART.to_string()));
             });
             emit_progress(&ctx2, &rt);
         }
@@ -581,6 +600,19 @@ mod tests {
         assert!(g.accept(10, None, 0));
         assert!(!g.accept(1000, None, 500), "unknown total: wait for 256 KiB");
         assert!(g.accept(300_000, None, 1000));
+    }
+
+    #[test]
+    fn progress_error_detail_follows_each_windows_language() {
+        let mut rt = Runtime { phase: Phase::Failed, error: Some(("other".to_string(), DETAIL_NO_RESTART.to_string())), ..Runtime::default() };
+        let f = progress_frame(&rt);
+        assert_eq!(f.payload_for(false)["error"]["detail"], "Polymind did not restart.");
+        assert_eq!(f.payload_for(true)["error"]["detail"], "Polymind yeniden başlamadı.");
+        assert_eq!(f.payload_for(true)["error"]["code"], "other");
+        rt.error = Some(("network".to_string(), "error sending request".to_string()));
+        assert_eq!(progress_frame(&rt).payload_for(true)["error"]["detail"], "error sending request");
+        rt.error = None;
+        assert!(progress_frame(&rt).payload_for(true)["error"].is_null());
     }
 
     #[test]

@@ -40,8 +40,9 @@ impl Drop for AbortOnDrop {
 
 pub(crate) struct Incoming<'a> {
     pub chat: &'a str,
+    /// The sender's stable id (Telegram user id, Discord user id, Slack user id). Allow lists match this only:
+    /// a user name can be changed or taken over, so it never grants access.
     pub sender: &'a str,
-    pub sender_name: Option<&'a str>,
     pub is_dm: bool,
     pub mentioned: bool,
     pub text: &'a str,
@@ -264,13 +265,14 @@ impl ChanCtx {
 
     // --------------------------------------------------- core logic ----
 
-    fn is_allowed(&self, sender: &str, name: Option<&str>) -> bool {
+    /// `sender` (a stable id) is on the allow list, or the list holds `*` (anyone; the channel form warns about it).
+    pub(crate) fn is_allowed(&self, sender: &str) -> bool {
         let cfg = self.cfg.lock().unwrap();
         let s = norm_id(sender);
-        let n = name.map(norm_id);
         cfg.allow_from.iter().any(|a| {
             let a = norm_id(a);
-            a == "*" || a == s || n.as_deref() == Some(a.as_str())
+            // a blank entry never matches a message without a sender id
+            a == "*" || (!s.is_empty() && a == s)
         })
     }
 
@@ -351,7 +353,7 @@ impl ChanCtx {
         if !inc.is_dm && cfg.require_mention && !inc.mentioned {
             return Reply::Ignore;
         }
-        if !self.is_allowed(inc.sender, inc.sender_name) {
+        if !self.is_allowed(inc.sender) {
             if inc.is_dm {
                 let Some(code) = self.pairing_for(inc.sender) else {
                     return Reply::Text("Polymind: too many pairing requests right now. Please try again in a few minutes.".into());
@@ -534,7 +536,6 @@ impl ChanCtx {
         let chat_id = msg.pointer("/chat/id").cloned().unwrap_or(Value::Null);
         let is_dm = msg.pointer("/chat/type").and_then(|t| t.as_str()) == Some("private");
         let sender = msg.pointer("/from/id").and_then(|i| i.as_i64()).map(|i| i.to_string()).unwrap_or_default();
-        let sender_name = msg.pointer("/from/username").and_then(|n| n.as_str()).map(String::from);
         let lower = text.to_ascii_lowercase();
         let at = format!("@{username}");
         let replied_to_bot = msg.pointer("/reply_to_message/from/id").and_then(|i| i.as_i64()) == Some(bot_id);
@@ -554,7 +555,7 @@ impl ChanCtx {
         };
         let chat_key = chat_id.to_string();
         let reply = self
-            .handle(Incoming { chat: &chat_key, sender: &sender, sender_name: sender_name.as_deref(), is_dm, mentioned, text: &clean })
+            .handle(Incoming { chat: &chat_key, sender: &sender, is_dm, mentioned, text: &clean })
             .await;
         drop(typing);
         if let Reply::Text(t) = reply {
@@ -757,7 +758,6 @@ impl ChanCtx {
         let mentioned = d.get("mentions").and_then(|m| m.as_array()).map(|a| a.iter().any(|u| u.get("id").and_then(|i| i.as_str()) == Some(bot_id))).unwrap_or(false)
             || d.pointer("/referenced_message/author/id").and_then(|i| i.as_str()) == Some(bot_id);
         let clean = content.replace(&format!("<@{bot_id}>"), "").replace(&format!("<@!{bot_id}>"), "").trim().to_string();
-        let name = d.pointer("/author/username").and_then(|s| s.as_str());
         let typing = {
             let (me, token, ch) = (self.clone(), token.to_string(), channel.clone());
             AbortOnDrop(tokio::spawn(async move {
@@ -767,7 +767,7 @@ impl ChanCtx {
                 }
             }))
         };
-        let reply = self.handle(Incoming { chat: &channel, sender: author, sender_name: name, is_dm, mentioned, text: &clean }).await;
+        let reply = self.handle(Incoming { chat: &channel, sender: author, is_dm, mentioned, text: &clean }).await;
         drop(typing);
         if let Reply::Text(t) = reply {
             if let Err(e) = self.dc_send(token, &channel, &t, if is_dm { None } else { Some(&msg_id) }).await {
@@ -932,7 +932,7 @@ impl ChanCtx {
         let thread = ev.get("thread_ts").and_then(|t| t.as_str()).map(String::from).unwrap_or(ts);
         let chat = if is_dm { channel.clone() } else { format!("{channel}/{thread}") };
         let clean = text.replace(&tag, "").trim().to_string();
-        let reply = self.handle(Incoming { chat: &chat, sender: user, sender_name: None, is_dm, mentioned, text: &clean }).await;
+        let reply = self.handle(Incoming { chat: &chat, sender: user, is_dm, mentioned, text: &clean }).await;
         if let Reply::Text(t) = reply {
             if let Err(e) = self.slack_post(bot, &channel, &t, if is_dm { None } else { Some(&thread) }).await {
                 self.set_error(Some(e));

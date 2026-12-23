@@ -67,6 +67,7 @@ listed in "Open items" at the end of each part.
 | C | Config RPC (+ schema/uiHints), cron, channels, approvals RPC, plugins/MCP apps, model auth, misc/ops methods |
 | 5 | Mapping to Polymind APIs, gaps, where Polymind-only features fit |
 | 6 | Phase A / Phase B method+event sets, implementation order, risks |
+| 7 | Polymind methods and events that tell other windows about a change, with their payloads |
 
 ### 0.2 Legend used in all parts
 
@@ -1756,3 +1757,58 @@ Polymind-only (namespaced): `polymind.mcp.catalog/install/import`, `polymind.med
 4. **Event ordering** (part A.2.4/A.3): `session.message` identity, assistant message before `final`, monotonic `updatedAt` - the main sources of duplicated or missing bubbles.
 5. `models.list` view modes, `sessions.usage` shape (`UI/pages/usage/data-types.ts`), `skills.status`, `usage.status`, `plugins.list`, `projects.list` result key names, `ChatAttachmentSchema` exact members: not verified, see "Open items".
 6. License: OpenClaw is MIT; keep `LICENSE`/`THIRD_PARTY_NOTICES.md` with the bundled UI; trademarks/branding (name, mascot, "claw") should be replaced (`GP/theme-builtin-branding.ts`, `UI/assets`).
+
+---
+
+# Part 7. Polymind additions as built (methods and events)
+
+Parts 1 to 6 are the plan written before the server existed. This part describes code that exists in `crates/pm-ui-server/src`.
+It is not the full method list: that is `advertised_methods()` in `methods/mod.rs` (each area has its own `METHODS`), and the
+events are `EVENTS` in the same file. Remote access (`polymind.remote.*`) is in [REMOTE_CONTRACTS.md](REMOTE_CONTRACTS.md), section 3.
+
+## 7.1 Conventions
+
+* A refusal carries a stable code in `error.details.code`. Match on the code, never on the message: most messages follow the
+  language of the window, a few are English only.
+* A change event says what to read again; it does not replace the read. Times (`ts`) are unix milliseconds.
+* Phones receive only the events in `policy::DEVICE_EVENTS`. Of the events below that is `sessions.changed` and
+  `polymind.council.event`.
+
+## 7.2 Methods
+
+| Method | Params | Result | Notes |
+|---|---|---|---|
+| `polymind.window.setLanguage` | `{locale}` | `{locale}` | Changes the language of this connection only (`connect.locale` names the first one). Requests after it and events use the new language. No usable `locale`: code `locale_required`. Answered in `conn.rs`, so it is not in `METHODS`, but `hello-ok` lists it. |
+| `polymind.meetings.cancelSummary` | `{id}` | `{cancelled}` | `false` when no summary was being written. The waiting `polymind.meetings.summarize` call fails with `SUMMARY_CANCELLED`. A second `summarize` for the same meeting fails with `SUMMARY_RUNNING`. |
+| `polymind.meetings.transcribe` | adds `existingAudio: true`, `audioId?` | as before | Transcribes audio the meeting already keeps: the newest, or the recording named by `audioId`. Only the lines of that audio are replaced. An added file still replaces the whole transcript. |
+| `polymind.mcp.updatePreview` | `{name}` plus the edit: `command`, `args`, `env` (command server), `url`, `headers` (HTTP or SSE), or `params` (catalog server) | `{name, transport, commandLine, url, env, commandAvailable, changed, clearsAutoApprove, restarts}` | Saves nothing. Secret values come back masked; a masked value sent back keeps the saved one. `MCP_VALUE_NEEDED`: a hidden value must be typed again. |
+| `polymind.mcp.update` | the same, plus `confirmed: true` and `confirmedCommand` (the preview's `commandLine`) | `{server, changed}` | When what runs changes, the server's auto-approvals are cleared. |
+| `polymind.skills.uninstall` | `{name, removeServers?}` | `{ok, name, mcpServersLeft, mcpServersRemoved}` | MCP servers imported from the plugin stay unless `removeServers` is true. |
+| `polymind.skills.mcpImport` | `{plugin, names, confirmed: true, confirmedCommands?}` | the imported servers | `commands_changed` when `confirmedCommands` is not what would run. Auto-approvals in the plugin file are ignored. |
+| `polymind.routing.presets.delete` | `{slug}` | `{slug, deleted, defaultsReset}` | `defaultsReset` lists the settings that used the preset and were put back: `model` (now Auto), `planModel` (now the same as the default). Unknown slug: `not_found`. |
+| `approval.get` | `{id, includeReviewEvidence?}` | `{approval, canDecide?, reviewEvidence?}` | A waiting or an answered approval. `reviewEvidence` is the whole diff of a waiting edit, when asked for. |
+| `approval.resolve` | as in A.3.10 | | A decision the approval does not offer is refused with `APPROVAL_DECISION_NOT_OFFERED`; nothing changes. |
+| `device.pair.rename` | `{deviceId, label}` | `{deviceId, label}` | Names a connected screen. An empty string clears the label; more than 80 characters, line breaks or hidden characters: `DEVICE_LABEL_INVALID`. |
+
+`device.pair.list`, `device.pair.remove` and `device.pair.rename` are advertised for the Devices page (connected screens). This
+replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
+
+## 7.3 Events
+
+| Event | Payload | Sent when |
+|---|---|---|
+| `device.pair.changed` | `{deviceId, reason: "renamed", ts}` | The label of a connected screen changed. |
+| `sessions.changed` | `{reason: "projects", ts}` or `{reason: "profile-identity", ts}` | A project, or the profile's name, changed. These carry no session: read the project list or the profile again. |
+| `polymind.meetings.event` | `{kind: "changed", meetingId, reason, updatedAt, ts}` | A meeting was created, edited, deleted, transcribed or summarized. |
+| | `{kind: "summary", meetingId, state, part, parts, ts}` | Progress of a summary (`state: "running"`, model call `part` of `parts`) or its end (`done`, `cancelled`, `failed`). |
+| | `{kind: "settings", ts}` | The recording settings changed. |
+| `talk.event` | `{type: "settings", ts}` | The Talk settings changed. |
+| `polymind.update.progress` | `{reason}`, without `phase` | A check, a skip, a snooze, the automatic-check switch or closing the "updated" notice: read `polymind.update.status` again. With `phase` it is the progress of an install. |
+| `polymind.council.event` | `{kind: "agentsChanged", agentId, ts}` or `{kind: "rolesChanged", projectPath, ts}`, without `runId` | A pinned model or the roles of a project changed. |
+| `polymind.knowledge.ingest` | `{collection, name, state: "changed", reason, ts}` | A collection was created or deleted, or a document removed. Other `state` values are the progress of indexing. |
+| `polymind.grants.changed` | `{reason: "grant"\|"revoke"\|"session-delete"\|"session-reset", ts, ...}` | A standing "Always allow" was added or dropped. |
+| `polymind.templates.changed` | `{reason: "save"\|"delete"\|"import", id, ts}` | A chat template changed. |
+| `polymind.worktrees.changed` | `{reason: "create"\|"remove"\|"prune", projectId, repoRoot, ts}` | A worktree changed. |
+
+A queued message that is dropped before it runs ends with a `chat` event `state: "aborted"` for its run id; one that cannot start
+ends with `state: "error"` and `errorMessage`. Neither had a `session.message` before, so a client marks its own bubble as not sent.

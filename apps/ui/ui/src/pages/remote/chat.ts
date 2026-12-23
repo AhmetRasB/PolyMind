@@ -2,7 +2,7 @@ import type { App } from "../../remote/app.ts";
 import { ChatModel, capabilities, linesFromHistory, type ChatLine } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { tr } from "../../remote/i18n.ts";
-import { foldedText, isStopCommand, singleFlight, stopChat } from "../../remote/page-logic.ts";
+import { failureNote, foldedText, isStopCommand, singleFlight, stopChat } from "../../remote/page-logic.ts";
 import { RelayError } from "../../remote/relay-client.ts";
 import { h, replace } from "./dom.ts";
 import { banner, describeClose, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
@@ -82,7 +82,8 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
   const drawLine = (l: ChatLine) => {
     const folded = l.state === "streaming" || unfolded.has(l.key) ? null : foldedText(l.text);
     const more = folded !== null ? h("button", { class: "r-btn ghost r-more", type: "button", "data-testid": "show-all", onclick: () => (unfolded.add(l.key), drawMsgs()) }, tr("chat.showAll", { n: l.text.length.toLocaleString() })) : null;
-    return h("div", { class: `r-msg ${l.role} ${l.state === "streaming" ? "pending" : ""}`, "data-state": l.state, "data-role": l.role }, ...renderRich(folded !== null ? folded + "…" : l.text), more, l.state === "error" ? h("div", { class: "r-muted" }, tr("chat.failed")) : null, l.state === "sending" ? h("div", { class: "r-muted" }, "…") : null);
+    const failed = failureNote(l);
+    return h("div", { class: `r-msg ${l.role} ${l.state === "streaming" ? "pending" : ""}`, "data-state": l.state, "data-role": l.role }, ...renderRich(folded !== null ? folded + "…" : l.text), more, failed ? h("div", { class: "r-muted", "data-testid": "failed" }, tr(failed.key, failed.vars)) : null, l.state === "sending" ? h("div", { class: "r-muted" }, "…") : null);
   };
 
   /** `toEnd`: jump to the newest message (after the history loads, or when the user sent one). */

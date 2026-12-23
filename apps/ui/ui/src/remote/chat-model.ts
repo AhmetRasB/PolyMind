@@ -1,6 +1,6 @@
 // Pure view-model helpers for the mobile chat and approval screens (gateway v4 payload shapes as the desktop server sends them).
 
-export type ChatLine = { key: string; role: "user" | "assistant"; text: string; state: "done" | "streaming" | "sending" | "error"; runId?: string };
+export type ChatLine = { key: string; role: "user" | "assistant"; text: string; state: "done" | "streaming" | "sending" | "error"; runId?: string; /** why a reply failed, as the computer words it (may be empty) */ error?: string };
 
 type Part = { type?: string; text?: string };
 type Msg = { role?: string; content?: Part[] | string; __openclaw?: { id?: string; runId?: string; idempotencyKey?: string } };
@@ -44,6 +44,11 @@ export class ChatModel {
     if (l) l.state = "error";
   }
 
+  /** The user message of a run that still waits (its own `session.message` never came). */
+  private waitingMessage(runId: string): ChatLine | undefined {
+    return runId ? this.lines.find((x) => x.key === `idem:${runId}` && x.state === "sending") : undefined;
+  }
+
   /** returns true when something changed */
   apply(event: string, payload: unknown): boolean {
     const p = payload as Record<string, unknown> | null;
@@ -83,13 +88,23 @@ export class ChatModel {
       const text = m ? messageText(m).trim() : "";
       const l = this.lines.find((x) => x.key === sKey);
       const id = m?.__openclaw?.id;
+      // A queued message that was dropped or could not start ends without ever running: it was not sent.
+      const waiting = state === "final" ? undefined : this.waitingMessage(runId);
+      if (waiting) waiting.state = "error";
+      if (state === "error") {
+        // A run can fail before its first word: the reason is then all there is to show.
+        const error = typeof p.errorMessage === "string" ? p.errorMessage.trim() : "";
+        if (l) Object.assign(l, { state: "error", error, ...(text ? { text } : {}), ...(id ? { key: id } : {}) });
+        else if (!(id && this.lines.some((x) => x.key === id))) this.lines.push({ key: id ?? sKey, role: "assistant", text, state: "error", runId, error });
+        return true;
+      }
       if (l) {
         if (text) l.text = text;
-        l.state = state === "error" ? "error" : "done";
+        l.state = "done";
         if (id) l.key = id;
         if (!l.text) this.lines = this.lines.filter((x) => x !== l);
       } else if (text && !(id && this.lines.some((x) => x.key === id))) {
-        this.lines.push({ key: id ?? sKey, role: "assistant", text, state: state === "error" ? "error" : "done", runId });
+        this.lines.push({ key: id ?? sKey, role: "assistant", text, state: "done", runId });
       }
       return true;
     }

@@ -393,7 +393,7 @@ Request params -> result. A mutation that succeeds also emits `polymind.remote.c
 | `polymind.remote.devices.list` | none | `{devices: RemoteDevice[]}` |
 | `polymind.remote.devices.revoke` | `{id}` | `{ok:true}` |
 | `polymind.remote.devices.setScope` | `{id, scope:"read"\|"chat"\|"approve"\|"full", approveDangerous?: bool}` (flag omitted = unchanged) | `{device}` |
-| `polymind.remote.devices.rename` | `{id, name}` (1 to 64 chars) | `{device}` |
+| `polymind.remote.devices.rename` | `{id, name}` (1 to 64 characters, name rule below) | `{device}` |
 | `polymind.remote.pairing.start` | `{mode?: "qr"\|"short_code"}` (default `qr`) | `{offer: PairingOffer}` |
 | `polymind.remote.pairing.status` | `{pairId}` | `{pairing: PairingStatus}` |
 | `polymind.remote.pairing.approve` | `{pairId, scope?: default "chat", approveDangerous?: default false, name?}` | `{device}` |
@@ -402,6 +402,10 @@ Request params -> result. A mutation that succeeds also emits `polymind.remote.c
 | `polymind.remote.audit.list` | `{limit?: 1..200 default 50, before?: id}` | `{entries: RemoteAuditEntry[]}` newest first |
 | `polymind.remote.pendingConfirmations` | none | `{confirmations: Confirmation[]}` oldest first |
 | `polymind.remote.confirmApproval` | `{approvalId, confirm: bool}` | `{applied:true, approval}` (same shape as `approval.resolve`) when `confirm:true`, `{declined:true}` otherwise |
+
+Name rule (phones, computers and screen labels; `pm_remote_proto::names`, the UI copy is `apps/ui/ui/src/lib/name-rule.ts`): every letter and emoji
+is allowed. Control characters, line separators, bidi marks and invisible characters are refused; joiners are allowed only where a script or an emoji needs
+them. A missing or wrong field in any method above fails with `REMOTE_BAD_REQUEST`.
 
 Types (all fields always present; `null` = none):
 
@@ -416,8 +420,9 @@ Types (all fields always present; `null` = none):
   `lastConnectedMs`: while `link` is `connected`, when this connection came up; otherwise when the link was last up (null = never).
 * `RemoteSettings {enabled, deviceName, relayUrl, closeToTray, keepAwake}`
 * `RemoteAuditEntry {id, tsMs, deviceId, deviceName, event, method, approvalId}`; `event` in: `connected`, `disconnected`, `method_denied`, `rate_limited`,
-  `approval_resolved_remote`, `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`, `scope_changed`, `paired`, `revoked`.
-  The gateway records the first eight (through `record_audit`); D records `scope_changed`, `paired`, `revoked`.
+  `approval_resolved_remote`, `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`,
+  `approval_confirm_closed` (the request ended without an answer to it: the chat was stopped, the approval was answered elsewhere, or the phone lost its access),
+  `scope_changed`, `paired`, `revoked`. The gateway records all but the last three (through `record_audit`); D records `scope_changed`, `paired`, `revoked`.
 * `Confirmation {approvalId, kind:"exec"|"plugin", deviceId, deviceName, decision:"allow-once"|"allow-always", summary, detail, cwd, toolName, agentId, sessionKey,
   risk:"dangerous", requestedAtMs, expiresAtMs}`. `detail` is always a string (empty when the tool has no preview); `summary` falls back to the tool name.
   Clients still treat a `null` detail as empty.
@@ -441,6 +446,8 @@ Types (all fields always present; `null` = none):
    sees the normal `exec/plugin.approval.resolved` event. If the desktop answers the approval itself with `approval.resolve`, the confirmation closes (`closed`).
 4. With `approveDangerous` on the device the phone's allow applies at once; the audit row is `approval_resolved_remote` either way (the flag can only be set by `devices.setScope`
    / `pairing.approve`, which are local only).
+   A phone that may no longer ask cannot be confirmed: sign-out, switching remote access off, deleting the account and lowering the phone's scope below `approve`
+   decline its waiting requests, and `confirmApproval` checks the phone's access again before it applies an allow.
 5. `REMOTE_NEEDS_DESKTOP_CONFIRM` is not counted as a failed approval (the 10-failure session close does not apply to it).
 
 ### 3.6 `FakeRemote` (tests and `ui_dev --demo`)
@@ -497,7 +504,8 @@ session is changed on the computer only.
 
 ### 4.3 What a device sees
 
-`hello-ok.features.methods` = `policy::advertised_for(principal, advertised_methods())` (only methods the scope may call; the `polymind.remote.*` methods are never in it).
+`hello-ok.features.methods` = `policy::advertised_for(principal, advertised_methods())` (only methods the scope may call; the `polymind.remote.*` methods are never in it)
+plus `polymind.window.setLanguage`, which the connection answers itself for every scope (it changes only that connection's language).
 Events delivered to a device: `connect.challenge`, `tick`, `chat`, `agent`, `session.message`, `sessions.changed`, `exec.approval.requested|resolved`, `plugin.approval.requested|resolved`,
 `polymind.council.event`, `chat.metadata.changed`, `agent.identity.changed`, `users.prefs.changed`, `health`, `shutdown`. Everything else (`config.changed`, `presence`,
 `polymind.accounts.changed`, `polymind.mcp.status`, `polymind.remote.*`, ...) is dropped for devices.

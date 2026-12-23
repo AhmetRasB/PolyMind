@@ -99,3 +99,11 @@ export async function stopChat(request: (method: string, params: unknown) => Pro
     return "failed";
   }
 }
+
+/** The line under a failed bubble: an own message was not sent; a reply names the computer's reason when it gave one. */
+export function failureNote(l: { role: string; state: string; error?: string }): { key: string; vars: Record<string, string> } | null {
+  if (l.state !== "error") return null;
+  if (l.role === "user") return { key: "chat.failed", vars: {} };
+  const reason = clipCodePoints((l.error ?? "").trim(), 500);
+  return reason ? { key: "chat.replyFailedWhy", vars: { reason } } : { key: "chat.replyFailed", vars: {} };
+}

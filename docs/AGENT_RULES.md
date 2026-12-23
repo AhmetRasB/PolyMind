@@ -57,8 +57,8 @@ These are never negotiable. The short form is in AGENTS.md.
 8. **Line endings.** The tree has both LF and CRLF files. Check with `file <path>` and keep what the file uses.
 9. **UI (SolidJS 2).** Signal writes are batched: guard double-submit with a plain variable, use `setX(prev => ...)`
    when the new value depends on the old one, and call `flush()` from `solid-js` in tests.
-10. **Demo server.** Use `--demo` for clicking through the UI. Until roadmap tasks S2-12 and S2-13 are done, do not
-    approve local runtime installs or toggle MCP servers in demo mode: they can run real commands.
+10. **Demo server.** Use `--demo` for clicking through the UI, never the server without it. In demo mode local runtime
+    installs and MCP servers start no program and open no connection (S2-12, S2-13).
 
 ## Commands (match CI)
 

@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ChatModel, capabilities, linesFromHistory, parseApproval } from "./chat-model.ts";
+import { tr } from "./i18n.ts";
+import { failureNote } from "./page-logic.ts";
 
 const K = "agent:main:main";
 describe("ChatModel", () => {
@@ -28,6 +30,41 @@ describe("ChatModel", () => {
   it("history skips tool calls and empty text", () => {
     const l = linesFromHistory([{ role: "user", content: [{ type: "text", text: "hi" }] }, { role: "assistant", content: [{ type: "toolCall" }] }, { role: "toolResult", content: [{ type: "text", text: "x" }] }, { role: "assistant", content: [{ type: "text", text: "yo" }] }]);
     expect(l.map((x) => x.text)).toEqual(["hi", "yo"]);
+  });
+});
+
+describe("failed runs", () => {
+  it("shows the reason of a run that failed before its first word", () => {
+    const m = new ChatModel(K);
+    expect(m.apply("chat", { sessionKey: K, runId: "r1", state: "error", errorMessage: "No model answered." })).toBe(true);
+    expect(m.lines).toEqual([{ key: "run:r1", role: "assistant", text: "", state: "error", runId: "r1", error: "No model answered." }]);
+    expect(failureNote(m.lines[0])).toEqual({ key: "chat.replyFailedWhy", vars: { reason: "No model answered." } });
+  });
+  it("keeps the partial text of a reply that failed and does not call it unsent", () => {
+    const m = new ChatModel(K);
+    m.apply("chat", { sessionKey: K, runId: "r1", state: "delta", message: { role: "assistant", content: "Half" } });
+    m.apply("chat", { sessionKey: K, runId: "r1", state: "error" });
+    expect(m.activeRunId).toBeNull();
+    expect(m.lines).toHaveLength(1);
+    expect(m.lines[0]).toMatchObject({ text: "Half", state: "error" });
+    expect(failureNote(m.lines[0])!.key).toBe("chat.replyFailed");
+    expect(tr("chat.replyFailed")).not.toBe("chat.replyFailed");
+  });
+  it("marks a queued message that was dropped or could not start as not sent", () => {
+    for (const state of ["aborted", "error"]) {
+      const m = new ChatModel(K);
+      m.addOptimistic("q1", "later");
+      m.apply("chat", { sessionKey: K, runId: "q1", state });
+      expect(m.lines[0]).toMatchObject({ role: "user", text: "later", state: "error" });
+      expect(failureNote(m.lines[0])!.key).toBe("chat.failed");
+    }
+  });
+  it("leaves a message that did run alone when its reply is stopped", () => {
+    const m = new ChatModel(K);
+    m.addOptimistic("i1", "hello");
+    m.apply("session.message", { sessionKey: K, message: { role: "user", content: "hello", __openclaw: { id: "u1", idempotencyKey: "i1:user" } } });
+    m.apply("chat", { sessionKey: K, runId: "i1", state: "aborted" });
+    expect(m.lines).toEqual([{ key: "u1", role: "user", text: "hello", state: "done", runId: "i1" }]);
   });
 });
 

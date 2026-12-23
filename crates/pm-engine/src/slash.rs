@@ -22,6 +22,8 @@ pub(crate) enum Slash {
 
 /// How a `/council` question is stored in the chat.
 pub(crate) const COUNCIL_PREFIX: &str = "/council ";
+/// Stands in front of the brief in the first message of a `/newtask` chat.
+pub(crate) const HANDOFF_PREFIX: &str = "Continue the work below in this new task.\n\n";
 
 pub(crate) enum SlashAction {
     Compact,
@@ -378,20 +380,19 @@ impl Engine {
             return Err(PmError::Provider(ProviderError::Cancelled));
         }
         let last = messages.last().map(|m| m.id.clone());
-        let word = if turkish { "devamı" } else { "continued" };
         let child = self
             .create_session(crate::CreateSessionArgs {
                 project_id: session.project_id.clone(),
                 parent_id: Some(session.id.clone()),
                 parent_message_id: last,
-                title: Some(format!("{} ({word})", session.title)),
+                title: Some(crate::title::continued_title(&session.title, turkish)),
                 kind: Some(SessionKind::SubChat),
                 target: Some(session.target.clone()),
                 cwd: session.cwd.as_ref().map(|p| p.display().to_string()),
                 ..Default::default()
             })
             .await?;
-        let m = Message::user_text(format!("Continue the work below in this new task.\n\n{}", r.text.trim()));
+        let m = Message::user_text(format!("{HANDOFF_PREFIX}{}", r.text.trim()));
         self.deps.store.append_message(&child.id, &m).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: child.id.clone(), message: m });
         Ok(format!("New task created: \"{}\". Open it from the sidebar and send a message to continue.", child.title))

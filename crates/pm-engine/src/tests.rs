@@ -477,6 +477,29 @@ async fn a_message_with_a_sign_of_a_secret_names_no_chat() {
     }
 }
 
+/// A fork and a `/newtask` of a chat without a name get one from their first clear message (QA15-C 6).
+#[tokio::test]
+async fn a_copy_of_an_unnamed_chat_is_named_later() {
+    let h = simple(|_, _, _| text_events("the word is swordfish"));
+    let s = new_session(&h).await;
+    for text in ["my wifi password is swordfish", "/newtask"] {
+        let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+        wait_finished(&h, &run).await;
+    }
+    let continued = h.store.child_sessions(&s.id).await.unwrap().remove(0);
+    assert_eq!(continued.title, "New chat (continued)");
+    let last = msgs(&h, &s.id).await.last().unwrap().id.clone();
+    let fork = h.engine.fork(&s.id, &last).await.unwrap();
+    assert_eq!(fork.title, "New chat (fork)");
+    for (id, unnamed, named) in [(continued.id, "New chat (continued)", "Plan a trip to Izmir"), (fork.id, "New chat (fork)", "Plan a trip to Izmir (2)")] {
+        for (text, want) in [("swordfish", unnamed), ("Plan a trip to Izmir", named)] {
+            let run = h.engine.send(SendArgs::text(&id, text)).await.unwrap();
+            wait_finished(&h, &run).await;
+            assert_eq!(h.engine.load_session(&id).await.unwrap().title, want, "{text}");
+        }
+    }
+}
+
 /// The chats of an automation, a channel or the gateway.
 #[tokio::test]
 async fn a_headless_chat_is_named_without_secrets() {

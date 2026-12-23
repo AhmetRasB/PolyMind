@@ -16,10 +16,43 @@ const MAX_TITLE_CHARS: usize = 60;
 /// Only the start of a long message is read.
 const MAX_READ_CHARS: usize = 4000;
 
-/// A chat nobody has named yet. Only what [`Engine::create_session`] writes counts: a chat the user called "Untitled"
-/// keeps that name.
+/// After a message with a sign of a secret, only a message of this many words is a title: a shorter one may be the
+/// secret itself.
+const SENTENCE_WORDS: usize = 4;
+/// What a fork and a `/newtask` add to the name of the chat they come from, in both languages ("(fork 2)").
+const COPY_WORDS: [&str; 4] = ["fork", "çatal", "continued", "devamı"];
+
+/// A chat nobody has named yet. Only what the program writes counts: the name [`Engine::create_session`] gives, also as
+/// a fork or a `/newtask` of such a chat has it, in the language of the window. A chat the user called "Untitled" keeps
+/// that name, and so does one called "Yeni sohbet": without a mark behind it nobody but the user writes that.
 fn is_placeholder(title: &str) -> bool {
-    matches!(title.trim(), "" | "New chat")
+    let whole = title.trim();
+    let mut title = whole;
+    while let Some(of) = copied_from(title) {
+        title = of;
+    }
+    matches!(title, "" | "New chat") || (title == "Yeni sohbet" && title != whole)
+}
+
+/// The name of the chat that goes on with the one called `title` (`/newtask`), all of it in one language.
+pub(crate) fn continued_title(title: &str, turkish: bool) -> String {
+    let of = match (is_placeholder(title), turkish) {
+        (true, true) => "Yeni sohbet",
+        (true, false) => "New chat",
+        _ => title,
+    };
+    format!("{of} ({})", if turkish { "devamı" } else { "continued" })
+}
+
+/// "X (fork)", "X (çatal 2)", "X (continued)" -> "X".
+fn copied_from(title: &str) -> Option<&str> {
+    let (of, mark) = title.strip_suffix(')')?.rsplit_once(" (")?;
+    let word = match mark.split_once(' ') {
+        Some((word, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => word,
+        Some(_) => return None,
+        None => mark,
+    };
+    COPY_WORDS.contains(&word).then_some(of)
 }
 
 impl Engine {
@@ -86,16 +119,28 @@ pub fn safe_title(text: &str) -> Option<String> {
 fn title_of_chat(texts: impl Iterator<Item = String>) -> Option<String> {
     let mut after_secret = false;
     for text in texts {
+        // The brief of `/newtask` is not the user's own message. A model wrote it about a chat that could not be named,
+        // so it may repeat the secret.
+        if text.starts_with(crate::slash::HANDOFF_PREFIX) {
+            after_secret = true;
+            continue;
+        }
         let text = without_command(&text);
         match read(text) {
             Read::Secret => after_secret = true,
             Read::Empty => {}
-            // "my password is", and the password in the next message
-            Read::Title(_) if after_secret && text.split_whitespace().count() <= 2 => after_secret = false,
+            // "my password is", then "wait", then the password: short messages never end the wait
+            Read::Title(_) if after_secret && !is_sentence(text) => {}
             Read::Title(t) => return Some(t),
         }
     }
     None
+}
+
+/// Whether a message is clearly more than a password: enough words, and not all of one length (a key in groups).
+fn is_sentence(text: &str) -> bool {
+    let lens: Vec<usize> = text.split_whitespace().filter(|w| w.chars().any(char::is_alphabetic)).map(|w| w.chars().count()).collect();
+    lens.len() >= SENTENCE_WORDS && lens.iter().any(|l| *l != lens[0])
 }
 
 /// A `/council` question and a `/team` task are stored with the command in front of them.
@@ -317,6 +362,82 @@ mod tests {
         ]);
     }
 
+    /// QA15-C 2: an everyday word in the name of a setting does not make it harmless.
+    #[test]
+    fn a_setting_named_like_a_secret_gives_no_title() {
+        gives_none([
+            "PRIMARY_KEY=swordfish",
+            "COSMOS_PRIMARY_KEY=swordfish run it",
+            "COSMOS_PRIMARY_KEY = swordfish",
+            "primaryKey: swordfish",
+            "primaryKey: swordfish does not work",
+            "{\"primaryKey\": \"swordfish\", \"a\": 1}",
+            "INNGEST_EVENT_KEY=swordfish",
+            "eventKey=swordfish",
+            "CACHE_KEY=swordfish",
+            "SORT_KEY=swordfish",
+            "keyValue: swordfish",
+            "PHPSESSID=swordfish",
+            "sess=swordfish",
+            "csrf=swordfish",
+            "xsrf: swordfish",
+            "salt=swordfish",
+            "SALT: swordfish",
+            "APP_SALT=swordfish",
+            "nonce=swordfish",
+            "LICENSE=swordfish",
+            "DSN=ali/swordfish",
+            "DATABASE_URL=ali/swordfish",
+            "OPENAI_API=swordfish",
+            "WEBHOOK=swordfish",
+            "SMTP_AUTH swordfish",
+            "Signature: swordfish",
+            "code: swordfish",
+            "kod: kedibalık",
+            "lisans: kedibalık",
+            "LİSANS=kedibalık",
+            "oturum=kedibalık",
+            "jeton: kedibalık",
+            "BİRİNCİL_ANAHTAR=kedibalık",
+        ]);
+    }
+
+    /// QA15-C 5.
+    #[test]
+    fn an_identity_number_gives_no_title() {
+        let id = ["1000", "0000", "146"].concat();
+        let short = ["1234", "5678"].concat();
+        gives_none([
+            format!("TC {id}"),
+            format!("TC no {id}"),
+            format!("TC: {id}"),
+            format!("T.C. {id}'dir"),
+            format!("tc:{id} sorgula"),
+            format!("{id} numaralı kişi"),
+            format!("pasaport no U{short}"),
+            format!("passport U{short}"),
+            format!("vergi no {short}90"),
+            format!("{} is my social", ["078", "05", "1120"].join("-")),
+        ]);
+    }
+
+    /// QA15-C 4: the address and the password, nothing else.
+    #[test]
+    fn an_address_with_one_word_after_it_gives_no_title() {
+        gives_none([
+            "ali@a.invalid swordfish",
+            "ali@a.invalid, swordfish",
+            "ali@a.invalid - swordfish",
+            "ali@a.invalid;swordfish",
+            "ali@a.invalid|swordfish",
+            "ali@a.invalid\nswordfish",
+            "mail ali@a.invalid hunter2x",
+            "ssh root@h.invalid swordfish",
+            "ssh root@host swordfish",
+            "root@10.0.0.7 swordfish",
+        ]);
+    }
+
     #[test]
     fn a_login_in_a_command_gives_no_title() {
         gives_none([
@@ -339,6 +460,17 @@ mod tests {
             "sqlplus ali/swordfish@db",
             "connect ali/swordfish@db",
             "redis-cli -a swordfish",
+            // QA15-C 3
+            "CREATE USER ali IDENTIFIED BY 'swordfish'",
+            "GRANT ALL ON x TO ali IDENTIFIED BY swordfish",
+            "ALTER USER ali IDENTIFIED WITH sha2 BY 'swordfish'",
+            "ALTER ROLE ali WITH LOGIN ENCRYPTED 'swordfish'",
+            "curl -su ali:swordfish example.test",
+            "curl -sSu a:swordfish h",
+            "tool -xp swordfish",
+            "xfreerdp /u:ali /p:swordfish",
+            "mstsc /p:swordfish",
+            "net use x: /user:ali",
         ]);
     }
 
@@ -425,6 +557,23 @@ mod tests {
             "Write 1500 words about the sea",
             "Call me at 09:30 or 14:45 on Monday",
             "std::vector or std::array for 10 items?",
+            "Author: who wrote Dune?",
+            "Turkey: Ankara",
+            "Keywords: rust",
+            "Error code: 1045",
+            "Session: rust, tauri and more",
+            "Write to ali@example.test about the meeting",
+            "Reply to ali@example.test please",
+            "react@18.2.0 hooks",
+            "Upgrade tailwind@latest now",
+            "How are species identified by their DNA?",
+            "Alter the plan and create a list of identified risks",
+            "grep -rnp foo src",
+            "What do cp -rp and tar -xp do?",
+            "java -cp lib Main fails",
+            "msbuild /p:Configuration=Release fails",
+            "My passport expires on 2027-01-15, what now?",
+            "There are no 5000000 people in this city",
             // Turkish
             "İzmir için üç günlük bir gezi planla",
             "Şifreleme nedir ve nasıl çalışır",
@@ -438,6 +587,9 @@ mod tests {
             "Türkiye'nin başkenti neresi?",
             "Toplantı notlarını 5 maddede özetle",
             "Kredi kartı seçerken nelere bakmalıyım?",
+            "-su bardağı al",
+            "Pasaport için hangi belgeler gerekli?",
+            "Vergi beyannamesi nasıl verilir?",
         ] {
             assert_eq!(t(s), s);
         }
@@ -446,11 +598,21 @@ mod tests {
     #[test]
     fn a_chat_is_named_from_the_first_message_without_a_sign() {
         let of = |texts: &[&str]| title_of_chat(texts.iter().map(|t| t.to_string()));
-        assert_eq!(of(&["my password is swordfish", "Plan a trip"]).as_deref(), Some("Plan a trip"));
+        assert_eq!(of(&["my password is swordfish", "Plan a trip to Izmir"]).as_deref(), Some("Plan a trip to Izmir"));
         assert_eq!(of(&["my password is swordfish"]), None);
         // the password alone in the next message
         assert_eq!(of(&["my wifi password is", "swordfish"]), None);
-        assert_eq!(of(&["my wifi password is", "", "swordfish", "Plan a trip"]).as_deref(), Some("Plan a trip"));
+        assert_eq!(of(&["my wifi password is", "", "swordfish", "Plan a trip to Izmir"]).as_deref(), Some("Plan a trip to Izmir"));
+        // however many short messages come between (QA15-C 1)
+        assert_eq!(of(&["my wifi password is", "wait", "one second", "swordfish"]), None);
+        assert_eq!(of(&["wifi şifrem", "bekle", "kedibalık", "sword fish cat", "İzmir için bir gezi planla"]).as_deref(), Some("İzmir için bir gezi planla"));
+        assert_eq!(of(&["my app password is", "abcd efgh ijkl mnop"]), None);
+        assert_eq!(of(&["my password is", "12 34 56 78 90"]), None);
+        // the brief of /newtask is not a message of the user
+        let brief = format!("{}The word is swordfish.", crate::slash::HANDOFF_PREFIX);
+        assert_eq!(of(&[&brief]), None);
+        assert_eq!(of(&[&brief, "swordfish"]), None);
+        assert_eq!(of(&[&brief, "Plan a trip to Izmir"]).as_deref(), Some("Plan a trip to Izmir"));
         assert_eq!(of(&["", "Hi"]).as_deref(), Some("Hi"));
         // the commands stored in front of a question or a task
         assert_eq!(of(&["/council Should we use Rust?"]).as_deref(), Some("Should we use Rust?"));
@@ -464,5 +626,18 @@ mod tests {
         assert_eq!(distinct("Hi", ["hi", "Hi (2)"].into_iter()), "Hi (3)");
         // it would count as a chat without a name
         assert_eq!(distinct("New chat", std::iter::empty()), "New chat (2)");
+    }
+
+    #[test]
+    fn a_copy_of_a_chat_without_a_name_has_no_name() {
+        for t in ["", "New chat", "New chat (fork)", "New chat (fork 2)", "New chat (çatal)", "New chat (çatal 12)", "New chat (continued)", "New chat (devamı)", "New chat (fork 2) (devamı)", "Yeni sohbet (çatal)", "Yeni sohbet (çatal 2) (devamı)"] {
+            assert!(is_placeholder(t), "{t:?}");
+        }
+        for t in ["New chat (2)", "New chat (fork x)", "New chat (forked)", "New chat fork", "Plan (fork)", "Untitled", "Yeni sohbet", "(fork)"] {
+            assert!(!is_placeholder(t), "{t:?}");
+        }
+        assert_eq!(continued_title("New chat", true), "Yeni sohbet (devamı)");
+        assert_eq!(continued_title("Yeni sohbet (çatal)", false), "New chat (continued)");
+        assert_eq!(continued_title("Plan (fork)", true), "Plan (fork) (devamı)");
     }
 }

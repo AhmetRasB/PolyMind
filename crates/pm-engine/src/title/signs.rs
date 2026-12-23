@@ -14,20 +14,37 @@ const OTHER_WORDS: &[&str] = &["sifreleme", "sifrelen", "passwordless", "secreta
 
 /// Whole words, or parts of a joined name ("DB_PW"), that name a secret.
 const NAMES: &[&str] = &[
-    "pw", "pwd", "pwds", "psw", "psk", "otp", "totp", "mfa", "jwt", "iban", "cvv", "cvc", "bearer", "authorization", "cred", "creds", "tckn", "ssn", "senha", "haslo", "heslo",
+    "pw", "pwd", "pwds", "psw", "psk", "otp", "totp", "mfa", "jwt", "iban", "cvv", "cvc", "bearer", "authorization", "cred", "creds", "tckn", "ssn", "senha", "haslo", "heslo", "pswd", "pword", "paswrd",
+    "sfre", "sfrem", "tokn", "keyphrase",
 ];
 
 /// Names only when a value is set with ":" or "=".
 const SET_NAMES: &[&str] = &["user", "uid", "usr", "login", "logon", "signin", "auth", "account", "acct", "admin", "root", "hesap", "hesabim", "kullanici", "pin", "pass", "seed"];
-/// Everyday words before a colon ("Session: plan the week"): names only with "=".
-const EQUALS_NAMES: &[&str] = &["session", "sid", "code", "sig", "signature", "ticket", "kod"];
+/// Everyday words before a colon ("Session: plan the week"): names only with "=", or when one word is all that follows.
+const EQUALS_NAMES: &[&str] = &["session", "sid", "code", "sig", "signature", "ticket", "kod", "api", "webhook", "enc", "encryption"];
+
+/// Parts of the name of a setting (`PHPSESSID=x`, `primaryKey: x`) that make its value a secret.
+const SETTING_STEMS: &[&str] = &[
+    "key", "token", "secret", "pass", "auth", "salt", "sess", "csrf", "xsrf", "nonce", "dsn", "license", "licence", "databaseurl", // Turkish
+    "anahtar", "sifre", "parola", "gizli", "lisans", "oturum", "jeton", "yetki",
+];
+
+/// Whole words that hold one of these and mean something else.
+const OTHER_SETTINGS: &[&str] = &[
+    "monkey", "turkey", "donkey", "hockey", "jockey", "whiskey", "hotkey", "turnkey", "mickey", "smokey", "keyboard", "keynote", "keyword", "keystone", "keyframe", "author", "authored",
+    "authority", "passage", "passenger", "passion", "passive", "passed", "passing", "bypass", "compass", "trespass", "surpass", "overpass", "underpass", "encompass", "assess", "assessment",
+    "possession", "obsession", "secretary", "secretion", "tokenizer", "passwordless", "sifreleme", "anahtarlik",
+];
+
+/// Words before "code" that make it a number everybody may see.
+const PUBLIC_CODES: &[&str] = &["error", "status", "exit", "http", "zip", "postal", "area", "hata", "posta", "durum"];
 
 /// A word that holds a code or a list of words, and the words before it that make it a secret.
 const CODES: &[&str] = &["code", "codes", "phrase", "phrases", "words", "number", "combination"];
 const CODE_KINDS: &[&str] = &[
     "recovery", "security", "verification", "backup", "seed", "sms", "access", "login", "door", "gate", "alarm", "unlock", "activation", "license", "licence", "lock", "pairing",
     "authentication", "auth", "confirmation", "safe", "time", "wallet", "card", "account", "dogrulama", "guvenlik", "onay", "kurtarma", "erisim", "giris", "kapi", "aktivasyon",
-    "lisans", "kilit", "eslestirme", "gizli", "yedek", "kasa", "cuzdan", "kart", "karti", "kimlik", "hesap",
+    "lisans", "kilit", "invite", "davet", "gecis", "eslestirme", "gizli", "yedek", "kasa", "cuzdan", "kart", "karti", "kimlik", "hesap",
 ];
 
 /// "login details", "giriş bilgilerim": the word, and what stands before it.
@@ -72,7 +89,7 @@ pub(super) fn any(lines: &[String]) -> bool {
     {
         return true;
     }
-    if card_number(&text) || account_number(&lower) {
+    if card_number(&text) || account_number(&lower) || sql_login(&lower) {
         return true;
     }
     let mut words = Vec::new();
@@ -86,7 +103,7 @@ pub(super) fn any(lines: &[String]) -> bool {
     }
     (0..words.len()).any(|i| {
         let w = &words[i];
-        looks_secret(&w.raw) || looks_typed_in(&w.raw) || login_in(&words, i) || option(&words, i) || names_secret(&words, i) || sets_value(&words, i)
+        looks_secret(&w.raw) || looks_typed_in(&w.raw) || login_in(&words, i) || option(&words, i) || address_and_word(&words, i) || identity_number(&words, i) || names_secret(&words, i) || sets_value(&words, i)
     })
 }
 
@@ -208,11 +225,15 @@ fn names_secret(words: &[Word], i: usize) -> bool {
     if is(&["cookie", "cookies"]) {
         return sign || !everyday(&w.squash, prev, next);
     }
+    // "SMTP_AUTH x": a name written like this is a setting, also without a sign
+    if joined && w.raw.contains('_') && !w.raw.contains(char::is_lowercase) && is(&["auth", "salt", "license", "licence", "dsn", "nonce", "csrf", "sess"]) {
+        return true;
+    }
     // Turkish endings: "kodum", "kodları", "kelimelerim", "bilgileriniz"
     let code = CODES.contains(&w.squash.as_str()) || ["kod", "kelimeler", "kelimesi", "ifade", "cumle", "numara"].iter().any(|s| w.squash.starts_with(s));
     let kod = ["kod", "kodu", "kodum", "kodumu", "kodumuz", "kodun", "kodunuz", "kodlar", "kodlari", "kodlarim"];
     let one_code = ["code", "codes"].contains(&w.squash.as_str()) || kod.contains(&w.squash.as_str());
-    if code && (CODE_KINDS.contains(&prev) || (one_code && sets_a_number(words, i) && !["error", "status", "exit", "http", "zip", "postal", "area", "hata", "posta", "durum"].contains(&prev))) {
+    if code && (CODE_KINDS.contains(&prev) || (one_code && sets_a_number(words, i) && !PUBLIC_CODES.contains(&prev))) {
         return true;
     }
     if (DETAILS.contains(&w.squash.as_str()) || w.squash.starts_with("bilgi")) && DETAIL_KINDS.contains(&prev) {
@@ -293,15 +314,38 @@ fn sets_value(words: &[Word], i: usize) -> bool {
         if sign == ':' && (tail.starts_with("//") || tail.starts_with(':') || head.ends_with(':')) {
             return false;
         }
+        let quoted = head.ends_with(['"', '\'']);
         let head = head.trim_end_matches(['"', '\'', ']', ')', '*']);
-        let name = parts(head.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default());
+        let ident = |head: &str| head.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default().to_string();
+        let full = if at == 0 { words[..i].iter().rev().find(|w| !w.squash.is_empty()).map(|w| ident(w.raw.trim_end_matches(|c: char| !c.is_alphanumeric()))).unwrap_or_default() } else { ident(head) };
+        let glued = tail.contains(char::is_alphanumeric);
+        if is_setting(&full) && (glued || value_after(words, i, sign == '=' || quoted || (parts(&full).len() > 1 && !full.contains('-')))) {
+            return true;
+        }
+        let name = parts(&ident(head));
         let name = match name.last() {
             Some(n) => n.as_str(),
             None if at == 0 => before(words, i),
             None => return false,
         };
-        SET_NAMES.contains(&name) || (sign == '=' && EQUALS_NAMES.contains(&name))
+        // "Error code: 1045"
+        let public = ["code", "kod"].contains(&name) && PUBLIC_CODES.contains(&before(words, i));
+        SET_NAMES.contains(&name) || (EQUALS_NAMES.contains(&name) && (sign == '=' || (!public && (glued || value_after(words, i, false)))))
     })
+}
+
+/// Whether a setting with this name holds a secret.
+fn is_setting(name: &str) -> bool {
+    let secret = |p: &str| SETTING_STEMS.iter().any(|s| p.contains(s)) && !OTHER_SETTINGS.contains(&p) && !OTHER_SETTINGS.contains(&p.trim_end_matches('s'));
+    let parts = parts(name);
+    parts.iter().any(|p| secret(p)) || parts.concat().contains("databaseurl")
+}
+
+/// Whether a value follows the sign that ends the word at `i`: any word when `any_length`, else one word that is alone
+/// up to the end of its line ("Session: plan the week" is a sentence).
+fn value_after(words: &[Word], i: usize, any_length: bool) -> bool {
+    let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
+    any_length || words.get(at + 1).is_none_or(|w| w.starts_line)
 }
 
 // ------------------------------------------------------------------------------------------------ logins and commands
@@ -341,6 +385,46 @@ fn login_in(words: &[Word], i: usize) -> bool {
         return true;
     }
     bot_token(raw)
+}
+
+/// An address and one more word, which is the password ("ali@example.com x", "ssh root@host x"), but not a sentence that
+/// goes on after the address.
+fn address_and_word(words: &[Word], i: usize) -> bool {
+    let address = words[i].lower.trim_matches(|c: char| !c.is_alphanumeric());
+    let Some((who, host)) = address.split_once('@') else { return false };
+    let numbers = host.split('.').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).count();
+    let version = numbers != 4 && (host.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) || ["main", "master", "latest", "next", "beta", "canary"].contains(&host));
+    if who.is_empty() || who == "git" || who.contains('/') || address.contains("://") || version {
+        return false;
+    }
+    // "ali@example.com;x", but not a list of addresses
+    if host.split_once(['|', ';', ',']).is_some_and(|(_, rest)| !rest.contains('@') && rest.contains(char::is_alphanumeric)) {
+        return true;
+    }
+    let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
+    let word = &words[at];
+    if words.get(at + 1).is_some_and(|w| !w.starts_line) || ["please", "now", "today", "tomorrow", "thanks", "fails", "lutfen", "simdi", "bugun", "yarin"].contains(&word.squash.as_str()) {
+        return false;
+    }
+    let apart = at > i + 1 || word.starts_line || words[i].raw.ends_with([',', ';', '|']);
+    let program = words[..i].iter().any(|w| ["ssh", "sftp", "scp", "ftp", "rsync"].contains(&w.squash.as_str()));
+    words[i].starts_line || apart || program || word.raw.contains(|c: char| c.is_ascii_digit())
+}
+
+/// `IDENTIFIED BY 'x'`, `IDENTIFIED WITH plugin BY 'x'`, `ENCRYPTED 'x'`.
+fn sql_login(lower: &str) -> bool {
+    let words: Vec<&str> = lower.split_whitespace().collect();
+    let quoted = |i: usize| words.get(i).is_some_and(|w| w.starts_with(['\'', '"', '“']));
+    let changes_a_user = words.iter().any(|w| ["create", "alter", "grant"].contains(w));
+    words.iter().enumerate().any(|(i, w)| match *w {
+        "identified" => match words.get(i + 1) {
+            Some(&"by") => changes_a_user || quoted(i + 2),
+            Some(&"with") => changes_a_user,
+            _ => false,
+        },
+        "encrypted" => changes_a_user && quoted(i + 1),
+        _ => false,
+    })
 }
 
 fn link_with_login(lower: &str) -> bool {
@@ -384,6 +468,11 @@ fn option(words: &[Word], i: usize) -> bool {
         return true;
     }
     let raw = w.raw.trim_start_matches(['"', '\'', '(', '`', '[']);
+    // options of Windows programs; "/p:Name=value" of the build tools is a property
+    let windows = |name: &str| raw.to_lowercase().strip_prefix(name).is_some_and(|value| !value.is_empty());
+    if ["/p:", "/u:", "/user:", "/pass:", "/pwd:", "/password:"].iter().any(|o| windows(o)) {
+        return !words[..i].iter().any(|w| ["msbuild", "dotnet"].contains(&program(w).as_str()));
+    }
     if raw.starts_with("--") {
         return w.parts.iter().take(3).any(|p| ["user", "login", "auth", "p", "u"].contains(&p.as_str()));
     }
@@ -408,6 +497,13 @@ fn option(words: &[Word], i: usize) -> bool {
             // "-plan the trip": a list without a space after its mark
             let list = w.starts_line && value.chars().all(char::is_alphabetic) && !next.is_empty();
             !(list || known.contains(&rest.to_lowercase().as_str()) || is_port_map(value))
+        }
+        // short options in one word, the last one takes the value: "curl -sSu ali:x"
+        _ if (2..=4).contains(&rest.len()) && rest.bytes().all(|b| b.is_ascii_alphabetic()) && rest.ends_with(['u', 'U', 'p', 'P']) => {
+            let login = next.split_once(':').is_some_and(|(user, pw)| !user.is_empty() && !pw.is_empty()) && !next.contains("://");
+            let word = ["cp", "help", "gnu", "cpu", "gpu", "zip", "tcp", "udp", "map", "top", "tmp", "dump", "skip", "step", "menu"].contains(&rest.to_lowercase().as_str());
+            let files = ["cp", "tar", "ls", "ps", "sort", "mkdir", "rsync", "scp", "bsdtar", "install", "du", "diff", "grep"].iter().any(|p| words[..i].iter().any(|w| program(w) == *p));
+            !next.is_empty() && !next.starts_with('-') && !is_port_map(next) && (login || !(word || files || w.starts_line))
         }
         _ => false,
     }
@@ -455,6 +551,27 @@ fn looks_typed_in(word: &str) -> bool {
         && w.chars().any(|c| "!#$%^&*".contains(c))
         && w.chars().any(char::is_alphabetic)
         && w.chars().any(|c| c.is_ascii_digit())
+}
+
+/// A long number near a word for an identity, tax or passport number ("TC no ...", "passport U...").
+fn identity_number(words: &[Word], i: usize) -> bool {
+    let digits = words[i]
+        .raw
+        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+        .map(|piece| {
+            // a passport has a letter or two in front; "123-45-6789" is one number, a date is not
+            let number = piece.trim_start_matches(|c: char| c.is_ascii_alphabetic());
+            let grouped = number.split('-').map(str::len).eq([3, 2, 4]);
+            let is_number = piece.len() - number.len() <= 2 && number.bytes().all(|b| b.is_ascii_digit() || (grouped && b == b'-'));
+            if is_number { number.bytes().filter(u8::is_ascii_digit).count() } else { 0 }
+        })
+        .max()
+        .unwrap_or(0);
+    let near = |names: &[&str]| {
+        let around = &words[i.saturating_sub(3)..(i + 4).min(words.len())];
+        around.iter().any(|w| names.contains(&w.squash.as_str()) || w.parts.iter().any(|p| names.contains(&p.as_str())) || (names.contains(&"numara") && w.squash.starts_with("numara")))
+    };
+    (digits >= 7 && near(&["passport", "pasaport", "pasaportum", "vergi", "ssn", "social", "routing", "acct"])) || (digits >= 11 && near(&["tc", "tckn", "no", "nolu", "number", "numara", "kimlik", "id"]))
 }
 
 /// A payment card number, whatever stands between its groups (also a line break) and whatever follows it.

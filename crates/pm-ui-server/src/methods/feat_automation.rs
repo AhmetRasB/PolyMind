@@ -1275,16 +1275,12 @@ fn clean_name(n: &str) -> Result<String, RpcError> {
     Ok(n.to_string())
 }
 
-/// The name of an automation saved without one: the first line of its prompt, without the characters a typed name must
-/// not contain.
-fn name_from_prompt(text: &str) -> Option<String> {
-    use pm_remote_proto::names::clean_name;
-    let line = text.lines().find_map(|l| clean_name(l, usize::MAX))?;
-    if line.chars().count() <= 60 {
-        return Some(line);
-    }
-    // cut by the same rule, so that no half of a joined emoji stays at the end
-    clean_name(&line, 60).map(|l| format!("{l}..."))
+/// The name of an automation saved without one: the first line of its prompt by the rule for chat titles. A prompt that
+/// shows a sign of a secret anywhere gives a neutral name. `None`: there is nothing to see in the prompt.
+fn name_from_prompt(text: &str, turkish: bool) -> Option<String> {
+    let line = text.lines().find_map(|l| pm_remote_proto::names::clean_name(l, usize::MAX))?;
+    let name = pm_engine::safe_title(text).and_then(|all| pm_engine::safe_title(&line).or(Some(all)));
+    Some(name.unwrap_or_else(|| if turkish { "Yeni otomasyon" } else { "New automation" }.to_string()))
 }
 
 fn clean_description(d: &str) -> Result<String, RpcError> {
@@ -1310,7 +1306,7 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         None => {
             let pl = p.get("payload").unwrap_or(&Value::Null);
             let text = pl.get("message").or_else(|| pl.get("text")).and_then(|t| t.as_str()).unwrap_or("");
-            name_from_prompt(text).ok_or_else(|| RpcError::invalid("a name or a prompt is required"))?
+            name_from_prompt(text, crate::translate::prefers_turkish(ctx)).ok_or_else(|| RpcError::invalid("a name or a prompt is required"))?
         }
     };
     let schedule = schedule_from_json(p.get("schedule").unwrap_or(&Value::Null)).map_err(bad_field)?;
@@ -2293,10 +2289,17 @@ mod tests {
 
     #[test]
     fn a_name_taken_from_the_prompt_follows_the_name_rules() {
-        assert_eq!(name_from_prompt("\u{7}bell\u{1b}[31mred").as_deref(), Some("bell[31mred"));
-        assert_eq!(name_from_prompt("\u{200B}\n\u{202E}\n  second line  \nthird").as_deref(), Some("second line"));
-        assert_eq!(name_from_prompt(" \u{200B}\u{200D} \n"), None);
-        assert_eq!(name_from_prompt("Çalışma özeti 👩‍💻").as_deref(), Some("Çalışma özeti 👩‍💻"));
+        assert_eq!(name_from_prompt("\u{7}bell\u{1b}[31mred", false).as_deref(), Some("bell[31mred"));
+        assert_eq!(name_from_prompt("\u{200B}\n\u{202E}\n  second line  \nthird", false).as_deref(), Some("second line"));
+        assert_eq!(name_from_prompt(" \u{200B}\u{200D} \n", false), None);
+        assert_eq!(name_from_prompt("Çalışma özeti 👩‍💻", false).as_deref(), Some("Çalışma özeti 👩‍💻"));
+        // QA15-C 9: never the raw prompt when it shows a sign of a secret, on whatever line
+        for secret in ["curl -u ali:swordfish h.invalid explain it", "Check the server\npassword: swordfish"] {
+            assert_eq!(name_from_prompt(secret, false).as_deref(), Some("New automation"));
+            assert_eq!(name_from_prompt(secret, true).as_deref(), Some("Yeni otomasyon"));
+        }
+        let long = name_from_prompt(&"word ".repeat(40), false).unwrap();
+        assert!(long.ends_with('…') && long.chars().count() <= 60, "{long}");
         for bad in ["\u{200B}\u{200B}", "\u{200D}", "a\u{202E}b", "a\u{FEFF}b"] {
             assert!(clean_name(bad).is_err(), "{bad:?}");
         }

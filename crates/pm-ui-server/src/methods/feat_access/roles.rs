@@ -8,11 +8,16 @@
 //! A chat whose rules the user chose (a permission mode, or a switch of its own) keeps them: no role is put over them, and
 //! taking a role away or changing it leaves them. Who set the rules of a chat is noted next to it (`sessions::RulesFrom`).
 //!
+//! The same goes for the global rules: what the user changes in the approvals settings while the global role is on is
+//! noted next to the assignment (`byHand`) and stays when the role goes.
+//!
 //! Roles never carry YOLO: "approve everything including dangerous actions" stays a deliberate, acknowledged switch in
-//! the approvals settings.
+//! the approvals settings. Taking a role away, editing or deleting it never turns YOLO on either, for every chat or for
+//! one, whatever was stored before the role; the answer says so.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use pm_types::{AgentProfile, AutoApprove, SessionMeta};
 use serde_json::{json, Map, Value};
@@ -20,7 +25,7 @@ use serde_json::{json, Map, Value};
 use super::{kv_object, kv_put};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::methods::feat_channels::{hidden_in_text, nothing_to_see, WRONG_TYPE};
-use crate::methods::sessions::{inherit_rules_from, only_fields, rules_from, rules_lock, set_rules_from, unknown_field, RulesFrom};
+use crate::methods::sessions::{inherit_rules_from, is_internal, only_fields, rules_from, rules_lock, set_rules_from, unknown_field, RulesFrom};
 use crate::translate::prefers_turkish;
 use crate::wire::*;
 
@@ -159,7 +164,7 @@ fn slug(name: &str) -> String {
     s.chars().take(40).collect()
 }
 
-/// `{agents:{id:{roleId,previousTools}}, projects:{id:{roleId}}, global:{roleId,previous}}`.
+/// `{agents:{id:{roleId,previousTools}}, projects:{id:{roleId}}, global:{roleId,previous,byHand?}}`.
 async fn assignments(ctx: &UiCtx) -> Map<String, Value> {
     let mut m = kv_object(ctx, KV_ASSIGN).await;
     for k in ["agents", "projects"] {
@@ -254,7 +259,10 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     let aa: AutoApprove = serde_json::from_value(base).map_err(|_| wrong_type(ctx, "autoApprove"))?;
-    let aa = no_yolo(aa);
+    // answered "ok" and saved without it, the caller would believe the role has it
+    if aa.yolo {
+        return Err(refuse(ctx, "ROLE_NO_YOLO", "A role cannot turn YOLO on. Turn it on in the approvals settings.", "Bir rol YOLO'yu açamaz. YOLO'yu onay ayarlarından açın."));
+    }
     let tools: Vec<String> = p_str_list(p, "tools");
     let unreadable = |t: &String| t.chars().count() > 120 || pm_remote_proto::names::has_hidden(t) || nothing_to_see(t);
     if tools.len() > 300 || tools.iter().chain(&aa.mcp_tool_allowlist).any(unreadable) {
@@ -289,7 +297,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     kv_put(ctx, KV_ROLES, m).await?;
     let role = role_by_id(ctx, &id).await.ok_or_else(|| RpcError::invalid("role not saved"))?;
     // Everything that uses this role follows the edit.
-    let touched = reapply(ctx, before, &role).await?;
+    let touched = reapply(ctx, before, &role).await?.changed;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "role": role.to_value(), "reapplied": touched }))
@@ -318,17 +326,20 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         }
     }
+    let mut global_held = false;
     if before.global_role_id() == Some(id) {
-        detach(ctx, &before, "global", "", &mut asg).await?;
+        global_held = detach(ctx, &before, "global", "", &mut asg).await?;
     }
     // the chats before the role itself: when that fails the role is still there to be deleted again
-    commit(ctx, &before, asg, None).await?;
+    let done = commit(ctx, &before, asg, None).await?;
     let mut m = kv_object(ctx, KV_ROLES).await;
     m.remove(id);
     kv_put(ctx, KV_ROLES, m).await?;
     drop(_g);
     super::changed(ctx, "roles");
-    Ok(json!({ "deleted": id }))
+    let mut out = json!({ "deleted": id });
+    say_yolo_stayed_off(ctx, &mut out, global_held, done.yolo_held);
+    Ok(out)
 }
 
 /// The roles and who they are assigned to, at one moment.
@@ -362,8 +373,14 @@ impl Book {
     }
 
     /// The global rules were changed by hand since the global role was put on them: they are the user's, not the role's.
+    /// Noted by [`note_global_choice`]; other values than the role's show it too (`config.patch` leaves no note).
     fn global_changed_by_hand(&self, now: &AutoApprove) -> bool {
-        self.global_role_id().and_then(|id| self.role(id)).is_some_and(|r| r.aa != *now)
+        let noted = self.asg.get("global").and_then(|g| g.get("byHand")).and_then(Value::as_bool) == Some(true);
+        self.global_role_id().and_then(|id| self.role(id)).is_some_and(|r| noted || r.aa != *now)
+    }
+
+    fn has_project_roles(&self) -> bool {
+        self.asg.get("projects").and_then(Value::as_object).is_some_and(|m| !m.is_empty())
     }
 
     /// The rules a role gives this chat: the role of its agent first, then of its project.
@@ -384,6 +401,48 @@ impl Book {
         }
         None
     }
+}
+
+/// What tells one folder from another: the folder itself, however its path is written.
+#[cfg(unix)]
+fn folder_key(p: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(p).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn folder_key(p: &Path) -> Option<String> {
+    std::fs::canonicalize(p).ok().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().to_lowercase())
+}
+
+/// The project whose folder is `folder` or the closest one above it.
+fn project_of_folder(folder: &Path, projects: &[(String, PathBuf)]) -> Option<String> {
+    let keys: Vec<_> = projects.iter().map(|(_, p)| folder_key(p)).collect();
+    let real = std::fs::canonicalize(folder).unwrap_or_else(|_| folder.to_path_buf());
+    real.ancestors().find_map(|at| {
+        let key = folder_key(at);
+        let same = |i: &usize| projects[*i].1 == at || (key.is_some() && keys[*i] == key);
+        (0..projects.len()).find(same).map(|i| projects[i].0.clone())
+    })
+}
+
+/// A chat opened by its folder belongs to the project of that folder: name the project in these copies of the chats
+/// (the stored ones are left as they are).
+async fn fill_projects(ctx: &UiCtx, chats: &mut [SessionMeta]) -> Result<(), RpcError> {
+    let by_folder = |s: &SessionMeta| if s.project_id.is_none() && !is_internal(s) { s.cwd.clone() } else { None };
+    let folders: HashSet<PathBuf> = chats.iter().filter_map(by_folder).collect();
+    if folders.is_empty() {
+        return Ok(());
+    }
+    let projects: Vec<(String, PathBuf)> = ctx.deps.store.list_projects().await?.into_iter().map(|p| (p.id, p.path)).collect();
+    let find = move || folders.into_iter().filter_map(|f| project_of_folder(&f, &projects).map(|id| (f, id))).collect::<HashMap<_, _>>();
+    let found = tokio::task::spawn_blocking(find).await.map_err(|e| RpcError::invalid(e.to_string()))?;
+    for s in chats {
+        if let Some(id) = by_folder(s).and_then(|f| found.get(&f)) {
+            s.project_id = Some(id.clone());
+        }
+    }
+    Ok(())
 }
 
 /// Only what both sets of rules allow.
@@ -414,12 +473,17 @@ fn stricter(a: &AutoApprove, b: &AutoApprove) -> AutoApprove {
 type Settled = (Option<AutoApprove>, Option<RulesFrom>);
 
 /// What a change of the roles does to one chat. `was` and `now` are the rules a role gives it before and after the change,
-/// `global` the global ones. `None`: the chat stays as it is.
+/// `global` the global ones. `None`: the chat stays as it is. While YOLO is on for every chat, a chat whose role goes
+/// does not go back to following the global rules: it gets them without YOLO, still noted as not the user's choice.
 fn settle(current: Option<&AutoApprove>, from: Option<&RulesFrom>, was: Option<&AutoApprove>, now: Option<&AutoApprove>, global: &AutoApprove) -> Option<Settled> {
     let role = |r: &AutoApprove| (Some(r.clone()), Some(RulesFrom::Role(r.clone())));
     let Some(current) = current else { return now.map(role) };
     match from {
-        Some(RulesFrom::Role(written)) if written == current => (now != Some(current)).then(|| now.map_or((None, None), role)),
+        Some(RulesFrom::Role(written)) if written == current => {
+            let held = (now.is_none() && global.yolo).then(|| no_yolo(global.clone()));
+            let now = now.or(held.as_ref());
+            (now != Some(current)).then(|| now.map_or((None, None), role))
+        }
         // chosen by the user, or changed after the role wrote it
         Some(_) => None,
         // Not noted (a chat from before notes were kept) and just what the role gave: the role's, or the same choice made
@@ -429,12 +493,21 @@ fn settle(current: Option<&AutoApprove>, from: Option<&RulesFrom>, was: Option<&
     }
 }
 
-/// Settle one chat. Call with [`rules_lock`] held. Returns the chat when its rules changed.
-async fn settle_chat(ctx: &UiCtx, id: &str, was: Option<&AutoApprove>, now: Option<&AutoApprove>) -> Result<Option<SessionMeta>, RpcError> {
+/// Settle one chat. Call with [`rules_lock`] held. Returns the chat when its rules changed. `yolo_held` counts a chat
+/// that lost its role and would run everything unasked if it followed the global rules again.
+async fn settle_chat(ctx: &UiCtx, id: &str, was: Option<&AutoApprove>, now: Option<&AutoApprove>, yolo_held: &mut usize) -> Result<Option<SessionMeta>, RpcError> {
     // read again: the list was read before the lock was taken
     let Some(meta) = ctx.deps.store.get_session(id).await? else { return Ok(None) };
     let from = rules_from(ctx, id).await?;
     let global = ctx.deps.engine.config().auto_approve;
+    if let (Some(current), Some(was), None, true) = (&meta.auto_approve, was, now, global.yolo) {
+        let by_role = match &from {
+            Some(RulesFrom::Role(written)) => written == current,
+            Some(RulesFrom::User) => false,
+            None => was == current,
+        };
+        *yolo_held += usize::from(by_role);
+    }
     let Some((rules, note)) = settle(meta.auto_approve.as_ref(), from.as_ref(), was, now, &global) else { return Ok(None) };
     // The note first: when the second write fails the chat has other rules than the note says and counts as the user's.
     if rules.is_some() {
@@ -465,17 +538,29 @@ async fn settle_chat(ctx: &UiCtx, id: &str, was: Option<&AutoApprove>, now: Opti
     }
 }
 
+/// What a change of the roles did to the chats.
+#[derive(Default)]
+struct Done {
+    /// Chats that got other rules.
+    changed: usize,
+    /// Chats that lost their role while YOLO is on for every chat, and still ask.
+    yolo_held: usize,
+}
+
 /// Store the assignments and bring every chat in line with them, as one step: a chat made meanwhile gets its role either
 /// from here or from [`apply_to_new_session`]. `before` is how it was. Every role change ends here. A chat
 /// without rules of its own only gets some when it belongs to `assigned`, the target a role was just put on (`("agents" |
-/// "projects", id)`): on any other change it follows the global rules because the user said so. Returns how many changed.
-async fn commit(ctx: &UiCtx, before: &Book, asg: Map<String, Value>, assigned: Option<(&str, &str)>) -> Result<usize, RpcError> {
+/// "projects", id)`): on any other change it follows the global rules because the user said so.
+async fn commit(ctx: &UiCtx, before: &Book, asg: Map<String, Value>, assigned: Option<(&str, &str)>) -> Result<Done, RpcError> {
     let _rules = rules_lock().lock().await;
     kv_put(ctx, KV_ASSIGN, asg).await?;
     let after = Book::load(ctx).await;
-    let chats = ctx.deps.store.list_sessions(None, true).await?;
+    let mut chats = ctx.deps.store.list_sessions(None, true).await?;
+    if before.has_project_roles() || after.has_project_roles() {
+        fill_projects(ctx, &mut chats).await?;
+    }
     let by_id: HashMap<String, SessionMeta> = chats.iter().map(|s| (s.id.clone(), s.clone())).collect();
-    let mut n = 0;
+    let mut done = Done::default();
     for s in &chats {
         let member = match assigned {
             Some(("agents", id)) => s.agent_profile_id.as_deref() == Some(id),
@@ -487,12 +572,42 @@ async fn commit(ctx: &UiCtx, before: &Book, asg: Map<String, Value>, assigned: O
             None if member => (None, after.own(s)),
             None => continue,
         };
-        if let Some(meta) = settle_chat(ctx, &s.id, was, now).await? {
+        if let Some(meta) = settle_chat(ctx, &s.id, was, now, &mut done.yolo_held).await? {
             ctx.emit_session_changed(&meta, "patch").await;
-            n += 1;
+            done.changed += 1;
         }
     }
-    Ok(n)
+    Ok(done)
+}
+
+/// Says in the answer of a call that took a role away that YOLO was not turned on by it: for every chat (`global`), or
+/// for the `chats` that had the role while YOLO is on for every chat.
+fn say_yolo_stayed_off(ctx: &UiCtx, out: &mut Value, global: bool, chats: usize) {
+    out["yoloStayedOff"] = json!(global || chats > 0);
+    out["yoloStayedOffChats"] = json!(chats);
+    let tr = prefers_turkish(ctx);
+    if global {
+        out["notice"] = json!(if tr {
+            "YOLO kapalı kaldı: bir rolü kaldırmak onu yeniden açmaz. İsterseniz onay ayarlarından açın."
+        } else {
+            "YOLO stayed off: taking a role away does not turn it back on. Turn it on in the approvals settings if you want it."
+        });
+    } else if chats > 0 {
+        out["notice"] = json!(if tr {
+            format!("YOLO açık, ama bu role sahip sohbetlerde kapalı kaldı ({chats}). İsterseniz sohbetin onay ayarlarından açın.")
+        } else {
+            format!("YOLO is on, but it stayed off in the chats that had this role ({chats}). Turn it on in the approvals settings of a chat if you want it.")
+        });
+    }
+}
+
+/// The user is about to change the global rules. While a global role is on they are the user's from then on, also when
+/// they end up equal to the role's. Call with `config_lock` held.
+pub(crate) async fn note_global_choice(ctx: &UiCtx) -> Result<(), RpcError> {
+    let mut asg = kv_object(ctx, KV_ASSIGN).await;
+    let Some(g) = asg.get_mut("global").and_then(Value::as_object_mut) else { return Ok(()) };
+    g.insert("byHand".into(), json!(true));
+    kv_put(ctx, KV_ASSIGN, asg).await
 }
 
 async fn find_agent(ctx: &UiCtx, key: &str) -> Option<AgentProfile> {
@@ -550,8 +665,9 @@ async fn attach(ctx: &UiCtx, before: &Book, role: &Role, kind: &str, target: &st
 }
 
 /// Take the role off one target in `asg`: the agent gets its old tool list back, the global matrix returns to what it was
-/// unless it was changed by hand since. The chats are left to [`commit`].
-async fn detach(ctx: &UiCtx, before: &Book, kind: &str, target: &str, asg: &mut Map<String, Value>) -> Result<(), RpcError> {
+/// unless it was changed by hand since, and never with YOLO. The chats are left to [`commit`]. `true`: YOLO was on for
+/// every chat before the role and is off now.
+async fn detach(ctx: &UiCtx, before: &Book, kind: &str, target: &str, asg: &mut Map<String, Value>) -> Result<bool, RpcError> {
     match kind {
         "agent" => {
             let mut a = find_agent(ctx, target).await.ok_or_else(|| RpcError::invalid("unknown agent"))?;
@@ -568,18 +684,20 @@ async fn detach(ctx: &UiCtx, before: &Book, kind: &str, target: &str, asg: &mut 
         "global" => {
             let by_hand = before.global_changed_by_hand(&ctx.deps.engine.config().auto_approve);
             let previous = asg.remove("global").and_then(|g| serde_json::from_value::<AutoApprove>(g.get("previous")?.clone()).ok());
-            if let Some(prev) = previous.filter(|_| !by_hand) {
-                persist_global(ctx, &prev).await?;
+            let Some(prev) = previous else { return Ok(false) };
+            let had_yolo = prev.yolo;
+            if !by_hand {
+                persist_global(ctx, &no_yolo(prev)).await?;
             }
+            return Ok(had_yolo && !ctx.deps.engine.config().auto_approve.yolo);
         }
         _ => return Err(bad_kind()),
     }
-    Ok(())
+    Ok(false)
 }
 
-/// After a role was edited: bring every agent / project / global target that uses it up to date. Returns how many chats
-/// got other rules.
-async fn reapply(ctx: &UiCtx, before: Book, role: &Role) -> Result<usize, RpcError> {
+/// After a role was edited: bring every agent / project / global target that uses it up to date.
+async fn reapply(ctx: &UiCtx, before: Book, role: &Role) -> Result<Done, RpcError> {
     let mut asg = before.asg.clone();
     for id in before.targets("agents", &role.id) {
         // an agent that is gone keeps its row until the role is removed
@@ -605,7 +723,7 @@ pub(super) async fn assign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         "project" => Some(("projects", id.as_str())),
         _ => None,
     };
-    let n = commit(ctx, &before, asg, assigned).await?;
+    let n = commit(ctx, &before, asg, assigned).await?.changed;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "roleId": role.id, "kind": kind, "target": target, "sessionsUpdated": n }))
@@ -617,36 +735,95 @@ pub(super) async fn unassign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let _g = ctx.config_lock.lock().await;
     let before = Book::load(ctx).await;
     let mut asg = before.asg.clone();
-    detach(ctx, &before, kind, target, &mut asg).await?;
-    commit(ctx, &before, asg, None).await?;
+    let global_held = detach(ctx, &before, kind, target, &mut asg).await?;
+    let done = commit(ctx, &before, asg, None).await?;
     drop(_g);
     super::changed(ctx, "roles");
-    Ok(json!({ "kind": kind, "target": target }))
+    let mut out = json!({ "kind": kind, "target": target });
+    say_yolo_stayed_off(ctx, &mut out, global_held, done.yolo_held);
+    Ok(out)
+}
+
+/// New chats that got the role of their agent or project already (`<boot id>/<chat id>`). A role is put on a new chat
+/// once: after that the user may take the rules off it again. Only changed with [`rules_lock`] held.
+fn settled() -> &'static Mutex<HashSet<String>> {
+    static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    S.get_or_init(Default::default)
+}
+
+/// When this server started (epoch ms).
+fn started_ms(ctx: &UiCtx) -> i64 {
+    now() - ctx.started.elapsed().as_millis() as i64 - 1
+}
+
+/// Something about this chat was announced. A chat made without a call of a window (an automation, a channel, a webhook)
+/// is announced like any change, not as "created": it is new when it was made since the server started and has not been
+/// looked at yet.
+pub(super) async fn on_session_announced(ctx: &UiCtx, session_id: &str, created: bool) {
+    if let Some(meta) = put_role_on_new(ctx, session_id, if created { i64::MIN } else { started_ms(ctx) }).await {
+        ctx.emit_session_changed(&meta, "patch").await;
+    }
+}
+
+/// Look at every chat made since the server started: those made before anybody listened, or whose event was missed.
+pub(super) async fn catch_up(ctx: &UiCtx) {
+    let since = started_ms(ctx);
+    match ctx.deps.store.list_sessions(None, true).await {
+        Ok(all) => {
+            for s in all.iter().filter(|s| s.created_at >= since) {
+                on_session_announced(ctx, &s.id, false).await;
+            }
+        }
+        Err(e) => tracing::warn!("the roles of new chats could not be checked: {e}"),
+    }
 }
 
 /// A session was just created: give it the role policy of its agent (first) or project. A session that already has
-/// its own matrix (made with an explicit permission mode) is left alone.
+/// its own matrix (made with an explicit permission mode) is left alone. Call it before the chat is announced and before
+/// its first run.
 pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
+    put_role_on_new(ctx, session_id, i64::MIN).await;
+}
+
+/// The chat when it got other rules. One made before `since` is not new: it is left alone.
+async fn put_role_on_new(ctx: &UiCtx, session_id: &str, since: i64) -> Option<SessionMeta> {
+    let mark = format!("{}/{session_id}", ctx.boot_id);
+    let seen = || settled().lock().unwrap_or_else(|e| e.into_inner()).contains(&mark);
+    if seen() {
+        return None;
+    }
     let r = async {
         let _rules = rules_lock().lock().await;
-        let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
-        inherit_rules_from(ctx, &meta).await?;
-        let book = Book::load(ctx).await;
-        let mut above = HashMap::new();
-        let mut up = meta.parent_id.clone();
-        while let Some(p) = up.filter(|p| !above.contains_key(p)) {
-            let Some(chat) = ctx.deps.store.get_session(&p).await? else { break };
-            up = chat.parent_id.clone();
-            above.insert(p, chat);
+        if seen() {
+            return Ok(None);
         }
-        let now = if meta.auto_approve.is_some() { book.own_or_parents(&above, &meta) } else { book.own(&meta) };
-        settle_chat(ctx, session_id, None, now).await
+        let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
+        let changed = if meta.created_at < since { None } else { settle_new(ctx, meta).await? };
+        settled().lock().unwrap_or_else(|e| e.into_inner()).insert(mark.clone());
+        Ok::<_, RpcError>(changed)
     };
-    match r.await {
-        Ok(Some(meta)) => ctx.emit_session_changed(&meta, "patch").await,
-        Ok(None) => {}
-        Err(e) => tracing::warn!("the role of a new chat could not be applied: {}", e.message),
+    r.await.unwrap_or_else(|e| {
+        tracing::warn!("the role of a new chat could not be applied: {}", e.message);
+        None
+    })
+}
+
+async fn settle_new(ctx: &UiCtx, meta: SessionMeta) -> Result<Option<SessionMeta>, RpcError> {
+    inherit_rules_from(ctx, &meta).await?;
+    let book = Book::load(ctx).await;
+    // the chat, then those above it
+    let mut line = vec![meta];
+    while let Some(up) = line.last().and_then(|c| c.parent_id.clone()).filter(|p| line.iter().all(|c| c.id != *p)) {
+        let Some(chat) = ctx.deps.store.get_session(&up).await? else { break };
+        line.push(chat);
     }
+    if book.has_project_roles() {
+        fill_projects(ctx, &mut line).await?;
+    }
+    let meta = line.remove(0);
+    let above: HashMap<String, SessionMeta> = line.into_iter().map(|c| (c.id.clone(), c)).collect();
+    let now = if meta.auto_approve.is_some() { book.own_or_parents(&above, &meta) } else { book.own(&meta) };
+    settle_chat(ctx, &meta.id, None, now, &mut 0).await
 }
 
 #[cfg(test)]
@@ -691,9 +868,14 @@ mod tests {
             assert_eq!(settle(Some(&guarded), by_role(&coder).as_ref(), was, now, &yolo), None);
         }
         // the role's own: follows it, and goes with it
-        assert_eq!(settle(Some(&ro), by_role(&ro).as_ref(), Some(&ro), None, &yolo), Some((None, None)));
         assert_eq!(settle(Some(&ro), by_role(&ro).as_ref(), Some(&ro), Some(&coder), &yolo), Some((Some(coder.clone()), by_role(&coder))));
         assert_eq!(settle(None, None, None, Some(&ro), &yolo), Some((Some(ro.clone()), by_role(&ro))));
+        assert_eq!(settle(Some(&full), by_role(&full).as_ref(), Some(&full), None, &guarded), Some((None, None)));
+        // but not to YOLO: it gets the global rules without it, and keeps them as long as YOLO is on
+        let held = settle(Some(&coder), by_role(&coder).as_ref(), Some(&coder), None, &yolo);
+        assert_eq!(held, Some((Some(guarded.clone()), by_role(&guarded))));
+        assert_eq!(settle(Some(&guarded), by_role(&guarded).as_ref(), None, None, &yolo), None);
+        assert_eq!(settle(Some(&guarded), by_role(&guarded).as_ref(), None, None, &coder), Some((None, None)));
         // not known who set it: never more than it has, whatever comes after
         assert_eq!(settle(Some(&ro), None, Some(&ro), None, &yolo), None);
         assert_eq!(settle(Some(&ro), None, Some(&ro), Some(&full), &yolo), None);
@@ -711,6 +893,27 @@ mod tests {
         assert_eq!(s.mcp_tool_allowlist, list(&["y"]));
         let yolo = AutoApprove { yolo: true, ..AutoApprove::default() };
         assert_eq!((stricter(&a, &yolo), stricter(&yolo, &a)), (a.clone(), a));
+    }
+
+    #[test]
+    fn a_folder_belongs_to_the_closest_project_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = dir.path().join("a").join("inner");
+        std::fs::create_dir_all(inner.join("deep")).unwrap();
+        let projects = vec![("outer".to_string(), dir.path().join("a")), ("inner".to_string(), inner.clone()), ("gone".to_string(), dir.path().join("gone"))];
+        let of = |p: PathBuf| project_of_folder(&p, &projects);
+        assert_eq!(of(dir.path().join("a")).as_deref(), Some("outer"));
+        assert_eq!(of(inner.join("deep")).as_deref(), Some("inner"));
+        assert_eq!(of(inner.join("..")).as_deref(), Some("outer"));
+        assert_eq!(of(dir.path().to_path_buf()), None);
+        // a folder that is not there any more: by its path
+        assert_eq!(of(dir.path().join("gone").join("x")).as_deref(), Some("gone"));
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink(&inner, &link).unwrap();
+            assert_eq!(of(link).as_deref(), Some("inner"));
+        }
     }
 
     #[test]

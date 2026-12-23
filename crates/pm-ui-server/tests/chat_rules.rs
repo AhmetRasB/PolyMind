@@ -110,12 +110,16 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> Client {
+        Client::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> Client {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         assert_eq!(c.read().await["event"], "connect.challenge");
-        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         c
     }
 
@@ -364,6 +368,330 @@ async fn global_rules_changed_by_hand_survive_the_global_role() {
     assert_eq!(h.engine.config().auto_approve, by_hand);
     c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
     assert_eq!(h.engine.config().auto_approve, by_hand, "YOLO does not come back");
+    h.server.stop().await;
+}
+
+/// What the user can do to the global rules while a global role is on.
+async fn change_global(c: &mut Client, how: &str) {
+    let patches: &[Value] = &match how {
+        "nothing" => vec![],
+        "reset" => {
+            c.request("polymind.autoApprove.set", json!({ "scope": "global", "reset": true })).await;
+            vec![]
+        }
+        "yolo off" => vec![json!({ "yolo": false })],
+        "edit on and off" => vec![json!({ "editProject": true }), json!({ "editProject": false })],
+        "browser on" => vec![json!({ "browser": true })],
+        "config: yolo off" | "config: network on and off" => {
+            let all: &[Value] = if how == "config: yolo off" { &[json!({ "yolo": false })] } else { &[json!({ "network": true }), json!({ "network": false })] };
+            for aa in all {
+                let hash = c.request("config.get", json!({})).await["hash"].clone();
+                let raw = json!({ "polymind": { "autoApprove": aa } }).to_string();
+                c.request("config.patch", json!({ "raw": raw, "baseHash": hash })).await;
+            }
+            vec![]
+        }
+        other => panic!("{other}"),
+    };
+    for p in patches {
+        c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": p })).await;
+    }
+}
+
+/// QA14 B 1: YOLO was on for every chat before the global role. However the role goes, and whatever the user did
+/// meanwhile, YOLO is off afterwards and the answer says so.
+#[tokio::test]
+async fn no_way_out_of_a_global_role_turns_yolo_on() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (key, id) = c.chat(json!({ "label": "free" })).await;
+    for how in ["nothing", "yolo off", "reset", "edit on and off", "browser on", "config: yolo off", "config: network on and off"] {
+        for out in ["unassign", "another role", "own role edited", "own role deleted"] {
+            let what = format!("{how}, {out}");
+            c.global_yolo(true).await;
+            assert!(h.engine.config().auto_approve.yolo);
+            let role = if out.starts_with("own") {
+                c.request("polymind.roles.save", json!({ "name": "Mine", "autoApprove": { "readProject": true } })).await["role"]["id"].clone()
+            } else {
+                json!("read-only")
+            };
+            c.request("polymind.roles.assign", json!({ "roleId": role, "kind": "global" })).await;
+            assert!(!h.engine.config().auto_approve.yolo, "{what}");
+            change_global(&mut c, how).await;
+            match out {
+                "another role" => {
+                    c.request("polymind.roles.assign", json!({ "roleId": "coder", "kind": "global" })).await;
+                }
+                "own role edited" => {
+                    c.request("polymind.roles.save", json!({ "id": role, "name": "Mine", "autoApprove": { "readProject": true, "executeSafe": true } })).await;
+                }
+                _ => {}
+            }
+            assert!(!h.engine.config().auto_approve.yolo, "{what}");
+            let (method, p) = if out == "own role deleted" { ("polymind.roles.delete", json!({ "id": role })) } else { ("polymind.roles.unassign", json!({ "kind": "global" })) };
+            let r = c.request(method, p).await;
+            assert!(!h.engine.config().auto_approve.yolo, "{what}");
+            let saved = h.store.kv_get("app/settings").await.unwrap().unwrap();
+            assert_eq!(saved["autoApprove"]["yolo"], false, "{what}: after a restart");
+            let got = c.request("polymind.autoApprove.get", json!({ "sessionKey": key })).await;
+            assert_eq!((&got["effective"]["yolo"], &got["global"]["yolo"]), (&json!(false), &json!(false)), "{what}");
+            // after a change by hand another role takes the user's rules for the earlier ones: YOLO is long gone then
+            if out != "another role" {
+                assert_eq!(r["yoloStayedOff"], true, "{what}: {r}");
+                assert!(r["notice"].as_str().unwrap().contains("YOLO stayed off"), "{r}");
+            }
+            if out == "own role edited" {
+                c.request("polymind.roles.delete", json!({ "id": role })).await;
+            }
+        }
+    }
+    assert!(rules(&h, &id).await.is_none());
+    h.server.stop().await;
+}
+
+/// QA14 B 1, what it leads to: the dangerous tool asks in a chat that follows the global rules.
+#[tokio::test]
+async fn a_chat_still_asks_after_the_global_role_is_gone() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (key, _) = c.chat(json!({ "label": "free" })).await;
+    for how in ["nothing", "yolo off", "reset", "config: yolo off"] {
+        c.global_yolo(true).await;
+        assert!(!c.asks(&key).await, "YOLO is on");
+        c.request("polymind.roles.assign", json!({ "roleId": "coder", "kind": "global" })).await;
+        assert!(c.asks(&key).await, "{how}: the role is on");
+        change_global(&mut c, how).await;
+        c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+        assert!(c.asks(&key).await, "{how}: the role is gone");
+    }
+    // only the user turns it on, and only with the acknowledgement
+    let on = json!({ "scope": "global", "patch": { "yolo": true } });
+    assert_eq!(c.code_of("polymind.autoApprove.set", on).await, "YOLO_NOT_ACKNOWLEDGED");
+    h.server.stop().await;
+}
+
+/// The other switches: without a change by hand the earlier rules are back, a choice made while the role is on stays,
+/// also when it ends up equal to what the role wrote.
+#[tokio::test]
+async fn a_global_choice_made_while_a_role_is_on_stays() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let read_only = AutoApprove::default();
+    let browsing = AutoApprove { browser: true, ..read_only.clone() };
+    for (how, after) in [("nothing", &browsing), ("yolo off", &read_only), ("reset", &read_only), ("edit on and off", &read_only)] {
+        c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "browser": true } })).await;
+        c.request("polymind.roles.assign", json!({ "roleId": "read-only", "kind": "global" })).await;
+        change_global(&mut c, how).await;
+        assert_eq!(h.engine.config().auto_approve, read_only);
+        let r = c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+        assert_eq!(&h.engine.config().auto_approve, after, "{how}");
+        assert_eq!((&r["yoloStayedOff"], &r["notice"]), (&json!(false), &Value::Null), "YOLO was never on");
+    }
+    // an empty change is no choice, and YOLO turned on by the user while the role is on is theirs too
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "browser": true } })).await;
+    c.request("polymind.roles.assign", json!({ "roleId": "read-only", "kind": "global" })).await;
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": {} })).await;
+    c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+    assert!(h.engine.config().auto_approve.browser);
+    c.request("polymind.roles.assign", json!({ "roleId": "read-only", "kind": "global" })).await;
+    c.global_yolo(true).await;
+    c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+    assert!(h.engine.config().auto_approve.yolo);
+    h.server.stop().await;
+}
+
+/// The same rule for one chat: YOLO is on for every chat, and the role that made this one ask goes away.
+#[tokio::test]
+async fn a_chat_still_asks_after_the_role_that_restricted_it_is_gone() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    for (kind, target) in [("project", "pr1"), ("agent", "ag1")] {
+        for deleted in [false, true] {
+            let saved = c.request("polymind.roles.save", json!({ "name": "Mine", "autoApprove": { "readProject": true, "network": true } })).await;
+            let role = saved["role"]["id"].as_str().unwrap().to_string();
+            let (key, id) = c.chat(if kind == "agent" { json!({ "agentId": "zetabot" }) } else { json!({ "projectId": "pr1" }) }).await;
+            assert_eq!(c.assign(&role, kind, target).await["sessionsUpdated"], 1);
+            let (method, p) = if deleted { ("polymind.roles.delete", json!({ "id": role })) } else { ("polymind.roles.unassign", json!({ "kind": kind, "target": target })) };
+            let r = c.request(method, p).await;
+            assert_eq!((&r["yoloStayedOff"], &r["yoloStayedOffChats"]), (&json!(true), &json!(1)), "{r}");
+            assert!(r["notice"].as_str().unwrap().contains("(1)"), "{r}");
+            assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()), "the global rules without YOLO");
+            assert!(c.asks(&key).await);
+            // another role change does not let go of it either
+            c.assign("coder", if kind == "agent" { "project" } else { "agent" }, if kind == "agent" { "pr1" } else { "ag1" }).await;
+            c.unassign(if kind == "agent" { "project" } else { "agent" }, if kind == "agent" { "pr1" } else { "ag1" }).await;
+            assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()));
+            assert!(h.engine.config().auto_approve.yolo);
+            if !deleted {
+                c.request("polymind.roles.delete", json!({ "id": role })).await;
+            }
+            c.request("sessions.delete", json!({ "key": key })).await;
+        }
+    }
+    h.server.stop().await;
+}
+
+/// The answer is in the language of the window.
+#[tokio::test]
+async fn the_yolo_notice_is_in_turkish_too() {
+    let h = harness().await;
+    let mut c = Client::open_in(&h, "tr-TR").await;
+    c.global_yolo(true).await;
+    c.request("polymind.roles.assign", json!({ "roleId": "coder", "kind": "global" })).await;
+    let r = c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+    assert!(r["notice"].as_str().unwrap().starts_with("YOLO kapalı kaldı"), "{r}");
+    h.server.stop().await;
+}
+
+/// The wire key of a chat.
+async fn key_of(c: &mut Client, id: &str) -> String {
+    let list = c.request("sessions.list", json!({})).await;
+    let row = list["sessions"].as_array().unwrap().iter().find(|s| s["sessionId"] == id).unwrap_or_else(|| panic!("{id} is not listed: {list}"));
+    row["key"].as_str().unwrap().to_string()
+}
+
+/// QA14 B 2: a chat an automation, a channel or a webhook made gets the role of its agent or project, before the first
+/// window came as well as after.
+#[tokio::test]
+async fn a_chat_made_without_a_window_gets_its_role() {
+    let h = harness().await;
+    let folder = h._dir.path().join("sub");
+    std::fs::create_dir(&folder).unwrap();
+    let (early, _) = h.engine.run_headless("early", None, Some("ag1"), None, None).await.unwrap();
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    // a role with every tool, so that the dangerous one is there to ask
+    let saved = c.request("polymind.roles.save", json!({ "name": "Strict", "autoApprove": { "readProject": true } })).await;
+    let role = saved["role"]["id"].as_str().unwrap().to_string();
+    // the chat was made before the role: it gets it when the role is put on, as every chat
+    c.assign(&role, "agent", "ag1").await;
+    c.assign(&role, "project", "pr1").await;
+    assert_eq!(rules_soon(&h, &early).await, AutoApprove::default());
+
+    let (by_agent, _) = h.engine.run_headless("go", None, Some("ag1"), None, None).await.unwrap();
+    let (by_folder, _) = h.engine.run_headless("go", None, None, Some(folder), None).await.unwrap();
+    for id in [&by_agent, &by_folder] {
+        assert_eq!(rules_soon(&h, id).await, AutoApprove::default());
+        let key = key_of(&mut c, id).await;
+        assert!(c.asks(&key).await, "the user goes on in that chat");
+    }
+    // the role is put on once: the user takes the rules off, and nothing that is announced later brings them back
+    let key = key_of(&mut c, &by_agent).await;
+    c.request("polymind.autoApprove.set", json!({ "sessionKey": key, "reset": true })).await;
+    c.request("sessions.patch", json!({ "key": key, "label": "renamed" })).await;
+    // a chat made after that has been looked at when it has its role, so the events before it were too
+    let (last, _) = h.engine.run_headless("last", None, Some("ag1"), None, None).await.unwrap();
+    rules_soon(&h, &last).await;
+    assert_eq!(rules(&h, &by_agent).await, None);
+    h.server.stop().await;
+}
+
+/// The roles are there from an earlier start, and the automation runs before any window is open.
+#[tokio::test]
+async fn a_chat_made_before_the_first_window_gets_its_role() {
+    let h = harness().await;
+    h.store.kv_set("access/role-assign", &json!({ "agents": { "ag1": { "roleId": "read-only", "previousTools": [] } } })).await.unwrap();
+    let (early, _) = h.engine.run_headless("early", None, Some("ag1"), None, None).await.unwrap();
+    let mut old = h.store.get_session(&early).await.unwrap().unwrap();
+    (old.id, old.created_at) = ("0123456789abcdef0123456789abcdef".into(), 1);
+    h.store.upsert_session(&old).await.unwrap();
+    let mut c = Client::open(&h).await;
+    c.request("polymind.roles.list", json!({})).await;
+    assert_eq!(rules_soon(&h, &early).await, AutoApprove::default());
+    // one from an earlier start is not new: the user may have taken its rules off
+    let key = key_of(&mut c, &old.id).await;
+    c.request("sessions.patch", json!({ "key": key, "label": "old" })).await;
+    let (last, _) = h.engine.run_headless("last", None, Some("ag1"), None, None).await.unwrap();
+    rules_soon(&h, &last).await;
+    assert_eq!(rules(&h, &old.id).await, None);
+    h.server.stop().await;
+}
+
+/// QA14 B 3: a chat opened by the folder of a project, or one below it, has the project's role as one opened by its id.
+#[tokio::test]
+async fn a_chat_opened_by_folder_gets_the_role_of_the_project() {
+    let h = harness().await;
+    let sub = h._dir.path().join("src");
+    std::fs::create_dir(&sub).unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    let (_, before) = c.chat(json!({ "cwd": h._dir.path() })).await;
+    assert_eq!(c.assign("read-only", "project", "pr1").await["sessionsUpdated"], 1, "a chat that is there gets it too");
+    let mut ids = vec![before];
+    for cwd in [h._dir.path().to_path_buf(), sub.clone(), sub.join("..")] {
+        let (key, id) = c.chat(json!({ "cwd": cwd })).await;
+        // no waiting: the role is on when the answer comes
+        assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()), "{cwd:?}");
+        assert!(c.asks(&key).await, "{cwd:?}");
+        ids.push(id);
+    }
+    let (key, id) = c.chat(json!({ "cwd": elsewhere.path() })).await;
+    assert_eq!(rules(&h, &id).await, None);
+    assert!(!c.asks(&key).await);
+    // they follow the role as the others do, and a change of another role leaves them
+    c.assign("coder", "agent", "ag1").await;
+    c.unassign("agent", "ag1").await;
+    c.assign("coder", "project", "pr1").await;
+    for id in &ids {
+        assert!(rules(&h, id).await.unwrap().edit_project);
+    }
+    c.global_yolo(false).await;
+    c.unassign("project", "pr1").await;
+    for id in &ids {
+        assert_eq!(rules(&h, id).await, None);
+    }
+    // the closest project counts, also when it has no role
+    h.store.upsert_project(&Project { id: "pr2".into(), name: "inner".into(), path: sub.clone(), created_at: 1, last_opened_at: None }).await.unwrap();
+    c.assign("read-only", "project", "pr1").await;
+    let (_, inner) = c.chat(json!({ "cwd": sub })).await;
+    assert_eq!(rules(&h, &inner).await, None);
+    h.server.stop().await;
+}
+
+/// The first message comes with the call that makes the chat: the role is on before it runs.
+#[tokio::test]
+async fn the_role_is_on_before_the_first_run() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    c.assign("read-only", "project", "pr1").await;
+    let r = c.request("sessions.create", json!({ "projectId": "pr1", "message": "wipe it" })).await;
+    assert_eq!(r["runStarted"], true);
+    loop {
+        let f = if let Some(e) = c.events.pop_front() { e } else { c.read().await };
+        if f["event"].as_str().is_some_and(|e| e.ends_with("approval.requested")) {
+            break;
+        }
+        assert!(!(f["event"] == "chat" && f["payload"]["state"] == "final"), "it ran without asking");
+    }
+    h.server.stop().await;
+}
+
+/// QA14 C 10: a fork from the last completed message, made while a reply is being written, ends at the last answer.
+#[tokio::test]
+async fn a_fork_during_a_run_leaves_the_open_question_out() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (key, id) = c.chat(json!({ "label": "a" })).await;
+    let fork = json!({ "parentSessionKey": key, "fork": true, "forkFrom": "last-completed" });
+    let texts = |id: String| {
+        let store = h.store.clone();
+        async move { store.list_messages(&id).await.unwrap().iter().map(|m| m.text()).collect::<Vec<_>>() }
+    };
+    h.store.append_message(&id, &Message::user_text("one")).await.unwrap();
+    h.store.append_message(&id, &Message::assistant_text("answer")).await.unwrap();
+    c.request("chat.send", json!({ "sessionKey": key, "message": "two", "idempotencyKey": "run-open" })).await;
+    loop {
+        let f = if let Some(e) = c.events.pop_front() { e } else { c.read().await };
+        if f["event"].as_str().is_some_and(|e| e.ends_with("approval.requested")) {
+            break;
+        }
+    }
+    // the run waits for the approval
+    let (_, child) = c.chat(fork.clone()).await;
+    assert_eq!(texts(child).await, ["one", "answer"]);
     h.server.stop().await;
 }
 

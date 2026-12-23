@@ -27,7 +27,7 @@ mod infra;
 mod labs;
 mod portals;
 pub(crate) mod remote;
-mod roles;
+pub(crate) mod roles;
 mod workers;
 
 /// Methods this module answers (advertised in the hello frame).
@@ -116,18 +116,26 @@ fn ensure_background(ctx: &Arc<UiCtx>) {
         labs::apply_saved(&c).await;
     });
     tokio::spawn(async move {
+        // chats an automation or a channel made before the first window came
+        if let Some(ctx) = weak.upgrade() {
+            roles::catch_up(&ctx).await;
+        }
         loop {
             match rx.recv().await {
                 Ok(frame) => {
-                    if frame.event != "sessions.changed" || frame.payload.get("reason").and_then(Value::as_str) != Some("created") {
+                    if frame.event != "sessions.changed" {
                         continue;
                     }
                     let Some(ctx) = weak.upgrade() else { return };
                     if let Some(id) = frame.payload.get("sessionId").and_then(Value::as_str) {
-                        roles::apply_to_new_session(&ctx, id).await;
+                        let created = frame.payload.get("reason").and_then(Value::as_str) == Some("created");
+                        roles::on_session_announced(&ctx, id, created).await;
                     }
                 }
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                    let Some(ctx) = weak.upgrade() else { return };
+                    roles::catch_up(&ctx).await;
+                }
                 Err(_) => return,
             }
             if weak.strong_count() == 0 {

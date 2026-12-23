@@ -314,8 +314,9 @@ fn args_of(s: &Value) -> Option<Vec<String>> {
     s.get("args")?.as_array()?.iter().map(|a| a.as_str().map(str::to_string)).collect()
 }
 
+/// Whether a variable or header stands for the hidden value, in any way it is written.
 fn is_sentinel(v: &Value) -> bool {
-    matches!(v.as_str(), Some(s) if s == REDACTED || s == "***" || s == "[redacted]" || s == "<redacted>" || s == pm_mcp::MASK)
+    v.as_str().is_some_and(pm_mcp::is_placeholder)
 }
 
 /// Put the real secret back wherever the UI echoed the sentinel or a mask. One without a clear saved value behind it
@@ -383,7 +384,12 @@ fn has_unknown_secret(s: &Value, prev: Option<&Value>) -> bool {
         let m = s.get(k).and_then(Value::as_object);
         m.into_iter().flatten().any(|(key, v)| (masked(v) || is_sentinel(v)) && old(k).and_then(|o| o.get(key)) != Some(v))
     });
-    text || arg || value
+    // `--token ***`, `?token=***`
+    let blank = |s: &Value| {
+        let url = s.get("url").and_then(Value::as_str).is_some_and(pm_mcp::address_has_placeholder);
+        url || args_of(s).is_some_and(|a| pm_mcp::args_have_placeholder(&a))
+    };
+    text || arg || value || (blank(s) && !prev.is_some_and(blank))
 }
 
 // ------------------------------------------------------------------ merge patch
@@ -699,6 +705,10 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             _ => json!({}),
         };
         ctx.deps.store.kv_set(KV_UI_PREFS, &prefs).await?;
+    }
+    // a change of the global approval rules made here is the user's own choice, also while a global role is on
+    if differs("/polymind/autoApprove") {
+        super::feat_access::roles::note_global_choice(ctx).await?;
     }
     // commit: engine config + persisted settings
     ctx.deps.engine.update_config(cfg.clone());
@@ -1114,6 +1124,32 @@ mod tests {
             m.insert("b".into(), v);
         });
         assert!(has_unknown_secret(&s["b"], None));
+    }
+
+    #[test]
+    fn a_placeholder_never_replaces_a_stored_secret() {
+        let old = json!({"mcp":{"servers":{
+            "web":{"url":"https://h.invalid/?token=s1","headers":{"Authorization":"Bearer s2"}},
+            "cmd":{"command":"x","args":["--token","s3"],"env":{"API_KEY":"s4"}}}}});
+        for text in ["******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK] {
+            let s = sent_back(&old, |m| {
+                m["web"]["headers"]["Authorization"] = json!(text);
+                m["cmd"]["env"]["API_KEY"] = json!(text);
+            });
+            assert_eq!(s, old["mcp"]["servers"], "{text}");
+            // without a stored value it is refused
+            let s = sent_back(&old, |m| m["web"]["headers"]["X-New"] = json!(text));
+            assert!(has_unknown_secret(&s["web"], old.pointer("/mcp/servers/web")), "{text}");
+        }
+        for args in [json!(["--token", "***"]), json!(["--token=[redacted]"])] {
+            let s = sent_back(&old, |m| m["cmd"]["args"] = args.clone());
+            assert!(has_unknown_secret(&s["cmd"], old.pointer("/mcp/servers/cmd")), "{args}");
+        }
+        let s = sent_back(&old, |m| m["web"]["url"] = json!("https://h.invalid/?token=***"));
+        assert!(has_unknown_secret(&s["web"], old.pointer("/mcp/servers/web")));
+        // three stars that hide nothing
+        let s = sent_back(&old, |m| m["cmd"]["args"] = json!(["--glob", "***"]));
+        assert!(!has_unknown_secret(&s["cmd"], old.pointer("/mcp/servers/cmd")));
     }
 
     #[test]

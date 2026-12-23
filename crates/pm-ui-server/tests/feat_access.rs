@@ -231,7 +231,6 @@ async fn roles_apply_to_agents_projects_and_the_global_default() {
     assert_eq!(c.request_raw("polymind.roles.delete", json!({ "id": "coder" })).await["ok"], false);
     assert_eq!(c.request_raw("polymind.roles.save", json!({ "id": "coder", "name": "x", "autoApprove": {} })).await["ok"], false);
     let mut aa = serde_json::to_value(AutoApprove::default()).unwrap();
-    aa["yolo"] = json!(true);
     aa["editProject"] = json!(true);
     let saved = c.request("polymind.roles.save", json!({ "name": "Reviewer bot", "description": "x", "autoApprove": aa, "tools": ["read_file", "grep"] })).await;
     let role_id = saved["role"]["id"].as_str().unwrap().to_string();
@@ -260,6 +259,8 @@ async fn roles_apply_to_agents_projects_and_the_global_default() {
         (json!({ "name": "R", "tools": ["\u{301}"] }), "ROLE_BAD_TOOLS"),
         (json!({ "name": "R", "autoApprove": "all" }), "wrong_type"),
         (json!({ "name": "R", "autoApprove": { "network": "yes" } }), "wrong_type"),
+        (json!({ "name": "R", "autoApprove": { "yolo": true } }), "ROLE_NO_YOLO"),
+        (json!({ "name": "R", "autoApprove": { "yolo": "true" } }), "wrong_type"),
         (json!({ "name": "R", "id": 5 }), "wrong_type"),
         (json!({ "name": "R", "autoApprove": { "editproject": true } }), "unknown_field"),
         (json!({ "name": "R", "tool": ["grep"] }), "unknown_field"),

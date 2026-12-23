@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::Reply;
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_GROUPS};
-use crate::send::{send_message, session_lock, stop_and_wait, SendRequest};
+use crate::send::{is_busy, send_message, session_lock, stop_and_wait, SendRequest};
 use crate::wire::*;
 
 const KV_CAT: &str = "oc/cat/";
@@ -68,7 +68,7 @@ async fn row_with_category(ctx: &UiCtx, meta: &SessionMeta, agents: &[AgentProfi
 }
 
 /// Council member runs: internal throw-away sessions, never shown in the list or in search results.
-fn is_internal(s: &SessionMeta) -> bool {
+pub(crate) fn is_internal(s: &SessionMeta) -> bool {
     s.kind == SessionKind::SubAgent && s.title.starts_with(pm_council::INTERNAL_SESSION_TITLE)
 }
 
@@ -432,6 +432,19 @@ fn check_create_types(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
     })
 }
 
+/// Where a fork "from the last completed message" ends. While a run is active (`busy`) the question it answers is left
+/// out with everything after it: in the fork nothing would answer it. `None`: nothing is completed yet.
+fn last_completed(msgs: &[Message], busy: bool) -> Option<&Message> {
+    let last = msgs.iter().rposition(|m| m.role == Role::Assistant || m.role == Role::User)?;
+    let question = msgs.iter().rposition(|m| m.role == Role::User);
+    match question {
+        // the answer is there already, the run only has to end
+        _ if !busy || (msgs[last].role == Role::Assistant && msgs[last].tool_calls().is_empty()) => Some(&msgs[last]),
+        Some(q) => msgs[..q].last(),
+        None => None,
+    }
+}
+
 pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
     check_permission_field(ctx, p)?;
     check_create_types(ctx, p)?;
@@ -512,7 +525,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             Some(par) => {
                 let msgs = store.list_messages(&par.id).await?;
                 // while a run is active, fork from the last completed message (not a half written answer)
-                let cut = if p_str(p, "forkFrom") == Some("last-completed") { msgs.iter().rev().find(|m| m.role == Role::Assistant || m.role == Role::User) } else { msgs.last() };
+                let cut = if p_str(p, "forkFrom") == Some("last-completed") { last_completed(&msgs, is_busy(ctx, &par.id)) } else { msgs.last() };
                 match cut {
                     Some(m) => {
                         let auto_title = super::polymind_coding::fork_title(ctx, par).await;
@@ -556,6 +569,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             inherit_rules_from(ctx, &meta).await?;
         }
     }
+    super::feat_access::roles::apply_to_new_session(ctx, &meta.id).await;
     if let Some(c) = category {
         store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
     }
@@ -1068,6 +1082,23 @@ async fn patch_model_target(ctx: &Arc<UiCtx>, raw: &str) -> Result<RouteTarget, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_last_completed_message_during_a_run() {
+        let call = ContentPart::ToolCall { id: "c".into(), name: "bash".into(), arguments: json!({}) };
+        let (q, a, half) = (Message::user_text("q"), Message::assistant_text("a"), Message::new(Role::Assistant, vec![call]));
+        let end = |msgs: &[&Message], busy| {
+            let msgs: Vec<Message> = msgs.iter().map(|m| (*m).clone()).collect();
+            last_completed(&msgs, busy).map(|m| msgs.iter().position(|x| std::ptr::eq(x, m)).unwrap())
+        };
+        assert_eq!(end(&[&q, &a, &q], true), Some(1));
+        assert_eq!(end(&[&q, &a, &q, &half], true), Some(1));
+        assert_eq!(end(&[&q, &a, &q, &half, &a], true), Some(4), "answered, the run is about to end");
+        assert_eq!(end(&[&q], true), None);
+        assert_eq!(end(&[], true), None);
+        // no run: the open question comes along with its mark
+        assert_eq!(end(&[&q, &a, &q], false), Some(2));
+    }
 
     #[test]
     fn snippets_match_turkish_case_and_stay_aligned() {

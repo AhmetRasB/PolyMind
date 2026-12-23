@@ -1067,6 +1067,8 @@ async fn a_discussion_is_not_started_for_the_whole_disk_or_with_unbounded_rounds
         ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "minStages": 0.5 }), "wrong_type"),
         ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "allowUnavailable": 1 }), "wrong_type"),
         ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": 5, "roles": model_roles() }), "wrong_type"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "turns": "x" }), "wrong_type"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "turns": [5] }), "wrong_type"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": vec![round; 101] }), "COUNCIL_TOO_MANY_ROUNDS"),
     ] {
         let r = c.request_raw(method, params).await;

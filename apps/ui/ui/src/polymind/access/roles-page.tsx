@@ -105,8 +105,8 @@ export function RolesPage() {
 
   const del = async (id: string) => {
     try {
-      await call("polymind.roles.delete", { id });
-      n.say("success", ta("rolDeleted"));
+      const r = await call<{ notice?: string }>("polymind.roles.delete", { id });
+      n.say("success", [ta("rolDeleted"), r?.notice].filter(Boolean).join(" "));
       await o.reload(true);
     } catch (e) {
       n.fail(e);
@@ -119,8 +119,9 @@ export function RolesPage() {
         const r = await call<{ sessionsUpdated: number }>("polymind.roles.assign", { roleId, kind, target });
         n.say("success", ta("rolApplied", { n: r.sessionsUpdated }));
       } else {
-        await call("polymind.roles.unassign", { kind, target });
-        n.say("success", ta("rolRemoved"));
+        // the server says when YOLO stayed off after the role went
+        const r = await call<{ notice?: string }>("polymind.roles.unassign", { kind, target });
+        n.say("success", [ta("rolRemoved"), r?.notice].filter(Boolean).join(" "));
       }
     } catch (e) {
       n.fail(e);

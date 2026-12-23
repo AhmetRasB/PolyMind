@@ -1554,6 +1554,8 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
 
 async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     check_start_options(p)?;
+    // not used here (the plan is), but refused as `discuss` refuses it
+    seed_rounds(p)?;
     let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"))?;
     let path = check_project_dir(path_s)?;
     let lang = lang_of(p);

@@ -254,6 +254,9 @@ fn grant_use_key(session_id: &str, key: &str) -> String {
     format!("grant-use/{session_id}/{key}")
 }
 
+/// One of several answers side by side: the model, its agent profile and the label its messages carry.
+pub(crate) type FanTarget = (RouteTarget, Option<AgentProfile>, String);
+
 /// Bookkeeping for a live run.
 #[derive(Clone)]
 pub(crate) struct RunInfo {
@@ -824,13 +827,30 @@ impl Engine {
             return Ok(run_id);
         }
 
-        // mentions
+        let mut rp = agentloop::RunParams::new(run_id, session.id.clone(), cancel);
+        rp.target_override = args.target.clone();
+        let fan = self.who_answers(&session, &text, &mut rp).await;
+
+        let user_msg = self.build_user_message(&args, &text).await;
+        self.deps.store.append_message(&session.id, &user_msg).await?;
+        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: user_msg });
+        // only the time: `session` was read a while ago, and another window may have changed the chat since
+        if let Ok((fresh, ())) = self.update_session(&session.id, |s| s.updated_at = now_ms()).await {
+            session = fresh;
+        }
+
+        Ok(self.launch_for(&session, rp, fan))
+    }
+
+    /// Who answers the user message `text`: leading `@mentions` (one sets the model or agent of the run, several answer
+    /// side by side), the models of a Compare chat, and a hint about models named later in the text. Fills `rp` and
+    /// returns the side-by-side answers (none = one normal run). A new message and one that is answered again both
+    /// pass here, so a retry asks the same models.
+    async fn who_answers(&self, session: &SessionMeta, text: &str, rp: &mut agentloop::RunParams) -> Vec<FanTarget> {
         let agents = self.deps.store.list_agents().await.unwrap_or_default();
         let cfg = self.config();
-        let mp = mentions::parse(&text, &cfg.aliases, &agents);
-        let mut rp = agentloop::RunParams::new(run_id.clone(), session.id.clone(), cancel.clone());
-        rp.target_override = args.target.clone();
-        let mut fan: Vec<(RouteTarget, Option<AgentProfile>, String)> = Vec::new();
+        let mp = mentions::parse(text, &cfg.aliases, &agents);
+        let mut fan: Vec<FanTarget> = Vec::new();
         let mut hints: Vec<String> = Vec::new();
         if mp.leading.len() >= 2 && !mentions::asks_to_consult(&mp.rest) {
             for m in &mp.leading {
@@ -862,23 +882,32 @@ impl Engine {
             }
             rp.extra_system = Some(lines.join("\n"));
         }
+        fan
+    }
 
-        let user_msg = self.build_user_message(&args, &text).await;
-        self.deps.store.append_message(&session.id, &user_msg).await?;
-        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: user_msg });
-        // only the time: `session` was read a while ago, and another window may have changed the chat since
-        if let Ok((fresh, ())) = self.update_session(&session.id, |s| s.updated_at = now_ms()).await {
-            session = fresh;
+    /// [`Engine::launch`], or the side-by-side answers when `fan` names any.
+    fn launch_for(self: &Arc<Self>, session: &SessionMeta, rp: agentloop::RunParams, fan: Vec<FanTarget>) -> String {
+        if fan.is_empty() {
+            return self.launch(session, rp);
         }
+        let run_id = rp.run_id.clone();
+        self.register_run(&run_id, session, 0, &rp.cancel, false);
+        let (e, s) = (self.clone(), session.clone());
+        tokio::spawn(async move { e.run_fanout(rp, s, fan).await });
+        run_id
+    }
 
-        if !fan.is_empty() {
-            self.register_run(&run_id, &session, 0, &cancel, false);
-            let e = self.clone();
-            let s = session.clone();
-            tokio::spawn(async move { e.run_fanout(rp, s, fan).await });
-            return Ok(run_id);
+    /// Drop everything after the user message `msgs[idx]`, which is about to be answered again.
+    async fn rewind_to(&self, session_id: &str, msgs: &[Message], idx: usize) -> PmResult<()> {
+        // A summary that covers messages about to be dropped would bring them back into the model's context.
+        if let Some(sum) = compact::load_summary(&self.deps.store, session_id).await {
+            if !msgs[..idx].iter().any(|m| m.id == sum.upto) {
+                let _ = compact::clear_summary(&self.deps.store, session_id).await;
+            }
         }
-        Ok(self.launch(&session, rp))
+        self.deps.store.truncate_after(session_id, &msgs[idx].id).await?;
+        msgmeta::clear_unanswered(&*self.deps.store, session_id, &msgs[idx].id).await;
+        Ok(())
     }
 
     /// A run that only answers with a short note (slash command help, usage, errors). The note comes after the run
@@ -941,24 +970,26 @@ impl Engine {
                 }
             }
         }
-        // A summary that covers messages about to be dropped would bring them back into the model's context.
-        if let Some(sum) = compact::load_summary(&self.deps.store, session_id).await {
-            if !msgs[..idx].iter().any(|m| m.id == sum.upto) {
-                let _ = compact::clear_summary(&self.deps.store, session_id).await;
-            }
-        }
-        self.deps.store.truncate_after(session_id, message_id).await?;
+        self.rewind_to(session_id, &msgs, idx).await?;
         let mut m = msgs[idx].clone();
         let mut parts = vec![ContentPart::text(text)];
         parts.extend(m.parts.iter().filter(|p| !matches!(p, ContentPart::Text { .. })).cloned());
         m.parts = parts;
         self.deps.store.update_message(session_id, &m).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: session_id.to_string(), message: m });
-        let rp = agentloop::RunParams::new(run_id, session_id.to_string(), CancellationToken::new());
-        Ok(self.launch(&session, rp))
+        let mut rp = agentloop::RunParams::new(run_id, session_id.to_string(), CancellationToken::new());
+        let fan = self.who_answers(&session, text, &mut rp).await;
+        Ok(self.launch_for(&session, rp, fan))
     }
 
+    /// Answer the last user message again: what follows it is dropped. The models it names (`@model`, a Compare chat,
+    /// `/council`) are asked again; `target` asks that one model instead.
     pub async fn regenerate(self: &Arc<Self>, session_id: &str, target: Option<RouteTarget>) -> PmResult<String> {
+        self.regenerate_as(session_id, target, new_id()).await
+    }
+
+    /// [`Engine::regenerate`] with a run id the caller chose, like [`Engine::send_as`].
+    pub async fn regenerate_as(self: &Arc<Self>, session_id: &str, target: Option<RouteTarget>, run_id: String) -> PmResult<String> {
         let session = self.load_session(session_id).await?;
         self.ensure_idle(session_id)?;
         let msgs = self.deps.store.list_messages(session_id).await?;
@@ -966,10 +997,24 @@ impl Engine {
             .iter()
             .rposition(|m| m.role == Role::User)
             .ok_or_else(|| PmError::Invalid("nothing to regenerate".into()))?;
-        self.deps.store.truncate_after(session_id, &msgs[last_user].id).await?;
-        let mut rp = agentloop::RunParams::new(new_id(), session_id.to_string(), CancellationToken::new());
-        rp.target_override = target;
-        Ok(self.launch(&session, rp))
+        self.rewind_to(session_id, &msgs, last_user).await?;
+        let mut rp = agentloop::RunParams::new(run_id, session_id.to_string(), CancellationToken::new());
+        if target.is_some() {
+            rp.target_override = target;
+            return Ok(self.launch(&session, rp));
+        }
+        let text = msgs[last_user].text();
+        // the only command stored as it was typed: the council answers it again
+        if let Some(question) = text.strip_prefix(slash::COUNCIL_PREFIX) {
+            let action = slash::SlashAction::Council { question: question.to_string(), stored: Some(msgs[last_user].id.clone()) };
+            let run_id = rp.run_id.clone();
+            self.register_run(&run_id, &session, 0, &rp.cancel, false);
+            let e = self.clone();
+            tokio::spawn(async move { e.run_slash_action(rp, session, action, false).await });
+            return Ok(run_id);
+        }
+        let fan = self.who_answers(&session, &text, &mut rp).await;
+        Ok(self.launch_for(&session, rp, fan))
     }
 
     /// Waits (bounded) until no run of the session is registered any more.

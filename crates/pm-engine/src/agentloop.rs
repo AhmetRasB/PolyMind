@@ -155,10 +155,11 @@ impl Engine {
         if rp.depth == 0 {
             self.title_from_first_message(&rp.session_id).await;
         }
-        let out = match self.agent_loop(&rp).await {
+        let mut out = match self.agent_loop(&rp).await {
             Ok(o) => o,
             Err(e) => LoopOutcome::error(e.to_string()),
         };
+        self.settle_stop(&rp, &mut out).await;
         guard.done = true;
         drop(guard);
         self.finish_run(&rp, &out);
@@ -226,14 +227,9 @@ impl Engine {
         // After a "prompt too long" answer: a model with a larger window, used for the rest of the run.
         let mut bigger: Option<RouteTarget> = None;
         let mut bumps = 0u32;
-        // whether this run stored an answer (or tool results) yet: a Stop before that leaves a note on the question
-        let mut answered = false;
 
         loop {
             if rp.cancel.is_cancelled() {
-                if !answered {
-                    self.mark_question_unanswered(rp).await;
-                }
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
             }
             if turn >= max_turns {
@@ -417,8 +413,9 @@ impl Engine {
                 m.model = Some(used_model.clone());
                 m.agent = rp.agent_label.clone().or(profile.as_ref().map(|p| p.name.clone()));
                 // A partial answer the user stopped is kept, but marked: it must not read as a finished answer
-                // (written before the message, so whoever reads the message also sees the mark).
-                if res.cancelled {
+                // (written before the message, so whoever reads the message also sees the mark). So is one whose text
+                // was complete when the Stop came. A Stop later than this is marked by `settle_stop`.
+                if res.cancelled || (rp.cancel.is_cancelled() && res.error.is_none() && res.calls.is_empty()) {
                     crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &message_id).await;
                 }
                 // tokens, time to first token and duration of this answer, for the message footer
@@ -431,16 +428,12 @@ impl Engine {
                 }
                 self.deps.store.append_message(&session.id, &m).await?;
                 self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
-                answered = true;
             }
             if !res.text.is_empty() {
                 last_text = res.text.clone();
             }
 
             if res.cancelled {
-                if !answered {
-                    self.mark_question_unanswered(rp).await;
-                }
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
             }
             if let Some(e) = &res.error {
@@ -460,15 +453,30 @@ impl Engine {
         }
     }
 
-    /// A top-level run stopped before any answer: the last user message gets a note, so the chat can show "Stopped"
-    /// with a Retry instead of a bare question (also after a reload).
-    async fn mark_question_unanswered(&self, rp: &RunParams) {
-        if rp.depth > 0 || rp.headless {
+    /// The end of a run whose messages are stored, before `finish_run`. A run the user stopped ends as cancelled and
+    /// leaves a mark, whenever the Stop came: while text streamed, after the text was complete, or between tool turns.
+    /// The mark goes on the reply the run ended with; without one (nothing yet, only thinking, or the last step was a
+    /// tool call) the question gets the note, so the chat shows "Stopped" with a Retry also after a reload.
+    pub(crate) async fn settle_stop(&self, rp: &RunParams, out: &mut LoopOutcome) {
+        if out.error.is_some() {
             return;
         }
+        {
+            // `cancel` takes the same lock: a Stop either is seen here or no longer finds the run
+            let mut runs = lock(&self.runs);
+            if !rp.cancel.is_cancelled() {
+                runs.remove(&rp.run_id);
+                return;
+            }
+        }
+        out.stop = StopReason::Cancelled;
         let Ok(messages) = self.deps.store.list_messages(&rp.session_id).await else { return };
-        if let Some(last) = messages.last().filter(|m| m.role == Role::User) {
-            crate::msgmeta::mark_unanswered(&*self.deps.store, &rp.session_id, &last.id).await;
+        let Some(question) = messages.iter().rposition(|m| m.role == Role::User) else { return };
+        let reply = messages[question + 1..].last().filter(|m| m.role == Role::Assistant && m.tool_calls().is_empty() && !m.text().trim().is_empty());
+        match reply {
+            Some(m) => crate::msgmeta::mark_stopped(&*self.deps.store, &rp.session_id, &m.id).await,
+            None if rp.depth == 0 && !rp.headless => crate::msgmeta::mark_unanswered(&*self.deps.store, &rp.session_id, &messages[question].id).await,
+            None => {}
         }
     }
 

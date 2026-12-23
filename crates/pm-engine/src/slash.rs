@@ -20,10 +20,14 @@ pub(crate) enum Slash {
     Action(SlashAction),
 }
 
+/// How a `/council` question is stored in the chat.
+pub(crate) const COUNCIL_PREFIX: &str = "/council ";
+
 pub(crate) enum SlashAction {
     Compact,
     NewTask,
-    Council(String),
+    /// `stored`: the id of the question when it is already in the chat (answered again), else it is added.
+    Council { question: String, stored: Option<String> },
     Team(RunTeamArgs),
 }
 
@@ -242,7 +246,7 @@ impl Engine {
                 if args.is_empty() {
                     Slash::Note(NoticeLevel::Info, COUNCIL_USAGE.into())
                 } else {
-                    Slash::Action(SlashAction::Council(args.to_string()))
+                    Slash::Action(SlashAction::Council { question: args.to_string(), stored: None })
                 }
             }
             "team" => match parse_team(&session.id, args) {
@@ -305,6 +309,8 @@ impl Engine {
             agent: None,
             mode: session.mode,
         });
+        // these two answer in this chat, so a Stop leaves its mark there
+        let answers_here = matches!(action, SlashAction::Council { .. } | SlashAction::Team(_));
         let result: Result<String, String> = match action {
             SlashAction::Compact => {
                 let target = self.resolve_target(&session, &rp, None);
@@ -315,13 +321,18 @@ impl Engine {
                 }
             }
             SlashAction::NewTask => self.new_task_from(&session, &rp, turkish).await.map_err(|e| e.to_string()),
-            SlashAction::Council(q) => self.slash_council(&session, &rp, &q).await.map(|_| String::new()).map_err(|e| e.to_string()),
+            SlashAction::Council { question, stored } => self.slash_council(&session, &rp, &question, stored).await.map(|_| String::new()).map_err(|e| e.to_string()),
             SlashAction::Team(args) => match self.run_team_inner(args, rp.clone()).await {
                 Ok(_) => Ok(String::new()),
                 Err(e) => Err(e.to_string()),
             },
         };
         let (stop, error) = match result {
+            Ok(_) if answers_here => {
+                let mut out = LoopOutcome { text: String::new(), stop: StopReason::EndTurn, error: None, usage: Usage::default() };
+                self.settle_stop(&rp, &mut out).await;
+                (out.stop, None)
+            }
             Ok(m) => {
                 if !m.is_empty() {
                     self.notice(&session.id, Some(&rp.run_id), NoticeLevel::Info, m);
@@ -386,15 +397,20 @@ impl Engine {
         Ok(format!("New task created: \"{}\". Open it from the sidebar and send a message to continue.", child.title))
     }
 
-    async fn slash_council(self: &Arc<Self>, session: &SessionMeta, rp: &RunParams, question: &str) -> PmResult<()> {
-        let um = Message::user_text(format!("/council {question}"));
-        self.deps.store.append_message(&session.id, &um).await?;
-        let question_id = um.id.clone();
-        self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: um });
+    async fn slash_council(self: &Arc<Self>, session: &SessionMeta, rp: &RunParams, question: &str, stored: Option<String>) -> PmResult<()> {
+        let question_id = match stored {
+            Some(id) => id,
+            None => {
+                let um = Message::user_text(format!("{COUNCIL_PREFIX}{question}"));
+                self.deps.store.append_message(&session.id, &um).await?;
+                let id = um.id.clone();
+                self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: um });
+                id
+            }
+        };
         let members = self.default_council_members().await;
         let mut answers = self.council_answers(question, members, None, &rp.cancel, Some(&session.id)).await;
-        let stopped = rp.cancel.is_cancelled();
-        if stopped {
+        if rp.cancel.is_cancelled() {
             // only what was finished before the Stop: a stopped member did not fail
             answers.retain(|a| a.2.is_ok());
             if answers.is_empty() {
@@ -418,7 +434,8 @@ impl Engine {
         }
         let mut am = Message::assistant_text(text);
         am.model = model;
-        if stopped {
+        // also a Stop during the synthesis
+        if rp.cancel.is_cancelled() {
             crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &am.id).await;
         }
         self.deps.store.append_message(&session.id, &am).await?;

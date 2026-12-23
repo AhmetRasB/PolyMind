@@ -49,6 +49,13 @@ pub async fn mark_unanswered(store: &dyn Store, session_id: &str, message_id: &s
     put(store, session_id, message_id, UNANSWERED, json!("stopped")).await;
 }
 
+/// The question is being answered again: the note that it was stopped is no longer true.
+pub async fn clear_unanswered(store: &dyn Store, session_id: &str, message_id: &str) {
+    if let Err(e) = store.kv_delete(&key(session_id, message_id, UNANSWERED)).await {
+        tracing::warn!("could not remove message meta {UNANSWERED}: {e}");
+    }
+}
+
 /// The facts of one message as one object (`{stop?, route?, stats?, unanswered?}`), `None` when there are none.
 pub async fn load_one(store: &dyn Store, session_id: &str, message_id: &str) -> Option<Value> {
     let mut out = Map::new();

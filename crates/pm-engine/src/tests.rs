@@ -2354,3 +2354,223 @@ async fn newtask_names_the_new_chat_in_the_senders_language() {
         assert_eq!(h.store.child_sessions(&s.id).await.unwrap()[0].title, want);
     }
 }
+
+// ------------------------------------------------------------------ a Stop leaves its mark whenever it comes (S2-152)
+
+/// An engine whose chat is stopped the moment `hit` sees an event it waits for.
+fn stopping_on(script: impl Fn(&RouteTarget, &ChatRequest, usize) -> Vec<StreamEvent> + Send + Sync + 'static, hit: impl Fn(&AgentEvent) -> Option<String> + Send + Sync + 'static) -> H {
+    let slot: Arc<std::sync::OnceLock<std::sync::Weak<Engine>>> = Arc::default();
+    let base = simple(script);
+    let (s2, ev2) = (slot.clone(), base.events.clone());
+    let engine = Engine::new(
+        EngineDeps {
+            router: base.router.clone(),
+            tools: Arc::new(StaticTools(vec![Arc::new(FakeTool { name: "read_file", risk: RiskLevel::ReadOnly, calls: base.tool_calls.clone() })])),
+            store: base.store.clone(),
+            checkpointer: None,
+            permission: base.gate.clone(),
+            events: EventSink::new(move |e| {
+                if let (Some(sid), Some(engine)) = (hit(&e), s2.get().and_then(|w| w.upgrade())) {
+                    engine.cancel_session(&sid);
+                }
+                ev2.lock().unwrap().push(e);
+            }),
+        },
+        base.engine.config(),
+    );
+    engine.set_home_dir(Some(tmpdir()));
+    let _ = slot.set(Arc::downgrade(&engine));
+    H { engine, ..base }
+}
+
+fn answer_stored(e: &AgentEvent) -> Option<String> {
+    match e {
+        AgentEvent::MessageCompleted { session_id, message } if message.role == Role::Assistant => Some(session_id.clone()),
+        _ => None,
+    }
+}
+
+async fn mark(h: &H, sid: &str, m: &Message, field: &str) -> Option<Value> {
+    crate::msgmeta::load_one(&*h.store, sid, &m.id).await.and_then(|v| v.get(field).cloned())
+}
+
+#[tokio::test]
+async fn a_stop_after_the_text_was_complete_is_stored() {
+    // before the answer is saved, and right after it was saved and announced
+    let hits: [fn(&AgentEvent) -> Option<String>; 2] = [
+        |e| match e {
+            AgentEvent::UsageUpdated { session_id, .. } => Some(session_id.clone()),
+            _ => None,
+        },
+        answer_stored,
+    ];
+    for hit in hits {
+        let h = stopping_on(|_, _, _| text_events("the whole answer"), hit);
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, "q")).await.unwrap();
+        assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, error: None, .. }));
+        let all = msgs(&h, &s.id).await;
+        assert_eq!((all.len(), all[1].text().as_str()), (2, "the whole answer"));
+        assert_eq!(mark(&h, &s.id, &all[1], crate::msgmeta::STOP).await, Some(json!("aborted")));
+        assert_eq!(mark(&h, &s.id, &all[0], crate::msgmeta::UNANSWERED).await, None);
+        assert!(h.engine.active_runs().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_stop_between_tool_turns_marks_the_question() {
+    let tools_done = |e: &AgentEvent| match e {
+        AgentEvent::MessageCompleted { session_id, message } if message.role == Role::Tool => Some(session_id.clone()),
+        _ => None,
+    };
+    let h = stopping_on(|_, _, _| call_events("c1", "read_file", json!({})), tools_done);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "q")).await.unwrap();
+    assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, .. }));
+    let all = msgs(&h, &s.id).await;
+    assert_eq!(all.len(), 3, "{all:?}");
+    assert_eq!(mark(&h, &s.id, &all[0], crate::msgmeta::UNANSWERED).await, Some(json!("stopped")));
+
+    // the same while the next turn is open but has sent nothing yet
+    let h = setup(|_, req, _| if last_is_tool(req) { vec![] } else { call_events("c1", "read_file", json!({})) }, PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "q")).await.unwrap();
+    until("the second turn is open", || h.router.recorded().len() == 2).await;
+    h.engine.cancel(&run);
+    wait_finished(&h, &run).await;
+    let all = msgs(&h, &s.id).await;
+    assert_eq!(mark(&h, &s.id, &all[0], crate::msgmeta::UNANSWERED).await, Some(json!("stopped")));
+}
+
+#[tokio::test]
+async fn a_stopped_side_by_side_chat_is_marked() {
+    // nothing came yet: the question
+    let h = setup(|_, _, _| vec![], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "@claude @gpt compare")).await.unwrap();
+    until("both models are asked", || h.router.recorded().len() == 2).await;
+    h.engine.cancel(&run);
+    wait_finished(&h, &run).await;
+    assert_eq!(mark(&h, &s.id, &msgs(&h, &s.id).await[0], crate::msgmeta::UNANSWERED).await, Some(json!("stopped")));
+
+    // answers were there: the last one
+    let h = stopping_on(|_, _, _| text_events("answer"), answer_stored);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "@claude @gpt compare")).await.unwrap();
+    assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, .. }));
+    let all = msgs(&h, &s.id).await;
+    assert_eq!(mark(&h, &s.id, all.last().unwrap(), crate::msgmeta::STOP).await, Some(json!("aborted")));
+}
+
+/// A Stop while the finished answers are being merged keeps them, marked, and does not call the merge failed.
+#[tokio::test]
+async fn a_stop_during_the_synthesis_is_stored() {
+    for cmd in ["/council why", "/team council @claude @gpt : why"] {
+        // the Stop comes the moment the model is asked to merge the answers
+        let asked: Arc<AtomicUsize> = Arc::default();
+        let a2 = asked.clone();
+        let slot: Arc<std::sync::OnceLock<(std::sync::Weak<Engine>, String)>> = Arc::default();
+        let s2 = slot.clone();
+        let h = simple(move |_, req, _| {
+            let last = req.messages.last().map(|m| m.text()).unwrap_or_default();
+            if last.contains("answered independently") {
+                a2.fetch_add(1, Ordering::SeqCst);
+                if let Some((e, sid)) = s2.get().and_then(|(w, sid)| Some((w.upgrade()?, sid))) {
+                    e.cancel_session(sid);
+                }
+            }
+            text_events("member answer")
+        });
+        let s = new_session(&h).await;
+        let _ = slot.set((Arc::downgrade(&h.engine), s.id.clone()));
+        let run = h.engine.send(SendArgs::text(&s.id, cmd)).await.unwrap();
+        assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, error: None, .. }), "{cmd}");
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "{cmd}");
+        let all = msgs(&h, &s.id).await;
+        let last = all.last().unwrap();
+        assert!(last.text().contains("member answer") && !last.text().contains("failed"), "{cmd}: {}", last.text());
+        assert_eq!(mark(&h, &s.id, last, crate::msgmeta::STOP).await, Some(json!("aborted")), "{cmd}");
+    }
+}
+
+/// `/compact` and `/newtask` answer no question: stopping them leaves the finished answer above alone.
+#[tokio::test]
+async fn a_stopped_housekeeping_command_marks_nothing() {
+    for cmd in ["/compact", "/newtask"] {
+        let h = setup(|_, _, _| vec![], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+        let s = new_session(&h).await;
+        for i in 0..8 {
+            h.store.append_message(&s.id, &Message::user_text(format!("q{i}"))).await.unwrap();
+            h.store.append_message(&s.id, &Message::assistant_text(format!("a{i}"))).await.unwrap();
+        }
+        let run = h.engine.send(SendArgs::text(&s.id, cmd)).await.unwrap();
+        until("the model is asked", || !h.router.recorded().is_empty()).await;
+        h.engine.cancel(&run);
+        wait_finished(&h, &run).await;
+        assert!(crate::msgmeta::load_session(&*h.store, &s.id).await.is_empty(), "{cmd}");
+    }
+}
+
+// ------------------------------------------------------------------ answering a stored message again (S2-29)
+
+/// The models a message names are asked again when it is answered again, under the run id the caller chose.
+#[tokio::test]
+async fn regenerate_asks_the_models_the_message_names() {
+    let targets = |h: &H, from: usize| {
+        let mut v: Vec<String> = h.router.recorded()[from..].iter().map(|(t, _)| if let RouteTarget::Model { model, .. } = t { model.to_string() } else { "auto".into() }).collect();
+        v.sort();
+        v
+    };
+    let both = vec!["anthropic/claude".to_string(), "openai/gpt-x".to_string()];
+    for (text, want) in [("@gpt hello", vec!["openai/gpt-x".to_string()]), ("@claude @gpt hello", both.clone()), ("ask @gpt too", vec!["anthropic/claude".to_string()])] {
+        let h = simple(|_, _, _| text_events("ok"));
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+        wait_finished(&h, &run).await;
+        let (n, before) = (h.router.recorded().len(), msgs(&h, &s.id).await);
+        crate::msgmeta::mark_unanswered(&*h.store, &s.id, &before[0].id).await;
+        assert_eq!(h.engine.regenerate_as(&s.id, None, "my-run".into()).await.unwrap(), "my-run");
+        wait_finished(&h, "my-run").await;
+        assert_eq!(targets(&h, n), want, "{text}");
+        let after = msgs(&h, &s.id).await;
+        assert_eq!((after.len(), &after[0].id), (before.len(), &before[0].id), "{text}");
+        assert_eq!(mark(&h, &s.id, &after[0], crate::msgmeta::UNANSWERED).await, None, "it has an answer now");
+        if text.starts_with("ask") {
+            assert!(h.router.recorded()[n].1.system.as_deref().unwrap().contains("- @gpt ->"), "the hint about the named model");
+        }
+        // a model chosen for the retry is the only one asked
+        let n = h.router.recorded().len();
+        let run = h.engine.regenerate(&s.id, Some(model_target("fake/m"))).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(targets(&h, n), ["fake/m"], "{text}");
+        // an edited message is read the same way
+        let n = h.router.recorded().len();
+        let run = h.engine.edit_and_resend(&s.id, &before[0].id, "@gpt edited").await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(targets(&h, n), ["openai/gpt-x"], "{text}");
+    }
+
+    let h = simple(|_, _, _| text_events("ok"));
+    let args = CreateSessionArgs { kind: Some(SessionKind::Compare), compare_models: vec![mref("anthropic/claude"), mref("openai/gpt-x")], ..Default::default() };
+    let s = h.engine.create_session(args).await.unwrap();
+    h.store.append_message(&s.id, &Message::user_text("hello")).await.unwrap();
+    let run = h.engine.regenerate(&s.id, None).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(targets(&h, 0), both, "every model of a Compare chat");
+    assert_eq!(msgs(&h, &s.id).await.len(), 3);
+}
+
+#[tokio::test]
+async fn regenerate_asks_the_council_again() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "/council why")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let before = msgs(&h, &s.id).await;
+    let run = h.engine.regenerate(&s.id, None).await.unwrap();
+    assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::EndTurn, error: None, .. }));
+    let after = msgs(&h, &s.id).await;
+    assert_eq!((after.len(), &after[0].id), (2, &before[0].id), "the question is not added twice: {after:?}");
+    assert_ne!(after[1].id, before[1].id);
+    assert!(after[1].text().starts_with("## Council answers"), "{}", after[1].text());
+}

@@ -243,7 +243,7 @@ impl Engine {
 
     // ------------------------------------------------------------ compare fan-out
 
-    pub(crate) async fn run_fanout(self: &Arc<Self>, rp: RunParams, session: SessionMeta, targets: Vec<(RouteTarget, Option<AgentProfile>, String)>) {
+    pub(crate) async fn run_fanout(self: &Arc<Self>, rp: RunParams, session: SessionMeta, targets: Vec<crate::FanTarget>) {
         let first = targets.first().and_then(|t| match &t.0 {
             RouteTarget::Model { model, .. } => Some(model.clone()),
             _ => None,
@@ -262,7 +262,7 @@ impl Engine {
         let futs = targets.into_iter().map(|(t, p, label)| self.fanout_one(&rp, &session, &msgs, t, p, label));
         let outs = futures::future::join_all(futs).await;
         let ok: Vec<&String> = outs.iter().filter_map(|o| o.as_ref().ok()).collect();
-        let outcome = if rp.cancel.is_cancelled() {
+        let mut outcome = if rp.cancel.is_cancelled() {
             LoopOutcome { text: String::new(), stop: StopReason::Cancelled, error: None, usage: Usage::default() }
         } else if ok.is_empty() {
             let e = outs.iter().filter_map(|o| o.as_ref().err()).cloned().collect::<Vec<_>>().join("; ");
@@ -270,6 +270,7 @@ impl Engine {
         } else {
             LoopOutcome { text: ok.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n\n"), stop: StopReason::EndTurn, error: None, usage: Usage::default() }
         };
+        self.settle_stop(&rp, &mut outcome).await;
         self.finish_run(&rp, &outcome);
     }
 
@@ -370,12 +371,11 @@ impl Engine {
                 mode: session.mode,
             });
             let out = match e.run_team_inner(args, rp.clone()).await {
-                Ok(t) => LoopOutcome {
-                    text: t,
-                    stop: if rp.cancel.is_cancelled() { StopReason::Cancelled } else { StopReason::EndTurn },
-                    error: None,
-                    usage: Usage::default(),
-                },
+                Ok(t) => {
+                    let mut out = LoopOutcome { text: t, stop: StopReason::EndTurn, error: None, usage: Usage::default() };
+                    e.settle_stop(&rp, &mut out).await;
+                    out
+                }
                 Err(_) if rp.cancel.is_cancelled() => LoopOutcome { text: String::new(), stop: StopReason::Cancelled, error: None, usage: Usage::default() },
                 Err(err) => LoopOutcome::error(err.to_string()),
             };
@@ -460,6 +460,8 @@ impl Engine {
                     );
                     match self.one_shot(&target, None, vec![Message::user_text(prompt)], &rp.cancel, "agent", Some(&parent.id)).await {
                         Ok(r) => format!("## Council synthesis\n\n{}\n\n---\n\n## Member answers\n\n{body}", r.text.trim()),
+                        // stopped during the synthesis: it did not fail, the finished answers stay
+                        Err(_) if rp.cancel.is_cancelled() => format!("## Team results\n\n{body}"),
                         Err(e) => format!("(synthesis failed: {e})\n\n{body}"),
                     }
                 } else {

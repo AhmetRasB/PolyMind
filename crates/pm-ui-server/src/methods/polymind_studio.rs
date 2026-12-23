@@ -635,7 +635,8 @@ fn import_entry(cfg: &McpServerConfig, replaces: bool, ignored: &[String]) -> Va
         "headerKeys": header_keys,
         // names with their values: a variable such as NODE_OPTIONS can change what runs
         "env": env_review(&cfg.transport),
-        "enabled": cfg.enabled,
+        // a demo server saves every import switched off, and the review says so
+        "enabled": cfg.enabled && !demo_no_spawn(),
         "timeoutSecs": cfg.timeout_secs,
         // what the pasted config also says, but nothing here follows (`cwd`: the program runs in another folder)
         "ignoredSettings": ignored_review(ignored),
@@ -665,6 +666,8 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
         }
     }
     keep_review(ctx, IMPORT_REVIEW, shown);
+    let root: Value = serde_json::from_str(json_text.trim_start_matches('\u{feff}')).unwrap_or_default();
+    invalid.extend(pm_mcp::ignored_lists(&root).into_iter().map(|why| (list_name(&why), why)));
     if servers.is_empty() {
         if let Some((_, why)) = invalid.first() {
             return Err(bad_server_error(ctx, why));
@@ -674,6 +677,23 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     // (they cannot be imported, so their names are only ever shown)
     let invalid: Vec<Value> = invalid.iter().map(|(n, why)| json!({ "name": visible(n), "code": why.code(), "message": bad_server_text(why, tr) })).collect();
     Ok(json!({ "servers": servers, "invalid": invalid }))
+}
+
+/// The name a list of servers that is not read is shown under.
+pub(super) fn list_name(why: &pm_mcp::BadServer) -> String {
+    match why {
+        pm_mcp::BadServer::IgnoredList { ignored, .. } => ignored.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The command lines a caller confirms (`confirmedCommands`), sorted. `None` when an entry is not a text: dropping it
+/// would accept a list that is not the one of the review.
+pub(super) fn confirmed_commands(p: &Value) -> Option<Vec<String>> {
+    let mut lines = p_str_list(p, "confirmedCommands");
+    let sent = p.get("confirmedCommands").and_then(Value::as_array).map_or(0, Vec::len);
+    lines.sort();
+    (lines.len() == sent).then_some(lines)
 }
 
 /// What is wrong with a server of an import, in the reader's language.
@@ -692,6 +712,8 @@ pub(super) fn bad_server_text(why: &pm_mcp::BadServer, tr: bool) -> String {
         LongAddress(n) => format!("'{n}' sunucusu: adres çok uzun (en çok {} karakter)", pm_mcp::ADDRESS_MAX),
         BadAddress(n) => format!("'{n}' sunucusu: adres https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli"),
         MaskedValue(n) => format!("'{n}' sunucusu: bir değer gizli ({MASK}); gerçek değeri girin"),
+        BadTimeout(n) => format!("'{n}' sunucusu: zaman aşımı 1 ile {} saniye arasında olmalı", pm_mcp::TIMEOUT_MAX),
+        IgnoredList { ignored, read } => format!("`{ignored}` içindeki sunucular içe aktarılmaz: JSON'da `{read}` da var ve yalnızca o liste okunur"),
     }
 }
 
@@ -925,13 +947,11 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     // Second explicit confirm: the caller must echo back exactly the command lines that will run.
     let mut will_run: Vec<String> = cfgs.iter().filter(|c| runs_program(&c.transport)).map(|c| review_view(&c.transport).1).collect();
     will_run.sort();
-    let mut confirmed_cmds = p_str_list(p, "confirmedCommands");
-    confirmed_cmds.sort();
     let guard = ctx.config_lock.lock().await;
     let stored = saved_servers(ctx).await;
     let now: Vec<Reviewed> = cfgs.into_iter().map(|c| Reviewed::new(c, &stored)).collect();
     // (these say nothing of variables, headers and addresses: the settings must be those of the review)
-    if will_run != confirmed_cmds || !now.iter().all(|r| was_reviewed(ctx, IMPORT_REVIEW, r)) {
+    if confirmed_commands(p) != Some(will_run) || !now.iter().all(|r| was_reviewed(ctx, IMPORT_REVIEW, r)) {
         return Err(review_stale(ctx));
     }
     let mut cfgs: Vec<McpServerConfig> = now.into_iter().map(|r| r.cfg).collect();
@@ -2225,6 +2245,21 @@ pub(super) mod tests {
         names.sort();
         assert_eq!(names, ["b\\u{202E}d", "cwd", "envFile", "url"]);
         assert_eq!(of("b"), json!([]));
+        assert_eq!(pv["invalid"], json!([]));
+        // a second list
+        let doc = json!({ "mcpServers": { "a": { "command": "x" } }, "servers": { "b": { "command": "y" } } }).to_string();
+        let pv = call(&ctx, "polymind.mcp.importPreview", json!({ "json": doc })).await.unwrap();
+        assert_eq!((pv["servers"].as_array().unwrap().len(), &pv["invalid"][0]["name"], &pv["invalid"][0]["code"]), (1, &json!("servers"), &json!("server_list_ignored")));
+    }
+
+    /// An entry that is no command line is not dropped without a word.
+    #[test]
+    fn a_confirmation_holds_only_command_lines() {
+        assert_eq!(confirmed_commands(&json!({ "confirmedCommands": ["b", "a"] })), Some(vec!["a".to_string(), "b".to_string()]));
+        assert_eq!(confirmed_commands(&json!({})), Some(vec![]));
+        for more in [json!(5), Value::Null, json!(["a"])] {
+            assert_eq!(confirmed_commands(&json!({ "confirmedCommands": ["a", more] })), None);
+        }
     }
 
     #[tokio::test]
@@ -2240,7 +2275,7 @@ pub(super) mod tests {
         }
         // upper case is fine, and the rest can be edited
         call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "web", "headers": { "X-Mode": "b" } })).await.unwrap();
-        for value in ["__OPENCLAW_REDACTED__", "[redacted]", "<redacted>", "***", "Bearer ***", MASK, "<hidden>", "* * *", " @KEYCHAIN ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}"] {
+        for value in ["__OPENCLAW_REDACTED__", "__openclaw_redacted__", "\"***\"", "Bearer * * *", "***REDACTED***", "[gizli]", "sk-***", "[redacted]", "<redacted>", "***", "Bearer ***", MASK, "<hidden>", "* * *", " @KEYCHAIN ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}"] {
             let r = call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "web", "headers": { "X-New": value } })).await;
             assert_eq!(code_of(r), "MCP_VALUE_NEEDED", "{value}");
             let doc = json!({ "mcpServers": { "n": { "command": "x", "env": { "K": value } } } }).to_string();
@@ -2252,7 +2287,7 @@ pub(super) mod tests {
             assert_eq!(code_of(call(&ctx, "polymind.mcp.importPreview", json!({ "json": doc })).await), "MCP_VALUE_NEEDED", "{doc}");
         }
         assert_eq!(ctx.deps.mcp.list().await.len(), 1);
-        for why in [pm_mcp::BadServer::LongAddress("a".into()), pm_mcp::BadServer::BadAddress("a".into())] {
+        for why in [pm_mcp::BadServer::LongAddress("a".into()), pm_mcp::BadServer::BadAddress("a".into()), pm_mcp::BadServer::BadTimeout("a".into()), pm_mcp::BadServer::IgnoredList { ignored: "servers", read: "mcpServers" }] {
             assert_ne!(bad_server_text(&why, true), bad_server_text(&why, false));
         }
     }

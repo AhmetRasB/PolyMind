@@ -695,6 +695,20 @@
   overflow-wrap: anywhere;
 }
 
+/* import confirm step: each part of a server on its own line, so nothing runs into the end of the command */
+.studio-import-line {
+  display: block;
+}
+
+.studio-dialog .studio-import-item {
+  display: grid;
+  gap: var(--space-1);
+}
+
+.studio-dialog .studio-import-item + .studio-import-item {
+  margin-block-start: var(--space-2);
+}
+
 .studio-nokey {
   display: flex;
   flex-wrap: wrap;

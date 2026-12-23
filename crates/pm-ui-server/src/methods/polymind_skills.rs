@@ -89,6 +89,7 @@ const ERRORS: &[(&str, &str, &str)] = &[
     ("sub-folder not found in the repository: {}", "Alt klasör bulunamadı: {}", "bad_subfolder"),
     ("marketplace not found (bundled collections cannot be removed)", "Koleksiyon bulunamadı (hazır gelen koleksiyonlar kaldırılamaz).", "unknown_marketplace"),
     ("this plugin has no MCP servers", "Bu eklentide MCP sunucusu yok.", "no_mcp_servers"),
+    ("this plugin has no MCP server named '{}'", "Bu eklentide '{}' adlı bir MCP sunucusu yok.", "unknown_server"),
     (STALE_COMMANDS, "Onaylanan komutlar çalışacak olanlarla aynı değil; yeniden inceleyin.", "commands_changed"),
 ];
 const CONTAINS_PLUGINS: &str = "this folder contains the folder plugins are installed in; choose the plugin's own folder";
@@ -1246,6 +1247,12 @@ fn mcp_entries(text: &str) -> Result<Vec<McpEntry>, RpcError> {
     Ok(mcp_servers_of(text)?.into_iter().map(|s| (s.name, s.config)).collect())
 }
 
+/// The lists of a plugin's `.mcp.json` that are not read. (Without one of the two lists below, the whole file is one.)
+fn mcp_lists_ignored(text: &str) -> Vec<pm_mcp::BadServer> {
+    let v: Value = serde_json::from_str(text).unwrap_or_default();
+    if ["mcpServers", "servers"].iter().any(|k| v.get(k).is_some_and(Value::is_object)) { pm_mcp::ignored_lists(&v) } else { vec![] }
+}
+
 fn mcp_servers_of(text: &str) -> Result<Vec<pm_mcp::ImportedServer>, RpcError> {
     let v: Value = serde_json::from_str(text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
     let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
@@ -1307,6 +1314,10 @@ async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         kept.push((key, shown_of(&entries, &servers)));
     }
+    for why in mcp_lists_ignored(&text) {
+        ignored.push(vec![]);
+        entries.push((super::polymind_studio::list_name(&why), Err(why)));
+    }
     Ok(json!({
         "plugin": name,
         "servers": entries.iter().zip(ignored).map(|((n, c), ignored)| match c {
@@ -1334,13 +1345,15 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let (dir, text) = plugin_mcp(ctx, name).await?;
     let entries = mcp_entries(&text)?;
+    if let Some(unknown) = names.iter().find(|n| !entries.iter().any(|(e, _)| e == *n)) {
+        let shown: String = pm_mcp::escape_hidden(unknown).chars().take(pm_mcp::SERVER_NAME_MAX).collect();
+        return Err(RpcError::invalid(format!("this plugin has no MCP server named '{shown}'")));
+    }
     let overwrite = p_bool(p, "overwrite") == Some(true);
     // The page sends back the command lines the user saw: the plugin's file may have changed since.
     let mut will_run: Vec<String> =
         entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| super::polymind_studio::runs_program(&c.transport)).map(|c| transport_line(&c.transport).1).collect();
-    let mut seen = p_str_list(p, "confirmedCommands");
     will_run.sort();
-    seen.sort();
     // ... and an address or a variable (NODE_OPTIONS, a proxy) must be the one this window was shown, too.
     let key = preview_key(ctx, name);
     // Held from reading the servers to saving them (a change of another window is not lost), not while they start.
@@ -1354,7 +1367,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let same = |(c, old): &(McpServerConfig, Option<McpServerConfig>), n: &String| shown.and_then(|s| s.get(n)).is_some_and(|(sc, sold)| sc == c && (!overwrite || sold == old));
         now_is.iter().filter(|(n, _)| names.contains(*n)).all(|(n, now)| same(now, n))
     };
-    if will_run != seen || !reviewed {
+    if super::polymind_studio::confirmed_commands(p) != Some(will_run) || !reviewed {
         return Err(RpcError::invalid(STALE_COMMANDS));
     }
     let tr = crate::translate::prefers_turkish(ctx);
@@ -1479,6 +1492,15 @@ mod tests {
         let import = |lines: Value, overwrite: bool| json!({ "plugin": "p", "names": ["s"], "confirmed": true, "confirmedCommands": lines, "overwrite": overwrite });
         let stale = |r: RpcResult| assert_eq!(r.unwrap_err().message, STALE_COMMANDS);
         stale(mcp_import(&ctx, &import(json!([]), false)).await);
+        stale(mcp_import(&ctx, &import(json!([line, 5]), false)).await);
+        // a name that is not there refuses the whole call
+        let mut more = import(json!([line]), false);
+        more["names"] = json!(["s", "nope"]);
+        let e = mcp_import(&ctx, &more).await.unwrap_err();
+        let (en, tr) = (worded(e.clone(), false), worded(e, true));
+        assert_eq!(en.details.unwrap()["code"], "unknown_server");
+        assert!(en.message.contains("'nope'") && tr.message.contains("'nope'") && en.message != tr.message);
+        assert!(mcp_configs(&ctx).await.is_empty());
         // another window saves a server of its own under this name
         let mine = |arg: &str| McpServerConfig { name: "s".into(), transport: McpTransport::Stdio { command: "mine".into(), args: vec![arg.into()], env: Default::default() }, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: None };
         ctx.deps.mcp.save(mine("1")).await.unwrap();
@@ -1496,6 +1518,10 @@ mod tests {
         assert_eq!(mcp_configs(&ctx).await, [mine("2")]);
         mcp_preview(&ctx, &preview).await.unwrap();
         assert_eq!(mcp_import(&ctx, &import(json!([line]), true)).await.unwrap()["servers"][0]["name"], "s");
+        // a second list of servers in the file is named
+        write(&dir.join(".mcp.json"), &json!({ "mcpServers": { "s": { "command": "x" } }, "servers": { "t": { "command": "y" } } }).to_string());
+        let rows = mcp_preview(&ctx, &preview).await.unwrap()["servers"].clone();
+        assert_eq!((rows.as_array().unwrap().len(), &rows[1]["name"], &rows[1]["problemCode"]), (2, &json!("servers"), &json!("server_list_ignored")));
     }
 
     #[test]

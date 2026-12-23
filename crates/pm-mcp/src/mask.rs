@@ -981,28 +981,83 @@ fn mask_json(json: &str) -> String {
 /// What the settings page shows instead of a stored value.
 const REDACTED: &str = "__OPENCLAW_REDACTED__";
 
-/// Whether a text holds the mask, also one with a dot missing or too many: that is never a real value.
+/// Whether a text holds the mask, also one with a dot missing or too many, or the mark of the settings page in any letter
+/// case: that is never a real value.
 pub fn has_mask(text: &str) -> bool {
-    text.contains("\u{2022}\u{2022}\u{2022}") || text.contains(REDACTED)
+    text.contains("\u{2022}\u{2022}\u{2022}") || text.to_ascii_uppercase().contains(REDACTED)
 }
 
-/// The signs a hidden value is written with: stars and dots, also the wide and small ones.
+/// The signs a hidden value is written with: stars and dots, also the wide and small ones, and blocks.
 fn is_mask_sign(c: char) -> bool {
-    matches!(c, '*' | '\u{FF0A}' | '\u{204E}' | '\u{2217}' | '\u{2731}' | '\u{FE61}' | '\u{2022}' | '\u{25CF}' | '\u{26AB}' | '\u{2B24}' | '\u{2219}' | '\u{22C5}' | '\u{00B7}' | '\u{30FB}')
+    matches!(c, '*' | '\u{FF0A}' | '\u{204E}' | '\u{2217}' | '\u{2731}' | '\u{FE61}' | '\u{2022}' | '\u{25CF}' | '\u{26AB}' | '\u{2B24}' | '\u{2219}' | '\u{22C5}' | '\u{00B7}' | '\u{30FB}' | '\u{2588}' | '\u{2591}'..='\u{2593}' | '\u{25A0}' | '\u{25AE}')
 }
 
 /// Whether the value of a variable or header only stands for a hidden one, in any of the ways Polymind and others write
-/// it (`***`, `[redacted]`, `Bearer ***`, `<hidden>`), whatever the letter case and the spaces around it. The saved
-/// list's own mark counts: it would take the secret stored under it. `xxxx` does not: it may be a real value.
+/// it (`***`, `"***"`, `[redacted]`, `***REDACTED***`, `Bearer ***`, `sk-***`, `<hidden>`), whatever the letter case and
+/// the spaces around it. The saved list's own mark counts: it would take the secret stored under it. `xxxx`, `...` and
+/// `**` do not: they may be real values.
 pub fn is_placeholder(value: &str) -> bool {
-    const WORDS: [&str; 4] = ["[redacted]", "<redacted>", "[hidden]", "<hidden>"];
-    let value = value.trim();
+    let value = without_quotes(value);
+    if stands_for_hidden(value) {
+        return true;
+    }
+    // `Bearer * * *`, `Bearer "***"`: what follows the scheme is the value
+    let Some((_, rest)) = value.split_once(char::is_whitespace).filter(|(first, _)| is_scheme_word(first)) else { return false };
+    let rest = without_quotes(rest);
+    stands_for_hidden(rest) || is_signs(&rest.split_whitespace().collect::<String>())
+}
+
+/// `value` without the spaces and the quotes around it.
+fn without_quotes(value: &str) -> &str {
+    let mut value = value.trim();
+    while let Some(inner) = ['"', '\'', '`'].iter().find_map(|q| value.strip_prefix(*q)?.strip_suffix(*q)) {
+        value = inner.trim();
+    }
+    value
+}
+
+/// Three or more mask signs and nothing else.
+fn is_signs(text: &str) -> bool {
+    text.chars().count() >= 3 && text.chars().all(is_mask_sign)
+}
+
+fn stands_for_hidden(value: &str) -> bool {
+    const WORDS: [&str; 9] = ["[redacted]", "<redacted>", "[hidden]", "<hidden>", "[masked]", "<masked>", "<secret>", "[gizli]", "<gizli>"];
     let words: Vec<&str> = value.split_whitespace().collect();
-    let last = words.last().copied().unwrap_or_default();
-    let signs = |s: &str| s.chars().count() >= 3 && s.chars().all(is_mask_sign);
+    // (a capital dotted i is one letter with a separate dot in lower case)
+    let last = words.last().map(|w| w.to_lowercase().replace('\u{307}', "")).unwrap_or_default();
     // `* * *`; five to seven single stars are a time table ("every minute")
     let time_table = (5..=7).contains(&words.len()) && words.iter().all(|w| *w == "*");
-    has_mask(value) || value.eq_ignore_ascii_case(crate::vault::SENTINEL) || signs(last) || (signs(&words.concat()) && !time_table) || WORDS.iter().any(|r| last.eq_ignore_ascii_case(r))
+    has_mask(value)
+        || value.eq_ignore_ascii_case(crate::vault::SENTINEL)
+        || is_signs(&last)
+        || (is_signs(&words.concat()) && !time_table)
+        || WORDS.contains(&last.as_str())
+        || is_starred_word(&last)
+        || is_starred_key(&last)
+}
+
+/// The word in front of the credential in an `Authorization` header.
+fn is_scheme_word(word: &str) -> bool {
+    const SCHEMES: [&str; 11] = ["bearer", "basic", "digest", "token", "key", "apikey", "api-key", "bot", "jwt", "oauth", "negotiate"];
+    let word = word.trim_end_matches(':');
+    SCHEMES.iter().any(|s| word.eq_ignore_ascii_case(s))
+}
+
+/// `***redacted***` (in lower case).
+fn is_starred_word(text: &str) -> bool {
+    let word = text.trim_matches(is_mask_sign);
+    let stars = |s: &str| s.chars().take_while(|c| is_mask_sign(*c)).count() >= 3;
+    let ends = text.chars().rev().take_while(|c| is_mask_sign(*c)).count() >= 3;
+    stars(text) && ends && ["redacted", "hidden", "masked", "secret", "gizli"].contains(&word)
+}
+
+/// `sk-***`: the start of a key as services show it, a short word that ends in `-` or `_`, and then only stars. Without
+/// that sign (`a***`) it may be a pattern.
+fn is_starred_key(text: &str) -> bool {
+    let start = text.trim_end_matches(is_mask_sign);
+    let short = start.len() <= 12 && start.starts_with(|c: char| c.is_ascii_alphanumeric()) && start.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    short && start.ends_with(['-', '_']) && text[start.len()..].chars().count() >= 3
 }
 
 /// `name=***` or `name: ***` with a secret name.
@@ -1336,7 +1391,18 @@ mod tests {
         for v in ["@KEYCHAIN", " @keychain", "@keychain\n", " *** ", "* * *", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}", "\u{2022} \u{2022} \u{2022}", "Bearer \u{25CF}\u{25CF}\u{25CF}", "<hidden>", "<HIDDEN>", "[Hidden]", " [REDACTED] "] {
             assert!(is_placeholder(v), "{v:?}");
         }
-        for v in ["xxxx", "XXXX", "", " ", "**", "*", "* * * * *", "0 0 * * *", "src/**", "hidden", "a***", "..."] {
+        for v in [
+            "\"***\"", "'***'", "`***`", "\"[redacted]\"", "' * * * '", "Bearer * * *", "bearer * * * * *", "Bearer \"***\"", "\"Bearer ***\"", "Token [masked]", "***REDACTED***", "***redacted***", "***Hidden***",
+            "Bearer ***REDACTED***", "[masked]", "<MASKED>", "<secret>", "[gizli]", "<gizli>", "[G\u{130}ZL\u{130}]", "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}", "\u{2593}\u{2593}\u{2593}", "sk-***", "sk-proj-*****", "ghp_***",
+            "Bearer sk-***", "sk-\u{2022}\u{2022}\u{2022}\u{2022}", "__openclaw_redacted__", "Bearer __OpenClaw_Redacted__",
+        ] {
+            assert!(is_placeholder(v), "{v:?}");
+        }
+        assert!(has_mask("https://h.invalid/?token=__openclaw_redacted__"));
+        for v in [
+            "xxxx", "XXXX", "", " ", "**", "*", "* * * * *", "0 0 * * *", "src/**", "hidden", "a***", "...", "redacted", "masked", "secret", "gizli", "\"", "\"\"", "'**'", "\"...\"", "Bearer", "Bearer ...", "Bearer **",
+            "Bearer abc", "*secret*", "**/secret/**", "sk-**", "sk-", "--***", "a-long-folder-name-***", "sk-***abc", "***abc", "\u{2588}\u{2588}",
+        ] {
             assert!(!is_placeholder(v), "{v:?}");
         }
     }

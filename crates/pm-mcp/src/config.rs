@@ -175,10 +175,20 @@ pub enum BadServer {
     LongAddress(String),
     /// A value is the mask Polymind shows instead of a secret, so the real one is missing.
     MaskedValue(String),
+    /// The timeout is not between 1 and [`TIMEOUT_MAX`].
+    BadTimeout(String),
+    /// Not one server but a whole list of them that is not read, because the JSON has another list too.
+    IgnoredList {
+        ignored: &'static str,
+        read: &'static str,
+    },
 }
 
 /// Longest address of a server, in bytes.
 pub const ADDRESS_MAX: usize = 4096;
+
+/// Longest time one tool call may take, in seconds (a day).
+pub const TIMEOUT_MAX: u64 = 86_400;
 
 /// Longest name of a new server, in characters.
 pub const SERVER_NAME_MAX: usize = 80;
@@ -195,6 +205,8 @@ impl BadServer {
             Self::BadAddress(_) => "server_bad_address",
             Self::LongAddress(_) => "server_address_too_long",
             Self::MaskedValue(_) => "MCP_VALUE_NEEDED",
+            Self::BadTimeout(_) => "server_bad_timeout",
+            Self::IgnoredList { .. } => "server_list_ignored",
         }
     }
 }
@@ -211,6 +223,8 @@ impl std::fmt::Display for BadServer {
             Self::BadAddress(n) => write!(f, "server '{n}': the address must start with https:// or http:// and name a host"),
             Self::LongAddress(n) => write!(f, "server '{n}': the address is too long ({ADDRESS_MAX} characters at most)"),
             Self::MaskedValue(n) => write!(f, "server '{n}': a value is hidden ({MASK}); enter the real value"),
+            Self::BadTimeout(n) => write!(f, "server '{n}': the timeout must be between 1 and {TIMEOUT_MAX} seconds"),
+            Self::IgnoredList { ignored, read } => write!(f, "the servers in `{ignored}` are not imported: the JSON also has `{read}`, and only that list is read"),
         }
     }
 }
@@ -301,8 +315,9 @@ pub fn check_address(name: &str, url: &str) -> Result<(), BadServer> {
 }
 
 /// The settings of an import entry that `parse_one` does not use for a server of this kind, so that a review can name
-/// them (`cwd`, `envFile`, a `url` beside a `command`, `disabled: "yes"`). Empty ones do not count. The approvals of the
-/// entry are left out: a review lists them on their own.
+/// them (`cwd`, `envFile`, a `url` beside a `command`, `disabled: "yes"`, `type: "stdio"` with only an address). Empty ones
+/// do not count, but a variable or header with the value `null` does (`env.KEY`): it is left out. The approvals of the
+/// entry are not named: a review lists them on their own.
 fn ignored_settings(v: &Value, t: &McpTransport) -> Vec<String> {
     let Some(obj) = v.as_object() else { return vec![] };
     let mut used: Vec<&str> = vec![];
@@ -314,7 +329,12 @@ fn ignored_settings(v: &Value, t: &McpTransport) -> Vec<String> {
             }
         }
     };
-    first(&["type", "transport", "transportType"], &Value::is_string);
+    let kinds: &[&str] = match t {
+        McpTransport::Stdio { .. } => &["stdio", "local"],
+        McpTransport::StreamableHttp { .. } => &WEB_KINDS,
+        McpTransport::Sse { .. } => &["sse"],
+    };
+    first(&["type", "transport", "transportType"], &|v| v.as_str().is_some_and(|k| kinds.contains(&kind_of(k).as_str())));
     first(&["autoApprove", "alwaysAllow"], &|_| true);
     first(&["disabled"], &Value::is_boolean);
     first(&["enabled"], &Value::is_boolean);
@@ -337,7 +357,20 @@ fn ignored_settings(v: &Value, t: &McpTransport) -> Vec<String> {
         Value::Object(o) => o.is_empty(),
         _ => false,
     };
-    obj.iter().filter(|(k, v)| !used.contains(&k.as_str()) && !empty(v)).map(|(k, _)| k.clone()).collect()
+    let unused = obj.iter().filter(|(k, v)| !used.contains(&k.as_str()) && !empty(v)).map(|(k, _)| k.clone());
+    let left_out = used.iter().filter(|k| ["env", "environment", "headers"].contains(k)).flat_map(|k| {
+        let names = obj[*k].as_object().into_iter().flatten().filter(|(_, v)| v.is_null());
+        names.map(move |(name, _)| format!("{k}.{name}"))
+    });
+    unused.chain(left_out).collect()
+}
+
+/// The names of the HTTP transport, as [`kind_of`] gives them.
+const WEB_KINDS: [&str; 4] = ["streamablehttp", "http", "streamable", "remote"];
+
+/// A `type` as it is compared: `streamable-http`, `streamableHttp` and `streamable_http` are the same.
+fn kind_of(ty: &str) -> String {
+    ty.to_ascii_lowercase().replace(['-', '_'], "")
 }
 
 fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
@@ -350,7 +383,7 @@ fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
         .or_else(|| obj.get("transport"))
         .or_else(|| obj.get("transportType"))
         .and_then(|t| t.as_str())
-        .map(|t| t.to_ascii_lowercase().replace(['-', '_'], ""));
+        .map(kind_of);
 
     // `command` may be a string, or (opencode style) an array [cmd, ...args].
     let (command, mut args) = match obj.get("command") {
@@ -401,6 +434,9 @@ fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
     let enabled_flag = obj.get("enabled").and_then(|d| d.as_bool()).unwrap_or(true);
     // Cline: timeout in seconds. Some tools use milliseconds (>= 1000 and not obviously seconds).
     let timeout_secs = obj.get("timeout").and_then(|t| t.as_u64()).map(|t| if t >= 10_000 { t / 1000 } else { t });
+    if timeout_secs.is_some_and(|t| !(1..=TIMEOUT_MAX).contains(&t)) {
+        return Err(BadServer::BadTimeout(name.into()));
+    }
     Ok(McpServerConfig {
         name: name.to_string(),
         transport,
@@ -415,6 +451,16 @@ fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
 /// (also `{"mcp": {...}}` and a bare name -> config map). One server that cannot be used fails the whole import.
 pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
     Ok(parse_import_each(json)?.into_iter().map(|(_, r)| r).collect::<Result<Vec<_>, _>>()?)
+}
+
+/// Where the servers of an import are; the first of these that is there is read.
+const LISTS: [&str; 4] = ["mcpServers", "servers", "mcp_servers", "mcp"];
+
+/// The lists of servers that an import does not read, because another one counts first.
+pub fn ignored_lists(root: &Value) -> Vec<BadServer> {
+    let mut there = LISTS.into_iter().filter_map(|k| root.get(k).map(|v| (k, v)));
+    let Some((read, Value::Object(_))) = there.next() else { return vec![] };
+    there.filter(|(_, v)| v.as_object().is_some_and(|o| !o.is_empty())).map(|(ignored, _)| BadServer::IgnoredList { ignored, read }).collect()
 }
 
 /// One server of an import.
@@ -439,12 +485,7 @@ pub fn parse_import_full(json: &str) -> PmResult<Vec<ImportedServer>> {
     let obj = root
         .as_object()
         .ok_or_else(|| PmError::Invalid("expected a JSON object".into()))?;
-    let servers: &serde_json::Map<String, Value> = if let Some(Value::Object(m)) = obj
-        .get("mcpServers")
-        .or_else(|| obj.get("servers"))
-        .or_else(|| obj.get("mcp_servers"))
-        .or_else(|| obj.get("mcp"))
-    {
+    let servers: &serde_json::Map<String, Value> = if let Some(Value::Object(m)) = LISTS.iter().find_map(|k| obj.get(*k)) {
         m
     } else if obj.values().all(|v| v.is_object()) && !obj.is_empty() {
         obj
@@ -676,8 +717,41 @@ mod tests {
             // read by nobody: another name counts first, or it has the wrong form
             (serde_json::json!({ "command": "x", "env": { "K": "v" }, "environment": { "K": "w" } }), "environment"),
             (serde_json::json!({ "command": "x", "args": "--read-only", "disabled": "true", "timeout": "5" }), "args,disabled,timeout"),
+            // a type that does not fit what is there
+            (serde_json::json!({ "type": "stdio", "url": "https://h.invalid/" }), "type"),
+            (serde_json::json!({ "transport": "websocket", "url": "https://h.invalid/" }), "transport"),
+            (serde_json::json!({ "type": "http", "command": "x" }), "type"),
+            (serde_json::json!({ "type": "local", "command": "x" }), ""),
+            (serde_json::json!({ "type": "streamable-http", "url": "https://h.invalid/" }), ""),
+            (serde_json::json!({ "type": "sse", "url": "https://h.invalid/" }), ""),
+            // a variable without a value is left out
+            (serde_json::json!({ "command": "x", "env": { "K": null, "L": "v", "M": "" } }), "env.K"),
+            (serde_json::json!({ "command": "x", "environment": { "K": null } }), "environment.K"),
+            (serde_json::json!({ "url": "https://h.invalid/", "headers": { "A": null }, "env": { "K": null } }), "env,headers.A"),
         ] {
             assert_eq!(ignored(server.clone()), want, "{server}");
+        }
+    }
+
+    #[test]
+    fn a_second_list_of_servers_is_named() {
+        let of = |v: Value| ignored_lists(&v);
+        let one = serde_json::json!({ "a": { "command": "x" } });
+        assert_eq!(of(serde_json::json!({ "servers": one, "mcpServers": one })), [BadServer::IgnoredList { ignored: "servers", read: "mcpServers" }]);
+        assert_eq!(of(serde_json::json!({ "servers": one, "mcp": one, "mcp_servers": {} })), [BadServer::IgnoredList { ignored: "mcp", read: "servers" }]);
+        for fine in [serde_json::json!({ "mcpServers": one, "servers": {}, "other": one }), one.clone(), serde_json::json!({ "mcpServers": 5, "servers": one }), serde_json::json!([])] {
+            assert_eq!(of(fine.clone()), [], "{fine}");
+        }
+    }
+
+    #[test]
+    fn a_timeout_follows_the_rule_of_the_settings_document() {
+        let of = |t: Value| parse_import_each(&serde_json::json!({ "mcpServers": { "a": { "command": "x", "timeout": t } } }).to_string()).unwrap().remove(0).1;
+        for bad in [0, (TIMEOUT_MAX + 1) * 1000] {
+            assert_eq!(of(bad.into()).unwrap_err().code(), "server_bad_timeout", "{bad}");
+        }
+        for (given, secs) in [(1, 1), (60, 60), (60_000, 60), (TIMEOUT_MAX * 1000, TIMEOUT_MAX)] {
+            assert_eq!(of(given.into()).unwrap().timeout_secs, Some(secs));
         }
     }
 

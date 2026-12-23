@@ -129,11 +129,12 @@ async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     let doc = json!({ "mcp": { "servers": { "doc-web": { "url": format!("{base}/doc") }, "doc-cmd": { "command": "echo" }, "web": { "url": format!("{base}/changed"), "enabled": true } } } });
     let r = request(&mut ws, "d1", "config.patch", json!({ "raw": doc.to_string() })).await;
     assert_eq!(r["ok"], true, "{r}");
-    for (i, on) in [json!(true), Value::Null].into_iter().enumerate() {
-        let doc = json!({ "mcp": { "servers": { "doc-cmd": { "enabled": on } } } });
-        let r = request(&mut ws, &format!("d2{i}"), "config.patch", json!({ "raw": doc.to_string() })).await;
-        assert_eq!(r["error"]["details"]["code"], "demo_no_start", "{r}");
-    }
+    let switch = |on: Value| json!({ "raw": json!({ "mcp": { "servers": { "doc-cmd": { "enabled": on } } } }).to_string() });
+    let r = request(&mut ws, "d20", "config.patch", switch(json!(true))).await;
+    assert_eq!(r["error"]["details"]["code"], "demo_no_start", "{r}");
+    // (`null` leaves it as it is)
+    let r = request(&mut ws, "d21", "config.patch", switch(Value::Null)).await;
+    assert_eq!(r["payload"]["noop"], true, "{r}");
     let r = request(&mut ws, "d3", "polymind.mcp.list", json!({})).await;
     let list = r["payload"]["servers"].as_array().unwrap();
     assert_eq!(list.len(), 5, "{r}");

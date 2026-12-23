@@ -24,6 +24,7 @@ import {
   commandsToConfirm,
   firstCommandWord,
   foldSearch,
+  importTexts,
   isDestructiveTool,
   newToolNames,
   parseMcpImport,
@@ -35,7 +36,9 @@ import {
   pathParamProblem,
   reviewLines,
   runsProgram,
+  startsOnImport,
   switchBlocked,
+  type ImportText,
   type ParsedImport,
   type ReviewValue,
 } from "./mcp-logic.ts";
@@ -137,7 +140,7 @@ type InvalidEntry = { name: string; message: string };
 function ImportEnv(props: { of: ImportEntry }) {
   return (
     <Show when={props.of.envKeys.length + props.of.headerKeys.length > 0}>
-      <span class="settings-row__desc">
+      <span class="settings-row__desc studio-import-line">
         {props.of.envKeys.length > 0 ? ps("mcp.importSetsEnv") : ps("mcp.importSendsHeaders")}
         <ReviewLines lines={reviewLines(props.of.env, [...props.of.envKeys, ...props.of.headerKeys])} />
       </span>
@@ -149,8 +152,49 @@ function ImportEnv(props: { of: ImportEntry }) {
 function ImportAddress(props: { of: ImportEntry }) {
   return (
     <Show when={runsProgram(props.of) && props.of.url}>
-      {(url) => <span class="settings-row__desc studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(url()) })}</span>}
+      {(url) => <span class="settings-row__desc studio-import-line studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(url()) })}</span>}
     </Show>
+  );
+}
+
+/** Settings of the paste that have no effect here. */
+function ImportIgnored(props: { of: ImportEntry }) {
+  return (
+    <Show when={(props.of.ignoredSettings ?? []).length > 0}>
+      <span class="settings-row__desc studio-import-line">
+        {ps("mcp.importSettingsIgnored", { names: (props.of.ignoredSettings ?? []).map(visibleText).join(", ") })}
+      </span>
+    </Show>
+  );
+}
+
+/** Says that a server is saved switched off, so importing it starts nothing. */
+function ImportOff(props: { of: ImportEntry }) {
+  return (
+    <Show when={!props.of.enabled}>
+      <span class="settings-row__desc studio-import-line">{ps("mcp.importOff")}</span>
+    </Show>
+  );
+}
+
+/** One server of the confirm step. Every part stands on its own line, so the end of the command can be seen. */
+function ImportReviewItem(props: { of: ImportEntry }) {
+  return (
+    <li class="studio-import-item">
+      <strong class="studio-import-line studio-isolate">{shownName(props.of)}</strong>
+      <Show
+        when={runsProgram(props.of)}
+        fallback={
+          <span class="studio-import-line studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(props.of.commandLine) })}</span>
+        }
+      >
+        <Code label={ps("mcp.command")}>{visibleText(props.of.commandLine)}</Code>
+        <ImportAddress of={props.of} />
+      </Show>
+      <ImportEnv of={props.of} />
+      <ImportIgnored of={props.of} />
+      <ImportOff of={props.of} />
+    </li>
   );
 }
 
@@ -1060,6 +1104,9 @@ function ImportDialog(props: {
   }
   const chosen = () => (entries() ?? []).filter((s) => selected()[s.name]);
   const chosenCommands = () => chosen().filter(runsProgram);
+  const starting = () => chosen().filter(startsOnImport);
+  const texts = createMemo(() => importTexts(chosen()));
+  const say = (t: ImportText) => ps(t.key, t.params);
   // Plain flag, not the signal: two clicks in one tick must import once.
   let importing = false;
   async function confirm() {
@@ -1160,11 +1207,7 @@ function ImportDialog(props: {
               disabled={working() || chosen().length === 0}
               onClick={() => (chosenCommands().length > 0 && !reviewing() ? setReviewing(true) : void confirm())}
             >
-              {chosenCommands().length > 0
-                ? reviewing()
-                  ? ps("mcp.importRun", { n: chosen().length })
-                  : ps("mcp.importReview")
-                : ps("mcp.importConfirm", { n: chosen().length })}
+              {chosenCommands().length > 0 && !reviewing() ? ps("mcp.importReview") : say(texts().button)}
             </button>
           </Show>
         </>
@@ -1216,51 +1259,33 @@ function ImportDialog(props: {
             when={!reviewing()}
             fallback={
               <div class="studio-import-warn" role="alert" data-testid="mcp-import-review">
-                <strong>{ps("mcp.importRunTitle")}</strong>
-                <span>{ps("mcp.importRunText")}</span>
+                <strong>{say(texts().title)}</strong>
+                <span>{say(texts().lead)}</span>
                 <span data-testid="mcp-review-secrets-note">{ps("mcp.reviewShowsSecrets")}</span>
                 <ul class="studio-env">
-                  <For each={chosenCommands()}>
-                    {(s) => (
-                      <li>
-                        <strong class="studio-isolate">{shownName(s)}</strong>: <code class="studio-isolate">{visibleText(s.commandLine)}</code>
-                        <ImportAddress of={s} />
-                        <ImportEnv of={s} />
-                      </li>
-                    )}
-                  </For>
-                  <For each={chosen().filter((s) => !runsProgram(s))}>
-                    {(s) => (
-                      <li>
-                        <strong class="studio-isolate">{shownName(s)}</strong>:{" "}
-                        <span class="studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(s.commandLine) })}</span>
-                        <ImportEnv of={s} />
-                      </li>
-                    )}
-                  </For>
+                  <For each={chosenCommands()}>{(s) => <ImportReviewItem of={s} />}</For>
+                  <For each={chosen().filter((s) => !runsProgram(s))}>{(s) => <ImportReviewItem of={s} />}</For>
                 </ul>
               </div>
             }
           >
           <>
-            <Show when={chosenCommands().length > 0}>
-              <div class="studio-import-warn" role="alert">
-                <strong>{ps("mcp.importWarnTitle")}</strong>
-                <span>
-                  {chosenCommands().length === 1
-                    ? ps("mcp.importWarnTextOne")
-                    : ps("mcp.importWarnText", { n: chosenCommands().length })}
-                </span>
-                <ul class="studio-env">
-                  <For each={chosenCommands()}>
-                    {(s) => (
-                      <li>
-                        <strong class="studio-isolate">{shownName(s)}</strong>: <span class="studio-isolate">{visibleText(s.commandLine)}</span>
-                      </li>
-                    )}
-                  </For>
-                </ul>
-              </div>
+            <Show when={texts().warn}>
+              {(warn) => (
+                <div class="studio-import-warn" role="alert">
+                  <strong>{ps("mcp.importWarnTitle")}</strong>
+                  <span>{say(warn())}</span>
+                  <ul class="studio-env">
+                    <For each={starting()}>
+                      {(s) => (
+                        <li>
+                          <strong class="studio-isolate">{shownName(s)}</strong>: <span class="studio-isolate">{visibleText(s.commandLine)}</span>
+                        </li>
+                      )}
+                    </For>
+                  </ul>
+                </div>
+              )}
             </Show>
             <Show when={(parsed()?.invalid.length ?? 0) + refused().length > 0}>
               <div class="studio-import-skipped" role="status">
@@ -1319,15 +1344,12 @@ function ImportDialog(props: {
                           {ps("mcp.importAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
-                      <Show when={(s().ignoredSettings ?? []).length > 0}>
-                        <span class="settings-row__desc">
-                          {ps("mcp.importSettingsIgnored", { names: (s().ignoredSettings ?? []).map(visibleText).join(", ") })}
-                        </span>
-                      </Show>
+                      <ImportIgnored of={s()} />
                       <Show when={s().timeoutSecs}>
                         {(n) => <span class="settings-row__desc">{ps("mcp.importTimeout", { n: n() })}</span>}
                       </Show>
                       <ImportEnv of={s()} />
+                      <ImportOff of={s()} />
                     </span>
                   </label>
                 )}

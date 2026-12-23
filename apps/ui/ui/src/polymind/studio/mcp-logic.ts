@@ -3,6 +3,7 @@
 
 import { visibleText } from "../common/visible-text.ts";
 import { foldSearchText } from "../../lib/search-fold.ts";
+import type { StudioKey } from "./i18n.ts";
 
 // ------------------------------------------------------------------ JSON import
 
@@ -239,6 +240,47 @@ export function runsProgram(s: Runnable): boolean {
 /** The command lines an import must send back as confirmed: one for each chosen server that runs a program. */
 export function commandsToConfirm(chosen: readonly (Runnable & { commandLine: string })[]): string[] {
   return chosen.filter(runsProgram).map((s) => s.commandLine);
+}
+
+type ImportChoice = Runnable & { enabled: boolean };
+
+/** Whether importing this server starts a program at once. One saved switched off starts nothing. */
+export function startsOnImport(s: ImportChoice): boolean {
+  return s.enabled && runsProgram(s);
+}
+
+/** A text of the import dialog, for `ps(key, params)`. */
+export type ImportText = { key: StudioKey; params?: Record<string, number> };
+
+/**
+ * What the import dialog says about the chosen servers. Only servers that start a program at once count as running;
+ * the others are still reviewed and confirmed (`commandsToConfirm`), because their command runs once they are switched on.
+ */
+export function importTexts(chosen: readonly ImportChoice[]): {
+  /** The warning above the list; `null` when nothing starts. */
+  warn: ImportText | null;
+  title: ImportText;
+  lead: ImportText;
+  button: ImportText;
+} {
+  const n = chosen.length;
+  const programs = chosen.filter(runsProgram).length;
+  const runs = chosen.filter(startsOnImport).length;
+  if (runs === 0) {
+    return {
+      warn: null,
+      title: { key: "mcp.importOffTitle" },
+      lead: { key: "mcp.importOffText" },
+      button: { key: "mcp.importConfirm", params: { n } },
+    };
+  }
+  const all = runs === programs;
+  return {
+    warn: runs === 1 ? { key: "mcp.importWarnTextOne" } : { key: "mcp.importWarnText", params: { n: runs } },
+    title: { key: all ? "mcp.importRunTitle" : "mcp.importWarnTitle" },
+    lead: all ? { key: "mcp.importRunText" } : { key: "mcp.importRunTextSome", params: { runs, n: programs } },
+    button: runs === n ? { key: "mcp.importRun", params: { n } } : { key: "mcp.importRunSome", params: { n, runs } },
+  };
 }
 
 /** A variable or header in a review. `variable`: the variable that carries a header to the bridge program. */

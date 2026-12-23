@@ -5,13 +5,15 @@
 //! are redacted with the OpenClaw sentinel and restored on write; the secret parts of an MCP address or argument are
 //! masked the way the MCP page masks them. A hidden value that cannot be restored is refused, never saved or dropped.
 //! Nobody reviews a tool server that is written here, so one that is new or runs something else is saved switched off
-//! (`notices` in the answer say so), and its tools are approved by the rules of `polymind.mcp.setAutoApprove`.
+//! (`notices` in the answer say so), and its tools are approved by the rules of `polymind.mcp.setAutoApprove`. A server
+//! that does not say `enabled` stays as it is.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use pm_engine::EngineConfig;
+use pm_mcp::TIMEOUT_MAX;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -27,8 +29,6 @@ pub const REDACTED: &str = "__OPENCLAW_REDACTED__";
 /// eating the whole context window.
 const GLOBAL_INSTRUCTIONS_MAX: usize = 100_000;
 
-/// Longest time one MCP tool call may take (a day).
-const SERVER_TIMEOUT_MAX: u64 = 86_400;
 /// How long an answer waits for its MCP servers to be saved. Saving also starts them, which may take longer and goes on
 /// in the background; a save that fails does so at once.
 const SERVER_SAVE_WAIT: Duration = Duration::from_secs(2);
@@ -109,7 +109,8 @@ fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
 }
 
 /// The server config behind a document entry. An error names the setting it is about (empty: the whole entry). What an
-/// older version saved stays valid as long as it is not changed.
+/// older version saved stays valid as long as it is not changed. Without `enabled` a saved server stays as it is; a new
+/// one is saved switched off in any case ([`server_change`]).
 fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>) -> Result<McpServerConfig, (&'static str, String)> {
     for k in ["env", "headers"] {
         let unreadable = |k: &String| k.trim().is_empty() || pm_remote_proto::names::has_hidden(k);
@@ -148,15 +149,19 @@ fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>
     let timeout_secs = match e.get("timeoutSecs").filter(|v| !v.is_null()) {
         None => None,
         Some(v) => match v.as_u64() {
-            Some(t) if (1..=SERVER_TIMEOUT_MAX).contains(&t) || old.and_then(|o| o.timeout_secs) == Some(t) => Some(t),
-            _ => return Err(("timeoutSecs", say(tr, format!("expected 1..{SERVER_TIMEOUT_MAX}"), format!("1 ile {SERVER_TIMEOUT_MAX} arasında olmalı")))),
+            Some(t) if (1..=TIMEOUT_MAX).contains(&t) || old.and_then(|o| o.timeout_secs) == Some(t) => Some(t),
+            _ => return Err(("timeoutSecs", say(tr, format!("expected 1..{TIMEOUT_MAX}"), format!("1 ile {TIMEOUT_MAX} arasında olmalı")))),
         },
     };
     Ok(McpServerConfig {
         name: name.to_string(),
         transport,
-        enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        auto_approve: e.get("autoApprove").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(old.is_none_or(|o| o.enabled)),
+        auto_approve: {
+            let mut seen = std::collections::HashSet::new();
+            let names = e.get("autoApprove").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+            names.filter(|n| seen.insert(*n)).map(str::to_string).collect()
+        },
         // the document shows both whenever they are set, so a missing one was taken out
         timeout_secs,
         catalog_id: old.and_then(|o| o.catalog_id.clone()),
@@ -564,29 +569,56 @@ struct ServerChange {
     approve: Option<Vec<String>>,
     /// It would be on, but is saved switched off: nobody reviewed what it runs.
     kept_off: bool,
+    /// The document gives approvals, but they are not saved: they were given to another program, or to none.
+    cleared: bool,
 }
 
 /// `new` as the document has it, `old` the saved server, `listed` the tools it has right now. A new server, or one with
 /// another program, argument, address, variable or header, is saved switched off and without approvals, whatever the
-/// document says: the user switches it on in the tool servers panel. Approvals follow
-/// `McpManager::set_auto_approve`: only a tool the server lists can be added, and never together with such a change.
+/// document says: the user switches it on in the tool servers panel. (A server under a new name, or one put back after it
+/// was deleted, is a new server.) A saved server is switched on only by a change that does nothing else. The approvals of
+/// the document replace the saved ones, by the rule of `McpManager::set_auto_approve`: only a tool the server lists can be
+/// added.
 fn server_change(tr: bool, mut new: McpServerConfig, old: Option<&McpServerConfig>, listed: &[McpToolInfo]) -> Result<ServerChange, RpcError> {
     let had: &[String] = old.map(|o| o.auto_approve.as_slice()).unwrap_or_default();
     let same_program = old.is_some_and(|o| o.transport == new.transport);
-    if new.auto_approve.iter().any(|t| !had.contains(t) && !(same_program && listed.iter().any(|l| &l.name == t))) {
-        return Err(super::polymind_studio::unknown_tool(tr));
-    }
     let Some(old) = old.filter(|_| same_program) else {
         let kept_off = new.enabled;
         new.enabled = false;
+        let cleared = !new.auto_approve.is_empty();
         new.auto_approve.clear();
-        return Ok(ServerChange { save: Some(new), kept_off, ..Default::default() });
+        return Ok(ServerChange { save: Some(new), kept_off, cleared, ..Default::default() });
     };
-    let approve = (new.auto_approve.len() != had.len() || new.auto_approve.iter().any(|t| !had.contains(t))).then(|| new.auto_approve.clone());
-    if new.timeout_secs != old.timeout_secs {
-        return Ok(ServerChange { save: Some(new), approve, ..Default::default() });
+    if new.auto_approve.iter().any(|t| !had.contains(t) && !listed.iter().any(|l| &l.name == t)) {
+        return Err(super::polymind_studio::unknown_tool(tr));
     }
-    Ok(ServerChange { switch: (new.enabled != old.enabled).then_some(new.enabled), approve, ..Default::default() })
+    let sorted = |names: &[String]| {
+        let mut names = names.to_vec();
+        names.sort();
+        names
+    };
+    let approve = (sorted(&new.auto_approve) != sorted(had)).then(|| new.auto_approve.clone());
+    let timed = new.timeout_secs != old.timeout_secs;
+    let kept_off = new.enabled && !old.enabled && (timed || approve.is_some());
+    new.enabled &= !kept_off;
+    if timed {
+        return Ok(ServerChange { save: Some(new), approve, kept_off, ..Default::default() });
+    }
+    Ok(ServerChange { switch: (new.enabled != old.enabled).then_some(new.enabled), approve, kept_off, ..Default::default() })
+}
+
+/// Writes every server of `new` that comes out as the saved one the way the document has it: an entry with fewer
+/// settings (no `enabled`, no `transport`), or with an approval named twice, is no change.
+fn settle_unchanged(new: &mut Value, old: &Value, existing: &[McpServerStatus]) {
+    let saved = old.pointer("/mcp/servers").and_then(Value::as_object);
+    for (name, entry) in new.pointer_mut("/mcp/servers").and_then(Value::as_object_mut).into_iter().flatten() {
+        let (Some(was), Some(st)) = (saved.and_then(|s| s.get(name)), existing.iter().find(|s| &s.config.name == name)) else { continue };
+        let same = !has_unknown_secret(entry, Some(was))
+            && mcp_from_entry(false, name, entry, Some(&st.config)).is_ok_and(|c| server_change(false, c, Some(&st.config), &st.tools).is_ok_and(|c| c == ServerChange::default()));
+        if same {
+            *entry = was.clone();
+        }
+    }
 }
 
 /// Tells the reader that these servers were saved switched off.
@@ -600,18 +632,36 @@ fn kept_off_notice(tr: bool, names: &[String]) -> Value {
     json!({ "code": "MCP_SAVED_OFF", "servers": names, "message": text })
 }
 
+/// Tells the reader that the approvals of these servers were not saved.
+fn cleared_notice(tr: bool, names: &[String]) -> Value {
+    let list = names.iter().map(|n| brief(n)).collect::<Vec<_>>().join(", ");
+    let text = say(
+        tr,
+        format!("Tool approvals were not kept, because the server is new, renamed or changed: {list}. Approve its tools again in the tool servers panel."),
+        format!("Sunucu yeni, yeniden adlandırılmış ya da değiştirilmiş olduğu için araç onayları korunmadı: {list}. Araçlarını araç sunucuları panelinde yeniden onaylayın."),
+    );
+    json!({ "code": "MCP_APPROVALS_CLEARED", "servers": names, "message": text })
+}
+
 /// Validate `new` and apply the differences to Polymind. Returns the changed paths, and notices for the reader about what
 /// was not saved as written.
 async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String>, Vec<Value>), RpcError> {
-    let paths = changed_paths(old, new);
-    if paths.is_empty() {
-        return Ok((paths, vec![]));
+    if old == new {
+        return Ok((vec![], vec![]));
     }
     let tr = crate::translate::prefers_turkish(ctx);
     if !new.is_object() {
         return Err(issue(tr, "", say(tr, "config must be an object", "yapılandırma bir nesne olmalı")));
     }
     check_form(tr, "", &document_schema(), old, new)?;
+    let existing = ctx.deps.mcp.list().await;
+    let mut settled = new.clone();
+    settle_unchanged(&mut settled, old, &existing);
+    let new = &settled;
+    let paths = changed_paths(old, new);
+    if paths.is_empty() {
+        return Ok((paths, vec![]));
+    }
     if old.pointer("/agents/entries") != new.pointer("/agents/entries") {
         return Err(issue(tr, "agents.entries", say(tr, "agent profiles are managed in Polymind (Agents), not through the config document", "ajan profilleri yapılandırma belgesinden değil, Polymind'deki Ajanlar sayfasından yönetilir")));
     }
@@ -700,7 +750,6 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
 
     // MCP servers: validate everything first, then apply.
     let demo = super::polymind_studio::demo_no_spawn();
-    let existing = ctx.deps.mcp.list().await;
     let empty = Map::new();
     let new_servers = new.pointer("/mcp/servers").and_then(Value::as_object).unwrap_or(&empty);
     let old_servers = old.pointer("/mcp/servers").and_then(Value::as_object).unwrap_or(&empty);
@@ -708,6 +757,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     let mut toggles: Vec<(String, bool)> = Vec::new();
     let mut approvals: Vec<(String, Vec<String>)> = Vec::new();
     let mut kept_off: Vec<String> = Vec::new();
+    let mut cleared: Vec<String> = Vec::new();
     for (name, entry) in new_servers {
         if old_servers.get(name) == Some(entry) {
             continue;
@@ -734,6 +784,9 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         let change = server_change(tr, cfg_new, prev, status.map(|s| s.tools.as_slice()).unwrap_or_default())?;
         if change.kept_off {
             kept_off.push(name.trim().to_string());
+        }
+        if change.cleared {
+            cleared.push(name.trim().to_string());
         }
         if let Some(on) = change.switch {
             if on && demo {
@@ -798,7 +851,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         ctx.deps.mcp.set_enabled(&name, enabled).await?;
     }
     save_servers(ctx, tr, to_save).await?;
-    let notices = if kept_off.is_empty() { vec![] } else { vec![kept_off_notice(tr, &kept_off)] };
+    let notices = [(kept_off, kept_off_notice as fn(bool, &[String]) -> Value), (cleared, cleared_notice)];
+    let notices = notices.into_iter().filter(|(names, _)| !names.is_empty()).map(|(names, notice)| notice(tr, &names)).collect();
     Ok((paths, notices))
 }
 
@@ -1201,7 +1255,7 @@ mod tests {
         let old = json!({"mcp":{"servers":{
             "web":{"url":"https://h.invalid/?token=s1","headers":{"Authorization":"Bearer s2"}},
             "cmd":{"command":"x","args":["--token","s3"],"env":{"API_KEY":"s4"}}}}});
-        for text in ["******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK, "<hidden>", "* * *", " @Keychain ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}"] {
+        for text in ["\"***\"", "Bearer * * *", "***REDACTED***", "[masked]", "<gizli>", "sk-***", "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}", "__openclaw_redacted__", "******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK, "<hidden>", "* * *", " @Keychain ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}"] {
             let s = sent_back(&old, |m| {
                 m["web"]["headers"]["Authorization"] = json!(text);
                 m["cmd"]["env"]["API_KEY"] = json!(text);
@@ -1289,7 +1343,7 @@ mod tests {
             from(e)
         };
         let old = stdio(json!({}));
-        assert!(old.enabled, "on unless the document says something else");
+        assert!(old.enabled, "a new one without `enabled` is to be on, and is kept off with a notice");
         let web = |extra: Value| {
             let mut e = json!({ "url": "https://h.invalid/", "headers": { "A": "b" } });
             e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
@@ -1307,6 +1361,7 @@ mod tests {
         ] {
             let c = server_change(false, new.clone(), old, &listed).unwrap();
             assert_eq!(c.save, Some(McpServerConfig { enabled: false, auto_approve: vec![], ..new.clone() }));
+            assert_eq!(c.cleared, !new.auto_approve.is_empty());
             assert!(c.kept_off && c.switch.is_none() && c.approve.is_none(), "{new:?}");
             // (nothing to say when it was to be off)
             assert!(!server_change(false, McpServerConfig { enabled: false, ..new }, old, &listed).unwrap().kept_off);
@@ -1319,14 +1374,63 @@ mod tests {
         let timed = stdio(json!({ "timeoutSecs": 9 }));
         assert_eq!(server_change(false, timed.clone(), Some(&old), &[]).unwrap(), ServerChange { save: Some(timed), ..Default::default() });
         assert_eq!(server_change(false, stdio(json!({ "autoApprove": [] })), Some(&old), &[]).unwrap().approve, Some(vec![]));
-        // a tool nobody has seen, also one the old program had
-        for (new, old, tools) in [(old.clone(), None, &listed[..]), (both.clone(), Some(&old), &listed[..1]), (both.clone(), Some(&old), &[]), (McpServerConfig { transport: web(json!({})).transport, ..both }, Some(&old), &listed[..])] {
+        // approvals of a server that is new, renamed or runs another program are cleared, not refused
+        for (new, old) in [(both.clone(), None), (McpServerConfig { transport: web(json!({})).transport, ..both.clone() }, Some(&old))] {
+            let c = server_change(false, new, old, &listed).unwrap();
+            assert!(c.cleared && c.approve.is_none() && c.save.is_some_and(|s| s.auto_approve.is_empty() && !s.enabled));
+        }
+        // a tool nobody has seen
+        for (new, old, tools) in [(both.clone(), Some(&old), &listed[..1]), (both.clone(), Some(&old), &[])] {
             let (en, tr) = (server_change(false, new.clone(), old, tools).unwrap_err(), server_change(true, new, old, tools).unwrap_err());
             assert_eq!(en.details.unwrap()["code"], "MCP_UNKNOWN_TOOL");
             assert_ne!(en.message, tr.message);
         }
         let names = ["s".to_string()];
         assert_ne!(kept_off_notice(false, &names)["message"], kept_off_notice(true, &names)["message"]);
+        assert_ne!(cleared_notice(false, &names)["message"], cleared_notice(true, &names)["message"]);
+    }
+
+    /// A document that does not say whether a saved server is on never switches it, and a change that does more than
+    /// switching never switches it on.
+    #[test]
+    fn a_saved_server_keeps_its_switch() {
+        let program = json!({ "command": "definitely-not-installed" });
+        let with = |extra: Value| {
+            let mut e = program.clone();
+            e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            e
+        };
+        let change = |e: Value, old: &McpServerConfig| server_change(false, mcp_from_entry(false, "s", &e, Some(old)).unwrap(), Some(old), &[]).unwrap();
+        let on = mcp_from_entry(false, "s", &program, None).unwrap();
+        let off = McpServerConfig { enabled: false, ..on.clone() };
+        for old in [&on, &off] {
+            for e in [program.clone(), with(json!({ "enabled": null })), with(json!({ "enabled": old.enabled }))] {
+                assert_eq!(change(e.clone(), old), ServerChange::default(), "{e}");
+            }
+            let c = change(with(json!({ "timeoutSecs": 9 })), old);
+            assert_eq!((c.save.unwrap().enabled, c.kept_off), (old.enabled, false));
+            // another program: off, and a notice only for one that was on
+            assert_eq!(change(with(json!({ "args": ["a"] })), old).kept_off, old.enabled);
+        }
+        assert_eq!(change(with(json!({ "enabled": true })), &off).switch, Some(true));
+        let c = change(with(json!({ "enabled": true, "timeoutSecs": 9 })), &off);
+        assert!(c.kept_off && c.switch.is_none() && !c.save.unwrap().enabled);
+        let had = McpServerConfig { auto_approve: vec!["a".into(), "b".into()], ..off };
+        let c = change(with(json!({ "enabled": true, "autoApprove": ["a"] })), &had);
+        assert_eq!(c, ServerChange { approve: Some(vec!["a".into()]), kept_off: true, ..Default::default() });
+    }
+
+    /// The approvals of the document replace the saved ones: a name written twice counts once.
+    #[test]
+    fn approvals_are_replaced_exactly() {
+        let old = McpServerConfig { auto_approve: vec!["a".into(), "b".into()], ..mcp_from_entry(false, "s", &json!({ "command": "x" }), None).unwrap() };
+        let approve = |list: Value| {
+            let new = mcp_from_entry(false, "s", &json!({ "command": "x", "autoApprove": list }), Some(&old)).unwrap();
+            server_change(false, new, Some(&old), &[]).unwrap().approve
+        };
+        assert_eq!(approve(json!(["a", "a"])), Some(vec!["a".to_string()]));
+        assert_eq!(approve(json!(["b", "a", "b"])), None);
+        assert_eq!(approve(json!([])), Some(vec![]));
     }
 
     #[test]

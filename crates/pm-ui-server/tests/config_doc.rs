@@ -218,6 +218,58 @@ async fn a_server_written_into_the_document_is_saved_switched_off() {
     h.server.stop().await;
 }
 
+/// A document that says less than the saved one (no `enabled`) is no change, however often it is saved.
+#[tokio::test]
+async fn saving_the_same_servers_twice_changes_nothing() {
+    let h = harness().await;
+    let mut c = Client::open(&h, "en").await;
+    let mut doc = c.request("config.get", json!({})).await["payload"]["config"].clone();
+    doc["mcp"]["servers"] = json!({ "t2": { "command": "definitely-not-installed", "args": ["a"] } });
+    for round in 0..3 {
+        let hash = c.request("config.get", json!({})).await["payload"]["hash"].clone();
+        let r = c.request("config.set", json!({ "raw": doc.to_string(), "baseHash": hash })).await;
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!((r["payload"]["noop"] == true, r["payload"]["hash"] == hash), (round > 0, round > 0), "{r}");
+        assert!(!h.mcp.list().await[0].config.enabled, "round {round}");
+    }
+    let r = c.servers(json!({ "t2": { "enabled": null } })).await;
+    assert_eq!(r["payload"]["noop"], true, "{r}");
+    assert!(!h.mcp.list().await[0].config.enabled);
+    h.server.stop().await;
+}
+
+/// Approvals belong to the server they were given to: under a new name, or put back after it was deleted, it is saved
+/// switched off and without them, and the answer says so.
+#[tokio::test]
+async fn a_server_with_approvals_can_be_renamed_and_put_back() {
+    let h = harness().await;
+    let mut c = Client::open(&h, "en").await;
+    assert_eq!(c.servers(json!({ "off": { "command": "definitely-not-installed", "enabled": false } })).await["ok"], true);
+    let mut cfg = h.mcp.list().await[0].config.clone();
+    cfg.auto_approve = vec!["a".into(), "b".into()];
+    h.mcp.save(cfg).await.unwrap();
+    // an approval taken away is gone, also when another one is named twice
+    let entry = c.request("config.get", json!({})).await["payload"]["config"]["mcp"]["servers"]["off"].clone();
+    assert_eq!(entry["autoApprove"], json!(["a", "b"]));
+    for patch in [json!({ "off": null, "off2": entry }), json!({ "off2": null }), json!({ "off": entry })] {
+        let r = c.servers(patch.clone()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        if patch["off2"].is_null() && patch["off"].is_null() {
+            assert!(h.mcp.list().await.is_empty() && r["payload"]["notices"].is_null());
+            continue;
+        }
+        assert_eq!((&r["payload"]["notices"][0]["code"], r["payload"]["notices"].as_array().unwrap().len()), (&json!("MCP_APPROVALS_CLEARED"), 1), "{r}");
+        let list = h.mcp.list().await;
+        assert_eq!((list.len(), list[0].config.enabled, list[0].config.auto_approve.len()), (1, false, 0));
+    }
+    let mut cfg = h.mcp.list().await[0].config.clone();
+    cfg.auto_approve = vec!["a".into(), "b".into()];
+    h.mcp.save(cfg).await.unwrap();
+    assert_eq!(c.servers(json!({ "off": { "autoApprove": ["a", "a"] } })).await["ok"], true);
+    assert_eq!(h.mcp.list().await[0].config.auto_approve, ["a"]);
+    h.server.stop().await;
+}
+
 #[tokio::test]
 async fn a_section_taken_out_goes_back_to_its_defaults_and_refusals_follow_the_window() {
     let h = harness().await;

@@ -6,6 +6,7 @@ import {
   endPending,
   firstCommandWord,
   foldSearch,
+  importTexts,
   isDestructiveTool,
   mcpErrorHeadline,
   mcpViewSearch,
@@ -15,6 +16,7 @@ import {
   reviewLines,
   runsProgram,
   serverDomId,
+  startsOnImport,
   switchBlocked,
   toolWords,
 } from "./mcp-logic.ts";
@@ -149,6 +151,77 @@ describe("tool server reviews", () => {
     expect(reviewLines([{ key: "Authorization", value: "Bearer x", variable: "H0" }], [])).toEqual(["Authorization (H0)=Bearer x"]);
     expect(reviewLines(undefined, ["A", "B"])).toEqual(["A", "B"]);
     expect(reviewLines([{ key: "A", value: "x\u202Ey" }], [])).toEqual(["A=x\\u{202E}y"]);
+  });
+});
+
+describe("what the import says about the chosen servers", () => {
+  const on = { transport: "stdio", runsProgram: true, enabled: true, commandLine: "uvx a" };
+  const off = { ...on, enabled: false, commandLine: "uvx b" };
+  const sseOff = { transport: "sse", runsProgram: true, enabled: false, commandLine: "npx -y mcp-remote https://h.invalid/sse" };
+  const http = { transport: "http", runsProgram: false, enabled: true, commandLine: "https://h.invalid/mcp" };
+
+  it("counts only servers that start a program at once", () => {
+    expect([on, off, sseOff, http].map(startsOnImport)).toEqual([true, false, false, false]);
+    expect(importTexts([on, on, off]).warn).toEqual({ key: "mcp.importWarnText", params: { n: 2 } });
+    expect(importTexts([on, off]).warn).toEqual({ key: "mcp.importWarnTextOne" });
+  });
+
+  it("is a plain import when every program is saved switched off", () => {
+    expect(importTexts([off, sseOff])).toEqual({
+      warn: null,
+      title: { key: "mcp.importOffTitle" },
+      lead: { key: "mcp.importOffText" },
+      button: { key: "mcp.importConfirm", params: { n: 2 } },
+    });
+  });
+
+  it("says how many run when only some do", () => {
+    expect(importTexts([on, off, http])).toEqual({
+      warn: { key: "mcp.importWarnTextOne" },
+      title: { key: "mcp.importWarnTitle" },
+      lead: { key: "mcp.importRunTextSome", params: { runs: 1, n: 2 } },
+      button: { key: "mcp.importRunSome", params: { n: 3, runs: 1 } },
+    });
+  });
+
+  it("keeps the old texts when every chosen server starts", () => {
+    expect(importTexts([on, on])).toMatchObject({
+      title: { key: "mcp.importRunTitle" },
+      lead: { key: "mcp.importRunText" },
+      button: { key: "mcp.importRun", params: { n: 2 } },
+    });
+  });
+
+  it("still confirms the command of a server that is saved switched off", () => {
+    expect(commandsToConfirm([on, off, sseOff, http])).toEqual([on.commandLine, off.commandLine, sseOff.commandLine]);
+  });
+});
+
+describe("the import confirm step", () => {
+  const read = (path: string) => readFileSync(new URL(path, import.meta.url), "utf8");
+  const panel = read("./mcp-panel.tsx");
+  const part = (name: string) => panel.match(new RegExp(`function ${name}\\(props[\\s\\S]*?\\n\\}\\n`, "u"))?.[0] ?? "";
+
+  it("puts the command in its own block and every other part on its own line", () => {
+    const review = panel.slice(panel.indexOf('data-testid="mcp-import-review"'));
+    expect(review.match(/<ImportReviewItem of=\{s\} \/>/gu)).toHaveLength(2);
+    const item = part("ImportReviewItem");
+    expect(item).toContain('<Code label={ps("mcp.command")}>{visibleText(props.of.commandLine)}</Code>');
+    for (const name of ["ImportAddress", "ImportEnv", "ImportIgnored", "ImportOff"]) {
+      expect(item, name).toContain(`<${name} of={props.of} />`);
+      expect(part(name), name).toMatch(/<span class="[^"]*\bstudio-import-line\b/u);
+    }
+    expect(read("./studio.css")).toMatch(/\.studio-import-line \{\s*display: block;/u);
+  });
+
+  it("has its texts in English and Turkish, with the same placeholders", () => {
+    const i18n = read("./i18n.ts");
+    for (const key of ["mcp.importRunTextSome", "mcp.importRunSome", "mcp.importOffTitle", "mcp.importOffText", "mcp.importOff"]) {
+      const texts = [...i18n.matchAll(new RegExp(`"${key.replace(/\./gu, "\\.")}": "([^"]+)"`, "gu"))].map((m) => m[1]!);
+      expect(texts, key).toHaveLength(2);
+      const holes = texts.map((t) => (t.match(/\{\w+\}/gu) ?? []).sort());
+      expect(holes[0], key).toEqual(holes[1]);
+    }
   });
 });
 

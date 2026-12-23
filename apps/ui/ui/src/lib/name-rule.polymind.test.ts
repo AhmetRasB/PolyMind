@@ -1,47 +1,53 @@
-// S2-18: the shared name rule.
+// S2-18: the shared name rule, with the cases the Rust side runs too.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { nameProblem } from "./name-rule.ts";
+import { isHiddenChar, nameProblem } from "./name-rule.ts";
+
+const vectors = JSON.parse(
+  readFileSync(
+    new URL("../../../../../crates/pm-remote-proto/test-vectors/names.json", import.meta.url),
+    "utf8",
+  ),
+) as { accepted: string[]; refused: string[]; hidden: string[]; everyCharacterHash: number };
+
+/** A name as escapes, so that a failure shows which character it was. */
+const shown = (name: string) =>
+  JSON.stringify(name).replace(/[^ -~]/gu, (c) => `<${c.codePointAt(0)?.toString(16)}>`);
 
 describe("nameProblem", () => {
-  it("accepts Unicode letters and emoji joiners", () => {
-    expect(nameProblem("kişisel", 64)).toBeNull();
-    expect(nameProblem("  Çalışma masası  ", 64)).toBeNull();
-    expect(nameProblem("👩\u200d💻 laptop", 64)).toBeNull();
+  it("accepts and refuses the shared cases", () => {
+    expect(vectors.accepted.filter((n) => nameProblem(n, 64) !== null).map(shown)).toEqual([]);
+    expect(vectors.refused.filter((n) => nameProblem(n, 64) === null).map(shown)).toEqual([]);
+    expect(vectors.hidden.filter((c) => !isHiddenChar(c)).map(shown)).toEqual([]);
+    const passes = vectors.hidden.filter(
+      (c) => nameProblem(c, 64) === null || nameProblem(`iPhone${c}15`, 64) !== "invalid",
+    );
+    expect(passes.map(shown)).toEqual([]);
   });
 
-  it("refuses bidi, zero-width and control characters", () => {
-    expect(nameProblem("\u202Eenohp", 64)).toBe("invalid");
-    expect(nameProblem("ph\u200Bone", 64)).toBe("invalid");
-    expect(nameProblem("a\u2066b", 64)).toBe("invalid");
-    expect(nameProblem("a\nb", 64)).toBe("invalid");
-    expect(nameProblem("a\ufeffb", 64)).toBe("invalid");
-  });
-
-  it("refuses names that cannot be seen or look like another name", () => {
-    const hidden = ["\u2060", "\u200c", "\u200d", "\u3164", "\u2800", "\ufe0f", "\u00ad", "\u{e0041}"];
-    for (const char of hidden) {
-      expect(nameProblem(char, 64)).toBe("invalid");
+  it("gives every character the answer the server gives", () => {
+    let hash = 0x811c9dc5;
+    for (let code = 0; code <= 0x10ffff; code++) {
+      if (code >= 0xd800 && code <= 0xdfff) {
+        continue; // Rust text cannot hold half surrogate pairs
+      }
+      const c = String.fromCodePoint(code);
+      let answers = 0;
+      for (const name of [c, `a${c}b`, `👩${c}👩`]) {
+        answers = answers * 2 + (nameProblem(name, 64) === null ? 1 : 0);
+      }
+      hash = Math.imul(hash ^ answers, 0x01000193) >>> 0;
     }
-    for (const char of ["\u2060", "\u200c", "\u200d", "\u3164", "\u2028", "\ufe0f ", "\u{e0041}"]) {
-      expect(nameProblem(`iPhone${char}15`, 64)).toBe("invalid");
-    }
-    // a joiner next to an emoji but not inside one
-    expect(nameProblem("👩\u200d", 64)).toBe("invalid");
-    expect(nameProblem("👩\u200dx", 64)).toBe("invalid");
-  });
+    expect(hash).toBe(vectors.everyCharacterHash);
+  }, 60_000);
 
-  it("accepts joined emoji, flags, keycaps and Persian spelling", () => {
-    expect(nameProblem("👩🏽\u200d💻", 64)).toBeNull();
-    expect(nameProblem("👨\u200d👩\u200d👧\u200d👦 ev", 64)).toBeNull();
-    expect(nameProblem("❤\ufe0f\u200d🔥", 64)).toBeNull();
-    expect(nameProblem("🧔🏽\u200d♂\ufe0f", 64)).toBeNull();
-    expect(nameProblem("1\ufe0f\u20e3 iPhone", 64)).toBeNull();
-    expect(nameProblem("🇹🇷 iPhone", 64)).toBeNull();
-    expect(nameProblem("می\u200cخواهم", 64)).toBeNull();
-    expect(nameProblem("1", 64)).toBeNull();
+  it("refuses half of a surrogate pair", () => {
+    expect(nameProblem("\ud83d", 64)).toBe("invalid");
+    expect(nameProblem("a\udc00b", 64)).toBe("invalid");
   });
 
   it("counts characters, not UTF-16 units, and refuses blanks", () => {
+    expect(nameProblem("  Çalışma masası  ", 14)).toBeNull();
     expect(nameProblem("😀".repeat(4), 4)).toBeNull();
     expect(nameProblem("ş".repeat(5), 4)).toBe("long");
     expect(nameProblem("   ", 4)).toBe("empty");

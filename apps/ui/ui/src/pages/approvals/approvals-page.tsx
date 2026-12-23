@@ -38,6 +38,7 @@ import { GlobalAutoApproveSection } from "../../polymind/coding/global-auto-appr
 import { ApprovalErrorNotice } from "./approval-error-notice.tsx";
 import { HistoryRow } from "./approval-history-row.tsx";
 import { GrantRow } from "./standing-grant-row.tsx";
+import { approvalHistoryCapNote } from "./approval-history-cap.ts";
 
 registerEnglishCatalog(registerApprovalsEnglish);
 registerEnglishCatalog(registerRouteSubtitlesEnglish);
@@ -512,6 +513,18 @@ export function ApprovalsPage() {
                       </div>
                     </div>
                   ) : null}
+                  {/* POLYMIND: the server keeps the newest 300 (S2-23) */}
+                  {(() => {
+                    const kept = approvalHistoryCapNote(
+                      historyItems()?.length ?? 0,
+                      Boolean(view().nextCursor),
+                    );
+                    return kept === null ? null : (
+                      <p class="muted" role="note">
+                        {t("approvalHistory.capped", { count: String(kept) })}
+                      </p>
+                    );
+                  })()}
                 </Loading>
               </SettingsSection>
             </>

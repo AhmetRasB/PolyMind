@@ -7,6 +7,7 @@ import {
   customEndpointProblem,
   foldSearch,
   isModelRef,
+  keyUnreadable,
   keyFormProblem,
   modelLabels,
   modelPickable,
@@ -338,6 +339,27 @@ describe("S1-60 provider facts with no listed models", () => {
     expect(delistedSummary({ delisted: [{ id: "old", since: 1 }, { id: "new", since: 9 }] })).toEqual({ names: ["new", "old"], more: 0 });
     const many = Array.from({ length: 7 }, (_, i) => ({ id: `m${i}`, since: i }));
     expect(delistedSummary({ delisted: many })).toEqual({ names: ["m6", "m5", "m4", "m3", "m2"], more: 2 });
+  });
+  it("reads the list under the name the server sends it (delistedModels with id, ref, since)", () => {
+    const fromServer = { delistedModels: [{ id: "old-a", ref: "groq/old-a", since: 20 }, { id: "old-b", ref: "groq/old-b", since: 10 }] };
+    expect(delistedSummary(fromServer)).toEqual({ names: ["old-a", "old-b"], more: 0 });
+    expect(delistedSummary({ delistedModels: [] })).toBeNull();
+  });
+});
+
+describe("S1-30 a saved key the keychain cannot read", () => {
+  const base = { enabled: true, auth: "api_key" as const, keys: [{ cooldownUntil: null, enabled: true }] };
+  // pm-router KEY_UNREADABLE
+  const detail = "key_unreadable: the saved key could not be read from the system keychain";
+  it("says the key could not be read, not that a key is missing", () => {
+    expect(providerStatus({ ...base, health: "no_key", lastError: detail }, undefined)).toBe("key_unreadable");
+    expect(keyUnreadable({ ...base, health: "no_key", lastError: detail })).toBe(true);
+  });
+  it("keeps 'needs a key' when no key is saved or the error is something else", () => {
+    expect(providerStatus({ ...base, keys: [], health: "no_key", lastError: detail }, undefined)).toBe("no_key");
+    expect(providerStatus({ ...base, health: "no_key", lastError: "stored secret is missing" }, undefined)).toBe("no_key");
+    expect(providerStatus({ ...base, health: "no_key", lastError: null }, undefined)).toBe("no_key");
+    expect(keyUnreadable({ ...base, health: "auth_error", lastError: detail })).toBe(false);
   });
 });
 

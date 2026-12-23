@@ -181,6 +181,7 @@ export type CronState<Row = CronJob> = CronJobsState<Row> & {
   cronMutations: Map<string | null, "command" | "toggle">;
   cronActionFeedback: Map<
     string,
-    { name: string; field: "cronError" | "cronNotice"; message: string }
+    // POLYMIND: whileRunning marks an "already running" notice; it is dropped once that run finishes (S2-140)
+    { name: string; field: "cronError" | "cronNotice"; message: string; whileRunning?: boolean }
   >;
 };

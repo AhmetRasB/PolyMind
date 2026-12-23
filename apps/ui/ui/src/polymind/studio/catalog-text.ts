@@ -31,7 +31,7 @@ export const ENTRY_TR: Record<string, string> = {
   "open-skydive": "Açık kaynaklı, Skydive tarzı masaüstü ajan köprüsü. npm ci çalıştırılmış bir kopya gerekir.",
   duckduckgo: "Web araması ve sayfa getirme; API anahtarı gerekmez.",
   searxng: "Kendi SearXNG sunucunuz üzerinden özel meta arama.",
-  "brave-search": "Web, yerel ve haber araması. Brave Search API anahtarı gerekir.",
+  "brave-search": "Web, yerel ve haber araması. Brave Search API anahtarı gerekir; Brave artık kayıt olurken kart istiyor.",
   exa: "Nöral web ve kod araması (barındırılan). Anahtarsız düşük hız sınırıyla çalışır; daha fazlası için API anahtarı ekleyin.",
   tavily: "Ajanlar için geliştirilmiş arama ve içerik ayıklama (barındırılan). Tavily API anahtarı gerekir.",
   fetch: "Bir adresi getirir ve model için temiz Markdown olarak döndürür.",

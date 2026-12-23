@@ -1,6 +1,8 @@
 // POLYMIND: Studio > Tools pure helpers: JSON import validation (per entry, plain reasons) and the list of tool names
 // that change things and therefore never get a one-click auto-approve switch.
 
+import { foldSearchText } from "../../lib/search-fold.ts";
+
 // ------------------------------------------------------------------ JSON import
 
 export type ImportIssueReason =
@@ -228,10 +230,10 @@ export function serverDomId(name: string): string {
 
 /**
  * Text folded for a case-insensitive search that works for Turkish too: "İNCELER", "INCELER" and "inceler" all
- * match, whatever the UI language (plain `toLowerCase` turns "İ" into "i" plus a combining dot).
+ * match, whatever the UI language. The one shared folding (S2-15, lib/search-fold.ts).
  */
 export function foldSearch(text: string): string {
-  return text.toLocaleLowerCase("tr").replace(/ı/g, "i").normalize("NFKD").replace(/\u0307/g, "");
+  return foldSearchText(text);
 }
 
 /**

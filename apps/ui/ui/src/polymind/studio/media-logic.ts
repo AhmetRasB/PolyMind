@@ -99,6 +99,7 @@ const REQUEST_ERROR_CODES = [
   "input_not_found",
   "input_is_folder",
   "input_not_audio",
+  "no_speech",
   "prompt_empty",
   "prompt_too_long",
   "unknown_model",

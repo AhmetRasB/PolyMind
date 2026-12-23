@@ -71,6 +71,8 @@ const EXACT: Record<string, string> = {
   "this meeting has no saved audio to transcribe": "Bu toplantının yazıya dökülecek kayıtlı sesi yok.",
   "this file is not audio or video": "Bu dosya ses ya da video değil.",
   "no speech was heard": "Hiç konuşma duyulmadı.",
+  // pm-media check_input_file: a silent WAV is refused before anything is uploaded
+  "no speech was found: the recording is silent": "Konuşma bulunamadı: kayıt sessiz.",
   "this file cannot be used: pick an audio or video file from your own folders": "Bu dosya kullanılamaz: kendi klasörlerinden bir ses ya da video dosyası seç.",
   // connection to the app (the gateway client's own texts)
   "gateway not connected": "Polymind'e bağlı değil.",
@@ -275,12 +277,27 @@ const CODE_TEXT: Record<string, { en: string; tr: string }> = {
     en: "This file cannot be used: pick an audio or video file from your own folders.",
     tr: "Bu dosya kullanılamaz: kendi klasörlerinden bir ses ya da video dosyası seç.",
   },
+  // a second summary of the same meeting while one is being written (feat_meetings.rs summarize)
+  SUMMARY_RUNNING: {
+    en: "A summary of this meeting is already being written.",
+    tr: "Bu toplantının özeti zaten yazılıyor.",
+  },
+  // a silent recording: refused before upload (transcribe) or a recording that heard nothing (meeting errorCode)
+  NO_SPEECH: {
+    en: "No speech was found: the recording is silent.",
+    tr: "Konuşma bulunamadı: kayıt sessiz.",
+  },
 };
 
 /** The UI's own text for a coded server error, or null when the code has none. */
 export function codeText(code: string, lang: string): string | null {
   const t = CODE_TEXT[code];
   return t ? (lang === "tr" ? t.tr : t.en) : null;
+}
+
+/** A meeting's saved failure: the UI's text for its `errorCode` when there is one, else its `error` text localized. */
+export function meetingErrorText(m: { error?: string | null; errorCode?: string | null }, lang: string): string {
+  return (m.errorCode ? codeText(m.errorCode, lang) : null) ?? localizeServerText(m.error, lang);
 }
 
 /** [`serverError`] for a given language: the coded text when there is one, else the server's text localized. */

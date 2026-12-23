@@ -1,5 +1,6 @@
 // POLYMIND: Remote access. Pure logic for the Access card, the Devices additions and the desktop confirmation dialog.
 // Shapes follow docs/REMOTE_CONTRACTS.md section 3 (camelCase, times in Unix milliseconds).
+import { nameProblem, type NameProblem } from "../../lib/name-rule.ts";
 
 export type RemoteScope = "read" | "chat" | "approve" | "full";
 export const REMOTE_SCOPES: readonly RemoteScope[] = ["read", "chat", "approve", "full"];
@@ -176,24 +177,15 @@ export function remoteRelayCode(error: unknown): string {
   return "";
 }
 
-/**
- * Characters a device name may not hold (same rule as the desktop service and the relay): control characters, bidi
- * overrides and isolates ("\u202Eenohp" shows as "phone") and invisible spaces that make a name look like another one.
- * Emoji joiners (U+200D) stay allowed.
- */
-// eslint-disable-next-line no-control-regex, no-misleading-character-class
-const REFUSED_NAME_CHARS = /[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069\u200b\u200e\u200f\u061c\ufeff]/;
+/** Longest phone name, in characters (the relay's limit). */
+export const DEVICE_NAME_MAX = 64;
 
-/** A phone name the user may type: 1 to 64 characters after trimming, none of the refused characters. */
-export function deviceNameProblem(raw: string): "empty" | "long" | "invalid" | null {
-  const name = raw.trim();
-  if (name === "") {
-    return "empty";
-  }
-  if ([...name].length > 64) {
-    return "long";
-  }
-  return REFUSED_NAME_CHARS.test(name) ? "invalid" : null;
+/**
+ * A phone name the user may type: 1 to DEVICE_NAME_MAX characters after trimming, none of the refused characters.
+ * The one shared name rule (S2-18, lib/name-rule.ts), the same as the desktop service and the relay.
+ */
+export function deviceNameProblem(raw: string): NameProblem | null {
+  return nameProblem(raw, DEVICE_NAME_MAX);
 }
 
 /** Most phones one account may pair (the relay's limit; the desktop answers `REMOTE_LIMIT_REACHED` beyond it). */

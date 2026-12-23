@@ -63,6 +63,9 @@ describe("chat server codes", () => {
     // the server may have answered in English for another window
     expect(chatNoticeText("nothing_to_compact", "Nothing to compact yet.")).toBe("Henüz özetlenecek bir şey yok.");
     expect(chatNoticeText("team_empty", "invalid: a team needs at least one member")).toMatch(/takım/);
+    // S2-30: the engine's /stop on a new chat answers with one of these two codes
+    expect(chatNoticeText("stopped", "Stopped the running reply.")).toBe("Çalışan yanıt durduruldu.");
+    expect(chatNoticeText("nothing_to_stop", "Nothing is running in this chat.")).toBe("Bu sohbette çalışan bir şey yok.");
     locale.value = "en";
     expect(chatNoticeText("nothing_to_carry_over", "Taşınacak bir şey yok.")).toMatch(/^Nothing to carry over yet/);
     expect(chatNoticeText("model_switched", "Model switched to a/b")).toBe("Model switched to a/b");

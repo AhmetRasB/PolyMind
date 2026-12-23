@@ -1,3 +1,4 @@
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import type { CronRunResult } from "../../api/types.ts";
 import { t } from "../../i18n/index.ts";
 import { registerCronEnglish } from "../../i18n/locales/en-cron.ts";
@@ -32,4 +33,26 @@ export function cronRunNotStartedMessage(result: CronRunResult): string {
   return t(
     ("reason" in result && NOT_STARTED_MESSAGES.get(result.reason)) || "cron.runNotStarted.unknown",
   );
+}
+
+/** POLYMIND: an "already running" answer is only true while that run lasts (S2-140). */
+export function isCronAlreadyRunning(result: CronRunResult): boolean {
+  return "reason" in result && result.reason === "already-running";
+}
+
+/**
+ * POLYMIND: drop the "already running" notice of a job once a `cron` event says its run finished (S2-140). Before,
+ * the notice stayed on screen long after the run was over. Returns true when a notice was dropped.
+ */
+export function clearFinishedRunNotice(
+  feedback: Map<string, { whileRunning?: boolean }>,
+  event: unknown,
+): boolean {
+  if (!isRecord(event) || event.action !== "finished" || typeof event.jobId !== "string") {
+    return false;
+  }
+  if (!feedback.get(event.jobId)?.whileRunning) {
+    return false;
+  }
+  return feedback.delete(event.jobId);
 }

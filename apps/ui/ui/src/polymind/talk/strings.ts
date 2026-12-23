@@ -144,7 +144,7 @@ const S = {
   stepInstallWin: ["Download the release zip from https://github.com/ggml-org/whisper.cpp/releases and unpack it; it contains whisper-server.exe.", "https://github.com/ggml-org/whisper.cpp/releases adresinden sürüm zip dosyasını indirip açın; içinde whisper-server.exe vardır."],
   stepInstallLinux: ["Build whisper.cpp (needs git, cmake and a C++ compiler). The server is build/bin/whisper-server.", "whisper.cpp'yi derleyin (git, cmake ve bir C++ derleyicisi gerekir). Sunucu build/bin/whisper-server dosyasıdır."],
   stepDownload: ["Download the model (about {mb} MB) from the official ggerganov/whisper.cpp repository on Hugging Face.", "Modeli (yaklaşık {mb} MB) Hugging Face'teki resmi ggerganov/whisper.cpp deposundan indirin."],
-  stepStart: ["Start the server and keep it running. Polymind finds it on 127.0.0.1:8080 by itself; no key is needed and the audio never leaves this computer.", "Sunucuyu başlatın ve açık bırakın. Polymind onu 127.0.0.1:8080 adresinde kendiliğinden bulur; anahtar gerekmez ve ses bu bilgisayardan çıkmaz."],
+  stepStart: ["Start the server and keep it running. Polymind finds it on 127.0.0.1:9932 by itself; no key is needed and the audio never leaves this computer.", "Sunucuyu başlatın ve açık bırakın. Polymind onu 127.0.0.1:9932 adresinde kendiliğinden bulur; anahtar gerekmez ve ses bu bilgisayardan çıkmaz."],
   stepTitleInstall: ["1. Install", "1. Kurulum"],
   stepTitleDownload: ["2. Download the model", "2. Modeli indirin"],
   stepTitleStart: ["3. Start", "3. Başlatın"],

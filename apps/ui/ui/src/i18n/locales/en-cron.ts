@@ -191,6 +191,7 @@ const enCron = {
       deliveryNotRequested: "No delivery requested",
     },
     form: {
+      discardMessage: "Your changes to this automation are not saved yet.", // POLYMIND (S2-21)
       humanOwner: "Owner",
       humanOwnerHelp:
         "The owner or creator can edit from any chat. Active jobs keep running during transfer; paused jobs stay paused.",

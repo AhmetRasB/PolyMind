@@ -112,6 +112,9 @@ const en = {
   "model.setNoKey": "Model set to {model}. No key is added for it yet: add one under Accounts & models, or pick another model.",
   "model.gone": "No longer offered by the provider",
   "stop.nothing": "Nothing is running in this chat.",
+  "stop.done": "Stopped the running reply.",
+  "unanswered.stopped": "Stopped before an answer",
+  "unanswered.retry": "Retry",
   "export.done": "Chat exported as a Markdown file (look in your downloads).",
   "ui.clearUnavailable":
     "Couldn’t clear the conversation. The Gateway was unavailable before clearing started. Reconnect and try again.",
@@ -240,6 +243,9 @@ const tr: Record<keyof typeof en, string> = {
   "model.setNoKey": "Model {model} olarak ayarlandı. Bunun için henüz anahtar eklenmedi: Hesaplar ve modeller altından ekle ya da başka bir model seç.",
   "model.gone": "Sağlayıcı artık sunmuyor",
   "stop.nothing": "Bu sohbette çalışan bir şey yok.",
+  "stop.done": "Çalışan yanıt durduruldu.",
+  "unanswered.stopped": "Yanıt gelmeden durduruldu",
+  "unanswered.retry": "Yeniden dene",
   "export.done": "Sohbet Markdown dosyası olarak dışa aktarıldı (indirilenlere bak).",
   "ui.clearUnavailable":
     "Konuşma temizlenemedi. Temizleme başlamadan önce Gateway'e ulaşılamadı. Yeniden bağlanıp tekrar deneyin.",

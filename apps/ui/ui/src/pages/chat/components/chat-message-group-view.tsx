@@ -28,6 +28,7 @@ import type { GroupedMessageOptions } from "./chat-message-bubble-options.ts";
 import { GroupedMessage } from "./chat-message-bubble-view.tsx";
 import { RewindButton } from "./chat-message-confirmation-view.tsx";
 import { ResendButtons } from "../../../polymind/chat/resend-buttons.tsx"; // POLYMIND
+import { UnansweredNote } from "../../../polymind/chat/unanswered-note.tsx"; // POLYMIND
 import { AnswerStatsNote, RouteNote } from "../../../polymind/chat/route-note.tsx"; // POLYMIND
 import {
   type GroupMessage,
@@ -603,6 +604,15 @@ function FramedMessageGroup(props: {
                 <Show when={frame().normalizedRole === "assistant"}>
                   <RouteNote messages={props.group.messages} />
                   <AnswerStatsNote messages={props.group.messages} />
+                </Show>
+                {/* POLYMIND: a question stopped before any answer: say so, with a Retry (S1-33) */}
+                <Show when={frame().normalizedRole === "user"}>
+                  <UnansweredNote
+                    messages={props.group.messages}
+                    sessionKey={options().sessionKey}
+                    text={frame().footerActionDetails?.markdown}
+                    disabled={options().runActive}
+                  />
                 </Show>
                 <Show
                   when={frame().sendStatus?.id}

@@ -285,3 +285,27 @@ export function audioUploadLimit(maxPayload: unknown): number {
   }
   return Math.min(SERVER_UPLOAD_BYTES, Math.floor(((frame - FRAME_OVERHEAD) * 3) / 4));
 }
+
+export type SummaryProgress = { state: "running" | "done" | "cancelled" | "failed"; part: number; parts: number };
+
+/**
+ * A summary progress event of this meeting (`polymind.meetings.event` with kind "summary", feat_meetings.rs
+ * summary_progress): model call `part` of `parts` while running, or how it ended. Null for anything else.
+ */
+export function summaryProgressOf(payload: Record<string, unknown>, meetingId: string): SummaryProgress | null {
+  if (payload.kind !== "summary" || payload.meetingId !== meetingId) {
+    return null;
+  }
+  const state = payload.state;
+  if (state !== "running" && state !== "done" && state !== "cancelled" && state !== "failed") {
+    return null;
+  }
+  const n = (v: unknown) => (typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0);
+  const parts = n(payload.parts);
+  return { state, part: Math.min(n(payload.part), parts), parts };
+}
+
+/** "part 3/9" is worth showing only for a summary made of more than one model call. */
+export function summaryPartShown(p: SummaryProgress | null): p is SummaryProgress {
+  return p !== null && p.state === "running" && p.parts > 1 && p.part > 0;
+}

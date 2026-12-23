@@ -41,7 +41,7 @@ const TR: Record<string, Pair> = {
   ollama: ["Modelleri Ollama ile bu bilgisayarda çalıştırın."],
   "ollama-cloud": ["Barındırılan Ollama modelleri. Ollama hesabınızdan API anahtarı."],
   lmstudio: ["LM Studio sunucusu üzerinden yerel modeller (1234 numaralı kapı)."],
-  llamacpp: ["llama.cpp'nin llama-server programı üzerinden yerel modeller."],
+  llamacpp: ["llama.cpp'nin llama-server programı üzerinden yerel modeller. --port 9931 ile başlatın; kendi varsayılanı olan 8080 portunu başka yerel sunucular da sık kullanır."],
   vllm: ["Kendi barındırdığınız vLLM sunucusu. Araç çağırma için sunucunun --enable-auto-tool-choice ve bir araç çağrısı ayrıştırıcısıyla başlatılması gerekir."],
   jan: ["Jan'ın yerel API sunucusu üzerinden yerel modeller (1337 numaralı kapı). Jan'da \"Execute Tools on Server\" seçeneğini kapalı tutun."],
   localai: ["LocalAI sunucusu üzerinden yerel modeller (8080 numaralı kapı)."],

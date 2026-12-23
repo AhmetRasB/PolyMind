@@ -82,6 +82,8 @@ const S = {
   statusWorking: ["Working", "Çalışıyor"],
   statusKeySaved: ["Key saved", "Anahtar kayıtlı"],
   statusNoKey: ["Needs a key", "Anahtar gerekli"],
+  statusKeyUnreadable: ["Key could not be read", "Anahtar okunamadı"],
+  keyUnreadableDetail: ["Key could not be read. Unlock the keychain or add the key again.", "Anahtar okunamadı. Anahtar zincirinin kilidini açın ya da anahtarı yeniden ekleyin."],
   statusRejected: ["Key rejected", "Anahtar reddedildi"],
   statusRateLimited: ["Rate limited", "Hız sınırında"],
   statusDown: ["Unreachable", "Ulaşılamıyor"],

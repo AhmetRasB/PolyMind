@@ -39,6 +39,7 @@ import {
 import { isCronInventoryInvalidation } from "../../lib/cron/inventory-connection.ts";
 import { validateCronModelThinkingSelection } from "../../lib/cron/model-thinking-validation.ts";
 import { automationRecovery } from "../../lib/cron/reset-recovery.ts";
+import { clearFinishedRunNotice } from "../../lib/cron/run-feedback.ts";
 import {
   loadCronRuns,
   retryCronRuns,
@@ -260,6 +261,9 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
           context() === currentContext &&
           (event.event === "cron" || isCronInventoryInvalidation(event))
         ) {
+          if (event.event === "cron" && clearFinishedRunNotice(cron.cronActionFeedback, event.payload)) {
+            publish(); // POLYMIND: the "already running" notice ends with the run (S2-140)
+          }
           void refreshCron({
             coalesce: true,
             event: event.event === "cron" ? event.payload : undefined,
@@ -575,6 +579,8 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     cron.cronForm = next;
     if (cron.cronEditingJob) {
       cron.cronFormEdited = true;
+    } else if (cron.cronCreateOpen) {
+      createEdited = true;
     }
     const previousErrors = cron.cronFieldErrors;
     const nextErrors = validateCronForm(cron.cronForm, cron.cronEditingJob);
@@ -615,7 +621,11 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     onSettled(() => void presentation.runTask(loadCronRuns));
   }
 
+  // POLYMIND: did the user change the form of a new automation? (a plain variable; S2-21 discard guard)
+  let createEdited = false;
+
   function resetEditor(createOpen: boolean) {
+    createEdited = false;
     routeSelection.target = null;
     eventSource.reset();
     deliveryDirectory.retireEditor();
@@ -632,6 +642,7 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     resetEditor(true);
     if (patch) {
       patchForm(patch);
+      createEdited = false; // a prefilled form is not an edit
       return;
     }
     publishCronState();
@@ -643,6 +654,7 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     }
     routeSelection.target = null;
     startCronClone(cron, job);
+    createEdited = false;
     const identity = context().gateway.snapshot.selfUser?.identity;
     cron.cronForm.ownerProfileId = identity?.type === "profile" ? identity.id : "";
     cron.cronCreateOpen = true;
@@ -893,6 +905,9 @@ export function createCronPage(context: () => ApplicationContext, host: () => HT
     resolveModelAgentId,
     activityOpen,
     unresolvedJob: () => Boolean(routeSelection.target?.jobId && !cron.cronEditingJob),
+    /** POLYMIND: unsaved edits in the open editor (S2-21) */
+    hasUnsavedEdits: () =>
+      cron.cronEditingJob ? cron.cronFormEdited : cron.cronCreateOpen && createEdited,
     detailTab,
     actions,
     deliveryDirectory,

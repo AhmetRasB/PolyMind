@@ -8,6 +8,8 @@ import {
   extensionForMime,
   foldText,
   fromLocalInput,
+  summaryPartShown,
+  summaryProgressOf,
   isDuplicateItem,
   summaryIsStale,
   linesOf,
@@ -197,5 +199,26 @@ describe("audio upload size and the frame limit (S2-80)", () => {
   });
   it("says the limit in the message, in both languages", () => {
     expect(pm("audio.tooBig", { max: "19.9 MB" })).toContain("19.9 MB");
+  });
+});
+
+describe("summary progress and Cancel (S2-112)", () => {
+  const ev = (o: Record<string, unknown>) => ({ kind: "summary", meetingId: "m1", ...o });
+  it("reads the server's progress event of this meeting only", () => {
+    expect(summaryProgressOf(ev({ state: "running", part: 3, parts: 9 }), "m1")).toEqual({ state: "running", part: 3, parts: 9 });
+    expect(summaryProgressOf(ev({ state: "running", part: 3, parts: 9 }), "m2")).toBeNull();
+    expect(summaryProgressOf({ kind: "state", meetingId: "m1", state: "running" }, "m1")).toBeNull();
+    expect(summaryProgressOf(ev({ state: "weird" }), "m1")).toBeNull();
+    expect(summaryProgressOf(ev({ state: "cancelled", part: 0, parts: 0 }), "m1")).toEqual({ state: "cancelled", part: 0, parts: 0 });
+    // bad numbers never show a part beyond the total
+    expect(summaryProgressOf(ev({ state: "running", part: 12, parts: 9 }), "m1")).toEqual({ state: "running", part: 9, parts: 9 });
+    expect(summaryProgressOf(ev({ state: "running", part: "3", parts: -1 }), "m1")).toEqual({ state: "running", part: 0, parts: 0 });
+  });
+  it("shows \"part 3/9\" only for a summary made of several model calls", () => {
+    expect(summaryPartShown({ state: "running", part: 3, parts: 9 })).toBe(true);
+    expect(summaryPartShown({ state: "running", part: 1, parts: 1 })).toBe(false);
+    expect(summaryPartShown({ state: "done", part: 0, parts: 0 })).toBe(false);
+    expect(summaryPartShown(null)).toBe(false);
+    expect(pm("summary.part", { part: 3, parts: 9 })).toContain("3/9");
   });
 });

@@ -83,6 +83,9 @@ const NOTICE_KEYS: Readonly<Record<string, ChatKey>> = {
   nothing_to_carry_over: "notice.nothingToCarryOver",
   clear_needs_new_chat: "notice.clearNeedsNewChat",
   team_empty: "notice.teamEmpty",
+  // pm-engine's own /stop (slash_text::STOPPED / NOTHING_TO_STOP), e.g. sent on a chat the page has not opened yet
+  stopped: "stop.done",
+  nothing_to_stop: "stop.nothing",
 };
 
 /** A notice frame's text in the UI language when its code is a fixed one, else the server's text. */

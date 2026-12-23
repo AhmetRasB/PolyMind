@@ -44,6 +44,7 @@ import {
   type RuntimeConfigState,
   type RuntimeConfigGateway,
 } from "./config-state-model.ts";
+import { requestConfigWithYoloAcknowledgement } from "./config-yolo-acknowledgement.ts";
 
 export async function refreshDraft(
   state: RuntimeConfigState,
@@ -529,7 +530,9 @@ export async function submitConfigDraft(
     }
     submission = { ...submitted, ack: null };
     onSubmitted?.(submission);
-    const ack = await client.request<ConfigWriteAck>(
+    // POLYMIND: turning YOLO on here asks for the same acknowledgement as the coding panel (S2-38)
+    const ack = await requestConfigWithYoloAcknowledgement<ConfigWriteAck>(
+      client,
       mode === "apply" ? "config.apply" : "config.set",
       { raw, baseHash, ...(mode === "apply" ? { sessionKey: state.applySessionKey } : {}) },
     );
@@ -666,7 +669,7 @@ export async function patchConfig(
   state.lastError = null;
   state.chatError = null;
   try {
-    const ack = await client.request<ConfigPatchAck>("config.patch", {
+    const ack = await requestConfigWithYoloAcknowledgement<ConfigPatchAck>(client, "config.patch", {
       baseHash,
       raw: typeof options.raw === "string" ? options.raw : JSON.stringify(options.raw),
       sessionKey: state.applySessionKey,

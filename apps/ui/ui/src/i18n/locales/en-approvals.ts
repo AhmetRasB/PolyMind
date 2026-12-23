@@ -136,6 +136,7 @@ const enApprovals = {
     loading: "Loading approval history…",
     loadingMore: "Loading…",
     loadMore: "Load more",
+    capped: "Only the newest {count} resolved approvals are kept.", // POLYMIND (S2-23)
     empty: "No resolved approvals yet.", // POLYMIND: the server keeps the newest 300, with no 30-day window (S2-24)
     offline: "Reconnect to load approval history.",
     invalidResponse: "Couldn’t load approval history. Try again.",

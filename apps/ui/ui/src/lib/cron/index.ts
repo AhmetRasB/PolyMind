@@ -39,7 +39,11 @@ import { patchCronJobDefinition } from "./job-definition.ts";
 import { loadCronJobsPage } from "./jobs-full.ts";
 import { retireCronJobsRequest } from "./jobs.ts";
 import { buildCronPayload } from "./payload.ts";
-import { cronRunNotStartedMessage, isCronRunNotStartedNotice } from "./run-feedback.ts";
+import {
+  cronRunNotStartedMessage,
+  isCronAlreadyRunning,
+  isCronRunNotStartedNotice,
+} from "./run-feedback.ts";
 import { clearCronRunsPage, loadCronRuns, retireCronRunsRequest } from "./runs.ts";
 import type { CronFormState, CronState } from "./types.ts";
 export { createInitialCronState } from "./editor-state.ts";
@@ -695,6 +699,11 @@ export async function runCronJob(
         cronRunNotStartedMessage(result),
         isCronRunNotStartedNotice(result) ? "cronNotice" : "cronError",
       );
+      const shown = state.cronActionFeedback.get(jobId);
+      if (shown && isCronAlreadyRunning(result)) {
+        // POLYMIND: cleared when this run finishes (clearFinishedRunNotice, S2-140)
+        shown.whileRunning = true;
+      }
       if ("reason" in result && result.reason === "invalid-spec") {
         await loadCronRuns(state);
       }

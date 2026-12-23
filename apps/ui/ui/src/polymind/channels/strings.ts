@@ -113,8 +113,8 @@ const S = {
   fModelAny: ["Automatic (any model)", "Otomatik (herhangi bir model)"],
   fAllow: ["Allowed senders", "İzinli göndericiler"],
   fAllowHint: [
-    "One id or username per line. Anyone else who writes to the bot gets a pairing code that you approve below. Use * to allow everyone.",
-    "Her satıra bir kimlik veya kullanıcı adı. Bota yazan diğer herkes aşağıda onaylayacağınız bir eşleştirme kodu alır. Herkese izin vermek için * yazın.",
+    "One user id per line (a user name does not work: it can change). Anyone else who writes to the bot gets a pairing code that you approve below. Use * to allow everyone.",
+    "Her satıra bir kullanıcı kimliği (kullanıcı adı geçmez: değişebilir). Bota yazan diğer herkes aşağıda onaylayacağınız bir eşleştirme kodu alır. Herkese izin vermek için * yazın.",
   ],
   fAllowEveryone: [
     "With * anyone who finds this bot can talk to your agent and use its tools. Only use it for a bot nobody else can reach.",

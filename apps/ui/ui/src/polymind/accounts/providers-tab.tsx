@@ -36,6 +36,7 @@ import {
   coolingUntil,
   customEndpointProblem,
   delistedSummary,
+  keyUnreadable,
   keyFormProblem,
   movedKeyOrder,
   needsKey,
@@ -79,6 +80,7 @@ const STATUS: Record<StatusKey, { kind: "ok" | "warn" | "danger" | "muted" | "ac
   rate_limited: { kind: "warn", label: "statusRateLimited" },
   down: { kind: "danger", label: "statusDown" },
   no_key: { kind: "muted", label: "statusNoKey" },
+  key_unreadable: { kind: "warn", label: "statusKeyUnreadable" },
   not_installed: { kind: "muted", label: "statusNotInstalled" },
   key_saved: { kind: "accent", label: "statusKeySaved" },
   needs_sign_in: { kind: "warn", label: "statusNeedsSignIn" },
@@ -510,7 +512,7 @@ function ProviderRow(props: { p: ProviderView }) {
           </span>
           <Show when={props.p.lastError && props.p.health !== "ok" && props.p.health !== "unknown"}>
             <span class="settings-row__desc pm-acc-meta pm-acc-meta--error">
-              {ta("lastError")}: {(props.p.lastError ?? "").slice(0, 200)}
+              {ta("lastError")}: {keyUnreadable(props.p) ? ta("keyUnreadableDetail") : (props.p.lastError ?? "").slice(0, 200)}
             </span>
           </Show>
         </div>

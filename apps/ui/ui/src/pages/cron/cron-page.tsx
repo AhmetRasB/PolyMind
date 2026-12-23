@@ -12,6 +12,7 @@ import { useApplication } from "../../lib/reactive/context.ts";
 import { i18nRevision } from "../../lib/reactive/i18n.ts";
 import { rememberSectionLocation, sectionLocation } from "../../lib/section-navigation.ts";
 import { createCronPage } from "./cron-page-state.ts";
+import { createCronDiscardGuard } from "./discard-guard.ts";
 import { resolveCronRouteData } from "./route-model.ts";
 import { buildCronViewProps } from "./view-props.ts";
 import { CronView } from "./view.tsx";
@@ -66,6 +67,7 @@ export function CronPageContent(props: { page: ReturnType<typeof createCronPage>
     };
   };
   const listsJobs = isNativeEmbedHost();
+  const leaveEditor = createCronDiscardGuard(() => props.page.hasUnsavedEdits()); // POLYMIND (S2-21)
   const agentId = createMemo(() => {
     revision();
     return props.page.cron().cronAgentId;
@@ -97,12 +99,15 @@ export function CronPageContent(props: { page: ReturnType<typeof createCronPage>
           {...viewProps()}
           listsJobs={listsJobs}
           runsInProgress={running()}
-          onClosePanel={() => {
-            viewProps().onClosePanel();
-            const context = props.page.context();
-            rememberSectionLocation(context.gateway, "automations", null);
-            context.replace("cron", { search: "" });
-          }}
+          onClosePanel={() =>
+            void leaveEditor(() => {
+              viewProps().onClosePanel();
+              const context = props.page.context();
+              rememberSectionLocation(context.gateway, "automations", null);
+              context.replace("cron", { search: "" });
+            })
+          }
+          onCancelEdit={() => void leaveEditor(() => viewProps().onCancelEdit())}
           canManageJob={canPresentJob}
           canCreate={canPresentCreate()}
         />

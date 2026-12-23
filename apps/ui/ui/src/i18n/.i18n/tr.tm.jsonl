@@ -13848,3 +13848,5 @@
 ["lazyView.waitingForServer","Waiting for the app to be reachable to finish loading.","Yüklemeyi bitirmek için uygulamaya yeniden ulaşılması bekleniyor.","2026-12-23T07:00:59.000Z"]
 ["devices.inventory.renameInvalid","Remove hidden or text-direction characters from the name.","Addaki gizli veya yazı yönünü değiştiren karakterleri kaldırın.","2026-12-23T07:00:59.000Z"]
 ["devices.inventory.renameTooLong","Use at most {max} characters.","En fazla {max} karakter kullanın.","2026-12-23T07:00:59.000Z"]
+["cron.form.discardMessage","Your changes to this automation are not saved yet.","Bu otomasyondaki değişiklikleriniz henüz kaydedilmedi.","2026-12-23T08:00:00.000Z"]
+["approvalHistory.capped","Only the newest {count} resolved approvals are kept.","Yalnızca en yeni {count} sonuçlandırılmış onay saklanır.","2026-12-23T08:00:00.000Z"]

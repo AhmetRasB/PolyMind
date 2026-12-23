@@ -50,7 +50,16 @@ export type ProviderLike = {
   health: string;
   auth: "api_key" | "none" | "cli_login";
   keys: { cooldownUntil: number | null; enabled: boolean }[];
+  lastError?: string | null;
 };
+
+/** The health detail pm-router writes when a saved key is in the store but the keychain does not give it back (S1-30). */
+const KEY_UNREADABLE_PREFIX = "key_unreadable";
+
+/** A saved key the system keychain could not give back: not the same as "no key added" (S1-30). */
+export function keyUnreadable(p: { health: string; keys: readonly unknown[]; lastError?: string | null }): boolean {
+  return p.health === "no_key" && p.keys.length > 0 && (p.lastError ?? "").trimStart().startsWith(KEY_UNREADABLE_PREFIX);
+}
 export type StatusKey =
   | "off"
   | "cooling"
@@ -59,6 +68,7 @@ export type StatusKey =
   | "rate_limited"
   | "down"
   | "no_key"
+  | "key_unreadable"
   | "not_installed"
   | "key_saved"
   | "needs_sign_in"
@@ -130,7 +140,7 @@ export function providerStatus(p: ProviderLike, cli: CliLike, now = Date.now()):
     case "down":
       return "down";
     case "no_key":
-      return "no_key";
+      return keyUnreadable(p) ? "key_unreadable" : "no_key";
     case "not_installed":
       return "not_installed";
     default:
@@ -479,9 +489,10 @@ const DELISTED_SHOWN = 5;
  * and how many more are hidden. Null when there are none or the server does not send them.
  */
 export function delistedSummary(
-  p: { delisted?: readonly { id: string; since: number }[] | null },
+  p: { delisted?: readonly { id: string; since: number }[] | null; delistedModels?: readonly { id: string; since: number }[] | null },
 ): { names: string[]; more: number } | null {
-  const list = (p.delisted ?? []).filter((d) => typeof d?.id === "string" && d.id.trim() !== "");
+  // the server sends `delistedModels: [{ id, ref, since }]` (polymind_accounts.rs provider_with); `delisted` is the older name
+  const list = (p.delistedModels ?? p.delisted ?? []).filter((d) => typeof d?.id === "string" && d.id.trim() !== "");
   if (list.length === 0) {
     return null;
   }

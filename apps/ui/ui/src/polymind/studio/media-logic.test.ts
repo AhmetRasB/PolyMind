@@ -115,6 +115,8 @@ describe("fillDefaultPicks", () => {
 describe("media error texts", () => {
   it("reads only known refusal codes", () => {
     expect(mediaRequestErrorCode({ details: { code: "input_is_folder" } })).toBe("input_is_folder");
+    // pm-media refuses a silent WAV before upload (check_input_file)
+    expect(mediaRequestErrorCode({ details: { code: "no_speech" } })).toBe("no_speech");
     expect(mediaRequestErrorCode({ details: { code: "something_else" } })).toBeNull();
     expect(mediaRequestErrorCode(new Error("x"))).toBeNull();
     expect(mediaRequestErrorCode(null)).toBeNull();

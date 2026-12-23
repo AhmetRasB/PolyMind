@@ -18,10 +18,13 @@ import { pm } from "./i18n.ts";
 import { recordingStatus } from "./record-global.tsx";
 import { pmr } from "./record-i18n.ts";
 import { isThisMeeting } from "./record-logic.ts";
-import { serverCode, serverError, serverText } from "./server-i18n.ts";
+import { meetingErrorText, serverCode, serverError, serverText } from "./server-i18n.ts";
 import { plainTitle } from "../chat/titles.ts";
 import {
   audioUploadLimit,
+  summaryPartShown,
+  summaryProgressOf,
+  type SummaryProgress,
   clock,
   downloadText,
   extensionForMime,
@@ -789,7 +792,19 @@ function SummarySection(props: {
   const [sessions, setSessions] = createSignal<SessionRow[]>([]);
   const [session, setSession] = createSignal("main");
   const [sending, setSending] = createSignal(false);
+  // S2-112: "part 3/9" of a summary made in pieces, from the server's progress events
+  const [progress, setProgress] = createSignal<SummaryProgress | null>(null);
   const s = () => props.meeting.summary ?? null;
+
+  gw.onEvent((event, payload) => {
+    if (event !== "polymind.meetings.event") {
+      return;
+    }
+    const p = summaryProgressOf(payload, props.meeting.id);
+    if (p) {
+      setProgress(p.state === "running" ? p : null);
+    }
+  });
   const hasTranscript = () => props.meeting.segments.length > 0;
 
   createEffect(
@@ -819,6 +834,7 @@ function SummarySection(props: {
     generating = true;
     setBusy(true);
     setFailure(null);
+    setProgress(null);
     try {
       const res = await gw.call<{ meeting: Meeting }>("polymind.meetings.summarize", {
         id: props.meeting.id,
@@ -827,16 +843,38 @@ function SummarySection(props: {
       });
       props.onChange(res.meeting);
     } catch (e) {
-      if (serverCode(e) === "MEETING_NOT_FOUND") {
+      const code = serverCode(e);
+      if (code === "MEETING_NOT_FOUND") {
         props.fail(e);
+      } else if (code === "SUMMARY_CANCELLED") {
+        showToast({ message: pm("summary.cancelled"), severity: "info" });
       } else {
         setFailure(pm("summary.failed", { message: serverError(e) }));
       }
     } finally {
       generating = false;
       setBusy(false);
+      setProgress(null);
     }
   }
+  let cancelling = false;
+  async function cancelSummary() {
+    if (cancelling) {
+      return;
+    }
+    cancelling = true;
+    try {
+      await gw.call("polymind.meetings.cancelSummary", { id: props.meeting.id });
+    } catch (e) {
+      props.fail(e);
+    } finally {
+      cancelling = false;
+    }
+  }
+  const generatingLabel = () => {
+    const p = progress();
+    return summaryPartShown(p) ? pm("summary.part", { part: p.part, parts: p.parts }) : pm("summary.generating");
+  };
   const items = () => s()?.actionItems ?? [];
   // Each change is one operation on one item, applied by the server to the list as stored now: quick clicks and other
   // tabs change their own item and never undo each other (a whole list built from the screen would).
@@ -927,8 +965,13 @@ function SummarySection(props: {
               onClick={() => void generate()}
             >
               <Icon name="wandSparkles" />
-              {busy() ? pm("summary.generating") : s() ? pm("summary.regenerate") : pm("summary.generate")}
+              {busy() ? generatingLabel() : s() ? pm("summary.regenerate") : pm("summary.generate")}
             </button>
+            <Show when={busy()}>
+              <button type="button" class="btn btn--sm" onClick={() => void cancelSummary()}>
+                {pm("summary.cancel")}
+              </button>
+            </Show>
             <Show when={s()}>
               <button type="button" class="btn btn--sm" onClick={() => setEditing(true)}>
                 <Icon name="pencil" />
@@ -1396,12 +1439,12 @@ function TranscriptSection(props: {
             </div>
           </Show>
           <Show when={m().status === "failed" && m().error}>
-            <ErrorNote message={pm("audio.failed", { message: serverText(m().error) })} />
+            <ErrorNote message={pm("audio.failed", { message: meetingErrorText(m(), getLocale() === "tr" ? "tr" : "en") })} />
           </Show>
           <Show when={savedAudioNote()}>
             <div class="meetings-progress" role="note">
               <div class="meetings-progress__text">
-                <span class="studio-note">{serverText(m().error)}</span>
+                <span class="studio-note">{meetingErrorText(m(), getLocale() === "tr" ? "tr" : "en")}</span>
               </div>
               <button type="button" class="btn btn--sm" disabled={transcribing() || usable().length === 0 || recordingNow(m())} onClick={() => void transcribeSaved()}>
                 {pm("audio.transcribeSaved")}

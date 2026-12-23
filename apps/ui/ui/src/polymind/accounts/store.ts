@@ -32,6 +32,8 @@ export type ProviderView = {
   experimental?: boolean;
   /** Models this provider listed before and no longer lists, newest first (ms since epoch). Newer servers only. */
   delisted?: { id: string; since: number }[] | null;
+  /** The same list as the server sends it (polymind_accounts.rs `delistedModels`); see logic.delistedSummary. */
+  delistedModels?: { id: string; ref?: string; since: number }[] | null;
   /** Catalog providers for Studio only (image, video, speech): no chat models. Newer servers only; see logic.providerMediaOnly. */
   mediaOnly?: boolean;
   auth: "api_key" | "none" | "cli_login";

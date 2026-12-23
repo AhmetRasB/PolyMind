@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { codeText, localizeServerError, localizeServerText, serverCode } from "./server-i18n.ts";
+import { codeText, localizeServerError, localizeServerText, meetingErrorText, serverCode } from "./server-i18n.ts";
 
 const tr = (s: string | null | undefined) => localizeServerText(s, "tr");
 
@@ -110,5 +110,21 @@ describe("every calendar error is Turkish in a Turkish window (S2-02)", () => {
   it("maps each of them", () => {
     const untranslated = [...new Set(texts)].filter((t) => localizeServerText(t, "tr") === t);
     expect(untranslated).toEqual([]);
+  });
+});
+
+describe("a silent recording (NO_SPEECH)", () => {
+  it("a refused silent file reads from its code in both languages", () => {
+    const silent = { message: "no speech was found: the recording is silent", details: { code: "NO_SPEECH" } };
+    expect(localizeServerError(silent, "en")).toBe("No speech was found: the recording is silent.");
+    expect(localizeServerError(silent, "tr")).toBe("Konuşma bulunamadı: kayıt sessiz.");
+    // an older server that sends only the text
+    expect(localizeServerError(new Error("no speech was found: the recording is silent"), "tr")).toBe("Konuşma bulunamadı: kayıt sessiz.");
+  });
+  it("a meeting that failed with NO_SPEECH shows the coded text, other codes keep the saved text", () => {
+    expect(meetingErrorText({ error: "no speech was heard", errorCode: "NO_SPEECH" }, "en")).toBe("No speech was found: the recording is silent.");
+    expect(meetingErrorText({ error: "no speech was heard", errorCode: "NO_SPEECH" }, "tr")).toBe("Konuşma bulunamadı: kayıt sessiz.");
+    expect(meetingErrorText({ error: "the transcription returned no text", errorCode: "SOMETHING_ELSE" }, "tr")).toBe("Yazıya dökme hiç metin döndürmedi.");
+    expect(meetingErrorText({ error: "meeting not found", errorCode: null }, "en")).toBe("meeting not found");
   });
 });

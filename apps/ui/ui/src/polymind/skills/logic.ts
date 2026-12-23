@@ -1,5 +1,7 @@
 // POLYMIND: pure helpers for the Skills & plugins page (no Solid, no i18n: easy to test).
 
+import { foldSearchText } from "../../lib/search-fold.ts";
+
 export type InstallFactsInput = {
   displayName: string;
   name: string;
@@ -78,9 +80,9 @@ export function installNotes(plugin: { mcpServers: readonly string[]; hooksIgnor
   return { mcpServers: [...plugin.mcpServers], hooksIgnored: plugin.hooksIgnored.length > 0 };
 }
 
-/** Text folded for a case-insensitive search that also matches Turkish capitals ("İ", "I"). */
+/** Text folded for a case-insensitive search that also matches Turkish capitals ("İ", "I"): the shared S2-15 folding. */
 function fold(text: string): string {
-  return text.toLocaleLowerCase("tr").replace(/ı/g, "i").normalize("NFKD").replace(/\u0307/g, "");
+  return foldSearchText(text);
 }
 
 type Searchable = { name: string; displayName: string; description: string; category: string | null };

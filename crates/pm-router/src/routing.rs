@@ -130,9 +130,28 @@ fn short(e: &ProviderError) -> String {
     }
 }
 
+/// A provider id typed by hand, as an id: lower case, with every Turkish i (`İ`, `I`, `ı`) as a plain `i`. Rust lowers
+/// `İ` to `i` + a combining dot, which matches no id ("GEMİNİ" typed on a Turkish keyboard means `gemini`).
+pub fn fold_provider_id(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.trim().chars() {
+        match c {
+            'İ' | 'I' | 'ı' => out.push('i'),
+            // left behind by a plain lower-casing of `İ` (lists saved by older versions)
+            '\u{307}' => {}
+            _ => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
+fn same_provider(typed: &str, id: &str) -> bool {
+    typed.trim().eq_ignore_ascii_case(id) || (!typed.is_ascii() && fold_provider_id(typed).eq_ignore_ascii_case(id))
+}
+
 /// Provider lists typed by hand ("Groq") match the id case-insensitively.
 fn has_provider(list: &[String], id: &str) -> bool {
-    list.iter().any(|p| p.trim().eq_ignore_ascii_case(id))
+    list.iter().any(|p| same_provider(p, id))
 }
 
 fn passes(m: &ModelInfo, prefs: &RoutingPrefs, needs: &Needs) -> bool {
@@ -575,7 +594,7 @@ impl Router {
             }
         }
         if !prefs.order.is_empty() {
-            let pos = |m: &ModelRef| prefs.order.iter().position(|p| p.trim().eq_ignore_ascii_case(&m.provider)).unwrap_or(usize::MAX);
+            let pos = |m: &ModelRef| prefs.order.iter().position(|p| same_provider(p, &m.provider)).unwrap_or(usize::MAX);
             out.sort_by_key(|m| pos(m)); // stable
         }
         out
@@ -1116,6 +1135,10 @@ impl Router {
             }
             None if tried.iter().any(|t| t.contains("no longer available")) && !tried.iter().any(|t| t.contains("no usable key")) => {
                 ProviderError::ModelNotFound { message: format!("{summary}. Pick another model.") }
+            }
+            // Nothing to add a key for: the provider itself is not known (deleted, or a typo in a saved target).
+            None if !tried.is_empty() && tried.iter().all(|t| t.ends_with(": unknown provider")) => {
+                ProviderError::ModelNotFound { message: format!("{summary}. That provider is not set up in Polymind; pick another model.") }
             }
             // S1-30: a key is saved but the keychain did not give it back (locked, access denied). "Add a key" would be
             // wrong: the user has one.

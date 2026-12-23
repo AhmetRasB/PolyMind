@@ -20,7 +20,7 @@ use std::time::Duration;
 use pm_types::*;
 
 pub use local::LocalRuntime;
-pub use routing::USAGE_STOPPED;
+pub use routing::{fold_provider_id, USAGE_STOPPED};
 pub use secrets::{KeyringSecrets, MemorySecrets};
 pub use state::KEYS_PREFIX;
 
@@ -45,6 +45,28 @@ pub struct ProviderTerms {
     pub media_only: bool,
 }
 
+/// The label a key is saved under (see [`Router::save_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeySlot<'a> {
+    /// The next free `key-N`.
+    Next,
+    /// This label, which must not be taken yet.
+    New(&'a str),
+    /// This label, which must exist (its key is replaced).
+    Existing(&'a str),
+    /// This label: added, or replaced when it exists.
+    Any(&'a str),
+}
+
+/// Why [`Router::save_key`] saved nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySlotError {
+    /// [`KeySlot::New`] and the label is taken.
+    Taken,
+    /// [`KeySlot::Existing`] and there is no such key.
+    Missing,
+}
+
 /// The model router. Implements [`ModelRouter`].
 pub struct Router {
     pub(crate) store: Arc<dyn Store>,
@@ -58,6 +80,9 @@ pub struct Router {
     /// Serialises "snapshot state, then write it to the store": without it a slow write of an older
     /// snapshot (refresh, a failing request) can land after a newer one and win after a restart.
     pub(crate) persist_lock: tokio::sync::Mutex<()>,
+    /// One change to the key pools at a time: "is this label free?", the keychain write and the list entry are one
+    /// step, so two windows adding the same label cannot both succeed.
+    keys_lock: tokio::sync::Mutex<()>,
     /// List a provider's models in the background after a key is added (on when background work is allowed).
     pub(crate) list_on_key_add: std::sync::atomic::AtomicBool,
 }
@@ -195,6 +220,7 @@ impl Router {
             rr: AtomicUsize::new(0),
             me: me.clone(),
             persist_lock: tokio::sync::Mutex::new(()),
+            keys_lock: tokio::sync::Mutex::new(()),
             list_on_key_add: std::sync::atomic::AtomicBool::new(background),
         });
 
@@ -377,15 +403,42 @@ impl Router {
         self.secrets.clone()
     }
 
+    /// Adds a key, or replaces the one with this label.
     pub async fn add_key(&self, provider_id: &str, label: &str, key: &str) -> PmResult<KeyInfo> {
-        self.require_config(provider_id)?;
-        let label = label.trim();
+        match self.save_key(provider_id, KeySlot::Any(label), key).await? {
+            Ok(info) => Ok(info),
+            Err(_) => Err(invalid("the key could not be saved")), // `Any` refuses no label
+        }
+    }
+
+    /// Saves a key under `slot`. The label check and the save are one step, whatever other windows do meanwhile.
+    pub async fn save_key(&self, provider_id: &str, slot: KeySlot<'_>, key: &str) -> PmResult<Result<KeyInfo, KeySlotError>> {
         let key = key.trim();
+        if key.is_empty() {
+            return Err(invalid("API key must not be empty"));
+        }
+        let guard = self.keys_lock.lock().await;
+        self.require_config(provider_id)?;
+        let labels: Vec<String> = self.st.read().unwrap().keys.get(provider_id).map(|l| l.iter().map(|k| k.label.clone()).collect()).unwrap_or_default();
+        let taken = |l: &str| labels.iter().any(|x| x == l);
+        let label = match slot {
+            KeySlot::Next => {
+                let mut n = labels.len() + 1;
+                while taken(&format!("key-{n}")) {
+                    n += 1;
+                }
+                format!("key-{n}")
+            }
+            KeySlot::New(l) | KeySlot::Existing(l) | KeySlot::Any(l) => l.trim().to_string(),
+        };
+        let label = label.as_str();
         if label.is_empty() {
             return Err(invalid("key label must not be empty"));
         }
-        if key.is_empty() {
-            return Err(invalid("API key must not be empty"));
+        match slot {
+            KeySlot::New(_) if taken(label) => return Ok(Err(KeySlotError::Taken)),
+            KeySlot::Existing(_) if !taken(label) => return Ok(Err(KeySlotError::Missing)),
+            _ => {}
         }
         self.secrets.set(provider_id, label, key).await.map_err(|e| PmError::Other(format!("storing secret failed: {e}")))?;
         let info = {
@@ -416,6 +469,7 @@ impl Router {
             st.health.remove(provider_id);
             info
         };
+        drop(guard);
         self.persist_keys(provider_id).await;
         self.persist_enabled().await?;
         if self.list_on_key_add.load(std::sync::atomic::Ordering::Relaxed) {
@@ -429,7 +483,7 @@ impl Router {
                 });
             }
         }
-        Ok(info)
+        Ok(Ok(info))
     }
 
     /// Lists one provider's models now (after a key is added; also used by the daily refresh through `refresh`).
@@ -529,6 +583,7 @@ impl Router {
         // Labels are stored trimmed (`add_key`), so a label with stray spaces must still match.
         let label = label.trim();
         let not_found = || PmError::NotFound(format!("key '{label}' of '{provider_id}'"));
+        let _keys = self.keys_lock.lock().await;
         if !self.st.read().unwrap().keys.get(provider_id).is_some_and(|l| l.iter().any(|k| k.label == label)) {
             return Err(not_found());
         }
@@ -559,6 +614,35 @@ impl Router {
                 .and_then(|l| l.iter_mut().find(|k| k.label == label))
                 .ok_or_else(|| PmError::NotFound(format!("key '{label}' of '{provider_id}'")))?;
             k.priority = priority;
+        }
+        self.persist_keys(provider_id).await;
+        Ok(())
+    }
+
+    /// Sets the order the keys are tried in, first to last, in one step. Keys `order` does not name keep their own
+    /// order after the named ones, so no two keys end up with the same priority. An unknown or repeated label changes
+    /// nothing.
+    pub async fn set_key_order(&self, provider_id: &str, order: &[String]) -> PmResult<()> {
+        {
+            let mut st = self.st.write().unwrap();
+            let list = st.keys.entry(provider_id.to_string()).or_default();
+            let mut full: Vec<String> = Vec::with_capacity(list.len());
+            for l in order {
+                if !list.iter().any(|k| &k.label == l) {
+                    return Err(PmError::NotFound(format!("key '{l}' of '{provider_id}'")));
+                }
+                if full.contains(l) {
+                    return Err(invalid(format!("key '{l}' is listed twice")));
+                }
+                full.push(l.clone());
+            }
+            let mut rest: Vec<(i32, String)> = list.iter().filter(|k| !full.contains(&k.label)).map(|k| (k.priority, k.label.clone())).collect();
+            rest.sort();
+            full.extend(rest.into_iter().map(|(_, l)| l));
+            for k in list.iter_mut() {
+                let at = full.iter().position(|l| l == &k.label).unwrap_or(full.len());
+                k.priority = (at as i32) * 10;
+            }
         }
         self.persist_keys(provider_id).await;
         Ok(())
@@ -789,6 +873,7 @@ impl Router {
 
     /// Deletes a custom provider (or reverts a built-in override), its keys and cached models.
     pub async fn delete_custom_provider(&self, provider_id: &str) -> PmResult<()> {
+        let _keys = self.keys_lock.lock().await;
         let (labels, overrides_builtin): (Vec<String>, bool) = {
             let mut st = self.st.write().unwrap();
             let before = st.custom.len();

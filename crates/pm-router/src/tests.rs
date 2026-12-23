@@ -1686,3 +1686,93 @@ async fn a_saved_key_the_keychain_cannot_read_is_not_reported_as_missing() {
     let e = r2.chat_stream(&model_target("openai/gpt-6.3-astra", &[]), &RoutingPrefs { only: vec!["openai".into()], ..prefs() }, req("x"), CancellationToken::new()).await.err().unwrap();
     assert!(!e.to_string().contains("keychain"), "{e}");
 }
+
+/// QA7: "GEMİNİ" typed on a Turkish keyboard is `gemini`, also in lists an older version saved with a combining dot.
+#[tokio::test]
+async fn provider_lists_understand_turkish_capitals() {
+    assert_eq!(crate::fold_provider_id(" GEMİNİ "), "gemini");
+    assert_eq!(crate::fold_provider_id("NVIDIA"), "nvidia");
+    assert_eq!(crate::fold_provider_id("nvıdıa"), "nvidia");
+    assert_eq!(crate::fold_provider_id(&"GEMİNİ".to_lowercase()), "gemini");
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("gemini", "a", "k").await.unwrap();
+    r.add_key("groq", "a", "k").await.unwrap();
+    let auto = RouteTarget::Auto { tags: vec!["free".into()] };
+    for typed in ["GEMİNİ".to_string(), "GEMİNİ".to_lowercase()] {
+        let only = RoutingPrefs { only: vec![typed.clone()], ..prefs() };
+        let (m, _s) = r.chat_stream(&auto, &only, req("x"), CancellationToken::new()).await.unwrap_or_else(|e| panic!("{typed:?}: {e}"));
+        assert_eq!(m.provider, "gemini");
+        let order = RoutingPrefs { order: vec![typed.clone()], ..prefs() };
+        assert_eq!(r.first_candidate(&auto, &order, false).await.unwrap().provider, "gemini");
+        let ignore = RoutingPrefs { only: vec!["gemini".into()], ignore: vec![typed], ..prefs() };
+        assert_eq!(r.first_candidate(&auto, &ignore, false).await, None);
+    }
+}
+
+/// QA7: the label check and the save are one step, so of several windows adding one label only one succeeds, and
+/// unnamed keys added at once all get their own label.
+#[tokio::test]
+async fn keys_added_at_the_same_time_do_not_replace_each_other() {
+    /// A keychain that lets other tasks run in the middle of a write.
+    #[derive(Default)]
+    struct Slow(MemorySecrets);
+    #[async_trait]
+    impl SecretStore for Slow {
+        async fn get(&self, p: &str, l: &str) -> Option<String> {
+            self.0.get(p, l).await
+        }
+        async fn set(&self, p: &str, l: &str, s: &str) -> Result<(), String> {
+            for _ in 0..5 {
+                tokio::task::yield_now().await;
+            }
+            self.0.set(p, l, s).await
+        }
+        async fn delete(&self, p: &str, l: &str) -> Result<(), String> {
+            self.0.delete(p, l).await
+        }
+    }
+    let secrets = Arc::new(Slow::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let r = Router::build(Arc::new(MemStore::default()), secrets.clone(), factory, Router::builtin_catalog(), false).await.unwrap();
+    let (a, b) = tokio::join!(r.save_key("groq", crate::KeySlot::New("dbl"), "first-key"), r.save_key("groq", crate::KeySlot::New("dbl"), "second-key"));
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert!(a.is_ok());
+    assert_eq!(b.unwrap_err(), crate::KeySlotError::Taken);
+    assert_eq!(secrets.get("groq", "dbl").await.as_deref(), Some("first-key"));
+
+    let six = futures::future::join_all((0..6).map(|i| {
+        let r = r.clone();
+        async move { r.save_key("mistral", crate::KeySlot::Next, &format!("key-value-{i}")).await.unwrap().unwrap().label }
+    }))
+    .await;
+    let distinct: std::collections::HashSet<&String> = six.iter().collect();
+    assert_eq!(distinct.len(), 6, "{six:?}");
+
+    assert_eq!(r.save_key("groq", crate::KeySlot::Existing("ghost"), "k").await.unwrap().unwrap_err(), crate::KeySlotError::Missing);
+    assert!(r.save_key("groq", crate::KeySlot::Existing("dbl"), "third-key").await.unwrap().is_ok());
+}
+
+/// QA7: a partial order puts the keys it leaves out after the named ones, each with its own priority.
+#[tokio::test]
+async fn a_partial_key_order_leaves_no_equal_priorities() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    for l in ["a", "b", "c"] {
+        r.add_key("groq", l, "k").await.unwrap();
+    }
+    r.set_key_order("groq", &["c".to_string()]).await.unwrap();
+    let mut keys = r.list_providers().await.into_iter().find(|s| s.config.id == "groq").unwrap().keys;
+    keys.sort_by_key(|k| k.priority);
+    assert_eq!(keys.iter().map(|k| (k.label.as_str(), k.priority)).collect::<Vec<_>>(), [("c", 0), ("a", 10), ("b", 20)]);
+    assert!(r.set_key_order("groq", &["a".into(), "ghost".into()]).await.is_err());
+    assert!(r.set_key_order("groq", &["a".into(), "a".into()]).await.is_err());
+}
+
+/// QA7: a model of a provider that does not exist is "model not found", not "authentication failed, add a key".
+#[tokio::test]
+async fn an_unknown_provider_is_not_an_authentication_error() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let p = RoutingPrefs { allow_fallbacks: false, ..prefs() };
+    let e = r.chat_stream(&model_target("nope/nope", &[]), &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(e, ProviderError::ModelNotFound { .. }), "{e:?}");
+    assert!(!e.to_string().contains("API key"), "{e}");
+}

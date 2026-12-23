@@ -89,7 +89,19 @@ pub(crate) fn env_key(cfg: &ProviderConfig) -> Option<String> {
     }
 }
 
+/// Set by the demo server, which runs no host program (`ui_dev --demo`).
+const DEMO_NO_SPAWN_ENV: &str = "PM_UI_DEMO_NO_SPAWN";
+
 pub(crate) fn cli_installed(cfg: &ProviderConfig) -> bool {
+    cli_installed_in(cfg, std::env::var_os(DEMO_NO_SPAWN_ENV).is_some_and(|v| v == "1"))
+}
+
+/// In the demo no CLI counts as installed: the CLI page says "not installed" there, and routing, the model list and
+/// the aliases must agree with it (the usual install folders would still find the host's own CLIs).
+fn cli_installed_in(cfg: &ProviderConfig, demo: bool) -> bool {
+    if demo {
+        return false;
+    }
     match cfg.cli_command.as_deref() {
         Some(c) => which::which_in(c, Some(cli_search_path()), std::env::current_dir().unwrap_or_default()).is_ok(),
         None => false,
@@ -494,7 +506,7 @@ mod chat_filter_tests {
 
 #[cfg(test)]
 mod cli_path_tests {
-    use super::augment_cli_path;
+    use super::{augment_cli_path, cli_installed_in};
     use std::path::PathBuf;
 
     #[cfg(unix)]
@@ -518,6 +530,24 @@ mod cli_path_tests {
         assert!(!dirs.contains(&home.join(".cargo/bin")), "missing folders are not added");
         assert_eq!(find(&long), Some(cli));
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_demo_has_no_installed_cli() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("pm-router-cli-demo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cli = dir.join("pm-fake-agent-cli");
+        std::fs::write(&cli, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cfg: pm_types::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "id": "fake-cli", "displayName": "Fake", "kind": "cli_bridge", "tier": "subscription", "auth": "cli_login", "cliCommand": cli.to_string_lossy()
+        }))
+        .unwrap();
+        assert!(cli_installed_in(&cfg, false));
+        assert!(!cli_installed_in(&cfg, true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -17,16 +17,18 @@ fn provider(server: &str) -> String {
     format!("mcp:{server}")
 }
 
-/// Env names that carry credentials. Plain settings (paths, flags, log levels) stay readable in the saved list.
-fn env_is_secret(name: &str) -> bool {
+/// Variables that carry credentials: by their name, or because the value is an address with a password. Plain settings
+/// (paths, flags, log levels) stay readable in the saved list. A value that is kept in the keychain already counts.
+fn env_is_secret(name: &str, value: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["key", "token", "secret", "password", "passwd", "credential", "auth", "bearer", "cookie", "session"].iter().any(|w| n.contains(w))
+    // (this list may only grow: a stored reference must stay known)
+    value == SENTINEL || crate::is_secret_name(name) || crate::mask_text(value) != value || ["key", "token", "secret", "password", "passwd", "credential", "auth", "bearer", "cookie", "session"].iter().any(|w| n.contains(w))
 }
 
 /// Every `(label, value)` that must be sealed. HTTP header values are always sealed.
 fn secret_slots(cfg: &mut McpServerConfig) -> Vec<(String, &mut String)> {
     match &mut cfg.transport {
-        McpTransport::Stdio { env, .. } => env.iter_mut().filter(|(k, _)| env_is_secret(k)).map(|(k, v)| (format!("env:{k}"), v)).collect(),
+        McpTransport::Stdio { env, .. } => env.iter_mut().filter(|(k, v)| env_is_secret(k, v)).map(|(k, v)| (format!("env:{k}"), v)).collect(),
         McpTransport::StreamableHttp { headers, .. } | McpTransport::Sse { headers, .. } => {
             headers.iter_mut().map(|(k, v)| (format!("header:{k}"), v)).collect()
         }
@@ -93,9 +95,13 @@ pub(crate) fn redact(cfg: &mut McpServerConfig) {
             *value = REDACTED.to_string();
         }
     }
-    // an address may hold a password or a token too
-    if let McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } = &mut cfg.transport {
-        *url = crate::mask_url(url);
+    // an address or a command line may hold a password or a token too
+    match &mut cfg.transport {
+        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => *url = crate::mask_url(url),
+        McpTransport::Stdio { command, args, .. } => {
+            *args = crate::mask_args(command, args);
+            *command = crate::mask_command(command);
+        }
     }
 }
 

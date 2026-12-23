@@ -91,6 +91,9 @@ describe("MCP edit form (S2-157)", () => {
     expect(mcpEditProblem(remote, { ...web, url: "" })).toEqual({ problem: "badAddress" });
     expect(mcpEditProblem(remote, { ...web, url: "ftp://example.invalid" })).toEqual({ problem: "badAddress" });
     expect(mcpEditProblem(remote, { ...web, url: `${web.url}&y=2` })).toEqual({ problem: "hiddenAddress" });
+    // one dot of the mask was deleted
+    const cut = web.url.replace(SECRET_MASK, SECRET_MASK.slice(1));
+    expect(mcpEditProblem(remote, { ...web, url: cut })).toEqual({ problem: "hiddenAddress" });
     const added = addEditRow(form);
     expect(mcpEditProblem(command, added)).toBeNull();
     expect(mcpEditProblem(command, setEditRow(added, 2, { value: "x" }))).toEqual({ problem: "rowNoName", row: 2 });
@@ -107,10 +110,12 @@ describe("MCP edit form (S2-157)", () => {
   });
 
   it("knows the server's refusal of an outdated review", () => {
-    const rust = readFileSync(new URL("../../../../../../crates/pm-ui-server/src/methods/polymind_studio.rs", import.meta.url), "utf8");
-    const text = "the confirmed command line does not match the one that will run; review it again";
-    expect(rust).toContain(text);
-    expect(isStaleReview(text)).toBe(true);
+    const refused = (message: string, code?: string) => Object.assign(new Error(message), code ? { details: { code } } : {});
+    expect(isStaleReview(refused("onaylanan komut satırı artık aynı değil", "MCP_REVIEW_STALE"))).toBe(true);
+    // a server without the code
+    expect(isStaleReview(refused("the confirmed command line does not match the one that will run; review it again"))).toBe(true);
+    expect(isStaleReview(refused("enter the hidden parts again", "MCP_VALUE_NEEDED"))).toBe(false);
+    expect(isStaleReview(null)).toBe(false);
   });
 });
 

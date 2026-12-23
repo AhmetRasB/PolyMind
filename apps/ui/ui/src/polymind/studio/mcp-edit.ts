@@ -2,6 +2,7 @@
 // from, what it sends to `polymind.mcp.updatePreview` / `polymind.mcp.update`, and what must be fixed first.
 // Stored secrets never reach this window: the server sends a mask in their place. The form shows such a value as an
 // empty field; a field left empty sends the mask back, which the server reads as "keep the stored value".
+import { serverDetailCode } from "../common/server-errors.ts";
 
 /** The server's stand-in for a stored secret (pm-mcp config.rs `MASK`). */
 export const SECRET_MASK = "\u2022".repeat(6);
@@ -92,6 +93,9 @@ export function setEditRow(form: McpEditForm, id: number, change: { key?: string
 /** A row that was added and not filled in: it is ignored. */
 const isBlank = (r: McpEditRow) => !r.stored && !r.key.trim() && !r.value;
 
+/** A dot of the mask: an address that was typed has none, also when a part of the mask was deleted. */
+const MASK_DOT = "\u2022";
+
 /** The first thing to fix before the review, with the row it is about. */
 export function mcpEditProblem(src: McpEditSource, form: McpEditForm): { problem: McpEditProblem; row?: number } | null {
   if (form.kind === "command") {
@@ -103,7 +107,7 @@ export function mcpEditProblem(src: McpEditSource, form: McpEditForm): { problem
     if (!/^https?:\/\/\S+$/u.test(form.url.trim())) {
       return { problem: "badAddress" };
     }
-    if (form.url.includes(SECRET_MASK)) {
+    if (form.url.includes(MASK_DOT)) {
       return { problem: "hiddenAddress" };
     }
   }
@@ -161,6 +165,11 @@ export function mcpEditDirty(src: McpEditSource, form: McpEditForm): boolean {
 }
 
 /** The server changed between the review and the save, so what was reviewed is not what would run. */
-export function isStaleReview(message: string): boolean {
-  return message.includes("the confirmed command line does not match");
+export function isStaleReview(error: unknown): boolean {
+  if (serverDetailCode(error) === "MCP_REVIEW_STALE") {
+    return true;
+  }
+  // a server without the code: its English text
+  const message = (error as { message?: unknown } | null)?.message;
+  return typeof message === "string" && message.includes("the confirmed command line does not match");
 }

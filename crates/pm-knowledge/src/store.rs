@@ -10,6 +10,8 @@ use sha2::{Digest, Sha256};
 
 use crate::embed::{dot_blob, normalize, to_blob, Embedder};
 use crate::extract::{classify, extract_file};
+use pm_remote_proto::names::clean_name;
+
 use crate::text::{chunk_text, fold, fts_query, neutralize_tags, strip_unreadable, truncate_chars, RawChunk};
 use crate::types::*;
 
@@ -203,7 +205,10 @@ impl KnowledgeStore {
     /// memory of the same scope already has this text.
     pub async fn update_memory(&self, id: &str, content: &str) -> PmResult<Memory> {
         let content = strip_unreadable(content).trim().to_string();
-        if content.is_empty() || content.chars().count() > 2000 {
+        if content.is_empty() {
+            return Err(PmError::Invalid("memory content is empty".into()));
+        }
+        if content.chars().count() > 2000 {
             return Err(PmError::Invalid("memory content must be 1-2000 characters".into()));
         }
         let id = id.to_string();
@@ -444,7 +449,8 @@ impl KnowledgeStore {
     // ───────────────────────── collections ─────────────────────────
 
     pub async fn create_collection(&self, name: &str, description: &str) -> PmResult<Collection> {
-        let name = strip_unreadable(name).replace(['\n', '\t'], " ").trim().to_string();
+        // the shared name rule; line breaks and wide blanks become spaces first, so the words around them stay apart
+        let name = clean_name(&strip_unreadable(name).replace(['\n', '\t'], " "), usize::MAX).unwrap_or_default();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(PmError::Invalid("collection name must be 1-80 characters".into()));
         }

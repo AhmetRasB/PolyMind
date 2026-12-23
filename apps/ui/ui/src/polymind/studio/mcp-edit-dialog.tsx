@@ -72,7 +72,7 @@ export function EditServerDialog(props: {
     if (/^(?:not found: |unknown )MCP server\b/u.test(message)) {
       setError(ps("mcp.err.gone"));
       props.onStale();
-    } else if (isStaleReview(message)) {
+    } else if (isStaleReview(err)) {
       setReview(null);
       setError(ps("mcp.edit.stale"));
       props.onStale();
@@ -203,7 +203,7 @@ export function EditServerDialog(props: {
               when={remote}
               fallback={
                 <>
-                  <Field label={ps("mcp.command")}>
+                  <Field label={ps("mcp.command")} hint={(source.command ?? "").includes(SECRET_MASK) ? ps("mcp.edit.hiddenPart") : undefined}>
                     <input
                       class="settings-input"
                       type="text"

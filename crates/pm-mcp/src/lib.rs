@@ -3,6 +3,7 @@
 
 mod config;
 mod conn;
+mod mask;
 mod naming;
 mod server;
 mod tool;
@@ -19,7 +20,8 @@ use pm_types::{
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
-pub use config::{builtin_catalog_json, check_name, escape_hidden, is_hidden_char, is_secret_name, mask_url, mask_urls_in, parse_import, parse_import_each, BadServer, MASK};
+pub use config::{builtin_catalog_json, check_name, escape_hidden, is_hidden_char, parse_import, parse_import_each, BadServer, MASK, SERVER_NAME_MAX};
+pub use mask::{has_mask, is_secret_name, keep_args, mask_args, mask_command, mask_text, mask_url, mask_urls_in};
 pub use naming::{sanitize_segment, tool_name};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
@@ -86,10 +88,10 @@ impl Entry {
                 .collect(),
             resources: self.resources,
             prompts: self.prompts,
-            // a server's own messages may quote its address, password included
-            error: self.error.as_deref().map(mask_urls_in),
+            // a server's own messages may quote its address or its key
+            error: self.error.as_deref().map(mask_text),
             changed_tools: self.changed.clone(),
-            stderr_tail: self.stderr.lock().map(|b| b.iter().map(|l| mask_urls_in(l)).collect()).unwrap_or_default(),
+            stderr_tail: self.stderr.lock().map(|b| b.iter().map(|l| mask_text(l)).collect()).unwrap_or_default(),
         }
     }
 
@@ -407,7 +409,7 @@ impl McpManager {
             let mut next: Vec<String> = Vec::new();
             let mut added: Vec<(String, String)> = Vec::new();
             for t in tools {
-                let readable = !t.trim().is_empty() && !t.chars().any(is_hidden_char);
+                let readable = pm_remote_proto::names::valid_name(t, usize::MAX).is_some() && !t.chars().any(is_hidden_char);
                 if e.cfg.auto_approve.contains(t) {
                     // an unreadable name saved by an older version is dropped
                     if readable {
@@ -537,15 +539,25 @@ impl McpManager {
 
     /// Insert or replace a config, persist and kick off (re)start without waiting.
     async fn upsert(self: &Arc<Self>, mut cfg: McpServerConfig) -> PmResult<String> {
-        cfg.name = cfg.name.trim().to_string();
-        if cfg.name.is_empty() {
+        let given = std::mem::take(&mut cfg.name);
+        let name = given.trim().to_string();
+        if name.is_empty() {
             return Err(PmError::Invalid("server name must not be empty".into()));
         }
-        let name = cfg.name.clone();
+        cfg.name = name.clone();
         let mut replaced: Option<McpServerConfig> = None;
         {
             let mut g = self.lock();
-            match g.iter_mut().find(|e| e.cfg.name == name) {
+            let current = g.iter_mut().find(|e| e.cfg.name == name);
+            // " fs " is not an edit of "fs": the caller took it for another server
+            if current.is_some() && given != name {
+                return Err(config::BadServer::DuplicateName(name).into());
+            }
+            // Every way to save ends here: the mask shown instead of a secret is never stored as the secret.
+            if config::holds_mask(&cfg.transport) && current.as_ref().is_none_or(|e| e.cfg.transport != cfg.transport) {
+                return Err(config::BadServer::MaskedValue(name).into());
+            }
+            match current {
                 // (a server saved with such a name by an older version can still be edited and removed)
                 Some(e) => {
                     e.stop();
@@ -1124,13 +1136,13 @@ mod tests {
         let ev = events.clone();
         let m = McpManager::new(Arc::new(MemStore::default()), EventSink::new(move |e| ev.lock().unwrap().push(e))).await;
         m.import_json(
-            r#"{"mcpServers":{"gh":{"command":"nonexistent-cmd","disabled":true,"env":{"GITHUB_TOKEN":"ghp_fake_value","LOG":"debug"}},
+            r#"{"mcpServers":{"gh":{"command":"nonexistent-cmd","disabled":true,"args":["--api-key","fake-arg"],"env":{"GITHUB_TOKEN":"ghp_fake_value","LOG":"debug"}},
                 "web":{"url":"http://localhost:1/mcp","disabled":true,"headers":{"Authorization":"Bearer fake-header"}}}}"#,
         )
         .await
         .unwrap();
         let all = format!("{:?}", events.lock().unwrap());
-        assert!(!all.contains("ghp_fake_value") && !all.contains("fake-header"), "{all}");
+        assert!(!all.contains("ghp_fake_value") && !all.contains("fake-header") && !all.contains("fake-arg"), "{all}");
         assert!(all.contains("[redacted]") && all.contains("debug"), "{all}");
         // the manager itself still starts the server with the real value
         assert!(matches!(&m.lock().iter().find(|e| e.cfg.name == "gh").unwrap().cfg.transport,
@@ -1183,6 +1195,35 @@ mod tests {
         let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
         assert!(m.save(stdio("a\u{202E}b", false, &[])).await.is_err());
         assert!(m.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_mask_or_a_name_with_spaces_never_replaces_a_server() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        m.save(stdio("fs", false, &[])).await.unwrap();
+        assert!(m.save(stdio(" fs ", false, &[])).await.unwrap_err().to_string().contains("already a tool server named 'fs'"));
+        let mut masked = stdio("fs", false, &[]);
+        masked.transport = McpTransport::Stdio { command: "x".into(), args: vec!["--token".into(), MASK.into()], env: Default::default() };
+        assert!(m.save(masked).await.is_err());
+        assert_eq!(m.list().await[0].config, stdio("fs", false, &[]));
+    }
+
+    /// Every variable the screens hide is kept in the keychain too, also one whose value is an address with a password.
+    #[tokio::test]
+    async fn hidden_values_are_kept_in_the_secret_store() {
+        let store = Arc::new(MemStore::default());
+        let vault = Arc::new(Vault::default());
+        let m = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        let env: BTreeMap<String, String> = [("GH_PASS", "fake-1"), ("DATABASE_URL", "postgres://me:fake-2@db/x"), ("MODE", "fast")].map(|(k, v)| (k.to_string(), v.to_string())).into();
+        let mut cfg = stdio("a", false, &[]);
+        cfg.transport = McpTransport::Stdio { command: "nonexistent-cmd".into(), args: vec![], env: env.clone() };
+        m.save(cfg).await.unwrap();
+        let raw = store.kv_get("mcp/servers").await.unwrap().unwrap().to_string();
+        assert!(!raw.contains("fake-") && raw.contains("fast"), "{raw}");
+        let m2 = McpManager::with_secrets(store, EventSink::noop(), vault.clone()).await;
+        assert!(matches!(&m2.list().await[0].config.transport, McpTransport::Stdio { env: e, .. } if *e == env));
+        m2.delete("a").await.unwrap();
+        assert!(vault.0.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

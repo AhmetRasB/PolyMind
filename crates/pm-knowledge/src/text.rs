@@ -1,5 +1,7 @@
 //! Text utilities: folding (Turkish aware), query tokenisation, chunking.
 
+use pm_remote_proto::names::{clean_name, is_hidden_char};
+
 /// Case/diacritic folding applied to both indexed text and queries.
 /// Handles the Turkish dotted/dotless i family (`İ`, `I`, `ı` -> `i`);
 /// remaining diacritics are removed by the FTS5 `unicode61` tokenizer.
@@ -21,7 +23,6 @@ pub fn fold(s: &str) -> String {
 pub fn strip_unreadable(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut in_flag = false;
-    let mut visible = false;
     for c in s.replace("\r\n", "\n").chars() {
         let tag = matches!(c, '\u{E0020}'..='\u{E007F}');
         in_flag = c == '\u{1F3F4}' || (in_flag && tag);
@@ -31,20 +32,17 @@ pub fn strip_unreadable(s: &str) -> String {
             // a blank as wide as a letter: a space, so the words around it stay apart
             '\u{2800}' | '\u{3164}' | '\u{FFA0}' => out.push(' '),
             _ if tag && in_flag => out.push(c),
-            '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
-            | '\u{FE00}'..='\u{FE0D}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}' => {}
-            _ if c.is_control() => {}
-            _ => {
-                visible |= !c.is_whitespace() && !matches!(c, '\u{200C}'..='\u{200F}' | '\u{061C}' | '\u{FE0E}' | '\u{FE0F}');
-                out.push(c);
-            }
+            // these belong to the text around them
+            '\u{200C}'..='\u{200F}' | '\u{061C}' | '\u{FE0E}' | '\u{FE0F}' => out.push(c),
+            _ if is_hidden_char(c) => {}
+            _ => out.push(c),
         }
     }
-    if visible {
-        out
-    } else {
-        String::new()
+    // nothing to see but joiners, direction marks or an accent
+    if clean_name(&out, usize::MAX).is_none() {
+        out.clear();
     }
+    out
 }
 
 const STOP: &[&str] = &[
@@ -298,9 +296,11 @@ mod tests {
         assert_eq!(strip_unreadable("a\u{0}b\u{202E}c\u{200B}d\u{2066}e\u{FEFF}\u{7}"), "abcde");
         assert_eq!(strip_unreadable("one\r\ntwo\rthree\tx"), "one\ntwo\nthree\tx");
         assert_eq!(strip_unreadable("a\u{3164}b\u{E0041}c\u{AD}d\u{34F}e\u{2028}f"), "a bcde\nf");
-        for nothing in ["\u{3164}", "\u{200D}\u{FE0F}", " \u{2060}\n\u{AD}", "\u{E0041}"] {
+        for nothing in ["\u{3164}", "\u{200D}\u{FE0F}", " \u{2060}\n\u{AD}", "\u{E0041}", "\u{0301}", "\u{FFFC}"] {
             assert_eq!(strip_unreadable(nothing), "", "{nothing:?}");
         }
+        // every character of the shared rule, not a copy of its list
+        assert_eq!(strip_unreadable("a\u{FFFC}b\u{1D173}c\u{FDD0}d\u{13430}e\u{1BCA0}f"), "abcdef");
         // emoji sequences and joiners stay whole
         for ok in ["\u{2764}\u{FE0F}", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} maç", "👨\u{200D}👩\u{200D}👧 ağaç İş", "می\u{200C}خواهم"] {
             assert_eq!(strip_unreadable(ok), ok);

@@ -671,3 +671,23 @@ async fn editing_never_creates_a_duplicate_in_the_same_scope() {
     assert_eq!(s.update_memory(&a.id, "I prefer short answers").await.unwrap().id, a.id);
     assert_eq!(s.list_memories(None, false).await.unwrap().len(), 2);
 }
+
+#[tokio::test]
+async fn collection_names_follow_the_shared_name_rule() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    for (given, saved) in [("No\u{200C}te\u{FFFC}s", "Notes"), ("bir\niki\u{3164}üç", "bir iki üç"), ("👩\u{200D}💻 İş", "👩\u{200D}💻 İş")] {
+        assert_eq!(s.create_collection(given, "").await.unwrap().name, saved);
+    }
+    for nothing in ["\u{0301}", "\u{200D}", " \u{FFFC} ", ""] {
+        let e = s.create_collection(nothing, "").await.unwrap_err().to_string();
+        assert!(e.contains("1-80 characters"), "{nothing:?}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn an_empty_edit_of_a_memory_is_not_called_too_long() {
+    let s = KnowledgeStore::open_in_memory().unwrap();
+    let m = s.remember(None, "Prefers tea", &[]).await.unwrap();
+    assert!(s.update_memory(&m.id, "\u{200B}\u{0301}").await.unwrap_err().to_string().contains("is empty"));
+    assert!(s.update_memory(&m.id, &"x".repeat(2001)).await.unwrap_err().to_string().contains("1-2000"));
+}

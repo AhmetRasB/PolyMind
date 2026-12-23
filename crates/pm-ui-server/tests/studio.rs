@@ -351,7 +351,8 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let mut r = edit.clone();
     r["confirmed"] = json!(true);
     r["confirmedCommand"] = json!("definitely-not-installed --old");
-    assert_eq!(c.request_raw("polymind.mcp.update", r.clone()).await["ok"], false, "a stale command line is refused");
+    let stale = c.request_raw("polymind.mcp.update", r.clone()).await;
+    assert_eq!(stale["error"]["details"]["code"], "MCP_REVIEW_STALE", "a stale command line is refused: {stale}");
     r["confirmedCommand"] = pv["commandLine"].clone();
     let up = c.request("polymind.mcp.update", r).await;
     assert_eq!(up["changed"], true);
@@ -379,6 +380,70 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let r = c.request_raw("polymind.mcp.updatePreview", json!({ "name": "web", "url": "ftp://example.invalid" })).await;
     assert_eq!(r["ok"], false);
     assert_eq!(c.request_raw("polymind.mcp.updatePreview", json!({ "name": "nope" })).await["ok"], false);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn secrets_in_arguments_are_hidden_everywhere_and_kept_by_an_edit() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let args = json!(["--api-key", "SEKRET1", "--token=SEKRET2", "https://a:SEKRET3$x@h.invalid/", "https://b:SEKRET4@h.invalid/", "--header", "Authorization: Bearer SEKRET5", "--n", "1"]);
+    let doc = json!({ "mcpServers": {
+        "s": { "command": "definitely-not-installed", "args": args, "env": { "GH_PASS": "SEKRET6", "MODE": "fast" }, "disabled": true },
+        "w": { "url": "https://h.invalid/a;token=SEKRET7?next=https://u:SEKRET8@g.invalid/", "headers": { "X-Sig": "SEKRET9" }, "disabled": true },
+    } }).to_string();
+    let pv = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
+    let line = pv["servers"].as_array().unwrap().iter().find(|s| s["name"] == "s").unwrap()["commandLine"].clone();
+    let done = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": [line] })).await;
+    let list = c.request("polymind.mcp.list", json!({})).await;
+    for shown in [&pv, &done, &list] {
+        assert!(!shown.to_string().contains("SEKRET") && shown.to_string().contains("fast"), "{shown}");
+    }
+
+    let stored = || async {
+        let saved = h.store.kv_get("mcp/servers").await.unwrap().unwrap();
+        saved.as_array().unwrap().iter().find(|s| s["name"] == "s").unwrap()["transport"]["args"].clone()
+    };
+    let shown = list["servers"].as_array().unwrap().iter().find(|s| s["name"] == "s").unwrap()["edit"]["args"].clone();
+    // one argument changed: the hidden ones stay what they are
+    let (mut sent, mut want) = (shown.clone(), args.clone());
+    sent[7] = json!("2");
+    want[7] = json!("2");
+    let pv = c.request("polymind.mcp.updatePreview", json!({ "name": "s", "args": sent })).await;
+    assert!(!pv.to_string().contains("SEKRET"), "{pv}");
+    let up = c.request("polymind.mcp.update", json!({ "name": "s", "args": sent, "confirmed": true, "confirmedCommand": pv["commandLine"] })).await;
+    assert!(!up.to_string().contains("SEKRET"), "{up}");
+    assert_eq!(stored().await, want);
+    // one of two addresses that look the same, a cut mask, a mask in the command or in a value: refused
+    let cut = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+    for bad in [json!({ "args": [shown[4]] }), json!({ "args": ["--api-key", cut] }), json!({ "command": format!("x {cut}") }), json!({ "env": { "GH_PASS": format!("a{cut}") } })] {
+        let mut p = bad.clone();
+        p["name"] = json!("s");
+        let r = c.request_raw("polymind.mcp.updatePreview", p).await;
+        assert_eq!(r["error"]["details"]["code"], "MCP_VALUE_NEEDED", "{bad}: {r}");
+    }
+    assert_eq!(stored().await, want);
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn an_import_reports_a_name_that_differs_only_by_spaces() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.window.setLanguage", json!({ "locale": "tr" })).await;
+    let doc = r#"{"mcpServers":{"dup":{"command":"one","disabled":true}," dup ":{"command":"two","disabled":true}}}"#;
+    let pv = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
+    assert_eq!(pv["servers"].as_array().unwrap().len(), 1, "{pv}");
+    assert_eq!(pv["invalid"][0]["code"], "server_name_duplicate", "{pv}");
+    assert!(pv["invalid"][0]["message"].as_str().unwrap().ends_with("adında bir araç sunucusu zaten var"), "{pv}");
+    // everything at once is refused; the chosen one is saved
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["one", "two"] })).await;
+    assert_eq!(r["error"]["details"]["code"], "server_name_duplicate", "{r}");
+    let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["dup"], "confirmedCommands": ["two"] })).await;
+    assert_eq!(r["error"]["details"]["code"], "MCP_REVIEW_STALE", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("Onaylanan komut"), "{r}");
+    let r = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["dup"], "confirmedCommands": ["one"] })).await;
+    assert_eq!(r["servers"][0]["commandLine"], "one", "{r}");
     h.server.stop().await;
 }
 
@@ -636,6 +701,7 @@ async fn library_changes_reach_the_other_window_and_refusals_are_coded() {
         ("polymind.knowledge.createCollection", json!({ "name": "x".repeat(200) }), "collection_name"),
         ("polymind.knowledge.deleteCollection", json!({ "collection": "nope" }), "unknown_collection"),
         ("polymind.knowledge.addPath", json!({ "collection": "nope", "path": doc.to_string_lossy() }), "unknown_collection"),
+        ("polymind.knowledge.createCollection", json!({ "name": "\u{0301}" }), "collection_name"),
         ("polymind.memory.add", json!({ "content": "x".repeat(3000) }), "too_long"),
     ] {
         let r = a.request_raw(method, params).await;

@@ -459,6 +459,8 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
         return Err(e.with_details(json!({ "code": "retry_removes_messages", "reason": "retry_removes_messages", "removes": removes })));
     }
 
+    // the role is settled before anything is removed: a refusal here leaves the chat as it was
+    crate::methods::feat_access::roles::before_run(ctx, sid).await?;
     // A summary that covers the message or something after it would bring removed text back to the model.
     let summary_key = format!("engine:summary:{sid}");
     if let Some(sum) = store.kv_get(&summary_key).await? {
@@ -476,7 +478,6 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
     ctx.bump_epoch(sid).await;
     ctx.emit_session_changed(session, "rewind").await;
 
-    crate::methods::feat_access::roles::before_run(ctx, sid).await?;
     let engine_run = ctx.deps.engine.regenerate(sid, None).await?;
     // The engine names this run itself, so its first event may have been seen already; then it keeps that id.
     // (runs before pending: the order `ensure_run` locks them in)

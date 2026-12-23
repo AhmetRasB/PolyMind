@@ -596,9 +596,17 @@ impl Engine {
                 cwd: parent.cwd.as_ref().map(|p| p.display().to_string()),
             })
             .await?;
+        // The marks of the messages ("Stopped", the model that answered instead, the numbers under a reply) go with them,
+        // each before its message: whoever reads the message also sees the mark.
+        let mut marks = msgmeta::load_session(&*self.deps.store, &parent.id).await;
         for m in &msgs[..=idx] {
             let mut c = m.clone();
             c.id = new_id();
+            if let Some(serde_json::Value::Object(facts)) = marks.remove(&m.id) {
+                for (field, value) in facts {
+                    msgmeta::put(&*self.deps.store, &child.id, &c.id, &field, value).await;
+                }
+            }
             self.deps.store.append_message(&child.id, &c).await?;
         }
         let (child, ()) = self.update_session(&child.id, |c| c.updated_at = now_ms()).await?;
@@ -608,10 +616,16 @@ impl Engine {
 
     // ---------------------------------------------------------------- runs
 
-    pub fn cancel(&self, run_id: &str) {
-        if let Some(r) = lock(&self.runs).get(run_id) {
+    /// Stop a run. `false`: it had already ended (or never existed), so nothing was stopped and no mark is stored; do
+    /// not tell the user that it was.
+    pub fn cancel(&self, run_id: &str) -> bool {
+        // under the lock: `settle_stop` decides there whether a run ended on its own
+        let runs = lock(&self.runs);
+        let run = runs.get(run_id);
+        if let Some(r) = run {
             r.cancel.cancel();
         }
+        run.is_some()
     }
 
     /// Merge the grants kept in the store into memory (once per engine; retried after a store error). Grants made

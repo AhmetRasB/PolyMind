@@ -864,6 +864,48 @@ async fn no_tool_capability_sends_no_tools() {
     assert!(r.system.as_deref().unwrap().contains("no tool-calling capability"));
 }
 
+/// A fork is a copy: a reply that was cut off must not read as a finished one there.
+#[tokio::test]
+async fn a_fork_keeps_the_marks_of_its_messages() {
+    use crate::msgmeta::{load_one, load_session, mark_stopped, mark_unanswered, put, ROUTE, STATS};
+    let h = simple(|_, _, _| text_events("x"));
+    let s = new_session(&h).await;
+    let all = [Message::user_text("one"), Message::assistant_text("half"), Message::user_text("two"), Message::assistant_text("later")];
+    for m in &all {
+        h.store.append_message(&s.id, m).await.unwrap();
+    }
+    mark_stopped(&*h.store, &s.id, &all[1].id).await;
+    put(&*h.store, &s.id, &all[1].id, ROUTE, json!({ "from": "a/x", "to": "b/y", "reasonCode": "rate_limit" })).await;
+    put(&*h.store, &s.id, &all[1].id, STATS, json!({ "inputTokens": 3 })).await;
+    mark_unanswered(&*h.store, &s.id, &all[2].id).await;
+    mark_stopped(&*h.store, &s.id, &all[3].id).await;
+
+    let child = h.engine.fork(&s.id, &all[2].id).await.unwrap();
+    let copied = msgs(&h, &child.id).await;
+    assert_eq!(copied.len(), 3);
+    for (old, new) in all.iter().zip(&copied) {
+        assert_ne!(old.id, new.id);
+        assert_eq!(load_one(&*h.store, &child.id, &new.id).await, load_one(&*h.store, &s.id, &old.id).await, "{}", old.text());
+    }
+    assert!(load_one(&*h.store, &child.id, &copied[1].id).await.is_some());
+    // nothing of the message that was not copied, and the parent keeps its own
+    assert_eq!(load_session(&*h.store, &child.id).await.len(), 2);
+    assert_eq!(load_session(&*h.store, &s.id).await.len(), 3);
+}
+
+/// Whoever asks for a Stop learns whether there was still something to stop.
+#[tokio::test]
+async fn a_cancel_says_whether_the_run_was_still_going() {
+    let h = simple(|_, _, _| text_events("done"));
+    let s = new_session(&h).await;
+    // nothing else runs on this thread until the first await, so the run cannot have ended yet
+    let run = h.engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
+    assert!(h.engine.cancel(&run));
+    wait_finished(&h, &run).await;
+    assert!(!h.engine.cancel(&run));
+    assert!(!h.engine.cancel("unknown"));
+}
+
 #[tokio::test]
 async fn a_stopped_partial_answer_is_stored_as_stopped() {
     let h = setup(

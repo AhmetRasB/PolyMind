@@ -218,6 +218,9 @@ Do not add commentary. The summary replaces these messages in the model's contex
         if r.text.trim().is_empty() {
             return Ok(false);
         }
+        if cancel.is_cancelled() {
+            return Err(PmError::Provider(ProviderError::Cancelled));
+        }
         let upto = messages[cut - 1].id.clone();
         self.deps.store.kv_set(&key(session_id), &json!({ "summary": r.text.trim(), "uptoMessageId": upto, "createdAt": now_ms() })).await?;
         Ok(true)

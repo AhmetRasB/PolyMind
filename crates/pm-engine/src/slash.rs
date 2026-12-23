@@ -216,11 +216,14 @@ impl Engine {
                             RouteTarget::Auto { .. } if reset => "auto".to_string(),
                             _ => args.to_string(),
                         };
-                        let mut s = session.clone();
-                        s.target = target;
-                        s.updated_at = now_ms();
-                        match self.deps.store.upsert_session(&s).await {
-                            Ok(()) => {
+                        let switched = self
+                            .update_session(&session.id, |s| {
+                                s.target = target;
+                                s.updated_at = now_ms();
+                            })
+                            .await;
+                        match switched {
+                            Ok((s, ())) => {
                                 self.emit(AgentEvent::SessionUpdated { session: s });
                                 Slash::Note(NoticeLevel::Info, format!("Model switched to {shown}"))
                             }
@@ -293,7 +296,7 @@ impl Engine {
         }
     }
 
-    pub(crate) async fn run_slash_action(self: &Arc<Self>, rp: RunParams, session: SessionMeta, action: SlashAction) {
+    pub(crate) async fn run_slash_action(self: &Arc<Self>, rp: RunParams, session: SessionMeta, action: SlashAction, turkish: bool) {
         self.emit(AgentEvent::RunStarted {
             run_id: rp.run_id.clone(),
             session_id: session.id.clone(),
@@ -311,7 +314,7 @@ impl Engine {
                     Err(e) => Err(format!("Compaction failed: {e}")),
                 }
             }
-            SlashAction::NewTask => self.new_task_from(&session, &rp).await.map_err(|e| e.to_string()),
+            SlashAction::NewTask => self.new_task_from(&session, &rp, turkish).await.map_err(|e| e.to_string()),
             SlashAction::Council(q) => self.slash_council(&session, &rp, &q).await.map(|_| String::new()).map_err(|e| e.to_string()),
             SlashAction::Team(args) => match self.run_team_inner(args, rp.clone()).await {
                 Ok(_) => Ok(String::new()),
@@ -325,6 +328,8 @@ impl Engine {
                 }
                 (if rp.cancel.is_cancelled() { StopReason::Cancelled } else { StopReason::EndTurn }, None)
             }
+            // stopped by the user (or by a delete or reset of the chat): nothing failed
+            Err(_) if rp.cancel.is_cancelled() => (StopReason::Cancelled, None),
             Err(e) => {
                 self.notice(&session.id, Some(&rp.run_id), NoticeLevel::Error, e.clone());
                 (StopReason::Error, Some(e))
@@ -333,7 +338,7 @@ impl Engine {
         self.finish_run(&rp, &LoopOutcome { text: String::new(), stop, error, usage: Usage::default() });
     }
 
-    async fn new_task_from(&self, session: &SessionMeta, rp: &RunParams) -> PmResult<String> {
+    async fn new_task_from(&self, session: &SessionMeta, rp: &RunParams, turkish: bool) -> PmResult<String> {
         let messages = self.deps.store.list_messages(&session.id).await?;
         if messages.is_empty() {
             return Ok("Nothing to carry over yet.".into());
@@ -357,13 +362,18 @@ impl Engine {
         );
         let target = self.resolve_target(session, rp, None);
         let r = self.one_shot(&target, Some("You write precise task handoff briefs.".into()), vec![Message::user_text(prompt)], &rp.cancel, "chat", Some(&session.id)).await?;
+        // stopped while the last words of the brief came in: no new chat appears after a Stop
+        if rp.cancel.is_cancelled() {
+            return Err(PmError::Provider(ProviderError::Cancelled));
+        }
         let last = messages.last().map(|m| m.id.clone());
+        let word = if turkish { "devamı" } else { "continued" };
         let child = self
             .create_session(crate::CreateSessionArgs {
                 project_id: session.project_id.clone(),
                 parent_id: Some(session.id.clone()),
                 parent_message_id: last,
-                title: Some(format!("{} (continued)", session.title)),
+                title: Some(format!("{} ({word})", session.title)),
                 kind: Some(SessionKind::SubChat),
                 target: Some(session.target.clone()),
                 cwd: session.cwd.as_ref().map(|p| p.display().to_string()),
@@ -379,9 +389,19 @@ impl Engine {
     async fn slash_council(self: &Arc<Self>, session: &SessionMeta, rp: &RunParams, question: &str) -> PmResult<()> {
         let um = Message::user_text(format!("/council {question}"));
         self.deps.store.append_message(&session.id, &um).await?;
+        let question_id = um.id.clone();
         self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: um });
         let members = self.default_council_members().await;
-        let answers = self.council_answers(question, members, None, &rp.cancel, Some(&session.id)).await;
+        let mut answers = self.council_answers(question, members, None, &rp.cancel, Some(&session.id)).await;
+        let stopped = rp.cancel.is_cancelled();
+        if stopped {
+            // only what was finished before the Stop: a stopped member did not fail
+            answers.retain(|a| a.2.is_ok());
+            if answers.is_empty() {
+                crate::msgmeta::mark_unanswered(&*self.deps.store, &session.id, &question_id).await;
+                return Err(PmError::Provider(ProviderError::Cancelled));
+            }
+        }
         let mut text = format!("## Council answers\n\n{}", crate::orchestrate::format_answers(&answers));
         let ok: Vec<_> = answers.iter().filter(|a| a.2.is_ok()).collect();
         let mut model = None;
@@ -398,6 +418,9 @@ impl Engine {
         }
         let mut am = Message::assistant_text(text);
         am.model = model;
+        if stopped {
+            crate::msgmeta::mark_stopped(&*self.deps.store, &session.id, &am.id).await;
+        }
         self.deps.store.append_message(&session.id, &am).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: am });
         Ok(())

@@ -382,6 +382,7 @@ impl Engine {
                     error: None,
                     usage: Usage::default(),
                 },
+                Err(_) if rp.cancel.is_cancelled() => LoopOutcome { text: String::new(), stop: StopReason::Cancelled, error: None, usage: Usage::default() },
                 Err(err) => LoopOutcome::error(err.to_string()),
             };
             e.finish_run(&rp, &out);
@@ -414,6 +415,7 @@ impl Engine {
         let mode_name = format!("{:?}", args.mode).to_lowercase();
         let um = Message::user_text(format!("[Team: {mode_name}] {}", args.task));
         self.deps.store.append_message(&parent.id, &um).await?;
+        let task_id = um.id.clone();
         self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: um });
 
         let run_member = |m: &Member, task: String, extra: Option<String>| {
@@ -440,6 +442,12 @@ impl Engine {
             }
         };
 
+        // after a Stop: only what was finished. A stopped member did not fail, and an empty answer says nothing.
+        let drop_stopped = |sections: &mut Vec<Answer>| {
+            if rp.cancel.is_cancelled() {
+                sections.retain(|s| s.2.as_ref().is_ok_and(|t| !t.trim().is_empty()));
+            }
+        };
         let mut sections: Vec<Answer> = Vec::new();
         let final_text: String = match args.mode {
             TeamMode::Parallel | TeamMode::Council => {
@@ -448,6 +456,7 @@ impl Engine {
                 for (m, (_sid, r)) in members.iter().zip(outs) {
                     sections.push((m.label.clone(), None, r));
                 }
+                drop_stopped(&mut sections);
                 let body = format_answers(&sections);
                 if args.mode == TeamMode::Council && sections.iter().filter(|s| s.2.is_ok()).count() >= 1 && !rp.cancel.is_cancelled() {
                     let target = args.synthesizer.clone().unwrap_or(parent.target.clone());
@@ -483,6 +492,7 @@ impl Engine {
                         break;
                     }
                 }
+                drop_stopped(&mut sections);
                 let last_ok = sections.iter().rev().find_map(|s| s.2.as_ref().ok().cloned()).unwrap_or_default();
                 format!("{}\n\n---\n\n## Pipeline steps\n\n{}", last_ok.trim(), format_answers(&sections))
             }
@@ -503,6 +513,7 @@ check their results, and deliver the final combined answer. Team members you can
                 }
                 let (_sid, r) = run_member(lead, args.task.clone(), Some(extra)).await;
                 sections.push((lead.label.clone(), None, r.clone()));
+                drop_stopped(&mut sections);
                 match r {
                     Ok(t) => t,
                     Err(e) => format!("[coordinator failed: {e}]"),
@@ -510,8 +521,16 @@ check their results, and deliver the final combined answer. Team members you can
             }
         };
 
+        let stopped = rp.cancel.is_cancelled();
+        if stopped && sections.iter().all(|s| s.2.is_err()) {
+            crate::msgmeta::mark_unanswered(&*self.deps.store, &parent.id, &task_id).await;
+            return Err(PmError::Provider(ProviderError::Cancelled));
+        }
         let mut am = Message::assistant_text(final_text.clone());
         am.agent = Some("team".into());
+        if stopped {
+            crate::msgmeta::mark_stopped(&*self.deps.store, &parent.id, &am.id).await;
+        }
         self.deps.store.append_message(&parent.id, &am).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: am });
         Ok(final_text)

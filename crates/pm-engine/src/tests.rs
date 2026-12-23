@@ -2250,3 +2250,96 @@ async fn a_stop_before_the_first_token_marks_the_question() {
     assert_eq!(all.len(), 2, "{all:?}");
     assert!(crate::msgmeta::load_one(&*h.store, &s.id, &all[0].id).await.is_none_or(|m| m.get(crate::msgmeta::UNANSWERED).is_none()));
 }
+
+// ------------------------------------------------------------------ one chat record, two writers (qa9 A2, A3, C-N1)
+
+async fn until(what: &str, ok: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if ok() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out: {what}");
+}
+
+/// Changes at the same moment are all kept, and a change after a delete does not bring the chat back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_to_one_chat_record_are_applied_one_after_the_other() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let s = new_session(&h).await;
+    let mut jobs = Vec::new();
+    for _ in 0..50 {
+        let (e, id) = (h.engine.clone(), s.id.clone());
+        jobs.push(tokio::spawn(async move { e.update_session(&id, |s| s.total_tokens += 1).await.map(|_| ()) }));
+    }
+    for j in jobs {
+        j.await.unwrap().unwrap();
+    }
+    assert_eq!(h.engine.load_session(&s.id).await.unwrap().total_tokens, 50);
+    {
+        let _rows = h.engine.lock_session_rows().await;
+        h.store.delete_session(&s.id).await.unwrap();
+    }
+    assert!(matches!(h.engine.update_session(&s.id, |s| s.pinned = true).await, Err(PmError::NotFound(_))));
+    assert!(h.store.get_session(&s.id).await.unwrap().is_none(), "the chat stays deleted");
+    let sub = CreateSessionArgs { parent_id: Some(s.id.clone()), ..Default::default() };
+    assert!(matches!(h.engine.create_session(sub).await, Err(PmError::NotFound(_))));
+}
+
+/// A name the user gives while the model thinks about a title is kept.
+#[tokio::test]
+async fn a_generated_title_does_not_replace_a_name_given_meanwhile() {
+    let store: Arc<Mutex<Option<Arc<MemStore>>>> = Arc::new(Mutex::new(None));
+    let st = store.clone();
+    let h = simple(move |_, req, _| {
+        if is_title(req) {
+            // the rename arrives while the title is being made
+            for s in st.lock().unwrap().as_ref().unwrap().0.lock().unwrap().sessions.values_mut() {
+                s.title = "Mine".into();
+            }
+            return text_events("Generated");
+        }
+        text_events("ok")
+    });
+    *store.lock().unwrap() = Some(h.store.clone());
+    let s = new_session(&h).await;
+    h.store.append_message(&s.id, &Message::user_text("q")).await.unwrap();
+    h.store.append_message(&s.id, &Message::assistant_text("a")).await.unwrap();
+    h.engine.maybe_title(&s.id).await;
+    assert_eq!(h.engine.load_session(&s.id).await.unwrap().title, "Mine");
+}
+
+// ------------------------------------------------------------------ Stop during a command (qa9 A1, A7)
+
+#[tokio::test]
+async fn a_stopped_command_is_stopped_not_failed() {
+    for cmd in ["/compact", "/newtask", "/council why", "/team @claude @gpt : do it"] {
+        let h = setup(|_, _, _| vec![], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+        let s = new_session(&h).await;
+        for i in 0..8 {
+            h.store.append_message(&s.id, &Message::user_text(format!("q{i}"))).await.unwrap();
+            h.store.append_message(&s.id, &Message::assistant_text(format!("a{i}"))).await.unwrap();
+        }
+        let run = h.engine.send(SendArgs::text(&s.id, cmd)).await.unwrap();
+        until("the model is asked", || !h.router.recorded().is_empty()).await;
+        h.engine.cancel(&run);
+        let fin = wait_finished(&h, &run).await;
+        assert!(matches!(fin, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, error: None, .. }), "{cmd}: {fin:?}");
+        assert!(notices(&h).is_empty(), "{cmd}: {:?}", notices(&h));
+        let all = msgs(&h, &s.id).await;
+        assert!(all.iter().all(|m| !m.text().contains("cancelled") && !m.text().contains("[failed")), "{cmd}: {all:?}");
+    }
+}
+
+#[tokio::test]
+async fn newtask_names_the_new_chat_in_the_senders_language() {
+    for (turkish, want) in [(false, "Plan (continued)"), (true, "Plan (devamı)")] {
+        let h = simple(|_, _, _| text_events("brief"));
+        let s = h.engine.create_session(CreateSessionArgs { title: Some("Plan".into()), ..Default::default() }).await.unwrap();
+        h.store.append_message(&s.id, &Message::user_text("q")).await.unwrap();
+        let run = h.engine.send(SendArgs { turkish, ..SendArgs::text(&s.id, "/newtask") }).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(h.store.child_sessions(&s.id).await.unwrap()[0].title, want);
+    }
+}

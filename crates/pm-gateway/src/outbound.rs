@@ -37,17 +37,25 @@ pub(crate) fn private_ip(ip: IpAddr) -> bool {
         let o = ip.octets();
         ip.is_loopback() || ip.is_private() || ip.is_link_local() || ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_documentation()
             || o[0] == 0
+            || o[0] >= 240
+            || (o[0] == 192 && o[1] == 0 && o[2] == 0)
             || (o[0] == 100 && (o[1] & 0xC0) == 64)
             || (o[0] == 198 && (o[1] & 0xFE) == 18)
     };
     match ip {
         IpAddr::V4(ip) => v4(ip),
         IpAddr::V6(ip) => {
-            if let Some(m) = ip.to_ipv4_mapped() {
-                return v4(m);
+            let inner = |a: u16, b: u16| v4(Ipv4Addr::from((u32::from(a) << 16) | u32::from(b)));
+            match ip.segments() {
+                // an address that carries an IPv4 one leads there: compatible (also :: and ::1), mapped, translated, NAT64
+                [0, 0, 0, 0, 0, 0, a, b] | [0, 0, 0, 0, 0, 0xFFFF, a, b] | [0, 0, 0, 0, 0xFFFF, 0, a, b] | [0x64, 0xFF9B, 0, 0, 0, 0, a, b] => inner(a, b),
+                // 6to4
+                [0x2002, a, b, ..] => inner(a, b),
+                // NAT64 of the own network, Teredo, documentation, discard
+                [0x64, 0xFF9B, 1, ..] | [0x2001, 0, ..] | [0x2001, 0xDB8, ..] | [0x100, 0, 0, 0, ..] => true,
+                // unique-local, link-local, site-local
+                [first, ..] => ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80 || (first & 0xFFC0) == 0xFEC0,
             }
-            let first = ip.segments()[0];
-            ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || (first & 0xFE00) == 0xFC00 || (first & 0xFFC0) == 0xFE80
         }
     }
 }
@@ -166,10 +174,10 @@ mod tests {
 
     #[test]
     fn ip_literals_are_checked_in_the_url() {
-        for bad in ["http://169.254.169.254/", "http://127.0.0.1:8080/x", "http://[::1]/", "http://2852039166/", "http://localhost/", "ftp://example.com/", "not a url"] {
+        for bad in ["http://169.254.169.254/", "http://127.0.0.1:8080/x", "http://[::1]/", "http://[64:ff9b::7f00:1]/", "http://[::127.0.0.1]/", "http://[2002:7f00:1::]/", "http://[fec0::1]/", "http://2852039166/", "http://localhost/", "ftp://example.com/", "not a url"] {
             assert!(check_url(bad).is_err(), "{bad}");
         }
-        for ok in ["https://hooks.example.com/in", "http://93.184.216.34/x"] {
+        for ok in ["https://hooks.example.com/in", "http://93.184.216.34/x", "http://[2606:2800:220:1::1]/", "http://[64:ff9b::5db8:d822]/"] {
             assert!(check_url(ok).is_ok(), "{ok}");
         }
     }

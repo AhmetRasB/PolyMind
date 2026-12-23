@@ -1023,6 +1023,32 @@ async fn a_signed_out_cli_is_not_ready_and_not_routed() {
     assert_eq!(calls_of(&calls).len(), 1);
 }
 
+/// qa9 B 4: the switch and "not installed" count for a model named in a chat, an alias or a preset too.
+#[tokio::test]
+async fn a_provider_that_is_off_or_not_installed_is_not_run() {
+    let (r, calls) = setup(|_, _, _| Behavior::Ok("answered")).await;
+    r.add_key("groq", "a", "g").await.unwrap();
+    let t = model_target("claude-cli/sonnet", &["groq/openai/gpt-oss-120b"]);
+    let mut cfg = r.require_config("claude-cli").unwrap();
+    cfg.id = "gone-cli".into();
+    cfg.cli_command = Some("/polymind-test/no-such-cli".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.set_provider_enabled("gone-cli", true).await.unwrap();
+    for t in [t, model_target("gone-cli/sonnet", &["groq/openai/gpt-oss-120b"])] {
+        let (m, s) = r.chat_stream(&t, &prefs(), req("x"), CancellationToken::new()).await.unwrap();
+        drain(s).await;
+        assert_eq!(m.provider, "groq");
+    }
+    // the tokens of today are what the Usage page counts: input and output
+    let st = r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap();
+    assert_eq!((st.requests_today, st.tokens_today), (2, 26));
+
+    r.set_provider_enabled("groq", false).await.unwrap();
+    let e = r.chat_stream(&model_target("groq/openai/gpt-oss-120b", &[]), &prefs(), req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(matches!(&e, ProviderError::ModelNotFound { message } if message.contains("switched off")), "{e}");
+    assert_eq!(calls_of(&calls).len(), 2);
+}
+
 #[tokio::test]
 async fn a_preset_can_turn_fallbacks_back_on() {
     let (r, _c) = setup(|p, _, _| if p == "groq" { Behavior::Err(rate_limited(None)) } else { Behavior::Ok("fallback answered") }).await;

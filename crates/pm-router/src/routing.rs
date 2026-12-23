@@ -393,7 +393,8 @@ impl Drop for Tracker {
             Err(_) => false,
         };
         if let Ok(mut st) = router.st.write() {
-            st.bump_usage(&self.mref.provider, tokens, now);
+            // the same tokens the Usage page counts: what was sent and what came back
+            st.bump_usage(&self.mref.provider, self.in_tokens + tokens, now);
         }
         // dropped before the model finished and without an error: the caller stopped it
         let stopped = self.error.is_none() && !self.done && !self.ended.load(std::sync::atomic::Ordering::SeqCst);
@@ -963,6 +964,22 @@ impl Router {
                 note_skip(&mut skipped, &mut tried, &mref, "image, video and speech provider (no chat models)".into());
                 continue;
             }
+            // The user's switch counts for a named model too, and a sign-in CLI that is not on this machine cannot run:
+            // the same rule the alias list resolves by.
+            let off = {
+                let st = self.st.read().unwrap();
+                if st.enabled.get(&cfg.id) == Some(&false) {
+                    Some(SWITCHED_OFF)
+                } else if cfg.auth == AuthMethod::CliLogin && !cli_installed(&cfg) {
+                    Some(NOT_INSTALLED)
+                } else {
+                    None
+                }
+            };
+            if let Some(why) = off {
+                note_skip(&mut skipped, &mut tried, &mref, why.into());
+                continue;
+            }
             let now = now_ms();
             if self.st.read().unwrap().is_gone(&mref.to_string(), now) {
                 note_skip(&mut skipped, &mut tried, &mref, "no longer available (the provider answered 404/410)".into());
@@ -1136,6 +1153,11 @@ impl Router {
             None if tried.iter().any(|t| t.contains("no longer available")) && !tried.iter().any(|t| t.contains("no usable key")) => {
                 ProviderError::ModelNotFound { message: format!("{summary}. Pick another model.") }
             }
+            None if tried.iter().any(|t| t.contains(SWITCHED_OFF) || t.contains(NOT_INSTALLED)) && !tried.iter().any(|t| t.contains("no usable key")) => {
+                ProviderError::ModelNotFound {
+                    message: format!("{summary}. That provider is switched off or its app is not installed; turn it on in Settings or pick another model."),
+                }
+            }
             // Nothing to add a key for: the provider itself is not known (deleted, or a typo in a saved target).
             None if !tried.is_empty() && tried.iter().all(|t| t.ends_with(": unknown provider")) => {
                 ProviderError::ModelNotFound { message: format!("{summary}. That provider is not set up in Polymind; pick another model.") }
@@ -1156,6 +1178,10 @@ impl Router {
     }
 }
 
+/// Why a model was passed over without a call (see `route_chat`).
+const SWITCHED_OFF: &str = "the provider is switched off";
+const NOT_INSTALLED: &str = "the app of this provider is not installed";
+
 /// Compact "everything failed" message: the real attempt errors (first few), then the
 /// models that were skipped without a call, counted by reason. A free-tier Auto route can
 /// walk 30+ models; listing each one buries the useful line.
@@ -1166,6 +1192,8 @@ fn summarize_attempts(attempts: usize, tried: &[String]) -> String {
         ("stored key secret missing", "key secret missing"),
         ("unknown provider", "unknown provider"),
         ("no longer available", "no longer available"),
+        (SWITCHED_OFF, SWITCHED_OFF),
+        (NOT_INSTALLED, NOT_INSTALLED),
     ];
     let mut errors: Vec<&str> = Vec::new();
     let mut skipped: Vec<(&str, usize)> = Vec::new();

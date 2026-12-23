@@ -948,9 +948,14 @@ pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    // keep what was already imported when reinstalling
-    let prev = read_install_meta(&target);
-    if let Err(e) = write_install_meta(&staging, &InstallMeta { mcp_imported: prev.map(|p| p.mcp_imported).unwrap_or_default(), ..meta }) {
+    // keep what was already imported when reinstalling, and where the plugin came from when the folder chosen is the
+    // installed copy itself (otherwise its updates would be looked for in that copy)
+    let itself = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+    let meta = match read_install_meta(&target) {
+        Some(p) => InstallMeta { source: if itself { p.source } else { meta.source }, mcp_imported: p.mcp_imported, ..meta },
+        None => meta,
+    };
+    if let Err(e) = write_install_meta(&staging, &meta) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
@@ -1503,6 +1508,16 @@ mod tests {
         write(&plugins.join("SKILL.md"), "---\nname: all\ndescription: d\n---\nx");
         refused(install_plugin_dir(&roots, &plugins, Some("all"), "folder").map(drop));
         assert_eq!(fs::read_dir(&plugins).unwrap().count(), 1, "nothing was copied");
+    }
+
+    #[test]
+    fn installing_a_plugin_from_its_own_installed_copy_keeps_its_source() {
+        let roots = Roots { cwd: None, home: Some(tmp("h9")), bundled: None };
+        let src = tmp("own");
+        write(&src.join("SKILL.md"), "---\nname: own\ndescription: d\n---\nbody");
+        let p = install_plugin_dir(&roots, &src, Some("own"), "catalog:market/own").unwrap();
+        install_plugin_dir(&roots, &p.dir, Some("own"), &format!("folder:{}", p.dir.display())).unwrap();
+        assert_eq!(read_install_meta(&p.dir).unwrap().source, "catalog:market/own");
     }
 
     #[test]

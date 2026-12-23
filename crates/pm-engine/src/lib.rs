@@ -127,11 +127,14 @@ pub struct SendArgs {
     pub target: Option<RouteTarget>,
     #[serde(default)]
     pub mode: Option<AgentMode>,
+    /// The sender reads Turkish: names a command makes up (`/newtask`: "X (devamı)") follow it.
+    #[serde(default)]
+    pub turkish: bool,
 }
 
 impl SendArgs {
     pub fn text(session_id: impl Into<String>, text: impl Into<String>) -> Self {
-        Self { session_id: session_id.into(), text: text.into(), attachments: vec![], images: vec![], target: None, mode: None }
+        Self { session_id: session_id.into(), text: text.into(), attachments: vec![], images: vec![], target: None, mode: None, turkish: false }
     }
 }
 
@@ -283,6 +286,8 @@ pub struct Engine {
     pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
     /// Which chat (and run) the notices sent so far belong to, oldest first (see [`Engine::take_notice_origin`]).
     notice_origins: Mutex<VecDeque<(String, NoticeOrigin)>>,
+    /// Held while a chat's stored record is read, changed and written back (see [`Engine::update_session`]).
+    session_rows: tokio::sync::Mutex<()>,
     pub(crate) me: Weak<Engine>,
     home: Mutex<Option<PathBuf>>,
     /// Token saver (terse replies, tool-output compaction); `None` = off. POLYMIND: compact
@@ -300,6 +305,7 @@ impl Engine {
             grant_use: Mutex::new(HashMap::new()),
             headless_policy: Mutex::new(HashMap::new()),
             notice_origins: Mutex::new(VecDeque::new()),
+            session_rows: tokio::sync::Mutex::new(()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
             compaction: Mutex::new(None),
@@ -388,6 +394,27 @@ impl Engine {
 
     pub(crate) async fn load_session(&self, id: &str) -> PmResult<SessionMeta> {
         self.deps.store.get_session(id).await?.ok_or_else(|| PmError::NotFound(format!("session {id}")))
+    }
+
+    /// Change one chat's stored record. The record is read, changed and written back as one step, so two changes at the
+    /// same moment (two windows, or a window and a running reply) are both kept, and a deleted chat never comes back.
+    /// `change` edits the current record; nothing is written when it changes nothing. `NotFound` when the chat is gone.
+    /// Every write to an existing chat goes through here.
+    pub async fn update_session<T: Send>(&self, id: &str, change: impl FnOnce(&mut SessionMeta) -> T + Send) -> PmResult<(SessionMeta, T)> {
+        let _rows = self.session_rows.lock().await;
+        let before = self.load_session(id).await?;
+        let mut s = before.clone();
+        let out = change(&mut s);
+        if s != before {
+            self.deps.store.upsert_session(&s).await?;
+        }
+        Ok((s, out))
+    }
+
+    /// Keep every chat record as it is while the guard lives: for a delete, or a rewrite of several records at once.
+    /// Do not call [`Engine::update_session`] while holding it.
+    pub async fn lock_session_rows(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.session_rows.lock().await
     }
 
     pub(crate) async fn find_profile(&self, key: &str) -> Option<AgentProfile> {
@@ -502,17 +529,43 @@ impl Engine {
             cost_usd: 0.0,
             total_tokens: 0,
         };
-        self.deps.store.upsert_session(&s).await?;
+        {
+            // a sub-chat is not made under a chat that was deleted since it was read above
+            let _rows = self.session_rows.lock().await;
+            if let Some(p) = &args.parent_id {
+                self.load_session(p).await?;
+            }
+            self.deps.store.upsert_session(&s).await?;
+        }
         self.emit(AgentEvent::SessionUpdated { session: s.clone() });
         Ok(s)
     }
 
     pub async fn set_mode(&self, session_id: &str, mode: AgentMode) -> PmResult<()> {
-        let mut s = self.load_session(session_id).await?;
-        if s.mode != mode {
-            s.mode = mode;
-            s.updated_at = now_ms();
-            self.deps.store.upsert_session(&s).await?;
+        self.change_mode(session_id, mode, None).await
+    }
+
+    /// Set the mode and the chat's own auto-approve rules (`None` = the global ones) in one step: two windows that pick
+    /// a permission mode at once must not end with the mode of one and the rules of the other.
+    pub async fn set_permissions(&self, session_id: &str, mode: AgentMode, auto_approve: Option<AutoApprove>) -> PmResult<()> {
+        self.change_mode(session_id, mode, Some(auto_approve)).await
+    }
+
+    async fn change_mode(&self, session_id: &str, mode: AgentMode, auto_approve: Option<Option<AutoApprove>>) -> PmResult<()> {
+        let (s, changed) = self
+            .update_session(session_id, |s| {
+                let changed = s.mode != mode;
+                if changed {
+                    s.mode = mode;
+                    s.updated_at = now_ms();
+                }
+                if let Some(aa) = auto_approve {
+                    s.auto_approve = aa;
+                }
+                changed
+            })
+            .await?;
+        if changed {
             self.emit(AgentEvent::SessionUpdated { session: s });
         }
         self.emit(AgentEvent::ModeChanged { session_id: session_id.to_string(), mode });
@@ -526,7 +579,7 @@ impl Engine {
             .iter()
             .position(|m| m.id == message_id)
             .ok_or_else(|| PmError::NotFound(format!("message {message_id}")))?;
-        let mut child = self
+        let child = self
             .create_session(CreateSessionArgs {
                 project_id: parent.project_id.clone(),
                 parent_id: Some(parent.id.clone()),
@@ -544,8 +597,7 @@ impl Engine {
             c.id = new_id();
             self.deps.store.append_message(&child.id, &c).await?;
         }
-        child.updated_at = now_ms();
-        self.deps.store.upsert_session(&child).await?;
+        let (child, ()) = self.update_session(&child.id, |c| c.updated_at = now_ms()).await?;
         self.emit(AgentEvent::SessionUpdated { session: child.clone() });
         Ok(child)
     }
@@ -766,7 +818,8 @@ impl Engine {
             self.register_run(&run_id, &session, 0, &cancel, false);
             let e = self.clone();
             let s = session.clone();
-            tokio::spawn(async move { e.run_slash_action(rp, s, a).await });
+            let turkish = args.turkish;
+            tokio::spawn(async move { e.run_slash_action(rp, s, a, turkish).await });
             return Ok(run_id);
         }
 
@@ -812,8 +865,10 @@ impl Engine {
         let user_msg = self.build_user_message(&args, &text).await;
         self.deps.store.append_message(&session.id, &user_msg).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: user_msg });
-        session.updated_at = now_ms();
-        let _ = self.deps.store.upsert_session(&session).await;
+        // only the time: `session` was read a while ago, and another window may have changed the chat since
+        if let Ok((fresh, ())) = self.update_session(&session.id, |s| s.updated_at = now_ms()).await {
+            session = fresh;
+        }
 
         if !fan.is_empty() {
             self.register_run(&run_id, &session, 0, &cancel, false);

@@ -717,11 +717,11 @@ impl Engine {
             cost_usd: Some(0.0),
         });
         // UsageRecords are written by the router (one per attempt, with TTFT): never here.
-        if let Ok(Some(mut s)) = self.deps.store.get_session(&session.id).await {
+        let counted = self.update_session(&session.id, |s| {
             s.total_tokens += usage.input_tokens + usage.output_tokens;
             s.updated_at = now_ms();
-            let _ = self.deps.store.upsert_session(&s).await;
-        }
+        });
+        let _ = counted.await;
     }
 
     /// One tool-less model call returning the full text.
@@ -1024,12 +1024,11 @@ impl Engine {
     // ------------------------------------------------------------ titles
 
     pub(crate) async fn maybe_title(self: &Arc<Self>, session_id: &str) {
-        let Ok(mut s) = self.load_session(session_id).await else { return };
+        let Ok(s) = self.load_session(session_id).await else { return };
         if !matches!(s.kind, SessionKind::Chat | SessionKind::SubChat) {
             return;
         }
-        let t = s.title.trim();
-        if !(t.is_empty() || t == "New chat" || t == "New session" || t == "Untitled") {
+        if !is_placeholder_title(&s.title) {
             return;
         }
         let Ok(msgs) = self.deps.store.list_messages(session_id).await else { return };
@@ -1059,16 +1058,26 @@ impl Engine {
         if title.is_empty() {
             return;
         }
-        // re-read to avoid clobbering concurrent updates
-        if let Ok(Some(fresh)) = self.deps.store.get_session(session_id).await {
-            s = fresh;
-        }
-        s.title = title.chars().take(80).collect();
-        s.updated_at = now_ms();
-        if self.deps.store.upsert_session(&s).await.is_ok() {
+        let named = self
+            .update_session(session_id, |s| {
+                // the user may have named the chat while the model was thinking about a title
+                let free = is_placeholder_title(&s.title);
+                if free {
+                    s.title = title.chars().take(80).collect();
+                    s.updated_at = now_ms();
+                }
+                free
+            })
+            .await;
+        if let Ok((s, true)) = named {
             self.emit(AgentEvent::SessionUpdated { session: s });
         }
     }
+}
+
+/// A chat nobody has named yet.
+fn is_placeholder_title(title: &str) -> bool {
+    matches!(title.trim(), "" | "New chat" | "New session" | "Untitled")
 }
 
 /// Ends a run whose future was dropped before it finished: cancels its token (tool tasks it spawned stop), forgets

@@ -125,6 +125,21 @@ async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     for s in r["payload"]["servers"].as_array().unwrap() {
         assert_eq!((s["enabled"].as_bool(), s["state"].as_str()), (Some(false), Some("disabled")), "{s}");
     }
+    // the settings document too: new and changed servers are saved switched off, switching one on is refused
+    let doc = json!({ "mcp": { "servers": { "doc-web": { "url": format!("{base}/doc") }, "doc-cmd": { "command": "echo" }, "web": { "url": format!("{base}/changed"), "enabled": true } } } });
+    let r = request(&mut ws, "d1", "config.patch", json!({ "raw": doc.to_string() })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    for (i, on) in [json!(true), Value::Null].into_iter().enumerate() {
+        let doc = json!({ "mcp": { "servers": { "doc-cmd": { "enabled": on } } } });
+        let r = request(&mut ws, &format!("d2{i}"), "config.patch", json!({ "raw": doc.to_string() })).await;
+        assert_eq!(r["error"]["details"]["code"], "demo_no_start", "{r}");
+    }
+    let r = request(&mut ws, "d3", "polymind.mcp.list", json!({})).await;
+    let list = r["payload"]["servers"].as_array().unwrap();
+    assert_eq!(list.len(), 5, "{r}");
+    for s in list {
+        assert_eq!((s["enabled"].as_bool(), s["state"].as_str()), (Some(false), Some("disabled")), "{s}");
+    }
     assert_eq!(listener.accept().unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
     server.stop().await;
 }

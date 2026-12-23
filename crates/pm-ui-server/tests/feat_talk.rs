@@ -43,6 +43,10 @@ impl MediaProvider for FakeVoice {
     }
     async fn generate(&self, _model: &str, req: &MediaRequest, out_dir: &std::path::Path, _c: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         tokio::fs::create_dir_all(out_dir).await.unwrap();
+        // what a real service may answer: its own words, with an account in them
+        if req.language.as_deref() == Some("xx") || req.prompt.contains("fail please") {
+            return Err(ProviderError::Auth { message: PROVIDER_BODY.into() });
+        }
         match req.kind {
             Some(MediaKind::Transcription) => {
                 let size = std::fs::metadata(req.input_path.as_deref().unwrap()).unwrap().len();
@@ -59,6 +63,8 @@ impl MediaProvider for FakeVoice {
         }
     }
 }
+
+const PROVIDER_BODY: &str = "{\"error\":\"bad key of account 4242\"}";
 
 struct Harness {
     server: UiServer,
@@ -453,5 +459,47 @@ async fn a_settings_change_reaches_the_other_window() {
         let s = a.request("polymind.talk.state", json!({})).await["settings"].clone();
         assert_eq!((&s["speed"], &s["speechStyle"]), (&json!(speed), &json!(style)));
     }
+    h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_provider_error_is_told_without_the_providers_own_answer() {
+    let h = harness().await;
+    for (locale, reason) in [("en", "its key was not accepted"), ("tr", "anahtarı kabul edilmedi")] {
+        let (mut c, _) = Client::open_in(&h, locale).await;
+        pick_fake_models(&mut c).await;
+        let r = c.request_raw("tts.speak", json!({ "text": "fail please" })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        let text = r["error"]["message"].as_str().unwrap();
+        assert!(text.contains(&format!("(fakevoice/mouth: {reason})")), "{r}");
+        assert!(!r.to_string().contains("4242"), "{r}");
+        let audio = base64_encode(&[7u8; 4000]);
+        let r = c.request_raw("polymind.talk.transcribe", json!({ "audioBase64": audio, "mimeType": "audio/webm", "language": "xx" })).await;
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains(reason) && !r.to_string().contains("4242"), "{r}");
+    }
+    h.server.stop().await;
+}
+
+/// Eight closed windows with eight dictations each used to fill all places for minutes.
+#[tokio::test]
+async fn closed_windows_do_not_keep_their_dictations() {
+    let h = harness().await;
+    let start = json!({ "mode": "transcription", "transport": "gateway-relay" });
+    for _ in 0..8 {
+        let (mut c, _) = Client::open(&h).await;
+        for _ in 0..8 {
+            c.request("talk.session.create", start.clone()).await;
+        }
+        let _ = c.ws.close(None).await;
+    }
+    let (mut c, _) = Client::open(&h).await;
+    // the server notices a closed window a moment later
+    let opened = tokio::time::timeout(Duration::from_secs(20), async {
+        while c.request_raw("talk.session.create", start.clone()).await["ok"] != true {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    opened.await.expect("a new window can dictate");
     h.server.stop().await;
 }

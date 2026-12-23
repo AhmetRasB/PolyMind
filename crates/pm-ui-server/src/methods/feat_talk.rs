@@ -59,7 +59,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.talk.settings.set" => settings_set(ctx, p).await,
         "polymind.talk.transcribe" => transcribe_upload(ctx, p).await,
         "talk.speak" | "tts.speak" => speak(ctx, p).await,
-        "talk.session.create" => session_create(p),
+        "talk.session.create" => session_create(ctx, p),
         "talk.session.appendAudio" => session_append(p),
         "talk.session.close" => session_close(ctx, p).await,
         "talk.dictation.recovery" => Ok(json!({ "status": "unavailable" })),
@@ -378,7 +378,9 @@ static HARDWARE: OnceLock<pm_local::HardwareInfo> = OnceLock::new();
 /// install commands. The commands are only shown; Polymind never runs them.
 async fn local_json() -> Value {
     let url = format!("http://127.0.0.1:{}", pm_local::whisper::PORT);
-    let running = pm_media::providers::local::whisper_running(&url).await;
+    // the demo asks nothing on this machine (as in polymind_local.rs)
+    let demo = std::env::var(super::polymind_local::FAKE_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let running = !demo && pm_media::providers::local::whisper_running(&url).await;
     if HARDWARE.get().is_none() {
         let _ = HARDWARE.set(pm_local::detect_hardware(None).await);
     }
@@ -619,7 +621,7 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Ok(assets) => {
                 let Some(a) = assets.first().filter(|a| !a.path.is_empty()) else {
                     pm_media::oneshot::remove_assets(&assets).await;
-                    last_err = format!("{} returned no audio", m.model);
+                    last_err = format!("{}: it returned no audio", m.model);
                     continue;
                 };
                 let bytes = tokio::fs::read(&a.path).await;
@@ -633,10 +635,53 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     "truncated": truncated, "spokenChars": total_chars.min(MAX_SPEECH_CHARS), "totalChars": total_chars,
                 }));
             }
-            Err(e) => last_err = format!("{}: {e}", m.model),
+            Err(e) => last_err = format!("{}: {}", m.model, failure_reason(&e)),
         }
     }
     Err(RpcError::new("UNAVAILABLE", format!("speech failed ({last_err})")).with_detail_code("SPEECH_FAILED"))
+}
+
+/// Why a voice model failed, in English and Turkish. The provider's own answer can hold account ids or parts of a key and
+/// is in the provider's language, so it is never passed on; the kind of failure is what the user can act on.
+const FAILURE_REASONS: [(&str, &str); 11] = [
+    ("its key was not accepted", "anahtarı kabul edilmedi"),
+    ("too many requests right now, try again shortly", "şu anda çok fazla istek var, biraz sonra yeniden deneyin"),
+    ("its usage limit is reached", "kullanım sınırına ulaşıldı"),
+    ("it refused the request", "isteği reddetti"),
+    ("the provider does not offer this model any more", "sağlayıcı bu modeli artık sunmuyor"),
+    ("it could not be reached", "sunucusuna ulaşılamadı"),
+    ("the provider has a problem right now", "sağlayıcıda şu anda bir sorun var"),
+    ("it cannot do this", "bunu yapamıyor"),
+    ("it did not answer in time", "zamanında yanıt vermedi"),
+    ("it returned no audio", "ses döndürmedi"),
+    ("it failed", "başarısız oldu"),
+];
+
+fn failure_reason(e: &PmError) -> &'static str {
+    let i = match e {
+        PmError::Provider(p) => match p {
+            ProviderError::Auth { .. } => 0,
+            ProviderError::RateLimited { .. } => 1,
+            ProviderError::QuotaExhausted { .. } => 2,
+            ProviderError::BadRequest { .. } | ProviderError::ContextTooLong { .. } => 3,
+            ProviderError::ModelNotFound { .. } => 4,
+            ProviderError::Network { .. } => 5,
+            ProviderError::Server { .. } => 6,
+            ProviderError::Unsupported { .. } => 7,
+            ProviderError::Cancelled | ProviderError::Other { .. } => 10,
+        },
+        // `MediaHub::run_once` words its own time limit
+        PmError::Other(m) if m.contains(" did not answer within ") => 8,
+        PmError::Other(m) if m.contains(" is busy with other media jobs") => 1,
+        _ => 10,
+    };
+    FAILURE_REASONS[i].0
+}
+
+/// `(model: reason)` with the reason in Turkish.
+fn failure_tr(rest: &str) -> String {
+    let known = rest.strip_suffix(')').and_then(|r| FAILURE_REASONS.iter().find_map(|(en, tr)| r.strip_suffix(en).map(|model| format!("{model}{tr})"))));
+    known.unwrap_or_else(|| rest.to_string())
 }
 
 // ================================================================== transcription
@@ -681,7 +726,7 @@ async fn transcribe_file(ctx: &UiCtx, path: &std::path::Path, language: Option<S
                 pm_media::oneshot::remove_assets(&assets).await;
                 return Ok((text, m.model.to_string()));
             }
-            Err(e) => last_err = format!("{}: {e}", m.model),
+            Err(e) => last_err = format!("{}: {}", m.model, failure_reason(&e)),
         }
     }
     Err(RpcError::new("UNAVAILABLE", format!("transcription failed ({last_err})")).with_detail_code("TRANSCRIPTION_FAILED"))
@@ -739,6 +784,8 @@ async fn transcribe_upload(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 struct Dictation {
     /// The window that dictates. The text goes back to it alone, so no other one may add audio or close it.
     owner: Option<String>,
+    /// The server the window is connected to (`UiCtx::boot_id`).
+    server: String,
     audio: Vec<u8>,
     language: Option<String>,
     ui_language: Option<String>,
@@ -752,11 +799,13 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Dictation>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops expired sessions and, when all places (of `owner`, or of all windows) are taken, those left without audio.
-/// False when there is still no room for `owner`.
-fn make_room(s: &mut HashMap<String, Dictation>, owner: &Option<String>, now: Instant) -> bool {
+/// Drops expired sessions, those of windows that are closed (`open` lists the connections of `server`; a window that
+/// connects again is a new connection and cannot go on with its old session) and, when all places (of `owner`, or of all
+/// windows) are taken, those left without audio. False when there is still no room for `owner`.
+fn make_room(s: &mut HashMap<String, Dictation>, server: &str, open: &[String], owner: &Option<String>, now: Instant) -> bool {
     let full = |s: &HashMap<String, Dictation>| s.len() >= DICTATION_MAX_TOTAL || s.values().filter(|d| d.owner == *owner).count() >= DICTATION_MAX_OPEN;
     s.retain(|_, d| now.saturating_duration_since(d.created) < DICTATION_TTL);
+    s.retain(|_, d| d.server != server || d.owner.as_ref().is_none_or(|o| open.contains(o)));
     if full(s) {
         s.retain(|_, d| now.saturating_duration_since(d.last_audio) < DICTATION_IDLE);
     }
@@ -767,19 +816,21 @@ fn unknown_dictation() -> RpcError {
     RpcError::invalid("unknown dictation session").with_detail_code("DICTATION_NOT_FOUND")
 }
 
-fn session_create(p: &Value) -> RpcResult {
+fn session_create(ctx: &UiCtx, p: &Value) -> RpcResult {
     let mode = p_str(p, "mode").unwrap_or("transcription");
     if mode != "transcription" {
         return Err(RpcError::unavailable("only microphone dictation and the speech conversation are available; realtime voice providers are not supported").with_detail_code("REALTIME_NOT_SUPPORTED"));
     }
     let id = new_id();
+    // (read before the sessions are locked)
+    let open: Vec<String> = crate::clients::list(&ctx.boot_id).into_iter().map(|c| c.conn_id).collect();
     let mut s = sessions();
     let now = Instant::now();
     let owner = crate::translate::request_connection();
-    if !make_room(&mut s, &owner, now) {
+    if !make_room(&mut s, &ctx.boot_id, &open, &owner, now) {
         return Err(RpcError::unavailable("too many open dictation sessions").with_detail_code("TOO_MANY_DICTATIONS"));
     }
-    s.insert(id.clone(), Dictation { owner, audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
+    s.insert(id.clone(), Dictation { owner, server: ctx.boot_id.clone(), audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
     Ok(json!({
         "sessionId": id, "mode": "transcription", "transport": "gateway-relay", "brain": "none", "transcriptionSessionId": id,
         "audio": { "inputEncoding": "g711_ulaw", "inputSampleRateHz": DICTATION_RATE_HZ, "outputEncoding": "g711_ulaw", "outputSampleRateHz": DICTATION_RATE_HZ },
@@ -922,7 +973,7 @@ fn talk_error_tr(msg: &str) -> Option<String> {
         return Some(format!("{model} şu anda seslendirme için kullanılamıyor"));
     }
     if let Some(rest) = msg.strip_prefix("speech failed ") {
-        return Some(format!("Seslendirme başarısız oldu {rest}"));
+        return Some(format!("Seslendirme başarısız oldu {}", failure_tr(rest)));
     }
     if msg.starts_with("no transcription model is usable") {
         return Some("Kullanılabilir bir yazıya dökme modeli yok: Hesaplar ve modeller sayfasında bir Gemini (Google AI Studio) ya da Groq anahtarı ekleyin veya yerel bir whisper sunucusu başlatın".into());
@@ -931,7 +982,7 @@ fn talk_error_tr(msg: &str) -> Option<String> {
         return Some(format!("{model} şu anda yazıya dökme için kullanılamıyor"));
     }
     if let Some(rest) = msg.strip_prefix("transcription failed ") {
-        return Some(format!("Yazıya dökme başarısız oldu {rest}"));
+        return Some(format!("Yazıya dökme başarısız oldu {}", failure_tr(rest)));
     }
     if let Some(rest) = msg.strip_prefix("cannot create the temporary folder: ") {
         return Some(format!("Geçici klasör oluşturulamadı: {rest}"));
@@ -970,7 +1021,9 @@ mod tests {
     fn a_dictation_left_behind_gives_its_place_to_a_new_one() {
         let t0 = Instant::now();
         let me = Some("w1".to_string());
-        let session = || Dictation { owner: Some("w1".into()), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let open = ["w1".to_string(), "w2".to_string()];
+        let make_room = |s: &mut HashMap<String, Dictation>, owner: &Option<String>, now| make_room(s, "s", &open, owner, now);
+        let session = || Dictation { owner: Some("w1".into()), server: "s".into(), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
         let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_OPEN).map(|i| (i.to_string(), session())).collect();
         assert!(!make_room(&mut s, &me, t0 + DICTATION_IDLE / 2), "all of them may still be in use");
         assert!(make_room(&mut s, &Some("w2".into()), t0 + DICTATION_IDLE / 2) && s.len() == DICTATION_MAX_OPEN, "another window has its own places");
@@ -981,6 +1034,43 @@ mod tests {
         // with room left, a quiet session is not touched before it expires
         assert!(make_room(&mut s, &me, later + DICTATION_IDLE * 2) && s.len() == 1);
         assert!(make_room(&mut s, &me, t0 + DICTATION_TTL) && s.is_empty());
+    }
+
+    #[test]
+    fn dictations_of_closed_windows_give_their_places_back_at_once() {
+        let t0 = Instant::now();
+        let session = |owner: &str, server: &str| Dictation { owner: Some(owner.into()), server: server.into(), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_TOTAL).map(|i| (i.to_string(), session(&format!("closed{}", i / 8), "s"))).collect();
+        s.insert("mine".into(), session("w1", "s"));
+        // the windows of another server in this process are not known here
+        s.insert("other".into(), session("closed0", "s2"));
+        assert!(make_room(&mut s, "s", &["w1".into(), "w2".into()], &Some("w2".into()), t0));
+        let mut left: Vec<_> = s.keys().map(String::as_str).collect();
+        left.sort();
+        assert_eq!(left, ["mine", "other"]);
+    }
+
+    #[test]
+    fn a_failure_never_repeats_what_the_provider_answered() {
+        let body = || "SECRET-BODY for acct 123".to_string();
+        let all = [
+            ProviderError::Auth { message: body() },
+            ProviderError::RateLimited { retry_after_ms: None, message: body() },
+            ProviderError::QuotaExhausted { message: body() },
+            ProviderError::ContextTooLong { message: body() },
+            ProviderError::BadRequest { message: body() },
+            ProviderError::ModelNotFound { message: body() },
+            ProviderError::Network { message: body() },
+            ProviderError::Server { status: 500, message: body() },
+            ProviderError::Unsupported { message: body() },
+            ProviderError::Other { message: body() },
+        ];
+        for e in all {
+            let why = failure_reason(&PmError::Provider(e));
+            let tr = talk_error_tr(&format!("speech failed (gemini/x: {why})")).unwrap();
+            assert!(!why.contains("SECRET") && tr.starts_with("Seslendirme başarısız oldu (gemini/x: ") && !tr.contains(why), "{tr}");
+        }
+        assert_eq!(failure_reason(&PmError::other("gemini/x did not answer within 90 seconds")), "it did not answer in time");
     }
 
     #[test]

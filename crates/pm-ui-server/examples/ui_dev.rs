@@ -6,8 +6,8 @@
 //! Data lives in a temp dir that is deleted on exit. Provider keys use the OS keychain.
 //!
 //! `--demo`: scripted fake provider, in-memory secrets, fake keys and a sample project: for screenshots, touches
-//! neither the keychain nor any real account. Local models are scripted too (`POLYMIND_FAKE_LOCAL`): installing a
-//! runtime or downloading a model only plays a fake progress, nothing is run or fetched. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
+//! neither the keychain nor any real account; the media providers (Studio, Talk, meetings) are scripted. Local models
+//! are scripted too (`POLYMIND_FAKE_LOCAL`): installing a runtime or downloading a model only plays a fake progress, nothing is run or fetched. Remote access is the scripted `FakeRemote`; a fake phone ("iPhone 15",
 //! scope "Chat and approvals", dangerous flag off) is connected and allows any `demo_cleanup` request, so asking the
 //! chat to "clean the build folder" ("build klasörünü temizle") opens the desktop confirmation dialog.
 //! The demo never runs the host's own tools: its PATH holds only the system folders plus `git` and `rg`, so signed-in
@@ -100,8 +100,7 @@ async fn main() -> anyhow::Result<()> {
     // POLYMIND: studio (media hub, knowledge library, documents folder)
     let media = pm_media::MediaHub::new(store.clone(), secrets.clone(), tmp.path().join("media"), hub.event_sink());
     if demo {
-        media.register(Arc::new(DemoVoice)); // POLYMIND: talk (scripted transcription and speech, no network)
-        media.register(Arc::new(DemoPollinations { inner: pm_media::providers::pollinations::Pollinations::new(secrets.clone()) })); // POLYMIND: studio (no calls to pollinations.ai in the demo)
+        script_media(&media, &secrets);
     }
     let knowledge = Arc::new(pm_knowledge::KnowledgeStore::open(tmp.path().join("knowledge.db"))?);
     let artifacts_dir = tmp.path().join("documents");
@@ -433,10 +432,19 @@ impl MediaProvider for DemoVoice {
     }
 }
 
-// POLYMIND: studio. Demo stand-in for Pollinations: the same model list (so the Free / key badges look real) but
-// generation never touches the network: images are a generated gradient PNG, speech a tone, transcription a fixed line.
-struct DemoPollinations {
-    inner: pm_media::providers::pollinations::Pollinations,
+/// POLYMIND: studio, talk, meetings. Replaces every media provider of the hub with a scripted one: the fake demo keys
+/// make the cloud ones look usable, so an automatic choice would otherwise send text or audio to a real service.
+fn script_media(media: &pm_media::MediaHub, secrets: &Arc<dyn SecretStore>) {
+    for inner in pm_media::providers::builtin(secrets.clone()) {
+        media.register(Arc::new(DemoMedia { inner }));
+    }
+    media.register(Arc::new(DemoVoice));
+}
+
+// Demo stand-in for a media provider: the same model list (so the Free / key badges look real) but generation never
+// touches the network: images are a generated gradient PNG, speech a tone, transcription a fixed line.
+struct DemoMedia {
+    inner: Arc<dyn MediaProvider>,
 }
 
 fn demo_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
@@ -493,11 +501,15 @@ fn demo_png(w: u32, h: u32, seed: u32) -> Vec<u8> {
 }
 
 #[async_trait::async_trait]
-impl MediaProvider for DemoPollinations {
+impl MediaProvider for DemoMedia {
     fn id(&self) -> &str {
         self.inner.id()
     }
     async fn models(&self) -> Vec<MediaModelInfo> {
+        // the list of local servers is made by asking them: the demo asks nothing on this machine
+        if self.inner.id() == "local" {
+            return vec![];
+        }
         self.inner.models().await
     }
     async fn generate(&self, model: &str, req: &MediaRequest, out_dir: &std::path::Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
@@ -695,6 +707,40 @@ mod tests {
         ask("on", "polymind.remote.settings.set", serde_json::json!({ "enabled": true })).await;
         until("second connection", || connects() == before + 2).await;
         server.stop().await;
+    }
+
+    /// With the fake keys of the demo every media provider looks usable; none of them may be the real one.
+    #[tokio::test]
+    async fn no_media_model_of_the_demo_reaches_a_real_provider() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = pm_store::SqliteStore::open_in_memory().unwrap();
+        let secrets: Arc<dyn SecretStore> = Arc::new(pm_router::MemorySecrets::new());
+        let media = pm_media::MediaHub::new(store, secrets.clone(), tmp.path().join("media"), UiEventHub::new().event_sink());
+        script_media(&media, &secrets);
+        let models = media.list_models().await;
+        for id in ["gemini", "groq", "pollinations", "demo"] {
+            assert!(models.iter().any(|m| m.model.provider == id), "{id} is listed");
+        }
+        assert!(models.iter().all(|m| m.model.provider != "local"));
+        // Asked straight, not through the hub, so that a provider that is not scripted fails here without a call.
+        for inner in pm_media::providers::builtin(secrets) {
+            let demo = DemoMedia { inner };
+            for kind in [MediaKind::Image, MediaKind::Speech, MediaKind::Transcription, MediaKind::Video, MediaKind::Music] {
+                let req = MediaRequest { kind: Some(kind), prompt: "x".into(), ..Default::default() };
+                let r = demo.generate("any", &req, tmp.path(), CancellationToken::new()).await;
+                assert_eq!(r.is_ok(), !matches!(kind, MediaKind::Video | MediaKind::Music), "{} {kind:?}", demo.id());
+            }
+        }
+        // the hub runs the scripted one, whatever model is picked
+        let audio = tmp.path().join("a.webm");
+        std::fs::write(&audio, [7u8; 300]).unwrap();
+        for m in models.iter().filter(|m| matches!(m.kind, MediaKind::Speech | MediaKind::Transcription)) {
+            let req = MediaRequest { kind: Some(m.kind), prompt: "x".into(), models: vec![m.model.clone()], input_path: (m.kind == MediaKind::Transcription).then(|| audio.to_string_lossy().into_owned()), ..Default::default() };
+            let out = media.run_once(req).await.unwrap_or_else(|e| panic!("{}: {e}", m.model));
+            if m.kind == MediaKind::Transcription {
+                assert_eq!(out[0].text.as_deref(), Some("Explain how errors work in Rust."), "{}", m.model);
+            }
+        }
     }
 
     struct NoProviders;

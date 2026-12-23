@@ -3,17 +3,18 @@
 //! Sections: `agents.defaults.*` (default model), `mcp.servers.*` (MCP manager), `polymind.*`
 //! (routing prefs, auto-approve, aliases, checkpoints, global instructions). Secrets (MCP env/headers)
 //! are redacted with the OpenClaw sentinel and restored on write; the secret parts of an MCP address or argument are
-//! masked the way the MCP page masks them.
+//! masked the way the MCP page masks them. A hidden value that cannot be restored is refused, never saved or dropped.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pm_engine::EngineConfig;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
-use super::polymind_accounts::{check_aliases_known, check_providers_known, check_target_known, default_param, fallback_refs, first_default, prefs_from};
+use super::polymind_accounts::{check_aliases_known, check_providers_known, check_target_known, default_param, fallback_refs, first_default, read_prefs};
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -23,6 +24,12 @@ pub const REDACTED: &str = "__OPENCLAW_REDACTED__";
 /// Global instructions go into every prompt; this is far above any sensible text and stops a pasted file from
 /// eating the whole context window.
 const GLOBAL_INSTRUCTIONS_MAX: usize = 100_000;
+
+/// Longest time one MCP tool call may take (a day).
+const SERVER_TIMEOUT_MAX: u64 = 86_400;
+/// How long an answer waits for its MCP servers to be saved. Saving also starts them, which may take longer and goes on
+/// in the background; a save that fails does so at once.
+const SERVER_SAVE_WAIT: Duration = Duration::from_secs(2);
 
 /// Interface preferences the UI keeps in the config document under `ui.prefs` (language, theme, layout, ...).
 const KV_UI_PREFS: &str = "polymind/ui-prefs";
@@ -92,17 +99,32 @@ fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
     v.and_then(Value::as_object)
         .map(|o| {
             o.iter()
+                .filter(|(_, v)| !v.is_null())
                 .map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())))
                 .collect()
         })
         .unwrap_or_default()
 }
 
-fn mcp_from_entry(name: &str, e: &Value, old: Option<&McpServerConfig>) -> Result<McpServerConfig, String> {
+/// An address an MCP server can be reached at: `http(s)://` with a host, and nothing in it that cannot be seen.
+fn is_web_address(url: &str) -> bool {
+    let hidden = url.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c));
+    !hidden && url.contains("://") && reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()))
+}
+
+/// The server config behind a document entry. An error names the setting it is about (empty: the whole entry). What an
+/// older version saved stays valid as long as it is not changed.
+fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>) -> Result<McpServerConfig, (&'static str, String)> {
+    for k in ["env", "headers"] {
+        let unreadable = |k: &String| k.trim().is_empty() || pm_remote_proto::names::has_hidden(k);
+        if e.get(k).and_then(Value::as_object).is_some_and(|m| m.keys().any(unreadable)) {
+            return Err((k, say(tr, "a name in it is empty or has invisible characters", "içindeki bir ad boş ya da görünmeyen karakter içeriyor")));
+        }
+    }
     let transport_name = e.get("transport").and_then(Value::as_str).unwrap_or(if e.get("url").is_some() { "streamable-http" } else { "stdio" });
     let transport = match transport_name {
         "stdio" => {
-            let command = e.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("command required for stdio servers")?;
+            let command = e.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ("command", say(tr, "command required for stdio servers", "stdio sunucuları için komut gerekli")))?;
             McpTransport::Stdio {
                 command: command.to_string(),
                 args: e.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
@@ -110,7 +132,14 @@ fn mcp_from_entry(name: &str, e: &Value, old: Option<&McpServerConfig>) -> Resul
             }
         }
         "streamable-http" | "sse" => {
-            let url = e.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or("url required for http servers")?.to_string();
+            let url = e.get("url").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ("url", say(tr, "url required for http servers", "http sunucuları için adres gerekli")))?.to_string();
+            let saved = old.and_then(|o| match &o.transport {
+                McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => Some(url),
+                McpTransport::Stdio { .. } => None,
+            });
+            if saved != Some(&url) && !is_web_address(&url) {
+                return Err(("url", say(tr, "the address must start with https:// or http:// and name a host", "adres https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli")));
+            }
             let headers = str_map(e.get("headers"));
             if transport_name == "sse" {
                 McpTransport::Sse { url, headers }
@@ -118,14 +147,22 @@ fn mcp_from_entry(name: &str, e: &Value, old: Option<&McpServerConfig>) -> Resul
                 McpTransport::StreamableHttp { url, headers }
             }
         }
-        other => return Err(format!("unknown transport '{other}'")),
+        other => return Err(("transport", say(tr, format!("unknown transport '{}'", brief(other)), format!("bilinmeyen bağlantı türü '{}'", brief(other))))),
+    };
+    let timeout_secs = match e.get("timeoutSecs").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(t) if (1..=SERVER_TIMEOUT_MAX).contains(&t) || old.and_then(|o| o.timeout_secs) == Some(t) => Some(t),
+            _ => return Err(("timeoutSecs", say(tr, format!("expected 1..{SERVER_TIMEOUT_MAX}"), format!("1 ile {SERVER_TIMEOUT_MAX} arasında olmalı")))),
+        },
     };
     Ok(McpServerConfig {
         name: name.to_string(),
         transport,
         enabled: e.get("enabled").and_then(Value::as_bool).unwrap_or(true),
-        auto_approve: e.get("autoApprove").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_else(|| old.map(|o| o.auto_approve.clone()).unwrap_or_default()),
-        timeout_secs: e.get("timeoutSecs").and_then(Value::as_u64).or(old.and_then(|o| o.timeout_secs)),
+        auto_approve: e.get("autoApprove").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
+        // the document shows both whenever they are set, so a missing one was taken out
+        timeout_secs,
         catalog_id: old.and_then(|o| o.catalog_id.clone()),
     })
 }
@@ -136,22 +173,22 @@ fn aliases_value(a: &[ModelAlias]) -> Value {
 
 /// `polymind.aliases` (handle -> target string) back to aliases. An entry whose string still names the alias' current
 /// target keeps that target as is (its fallbacks are not shown in the document).
-fn aliases_from_doc(v: &Value, current: &[ModelAlias]) -> Result<Vec<ModelAlias>, RpcError> {
-    let obj = v.as_object().ok_or_else(|| issue("polymind.aliases", "expected an object handle -> model"))?;
+fn aliases_from_doc(tr: bool, v: &Value, current: &[ModelAlias]) -> Result<Vec<ModelAlias>, RpcError> {
+    let obj = v.as_object().ok_or_else(|| issue(tr, "polymind.aliases", say(tr, "expected an object handle -> model", "takma ad -> model biçiminde bir nesne olmalı")))?;
     let mut list: Vec<ModelAlias> = Vec::new();
     for (h, t) in obj {
         let path = format!("polymind.aliases.{h}");
         let handle = h.trim().trim_start_matches('@').to_ascii_lowercase();
         if handle.is_empty() || handle.len() > 32 || !handle.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-            return Err(issue(&path, "alias handles may only use letters, digits, '-' and '_'"));
+            return Err(issue(tr, &path, say(tr, "alias handles may only use letters, digits, '-' and '_'", "takma adlarda yalnızca harf (a-z), rakam, '-' ve '_' kullanılabilir")));
         }
         if list.iter().any(|a| a.handle == handle) {
-            return Err(issue(&path, format!("duplicate alias @{handle}")));
+            return Err(issue(tr, &path, say(tr, format!("duplicate alias @{handle}"), format!("@{handle} takma adı iki kez var"))));
         }
-        let s = t.as_str().ok_or_else(|| issue(&path, "expected a string"))?;
+        let s = t.as_str().ok_or_else(|| issue(tr, &path, expected(tr, &["string"])))?;
         let target = match current.iter().find(|a| a.handle == handle && target_to_string(&a.target) == s.trim()) {
             Some(a) => a.target.clone(),
-            None => parse_target(s).ok_or_else(|| issue(&path, format!("'{s}' is not provider/model")))?,
+            None => parse_target(s).ok_or_else(|| issue(tr, &path, not_a_model(tr, s)))?,
         };
         list.push(ModelAlias { handle, target });
     }
@@ -246,71 +283,113 @@ pub async fn build_doc(ctx: &UiCtx) -> ConfigDoc {
 
 pub(crate) fn redact(doc: &Value) -> Value {
     let mut d = doc.clone();
-    if let Some(servers) = d.pointer_mut("/mcp/servers").and_then(Value::as_object_mut) {
-        for (_, s) in servers.iter_mut() {
-            for k in ["env", "headers"] {
-                if let Some(m) = s.get_mut(k).and_then(Value::as_object_mut) {
-                    for (_, v) in m.iter_mut() {
-                        *v = json!(REDACTED);
-                    }
-                }
-            }
-            if let Some(u) = s.get_mut("url") {
-                if let Some(shown) = u.as_str().map(pm_mcp::mask_url) {
-                    *u = json!(shown);
-                }
-            }
-            for a in s.get_mut("args").and_then(Value::as_array_mut).into_iter().flatten() {
-                if let Some(shown) = a.as_str().map(pm_mcp::mask_urls_in) {
-                    *a = json!(shown);
-                }
-            }
-        }
+    for (_, s) in d.pointer_mut("/mcp/servers").and_then(Value::as_object_mut).into_iter().flatten() {
+        redact_server(s);
     }
     d
 }
 
-fn is_sentinel(v: &Value) -> bool {
-    matches!(v.as_str(), Some(s) if s == REDACTED || s == "***" || s == "[redacted]" || s == "<redacted>")
-}
-
-/// Put the real secret back wherever the UI echoed the sentinel.
-pub(crate) fn restore_redacted(new: &mut Value, old: &Value) {
-    let Some(servers) = new.pointer_mut("/mcp/servers").and_then(Value::as_object_mut) else { return };
-    for (name, s) in servers.iter_mut() {
-        for k in ["env", "headers"] {
-            let Some(m) = s.get_mut(k).and_then(Value::as_object_mut) else { continue };
-            for (key, v) in m.iter_mut() {
-                if is_sentinel(v) {
-                    if let Some(prev) = old.pointer(&format!("/mcp/servers/{}/{k}/{}", ptr_esc(name), ptr_esc(key))) {
-                        *v = prev.clone();
-                    }
-                }
-            }
-            // A sentinel with no saved secret behind it (renamed server or key) must never be stored as the value.
-            m.retain(|_, v| !is_sentinel(v));
+fn redact_server(s: &mut Value) {
+    for k in ["env", "headers"] {
+        for (_, v) in s.get_mut(k).and_then(Value::as_object_mut).into_iter().flatten() {
+            *v = json!(REDACTED);
         }
-        // An address or argument sent back as it was shown is the saved one. (One changed around the mask is refused
-        // in `apply`: the real value cannot be put back in the right place.)
-        let Some(prev) = old.pointer(&format!("/mcp/servers/{}", ptr_esc(name))) else { continue };
-        if let (Some(u), Some(o)) = (s.get_mut("url"), prev.get("url")) {
-            if u.as_str().is_some_and(|u| o.as_str().is_some_and(|o| u == pm_mcp::mask_url(o))) {
-                *u = o.clone();
-            }
-        }
-        if let (Some(args), Some(olds)) = (s.get_mut("args").and_then(Value::as_array_mut), prev.get("args").and_then(Value::as_array)) {
-            for (i, a) in args.iter_mut().enumerate() {
-                let same = |o: &&Value| a.as_str().is_some_and(|a| a.contains(pm_mcp::MASK) && o.as_str().is_some_and(|o| a == pm_mcp::mask_urls_in(o)));
-                if let Some(o) = olds.get(i).filter(same).or_else(|| olds.iter().find(same)).cloned() {
-                    *a = o;
-                }
-            }
+    }
+    // (the arguments first: how they are shown depends on the command)
+    if let Some(args) = args_of(s) {
+        s["args"] = json!(pm_mcp::mask_args(command_of(s), &args));
+    }
+    for (k, mask) in MASKED_TEXTS {
+        if let Some(shown) = s.get(k).and_then(Value::as_str).map(mask) {
+            s[k] = json!(shown);
         }
     }
 }
 
-fn ptr_esc(s: &str) -> String {
-    s.replace('~', "~0").replace('/', "~1")
+type Mask = fn(&str) -> String;
+
+/// The settings of a server that may hold a secret inside their text, and how they are shown.
+const MASKED_TEXTS: [(&str, Mask); 2] = [("url", pm_mcp::mask_url), ("command", pm_mcp::mask_command)];
+
+fn command_of(s: &Value) -> &str {
+    s.get("command").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// The arguments of a server entry; `None` when there are none or one is not a text (`apply` refuses that).
+fn args_of(s: &Value) -> Option<Vec<String>> {
+    s.get("args")?.as_array()?.iter().map(|a| a.as_str().map(str::to_string)).collect()
+}
+
+fn is_sentinel(v: &Value) -> bool {
+    matches!(v.as_str(), Some(s) if s == REDACTED || s == "***" || s == "[redacted]" || s == "<redacted>" || s == pm_mcp::MASK)
+}
+
+/// Put the real secret back wherever the UI echoed the sentinel or a mask. One without a clear saved value behind it
+/// stays as it is, and `apply` refuses it ([`has_unknown_secret`]).
+pub(crate) fn restore_redacted(new: &mut Value, old: &Value) {
+    let none = Map::new();
+    let saved = old.pointer("/mcp/servers").and_then(Value::as_object).unwrap_or(&none);
+    let Some(servers) = new.pointer_mut("/mcp/servers").and_then(Value::as_object_mut) else { return };
+    let gone: Vec<&Value> = saved.iter().filter(|(k, _)| !servers.contains_key(*k)).map(|(_, v)| v).collect();
+    for (name, s) in servers.iter_mut() {
+        if let Some(prev) = saved.get(name).or_else(|| renamed_from(s, &gone)) {
+            restore_server(s, prev);
+        }
+    }
+}
+
+/// The removed server that `s` is under a new name: it runs the same thing, with every value as it was shown. `None`
+/// when several fit and their hidden values differ.
+fn renamed_from<'a>(s: &Value, gone: &[&'a Value]) -> Option<&'a Value> {
+    const RUNS: [&str; 6] = ["transport", "command", "args", "url", "env", "headers"];
+    let same = |a: &Value, b: &Value| RUNS.iter().all(|k| a.get(k) == b.get(k));
+    let mut fits = gone.iter().filter(|o| {
+        let mut shown = (**o).clone();
+        redact_server(&mut shown);
+        same(&shown, s)
+    });
+    let first = *fits.next()?;
+    fits.all(|o| same(o, first)).then_some(first)
+}
+
+fn restore_server(s: &mut Value, prev: &Value) {
+    for k in ["env", "headers"] {
+        for (key, v) in s.get_mut(k).and_then(Value::as_object_mut).into_iter().flatten() {
+            if is_sentinel(v) {
+                if let Some(p) = prev.get(k).and_then(|m| m.get(key)) {
+                    *v = p.clone();
+                }
+            }
+        }
+    }
+    // An address or command sent back as it was shown is the saved one. (One changed around the mask is refused in
+    // `apply`: the real value cannot be put back in the right place.)
+    for (k, mask) in MASKED_TEXTS {
+        if let (Some(now), Some(p)) = (s.get(k).and_then(Value::as_str), prev.get(k).and_then(Value::as_str)) {
+            if now == mask(p) {
+                s[k] = json!(p);
+            }
+        }
+    }
+    // (left as they are when it is not certain which saved argument a mask stands for)
+    if let Some(args) = args_of(s).zip(args_of(prev)).and_then(|(new, old)| pm_mcp::keep_args(command_of(prev), &new, &old)) {
+        s["args"] = json!(args);
+    }
+}
+
+/// Does a changed text of this server hold a mask or sentinel instead of the real value? It must never be saved as the
+/// value, nor dropped without a word (a renamed server or variable, an address changed around its password).
+fn has_unknown_secret(s: &Value, prev: Option<&Value>) -> bool {
+    let masked = |v: &Value| v.as_str().is_some_and(|t| pm_mcp::has_mask(t) || t.contains(REDACTED));
+    let old = |k: &str| prev.and_then(|p| p.get(k));
+    let text = ["url", "command"].iter().any(|k| s.get(k).is_some_and(|v| masked(v) && old(k) != Some(v)));
+    let old_args = old("args").and_then(Value::as_array);
+    let arg = s.get("args").and_then(Value::as_array).into_iter().flatten().any(|a| masked(a) && !old_args.is_some_and(|o| o.contains(a)));
+    let value = ["env", "headers"].iter().any(|k| {
+        let m = s.get(k).and_then(Value::as_object);
+        m.into_iter().flatten().any(|(key, v)| (masked(v) || is_sentinel(v)) && old(k).and_then(|o| o.get(key)) != Some(v))
+    });
+    text || arg || value
 }
 
 // ------------------------------------------------------------------ merge patch
@@ -373,16 +452,47 @@ pub(crate) fn changed_paths(old: &Value, new: &Value) -> Vec<String> {
 
 // ------------------------------------------------------------------ apply
 
-fn issue(path: &str, message: impl Into<String>) -> RpcError {
+fn say(tr: bool, en: impl Into<String>, turkish: impl Into<String>) -> String {
+    if tr { turkish.into() } else { en.into() }
+}
+
+/// A text of the user inside a message: hidden characters written out, long ones cut.
+fn brief(s: &str) -> String {
+    let shown: String = s.chars().take(80).map(|c| if pm_remote_proto::names::is_hidden_char(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect();
+    if s.chars().nth(80).is_some() { shown + "…" } else { shown }
+}
+
+fn issue(tr: bool, path: &str, message: impl Into<String>) -> RpcError {
     let m: String = message.into();
-    RpcError::invalid(format!("invalid config: {path}: {m}"))
+    let path: String = path.chars().take(200).collect::<String>();
+    let path = path.split('.').map(|p| if p.chars().any(pm_remote_proto::names::is_hidden_char) { brief(p) } else { p.to_string() }).collect::<Vec<_>>().join(".");
+    RpcError::invalid(format!("{}: {path}: {m}", say(tr, "invalid config", "geçersiz yapılandırma")))
         .with_details(json!({ "code": "invalid_config", "reason": "invalid_config", "issues": [{ "path": path, "message": m }] }))
+}
+
+/// "expected object or string"
+fn expected(tr: bool, types: &[&str]) -> String {
+    let turkish = |t: &&str| match *t {
+        "object" => "nesne",
+        "array" => "liste",
+        "string" => "metin",
+        "boolean" => "true ya da false",
+        "number" => "sayı",
+        "integer" => "tam sayı",
+        _ => "başka bir tür",
+    };
+    say(tr, format!("expected {}", types.join(" or ")), format!("beklenen: {}", types.iter().map(turkish).collect::<Vec<_>>().join(" ya da ")))
+}
+
+fn not_a_model(tr: bool, given: &str) -> String {
+    let given = brief(given);
+    say(tr, format!("'{given}' is not provider/model"), format!("'{given}' sağlayıcı/model biçiminde değil"))
 }
 
 /// Refuses a changed part of the document that does not have the form the schema gives it: a value of the wrong type
 /// (`{"ui": 5}` would clear the interface settings) or a setting nobody reads, which would be "saved" without an effect.
 /// `null` and a missing setting mean "not set". A server entry may hold more than Polymind reads (other apps' fields).
-fn check_form(path: &str, schema: &Value, old: &Value, new: &Value) -> Result<(), RpcError> {
+fn check_form(tr: bool, path: &str, schema: &Value, old: &Value, new: &Value) -> Result<(), RpcError> {
     if old == new || new.is_null() {
         return Ok(());
     }
@@ -401,7 +511,10 @@ fn check_form(path: &str, schema: &Value, old: &Value, new: &Value) -> Result<()
         _ => vec![],
     };
     if !types.is_empty() && !types.iter().any(|t| is(t)) {
-        return Err(issue(path, format!("expected {}", types.join(" or "))));
+        return Err(issue(tr, path, expected(tr, &types)));
+    }
+    if schema["enum"].as_array().is_some_and(|allowed| !allowed.contains(new)) {
+        return Err(issue(tr, path, say(tr, "not one of the allowed values", "izin verilen değerlerden biri değil")));
     }
     let at = |k: &str| if path.is_empty() { k.to_string() } else { format!("{path}.{k}") };
     match new {
@@ -412,16 +525,16 @@ fn check_form(path: &str, schema: &Value, old: &Value, new: &Value) -> Result<()
                     Some(s) => s,
                     None if props.is_some() && old.get(k) != Some(v) && !path.starts_with("mcp.servers.") => {
                         let shown: String = k.chars().take(80).collect();
-                        return Err(issue(&at(&shown), "unknown setting"));
+                        return Err(issue(tr, &at(&shown), say(tr, "unknown setting", "bilinmeyen ayar")));
                     }
                     None => &schema["additionalProperties"],
                 };
-                check_form(&at(k), inner, old.get(k).unwrap_or(&Value::Null), v)?;
+                check_form(tr, &at(k), inner, old.get(k).unwrap_or(&Value::Null), v)?;
             }
         }
         Value::Array(a) => {
             for v in a {
-                check_form(path, &schema["items"], &Value::Null, v)?;
+                check_form(tr, path, &schema["items"], &Value::Null, v)?;
             }
         }
         _ => {}
@@ -445,12 +558,13 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     if paths.is_empty() {
         return Ok(paths);
     }
+    let tr = crate::translate::prefers_turkish(ctx);
     if !new.is_object() {
-        return Err(issue("", "config must be an object"));
+        return Err(issue(tr, "", say(tr, "config must be an object", "yapılandırma bir nesne olmalı")));
     }
-    check_form("", &document_schema(), old, new)?;
+    check_form(tr, "", &document_schema(), old, new)?;
     if old.pointer("/agents/entries") != new.pointer("/agents/entries") {
-        return Err(issue("agents.entries", "agent profiles are managed in Polymind (Agents), not through the config document"));
+        return Err(issue(tr, "agents.entries", say(tr, "agent profiles are managed in Polymind (Agents), not through the config document", "ajan profilleri yapılandırma belgesinden değil, Polymind'deki Ajanlar sayfasından yönetilir")));
     }
     let mut cfg: EngineConfig = ctx.deps.engine.config();
     // Only sections that changed are parsed back: the document shows some values in a lossy string form (an alias'
@@ -465,9 +579,9 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         cfg.default_target = match primary {
             Some(p) => {
                 // "polymind/auto" keeps the kind of Auto that is set (or the free one of a fresh install)
-                let mut t = default_param(&json!(p), "model", Some(&cfg.default_target)).map_err(|_| issue("agents.defaults.model.primary", format!("'{p}' is not provider/model")))?;
+                let mut t = default_param(&json!(p), "model", Some(&cfg.default_target)).map_err(|_| issue(tr, "agents.defaults.model.primary", not_a_model(tr, p)))?;
                 if let RouteTarget::Model { fallbacks, .. } = &mut t {
-                    *fallbacks = fallback_refs(m, "fallbacks", "agents.defaults.model.fallbacks")?;
+                    *fallbacks = fallback_refs(m, "fallbacks", "agents.defaults.model.fallbacks").map_err(|e| fallback_error(tr, e))?;
                 }
                 check_target_known(ctx, &t, "agents.defaults.model").await?;
                 t
@@ -479,8 +593,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         cfg.default_plan_target = match new.pointer("/agents/defaults/planModel") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => Some(default_param(&json!(s), "planModel", cfg.default_plan_target.as_ref()).map_err(|_| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
-            Some(_) => return Err(issue("agents.defaults.planModel", "expected a string")),
+            Some(Value::String(s)) => Some(default_param(&json!(s), "planModel", cfg.default_plan_target.as_ref()).map_err(|_| issue(tr, "agents.defaults.planModel", not_a_model(tr, s)))?),
+            Some(_) => return Err(issue(tr, "agents.defaults.planModel", expected(tr, &["string"]))),
         };
         if let Some(t) = &cfg.default_plan_target {
             check_target_known(ctx, t, "agents.defaults.planModel").await?;
@@ -490,7 +604,6 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         let default_values = json!({
             "routing": defaults.routing,
             "autoApprove": defaults.auto_approve,
-            "aliases": {},
             "checkpointsEnabled": defaults.checkpoints_enabled,
             "globalInstructions": defaults.global_instructions,
             "maxTurns": defaults.max_turns,
@@ -501,36 +614,43 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         };
         if let Some(v) = field("routing") {
             // the same rules as the Routing page: ids are normalised, unknown providers refused
-            let prefs = prefs_from(&v)?;
+            let prefs = read_prefs(&v, "polymind.routing", tr).map_err(|e| routing_error(tr, e))?;
             check_providers_known(ctx, &prefs, Some(&cfg.routing)).await?;
             cfg.routing = prefs;
         }
         if let Some(v) = field("autoApprove") {
             // the same rules as the Approvals page
             super::polymind_coding::check_allowlist(v.get("mcpToolAllowlist").unwrap_or(&json!([])))?;
-            cfg.auto_approve = serde_json::from_value(v).map_err(|e| issue("polymind.autoApprove", e.to_string()))?;
+            cfg.auto_approve = serde_json::from_value(v).map_err(|e| issue(tr, "polymind.autoApprove", say(tr, e.to_string(), "geçersiz bir değer var")))?;
         }
-        if let Some(v) = field("aliases") {
-            let list = aliases_from_doc(&v, &cfg.aliases)?;
-            check_aliases_known(ctx, &list, &cfg.aliases).await?;
-            cfg.aliases = list;
+        if differs("/polymind/aliases") {
+            cfg.aliases = match new.pointer("/polymind/aliases").filter(|v| !v.is_null()) {
+                Some(v) => {
+                    let list = aliases_from_doc(tr, v, &cfg.aliases)?;
+                    check_aliases_known(ctx, &list, &cfg.aliases).await?;
+                    list
+                }
+                // taken out: the aliases of a fresh install, as "Reset" on the Models page ("{}" removes them all)
+                None => pm_router::Router::default_aliases(),
+            };
         }
         if let Some(b) = field("checkpointsEnabled") {
-            cfg.checkpoints_enabled = b.as_bool().ok_or_else(|| issue("polymind.checkpointsEnabled", "expected boolean"))?;
+            cfg.checkpoints_enabled = b.as_bool().ok_or_else(|| issue(tr, "polymind.checkpointsEnabled", expected(tr, &["boolean"])))?;
         }
         if let Some(s) = field("globalInstructions") {
-            let s = s.as_str().ok_or_else(|| issue("polymind.globalInstructions", "expected string"))?;
+            let s = s.as_str().ok_or_else(|| issue(tr, "polymind.globalInstructions", expected(tr, &["string"])))?;
             if s.chars().count() > GLOBAL_INSTRUCTIONS_MAX {
-                return Err(issue("polymind.globalInstructions", format!("too long ({GLOBAL_INSTRUCTIONS_MAX} characters at most)")));
+                return Err(issue(tr, "polymind.globalInstructions", say(tr, format!("too long ({GLOBAL_INSTRUCTIONS_MAX} characters at most)"), format!("çok uzun (en çok {GLOBAL_INSTRUCTIONS_MAX} karakter)"))));
             }
             cfg.global_instructions = s.to_string();
         }
         if let Some(n) = field("maxTurns") {
-            cfg.max_turns = n.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(|| issue("polymind.maxTurns", "expected 1..1000"))? as u32;
+            cfg.max_turns = n.as_u64().filter(|n| (1..=1000).contains(n)).ok_or_else(|| issue(tr, "polymind.maxTurns", say(tr, "expected 1..1000", "1 ile 1000 arasında olmalı")))? as u32;
         }
     }
 
     // MCP servers: validate everything first, then apply.
+    let demo = super::polymind_studio::demo_no_spawn();
     let existing = ctx.deps.mcp.list().await;
     let empty = Map::new();
     let new_servers = new.pointer("/mcp/servers").and_then(Value::as_object).unwrap_or(&empty);
@@ -542,25 +662,38 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             continue;
         }
         let prev = existing.iter().find(|s| &s.config.name == name).map(|s| &s.config);
-        // The save below runs after the answer, so a name it would refuse is refused here. (A server an older version
-        // saved with such a name can still be edited.)
+        // (A server an older version saved with a name that is refused now can still be edited.)
         if prev.is_none() {
-            pm_mcp::check_name(name).map_err(|why| {
-                let text = super::polymind_studio::bad_server_text(&why, crate::translate::prefers_turkish(ctx));
-                RpcError::invalid(text).with_detail_code(why.code())
-            })?;
+            check_new_server_name(tr, name, new_servers)?;
         }
-        let shown = pm_mcp::escape_hidden(name);
-        let masked = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.contains(pm_mcp::MASK));
-        if masked(entry.get("url")) || entry.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| masked(Some(x)))) {
-            return Err(RpcError::invalid(format!("mcp.servers.{shown}: enter the hidden parts of the address or arguments again")).with_detail_code("MCP_VALUE_NEEDED"));
+        let shown = brief(name);
+        if has_unknown_secret(entry, old_servers.get(name)) {
+            let text = say(
+                tr,
+                format!("mcp.servers.{shown}: enter the hidden values (password, key, address) again"),
+                format!("mcp.servers.{shown}: gizli değerleri (parola, anahtar, adres) yeniden yazın"),
+            );
+            return Err(RpcError::invalid(text).with_detail_code("MCP_VALUE_NEEDED"));
         }
-        let cfg_new = mcp_from_entry(name, entry, prev).map_err(|m| issue(&format!("mcp.servers.{shown}"), m))?;
+        let mut cfg_new = mcp_from_entry(tr, name, entry, prev).map_err(|(field, m)| {
+            let dot = if field.is_empty() { "" } else { "." };
+            issue(tr, &format!("mcp.servers.{shown}{dot}{field}"), m)
+        })?;
         match prev {
             Some(p) if p.transport == cfg_new.transport && p.auto_approve == cfg_new.auto_approve && p.timeout_secs == cfg_new.timeout_secs => {
-                toggles.push((name.clone(), cfg_new.enabled));
+                if cfg_new.enabled && !p.enabled && demo {
+                    let text = say(tr, "demo mode: MCP servers are not started", "demo kipi: MCP sunucuları başlatılmaz");
+                    return Err(RpcError::invalid(text).with_detail_code("demo_no_start"));
+                }
+                if cfg_new.enabled != p.enabled {
+                    toggles.push((name.clone(), cfg_new.enabled));
+                }
             }
-            _ => to_save.push(cfg_new),
+            _ => {
+                // Demo servers never start programs or connect anywhere: saved switched off (as `polymind.mcp.import`).
+                cfg_new.enabled &= !demo;
+                to_save.push(cfg_new);
+            }
         }
     }
     let removed: Vec<String> = old_servers.keys().filter(|k| !new_servers.contains_key(*k)).cloned().collect();
@@ -594,17 +727,59 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     for (name, enabled) in toggles {
         ctx.deps.mcp.set_enabled(&name, enabled).await?;
     }
-    for c in to_save {
-        let mcp = ctx.deps.mcp.clone();
-        let c2 = ctx.clone();
-        tokio::spawn(async move {
-            if let Err(e) = mcp.save(c).await {
+    save_servers(ctx, tr, to_save).await?;
+    Ok(paths)
+}
+
+/// Refuses the name of a new server that nobody can read, that is too long, or that another server of the document has
+/// (spaces around a name do not count: saving removes them, and one server would replace the other).
+fn check_new_server_name(tr: bool, name: &str, servers: &Map<String, Value>) -> Result<(), RpcError> {
+    let bad = |why: pm_mcp::BadServer| RpcError::invalid(super::polymind_studio::bad_server_text(&why, tr)).with_detail_code(why.code());
+    pm_mcp::check_name(name).map_err(bad)?;
+    let trimmed = name.trim();
+    if servers.keys().any(|k| k != name && k.trim() == trimmed) {
+        return Err(bad(pm_mcp::BadServer::DuplicateName(trimmed.to_string())));
+    }
+    Ok(())
+}
+
+/// Saves (and starts) the servers. Starting goes on in the background; a server that cannot be saved is an error.
+async fn save_servers(ctx: &Arc<UiCtx>, tr: bool, servers: Vec<McpServerConfig>) -> Result<(), RpcError> {
+    let saves = servers.into_iter().map(|c| {
+        let ctx = ctx.clone();
+        let name = brief(&c.name);
+        let task = tokio::spawn(async move {
+            let r = ctx.deps.mcp.save(c).await;
+            if let Err(e) = &r {
                 tracing::warn!("saving MCP server failed: {e}");
             }
-            c2.emit_event("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }));
+            ctx.emit_event("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }));
+            r.is_ok()
         });
+        async move { (name, tokio::time::timeout(SERVER_SAVE_WAIT, task).await) }
+    });
+    // still running after the wait: it was saved and is starting
+    let failed: Vec<String> = futures::future::join_all(saves).await.into_iter().filter(|(_, r)| matches!(r, Ok(Ok(false) | Err(_)))).map(|(name, _)| name).collect();
+    if failed.is_empty() {
+        return Ok(());
     }
-    Ok(paths)
+    let names = failed.join(", ");
+    Err(RpcError::new("UNAVAILABLE", say(tr, format!("these tool servers could not be saved: {names}"), format!("şu araç sunucuları kaydedilemedi: {names}"))).with_detail_code("server_not_saved"))
+}
+
+/// A refusal of [`read_prefs`] in the form of the other `config.*` errors.
+fn routing_error(tr: bool, e: RpcError) -> RpcError {
+    let at = e.details.as_ref().and_then(|d| d.pointer("/issues/0"));
+    let part = |k: &str| at.and_then(|i| i.get(k)).and_then(Value::as_str);
+    issue(tr, part("path").unwrap_or("polymind.routing"), part("message").unwrap_or(&e.message))
+}
+
+/// [`fallback_refs`] words its refusal in English.
+fn fallback_error(tr: bool, mut e: RpcError) -> RpcError {
+    if let Some(start) = e.message.strip_suffix(" is not provider/model").filter(|_| tr) {
+        e.message = format!("{start} sağlayıcı/model biçiminde değil");
+    }
+    e
 }
 
 fn config_path(ctx: &UiCtx) -> String {
@@ -898,20 +1073,118 @@ mod tests {
         let cfg = EngineConfig::default();
         let prefs = RoutingPrefs { max_price_input: Some(1.0), max_price_output: Some(1.0), ..cfg.routing };
         let doc = json!({ "polymind": { "routing": prefs, "autoApprove": cfg.auto_approve, "aliases": {"a": "b/c"}, "checkpointsEnabled": true, "globalInstructions": "", "maxTurns": 5 }, "ui": { "prefs": { "any": 1 } } });
-        check_form("", &document_schema(), &json!({}), &doc).unwrap();
+        check_form(false, "", &document_schema(), &json!({}), &doc).unwrap();
         for (bad, path) in [(json!({"ui": 5}), "ui"), (json!({"ui": {"prefs": []}}), "ui.prefs"), (json!({"ui": {"theme": "x"}}), "ui.theme"), (json!({"polymind": "x"}), "polymind"), (json!({"mcp": {"servers": {"a": {"args": "x"}}}}), "mcp.servers.a.args"), (json!({"agents": {"defaults": {"model": 5}}}), "agents.defaults.model")] {
-            let e = check_form("", &document_schema(), &json!({}), &bad).unwrap_err().details.unwrap();
+            let e = check_form(false, "", &document_schema(), &json!({}), &bad).unwrap_err().details.unwrap();
             assert_eq!((e["code"].as_str(), e["issues"][0]["path"].as_str()), (Some("invalid_config"), Some(path)), "{e}");
         }
     }
 
+    /// The document `old` as it is shown, changed by `edit` and sent back; the servers after the restore.
+    fn sent_back(old: &Value, edit: impl FnOnce(&mut Map<String, Value>)) -> Value {
+        let mut new = redact(old);
+        edit(new["mcp"]["servers"].as_object_mut().unwrap());
+        restore_redacted(&mut new, old);
+        new["mcp"]["servers"].clone()
+    }
+
     #[test]
-    fn echoed_sentinel_without_a_saved_secret_is_dropped() {
-        let old = json!({"mcp":{"servers":{"a":{"env":{"K":"secret"}}}}});
-        // the UI renamed the server: there is no saved value behind the sentinel any more
-        let mut new = json!({"mcp":{"servers":{"b":{"env":{"K":REDACTED,"P":"plain"}}}}});
-        restore_redacted(&mut new, &old);
-        assert_eq!(new["mcp"]["servers"]["b"]["env"], json!({"P":"plain"}));
+    fn a_renamed_server_keeps_its_secrets_and_one_that_cannot_is_refused() {
+        let old = json!({"mcp":{"servers":{"a":{"command":"node","args":["--token","s1"],"env":{"K":"secret"}}}}});
+        let rename = |m: &mut Map<String, Value>| {
+            let v = m.remove("a").unwrap();
+            m.insert("b".into(), v);
+        };
+        let s = sent_back(&old, rename);
+        assert_eq!(s["b"], old["mcp"]["servers"]["a"]);
+        assert!(!has_unknown_secret(&s["b"], None));
+        // another program under the new name does not get them, and the empty place is reported
+        let s = sent_back(&old, |m| {
+            rename(m);
+            m["b"]["command"] = json!("other");
+        });
+        assert!(!s.to_string().contains("secret") && has_unknown_secret(&s["b"], None), "{s}");
+        // a copy next to the original, or a renamed variable, has no saved value either
+        let s = sent_back(&old, |m| {
+            let v = m["a"].clone();
+            m.insert("b".into(), v);
+        });
+        assert!(has_unknown_secret(&s["b"], None));
+        let s = sent_back(&old, |m| m["a"]["env"] = json!({ "K2": REDACTED }));
+        assert!(has_unknown_secret(&s["a"], old.pointer("/mcp/servers/a")));
+        // two removed servers that look the same but have other values: nobody can tell which one it was
+        let two = json!({"mcp":{"servers":{"a":{"command":"node","env":{"K":"1"}},"c":{"command":"node","env":{"K":"2"}}}}});
+        let s = sent_back(&two, |m| {
+            let v = m.remove("a").unwrap();
+            m.remove("c");
+            m.insert("b".into(), v);
+        });
+        assert!(has_unknown_secret(&s["b"], None));
+    }
+
+    #[test]
+    fn a_hidden_argument_never_gets_the_password_of_another_one() {
+        let (a, b) = ("https://a:SECA@h.invalid/", "https://b:SECB@h.invalid/");
+        let old = json!({"mcp":{"servers":{"s":{"command":"x","args":["-y", a, b]}}}});
+        let args = |edit: fn(&mut Vec<Value>)| {
+            let s = sent_back(&old, |m| edit(m["s"]["args"].as_array_mut().unwrap()));
+            (s["s"]["args"].clone(), has_unknown_secret(&s["s"], old.pointer("/mcp/servers/s")))
+        };
+        assert_eq!(args(|_| {}), (json!(["-y", a, b]), false));
+        assert_eq!(args(|v| drop(v.remove(0))), (json!([a, b]), false), "both are there, one place further");
+        assert!(args(|v| drop(v.remove(1))).1, "one of two that look the same: refused");
+        assert!(args(|v| v[1] = json!("https://\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}@h.invalid/")).1, "a mask with a dot missing is no value");
+        // the option in front tells hidden values apart
+        let old = json!({"mcp":{"servers":{"s":{"command":"x","args":["--api-key","A","--token","B"]}}}});
+        let s = sent_back(&old, |m| drop(m["s"]["args"].as_array_mut().unwrap().drain(..2)));
+        assert_eq!(s["s"]["args"], json!(["--token", "B"]));
+    }
+
+    #[test]
+    fn secrets_in_plain_arguments_are_hidden_and_come_back() {
+        let args = json!(["-y", "pkg", "--api-key", "hush1", "--token=hush2", "-e", "MY_PASSWORD=hush3", "--header", "Authorization: Bearer hush4", "--header=X-Token: hush5", "--port", "80", "--api-key", "--verbose", "path=/tmp", "https://x.io/mcp"]);
+        let doc = json!({"mcp":{"servers":{"s":{"command":"npx","args":args}}}});
+        let red = redact(&doc);
+        assert!(!red.to_string().contains("hush"), "{red}");
+        for plain in ["--api-key", "80", "--verbose", "path=/tmp", "https://x.io/mcp"] {
+            assert!(red["mcp"]["servers"]["s"]["args"].as_array().unwrap().contains(&json!(plain)), "{plain}: {red}");
+        }
+        assert_eq!(sent_back(&doc, |_| {}), doc["mcp"]["servers"]);
+    }
+
+    #[test]
+    fn server_settings_that_cannot_work_are_refused() {
+        let old = McpServerConfig { name: "s".into(), transport: McpTransport::Sse { url: "file:///old".into(), headers: Default::default() }, enabled: false, auto_approve: vec!["t".into()], timeout_secs: Some(9), catalog_id: None };
+        for (e, field) in [
+            (json!({"url":"file:///etc/passwd"}), "url"),
+            (json!({"url":"junk"}), "url"),
+            (json!({"url":"https:junk"}), "url"),
+            (json!({"url":"https://"}), "url"),
+            (json!({"url":"https://ex.inva\u{202E}lid/"}), "url"),
+            (json!({"command":"x","timeoutSecs":-5}), "timeoutSecs"),
+            (json!({"command":"x","timeoutSecs":0}), "timeoutSecs"),
+            (json!({"command":"x","timeoutSecs":86_401}), "timeoutSecs"),
+            (json!({"command":"x","env":{" ":"1"}}), "env"),
+            (json!({"url":"https://x.io","headers":{"X\u{200B}":"1"}}), "headers"),
+            (json!({"transport":"stdio"}), "command"),
+        ] {
+            assert_eq!(mcp_from_entry(false, "s", &e, Some(&old)).unwrap_err().0, field, "{e}");
+        }
+        // what an older version saved stays valid; a setting taken out is gone
+        let c = mcp_from_entry(false, "s", &json!({"transport":"sse","url":"file:///old"}), Some(&old)).unwrap();
+        assert_eq!((c.timeout_secs, c.auto_approve.len()), (None, 0));
+        assert!(mcp_from_entry(false, "s", &json!({"url":"http://localhost:1/mcp"}), None).is_ok());
+    }
+
+    #[test]
+    fn messages_are_bounded_and_readable() {
+        let e = check_form(true, "", &document_schema(), &json!({}), &json!({"polymind":{"routing":{"sort":"zz"}}})).unwrap_err();
+        assert_eq!(e.details.as_ref().unwrap()["issues"][0]["path"], "polymind.routing.sort");
+        assert!(e.message.starts_with("geçersiz yapılandırma: ") && e.message.contains("izin verilen"), "{}", e.message);
+        let mut servers = Map::new();
+        servers.insert(format!("a\u{202E}{}", "x".repeat(5_000)), json!({ "args": 5 }));
+        let e = check_form(false, "", &document_schema(), &json!({}), &json!({ "mcp": { "servers": servers } })).unwrap_err();
+        assert!(e.message.len() < 1_000 && !e.message.contains('\u{202E}'), "{}", e.message);
     }
 
     #[test]
@@ -977,14 +1250,14 @@ mod tests {
         let model: ModelRef = "anthropic/claude-x".parse().unwrap();
         let fb: ModelRef = "openai/gpt-x".parse().unwrap();
         let cur = vec![ModelAlias { handle: "claude".into(), target: RouteTarget::Model { model, fallbacks: vec![fb] } }];
-        let out = aliases_from_doc(&json!({"claude":"anthropic/claude-x","@Fast":"groq/llama"}), &cur).unwrap();
+        let out = aliases_from_doc(false, &json!({"claude":"anthropic/claude-x","@Fast":"groq/llama"}), &cur).unwrap();
         let get = |h: &str| out.iter().find(|a| a.handle == h).unwrap_or_else(|| panic!("{h} missing"));
         assert!(matches!(&get("claude").target, RouteTarget::Model { fallbacks, .. } if fallbacks.len() == 1), "unchanged alias keeps fallbacks");
         assert!(matches!(&get("fast").target, RouteTarget::Model { .. }), "'@Fast' is stored as 'fast'");
-        let changed = aliases_from_doc(&json!({"claude":"anthropic/claude-y"}), &cur).unwrap();
+        let changed = aliases_from_doc(false, &json!({"claude":"anthropic/claude-y"}), &cur).unwrap();
         assert!(matches!(&changed[0].target, RouteTarget::Model { fallbacks, .. } if fallbacks.is_empty()));
-        assert!(aliases_from_doc(&json!({"bad handle":"a/b"}), &[]).is_err());
-        assert!(aliases_from_doc(&json!({"x":"a/b","@X":"a/c"}), &[]).is_err(), "duplicate after normalising");
+        assert!(aliases_from_doc(false, &json!({"bad handle":"a/b"}), &[]).is_err());
+        assert!(aliases_from_doc(false, &json!({"x":"a/b","@X":"a/c"}), &[]).is_err(), "duplicate after normalising");
     }
 
     #[test]
@@ -1005,11 +1278,11 @@ mod tests {
     #[test]
     fn mcp_entry_roundtrip() {
         let e = json!({"transport":"stdio","command":"npx","args":["-y","x"],"env":{"A":"1"},"enabled":false});
-        let c = mcp_from_entry("srv", &e, None).unwrap();
+        let c = mcp_from_entry(false, "srv", &e, None).unwrap();
         assert!(!c.enabled);
         assert!(matches!(&c.transport, McpTransport::Stdio { command, .. } if command == "npx"));
-        assert!(mcp_from_entry("bad", &json!({"transport":"stdio"}), None).is_err());
-        assert!(mcp_from_entry("bad", &json!({"transport":"carrier-pigeon"}), None).is_err());
+        assert!(mcp_from_entry(false, "bad", &json!({"transport":"stdio"}), None).is_err());
+        assert!(mcp_from_entry(false, "bad", &json!({"transport":"carrier-pigeon"}), None).is_err());
     }
 
     #[test]

@@ -396,8 +396,11 @@ function formatConfigDraftMutationError(error: unknown, submittedRaw: string | n
   if (!Array.isArray(issues)) {
     return message;
   }
-  const summaryPrefix = `${error.name}: invalid config: `;
-  if (!message.startsWith(summaryPrefix)) {
+  // POLYMIND: the server words this refusal in the window's language.
+  const summaryPrefix = [`${error.name}: invalid config: `, `${error.name}: geçersiz yapılandırma: `].find((prefix) =>
+    message.startsWith(prefix),
+  );
+  if (!summaryPrefix) {
     return message;
   }
   let submittedForm: unknown;

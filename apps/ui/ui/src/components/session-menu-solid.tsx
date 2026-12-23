@@ -57,6 +57,7 @@ type SessionMenuProps = {
   archiveAllowed: boolean;
   snoozeAllowed: boolean;
   deleteAllowed: boolean;
+  mainKey?: string;
   cloudWorkerStopAllowed: boolean;
   cloudWorkerStopLabel?: string;
   groups: readonly string[];
@@ -330,6 +331,7 @@ export const SessionMenu = defineSolidBridge<SessionMenuProps>(
       archiveAllowed: { default: false, attribute: false },
       snoozeAllowed: { default: false, attribute: false },
       deleteAllowed: { default: false, attribute: false },
+      mainKey: { default: "main", attribute: false },
       cloudWorkerStopAllowed: { default: false, attribute: false },
       cloudWorkerStopLabel: { default: "", attribute: false },
       groups: { default: [], attribute: false },

@@ -93,6 +93,7 @@ export function SessionManagementMenu(props: SessionsPageMenuProps) {
       }),
       archiveAllowed: canArchiveSessionRow(row, mainKey),
       deleteAllowed: canDeleteSessionRows([row], mainKey),
+      mainKey,
       cloudWorkerStopLabel: cloudWorkerStopAction ? t(cloudWorkerStopAction.copyKey) : "",
       cloudWorkerStopAllowed: Boolean(
         cloudWorkerStopAction &&
@@ -118,6 +119,7 @@ export function SessionManagementMenu(props: SessionsPageMenuProps) {
         forkFromLastCompleted={props.row.hasActiveRun === true}
         archiveAllowed={state().archiveAllowed}
         deleteAllowed={state().deleteAllowed}
+        mainKey={state().mainKey}
         cloudWorkerStopAllowed={state().cloudWorkerStopAllowed}
         cloudWorkerStopLabel={state().cloudWorkerStopLabel}
         groups={props.groups}

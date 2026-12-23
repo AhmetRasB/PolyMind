@@ -34,11 +34,15 @@ import {
   sessionDeleteChildrenNotice,
   sessionDeleteConfirmationMessage,
 } from "../../lib/sessions/session-delete-confirmation.ts";
-import { resolveUiSessionRowAgentId } from "../../lib/sessions/session-key.ts";
+import {
+  isMainSessionRow,
+  resolveUiSessionRowAgentId,
+} from "../../lib/sessions/session-key.ts";
 import { formatPreservedWorktreesNotice } from "../../lib/sessions/worktree-preservation.ts";
 import { showToast } from "../../lib/toast.ts";
+import { chatServerCodeText } from "../../polymind/chat/server-codes.ts";
 import { runControlUiPluginAction } from "../../plugins/control-ui-actions.ts";
-import { sessionAgentId, sessionPathAgentId } from "./agent-scope.ts";
+import { sessionAgentId, sessionPathAgentId, sessionTableNavigation } from "./agent-scope.ts";
 import type { SessionsPageMutationResult } from "./mutation-runner.ts";
 import type { SessionsPageRequestScope } from "./request-scope.ts";
 import { settleSelectedSession, type SessionDeleteRow } from "./selection.ts";
@@ -137,8 +141,18 @@ export function createSessionsPageMutations(host: SessionsPageMutationHost) {
     return access.reason;
   }
 
+  /** POLYMIND: the server never deletes a Main chat, so bulk deletes leave it out ("Select all" includes it). */
+  function withoutMain<T extends { key: string }>(rows: readonly T[]): T[] {
+    const { mainKey } = sessionTableNavigation(application);
+    return rows.filter((row) => !isMainSessionRow(row, mainKey));
+  }
+
   function selectedDeleteDisabledReason(): string | undefined {
-    for (const row of state.selectedSessions.values()) {
+    const rows = withoutMain([...state.selectedSessions.values()]);
+    if (rows.length === 0 && state.selectedSessions.size > 0) {
+      return chatServerCodeText("main_session_protected") ?? undefined;
+    }
+    for (const row of rows) {
       const reason = mutationDisabledReason({
         method: "sessions.delete",
         allowDeferred: true,
@@ -155,7 +169,7 @@ export function createSessionsPageMutations(host: SessionsPageMutationHost) {
   }
 
   async function deleteSelected() {
-    const rows = [...state.selectedSessions.values()];
+    const rows = withoutMain([...state.selectedSessions.values()]);
     if (rows.length === 0 || state.loading || sessionMutations.pending) {
       return;
     }
@@ -336,7 +350,7 @@ export function createSessionsPageMutations(host: SessionsPageMutationHost) {
         state.preparingArchivedDelete = false;
       }
     }
-    const archivedRows = rows.filter((row) => row.archived === true);
+    const archivedRows = withoutMain(rows.filter((row) => row.archived === true));
     if (archivedRows.length === 0) {
       return;
     }

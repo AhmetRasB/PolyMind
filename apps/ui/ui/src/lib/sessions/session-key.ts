@@ -434,10 +434,18 @@ export function isProtectedSessionLifecycleKey(
   ) {
     return true;
   }
+  return isMainSessionRow(row, configuredMainKey);
+}
+
+/** POLYMIND: an agent's Main chat. The server never deletes it, archived or not (`main_session_not_deletable`). */
+export function isMainSessionRow(
+  row: { key: string },
+  configuredMainKey: string | null | undefined,
+): boolean {
   return (
     row.key === "main" ||
     normalizeLowercaseStringOrEmpty(parseAgentSessionKey(row.key)?.rest) ===
-      normalizeMainKey(configuredMainKey)
+      normalizeMainKey(configuredMainKey ?? DEFAULT_MAIN_KEY)
   );
 }
 
@@ -457,6 +465,9 @@ export function canDeleteSessionRows(
   }>,
   configuredMainKey: string,
 ): boolean {
+  if (rows.some((row) => isMainSessionRow(row, configuredMainKey))) {
+    return false;
+  }
   return (
     rows.every((row) => row.archived === true) ||
     rows.every(

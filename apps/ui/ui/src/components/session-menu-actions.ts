@@ -88,6 +88,8 @@ export type SessionMenuActionsState = {
   snoozeAllowed?: boolean;
   archiveShortcut?: boolean;
   deleteAllowed: boolean;
+  /** POLYMIND: names the Main chat, whose menu has no Delete. */
+  mainKey?: string;
   groups: readonly string[];
   currentOwner: SessionCreatedActor | null;
   worktreePath: string | null;

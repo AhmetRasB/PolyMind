@@ -521,6 +521,7 @@ function renderSidebarMenus(
             snoozeAllowed={true}
             archiveAllowed={archiveAllowed()}
             deleteAllowed={deleteAllowed()}
+            mainKey={mainKey()}
             cloudWorkerStopAllowed={cloudWorkerStopAllowed()}
             cloudWorkerStopLabel={t(cloudWorkerStopAction()?.copyKey ?? "sessionsView.stopWorker")}
             groups={view.knownSessionGroups()}

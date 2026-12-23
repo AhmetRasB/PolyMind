@@ -1,6 +1,7 @@
 import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { GatewaySessionRow } from "../api/types.ts";
-import type { SessionMenuData } from "./session-menu-actions.ts";
+import { isMainSessionRow } from "../lib/sessions/session-key.ts";
+import type { SessionMenuActionsState, SessionMenuData } from "./session-menu-actions.ts";
 
 export function sessionMenuDataFromRow(
   row: GatewaySessionRow,
@@ -24,6 +25,13 @@ export function sessionMenuDataFromRow(
     color: normalizeOptionalString(row.color) ?? null,
     categoryClearReturnsToGroups: false,
   };
+}
+
+/** POLYMIND: the server never deletes a Main chat, so its menu does not offer it. */
+export function sessionMenuOffersDelete(
+  state: Pick<SessionMenuActionsState, "session" | "mainKey">,
+): boolean {
+  return !isMainSessionRow({ key: state.session.target?.key ?? "" }, state.mainKey);
 }
 
 export const EMPTY_SESSION_MENU_DATA: SessionMenuData = {

@@ -95,6 +95,7 @@ import {
 import { createSidebarAttentionStore } from "./sidebar-attention-store.ts";
 import { createStartupLifecycle, type StartupStep } from "./startup-lifecycle.ts";
 import { bindUpdateConfigWriteInterlock } from "./update-config-interlock.ts";
+import { bindAutomationNotices } from "./automation-notice.ts";
 import { bindUpdateToast } from "./update-toast.ts";
 import { openUpdateFailureTriage } from "./update-triage.ts";
 import { seedUserPreferences } from "./user-prefs-cache.ts";
@@ -334,6 +335,9 @@ export function bootstrapApplication(
   });
   const stopConfigWriteSuspension = bindUpdateConfigWriteInterlock(overlays, runtimeConfig);
   const stopUpdateToast = bindUpdateToast(gateway, overlays);
+  const stopAutomationNotices = bindAutomationNotices(gateway, (jobId) =>
+    context.navigate("cron", { search: `?${new URLSearchParams({ job: jobId })}` }),
+  );
   const navigation = createApplicationNavigationPreferences(theme);
   const nativeChatDrafts = createNativeChatDrafts();
   let shell: MountedApplicationShell | undefined;
@@ -728,6 +732,7 @@ export function bootstrapApplication(
       sessions.dispose();
       stopConfigWriteSuspension();
       stopUpdateToast();
+      stopAutomationNotices();
       stopBootstrapPreferences();
       runtimeConfig.dispose();
       overlays.dispose();

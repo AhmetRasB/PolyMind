@@ -13,6 +13,7 @@ import type {
   SessionManagementActionKind,
   SessionMenuActionsState as MenuState,
 } from "./session-menu-actions.ts";
+import { sessionMenuOffersDelete } from "./session-menu-data.ts";
 import type { CompactSessionMenuView } from "./session-menu-compact.ts";
 import { useSessionMenuDetails } from "./session-menu-details-solid.tsx";
 import { useSessionSnoozeEntries } from "./session-menu-snooze.tsx";
@@ -299,8 +300,7 @@ export function useSessionMenuEntries(
           submenu({ view: "copy", label: t("sessionsView.copyDetails"), icon: "copy" }),
           // POLYMIND: cross-session messaging is not supported by the Polymind server.
           ...(involvementEntries.length ? [involvementDivider, ...involvementEntries] : []),
-          deleteDivider,
-          deleteAction(),
+          ...(sessionMenuOffersDelete(state) ? [deleteDivider, deleteAction()] : []),
         ];
       }
       case "snooze":

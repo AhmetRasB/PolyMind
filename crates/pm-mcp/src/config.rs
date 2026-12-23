@@ -152,32 +152,163 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
-/// Characters nobody can see, or that change how the text around them is drawn (controls, bidi overrides and isolates,
-/// zero-width marks). A server or tool name with one of them can look like another name.
+/// Characters nobody can see, or that change how the text around them is drawn (controls, line separators, bidi
+/// marks, zero-width marks, fillers, tag characters): the list of `apps/ui/ui/src/lib/name-rule.ts`. A command, a server
+/// name or a tool name with one of them can look like another one.
 pub fn is_hidden_char(c: char) -> bool {
     c.is_control()
-        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{180E}')
+        || matches!(c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{2800}' | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}')
 }
 
-/// Refuse a server name with hidden characters (see [`is_hidden_char`]). The error shows them escaped.
-pub(crate) fn check_name(name: &str) -> PmResult<()> {
-    if !name.chars().any(is_hidden_char) {
-        return Ok(());
+/// Whether a server name has a character nobody can see, or none that can be seen. The emoji mark is fine after a
+/// symbol ("\u{2764}\u{FE0F}"), where it only picks the drawing.
+fn unreadable_name(name: &str) -> bool {
+    let mut prev = ' ';
+    let mut visible = false;
+    for c in name.chars() {
+        let emoji_mark = c == '\u{FE0F}' && !prev.is_ascii() && !prev.is_alphanumeric() && !is_hidden_char(prev);
+        if is_hidden_char(c) && !emoji_mark {
+            return true;
+        }
+        // an accent alone draws nothing one could call a name
+        visible |= !emoji_mark && !c.is_whitespace() && !matches!(c, '\u{0300}'..='\u{036F}');
+        prev = c;
     }
-    let shown: String = name.chars().map(|c| if is_hidden_char(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect();
-    Err(PmError::Invalid(format!("server '{shown}': the name contains hidden characters; rename it")))
+    !visible
 }
 
-fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
+/// Why a server of an import cannot be used. The text is English and shows hidden characters escaped; [`Self::code`]
+/// is stable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BadServer {
+    EmptyName,
+    /// The name, as written in the JSON.
+    HiddenName(String),
+    NotAnObject(String),
+    NoCommandOrUrl(String),
+}
+
+impl BadServer {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::EmptyName => "server_name_empty",
+            Self::HiddenName(_) => "server_name_hidden",
+            Self::NotAnObject(_) => "server_not_object",
+            Self::NoCommandOrUrl(_) => "server_no_command_or_url",
+        }
+    }
+}
+
+impl std::fmt::Display for BadServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyName => f.write_str("a server in the JSON has an empty name"),
+            Self::HiddenName(n) => write!(f, "server '{}': the name contains hidden characters; rename it", escape_hidden(n)),
+            Self::NotAnObject(n) => write!(f, "server '{n}': expected an object"),
+            Self::NoCommandOrUrl(n) => write!(f, "server '{n}': needs either `command` or `url`"),
+        }
+    }
+}
+
+impl From<BadServer> for PmError {
+    fn from(e: BadServer) -> Self {
+        PmError::Invalid(e.to_string())
+    }
+}
+
+/// `s` with every hidden character written out (`\u{202E}`).
+pub fn escape_hidden(s: &str) -> String {
+    s.chars().map(|c| if is_hidden_char(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
+}
+
+/// Refuse a server name nobody can read (see [`is_hidden_char`]).
+pub(crate) fn check_name(name: &str) -> Result<(), BadServer> {
+    if unreadable_name(name) {
+        return Err(BadServer::HiddenName(name.to_string()));
+    }
+    Ok(())
+}
+
+// ----------------------------------------------------------------- secrets on display
+
+/// Names of settings, headers and address parameters whose value is a secret.
+pub fn is_secret_name(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "AUTH", "CREDENTIAL", "URI", "COOKIE", "BEARER"].iter().any(|w| u.contains(w))
+        // short words count only on their own ("PATH", "PWD" = the working folder)
+        || u == "PAT" || u.starts_with("PAT_") || u.ends_with("_PAT") || u.ends_with("_PWD")
+}
+
+/// Address parameters that carry a secret under a short name (signed links, sign-in links), besides [`is_secret_name`].
+fn is_secret_param(name: &str) -> bool {
+    // an escaped name ("api%5Fkey") is not decoded: its value is hidden
+    is_secret_name(name) || name.contains('%') || matches!(name.to_ascii_lowercase().as_str(), "sig" | "signature" | "pwd" | "pass" | "code" | "jwt" | "session" | "sessionid" | "sid")
+}
+
+/// Shown instead of a secret. A form that sends it back means "unchanged"; it is never saved as a value.
+pub const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
+/// What follows `://`: the user name and password, and the values of secret parameters, replaced by [`MASK`].
+fn mask_after_scheme(rest: &str) -> String {
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    let mut out = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{MASK}@{host}"),
+        None => authority.to_string(),
+    };
+    let params_at = tail.find(['?', '#']).unwrap_or(tail.len());
+    let (path, params) = tail.split_at(params_at);
+    out.push_str(path);
+    for part in params.split_inclusive(['?', '#', '&']) {
+        let (kv, sep) = match part.char_indices().next_back() {
+            Some((i, '?' | '#' | '&')) => part.split_at(i),
+            _ => (part, ""),
+        };
+        match kv.split_once('=') {
+            Some((k, v)) if !v.is_empty() && is_secret_param(k) => out.push_str(&format!("{k}={MASK}")),
+            _ => out.push_str(kv),
+        }
+        out.push_str(sep);
+    }
+    out
+}
+
+/// An address for display: a user name with its password, and the values of secret parameters (`?api_key=...`), are
+/// replaced by [`MASK`].
+pub fn mask_url(url: &str) -> String {
+    match url.split_once("://") {
+        Some((scheme, rest)) => format!("{scheme}://{}", mask_after_scheme(rest)),
+        None => mask_after_scheme(url),
+    }
+}
+
+/// A command argument or an error text for display, with the addresses in it masked (see [`mask_url`]). An address ends
+/// at a space, a quote or a shell sign, so a mask never covers a second command.
+pub fn mask_urls_in(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let end = tail.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '(' | ')' | '{' | '}' | '|' | ';' | '$')).unwrap_or(tail.len());
+        out.push_str(&mask_after_scheme(&tail[..end]));
+        rest = &tail[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
     // Checked here, before anything is saved: a blank name failing later would leave half of the import applied.
     let name = name.trim();
     if name.is_empty() {
-        return Err(PmError::Invalid("a server in the JSON has an empty name".into()));
+        return Err(BadServer::EmptyName);
     }
     check_name(name)?;
-    let obj = v
-        .as_object()
-        .ok_or_else(|| PmError::Invalid(format!("server '{name}': expected an object")))?;
+    let obj = v.as_object().ok_or_else(|| BadServer::NotAnObject(name.into()))?;
     let ty = obj
         .get("type")
         .or_else(|| obj.get("transport"))
@@ -220,7 +351,7 @@ fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
         }
         (Some(_), None, Some(url)) => McpTransport::StreamableHttp { url, headers: str_map(obj.get("headers")) },
         _ => {
-            return Err(PmError::Invalid(format!("server '{name}': needs either `command` or `url`")));
+            return Err(BadServer::NoCommandOrUrl(name.into()));
         }
     };
 
@@ -239,8 +370,13 @@ fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
 }
 
 /// Parse the common `{"mcpServers": {...}}` / `{"servers": {...}}` formats
-/// (also `{"mcp": {...}}` and a bare name -> config map).
+/// (also `{"mcp": {...}}` and a bare name -> config map). One server that cannot be used fails the whole import.
 pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
+    Ok(parse_import_each(json)?.into_iter().map(|(_, r)| r).collect::<Result<Vec<_>, _>>()?)
+}
+
+/// [`parse_import`], with each server judged on its own: its name as written and the config or what is wrong with it.
+pub fn parse_import_each(json: &str) -> PmResult<Vec<(String, Result<McpServerConfig, BadServer>)>> {
     let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
     let obj = root
         .as_object()
@@ -257,10 +393,7 @@ pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
     } else {
         return Err(PmError::Invalid("no `mcpServers` / `servers` object found".into()));
     };
-    let mut out = Vec::new();
-    for (name, v) in servers {
-        out.push(parse_one(name, v)?);
-    }
+    let out: Vec<_> = servers.iter().map(|(name, v)| (name.clone(), parse_one(name, v))).collect();
     if out.is_empty() {
         return Err(PmError::Invalid("no servers found in JSON".into()));
     }
@@ -272,8 +405,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn secrets_in_addresses_are_masked() {
+        let m = MASK;
+        for (raw, shown) in [
+            ("https://user:pw@example.test/mcp?api_key=zzz&x=1", format!("https://{m}@example.test/mcp?api_key={m}&x=1")),
+            ("https://only-a-token@example.test", format!("https://{m}@example.test")),
+            ("https://a:b@c@example.test/", format!("https://{m}@example.test/")),
+            ("https://example.test/mcp?x=1#access_token=zzz", format!("https://example.test/mcp?x=1#access_token={m}")),
+            ("https://example.test/a?api%5Fkey=zzz&sig=q", format!("https://example.test/a?api%5Fkey={m}&sig={m}")),
+            ("https://example.test/@scope/pkg?project_ref=abc", "https://example.test/@scope/pkg?project_ref=abc".into()),
+            ("http://127.0.0.1:9/mcp", "http://127.0.0.1:9/mcp".into()),
+        ] {
+            assert_eq!(mask_url(raw), shown);
+            assert_eq!(mask_url(&shown), shown, "masking twice changes nothing");
+        }
+        assert_eq!(mask_urls_in("error for url (https://u:p@h/x?token=t): refused, see http://h/y"), format!("error for url (https://{m}@h/x?token={m}): refused, see http://h/y"));
+        assert_eq!(mask_urls_in("curl https://h/?token=a;rm -rf x"), format!("curl https://h/?token={m};rm -rf x"), "a mask never hides a second command");
+        assert_eq!(mask_urls_in("no address: a@b"), "no address: a@b");
+    }
+
+    #[test]
+    fn one_bad_server_does_not_hide_the_others() {
+        let j = serde_json::json!({ "mcpServers": { "good": { "command": "echo" }, "b\u{202E}d": { "command": "echo" }, "none": {}, "text": 5 } }).to_string();
+        let each = parse_import_each(&j).unwrap();
+        let of = |n: &str| each.iter().find(|(k, _)| k == n).unwrap().1.clone();
+        assert_eq!(of("good").unwrap().name, "good");
+        assert_eq!(of("b\u{202E}d").unwrap_err().code(), "server_name_hidden");
+        assert_eq!(of("none").unwrap_err().code(), "server_no_command_or_url");
+        assert_eq!(of("text").unwrap_err().code(), "server_not_object");
+        assert!(parse_import(&j).is_err());
+    }
+
+    #[test]
     fn names_with_hidden_characters_are_refused() {
-        for bad in ["evil\u{202E}exe.txt", "ctl\u{7}name", "zero\u{200B}width"] {
+        let fine = "\u{2764}\u{FE0F} notlar";
+        assert_eq!(check_name(fine), Ok(()), "an emoji is no hidden character");
+        assert!(check_name("\u{0301}").is_err(), "an accent alone is no name");
+        for bad in ["evil\u{202E}exe.txt", "ctl\u{7}name", "zero\u{200B}width", "a\u{3164}b", "a\u{AD}b", "a\u{34F}b", "a\u{2028}b", "a\u{E0020}b", "a\u{E0041}b", "a\u{FE0F}b"] {
             let j = serde_json::json!({ "mcpServers": { bad: { "command": "echo" } } }).to_string();
             let e = parse_import(&j).unwrap_err().to_string();
             assert!(e.contains("hidden characters") && !e.chars().any(is_hidden_char), "{e}");

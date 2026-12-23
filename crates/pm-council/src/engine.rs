@@ -259,8 +259,17 @@ pub fn plan_from_responses(responses: &[AgentResponse], lang: Lang) -> String {
     responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, crate::roles::localized_role(&r.role, lang), r.content)).collect::<Vec<_>>().join("\n\n")
 }
 
+/// Why an agent did not get write access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteRefusal {
+    /// Somebody said no.
+    Denied,
+    /// Nobody answered in time.
+    Unanswered,
+}
+
 /// Bullet list of what each verification stage really did (used by the closing messages).
-fn stage_report(lang: Lang, review_skipped: bool, tests_passed: bool, tests_denied: bool, ui_passed: bool, ui_denied: bool) -> String {
+fn stage_report(lang: Lang, review_skipped: bool, tests_passed: bool, tests_denied: bool, test_writing: Option<WriteRefusal>, ui_passed: bool, ui_denied: bool) -> String {
     let review = if review_skipped { t(lang, "Skipped (no reviewer was available)", "Atlandı (kullanılabilir inceleyici yoktu)") } else { t(lang, "Approved", "Onaylandı") };
     let tests = if tests_passed {
         t(lang, "Passed", "Geçti")
@@ -268,6 +277,11 @@ fn stage_report(lang: Lang, review_skipped: bool, tests_passed: bool, tests_deni
         t(lang, "Not run (not confirmed)", "Çalıştırılmadı (onaylanmadı)")
     } else {
         t(lang, "Not run (no test runner found)", "Çalıştırılmadı (test komutu bulunamadı)")
+    };
+    let tests = match test_writing {
+        None => tests,
+        Some(WriteRefusal::Denied) => t(lang, format!("{tests}; writing new tests was not allowed"), format!("{tests}; yeni test yazma izni verilmedi")),
+        Some(WriteRefusal::Unanswered) => t(lang, format!("{tests}; nobody answered the request to write new tests"), format!("{tests}; yeni test yazma isteği yanıtlanmadı")),
     };
     let ui = if ui_passed {
         t(lang, "Passed", "Geçti")
@@ -858,6 +872,7 @@ impl PlanExecutor {
         let max_test_attempts: u32 = 3;
         let mut test_feedback = String::new();
         let mut tests_denied = false;
+        let mut test_writing: Option<WriteRefusal> = None;
         let mut ui_denied = false;
         let test_engineer = self.roster.get_or(&cfg.tester, "agy");
         let ten = test_engineer.name();
@@ -910,11 +925,24 @@ impl PlanExecutor {
             if cancel.is_cancelled() && !test_write_resp.usable() {
                 test_write_resp.cancelled = true;
             }
-            let stopped = test_write_resp.cancelled;
+            let (stopped, write_denied) = (test_write_resp.cancelled, test_write_resp.denied);
             events.emit(agent_output(3, test_write_resp));
             if stopped {
                 // stopped while the tests were being written: do not ask to run them
                 return self.cancelled(events, out, lang);
+            }
+            // asked (and said) once per run: a retry is refused without a new card
+            if write_denied && test_writing.is_none() {
+                let refusal = if self.gate.unanswered() { WriteRefusal::Unanswered } else { WriteRefusal::Denied };
+                test_writing = Some(refusal);
+                events.message_in("warn", lang, |l| match refusal {
+                    WriteRefusal::Denied => t(l, format!("{ten} was not allowed to write tests, so no new tests were added."), format!("{ten} için test yazma izni verilmedi, bu yüzden yeni test eklenmedi.")),
+                    WriteRefusal::Unanswered => t(
+                        l,
+                        format!("Nobody answered the request to let {ten} write tests, so no new tests were added."),
+                        format!("{ten} için test yazma isteği yanıtlanmadı, bu yüzden yeni test eklenmedi."),
+                    ),
+                });
             }
 
             if let Some(cmd) = &test_cmd {
@@ -1017,8 +1045,9 @@ impl PlanExecutor {
                     }
                 }
             } else {
+                // nothing ran, so nothing passed
                 events.emit(CouncilEvent::TestResult {
-                    passed: true,
+                    passed: false,
                     skipped: true,
                     command: None,
                     exit_code: None,
@@ -1029,7 +1058,7 @@ impl PlanExecutor {
                 });
                 events.message_in(
                     "info",
-                    lang, |l| t(l, "No automated test runner detected; static verification passed.", "Otomatik test komutu bulunamadı; statik test ve doğrulama onaylandı kabul ediliyor."),
+                    lang, |l| t(l, "No automated test runner detected; no tests were run.", "Otomatik test komutu bulunamadı; hiçbir test çalıştırılmadı."),
                 );
                 test_approved = true;
                 break;
@@ -1286,8 +1315,8 @@ impl PlanExecutor {
         let deploy_cmd = detect_deploy_command(path);
         // What really happened in each stage (a skipped review or test run is never reported as passed).
         let (review_skipped, tests_passed, ui_passed) = (out.review_skipped, out.tests_passed == Some(true), out.ui_build_passed == Some(true));
-        let stages = |l: Lang| stage_report(l, review_skipped, tests_passed, tests_denied, ui_passed, ui_denied);
-        let fully_verified = !out.review_skipped && out.tests_passed == Some(true) && out.ui_build_passed != Some(false) && !ui_denied;
+        let stages = |l: Lang| stage_report(l, review_skipped, tests_passed, tests_denied, test_writing, ui_passed, ui_denied);
+        let fully_verified = !out.review_skipped && out.tests_passed == Some(true) && out.ui_build_passed != Some(false) && !ui_denied && test_writing.is_none();
 
         if let Some(deploy_cmd) = deploy_cmd {
             events.message_in("success", lang, |l| {
@@ -1514,10 +1543,10 @@ mod tests {
 
     #[test]
     fn stage_report_never_claims_skipped_stages_passed() {
-        let r = stage_report(Lang::En, true, false, true, false, false);
+        let r = stage_report(Lang::En, true, false, true, None, false, false);
         assert!(r.contains("Code Review: Skipped") && r.contains("Tests: Not run (not confirmed)") && r.contains("UI Build: Not run (no UI build script"), "{r}");
         assert!(!r.contains("Passed") && !r.contains("Approved"));
-        let ok = stage_report(Lang::Tr, false, true, false, true, false);
+        let ok = stage_report(Lang::Tr, false, true, false, None, true, false);
         assert!(ok.contains("Kod İncelemesi: Onaylandı") && ok.contains("Testler: Geçti") && ok.contains("Arayüz Derlemesi: Geçti"), "{ok}");
         assert!(!ok.contains("Code Review") && !ok.contains("UI"), "Turkish report without English stage names: {ok}");
     }

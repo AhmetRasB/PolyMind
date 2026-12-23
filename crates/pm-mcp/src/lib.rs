@@ -19,7 +19,7 @@ use pm_types::{
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
-pub use config::{builtin_catalog_json, is_hidden_char, parse_import};
+pub use config::{builtin_catalog_json, escape_hidden, is_hidden_char, is_secret_name, mask_url, mask_urls_in, parse_import, parse_import_each, BadServer, MASK};
 pub use naming::{sanitize_segment, tool_name};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
@@ -86,9 +86,10 @@ impl Entry {
                 .collect(),
             resources: self.resources,
             prompts: self.prompts,
-            error: self.error.clone(),
+            // a server's own messages may quote its address, password included
+            error: self.error.as_deref().map(mask_urls_in),
             changed_tools: self.changed.clone(),
-            stderr_tail: self.stderr.lock().map(|b| b.iter().cloned().collect()).unwrap_or_default(),
+            stderr_tail: self.stderr.lock().map(|b| b.iter().map(|l| mask_urls_in(l)).collect()).unwrap_or_default(),
         }
     }
 
@@ -546,12 +547,14 @@ impl McpManager {
             let mut g = self.lock();
             match g.iter_mut().find(|e| e.cfg.name == name) {
                 // (a server saved with such a name by an older version can still be edited and removed)
-                None if name.chars().any(is_hidden_char) => return config::check_name(&name).map(|()| name),
                 Some(e) => {
                     e.stop();
                     replaced = Some(std::mem::replace(&mut e.cfg, cfg.clone()));
                 }
-                None => g.push(Entry::new(cfg.clone())),
+                None => {
+                    config::check_name(&name)?;
+                    g.push(Entry::new(cfg.clone()));
+                }
             }
         }
         self.persist().await?;

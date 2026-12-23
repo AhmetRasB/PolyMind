@@ -48,13 +48,29 @@ pub fn target_name(from: &str, name: Option<&str>) -> Result<String, LocalError>
     if !crate::pull::valid_model_name(&name) || name.contains('/') {
         return Err(LocalError::Invalid(format!("invalid model name: {name}")));
     }
-    // Ollama ignores the case, and a name without a tag means `:latest`
-    let full = |n: &str| if n.contains(':') { n.to_ascii_lowercase() } else { format!("{}:latest", n.to_ascii_lowercase()) };
-    if full(&name) == full(from) {
+    if full_name(&name) == full_name(from) {
         return Err(LocalError::Invalid(SAME_NAME.into()));
     }
     Ok(name)
 }
+
+/// Ollama ignores the case, and a name without a tag means `:latest`.
+fn full_name(n: &str) -> String {
+    if n.contains(':') { n.to_ascii_lowercase() } else { format!("{}:latest", n.to_ascii_lowercase()) }
+}
+
+/// Refuse a copy of `from` that would replace another installed model without a word. The name made from `from`
+/// itself is an earlier tuned copy of it, which tuning again is meant to replace.
+pub fn check_free<'a>(from: &str, name: &str, installed: impl IntoIterator<Item = &'a str>) -> Result<(), LocalError> {
+    let wanted = full_name(name);
+    if wanted != full_name(&tuned_name(from)) && installed.into_iter().any(|m| full_name(m) == wanted) {
+        return Err(LocalError::Invalid(format!("{name}{NAME_TAKEN}")));
+    }
+    Ok(())
+}
+
+/// End of the [`LocalError::Invalid`] text of [`check_free`].
+pub const NAME_TAKEN: &str = " is already installed";
 
 /// [`LocalError::Invalid`] text of [`target_name`] when the copy would replace the original.
 pub const SAME_NAME: &str = "the new model needs a name of its own, not the name of the model it is made from";
@@ -68,12 +84,16 @@ pub async fn ollama_create_tuned(base: &str, from: &str, name: Option<&str>, num
         return Err(LocalError::Invalid("numCtx must be between 2048 and 1048576".into()));
     }
     let name = target_name(from, name)?;
+    let c = reqwest::Client::builder().timeout(Duration::from_secs(300)).no_proxy().build().map_err(|e| LocalError::Failed(e.to_string()))?;
+    let unreachable = |e: reqwest::Error| LocalError::Failed(format!("cannot reach Ollama: {}", e.without_url()));
+    // Not knowing what is installed is no reason to risk replacing it.
+    let tags: Value = c.get(format!("{}/api/tags", ollama_root(base))).timeout(Duration::from_secs(20)).send().await.and_then(|r| r.error_for_status()).map_err(unreachable)?.json().await.map_err(unreachable)?;
+    check_free(from, &name, crate::runtime::parse_ollama_tags(&tags).iter().map(|m| m.id.as_str()))?;
     let mut body = json!({ "model": name, "from": from, "parameters": { "num_ctx": num_ctx }, "stream": false });
     if let Some(sys) = system.map(clean_line).filter(|s| !s.is_empty()) {
         body["system"] = Value::String(sys);
     }
-    let c = reqwest::Client::builder().timeout(Duration::from_secs(300)).no_proxy().build().map_err(|e| LocalError::Failed(e.to_string()))?;
-    let r = c.post(format!("{}/api/create", ollama_root(base))).json(&body).send().await.map_err(|e| LocalError::Failed(format!("cannot reach Ollama: {}", e.without_url())))?;
+    let r = c.post(format!("{}/api/create", ollama_root(base))).json(&body).send().await.map_err(unreachable)?;
     if r.status().is_success() {
         Ok(name)
     } else {
@@ -104,6 +124,18 @@ mod tests {
         for bad in ["../evil", "a/b", "..", "x:..", "a b", ""] {
             assert!(target_name("qwen3:8b", Some(bad)).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_tuned_copy_never_replaces_another_model() {
+        let installed = ["qwen3:8b", "mine:latest", "qwen3-8b-pm:latest"];
+        for taken in ["mine", "MINE", "mine:latest"] {
+            assert!(matches!(check_free("qwen3:8b", taken, installed), Err(LocalError::Invalid(m)) if m.ends_with(NAME_TAKEN)), "{taken}");
+        }
+        assert!(check_free("qwen3:8b", "mine:v2", installed).is_ok());
+        // tuning again with another length replaces the earlier copy
+        assert!(check_free("qwen3:8b", "qwen3-8b-pm", installed).is_ok());
+        assert!(check_free("llama3:8b", "qwen3-8b-pm", installed).is_err());
     }
 
     #[test]

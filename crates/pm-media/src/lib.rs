@@ -180,6 +180,11 @@ pub fn normalize_request(req: &mut MediaRequest) {
     }
 }
 
+/// Whether a file with this ending (without the dot) can be transcribed.
+pub fn can_transcribe_ext(ext: &str) -> bool {
+    TRANSCRIBE_EXTS.contains(&ext.to_ascii_lowercase().as_str())
+}
+
 /// Whether the first bytes of a file are a picture (the formats image-to-video and image-edit models take).
 fn looks_like_image(head: &[u8]) -> bool {
     if util::sniff(head).is_some_and(|(_, mime)| mime.starts_with("image/")) {
@@ -200,6 +205,8 @@ fn file_head(path: &Path) -> Option<Vec<u8>> {
 
 fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> {
     let path = Path::new(p);
+    // The caller may pass a copy PolyMind made: its name is the user's, its folder means nothing to them.
+    let name = path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     if path.is_dir() {
         return Err(InvalidRequest::new("input_is_folder", format!("this is a folder, not a file: {p}")));
     }
@@ -208,8 +215,8 @@ fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> 
     }
     if transcription {
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
-        if !TRANSCRIBE_EXTS.contains(&ext.as_str()) {
-            return Err(InvalidRequest::new("input_not_audio", format!("not an audio or video file: {p}")));
+        if !can_transcribe_ext(&ext) {
+            return Err(InvalidRequest::new("input_not_audio", format!("not an audio or video file: {name}")));
         }
         // A silent recording is refused here, before it is sent to any model (they answer silence with made-up text).
         if matches!(ext.as_str(), "wav" | "wave") && silence::wav_is_silent(path) == Some(true) {
@@ -217,7 +224,7 @@ fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> 
         }
     } else if !file_head(path).is_some_and(|h| looks_like_image(&h)) {
         // Every other kind sends the file to the provider as a picture: nothing else may leave this computer.
-        return Err(InvalidRequest::new("input_not_image", format!("not an image file: {p}")));
+        return Err(InvalidRequest::new("input_not_image", format!("not an image file: {name}")));
     }
     Ok(())
 }

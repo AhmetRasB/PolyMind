@@ -93,6 +93,10 @@ pub(crate) fn redact(cfg: &mut McpServerConfig) {
             *value = REDACTED.to_string();
         }
     }
+    // an address may hold a password or a token too
+    if let McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } = &mut cfg.transport {
+        *url = crate::mask_url(url);
+    }
 }
 
 pub(crate) const REDACTED: &str = "[redacted]";

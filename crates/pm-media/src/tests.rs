@@ -687,7 +687,8 @@ fn input_file_reasons_are_coded() {
     t.input_path = Some(dir.path().to_string_lossy().into_owned());
     assert_eq!(check_request(&t).unwrap_err().code, "input_is_folder");
     t.input_path = Some(text.to_string_lossy().into_owned());
-    assert_eq!(check_request(&t).unwrap_err().code, "input_not_audio");
+    let e = check_request(&t).unwrap_err();
+    assert_eq!((e.code, e.message.as_str()), ("input_not_audio", "not an audio or video file: notes.txt"), "the folder is not told");
     t.input_path = Some(dir.path().join("gone.wav").to_string_lossy().into_owned());
     assert_eq!(check_request(&t).unwrap_err().code, "input_not_found");
     let mut long = req(&["a/m1"]);

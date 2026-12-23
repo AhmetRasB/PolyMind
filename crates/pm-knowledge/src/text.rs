@@ -15,14 +15,36 @@ pub fn fold(s: &str) -> String {
 }
 
 /// `s` without characters nobody can see or that redraw the text around them: controls (line breaks and tabs stay),
-/// bidi overrides and isolates, zero-width spaces. Joiners and direction marks stay: emoji and Persian or Arabic
-/// text need them.
+/// bidi overrides and isolates, zero-width spaces, fillers, tag characters. Joiners, direction marks, the emoji mark
+/// and the tags of a flag ("\u{1F3F4}" of England) stay where they belong to text one can see; a text with nothing else
+/// becomes empty.
 pub fn strip_unreadable(s: &str) -> String {
-    s.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .chars()
-        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || matches!(c, '\u{200B}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')))
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    let mut in_flag = false;
+    let mut visible = false;
+    for c in s.replace("\r\n", "\n").chars() {
+        let tag = matches!(c, '\u{E0020}'..='\u{E007F}');
+        in_flag = c == '\u{1F3F4}' || (in_flag && tag);
+        match c {
+            '\r' | '\u{2028}' | '\u{2029}' => out.push('\n'),
+            '\n' | '\t' => out.push(c),
+            // a blank as wide as a letter: a space, so the words around it stay apart
+            '\u{2800}' | '\u{3164}' | '\u{FFA0}' => out.push(' '),
+            _ if tag && in_flag => out.push(c),
+            '\u{00AD}' | '\u{034F}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}' | '\u{180B}'..='\u{180F}' | '\u{200B}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{FE00}'..='\u{FE0D}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{E0000}'..='\u{E0FFF}' => {}
+            _ if c.is_control() => {}
+            _ => {
+                visible |= !c.is_whitespace() && !matches!(c, '\u{200C}'..='\u{200F}' | '\u{061C}' | '\u{FE0E}' | '\u{FE0F}');
+                out.push(c);
+            }
+        }
+    }
+    if visible {
+        out
+    } else {
+        String::new()
+    }
 }
 
 const STOP: &[&str] = &[
@@ -275,8 +297,12 @@ mod tests {
     fn unreadable_characters_are_stripped() {
         assert_eq!(strip_unreadable("a\u{0}b\u{202E}c\u{200B}d\u{2066}e\u{FEFF}\u{7}"), "abcde");
         assert_eq!(strip_unreadable("one\r\ntwo\rthree\tx"), "one\ntwo\nthree\tx");
+        assert_eq!(strip_unreadable("a\u{3164}b\u{E0041}c\u{AD}d\u{34F}e\u{2028}f"), "a bcde\nf");
+        for nothing in ["\u{3164}", "\u{200D}\u{FE0F}", " \u{2060}\n\u{AD}", "\u{E0041}"] {
+            assert_eq!(strip_unreadable(nothing), "", "{nothing:?}");
+        }
         // emoji sequences and joiners stay whole
-        for ok in ["👨\u{200D}👩\u{200D}👧 ağaç İş", "می\u{200C}خواهم"] {
+        for ok in ["\u{2764}\u{FE0F}", "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F} maç", "👨\u{200D}👩\u{200D}👧 ağaç İş", "می\u{200C}خواهم"] {
             assert_eq!(strip_unreadable(ok), ok);
         }
     }

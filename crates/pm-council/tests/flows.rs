@@ -696,6 +696,58 @@ async fn stop_while_tests_are_written_never_asks_to_run_them() {
     assert_eq!(events_of(&got, "finished")[0]["status"], "cancelled");
 }
 
+/// Allows the first `agent_write` (the developer) and refuses the next one (the tester).
+struct OnlyDeveloperWrites {
+    writes: Mutex<usize>,
+    unanswered: bool,
+}
+
+#[async_trait]
+impl ExecutionGate for OnlyDeveloperWrites {
+    async fn confirm(&self, action: &str, _detail: &str) -> bool {
+        if action != "agent_write" {
+            return true;
+        }
+        let mut n = self.writes.lock().unwrap();
+        *n += 1;
+        *n == 1
+    }
+    fn unanswered(&self) -> bool {
+        self.unanswered
+    }
+}
+
+#[tokio::test]
+async fn a_tester_without_write_access_is_named_in_the_summary_and_nothing_says_passed() {
+    for (unanswered, runner_present, want) in [
+        (false, false, "Tests: Not run (no test runner found); writing new tests was not allowed"),
+        (true, false, "Tests: Not run (no test runner found); nobody answered the request to write new tests"),
+        // the tests that exist still run
+        (false, true, "Tests: Passed; writing new tests was not allowed"),
+    ] {
+        let d = tempfile::tempdir().unwrap();
+        if runner_present {
+            std::fs::write(d.path().join("Cargo.toml"), "").unwrap();
+        }
+        let r = runner(approving_script());
+        let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|_| 0) });
+        let env = env_with(r.clone(), Some(shell), d.path());
+        let gate = Arc::new(OnlyDeveloperWrites { writes: Mutex::new(0), unanswered });
+        let mut ex = PlanExecutor::new(env, gate.clone(), exec_roles());
+        let (ev, got) = collector();
+        let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "task", None, Lang::En, &ev, &CancellationToken::new()).await;
+        assert!(out.message.contains(want), "{}", out.message);
+        assert!(!out.message.contains("ALL IMPLEMENTATION"), "{}", out.message);
+        assert_eq!(*gate.writes.lock().unwrap(), 2, "one card for the developer, one for the tester");
+        assert!(!r.calls.lock().unwrap().iter().any(|c| c.model == "fake/tester"));
+        let test = &events_of(&got, "testResult")[0];
+        assert_eq!((test["passed"].as_bool(), test["skipped"].as_bool()), (Some(runner_present), Some(!runner_present)));
+        if !runner_present {
+            assert!(!events_of(&got, "message").iter().any(|m| m["message"].as_str().is_some_and(|t| t.contains("static verification"))));
+        }
+    }
+}
+
 #[tokio::test]
 async fn closing_message_does_not_claim_tests_that_never_ran() {
     let d = tempfile::tempdir().unwrap();

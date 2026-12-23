@@ -107,6 +107,14 @@ describe("paths", () => {
     expect(serverErrorText("path not found in this project")).toBe("This file or folder is not in the project (any more).");
     expect(serverErrorText("could not create the file: File name too long (os error 63)")).toBe("The name is too long for the disk.");
     expect(serverErrorText("target exists")).toBe("Something with this name already exists.");
+    for (const text of [
+      "The name contains line breaks or invisible characters. Type it again without them.",
+      "Adda satır sonu ya da görünmeyen karakterler var. Adı bunlar olmadan yeniden yazın.",
+      "The name contains invisible or text-direction characters. Type it again.",
+      "Adda görünmeyen ya da yazı yönünü değiştiren karakterler var. Adı yeniden yazın.",
+    ]) {
+      expect(serverErrorText(text)).toMatch(/^The name contains line breaks or invisible/);
+    }
     expect(serverErrorText("something new")).toBe("something new");
   });
 });

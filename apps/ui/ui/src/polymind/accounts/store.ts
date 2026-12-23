@@ -384,7 +384,8 @@ export async function savePreset(input: {
 
 export async function deletePreset(slug: string) {
   await call(METHOD.presetDelete, { slug });
-  await loadRouting();
+  // the server puts a default or plan model that used it back, and aliases to it stop being usable
+  await Promise.all([loadRouting(), loadModels(), loadAliases()]);
 }
 
 export function formatCount(n: number): string {

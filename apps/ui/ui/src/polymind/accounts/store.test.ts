@@ -78,3 +78,30 @@ describe("provider switch (S2-95)", () => {
     expect(S.providers()?.[0]?.enabled).toBe(false);
   });
 });
+
+describe("preset delete", () => {
+  it("reads the defaults and aliases again: the server puts back what used the preset", async () => {
+    const S = await import("./store.ts");
+    const methods: string[] = [];
+    const defaults = { model: { ref: "polymind/free" }, planModel: null };
+    S.bindApp({
+      gateway: {
+        snapshot: {
+          client: {
+            request: (method: string) => {
+              methods.push(method);
+              return Promise.resolve({ prefs: {}, presets: [], aliases: [], models: [], defaults });
+            },
+          },
+        },
+        subscribeEvents: () => () => undefined,
+        subscribe: () => () => undefined,
+      },
+    } as unknown as import("../../app/context-types.ts").ApplicationContext);
+    await S.deletePreset("speedy");
+    flush();
+    expect(methods[0]).toBe(S.METHOD.presetDelete);
+    expect(methods).toEqual(expect.arrayContaining([S.METHOD.routing, S.METHOD.models, S.METHOD.aliases]));
+    expect(S.defaults()?.model.ref).toBe("polymind/free");
+  });
+});

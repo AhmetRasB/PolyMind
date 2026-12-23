@@ -134,6 +134,7 @@ describe("remote audit list", () => {
   it("groups events into the filters", () => {
     expect(auditGroup("connected")).toBe("connections");
     expect(auditGroup("approval_confirmed")).toBe("approvals");
+    expect(auditGroup("approval_confirm_closed")).toBe("approvals");
     expect(auditGroup("method_denied")).toBe("denied");
     expect(auditGroup("rate_limited")).toBe("denied");
     expect(auditGroup("revoked")).toBe("changes");
@@ -172,9 +173,10 @@ describe("remote audit list", () => {
   });
 
   it("words every audit event in both languages without raw keys", () => {
-    for (const ev of ["connected", "disconnected", "method_denied", "rate_limited", "approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired", "scope_changed", "paired", "revoked"]) {
+    for (const ev of ["connected", "disconnected", "method_denied", "rate_limited", "approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired", "approval_confirm_closed", "scope_changed", "paired", "revoked"]) {
       expect(auditEventText(ev, "polymind.x")).not.toMatch(/^ev_/);
     }
+    expect(auditEventText("approval_confirm_closed", null)).toBe("dangerous action: the request ended without an answer here");
     // a readable group in the sentence; the raw method name is only in the row's tooltip
     expect(auditEventText("method_denied", "polymind.ide.file.write")).not.toContain("polymind.ide.file.write");
     expect(auditEventText("method_denied", "polymind.ide.file.write")).toContain(methodLabel("polymind.ide.file.write"));

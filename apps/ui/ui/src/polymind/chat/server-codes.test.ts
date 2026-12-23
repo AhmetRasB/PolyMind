@@ -66,7 +66,9 @@ describe("chat server codes", () => {
     // S2-30: the engine's /stop on a new chat answers with one of these two codes
     expect(chatNoticeText("stopped", "Stopped the running reply.")).toBe("Çalışan yanıt durduruldu.");
     expect(chatNoticeText("nothing_to_stop", "Nothing is running in this chat.")).toBe("Bu sohbette çalışan bir şey yok.");
+    expect(chatNoticeText("unknown_command", "Unknown command /foo. Type /help to see the commands.")).toBe("Bilinmeyen komut: /foo. Komutları görmek için /help yazın.");
     locale.value = "en";
+    expect(chatNoticeText("unknown_command", "Bilinmeyen komut: /foo.bar. Komutları görmek için /help yazın.")).toBe("Unknown command /foo.bar. Type /help to see the commands.");
     expect(chatNoticeText("nothing_to_carry_over", "Taşınacak bir şey yok.")).toMatch(/^Nothing to carry over yet/);
     expect(chatNoticeText("model_switched", "Model switched to a/b")).toBe("Model switched to a/b");
     expect(chatNoticeText(undefined, "free text")).toBe("free text");

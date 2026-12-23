@@ -1,6 +1,6 @@
 // POLYMIND: Templates. Reusable prompt / agent presets (name, prompt, model, mode, project) kept on the gateway, with
 // "start a chat from this template" and JSON import / export.
-import { createEffect, createSignal, For, onSettled, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -10,7 +10,7 @@ import { formatRelativeTimestamp } from "../../lib/format.ts";
 import { CodingDialog } from "../coding/dialog.tsx";
 import { openChatSession } from "../common/open-session.ts";
 import { TEMPLATES_CHANGED } from "../coding/change-events.ts";
-import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
+import { createLoader, errText, isProjectsChange, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import { sessionHubTabs, type SessionHubTab } from "../../pages/sessions/session-hub-tabs.ts";
 import "../common/hub.css";
 import {
@@ -65,6 +65,9 @@ export function TemplatesPage() {
     } catch {
       setModels([]);
     }
+    await loadProjects();
+  }
+  async function loadProjects() {
     try {
       const p = await gw.call<{ projects: ProjectChoice[] }>("projects.list", {});
       setProjects(p.projects ?? []);
@@ -80,6 +83,14 @@ export function TemplatesPage() {
         void loadChoices();
       }
     },
+  );
+  // A project added, renamed or removed in another window.
+  onCleanup(
+    gw.onEvent((event, payload) => {
+      if (isProjectsChange(event, payload) && advertised(METHOD) && connected()) {
+        void loadProjects();
+      }
+    }),
   );
   const [notice, setNotice] = createSignal<{ tone: "success" | "danger" | "info"; text: string } | null>(null);
   const say = (tone: "success" | "danger" | "info", text: string) => {

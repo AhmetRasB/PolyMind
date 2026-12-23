@@ -107,6 +107,11 @@ export function loadWhenReady(ready: () => boolean, loader: { load: () => unknow
   });
 }
 
+/** True for the event that says a project was added, renamed or removed in some window (users.rs `projects_changed`). */
+export function isProjectsChange(event: string, payload: unknown): boolean {
+  return event === "sessions.changed" && (payload as { reason?: unknown } | null | undefined)?.reason === "projects";
+}
+
 /** Calls `fn` (debounced) whenever one of `events` arrives; unsubscribes with the component. */
 export function refreshOnEvents(gw: Gw, events: readonly string[], fn: () => void, delayMs = 1200) {
   let timer: ReturnType<typeof setTimeout> | undefined;

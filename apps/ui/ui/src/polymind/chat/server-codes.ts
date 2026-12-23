@@ -90,6 +90,11 @@ const NOTICE_KEYS: Readonly<Record<string, ChatKey>> = {
 
 /** A notice frame's text in the UI language when its code is a fixed one, else the server's text. */
 export function chatNoticeText(code: unknown, message: string): string {
+  if (code === "unknown_command") {
+    // "Unknown command /foo. Type /help ..." or "Bilinmeyen komut: /foo. ...": the name is the first word with a slash
+    const name = /(?:^|\s)\/(\S+?)\.?(?:\s|$)/u.exec(message)?.[1];
+    return name ? ct("notice.unknownCommand", { name }) : message;
+  }
   const key = typeof code === "string" ? NOTICE_KEYS[code] : undefined;
   return key ? ct(key) : message;
 }

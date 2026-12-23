@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ps, type StudioKey } from "./i18n.ts";
 import {
   clampDuration,
   effectiveOption,
@@ -117,6 +118,10 @@ describe("media error texts", () => {
     expect(mediaRequestErrorCode({ details: { code: "input_is_folder" } })).toBe("input_is_folder");
     // pm-media refuses a silent WAV before upload (check_input_file)
     expect(mediaRequestErrorCode({ details: { code: "no_speech" } })).toBe("no_speech");
+    for (const code of ["input_not_image", "bad_count", "bad_size"]) {
+      expect(mediaRequestErrorCode({ details: { code } })).toBe(code);
+      expect(ps(`media.err.${code}` as StudioKey)).not.toContain("media.err");
+    }
     expect(mediaRequestErrorCode({ details: { code: "something_else" } })).toBeNull();
     expect(mediaRequestErrorCode(new Error("x"))).toBeNull();
     expect(mediaRequestErrorCode(null)).toBeNull();

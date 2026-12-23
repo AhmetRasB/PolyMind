@@ -199,6 +199,10 @@ const S = {
     "That branch is already open in another folder. Pick another branch or create a new one.",
     "Bu dal zaten başka bir klasörde açık. Başka bir dal seçin ya da yeni bir dal oluşturun.",
   ],
+  errBadPath: [
+    "That folder cannot be used. Give a full path on an existing disk, without '..' or invisible characters.",
+    "Bu klasör kullanılamaz. Var olan bir diskte, '..' ve görünmeyen karakter içermeyen tam bir yol verin.",
+  ],
   errNotGit: ["This folder is not a git repository.", "Bu klasör bir git deposu değil."],
 } as const satisfies Record<string, Entry>;
 

@@ -19,6 +19,7 @@ import {
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { MEMORY_CHANGED } from "../coding/change-events.ts";
 import { showToast } from "../../lib/toast.ts";
 import {
   addTarget,
@@ -159,7 +160,14 @@ export function MemoryPage() {
     const timer = setInterval(() => void tick(), POLL_MS);
     const onFocus = () => void tick();
     window.addEventListener("focus", onFocus);
+    // a change on a page of another window is shown at once; what the assistant saves in a chat waits for the poll
+    const offEvents = gw.app.gateway.subscribeEvents((frame) => {
+      if (frame.event === MEMORY_CHANGED) {
+        void tick();
+      }
+    });
     return () => {
+      offEvents();
       clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };

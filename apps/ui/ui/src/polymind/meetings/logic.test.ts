@@ -17,6 +17,7 @@ import {
   modelOptions,
   parseParticipants,
   segmentsToText,
+  savedAudioChoices,
   speakerKey,
   statusKey,
   toLocalInput, changedMeetingOf,
@@ -227,6 +228,17 @@ describe("Turkish letters and other windows", () => {
   it("sees one person and one action item behind Turkish capitals", () => {
     expect(parseParticipants("İpek, ipek, IŞIK, ışık")).toEqual(["İpek", "IŞIK"]);
     expect(isDuplicateItem([{ text: "İncele" }], "incele")).toBe(true);
+  });
+  it("offers the saved recordings when there are several, newest first", () => {
+    const a = { id: "rec-1", name: "recording.wav", size: 3 };
+    const b = { id: "rec-2", name: "recording.wav", size: 4, offsetMs: 60_000 };
+    expect(savedAudioChoices({})).toEqual([]);
+    expect(savedAudioChoices({ recordings: [a] })).toEqual([]);
+    expect(savedAudioChoices({ recordings: [a, b] }).map((x) => [x.id, x.n])).toEqual([["rec-2", 2], ["rec-1", 1]]);
+    // an older one saved before audio had ids cannot be asked for by name
+    const old = { name: "old.wav", size: 1 };
+    expect(savedAudioChoices({ recordings: [old, b] })).toEqual([]);
+    expect(savedAudioChoices({ recordings: [old, a, b] }).map((x) => x.id)).toEqual(["rec-2", "rec-1"]);
   });
   it("reads a change event and nothing else", () => {
     expect(changedMeetingOf({ kind: "changed", meetingId: "m1", reason: "deleted" })).toEqual({ id: "m1", deleted: true });

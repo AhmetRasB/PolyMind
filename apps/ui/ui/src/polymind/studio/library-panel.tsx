@@ -12,8 +12,11 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { Switch } from "../../components/solid/switch.tsx";
 import { showToast } from "../../lib/toast.ts";
+import { MEMORY_CHANGED } from "../coding/change-events.ts";
+import { isProjectsChange } from "../common/rpc.ts";
 import { errorMessage, formatBytes, type StudioGateway } from "./api.ts";
 import { ps } from "./i18n.ts";
+import { openCollectionAction, projectChoice } from "./library-logic.ts";
 import { Badge, ErrorNote, Field, StudioDialog } from "./ui.tsx";
 
 type Collection = {
@@ -100,8 +103,8 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
       }
     },
   );
-  // The server sends no event when a collection or memory changes in another window: read again when this one is back
-  // in front.
+  // Collections changed in another window arrive as an event (below). Indexed chats have none: read again when this
+  // window is back in front.
   const onVisible = () => {
     if (document.visibilityState !== "visible" || !gw.connected()) {
       return;
@@ -154,7 +157,11 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
       showToast({ message: ps("lib.indexCancelled"), severity: "info" });
     }
     void reload();
-    if (open() === id) {
+    const action = openCollectionAction(payload, open());
+    if (action === "close") {
+      setOpen(null);
+      setDocs([]);
+    } else if (action === "reload") {
       void loadDocs(id);
     }
   });
@@ -648,23 +655,35 @@ function MemorySection(props: { gateway: StudioGateway }) {
       }
     },
   );
+  const loadProjects = () => {
+    gw.call<{ projects?: { id: string; displayName?: string }[] }>("projects.list")
+      .then((res) => {
+        const list = (res.projects ?? []).map(projectChoice);
+        setProjects(list);
+        if (!projectId() && list[0]) {
+          setProjectId(list[0].id);
+        }
+      })
+      .catch(() => setProjects([]));
+  };
   createEffect(
     () => gw.revision(),
     () => {
-      if (!gw.connected()) {
-        return;
+      if (gw.connected()) {
+        loadProjects();
       }
-      gw.call<{ projects?: { id: string; name?: string; label?: string; path?: string }[] }>("projects.list")
-        .then((res) => {
-          const list = (res.projects ?? []).map((p) => ({ id: p.id, name: p.name ?? p.label ?? p.path ?? p.id }));
-          setProjects(list);
-          if (!projectId() && list[0]) {
-            setProjectId(list[0].id);
-          }
-        })
-        .catch(() => setProjects([]));
     },
   );
+  gw.onEvent((event, payload) => {
+    if (!gw.connected()) {
+      return;
+    }
+    if (isProjectsChange(event, payload)) {
+      loadProjects();
+    } else if (event === MEMORY_CHANGED) {
+      void load();
+    }
+  });
   // Plain flag, not the signal: two Enter presses in one tick must save one memory.
   let writing = false;
   async function add() {

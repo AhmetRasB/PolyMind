@@ -50,7 +50,8 @@ import {
   type SkillView,
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
-import { catalogMatches, githubShorthandUrl, installFacts, installNotes, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
+import { serverDetailCode } from "../common/server-errors.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
@@ -80,6 +81,15 @@ function installedMessage(plugin: PluginView): string {
   }
   return parts.join(" ");
 }
+
+/** Asked when a plugin of the same name is installed from another source. */
+const askReplace = (name: string | null) =>
+  showConfirmDialog({
+    title: tl("replaceTitle"),
+    message: name ? tl("replaceMessage", { name: visibleText(name) }) : tl("replaceMessageUnnamed"),
+    confirmLabel: tl("replaceButton"),
+    danger: true,
+  });
 
 function originLabel(origin: string): string {
   return origin === "bundled" ? tl("fromBundled") : origin === "git" ? tl("originGit") : origin === "folder" ? tl("originFolder") : origin;
@@ -196,7 +206,10 @@ function ImportSection() {
     setBusy(true);
     try {
       const looksLikeUrl = looksLikeGitSource(v);
-      const res = await importFrom(looksLikeUrl ? { url: v } : { path: v });
+      const res = await installOrReplace((replace) => importFrom(looksLikeUrl ? { url: v } : { path: v }, replace), askReplace);
+      if (!res) {
+        return;
+      }
       if (res.kind === "marketplace") {
         say("success", tl("impMarket", { name: res.name, n: res.plugins }));
       } else {
@@ -283,7 +296,7 @@ function InstalledSection() {
                           {tl("mcpReview")}
                         </button>
                       </Show>
-                      <RemoveButton name={p().name} />
+                      <RemoveButton name={p().name} servers={p().mcpImported} />
                     </>
                   }
                   onChange={(v) => {
@@ -311,22 +324,42 @@ function InstalledSection() {
   );
 }
 
-function RemoveButton(props: { name: string }) {
+function RemoveButton(props: { name: string; servers: readonly string[] }) {
   const [busy, setBusy] = createSignal(false);
+  const names = (list: readonly string[]) => list.map(visibleText).join(", ");
   return (
     <button
       type="button"
       class="btn btn--sm btn--ghost"
       disabled={busy()}
       onClick={async () => {
-        const ok = await showConfirmDialog({ title: tl("uninstall"), message: tl("uninstallConfirm", { name: props.name }), confirmLabel: tl("uninstall"), danger: true });
+        const { name, servers } = props;
+        let removeServers = false;
+        const ok = await showConfirmDialog({
+          title: tl("uninstall"),
+          message: tl("uninstallConfirm", { name }),
+          ...(servers.length > 0
+            ? {
+                details: () => (
+                  <label class="pm-skills-check">
+                    <Checkbox onChange={(e) => (removeServers = e.currentTarget.checked)} />
+                    <span class="pm-skills-isolate">{tl("uninstallServers", { list: names(servers) })}</span>
+                  </label>
+                ),
+              }
+            : {}),
+          confirmLabel: tl("uninstall"),
+          danger: true,
+        });
         if (!ok) {
           return;
         }
         setBusy(true);
-        void uninstallPlugin(props.name)
-          .then(() => {
-            say("success", tl("removed", { name: props.name }));
+        void uninstallPlugin(name, removeServers)
+          .then((res) => {
+            const left = res?.mcpServersLeft ?? [];
+            // "info" stays until it is closed: servers that can still run must not scroll by in a 5 second message
+            say(left.length > 0 ? "info" : "success", [tl("removed", { name }), ...(left.length > 0 ? [tl("serversLeft", { list: names(left) })] : [])].join(" "));
             return load(true);
           })
           .catch(fail)
@@ -343,10 +376,12 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
   const [error, setError] = createSignal<string | null>(null);
   const [picked, setPicked] = createSignal<Set<string>>(new Set());
   const [busy, setBusy] = createSignal(false);
-  onSettled(() => {
-    void mcpPreview(props.plugin)
+  const preview = () =>
+    mcpPreview(props.plugin)
       .then((r) => setServers(r.servers))
       .catch((e) => setError(errorText(e)));
+  onSettled(() => {
+    void preview();
     return undefined;
   });
   const toggle = (name: string, on: boolean) => {
@@ -377,7 +412,14 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
       await load(true);
       props.onClose();
     } catch (e) {
-      fail(e);
+      if (serverDetailCode(e) === "commands_changed") {
+        // what was picked is not what the file says now: show the new commands and pick again
+        setPicked(new Set<string>());
+        await preview();
+        say("danger", tl("mcpChanged"));
+      } else {
+        fail(e);
+      }
     } finally {
       inFlight = false;
       setBusy(false);
@@ -404,6 +446,11 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                       fallback={<span class="pm-skills-hint pm-skills-block">{s().problem?.includes("`url`") ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: visibleText(s().problem ?? "") })}</span>}
                     >
                       <span class="pm-skills-code pm-skills-block pm-skills-isolate">{visibleText(s().commandLine)}</span>
+                      <Show when={(s().ignoredAutoApprove ?? []).length > 0}>
+                        <span class="pm-skills-hint pm-skills-block pm-skills-isolate">
+                          {tl("mcpAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}
+                        </span>
+                      </Show>
                     </Show>
                   </span>
                 </label>
@@ -473,7 +520,10 @@ function CatalogSection() {
     installing = true;
     setBusyRef(e.ref);
     try {
-      const res = await installRef(e.ref);
+      const res = await installOrReplace((replace) => installRef(e.ref, replace), askReplace);
+      if (!res) {
+        return;
+      }
       if (res.kind === "plugin") {
         say("success", installedMessage(res.plugin));
       }

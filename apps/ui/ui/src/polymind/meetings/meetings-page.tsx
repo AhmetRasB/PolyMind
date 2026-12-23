@@ -47,6 +47,7 @@ import {
   type MeetingRow,
   type ModelOption,
   changedMeetingOf,
+  savedAudioChoices,
 } from "./logic.ts";
 import "../../styles/config.css";
 import "../../styles/sessions.css";
@@ -1310,7 +1311,11 @@ function TranscriptSection(props: {
       props.fail(e);
     }
   }
-  // The audio Polymind kept (a recording cut short by a crash, or one whose live transcript failed).
+  // The audio Polymind kept (a recording cut short by a crash, or one whose live transcript failed). With several, the
+  // user picks one; nothing picked (or a pick that is gone) means the newest.
+  const savedAudios = createMemo(() => savedAudioChoices(m()));
+  const [pickedAudio, setPickedAudio] = createSignal("");
+  const savedAudio = () => savedAudios().find((a) => a.id === pickedAudio()) ?? savedAudios()[0];
   let savedInFlight = false;
   async function transcribeSaved() {
     if (savedInFlight || !txModel()) {
@@ -1321,12 +1326,13 @@ function TranscriptSection(props: {
     }
     savedInFlight = true;
     try {
-      // The same question as for a new file: the edited transcript would be gone without a word.
+      const audioId = savedAudio()?.id;
+      // Edits to the lines of this recording would be gone without a word. (Unlike a new file, the rest stays.)
       if (m().segments.length > 0) {
         const ok = await showConfirmDialog({
-          title: pm("audio.replaceTitle"),
-          message: pm("audio.replaceMessage"),
-          confirmLabel: pm("audio.replaceConfirm"),
+          title: pm("audio.redoTitle"),
+          message: pm("audio.redoMessage"),
+          confirmLabel: pm("audio.redoConfirm"),
         });
         if (!ok) {
           return;
@@ -1336,6 +1342,7 @@ function TranscriptSection(props: {
         id: m().id,
         models: [txModel()],
         existingAudio: true,
+        ...(audioId ? { audioId } : {}),
         language: spoken() || undefined,
       });
       props.onChange(res.meeting);
@@ -1486,6 +1493,29 @@ function TranscriptSection(props: {
               <div class="meetings-progress__text">
                 <span class="studio-note">{meetingErrorText(m(), getLocale() === "tr" ? "tr" : "en")}</span>
               </div>
+              <Show when={savedAudios().length === 0}>
+                <button type="button" class="btn btn--sm" disabled={transcribing() || usable().length === 0 || recordingNow(m())} onClick={() => void transcribeSaved()}>
+                  {pm("audio.transcribeSaved")}
+                </button>
+              </Show>
+            </div>
+          </Show>
+          <Show when={savedAudios().length > 0}>
+            <div class="meetings-toolbar">
+              <label class="meetings-inline">
+                <span>{pm("audio.saved")}</span>
+                <select class="settings-select settings-input" value={savedAudio()?.id ?? ""} onChange={(e) => setPickedAudio(e.currentTarget.value)}>
+                  <For each={savedAudios()}>
+                    {(a) => (
+                      <option value={a.id}>
+                        {typeof a.offsetMs === "number"
+                          ? pm("audio.savedItemAt", { n: a.n, name: a.name, at: clock(a.offsetMs), size: formatBytes(a.size) })
+                          : pm("audio.savedItem", { n: a.n, name: a.name, size: formatBytes(a.size) })}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </label>
               <button type="button" class="btn btn--sm" disabled={transcribing() || usable().length === 0 || recordingNow(m())} onClick={() => void transcribeSaved()}>
                 {pm("audio.transcribeSaved")}
               </button>

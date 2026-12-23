@@ -77,6 +77,7 @@ export type AuditEvent =
   | "approval_confirmed"
   | "approval_declined"
   | "approval_confirm_expired"
+  | "approval_confirm_closed"
   | "scope_changed"
   | "dangerous_allowed"
   | "dangerous_blocked"
@@ -259,7 +260,7 @@ export const AUDIT_FILTERS: readonly AuditFilter[] = ["all", "connections", "app
 
 const AUDIT_GROUPS: Record<Exclude<AuditFilter, "all">, readonly string[]> = {
   connections: ["connected", "disconnected"],
-  approvals: ["approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired"],
+  approvals: ["approval_resolved_remote", "approval_needs_confirm", "approval_confirmed", "approval_declined", "approval_confirm_expired", "approval_confirm_closed"],
   denied: ["method_denied", "rate_limited"],
   changes: ["scope_changed", "dangerous_allowed", "dangerous_blocked", "paired", "revoked"],
 };

@@ -25,6 +25,30 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "MCP_UNKNOWN_TOOL",
     "APPROVAL_DECISION_NOT_OFFERED",
     "unknown_model",
+    "unknown_provider",
+    "key_not_ascii",
+    "key_not_used",
+    "text_too_long",
+    "too_many_models",
+    "bad_model_name",
+    "too_many_aliases",
+    "bad_alias_tags",
+    "name_required",
+    "name_too_long",
+    "name_invisible",
+    "DEVICE_LABEL_INVALID",
+    "project_not_found",
+    "fork_needs_parent",
+    "main_session_not_deletable",
+    "unknown_command",
+    "wrong_type",
+    "bad_mode",
+    "bad_allowlist",
+    "locale_required",
+    "collection_exists",
+    "collection_name",
+    "collection_indexing",
+    "unknown_collection",
   ];
 
   it.each(codes)("%s has its own English and Turkish text, whatever the server wrote", (code: string) => {
@@ -35,6 +59,21 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     expect(en).not.toBe(tr);
     expect(en).not.toContain("irrelevant");
     expect(tr).not.toContain("irrelevant");
+  });
+
+  it("names the providers the server did not know", () => {
+    const e = coded("unknown_provider", "x", { providers: ["grok$&", "nope", 3] });
+    expect(serverCodeText(e, "en")).toContain("grok$&, nope.");
+    expect(serverCodeText(e, "tr")).toMatch(/tanımıyor: grok\$&, nope\./);
+  });
+
+  it("keeps a server text that names the field or limit, but only in the UI language", () => {
+    const en = coded("text_too_long", "the preset name is too long (at most 80 characters)");
+    expect(serverCodeText(en, "en")).toBe("the preset name is too long (at most 80 characters)");
+    expect(serverCodeText(en, "tr")).toMatch(/^Bu metin çok uzun/);
+    const tr = coded("bad_model_name", "'a/../b' bir model adı değil");
+    expect(serverCodeText(tr, "tr")).toBe("'a/../b' bir model adı değil");
+    expect(serverCodeText(tr, "en")).toMatch(/^One of the model names/);
   });
 
   it("words the key codes the add forms meet", () => {

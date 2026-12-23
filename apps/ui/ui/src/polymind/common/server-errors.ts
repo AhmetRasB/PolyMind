@@ -216,7 +216,82 @@ const CODE_TEXT: Record<string, Text> = {
     "The outgoing address must be on the public internet, not this computer or a private network.",
     "Giden adres genel internette olmalı; bu bilgisayar ya da özel bir ağ olamaz.",
   ],
+  key_not_ascii: [
+    "That does not look like an API key: keys use only plain English letters, digits and signs.",
+    "Bu bir API anahtarına benzemiyor: anahtarlarda yalnızca İngilizce harfler, rakamlar ve işaretler bulunur.",
+  ],
+  key_not_used: [
+    "This local runtime uses no key. If your server asks for one, add it as a custom provider.",
+    "Bu yerel çalışma ortamı anahtar kullanmaz. Sunucunuz anahtar istiyorsa onu özel sağlayıcı olarak ekleyin.",
+  ],
+  text_too_long: ["That text is too long. Shorten it and try again.", "Bu metin çok uzun. Kısaltıp yeniden deneyin."],
+  too_many_models: ["There are too many models in the list. Remove some.", "Listede çok fazla model var. Bazılarını kaldırın."],
+  bad_model_name: ["One of the model names is not valid. Check the list.", "Model adlarından biri geçerli değil. Listeyi denetleyin."],
+  too_many_aliases: ["There are too many aliases. Remove some.", "Çok fazla takma ad var. Bazılarını kaldırın."],
+  bad_alias_tags: [
+    "An alias has too many tags, or a tag that is too long or has invisible characters.",
+    "Bir takma adda çok fazla etiket ya da çok uzun veya görünmeyen karakter içeren bir etiket var.",
+  ],
+  name_required: ["Enter a name.", "Bir ad yazın."],
+  name_too_long: ["The name is too long. Shorten it.", "Ad çok uzun. Kısaltın."],
+  name_invisible: [
+    "The name has no visible characters. Type another one.",
+    "Adda görünen bir karakter yok. Başka bir ad yazın.",
+  ],
+  DEVICE_LABEL_INVALID: [
+    "Use at most 80 characters, without line breaks or invisible characters.",
+    "En çok 80 karakter kullanın; satır sonu ya da görünmeyen karakter olmasın.",
+  ],
+  project_not_found: [
+    "This project no longer exists. It may have been removed in another window.",
+    "Bu proje artık yok. Başka bir pencerede kaldırılmış olabilir.",
+  ],
+  fork_needs_parent: ["A fork needs the chat it is made from.", "Çatal için kaynak sohbet gerekli."],
+  main_session_not_deletable: [
+    "The Main chat cannot be deleted. Reset it to clear it.",
+    "Ana sohbet silinemez. Boşaltmak için sıfırlayın.",
+  ],
+  unknown_command: ["Unknown command. Type /help to see the commands.", "Bilinmeyen komut. Komutları görmek için /help yazın."],
+  wrong_type: ["The request had a value of the wrong type.", "İstekte türü yanlış bir değer vardı."],
+  bad_mode: ["That mode does not exist. Choose Plan or Act.", "Böyle bir mod yok. Plan ya da Uygula'yı seçin."],
+  bad_allowlist: [
+    "The list of MCP tools that run without asking is not valid: it is too long, or a tool name is empty, too long or has invisible characters.",
+    "Sormadan çalışan MCP araçlarının listesi geçerli değil: liste çok uzun ya da bir araç adı boş, çok uzun veya görünmeyen karakter içeriyor.",
+  ],
+  locale_required: ["The language is missing from the request.", "İstekte dil belirtilmemiş."],
+  collection_exists: ["A collection with that name already exists.", "Bu adda bir koleksiyon zaten var."],
+  collection_name: ["A collection name must be 1-80 characters.", "Koleksiyon adı 1-80 karakter olmalı."],
+  collection_indexing: ["This collection is already being indexed.", "Bu koleksiyon zaten dizine ekleniyor."],
+  unknown_collection: [
+    "This collection no longer exists. It may have been deleted in another window.",
+    "Bu koleksiyon artık yok. Başka bir pencerede silinmiş olabilir.",
+  ],
 };
+
+const AT_MOST = [/\bat most\b/u, /en çok/u] as const;
+/**
+ * Codes whose server text says more than the fixed text above: the field, the limit or the name that was refused. That
+ * text is kept when it is already in the UI language (the pattern of that language matches).
+ */
+const SERVER_SAYS_MORE: Record<string, readonly [en: RegExp, tr: RegExp]> = {
+  text_too_long: AT_MOST,
+  too_many_models: AT_MOST,
+  too_many_aliases: AT_MOST,
+  bad_alias_tags: AT_MOST,
+  name_too_long: AT_MOST,
+  bad_model_name: [/is not a model name$/u, /bir model adı değil$/u],
+  collection_exists: [/already exists$/u, /zaten var\.?$/u],
+  wrong_type: [/ must be /u, / olmalı$/u],
+};
+
+const UNKNOWN_PROVIDER: Text = [
+  "Polymind does not know this provider. Use provider ids, for example groq or gemini.",
+  "Polymind bu sağlayıcıyı tanımıyor. Sağlayıcı kimliklerini kullanın, örneğin groq ya da gemini.",
+];
+const UNKNOWN_PROVIDER_IDS: Text = [
+  "Polymind does not know these providers: {refs}. Use provider ids, for example groq or gemini.",
+  "Polymind bu sağlayıcıları tanımıyor: {refs}. Sağlayıcı kimliklerini kullanın, örneğin groq ya da gemini.",
+];
 
 const UNKNOWN_MODEL: Text = [
   "That model is not known to Polymind. Pick one from the list.",
@@ -227,23 +302,36 @@ const UNKNOWN_MODEL_REFS: Text = [
   "Polymind bu modelleri tanımıyor: {refs}. Listeden model seçin.",
 ];
 
+/** `named` with the refused names of `raw` in it, or `bare` when the server named none. */
+function namingText(raw: unknown, bare: Text, named: Text, lang: ErrorLang): string {
+  const names = Array.isArray(raw) ? raw.filter((r): r is string => typeof r === "string" && r.length > 0) : [];
+  if (names.length === 0) {
+    return pick(bare, lang);
+  }
+  const list = clip(names.map((r) => clip(r, MAX_ECHO)).join(", "), MAX_TEXT - 120);
+  return pick(named, lang).replace("{refs}", () => list);
+}
+
 /**
- * Text for a shared detail code of a failed call (see CODE_TEXT; `unknown_model` names `details.refs` when the server
- * sends them). Null when the error has no code this table knows: the caller then uses its own text.
+ * Text for a shared detail code of a failed call (see CODE_TEXT; `unknown_model` names `details.refs` and
+ * `unknown_provider` names `details.providers` when the server sends them). Null when the error has no code this table knows: the caller then uses its own text.
  */
 export function serverCodeText(error: unknown, lang: ErrorLang = getLocale() === "tr" ? "tr" : "en"): string | null {
   const code = serverDetailCode(error);
   if (!code) {
     return null;
   }
+  const details = (error as { details: { refs?: unknown; providers?: unknown } }).details;
   if (code === "unknown_model") {
-    const raw = (error as { details?: { refs?: unknown } }).details?.refs;
-    const refs = Array.isArray(raw) ? raw.filter((r): r is string => typeof r === "string" && r.length > 0) : [];
-    if (refs.length === 0) {
-      return pick(UNKNOWN_MODEL, lang);
-    }
-    const list = clip(refs.map((r) => clip(r, MAX_ECHO)).join(", "), MAX_TEXT - 80);
-    return pick(UNKNOWN_MODEL_REFS, lang).replace("{refs}", list);
+    return namingText(details.refs, UNKNOWN_MODEL, UNKNOWN_MODEL_REFS, lang);
+  }
+  if (code === "unknown_provider") {
+    return namingText(details.providers, UNKNOWN_PROVIDER, UNKNOWN_PROVIDER_IDS, lang);
+  }
+  const more = SERVER_SAYS_MORE[code];
+  const message = (error as { message?: unknown }).message;
+  if (more && typeof message === "string" && more[lang === "tr" ? 1 : 0].test(message.trim())) {
+    return clip(message.trim(), MAX_TEXT);
   }
   const text = CODE_TEXT[code];
   return text ? pick(text, lang) : null;

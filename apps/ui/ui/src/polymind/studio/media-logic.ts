@@ -99,11 +99,14 @@ const REQUEST_ERROR_CODES = [
   "input_not_found",
   "input_is_folder",
   "input_not_audio",
+  "input_not_image",
   "no_speech",
   "prompt_empty",
   "prompt_too_long",
   "unknown_model",
   "wrong_kind",
+  "bad_count",
+  "bad_size",
 ] as const;
 export type MediaRequestErrorCode = (typeof REQUEST_ERROR_CODES)[number];
 

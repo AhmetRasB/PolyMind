@@ -401,6 +401,7 @@ const S = {
   ev_approval_confirmed: ["dangerous action: you allowed it here", "tehlikeli işlem: burada siz izin verdiniz"],
   ev_approval_declined: ["dangerous action: you declined it here", "tehlikeli işlem: burada siz reddettiniz"],
   ev_approval_confirm_expired: ["dangerous action: no answer in time, declined", "tehlikeli işlem: zamanında yanıt verilmedi, reddedildi"],
+  ev_approval_confirm_closed: ["dangerous action: the request ended without an answer here", "tehlikeli işlem: istek burada yanıtlanmadan sona erdi"],
   ev_scope_changed: ["access level changed", "erişim düzeyi değişti"],
   ev_dangerous_allowed: ["may now approve dangerous actions without asking here", "artık tehlikeli işlemleri burada sormadan onaylayabilir"],
   ev_dangerous_blocked: ["dangerous actions need your OK here again", "tehlikeli işlemler yine burada onayınızı istiyor"],
@@ -563,6 +564,8 @@ export function auditEventText(event: string, method: string | null): string {
       return rs("ev_approval_declined");
     case "approval_confirm_expired":
       return rs("ev_approval_confirm_expired");
+    case "approval_confirm_closed":
+      return rs("ev_approval_confirm_closed");
     case "scope_changed":
       return rs("ev_scope_changed");
     case "dangerous_allowed":

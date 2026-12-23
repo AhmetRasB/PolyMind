@@ -108,6 +108,7 @@ export function knownServerCode(code: string | null, mode: "add" | "replace" | n
     case "key_too_long":
       return "dlgValueLong";
     case "key_invisible_chars":
+    case "key_not_ascii":
       return "dlgValueChars";
     case "not_found":
       return mode === "replace" ? "dlgReplaceGone" : "keyGone";

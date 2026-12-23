@@ -1,5 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { createLoader, createReadyGate } from "./rpc.ts";
+import { createLoader, createReadyGate, isProjectsChange } from "./rpc.ts";
+
+describe("isProjectsChange", () => {
+  it("is true only for a change of the project list", () => {
+    expect(isProjectsChange("sessions.changed", { reason: "projects", ts: 1 })).toBe(true);
+    expect(isProjectsChange("sessions.changed", { reason: "profile-identity" })).toBe(false);
+    expect(isProjectsChange("sessions.changed", undefined)).toBe(false);
+    expect(isProjectsChange("polymind.memory.changed", { reason: "projects" })).toBe(false);
+  });
+});
 
 describe("createLoader", () => {
   it("joins quick repeated clicks into one request (no double submit)", async () => {

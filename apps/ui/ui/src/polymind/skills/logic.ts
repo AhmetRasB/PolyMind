@@ -123,6 +123,25 @@ export function skillErrorCode(e: unknown): SkillErrorCode | null {
   return null;
 }
 
+/**
+ * Runs an install. When the server refuses because another plugin has that name, `ask` (with the name, when the server
+ * gave one) decides whether it is sent again as a replacement. Null: the user kept the installed plugin.
+ */
+export async function installOrReplace<T>(run: (replace: boolean) => Promise<T>, ask: (name: string | null) => Promise<boolean>): Promise<T | null> {
+  try {
+    return await run(false);
+  } catch (e) {
+    if (skillErrorCode(e) !== "name_taken") {
+      throw e;
+    }
+    const message = String((e as { message?: unknown } | null)?.message ?? "");
+    if (!(await ask(/'([^']+)'/u.exec(message)?.[1] ?? null))) {
+      return null;
+    }
+    return run(true);
+  }
+}
+
 /** GitHub `owner/repo` shorthand (not a full https URL): the confirm must say it is downloaded from GitHub. */
 export function githubShorthandUrl(v: string): string | null {
   const t = v.trim();

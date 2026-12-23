@@ -121,7 +121,8 @@ export function TalkPage() {
       }
     };
     window.addEventListener("blur", release);
-    // The server sends no event for settings changed in another window: read them again when this one is back in front.
+    // Settings changed in another window arrive as an event (store.ts). Models and keys have none here: read again when
+    // this window is back in front.
     const onVisible = () => {
       if (document.visibilityState === "visible" && advertised(METHOD.state) && connected()) {
         void loadState(false);

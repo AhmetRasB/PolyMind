@@ -49,6 +49,7 @@ const baseState = () => ({
 });
 
 let listeners: Set<(f: Frame) => void>;
+let gatewayListeners: Set<(f: Frame) => void>;
 let handler: Handler;
 let calls: { method: string; params: Record<string, unknown> }[];
 
@@ -63,7 +64,16 @@ function fakeApp() {
       return () => listeners.delete(h);
     },
   };
-  return { gateway: { snapshot: { client, phase: "connected", hello: { features: { methods: [] } } }, subscribe: () => () => undefined } };
+  return {
+    gateway: {
+      snapshot: { client, phase: "connected", hello: { features: { methods: [] } } },
+      subscribe: () => () => undefined,
+      subscribeEvents: (h: (f: Frame) => void) => {
+        gatewayListeners.add(h);
+        return () => gatewayListeners.delete(h);
+      },
+    },
+  };
 }
 
 const emit = (payload: unknown) => listeners.forEach((h) => h({ event: "chat", payload }));
@@ -84,6 +94,7 @@ async function loadStore() {
 
 beforeEach(() => {
   listeners = new Set();
+  gatewayListeners = new Set();
   calls = [];
   captures.length = 0;
   handler = async (method) => (method === "polymind.talk.state" ? baseState() : {});
@@ -94,6 +105,32 @@ afterEach(() => {
 });
 
 describe("settings", () => {
+  it("reads the state again when another window saved the voice settings", async () => {
+    const store = await loadStore();
+    const reads = () => calls.filter((c) => c.method === "polymind.talk.state").length;
+    const send = (payload: unknown) => gatewayListeners.forEach((h) => h({ event: "talk.event", payload }));
+    send({ type: "settings" });
+    await flush();
+    expect(reads()).toBe(0); // the page was never opened
+    await store.loadState();
+    solidFlush();
+    handler = async () => ({ ...baseState(), settings: { ...baseState().settings, voice: "Yelda" } });
+    send({ type: "transcript" });
+    await flush();
+    expect(reads()).toBe(1);
+    send({ type: "settings" });
+    await flush();
+    expect(reads()).toBe(2);
+    expect(store.settings()?.voice).toBe("Yelda");
+  });
+
+  it("words every coded voice refusal itself", async () => {
+    const store = await loadStore();
+    for (const code of ["NOT_AUDIO", "BAD_AUDIO_DATA", "REALTIME_NOT_SUPPORTED", "TOO_MANY_DICTATIONS", "DICTATION_NOT_FOUND"]) {
+      expect(store.errorText(Object.assign(new Error("server text"), { details: { code } })), code).not.toContain("server text");
+    }
+  });
+
   it("sends changes one after the other and keeps showing the unconfirmed one", async () => {
     const store = await loadStore();
     await store.loadState();

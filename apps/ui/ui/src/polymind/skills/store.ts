@@ -55,7 +55,7 @@ export type CatalogEntry = {
 };
 export type CollectionView = { id: string; name: string; owner: string | null; origin: string; url: string | null; plugins: CatalogEntry[] };
 
-export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null };
+export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null; /** Auto-approvals in the plugin's file: never imported. */ ignoredAutoApprove?: string[] };
 export type InstallResult =
   | { kind: "plugin"; plugin: PluginView; warnings: string[] }
   | { kind: "marketplace"; id: string; name: string; plugins: number };
@@ -178,9 +178,13 @@ export async function load(quiet = false) {
   }
 }
 
-export const installRef = (ref: string) => call<InstallResult>(METHOD.install, { ref });
-export const importFrom = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.install, source);
-export const uninstallPlugin = (name: string) => call(METHOD.uninstall, { name });
+/** `replace`: the user agreed to replace a plugin of the same name from another source (`NAME_TAKEN`). */
+export const installRef = (ref: string, replace = false) => call<InstallResult>(METHOD.install, { ref, ...(replace ? { replace } : {}) });
+export const importFrom = (source: { path: string } | { url: string }, replace = false) =>
+  call<InstallResult>(METHOD.install, { ...source, ...(replace ? { replace } : {}) });
+/** `removeServers`: also delete the MCP servers imported from the plugin. The answer names those that stay. */
+export const uninstallPlugin = (name: string, removeServers = false) =>
+  call<{ mcpServersLeft?: string[] }>(METHOD.uninstall, { name, ...(removeServers ? { removeServers } : {}) });
 export const setPluginEnabled = (name: string, enabled: boolean) => call(METHOD.setEnabled, { kind: "plugin", key: name, enabled });
 export const setSkillEnabled = (key: string, enabled: boolean) => call(METHOD.setEnabled, { kind: "skill", key, enabled });
 export const addMarketplace = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.marketAdd, source);

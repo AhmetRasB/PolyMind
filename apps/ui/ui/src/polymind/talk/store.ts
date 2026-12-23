@@ -112,9 +112,21 @@ export { state, loadError, loading, phase, turns, level, notice, setNotice, hold
 let appRef: ApplicationContext | undefined;
 let voicesBound = false;
 
+let eventsOf: ApplicationContext["gateway"] | undefined;
+
 export function bindApp(app: ApplicationContext) {
   appRef = app;
   trackGateway(app);
+  // The page binds on every visit: listen once per gateway.
+  if (eventsOf !== app.gateway) {
+    eventsOf = app.gateway;
+    app.gateway.subscribeEvents((frame) => {
+      // Voice settings saved in some window. Before the first read there is nothing on screen to refresh.
+      if (frame.event === "talk.event" && (frame.payload as { type?: unknown } | null | undefined)?.type === "settings" && state()) {
+        void loadState(false);
+      }
+    });
+  }
 }
 
 /** Reads the system voices and follows later changes (the page calls it once it has settled: it writes a signal). */
@@ -186,6 +198,11 @@ const CODE_KEY: Record<string, TalkStringKey> = {
   BROWSER_VOICE_SELECTED: "errBrowserVoice",
   MEDIA_UNAVAILABLE: "errMediaUnavailable",
   RECORDING_TOO_LONG: "errTooLong",
+  NOT_AUDIO: "errNotAudio",
+  BAD_AUDIO_DATA: "errBadAudio",
+  REALTIME_NOT_SUPPORTED: "errRealtime",
+  TOO_MANY_DICTATIONS: "errTooManyDictations",
+  DICTATION_NOT_FOUND: "errDictationGone",
 };
 
 /** The transcription ran and heard no words: silence, not a failure. */

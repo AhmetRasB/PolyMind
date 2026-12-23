@@ -22,6 +22,14 @@ describe("friendlyRunError", () => {
     expect(text).not.toMatch(/routing filters|only\/ignore/);
     expect(text).toMatch(/images/);
   });
+  it("names the routing filter that blocks every model", () => {
+    const text = friendlyRunError(
+      "Model error: model not found: none of the requested models passed the routing filters (only/ignore/free-only/capabilities). Blocking routing filter: only, free-only.",
+    );
+    expect(text).toMatch(/Routing/);
+    expect(text).toContain("only these providers, free models only");
+    expect(text).not.toMatch(/images/);
+  });
   it("explains a missing local model", () => {
     const text = friendlyRunError(
       'model not found: no usable model matches tags ["local"] + tool support. Enable a provider and add a key (or start a local runtime) in Settings.',

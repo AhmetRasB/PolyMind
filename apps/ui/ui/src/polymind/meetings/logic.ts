@@ -14,6 +14,7 @@ export type Summary = {
   /** The overview, decisions or risks were changed by hand after the model wrote them. */
   edited?: boolean;
 };
+export type SavedAudio = { id?: string; name: string; size: number; offsetMs?: number | null };
 export type Meeting = {
   id: string;
   title: string;
@@ -27,7 +28,10 @@ export type Meeting = {
   error?: string | null;
   errorCode?: string | null;
   segments: Segment[];
+  /** The newest audio. */
   audio?: { name: string; size: number } | null;
+  /** Every audio file kept, oldest first (`audio` included). `id` is missing for one saved by an older version. */
+  recordings?: SavedAudio[];
   job?: { jobIds: string[]; models: string[]; startedAt: number } | null;
   summary?: Summary | null;
   /** When the transcript last changed (a summary written before it is stale). */
@@ -191,6 +195,16 @@ export function summaryIsStale(m: Pick<Meeting, "summary" | "transcriptUpdatedAt
 export function changedMeetingOf(payload: unknown): { id: string; deleted: boolean } | null {
   const p = payload as { kind?: unknown; meetingId?: unknown; reason?: unknown } | null | undefined;
   return p?.kind === "changed" && typeof p.meetingId === "string" ? { id: p.meetingId, deleted: p.reason === "deleted" } : null;
+}
+
+/**
+ * The saved recordings the user can choose from, newest first; empty when there is no choice. The newest needs no id
+ * (the server takes it by default, `id` is then ""); an older one without an id cannot be named and is left out.
+ */
+export function savedAudioChoices(m: Pick<Meeting, "recordings">): (SavedAudio & { id: string; n: number })[] {
+  const all = m.recordings ?? [];
+  const out = all.map((a, i) => ({ ...a, id: a.id ?? "", n: i + 1 })).filter((a) => a.id !== "" || a.n === all.length);
+  return out.length > 1 ? out.reverse() : [];
 }
 
 /** Comparable form of an action item: case, spacing, punctuation and a leading "Name:" do not matter. */

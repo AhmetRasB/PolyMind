@@ -254,8 +254,13 @@ function PresetsSection() {
     deleteRunning = true;
     try {
       const users = presetUsers(p.slug, aliases(), defaults());
-      const names = [...users.aliases, ...(users.defaultModel ? [ta("presetUserDefault")] : []), ...(users.planModel ? [ta("presetUserPlan")] : [])];
-      const question = names.length > 0 ? ta("presetDeleteInUse", { name: p.name, users: names.join(", ") }) : ta("presetDeleteConfirm", { name: p.name });
+      // The server puts the default and plan models back by itself; only aliases keep pointing at the deleted preset.
+      const question = [
+        ta("presetDeleteConfirm", { name: p.name }),
+        ...(users.defaultModel ? [ta("presetDeleteDefault")] : []),
+        ...(users.planModel ? [ta("presetDeletePlan")] : []),
+        ...(users.aliases.length > 0 ? [ta("presetDeleteInUse", { users: users.aliases.join(", ") })] : []),
+      ].join(" ");
       if (!(await askConfirm(question, ta("delete")))) {
         return;
       }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { catalogMatches, githubShorthandUrl, installFacts, installNotes, looksLikeGitSource, skillErrorCode, unsupportedGitSource } from "./logic.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, skillErrorCode, unsupportedGitSource } from "./logic.ts";
 
 const entry = { displayName: "Sales", name: "sales", kind: "git" as const, url: "https://github.com/o/r", collection: "Bundled", skills: 3, commands: 2, mcpServers: ["crm"], license: "MIT", version: "1.0.0" };
 
@@ -85,6 +85,29 @@ describe("skill errors and sources", () => {
 });
 
 describe("install refusals", () => {
+  const taken = Object.assign(new Error("a plugin named 'crm' is already installed from another source; remove it first or replace it"), { details: { code: "NAME_TAKEN" } });
+  it("asks before replacing a plugin of the same name and sends the install again", async () => {
+    const sent: boolean[] = [];
+    const run = (replace: boolean) => {
+      sent.push(replace);
+      return replace ? Promise.resolve("ok") : Promise.reject(taken);
+    };
+    const asked: (string | null)[] = [];
+    const answer = (yes: boolean) => (name: string | null) => {
+      asked.push(name);
+      return Promise.resolve(yes);
+    };
+    expect(await installOrReplace(run, answer(false))).toBeNull();
+    expect(sent).toEqual([false]);
+    expect(await installOrReplace(run, answer(true))).toBe("ok");
+    expect(sent).toEqual([false, false, true]);
+    expect(asked).toEqual(["crm", "crm"]);
+  });
+  it("does not ask for any other refusal", async () => {
+    const ask = () => Promise.reject(new Error("asked"));
+    await expect(installOrReplace(() => Promise.reject(new Error("git clone failed")), ask)).rejects.toThrow("git clone failed");
+    expect(await installOrReplace(() => Promise.resolve(1), ask)).toBe(1);
+  });
   it("knows a taken name and a name that is too long", () => {
     expect(skillErrorCode(Object.assign(new Error("x"), { details: { code: "NAME_TAKEN" } }))).toBe("name_taken");
     expect(skillErrorCode(new Error("File name too long (os error 63)"))).toBe("name_too_long");

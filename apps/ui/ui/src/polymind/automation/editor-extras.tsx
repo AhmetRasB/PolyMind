@@ -7,6 +7,7 @@ import { useApplication } from "../../lib/reactive/context.ts";
 import { FieldRow, inputIdForField } from "../../pages/cron/view-fields.tsx";
 import { SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
 import type { CronProps } from "../../pages/cron/view-types.ts";
+import { isProjectsChange } from "../common/rpc.ts";
 import { utcOffsetAt } from "./board-logic.ts";
 import { ta } from "./strings.ts";
 
@@ -15,9 +16,18 @@ type ProjectEntry = { id?: string; displayName?: string; repoRoot?: string };
 export function ProjectAndPermissions(props: CronProps & { disabled?: boolean }) {
   const app = useApplication();
   const [projects, setProjects] = createSignal<ProjectEntry[]>([]);
+  // bumped when a project is added, renamed or removed in some window
+  const [projectsRev, setProjectsRev] = createSignal(0);
+  onCleanup(
+    app.gateway.subscribeEvents((frame) => {
+      if (isProjectsChange(frame.event, frame.payload)) {
+        setProjectsRev((n) => n + 1);
+      }
+    }),
+  );
   createEffect(
-    () => app.gateway.snapshot.client,
-    (client) => {
+    () => [app.gateway.snapshot.client, projectsRev()] as const,
+    ([client]) => {
       if (!client) {
         return;
       }

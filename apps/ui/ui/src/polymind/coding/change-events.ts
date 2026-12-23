@@ -11,5 +11,7 @@ export function refreshesGrants(event: string): boolean {
 
 /** A chat template was saved, deleted or imported (in this window or another one). */
 export const TEMPLATES_CHANGED = "polymind.templates.changed";
+/** A memory was added, edited, removed or imported on a page, or memory was switched on or off (in any window). */
+export const MEMORY_CHANGED = "polymind.memory.changed";
 /** A worktree was created, removed or pruned (in this window or another one). */
 export const WORKTREES_CHANGED = "polymind.worktrees.changed";

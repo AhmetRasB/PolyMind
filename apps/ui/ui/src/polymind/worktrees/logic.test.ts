@@ -86,6 +86,7 @@ describe("worktrees logic", () => {
   });
   it("words the plain server and git errors too", () => {
     expect(worktreeError("name required")?.key).toBe("errNameRequired");
+    expect(worktreeError("The worktree folder must not contain '..'.", "BAD_PATH")?.key).toBe("errBadPath");
     expect(worktreeError("gateway not connected")?.key).toBe("errOffline");
     expect(worktreeError("The folder does not exist any more: /x")?.key).toBe("errFolderGone");
     expect(worktreeError("'HEAD' is not a known commit or branch.")?.key).toBe("errNoCommits");

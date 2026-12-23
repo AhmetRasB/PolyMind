@@ -1,5 +1,5 @@
 // POLYMIND: turn the engine's raw English run errors into short, translated sentences.
-import { ct } from "./i18n.ts";
+import { ct, type ChatKey } from "./i18n.ts";
 
 /** Number of real provider calls in a router summary (`all 2 attempt(s) failed`), or null when not stated. */
 function attemptCount(lower: string): number | null {
@@ -25,6 +25,22 @@ export function rateLimitWait(lower: string): string | null {
   }
   const retry = /\bretry in (\d+)\s*s\b/u.exec(lower);
   return retry ? ct("wait.seconds", { n: Number(retry[1]) }) : null;
+}
+
+const FILTER_KEYS: Readonly<Record<string, ChatKey>> = {
+  only: "filter.only",
+  ignore: "filter.ignore",
+  "free-only": "filter.freeOnly",
+  capabilities: "filter.capabilities",
+};
+
+/** The routing filters the router blames ("Blocking routing filter: only, free-only."), in words. */
+function blockingFilters(lower: string): string[] {
+  const names = /blocking routing filter: ([^.]*)/u.exec(lower)?.[1] ?? "";
+  return names.split(",").flatMap((n) => {
+    const key = FILTER_KEYS[n.trim()];
+    return key ? [ct(key)] : [];
+  });
 }
 
 /** `Model error: rate limited: all 0 attempt(s) failed. Skipped 2 model(s) (no usable key ...)` etc. */
@@ -62,7 +78,8 @@ export function friendlyRunError(raw: string, model?: string, kind?: string): st
     return model ? ct("err.noKeyNamed", { model }) : ct("err.noKey");
   }
   if (lower.includes("passed the routing filters")) {
-    return ct("err.routing");
+    const filters = blockingFilters(lower);
+    return filters.length > 0 ? ct("err.routingFilters", { filters: filters.join(", ") }) : ct("err.routing");
   }
   if (lower.includes("no usable model matches")) {
     const base = lower.includes('"local"') ? ct("err.noLocal") : ct("err.noModel");

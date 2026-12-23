@@ -103,6 +103,7 @@ describe("secrets server codes (S2-171, S2-92)", () => {
     expect(knownServerCode("key_exists")).toBe("dlgLabelTaken");
     expect(knownServerCode("key_too_long")).toBe("dlgValueLong");
     expect(knownServerCode("key_invisible_chars")).toBe("dlgValueChars");
+    expect(knownServerCode("key_not_ascii")).toBe("dlgValueChars");
     expect(knownServerCode("key_has_spaces")).toBe("dlgValueSpace");
     expect(knownServerCode("key_empty")).toBe("dlgValuePh");
     expect(knownServerCode("not_found", "replace")).toBe("dlgReplaceGone");

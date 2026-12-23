@@ -195,6 +195,12 @@ export function RecordPanel(props: {
           showToast({ message: payload.summary === true ? pmr("toast.summary") : pmr("toast.done"), severity: "success" });
         }
       }
+    } else if (kind === "settings") {
+      // Saved in some window. The source switches above are this recording's choice and stay as they are.
+      void gw
+        .call<{ settings: RecSettings }>("polymind.meetings.record.settings")
+        .then((r) => setSettings(r.settings))
+        .catch(() => undefined);
     } else if (kind === "warning" && payload.meetingId === props.meeting.id) {
       showToast({ message: pmr("toast.warning", { message: serverText(String(payload.message ?? "")) }), severity: "warning" });
     }

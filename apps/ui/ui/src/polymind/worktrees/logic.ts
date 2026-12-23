@@ -76,6 +76,7 @@ export type WtErrorKey =
   | "errUnknownBranch"
   | "errUnknownBase"
   | "errBadFolder"
+  | "errBadPath"
   | "errBranchExists"
   | "errRunActive"
   | "errLocked"
@@ -116,6 +117,7 @@ const CODE_KEYS: Readonly<Record<string, WtErrorKey>> = {
   NOT_WORKTREE: "errNotWorktree",
   NO_COMMITS: "errNoCommits",
   BAD_FOLDER: "errBadFolder",
+  BAD_PATH: "errBadPath",
   folder_gone: "errFolderGone",
   NOT_GIT: "errNotGit",
   not_git: "errNotGit",

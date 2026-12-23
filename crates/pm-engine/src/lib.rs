@@ -14,7 +14,7 @@ mod prompt;
 mod slash;
 /// Fixed English texts of slash command answers that the UI layer translates.
 pub mod slash_text {
-    pub use crate::slash::{NO_PROJECT, UNKNOWN_MODEL};
+    pub use crate::slash::{NOTHING_TO_STOP, NO_PROJECT, STOPPED, UNKNOWN_MODEL};
 }
 pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
 #[cfg(test)]

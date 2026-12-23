@@ -852,6 +852,34 @@ fn copy_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> PmRe
     Ok(())
 }
 
+/// Whether two install sources name the same place, so a reinstall is an update. Git URLs match without a trailing
+/// `/` or `.git` and with the host in any case; folders match without a trailing separator.
+pub fn same_install_source(a: &str, b: &str) -> bool {
+    fn norm(s: &str) -> String {
+        let s = s.trim();
+        if let Some(url) = s.strip_prefix("git:") {
+            let url = url.trim_end_matches('/');
+            let url = url.strip_suffix(".git").unwrap_or(url).trim_end_matches('/');
+            // the scheme and host are case-insensitive, the path is not
+            let (head, path) = match url.find("://") {
+                Some(i) => {
+                    let rest = &url[i + 3..];
+                    let end = rest.find('/').map(|j| i + 3 + j).unwrap_or(url.len());
+                    (url[..end].to_ascii_lowercase(), &url[end..])
+                }
+                None => (String::new(), url),
+            };
+            return format!("git:{head}{path}");
+        }
+        if let Some(dir) = s.strip_prefix("folder:") {
+            let t = dir.trim_end_matches(['/', '\\']);
+            return format!("folder:{}", if t.is_empty() { dir } else { t });
+        }
+        s.to_string()
+    }
+    norm(a) == norm(b)
+}
+
 /// Copies a plugin folder into `~/.polymind/plugins/<name>`. Nothing is executed. Reinstalling (an update) from the
 /// same source replaces the previous copy; a plugin of the same name from another source is never replaced
 /// silently: the install is refused with a [`NAME_TAKEN`] error (see [`install_plugin_dir_with`]).
@@ -872,12 +900,21 @@ pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str
         }
     }
     let target = plugins_dir.join(&info.name);
-    if !replace && target.exists() {
-        let same_source = read_install_meta(&target).is_some_and(|m| m.source == source);
-        let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
-        if !same_source && !same_folder {
-            return Err(PmError::Invalid(format!("{NAME_TAKEN}: a plugin named '{}' is already installed from another source; remove it first or replace it", info.name)));
+    // Checked under the swap lock: while another install of the same plugin swaps folders, the installed copy is
+    // briefly moved aside and an unlocked check would read it as a stranger.
+    let check_name = || -> PmResult<()> {
+        if !replace && target.exists() {
+            let same_source = read_install_meta(&target).is_some_and(|m| same_install_source(&m.source, source));
+            let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+            if !same_source && !same_folder {
+                return Err(PmError::Invalid(format!("{NAME_TAKEN}: a plugin named '{}' is already installed from another source; remove it first or replace it", info.name)));
+            }
         }
+        Ok(())
+    };
+    {
+        let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
+        check_name()?;
     }
     fs::create_dir_all(&plugins_dir)?;
     let staging = plugins_dir.join(format!(".staging-{}", unique_suffix()));
@@ -888,14 +925,18 @@ pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str
         return Err(e);
     }
     let meta = InstallMeta { source: source.to_string(), installed_at: pm_types::now_ms() as u64, version: info.version.clone(), mcp_imported: vec![] };
+    // two installs of the same plugin at once: the check, the swap and the read-back must not interleave
+    let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = check_name() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     // keep what was already imported when reinstalling
     let prev = read_install_meta(&target);
     if let Err(e) = write_install_meta(&staging, &InstallMeta { mcp_imported: prev.map(|p| p.mcp_imported).unwrap_or_default(), ..meta }) {
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    // two installs of the same plugin at once: the swap and the read-back must not interleave
-    let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
     replace_dir(&staging, &target)?;
     read_plugin(&target)
 }
@@ -922,13 +963,21 @@ pub fn install_skill_dir_with(roots: &Roots, src: &Path, replace: bool) -> PmRes
     let rec = read_skill_dir(src, SkillSource::User, None).ok_or_else(|| PmError::Invalid("no SKILL.md in this folder".into()))?;
     let dest_root = roots.user_skills_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
     let target = dest_root.join(sanitize_plugin_name(&rec.name));
-    if !replace && target.exists() {
-        let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
-        let same_content = read_skill_dir(&target, SkillSource::User, None).is_some_and(|old| old.description == rec.description)
-            && fs::read(src.join("SKILL.md")).ok() == fs::read(target.join("SKILL.md")).ok();
-        if !same_folder && !same_content {
-            return Err(PmError::Invalid(format!("{NAME_TAKEN}: a skill named '{}' is already installed; remove it first or replace it", rec.name)));
+    // under the swap lock, like plugins: a concurrent reinstall moves the installed copy aside for a moment
+    let check_name = || -> PmResult<()> {
+        if !replace && target.exists() {
+            let same_folder = fs::canonicalize(src).ok().zip(fs::canonicalize(&target).ok()).is_some_and(|(a, b)| a == b);
+            let same_content = read_skill_dir(&target, SkillSource::User, None).is_some_and(|old| old.description == rec.description)
+                && fs::read(src.join("SKILL.md")).ok() == fs::read(target.join("SKILL.md")).ok();
+            if !same_folder && !same_content {
+                return Err(PmError::Invalid(format!("{NAME_TAKEN}: a skill named '{}' is already installed; remove it first or replace it", rec.name)));
+            }
         }
+        Ok(())
+    };
+    {
+        let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
+        check_name()?;
     }
     fs::create_dir_all(&dest_root)?;
     // Copy first, replace after: reinstalling from the installed folder itself (or a failed copy) must not
@@ -943,6 +992,10 @@ pub fn install_skill_dir_with(roots: &Roots, src: &Path, replace: bool) -> PmRes
     // Two installs of the same skill at once: the swap and the read-back must not interleave, or one of them reads
     // the folder while the other has it moved away.
     let _swap = SWAP.lock().unwrap_or_else(|p| p.into_inner());
+    if let Err(e) = check_name() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
     replace_dir(&staging, &target)?;
     read_skill_dir(&target, SkillSource::User, None).ok_or_else(|| PmError::other("install failed"))
 }
@@ -1311,6 +1364,58 @@ mod tests {
         install_skill_dir(&roots, &s1).unwrap();
         assert!(install_skill_dir(&roots, &s2).unwrap_err().to_string().contains(NAME_TAKEN));
         assert_eq!(install_skill_dir_with(&roots, &s2, true).unwrap().description, "two");
+    }
+
+    #[test]
+    fn an_update_from_the_same_repo_spelled_differently_is_an_update() {
+        assert!(same_install_source("git:https://github.com/a/b", "git:https://GitHub.com/a/b.git/"));
+        assert!(same_install_source("git:https://github.com/a/b.git", "git:https://github.com/a/b/"));
+        assert!(!same_install_source("git:https://github.com/a/b", "git:https://github.com/a/B"), "the path keeps its case");
+        assert!(!same_install_source("git:https://github.com/a/b", "git:https://github.com/a/c"));
+        assert!(same_install_source("folder:/x/plug/", "folder:/x/plug"));
+        assert!(same_install_source("catalog:c/p", "catalog:c/p") && !same_install_source("catalog:c/p", "catalog:c/q"));
+
+        let home = tmp("h7");
+        let roots = Roots { cwd: None, home: Some(home), bundled: None };
+        let a = tmp("pg");
+        write(&a.join("SKILL.md"), "---\nname: tool\ndescription: v1\n---\nA");
+        install_plugin_dir(&roots, &a, Some("tool"), "git:https://github.com/a/tool.git").unwrap();
+        write(&a.join("SKILL.md"), "---\nname: tool\ndescription: v2\n---\nA");
+        install_plugin_dir(&roots, &a, Some("tool"), "git:https://github.com/a/tool").unwrap();
+        let kept = roots.plugins_dir().unwrap().join("tool");
+        assert!(fs::read_to_string(kept.join("SKILL.md")).unwrap().contains("v2"));
+    }
+
+    /// Many reinstalls of one plugin (and one skill) at once: none may read the copy another one has moved aside
+    /// as a stranger and refuse with "already installed".
+    #[test]
+    fn concurrent_reinstalls_from_one_source_never_refuse() {
+        let home = tmp("h8");
+        let roots = Roots { cwd: None, home: Some(home), bundled: None };
+        let d = tmp("same");
+        write(&d.join("SKILL.md"), "---\nname: same\ndescription: d\n---\nbody");
+        write(&d.join("ref/big.md"), &"x".repeat(50_000));
+        install_plugin_dir(&roots, &d, Some("same"), "folder:same").unwrap();
+        install_skill_dir(&roots, &d).unwrap();
+        for _ in 0..5 {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (0..6)
+                    .map(|i| {
+                        let (roots, d) = (&roots, &d);
+                        sc.spawn(move || {
+                            if i % 2 == 0 {
+                                install_plugin_dir(roots, d, Some("same"), "folder:same").map(|_| ())
+                            } else {
+                                install_skill_dir(roots, d).map(|_| ())
+                            }
+                        })
+                    })
+                    .collect();
+                for h in hs {
+                    h.join().unwrap().unwrap();
+                }
+            });
+        }
     }
 
     #[test]

@@ -40,6 +40,7 @@ const BUILTINS: &[(&str, &str)] = &[
     ("model", "Switch this chat's model: /model <alias or provider/model>"),
     ("council", "Ask several models and compare: /council <question>"),
     ("team", "Run an agent team: /team [parallel|council|pipeline|coordinator] @a @b : task"),
+    ("stop", "Stop the reply that is running in this chat"),
     ("help", "List available commands"),
 ];
 
@@ -48,6 +49,9 @@ pub(crate) const COUNCIL_USAGE: &str = "Usage: /council <question>";
 pub(crate) const TEAM_USAGE: &str = "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task";
 pub const NO_PROJECT: &str = "This chat has no project folder. Start a chat in a project folder to use";
 pub const UNKNOWN_MODEL: &str = "Unknown model";
+/// `/stop` answers: a running reply was stopped, or nothing was running.
+pub const STOPPED: &str = "Stopped the running reply.";
+pub const NOTHING_TO_STOP: &str = "Nothing is running in this chat.";
 
 /// A few model ids close to what was typed (same provider or a shared word), for the "unknown model" answer.
 fn model_suggestions(models: &[ModelInfo], typed: &str) -> String {
@@ -214,6 +218,15 @@ impl Engine {
                 Ok(a) => Slash::Action(SlashAction::Team(a)),
                 Err(m) => Slash::Note(NoticeLevel::Info, m),
             },
+            // never a model call: stop what runs in this chat, or say that nothing does (a new chat)
+            "stop" => {
+                let mut stopped = false;
+                for r in crate::lock(&self.runs).values().filter(|r| r.session_id == session.id) {
+                    r.cancel.cancel();
+                    stopped = true;
+                }
+                Slash::Note(NoticeLevel::Info, if stopped { STOPPED } else { NOTHING_TO_STOP }.into())
+            }
             "help" => {
                 let cmds = all_commands(self, session.cwd.clone()).await;
                 let list = cmds.iter().map(|c| format!("/{} - {}", c.name, c.description)).collect::<Vec<_>>().join("\n");

@@ -230,9 +230,14 @@ impl Engine {
         // After a "prompt too long" answer: a model with a larger window, used for the rest of the run.
         let mut bigger: Option<RouteTarget> = None;
         let mut bumps = 0u32;
+        // whether this run stored an answer (or tool results) yet: a Stop before that leaves a note on the question
+        let mut answered = false;
 
         loop {
             if rp.cancel.is_cancelled() {
+                if !answered {
+                    self.mark_question_unanswered(rp).await;
+                }
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
             }
             if turn >= max_turns {
@@ -430,12 +435,16 @@ impl Engine {
                 }
                 self.deps.store.append_message(&session.id, &m).await?;
                 self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: m });
+                answered = true;
             }
             if !res.text.is_empty() {
                 last_text = res.text.clone();
             }
 
             if res.cancelled {
+                if !answered {
+                    self.mark_question_unanswered(rp).await;
+                }
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Cancelled, error: None, usage: total });
             }
             if let Some(e) = &res.error {
@@ -452,6 +461,18 @@ impl Engine {
             let tm = Message::new(Role::Tool, results);
             self.deps.store.append_message(&session.id, &tm).await?;
             self.emit(AgentEvent::MessageCompleted { session_id: session.id.clone(), message: tm });
+        }
+    }
+
+    /// A top-level run stopped before any answer: the last user message gets a note, so the chat can show "Stopped"
+    /// with a Retry instead of a bare question (also after a reload).
+    async fn mark_question_unanswered(&self, rp: &RunParams) {
+        if rp.depth > 0 || rp.headless {
+            return;
+        }
+        let Ok(messages) = self.deps.store.list_messages(&rp.session_id).await else { return };
+        if let Some(last) = messages.last().filter(|m| m.role == Role::User) {
+            crate::msgmeta::mark_unanswered(&*self.deps.store, &rp.session_id, &last.id).await;
         }
     }
 

@@ -2119,3 +2119,92 @@ async fn router_fallback_events_carry_the_run_id() {
     let engine_reason = engine_reason.expect("the engine reports the switch");
     assert!(!engine_reason.contains("router fallback") && engine_reason.starts_with("unavailable"), "{engine_reason}");
 }
+
+// ------------------------------------------------------------------ /stop and /help on a new chat (S2-30)
+
+fn notices(h: &H) -> Vec<String> {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|e| match e {
+            AgentEvent::Notice { message, .. } => Some(message.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn stop_and_help_work_on_a_new_chat_without_a_model_call() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "/stop")).await.unwrap();
+    assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { error: None, .. }));
+    let run = h.engine.send(SendArgs::text(&s.id, "/help")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let notes = notices(&h);
+    assert!(notes.iter().any(|m| m == crate::slash_text::NOTHING_TO_STOP), "{notes:?}");
+    let help = notes.iter().find(|m| m.starts_with("Commands:\n")).expect("a help answer");
+    assert!(help.contains("/stop - ") && help.contains("/help - "), "{help}");
+    assert!(h.router.recorded().is_empty(), "no model call for /stop or /help");
+    assert!(msgs(&h, &s.id).await.is_empty(), "nothing is stored in the chat");
+}
+
+#[tokio::test]
+async fn stop_ends_the_running_reply_of_its_own_chat_only() {
+    let h = setup(|_, _, _| vec![StreamEvent::TextDelta { text: "partial".into() }], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let (a, b) = (new_session(&h).await, new_session(&h).await);
+    let run_a = h.engine.send(SendArgs::text(&a.id, "long question")).await.unwrap();
+    let run_b = h.engine.send(SendArgs::text(&b.id, "another question")).await.unwrap();
+    for _ in 0..500 {
+        if h.router.recorded().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stop = h.engine.send(SendArgs::text(&a.id, "/stop")).await.unwrap();
+    wait_finished(&h, &stop).await;
+    assert!(matches!(wait_finished(&h, &run_a).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, .. }));
+    assert!(notices(&h).iter().any(|m| m == crate::slash_text::STOPPED));
+    assert!(h.engine.active_runs().iter().any(|(r, _)| *r == run_b), "the other chat keeps running");
+    h.engine.cancel_session(&b.id);
+    wait_finished(&h, &run_b).await;
+}
+
+// ------------------------------------------------------------------ Stop before the first token (S1-33)
+
+#[tokio::test]
+async fn a_stop_before_the_first_token_marks_the_question() {
+    // the model sends nothing before the user stops
+    let h = setup(|_, _, _| vec![], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "a question")).await.unwrap();
+    for _ in 0..500 {
+        if !h.router.recorded().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.engine.cancel_session(&s.id);
+    assert!(matches!(wait_finished(&h, &run).await, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, .. }));
+    let all = msgs(&h, &s.id).await;
+    assert_eq!(all.len(), 1, "no empty answer is stored");
+    let meta = crate::msgmeta::load_one(&*h.store, &s.id, &all[0].id).await.expect("a note on the question");
+    assert_eq!(meta[crate::msgmeta::UNANSWERED], "stopped");
+
+    // a stop after some text keeps the partial answer and leaves the question without the note
+    let h = setup(|_, _, _| vec![StreamEvent::TextDelta { text: "partial".into() }], PermissionDecision::Allow, |_| {}, true, 128_000, true);
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "a question")).await.unwrap();
+    for _ in 0..500 {
+        if h.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::TextDelta { .. })) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    h.engine.cancel_session(&s.id);
+    wait_finished(&h, &run).await;
+    let all = msgs(&h, &s.id).await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    assert!(crate::msgmeta::load_one(&*h.store, &s.id, &all[0].id).await.is_none_or(|m| m.get(crate::msgmeta::UNANSWERED).is_none()));
+}

@@ -15,6 +15,8 @@ pub const PREFIX: &str = "msgmeta/";
 pub const STOP: &str = "stop";
 /// Field: the model that answered is not the one asked for. Value: `{from, to, reasonCode}`.
 pub const ROUTE: &str = "route";
+/// Field (on a user message): the user stopped the run before any answer came. Value: `"stopped"`.
+pub const UNANSWERED: &str = "unanswered";
 /// Field: how the answer was produced. Value: `{inputTokens, outputTokens, ttftMs?, durationMs}`.
 pub const STATS: &str = "stats";
 
@@ -41,10 +43,16 @@ pub async fn mark_stopped(store: &dyn Store, session_id: &str, message_id: &str)
     put(store, session_id, message_id, STOP, json!("aborted")).await;
 }
 
-/// The facts of one message as one object (`{stop?, route?, stats?}`), `None` when there are none.
+/// Mark a user message whose run was stopped before any answer was stored, so the chat can say so and offer a
+/// Retry after a reload.
+pub async fn mark_unanswered(store: &dyn Store, session_id: &str, message_id: &str) {
+    put(store, session_id, message_id, UNANSWERED, json!("stopped")).await;
+}
+
+/// The facts of one message as one object (`{stop?, route?, stats?, unanswered?}`), `None` when there are none.
 pub async fn load_one(store: &dyn Store, session_id: &str, message_id: &str) -> Option<Value> {
     let mut out = Map::new();
-    for field in [STOP, ROUTE, STATS] {
+    for field in [STOP, ROUTE, STATS, UNANSWERED] {
         if let Ok(Some(v)) = store.kv_get(&key(session_id, message_id, field)).await {
             out.insert(field.to_string(), v);
         }

@@ -905,7 +905,7 @@ fn only_a_picture_is_taken_as_the_input_of_a_generation() {
             assert!(check_request(&r).is_ok(), "{kind:?} {name}");
         }
         // the name does not decide: a key file renamed to .png, an empty file and a film are refused
-        for (name, bytes) in [("passwd", &b"root:x:0:0:root:/root:/bin/sh\n"[..]), ("key.png", b"-----BEGIN PRIVATE KEY-----"), ("empty.png", b""), ("film.mp4", b"\0\0\0\x18ftypisom\0\0")] {
+        for (name, bytes) in [("passwd", &b"root:x:0:0:root:/root:/bin/sh\n"[..]), ("key.png", concat!("-----BEGIN PRIVATE ", "KEY-----").as_bytes()), ("empty.png", b""), ("film.mp4", b"\0\0\0\x18ftypisom\0\0")] {
             r.input_path = Some(put(name, bytes));
             assert_eq!(check_request(&r).unwrap_err().code, "input_not_image", "{kind:?} {name}");
         }

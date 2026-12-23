@@ -9,6 +9,7 @@ import { DEFAULT_AGENT_PANEL, type AgentsPanel } from "../../lib/agents/panels.t
 import { resolveAgentSettingsAccess } from "../../lib/agents/settings-access.ts";
 import { createChannelCapability } from "../../lib/channels/index.ts";
 import { currentConfigObject } from "../../lib/config/config-state-model.ts";
+import { serverKeepsConfigPath } from "../../lib/config/server-config-keys.ts"; // POLYMIND
 import { createInitialCronState } from "../../lib/cron/index.ts";
 import { isCronInventoryInvalidation } from "../../lib/cron/inventory-connection.ts";
 import {
@@ -138,11 +139,14 @@ export function createAgentsPageState(
     canWrite: () => canCall("agents.files.set", "operator.admin"),
     isCurrent: (client, generation, agentId) => isCurrentRequest(client, generation, agentId, {}),
   });
+  // POLYMIND: these write agents.entries, which the server refuses (agent profiles are not part of the config document)
+  const canWriteAgentEntries = (method: "config.set" | "config.patch") =>
+    serverKeepsConfigPath(["agents", "entries"]) && canCall(method, "operator.admin");
   const skillReset = createAgentSkillsReset({
     retired: presentation.retired,
     state,
     context,
-    canReset: () => canCall("config.patch", "operator.admin"),
+    canReset: () => canWriteAgentEntries("config.patch"),
     isCurrent: (client, generation, agentId, agents) =>
       isCurrentRequest(client, generation, agentId, { agents }),
     onUpdated: (agentId) => skills.refresh(agentId),
@@ -154,7 +158,7 @@ export function createAgentsPageState(
   const configActions = createAgentConfigActions({
     getRuntimeConfig: () => context.runtimeConfig,
     canUpdate: (agentId: string) =>
-      agentId === state.agentsSelectedId && canCall("config.set", "operator.admin"),
+      agentId === state.agentsSelectedId && canWriteAgentEntries("config.set"),
     getReport: () => state.agentSkillsReport,
     onPrimaryChanged: () => effectiveTools.ensure(true),
   });
@@ -480,7 +484,7 @@ export function createAgentsPageState(
 
   async function selectDefaultAgent(agentId: string) {
     const client = state.client;
-    if (!client || !canCall("config.set", "operator.admin")) {
+    if (!client || !canWriteAgentEntries("config.set")) {
       return;
     }
     const generation = state.requestGeneration;
@@ -489,7 +493,7 @@ export function createAgentsPageState(
     const canDispatch = () =>
       context.runtimeConfig === runtimeConfig &&
       isCurrentRequest(client, generation, undefined, { agents }) &&
-      canCall("config.set", "operator.admin");
+      canWriteAgentEntries("config.set");
     await runtimeConfig.ensureLoaded();
     if (!canDispatch()) {
       return;
@@ -504,8 +508,8 @@ export function createAgentsPageState(
       settings: settingsAccess(),
       canDeleteAgent: Boolean(selectedAgentId && canDeleteAgent(context, selectedAgentId)),
       canCreateAgent: canCall("openclaw.chat", "operator.admin"),
-      canPatchConfig: canCall("config.patch", "operator.admin"),
-      canUpdateConfig: canCall("config.set", "operator.admin"),
+      canPatchConfig: canWriteAgentEntries("config.patch"),
+      canUpdateConfig: canWriteAgentEntries("config.set"),
       canUpdateIdentity: canCall("agents.update", "operator.admin"),
       canWriteFiles: canCall("agents.files.set", "operator.admin"),
       canRunCron: canCall("cron.run", "operator.admin"),

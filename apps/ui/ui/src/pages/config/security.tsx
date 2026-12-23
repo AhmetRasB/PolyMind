@@ -1,6 +1,6 @@
 import { asNullableRecord } from "@openclaw/normalization-core/record-coerce";
 import type { JSX } from "@solidjs/web";
-import { createMemo, createSignal } from "solid-js";
+import { createMemo, createSignal, Show } from "solid-js";
 import type { ApplicationContext } from "../../app/context.ts";
 import type { ConfigFormProps } from "../../components/config-form.shared.ts";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
@@ -15,6 +15,7 @@ import {
 } from "../../components/solid/settings-ui.tsx";
 import { registerPreferencesEnglish } from "../../i18n/locales/en-preferences.ts";
 import { PROFILE_OPTIONS } from "../../lib/agents/tool-catalog.ts";
+import { serverKeepsConfigPath } from "../../lib/config/server-config-keys.ts"; // POLYMIND
 import type { GatewayConnectionScope } from "../../lib/gateway-connection-lifecycle.ts";
 import { canCallGatewayMethod } from "../../lib/gateway-methods.ts";
 import { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
@@ -147,28 +148,33 @@ function AgentCapabilitiesSection(props: SecurityViewProps) {
         control={<SettingsValue value={defaults().value} />}
         onClick={() => props.onOpenApprovals?.()} // POLYMIND: shell (the Devices page is not part of Polymind)
       />
-      <SettingsRow
-        setting="tools.profile"
-        title={t("quickSettings.security.toolProfile")}
-        description={profileDescription()}
-        stackedOnNarrow
-        control={
-          <SettingsSelect
-            aria-label={t("quickSettings.security.toolProfile")}
-            value={profile()}
-            options={profileOptions()}
-            disabled={props.configBusy}
-            onChange={(event) => props.onToolProfileChange?.(event.currentTarget.value)}
-          />
-        }
-      />
-      <SettingsToggleRow
-        setting="browser.enabled"
-        title={t("quickSettings.security.browserEnabled")}
-        checked={props.security.browserEnabled}
-        disabled={props.configBusy}
-        onChange={(enabled) => props.onBrowserEnabledToggle?.(enabled)}
-      />
+      {/* POLYMIND: the server has neither setting and refuses the write; what tools may do is set on Approvals. */}
+      <Show when={serverKeepsConfigPath(["tools", "profile"])}>
+        <SettingsRow
+          setting="tools.profile"
+          title={t("quickSettings.security.toolProfile")}
+          description={profileDescription()}
+          stackedOnNarrow
+          control={
+            <SettingsSelect
+              aria-label={t("quickSettings.security.toolProfile")}
+              value={profile()}
+              options={profileOptions()}
+              disabled={props.configBusy}
+              onChange={(event) => props.onToolProfileChange?.(event.currentTarget.value)}
+            />
+          }
+        />
+      </Show>
+      <Show when={serverKeepsConfigPath(["browser", "enabled"])}>
+        <SettingsToggleRow
+          setting="browser.enabled"
+          title={t("quickSettings.security.browserEnabled")}
+          checked={props.security.browserEnabled}
+          disabled={props.configBusy}
+          onChange={(enabled) => props.onBrowserEnabledToggle?.(enabled)}
+        />
+      </Show>
       <SettingsNavRow
         setting="securityPage.approvals"
         title={t("tabs.approvals")}

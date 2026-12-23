@@ -49,26 +49,9 @@ export type SettingsSearchTarget = {
   readonly requiresNativeDeviceSettings?: true;
 };
 
+// POLYMIND: no entry for settings the server does not keep (code mode, tool search, session storage, tool profile,
+// browser switch, session observer); see lib/config/server-config-keys.ts.
 export const SETTINGS_SEARCH_TARGETS = {
-  codeMode: {
-    routeId: "ai-agents",
-    labelKey: "configView.toolWorkflows.codeMode",
-    search: "?section=tools",
-    hash: "#config-section-tools",
-    searchKeys: [
-      "configView.toolWorkflows.codeModeDescription",
-      "configView.toolWorkflows.executor",
-    ],
-    aliases: "code mode auto node quickjs executor",
-  },
-  toolSearch: {
-    routeId: "ai-agents",
-    labelKey: "configView.toolWorkflows.toolSearch",
-    search: "?section=tools",
-    hash: "#config-section-tools",
-    searchKeys: ["configView.toolWorkflows.toolSearchDescription"],
-    aliases: "tool search deferred schemas catalog",
-  },
   webSearch: {
     routeId: "search",
     labelKey: "tabs.search",
@@ -93,20 +76,6 @@ export const SETTINGS_SEARCH_TARGETS = {
       "configView.appearance.background.visibility",
     ],
     aliases: "wallpaper photo picture image backdrop hide disable opt out",
-  },
-  sessionStorage: {
-    routeId: "ai-agents",
-    labelKey: "configView.sessionStorage.title",
-    search: "?section=session",
-    hash: `#${SESSION_STORAGE_SETTINGS_TARGET_ID}`,
-    searchKeys: [
-      "configView.sessionStorage.automatic",
-      "configView.sessionStorage.afterDays",
-      "configView.backups.title",
-      "configView.backups.locations",
-    ],
-    aliases:
-      "database disk size chats chat history transcripts storage cleanup archive compression retention backup offsite snapshot restore",
   },
   meetingCapture: {
     routeId: "communications",
@@ -228,8 +197,6 @@ export const SETTINGS_SEARCH_TARGETS = {
     searchKeys: [
       "quickSettings.security.gatewayAuth",
       "quickSettings.security.execPolicy",
-      "quickSettings.security.browserEnabled",
-      "quickSettings.security.toolProfile",
     ],
   },
   secrets: {
@@ -389,12 +356,6 @@ export const SETTINGS_SEARCH_TARGETS = {
       "configView.sidebarPrefs.liveActivity",
       "configView.sidebarPrefs.liveActivityHint",
       "chat.sidebar.hiddenSessionSections",
-      "configView.sessionObserver.title",
-      "configView.sessionObserver.toggle",
-      "configView.sessionObserver.toggleHint",
-      "configView.sessionObserver.resolvedModel",
-      "configView.sessionObserver.modelPicker",
-      "configView.sessionObserver.modelPickerHint",
     ],
   },
   sessionSources: {

@@ -1,8 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
-import { isApprovalExpiredAt } from "./approval-expiry.ts";
+import { createEffect, createRoot, createSignal, flush } from "solid-js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createApprovalExpired, isApprovalExpiredAt } from "./approval-expiry.ts";
 import { chatPaneHasPendingApproval } from "./pending-approval-dom.ts";
 
-vi.mock("../../lib/reactive/visible-clock.ts", () => ({ readVisibleTime: () => 0 }));
+const clock = vi.hoisted(() => ({ read: () => 0 }));
+vi.mock("../../lib/reactive/visible-clock.ts", () => ({ readVisibleTime: () => clock.read() }));
 
 type Fake = { closest: (sel: string) => Fake | null; querySelectorAll: (sel: string) => Fake[]; querySelector: (sel: string) => Fake | null };
 
@@ -43,4 +45,38 @@ describe("approval expiry", () => {
     expect(isApprovalExpiredAt({ expiresAtMs: 0 }, 5000)).toBe(false);
     expect(isApprovalExpiredAt(null, 5000)).toBe(false);
   });
+
+  it("tells the card once, at the deadline, and not on every tick of the clock", () => {
+    vi.useFakeTimers({ now: 1_000 });
+    const [tick, setTick] = createSignal(0);
+    clock.read = tick;
+    const seen: boolean[] = [];
+    const dispose = createRoot((end) => {
+      const expired = createApprovalExpired(() => ({ expiresAtMs: 5_000 }));
+      createEffect(
+        () => ({ busy: expired() }), // a new object each time, like the props of the card
+        (props) => {
+          seen.push(props.busy);
+        },
+      );
+      return end;
+    });
+    flush();
+    for (const now of [2_000, 3_000, 4_000]) {
+      vi.setSystemTime(now);
+      setTick((n) => n + 1);
+      flush();
+    }
+    expect(seen).toEqual([false]);
+    vi.setSystemTime(5_000);
+    setTick((n) => n + 1);
+    flush();
+    expect(seen).toEqual([false, true]);
+    dispose();
+  });
+});
+
+afterEach(() => {
+  clock.read = () => 0;
+  vi.useRealTimers();
 });

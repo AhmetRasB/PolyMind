@@ -17,6 +17,7 @@ import {
 import { SUPPORTED_LOCALES, type Locale } from "../../i18n/index.ts";
 import { registerChatComposerEnglish } from "../../i18n/locales/en-chat-composer.ts";
 import { registerSettingsEnglish } from "../../i18n/locales/en-settings.ts";
+import { serverKeepsConfigPath } from "../../lib/config/server-config-keys.ts"; // POLYMIND
 import { formatUiError } from "../../lib/format-error.ts";
 import { registerEnglishCatalog, t } from "../../lib/reactive/i18n.ts";
 import { liveValue } from "../../lib/reactive/live-value.ts";
@@ -453,7 +454,10 @@ export function SidebarPreferencesSection(
           hint={t("configView.sidebarPrefs.deleteConfirmHint")}
         />
       </div>
-      <SessionObserverSettings config={props} />
+      {/* POLYMIND: the server has no session observer and refuses to store its settings. */}
+      <Show when={serverKeepsConfigPath(["gateway", "controlUi", "sessionObserver"])}>
+        <SessionObserverSettings config={props} />
+      </Show>
       {hiddenCatalogIds().length > 0 ? (
         <>
           <div class="settings-section__header settings-section__header--subsection">

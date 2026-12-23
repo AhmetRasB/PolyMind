@@ -8,6 +8,8 @@ import {
 } from "../../../src/logging/redact-pattern-runtime.js";
 import { DEFAULT_REDACT_PATTERNS } from "../../../src/logging/redact-patterns.js";
 
+// POLYMIND: a login in an address is a secret also when it has no password part (a token as the user name)
+const URL_LOGIN_RE = /\b([a-z][a-z0-9+.-]*:\/\/)[^\s/?#"'<>]*@/giu;
 const URL_QUERY_PAIR_RE = /([?&])([^=&#\s]+)=([^&#\s"'<>]+)/gu;
 const SECRET_DETAIL_PATTERNS = DEFAULT_REDACT_PATTERNS.map((source) =>
   typeof source === "string" ? new RegExp(...parseRedactPatternSource(source)) : source,
@@ -57,7 +59,7 @@ function redactMatch({ match, groups, input, offset }: RedactMatch): string {
 }
 
 export function redactToolDetail(detail: string): string {
-  let redacted = detail.replace(
+  let redacted = detail.replace(URL_LOGIN_RE, "$1***@").replace(
     URL_QUERY_PAIR_RE,
     (match, boundary: string, key: string, value: string) =>
       isSensitiveUrlQueryParamName(key) ? `${boundary}${key}=${redactToken(value)}` : match,

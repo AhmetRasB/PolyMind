@@ -299,17 +299,26 @@ export function MobileExecApprovalBody(props: {
   );
 }
 
-export function renderPluginBody(active: ExecApprovalRequest, variant: "inline" | "modal") {
+/**
+ * POLYMIND: a component, not a function called in the card's JSX: a call there runs again whenever any card prop is
+ * handed over anew (the countdown does that every second), which rebuilt the diff and closed "Show all" / "Raw diff".
+ */
+export function PluginApprovalBody(props: {
+  approval: ExecApprovalRequest;
+  variant: "inline" | "modal";
+}) {
   return (
     <>
       {" "}
-      {active.pluginDescription ? (
-        <pre class="exec-approval-command mono">{active.pluginDescription}</pre>
-      ) : undefined}
-      <PluginApprovalArguments approval={active} />
-      {variant === "modal" && active.request.sessionKey
-        ? renderDetails(renderMetaRow(t("execApproval.labels.session"), active.request.sessionKey))
-        : undefined}
+      <Show when={props.approval.pluginDescription}>
+        {(description) => <pre class="exec-approval-command mono">{description()}</pre>}
+      </Show>
+      <PluginApprovalArguments approval={props.approval} />
+      <Show when={props.variant === "modal" && props.approval.request.sessionKey}>
+        {(sessionKey) => (
+          <>{renderDetails(renderMetaRow(t("execApproval.labels.session"), sessionKey()))}</>
+        )}
+      </Show>
     </>
   );
 }

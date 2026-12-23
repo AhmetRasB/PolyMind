@@ -34,7 +34,7 @@ import {
   ApprovalTurnLabel,
   ExecApprovalBody,
   MobileExecApprovalBody,
-  renderPluginBody,
+  PluginApprovalBody,
 } from "./exec-approval-content.tsx";
 import { approvalDecisionOrder, approvalStillOpen, execRequestTitle } from "./exec-approval-gate.ts"; // POLYMIND
 import { PluginApprovalArguments } from "./plugin-approval-arguments.tsx";
@@ -538,7 +538,7 @@ function ExecApprovalCardContent(
         keyed
         fallback={
           <>
-            {renderPluginBody(active(), props.variant)}
+            <PluginApprovalBody approval={active()} variant={props.variant} />
             {/* POLYMIND: no "Details" link; Polymind answers approvals inline. */}
           </>
         }

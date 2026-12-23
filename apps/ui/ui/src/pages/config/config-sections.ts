@@ -11,7 +11,7 @@ const CONFIG_PAGES = [
   ["talk", ["talk"]],
   ["infrastructure", ["gateway", "browser", "nodeHost", "discovery", "acp"]],
   ["updates", ["update"]],
-  ["ai-agents", ["agents", "skills", "tools", "session"]],
+  ["ai-agents", ["agents"]], // POLYMIND: the server keeps no "skills", "tools" or "session" section
   ["advanced", undefined],
 ] as const;
 

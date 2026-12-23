@@ -13,6 +13,7 @@ import {
 import { resolveControlUiPaths } from "./browser.ts";
 import { canReloadControlUiDocument } from "./document-reload-guard.ts";
 import { trackForegroundActivity } from "./foreground-activity.ts";
+import { showOfflineViewNotice } from "./offline-view-notice.ts";
 
 const RELOAD_GUARD_STORAGE_KEY = "openclaw.controlUi.staleChunkReloadBuildId";
 const RENDER_RELOAD_STORAGE_KEY = "openclaw.controlUi.renderErrorReloadAttempted";
@@ -61,10 +62,15 @@ export function ignoreOptionalImportFailure(error: unknown): void {
 }
 
 function waitForImportReachability(): Promise<boolean> {
-  return (importReachability ??= waitForReachableControlUiDocument(
+  if (importReachability) {
+    return importReachability;
+  }
+  const endNotice = showOfflineViewNotice(); // POLYMIND: say why the page has not opened yet (S2-102)
+  return (importReachability = waitForReachableControlUiDocument(
     { timeoutMs: Infinity },
     () => true,
   ).finally(() => {
+    endNotice();
     importReachability = undefined;
   }));
 }

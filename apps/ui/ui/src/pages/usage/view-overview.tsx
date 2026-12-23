@@ -18,6 +18,7 @@ import "../../components/tooltip.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import type { ProviderUsageSummary } from "./data-types.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
+import { usageRequestCountsText } from "./request-counts.ts"; // POLYMIND: stopped count (S2-103)
 import { formatDayLabel, formatUsageDecimal, formatUsagePercent, formatUsageTokens } from "./metrics.ts";
 import type { UsageInsightStats } from "./metrics.ts";
 import type { UsageAggregates, UsageProps, UsageSessionEntry, UsageTotals } from "./types.ts";
@@ -349,10 +350,7 @@ export function UsageInsights(props: {
                   hint={false}
                   metric="requests"
                   value={insights().aggregates.messages.total}
-                  sub={t("usage.overview.requestCounts", {
-                    ok: insights().aggregates.messages.assistant.toLocaleString(),
-                    failed: insights().aggregates.messages.errors.toLocaleString(),
-                  })}
+                  sub={usageRequestCountsText(insights().aggregates.messages)}
                 />
                 <SummaryStat
                   hintId="throughput"

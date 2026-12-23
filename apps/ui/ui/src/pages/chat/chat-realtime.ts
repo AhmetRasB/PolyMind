@@ -17,11 +17,9 @@ import {
 import type { RealtimeTalkCameraDevice } from "./talk/input.ts";
 import { RealtimeTalkLevelSignal } from "./talk/level.ts";
 import type { RealtimeTalkSession, RealtimeTalkStatus } from "./talk/session.ts";
+import { speechChunkLimit } from "./talk-speech-cap.ts";
 import type { SplitTalkOptions } from "./talk/split.ts";
 import type { RealtimeTalkVoiceSelection } from "./talk/voice-selection.ts";
-
-/** feat_talk.rs MAX_SPEECH_CHARS: longer text sent to one talk.speak call is cut. */
-const TALK_SPEAK_MAX_CHARS = 4000;
 
 export type ChatRealtimeState = {
   client: GatewayBrowserClient | null;
@@ -325,9 +323,8 @@ function attachChatRealtimeActions(
           speechMethod,
           sendMessage,
           playback,
-          // POLYMIND: Polymind's talk.speak reads at most TALK_SPEAK_MAX_CHARS per call and cuts the rest (S2-66):
-          // smaller pieces are all read instead of losing the end of a long reply.
-          maxTextLength: speechMethod === "talk.speak" ? Math.min(maxTextLength ?? TALK_SPEAK_MAX_CHARS, TALK_SPEAK_MAX_CHARS) : maxTextLength,
+          // POLYMIND: talk.speak cuts text past 4,000 characters, so long replies go in smaller pieces (S2-66).
+          maxTextLength: speechChunkLimit(speechMethod, maxTextLength),
         };
       }
     } catch (error) {

@@ -3,7 +3,7 @@ import { GatewayBrowserClient } from "../api/gateway.ts";
 import { routeIdFromPath } from "../app-route-paths.ts";
 import { sessionRefFromPath } from "../app-session-route-paths.ts";
 import { CONTROL_UI_BUILD_INFO } from "../build-info.ts";
-import { generateUUID } from "../lib/uuid.ts";
+import { stableInstanceId } from "./stable-instance-id.ts"; // POLYMIND
 import { chatHistoryRequestParams } from "../pages/chat/chat-history-request-params.ts";
 import { peekPrewarmedChatSnapshot } from "../pages/chat/chat-snapshot-prewarm.ts";
 import type { ChatSessionSnapshot } from "../pages/chat/session-message-cache.ts";
@@ -74,7 +74,7 @@ export function startEarlyApplicationGateway(
       clientVersion: CONTROL_UI_BUILD_INFO.version ?? "dev",
       clientBuildId: CONTROL_UI_BUILD_INFO.buildId,
       mode: "webchat",
-      instanceId: generateUUID(),
+      instanceId: stableInstanceId(), // POLYMIND: kept across reloads (S2-90)
       modelCatalog: { agentId: route.agentId, sessionKey: route.sessionKey },
     },
     route.sessionKey,

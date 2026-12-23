@@ -148,6 +148,8 @@ const enDevices = {
       removeStalePromptBody: "Affected clients re-pair silently on their next connection.",
       renameTitle: "Rename {name}",
       renamePrompt: "Shown in Polymind instead of the name the device gives itself.",
+      renameInvalid: "Remove hidden or text-direction characters from the name.",
+      renameTooLong: "Use at most {max} characters.",
       rejectDevicePromptTitle: "Reject this device pairing request?",
       rejectNodePromptTitle: "Reject this device pairing request?",
       rejectPromptBody: "The device must send a new pairing request before it can connect.",

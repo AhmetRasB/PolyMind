@@ -1,4 +1,4 @@
-import { isSettingsTakeover, type ShellNavigationIntent } from "../app-navigation.ts";
+import type { ShellNavigationIntent } from "../app-navigation.ts";
 import {
   isSessionRouteId,
   pluginSlugCandidate,
@@ -27,6 +27,7 @@ import { settingsParentTarget } from "../lib/settings-navigation.ts";
 import { modelProvidersFirstRun } from "../pages/model-providers/route.ts";
 import { newSessionSearch, type NewSessionTarget } from "../pages/new-session/location.ts";
 import { selectApplicationSession } from "./agent-selection.ts";
+import { isWorkspaceLocation } from "./workspace-location.ts"; // POLYMIND: Back to app skips alias routes (S2-36)
 import type { ShellRouteState } from "./app-host-route-state.ts";
 import type { ApplicationContext, ApplicationNavigationOptions } from "./context.ts";
 import { readDeletedSessionStartup } from "./deleted-session-startup.ts";
@@ -328,7 +329,7 @@ export class ShellNavigationOwner {
     this.synchronizeSessionUrl();
     if (
       routeState.routeId &&
-      !isSettingsTakeover(
+      isWorkspaceLocation(
         routeState.routeId,
         context?.gateway.snapshot.hello?.controlUiTabs,
         routeState.location,

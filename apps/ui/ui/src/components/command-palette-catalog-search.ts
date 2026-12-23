@@ -1,4 +1,3 @@
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import type { SessionsSearchHit } from "../../../packages/gateway-protocol/src/index.js";
 import type { GatewayBrowserClient } from "../api/gateway.ts";
 import type {
@@ -29,6 +28,7 @@ import { ta } from "../polymind/automation/strings.ts"; // POLYMIND: automation
 import { isRouteHidden } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 import type { IconName } from "./icon-data.ts";
 import { askBrandLabel } from "./theme-brand-label.ts";
+import { foldSearchText } from "../lib/search-fold.ts"; // POLYMIND: Turkish-aware search (S2-15)
 
 registerRouteSubtitlesEnglish();
 
@@ -210,18 +210,18 @@ export function filterCommandPaletteItems(params: {
   if (!params.query) {
     return { named: baseItems, more: [] };
   }
-  const query = normalizeLowercaseStringOrEmpty(params.query).normalize("NFC");
+  const query = foldSearchText(params.query);
   const metadataRank = 1;
   const matchRank = (item: CommandPaletteItem) => {
-    const label = normalizeLowercaseStringOrEmpty(item.label).normalize("NFC");
+    const label = foldSearchText(item.label);
     const position = label.indexOf(query);
     if (position >= 0) {
       return label === query ? 4 : position === 0 ? 3 : 2;
     }
-    return normalizeLowercaseStringOrEmpty(item.description).normalize("NFC").includes(query) ||
-      normalizeLowercaseStringOrEmpty(item.searchText).normalize("NFC").includes(query) ||
+    return foldSearchText(item.description).includes(query) ||
+      foldSearchText(item.searchText).includes(query) ||
       (params.primaryModelSearch &&
-        normalizeLowercaseStringOrEmpty(item.primaryModel).normalize("NFC").includes(query))
+        foldSearchText(item.primaryModel).includes(query))
       ? metadataRank
       : 0;
   };

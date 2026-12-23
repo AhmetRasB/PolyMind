@@ -553,6 +553,7 @@ const startupEnglish = {
     reloading: "Reloading…",
     retry: "Retry",
     stylesFailed: "Styles failed to load, so the page may look broken.",
+    waitingForServer: "Waiting for the app to be reachable to finish loading.",
   },
   communityInvite: {
     title: "Pull up a chair.",

@@ -144,6 +144,7 @@ const enUsage = {
       requestsAbbrev: "req",
       failedAbbrev: "failed",
       requestCounts: "{ok} succeeded · {failed} failed",
+      requestCountsStopped: "{ok} succeeded · {stopped} stopped · {failed} failed",
       acrossRequests: "Across {count} requests",
       avgLatency: "Avg latency",
       firstToken: "first token",

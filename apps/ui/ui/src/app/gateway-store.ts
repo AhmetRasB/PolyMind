@@ -24,7 +24,7 @@ import { formatUiError, formatUiExternalText } from "../lib/format-error.ts";
 import { createGatewayRetryOwner } from "../lib/gateway-retry.ts";
 import { resolveSessionKey } from "../lib/sessions/navigation.ts";
 import { readSessionDefaults } from "../lib/sessions/session-key.ts";
-import { generateUUID } from "../lib/uuid.ts";
+import { stableInstanceId } from "./stable-instance-id.ts"; // POLYMIND
 import {
   pendingReconnectReply,
   type ConnectionBootstrapCoordinator,
@@ -423,7 +423,7 @@ export function createApplicationGateway(
       deviceFamily: options.clientOptions?.deviceFamily,
       mode: options.clientOptions?.mode ?? "webchat",
       instanceId:
-        options.clientOptions?.instanceId ?? early?.transport.client.instanceId ?? generateUUID(),
+        options.clientOptions?.instanceId ?? early?.transport.client.instanceId ?? stableInstanceId(), // POLYMIND (S2-90)
       scopes: options.clientOptions?.scopes,
       nativeConnectAuth: options.clientOptions?.nativeConnectAuth,
       get includeSessionMessageBodies() {

@@ -19,6 +19,7 @@ import {
   revokeDeviceToken,
 } from "../../lib/nodes/page-operations.ts";
 import { showToast } from "../../lib/toast.ts";
+import { deviceLabelProblemText } from "./device-label-rule.ts"; // POLYMIND
 import { removeDevicePromptBody } from "../../polymind/devices/strings.ts";
 
 registerDevicesEnglish();
@@ -92,12 +93,17 @@ export function createDevicesDialogs(host: DevicesDialogHost) {
           title: t("devices.inventory.renameTitle", { name: device.name }),
           label: t("devices.inventory.renamePrompt"),
           defaultValue: device.operatorLabel ?? "",
-          requireValue: true,
+          // POLYMIND: an empty label is allowed and clears the alias (the server drops an empty label)
+          requireValue: false,
           requireChange: true,
           canSubmit: host.canManagePairing,
           submit: (label) => {
             if (!host.canManagePairing()) {
               return Promise.resolve(t("devices.readOnly.pairingRequired"));
+            }
+            const problem = deviceLabelProblemText(label); // POLYMIND: shared name rule (S2-18)
+            if (problem) {
+              return Promise.resolve(problem);
             }
             return host.runPageTask((pageState) =>
               renameDevice(pageState, { deviceId: device.id, label }),

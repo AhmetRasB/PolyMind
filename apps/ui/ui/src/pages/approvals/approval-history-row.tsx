@@ -9,6 +9,7 @@ import { grantsForSession } from "../../app/approval-presentation.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { t } from "../../lib/reactive/i18n.ts";
+import { approvalResolverLabel } from "./approval-resolver-label.ts"; // POLYMIND
 import { localizeApprovalSummary } from "../../polymind/common/approval-summary.ts"; // POLYMIND: Turkish request summaries
 
 const APPROVAL_KIND_LABELS = {
@@ -70,11 +71,7 @@ function statusLabel(item: TerminalApprovalSnapshot) {
 }
 
 function resolverLabel(item: TerminalApprovalSnapshot): string | undefined {
-  const resolver = item.resolver;
-  if (!resolver) {
-    return undefined;
-  }
-  return resolver.id ? `${resolver.id} (${resolver.kind})` : resolver.kind;
+  return approvalResolverLabel(item.resolver); // POLYMIND: the phone's name when it sends one (S2-37)
 }
 
 function DetailRow(props: { label: string; value: string | undefined; mono?: boolean }) {

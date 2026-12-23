@@ -389,6 +389,8 @@ impl Engine {
                 kind: Some(SessionKind::SubChat),
                 target: Some(session.target.clone()),
                 cwd: session.cwd.as_ref().map(|p| p.display().to_string()),
+                // the same agent goes on, with its tools and its role
+                agent_profile_id: session.agent_profile_id.clone(),
                 ..Default::default()
             })
             .await?;

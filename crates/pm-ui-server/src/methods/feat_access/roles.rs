@@ -16,6 +16,11 @@
 //! * While the folder cannot be found (a missing link, a drive that is not there) the walk starts where the folder was the
 //!   last time it was found. That place is noted for every chat (`sessions::KV_HOME`).
 //! * When the walk finds no role, it is made once more from the project the chat was opened in by its id.
+//! * Two projects can be the same folder (a registered folder was replaced by a link to another one). Then the
+//!   stricter of their roles counts: the one that asks about everything the other asks about, and about more. When neither
+//!   is stricter, the project registered first counts. Which one was opened last never matters.
+//! * Limit: this is looked at before a run starts, not during it, so when a link is moved while a run is going (or waits
+//!   for an approval), that run goes on in the new place with the rules of the old one.
 //!
 //! The role of the chat's agent comes before that of a project. A chat that carries rules of a role and has none by this
 //! rule follows the chats above it, whose rules it started with.
@@ -35,7 +40,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use pm_types::{AgentProfile, AutoApprove, SessionMeta};
+use pm_types::{AgentProfile, AutoApprove, Project, SessionMeta};
 use serde_json::{json, Map, Value};
 
 use super::{kv_object, kv_put};
@@ -363,7 +368,7 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 struct Book {
     asg: Map<String, Value>,
     roles: Vec<Role>,
-    /// `(id, folder)`.
+    /// `(id, folder)`, the one registered first comes first.
     projects: Vec<(String, PathBuf)>,
 }
 
@@ -375,7 +380,9 @@ struct Given<'a> {
 
 impl Book {
     async fn load(ctx: &UiCtx) -> Result<Book, RpcError> {
-        let projects = ctx.deps.store.list_projects().await?.into_iter().map(|p| (p.id, p.path)).collect();
+        let mut projects = ctx.deps.store.list_projects().await?;
+        projects.sort_by(registered_first);
+        let projects = projects.into_iter().map(|p| (p.id, p.path)).collect();
         Ok(Book { asg: assignments(ctx).await, roles: all_roles(ctx).await, projects })
     }
 
@@ -410,10 +417,13 @@ impl Book {
     }
 
     /// Which project role a chat has: the first one on its way outward (see the top of this file). `outward`: the projects
-    /// around the chat, the closest first ([`Places`]). Nothing else decides about project roles.
-    fn project_role<'a>(&'a self, outward: &'a [String]) -> Option<(&'a str, &'a Role)> {
-        let registered = |id: &&String| self.projects.iter().any(|(p, _)| p == *id);
-        outward.iter().filter(registered).find_map(|id| self.assigned("projects", id).map(|r| (id.as_str(), r)))
+    /// around the chat, folder by folder, the closest first ([`Places`]). Nothing else decides about project roles.
+    fn project_role(&self, outward: &[Vec<String>]) -> Option<(&str, &Role)> {
+        outward.iter().find_map(|same_folder| {
+            let here = self.projects.iter().map(|(id, _)| id).filter(|id| same_folder.contains(id));
+            let roles: Vec<(&str, &Role)> = here.filter_map(|id| self.assigned("projects", id).map(|r| (id.as_str(), r))).collect();
+            roles.iter().find(|(_, r)| !roles.iter().any(|(_, other)| asks_more(&other.aa, &r.aa))).copied()
+        })
     }
 
     /// The rules a role gives this chat itself: the role of its agent first, then of its project.
@@ -455,14 +465,19 @@ fn folder_key(p: &Path) -> Option<FolderKey> {
     std::fs::canonicalize(p).ok().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().to_lowercase())
 }
 
-/// The projects whose folder is `start` or one above it, the closest first. `start` has no links in it; it may be gone.
-fn projects_outward(start: &Path, projects: &[(String, PathBuf, Option<FolderKey>)]) -> Vec<String> {
-    let mut out = Vec::new();
-    for at in start.ancestors() {
+/// The order in which projects were registered.
+pub(crate) fn registered_first(a: &Project, b: &Project) -> std::cmp::Ordering {
+    (a.created_at, &a.id).cmp(&(b.created_at, &b.id))
+}
+
+/// The projects whose folder is `start` or one above it, the closest first; those that are one folder stay together.
+/// `start` has no links in it; it may be gone.
+fn projects_outward(start: &Path, projects: &[(String, PathBuf, Option<FolderKey>)]) -> Vec<Vec<String>> {
+    let at_folder = |at: &Path| {
         let key = folder_key(at);
-        out.extend(projects.iter().filter(|(_, path, k)| path == at || (key.is_some() && *k == key)).map(|(id, ..)| id.clone()));
-    }
-    out
+        projects.iter().filter(|(_, path, k)| path == at || (key.is_some() && *k == key)).map(|(id, ..)| id.clone()).collect::<Vec<_>>()
+    };
+    start.ancestors().map(at_folder).filter(|same_folder| !same_folder.is_empty()).collect()
 }
 
 /// What is known about where one chat is.
@@ -478,7 +493,7 @@ struct Clues {
 
 impl Clues {
     /// Where the chat is now (`None`: its folder cannot be found) and the projects around it, the closest first.
-    fn follow(&self, projects: &[(String, PathBuf, Option<FolderKey>)]) -> (Option<PathBuf>, Vec<String>) {
+    fn follow(&self, projects: &[(String, PathBuf, Option<FolderKey>)]) -> (Option<PathBuf>, Vec<Vec<String>>) {
         let found = self.folder.as_ref().and_then(|f| std::fs::canonicalize(f).ok()).filter(|p| p.is_dir()).map(clean_path);
         let start = found.as_ref().or(self.noted.as_ref()).or(self.folder.as_ref());
         let outward = start.into_iter().chain(&self.project).flat_map(|p| projects_outward(p, projects)).collect();
@@ -489,8 +504,8 @@ impl Clues {
 /// Some chats, with those above them, and where they are.
 struct Places {
     chats: HashMap<String, SessionMeta>,
-    /// Chat id -> the projects around it, the closest first.
-    outward: HashMap<String, Vec<String>>,
+    /// Chat id -> the projects around it, folder by folder, the closest first.
+    outward: HashMap<String, Vec<Vec<String>>>,
     /// The notes about who set their rules.
     rules_from: HashMap<String, RulesFrom>,
     /// The chats whose place was noted before.
@@ -561,7 +576,7 @@ impl Places {
         Ok(places)
     }
 
-    fn outward(&self, chat: &str) -> &[String] {
+    fn outward(&self, chat: &str) -> &[Vec<String>] {
         self.outward.get(chat).map(Vec::as_slice).unwrap_or_default()
     }
 }
@@ -593,6 +608,17 @@ fn stricter(a: &AutoApprove, b: &AutoApprove) -> AutoApprove {
 /// `rules` allow nothing that `other` does not.
 fn within(rules: &AutoApprove, other: &AutoApprove) -> bool {
     AutoApprove { notify: rules.notify, ..stricter(rules, other) } == *rules
+}
+
+/// `a` is stricter than `b`: it approves nothing unasked that `b` asks about, and `b` approves something that `a` asks
+/// about. Goes by what the rules do, not by how the switches are set (one that needs another is nothing without it).
+fn asks_more(a: &AutoApprove, b: &AutoApprove) -> bool {
+    use pm_types::RiskLevel::*;
+    let covers = |wide: &AutoApprove, rules: &AutoApprove| {
+        [ReadOnly, ReadExternal, Write, WriteExternal, ExecuteSafe, Execute, Browser, Network, Mcp, Dangerous].into_iter().all(|r| wide.allows(r) || !rules.allows(r))
+            && (wide.allows(Mcp) || rules.mcp_tool_allowlist.iter().all(|t| wide.mcp_tool_allowlist.contains(t)))
+    };
+    covers(b, a) && !covers(a, b)
 }
 
 /// The new rules of a chat and the note about who set them.
@@ -1154,7 +1180,7 @@ mod tests {
         std::fs::create_dir_all(inner.join("deep")).unwrap();
         let projects: Vec<_> = [("outer", outer.clone()), ("inner", inner.clone()), ("gone", root.join("gone"))].map(|(id, p)| { let key = folder_key(&p); (id.to_string(), p, key) }).into();
         let of = |folder: PathBuf, noted: Option<&PathBuf>, project: Option<&PathBuf>| {
-            Clues { folder: Some(folder), noted: noted.cloned(), project: project.cloned() }.follow(&projects).1
+            Clues { folder: Some(folder), noted: noted.cloned(), project: project.cloned() }.follow(&projects).1.concat()
         };
         assert_eq!(of(outer.clone(), None, None), ["outer"]);
         assert_eq!(of(inner.join("deep"), None, None), ["inner", "outer"]);
@@ -1171,7 +1197,10 @@ mod tests {
         {
             let link = root.join("link");
             std::os::unix::fs::symlink(&inner, &link).unwrap();
-            assert_eq!(of(link, None, None), ["inner", "outer"]);
+            assert_eq!(of(link.clone(), None, None), ["inner", "outer"]);
+            // a project whose folder is a link to another one now: both are the same folder
+            let with_link: Vec<_> = projects.iter().cloned().chain([("linked".to_string(), link.clone(), folder_key(&link))]).collect();
+            assert_eq!(projects_outward(&inner, &with_link), [vec!["inner", "linked"], vec!["outer"]]);
         }
     }
 
@@ -1180,11 +1209,57 @@ mod tests {
         let asg = json!({ "agents": {}, "projects": { "a": { "roleId": "coder" }, "c": { "roleId": "read-only" }, "removed": { "roleId": "full" }, "d": { "roleId": "deleted role" } } });
         let projects = ["a", "b", "c", "d"].map(|id| (id.to_string(), PathBuf::from(id))).into();
         let book = Book { asg: asg.as_object().unwrap().clone(), roles: builtin_roles(), projects };
-        let of = |line: &[&str]| book.project_role(&line.iter().map(|s| s.to_string()).collect::<Vec<_>>()).map(|(id, r)| format!("{id} {}", r.id));
+        let of = |line: &[&str]| book.project_role(&line.iter().map(|s| vec![s.to_string()]).collect::<Vec<_>>()).map(|(id, r)| format!("{id} {}", r.id));
         assert_eq!(of(&["b", "removed", "d", "c", "a"]).as_deref(), Some("c read-only"));
         assert_eq!(of(&["a", "c"]).as_deref(), Some("a coder"));
         assert_eq!(of(&["b", "removed"]), None);
         assert_eq!(of(&[]), None);
+    }
+
+    /// QA17 B 1: neither the order they are found in nor the order they were opened in decides.
+    #[test]
+    fn of_two_projects_in_one_folder_the_stricter_role_counts() {
+        let role = |id: &str, aa: AutoApprove| Role { id: id.into(), name: id.into(), description: String::new(), builtin: false, aa, tools: vec![] };
+        let mut roles = builtin_roles();
+        roles.push(role("web", AutoApprove { network: true, ..AutoApprove::default() }));
+        let of = |first: &str, second: &str, third: &str| {
+            let asg = json!({ "projects": { "1": { "roleId": first }, "2": { "roleId": second }, "3": { "roleId": third }, "outer": { "roleId": "read-only" } } });
+            let projects = ["1", "2", "3", "outer"].map(|id| (id.to_string(), PathBuf::from(id))).into();
+            let book = Book { asg: asg.as_object().unwrap().clone(), roles: roles.clone(), projects };
+            let found = [["1", "2", "3"], ["3", "1", "2"], ["2", "3", "1"]].map(|line| {
+                let line = [line.map(String::from).to_vec(), vec!["outer".to_string()]];
+                book.project_role(&line).map(|(id, r)| format!("{id} {}", r.id)).unwrap()
+            });
+            assert!(found.iter().all(|f| *f == found[0]), "{found:?}");
+            found[0].clone()
+        };
+        assert_eq!(of("full", "read-only", "coder"), "2 read-only");
+        assert_eq!(of("read-only", "full", "none"), "1 read-only");
+        assert_eq!(of("none", "full", "coder"), "3 coder");
+        assert_eq!(of("none", "none", "none"), "outer read-only", "a folder without a role is passed over");
+        // neither is stricter: the one registered first, also when a third one is looser than both
+        assert_eq!(of("web", "coder", "none"), "1 web");
+        assert_eq!(of("coder", "web", "none"), "1 coder");
+        assert_eq!(of("full", "web", "coder"), "2 web");
+        assert_eq!(of("none", "coder", "coder"), "2 coder");
+    }
+
+    #[test]
+    fn stricter_goes_by_what_the_rules_do() {
+        let none = AutoApprove { read_project: false, ..AutoApprove::default() };
+        let listed = AutoApprove { mcp_tool_allowlist: vec!["mcp__a__b".into()], ..none.clone() };
+        let mcp = AutoApprove { mcp: true, ..none.clone() };
+        let yolo = AutoApprove { yolo: true, ..none.clone() };
+        let line = [&none, &listed, &mcp, &yolo];
+        for (i, a) in line.iter().enumerate() {
+            for (j, b) in line.iter().enumerate() {
+                assert_eq!(asks_more(a, b), i < j, "{i} {j}");
+            }
+        }
+        // switches that do nothing alone, and the notifications, make no difference
+        for same in [AutoApprove { execute_all: true, edit_all: true, read_all: true, ..none.clone() }, AutoApprove { notify: false, ..none.clone() }] {
+            assert!(!asks_more(&none, &same) && !asks_more(&same, &none));
+        }
     }
 
     #[test]

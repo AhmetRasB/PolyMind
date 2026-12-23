@@ -6,7 +6,7 @@ use std::sync::Arc;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
-use super::feat_access::roles::{say_project_role_went, ProjectsChange};
+use super::feat_access::roles::{registered_first, say_project_role_went, ProjectsChange};
 use crate::ctx::{UiCtx, KV_PREFS};
 use crate::wire::*;
 
@@ -246,10 +246,19 @@ fn same_folder(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
+/// The project that is registered for a folder: `typed` is its path as it was given, `canon` the same without links. One
+/// registered at just that path comes before one that only leads to the same folder (a link, another way to write it).
+/// `projects`: the one registered first comes first.
+fn project_at<'a>(projects: &'a [Project], typed: &std::path::Path, canon: &std::path::Path) -> Option<&'a Project> {
+    let at = |path: &std::path::Path| projects.iter().find(|p| p.path == path);
+    at(typed).or_else(|| at(canon)).or_else(|| projects.iter().find(|p| same_folder(&p.path, canon)))
+}
+
 pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = p_str(p, "path").map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| RpcError::invalid("path required"))?.to_string();
     let tr = crate::translate::prefers_turkish(ctx);
     let given_name = typed_name(opt_text(p, "name", tr)?, PROJECT_NAME_MAX, tr)?;
+    let typed = PathBuf::from(&path);
     let canon = tokio::task::spawn_blocking(move || std::fs::canonicalize(&path).map(clean_path))
         .await
         .map_err(|e| RpcError::invalid(e.to_string()))?
@@ -259,15 +268,15 @@ pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult 
     }
     let _g = register_lock().lock().await;
     let roles = ProjectsChange::begin(ctx).await?;
-    let existing = ctx.deps.store.list_projects().await?;
+    let mut existing = ctx.deps.store.list_projects().await?;
+    existing.sort_by(registered_first);
     // The same folder written another way (letter case on macOS / Windows, a symlink, a stored path from an older
     // build) is the same project: compared by the folder itself, not by the text of the path.
     let found = {
         let canon = canon.clone();
-        let stored: Vec<(usize, PathBuf)> = existing.iter().enumerate().map(|(i, x)| (i, x.path.clone())).collect();
-        tokio::task::spawn_blocking(move || stored.into_iter().find(|(_, p)| same_folder(p, &canon)).map(|(i, _)| i)).await.ok().flatten()
+        tokio::task::spawn_blocking(move || project_at(&existing, &typed, &canon).cloned()).await.map_err(|e| RpcError::invalid(e.to_string()))?
     };
-    if let Some(mut e) = found.and_then(|i| existing.into_iter().nth(i)) {
+    if let Some(mut e) = found {
         e.last_opened_at = Some(now());
         if let Some(n) = given_name {
             e.name = n;
@@ -339,6 +348,27 @@ mod tests {
             std::os::unix::fs::symlink(&a, &link).unwrap();
             assert!(same_folder(&a, &link));
         }
+    }
+
+    /// QA17 B 1: a folder that was registered and is a link to another project now.
+    #[cfg(unix)]
+    #[test]
+    fn the_project_at_just_that_path_comes_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        std::fs::create_dir(&b).unwrap();
+        for link in [&a, &c] {
+            std::os::unix::fs::symlink(&b, link).unwrap();
+        }
+        let project = |path: &PathBuf| Project { id: path.display().to_string(), name: "x".into(), path: path.clone(), created_at: 1, last_opened_at: None };
+        let all = [project(&a), project(&b)];
+        assert_eq!(project_at(&all, &a, &b).unwrap().path, a);
+        assert_eq!(project_at(&all, &b, &b).unwrap().path, b);
+        assert_eq!(project_at(&all, &root.join("b").join("..").join("b"), &b).unwrap().path, b);
+        assert_eq!(project_at(&all, &c, &b).unwrap().path, b, "another link: the project of the folder itself");
+        assert_eq!(project_at(&all[..1], &c, &b).unwrap().path, a, "the same folder");
+        assert!(project_at(&all, &root, &root).is_none());
     }
 
     #[test]

@@ -178,9 +178,13 @@ impl Client {
 
     /// Whether the dangerous tool asks in this chat. The request is denied.
     async fn asks(&mut self, key: &str) -> bool {
+        self.asks_with(key, "wipe it").await
+    }
+
+    async fn asks_with(&mut self, key: &str, message: &str) -> bool {
         self.events.clear();
         let run = format!("run-{}", self.next_id);
-        self.request("chat.send", json!({ "sessionKey": key, "message": "wipe it", "idempotencyKey": run })).await;
+        self.request("chat.send", json!({ "sessionKey": key, "message": message, "idempotencyKey": run })).await;
         let mut asked = false;
         loop {
             let f = if let Some(e) = self.events.pop_front() { e } else { self.read().await };
@@ -1156,6 +1160,31 @@ async fn a_comparison_in_a_missing_folder_is_refused() {
     h.server.stop().await;
 }
 
+/// QA17 C 2: the same when only the project is named and its folder is gone. A folder of its own that is there is enough.
+#[tokio::test]
+async fn a_chat_in_a_project_whose_folder_is_gone_is_refused() {
+    let h = harness().await;
+    let gone = folder(&h, "gone");
+    let mut c = Client::open(&h).await;
+    let id = register(&mut c, &gone).await;
+    std::fs::remove_dir(&gone).unwrap();
+    let count = h.store.list_sessions(None, true).await.unwrap().len();
+    let models = json!(["ovh/gpt-oss-120b", "ovh/other"]);
+    for (locale, text) in [("en", "The project folder does not exist"), ("tr-TR", "Proje klasörü yok")] {
+        let mut c = Client::open_in(&h, locale).await;
+        for (method, p) in [("sessions.create", json!({ "projectId": id, "message": "hi" })), ("polymind.compare.start", json!({ "prompt": "hi", "models": models, "projectId": id }))] {
+            let r = c.request_raw(method, p).await;
+            assert_eq!(r["error"]["details"]["code"], "folder_not_found", "{method}: {r}");
+            assert!(r["error"]["message"].as_str().unwrap().starts_with(text), "{r}");
+        }
+    }
+    assert_eq!(h.store.list_sessions(None, true).await.unwrap().len(), count, "nothing was made");
+    c.chat(json!({ "projectId": id, "cwd": h._dir.path() })).await;
+    folder(&h, "gone");
+    c.chat(json!({ "projectId": id })).await;
+    h.server.stop().await;
+}
+
 /// QA16 B 4: a chat that was made while its folder was missing (by the scheduler), and those made under it, get the role
 /// before they run anything.
 #[cfg(unix)]
@@ -1239,6 +1268,58 @@ async fn a_link_that_points_elsewhere_takes_the_chat_along() {
     h.server.stop().await;
 }
 
+/// QA17 B 1: a registered folder is replaced by a link to another project. The stricter of the two roles counts, whatever was
+/// opened last, and each project can still be opened by its own path.
+#[cfg(unix)]
+#[tokio::test]
+async fn of_two_projects_that_are_one_folder_the_stricter_role_counts() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    for (n, (role_a, role_b)) in [("full", "read-only"), ("read-only", "full")].into_iter().enumerate() {
+        let (a, b) = (folder(&h, &format!("{n}/a")), folder(&h, &format!("{n}/b")));
+        let ib = register(&mut c, &b).await;
+        c.assign(role_b, "project", &ib).await;
+        let ia = register(&mut c, &a).await;
+        c.assign(role_a, "project", &ia).await;
+        let (key, id) = c.chat(json!({ "cwd": b })).await;
+        std::fs::remove_dir(&a).unwrap();
+        std::os::unix::fs::symlink(&b, &a).unwrap();
+        c.asks(&key).await;
+        strict(&h, &mut c, &key, &id, "a was opened last").await;
+        for (path, project) in [(&b, &ib), (&a, &ia), (&b, &ib)] {
+            assert_eq!(&register(&mut c, path).await, project);
+            strict(&h, &mut c, &key, &id, "opened again").await;
+            let (new, new_id) = c.chat(json!({ "projectId": project })).await;
+            strict(&h, &mut c, &new, &new_id, "a new chat").await;
+        }
+        // the looser role is the only one when the other goes
+        c.unassign("project", if role_a == "full" { &ib } else { &ia }).await;
+        assert!(rules(&h, &id).await.unwrap().edit_all);
+    }
+    h.server.stop().await;
+}
+
+/// QA17 B 3: `/newtask` in the chat of an agent goes on with that agent, so with its role and not that of the project.
+#[tokio::test]
+async fn a_continued_chat_keeps_the_agent_and_its_role() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    let role = strict_role(&mut c).await;
+    c.assign(&role, "agent", "ag1").await;
+    c.assign("full", "project", "pr1").await;
+    let (key, id) = c.chat(json!({ "projectId": "pr1", "agentId": "zetabot" })).await;
+    h.store.append_message(&id, &Message::user_text("question")).await.unwrap();
+    assert!(!c.asks_with(&key, "/newtask").await);
+    let child = h.store.child_sessions(&id).await.unwrap().remove(0);
+    assert_eq!(child.agent_profile_id.as_deref(), Some("ag1"));
+    let child_key = key_of(&mut c, &child.id).await;
+    assert!(c.asks(&child_key).await);
+    strict(&h, &mut c, &child_key, &child.id, "continued").await;
+    h.server.stop().await;
+}
+
 /// The user took the rules of a role off a chat: no run, registration or unrelated change brings them back, putting the
 /// role on again does.
 #[tokio::test]
@@ -1282,7 +1363,8 @@ async fn a_fork_without_messages_keeps_the_agent() {
 }
 
 /// The steps of [`every_chat_has_the_role_of_the_one_rule_after_every_step`]. Written down once, not made at run time.
-/// `chat <folder or link> [project]`, `chosen <folder>`: with a mode of its own, `fork` / `child <number of a chat>`.
+/// `register`: also opens one that is registered. `swap <folder> [other]`: a link to the other one takes its place, or it
+/// is a folder again. `chat <folder or link> [project]`, `chosen <folder>`: with a mode of its own, `fork` / `child <number of a chat>`.
 #[cfg(unix)]
 const STEPS: &str = "
     link l2 o/in; link l1 o/in/deep; cut l1; register o/in; chat o o/in; cut l2; role o/in strict;
@@ -1318,7 +1400,13 @@ const STEPS: &str = "
     role x coder; cut l1; link l2 o/in; off x; role o/in/deep coder; link l2 o/in; remove o/in/deep; role x full;
     register o/in/deep; role o/side coder; role o coder; link l2 o/in/deep; link l2 o/side; cut l2; off x/sub;
     off o/side; off o; off x; remove x; role o/in strict; link l2 o; register x; role o/side coder; link l1 o/side;
-    role x/sub coder; remove o/in; off o/side; role x strict; remove o/in/deep
+    role x/sub coder; remove o/in; off o/side; role x strict; remove o/in/deep;
+    register o/in; register p; role o/in strict; role p full; chat p; chat o/in; chat o/in/deep; swap p o/in;
+    register o/in; register p; unrelated; role o/in full; role p strict; register o/in; off p; role p coder;
+    register p; role o/in web; role p web; role o/in coder; register p; role o coder; role p full; link l1 p; chat l1;
+    register q; role q strict; register o/in; swap q o/in; register p; role p strict; off q; swap p; role p full;
+    role q web; register q; off o/in; swap p o; role p web; role o full; register o; remove q; role o/in strict;
+    swap p; off p; remove p; remove o/in
 ";
 
 /// One chat as the test expects it.
@@ -1335,16 +1423,33 @@ struct Expected {
     had_role: bool,
 }
 
-/// The one rule, written a second time: the closest project with a role, from the folder outward, then from the project
-/// the chat was opened in.
+/// One registered project as the test expects it.
 #[cfg(unix)]
-fn expected_role(chat: &Expected, projects: &std::collections::BTreeMap<String, (String, Option<String>)>) -> Option<String> {
+struct Registered {
+    id: String,
+    role: Option<String>,
+    /// The one registered first has the lowest.
+    order: (i64, String),
+}
+
+/// Folder -> project.
+#[cfg(unix)]
+type Projects = std::collections::BTreeMap<String, Registered>;
+
+/// The one rule, written a second time: the closest project with a role, from the folder outward, then from the project
+/// the chat was opened in. `swapped`: the folders that are a link to another one. Of the projects that are one folder the
+/// one with the stricter role counts, or the first.
+#[cfg(unix)]
+fn expected_role(chat: &Expected, projects: &Projects, swapped: &std::collections::BTreeMap<String, String>) -> Option<String> {
+    let stricter = |a: &str, b: &str| a != b && (a == "strict" || (b == "full" && a != "full"));
     let opened_in = chat.project.as_ref().filter(|p| projects.contains_key(*p));
     for start in std::iter::once(&chat.at).chain(opened_in) {
         let mut at = Some(start.as_str());
         while let Some(path) = at {
-            if let Some((_, Some(role))) = projects.get(path) {
-                return Some(role.clone());
+            let mut here: Vec<_> = projects.iter().filter(|(p, _)| swapped.get(*p).unwrap_or(p) == path).filter_map(|(_, r)| Some((&r.order, r.role.as_deref()?))).collect();
+            here.sort();
+            if let Some((_, role)) = here.iter().find(|(_, r)| !here.iter().any(|(_, other)| stricter(other, r))) {
+                return Some(role.to_string());
             }
             at = path.rsplit_once('/').map(|(up, _)| up);
         }
@@ -1361,15 +1466,18 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
     let mut c = Client::open(&h).await;
     remove(&mut c, "pr1").await;
     c.global_yolo(true).await;
-    let custom = strict_role(&mut c).await;
+    assert_eq!(strict_role(&mut c).await, "strict");
+    // neither stricter nor looser than the coder role
+    let web = json!({ "name": "Web", "autoApprove": { "readProject": true, "network": true } });
+    assert_eq!(c.request("polymind.roles.save", web).await["role"]["id"], "web");
     let listed = c.request("polymind.roles.list", json!({})).await["roles"].clone();
     let rules_of = |role: &str| -> AutoApprove {
         let row = listed.as_array().unwrap().iter().find(|r| r["id"] == role).unwrap();
         serde_json::from_value(row["autoApprove"].clone()).unwrap()
     };
     let link_dir = tempfile::tempdir().unwrap();
-    // folder -> (id, role)
-    let mut projects = std::collections::BTreeMap::<String, (String, Option<String>)>::new();
+    let mut projects = Projects::new();
+    let mut swapped = std::collections::BTreeMap::<String, String>::new();
     let mut links = std::collections::BTreeMap::<String, String>::new();
     let mut chats: Vec<Expected> = vec![];
     let steps: Vec<&str> = STEPS.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
@@ -1381,23 +1489,27 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
         match words[0] {
             "register" => {
                 let id = register(&mut c, &folder(&h, arg)).await;
-                projects.insert(arg.into(), (id, None));
+                match projects.get(arg) {
+                    Some(there) => assert_eq!(there.id, id, "step {n} ({step})"),
+                    None => {
+                        let created = h.store.list_projects().await.unwrap().iter().find(|p| p.id == id).unwrap().created_at;
+                        projects.insert(arg.into(), Registered { order: (created, id.clone()), id, role: None });
+                    }
+                }
             }
             "remove" => {
-                let (id, _) = projects.remove(arg).unwrap();
-                remove(&mut c, &id).await;
+                remove(&mut c, &projects.remove(arg).unwrap().id).await;
                 chats.iter_mut().filter(|s| s.project.as_deref() == Some(arg)).for_each(|s| s.project = None);
             }
             "role" => {
-                let role = if words[2] == "strict" { custom.clone() } else { words[2].to_string() };
                 let project = projects.get_mut(arg).unwrap();
-                c.assign(&role, "project", &project.0).await;
-                project.1 = Some(role);
+                c.assign(words[2], "project", &project.id).await;
+                project.role = Some(words[2].to_string());
             }
             "off" => {
                 let project = projects.get_mut(arg).unwrap();
-                c.unassign("project", &project.0).await;
-                project.1 = None;
+                c.unassign("project", &project.id).await;
+                project.role = None;
             }
             "link" | "cut" => {
                 let path = link_dir.path().join(arg);
@@ -1405,17 +1517,38 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
                 links.remove(arg);
                 if let Some(to) = words.get(2) {
                     std::os::unix::fs::symlink(folder(&h, to), &path).unwrap();
-                    links.insert(arg.into(), to.to_string());
-                    chats.iter_mut().filter(|s| s.cwd == arg).for_each(|s| s.at = to.to_string());
+                    let to = swapped.get(*to).cloned().unwrap_or_else(|| to.to_string());
+                    chats.iter_mut().filter(|s| s.cwd == arg).for_each(|s| s.at = to.clone());
+                    links.insert(arg.into(), to);
                 }
+                moved = true;
+            }
+            "swap" => {
+                let path = folder(&h, arg);
+                if swapped.remove(arg).is_some() {
+                    std::fs::remove_file(&path).unwrap();
+                } else {
+                    std::fs::remove_dir(&path).unwrap();
+                }
+                match words.get(2) {
+                    Some(to) => {
+                        std::os::unix::fs::symlink(folder(&h, to), &path).unwrap();
+                        swapped.insert(arg.into(), to.to_string());
+                    }
+                    None => std::fs::create_dir(&path).unwrap(),
+                }
+                let at = words.get(2).copied().unwrap_or(arg);
+                // a link to it leads on to the other folder
+                let through: Vec<String> = links.keys().filter(|l| std::fs::read_link(link_dir.path().join(l)).unwrap() == path).cloned().collect();
+                chats.iter_mut().filter(|s| s.cwd == arg || through.contains(&s.cwd)).for_each(|s| s.at = at.to_string());
                 moved = true;
             }
             "unrelated" => unrelated_role_change(&mut c).await,
             "chat" | "chosen" => {
-                let at = links.get(arg).cloned().unwrap_or_else(|| arg.to_string());
+                let at = links.get(arg).or_else(|| swapped.get(arg)).cloned().unwrap_or_else(|| arg.to_string());
                 let mut p = json!({ "cwd": if links.contains_key(arg) { link_dir.path().join(arg) } else { folder(&h, arg) } });
                 if let Some(project) = words.get(2) {
-                    p["projectId"] = json!(projects[*project].0);
+                    p["projectId"] = json!(projects[*project].id);
                 }
                 if words[0] == "chosen" {
                     p["permissionMode"] = json!("workspace");
@@ -1432,10 +1565,10 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
         }
         for chat in &mut chats {
             let what = format!("step {n} ({step}), chat {} in {}", chat.id, chat.at);
-            let role = expected_role(chat, &projects).filter(|_| !chat.chosen);
+            let role = expected_role(chat, &projects, &swapped).filter(|_| !chat.chosen);
             chat.had_role |= role.is_some();
             // only a run can notice that a link was moved
-            if moved && chat.cwd.starts_with('l') {
+            if moved && (chat.cwd.starts_with('l') || words[0] == "swap") {
                 assert_eq!(c.asks(&chat.key).await, chat.had_role || chat.chosen, "{what}");
             }
             let now = rules(&h, &chat.id).await;

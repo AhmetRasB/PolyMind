@@ -2465,6 +2465,19 @@ async fn newtask_names_the_new_chat_in_the_senders_language() {
     }
 }
 
+/// QA17 B 3: the agent of the chat goes on in the new one.
+#[tokio::test]
+async fn newtask_keeps_the_agent() {
+    let h = simple(|_, _, _| text_events("brief"));
+    for agent in [Some("ag1".to_string()), None] {
+        let s = h.engine.create_session(CreateSessionArgs { agent_profile_id: agent.clone(), ..Default::default() }).await.unwrap();
+        h.store.append_message(&s.id, &Message::user_text("q")).await.unwrap();
+        let run = h.engine.send(SendArgs::text(&s.id, "/newtask")).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(h.store.child_sessions(&s.id).await.unwrap()[0].agent_profile_id, agent);
+    }
+}
+
 // ------------------------------------------------------------------ a Stop leaves its mark whenever it comes (S2-152)
 
 /// An engine whose chat is stopped the moment `hit` sees an event it waits for.

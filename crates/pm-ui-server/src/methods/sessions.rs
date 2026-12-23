@@ -466,15 +466,25 @@ pub(crate) async fn project_param(ctx: &UiCtx, p: &Value) -> Result<Option<Strin
     Ok(Some(id.to_string()))
 }
 
-/// The folder of a call that makes a chat (`cwd`, or `workspaceDir`). One that is not there is refused: whose role the chat
-/// would have could not be told.
+/// The folder of a call that makes a chat (`cwd`, or `workspaceDir`), `None` when it names none: the chat is then in that of
+/// its project. One that is not there is refused, that of the project as well: whose role the chat would have could not be
+/// told, and all its tools would fail. Call it after [`project_param`].
 pub(crate) async fn folder_param(ctx: &UiCtx, p: &Value) -> Result<Option<String>, RpcError> {
-    let Some(c) = p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::trim).filter(|c| !c.is_empty()) else { return Ok(None) };
-    if !tokio::fs::metadata(c).await.is_ok_and(|m| m.is_dir()) {
+    let given = p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::trim).filter(|c| !c.is_empty());
+    let folder = match (given, p_str(p, "projectId")) {
+        (Some(c), _) => std::path::PathBuf::from(c),
+        (None, Some(id)) => match ctx.deps.store.list_projects().await?.into_iter().find(|x| x.id == id) {
+            Some(project) => project.path,
+            // removed at this moment
+            None => return Err(project_not_found(ctx, id)),
+        },
+        (None, None) => return Ok(None),
+    };
+    if !tokio::fs::metadata(&folder).await.is_ok_and(|m| m.is_dir()) {
         let msg = say(ctx, "The project folder does not exist or is not a folder.", "Proje klasörü yok ya da bir klasör değil.");
         return Err(RpcError::invalid(msg).with_detail_code("folder_not_found"));
     }
-    Ok(Some(c.to_string()))
+    Ok(given.map(str::to_string))
 }
 
 /// Where a fork "from the last completed message" ends. While a run is active (`busy`) the question it answers is left

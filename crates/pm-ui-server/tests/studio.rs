@@ -445,7 +445,7 @@ async fn an_import_reports_a_name_that_differs_only_by_spaces() {
     assert_eq!(r["error"]["details"]["code"], "server_name_duplicate", "{r}");
     let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["dup"], "confirmedCommands": ["two"] })).await;
     assert_eq!(r["error"]["details"]["code"], "MCP_REVIEW_STALE", "{r}");
-    assert!(r["error"]["message"].as_str().unwrap().starts_with("Onaylanan komut"), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().starts_with("Kaydedilecek ayarlar"), "{r}");
     let r = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["dup"], "confirmedCommands": ["one"] })).await;
     assert_eq!(r["servers"][0]["commandLine"], "one", "{r}");
     h.server.stop().await;

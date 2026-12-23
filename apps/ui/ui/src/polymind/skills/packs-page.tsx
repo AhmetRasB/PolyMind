@@ -1,6 +1,7 @@
 // POLYMIND: Settings > Skills & plugins. Import a plugin / skill / marketplace from a folder or git URL, installed plugins
 // (switch, remove, review their MCP servers), the catalog of bundled collections, and added marketplaces.
 import { visibleText } from "../common/visible-text.ts";
+import { commandsToConfirm, firstCommandWord, reviewLines, runsProgram } from "../studio/mcp-logic.ts";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { Checkbox } from "../../components/solid/checkbox.tsx";
@@ -404,7 +405,7 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
       const res = await mcpImport(
         props.plugin,
         [...picked()],
-        (servers() ?? []).filter((s) => picked().has(s.name) && s.transport === "stdio").map((s) => s.commandLine),
+        commandsToConfirm((servers() ?? []).filter((s) => picked().has(s.name))),
       );
       const failures = res.errors.map((e) => `${visibleText(e.name)}: ${e.message}`).concat(res.servers.filter((s) => s.error).map((s) => `${visibleText(s.name)}: ${s.error}`));
       const n = res.servers.length;
@@ -428,6 +429,7 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
   return (
     <div class="pm-skills-panel">
       <p class="pm-skills-hint">{tl("mcpIntro")}</p>
+      <p class="pm-skills-hint" data-testid="mcp-review-secrets-note">{tl("mcpShowsSecrets")}</p>
       <Show when={error()}>{(e) => <InlineAlert tone="danger">{e()}</InlineAlert>}</Show>
       <Show when={servers()} fallback={<SettingsLoadingSkeleton rows={2} />}>
         {(list) => (
@@ -446,9 +448,31 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                       fallback={<span class="pm-skills-hint pm-skills-block">{(s().problemCode === "server_no_command_or_url" || s().problem?.includes("`url`")) ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: visibleText(s().problem ?? "") })}</span>}
                     >
                       <span class="pm-skills-code pm-skills-block pm-skills-isolate">{visibleText(s().commandLine)}</span>
+                      <Show when={runsProgram(s()) && s().url}>
+                        {(url) => <span class="pm-skills-hint pm-skills-block pm-skills-isolate">{tl("mcpConnects", { url: visibleText(url()) })}</span>}
+                      </Show>
+                      <Show when={s().commandAvailable === false}>
+                        <span class="pm-skills-hint pm-skills-block">{tl("mcpMissing", { cmd: visibleText(firstCommandWord(s().commandLine)) })}</span>
+                      </Show>
                       <Show when={s().keys.length > 0}>
+                        <span class="pm-skills-hint pm-skills-block">
+                          {tl(s().transport === "stdio" ? "mcpEnv" : "mcpHeaders")}
+                          <For each={reviewLines(s().env, s().keys)}>
+                            {/* where a long value wraps, the next line is set in, so it is not read as another variable */}
+                            {(line) => (
+                              <span class="pm-skills-block pm-skills-isolate" style={{ "padding-inline-start": "2em", "text-indent": "-2em", "overflow-wrap": "anywhere" }}>
+                                {line}
+                              </span>
+                            )}
+                          </For>
+                        </span>
+                      </Show>
+                      <Show when={s().timeoutSecs}>
+                        {(n) => <span class="pm-skills-hint pm-skills-block">{tl("mcpTimeout", { n: n() })}</span>}
+                      </Show>
+                      <Show when={(s().ignoredSettings ?? []).length > 0}>
                         <span class="pm-skills-hint pm-skills-block pm-skills-isolate">
-                          {tl(s().transport === "stdio" ? "mcpEnv" : "mcpHeaders", { keys: s().env?.length ? s().env!.map((e) => visibleText(`${e.key}=${e.value}`)).join(", ") : s().keys.map(visibleText).join(", ") })}
+                          {tl("mcpSettingsIgnored", { names: (s().ignoredSettings ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
                       <Show when={(s().ignoredAutoApprove ?? []).length > 0}>

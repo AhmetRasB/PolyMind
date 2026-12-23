@@ -167,11 +167,54 @@ async fn hidden_values_survive_a_rename_and_are_never_mixed_up() {
     assert_eq!(code(&r), "MCP_VALUE_NEEDED", "{r}");
     assert_eq!(json!(h.mcp.list().await[0].config), json!(list[0].config));
     // settings taken out are gone
-    assert_eq!(c.servers(json!({ "r2": { "timeoutSecs": 30, "autoApprove": ["t"] } })).await["ok"], true);
+    assert_eq!(code(&c.servers(json!({ "r2": { "timeoutSecs": 30, "autoApprove": ["t"] } })).await), "MCP_UNKNOWN_TOOL");
+    assert_eq!(h.mcp.list().await[0].config.timeout_secs, None, "nothing of a refused change is saved");
+    assert_eq!(c.servers(json!({ "r2": { "timeoutSecs": 30 } })).await["ok"], true);
     assert_eq!(h.mcp.list().await[0].config.timeout_secs, Some(30));
     assert_eq!(c.servers(json!({ "r2": { "timeoutSecs": null, "autoApprove": null } })).await["ok"], true);
     let now = h.mcp.list().await[0].config.clone();
     assert_eq!((now.timeout_secs, now.auto_approve.len()), (None, 0));
+    h.server.stop().await;
+}
+
+/// What nobody reviewed does not start: a server written into the settings document is saved switched off.
+#[tokio::test]
+async fn a_server_written_into_the_document_is_saved_switched_off() {
+    let h = harness().await;
+    let mut en = Client::open(&h, "en").await;
+    let mut tr = Client::open(&h, "tr").await;
+    let saved = |name: &'static str| {
+        let mcp = h.mcp.clone();
+        async move { mcp.list().await.into_iter().find(|s| s.config.name == name).unwrap().config }
+    };
+    let program = "definitely-not-installed";
+    let r = en.servers(json!({ "p": { "command": program, "enabled": true } })).await;
+    let notice = r["payload"]["notices"][0].clone();
+    assert_eq!((&notice["code"], &notice["servers"]), (&json!("MCP_SAVED_OFF"), &json!(["p"])), "{r}");
+    assert_eq!(r["payload"]["config"]["mcp"]["servers"]["p"]["enabled"], false, "{r}");
+    assert!(!saved("p").await.enabled);
+    let r = tr.servers(json!({ "p2": { "command": program } })).await;
+    assert!(!saved("p2").await.enabled);
+    assert_ne!(r["payload"]["notices"][0]["message"].as_str().unwrap().replace("p2", "p"), notice["message"].as_str().unwrap(), "both languages");
+    // the whole document
+    let get = en.request("config.get", json!({})).await["payload"].clone();
+    let mut doc = get["config"].clone();
+    doc["mcp"]["servers"]["p3"] = json!({ "command": program });
+    let r = en.request("config.set", json!({ "raw": doc.to_string(), "baseHash": get["hash"] })).await;
+    assert_eq!(r["payload"]["notices"][0]["servers"], json!(["p3"]), "{r}");
+    assert!(!saved("p3").await.enabled);
+    // a server that is on, with an approval: another program switches it off and takes the approval away
+    let mut on = saved("p").await;
+    (on.enabled, on.auto_approve) = (true, vec!["read".into()]);
+    h.mcp.save(on).await.unwrap();
+    let r = en.servers(json!({ "p": { "args": ["other"] } })).await;
+    assert_eq!(r["payload"]["notices"][0]["code"], "MCP_SAVED_OFF", "{r}");
+    let now = saved("p").await;
+    assert_eq!((now.enabled, now.auto_approve.len()), (false, 0));
+    // one that is saved can be switched on, in a change of its own
+    let r = en.servers(json!({ "p": { "enabled": true } })).await;
+    assert!(r["ok"] == true && r["payload"]["notices"].is_null(), "{r}");
+    assert!(saved("p").await.enabled);
     h.server.stop().await;
 }
 

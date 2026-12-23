@@ -300,6 +300,46 @@ pub fn check_address(name: &str, url: &str) -> Result<(), BadServer> {
     }
 }
 
+/// The settings of an import entry that `parse_one` does not use for a server of this kind, so that a review can name
+/// them (`cwd`, `envFile`, a `url` beside a `command`, `disabled: "yes"`). Empty ones do not count. The approvals of the
+/// entry are left out: a review lists them on their own.
+fn ignored_settings(v: &Value, t: &McpTransport) -> Vec<String> {
+    let Some(obj) = v.as_object() else { return vec![] };
+    let mut used: Vec<&str> = vec![];
+    // the first of these names that is there is the one that is read
+    let mut first = |names: &[&'static str], fits: &dyn Fn(&Value) -> bool| {
+        if let Some((k, v)) = names.iter().find_map(|k| obj.get(*k).map(|v| (*k, v))) {
+            if fits(v) {
+                used.push(k);
+            }
+        }
+    };
+    first(&["type", "transport", "transportType"], &Value::is_string);
+    first(&["autoApprove", "alwaysAllow"], &|_| true);
+    first(&["disabled"], &Value::is_boolean);
+    first(&["enabled"], &Value::is_boolean);
+    first(&["timeout"], &Value::is_u64);
+    match t {
+        McpTransport::Stdio { .. } => {
+            first(&["command"], &|_| true);
+            first(&["args"], &Value::is_array);
+            first(&["env", "environment"], &Value::is_object);
+        }
+        McpTransport::StreamableHttp { .. } | McpTransport::Sse { .. } => {
+            first(&["url", "serverUrl", "httpUrl"], &|_| true);
+            first(&["headers"], &Value::is_object);
+        }
+    }
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    obj.iter().filter(|(k, v)| !used.contains(&k.as_str()) && !empty(v)).map(|(k, _)| k.clone()).collect()
+}
+
 fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
     // Checked here, before anything is saved: a blank name failing later would leave half of the import applied.
     let name = name.trim();
@@ -377,8 +417,24 @@ pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
     Ok(parse_import_each(json)?.into_iter().map(|(_, r)| r).collect::<Result<Vec<_>, _>>()?)
 }
 
+/// One server of an import.
+#[derive(Debug, Clone)]
+pub struct ImportedServer {
+    /// The name as written.
+    pub name: String,
+    /// The config, or what is wrong with it.
+    pub config: Result<McpServerConfig, BadServer>,
+    /// Names of its settings that have no effect here.
+    pub ignored: Vec<String>,
+}
+
 /// [`parse_import`], with each server judged on its own: its name as written and the config or what is wrong with it.
 pub fn parse_import_each(json: &str) -> PmResult<Vec<(String, Result<McpServerConfig, BadServer>)>> {
+    Ok(parse_import_full(json)?.into_iter().map(|s| (s.name, s.config)).collect())
+}
+
+/// [`parse_import_each`], with the settings the import ignores.
+pub fn parse_import_full(json: &str) -> PmResult<Vec<ImportedServer>> {
     let root: Value = serde_json::from_str(json.trim_start_matches('\u{feff}'))?;
     let obj = root
         .as_object()
@@ -395,16 +451,23 @@ pub fn parse_import_each(json: &str) -> PmResult<Vec<(String, Result<McpServerCo
     } else {
         return Err(PmError::Invalid("no `mcpServers` / `servers` object found".into()));
     };
-    let mut out: Vec<_> = servers.iter().map(|(name, v)| (name.clone(), parse_one(name, v))).collect();
+    let mut out: Vec<ImportedServer> = servers
+        .iter()
+        .map(|(name, v)| {
+            let config = parse_one(name, v);
+            let ignored = config.as_ref().map(|c| ignored_settings(v, &c.transport)).unwrap_or_default();
+            ImportedServer { name: name.clone(), config, ignored }
+        })
+        .collect();
     // Two names that differ only by the spaces around them are one server: the one written without spaces counts, else
     // the first.
     for i in 0..out.len() {
-        let Ok(c) = &out[i].1 else { continue };
+        let Ok(c) = &out[i].config else { continue };
         let name = c.name.clone();
-        let same = |o: &(String, Result<McpServerConfig, BadServer>)| o.1.as_ref().is_ok_and(|c| c.name == name);
-        let kept = out.iter().position(|o| same(o) && o.0 == name).or_else(|| out.iter().position(same));
+        let same = |o: &ImportedServer| o.config.as_ref().is_ok_and(|c| c.name == name);
+        let kept = out.iter().position(|o| same(o) && o.name == name).or_else(|| out.iter().position(same));
         if kept != Some(i) {
-            out[i].1 = Err(BadServer::DuplicateName(name));
+            out[i].config = Err(BadServer::DuplicateName(name));
         }
     }
     if out.is_empty() {
@@ -595,6 +658,27 @@ mod tests {
             _ => panic!("stdio expected"),
         }
         assert!(matches!(v.iter().find(|c| c.name == "rem").unwrap().transport, McpTransport::StreamableHttp { .. }));
+    }
+
+    #[test]
+    fn settings_without_an_effect_are_named() {
+        let ignored = |server: Value| {
+            let mut v = parse_import_full(&serde_json::json!({ "mcpServers": { "a": server } }).to_string()).unwrap().remove(0).ignored;
+            v.sort();
+            v.join(",")
+        };
+        for (server, want) in [
+            (serde_json::json!({ "command": "x", "args": ["a"], "env": { "K": "v" }, "type": "stdio", "disabled": true, "timeout": 5, "alwaysAllow": ["t"] }), ""),
+            (serde_json::json!({ "command": "x", "cwd": "/srv", "envFile": ".env", "url": "https://h.invalid/", "headers": { "A": "b" } }), "cwd,envFile,headers,url"),
+            (serde_json::json!({ "command": "x", "url": "", "headers": {}, "cwd": null }), ""),
+            (serde_json::json!({ "command": ["x", "a"], "environment": { "K": "v" }, "enabled": false }), ""),
+            (serde_json::json!({ "type": "sse", "url": "https://h.invalid/", "command": "x", "args": ["a"], "env": { "K": "v" } }), "args,command,env"),
+            // read by nobody: another name counts first, or it has the wrong form
+            (serde_json::json!({ "command": "x", "env": { "K": "v" }, "environment": { "K": "w" } }), "environment"),
+            (serde_json::json!({ "command": "x", "args": "--read-only", "disabled": "true", "timeout": "5" }), "args,disabled,timeout"),
+        ] {
+            assert_eq!(ignored(server.clone()), want, "{server}");
+        }
     }
 
     #[test]

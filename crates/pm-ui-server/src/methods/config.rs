@@ -4,6 +4,8 @@
 //! (routing prefs, auto-approve, aliases, checkpoints, global instructions). Secrets (MCP env/headers)
 //! are redacted with the OpenClaw sentinel and restored on write; the secret parts of an MCP address or argument are
 //! masked the way the MCP page masks them. A hidden value that cannot be restored is refused, never saved or dropped.
+//! Nobody reviews a tool server that is written here, so one that is new or runs something else is saved switched off
+//! (`notices` in the answer say so), and its tools are approved by the rules of `polymind.mcp.setAutoApprove`.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -552,11 +554,58 @@ fn document_schema() -> Value {
     s
 }
 
-/// Validate `new` and apply the differences to Polymind. Returns the changed paths.
-async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>, RpcError> {
+/// What a change of one tool server in the document does. Each part is done on its own, so a server whose program stays
+/// the same is not started again for a change of its approvals.
+#[derive(Debug, Default, PartialEq)]
+struct ServerChange {
+    /// Save this server (it starts again when it is on).
+    save: Option<McpServerConfig>,
+    switch: Option<bool>,
+    approve: Option<Vec<String>>,
+    /// It would be on, but is saved switched off: nobody reviewed what it runs.
+    kept_off: bool,
+}
+
+/// `new` as the document has it, `old` the saved server, `listed` the tools it has right now. A new server, or one with
+/// another program, argument, address, variable or header, is saved switched off and without approvals, whatever the
+/// document says: the user switches it on in the tool servers panel. Approvals follow
+/// `McpManager::set_auto_approve`: only a tool the server lists can be added, and never together with such a change.
+fn server_change(tr: bool, mut new: McpServerConfig, old: Option<&McpServerConfig>, listed: &[McpToolInfo]) -> Result<ServerChange, RpcError> {
+    let had: &[String] = old.map(|o| o.auto_approve.as_slice()).unwrap_or_default();
+    let same_program = old.is_some_and(|o| o.transport == new.transport);
+    if new.auto_approve.iter().any(|t| !had.contains(t) && !(same_program && listed.iter().any(|l| &l.name == t))) {
+        return Err(super::polymind_studio::unknown_tool(tr));
+    }
+    let Some(old) = old.filter(|_| same_program) else {
+        let kept_off = new.enabled;
+        new.enabled = false;
+        new.auto_approve.clear();
+        return Ok(ServerChange { save: Some(new), kept_off, ..Default::default() });
+    };
+    let approve = (new.auto_approve.len() != had.len() || new.auto_approve.iter().any(|t| !had.contains(t))).then(|| new.auto_approve.clone());
+    if new.timeout_secs != old.timeout_secs {
+        return Ok(ServerChange { save: Some(new), approve, ..Default::default() });
+    }
+    Ok(ServerChange { switch: (new.enabled != old.enabled).then_some(new.enabled), approve, ..Default::default() })
+}
+
+/// Tells the reader that these servers were saved switched off.
+fn kept_off_notice(tr: bool, names: &[String]) -> Value {
+    let list = names.iter().map(|n| brief(n)).collect::<Vec<_>>().join(", ");
+    let text = say(
+        tr,
+        format!("Saved switched off, because nobody has reviewed what they run: {list}. Check them in the tool servers panel and switch them on there."),
+        format!("Ne çalıştırdıkları gözden geçirilmediği için kapalı olarak kaydedildi: {list}. Araç sunucuları panelinde denetleyip oradan açın."),
+    );
+    json!({ "code": "MCP_SAVED_OFF", "servers": names, "message": text })
+}
+
+/// Validate `new` and apply the differences to Polymind. Returns the changed paths, and notices for the reader about what
+/// was not saved as written.
+async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String>, Vec<Value>), RpcError> {
     let paths = changed_paths(old, new);
     if paths.is_empty() {
-        return Ok(paths);
+        return Ok((paths, vec![]));
     }
     let tr = crate::translate::prefers_turkish(ctx);
     if !new.is_object() {
@@ -657,11 +706,14 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     let old_servers = old.pointer("/mcp/servers").and_then(Value::as_object).unwrap_or(&empty);
     let mut to_save: Vec<McpServerConfig> = Vec::new();
     let mut toggles: Vec<(String, bool)> = Vec::new();
+    let mut approvals: Vec<(String, Vec<String>)> = Vec::new();
+    let mut kept_off: Vec<String> = Vec::new();
     for (name, entry) in new_servers {
         if old_servers.get(name) == Some(entry) {
             continue;
         }
-        let prev = existing.iter().find(|s| &s.config.name == name).map(|s| &s.config);
+        let status = existing.iter().find(|s| &s.config.name == name);
+        let prev = status.map(|s| &s.config);
         // (A server an older version saved with a name that is refused now can still be edited.)
         if prev.is_none() {
             check_new_server_name(tr, name, new_servers)?;
@@ -675,28 +727,42 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             );
             return Err(RpcError::invalid(text).with_detail_code("MCP_VALUE_NEEDED"));
         }
-        let mut cfg_new = mcp_from_entry(tr, name, entry, prev).map_err(|(field, m)| {
+        let cfg_new = mcp_from_entry(tr, name, entry, prev).map_err(|(field, m)| {
             let dot = if field.is_empty() { "" } else { "." };
             issue(tr, &format!("mcp.servers.{shown}{dot}{field}"), m)
         })?;
-        match prev {
-            Some(p) if p.transport == cfg_new.transport && p.auto_approve == cfg_new.auto_approve && p.timeout_secs == cfg_new.timeout_secs => {
-                if cfg_new.enabled && !p.enabled && demo {
-                    let text = say(tr, "demo mode: MCP servers are not started", "demo kipi: MCP sunucuları başlatılmaz");
-                    return Err(RpcError::invalid(text).with_detail_code("demo_no_start"));
-                }
-                if cfg_new.enabled != p.enabled {
-                    toggles.push((name.clone(), cfg_new.enabled));
-                }
+        let change = server_change(tr, cfg_new, prev, status.map(|s| s.tools.as_slice()).unwrap_or_default())?;
+        if change.kept_off {
+            kept_off.push(name.trim().to_string());
+        }
+        if let Some(on) = change.switch {
+            if on && demo {
+                let text = say(tr, "demo mode: MCP servers are not started", "demo kipi: MCP sunucuları başlatılmaz");
+                return Err(RpcError::invalid(text).with_detail_code("demo_no_start"));
             }
-            _ => {
-                // Demo servers never start programs or connect anywhere: saved switched off (as `polymind.mcp.import`).
-                cfg_new.enabled &= !demo;
-                to_save.push(cfg_new);
-            }
+            toggles.push((name.clone(), on));
+        }
+        if let Some(tools) = change.approve {
+            approvals.push((name.clone(), tools));
+        }
+        if let Some(mut c) = change.save {
+            // Demo servers never start programs or connect anywhere: saved switched off (as `polymind.mcp.import`).
+            c.enabled &= !demo;
+            to_save.push(c);
         }
     }
     let removed: Vec<String> = old_servers.keys().filter(|k| !new_servers.contains_key(*k)).cloned().collect();
+
+    // First, while nothing else is saved: this one can still be refused, when a server takes a tool away meanwhile.
+    for (name, tools) in approvals {
+        let st = ctx.deps.mcp.set_auto_approve(&name, &tools).await.map_err(|e| match e {
+            PmError::Invalid(m) if m == pm_mcp::UNKNOWN_TOOL => super::polymind_studio::unknown_tool(tr),
+            other => other.into(),
+        })?;
+        if let Some(c) = to_save.iter_mut().find(|c| c.name == name) {
+            c.auto_approve = st.config.auto_approve;
+        }
+    }
 
     if old.pointer("/ui/prefs") != new.pointer("/ui/prefs") {
         // missing or null: the user took the settings out (any other type was refused above)
@@ -732,7 +798,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         ctx.deps.mcp.set_enabled(&name, enabled).await?;
     }
     save_servers(ctx, tr, to_save).await?;
-    Ok(paths)
+    let notices = if kept_off.is_empty() { vec![] } else { vec![kept_off_notice(tr, &kept_off)] };
+    Ok((paths, notices))
 }
 
 /// Refuses the name of a new server that nobody can read, that is too long, or that another server of the document has
@@ -832,7 +899,7 @@ fn parse_raw(p: &Value) -> Result<Value, RpcError> {
 }
 
 async fn commit(ctx: &Arc<UiCtx>, old: &ConfigDoc, new: Value, summary: bool) -> RpcResult {
-    let changed = apply(ctx, &old.doc, &new).await?;
+    let (changed, notices) = apply(ctx, &old.doc, &new).await?;
     let fresh = build_doc(ctx).await;
     if !changed.is_empty() {
         ctx.emit_event("config.changed", json!({ "path": config_path(ctx), "changedPaths": changed, "hash": fresh.hash, "ts": now() }));
@@ -841,6 +908,9 @@ async fn commit(ctx: &Arc<UiCtx>, old: &ConfigDoc, new: Value, summary: bool) ->
     if changed.is_empty() {
         out["noop"] = json!(true);
         out["changedPaths"] = json!([]);
+    }
+    if !notices.is_empty() {
+        out["notices"] = json!(notices);
     }
     if !summary {
         out["config"] = redact(&fresh.doc);
@@ -1131,7 +1201,7 @@ mod tests {
         let old = json!({"mcp":{"servers":{
             "web":{"url":"https://h.invalid/?token=s1","headers":{"Authorization":"Bearer s2"}},
             "cmd":{"command":"x","args":["--token","s3"],"env":{"API_KEY":"s4"}}}}});
-        for text in ["******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK] {
+        for text in ["******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK, "<hidden>", "* * *", " @Keychain ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}"] {
             let s = sent_back(&old, |m| {
                 m["web"]["headers"]["Authorization"] = json!(text);
                 m["cmd"]["env"]["API_KEY"] = json!(text);
@@ -1204,6 +1274,59 @@ mod tests {
         let c = mcp_from_entry(false, "s", &json!({"transport":"sse","url":"file:///old"}), Some(&old)).unwrap();
         assert_eq!((c.timeout_secs, c.auto_approve.len()), (None, 0));
         assert!(mcp_from_entry(false, "s", &json!({"url":"http://localhost:1/mcp"}), None).is_ok());
+    }
+
+    /// Nobody reviews a server written into the document: a new or changed one is never switched on by that change, and
+    /// approvals are given only for tools the server lists.
+    #[test]
+    fn a_new_or_changed_server_is_saved_switched_off() {
+        let from = |e: Value| mcp_from_entry(false, "s", &e, None).unwrap();
+        let tool = |n: &str| McpToolInfo { name: n.into(), description: String::new(), input_schema: json!({}) };
+        let listed = [tool("read"), tool("write")];
+        let stdio = |extra: Value| {
+            let mut e = json!({ "command": "definitely-not-installed", "args": ["a"], "env": { "K": "v" }, "autoApprove": ["read"] });
+            e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            from(e)
+        };
+        let old = stdio(json!({}));
+        assert!(old.enabled, "on unless the document says something else");
+        let web = |extra: Value| {
+            let mut e = json!({ "url": "https://h.invalid/", "headers": { "A": "b" } });
+            e.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            from(e)
+        };
+        for (new, old) in [
+            (stdio(json!({ "autoApprove": [] })), None),
+            (web(json!({})), None),
+            (stdio(json!({ "command": "other" })), Some(&old)),
+            (stdio(json!({ "args": ["a", "b"] })), Some(&old)),
+            (stdio(json!({ "env": { "K": "w" } })), Some(&old)),
+            (web(json!({ "url": "https://h2.invalid/" })), Some(&web(json!({})))),
+            (web(json!({ "headers": {} })), Some(&web(json!({})))),
+            (web(json!({ "transport": "sse" })), Some(&web(json!({})))),
+        ] {
+            let c = server_change(false, new.clone(), old, &listed).unwrap();
+            assert_eq!(c.save, Some(McpServerConfig { enabled: false, auto_approve: vec![], ..new.clone() }));
+            assert!(c.kept_off && c.switch.is_none() && c.approve.is_none(), "{new:?}");
+            // (nothing to say when it was to be off)
+            assert!(!server_change(false, McpServerConfig { enabled: false, ..new }, old, &listed).unwrap().kept_off);
+        }
+        // the same program: switched, approved and timed as asked
+        let off = McpServerConfig { enabled: false, ..old.clone() };
+        assert_eq!(server_change(false, old.clone(), Some(&off), &[]).unwrap(), ServerChange { switch: Some(true), ..Default::default() });
+        let both = stdio(json!({ "autoApprove": ["read", "write"] }));
+        assert_eq!(server_change(false, both.clone(), Some(&old), &listed).unwrap(), ServerChange { approve: Some(both.auto_approve.clone()), ..Default::default() });
+        let timed = stdio(json!({ "timeoutSecs": 9 }));
+        assert_eq!(server_change(false, timed.clone(), Some(&old), &[]).unwrap(), ServerChange { save: Some(timed), ..Default::default() });
+        assert_eq!(server_change(false, stdio(json!({ "autoApprove": [] })), Some(&old), &[]).unwrap().approve, Some(vec![]));
+        // a tool nobody has seen, also one the old program had
+        for (new, old, tools) in [(old.clone(), None, &listed[..]), (both.clone(), Some(&old), &listed[..1]), (both.clone(), Some(&old), &[]), (McpServerConfig { transport: web(json!({})).transport, ..both }, Some(&old), &listed[..])] {
+            let (en, tr) = (server_change(false, new.clone(), old, tools).unwrap_err(), server_change(true, new, old, tools).unwrap_err());
+            assert_eq!(en.details.unwrap()["code"], "MCP_UNKNOWN_TOOL");
+            assert_ne!(en.message, tr.message);
+        }
+        let names = ["s".to_string()];
+        assert_ne!(kept_off_notice(false, &names)["message"], kept_off_notice(true, &names)["message"]);
     }
 
     #[test]

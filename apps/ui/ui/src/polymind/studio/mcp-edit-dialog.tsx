@@ -21,19 +21,49 @@ import {
   type McpEditRequest,
   type McpEditSource,
 } from "./mcp-edit.ts";
-import { firstCommandWord } from "./mcp-logic.ts";
+import { firstCommandWord, reviewLines, runsProgram, type ReviewValue } from "./mcp-logic.ts";
 import { Code, ErrorNote, Field, StudioDialog } from "./ui.tsx";
 
 type UpdatePreview = {
   transport: string;
+  /** Starting it runs `commandLine` here; also true for SSE, which has a `url` too (newer servers). */
+  runsProgram?: boolean;
   commandLine: string;
   url: string | null;
-  env: { key: string; value: string; masked: boolean }[];
+  env: ReviewValue[];
+  enabled?: boolean;
+  timeoutSecs?: number | null;
   commandAvailable: boolean | null;
   changed: boolean;
   clearsAutoApprove: boolean;
   restarts: boolean;
 };
+
+/** What a review says will run, and the address it connects to: an SSE server has both. */
+export function ReviewTarget(props: { of: { transport: string; runsProgram?: boolean; commandLine: string; url: string | null }; runLabel: string }) {
+  const runs = () => runsProgram(props.of);
+  return (
+    <>
+      <Show when={runs()}>
+        <div>
+          <p class="mcp-server-row__label">{props.runLabel}</p>
+          <Code label={ps("mcp.command")}>{visibleText(props.of.commandLine)}</Code>
+        </div>
+      </Show>
+      <Show when={!runs() || props.of.url}>
+        <div>
+          <p class="mcp-server-row__label">{ps("mcp.willConnect")}</p>
+          <Code label={ps("mcp.url")}>{visibleText(props.of.url ?? props.of.commandLine)}</Code>
+        </div>
+      </Show>
+    </>
+  );
+}
+
+/** Variables or headers of a review, each on its own line (`reviewLines`). */
+export function ReviewLines(props: { lines: string[] }) {
+  return <For each={props.lines}>{(line) => <span class="studio-env-line studio-isolate">{line}</span>}</For>;
+}
 
 export function EditServerDialog(props: {
   gateway: StudioGateway;
@@ -342,24 +372,11 @@ export function EditServerDialog(props: {
           const p = () => r().preview;
           return (
             <>
-              <div>
-                <p class="mcp-server-row__label">
-                  {p().transport === "stdio" ? ps("mcp.edit.willRun") : ps("mcp.willConnect")}
-                </p>
-                <Code label={p().transport === "stdio" ? ps("mcp.command") : ps("mcp.url")}>
-                  {visibleText(p().url ?? p().commandLine)}
-                </Code>
-              </div>
+              <ReviewTarget of={p()} runLabel={ps("mcp.edit.willRun")} />
               <Show when={p().env.length > 0}>
-                <ul class="studio-env">
-                  <For each={p().env}>
-                    {(row) => (
-                      <li class="studio-isolate">
-                        {visibleText(row.key)}={visibleText(row.value)}
-                      </li>
-                    )}
-                  </For>
-                </ul>
+                <div class="studio-env">
+                  <ReviewLines lines={reviewLines(p().env, [])} />
+                </div>
               </Show>
               <Show
                 when={p().changed}
@@ -372,6 +389,7 @@ export function EditServerDialog(props: {
                   <p class="studio-note studio-warn-text">{ps("mcp.edit.clearsAuto")}</p>
                 </Show>
                 <p class="studio-note">{p().restarts ? ps("mcp.edit.restarts") : ps("mcp.edit.staysOff")}</p>
+                <p class="studio-note" data-testid="mcp-review-secrets-note">{ps("mcp.reviewShowsSecrets")}</p>
               </Show>
             </>
           );

@@ -143,16 +143,17 @@ pub(crate) fn child_env_allowed(name: &str) -> bool {
     up.starts_with("LC_") || up.starts_with("XDG_") || up.starts_with("UV_") || CHILD_ENV.contains(&up.as_str())
 }
 
+/// The PATH a server's program is looked up in and gets: its own one first, ours as fallback.
+fn child_path(env: &BTreeMap<String, String>) -> OsString {
+    let ours = augmented_path();
+    let Some(own) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v) else { return ours };
+    std::env::join_paths(std::env::split_paths(own).chain(std::env::split_paths(&ours))).unwrap_or(ours)
+}
+
 /// Build the command to spawn. Windows `.cmd` / `.bat` shims are spawned directly via their resolved
 /// path (Rust escapes batch arguments safely); if nothing resolves we fall back to `cmd /c`.
 pub fn build_command(command: &str, args: &[String], env: &BTreeMap<String, String>) -> CommandWrap {
-    let mut path_var = augmented_path();
-    if let Some(p) = env.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")).map(|(_, v)| v) {
-        // user-provided PATH wins but keeps ours as fallback
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(p).collect();
-        dirs.extend(std::env::split_paths(&path_var));
-        path_var = std::env::join_paths(dirs).unwrap_or(path_var);
-    }
+    let path_var = child_path(env);
     let resolved = resolve_command(command, &path_var);
     let mut cmd = match &resolved {
         Some(p) => tokio::process::Command::new(p),
@@ -269,6 +270,38 @@ fn sse_bridge(url: &str, headers: &BTreeMap<String, String>) -> (Vec<String>, BT
     (args, env)
 }
 
+/// The program a server runs on this computer. [`connect`] starts exactly this, and a review shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Launch {
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Launch {
+    /// Whether the program is there, looked up the way it is when it starts.
+    pub fn available(&self) -> bool {
+        resolve_command(&self.command, &child_path(&self.env)).is_some_and(|p| p.is_file())
+    }
+}
+
+/// What starting a server with this transport runs; `None` when Polymind only connects to its address. A server with
+/// the old SSE transport runs a program, too: rmcp 3.x has no SSE client, so it is reached through `mcp-remote`.
+pub fn launch(t: &McpTransport) -> Option<Launch> {
+    match t {
+        McpTransport::Stdio { command, args, env } => Some(Launch { command: command.trim().to_string(), args: args.clone(), env: env.clone() }),
+        McpTransport::Sse { url, headers } => {
+            let (args, env) = sse_bridge(url, headers);
+            Some(Launch { command: "npx".into(), args, env })
+        }
+        McpTransport::StreamableHttp { .. } => None,
+    }
+}
+
+fn command_of(l: &Launch) -> CommandWrap {
+    build_command(&l.command, &l.args, &l.env)
+}
+
 fn http_config(url: &str, headers: &BTreeMap<String, String>) -> PmResult<StreamableHttpClientTransportConfig> {
     let mut cfg = StreamableHttpClientTransportConfig::with_uri(url.to_string());
     let mut custom: HashMap<http::HeaderName, http::HeaderValue> = HashMap::new();
@@ -297,49 +330,25 @@ pub async fn connect(cfg: &McpServerConfig, stderr: StderrBuf) -> PmResult<Conne
     let (tx, rx) = mpsc::unbounded_channel();
     let handler = client_side(tx);
     let fut = async {
-        match &cfg.transport {
-            McpTransport::Stdio { command, args, env } => {
-                if command.trim().is_empty() {
-                    return Err(PmError::Invalid("empty command".into()));
-                }
-                let wrap = build_command(command.trim(), args, env);
-                let (proc, err) = TokioChildProcess::builder(wrap)
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| PmError::Other(format!("cannot start '{command}': {e}")))?;
-                if let Some(err) = err {
-                    tokio::spawn(drain_stderr(err, stderr.clone()));
-                }
-                handler
-                    .serve(proc)
-                    .await
-                    .map_err(|e| PmError::Other(format!("initialize failed: {e}")))
+        if let Some(l) = launch(&cfg.transport) {
+            if l.command.is_empty() {
+                return Err(PmError::Invalid("empty command".into()));
             }
-            McpTransport::Sse { url, headers } => {
-                // rmcp 3.x dropped the legacy SSE client transport: bridge through `mcp-remote`.
-                let (args, env) = sse_bridge(url, headers);
-                let wrap = build_command("npx", &args, &env);
-                let (proc, err) = TokioChildProcess::builder(wrap)
-                    .stderr(Stdio::piped())
-                    .spawn()
-                    .map_err(|e| PmError::Other(format!("cannot start SSE bridge (needs Node/npx): {e}")))?;
-                if let Some(err) = err {
-                    tokio::spawn(drain_stderr(err, stderr.clone()));
-                }
-                handler
-                    .serve(proc)
-                    .await
-                    .map_err(|e| PmError::Other(format!("initialize failed: {e}")))
+            let hint = if matches!(cfg.transport, McpTransport::Sse { .. }) { " (the SSE bridge needs Node/npx)" } else { "" };
+            let (proc, err) = TokioChildProcess::builder(command_of(&l))
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| PmError::Other(format!("cannot start '{}'{hint}: {e}", l.command)))?;
+            if let Some(err) = err {
+                tokio::spawn(drain_stderr(err, stderr.clone()));
             }
-            McpTransport::StreamableHttp { url, headers } => {
-                let tcfg = http_config(url, headers)?;
-                let transport = StreamableHttpClientTransport::from_config(tcfg);
-                handler
-                    .serve(transport)
-                    .await
-                    .map_err(|e| PmError::Other(format!("initialize failed: {e}")))
-            }
+            return handler.serve(proc).await.map_err(|e| PmError::Other(format!("initialize failed: {e}")));
         }
+        let McpTransport::StreamableHttp { url, headers } = &cfg.transport else {
+            return Err(PmError::Invalid("neither a program nor an address".into()));
+        };
+        let transport = StreamableHttpClientTransport::from_config(http_config(url, headers)?);
+        handler.serve(transport).await.map_err(|e| PmError::Other(format!("initialize failed: {e}")))
     };
     let running = match tokio::time::timeout(CONNECT_TIMEOUT, fut).await {
         Ok(r) => r?,
@@ -384,6 +393,45 @@ mod tests {
         assert!(args.iter().all(|a| !a.contains("fake-value")), "{args:?}");
         assert!(args.contains(&"Authorization:${PM_MCP_HEADER_0}".to_string()));
         assert_eq!(env["PM_MCP_HEADER_0"], "Bearer fake-value");
+    }
+
+    /// The process that would be started has the arguments and variables of [`launch`], which the review shows.
+    #[test]
+    fn what_starts_is_the_launch() {
+        let headers = BTreeMap::from([("Authorization".to_string(), "Bearer fake-value".to_string()), ("X-A".to_string(), "1".to_string())]);
+        let sse = McpTransport::Sse { url: "http://localhost:1/sse?a=1&b=2".into(), headers };
+        let stdio = McpTransport::Stdio { command: " definitely-not-a-real-binary-xyz ".into(), args: vec!["a b".into(), "".into()], env: BTreeMap::from([("K".to_string(), "v".to_string())]) };
+        for t in [&sse, &stdio] {
+            let l = launch(t).unwrap();
+            let wrap = command_of(&l);
+            let cmd = wrap.command().as_std();
+            assert_eq!(cmd.get_args().map(|a| a.to_str().unwrap()).collect::<Vec<_>>(), l.args);
+            for (k, v) in &l.env {
+                assert!(cmd.get_envs().any(|(n, x)| n == k.as_str() && x == Some(v.as_ref())), "{k}");
+            }
+            let program = Path::new(cmd.get_program()).file_stem().unwrap().to_str().unwrap();
+            assert_eq!(program, l.command);
+        }
+        let l = launch(&sse).unwrap();
+        assert_eq!((l.command.as_str(), l.args[1].as_str(), l.args[2].as_str()), ("npx", MCP_REMOTE_PKG, "http://localhost:1/sse?a=1&b=2"));
+        assert_eq!(launch(&McpTransport::StreamableHttp { url: "http://localhost:1/".into(), headers: Default::default() }), None);
+        assert!(!launch(&stdio).unwrap().available());
+    }
+
+    #[test]
+    fn a_program_is_looked_up_where_it_starts() {
+        let dir = std::env::temp_dir().join(format!("pm-mcp-available-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = if cfg!(windows) { "pm-qa-own-program.cmd" } else { "pm-qa-own-program" };
+        std::fs::write(dir.join(file), "").unwrap();
+        let at = |command: &str, env: &[(&str, &str)]| Launch { command: command.into(), args: vec![], env: env.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() }.available();
+        let folder = dir.to_str().unwrap();
+        // in the server's own PATH, and not without it
+        assert!(at("pm-qa-own-program", &[("PATH", folder)]));
+        assert!(!at("pm-qa-own-program", &[]));
+        assert!(at(dir.join(file).to_str().unwrap(), &[]));
+        assert!(!at(folder, &[]), "a folder is no program");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

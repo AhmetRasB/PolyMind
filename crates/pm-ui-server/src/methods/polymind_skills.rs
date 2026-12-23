@@ -1243,15 +1243,20 @@ fn transport_line(t: &McpTransport) -> (&'static str, String, Vec<String>) {
 type McpEntry = (String, Result<McpServerConfig, pm_mcp::BadServer>);
 
 fn mcp_entries(text: &str) -> Result<Vec<McpEntry>, RpcError> {
+    Ok(mcp_servers_of(text)?.into_iter().map(|s| (s.name, s.config)).collect())
+}
+
+fn mcp_servers_of(text: &str) -> Result<Vec<pm_mcp::ImportedServer>, RpcError> {
     let v: Value = serde_json::from_str(text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
     let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
     // wrapped, so that a server with a name like "mcp" is not taken for the list
-    Ok(pm_mcp::parse_import_each(&json!({ "mcpServers": servers }).to_string())?)
+    Ok(pm_mcp::parse_import_full(&json!({ "mcpServers": servers }).to_string())?)
 }
 
-/// What a window was shown by its last `mcpPreview` of a plugin: each server's whole configuration, never sent
-/// anywhere. An address or a variable that changed since is caught this way, not only a command line.
-type Shown = BTreeMap<String, String>;
+/// What a window was shown by its last `mcpPreview` of a plugin: each server's whole configuration, and the saved server
+/// with its name at that time. Never sent anywhere. An address or a variable that changed since is caught this way, not
+/// only a command line.
+type Shown = BTreeMap<String, (McpServerConfig, Option<McpServerConfig>)>;
 /// The window, the home folder and the plugin.
 type PreviewKey = (Option<String>, Option<PathBuf>, String);
 /// Newest last.
@@ -1262,46 +1267,55 @@ fn preview_key(ctx: &UiCtx, plugin: &str) -> PreviewKey {
     (crate::translate::request_connection(), ctx.deps.engine.home_dir(), plugin.to_string())
 }
 
-fn shown_of(entries: &[McpEntry]) -> Shown {
-    entries.iter().filter_map(|(n, c)| c.as_ref().ok().map(|c| (n.clone(), serde_json::to_string(c).unwrap_or_default()))).collect()
+fn shown_of(entries: &[McpEntry], saved: &[McpServerConfig]) -> Shown {
+    let config = |(n, c): &McpEntry| c.as_ref().ok().map(|c| (n.clone(), (c.clone(), saved.iter().find(|s| s.name == c.name).cloned())));
+    entries.iter().filter_map(config).collect()
 }
 
-async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, Vec<McpEntry>), RpcError> {
+/// The folder of an installed plugin, and the text of its `.mcp.json`.
+async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, String), RpcError> {
     let r = roots(ctx, None);
     let n = name.to_string();
-    let (dir, text) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), RpcError> {
+    tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), RpcError> {
         let info = sk::installed_plugin_dirs(&r).iter().filter_map(|d| sk::read_plugin(d).ok()).find(|i| i.name == n).ok_or_else(|| RpcError::invalid(format!("plugin not installed: {n}")))?;
         let text = info.mcp_json.clone().ok_or_else(|| RpcError::invalid("this plugin has no MCP servers"))?;
         Ok((info.dir, text))
     })
     .await
-    .map_err(blocking_err)??;
-    Ok((dir, mcp_entries(&text)?))
+    .map_err(blocking_err)?
 }
 
 async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "plugin").ok_or_else(|| RpcError::invalid("plugin required"))?;
-    let (dir, entries) = plugin_mcp(ctx, name).await?;
+    let key = preview_key(ctx, name);
+    // after a preview that fails there is nothing to confirm
+    PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner).retain(|(k, _)| *k != key);
+    let (dir, text) = plugin_mcp(ctx, name).await?;
+    let (mut entries, mut ignored) = (vec![], vec![]);
+    for s in mcp_servers_of(&text)? {
+        ignored.push(super::polymind_studio::ignored_review(&s.ignored));
+        entries.push((s.name, s.config));
+    }
     let servers = mcp_configs(ctx).await;
     let recorded = sk::read_install_meta(&dir).map(|m| m.mcp_imported).unwrap_or_default();
     let tr = crate::translate::prefers_turkish(ctx);
-    let key = preview_key(ctx, name);
     {
         let mut kept = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
         kept.retain(|(k, _)| *k != key);
         if kept.len() >= PREVIEWS_KEPT {
             kept.remove(0);
         }
-        kept.push((key, shown_of(&entries)));
+        kept.push((key, shown_of(&entries, &servers)));
     }
     Ok(json!({
         "plugin": name,
-        "servers": entries.iter().map(|(n, c)| match c {
+        "servers": entries.iter().zip(ignored).map(|((n, c), ignored)| match c {
             Ok(c) => {
                 let (kind, line, keys) = transport_line(&c.transport);
+                let url = super::polymind_studio::review_view(&c.transport).2;
                 let current = servers.iter().find(|s| s.name == c.name);
                 let imported = recorded.contains(n) && current.is_some_and(|s| is_plugins_server(s, name, &entries));
-                json!({ "name": n, "transport": kind, "commandLine": line, "keys": keys, "env": super::polymind_studio::env_review(&c.transport), "exists": current.is_some(), "imported": imported, "enabled": c.enabled, "problem": Value::Null, "ignoredAutoApprove": c.auto_approve })
+                json!({ "name": n, "transport": kind, "commandLine": line, "url": url, "runsProgram": super::polymind_studio::runs_program(&c.transport), "commandAvailable": super::polymind_studio::command_available(&c.transport), "keys": keys, "env": super::polymind_studio::env_review(&c.transport), "exists": current.is_some(), "imported": imported, "enabled": c.enabled, "timeoutSecs": c.timeout_secs, "problem": Value::Null, "ignoredSettings": ignored, "ignoredAutoApprove": c.auto_approve })
             }
             // (it cannot be imported, so its name is only ever shown)
             Err(why) => json!({ "name": pm_mcp::escape_hidden(n), "transport": "", "commandLine": "", "keys": [], "env": [], "exists": false, "imported": false, "enabled": false, "problem": super::polymind_studio::bad_server_text(why, tr), "problemCode": why.code() }),
@@ -1318,21 +1332,27 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if names.is_empty() {
         return Err(RpcError::invalid("select the servers to import (`names`)"));
     }
-    let (dir, entries) = plugin_mcp(ctx, name).await?;
+    let (dir, text) = plugin_mcp(ctx, name).await?;
+    let entries = mcp_entries(&text)?;
     let overwrite = p_bool(p, "overwrite") == Some(true);
     // The page sends back the command lines the user saw: the plugin's file may have changed since.
     let mut will_run: Vec<String> =
-        entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| matches!(c.transport, McpTransport::Stdio { .. })).map(|c| transport_line(&c.transport).1).collect();
+        entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| super::polymind_studio::runs_program(&c.transport)).map(|c| transport_line(&c.transport).1).collect();
     let mut seen = p_str_list(p, "confirmedCommands");
     will_run.sort();
     seen.sort();
     // ... and an address or a variable (NODE_OPTIONS, a proxy) must be the one this window was shown, too.
     let key = preview_key(ctx, name);
-    let now_is = shown_of(&entries);
+    // Held from reading the servers to saving them (a change of another window is not lost), not while they start.
+    let guard = ctx.config_lock.lock().await;
+    let saved = mcp_configs(ctx).await;
+    let now_is = shown_of(&entries, &saved);
     let reviewed = {
         let kept = PREVIEWS.lock().unwrap_or_else(PoisonError::into_inner);
         let shown = kept.iter().find(|(k, _)| *k == key).map(|(_, s)| s);
-        now_is.iter().filter(|(n, _)| names.contains(*n)).all(|(n, c)| shown.and_then(|s| s.get(n)) == Some(c))
+        // (without `overwrite` nothing is replaced: a server that is there now is answered with `exists`)
+        let same = |(c, old): &(McpServerConfig, Option<McpServerConfig>), n: &String| shown.and_then(|s| s.get(n)).is_some_and(|(sc, sold)| sc == c && (!overwrite || sold == old));
+        now_is.iter().filter(|(n, _)| names.contains(*n)).all(|(n, now)| same(now, n))
     };
     if will_run != seen || !reviewed {
         return Err(RpcError::invalid(STALE_COMMANDS));
@@ -1340,9 +1360,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let tr = crate::translate::prefers_turkish(ctx);
     let mut errors = vec![];
     let mut imported = vec![];
-    // Held from reading the servers to saving them (a change of another window is not lost), not while they start.
-    let guard = ctx.config_lock.lock().await;
-    let existing: HashSet<String> = mcp_configs(ctx).await.into_iter().map(|s| s.name).collect();
+    let existing: HashSet<String> = saved.into_iter().map(|s| s.name).collect();
     for (n, c) in entries.into_iter().filter(|(n, _)| names.contains(n)) {
         let mut c = match c {
             Ok(c) => c,
@@ -1439,6 +1457,45 @@ mod tests {
         let mut left: Vec<_> = mcp_configs(&ctx).await.into_iter().map(|c| (c.name, c.catalog_id)).collect();
         left.sort();
         assert_eq!(left, [("new".to_string(), Some("mine".to_string())), ("old".to_string(), Some("mine".to_string()))]);
+    }
+
+    /// An SSE server of a plugin runs a program; what the import replaces is part of the review; a failed preview counts
+    /// for nothing.
+    #[tokio::test]
+    async fn a_plugin_review_names_the_program_and_what_is_replaced() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let home = tempfile::tempdir().unwrap();
+        ctx.deps.engine.set_home_dir(Some(home.path().to_path_buf()));
+        let dir = home.path().join(".polymind/plugins/p");
+        write(&dir.join(".claude-plugin/plugin.json"), &json!({ "name": "p" }).to_string());
+        let doc = json!({ "mcpServers": { "s": { "type": "sse", "url": "https://h.invalid/sse", "disabled": true, "timeout": 7, "cwd": "/srv" } } }).to_string();
+        write(&dir.join(".mcp.json"), &doc);
+        let preview = json!({ "plugin": "p" });
+        let pv = mcp_preview(&ctx, &preview).await.unwrap()["servers"][0].clone();
+        let line = pv["commandLine"].as_str().unwrap();
+        assert!(line.starts_with("npx -y mcp-remote@") && line.contains(" https://h.invalid/sse "), "{line}");
+        assert_eq!((&pv["transport"], &pv["url"], &pv["runsProgram"]), (&json!("sse"), &json!("https://h.invalid/sse"), &json!(true)));
+        assert!(pv["commandAvailable"].is_boolean() && pv["timeoutSecs"] == 7 && pv["ignoredSettings"] == json!(["cwd"]), "{pv}");
+        let import = |lines: Value, overwrite: bool| json!({ "plugin": "p", "names": ["s"], "confirmed": true, "confirmedCommands": lines, "overwrite": overwrite });
+        let stale = |r: RpcResult| assert_eq!(r.unwrap_err().message, STALE_COMMANDS);
+        stale(mcp_import(&ctx, &import(json!([]), false)).await);
+        // another window saves a server of its own under this name
+        let mine = |arg: &str| McpServerConfig { name: "s".into(), transport: McpTransport::Stdio { command: "mine".into(), args: vec![arg.into()], env: Default::default() }, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: None };
+        ctx.deps.mcp.save(mine("1")).await.unwrap();
+        stale(mcp_import(&ctx, &import(json!([line]), true)).await);
+        assert_eq!(mcp_import(&ctx, &import(json!([line]), false)).await.unwrap()["errors"][0]["code"], "exists");
+        mcp_preview(&ctx, &preview).await.unwrap();
+        ctx.deps.mcp.save(mine("2")).await.unwrap();
+        stale(mcp_import(&ctx, &import(json!([line]), true)).await);
+        // a preview that fails
+        mcp_preview(&ctx, &preview).await.unwrap();
+        write(&dir.join(".mcp.json"), "{bad");
+        mcp_preview(&ctx, &preview).await.unwrap_err();
+        write(&dir.join(".mcp.json"), &doc);
+        stale(mcp_import(&ctx, &import(json!([line]), true)).await);
+        assert_eq!(mcp_configs(&ctx).await, [mine("2")]);
+        mcp_preview(&ctx, &preview).await.unwrap();
+        assert_eq!(mcp_import(&ctx, &import(json!([line]), true)).await.unwrap()["servers"][0]["name"], "s");
     }
 
     #[test]

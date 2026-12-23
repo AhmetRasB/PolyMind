@@ -21,6 +21,7 @@ import { errorMessage, type StudioGateway } from "./api.ts";
 import { categoryLabel, entryDescription, entryName, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
 import { ps, type StudioKey } from "./i18n.ts";
 import {
+  commandsToConfirm,
   firstCommandWord,
   foldSearch,
   isDestructiveTool,
@@ -32,10 +33,13 @@ import {
   mcpErrorHeadline,
   mcpViewSearch,
   pathParamProblem,
+  reviewLines,
+  runsProgram,
   switchBlocked,
   type ParsedImport,
+  type ReviewValue,
 } from "./mcp-logic.ts";
-import { EditServerDialog } from "./mcp-edit-dialog.tsx";
+import { EditServerDialog, ReviewLines, ReviewTarget } from "./mcp-edit-dialog.tsx";
 import type { McpEditSource } from "./mcp-edit.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
 
@@ -59,6 +63,8 @@ type McpServer = {
   error: string | null;
   stderrTail: string[];
   catalogId: string | null;
+  runsProgram?: boolean;
+  timeoutSecs?: number | null;
   /** What the Edit form starts from, secrets masked (newer servers). */
   edit?: McpEditSource;
 };
@@ -81,6 +87,7 @@ type CatalogEntry = {
   requires: string[];
   tags: string[];
   transport: string;
+  runsProgram?: boolean;
   params: CatalogParam[];
   installed: boolean;
   /** A server that was not installed from this entry already uses its name: installing replaces it. */
@@ -91,7 +98,11 @@ type InstallPreview = {
   transport: string;
   commandLine: string;
   url: string | null;
-  env: { kind: string; key: string; value: string; masked: boolean }[];
+  /** Starting it runs `commandLine` here; also true for SSE, which has a `url` too (newer servers). */
+  runsProgram?: boolean;
+  env: ReviewValue[];
+  enabled?: boolean;
+  timeoutSecs?: number | null;
   requires: string[];
   commandAvailable: boolean | null;
   /** A server with this name exists and is replaced, with its settings and approvals. */
@@ -103,22 +114,45 @@ type ImportEntry = {
   label?: string;
   /** Auto-approvals found in the paste: never imported, listed so the preview can say so. */
   ignoredAutoApprove?: string[];
+  /** Settings of the paste that nothing here follows, such as `cwd` (newer servers). */
+  ignoredSettings?: string[];
   transport: string;
+  /** Starting it runs `commandLine` here; also true for SSE, which has a `url` too (newer servers). */
+  runsProgram?: boolean;
   commandLine: string;
+  url?: string | null;
+  timeoutSecs?: number | null;
   enabled: boolean;
   replaces: boolean;
   commandAvailable: boolean | null;
   envKeys: string[];
   headerKeys: string[];
-  /** The variables or headers with their values, secrets masked (newer servers). */
-  env?: { key: string; value: string }[];
+  /** The variables or headers with their values, shown in full (newer servers). */
+  env?: ReviewValue[];
 };
 /** An entry the server cannot import, with the reason in the language of this window. */
 type InvalidEntry = { name: string; message: string };
 
 /** Variables or headers of an import: with values when the server gives them (NODE_OPTIONS can change what runs). */
-const envText = (s: ImportEntry): string =>
-  (s.env?.length ? s.env.map((e) => `${e.key}=${e.value}`) : [...s.envKeys, ...s.headerKeys]).map(visibleText).join(", ");
+function ImportEnv(props: { of: ImportEntry }) {
+  return (
+    <Show when={props.of.envKeys.length + props.of.headerKeys.length > 0}>
+      <span class="settings-row__desc">
+        {props.of.envKeys.length > 0 ? ps("mcp.importSetsEnv") : ps("mcp.importSendsHeaders")}
+        <ReviewLines lines={reviewLines(props.of.env, [...props.of.envKeys, ...props.of.headerKeys])} />
+      </span>
+    </Show>
+  );
+}
+
+/** The address of a server that runs a program and connects to an address through it (SSE). */
+function ImportAddress(props: { of: ImportEntry }) {
+  return (
+    <Show when={runsProgram(props.of) && props.of.url}>
+      {(url) => <span class="settings-row__desc studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(url()) })}</span>}
+    </Show>
+  );
+}
 
 /** The name to show for a server: hidden characters written out, so two look-alike names can be told apart. */
 const shownName = (s: { name: string; label?: string }): string => visibleText(s.label ?? s.name);
@@ -850,7 +884,7 @@ function InstallDialog(props: {
       label={ps("mcp.installTitle", { name: entryName(e().name, uiLang()) })}
       description={
         preview()
-          ? preview()?.transport === "stdio"
+          ? runsProgram(preview()!)
             ? ps("mcp.installLead")
             : ps("mcp.installLeadRemote")
           : e().params.length
@@ -957,22 +991,11 @@ function InstallDialog(props: {
       >
         {(p) => (
           <>
-            <div>
-              <p class="mcp-server-row__label">
-                {p().transport === "stdio" ? ps("mcp.willRun") : ps("mcp.willConnect")}
-              </p>
-              <Code label={p().transport === "stdio" ? ps("mcp.command") : ps("mcp.url")}>{visibleText(p().url ?? p().commandLine)}</Code>
-            </div>
+            <ReviewTarget of={p()} runLabel={ps("mcp.willRun")} />
             <Show when={p().env.length > 0}>
-              <ul class="studio-env">
-                <For each={p().env}>
-                  {(row) => (
-                    <li>
-                      {row.key}={row.value}
-                    </li>
-                  )}
-                </For>
-              </ul>
+              <div class="studio-env">
+                <ReviewLines lines={reviewLines(p().env, [])} />
+              </div>
             </Show>
             <Show when={p().replaces}>
               <p class="studio-note studio-warn-text">{ps("mcp.importReplaces")}</p>
@@ -1036,7 +1059,7 @@ function ImportDialog(props: {
     }
   }
   const chosen = () => (entries() ?? []).filter((s) => selected()[s.name]);
-  const chosenCommands = () => chosen().filter((s) => s.transport === "stdio");
+  const chosenCommands = () => chosen().filter(runsProgram);
   // Plain flag, not the signal: two clicks in one tick must import once.
   let importing = false;
   async function confirm() {
@@ -1051,7 +1074,7 @@ function ImportDialog(props: {
         json: parsed()?.json ?? text(),
         confirmed: true,
         names: chosen().map((s) => s.name),
-        confirmedCommands: chosenCommands().map((s) => s.commandLine),
+        confirmedCommands: commandsToConfirm(chosen()),
       });
       props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0) + refused().length);
     } catch (err) {
@@ -1195,24 +1218,23 @@ function ImportDialog(props: {
               <div class="studio-import-warn" role="alert" data-testid="mcp-import-review">
                 <strong>{ps("mcp.importRunTitle")}</strong>
                 <span>{ps("mcp.importRunText")}</span>
+                <span data-testid="mcp-review-secrets-note">{ps("mcp.reviewShowsSecrets")}</span>
                 <ul class="studio-env">
                   <For each={chosenCommands()}>
                     {(s) => (
                       <li>
                         <strong class="studio-isolate">{shownName(s)}</strong>: <code class="studio-isolate">{visibleText(s.commandLine)}</code>
-                        <Show when={s.envKeys.length > 0}> {ps("mcp.env", { keys: envText(s) })}</Show>
+                        <ImportAddress of={s} />
+                        <ImportEnv of={s} />
                       </li>
                     )}
                   </For>
-                  <For each={chosen().filter((s) => s.transport !== "stdio")}>
+                  <For each={chosen().filter((s) => !runsProgram(s))}>
                     {(s) => (
                       <li>
                         <strong class="studio-isolate">{shownName(s)}</strong>:{" "}
                         <span class="studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(s.commandLine) })}</span>
-                        <Show when={s.headerKeys.length > 0}>
-                          {" "}
-                          {ps("mcp.importSendsHeaders", { keys: envText(s) })}
-                        </Show>
+                        <ImportEnv of={s} />
                       </li>
                     )}
                   </For>
@@ -1279,12 +1301,13 @@ function ImportDialog(props: {
                         </span>
                       </span>
                       <Show
-                        when={s().transport === "stdio"}
+                        when={runsProgram(s())}
                         fallback={
                           <span class="settings-row__desc">{ps("mcp.importRemoteLine", { url: visibleText(s().commandLine) })}</span>
                         }
                       >
                         <code class="settings-row__desc studio-isolate">{visibleText(s().commandLine)}</code>
+                        <ImportAddress of={s()} />
                         <Show when={s().commandAvailable === false}>
                           <span class="settings-row__desc studio-warn-text">
                             {ps("mcp.missingCommand", { cmd: firstCommandWord(s().commandLine) })}
@@ -1296,13 +1319,15 @@ function ImportDialog(props: {
                           {ps("mcp.importAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
-                      <Show when={s().envKeys.length + s().headerKeys.length > 0}>
+                      <Show when={(s().ignoredSettings ?? []).length > 0}>
                         <span class="settings-row__desc">
-                          {s().envKeys.length
-                            ? ps("mcp.env", { keys: envText(s()) })
-                            : ps("mcp.headers", { keys: envText(s()) })}
+                          {ps("mcp.importSettingsIgnored", { names: (s().ignoredSettings ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
+                      <Show when={s().timeoutSecs}>
+                        {(n) => <span class="settings-row__desc">{ps("mcp.importTimeout", { n: n() })}</span>}
+                      </Show>
+                      <ImportEnv of={s()} />
                     </span>
                   </label>
                 )}

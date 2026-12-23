@@ -46,6 +46,23 @@ import {
 } from "./config-state-model.ts";
 import { requestConfigWithYoloAcknowledgement } from "./config-yolo-acknowledgement.ts";
 
+/**
+ * POLYMIND: what the server did differently from what was asked (for example a tool server written into the settings
+ * is saved switched off, code MCP_SAVED_OFF). The text is already in the window's language.
+ */
+function showServerNotices(ack: unknown): void {
+  const notices = (ack as { notices?: unknown } | null)?.notices;
+  if (!Array.isArray(notices)) {
+    return;
+  }
+  for (const notice of notices) {
+    const message = (notice as { message?: unknown } | null)?.message;
+    if (typeof message === "string" && message.trim()) {
+      showToast({ severity: "warning", message });
+    }
+  }
+}
+
 export async function refreshDraft(
   state: RuntimeConfigState,
   refreshConnectionState: () => Promise<boolean>,
@@ -539,6 +556,7 @@ export async function submitConfigDraft(
       mode === "apply" ? "config.apply" : "config.set",
       { raw, baseHash, ...(mode === "apply" ? { sessionKey: state.applySessionKey } : {}) },
     );
+    showServerNotices(ack);
     onSubmitted?.({ ...submitted, ack });
     if (!isCurrent()) {
       return false;
@@ -679,6 +697,7 @@ export async function patchConfig(
       note: options.note,
       ...(options.replacePaths?.length ? { replacePaths: options.replacePaths } : {}),
     });
+    showServerNotices(ack);
     const receipt = {
       config: ack.noop === true ? currentConfig : ack.config,
       hash: ack.noop === true ? baseHash : ack.hash,

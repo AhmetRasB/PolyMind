@@ -986,11 +986,23 @@ pub fn has_mask(text: &str) -> bool {
     text.contains("\u{2022}\u{2022}\u{2022}") || text.contains(REDACTED)
 }
 
+/// The signs a hidden value is written with: stars and dots, also the wide and small ones.
+fn is_mask_sign(c: char) -> bool {
+    matches!(c, '*' | '\u{FF0A}' | '\u{204E}' | '\u{2217}' | '\u{2731}' | '\u{FE61}' | '\u{2022}' | '\u{25CF}' | '\u{26AB}' | '\u{2B24}' | '\u{2219}' | '\u{22C5}' | '\u{00B7}' | '\u{30FB}')
+}
+
 /// Whether the value of a variable or header only stands for a hidden one, in any of the ways Polymind and others write
-/// it (`***`, `[redacted]`, `Bearer ***`). The saved list's own mark counts: it would take the secret stored under it.
+/// it (`***`, `[redacted]`, `Bearer ***`, `<hidden>`), whatever the letter case and the spaces around it. The saved
+/// list's own mark counts: it would take the secret stored under it. `xxxx` does not: it may be a real value.
 pub fn is_placeholder(value: &str) -> bool {
-    let last = value.split_whitespace().last().unwrap_or_default();
-    has_mask(value) || value == crate::vault::SENTINEL || (last.len() >= 3 && last.chars().all(|c| c == '*')) || ["[redacted]", "<redacted>"].iter().any(|r| last.eq_ignore_ascii_case(r))
+    const WORDS: [&str; 4] = ["[redacted]", "<redacted>", "[hidden]", "<hidden>"];
+    let value = value.trim();
+    let words: Vec<&str> = value.split_whitespace().collect();
+    let last = words.last().copied().unwrap_or_default();
+    let signs = |s: &str| s.chars().count() >= 3 && s.chars().all(is_mask_sign);
+    // `* * *`; five to seven single stars are a time table ("every minute")
+    let time_table = (5..=7).contains(&words.len()) && words.iter().all(|w| *w == "*");
+    has_mask(value) || value.eq_ignore_ascii_case(crate::vault::SENTINEL) || signs(last) || (signs(&words.concat()) && !time_table) || WORDS.iter().any(|r| last.eq_ignore_ascii_case(r))
 }
 
 /// `name=***` or `name: ***` with a secret name.
@@ -1321,6 +1333,12 @@ mod tests {
             assert_eq!(args_have_placeholder(&args(&given)), found, "{given:?}");
         }
         assert!(is_placeholder("@keychain") && !is_placeholder("me@keychain"));
+        for v in ["@KEYCHAIN", " @keychain", "@keychain\n", " *** ", "* * *", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}", "\u{2022} \u{2022} \u{2022}", "Bearer \u{25CF}\u{25CF}\u{25CF}", "<hidden>", "<HIDDEN>", "[Hidden]", " [REDACTED] "] {
+            assert!(is_placeholder(v), "{v:?}");
+        }
+        for v in ["xxxx", "XXXX", "", " ", "**", "*", "* * * * *", "0 0 * * *", "src/**", "hidden", "a***", "..."] {
+            assert!(!is_placeholder(v), "{v:?}");
+        }
     }
 
     #[test]

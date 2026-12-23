@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import {
   addPending,
+  commandsToConfirm,
   endPending,
   firstCommandWord,
   foldSearch,
@@ -11,6 +12,8 @@ import {
   newToolNames,
   parseMcpImport,
   pathParamProblem,
+  reviewLines,
+  runsProgram,
   serverDomId,
   switchBlocked,
   toolWords,
@@ -118,8 +121,34 @@ describe("firstCommandWord", () => {
     expect(firstCommandWord("npx -y @scope/server /tmp")).toBe("npx");
     expect(firstCommandWord('"C:\\Program Files\\nodejs\\npx.cmd" -y x')).toBe("C:\\Program Files\\nodejs\\npx.cmd");
     expect(firstCommandWord('"/opt/my \\"tool\\"/bin" --serve')).toBe('/opt/my "tool"/bin');
+    // a review doubles a typed backslash (S2-243)
+    expect(firstCommandWord('"C:\\\\Program Files\\\\x.exe" --y')).toBe("C:\\Program Files\\x.exe");
+    expect(firstCommandWord('"C:\\\\my \\"x\\"\\\\" --y')).toBe('C:\\my "x"\\');
     expect(firstCommandWord("uvx")).toBe("uvx");
     expect(firstCommandWord("")).toBe("");
+  });
+});
+
+describe("tool server reviews", () => {
+  const sse = { transport: "sse", runsProgram: true, commandLine: "npx -y mcp-remote https://h.invalid/sse" };
+  const http = { transport: "http", runsProgram: false, commandLine: "https://h.invalid/mcp" };
+  const stdio = { transport: "stdio", runsProgram: true, commandLine: "uvx a" };
+
+  it("confirm the command line of every server that runs a program, SSE too", () => {
+    expect(commandsToConfirm([sse, http, stdio])).toEqual([sse.commandLine, stdio.commandLine]);
+  });
+
+  it("go by the connection type when an older server does not say what runs", () => {
+    expect(runsProgram({ transport: "stdio" })).toBe(true);
+    expect(runsProgram({ transport: "sse" })).toBe(false);
+    expect(runsProgram({ transport: "http" })).toBe(false);
+  });
+
+  it("give each variable or header its own line (S2-242)", () => {
+    expect(reviewLines([{ key: "A", value: "1, B=2" }, { key: "C", value: "3" }], ["A", "C"])).toEqual(["A=1, B=2", "C=3"]);
+    expect(reviewLines([{ key: "Authorization", value: "Bearer x", variable: "H0" }], [])).toEqual(["Authorization (H0)=Bearer x"]);
+    expect(reviewLines(undefined, ["A", "B"])).toEqual(["A", "B"]);
+    expect(reviewLines([{ key: "A", value: "x\u202Ey" }], [])).toEqual(["A=x\\u{202E}y"]);
   });
 });
 

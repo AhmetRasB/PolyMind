@@ -120,9 +120,16 @@
   margin: 0;
   padding: 0;
   list-style: none;
+  /* a long value wraps inside the dialog instead of running out of it */
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-family: var(--mono);
   font-size: var(--control-ui-text-xs);
   color: var(--muted-strong);
+}
+
+.studio-dialog .studio-env > li {
+  min-width: 0;
 }
 
 .studio-tool {
@@ -721,6 +728,15 @@
 /* Names and command lines from pasted configs: right-to-left marks inside them cannot reorder the text around. */
 .studio-isolate {
   unicode-bidi: isolate;
+}
+
+/* one variable or header of a review; where a long value wraps, the next line is set in, so it is not read as another */
+.studio-env-line {
+  display: block;
+  padding-inline-start: 2em;
+  text-indent: -2em;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 
 .studio-warn-text {

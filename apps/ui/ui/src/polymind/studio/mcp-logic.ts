@@ -214,14 +214,43 @@ export function newToolNames(seen: readonly string[] | undefined, current: reado
 
 // ------------------------------------------------------------ command line
 
-/** The program of a displayed command line: `"C:\Program Files\x.exe" --y` -> `C:\Program Files\x.exe`. */
+/** The program of a command line in a review: `"C:\\Program Files\\x.exe" --y` -> `C:\Program Files\x.exe`. */
 export function firstCommandWord(commandLine: string): string {
   const line = commandLine.trim();
   const quoted = /^"((?:[^"\\]|\\.)*)"/u.exec(line);
   if (quoted) {
-    return quoted[1]!.replace(/\\"/gu, '"');
+    return quoted[1]!.replace(/\\(["\\])/gu, "$1");
   }
   return line.split(/\s+/u)[0] ?? "";
+}
+
+// ------------------------------------------------------------ reviews
+
+type Runnable = { transport: string; runsProgram?: boolean };
+
+/**
+ * Whether starting this server runs a program here, so that its command line is shown and confirmed. An SSE server
+ * does too: it is reached through a bridge program. Older servers do not say it; there only command servers count.
+ */
+export function runsProgram(s: Runnable): boolean {
+  return s.runsProgram ?? s.transport === "stdio";
+}
+
+/** The command lines an import must send back as confirmed: one for each chosen server that runs a program. */
+export function commandsToConfirm(chosen: readonly (Runnable & { commandLine: string })[]): string[] {
+  return chosen.filter(runsProgram).map((s) => s.commandLine);
+}
+
+/** A variable or header in a review. `variable`: the variable that carries a header to the bridge program. */
+export type ReviewValue = { key: string; value: string; variable?: string };
+
+/**
+ * The variables or headers of a review, one text for each. They are shown on a line of their own and never joined: a
+ * value such as `1, B=2` would look like a second variable. `names`: what is known when the server sends no values.
+ */
+export function reviewLines(env: readonly ReviewValue[] | undefined, names: readonly string[]): string[] {
+  const lines = env?.length ? env.map((e) => `${e.key}${e.variable ? ` (${e.variable})` : ""}=${e.value}`) : names;
+  return lines.map(visibleText);
 }
 
 // ------------------------------------------------------------ element ids

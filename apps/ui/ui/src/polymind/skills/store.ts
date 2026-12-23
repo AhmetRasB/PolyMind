@@ -4,6 +4,7 @@ import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
+import type { ReviewValue } from "../studio/mcp-logic.ts";
 import { skillErrorCode, type SkillErrorCode } from "./logic.ts";
 import { tl, type SkillStringKey } from "./strings.ts";
 
@@ -55,7 +56,30 @@ export type CatalogEntry = {
 };
 export type CollectionView = { id: string; name: string; owner: string | null; origin: string; url: string | null; plugins: CatalogEntry[] };
 
-export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; /** Variables or headers with their values, secrets masked (newer servers). */ env?: { key: string; value: string }[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null; problemCode?: string; /** Auto-approvals in the plugin's file: never imported. */ ignoredAutoApprove?: string[] };
+export type McpServerPreview = {
+  name: string;
+  transport: string;
+  commandLine: string;
+  /** Where it connects to; an SSE server has an address and a command (newer servers). */
+  url?: string | null;
+  /** Starting it runs `commandLine` here; also true for SSE (newer servers). */
+  runsProgram?: boolean;
+  /** Whether that program is on this computer; null for a server that is only connected to (newer servers). */
+  commandAvailable?: boolean | null;
+  keys: string[];
+  /** Variables or headers with their values, shown in full (newer servers). */
+  env?: ReviewValue[];
+  exists: boolean;
+  imported: boolean;
+  enabled: boolean;
+  timeoutSecs?: number | null;
+  problem: string | null;
+  problemCode?: string;
+  /** Settings of the plugin's file that nothing here follows, such as `cwd` (newer servers). */
+  ignoredSettings?: string[];
+  /** Auto-approvals in the plugin's file: never imported. */
+  ignoredAutoApprove?: string[];
+};
 export type InstallResult =
   | { kind: "plugin"; plugin: PluginView; warnings: string[] }
   | { kind: "marketplace"; id: string; name: string; plugins: number };

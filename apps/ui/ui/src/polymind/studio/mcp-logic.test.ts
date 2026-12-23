@@ -39,6 +39,14 @@ describe("parseMcpImport", () => {
     ]);
     expect(Object.keys(JSON.parse(res.json).mcpServers)).toEqual(["fs", "remote"]);
   });
+  it("leaves out only the entry whose name has hidden characters", () => {
+    for (const mark of ["\u202E", "\u3164", "\u00AD", "\u{E0041}"]) {
+      const res = parseMcpImport(JSON.stringify({ mcpServers: { good: { command: "npx" }, [`b${mark}d`]: { command: "npx" } } }));
+      expect(res.valid.map((v) => v.name)).toEqual(["good"]);
+      expect(res.invalid).toEqual([{ name: `b${mark}d`, reason: "hiddenName" }]);
+      expect(Object.keys(JSON.parse(res.json).mcpServers)).toEqual(["good"]);
+    }
+  });
   it("reads the other common layouts", () => {
     expect(parseMcpImport('{"servers":{"a":{"command":"uvx","args":["x"]}}}').valid).toHaveLength(1);
     expect(parseMcpImport('{"a":{"command":["node","x.js"]},"b":{"url":"http://localhost:1/mcp"}}').valid).toHaveLength(2);

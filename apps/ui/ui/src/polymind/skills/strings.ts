@@ -102,6 +102,8 @@ const S = {
   mcpImported: ["imported", "içe aktarıldı"],
   mcpProblem: ["cannot be used as is: {why}", "olduğu gibi kullanılamaz: {why}"],
   mcpNeedsSetup: ["Fill in the address in the plugin's .mcp.json first (it ships empty).", "Önce eklentinin .mcp.json dosyasında adresi doldurun (boş geliyor)."],
+  mcpEnv: ["Sets environment variables: {keys}", "Ortam değişkenlerini ayarlar: {keys}"],
+  mcpHeaders: ["Sends headers: {keys}", "Şu üst bilgileri gönderir: {keys}"],
   mcpAutoIgnored: ["Not taken over: automatic approval for {tools}. You approve tools yourself.", "Alınmadı: {tools} için otomatik onay. Araçları siz onaylarsınız."],
   mcpChanged: ["The plugin's file changed since you opened this list. Review the servers again.", "Bu listeyi açtığınızdan beri eklentinin dosyası değişti. Sunucuları yeniden inceleyin."],
   mcpRun: ["Run {n} selected", "Seçilen {n} sunucuyu çalıştır"],

@@ -55,7 +55,7 @@ export type CatalogEntry = {
 };
 export type CollectionView = { id: string; name: string; owner: string | null; origin: string; url: string | null; plugins: CatalogEntry[] };
 
-export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null; /** Auto-approvals in the plugin's file: never imported. */ ignoredAutoApprove?: string[] };
+export type McpServerPreview = { name: string; transport: string; commandLine: string; keys: string[]; /** Variables or headers with their values, secrets masked (newer servers). */ env?: { key: string; value: string }[]; exists: boolean; imported: boolean; enabled: boolean; problem: string | null; problemCode?: string; /** Auto-approvals in the plugin's file: never imported. */ ignoredAutoApprove?: string[] };
 export type InstallResult =
   | { kind: "plugin"; plugin: PluginView; warnings: string[] }
   | { kind: "marketplace"; id: string; name: string; plugins: number };
@@ -190,7 +190,8 @@ export const setSkillEnabled = (key: string, enabled: boolean) => call(METHOD.se
 export const addMarketplace = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.marketAdd, source);
 export const removeMarketplace = (id: string) => call(METHOD.marketRemove, { id });
 export const mcpPreview = (plugin: string) => call<{ servers: McpServerPreview[] }>(METHOD.mcpPreview, { plugin });
-/** `confirmedCommands`: the command lines the user saw. The server refuses when the plugin's file changed meanwhile. */
+/** `confirmedCommands`: the command lines the user saw. The server refuses (`commands_changed`) when these, an address
+ * or a variable are not what its last `mcpPreview` showed this window. */
 export const mcpImport = (plugin: string, names: string[], confirmedCommands: string[]) =>
   call<{ servers: { name: string; state: string; error?: string | null; toolCount: number }[]; errors: { name: string; message: string }[] }>(METHOD.mcpImport, {
     plugin,

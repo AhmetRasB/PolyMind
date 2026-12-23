@@ -9,6 +9,7 @@ import { SettingsEmpty, SettingsPage, SettingsSection } from "../../components/s
 import { SettingsWorkspace } from "../../components/solid/settings-workspace.tsx";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
+import { helloMaxPayload } from "../common/frame-limit.ts";
 import { openChatSession } from "../common/open-session.ts";
 import { errorMessage, formatBytes, useStudioGateway, type StudioGateway } from "../studio/api.ts";
 import { Badge, ErrorNote, Field, SearchField, StudioDialog } from "../studio/ui.tsx";
@@ -133,6 +134,11 @@ export function MeetingsPage(props: { search?: string }) {
       select("");
       setGone(true);
       void loadList();
+      return;
+    }
+    // Cancelled while the file was still being saved: the user (maybe in another window) asked for it.
+    if (serverCode(e) === "TRANSCRIPTION_CANCELLED") {
+      showToast({ message: serverError(e), severity: "info" });
       return;
     }
     showToast({ message: pm("common.failed", { message: serverError(e) }), severity: "error" });
@@ -1281,7 +1287,7 @@ function TranscriptSection(props: {
       return;
     }
     // the frame limit of the connection, not only the server's 64 MB: a bigger frame closes the socket (S2-80)
-    const limit = audioUploadLimit((gw.app.gateway.snapshot.hello as { policy?: { maxPayload?: unknown } } | null | undefined)?.policy?.maxPayload);
+    const limit = audioUploadLimit(helloMaxPayload(gw.app.gateway.snapshot.hello));
     if (file.size > limit) {
       showToast({ message: pm("audio.tooBig", { max: formatBytes(limit) }), severity: "error" });
       return;
@@ -1359,8 +1365,11 @@ function TranscriptSection(props: {
   };
   async function cancel() {
     try {
-      const res = await gw.call<{ meeting: Meeting }>("polymind.meetings.cancelTranscription", { id: m().id });
+      const res = await gw.call<{ meeting: Meeting; cancelled?: boolean }>("polymind.meetings.cancelTranscription", { id: m().id });
       props.onChange(res.meeting);
+      if (res.cancelled === false) {
+        showToast({ message: pm("audio.cancelNothing"), severity: "info" });
+      }
     } catch (e) {
       props.fail(e);
     }

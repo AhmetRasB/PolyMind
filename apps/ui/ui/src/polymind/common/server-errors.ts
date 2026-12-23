@@ -179,8 +179,8 @@ const CODE_TEXT: Record<string, Text> = {
   ],
   provider_id_reserved: ["That id is reserved by Polymind. Pick another id.", "Bu kimlik Polymind'e ayrılmış. Başka bir kimlik seçin."],
   url_has_password: [
-    "Leave the user name and password out of the address. Put the key in the key field.",
-    "Adrese kullanıcı adı ve parola yazmayın. Anahtarı anahtar alanına girin.",
+    "Leave user names, passwords and keys out of the address. Put the key in the key field.",
+    "Adrese kullanıcı adı, parola ya da anahtar yazmayın. Anahtarı anahtar alanına girin.",
   ],
   name_hidden_chars: [
     "The name contains invisible or text-direction characters. Type it again.",
@@ -215,6 +215,38 @@ const CODE_TEXT: Record<string, Text> = {
   private_network_url: [
     "The outgoing address must be on the public internet, not this computer or a private network.",
     "Giden adres genel internette olmalı; bu bilgisayar ya da özel bir ağ olamaz.",
+  ],
+  address_masked: [
+    "Part of this address is hidden (••••••), so a changed address cannot be saved. Type the whole address again.",
+    "Bu adresin bir bölümü gizli (••••••); bu yüzden değiştirilen adres kaydedilemiyor. Adresin tamamını yeniden yazın.",
+  ],
+  MCP_VALUE_NEEDED: [
+    "Part of what you changed is hidden (••••••). Type the hidden values again.",
+    "Değiştirdiğiniz yerin bir bölümü gizli (••••••). Gizli değerleri yeniden yazın.",
+  ],
+  MODEL_NAME_TAKEN: [
+    "A model with that name is already installed. Pick another name.",
+    "Bu adda bir model zaten kurulu. Başka bir ad seçin.",
+  ],
+  NOT_AUDIO: ["This file is not audio or video.", "Bu dosya ses ya da video değil."],
+  TRANSCRIPTION_CANCELLED: ["The transcription was cancelled.", "Yazıya dökme iptal edildi."],
+  installed_copy: [
+    "This folder is the installed copy of a plugin. Choose the folder the plugin came from.",
+    "Bu klasör, kurulu bir eklentinin kopyası. Eklentinin geldiği klasörü seçin.",
+  ],
+  server_name_empty: ["A server in the JSON has no name.", "JSON'daki bir sunucunun adı yok."],
+  server_name_hidden: [
+    "A server's name has invisible or text-direction characters. Rename it.",
+    "Bir sunucunun adında görünmeyen ya da yazı yönünü değiştiren karakterler var. Adını değiştirin.",
+  ],
+  server_not_object: ["A server in the JSON is not a server entry.", "JSON'daki bir kayıt, sunucu kaydı değil."],
+  server_no_command_or_url: [
+    "A server needs a \"command\" (the program to run) or a \"url\" (the address to connect to).",
+    "Bir sunucuda \"command\" (çalışacak program) ya da \"url\" (bağlanılacak adres) olmalı.",
+  ],
+  bad_fallback: [
+    "One of the fallback models is not written as provider/model.",
+    "Yedek modellerden biri sağlayıcı/model biçiminde yazılmamış.",
   ],
   key_not_ascii: [
     "That does not look like an API key: keys use only plain English letters, digits and signs.",
@@ -293,6 +325,15 @@ const UNKNOWN_PROVIDER_IDS: Text = [
   "Polymind bu sağlayıcıları tanımıyor: {refs}. Sağlayıcı kimliklerini kullanın, örneğin groq ya da gemini.",
 ];
 
+const INVALID_CONFIG: Text = [
+  "The settings were not saved: a value is not valid or not known.",
+  "Ayarlar kaydedilmedi: bir değer geçerli değil ya da tanınmıyor.",
+];
+const INVALID_CONFIG_AT: Text = [
+  "The settings were not saved: the value of {refs} is not valid, or Polymind does not know that setting.",
+  "Ayarlar kaydedilmedi: {refs} değeri geçerli değil ya da Polymind bu ayarı tanımıyor.",
+];
+
 const UNKNOWN_MODEL: Text = [
   "That model is not known to Polymind. Pick one from the list.",
   "Bu model Polymind'de tanınmıyor. Listeden bir model seçin.",
@@ -321,12 +362,16 @@ export function serverCodeText(error: unknown, lang: ErrorLang = getLocale() ===
   if (!code) {
     return null;
   }
-  const details = (error as { details: { refs?: unknown; providers?: unknown } }).details;
+  const details = (error as { details: { refs?: unknown; providers?: unknown; issues?: unknown } }).details;
   if (code === "unknown_model") {
     return namingText(details.refs, UNKNOWN_MODEL, UNKNOWN_MODEL_REFS, lang);
   }
   if (code === "unknown_provider") {
     return namingText(details.providers, UNKNOWN_PROVIDER, UNKNOWN_PROVIDER_IDS, lang);
+  }
+  if (code === "invalid_config") {
+    const paths = Array.isArray(details.issues) ? details.issues.map((i) => (i as { path?: unknown } | null)?.path) : null;
+    return namingText(paths, INVALID_CONFIG, INVALID_CONFIG_AT, lang);
   }
   const more = SERVER_SAYS_MORE[code];
   const message = (error as { message?: unknown }).message;

@@ -9,6 +9,13 @@ describe("friendlyRunError", () => {
     expect(text).not.toMatch(/rate limited/i);
     expect(text).toContain("Accounts & models");
   });
+  it("explains a model whose provider is off or whose app is missing", () => {
+    const text = friendlyRunError(
+      "Model error: model not found: all 0 attempt(s) failed. Skipped 1 model(s) (the provider is switched off: 1). That provider is switched off or its app is not installed; turn it on in Settings or pick another model.",
+    );
+    expect(text).toMatch(/^The provider of this model is switched off/);
+    expect(text).not.toContain("attempt");
+  });
   it("names the model when known", () => {
     expect(friendlyRunError(raw, "grok")).toContain("grok");
   });

@@ -11,7 +11,9 @@ import { handleNavigationClick } from "../../lib/navigation-click.ts";
 import {
   addKey,
   advertised,
+  aliases,
   clis,
+  defaults,
   deleteCustom,
   errorText,
   fail,
@@ -45,6 +47,7 @@ import {
   providerExperimental,
   providerMediaOnly,
   providerStatus,
+  providerUsers,
   sanitizeDescription,
   searchMatches,
   testFailureText,
@@ -445,7 +448,14 @@ function ProviderRow(props: { p: ProviderView }) {
     }
     deleteRunning = true;
     try {
-      if (!(await askConfirm(ta("customDeleteConfirm", { name: props.p.displayName }), ta("customDelete")))) {
+      const users = providerUsers(props.p.id, aliases(), defaults());
+      const question = [
+        ta("customDeleteConfirm", { name: props.p.displayName }),
+        ...(users.defaultModel ? [ta("customDeleteDefault")] : []),
+        ...(users.planModel ? [ta("customDeletePlan")] : []),
+        ...(users.aliases.length > 0 ? [ta("presetDeleteInUse", { users: users.aliases.join(", ") })] : []),
+      ].join(" ");
+      if (!(await askConfirm(question, ta("customDelete")))) {
         return;
       }
       setDeleting(true);

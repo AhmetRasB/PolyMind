@@ -66,7 +66,7 @@ function fakeApp() {
   };
   return {
     gateway: {
-      snapshot: { client, phase: "connected", hello: { features: { methods: [] } } },
+      snapshot: { client, phase: "connected", hello: { features: { methods: [] }, policy: { maxPayload: 1024 * 1024 } } },
       subscribe: () => () => undefined,
       subscribeEvents: (h: (f: Frame) => void) => {
         gatewayListeners.add(h);
@@ -233,6 +233,18 @@ describe("conversation", () => {
     solidFlush();
     expect(store.phase()).toBe("idle");
     expect(store.isActive()).toBe(false);
+  });
+
+  it("does not send a recording that is larger than one frame may be", async () => {
+    const store = await loadStore();
+    await store.loadState();
+    store.startConversation();
+    await flush();
+    captures[0]!.resolve({ ...speech(), blob: new Blob([new Uint8Array(1024 * 1024)], { type: "audio/webm" }) });
+    await vi.waitFor(() => expect(store.isActive()).toBe(false));
+    expect(calls.some((c) => c.method === "polymind.talk.transcribe")).toBe(false);
+    expect(store.notice()?.tone).toBe("danger");
+    expect(store.notice()?.text).toMatch(/too long/);
   });
 
   it("leaves no empty answer bubble when the chat refuses the message", async () => {

@@ -62,6 +62,10 @@ export function friendlyRunError(raw: string, model?: string, kind?: string): st
   if (/provider is not set up in polymind/u.test(lower) || /skipped \d+ model\(s\) \(unknown provider: \d+\)/u.test(lower)) {
     return model ? ct("err.providerGoneNamed", { model }) : ct("err.providerGone");
   }
+  // pm-router routing.rs: a model named by hand whose provider is off, or whose sign-in app is not on this computer
+  if (lower.includes("that provider is switched off or its app is not installed")) {
+    return ct("err.providerOff");
+  }
   const attempts = attemptCount(lower);
   // When real calls were made, the skipped models (no key, cooling down) are not why the run failed: the answer must
   // come from the call errors, not from "no key is added".

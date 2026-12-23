@@ -49,6 +49,18 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "collection_name",
     "collection_indexing",
     "unknown_collection",
+    "address_masked",
+    "MCP_VALUE_NEEDED",
+    "MODEL_NAME_TAKEN",
+    "NOT_AUDIO",
+    "TRANSCRIPTION_CANCELLED",
+    "installed_copy",
+    "server_name_empty",
+    "server_name_hidden",
+    "server_not_object",
+    "server_no_command_or_url",
+    "bad_fallback",
+    "invalid_config",
   ];
 
   it.each(codes)("%s has its own English and Turkish text, whatever the server wrote", (code: string) => {
@@ -74,6 +86,12 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     const tr = coded("bad_model_name", "'a/../b' bir model adı değil");
     expect(serverCodeText(tr, "tr")).toBe("'a/../b' bir model adı değil");
     expect(serverCodeText(tr, "en")).toMatch(/^One of the model names/);
+  });
+
+  it("names the setting a refused settings save is about", () => {
+    const e = coded("invalid_config", "invalid config: ui.theme: unknown setting", { issues: [{ path: "ui.theme", message: "unknown setting" }] });
+    expect(serverCodeText(e, "en")).toContain("ui.theme");
+    expect(serverCodeText(e, "tr")).toMatch(/ui\.theme değeri geçerli değil/);
   });
 
   it("words the key codes the add forms meet", () => {

@@ -1,12 +1,14 @@
 // POLYMIND: Studio > Tools pure helpers: JSON import validation (per entry, plain reasons) and the list of tool names
 // that change things and therefore never get a one-click auto-approve switch.
 
+import { visibleText } from "../common/visible-text.ts";
 import { foldSearchText } from "../../lib/search-fold.ts";
 
 // ------------------------------------------------------------------ JSON import
 
 export type ImportIssueReason =
   | "emptyName"
+  | "hiddenName"
   | "notObject"
   | "noCommandOrUrl"
   | "needsAddress"
@@ -57,6 +59,10 @@ function checkEntry(
 ): { ok: true; command: string | null; address: string | null } | { ok: false; reason: ImportIssueReason } {
   if (!name.trim()) {
     return { ok: false, reason: "emptyName" };
+  }
+  // The server refuses the whole paste for one such name: leave only this entry out.
+  if (visibleText(name.trim()) !== name.trim()) {
+    return { ok: false, reason: "hiddenName" };
   }
   if (!isRecord(v)) {
     return { ok: false, reason: "notObject" };

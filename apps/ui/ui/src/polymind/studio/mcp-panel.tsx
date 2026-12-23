@@ -1,6 +1,7 @@
 // POLYMIND: Studio > Tools. Installed MCP servers, the marketplace, JSON import.
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { serverCodeText } from "../common/server-errors.ts";
 import { visibleText } from "../common/visible-text.ts";
 import { CopyButton } from "../../components/solid/copy-button.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
@@ -105,10 +106,18 @@ type ImportEntry = {
   commandAvailable: boolean | null;
   envKeys: string[];
   headerKeys: string[];
+  /** The variables or headers with their values, secrets masked (newer servers). */
+  env?: { key: string; value: string }[];
 };
+/** An entry the server cannot import, with the reason in the language of this window. */
+type InvalidEntry = { name: string; message: string };
+
+/** Variables or headers of an import: with values when the server gives them (NODE_OPTIONS can change what runs). */
+const envText = (s: ImportEntry): string =>
+  (s.env?.length ? s.env.map((e) => `${e.key}=${e.value}`) : [...s.envKeys, ...s.headerKeys]).map(visibleText).join(", ");
 
 /** The name to show for a server: hidden characters written out, so two look-alike names can be told apart. */
-const shownName = (s: { name: string; label?: string }): string => s.label ?? visibleText(s.name);
+const shownName = (s: { name: string; label?: string }): string => visibleText(s.label ?? s.name);
 
 const uiLang = (): Lang => (getLocale() === "tr" ? "tr" : "en");
 
@@ -466,8 +475,8 @@ function ServerRow(props: {
       s().resources ? ps("mcp.resources", { n: s().resources }) : null,
       s().prompts ? ps("mcp.prompts", { n: s().prompts }) : null,
       s().catalogId ? ps("mcp.fromCatalog") : null,
-      s().envKeys.length ? ps("mcp.env", { keys: s().envKeys.join(", ") }) : null,
-      s().headerKeys.length ? ps("mcp.headers", { keys: s().headerKeys.join(", ") }) : null,
+      s().envKeys.length ? ps("mcp.env", { keys: s().envKeys.map(visibleText).join(", ") }) : null,
+      s().headerKeys.length ? ps("mcp.headers", { keys: s().headerKeys.map(visibleText).join(", ") }) : null,
     ]
       .filter(Boolean)
       .join(" · ");
@@ -922,7 +931,7 @@ function InstallDialog(props: {
               <p class="mcp-server-row__label">
                 {p().transport === "stdio" ? ps("mcp.willRun") : ps("mcp.willConnect")}
               </p>
-              <Code label={p().transport === "stdio" ? ps("mcp.command") : ps("mcp.url")}>{p().url ?? p().commandLine}</Code>
+              <Code label={p().transport === "stdio" ? ps("mcp.command") : ps("mcp.url")}>{visibleText(p().url ?? p().commandLine)}</Code>
             </div>
             <Show when={p().env.length > 0}>
               <ul class="studio-env">
@@ -963,6 +972,7 @@ function ImportDialog(props: {
   const [text, setText] = createSignal("");
   const [parsed, setParsed] = createSignal<ParsedImport | null>(null);
   const [entries, setEntries] = createSignal<ImportEntry[] | null>(null);
+  const [refused, setRefused] = createSignal<InvalidEntry[]>([]);
   const [selected, setSelected] = createSignal<Record<string, boolean>>({});
   const [error, setError] = createSignal<string | null>(null);
   const [working, setWorking] = createSignal(false);
@@ -984,11 +994,13 @@ function ImportDialog(props: {
     }
     setWorking(true);
     try {
-      const res = await gw.call<{ servers: ImportEntry[] }>("polymind.mcp.importPreview", { json: p.json });
+      const res = await gw.call<{ servers: ImportEntry[]; invalid?: InvalidEntry[] }>("polymind.mcp.importPreview", { json: p.json });
+      setRefused(res.invalid ?? []);
       setEntries(res.servers);
       setSelected(Object.fromEntries(res.servers.map((s) => [s.name, true])));
-    } catch {
-      setError(ps("mcp.importServerError"));
+    } catch (err) {
+      // a refusal with a code says what is wrong; anything else is a config the server could not read
+      setError(serverCodeText(err) ?? ps("mcp.importServerError"));
     } finally {
       setWorking(false);
     }
@@ -1011,7 +1023,7 @@ function ImportDialog(props: {
         names: chosen().map((s) => s.name),
         confirmedCommands: chosenCommands().map((s) => s.commandLine),
       });
-      props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0));
+      props.onDone(res.servers.length, res.errors.length + (parsed()?.invalid.length ?? 0) + refused().length);
     } catch (err) {
       setError(errorMessage(err));
       importing = false;
@@ -1128,7 +1140,7 @@ function ImportDialog(props: {
                   <For each={parsed()?.invalid ?? []}>
                     {(issue) => (
                       <li>
-                        <strong>{issue.name || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
+                        <strong class="studio-isolate">{visibleText(issue.name) || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
                       </li>
                     )}
                   </For>
@@ -1157,18 +1169,19 @@ function ImportDialog(props: {
                   <For each={chosenCommands()}>
                     {(s) => (
                       <li>
-                        <strong class="studio-isolate">{s.label ?? s.name}</strong>: <code class="studio-isolate">{s.commandLine}</code>
+                        <strong class="studio-isolate">{shownName(s)}</strong>: <code class="studio-isolate">{visibleText(s.commandLine)}</code>
+                        <Show when={s.envKeys.length > 0}> {ps("mcp.env", { keys: envText(s) })}</Show>
                       </li>
                     )}
                   </For>
                   <For each={chosen().filter((s) => s.transport !== "stdio")}>
                     {(s) => (
                       <li>
-                        <strong class="studio-isolate">{s.label ?? s.name}</strong>:{" "}
-                        <span class="studio-isolate">{ps("mcp.importRemoteLine", { url: s.commandLine })}</span>
+                        <strong class="studio-isolate">{shownName(s)}</strong>:{" "}
+                        <span class="studio-isolate">{ps("mcp.importRemoteLine", { url: visibleText(s.commandLine) })}</span>
                         <Show when={s.headerKeys.length > 0}>
                           {" "}
-                          {ps("mcp.importSendsHeaders", { keys: s.headerKeys.join(", ") })}
+                          {ps("mcp.importSendsHeaders", { keys: envText(s) })}
                         </Show>
                       </li>
                     )}
@@ -1190,21 +1203,22 @@ function ImportDialog(props: {
                   <For each={chosenCommands()}>
                     {(s) => (
                       <li>
-                        <strong class="studio-isolate">{s.label ?? s.name}</strong>: <span class="studio-isolate">{s.commandLine}</span>
+                        <strong class="studio-isolate">{shownName(s)}</strong>: <span class="studio-isolate">{visibleText(s.commandLine)}</span>
                       </li>
                     )}
                   </For>
                 </ul>
               </div>
             </Show>
-            <Show when={(parsed()?.invalid.length ?? 0) > 0}>
+            <Show when={(parsed()?.invalid.length ?? 0) + refused().length > 0}>
               <div class="studio-import-skipped" role="status">
-                <span>{ps("mcp.importSkipped", { n: parsed()?.invalid.length ?? 0 })}</span>
+                <span>{ps("mcp.importSkipped", { n: (parsed()?.invalid.length ?? 0) + refused().length })}</span>
                 <ul>
+                  <For each={refused()}>{(r) => <li class="studio-isolate">{visibleText(r.message)}</li>}</For>
                   <For each={parsed()?.invalid ?? []}>
                     {(issue) => (
                       <li>
-                        <strong>{issue.name || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
+                        <strong class="studio-isolate">{visibleText(issue.name) || "—"}</strong> {ps(`mcp.issue.${issue.reason}` as StudioKey)}
                       </li>
                     )}
                   </For>
@@ -1224,7 +1238,7 @@ function ImportDialog(props: {
                     />
                     <span class="settings-row__text">
                       <span class="settings-row__title">
-                        <span class="studio-isolate">{s().label ?? s().name}</span>
+                        <span class="studio-isolate">{shownName(s())}</span>
                         <span class="studio-badges">
                           <Badge kind={s().replaces ? "warn" : "ok"}>
                             {s().replaces ? ps("mcp.importReplaces") : ps("mcp.importNew")}
@@ -1237,10 +1251,10 @@ function ImportDialog(props: {
                       <Show
                         when={s().transport === "stdio"}
                         fallback={
-                          <span class="settings-row__desc">{ps("mcp.importRemoteLine", { url: s().commandLine })}</span>
+                          <span class="settings-row__desc">{ps("mcp.importRemoteLine", { url: visibleText(s().commandLine) })}</span>
                         }
                       >
-                        <code class="settings-row__desc studio-isolate">{s().commandLine}</code>
+                        <code class="settings-row__desc studio-isolate">{visibleText(s().commandLine)}</code>
                         <Show when={s().commandAvailable === false}>
                           <span class="settings-row__desc studio-warn-text">
                             {ps("mcp.missingCommand", { cmd: firstCommandWord(s().commandLine) })}
@@ -1249,14 +1263,14 @@ function ImportDialog(props: {
                       </Show>
                       <Show when={(s().ignoredAutoApprove ?? []).length > 0}>
                         <span class="settings-row__desc">
-                          {ps("mcp.importAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).join(", ") })}
+                          {ps("mcp.importAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
                       <Show when={s().envKeys.length + s().headerKeys.length > 0}>
                         <span class="settings-row__desc">
                           {s().envKeys.length
-                            ? ps("mcp.env", { keys: s().envKeys.join(", ") })
-                            : ps("mcp.headers", { keys: s().headerKeys.join(", ") })}
+                            ? ps("mcp.env", { keys: envText(s()) })
+                            : ps("mcp.headers", { keys: envText(s()) })}
                         </span>
                       </Show>
                     </span>

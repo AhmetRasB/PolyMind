@@ -93,6 +93,10 @@ describe("coded errors (S2-163)", () => {
     expect(localizeServerError(new Error("meeting not found"), "tr")).toBe("Toplantı bulunamadı.");
     expect(localizeServerError({ message: "meeting not found", details: { code: "MEETING_NOT_FOUND" } }, "en")).toBe("meeting not found");
     expect(codeText("NOPE", "en")).toBeNull();
+    for (const code of ["NOT_AUDIO", "TRANSCRIPTION_CANCELLED"]) {
+      expect(codeText(code, "en"), code).toBeTruthy();
+      expect(codeText(code, "tr"), code).not.toBe(codeText(code, "en"));
+    }
   });
   it("the English server text alone also reads in Turkish", () => {
     expect(tr("this file cannot be used: pick an audio or video file from your own folders")).toMatch(/^Bu dosya kullanılamaz/);

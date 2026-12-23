@@ -458,7 +458,7 @@ function AttemptBlock(props: { phase: number; attempt: AttemptView }) {
               </Show>
             </div>
             <Show when={res().outputTail}>
-              <details class="council-output" open={!res().passed}>
+              <details class="council-output" open={!res().passed && !res().skipped}>
                 <summary>
                   <span>{tc("outputTail")}</span>
                 </summary>

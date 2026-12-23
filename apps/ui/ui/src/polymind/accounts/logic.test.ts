@@ -1,7 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
   aliasProblem,
+  aliasesUsing,
   presetUsers,
+  providerUsers,
   cleanFreeTierNote,
   coolingUntil,
   customEndpointProblem,
@@ -325,6 +327,26 @@ describe("presetUsers (S2-95)", () => {
     expect(presetUsers("speedy", aliases, defaults)).toEqual({ aliases: ["@fast", "@backup"], defaultModel: true, planModel: false });
     expect(presetUsers("unused", aliases, defaults)).toEqual({ aliases: [], defaultModel: false, planModel: false });
     expect(presetUsers("speedy", null, null)).toEqual({ aliases: [], defaultModel: false, planModel: false });
+  });
+  it("finds what still uses a custom provider", () => {
+    const aliases = [
+      { handle: "mine", target: "qa-srv/m1", fallbacks: [] },
+      { handle: "backup", target: "groq/llama", fallbacks: ["qa-srv/m2"] },
+      { handle: "other", target: "qa-srv-2/m1", fallbacks: [] },
+    ];
+    const defaults = { model: { ref: "groq/llama" }, planModel: { ref: "qa-srv/m1" } };
+    expect(providerUsers("qa-srv", aliases, defaults)).toEqual({ aliases: ["@mine", "@backup"], defaultModel: false, planModel: true });
+    expect(providerUsers("qa-srv", null, null)).toEqual({ aliases: [], defaultModel: false, planModel: false });
+  });
+  it("names the alias rows that use a refused model or preset", () => {
+    const list = [
+      { handle: "dead", kind: "preset", target: "gone", fallbacks: [] },
+      { handle: "dead2", kind: "preset", target: "preset/gone", fallbacks: [] },
+      { handle: "yeni", kind: "model", target: "groq/llama", fallbacks: [] },
+      { handle: "old", kind: "model", target: "groq/llama", fallbacks: ["x/y"] },
+    ];
+    expect(aliasesUsing(["preset/gone", "x/y"], list)).toEqual(["@dead", "@dead2", "@old"]);
+    expect(aliasesUsing(undefined, list)).toEqual([]);
   });
 });
 

@@ -282,6 +282,15 @@ const CODE_TEXT: Record<string, { en: string; tr: string }> = {
     en: "A summary of this meeting is already being written.",
     tr: "Bu toplantının özeti zaten yazılıyor.",
   },
+  NOT_AUDIO: {
+    en: "This file is not audio or video.",
+    tr: "Bu dosya ses ya da video değil.",
+  },
+  // cancelled while the file was still being saved: the start itself is refused
+  TRANSCRIPTION_CANCELLED: {
+    en: "The transcription was cancelled.",
+    tr: "Yazıya dökme iptal edildi.",
+  },
   // a silent recording: refused before upload (transcribe) or a recording that heard nothing (meeting errorCode)
   NO_SPEECH: {
     en: "No speech was found: the recording is silent.",

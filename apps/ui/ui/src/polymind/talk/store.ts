@@ -9,6 +9,7 @@ import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { localizeErrorValue, localizeServerError, serverDetailCode } from "../common/server-errors.ts";
+import { audioUploadLimit, helloMaxPayload } from "../common/frame-limit.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { CaptureError, startCapture, type Capture } from "./capture.ts";
@@ -489,6 +490,12 @@ async function answerTurn(me: Run, blob: Blob, mime: string, signal: AbortSignal
   }
   setPhase("transcribing");
   setLevel(0);
+  // A frame above the gateway's limit closes the connection of the whole window: refuse the recording here.
+  if (blob.size > audioUploadLimit(helloMaxPayload(appRef?.gateway.snapshot.hello))) {
+    say("danger", tt("errTooLong"));
+    setPhase("error");
+    return "stop";
+  }
   let heard: { text: string } | null = null;
   try {
     heard = await call<{ text: string }>(METHOD.transcribe, { audioBase64: await blobToBase64(blob), mimeType: mime, language: s.language === "auto" ? undefined : s.language, uiLanguage: getLocale() }, signal);

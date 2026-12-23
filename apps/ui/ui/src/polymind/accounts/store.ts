@@ -327,7 +327,8 @@ export async function saveCustom(input: CustomInput) {
 
 export async function deleteCustom(id: string) {
   await call(METHOD.deleteCustom, { id });
-  await Promise.all([loadProviders(), loadModels()]);
+  // the server puts a default or plan model on this provider back, and aliases to its models stop being usable
+  await Promise.all([loadProviders(), loadModels(), loadAliases()]);
 }
 
 /** Re-reads every provider's model list; resolves to the number of models now in the catalog. */

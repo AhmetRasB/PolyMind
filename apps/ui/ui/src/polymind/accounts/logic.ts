@@ -561,10 +561,26 @@ export function presetUsers(
   aliases: readonly { handle: string; target: string; fallbacks?: readonly string[] }[] | null,
   defaults: { model: { ref: string }; planModel: { ref: string } | null } | null,
 ): { aliases: string[]; defaultModel: boolean; planModel: boolean } {
-  const ref = `preset/${slug}`;
+  return usersOf((ref) => ref === `preset/${slug}`, aliases, defaults);
+}
+
+/** The same for a custom provider: everything that points at one of its models (`<id>/<model>`). */
+export function providerUsers(id: string, aliases: Parameters<typeof presetUsers>[1], defaults: Parameters<typeof presetUsers>[2]): ReturnType<typeof presetUsers> {
+  return usersOf((ref) => ref.startsWith(`${id}/`), aliases, defaults);
+}
+
+function usersOf(uses: (ref: string) => boolean, aliases: Parameters<typeof presetUsers>[1], defaults: Parameters<typeof presetUsers>[2]): ReturnType<typeof presetUsers> {
   return {
-    aliases: (aliases ?? []).filter((a) => a.target === ref || (a.fallbacks ?? []).includes(ref)).map((a) => `@${a.handle}`),
-    defaultModel: defaults?.model.ref === ref,
-    planModel: defaults?.planModel?.ref === ref,
+    aliases: (aliases ?? []).filter((a) => uses(a.target) || (a.fallbacks ?? []).some(uses)).map((a) => `@${a.handle}`),
+    defaultModel: defaults ? uses(defaults.model.ref) : false,
+    planModel: defaults?.planModel ? uses(defaults.planModel.ref) : false,
   };
+}
+
+/** The aliases (as typed) that use one of the models or presets the server refused, so the message can name the rows. */
+export function aliasesUsing(refs: unknown, list: readonly { handle: string; kind: string; target: string; fallbacks: readonly string[] }[]): string[] {
+  const refused = new Set(Array.isArray(refs) ? refs.filter((r): r is string => typeof r === "string") : []);
+  // a preset is typed as its slug alone, or as preset/<slug>
+  const target = (a: { kind: string; target: string }) => (a.kind === "preset" ? `preset/${a.target.replace(/^preset\//, "")}` : a.target);
+  return list.filter((a) => refused.has(target(a)) || a.fallbacks.some((f) => refused.has(f))).map((a) => `@${a.handle}`);
 }

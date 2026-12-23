@@ -443,9 +443,14 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                     </Show>
                     <Show
                       when={s().problem === null}
-                      fallback={<span class="pm-skills-hint pm-skills-block">{s().problem?.includes("`url`") ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: visibleText(s().problem ?? "") })}</span>}
+                      fallback={<span class="pm-skills-hint pm-skills-block">{(s().problemCode === "server_no_command_or_url" || s().problem?.includes("`url`")) ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: visibleText(s().problem ?? "") })}</span>}
                     >
                       <span class="pm-skills-code pm-skills-block pm-skills-isolate">{visibleText(s().commandLine)}</span>
+                      <Show when={s().keys.length > 0}>
+                        <span class="pm-skills-hint pm-skills-block pm-skills-isolate">
+                          {tl(s().transport === "stdio" ? "mcpEnv" : "mcpHeaders", { keys: s().env?.length ? s().env!.map((e) => visibleText(`${e.key}=${e.value}`)).join(", ") : s().keys.map(visibleText).join(", ") })}
+                        </span>
+                      </Show>
                       <Show when={(s().ignoredAutoApprove ?? []).length > 0}>
                         <span class="pm-skills-hint pm-skills-block pm-skills-isolate">
                           {tl("mcpAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}

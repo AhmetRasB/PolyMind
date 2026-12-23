@@ -20,10 +20,11 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { aliasProblem, AUTO_ANY_REF, AUTO_FREE_REF, defaultMenuValue, modelLabels, modelPickable, notReadyReason, searchMatches, usableResolved, verifiedDate, type ModelLabel } from "./logic.ts";
+import { aliasesUsing, aliasProblem, AUTO_ANY_REF, AUTO_FREE_REF, defaultMenuValue, modelLabels, modelPickable, notReadyReason, searchMatches, usableResolved, verifiedDate, type ModelLabel } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
+import { serverDetailCode } from "../common/server-errors.ts";
 
 function modelLabel(m: ModelView): string {
   return `${localizeName(m.providerName)} / ${localizeName(m.name)}`;
@@ -143,7 +144,8 @@ function AliasesSection() {
       setDrafts(null);
       say("success", ta("aliasesSaved"));
     } catch (e) {
-      setError(errorText(e));
+      const users = serverDetailCode(e) === "unknown_model" ? aliasesUsing((e as { details?: { refs?: unknown } }).details?.refs, list) : [];
+      setError([errorText(e), ...(users.length > 0 ? [ta("aliasUsesRefused", { users: users.join(", ") })] : [])].join(" "));
     } finally {
       working = false;
       setBusy(false);

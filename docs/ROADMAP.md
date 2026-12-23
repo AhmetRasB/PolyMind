@@ -822,9 +822,9 @@ These need the owner's hands, accounts or decision. Agents do not do them; tasks
 | O-28 | Check MCP variables in the real macOS keychain: with a tool server that has a secret variable (names such as GH_PASS now count too), start the app, answer the keychain prompt, check that the server still works, restart and check again; also save and use a key with a Turkish label | S2-225 |
 | O-29 | Approve a contract change: pm-types SessionMeta gains an optional "named by the user" flag | S2-215 |
 | O-30 | Approve a new direct dependency: the `unicode-normalization` crate (MIT or Apache-2.0, plus Unicode-3.0 for its data tables, which is not on the list of allowed licences; already in Cargo.lock through other crates), so that names typed in two ways count as one | S2-230 |
-| O-31 | Confirm the design "tool server reviews show passwords and keys in full, the list hides them" (a hidden part could hide what runs), or ask for a button in the review that hides and shows the values instead | S2-244 |
-| O-32 | Confirm the rule "after a role is removed, YOLO stays off until it is switched on again by hand" | — (confirm only; the rule is in since wave 14) |
-| O-33 | Confirm the rule "a first message with any sign of a secret gives the chat no title", given its false alarms (for example a question about a forgotten password stays "New chat" until a later message), or name the messages that should get a title | S2-251 |
+| O-31 | Confirm the design "tool server reviews show passwords and keys in full, the list hides them" (a hidden part could hide what runs), or ask for a button in the review that hides and shows the values instead | S2-244 — decided 2026-12-23: confirmed as built (shown in full in reviews, hidden in the list) |
+| O-32 | Confirm the rule "after a role is removed, YOLO stays off until it is switched on again by hand" | — decided 2026-12-23: confirmed as built |
+| O-33 | Confirm the rule "a first message with any sign of a secret gives the chat no title", given its false alarms (for example a question about a forgotten password stays "New chat" until a later message), or name the messages that should get a title | S2-251 — decided 2026-12-23: confirmed as built; the false alarms are accepted, S2-251 is optional |
 
 ## Not doing, or parked
 

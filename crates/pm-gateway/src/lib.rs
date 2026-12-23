@@ -25,6 +25,9 @@ use pm_types::*;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 
+/// `AgentEvent::Status` topic of an automation result delivered as an app notification: `{id, name, text}`.
+pub const AUTOMATION_NOTICE: &str = "automation_notice";
+
 pub use channels::{ChannelTest, PairingInfo};
 pub use routing::{parse_single as parse_model_id, target_from as route_target_from};
 pub use sched::{compute_next, in_active_hours, next_cron_in, parse_active_hours, validate_schedule};

@@ -203,7 +203,16 @@ async fn memories_of_every_scope_can_be_listed_disabled_and_switched_per_project
 async fn a_forgotten_memory_loses_its_disabled_flag_and_edits_show_up() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
     let m = c.request("polymind.memory.add", json!({ "content": "temp fact" })).await["memory"].clone();
+    // a page open in another window is told
+    let told = loop {
+        let f = other.read().await;
+        if f["event"] == "polymind.memory.changed" {
+            break f;
+        }
+    };
+    assert!(told["payload"]["reason"].is_string() && told["payload"].get("content").is_none(), "{told}");
     let id = m["id"].as_str().unwrap();
     c.request("polymind.memory.setDisabled", json!({ "id": id, "disabled": true })).await;
     c.request("polymind.memory.update", json!({ "id": id, "content": "edited fact" })).await;

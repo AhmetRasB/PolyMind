@@ -176,7 +176,7 @@ async fn secrets_never_return_values() {
     assert!(!list.to_string().contains(secret), "secret leaked in list");
     let p = list["providers"].as_array().unwrap().iter().find(|p| p["provider"] == provider_id.as_str()).unwrap();
     assert_eq!(p["status"], "set");
-    assert!(p["keys"].as_array().unwrap().iter().any(|k| k["label"] == "work"));
+    assert!(p["keys"].as_array().unwrap().iter().any(|k| k["label"] == "work" && k["updatedAt"].is_i64()), "{p}");
     let t = c.request("polymind.secrets.test", json!({ "provider": provider_id })).await;
     assert!(!t.to_string().contains(secret));
     let r = c.request_raw("polymind.secrets.set", json!({ "provider": provider_id, "label": "work", "apiKey": "" })).await;

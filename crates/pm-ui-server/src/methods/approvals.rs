@@ -35,12 +35,13 @@ fn stale(id: &str) -> RpcError {
 
 /// A decision the request does not offer ("Always allow" of a dangerous action) is refused: the engine would run the
 /// action once, but the history would record a permission nobody has. Deny is always possible.
-fn check_offered(info: &crate::translate::ApprovalInfo, wire: &str) -> Result<(), RpcError> {
+fn check_offered(ctx: &UiCtx, info: &crate::translate::ApprovalInfo, wire: &str) -> Result<(), RpcError> {
     let offered = info.payload["request"]["allowedDecisions"].as_array();
     if wire == "deny" || offered.is_none_or(|o| o.iter().any(|d| d == wire)) {
         return Ok(());
     }
-    Err(RpcError::invalid(format!("this approval does not offer {wire}")).with_detail_code("APPROVAL_DECISION_NOT_OFFERED"))
+    let text = if crate::translate::prefers_turkish(ctx) { "Bu onay o yanıtı sunmuyor.".to_string() } else { format!("this approval does not offer {wire}") };
+    Err(RpcError::invalid(text).with_detail_code("APPROVAL_DECISION_NOT_OFFERED"))
 }
 
 /// Who answered an approval (`resolver` of the history row).
@@ -87,7 +88,7 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
     let note = p_str(p, "note");
     let info = lk(&ctx.approvals).get(id).cloned();
     if let Some(info) = &info {
-        check_offered(info, wire)?;
+        check_offered(ctx, info, wire)?;
     }
     let Principal::Device { id: device_id, name: device_name, approve_dangerous, .. } = principal else {
         // the user answers at the computer: a phone confirmation waiting for this approval is moot. It is taken first

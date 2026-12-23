@@ -475,7 +475,10 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                     crate::clients::broadcast_presence(&ctx);
                                     res_ok(&id, json!({ "locale": locale }))
                                 }
-                                None => res_err(&id, &RpcError::invalid("locale required").with_detail_code("locale_required")),
+                                None => {
+                                    let text = if turkish { "Pencere dili belirtilmeli." } else { "locale required" };
+                                    res_err(&id, &RpcError::invalid(text).with_detail_code("locale_required"))
+                                }
                             };
                             queued += 1;
                             let _ = done_tx.try_send(Done { frame, release: None, bad_approval: false });
@@ -486,6 +489,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                         let tx = done_tx.clone();
                         queued += 1;
                         let who = effective_principal(&ctx, &principal);
+                        let conn = conn_id.clone();
                         tokio::spawn(async move {
                             let _turn = match turn {
                                 Some((before, mine)) => {
@@ -497,7 +501,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                                 None => None,
                             };
                             let is_approval = method == "approval.resolve";
-                            let d = match crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params.clone())).await {
+                            let d = match crate::translate::with_request_connection(conn, crate::translate::with_request_language(turkish, methods::dispatch_as(&ctx2, &who, &method, params.clone()))).await {
                                 Ok(r) => {
                                     crate::logcap::note_rpc_ok(&ctx2.boot_id); // POLYMIND: logs (Debug page)
                                     // other windows learn about the change (grants, templates, worktrees)
@@ -543,7 +547,7 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
             ev = events.recv() => {
                 match ev {
                     Ok(f) => {
-                        if !policy::event_allowed(&principal, &f.event) { continue; }
+                        if !policy::event_allowed(&principal, &f.event) || !f.is_for(&conn_id) { continue; }
                         if !send_text(io, event_frame(&f.event, f.payload_for(turkish))).await { break; }
                     }
                     Err(broadcast::error::RecvError::Lagged(n)) => {
@@ -812,6 +816,9 @@ mod tests {
         tx.send(req("b", "sessions.create", json!({}))).await.unwrap();
         assert_eq!(frame_with(&seen, &["\"id\":\"l\""]).await["ok"], true);
         frame_with(&seen, &["\"id\":\"b\"", "Yeni sohbet"]).await;
+        // the refusal of a missing language is worded in the window's own
+        tx.send(req("bad2", SET_LANGUAGE, json!({}))).await.unwrap();
+        frame_with(&seen, &["\"id\":\"bad2\"", "locale_required", "Pencere dili"]).await;
         let f = crate::OutFrame::new("agent", json!({ "data": { "message": "Checkpoint restored" } }));
         ctx.emit(crate::translate::in_both(f, false, |p| p["data"]["message"] = json!("Kontrol noktası geri yüklendi")));
         frame_with(&seen, &["\"event\":\"agent\"", "Kontrol noktası"]).await;

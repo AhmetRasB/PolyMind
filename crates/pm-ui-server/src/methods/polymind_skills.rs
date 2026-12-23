@@ -18,7 +18,7 @@
 //! * `install {ref}|{path}|{url, subdir?, ref?}`   from the catalog, a local folder or a git URL (git clone, no scripts run)
 //! * `uninstall {name, removeServers?}`   answers with the imported MCP servers that stay (`mcpServersLeft`)
 //! * `marketplaceAdd {url|path}` / `marketplaceRemove {id}`
-//! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true, confirmedCommands?}`  plugin `.mcp.json`
+//! * `mcpPreview {plugin}` / `mcpImport {plugin, names[], confirmed:true, confirmedCommands[]}`  plugin `.mcp.json`
 //!   servers; nothing starts until the user confirmed the exact command lines. Auto-approvals in the file are ignored,
 //!   and a server the file switches off stays off
 //!
@@ -1245,16 +1245,14 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (dir, entries) = plugin_mcp(ctx, name).await?;
     let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
     let overwrite = p_bool(p, "overwrite") == Some(true);
-    // The command lines the user saw, when the page sends them back: the plugin's file may have changed since.
-    if p_has(p, "confirmedCommands") {
-        let mut will_run: Vec<String> =
-            entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| matches!(c.transport, McpTransport::Stdio { .. })).map(|c| transport_line(&c.transport).1).collect();
-        let mut seen = p_str_list(p, "confirmedCommands");
-        will_run.sort();
-        seen.sort();
-        if will_run != seen {
-            return Err(RpcError::invalid(STALE_COMMANDS));
-        }
+    // The page sends back the command lines the user saw: the plugin's file may have changed since.
+    let mut will_run: Vec<String> =
+        entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(|c| matches!(c.transport, McpTransport::Stdio { .. })).map(|c| transport_line(&c.transport).1).collect();
+    let mut seen = p_str_list(p, "confirmedCommands");
+    will_run.sort();
+    seen.sort();
+    if will_run != seen {
+        return Err(RpcError::invalid(STALE_COMMANDS));
     }
     let tr = crate::translate::prefers_turkish(ctx);
     let mut servers = vec![];

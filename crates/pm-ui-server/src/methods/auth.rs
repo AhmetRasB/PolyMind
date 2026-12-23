@@ -165,7 +165,7 @@ pub(crate) fn check_order(order: &[String], keys: &[KeyInfo]) -> Result<(), RpcE
 }
 
 /// When a key was last set, for the Secrets page (`feat_system.rs` reads it): `<prefix><provider>/<label>` -> unix ms.
-const KV_KEY_SET_AT: &str = "polymind/secrets/updated/";
+pub(crate) const KV_KEY_SET_AT: &str = "polymind/secrets/updated/";
 
 /// Every way to save a key goes through here or [`save_key`], so the page never shows the time of an older key.
 pub(crate) async fn stamp_key(ctx: &UiCtx, provider: &str, label: &str) {

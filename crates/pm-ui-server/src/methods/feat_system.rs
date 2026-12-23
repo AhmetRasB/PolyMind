@@ -19,6 +19,7 @@ use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::auth::KV_KEY_SET_AT;
 use super::users::name_key;
 use crate::convert::{parse_target, target_to_ref};
 use crate::ctx::UiCtx;
@@ -366,22 +367,17 @@ async fn system_info(ctx: &Arc<UiCtx>) -> RpcResult {
 
 // =============================================================== secrets
 
-const KV_SECRET_AT: &str = "polymind/secrets/updated/";
-
-fn secret_at_key(provider: &str, label: &str) -> String {
-    format!("{KV_SECRET_AT}{provider}/{label}")
-}
 
 async fn secrets_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let providers = ctx.deps.router.list_providers().await;
     let stamps: HashMap<String, i64> = ctx
         .deps
         .store
-        .kv_list(KV_SECRET_AT)
+        .kv_list(KV_KEY_SET_AT)
         .await
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|(k, v)| Some((k.strip_prefix(KV_SECRET_AT)?.to_string(), v.as_i64()?)))
+        .filter_map(|(k, v)| Some((k.strip_prefix(KV_KEY_SET_AT)?.to_string(), v.as_i64()?)))
         .collect();
     let t = now();
     let mut rows = Vec::new();
@@ -423,17 +419,12 @@ async fn secrets_list(ctx: &Arc<UiCtx>) -> RpcResult {
 async fn secrets_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = req_str(p, "provider")?.to_string();
     // `replace: true` (the page's Replace): the key must still exist, so a window that missed a delete made in another
-    // one cannot bring the deleted key back under its old name.
+    // one cannot bring the deleted key back under its old name (`keys.add` checks that and saves in one step).
     if p_bool(p, "replace") == Some(true) {
-        let label = req_str(p, "label")?;
-        let exists = ctx.deps.router.list_providers().await.iter().any(|s| s.config.id == provider && s.keys.iter().any(|k| k.label == label));
-        if !exists {
-            return Err(RpcError::invalid("This key no longer exists.").with_detail_code("not_found"));
-        }
+        req_str(p, "label")?;
     }
     let r = super::polymind_accounts::dispatch(ctx, "polymind.keys.add", p).await.unwrap_or_else(|| Err(RpcError::unavailable("keys are not available")))?;
     let label = r["key"]["label"].as_str().unwrap_or("key-1").to_string();
-    let _ = ctx.deps.store.kv_set(&secret_at_key(&provider, &label), &json!(now())).await;
     // The reply never carries any part of the value.
     Ok(json!({ "provider": provider, "label": label, "set": true }))
 }
@@ -442,7 +433,6 @@ async fn secrets_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = req_str(p, "provider")?.to_string();
     let label = req_str(p, "label")?.to_string();
     super::polymind_accounts::dispatch(ctx, "polymind.keys.remove", p).await.unwrap_or_else(|| Err(RpcError::unavailable("keys are not available")))?;
-    let _ = ctx.deps.store.kv_delete(&secret_at_key(&provider, &label)).await;
     Ok(json!({ "provider": provider, "label": label, "removed": true }))
 }
 

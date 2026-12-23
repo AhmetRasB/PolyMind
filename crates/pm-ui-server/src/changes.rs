@@ -1,5 +1,5 @@
 //! Change events after a method call that changed shared state, so every other window (and tab) updates without a
-//! reload: standing grants (also dropped by a chat delete or reset), chat templates and worktrees. Session changes already go out as `sessions.changed` from
+//! reload: standing grants (also dropped by a chat delete or reset), chat templates, worktrees and memories. Session changes already go out as `sessions.changed` from
 //! the session methods themselves.
 //!
 //! The connection loop calls [`after_method`] once a method answered without error. Only local windows receive these
@@ -17,9 +17,12 @@ pub(crate) const TEMPLATES_CHANGED: &str = "polymind.templates.changed";
 /// A worktree was created, removed or pruned.
 pub(crate) const WORKTREES_CHANGED: &str = "polymind.worktrees.changed";
 
+/// A memory was added, edited, removed, imported or switched on or off.
+pub(crate) const MEMORY_CHANGED: &str = "polymind.memory.changed";
+
 /// Every event this module sends (for the advertised event list).
 #[cfg_attr(not(test), allow(dead_code))] // to be listed in `methods::EVENTS`
-pub(crate) const EVENTS: [&str; 3] = [GRANTS_CHANGED, TEMPLATES_CHANGED, WORKTREES_CHANGED];
+pub(crate) const EVENTS: [&str; 4] = [GRANTS_CHANGED, TEMPLATES_CHANGED, WORKTREES_CHANGED, MEMORY_CHANGED];
 
 fn text(p: &Value, key: &str) -> Value {
     p.get(key).and_then(Value::as_str).map_or(Value::Null, |s| json!(s))
@@ -57,6 +60,14 @@ pub(crate) fn change_event(method: &str, params: &Value, payload: &Value) -> Opt
         "worktrees.create" | "worktrees.remove" | "worktrees.prune" => {
             let reason = method.rsplit('.').next().unwrap_or("create");
             Some((WORKTREES_CHANGED, json!({ "reason": reason, "projectId": text(params, "projectId"), "repoRoot": text(params, "repoRoot"), "ts": ts })))
+        }
+        // nothing changed when the memory was already gone, the list was empty or every imported line was refused
+        "polymind.memory.forget" if payload["forgotten"] != true => None,
+        "polymind.memory.clear" if payload["removed"].as_u64() == Some(0) => None,
+        "polymind.memory.import" if payload["imported"].as_u64() == Some(0) => None,
+        "polymind.memory.add" | "polymind.memory.update" | "polymind.memory.forget" | "polymind.memory.clear" | "polymind.memory.import" | "polymind.memory.setDisabled" | "polymind.memory.setScopeEnabled" => {
+            let reason = method.rsplit('.').next().unwrap_or("update");
+            Some((MEMORY_CHANGED, json!({ "reason": reason, "ts": ts })))
         }
         _ => None,
     }
@@ -106,7 +117,16 @@ mod tests {
         assert_eq!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": true }), &confirmed("allow-always")).unwrap().1["approvalId"], "a1");
         assert!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": true }), &confirmed("allow-once")).is_none());
         assert!(change_event("polymind.remote.confirmApproval", &json!({ "approvalId": "a1", "confirm": false }), &json!({ "declined": true })).is_none());
-        for read in ["exec.approval.grants.list", "polymind.templates.list", "polymind.templates.used", "worktrees.list", "sessions.list"] {
+        for (m, changed, same) in [
+            ("polymind.memory.forget", json!({ "forgotten": true }), json!({ "forgotten": false })),
+            ("polymind.memory.clear", json!({ "removed": 2 }), json!({ "removed": 0 })),
+            ("polymind.memory.import", json!({ "imported": 1 }), json!({ "imported": 0 })),
+        ] {
+            assert_eq!(change_event(m, &json!({}), &changed).unwrap().0, MEMORY_CHANGED, "{m}");
+            assert!(change_event(m, &json!({}), &same).is_none(), "{m}");
+        }
+        assert_eq!(change_event("polymind.memory.add", &json!({}), &json!({ "memory": {} })).unwrap().1["reason"], "add");
+        for read in ["polymind.memory.list", "polymind.memory.overview", "exec.approval.grants.list", "polymind.templates.list", "polymind.templates.used", "worktrees.list", "sessions.list"] {
             assert!(change_event(read, &json!({}), &json!({})).is_none(), "{read}");
         }
     }

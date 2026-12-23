@@ -12,6 +12,7 @@ use pm_types::*;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+use super::polymind_accounts::{check_providers_known, default_param, prefs_from};
 use crate::convert::*;
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -359,6 +360,13 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
     if !new.is_object() {
         return Err(issue("", "config must be an object"));
     }
+    // A section or setting nobody reads would be "saved" without an effect.
+    for (at, known) in [("", &["ui", "agents", "mcp", "polymind", "$schema"][..]), ("/polymind", &["routing", "autoApprove", "aliases", "checkpointsEnabled", "globalInstructions", "maxTurns"][..])] {
+        if let Some(k) = new.pointer(at).and_then(Value::as_object).and_then(|m| m.keys().find(|k| !known.contains(&k.as_str()))) {
+            let shown: String = k.chars().take(80).collect();
+            return Err(issue(&format!("{at}/{shown}").trim_start_matches('/').replace('/', "."), "unknown setting"));
+        }
+    }
     if old.pointer("/agents/entries") != new.pointer("/agents/entries") {
         return Err(issue("agents.entries", "agent profiles are managed in Polymind (Agents), not through the config document"));
     }
@@ -374,7 +382,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             _ => return Err(issue("agents.defaults.model", "expected string or {primary,fallbacks}")),
         };
         if let Some(p) = primary {
-            let mut t = parse_target(&p).ok_or_else(|| issue("agents.defaults.model.primary", format!("'{p}' is not provider/model")))?;
+            // "polymind/auto" keeps the kind of Auto that is set (or the free one of a fresh install)
+            let mut t = default_param(&json!(p), "model", Some(&cfg.default_target)).map_err(|_| issue("agents.defaults.model.primary", format!("'{p}' is not provider/model")))?;
             if let RouteTarget::Model { fallbacks: fb, .. } = &mut t {
                 *fb = fallbacks.iter().filter_map(|f| f.parse::<ModelRef>().ok()).collect();
             }
@@ -385,14 +394,17 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
         cfg.default_plan_target = match new.pointer("/agents/defaults/planModel") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s.trim().is_empty() => None,
-            Some(Value::String(s)) => Some(parse_target(s).ok_or_else(|| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
+            Some(Value::String(s)) => Some(default_param(&json!(s), "planModel", cfg.default_plan_target.as_ref()).map_err(|_| issue("agents.defaults.planModel", format!("'{s}' is not provider/model")))?),
             Some(_) => return Err(issue("agents.defaults.planModel", "expected a string")),
         };
     }
     if let Some(pm) = new.get("polymind") {
         let field = |k: &str| pm.get(k).filter(|_| differs(&format!("/polymind/{k}")));
         if let Some(v) = field("routing") {
-            cfg.routing = serde_json::from_value(v.clone()).map_err(|e| issue("polymind.routing", e.to_string()))?;
+            // the same rules as the Routing page: ids are normalised, unknown providers refused
+            let prefs = prefs_from(v)?;
+            check_providers_known(ctx, &prefs, Some(&cfg.routing)).await?;
+            cfg.routing = prefs;
         }
         if let Some(v) = field("autoApprove") {
             cfg.auto_approve = serde_json::from_value(v.clone()).map_err(|e| issue("polymind.autoApprove", e.to_string()))?;

@@ -19,6 +19,7 @@ mod tz;
 pub use links::{detect_link, JoinLink};
 pub use mcp::{events_from_tool_output, wall_time_ms};
 pub use parse::{decode_ics, parse_events};
+pub use tz::is_known_zone;
 
 use serde::{Deserialize, Serialize};
 

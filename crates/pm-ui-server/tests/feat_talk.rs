@@ -280,6 +280,7 @@ async fn speak_returns_audio_strips_markdown_and_picks_the_saved_voice() {
 async fn dictation_session_transcribes_on_close_and_ignores_silence() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
     pick_fake_models(&mut c).await;
     let created = c.request("talk.session.create", json!({ "mode": "transcription", "transport": "gateway-relay", "brain": "none" })).await;
     let id = created["sessionId"].as_str().unwrap().to_string();
@@ -296,6 +297,13 @@ async fn dictation_session_transcribes_on_close_and_ignores_silence() {
     assert!(ev["payload"]["text"].as_str().unwrap().starts_with("heard "), "{ev}");
     let close = c.event(|e| e["event"] == "talk.event" && e["payload"]["type"] == "close").await;
     assert_eq!(close["payload"]["reason"], "closed");
+
+    // The other window hears nothing of it: between the two settings changes it gets no other talk event.
+    c.request("polymind.talk.settings.set", json!({ "settings": { "language": "tr" } })).await;
+    for _ in 0..2 {
+        let e = other.event(|e| e["event"] == "talk.event").await;
+        assert_eq!(e["payload"]["type"], "settings", "{e}");
+    }
 
     // Silence: no transcript event, only the close.
     let created = c.request("talk.session.create", json!({ "mode": "transcription" })).await;

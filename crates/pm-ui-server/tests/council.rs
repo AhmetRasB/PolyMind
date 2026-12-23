@@ -498,6 +498,7 @@ async fn unanswered_approval_is_denied_on_timeout() {
     std::env::set_var("POLYMIND_COUNCIL_APPROVAL_TIMEOUT_MS", "400");
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
     let (_root, proj) = project();
     let proj_s = proj.display().to_string();
     c.request("polymind.council.roles.set", json!({ "projectPath": proj_s, "roles": model_roles() })).await;
@@ -517,6 +518,13 @@ async fn unanswered_approval_is_denied_on_timeout() {
     // the card carried the council's own deadline, and the history has it as expired
     let card = c.next_where(|f| is_approval(f, "agent_write")).await["payload"].clone();
     assert_eq!(card["expiresAtMs"].as_i64().unwrap() - card["createdAtMs"].as_i64().unwrap(), 400, "{card}");
+    // each window reads what is asked in its own language; the command text stays the one the Council page reads
+    let turkish = tr.next_where(|f| is_approval(f, "agent_write")).await["payload"]["request"].clone();
+    let english = &card["request"];
+    assert_eq!((english["title"].as_str(), turkish["title"].as_str()), (Some("Council: let an agent edit files"), Some("Konsey: bir ajanın dosya düzenlemesine izin ver")));
+    assert!(english.get("detail").is_none() && english["command"].as_str().unwrap().contains("will get WRITE access to folder"), "{english}");
+    assert!(turkish["detail"].as_str().unwrap().contains("klasöründe YAZMA izni alacak"), "{turkish}");
+    assert_eq!(english["command"], turkish["command"]);
     let past = c.request("approval.history", json!({ "limit": 20 })).await;
     assert!(past.to_string().contains("\"expired\"") && !past.to_string().contains("run-aborted"), "{past}");
     assert!(h.shell.ran.lock().unwrap().is_empty());

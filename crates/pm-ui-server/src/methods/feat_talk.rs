@@ -809,7 +809,8 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?.to_string();
     let discard = p_bool(p, "discard").unwrap_or(false);
     let session = sessions().remove(&id);
-    let emit = |payload: Value| ctx.emit_event("talk.event", payload);
+    // dictated text goes to the window that dictated it, not to every open one
+    let emit = |payload: Value| ctx.emit(crate::hub::OutFrame::new("talk.event", payload).for_requester());
     let Some(d) = session else {
         return Ok(json!({ "ok": true }));
     };
@@ -829,7 +830,7 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let path = match write_tmp("wav", &wav).await {
         Ok(p) => p,
         Err(e) => {
-            ctx.emit(talk_error_frame(&id, &e));
+            ctx.emit(talk_error_frame(&id, &e).for_requester());
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
             return Ok(json!({ "ok": true }));
         }
@@ -845,7 +846,7 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
         }
         Err(e) => {
-            ctx.emit(talk_error_frame(&id, &e));
+            ctx.emit(talk_error_frame(&id, &e).for_requester());
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
         }
     }

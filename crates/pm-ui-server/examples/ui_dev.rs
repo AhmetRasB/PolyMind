@@ -147,16 +147,16 @@ async fn main() -> anyhow::Result<()> {
     let gateway = pm_gateway::Gateway::new(router.clone(), store.clone(), secrets.clone(), hub.event_sink(), runner);
     gateway.init().await?;
     let deps = UiDeps { engine, router, store, mcp, gateway: Some(gateway), tools: Some(tools), gate, hub, extras };
-    let server = UiServer::new(
+    let server = Arc::new(UiServer::new(
         deps,
         UiConfig { static_dir: Some(static_dir), port, data_dir: Some(tmp.path().to_path_buf()), ..Default::default() },
-    );
+    ));
     if demo {
         server.attach_remote(Arc::new(demo_remote())); // remote access: scripted account, two phones, a pairing flow
     }
     server.start().await?;
     if demo {
-        spawn_demo_phone(&server); // remote access: lets the desktop confirmation dialog be walked without a real phone
+        spawn_demo_phone(server.clone()); // remote access: lets the desktop confirmation dialog be walked without a real phone
     }
     println!("Polymind UI dev server: {}", server.url_with_token());
     tokio::signal::ctrl_c().await?;
@@ -587,37 +587,51 @@ impl Tool for DemoCleanup {
 /// The scripted phone of `FakeRemote` ("iPhone 15", "Chat and approvals", dangerous flag off) as a live device session.
 /// It allows every `demo_cleanup` approval about 1.5 s after it appears, which the server turns into a desktop
 /// confirmation (the dialog with Allow / Decline). Everything stays in this process.
-fn spawn_demo_phone(server: &UiServer) {
-    use pm_remote_proto::{DeviceGrant, Scope};
-    let (io, mut peer) = pm_ui_server::ChannelIo::pair(1024);
-    let principal = pm_ui_server::Principal::device("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", "iPhone 15", DeviceGrant::new(Scope::Approve, false));
-    tokio::spawn(server.serve_session(Box::new(io), principal));
+/// Like a real phone it connects again when remote access is switched back on, until it is removed.
+fn spawn_demo_phone(server: Arc<UiServer>) {
     tokio::spawn(async move {
-        let mut next = 0u64;
-        let mut frame = |method: &str, params: serde_json::Value| {
-            next += 1;
-            serde_json::json!({ "type": "req", "id": format!("demo-phone-{next}"), "method": method, "params": params }).to_string()
-        };
-        let hello = frame(
-            "connect",
-            serde_json::json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "demo-phone", "version": "0", "platform": "ios", "mode": "webchat" }, "role": "operator" }),
-        );
-        if peer.inbound.send(hello).await.is_err() {
-            return;
-        }
-        while let Some(text) = peer.outbound.recv().await {
-            let Ok(f) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
-            if f["type"] != "event" || f["event"] != "exec.approval.requested" || f["payload"]["request"]["toolName"] != "demo_cleanup" {
-                continue;
+        let remote = server.ctx().remote();
+        while !remote.device_revoked(DEMO_PHONE) {
+            if remote.status().await.link == pm_ui_server::LinkState::Connected {
+                demo_phone_session(&server).await;
             }
-            let Some(id) = f["payload"]["id"].as_str().map(str::to_string) else { continue };
-            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-            let req = frame("approval.resolve", serde_json::json!({ "id": id, "decision": "allow-once" }));
-            if peer.inbound.send(req).await.is_err() {
-                return;
-            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
     });
+}
+
+const DEMO_PHONE: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2";
+
+/// One connection of the demo phone; returns when it ends.
+async fn demo_phone_session(server: &UiServer) {
+    use pm_remote_proto::{DeviceGrant, Scope};
+    let (io, mut peer) = pm_ui_server::ChannelIo::pair(1024);
+    let principal = pm_ui_server::Principal::device(DEMO_PHONE, "iPhone 15", DeviceGrant::new(Scope::Approve, false));
+    tokio::spawn(server.serve_session(Box::new(io), principal));
+    let mut next = 0u64;
+    let mut frame = |method: &str, params: serde_json::Value| {
+        next += 1;
+        serde_json::json!({ "type": "req", "id": format!("demo-phone-{next}"), "method": method, "params": params }).to_string()
+    };
+    let hello = frame(
+        "connect",
+        serde_json::json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "demo-phone", "version": "0", "platform": "ios", "mode": "webchat" }, "role": "operator" }),
+    );
+    if peer.inbound.send(hello).await.is_err() {
+        return;
+    }
+    while let Some(text) = peer.outbound.recv().await {
+        let Ok(f) = serde_json::from_str::<serde_json::Value>(&text) else { continue };
+        if f["type"] != "event" || f["event"] != "exec.approval.requested" || f["payload"]["request"]["toolName"] != "demo_cleanup" {
+            continue;
+        }
+        let Some(id) = f["payload"]["id"].as_str().map(str::to_string) else { continue };
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        let req = frame("approval.resolve", serde_json::json!({ "id": id, "decision": "allow-once" }));
+        if peer.inbound.send(req).await.is_err() {
+            return;
+        }
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -629,7 +643,65 @@ mod tests {
         use pm_ui_server::RemoteControl;
         let remote = demo_remote();
         assert!(remote.device_revoked("ffffffffffffffffffffffffffffffff"), "an id the service never handed out is refused");
-        assert!(!remote.device_revoked("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2"), "the scripted demo phone is served");
+        assert!(!remote.device_revoked(DEMO_PHONE), "the scripted demo phone is served");
+    }
+
+    /// Switching remote access off ends the demo phone's session; switching it on brings the phone back.
+    #[tokio::test]
+    async fn the_demo_phone_connects_again_when_remote_access_is_switched_back_on() {
+        let store = pm_store::SqliteStore::open_in_memory().unwrap();
+        let hub = UiEventHub::new();
+        let gate = Arc::new(UiPermissionGate::new());
+        // an empty provider list: nothing is contacted
+        let router = Router::new(store.clone(), Arc::new(pm_router::MemorySecrets::new()), Arc::new(NoProviders), "[]").await.unwrap();
+        let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+        let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, EngineConfig { checkpoints_enabled: false, ..Default::default() });
+        let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+        let deps = UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+        let server = Arc::new(UiServer::new(deps, UiConfig::default()));
+        let remote = Arc::new(demo_remote());
+        server.attach_remote(remote.clone());
+        server.start().await.unwrap();
+        let connects = || remote.audit_rows().iter().filter(|r| r.event == "connected" && r.device_id.as_deref() == Some(DEMO_PHONE)).count();
+        let before = connects();
+        spawn_demo_phone(server.clone());
+        async fn until(what: &str, f: impl Fn() -> bool) {
+            for _ in 0..1000 {
+                if f() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("timed out: {what}");
+        }
+        until("first connection", || connects() == before + 1).await;
+        // the switch on the Access page, off and on again
+        let (io, mut page) = pm_ui_server::ChannelIo::pair(64);
+        tokio::spawn(server.serve_session(Box::new(io), pm_ui_server::Principal::Local));
+        let mut ask = async |id: &str, method: &str, params: serde_json::Value| {
+            page.inbound.send(serde_json::json!({ "type": "req", "id": id, "method": method, "params": params }).to_string()).await.unwrap();
+            loop {
+                let f: serde_json::Value = serde_json::from_str(&page.outbound.recv().await.expect("the session is open")).unwrap();
+                if f["type"] == "res" && f["id"] == id {
+                    assert_eq!(f["ok"], true, "{f}");
+                    return;
+                }
+            }
+        };
+        ask("c", "connect", serde_json::json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "page", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": server.token() } })).await;
+        ask("off", "polymind.remote.settings.set", serde_json::json!({ "enabled": false })).await;
+        let gone = || remote.audit_rows().iter().any(|r| r.event == "disconnected" && r.device_id.as_deref() == Some(DEMO_PHONE));
+        until("the session ended", gone).await;
+        ask("on", "polymind.remote.settings.set", serde_json::json!({ "enabled": true })).await;
+        until("second connection", || connects() == before + 2).await;
+        server.stop().await;
+    }
+
+    struct NoProviders;
+    impl ProviderFactory for NoProviders {
+        fn build(&self, _cfg: &ProviderConfig, _key: Option<String>) -> Arc<dyn Provider> {
+            unreachable!("the test has no provider")
+        }
     }
 
     #[test]

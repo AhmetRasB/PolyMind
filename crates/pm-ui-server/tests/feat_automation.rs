@@ -588,3 +588,20 @@ async fn run_now_follows_the_active_hours() {
     assert_eq!(r["enqueued"], true, "{r}");
     wait_runs(&mut c, &id, 1).await;
 }
+
+/// The result of an automation delivered as an app notification reaches every window as its own event.
+#[tokio::test]
+async fn a_notification_delivery_sends_its_own_event() {
+    let h = harness().await;
+    let (mut c, hello) = Client::open(&h).await;
+    let (mut other, _) = Client::open_in(&h, "tr").await;
+    assert!(hello["features"]["events"].as_array().unwrap().contains(&json!("polymind.automation.notice")));
+    let job = c
+        .request("cron.add", json!({ "name": "Morning note", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "say hi" }, "delivery": { "mode": "announce", "channel": "last" } }))
+        .await;
+    c.request("cron.run", json!({ "id": job["id"], "mode": "force" })).await;
+    for w in [&mut c, &mut other] {
+        let e = w.event("polymind.automation.notice").await["payload"].clone();
+        assert_eq!((&e["jobId"], e["name"].as_str(), e["text"].as_str()), (&job["id"], Some("Morning note"), Some("report for: say hi")), "{e}");
+    }
+}

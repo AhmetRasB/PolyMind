@@ -615,7 +615,8 @@ impl Gateway {
         match &a.delivery {
             Delivery::Session { .. } | Delivery::None => Ok(()),
             Delivery::Notification => {
-                self.events.emit(AgentEvent::Notice { level: NoticeLevel::Info, message: format!("{}: {}", a.name, truncate(text, 600)) });
+                // not a `Notice`: those belong to a chat, and this result has none
+                self.events.emit(AgentEvent::Status { topic: crate::AUTOMATION_NOTICE.into(), payload: json!({"id": a.id, "name": a.name, "text": truncate(text, 600)}) });
                 Ok(())
             }
             Delivery::Channel { channel_id, to } => self.send_to_channel(channel_id, to.as_deref(), text).await,

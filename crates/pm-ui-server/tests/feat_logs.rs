@@ -350,6 +350,8 @@ async fn each_window_reads_the_screen_names_in_its_own_language() {
     let h = harness().await;
     let (mut en, _) = Client::open_in(&h, "screen-en", "en-US").await;
     let (mut tr, _) = Client::open_in(&h, "screen-tr", "tr-TR").await;
+    let r = tr.request_raw("device.pair.rename", json!({ "deviceId": "screen-en", "label": 42 })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("DEVICE_LABEL_INVALID"), Some("Ad metin olmalı.")), "{r}");
     for (c, name) in [(&mut en, "Chrome on macOS"), (&mut tr, "macOS üzerinde Chrome")] {
         for (method, params, list, key) in [
             ("system-presence", json!({}), "", "host"),

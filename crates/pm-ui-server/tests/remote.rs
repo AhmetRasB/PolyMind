@@ -1135,6 +1135,9 @@ async fn a_decision_the_approval_does_not_offer_is_refused_and_changes_nothing()
     assert_eq!(detail_code(&r), "APPROVAL_DECISION_NOT_OFFERED", "{r}");
     let r = trusted.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
     assert_eq!(detail_code(&r), "APPROVAL_DECISION_NOT_OFFERED", "{r}");
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let r = tr.request_raw("approval.resolve", json!({ "id": id, "decision": "allow-always" })).await;
+    assert_eq!((detail_code(&r).as_str(), r["error"]["message"].as_str()), ("APPROVAL_DECISION_NOT_OFFERED", Some("Bu onay o yanıtı sunmuyor.")), "{r}");
     assert!(h.gate.is_pending(&id));
     assert_eq!(local.request("approval.history", json!({})).await["items"], json!([]));
     assert_eq!(local.request("polymind.remote.pendingConfirmations", json!({})).await["confirmations"].as_array().unwrap().len(), 1, "the phone's request still waits");

@@ -71,10 +71,13 @@ const KNOWLEDGE_ERRORS: &[(&str, &str, &str)] = &[
     ("memory too long (max 2000 characters); store a concise fact", "Bellek metni çok uzun (en çok 2000 karakter); kısa bir bilgi yazın.", "too_long"),
     ("memory content must be 1-2000 characters", "Bellek metni 1-2000 karakter olmalı.", "too_long"),
     (pm_knowledge::store::DUPLICATE_MEMORY, "Aynı metinde başka bir bellek zaten var.", "duplicate"),
+    ("collection name must be 1-80 characters", "Koleksiyon adı 1-80 karakter olmalı.", "collection_name"),
+    ("collection `{}` already exists", "\"{}\" adlı bir koleksiyon zaten var.", "collection_exists"),
 ];
 
-/// A store error in the language of the window that asked, with a code the page can act on.
-fn knowledge_error(e: PmError, tr: bool) -> RpcError {
+/// A store error in the language of the window that asked, with a code the page can act on. Anything else (a database
+/// error) stays as it is. Studio's library and memory methods use it too.
+pub(super) fn knowledge_error(e: PmError, tr: bool) -> RpcError {
     if let PmError::Invalid(m) = &e {
         for (en, trm, code) in KNOWLEDGE_ERRORS {
             if let Some(t) = super::feat_automation::tr_lookup(&[(en, trm)], m) {

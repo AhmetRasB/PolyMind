@@ -118,7 +118,7 @@ async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     std::fs::write(plugin.join(".mcp.json"), servers.to_string()).unwrap();
     let r = request(&mut ws, "p1", "polymind.skills.install", json!({ "path": plugin.to_string_lossy() })).await;
     assert_eq!(r["ok"], true, "{r}");
-    let r = request(&mut ws, "p2", "polymind.skills.mcpImport", json!({ "plugin": "pack", "names": ["web", "off", "cmd"], "confirmed": true })).await;
+    let r = request(&mut ws, "p2", "polymind.skills.mcpImport", json!({ "plugin": "pack", "names": ["web", "off", "cmd"], "confirmed": true, "confirmedCommands": ["echo"] })).await;
     assert_eq!(r["payload"]["servers"].as_array().unwrap().len(), 3, "{r}");
     let r = request(&mut ws, "p3", "polymind.mcp.list", json!({})).await;
     for s in r["payload"]["servers"].as_array().unwrap() {

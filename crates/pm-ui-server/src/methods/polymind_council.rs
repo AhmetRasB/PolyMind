@@ -898,7 +898,7 @@ impl UiGate {
         }
     }
 
-    async fn ask(&self, action: &str, detail: &str) -> bool {
+    async fn ask(&self, action: &str, detail: &str, detail_tr: Option<&str>) -> bool {
         if self.auto_deny.load(Ordering::SeqCst) || self.cancel.is_cancelled() {
             return false;
         }
@@ -910,8 +910,8 @@ impl UiGate {
             session_id: format!("council:{}", self.run_id),
             run_id: self.run_id.clone(),
             tool: action.to_string(),
-            // `council` and `timeoutMs` are read by the approval card: once only, no chat, and when it really expires
-            input: json!({ "action": action, "detail": detail, "council": true, "timeoutMs": self.timeout.as_millis() as u64 }),
+            // read by the approval card: once only, no chat, when it really expires, and its text in Turkish
+            input: json!({ "action": action, "detail": detail, "council": true, "timeoutMs": self.timeout.as_millis() as u64, "detailTr": detail_tr }),
             risk,
             summary: format!("[{action}] {detail}"),
             diff: None,
@@ -953,7 +953,11 @@ impl UiGate {
 #[async_trait]
 impl ExecutionGate for UiGate {
     async fn confirm(&self, action: &str, detail: &str) -> bool {
-        self.ask(action, detail).await
+        self.ask(action, detail, None).await
+    }
+
+    async fn confirm_write(&self, detail: &str, detail_tr: &str) -> bool {
+        self.ask("agent_write", detail, Some(detail_tr)).await
     }
 
     fn unanswered(&self) -> bool {

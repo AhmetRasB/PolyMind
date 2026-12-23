@@ -168,6 +168,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("the name must not contain invisible or text-direction characters", "Ad görünmeyen karakter ya da yazı yönü karakteri içermemeli."),
     ("the cron expression must be at most {} characters", "Cron ifadesi en fazla {} karakter olabilir."),
     ("the interval must be at most {} days", "Aralık en fazla {} gün olabilir."),
+    ("there is no time zone named '{}'", "'{}' adında bir saat dilimi yok."),
     ("the time zone is not valid", "Saat dilimi geçerli değil."),
     ("the thinking level is not valid", "Düşünme düzeyi geçerli değil."),
     ("the time limit must be a number of seconds from 0 to {}", "Süre sınırı 0 ile {} saniye arasında bir sayı olmalı."),
@@ -327,6 +328,10 @@ fn check_zone(v: &Value, key: &str, foreign: &str) -> Result<(), String> {
     };
     if !zone_name_ok(tz) {
         return Err("the time zone is not valid".into());
+    }
+    let named = !(tz.is_empty() || tz.eq_ignore_ascii_case("local") || tz.eq_ignore_ascii_case("user"));
+    if named && !pm_calendar::is_known_zone(tz) {
+        return Err(format!("there is no time zone named '{tz}'"));
     }
     if !is_local_zone(tz) {
         return Err(format!("{foreign} (UTC{}); leave the time zone empty", local_offset()));
@@ -537,6 +542,11 @@ fn next_run_in_hours(a: &Automation) -> Option<i64> {
         }
     }
     Some(n)
+}
+
+/// Why a run failed, worded as in the chat (the scheduler keeps the router's own text).
+fn run_error_text(e: &str, turkish: bool) -> String {
+    crate::translate::friendly_error(e, turkish)
 }
 
 /// Why a delivery failed, for the reader: without the error-kind prefix, and in Turkish for a Turkish window.
@@ -849,6 +859,7 @@ async fn build_job(ctx: &UiCtx, snap: &Snapshot, a: &Automation) -> Value {
     let mut st = run_state(a, &runs, snap.running.get(&a.id).copied());
     let turkish = crate::translate::prefers_turkish(ctx);
     st.last_delivery_error = st.last_delivery_error.map(|e| delivery_error_text(&e, turkish));
+    st.last_error = st.last_error.map(|e| run_error_text(&e, turkish));
     let (target, key) = session_target_of(ctx, a).await;
     let mut job = job_json(a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &snap.channels);
@@ -866,6 +877,18 @@ fn cron_frame(action: &str, a: &Automation, state: Value) -> crate::hub::OutFram
         "job": { "id": a.id, "name": a.name, "enabled": a.enabled, "updatedAtMs": now_ms(), "state": state },
     });
     crate::translate::in_both(crate::hub::OutFrame::new("cron", payload), false, |v| localize_seeded_name(&mut v["job"], a, true))
+}
+
+/// The result of an automation delivered as an app notification (`Delivery::Notification`), for a toast: `{jobId, name,
+/// text, ts}`. It belongs to no chat, and only the windows of this computer get it.
+pub(crate) fn notice_frame(p: &Value) -> crate::hub::OutFrame {
+    let payload = json!({ "jobId": p["id"], "name": p["name"], "text": p["text"], "ts": now_ms() });
+    let seeded = p["id"] == "heartbeat" && p["name"] == "Proactive check";
+    crate::translate::in_both(crate::hub::OutFrame::new("polymind.automation.notice", payload), false, |v| {
+        if seeded {
+            v["name"] = json!("Proaktif kontrol");
+        }
+    })
 }
 
 fn localize_seeded_name(job: &mut Value, a: &Automation, turkish: bool) {
@@ -956,6 +979,7 @@ async fn one(ctx: &Arc<UiCtx>, gw: &Gateway, id: &str) -> RpcResult {
     let mut st = run_state(&a, &refs, gw.running_automations().get(id).copied());
     let turkish = crate::translate::prefers_turkish(ctx);
     st.last_delivery_error = st.last_delivery_error.map(|e| delivery_error_text(&e, turkish));
+    st.last_error = st.last_error.map(|e| run_error_text(&e, turkish));
     let (target, key) = session_target_of(ctx, &a).await;
     let mut job = job_json(&a, &meta, &st, &target, key.as_deref());
     wire_channel(&mut job, &channel_refs(gw).await);
@@ -1487,7 +1511,7 @@ async fn run_entry(ctx: &UiCtx, r: &AutomationRun, next: Option<i64>, requested:
         o.insert("stopped".into(), json!(true));
         o.insert("error".into(), json!(stopped_text(crate::translate::prefers_turkish(ctx))));
     } else if let Some(x) = &r.error {
-        o.insert("error".into(), json!(x));
+        o.insert("error".into(), json!(run_error_text(x, crate::translate::prefers_turkish(ctx))));
     }
     if let Some(x) = &r.summary {
         o.insert("summary".into(), json!(x));
@@ -2101,6 +2125,13 @@ mod tests {
         for tz in ["", "local", "user", " Local "] {
             assert!(is_local_zone(tz), "{tz}");
         }
+        // a made-up name is not taken for this computer's zone
+        for (made_up, key) in [("Mars/Olympus", "tz"), ("Europe/Istanbull", "tz")] {
+            let e = schedule_from_json(&json!({ "kind": "cron", "expr": "0 9 * * *", key: made_up })).unwrap_err();
+            assert_eq!(e, format!("there is no time zone named '{made_up}'"));
+            assert_eq!(tr_message(&e), format!("'{made_up}' adında bir saat dilimi yok."));
+        }
+        assert!(active_hours_from_json(&json!({ "start": "09:00", "end": "18:00", "timezone": "Mars/Olympus" })).unwrap_err().contains("no time zone"));
         // UTC+14 and UTC-12 cannot both be this computer's zone
         let far = ["Pacific/Kiritimati", "Etc/GMT+12"].into_iter().find(|z| !is_local_zone(z)).expect("one zone is foreign");
         let e = schedule_from_json(&json!({ "kind": "cron", "expr": "0 9 * * *", "tz": far })).unwrap_err();
@@ -2152,6 +2183,9 @@ mod tests {
         assert!(check_webhook_url("https://example.com/hook?x=1").is_ok());
         assert_eq!(delivery_error_text("invalid: the webhook address is on this computer or a private network", true), "Webhook adresi bu bilgisayarda ya da özel bir ağda.");
         assert_eq!(delivery_error_text("the webhook answered 500", true), "the webhook answered 500");
+        let gone = "model not found: lab/m. That provider is not set up in Polymind; pick another model.";
+        assert_eq!(run_error_text(gone, true), "Bu modelin sağlayıcısı Polymind'de kurulu değil. Başka bir model seçin.");
+        assert_eq!(run_error_text("boom", false), "boom");
     }
 
     #[test]

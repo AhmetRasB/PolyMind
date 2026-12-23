@@ -16,15 +16,26 @@ pub struct OutFrame {
     /// The same payload in the other UI language, for a frame that carries text for people: `(payload_is_turkish,
     /// other)`. Each connection sends the one in its own language (S2-77). `None` = the payload has no such text.
     pub other_language: Option<(bool, Value)>,
+    /// Only this connection gets the frame (dictated text belongs to the window that dictates). `None` = every one.
+    pub only_connection: Option<String>,
 }
 
 impl OutFrame {
     pub fn new(event: &str, payload: Value) -> Self {
-        Self { event: event.to_string(), payload, run_key: None, other_language: None }
+        Self { event: event.to_string(), payload, run_key: None, other_language: None, only_connection: None }
     }
     pub fn for_run(mut self, run: &str) -> Self {
         self.run_key = Some(run.to_string());
         self
+    }
+    /// Send the frame to the window whose request is being handled only; outside a request to every window.
+    pub fn for_requester(mut self) -> Self {
+        self.only_connection = crate::translate::request_connection();
+        self
+    }
+    /// Whether the connection `conn_id` gets this frame.
+    pub fn is_for(&self, conn_id: &str) -> bool {
+        self.only_connection.as_deref().is_none_or(|c| c == conn_id)
     }
     /// Attach the payload in the other language: `payload_is_turkish` says which one `self.payload` is.
     pub fn with_other_language(mut self, payload_is_turkish: bool, other: Value) -> Self {

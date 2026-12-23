@@ -867,13 +867,24 @@ async fn generation_input(ctx: &UiCtx, raw: &str) -> Result<String, RpcError> {
     Ok(canon(&real).unwrap_or(real).to_string_lossy().into_owned())
 }
 
+/// Turkish texts of the media refusals the page has no text of its own for.
+fn media_refusal_tr(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "input_not_image" => "Bu dosya bir görsel değil: PNG, JPEG, WebP ya da GIF gibi bir görsel seçin",
+        "bad_count" => "Adet 1 ile 8 arasında olmalı",
+        "bad_size" => "Boyut GENİŞLİKxYÜKSEKLİK biçiminde olmalı (her kenar en çok 8192)",
+        "bad_duration" => "Süre 0 ile 600 saniye arasında olmalı",
+        _ => return None,
+    })
+}
+
 /// `count` as sent: absent, or a whole number (the hub checks the range). Anything else is refused, not ignored.
-fn count_param(p: &Value) -> Result<Option<u32>, RpcError> {
+fn count_param(ctx: &UiCtx, p: &Value) -> Result<Option<u32>, RpcError> {
     match p.get("count") {
         None | Some(Value::Null) => Ok(None),
         Some(v) => (v.as_u64().or_else(|| v.as_f64().filter(|f| *f >= 0.0 && f.fract() == 0.0).map(|f| f as u64)))
             .map(|c| Some(c.min(u32::MAX as u64) as u32))
-            .ok_or_else(|| RpcError::invalid("count must be between 1 and 8").with_details(json!({ "code": "bad_count", "reason": "bad_count" }))),
+            .ok_or_else(|| RpcError::invalid(media_refusal_tr("bad_count").filter(|_| crate::translate::prefers_turkish(ctx)).unwrap_or("count must be between 1 and 8")).with_details(json!({ "code": "bad_count", "reason": "bad_count" }))),
     }
 }
 
@@ -884,7 +895,7 @@ async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
     for m in p_str_list(p, "models") {
         models.push(m.parse::<ModelRef>().map_err(RpcError::invalid)?);
     }
-    let count = count_param(p)?;
+    let count = count_param(ctx, p)?;
     let input_path = match p_str(p, "inputPath") {
         Some(raw) => Some(generation_input(ctx, raw).await?),
         None => None,
@@ -904,7 +915,7 @@ async fn media_generate(ctx: &UiCtx, p: &Value) -> RpcResult {
     };
     let jobs = hub.generate_checked(req).await.map_err(|e| match e {
         // a stable code the UI translates (the message stays English for logs and API callers)
-        pm_media::GenerateError::Invalid(i) => RpcError::invalid(if i.code == "input_not_image" && crate::translate::prefers_turkish(ctx) { "Bu dosya bir görsel değil: PNG, JPEG, WebP ya da GIF gibi bir görsel seçin".to_string() } else { i.message }).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
+        pm_media::GenerateError::Invalid(i) => RpcError::invalid(media_refusal_tr(i.code).filter(|_| crate::translate::prefers_turkish(ctx)).map_or(i.message, str::to_string)).with_details(json!({ "code": i.code, "reason": i.code, "max": pm_media::MAX_PROMPT_CHARS })),
         pm_media::GenerateError::Other(e) => e.into(),
     })?;
     // `jobs_json` leaves out `costUsd`: the app shows no pricing
@@ -1023,22 +1034,9 @@ fn refusal(ctx: &UiCtx, code: &str, en: String, tr: String) -> RpcError {
     RpcError::invalid(if crate::translate::prefers_turkish(ctx) { tr } else { en }).with_detail_code(code)
 }
 
-/// What the knowledge store refuses, for the user: a code and the text in the window's language, without the internal
-/// "invalid:" prefix. Anything else (a database error) stays as it is.
+/// What the knowledge store refuses, for the user (see [`super::feat_memory::knowledge_error`]).
 fn library_error(ctx: &UiCtx, e: PmError) -> RpcError {
-    let PmError::Invalid(m) = e else { return e.into() };
-    let (code, tr) = match m.as_str() {
-        "memory content is empty" => ("empty", "Bellek metni boş.".to_string()),
-        "memory too long (max 2000 characters); store a concise fact" => ("too_long", "Bellek metni çok uzun (en çok 2000 karakter); kısa bir bilgi yazın.".into()),
-        "memory content must be 1-2000 characters" => ("too_long", "Bellek metni 1-2000 karakter olmalı.".into()),
-        pm_knowledge::store::DUPLICATE_MEMORY => ("duplicate", "Aynı metinde başka bir bellek zaten var.".into()),
-        "collection name must be 1-80 characters" => ("collection_name", "Koleksiyon adı 1-80 karakter olmalı.".into()),
-        _ => match m.strip_prefix("collection `").and_then(|x| x.strip_suffix("` already exists")) {
-            Some(name) => ("collection_exists", format!("\"{name}\" adlı bir koleksiyon zaten var.")),
-            None => return PmError::Invalid(m).into(),
-        },
-    };
-    refusal(ctx, code, m, tr)
+    super::feat_memory::knowledge_error(e, crate::translate::prefers_turkish(ctx))
 }
 
 /// The collection with this id or name.

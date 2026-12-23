@@ -288,6 +288,10 @@ async fn plugin_mcp_servers_start_with_no_approvals_and_keep_their_switch() {
     let mut import = json!({ "plugin": "mcp-pack", "names": ["run", "off"], "confirmed": true, "confirmedCommands": ["other"] });
     let r = c.request_raw("polymind.skills.mcpImport", import.clone()).await;
     assert_eq!(r["error"]["details"]["code"], "commands_changed", "{r}");
+    // ... and so is a call that names none
+    import.as_object_mut().unwrap().remove("confirmedCommands");
+    let r = c.request_raw("polymind.skills.mcpImport", import.clone()).await;
+    assert_eq!(r["error"]["details"]["code"], "commands_changed", "{r}");
     import["confirmedCommands"] = json!([run["commandLine"]]);
     let r = c.request("polymind.skills.mcpImport", import).await;
     assert_eq!(r["servers"].as_array().unwrap().len(), 2, "{r}");

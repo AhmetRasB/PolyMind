@@ -27,6 +27,12 @@ use crate::roles::RoleConfig;
 pub trait ExecutionGate: Send + Sync {
     async fn confirm(&self, action: &str, detail: &str) -> bool;
 
+    /// `confirm("agent_write", detail)` with the same sentence in Turkish, for a gate that shows it in the reader's
+    /// language.
+    async fn confirm_write(&self, detail: &str, _detail_tr: &str) -> bool {
+        self.confirm("agent_write", detail).await
+    }
+
     /// Whether the last refusal came from nobody: the question timed out or no window was open to answer it. The run's
     /// closing message then does not claim that the user said no.
     fn unanswered(&self) -> bool {
@@ -475,15 +481,17 @@ impl PlanExecutor {
         if self.write_denials.lock().unwrap_or_else(|e| e.into_inner()).contains(&key) {
             return false;
         }
-        let how = match m {
+        let (how, how_tr) = match m {
             Member::Cli(a) => {
                 let cmd = a.build_command("<prompt>", true);
-                format!("flags: {}", cmd[1..].join(" "))
+                let flags = cmd[1..].join(" ");
+                (format!("flags: {flags}"), format!("seçenekler: {flags}"))
             }
-            Member::Model(_) => "Polymind model with edit/command tools".to_string(),
+            Member::Model(_) => ("Polymind model with edit/command tools".to_string(), "düzenleme ve komut araçları olan Polymind modeli".to_string()),
         };
         let detail = format!("{} ({}) will get WRITE access to folder {}; it can edit files and run commands there ({how})", m.name(), m.id(), project_path.display());
-        if !self.gate.confirm("agent_write", &detail).await {
+        let detail_tr = format!("{} ({}), {} klasöründe YAZMA izni alacak; orada dosya düzenleyip komut çalıştırabilir ({how_tr})", m.name(), m.id(), project_path.display());
+        if !self.gate.confirm_write(&detail, &detail_tr).await {
             self.write_denials.lock().unwrap_or_else(|e| e.into_inner()).insert(key);
             return false;
         }

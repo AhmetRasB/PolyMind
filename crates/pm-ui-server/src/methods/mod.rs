@@ -16,7 +16,7 @@ mod chat;
 mod config;
 mod empties;
 mod feat_usage;
-mod feat_automation;
+pub(crate) mod feat_automation;
 mod feat_channels;
 mod feat_memory;
 mod feat_logs;
@@ -208,10 +208,12 @@ pub const EVENTS: &[&str] = &[
     "polymind.update.progress", // POLYMIND: updates
     "talk.event", // POLYMIND: talk
     "cron", // automation runs
+    "polymind.automation.notice", // the result of an automation delivered as an app notification
     "cron.inventory.changed", // automation jobs added, changed or removed
     "polymind.grants.changed", // changes.rs: standing grants (local windows only)
     "polymind.templates.changed",
     "polymind.worktrees.changed",
+    "polymind.memory.changed",
 ];
 
 /// Successful reply plus an optional hold key to release once the `res` frame was written.

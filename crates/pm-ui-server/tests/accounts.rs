@@ -57,10 +57,29 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(Router::builtin_catalog()).await
+}
+
+/// The built-in catalog with `program` as the command of every sign-in CLI, so whether they count as installed does not
+/// depend on what this machine has on its PATH. The tests start no CLI.
+fn catalog_with_cli(program: &std::path::Path) -> String {
+    let mut c: Value = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    fn walk(v: &mut Value, program: &str) {
+        match v {
+            Value::Object(m) => m.iter_mut().for_each(|(k, v)| if k == "cliCommand" { *v = json!(program) } else { walk(v, program) }),
+            Value::Array(a) => a.iter_mut().for_each(|v| walk(v, program)),
+            _ => {}
+        }
+    }
+    walk(&mut c, &program.to_string_lossy());
+    c.to_string()
+}
+
+async fn harness_with(catalog: &str) -> Harness {
     let store = SqliteStore::open_in_memory().unwrap();
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
-    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), Router::builtin_catalog()).await.unwrap();
+    let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), catalog).await.unwrap();
     let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
@@ -638,7 +657,8 @@ async fn unknown_model_refs_are_refused_when_saved() {
 
 #[tokio::test]
 async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
-    let h = harness().await;
+    // a program that certainly exists: this test itself (it is never started)
+    let h = harness_with(&catalog_with_cli(&std::env::current_exe().unwrap())).await;
     let (mut c, _) = Client::open(&h).await;
     c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_test_0123456789abcdef", "label": "main" })).await;
     let t = RouteTarget::Model { model: "groq/openai/gpt-oss-20b".parse().unwrap(), fallbacks: vec![] };
@@ -646,7 +666,7 @@ async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
     let req = ChatRequest { messages: vec![], ..Default::default() };
     assert!(h.router.chat_stream(&t, &prefs, req, CancellationToken::new()).await.is_err());
     // The router's first background listing may still be running; its own CLI check would then replace what is noted
-    // here (only on a machine that has the CLIs), so note it again until the listing shows it.
+    // here, so note it again until the listing shows it.
     let mut models = Value::Null;
     for _ in 0..200 {
         h.router.note_cli_detection("claude-cli", Some(true), Some(false), Some("sign_in_again"), None);
@@ -666,15 +686,58 @@ async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
     let ok = find("groq", "openai/gpt-oss-120b");
     assert_eq!(ok["available"], true, "{ok}");
     assert!(ok.get("unavailableReason").is_none());
-    // The router only keeps a sign-in problem for a CLI that is installed on this machine (it looks on PATH), so
-    // these two checks run where the tools exist and are skipped elsewhere (CI has neither).
-    if let Some(signed_out) = list.iter().find(|m| m["provider"] == "claude-cli" && m["id"] == "sonnet" && m["unavailableReason"] != "unsupported-runtime") {
-        assert_eq!((signed_out["available"].as_bool(), signed_out["unavailableReason"].as_str()), (Some(false), Some("auth-failed")), "{signed_out}");
-        assert_eq!(signed_out["cliProblem"], "sign_in_again");
+    let signed_out = find("claude-cli", "sonnet");
+    assert_eq!((signed_out["available"].as_bool(), signed_out["unavailableReason"].as_str()), (Some(false), Some("auth-failed")), "{signed_out}");
+    assert_eq!(signed_out["cliProblem"], "sign_in_again");
+    let ineligible = list.iter().find(|m| m["provider"] == "codex-cli").expect("a Codex model");
+    assert_eq!((ineligible["available"].as_bool(), ineligible["unavailableReason"].as_str()), (Some(false), Some("not-eligible")), "{ineligible}");
+    assert_eq!(ineligible["cliProblem"], "not_eligible");
+}
+
+/// The same without the programs: the models read "not installed", whatever this machine has.
+#[tokio::test]
+async fn models_of_a_missing_cli_are_not_offered() {
+    let h = harness_with(&catalog_with_cli(std::path::Path::new("/polymind-test/no-such-cli"))).await;
+    let (mut c, _) = Client::open(&h).await;
+    h.router.note_cli_detection("claude-cli", Some(true), Some(true), None, None);
+    let models = c.request("models.list", json!({})).await;
+    for m in models["models"].as_array().unwrap().iter().filter(|m| m["provider"] == "claude-cli") {
+        assert_eq!((m["available"].as_bool(), m["unavailableReason"].as_str()), (Some(false), Some("unsupported-runtime")), "{m}");
     }
-    if let Some(ineligible) = list.iter().find(|m| m["provider"] == "codex-cli" && m["unavailableReason"] != "unsupported-runtime") {
-        assert_eq!((ineligible["available"].as_bool(), ineligible["unavailableReason"].as_str()), (Some(false), Some("not-eligible")), "{ineligible}");
-        assert_eq!(ineligible["cliProblem"], "not_eligible");
+}
+
+/// The settings document follows the rules of the Models and Routing pages.
+#[tokio::test]
+async fn config_writes_keep_the_free_limit_and_check_provider_ids() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    async fn patch(c: &mut Client, doc: Value) -> Value {
+        let hash = c.request("config.get", json!({})).await["hash"].clone();
+        c.request_raw("config.patch", json!({ "raw": doc.to_string(), "baseHash": hash })).await
+    }
+    let first = c.request("polymind.models.defaults.get", json!({})).await["model"].clone();
+    assert_eq!(first["target"]["tags"], json!(["free"]));
+    // away from Auto and back: the free-only Auto of a fresh install, not one that takes any model
+    for primary in ["groq/openai/gpt-oss-120b", "polymind/auto"] {
+        assert_eq!(patch(&mut c, json!({ "agents": { "defaults": { "model": { "primary": primary }, "planModel": primary } } })).await["ok"], true);
+    }
+    let r = c.request("polymind.models.defaults.get", json!({})).await;
+    assert_eq!(r["model"], first, "{r}");
+    assert_eq!(r["planModel"]["target"]["tags"], json!(["free"]), "{r}");
+    // a change next to it leaves the kind of Auto alone
+    c.request("polymind.models.defaults.set", json!({ "model": { "type": "auto", "tags": ["coding"] } })).await;
+    assert_eq!(patch(&mut c, json!({ "agents": { "defaults": { "model": { "fallbacks": ["groq/openai/gpt-oss-120b"] } } } })).await["ok"], true);
+    assert_eq!(c.request("polymind.models.defaults.get", json!({})).await["model"]["target"]["tags"], json!(["coding"]));
+
+    let r = patch(&mut c, json!({ "polymind": { "routing": { "only": ["groqq"] } } })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), &r["error"]["details"]["providers"]), (Some("unknown_provider"), &json!(["groqq"])), "{r}");
+    assert_eq!(patch(&mut c, json!({ "polymind": { "routing": { "only": ["GEMİNİ"] } } })).await["ok"], true);
+    assert_eq!(c.request("polymind.routing.get", json!({})).await["prefs"]["only"], json!(["gemini"]));
+
+    // a setting nobody reads is refused instead of "saved"
+    for (doc, path) in [(json!({ "nope": { "x": 1 } }), "nope"), (json!({ "polymind": { "maxTurn": 5 } }), "polymind.maxTurn")] {
+        let r = patch(&mut c, doc).await;
+        assert_eq!(r["error"]["details"]["issues"][0]["path"], path, "{r}");
     }
 }
 

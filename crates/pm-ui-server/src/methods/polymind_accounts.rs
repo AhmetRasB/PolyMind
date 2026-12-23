@@ -751,7 +751,7 @@ async fn persist_engine_settings(ctx: &Arc<UiCtx>, keys: &[&str]) -> Result<(), 
 /// "Auto" picked for a default means the Auto Polymind starts with (free models), whose ref is also `polymind/auto`:
 /// read literally the ref has no tags, and picking Auto again would quietly drop the free-only limit. When the setting
 /// is some kind of Auto already, it stays as it is.
-fn default_param(v: &Value, field: &str, current: Option<&RouteTarget>) -> Result<RouteTarget, RpcError> {
+pub(crate) fn default_param(v: &Value, field: &str, current: Option<&RouteTarget>) -> Result<RouteTarget, RpcError> {
     if v.as_str().is_some_and(|s| matches!(s.trim(), "auto" | "polymind/auto")) {
         return Ok(match current {
             Some(t @ RouteTarget::Auto { .. }) => t.clone(),
@@ -917,7 +917,7 @@ fn normalize_ids(list: &mut Vec<String>) {
     *list = out;
 }
 
-fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
+pub(crate) fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
     let mut prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid(format!("invalid routing prefs: {e}")))?;
     for list in [&mut prefs.only, &mut prefs.ignore, &mut prefs.order] {
         if list.len() > MAX_PROVIDER_LIST {
@@ -935,7 +935,7 @@ fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
 
 /// Refuses a provider list that names a provider Polymind does not have: with a typo in "only" every chat would fail.
 /// Ids `saved` already holds stay valid (a custom provider deleted since), so the rest of the form can still be saved.
-async fn check_providers_known(ctx: &Arc<UiCtx>, prefs: &RoutingPrefs, saved: Option<&RoutingPrefs>) -> Result<(), RpcError> {
+pub(crate) async fn check_providers_known(ctx: &Arc<UiCtx>, prefs: &RoutingPrefs, saved: Option<&RoutingPrefs>) -> Result<(), RpcError> {
     let mut known: HashSet<String> = ctx.deps.router.list_providers().await.iter().map(|s| pm_router::fold_provider_id(&s.config.id)).collect();
     if let Some(s) = saved {
         known.extend(s.only.iter().chain(&s.ignore).chain(&s.order).map(|x| pm_router::fold_provider_id(x)));

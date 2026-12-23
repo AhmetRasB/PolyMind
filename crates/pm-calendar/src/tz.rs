@@ -304,6 +304,12 @@ const WINDOWS: &[(&str, &str)] = &[
     ("Line Islands Standard Time", "Pacific/Kiritimati"),
 ];
 
+/// Whether `name` is a time zone this crate knows: an IANA name ("Europe/Istanbul"), a Windows name ("Turkey Standard
+/// Time") or UTC. Times in any other zone are read in the computer's own.
+pub fn is_known_zone(name: &str) -> bool {
+    resolve(name, None) != Zone::Floating
+}
+
 /// `fallback` is the zone of the feed's own `VTIMEZONE` for this name, used when the name is not a known one.
 pub fn resolve(tzid: &str, fallback: Option<Zone>) -> Zone {
     let t = tzid.trim().trim_matches('"');
@@ -377,6 +383,12 @@ mod tests {
         assert_eq!(resolve("/mozilla.org/20050126_1/Europe/Berlin", None), Zone::Iana(chrono_tz::Europe::Berlin));
         assert_eq!(resolve("Custom Zone", Some(Zone::Fixed(3600))), Zone::Fixed(3600));
         assert_eq!(resolve("Custom Zone", None), Zone::Floating);
+        for known in ["Europe/Istanbul", "Turkey Standard Time", "UTC", "Etc/GMT+12"] {
+            assert!(is_known_zone(known), "{known}");
+        }
+        for unknown in ["Mars/Olympus", "Europe/Istanbull", ""] {
+            assert!(!is_known_zone(unknown), "{unknown}");
+        }
     }
 
     #[test]

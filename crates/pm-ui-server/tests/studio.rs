@@ -573,6 +573,13 @@ async fn a_generation_takes_only_pictures_from_the_users_folders_and_whole_count
         let r = c.request_raw("polymind.media.generate", ask(json!({ "count": bad }))).await;
         assert_eq!(r["error"]["details"]["code"], "bad_count", "{bad}: {r}");
     }
+    // the refusals follow the window's language
+    let (mut tr, _) = Client::open(&h).await;
+    tr.request("polymind.window.setLanguage", json!({ "locale": "tr" })).await;
+    for (bad, text) in [(json!({ "count": "3" }), "Adet 1 ile 8"), (json!({ "count": 0 }), "Adet 1 ile 8"), (json!({ "size": "9999999x1" }), "Boyut GENİŞLİK")] {
+        let r = tr.request_raw("polymind.media.generate", ask(bad)).await;
+        assert!(r["error"]["message"].as_str().unwrap().starts_with(text), "{r}");
+    }
     assert!(c.request("polymind.media.jobs", json!({})).await["jobs"].as_array().unwrap().is_empty(), "no job was started");
     c.request("polymind.media.generate", ask(json!({ "inputPath": pic.to_string_lossy(), "count": 1 }))).await;
     h.server.stop().await;

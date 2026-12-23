@@ -417,16 +417,16 @@ async fn device_pair_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "deviceId": id, "removed": true, "disconnected": n }))
 }
 
-fn label_error(message: &str) -> RpcError {
-    RpcError::invalid(message).with_detail_code("DEVICE_LABEL_INVALID")
+fn label_error(ctx: &UiCtx, en: &str, tr: &str) -> RpcError {
+    RpcError::invalid(if crate::translate::prefers_turkish(ctx) { tr } else { en }).with_detail_code("DEVICE_LABEL_INVALID")
 }
 
 async fn device_pair_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "deviceId").ok_or_else(|| RpcError::invalid("deviceId required"))?;
     // an empty label clears it; anything that is not a string is refused, so a broken call cannot erase a name
-    let label = p.get("label").and_then(Value::as_str).map(str::trim).ok_or_else(|| label_error("the label must be a string"))?;
+    let label = p.get("label").and_then(Value::as_str).map(str::trim).ok_or_else(|| label_error(ctx, "the label must be a string", "Ad metin olmalı."))?;
     if !label.is_empty() && pm_remote_proto::names::valid_name(label, DEVICE_LABEL_MAX).is_none() {
-        return Err(label_error("the label must be at most 80 characters, without line breaks or hidden characters"));
+        return Err(label_error(ctx, "the label must be at most 80 characters, without line breaks or hidden characters", "Ad en fazla 80 karakter olabilir; satır sonu ya da gizli karakter içeremez."));
     }
     if !connected_clients(ctx).iter().any(|c| c.device_id == id) {
         return Err(RpcError::invalid("this device is not connected any more"));

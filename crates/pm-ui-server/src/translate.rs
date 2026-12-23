@@ -75,6 +75,18 @@ const NO_KEY_SUFFIX: &str = ". No key is added for this model yet";
 tokio::task_local! {
     /// The language of the connection whose request is being handled (set by `conn.rs` around each method call).
     static REQUEST_TURKISH: bool;
+    /// The connection whose request is being handled (set by `conn.rs` around each method call).
+    static REQUEST_CONNECTION: String;
+}
+
+/// Run `fut` (one RPC method call) as a request of the connection `conn_id`.
+pub(crate) async fn with_request_connection<F: std::future::Future>(conn_id: String, fut: F) -> F::Output {
+    REQUEST_CONNECTION.scope(conn_id, fut).await
+}
+
+/// The connection that sent the current request; `None` outside a request.
+pub(crate) fn request_connection() -> Option<String> {
+    REQUEST_CONNECTION.try_with(Clone::clone).ok()
 }
 
 /// Run `fut` (one RPC method call) in the language of the connection that sent it: errors and texts a method builds
@@ -497,6 +509,14 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
             format!("'{slug}' adlı model ön ayarı artık yok. Bu sohbet için başka bir model ya da Otomatik'i seçin.")
         } else {
             format!("The model preset '{slug}' no longer exists. Pick another model or Auto for this chat.")
+        };
+    }
+    // the model names a provider that was deleted or never added (pm-router)
+    if l.contains("that provider is not set up in polymind") {
+        return if tr {
+            "Bu modelin sağlayıcısı Polymind'de kurulu değil. Başka bir model seçin.".into()
+        } else {
+            "The provider of this model is not set up in Polymind. Pick another model.".into()
         };
     }
     // S1-30: a key is saved but the keychain did not give it back (pm-router routing.rs); never "add a key"
@@ -1054,6 +1074,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 ctx.emit_event("polymind.mcp.status", json!({ "name": payload["config"]["name"], "state": payload["state"], "ts": now() }));
             } else if topic == "media_job" {
                 ctx.emit_event("polymind.media.job", payload.clone());
+            } else if topic == pm_gateway::AUTOMATION_NOTICE {
+                ctx.emit(crate::methods::feat_automation::notice_frame(&payload));
             }
             for (event, payload) in status_change_events(&topic) {
                 ctx.emit_event(event, payload);
@@ -1082,7 +1104,7 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 }
                 None => message,
             };
-            // A notice nobody can place (an automation's result, the MCP manager) belongs to no chat: showing it in
+            // A notice nobody can place (a failed automation, which its `cron` event reports; the MCP manager) belongs to no chat: showing it in
             // whichever chat is answering would put it among somebody else's messages.
             let Some(origin) = origin else {
                 tracing::info!("notice outside a chat: {message}");
@@ -1399,6 +1421,29 @@ fn is_council(input: &Value) -> bool {
     input.get("council").and_then(Value::as_bool) == Some(true)
 }
 
+/// What a council step asks for, in the reader's language: the card's title and, for write access, the sentence that
+/// names the agent and the folder. `command` stays as the council wrote it: the Council page reads it.
+fn council_card_text(request: &mut Value, req: &PermissionRequest, tr: bool) {
+    let title = match (req.tool.as_str(), tr) {
+        ("run_tests", false) => "Council: run the tests",
+        ("run_tests", true) => "Konsey: testleri çalıştır",
+        ("ui_build", false) => "Council: build the interface",
+        ("ui_build", true) => "Konsey: arayüzü derle",
+        ("deploy", false) => "Council: deploy the project",
+        ("deploy", true) => "Konsey: projeyi yayınla",
+        ("agent_write", false) => "Council: let an agent edit files",
+        ("agent_write", true) => "Konsey: bir ajanın dosya düzenlemesine izin ver",
+        _ => return,
+    };
+    request["title"] = json!(title);
+    // an English reader has the sentence in `command` already
+    if let Some(sentence) = req.input["detailTr"].as_str().filter(|_| tr) {
+        request["detail"] = json!(clip_detail(sentence));
+    } else if let Some(r) = request.as_object_mut() {
+        r.remove("detail");
+    }
+}
+
 /// How long a card stays open: the gate's limit, or the shorter one the asking side set (`timeoutMs` of a council
 /// step). A card that says "6 hours" and closes after 15 minutes is misread, and its end is recorded as a stop.
 fn approval_ttl_ms(gate_ttl: i64, input: &Value) -> i64 {
@@ -1469,6 +1514,9 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
             if let Some(c) = meta.as_ref().and_then(|m| m.cwd.as_ref()) {
                 r["cwd"] = json!(c.display().to_string());
             }
+            if is_council(&req.input) {
+                council_card_text(&mut r, &req, tr);
+            }
             if req.risk == RiskLevel::Dangerous {
                 r["warningCode"] = json!("dangerous");
                 r["warningText"] = json!(approval_warning_text("dangerous", tr));
@@ -1483,6 +1531,8 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
         let title = local_install_title(&req.input, !tr);
         other["request"]["title"] = json!(title);
         other["request"]["detail"] = json!(title);
+    } else if kind == ApprovalKind::Exec && is_council(&req.input) {
+        council_card_text(&mut other["request"], &req, !tr);
     } else if kind == ApprovalKind::Exec && req.tool == "edit_file" {
         if let Some(d) = failed_edit_preview(&req.input, !tr) {
             other["request"]["detail"] = json!(clip_detail(&d));
@@ -2152,6 +2202,10 @@ mod tests {
         assert!(t.starts_with("Yerel model bulunamadı") && !t.contains("[\""), "{t}");
         assert!(friendly_error(local, false).starts_with("No local model"));
         assert_eq!(friendly_error("boom", true), "boom");
+        // a deleted or unknown provider (pm-router): no advice about keys or tags
+        let gone = "model not found: lab/m. That provider is not set up in Polymind; pick another model.";
+        assert_eq!(friendly_error(gone, false), "The provider of this model is not set up in Polymind. Pick another model.");
+        assert_eq!(friendly_error(gone, true), "Bu modelin sağlayıcısı Polymind'de kurulu değil. Başka bir model seçin.");
         // S1-61: the router's opt-in hint reads in the window's language
         for (kind, tr_word) in [("Signed-in subscription apps", "abonelik uygulamalarını"), ("Trial providers", "Deneme sağlayıcılarını")] {
             let raw = format!("model not found: no usable model matches tags [] + tool support. Enable a provider and add a key (or start a local runtime) in Settings. {kind} are used by Auto only when you allow them under Routing, or pick one of their models.");

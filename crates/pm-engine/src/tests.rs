@@ -2134,6 +2134,48 @@ fn notices(h: &H) -> Vec<String> {
         .collect()
 }
 
+/// qa7 chat 11: a mistyped command and a command in Turkish capitals never reach the model.
+#[tokio::test]
+async fn unknown_commands_and_turkish_capitals_make_no_model_call() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let s = new_session(&h).await;
+    for (text, want) in [
+        ("/foo", "Unknown command /foo. Type /help to see the commands."),
+        ("/foo with words", "Unknown command /foo. Type /help to see the commands."),
+        ("/İNİT", "This chat has no project folder. Start a chat in a project folder to use /init"),
+        ("/ınıt", "This chat has no project folder. Start a chat in a project folder to use /init"),
+        ("/REVİEW", "This chat has no project folder. Start a chat in a project folder to use /review"),
+    ] {
+        let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(notices(&h).last().map(String::as_str), Some(want), "{text}");
+    }
+    assert!(h.router.recorded().is_empty(), "no model call");
+    // a path, a folder at the start of a sentence and a `/name:arg` form are messages
+    for text in ["/usr/bin is a folder", "/tmp is full", "/foo:bar"] {
+        let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+        wait_finished(&h, &run).await;
+    }
+    assert_eq!(msgs(&h, &s.id).await.iter().filter(|m| m.role == Role::User).count(), 3, "messages go to the model");
+    assert!(crate::slash_text::is_stop_command(" /STOP ") && !crate::slash_text::is_stop_command("/stopwatch"));
+}
+
+/// qa7 chat 1: a host can tell which chat and run a notice belongs to, also when two chats raise the same text.
+#[tokio::test]
+async fn a_notice_names_its_chat_and_run() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let (a, b) = (new_session(&h).await, new_session(&h).await);
+    let ra = h.engine.send(SendArgs::text(&a.id, "/council")).await.unwrap();
+    let rb = h.engine.send(SendArgs::text(&b.id, "/council")).await.unwrap();
+    let text = notices(&h).last().cloned().unwrap();
+    let first = h.engine.take_notice_origin(&text).unwrap();
+    let second = h.engine.take_notice_origin(&text).unwrap();
+    assert_eq!((first.session_id, first.run_id), (a.id, Some(ra)));
+    assert_eq!((second.session_id, second.run_id), (b.id, Some(rb)));
+    assert_eq!(h.engine.take_notice_origin(&text), None);
+    assert_eq!(h.engine.take_notice_origin("Automation 'x' failed: boom"), None, "not raised by the engine");
+}
+
 #[tokio::test]
 async fn stop_and_help_work_on_a_new_chat_without_a_model_call() {
     let h = simple(|_, _, _| text_events("ok"));

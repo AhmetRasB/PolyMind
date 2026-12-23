@@ -242,7 +242,7 @@ impl Engine {
             }
             if turn >= max_turns {
                 let msg = format!("Stopped after {max_turns} turns (limit reached). Send another message to continue.");
-                self.notice(NoticeLevel::Warn, msg.clone());
+                self.notice(&rp.session_id, Some(&rp.run_id), NoticeLevel::Warn, msg.clone());
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Error, error: Some(msg), usage: total });
             }
             turn += 1;
@@ -326,7 +326,7 @@ impl Engine {
                         }
                         drop_unneeded_recover_tool(&mut specs, &history);
                         est = compact::estimate_request(&system, &history, &specs);
-                        self.notice(NoticeLevel::Info, "Conversation compacted to fit the context window");
+                        self.notice(&rp.session_id, Some(&rp.run_id), NoticeLevel::Info, "Conversation compacted to fit the context window");
                     }
                     Ok(false) => {}
                     Err(e) => tracing::warn!("compaction failed: {e}"),
@@ -449,7 +449,7 @@ impl Engine {
             }
             if let Some(e) = &res.error {
                 // mid-stream (or open) failure: partial text is already persisted; surface it and end the run
-                self.notice(NoticeLevel::Error, format!("Model error: {e}"));
+                self.notice(&rp.session_id, Some(&rp.run_id), NoticeLevel::Error, format!("Model error: {e}"));
                 return Ok(LoopOutcome { text: last_text, stop: StopReason::Error, error: Some(e.to_string()), usage: total });
             }
             if res.calls.is_empty() {

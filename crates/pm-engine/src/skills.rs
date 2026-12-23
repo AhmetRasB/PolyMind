@@ -723,7 +723,10 @@ pub fn read_plugin(dir: &Path) -> PmResult<PluginInfo> {
 /// stays readable), everything else becomes `-`. A name with nothing usable left becomes `plugin-<hash>` of the
 /// original, so two such names do not collapse into one folder; Windows device names get a suffix.
 pub fn sanitize_plugin_name(s: &str) -> String {
-    let mut out: String = s.trim().to_lowercase().chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
+    // "İ" lowercases to "i" and a separate dot, and a folder name may hold its accents as separate marks ("s" and a
+    // cedilla): the marks are left out, they are no word breaks.
+    let lower = s.trim().replace('İ', "i").to_lowercase();
+    let mut out: String = lower.chars().filter(|c| !matches!(c, '\u{0300}'..='\u{036F}')).map(|c| if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '-' }).collect();
     out = out.trim_matches(|c| c == '-' || c == '.').to_string();
     while out.contains("--") {
         out = out.replace("--", "-");
@@ -753,6 +756,9 @@ pub fn sanitize_plugin_name(s: &str) -> String {
 /// Start of the error an install gets when another plugin or skill already has its name (the caller may ask the
 /// user and install again with `replace`).
 pub const NAME_TAKEN: &str = "already installed";
+
+/// The error of installing a folder that contains the folder plugins (or skills) are installed in.
+pub const CONTAINS_PLUGINS: &str = "this folder contains the folder plugins are installed in; choose the plugin's own folder";
 
 /// Slash commands of a plugin: `commands/*.md`. `${CLAUDE_PLUGIN_ROOT}` is expanded to the plugin folder.
 pub fn plugin_commands(info: &PluginInfo) -> Vec<(String, String, String)> {
@@ -827,6 +833,16 @@ pub fn write_install_meta(dir: &Path, m: &InstallMeta) -> PmResult<()> {
     Ok(())
 }
 
+/// Copying a folder that contains the place it is copied to would copy the copy, and so on.
+fn refuse_containing(src: &Path, dest_root: &Path) -> PmResult<()> {
+    // the destination may not exist yet: its nearest existing parent is compared then
+    let dest = dest_root.ancestors().find_map(|p| fs::canonicalize(p).ok().map(|c| c.join(dest_root.strip_prefix(p).unwrap_or(Path::new("")))));
+    match (fs::canonicalize(src).ok(), dest) {
+        (Some(s), Some(d)) if d.starts_with(&s) => Err(PmError::Invalid(CONTAINS_PLUGINS.into())),
+        _ => Ok(()),
+    }
+}
+
 fn copy_tree(src: &Path, dst: &Path, files: &mut usize, bytes: &mut u64) -> PmResult<()> {
     fs::create_dir_all(dst)?;
     for e in fs::read_dir(src)? {
@@ -890,6 +906,7 @@ pub fn install_plugin_dir(roots: &Roots, src: &Path, name_hint: Option<&str>, so
 /// [`install_plugin_dir`]; `replace` = the user confirmed replacing a same-name plugin from another source.
 pub fn install_plugin_dir_with(roots: &Roots, src: &Path, name_hint: Option<&str>, source: &str, replace: bool) -> PmResult<PluginInfo> {
     let plugins_dir = roots.plugins_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
+    refuse_containing(src, &plugins_dir)?;
     let mut info = read_plugin(src)?;
     if info.skill_dirs.is_empty() && info.command_files.is_empty() && info.mcp_json.is_none() {
         return Err(PmError::Invalid("no skills (SKILL.md), commands or MCP servers found in this folder".into()));
@@ -946,9 +963,12 @@ pub fn uninstall_plugin(roots: &Roots, name: &str) -> PmResult<()> {
         .into_iter()
         .find(|d| d.file_name().and_then(|n| n.to_str()) == Some(name) || read_plugin(d).map(|i| i.name == name).unwrap_or(false))
         .ok_or_else(|| PmError::NotFound(format!("plugin '{name}'")))?;
+    // a plugin installed again starts switched on, and so do its skills
+    let skills: Vec<String> = discover(roots).into_iter().filter(|r| r.dir.starts_with(&dir)).map(|r| r.key).collect();
     fs::remove_dir_all(dir)?;
     let mut st = load_state(roots);
     st.disabled_plugins.remove(name);
+    st.disabled_skills.retain(|k| !skills.contains(k));
     save_state(roots, &st)
 }
 
@@ -962,6 +982,7 @@ pub fn install_skill_dir(roots: &Roots, src: &Path) -> PmResult<SkillRecord> {
 pub fn install_skill_dir_with(roots: &Roots, src: &Path, replace: bool) -> PmResult<SkillRecord> {
     let rec = read_skill_dir(src, SkillSource::User, None).ok_or_else(|| PmError::Invalid("no SKILL.md in this folder".into()))?;
     let dest_root = roots.user_skills_dir().ok_or_else(|| PmError::Invalid("no home directory".into()))?;
+    refuse_containing(src, &dest_root)?;
     let target = dest_root.join(sanitize_plugin_name(&rec.name));
     // under the swap lock, like plugins: a concurrent reinstall moves the installed copy aside for a moment
     let check_name = || -> PmResult<()> {
@@ -1463,8 +1484,25 @@ mod tests {
         assert_eq!(sanitize_plugin_name("???"), x);
         assert_eq!(sanitize_plugin_name("  "), "plugin");
         assert_eq!(sanitize_plugin_name("CON"), "con-plugin");
+        assert_eq!(sanitize_plugin_name("İzmir Işık Şğ"), "izmir-işık-şğ");
+        assert_eq!(sanitize_plugin_name("Yaz s\u{327}ablon"), "yaz-sablon", "accents written as separate marks");
         assert_eq!(sanitize_plugin_name("../../etc"), "etc");
         assert!(!sanitize_plugin_name("a\u{202E}b").contains('\u{202E}'));
+    }
+
+    /// qa7 local 16b: the folder plugins are installed in, or one above it, is refused before anything is copied.
+    #[test]
+    fn a_folder_that_contains_the_plugins_folder_is_refused() {
+        let home = tmp("h5");
+        let roots = Roots { cwd: None, home: Some(home.clone()), bundled: None };
+        write(&home.join("SKILL.md"), "---\nname: all\ndescription: d\n---\nx");
+        let refused = |e: PmResult<()>| assert!(e.unwrap_err().to_string().contains(CONTAINS_PLUGINS));
+        refused(install_plugin_dir(&roots, &home, Some("all"), "folder").map(drop)); // the plugins folder does not exist yet
+        refused(install_skill_dir(&roots, &home).map(drop));
+        let plugins = roots.plugins_dir().unwrap();
+        write(&plugins.join("SKILL.md"), "---\nname: all\ndescription: d\n---\nx");
+        refused(install_plugin_dir(&roots, &plugins, Some("all"), "folder").map(drop));
+        assert_eq!(fs::read_dir(&plugins).unwrap().count(), 1, "nothing was copied");
     }
 
     #[test]

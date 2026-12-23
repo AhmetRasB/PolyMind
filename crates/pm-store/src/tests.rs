@@ -102,7 +102,13 @@ async fn delete_session_cascades() {
         .unwrap();
     s.kv_set(&format!("{MESSAGE_META_PREFIX}grandkid/m1/stop"), &serde_json::json!("aborted")).await.unwrap();
     s.kv_set(&format!("{MESSAGE_META_PREFIX}other/m2/stop"), &serde_json::json!("aborted")).await.unwrap();
+    for k in ["root", "kid", "other", "root/abc"] {
+        s.kv_set(&format!("{REVIEW_MARKS_PREFIX}{k}"), &serde_json::json!({ "a.rs": "h" })).await.unwrap();
+    }
     s.delete_session("root").await.unwrap();
+    // the review marks of the deleted chats go too; another chat's and a folder's own marks stay
+    let marks: Vec<String> = s.kv_list(REVIEW_MARKS_PREFIX).await.unwrap().into_iter().map(|(k, _)| k).collect();
+    assert_eq!(marks, vec![format!("{REVIEW_MARKS_PREFIX}other"), format!("{REVIEW_MARKS_PREFIX}root/abc")]);
     // the facts of the deleted messages go with them, others stay
     assert!(s.kv_list(&format!("{MESSAGE_META_PREFIX}grandkid/")).await.unwrap().is_empty());
     assert_eq!(s.kv_list(&format!("{MESSAGE_META_PREFIX}other/")).await.unwrap().len(), 1);

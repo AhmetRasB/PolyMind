@@ -350,7 +350,7 @@ impl Engine {
         }
         match res.error {
             Some(e) if res.text.is_empty() => {
-                self.notice(NoticeLevel::Warn, format!("{label}: {e}"));
+                self.notice(&session.id, Some(&rp.run_id), NoticeLevel::Warn, format!("{label}: {e}"));
                 Err(format!("{label}: {e}"))
             }
             _ => Ok(format!("{label}: {}", res.text)),

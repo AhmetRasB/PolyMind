@@ -14,13 +14,13 @@ mod prompt;
 mod slash;
 /// Fixed English texts of slash command answers that the UI layer translates.
 pub mod slash_text {
-    pub use crate::slash::{NOTHING_TO_STOP, NO_PROJECT, STOPPED, UNKNOWN_MODEL};
+    pub use crate::slash::{is_stop_command, NOTHING_TO_STOP, NO_PROJECT, STOPPED, UNKNOWN_COMMAND, UNKNOWN_MODEL};
 }
 pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 
@@ -30,6 +30,8 @@ use serde::{Deserialize, Serialize};
 pub(crate) const MAX_AGENT_DEPTH: u32 = 3;
 /// Attachments are clipped to 100 000 bytes; reading a little more keeps the "[truncated]" marker accurate.
 const MAX_ATTACHMENT_READ: u64 = 400_000;
+/// Most notices whose chat is remembered until somebody asks (see [`Engine::take_notice_origin`]).
+const MAX_NOTICE_ORIGINS: usize = 64;
 
 /// Default permission profile of headless runs (channels, webhooks, automations, gateway): read inside the
 /// project only. No network, no edits, no commands, no MCP, never YOLO. An automation may opt in to more
@@ -258,6 +260,13 @@ pub(crate) struct RunInfo {
     pub target: RouteTarget,
 }
 
+/// The chat, and the run in it when there is one, a notice belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeOrigin {
+    pub session_id: String,
+    pub run_id: Option<String>,
+}
+
 pub struct Engine {
     pub(crate) deps: EngineDeps,
     cfg: RwLock<EngineConfig>,
@@ -272,6 +281,8 @@ pub struct Engine {
     /// Permission policy of live headless runs (by run id). Headless runs never use the interactive
     /// auto-approve settings or YOLO.
     pub(crate) headless_policy: Mutex<HashMap<String, AutoApprove>>,
+    /// Which chat (and run) the notices sent so far belong to, oldest first (see [`Engine::take_notice_origin`]).
+    notice_origins: Mutex<VecDeque<(String, NoticeOrigin)>>,
     pub(crate) me: Weak<Engine>,
     home: Mutex<Option<PathBuf>>,
     /// Token saver (terse replies, tool-output compaction); `None` = off. POLYMIND: compact
@@ -288,6 +299,7 @@ impl Engine {
             grants_loaded: tokio::sync::OnceCell::new(),
             grant_use: Mutex::new(HashMap::new()),
             headless_policy: Mutex::new(HashMap::new()),
+            notice_origins: Mutex::new(VecDeque::new()),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
             compaction: Mutex::new(None),
@@ -351,8 +363,27 @@ impl Engine {
         self.deps.events.emit(e);
     }
 
-    pub(crate) fn notice(&self, level: NoticeLevel, message: impl Into<String>) {
-        self.emit(AgentEvent::Notice { level, message: message.into() });
+    /// A notice about one chat, and the run it belongs to when there is one. `AgentEvent::Notice` has no field for
+    /// either, so they are kept aside for [`Engine::take_notice_origin`]. Noted and sent under one lock: two chats that
+    /// raise the same text at the same moment keep their order.
+    pub(crate) fn notice(&self, session_id: &str, run_id: Option<&str>, level: NoticeLevel, message: impl Into<String>) {
+        let message = message.into();
+        let mut origins = lock(&self.notice_origins);
+        // a host that never asks (the command line) must not make the list grow
+        if origins.len() >= MAX_NOTICE_ORIGINS {
+            origins.pop_front();
+        }
+        origins.push_back((message.clone(), NoticeOrigin { session_id: session_id.to_string(), run_id: run_id.map(str::to_string) }));
+        self.emit(AgentEvent::Notice { level, message });
+    }
+
+    /// The chat and run the oldest not yet asked for notice with this text belongs to. `None` = the engine did not
+    /// raise it (the scheduler, the MCP manager). Never call it from inside an event sink: the sink runs under the
+    /// lock this takes; hand the event to another task first.
+    pub fn take_notice_origin(&self, message: &str) -> Option<NoticeOrigin> {
+        let mut origins = lock(&self.notice_origins);
+        let at = origins.iter().position(|(m, _)| m == message)?;
+        origins.remove(at).map(|(_, o)| o)
     }
 
     pub(crate) async fn load_session(&self, id: &str) -> PmResult<SessionMeta> {
@@ -698,6 +729,12 @@ impl Engine {
     }
 
     pub async fn send(self: &Arc<Self>, args: SendArgs) -> PmResult<String> {
+        self.send_as(args, new_id()).await
+    }
+
+    /// [`Engine::send`] with a run id the caller chose ([`new_id`]), so it can tell this run's events from those of
+    /// another run of the chat before `send` returned.
+    pub async fn send_as(self: &Arc<Self>, args: SendArgs, run_id: String) -> PmResult<String> {
         let mut session = self.load_session(&args.session_id).await?;
         if let Some(m) = args.mode {
             if m != session.mode {
@@ -705,7 +742,6 @@ impl Engine {
                 session.mode = m;
             }
         }
-        let run_id = new_id();
         let cancel = CancellationToken::new();
         let mut text = args.text.clone();
 
@@ -801,7 +837,7 @@ impl Engine {
             mode: session.mode,
         });
         if let Some((level, message)) = note {
-            self.notice(level, message);
+            self.notice(&session.id, Some(run_id), level, message);
         }
         self.emit(AgentEvent::RunFinished {
             run_id: run_id.to_string(),
@@ -823,6 +859,8 @@ impl Engine {
         if msgs[idx].role != Role::User {
             return Err(PmError::Invalid("only user messages can be edited".into()));
         }
+        // the new run's id is known before the warnings below, so they show in that run
+        let run_id = new_id();
         // restore files to the state before the edited message
         let cfg = self.config();
         if let (true, Some(cp), Some(cwd)) = (cfg.checkpoints_enabled, &self.deps.checkpointer, &session.cwd) {
@@ -840,10 +878,10 @@ impl Engine {
                 match prev {
                     Some(prev) => {
                         if let Err(e) = cp.restore(cwd, prev).await {
-                            self.notice(NoticeLevel::Warn, format!("Could not restore files before edit: {e}"));
+                            self.notice(session_id, Some(&run_id), NoticeLevel::Warn, format!("Could not restore files before edit: {e}"));
                         }
                     }
-                    None => self.notice(NoticeLevel::Warn, "Files changed after this message were not restored: no checkpoint from before them exists."),
+                    None => self.notice(session_id, Some(&run_id), NoticeLevel::Warn, "Files changed after this message were not restored: no checkpoint from before them exists."),
                 }
             }
         }
@@ -860,7 +898,7 @@ impl Engine {
         m.parts = parts;
         self.deps.store.update_message(session_id, &m).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: session_id.to_string(), message: m });
-        let rp = agentloop::RunParams::new(new_id(), session_id.to_string(), CancellationToken::new());
+        let rp = agentloop::RunParams::new(run_id, session_id.to_string(), CancellationToken::new());
         Ok(self.launch(&session, rp))
     }
 
@@ -879,7 +917,7 @@ impl Engine {
     }
 
     /// Waits (bounded) until no run of the session is registered any more.
-    pub(crate) async fn wait_session_idle(&self, session_id: &str, max: std::time::Duration) {
+    pub async fn wait_session_idle(&self, session_id: &str, max: std::time::Duration) {
         let until = std::time::Instant::now() + max;
         while lock(&self.runs).values().any(|r| r.session_id == session_id) && std::time::Instant::now() < until {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -917,7 +955,7 @@ impl Engine {
             self.deps.store.truncate_after(session_id, &cp.message_id).await?;
             let _ = compact::clear_summary(&self.deps.store, session_id).await;
         }
-        self.notice(NoticeLevel::Info, "Checkpoint restored");
+        self.notice(session_id, None, NoticeLevel::Info, "Checkpoint restored");
         Ok(())
     }
 

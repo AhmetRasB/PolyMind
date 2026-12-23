@@ -49,9 +49,37 @@ pub(crate) const COUNCIL_USAGE: &str = "Usage: /council <question>";
 pub(crate) const TEAM_USAGE: &str = "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task";
 pub const NO_PROJECT: &str = "This chat has no project folder. Start a chat in a project folder to use";
 pub const UNKNOWN_MODEL: &str = "Unknown model";
+/// `/foo` that is no command, workflow or skill: "Unknown command /foo. ...".
+pub const UNKNOWN_COMMAND: &str = "Unknown command /";
 /// `/stop` answers: a running reply was stopped, or nothing was running.
 pub const STOPPED: &str = "Stopped the running reply.";
 pub const NOTHING_TO_STOP: &str = "Nothing is running in this chat.";
+
+/// A command name for matching: lower case, and the Turkish capitals `İ` and `I` both name `i` (a Turkish keyboard
+/// types `/İNİT`, and Turkish lower-casing gives `/ınıt`).
+fn fold_name(name: &str) -> String {
+    name.chars().filter(|c| *c != '\u{307}').flat_map(|c| if matches!(c, 'İ' | 'ı') { 'i'.to_lowercase() } else { c.to_lowercase() }).collect()
+}
+
+/// Whether a message is the `/stop` command: it stops the running reply, so it must never wait behind it.
+pub fn is_stop_command(text: &str) -> bool {
+    let first = text.split_whitespace().next().unwrap_or("");
+    first.strip_prefix('/').is_some_and(|n| fold_name(n) == "stop")
+}
+
+/// Top-level folders of macOS and Linux a message may start with ("/tmp is full" is a message, not a command). Same
+/// list as the UI's `ROOT_FOLDERS` (lib/chat/commands.ts).
+const ROOT_FOLDERS: &[&str] = &[
+    "Applications", "Library", "System", "Users", "Volumes", "bin", "boot", "dev", "etc", "home", "lib",
+    "media", "mnt", "nix", "opt", "private", "proc", "root", "run", "sbin", "snap", "srv", "sys", "tmp",
+    "usr", "var",
+];
+
+/// Whether `/name` looks like a command nobody knows (the UI's rule): letters, digits, `_` and `-` only, so a path
+/// (`/usr/bin`) or a `/name:arg` form stays a message, and not a top-level folder.
+fn looks_like_command(name: &str) -> bool {
+    name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-')) && !ROOT_FOLDERS.contains(&name)
+}
 
 /// A few model ids close to what was typed (same provider or a shared word), for the "unknown model" answer.
 fn model_suggestions(models: &[ModelInfo], typed: &str) -> String {
@@ -139,7 +167,7 @@ impl Engine {
             Some((n, a)) => (n, a.trim()),
             None => (body, ""),
         };
-        let lname = name.to_lowercase();
+        let lname = fold_name(name);
         match lname.as_str() {
             "plan" | "act" => {
                 let mode = if lname == "plan" { AgentMode::Plan } else { AgentMode::Act };
@@ -242,7 +270,7 @@ impl Engine {
                 })
                 .await
                 .unwrap_or_default();
-                if let Some(w) = found.0.iter().find(|w| w.name.eq_ignore_ascii_case(name)) {
+                if let Some(w) = found.0.iter().find(|w| fold_name(&w.name) == lname) {
                     let tpl = w.template.clone().unwrap_or_default();
                     let out = if tpl.contains("$ARGUMENTS") {
                         tpl.replace("$ARGUMENTS", args)
@@ -253,8 +281,12 @@ impl Engine {
                     };
                     return Slash::Replace(out);
                 }
-                if let Some(s) = found.1.iter().find(|s| s.name.eq_ignore_ascii_case(name)) {
+                if let Some(s) = found.1.iter().find(|s| fold_name(&s.name) == lname) {
                     return Slash::Replace(format!("Use the skill `{}`: call `load_skill` with name \"{}\" first and follow its instructions.\n\n{}", s.name, s.name, args).trim().to_string());
+                }
+                if looks_like_command(name) {
+                    // never a model call for a mistyped command
+                    return Slash::Note(NoticeLevel::Info, format!("{UNKNOWN_COMMAND}{}. Type /help to see the commands.", clip(name, 60)));
                 }
                 Slash::NotCommand
             }
@@ -289,12 +321,12 @@ impl Engine {
         let (stop, error) = match result {
             Ok(m) => {
                 if !m.is_empty() {
-                    self.notice(NoticeLevel::Info, m);
+                    self.notice(&session.id, Some(&rp.run_id), NoticeLevel::Info, m);
                 }
                 (if rp.cancel.is_cancelled() { StopReason::Cancelled } else { StopReason::EndTurn }, None)
             }
             Err(e) => {
-                self.notice(NoticeLevel::Error, e.clone());
+                self.notice(&session.id, Some(&rp.run_id), NoticeLevel::Error, e.clone());
                 (StopReason::Error, Some(e))
             }
         };

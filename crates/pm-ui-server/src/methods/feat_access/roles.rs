@@ -5,9 +5,13 @@
 //! * assigned to a **project**: the matrix is set on the project's sessions the same way;
 //! * assigned as the **global** default: it becomes the app-wide auto-approve matrix.
 //!
+//! A chat whose rules the user chose (a permission mode, or a switch of its own) keeps them: no role is put over them, and
+//! taking a role away or changing it leaves them. Who set the rules of a chat is noted next to it (`sessions::RulesFrom`).
+//!
 //! Roles never carry YOLO: "approve everything including dangerous actions" stays a deliberate, acknowledged switch in
 //! the approvals settings.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use pm_types::{AgentProfile, AutoApprove, SessionMeta};
@@ -16,6 +20,7 @@ use serde_json::{json, Map, Value};
 use super::{kv_object, kv_put};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::methods::feat_channels::{hidden_in_text, nothing_to_see, WRONG_TYPE};
+use crate::methods::sessions::{inherit_rules_from, only_fields, rules_from, rules_lock, set_rules_from, unknown_field, RulesFrom};
 use crate::translate::prefers_turkish;
 use crate::wire::*;
 
@@ -223,6 +228,7 @@ fn check_types(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
 }
 
 pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    only_fields(ctx, p, &["id", "name", "description", "autoApprove", "tools"])?;
     check_types(ctx, p)?;
     let name = p_str(p, "name").ok_or_else(|| refuse(ctx, "name_required", "name required", "Bir ad yazın."))?;
     if name.chars().count() > NAME_MAX {
@@ -240,6 +246,10 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut base = serde_json::to_value(AutoApprove { read_project: false, ..AutoApprove::default() }).unwrap_or(Value::Null);
     if let (Some(b), Some(given)) = (base.as_object_mut(), p.get("autoApprove").and_then(Value::as_object)) {
         for (k, v) in given {
+            // a misspelled switch would be dropped and the role saved without it
+            if !b.contains_key(k) {
+                return Err(unknown_field(ctx, k));
+            }
             b.insert(k.clone(), v.clone());
         }
     }
@@ -255,6 +265,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(refuse(ctx, "ROLE_BUILTIN", "built-in roles cannot be changed, make a copy instead", "Hazır roller değiştirilemez; bir kopyasını oluşturun."));
     }
     let _g = ctx.config_lock.lock().await;
+    let before = Book::load(ctx).await;
     let mut m = kv_object(ctx, KV_ROLES).await;
     let id = match existing_id {
         Some(i) if m.contains_key(i) => i.to_string(),
@@ -278,7 +289,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     kv_put(ctx, KV_ROLES, m).await?;
     let role = role_by_id(ctx, &id).await.ok_or_else(|| RpcError::invalid("role not saved"))?;
     // Everything that uses this role follows the edit.
-    let touched = reapply(ctx, &role).await;
+    let touched = reapply(ctx, before, &role).await?;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "role": role.to_value(), "reapplied": touched }))
@@ -290,67 +301,198 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(refuse(ctx, "ROLE_BUILTIN", "built-in roles cannot be deleted", "Hazır roller silinemez."));
     }
     let _g = ctx.config_lock.lock().await;
-    let role = role_by_id(ctx, id).await.ok_or_else(|| unknown_role(ctx))?;
-    // Detach it first so no agent is left with the tool list of a role that no longer exists.
-    let asg = assignments(ctx).await;
+    let before = Book::load(ctx).await;
+    if before.role(id).is_none() {
+        return Err(unknown_role(ctx));
+    }
+    // Detach it first so no agent is left with the tool list of a role that no longer exists. An agent that was deleted
+    // meanwhile only loses its row, otherwise a later role with the same id would silently inherit the assignment.
+    let mut asg = before.asg.clone();
     for (kind, key) in [("agent", "agents"), ("project", "projects")] {
-        let ids: Vec<String> = asg.get(key).and_then(Value::as_object).map(|o| o.iter().filter(|(_, v)| v.get("roleId").and_then(Value::as_str) == Some(id)).map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-        for target in ids {
-            let _ = detach(ctx, kind, &target).await;
+        for target in before.targets(key, id) {
+            if let Err(e) = detach(ctx, &before, kind, &target, &mut asg).await {
+                tracing::warn!("role removed from a {kind} that could not be restored: {}", e.message);
+            }
+            if let Some(o) = asg.get_mut(key).and_then(Value::as_object_mut) {
+                o.remove(&target);
+            }
         }
     }
-    if asg.get("global").and_then(|v| v.get("roleId")).and_then(Value::as_str) == Some(id) {
-        let _ = detach(ctx, "global", "").await;
+    if before.global_role_id() == Some(id) {
+        detach(ctx, &before, "global", "", &mut asg).await?;
     }
-    // An agent that was deleted meanwhile cannot be detached: drop its row anyway, otherwise a later role with the same
-    // id would silently inherit the old assignment.
-    let mut left = assignments(ctx).await;
-    let mut stale = false;
-    for key in ["agents", "projects"] {
-        if let Some(o) = left.get_mut(key).and_then(Value::as_object_mut) {
-            let before = o.len();
-            o.retain(|_, v| v.get("roleId").and_then(Value::as_str) != Some(id));
-            stale |= o.len() != before;
-        }
-    }
-    if stale {
-        kv_put(ctx, KV_ASSIGN, left).await?;
-    }
+    // the chats before the role itself: when that fails the role is still there to be deleted again
+    commit(ctx, &before, asg, None).await?;
     let mut m = kv_object(ctx, KV_ROLES).await;
     m.remove(id);
     kv_put(ctx, KV_ROLES, m).await?;
-    let _ = role;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "deleted": id }))
 }
 
-async fn set_sessions_policy(ctx: &UiCtx, sessions: Vec<SessionMeta>, aa: Option<&AutoApprove>, only_if_equal: Option<&AutoApprove>) -> usize {
-    let mut n = 0;
-    for s in sessions {
-        // decided on the record as it is now: the list was read before
-        let set = |m: &mut SessionMeta| {
-            let current = m.auto_approve.as_ref();
-            if only_if_equal.is_some_and(|eq| current != Some(eq)) || current == aa {
-                return false;
+/// The roles and who they are assigned to, at one moment.
+struct Book {
+    asg: Map<String, Value>,
+    roles: Vec<Role>,
+}
+
+impl Book {
+    async fn load(ctx: &UiCtx) -> Book {
+        Book { asg: assignments(ctx).await, roles: all_roles(ctx).await }
+    }
+
+    fn role(&self, id: &str) -> Option<&Role> {
+        self.roles.iter().find(|r| r.id == id)
+    }
+
+    /// The role assigned to one agent (`key` = "agents") or project ("projects").
+    fn assigned(&self, key: &str, target: &str) -> Option<&Role> {
+        self.role(self.asg.get(key)?.get(target)?.get("roleId")?.as_str()?)
+    }
+
+    /// Everything of one kind that has this role.
+    fn targets(&self, key: &str, role: &str) -> Vec<String> {
+        let rows = self.asg.get(key).and_then(Value::as_object);
+        rows.map(|o| o.iter().filter(|(_, v)| v.get("roleId").and_then(Value::as_str) == Some(role)).map(|(k, _)| k.clone()).collect()).unwrap_or_default()
+    }
+
+    fn global_role_id(&self) -> Option<&str> {
+        self.asg.get("global")?.get("roleId")?.as_str()
+    }
+
+    /// The global rules were changed by hand since the global role was put on them: they are the user's, not the role's.
+    fn global_changed_by_hand(&self, now: &AutoApprove) -> bool {
+        self.global_role_id().and_then(|id| self.role(id)).is_some_and(|r| r.aa != *now)
+    }
+
+    /// The rules a role gives this chat: the role of its agent first, then of its project.
+    fn own(&self, s: &SessionMeta) -> Option<&AutoApprove> {
+        let agent = s.agent_profile_id.as_deref().and_then(|a| self.assigned("agents", a));
+        agent.or_else(|| s.project_id.as_deref().and_then(|p| self.assigned("projects", p))).map(|r| &r.aa)
+    }
+
+    /// Like [`Book::own`], and else those of the chats above it: a chat made under another one starts with its rules.
+    fn own_or_parents(&self, by_id: &HashMap<String, SessionMeta>, s: &SessionMeta) -> Option<&AutoApprove> {
+        let mut seen = HashSet::new();
+        let mut at = Some(s);
+        while let Some(c) = at.filter(|c| seen.insert(c.id.clone())) {
+            if let Some(r) = self.own(c) {
+                return Some(r);
             }
-            m.auto_approve = aa.cloned();
-            true
+            at = c.parent_id.as_ref().and_then(|p| by_id.get(p));
+        }
+        None
+    }
+}
+
+/// Only what both sets of rules allow.
+fn stricter(a: &AutoApprove, b: &AutoApprove) -> AutoApprove {
+    let both = |f: fn(&AutoApprove) -> bool| (a.yolo || f(a)) && (b.yolo || f(b));
+    let list = match (a.yolo, b.yolo) {
+        (true, _) => b.mcp_tool_allowlist.clone(),
+        (false, true) => a.mcp_tool_allowlist.clone(),
+        _ => a.mcp_tool_allowlist.iter().filter(|t| b.mcp_tool_allowlist.contains(t)).cloned().collect(),
+    };
+    AutoApprove {
+        read_project: both(|r| r.read_project),
+        read_all: both(|r| r.read_all),
+        edit_project: both(|r| r.edit_project),
+        edit_all: both(|r| r.edit_all),
+        execute_safe: both(|r| r.execute_safe),
+        execute_all: both(|r| r.execute_all),
+        browser: both(|r| r.browser),
+        network: both(|r| r.network),
+        mcp: both(|r| r.mcp),
+        mcp_tool_allowlist: list,
+        notify: a.notify || b.notify,
+        yolo: a.yolo && b.yolo,
+    }
+}
+
+/// The new rules of a chat and the note about who set them.
+type Settled = (Option<AutoApprove>, Option<RulesFrom>);
+
+/// What a change of the roles does to one chat. `was` and `now` are the rules a role gives it before and after the change,
+/// `global` the global ones. `None`: the chat stays as it is.
+fn settle(current: Option<&AutoApprove>, from: Option<&RulesFrom>, was: Option<&AutoApprove>, now: Option<&AutoApprove>, global: &AutoApprove) -> Option<Settled> {
+    let role = |r: &AutoApprove| (Some(r.clone()), Some(RulesFrom::Role(r.clone())));
+    let Some(current) = current else { return now.map(role) };
+    match from {
+        Some(RulesFrom::Role(written)) if written == current => (now != Some(current)).then(|| now.map_or((None, None), role)),
+        // chosen by the user, or changed after the role wrote it
+        Some(_) => None,
+        // Not noted (a chat from before notes were kept) and just what the role gave: the role's, or the same choice made
+        // by the user. It never gets more than it has now, and it does not go back to following the global rules.
+        None if was == Some(current) => Some(stricter(current, now.unwrap_or(global))).filter(|s| s != current).map(|s| (Some(s), None)),
+        None => None,
+    }
+}
+
+/// Settle one chat. Call with [`rules_lock`] held. Returns the chat when its rules changed.
+async fn settle_chat(ctx: &UiCtx, id: &str, was: Option<&AutoApprove>, now: Option<&AutoApprove>) -> Result<Option<SessionMeta>, RpcError> {
+    // read again: the list was read before the lock was taken
+    let Some(meta) = ctx.deps.store.get_session(id).await? else { return Ok(None) };
+    let from = rules_from(ctx, id).await?;
+    let global = ctx.deps.engine.config().auto_approve;
+    let Some((rules, note)) = settle(meta.auto_approve.as_ref(), from.as_ref(), was, now, &global) else { return Ok(None) };
+    // The note first: when the second write fails the chat has other rules than the note says and counts as the user's.
+    if rules.is_some() {
+        set_rules_from(ctx, id, note.as_ref()).await?;
+    }
+    let read = meta.auto_approve;
+    let set = move |m: &mut SessionMeta| {
+        let same = m.auto_approve == read;
+        if same {
+            m.auto_approve = rules;
+        }
+        same
+    };
+    match ctx.deps.engine.update_session(id, set).await {
+        Ok((meta, true)) => {
+            if meta.auto_approve.is_none() {
+                set_rules_from(ctx, id, None).await?;
+            }
+            Ok(Some(meta))
+        }
+        Ok((_, false)) => Ok(None),
+        // deleted meanwhile
+        Err(pm_types::PmError::NotFound(_)) => {
+            set_rules_from(ctx, id, None).await?;
+            Ok(None)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Store the assignments and bring every chat in line with them, as one step: a chat made meanwhile gets its role either
+/// from here or from [`apply_to_new_session`]. `before` is how it was. Every role change ends here. A chat
+/// without rules of its own only gets some when it belongs to `assigned`, the target a role was just put on (`("agents" |
+/// "projects", id)`): on any other change it follows the global rules because the user said so. Returns how many changed.
+async fn commit(ctx: &UiCtx, before: &Book, asg: Map<String, Value>, assigned: Option<(&str, &str)>) -> Result<usize, RpcError> {
+    let _rules = rules_lock().lock().await;
+    kv_put(ctx, KV_ASSIGN, asg).await?;
+    let after = Book::load(ctx).await;
+    let chats = ctx.deps.store.list_sessions(None, true).await?;
+    let by_id: HashMap<String, SessionMeta> = chats.iter().map(|s| (s.id.clone(), s.clone())).collect();
+    let mut n = 0;
+    for s in &chats {
+        let member = match assigned {
+            Some(("agents", id)) => s.agent_profile_id.as_deref() == Some(id),
+            Some((_, id)) => s.project_id.as_deref() == Some(id),
+            None => false,
         };
-        if let Ok((s, true)) = ctx.deps.engine.update_session(&s.id, set).await {
-            ctx.emit_session_changed(&s, "patch").await;
+        let (was, now) = match s.auto_approve {
+            Some(_) => (before.own_or_parents(&by_id, s), after.own_or_parents(&by_id, s)),
+            None if member => (None, after.own(s)),
+            None => continue,
+        };
+        if let Some(meta) = settle_chat(ctx, &s.id, was, now).await? {
+            ctx.emit_session_changed(&meta, "patch").await;
             n += 1;
         }
     }
-    n
-}
-
-async fn sessions_of_agent(ctx: &UiCtx, agent_id: &str) -> Vec<SessionMeta> {
-    ctx.deps.store.list_sessions(None, true).await.unwrap_or_default().into_iter().filter(|s| s.agent_profile_id.as_deref() == Some(agent_id)).collect()
-}
-
-async fn sessions_of_project(ctx: &UiCtx, project_id: &str) -> Vec<SessionMeta> {
-    ctx.deps.store.list_sessions(Some(project_id), true).await.unwrap_or_default()
+    Ok(n)
 }
 
 async fn find_agent(ctx: &UiCtx, key: &str) -> Option<AgentProfile> {
@@ -367,123 +509,86 @@ async fn persist_global(ctx: &UiCtx, aa: &AutoApprove) -> Result<(), RpcError> {
     kv_put(ctx, KV_SETTINGS, settings).await
 }
 
-/// Put `role` on one target. Returns how many existing sessions were updated.
-async fn attach(ctx: &UiCtx, role: &Role, kind: &str, target: &str, asg: &mut Map<String, Value>) -> Result<usize, RpcError> {
+fn bad_kind() -> RpcError {
+    RpcError::invalid("target kind must be agent, project or global")
+}
+
+/// Put `role` on one target in `asg`, without the chats ([`commit`] does those). Returns the target's id.
+async fn attach(ctx: &UiCtx, before: &Book, role: &Role, kind: &str, target: &str, asg: &mut Map<String, Value>) -> Result<String, RpcError> {
     match kind {
         "agent" => {
             let mut a = find_agent(ctx, target).await.ok_or_else(|| RpcError::invalid("unknown agent"))?;
-            let prev_entry = asg.get("agents").and_then(|m| m.get(&a.id)).cloned();
             // Remember the tool list the agent had before any role touched it, to give it back on removal.
-            let previous: Value = match &prev_entry {
-                Some(e) if e.get("previousTools").is_some() => e["previousTools"].clone(),
-                _ => json!(a.tools),
-            };
+            let previous = asg.get("agents").and_then(|m| m.get(&a.id)).and_then(|e| e.get("previousTools")).cloned().unwrap_or_else(|| json!(a.tools));
             a.tools = role.tools.clone();
             ctx.deps.store.upsert_agent(&a).await?;
-            let n = set_sessions_policy(ctx, sessions_of_agent(ctx, &a.id).await, Some(&role.aa), None).await;
             if let Some(m) = asg.get_mut("agents").and_then(Value::as_object_mut) {
                 m.insert(a.id.clone(), json!({ "roleId": role.id, "previousTools": previous }));
             }
-            Ok(n)
+            Ok(a.id)
         }
         "project" => {
             let projects = ctx.deps.store.list_projects().await?;
             let proj = projects.iter().find(|p| p.id == target).ok_or_else(|| RpcError::invalid("unknown project"))?;
-            let n = set_sessions_policy(ctx, sessions_of_project(ctx, &proj.id).await, Some(&role.aa), None).await;
             if let Some(m) = asg.get_mut("projects").and_then(Value::as_object_mut) {
                 m.insert(proj.id.clone(), json!({ "roleId": role.id }));
             }
-            Ok(n)
+            Ok(proj.id.clone())
         }
         "global" => {
             let current = ctx.deps.engine.config().auto_approve;
-            let previous = match asg.get("global") {
-                Some(g) if g.get("previous").is_some() => g["previous"].clone(),
+            let previous = match asg.get("global").and_then(|g| g.get("previous")) {
+                Some(p) if !before.global_changed_by_hand(&current) => p.clone(),
                 _ => serde_json::to_value(&current).unwrap_or(Value::Null),
             };
             persist_global(ctx, &role.aa).await?;
             asg.insert("global".into(), json!({ "roleId": role.id, "previous": previous }));
-            Ok(0)
+            Ok(String::new())
         }
-        _ => Err(RpcError::invalid("target kind must be agent, project or global")),
+        _ => Err(bad_kind()),
     }
 }
 
-/// Take the role off one target: the agent gets its old tool list back, sessions that still carry exactly the
-/// role's matrix go back to following the global setting, the global matrix returns to what it was.
-async fn detach(ctx: &UiCtx, kind: &str, target: &str) -> Result<(), RpcError> {
-    let mut asg = assignments(ctx).await;
+/// Take the role off one target in `asg`: the agent gets its old tool list back, the global matrix returns to what it was
+/// unless it was changed by hand since. The chats are left to [`commit`].
+async fn detach(ctx: &UiCtx, before: &Book, kind: &str, target: &str, asg: &mut Map<String, Value>) -> Result<(), RpcError> {
     match kind {
         "agent" => {
-            let a = find_agent(ctx, target).await.ok_or_else(|| RpcError::invalid("unknown agent"))?;
-            let entry = asg.get("agents").and_then(|m| m.get(&a.id)).cloned();
-            if let Some(e) = entry {
-                let role = match e.get("roleId").and_then(Value::as_str) {
-                    Some(r) => role_by_id(ctx, r).await,
-                    None => None,
-                };
-                if let Some(r) = &role {
-                    set_sessions_policy(ctx, sessions_of_agent(ctx, &a.id).await, None, Some(&r.aa)).await;
-                }
-                let mut a = a;
-                a.tools = e.get("previousTools").and_then(Value::as_array).map(|t| t.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+            let mut a = find_agent(ctx, target).await.ok_or_else(|| RpcError::invalid("unknown agent"))?;
+            if let Some(e) = asg.get_mut("agents").and_then(Value::as_object_mut).and_then(|m| m.remove(&a.id)) {
+                a.tools = p_str_list(&e, "previousTools");
                 ctx.deps.store.upsert_agent(&a).await?;
-                if let Some(m) = asg.get_mut("agents").and_then(Value::as_object_mut) {
-                    m.remove(&a.id);
-                }
             }
         }
         "project" => {
-            let entry = asg.get("projects").and_then(|m| m.get(target)).cloned();
-            if let Some(e) = entry {
-                if let Some(r) = match e.get("roleId").and_then(Value::as_str) {
-                    Some(r) => role_by_id(ctx, r).await,
-                    None => None,
-                } {
-                    set_sessions_policy(ctx, sessions_of_project(ctx, target).await, None, Some(&r.aa)).await;
-                }
-                if let Some(m) = asg.get_mut("projects").and_then(Value::as_object_mut) {
-                    m.remove(target);
-                }
+            if let Some(m) = asg.get_mut("projects").and_then(Value::as_object_mut) {
+                m.remove(target);
             }
         }
         "global" => {
-            if let Some(g) = asg.remove("global") {
-                if let Some(prev) = g.get("previous").and_then(|v| serde_json::from_value::<AutoApprove>(v.clone()).ok()) {
-                    persist_global(ctx, &prev).await?;
-                }
+            let by_hand = before.global_changed_by_hand(&ctx.deps.engine.config().auto_approve);
+            let previous = asg.remove("global").and_then(|g| serde_json::from_value::<AutoApprove>(g.get("previous")?.clone()).ok());
+            if let Some(prev) = previous.filter(|_| !by_hand) {
+                persist_global(ctx, &prev).await?;
             }
         }
-        _ => return Err(RpcError::invalid("target kind must be agent, project or global")),
+        _ => return Err(bad_kind()),
     }
-    kv_put(ctx, KV_ASSIGN, asg).await
+    Ok(())
 }
 
-/// After a role was edited: bring every agent / project / global target that uses it up to date.
-async fn reapply(ctx: &UiCtx, role: &Role) -> usize {
-    let mut asg = assignments(ctx).await;
-    let mut targets: Vec<(&str, String)> = vec![];
-    for (kind, key) in [("agent", "agents"), ("project", "projects")] {
-        if let Some(o) = asg.get(key).and_then(Value::as_object) {
-            for (id, v) in o {
-                if v.get("roleId").and_then(Value::as_str) == Some(role.id.as_str()) {
-                    targets.push((kind, id.clone()));
-                }
-            }
-        }
+/// After a role was edited: bring every agent / project / global target that uses it up to date. Returns how many chats
+/// got other rules.
+async fn reapply(ctx: &UiCtx, before: Book, role: &Role) -> Result<usize, RpcError> {
+    let mut asg = before.asg.clone();
+    for id in before.targets("agents", &role.id) {
+        // an agent that is gone keeps its row until the role is removed
+        let _ = attach(ctx, &before, role, "agent", &id, &mut asg).await;
     }
-    if asg.get("global").and_then(|v| v.get("roleId")).and_then(Value::as_str) == Some(role.id.as_str()) {
-        targets.push(("global", String::new()));
+    if before.global_role_id() == Some(role.id.as_str()) && !before.global_changed_by_hand(&ctx.deps.engine.config().auto_approve) {
+        attach(ctx, &before, role, "global", "", &mut asg).await?;
     }
-    let mut n = 0;
-    for (kind, id) in targets {
-        // The matrix or tool list may have changed: put the new version on the target (sessions included).
-        if let Ok(c) = attach(ctx, role, kind, &id, &mut asg).await {
-            n += c;
-        }
-    }
-    let _ = kv_put(ctx, KV_ASSIGN, asg).await;
-    n
+    commit(ctx, &before, asg, None).await
 }
 
 pub(super) async fn assign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -492,9 +597,15 @@ pub(super) async fn assign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let target = if kind == "global" { "" } else { p_str(p, "target").ok_or_else(|| RpcError::invalid("target required"))? };
     let _g = ctx.config_lock.lock().await;
     let role = role_by_id(ctx, role_id).await.ok_or_else(|| unknown_role(ctx))?;
-    let mut asg = assignments(ctx).await;
-    let n = attach(ctx, &role, kind, target, &mut asg).await?;
-    kv_put(ctx, KV_ASSIGN, asg).await?;
+    let before = Book::load(ctx).await;
+    let mut asg = before.asg.clone();
+    let id = attach(ctx, &before, &role, kind, target, &mut asg).await?;
+    let assigned = match kind {
+        "agent" => Some(("agents", id.as_str())),
+        "project" => Some(("projects", id.as_str())),
+        _ => None,
+    };
+    let n = commit(ctx, &before, asg, assigned).await?;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "roleId": role.id, "kind": kind, "target": target, "sessionsUpdated": n }))
@@ -504,7 +615,10 @@ pub(super) async fn unassign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let kind = p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required (agent | project | global)"))?;
     let target = if kind == "global" { "" } else { p_str(p, "target").ok_or_else(|| RpcError::invalid("target required"))? };
     let _g = ctx.config_lock.lock().await;
-    detach(ctx, kind, target).await?;
+    let before = Book::load(ctx).await;
+    let mut asg = before.asg.clone();
+    detach(ctx, &before, kind, target, &mut asg).await?;
+    commit(ctx, &before, asg, None).await?;
     drop(_g);
     super::changed(ctx, "roles");
     Ok(json!({ "kind": kind, "target": target }))
@@ -513,30 +627,25 @@ pub(super) async fn unassign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 /// A session was just created: give it the role policy of its agent (first) or project. A session that already has
 /// its own matrix (made with an explicit permission mode) is left alone.
 pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
-    let Ok(Some(meta)) = ctx.deps.store.get_session(session_id).await else { return };
-    if meta.auto_approve.is_some() {
-        return;
-    }
-    let asg = assignments(ctx).await;
-    let role_id = meta
-        .agent_profile_id
-        .as_deref()
-        .and_then(|a| asg.get("agents").and_then(|m| m.get(a)))
-        .or_else(|| meta.project_id.as_deref().and_then(|p| asg.get("projects").and_then(|m| m.get(p))))
-        .and_then(|v| v.get("roleId"))
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let Some(role_id) = role_id else { return };
-    let Some(role) = role_by_id(ctx, &role_id).await else { return };
-    let set = move |m: &mut SessionMeta| {
-        let free = m.auto_approve.is_none();
-        if free {
-            m.auto_approve = Some(role.aa);
+    let r = async {
+        let _rules = rules_lock().lock().await;
+        let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
+        inherit_rules_from(ctx, &meta).await?;
+        let book = Book::load(ctx).await;
+        let mut above = HashMap::new();
+        let mut up = meta.parent_id.clone();
+        while let Some(p) = up.filter(|p| !above.contains_key(p)) {
+            let Some(chat) = ctx.deps.store.get_session(&p).await? else { break };
+            up = chat.parent_id.clone();
+            above.insert(p, chat);
         }
-        free
+        let now = if meta.auto_approve.is_some() { book.own_or_parents(&above, &meta) } else { book.own(&meta) };
+        settle_chat(ctx, session_id, None, now).await
     };
-    if let Ok((meta, true)) = ctx.deps.engine.update_session(session_id, set).await {
-        ctx.emit_session_changed(&meta, "patch").await;
+    match r.await {
+        Ok(Some(meta)) => ctx.emit_session_changed(&meta, "patch").await,
+        Ok(None) => {}
+        Err(e) => tracing::warn!("the role of a new chat could not be applied: {}", e.message),
     }
 }
 
@@ -565,6 +674,43 @@ mod tests {
         assert!(same_name("Reviewer", " reviewer "));
         assert!(same_name("İnceleyici", "inceleyici") && same_name("ÜNAL", "ünal"));
         assert!(!same_name("Coder", "Coders"));
+    }
+
+    #[test]
+    fn a_role_change_never_takes_rules_the_user_chose() {
+        let [ro, coder, full] = <[Role; 3]>::try_from(builtin_roles()).ok().unwrap().map(|r| r.aa);
+        let guarded = AutoApprove::default();
+        assert_eq!(guarded, ro, "the read-only role writes what Guarded writes, so equal rules prove nothing");
+        let yolo = AutoApprove { yolo: true, ..guarded.clone() };
+        let by_role = |r: &AutoApprove| Some(RulesFrom::Role(r.clone()));
+        // chosen by the user, or changed after the role wrote it: every change leaves it
+        for (was, now) in [(None, Some(&ro)), (Some(&ro), None), (Some(&ro), Some(&full)), (Some(&coder), Some(&ro))] {
+            for chosen in [&guarded, &coder, &yolo] {
+                assert_eq!(settle(Some(chosen), Some(&RulesFrom::User), was, now, &yolo), None);
+            }
+            assert_eq!(settle(Some(&guarded), by_role(&coder).as_ref(), was, now, &yolo), None);
+        }
+        // the role's own: follows it, and goes with it
+        assert_eq!(settle(Some(&ro), by_role(&ro).as_ref(), Some(&ro), None, &yolo), Some((None, None)));
+        assert_eq!(settle(Some(&ro), by_role(&ro).as_ref(), Some(&ro), Some(&coder), &yolo), Some((Some(coder.clone()), by_role(&coder))));
+        assert_eq!(settle(None, None, None, Some(&ro), &yolo), Some((Some(ro.clone()), by_role(&ro))));
+        // not known who set it: never more than it has, whatever comes after
+        assert_eq!(settle(Some(&ro), None, Some(&ro), None, &yolo), None);
+        assert_eq!(settle(Some(&ro), None, Some(&ro), Some(&full), &yolo), None);
+        assert_eq!(settle(Some(&full), None, Some(&full), None, &guarded), Some((Some(guarded.clone()), None)));
+        assert_eq!(settle(Some(&guarded), None, None, Some(&full), &yolo), None);
+    }
+
+    #[test]
+    fn the_stricter_of_two_rules_allows_what_both_allow() {
+        let list = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let a = AutoApprove { edit_project: true, network: true, mcp_tool_allowlist: list(&["x", "y"]), ..AutoApprove::default() };
+        let b = AutoApprove { edit_project: true, browser: true, mcp_tool_allowlist: list(&["y", "z"]), ..AutoApprove::default() };
+        let s = stricter(&a, &b);
+        assert!(s.read_project && s.edit_project && !s.network && !s.browser && !s.yolo);
+        assert_eq!(s.mcp_tool_allowlist, list(&["y"]));
+        let yolo = AutoApprove { yolo: true, ..AutoApprove::default() };
+        assert_eq!((stricter(&a, &yolo), stricter(&yolo, &a)), (a.clone(), a));
     }
 
     #[test]

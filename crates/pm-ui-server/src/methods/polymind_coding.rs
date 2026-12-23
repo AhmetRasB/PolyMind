@@ -24,7 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
-use super::sessions::{lock_parent, say};
+use super::sessions::{inherit_rules_from, lock_parent, only_fields, rules_lock, say, set_rules_from, RulesFrom};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -363,21 +363,28 @@ enum AaScope {
     Global,
 }
 
-/// Which rules a call means: the named `scope`, else the chat's when a chat is named (`sessionKey`, or `key`), else the
-/// global ones. A chat that is named with a blank or a value that is no text is refused: it must not pass for "every
-/// chat".
-fn aa_scope(ctx: &UiCtx, p: &Value) -> Result<AaScope, RpcError> {
+/// Which rules a call means: the named `scope`, else the chat's when a chat is named (`sessionKey`, or `key`). `None`
+/// when it names neither. A chat that is named with a blank or a value that is no text is refused, and so is a field
+/// this call does not have (`sessionkey`): neither may pass for "every chat".
+fn aa_scope(ctx: &UiCtx, p: &Value, fields: &[&str]) -> Result<Option<AaScope>, RpcError> {
+    only_fields(ctx, p, fields)?;
+    if let (Some(a), Some(b)) = (p_str(p, "sessionKey"), p_str(p, "key")) {
+        if a != b {
+            let msg = say(ctx, "sessionKey and key name different chats.", "sessionKey ve key farklı sohbetleri gösteriyor.");
+            return Err(RpcError::invalid(msg).with_detail_code("bad_session_key"));
+        }
+    }
     match p.get("scope") {
         None | Some(Value::Null) => {}
-        Some(Value::String(s)) if s.trim() == "session" => return Ok(AaScope::Session),
-        Some(Value::String(s)) if s.trim() == "global" => return Ok(AaScope::Global),
+        Some(Value::String(s)) if s.trim() == "session" => return Ok(Some(AaScope::Session)),
+        Some(Value::String(s)) if s.trim() == "global" => return Ok(Some(AaScope::Global)),
         Some(other) => {
             let shown = excerpt(&other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string()), 80);
             let msg = say(ctx, &format!("invalid scope: {shown} (session | global)"), &format!("geçersiz kapsam: {shown} (session | global)"));
             return Err(RpcError::invalid(msg).with_detail_code("bad_scope"));
         }
     }
-    let mut scope = AaScope::Global;
+    let mut scope = None;
     for k in ["sessionKey", "key"] {
         if p.get(k).is_some() {
             if p_str(p, k).is_none() {
@@ -388,7 +395,7 @@ fn aa_scope(ctx: &UiCtx, p: &Value) -> Result<AaScope, RpcError> {
                 );
                 return Err(RpcError::invalid(msg).with_detail_code("bad_session_key"));
             }
-            scope = AaScope::Session;
+            scope = Some(AaScope::Session);
         }
     }
     Ok(scope)
@@ -397,7 +404,7 @@ fn aa_scope(ctx: &UiCtx, p: &Value) -> Result<AaScope, RpcError> {
 async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let global = ctx.deps.engine.config().auto_approve;
     // a panel that names a chat gets both scopes, whichever it shows
-    if aa_scope(ctx, p)? == AaScope::Session || p_str(p, "sessionKey").is_some() {
+    if aa_scope(ctx, p, &["scope", "sessionKey", "key", "agentId"])? == Some(AaScope::Session) || p_str(p, "sessionKey").is_some() {
         let meta = session_of(ctx, p).await?;
         let mut v = aa_payload("session", &global, meta.auto_approve.as_ref());
         v["sessionGrants"] = json!(ctx.deps.engine.session_grants(&meta.id).await.iter().map(|k| grant_json(k)).collect::<Vec<_>>());
@@ -448,27 +455,69 @@ fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcE
 }
 
 async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    let scope = aa_scope(ctx, p, &["scope", "sessionKey", "key", "agentId", "patch", "reset", "acknowledgeYolo"])?.ok_or_else(|| {
+        let msg = say(
+            ctx,
+            "Name a chat with sessionKey, or send scope \"global\" to change the rules of every chat.",
+            "sessionKey ile bir sohbet belirtin ya da tüm sohbetlerin kurallarını değiştirmek için scope \"global\" gönderin.",
+        );
+        RpcError::invalid(msg).with_detail_code("scope_required")
+    })?;
+    // "true" as text is no yes: it must not pass for "not given"
+    if let Some(k) = ["reset", "acknowledgeYolo"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null() && !v.is_boolean())) {
+        let msg = say(ctx, &format!("{k} must be true or false"), &format!("{k} true ya da false olmalı"));
+        return Err(RpcError::invalid(msg).with_detail_code(super::feat_channels::WRONG_TYPE));
+    }
     let reset = p_bool(p, "reset").unwrap_or(false);
-    let patch = p.get("patch").cloned().unwrap_or(Value::Object(Map::new()));
+    let patch = match p.get("patch") {
+        Some(patch) => patch.clone(),
+        None if reset => Value::Object(Map::new()),
+        None => {
+            let msg = say(ctx, "Nothing to change: send patch or reset.", "Değiştirilecek bir şey yok: patch ya da reset gönderin.");
+            return Err(RpcError::invalid(msg).with_detail_code("nothing_to_change"));
+        }
+    };
     let enabling_yolo = patch.get("yolo").and_then(Value::as_bool) == Some(true);
     if enabling_yolo && p_bool(p, "acknowledgeYolo") != Some(true) {
-        return Err(RpcError::invalid("YOLO approves every action including dangerous ones; set acknowledgeYolo:true to confirm").with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
+        let msg = say(
+            ctx,
+            "YOLO approves every action including dangerous ones; set acknowledgeYolo:true to confirm",
+            "YOLO, tehlikeli olanlar dahil her işlemi onaylar; onaylamak için acknowledgeYolo:true gönderin",
+        );
+        return Err(RpcError::invalid(msg).with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
     }
-    match aa_scope(ctx, p)? {
+    match scope {
         AaScope::Session => {
             let id = session_of(ctx, p).await?.id;
             let global = ctx.deps.engine.config().auto_approve;
+            // checked before the note about who chose the rules is written: a refused patch changes nothing
+            apply_aa_patch(&global, &patch)?;
+            let no_change = !reset && patch.as_object().is_some_and(Map::is_empty);
+            // A chat that gets rules of its own starts from the global ones, but never takes YOLO along: that is only
+            // stored on a chat when it was asked for and acknowledged there.
+            let start = AutoApprove { yolo: false, ..global.clone() };
+            let _rules = rules_lock().lock().await;
+            if !reset && !no_change {
+                set_rules_from(ctx, &id, Some(&RulesFrom::User)).await?;
+            }
             // the patch goes onto what is stored now: another window may have changed a switch since this one read them
             let (meta, changed) = ctx
                 .deps
                 .engine
                 .update_session(&id, |m| {
-                    m.auto_approve = if reset { None } else { Some(apply_aa_patch(m.auto_approve.as_ref().unwrap_or(&global), &patch)?) };
+                    if no_change {
+                        return Ok(());
+                    }
+                    m.auto_approve = if reset { None } else { Some(apply_aa_patch(m.auto_approve.as_ref().unwrap_or(&start), &patch)?) };
                     m.updated_at = now();
                     Ok::<(), RpcError>(())
                 })
                 .await?;
             changed?;
+            if reset {
+                set_rules_from(ctx, &id, None).await?;
+            }
+            drop(_rules);
             ctx.emit_session_changed(&meta, "patch").await;
             Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
         }
@@ -732,6 +781,10 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // rename since `wanted` was made would leave the engine's name without a number.
     let (child, ()) = ctx.deps.engine.update_session(&child.id, move |m| m.title = wanted).await?;
     let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
+    {
+        let _rules = rules_lock().lock().await;
+        inherit_rules_from(ctx, &child).await?;
+    }
     ctx.emit_session_changed(&child, "created").await;
     let agents = ctx.load_agents().await;
     let mut out = json!({ "sessionKey": ctx.key_of(&child, &agents) });

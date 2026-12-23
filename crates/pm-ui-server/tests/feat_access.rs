@@ -261,6 +261,8 @@ async fn roles_apply_to_agents_projects_and_the_global_default() {
         (json!({ "name": "R", "autoApprove": "all" }), "wrong_type"),
         (json!({ "name": "R", "autoApprove": { "network": "yes" } }), "wrong_type"),
         (json!({ "name": "R", "id": 5 }), "wrong_type"),
+        (json!({ "name": "R", "autoApprove": { "editproject": true } }), "unknown_field"),
+        (json!({ "name": "R", "tool": ["grep"] }), "unknown_field"),
         (json!({ "name": "R", "description": "a\u{202E}b" }), "ROLE_BAD_DESCRIPTION"),
     ] {
         let r = c.request_raw("polymind.roles.save", bad.clone()).await;

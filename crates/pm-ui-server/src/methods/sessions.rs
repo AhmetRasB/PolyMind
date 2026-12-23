@@ -339,7 +339,104 @@ fn permission_mode_param(ctx: &UiCtx, p: &Value) -> Result<Option<(AgentMode, Au
     })
 }
 
+// ------------------------------------------------- who set the rules of a chat
+
+/// `access/rules-from/<chat id>`: whether the auto-approve rules stored on a chat were chosen for it or put there by a
+/// role. The rules alone do not tell: the read-only role has the same ones as Guarded.
+const KV_RULES_FROM: &str = "access/rules-from/";
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RulesFrom {
+    /// Chosen for this chat by the user.
+    User,
+    /// Put there by a role, with the rules it wrote. A chat that has other rules now was changed after that.
+    Role(AutoApprove),
+}
+
+/// Held while the rules of a chat and the note about who set them change together. Taken after every other lock of this
+/// module and of `config_lock`; only the engine's own record lock is taken under it.
+pub(crate) fn rules_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Who set the rules of a chat. `None`: not known (a chat from before this was noted, or one without own rules).
+pub(crate) async fn rules_from(ctx: &UiCtx, id: &str) -> Result<Option<RulesFrom>, RpcError> {
+    let v = ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{id}")).await?.unwrap_or(Value::Null);
+    Ok(match v.get("by").and_then(Value::as_str) {
+        Some("user") => Some(RulesFrom::User),
+        Some("role") => v.get("rules").and_then(|r| serde_json::from_value(r.clone()).ok()).map(RulesFrom::Role),
+        _ => None,
+    })
+}
+
+pub(crate) async fn set_rules_from(ctx: &UiCtx, id: &str, from: Option<&RulesFrom>) -> Result<(), RpcError> {
+    let k = format!("{KV_RULES_FROM}{id}");
+    match from {
+        Some(RulesFrom::User) => ctx.deps.store.kv_set(&k, &json!({ "by": "user" })).await?,
+        Some(RulesFrom::Role(r)) => ctx.deps.store.kv_set(&k, &json!({ "by": "role", "rules": r })).await?,
+        None => ctx.deps.store.kv_delete(&k).await?,
+    }
+    Ok(())
+}
+
+/// A chat made under another one starts with a copy of its rules: note where they came from as well. Call with
+/// [`rules_lock`] held.
+pub(crate) async fn inherit_rules_from(ctx: &UiCtx, child: &SessionMeta) -> Result<(), RpcError> {
+    let (Some(_), Some(parent)) = (&child.auto_approve, &child.parent_id) else { return Ok(()) };
+    if rules_from(ctx, &child.id).await?.is_none() {
+        if let Some(from) = rules_from(ctx, parent).await? {
+            set_rules_from(ctx, &child.id, Some(&from)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Store the permission mode the user picked for a chat. No role takes it away again.
+async fn choose_permissions(ctx: &UiCtx, id: &str, mode: AgentMode, rules: AutoApprove) -> Result<(), RpcError> {
+    let _rules = rules_lock().lock().await;
+    set_rules_from(ctx, id, Some(&RulesFrom::User)).await?;
+    Ok(ctx.deps.engine.set_permissions(id, mode, Some(rules)).await?)
+}
+
+/// Fields of a call this server does not know are refused where a misspelled one would change the meaning.
+pub(crate) fn unknown_field(ctx: &UiCtx, k: &str) -> RpcError {
+    let k: String = clean_label(k).chars().take(80).collect();
+    RpcError::invalid(say(ctx, &format!("unknown field: {k}"), &format!("bilinmeyen alan: {k}"))).with_detail_code("unknown_field")
+}
+
+pub(crate) fn only_fields(ctx: &UiCtx, p: &Value, known: &[&str]) -> Result<(), RpcError> {
+    let odd = p.as_object().and_then(|o| o.keys().find(|k| !known.contains(&k.as_str())));
+    odd.map_or(Ok(()), |k| Err(unknown_field(ctx, k)))
+}
+
+/// `permissionMode` written another way (`permission_mode`, `permissionmode`, `permisionMode`): refused, or the caller
+/// would believe the chat is guarded. Other unknown fields are left alone, the protocol has many this server ignores.
+fn check_permission_field(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
+    let like = |k: &str| k.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase().starts_with("permi");
+    let odd = p.as_object().and_then(|o| o.keys().find(|k| k.as_str() != "permissionMode" && like(k)));
+    odd.map_or(Ok(()), |k| Err(unknown_field(ctx, k)))
+}
+
+/// A field of `sessions.create` with a value of the wrong type is refused: read as "not given" it would make a chat in
+/// another folder, project or agent than the one asked for.
+fn check_create_types(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
+    const TEXT: &[&str] = &["key", "idempotencyKey", "agentId", "projectId", "cwd", "workspaceDir", "parentSessionKey", "label", "displayName", "category", "message"];
+    let wrong = TEXT
+        .iter()
+        .find(|k| p.get(**k).is_some_and(|v| !v.is_null() && !v.is_string()))
+        .or_else(|| ["fork"].iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && !v.is_boolean())));
+    wrong.map_or(Ok(()), |k| {
+        let msg = say(ctx, &format!("{k} has a value of the wrong type"), &format!("{k} türü yanlış bir değer içeriyor"));
+        Err(RpcError::invalid(msg).with_detail_code(super::feat_channels::WRONG_TYPE))
+    })
+}
+
 pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
+    check_permission_field(ctx, p)?;
+    check_create_types(ctx, p)?;
+    // refuse a bad mode before anything is created: a half-made chat would stay in the list after the error
+    let permissions = permission_mode_param(ctx, p)?;
     let store = &ctx.deps.store;
     let idem_key = p_str(p, "idempotencyKey").or_else(|| p_str(p, "key"));
     let fork = p_bool(p, "fork").unwrap_or(false);
@@ -350,13 +447,20 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     if let Some(k) = idem_key {
         if let Some(Value::String(id)) = store.kv_get(&format!("{KV_CREATE_IDEM}{k}")).await? {
             if let Some(meta) = store.get_session(&id).await? {
+                // the same call again has the same mode; another one would be answered "ok" and not be set
+                if permissions.as_ref().is_some_and(|(mode, aa)| meta.mode != *mode || meta.auto_approve.as_ref() != Some(aa)) {
+                    let msg = say(
+                        ctx,
+                        "This chat exists already with another permission mode. Change the mode in the chat.",
+                        "Bu sohbet başka bir izin moduyla zaten var. Modu sohbetin içinden değiştirin.",
+                    );
+                    return Err(RpcError::invalid(msg).with_detail_code("chat_exists_other_mode"));
+                }
                 let row = ctx.row_for(&meta).await;
                 return Ok(json!({ "ok": true, "key": row["key"], "sessionId": row["sessionId"], "entry": row, "runStarted": false, "adopted": true }).into());
             }
         }
     }
-    // refuse a bad mode before anything is created: a half-made chat would stay in the list after the error
-    let permissions = permission_mode_param(ctx, p)?;
     let agents = ctx.load_agents().await;
     let agent = sanitize_agent_id(p_str(p, "agentId").unwrap_or(MAIN_AGENT));
     let profile = if agent == MAIN_AGENT { None } else { ctx.find_profile(&agents, &agent) };
@@ -445,8 +549,12 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         })
         .await?,
     };
-    if let Some((mode, aa)) = permissions {
-        ctx.deps.engine.set_permissions(&meta.id, mode, Some(aa)).await?;
+    match permissions {
+        Some((mode, aa)) => choose_permissions(ctx, &meta.id, mode, aa).await?,
+        None => {
+            let _rules = rules_lock().lock().await;
+            inherit_rules_from(ctx, &meta).await?;
+        }
     }
     if let Some(c) = category {
         store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
@@ -517,6 +625,7 @@ fn main_delete_refused(turkish: bool) -> RpcError {
 pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let store = &ctx.deps.store;
+    check_permission_field(ctx, p)?;
     // checked first, so a refused mode does not leave the rest of the patch half applied
     let permissions = permission_mode_param(ctx, p)?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
@@ -556,7 +665,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         })
         .await?;
     if let Some((mode, aa)) = permissions {
-        ctx.deps.engine.set_permissions(&meta.id, mode, Some(aa)).await?;
+        choose_permissions(ctx, &meta.id, mode, aa).await?;
     }
     if p_has(p, "unread") || p_has(p, "category") {
         // kept apart from the record, and removed with the chat: not written for one that is gone
@@ -633,7 +742,7 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
-        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {
+        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id), format!("{KV_RULES_FROM}{}", s.id)] {
             let _ = ctx.deps.store.kv_delete(&kv).await;
         }
         ctx.set_unread(&s.id, false).await;

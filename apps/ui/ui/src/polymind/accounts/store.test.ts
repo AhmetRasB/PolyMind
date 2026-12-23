@@ -98,10 +98,67 @@ describe("preset delete", () => {
         subscribe: () => () => undefined,
       },
     } as unknown as import("../../app/context-types.ts").ApplicationContext);
-    await S.deletePreset("speedy");
+    await S.deletePreset("speedy", "Speedy");
     flush();
     expect(methods[0]).toBe(S.METHOD.presetDelete);
     expect(methods).toEqual(expect.arrayContaining([S.METHOD.routing, S.METHOD.models, S.METHOD.aliases]));
     expect(S.defaults()?.model.ref).toBe("polymind/free");
+  });
+});
+
+describe("what a delete changed besides", () => {
+  async function remove(answer: Record<string, unknown>, act: (S: typeof import("./store.ts")) => Promise<void>) {
+    const S = await import("./store.ts");
+    const methods: string[] = [];
+    S.bindApp({
+      gateway: {
+        snapshot: {
+          client: {
+            request: (method: string) => {
+              methods.push(method);
+              const lists = { prefs: { only: [] }, presets: [], providers: [], aliases: [], models: [], defaults: { model: { ref: "polymind/auto" }, planModel: null } };
+              return Promise.resolve(/delete/i.test(method) ? answer : lists);
+            },
+          },
+        },
+        subscribeEvents: () => () => undefined,
+        subscribe: () => () => undefined,
+      },
+    } as unknown as import("../../app/context-types.ts").ApplicationContext);
+    S.setNotice(null);
+    flush();
+    await act(S);
+    flush();
+    return { text: S.notice()?.text ?? null, methods, S };
+  }
+
+  it("is told after a custom provider is deleted, in the UI language", async () => {
+    const answer = { deleted: true, defaultsReset: ["model", "planModel"], routingCleaned: ["only"], fallbacksCleaned: [], aliasesChanged: ["fast"], aliasesRemoved: ["lab"], presetsChanged: [], presetsWithoutModel: ["mine"] };
+    locale.value = "en";
+    const en = await remove(answer, (S) => S.deleteCustom("lab", "My {name} $& lab"));
+    expect(en.text).toBe(
+      "“My {name} $& lab” was deleted. The default model is Auto (free first) again. Plan mode uses the default model again. " +
+        "It was taken out of the provider lists on the Routing tab. The “only these providers” list is empty now, so every provider can be used. " +
+        "These aliases go on with their other models: @fast. These aliases had no other model and were removed: @lab. " +
+        "These presets have no usable model now; edit them: mine.",
+    );
+    // the routing lists on the other tab are read again too
+    expect(en.methods).toEqual(expect.arrayContaining([en.S.METHOD.models, en.S.METHOD.aliases, en.S.METHOD.routing]));
+    locale.value = "tr";
+    const tr = await remove(answer, (S) => S.deleteCustom("lab", "Lab"));
+    expect(tr.text).toMatch(/^“Lab” silindi\. Varsayılan model yeniden Otomatik/);
+    expect(tr.text).toContain("kaldırıldılar: @lab.");
+    locale.value = "en";
+  });
+
+  it("is told after a preset is deleted", async () => {
+    const done = await remove({ deleted: true, defaultsReset: ["planModel"] }, (S) => S.deletePreset("speedy", "Speedy"));
+    expect(done.text).toBe("“Speedy” was deleted. Plan mode uses the default model again.");
+  });
+
+  it("is not told when nothing else changed", async () => {
+    expect((await remove({ deleted: true, defaultsReset: [] }, (S) => S.deleteCustom("lab", "Lab"))).text).toBeNull();
+    // an older server
+    expect((await remove({ deleted: true }, (S) => S.deleteCustom("lab", "Lab"))).text).toBeNull();
   });
 });

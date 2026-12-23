@@ -137,14 +137,26 @@ fn text_list(p: &Value, k: &str) -> Result<Vec<String>, RpcError> {
     }
 }
 
-/// Model names of a custom provider or preset: trimmed, each once, none with hidden characters or `.` / `..` parts.
+/// Whether each part of a model id (between spaces and `/`) has something to see. A part of nothing but combining marks
+/// is drawn onto its neighbour, so two ids would look the same.
+fn model_parts_visible(id: &str) -> bool {
+    id.split(|c: char| c.is_whitespace() || c == '/').filter(|part| !part.is_empty()).all(|part| !clean_line(part).is_empty())
+}
+
+/// A refused number of a form, with its own text: the page shows the server's words for this code.
+fn bad_number(ctx: &UiCtx, en: &str, tr: &str) -> RpcError {
+    RpcError::invalid(say(ctx, en, tr)).with_detail_code("bad_number")
+}
+
+/// Model names of a custom provider or preset: trimmed, each once, none with hidden characters, parts that cannot be
+/// seen or `.` / `..` parts.
 fn model_names(ctx: &UiCtx, p: &Value) -> Result<Vec<String>, RpcError> {
     let mut seen = HashSet::new();
     let list: Vec<String> = text_list(p, "models")?.into_iter().map(|m| m.trim().to_string()).filter(|m| !m.is_empty() && seen.insert(m.clone())).collect();
     if list.len() > MAX_MODELS {
         return Err(RpcError::invalid(say(ctx, format!("too many models (at most {MAX_MODELS})"), format!("çok fazla model (en çok {MAX_MODELS})"))).with_detail_code("too_many_models"));
     }
-    if let Some(bad) = list.iter().find(|m| m.chars().count() > 200 || m.chars().any(pm_remote_proto::names::is_hidden_char) || clean_line(m).is_empty() || m.split('/').any(|part| part == "." || part == "..")) {
+    if let Some(bad) = list.iter().find(|m| m.chars().count() > 200 || m.chars().any(pm_remote_proto::names::is_hidden_char) || !model_parts_visible(m) || m.split('/').any(|part| part == "." || part == "..")) {
         let shown: String = clean_line(bad).chars().take(60).collect();
         return Err(RpcError::invalid(say(ctx, format!("'{shown}' is not a model name"), format!("'{shown}' bir model adı değil"))).with_detail_code("bad_model_name"));
     }
@@ -241,7 +253,8 @@ fn provider_value(st: &ProviderStatus) -> Value {
         "kind": enum_str(c.kind),
         "tier": enum_str(c.tier),
         "auth": enum_str(c.auth),
-        "baseUrl": c.base_url.as_deref().map(pm_mcp::mask_url),
+        // an address an older version saved may hold characters nobody can see: written out, not drawn
+        "baseUrl": c.base_url.as_deref().map(|u| pm_mcp::escape_hidden(&pm_mcp::mask_url(u))),
         "signupUrl": c.signup_url,
         "docsUrl": c.docs_url,
         "description": c.description,
@@ -358,8 +371,21 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid(format!("a provider with the id '{id}' already exists")).with_detail_code("provider_exists"));
     }
     let base = req_str(p, "baseUrl")?.trim().trim_end_matches('/').to_string();
+    let bad_address = || {
+        let msg = say(ctx, "baseUrl must start with http:// or https://", "adres http:// ya da https:// ile başlamalı ve boşluk içermemeli");
+        RpcError::invalid(msg).with_detail_code("url_invalid")
+    };
+    // A text-direction mark can make one host read as another; the address itself is not repeated in the message.
+    if base.chars().any(|c| !c.is_control() && pm_remote_proto::names::is_hidden_char(c)) {
+        let msg = say(
+            ctx,
+            "the address contains invisible or text-direction characters; type it again",
+            "adreste görünmeyen ya da yazı yönünü değiştiren karakterler var; adresi yeniden yazın",
+        );
+        return Err(RpcError::invalid(msg).with_detail_code("url_hidden_chars"));
+    }
     if !(base.starts_with("http://") || base.starts_with("https://")) || base.len() < 10 || base.len() > 2048 || base.contains(|c: char| c.is_whitespace() || c.is_control()) {
-        return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
+        return Err(bad_address());
     }
     // A password or key in the address would go around the keychain and be shown on every screen.
     if secret_in_url(&base) {
@@ -378,7 +404,7 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(e);
     }
     let Some(host) = url_host(&base) else {
-        return Err(RpcError::invalid("baseUrl must start with http:// or https://"));
+        return Err(bad_address());
     };
     let local_host = is_local_host(&host);
     let tier = match p_str(p, "tier") {
@@ -433,23 +459,151 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?;
-    let reset;
+    let (reset, cleaned);
     {
         let _g = ctx.config_lock.lock().await;
         let st = status_of(ctx, id).await?;
         if st.config.builtin {
             return Err(RpcError::invalid("built-in providers cannot be deleted (disable them instead)"));
         }
-        reset = reset_defaults(ctx, |t| matches!(t, RouteTarget::Model { model, .. } if model.provider == id)).await?;
+        (reset, cleaned) = forget_provider(ctx, id).await?;
         ctx.deps.router.delete_custom_provider(id).await?;
     }
     if !reset.is_empty() {
         defaults_changed(ctx);
     }
+    let mut paths: Vec<&str> = Vec::new();
+    if !cleaned.routing_cleaned.is_empty() {
+        paths.push("polymind.routing");
+    }
+    if !(cleaned.aliases_changed.is_empty() && cleaned.aliases_removed.is_empty()) {
+        paths.push("polymind.aliases");
+    }
+    if !cleaned.fallbacks_cleaned.is_empty() {
+        paths.push("agents.defaults");
+    }
+    if !paths.is_empty() {
+        ctx.emit_event("config.changed", json!({ "paths": paths, "changedPaths": paths }));
+    }
     unstamp_provider(ctx, id).await;
     refresh_models_later(ctx);
     changed(ctx, "providers");
-    Ok(json!({ "id": id, "deleted": true, "defaultsReset": reset }))
+    let mut out = json!({ "id": id, "deleted": true, "defaultsReset": reset });
+    if let (Some(o), Value::Object(c)) = (out.as_object_mut(), enum_str(cleaned)) {
+        o.extend(c);
+    }
+    Ok(out)
+}
+
+/// What [`forget_provider`] changed besides the defaults, as `polymind.providers.deleteCustom` answers it.
+#[derive(Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Cleaned {
+    /// Lists of the routing settings the provider was taken out of (`only`, `ignore`, `order`). An `only` list left
+    /// empty means every provider again.
+    routing_cleaned: Vec<&'static str>,
+    /// Defaults (`model`, `planModel`) that lost a fallback model on it.
+    fallbacks_cleaned: Vec<&'static str>,
+    /// Aliases that go on with their other models.
+    aliases_changed: Vec<String>,
+    /// Aliases that had no other model.
+    aliases_removed: Vec<String>,
+    /// Presets that go on with their other models and lists.
+    presets_changed: Vec<String>,
+    /// Presets all of whose models were on it: kept as they are for the user to edit, since a preset needs a model.
+    presets_without_model: Vec<String>,
+}
+
+/// Takes `id` out of the provider lists; returns the names of the lists that had it.
+fn drop_from_lists(prefs: &mut RoutingPrefs, id: &str) -> Vec<&'static str> {
+    let id = pm_router::fold_provider_id(id);
+    let mut had = Vec::new();
+    for (name, list) in [("only", &mut prefs.only), ("ignore", &mut prefs.ignore), ("order", &mut prefs.order)] {
+        let before = list.len();
+        list.retain(|x| pm_router::fold_provider_id(x) != id);
+        if list.len() != before {
+            had.push(name);
+        }
+    }
+    had
+}
+
+/// Takes a custom provider that is about to be deleted out of every setting that names it: left in an `only` list it
+/// fails every chat, as a model of a default or an alias every chat that uses that. Returns the defaults that were
+/// reset and the rest that changed. Call it with the config lock held.
+async fn forget_provider(ctx: &Arc<UiCtx>, id: &str) -> Result<(Vec<&'static str>, Cleaned), RpcError> {
+    let mut done = Cleaned::default();
+    let on_it = |m: &ModelRef| m.provider == id;
+    // Deleting a server that hides a built-in provider with its id brings that one back: the lists then stay right.
+    let id_stays = builtin_extras().contains_key(id);
+
+    let mut presets: Vec<Preset> = Vec::new();
+    for mut preset in ctx.deps.router.list_presets().await? {
+        let before = preset.models.len();
+        if before > 0 && preset.models.iter().all(on_it) {
+            done.presets_without_model.push(preset.slug);
+            continue;
+        }
+        preset.models.retain(|m| !on_it(m));
+        let listed = !id_stays && !drop_from_lists(&mut preset.routing, id).is_empty();
+        if listed || preset.models.len() != before {
+            done.presets_changed.push(preset.slug.clone());
+            presets.push(preset);
+        }
+    }
+
+    let reset = reset_defaults(ctx, |t| match t {
+        RouteTarget::Model { model, .. } => on_it(model),
+        RouteTarget::Preset { slug } => done.presets_without_model.contains(slug),
+        RouteTarget::Auto { .. } => false,
+    })
+    .await?;
+
+    let mut cfg = ctx.deps.engine.config();
+    let mut keys: Vec<&str> = Vec::new();
+    if !id_stays {
+        done.routing_cleaned = drop_from_lists(&mut cfg.routing, id);
+        if !done.routing_cleaned.is_empty() {
+            keys.push("routing");
+        }
+    }
+    for (name, key, target) in [("model", "defaultTarget", Some(&mut cfg.default_target)), ("planModel", "defaultPlanTarget", cfg.default_plan_target.as_mut())] {
+        if let Some(RouteTarget::Model { fallbacks, .. }) = target {
+            let before = fallbacks.len();
+            fallbacks.retain(|m| !on_it(m));
+            if fallbacks.len() != before {
+                done.fallbacks_cleaned.push(name);
+                keys.push(key);
+            }
+        }
+    }
+    cfg.aliases.retain_mut(|a| {
+        let RouteTarget::Model { model, fallbacks } = &mut a.target else { return true };
+        if !on_it(model) && !fallbacks.iter().any(on_it) {
+            return true;
+        }
+        fallbacks.retain(|m| !on_it(m));
+        if on_it(model) {
+            if fallbacks.is_empty() {
+                done.aliases_removed.push(a.handle.clone());
+                return false;
+            }
+            *model = fallbacks.remove(0);
+        }
+        done.aliases_changed.push(a.handle.clone());
+        true
+    });
+    if !(done.aliases_changed.is_empty() && done.aliases_removed.is_empty()) {
+        keys.push("aliases");
+    }
+    if !keys.is_empty() {
+        ctx.deps.engine.update_config(cfg);
+        persist_engine_settings(ctx, &keys).await?;
+    }
+    for preset in presets {
+        ctx.deps.router.save_preset(preset).await?;
+    }
+    Ok((reset, done))
 }
 
 fn refresh_models_later(ctx: &Arc<UiCtx>) {
@@ -778,8 +932,8 @@ pub(crate) fn first_default() -> RouteTarget {
 }
 
 /// A default that names something about to be deleted (`gone`) fails every new chat: the default goes back to Auto, the
-/// Plan model to "same as the default". Returns which were reset. Call it with the config lock held. (Aliases keep
-/// their target and read as not usable until the user picks another one.)
+/// Plan model to "same as the default". Returns which were reset. Call it with the config lock held. (Aliases of
+/// a deleted preset keep their target and read as not usable until the user picks another one.)
 async fn reset_defaults(ctx: &Arc<UiCtx>, gone: impl Fn(&RouteTarget) -> bool) -> Result<Vec<&'static str>, RpcError> {
     let mut cfg = ctx.deps.engine.config();
     let mut reset = Vec::new();
@@ -971,17 +1125,45 @@ fn normalize_ids(list: &mut Vec<String>) {
     *list = out;
 }
 
+/// The routing settings in `v`, with the rules every way to save them shares. The text is English: a caller without a
+/// window to answer uses this, and pages have their own text for the code.
 pub(crate) fn prefs_from(v: &Value) -> Result<RoutingPrefs, RpcError> {
-    let mut prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|e| RpcError::invalid(format!("invalid routing prefs: {e}")))?;
-    for list in [&mut prefs.only, &mut prefs.ignore, &mut prefs.order] {
+    read_prefs(v, "polymind.routing", false)
+}
+
+/// See [`prefs_from`]. `at` is where the settings are, for the path in the error; `tr` asks for a Turkish text.
+pub(crate) fn read_prefs(v: &Value, at: &str, tr: bool) -> Result<RoutingPrefs, RpcError> {
+    let bad = |key: &str, en: String, tr_text: String| {
+        let path = if key.is_empty() { at.to_string() } else { format!("{at}.{key}") };
+        let why = if tr { tr_text } else { en };
+        let msg = if tr { format!("geçersiz yönlendirme ayarı: {path}: {why}") } else { format!("invalid routing setting: {path}: {why}") };
+        RpcError::invalid(msg).with_details(json!({ "code": "invalid_config", "reason": "invalid_config", "issues": [{ "path": path, "message": why }] }))
+    };
+    let Some(given) = v.as_object() else {
+        return Err(bad("", "expected an object".into(), "bir nesne olmalı".into()));
+    };
+    // A setting nobody reads would be "saved" without an effect; the settings that exist are the ones that are written.
+    let known = enum_str(RoutingPrefs::default());
+    for (k, v) in given {
+        let shown: String = clean_line(k).chars().take(80).collect();
+        if known.get(k).is_none() {
+            return Err(bad(&shown, "unknown setting".into(), "bilinmeyen ayar".into()));
+        }
+        // one at a time, so that the error names the setting
+        if serde_json::from_value::<RoutingPrefs>(json!({ k.as_str(): v })).is_err() {
+            return Err(bad(&shown, "not a valid value".into(), "geçerli bir değer değil".into()));
+        }
+    }
+    let mut prefs: RoutingPrefs = serde_json::from_value(v.clone()).map_err(|_| bad("", "not valid".into(), "geçerli değil".into()))?;
+    for (name, list) in [("only", &mut prefs.only), ("ignore", &mut prefs.ignore), ("order", &mut prefs.order)] {
         if list.len() > MAX_PROVIDER_LIST {
-            return Err(RpcError::invalid(format!("a provider list may hold at most {MAX_PROVIDER_LIST} entries")));
+            return Err(bad(name, format!("a provider list may hold at most {MAX_PROVIDER_LIST} entries"), format!("bir sağlayıcı listesinde en çok {MAX_PROVIDER_LIST} kayıt olabilir")));
         }
         normalize_ids(list);
     }
     for (name, p) in [("maxPriceInput", prefs.max_price_input), ("maxPriceOutput", prefs.max_price_output)] {
         if p.is_some_and(|x| x < 0.0 || !x.is_finite()) {
-            return Err(RpcError::invalid(format!("{name} must be a positive number")));
+            return Err(bad(name, "must be a positive number".into(), "pozitif bir sayı olmalı".into()));
         }
     }
     Ok(prefs)
@@ -1017,7 +1199,7 @@ pub(crate) async fn check_providers_known(ctx: &Arc<UiCtx>, prefs: &RoutingPrefs
 }
 
 async fn routing_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let prefs = prefs_from(p.get("prefs").ok_or_else(|| RpcError::invalid("prefs required"))?)?;
+    let prefs = read_prefs(p.get("prefs").ok_or_else(|| RpcError::invalid("prefs required"))?, "polymind.routing", crate::translate::prefers_turkish(ctx))?;
     {
         let _g = ctx.config_lock.lock().await;
         let mut cfg = ctx.deps.engine.config();
@@ -1047,7 +1229,7 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .map(|s| s.parse::<ModelRef>().map_err(RpcError::invalid))
         .collect::<Result<_, _>>()?;
     let routing = match p.get("routing") {
-        Some(v) if !v.is_null() => prefs_from(v)?,
+        Some(v) if !v.is_null() => read_prefs(v, "routing", crate::translate::prefers_turkish(ctx))?,
         // the documented defaults (free first, fallbacks on), not the all-off `Default`
         _ => prefs_from(&json!({}))?,
     };
@@ -1067,15 +1249,15 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let given = |k: &str| p.get(k).filter(|v| !v.is_null());
     let temperature = given("temperature").and_then(Value::as_f64);
     if temperature.is_none() && given("temperature").is_some() {
-        return Err(RpcError::invalid("temperature must be a number between 0 and 2"));
+        return Err(bad_number(ctx, "temperature must be a number between 0 and 2", "sıcaklık 0 ile 2 arasında bir sayı olmalı"));
     }
     if temperature.is_some_and(|t| !(0.0..=2.0).contains(&t)) {
-        return Err(RpcError::invalid("temperature must be between 0 and 2"));
+        return Err(bad_number(ctx, "temperature must be between 0 and 2", "sıcaklık 0 ile 2 arasında olmalı"));
     }
     // 1.5 is refused, not cut to 1
     let max_tokens = given("maxTokens").and_then(Value::as_u64);
     if max_tokens == Some(0) || (max_tokens.is_none() && given("maxTokens").is_some()) {
-        return Err(RpcError::invalid("maxTokens must be a whole number, at least 1"));
+        return Err(bad_number(ctx, "maxTokens must be a whole number, at least 1", "en çok token sayısı 1 ya da daha büyük bir tam sayı olmalı"));
     }
     if slug.trim().chars().count() > 48 {
         return Err(RpcError::invalid("preset slug is longer than 48 characters"));

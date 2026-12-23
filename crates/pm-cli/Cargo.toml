@@ -17,6 +17,7 @@ pm-tools.workspace = true
 pm-store.workspace = true
 pm-engine = { workspace = true }
 pm-compact = { path = "../pm-compact" }
+pm-remote-proto = { path = "../pm-remote-proto" } # the shared name rule
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true

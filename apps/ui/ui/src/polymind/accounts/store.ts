@@ -6,6 +6,7 @@ import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { serverCodeText } from "../common/server-errors.ts";
+import { deleteNotice, type DeleteResult } from "./delete-result.ts";
 import { ta } from "./strings.ts";
 
 export type Tier = "free" | "local" | "subscription" | "paid";
@@ -246,10 +247,11 @@ export async function loadAliases() {
   setAliases(r.aliases);
 }
 
-export async function loadRouting() {
+export async function loadRouting(): Promise<RoutingPrefs> {
   const r = await call<{ prefs: RoutingPrefs; presets: PresetView[] }>(METHOD.routing);
   setPrefs(r.prefs);
   setPresets(r.presets);
+  return r.prefs;
 }
 
 export async function reloadAll(quiet = false) {
@@ -325,10 +327,24 @@ export async function saveCustom(input: CustomInput) {
   await Promise.all([loadProviders(), loadModels()]);
 }
 
-export async function deleteCustom(id: string) {
-  await call(METHOD.deleteCustom, { id });
-  // the server puts a default or plan model on this provider back, and aliases to its models stop being usable
-  await Promise.all([loadProviders(), loadModels(), loadAliases()]);
+/**
+ * Loads again what a delete can change, then says what else it changed. That notice stays until it is closed: it is
+ * about settings the user did not touch. The delete itself is done, so a failed load is shown as one.
+ */
+async function afterDelete(name: string, result: DeleteResult, loads: Promise<unknown>[]) {
+  const routing = loadRouting();
+  await Promise.all([routing, ...loads]).catch((e: unknown) => setLoadError(formatUiError(e)));
+  const text = deleteNotice(name, result, await routing.then((r) => r.only, () => undefined));
+  if (text) {
+    setNotice({ tone: "success", text });
+  }
+}
+
+/** Deletes a custom provider; `name` is how the page shows it. */
+export async function deleteCustom(id: string, name: string) {
+  const result = await call<DeleteResult>(METHOD.deleteCustom, { id });
+  // the server takes the provider out of the defaults, aliases, presets and routing lists that used it
+  await afterDelete(name, result, [loadProviders(), loadModels(), loadAliases()]);
 }
 
 /** Re-reads every provider's model list; resolves to the number of models now in the catalog. */
@@ -383,10 +399,11 @@ export async function savePreset(input: {
   await loadRouting();
 }
 
-export async function deletePreset(slug: string) {
-  await call(METHOD.presetDelete, { slug });
+/** Deletes a preset; `name` is how the page shows it. */
+export async function deletePreset(slug: string, name: string) {
+  const result = await call<DeleteResult>(METHOD.presetDelete, { slug });
   // the server puts a default or plan model that used it back, and aliases to it stop being usable
-  await Promise.all([loadRouting(), loadModels(), loadAliases()]);
+  await afterDelete(name, result, [loadModels(), loadAliases()]);
 }
 
 export function formatCount(n: number): string {

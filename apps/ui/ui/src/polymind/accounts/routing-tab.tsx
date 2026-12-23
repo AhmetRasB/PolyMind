@@ -265,7 +265,7 @@ function PresetsSection() {
         return;
       }
       setDeleting(p.slug);
-      await deletePreset(p.slug);
+      await deletePreset(p.slug, p.name);
       // The editor of a deleted preset would save it back under the old slug: close it.
       if (editing()?.slug === p.slug && !editing()?.isNew) {
         setEditing(null);

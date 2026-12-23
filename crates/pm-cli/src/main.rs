@@ -542,13 +542,15 @@ fn check_provider(provider: &str, ids: &[String]) -> Result<String, String> {
     }
 }
 
-/// Key labels are stored trimmed (`Router::add_key`); refuse an empty one before asking for the key.
+/// Most characters in a key label, as in the app (pm-ui-server auth.rs, `KEY_LABEL_MAX`).
+const KEY_LABEL_MAX: usize = 40;
+
+/// The label of a key to store, by the shared name rule the app uses too; checked before asking for the key. "env" is
+/// the name of the key read from the environment.
 fn check_label(label: &str) -> Result<String, String> {
-    let label = label.trim();
-    if label.is_empty() {
-        return Err("key label must not be empty".into());
-    }
-    Ok(label.to_string())
+    pm_remote_proto::names::valid_name(label, KEY_LABEL_MAX)
+        .filter(|l| !l.eq_ignore_ascii_case("env"))
+        .ok_or_else(|| format!("a key label needs 1 to {KEY_LABEL_MAX} characters, no invisible characters, and cannot be \"env\""))
 }
 
 async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
@@ -589,7 +591,8 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
         KeysCmd::Rm { provider, label } => {
             // `keys add` stores provider and label normalised; match that here.
             let provider = ensure_provider(app, &provider).await?;
-            let label = check_label(&label)?;
+            // Not `check_label`: a label an older version stored must stay removable.
+            let label = label.trim().to_string();
             app.router.remove_key(&provider, &label).await.map_err(|e| e.to_string())?;
             outln!("removed key '{label}' of {provider}")
         }
@@ -762,6 +765,15 @@ mod tests {
         assert_eq!(check_label("iş anahtarı").unwrap(), "iş anahtarı");
         assert!(check_label("   ").is_err());
         assert!(check_label("").is_err());
+    }
+
+    #[test]
+    fn check_label_follows_the_shared_name_rule() {
+        for bad in ["wo\u{200B}rk", "\u{202E}krow", "\u{3164}", "\u{301}", "a\nb", "env", "ENV"] {
+            assert!(check_label(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_label(&"ş".repeat(40)).is_ok(), "40 letters, not 40 bytes");
+        assert!(check_label(&"ş".repeat(41)).is_err());
     }
 
     struct ClosedPipe;

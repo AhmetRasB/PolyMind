@@ -815,10 +815,10 @@ async fn routing_understands_turkish_capitals_and_refuses_unknown_providers() {
     assert_eq!(r["error"]["details"]["code"], "unknown_provider", "{r}");
     assert_eq!(c.request("polymind.routing.get", json!({})).await["prefs"]["only"], json!(["gemini"]), "refused saves change nothing");
 
-    // a custom provider deleted after it was listed does not lock the form
+    // a deleted provider an older version left in the list does not lock the form
     c.request("polymind.providers.saveCustom", json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
     c.request("polymind.routing.set", json!({ "prefs": { "ignore": ["lab"] } })).await;
-    c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    h.router.delete_custom_provider("lab").await.unwrap();
     let r = c.request("polymind.routing.set", json!({ "prefs": { "ignore": ["lab"], "freeOnly": true } })).await;
     assert_eq!(r["prefs"]["freeOnly"], true);
 }
@@ -899,6 +899,108 @@ async fn deleting_a_custom_provider_in_use_puts_the_defaults_back_to_auto() {
     assert_eq!(r["defaultsReset"], json!(["model", "planModel"]));
     let d = c.request("polymind.models.defaults.get", json!({})).await;
     assert_eq!((&d["model"]["target"]["tags"], &d["planModel"]), (&json!(["free"]), &Value::Null), "{d}");
+}
+
+/// qa11 A 1: left in an "only" list, a deleted server fails every chat; the same goes for fallbacks, aliases and presets.
+#[tokio::test]
+async fn deleting_a_custom_provider_takes_it_out_of_every_setting() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
+    let groq = "groq/openai/gpt-oss-120b";
+    for id in ["lab", "lab2"] {
+        c.request("polymind.providers.saveCustom", json!({ "id": id, "baseUrl": "http://localhost:5555/v1", "models": ["m"] })).await;
+    }
+    c.request("polymind.routing.set", json!({ "prefs": { "only": ["LAB"], "ignore": ["lab2"], "order": ["groq", "lab", "lab2"] } })).await;
+    c.request("polymind.routing.presets.save", json!({ "slug": "mixed", "models": ["lab/m", groq], "routing": { "only": ["lab", "groq"] } })).await;
+    c.request("polymind.routing.presets.save", json!({ "slug": "dead", "models": ["lab/m"] })).await;
+    c.request("polymind.routing.presets.save", json!({ "slug": "other", "models": ["lab2/m"] })).await;
+    c.request("polymind.models.defaults.set", json!({ "model": groq, "fallbacks": ["lab/m", "lab2/m"], "planModel": "preset/dead" })).await;
+    let alias = |h: &str, t: &str, f: Value| json!({ "handle": h, "target": t, "fallbacks": f });
+    c.request("polymind.aliases.set", json!({ "aliases": [alias("next", "lab/m", json!([groq])), alias("tail", groq, json!(["lab/m"])), alias("only", "lab/m", json!([])), alias("near", "lab2/m", json!([]))] })).await;
+    other.request("polymind.routing.get", json!({})).await;
+    other.events.clear();
+
+    let r = c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    assert_eq!(
+        r,
+        json!({
+            "id": "lab", "deleted": true, "defaultsReset": ["planModel"], "routingCleaned": ["only", "order"], "fallbacksCleaned": ["model"],
+            "aliasesChanged": ["next", "tail"], "aliasesRemoved": ["only"], "presetsChanged": ["mixed"], "presetsWithoutModel": ["dead"],
+        })
+    );
+    let routing = c.request("polymind.routing.get", json!({})).await;
+    let p = &routing["prefs"];
+    assert_eq!((&p["only"], &p["ignore"], &p["order"]), (&json!([]), &json!(["lab2"]), &json!(["groq", "lab2"])), "a longer id is another provider");
+    let preset = |slug: &str| routing["presets"].as_array().unwrap().iter().find(|p| p["slug"] == slug).unwrap().clone();
+    assert_eq!((&preset("mixed")["models"], &preset("mixed")["routing"]["only"]), (&json!([groq]), &json!(["groq"])));
+    assert_eq!(preset("dead")["models"], json!(["lab/m"]), "kept for the user to edit");
+    let d = c.request("polymind.models.defaults.get", json!({})).await;
+    assert_eq!(d["model"]["target"]["fallbacks"], json!(["lab2/m"]), "{d}");
+    let a = c.request("polymind.aliases.list", json!({})).await;
+    let rows: Vec<(&str, &str, usize)> = a["aliases"].as_array().unwrap().iter().map(|a| (a["handle"].as_str().unwrap(), a["target"].as_str().unwrap(), a["fallbacks"].as_array().unwrap().len())).collect();
+    assert_eq!(rows, [("next", groq, 0), ("tail", groq, 0), ("near", "lab2/m", 0)]);
+
+    // other windows hear of it, and it is the same after a restart
+    loop {
+        if other.event("config.changed").await["payload"]["paths"].as_array().unwrap().contains(&json!("polymind.routing")) {
+            break;
+        }
+    }
+    let saved = h._store.kv_get("app/settings").await.unwrap().unwrap();
+    assert_eq!((&saved["routing"]["only"], saved["aliases"].as_array().unwrap().len()), (&json!([]), 3), "{saved}");
+    assert!(!saved.to_string().contains("lab/m"), "{saved}");
+    // what the page has now can be saved again
+    c.request("polymind.routing.set", json!({ "prefs": p })).await;
+}
+
+/// qa11 A 6 and 7: ids and addresses with parts nobody can see, routing settings nobody reads.
+#[tokio::test]
+async fn unseen_characters_and_unknown_routing_settings_are_refused_with_codes() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let custom = |url: &str, model: &str| json!({ "id": "lab", "baseUrl": url, "models": [model] });
+    let local = "http://localhost:5555/v1";
+    for bad in ["m\u{301}\u{301} \u{301}", "\u{301}", "org/\u{301}", "a\u{200B}b"] {
+        let r = c.request_raw("polymind.providers.saveCustom", custom(local, bad)).await;
+        assert_eq!(r["error"]["details"]["code"], "bad_model_name", "{bad:?}: {r}");
+    }
+    for bad in ["https://ex.inva\u{202E}lid/v1", "https://ex.invalid/\u{200B}v1"] {
+        let r = tr.request_raw("polymind.providers.saveCustom", custom(bad, "m")).await;
+        assert_eq!(r["error"]["details"]["code"], "url_hidden_chars", "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().starts_with("adreste görünmeyen"), "{r}");
+    }
+    let r = c.request_raw("polymind.providers.saveCustom", custom("ftp://ex.invalid", "m")).await;
+    assert_eq!(r["error"]["details"]["code"], "url_invalid", "{r}");
+    // letters with their marks written apart (file names on macOS) and names with spaces stay possible
+    c.request("polymind.providers.saveCustom", custom(local, "Tu\u{308}rkc\u{327}e Model.gguf")).await;
+
+    // an address an older version saved is shown with its hidden characters written out
+    let old: ProviderConfig = serde_json::from_value(json!({ "id": "old", "displayName": "Old", "kind": "openai_compatible", "tier": "paid", "auth": "none", "baseUrl": "https://ex.inva\u{202E}lid/v1" })).unwrap();
+    h.router.save_custom_provider(old).await.unwrap();
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert_eq!(provider(&list, "old")["baseUrl"], "https://ex.inva\\u{202E}lid/v1");
+
+    for (prefs, path) in [(json!({ "zz": 1 }), "polymind.routing.zz"), (json!({ "sort": "sideways" }), "polymind.routing.sort"), (json!({ "maxPriceInput": -1 }), "polymind.routing.maxPriceInput"), (json!([]), "polymind.routing")] {
+        let r = tr.request_raw("polymind.routing.set", json!({ "prefs": prefs })).await;
+        let e = &r["error"];
+        assert_eq!((e["details"]["code"].as_str(), e["details"]["issues"][0]["path"].as_str()), (Some("invalid_config"), Some(path)), "{r}");
+        assert!(e["message"].as_str().unwrap().starts_with("geçersiz yönlendirme ayarı"), "{r}");
+    }
+    let preset = |extra: Value| {
+        let mut p = json!({ "slug": "x", "models": ["groq/openai/gpt-oss-120b"] });
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        p
+    };
+    let r = c.request_raw("polymind.routing.presets.save", preset(json!({ "routing": { "zz": 1 } }))).await;
+    assert_eq!(r["error"]["details"]["issues"][0]["path"], "routing.zz", "{r}");
+    let r = tr.request_raw("polymind.routing.presets.save", preset(json!({ "maxTokens": 1.5 }))).await;
+    assert_eq!(r["error"]["details"]["code"], "bad_number", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("tam sayı"), "{r}");
+    // everything the server itself gives out can be sent back
+    let prefs = c.request("polymind.routing.get", json!({})).await["prefs"].clone();
+    c.request("polymind.routing.set", json!({ "prefs": prefs })).await;
 }
 
 /// qa9 B 1: an alias whose preset or server is gone does not stop the other rows from being saved.

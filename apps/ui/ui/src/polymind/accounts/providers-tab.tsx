@@ -56,6 +56,7 @@ import {
 import { LABEL_MAX_UNITS } from "../secrets/logic.ts";
 import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
+import { aliasesQuestion } from "./delete-result.ts";
 import { ta } from "./strings.ts";
 
 type Group = Tier | "trial";
@@ -449,18 +450,21 @@ function ProviderRow(props: { p: ProviderView }) {
     }
     deleteRunning = true;
     try {
-      const users = providerUsers(props.p.id, aliases(), defaults());
+      // read now: the row is gone when the delete is done
+      const { id } = props.p;
+      const name = localizeName(props.p.displayName);
+      const users = providerUsers(id, aliases(), defaults());
       const question = [
-        ta("customDeleteConfirm", { name: props.p.displayName }),
+        ta("customDeleteConfirm", { name }),
         ...(users.defaultModel ? [ta("customDeleteDefault")] : []),
         ...(users.planModel ? [ta("customDeletePlan")] : []),
-        ...(users.aliases.length > 0 ? [ta("presetDeleteInUse", { users: users.aliases.join(", ") })] : []),
+        ...(users.aliases.length > 0 ? [aliasesQuestion(users.aliases)] : []),
       ].join(" ");
       if (!(await askConfirm(question, ta("customDelete")))) {
         return;
       }
       setDeleting(true);
-      await deleteCustom(props.p.id);
+      await deleteCustom(id, name);
     } catch (e) {
       fail(e);
     } finally {

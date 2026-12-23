@@ -1114,7 +1114,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 }
                 None => message,
             };
-            // A notice nobody can place (a failed automation, which its `cron` event reports; the MCP manager) belongs to no chat: showing it in
+            // A notice nobody can place (a failed automation, which its `cron` and
+            // `polymind.automation.notice` events report; the MCP manager) belongs to no chat: showing it in
             // whichever chat is answering would put it among somebody else's messages.
             let Some(origin) = origin else {
                 tracing::info!("notice outside a chat: {message}");

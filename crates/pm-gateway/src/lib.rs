@@ -25,7 +25,8 @@ use pm_types::*;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 
-/// `AgentEvent::Status` topic of an automation result delivered as an app notification: `{id, name, text}`.
+/// `AgentEvent::Status` topic of the outcome of an automation with app notification delivery:
+/// `{id, name, text, failed}` (`text` is the reason when `failed`).
 pub const AUTOMATION_NOTICE: &str = "automation_notice";
 
 pub use channels::{ChannelTest, PairingInfo};

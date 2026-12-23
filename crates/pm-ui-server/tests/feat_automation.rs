@@ -54,6 +54,9 @@ struct FakeRunner {
 #[async_trait::async_trait]
 impl pm_gateway::HeadlessRunner for FakeRunner {
     async fn run(&self, prompt: &str, target: Option<RouteTarget>, _agent: Option<&str>, cwd: Option<std::path::PathBuf>, session_id: Option<String>) -> PmResult<(String, String)> {
+        if prompt.contains("FAIL PROVIDER GONE") {
+            return Err(PmError::Other("that provider is not set up in Polymind".into()));
+        }
         if prompt.contains("FAIL") {
             return Err(PmError::Other("model unavailable".into()));
         }
@@ -656,5 +659,35 @@ async fn a_notification_delivery_sends_its_own_event() {
     for w in [&mut c, &mut other] {
         let e = w.event("polymind.automation.notice").await["payload"].clone();
         assert_eq!((&e["jobId"], e["name"].as_str(), e["text"].as_str()), (&job["id"], Some("Morning note"), Some("report for: say hi")), "{e}");
+        assert_eq!(e["status"], "ok", "{e}");
+    }
+}
+
+/// S2-188: a failed run with this delivery reaches every window too, in its own language and in no chat.
+#[tokio::test]
+async fn a_failed_run_with_notification_delivery_sends_its_own_event() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open_in(&h, "tr").await;
+    let job = c
+        .request("cron.add", json!({ "name": "Morning note", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "FAIL PROVIDER GONE" }, "delivery": { "mode": "announce", "channel": "last" } }))
+        .await;
+    c.request("cron.run", json!({ "id": job["id"], "mode": "force" })).await;
+    let texts = [
+        "The provider of this model is not set up in Polymind. Pick another model.",
+        "Bu modelin sağlayıcısı Polymind'de kurulu değil. Başka bir model seçin.",
+    ];
+    for (w, text) in [&mut c, &mut other].into_iter().zip(texts) {
+        let e = w.event("polymind.automation.notice").await["payload"].clone();
+        assert_eq!((&e["jobId"], e["name"].as_str(), e["status"].as_str(), e["text"].as_str()), (&job["id"], Some("Morning note"), Some("error"), Some(text)), "{e}");
+        assert!(e.get("sessionKey").is_none() && e.get("runId").is_none(), "{e}");
+    }
+    let runs = wait_runs(&mut c, job["id"].as_str().unwrap(), 1).await;
+    assert_eq!(runs["entries"][0]["status"], "error", "{runs}");
+    for w in [&mut c, &mut other] {
+        w.request("cron.status", json!({})).await; // everything sent before this answer has been read
+        let in_chat: Vec<&Value> = w.events.iter().filter(|e| ["chat", "agent"].contains(&e["event"].as_str().unwrap())).collect();
+        assert!(in_chat.is_empty(), "{in_chat:?}");
+        assert!(!w.events.iter().any(|e| e["event"] == "polymind.automation.notice"), "announced once");
     }
 }

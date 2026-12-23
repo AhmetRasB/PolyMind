@@ -592,6 +592,10 @@ impl Gateway {
         }
         if let Some(e) = err {
             self.events.emit(AgentEvent::Notice { level: NoticeLevel::Warn, message: format!("Automation '{}' failed: {e}", a.name) });
+            if matches!(a.delivery, Delivery::Notification) {
+                // whoever waits for the result as an app notification also hears that there is none
+                self.emit_app_notice(a, &truncate(&e, 1000), true);
+            }
             return RunOutcome { cancelled: false, outcome: Err(e), model, tokens, delivered: false, delivery_error: None };
         }
         if cancelled {
@@ -611,12 +615,17 @@ impl Gateway {
         RunOutcome { cancelled: false, outcome: Ok((sid, text)), model, tokens, delivered, delivery_error }
     }
 
+    /// The app notification of a run: its answer, or with `failed` why it failed. Not a `Notice`: those belong to a
+    /// chat, and this run has none.
+    fn emit_app_notice(&self, a: &Automation, text: &str, failed: bool) {
+        self.events.emit(AgentEvent::Status { topic: crate::AUTOMATION_NOTICE.into(), payload: json!({"id": a.id, "name": a.name, "text": text, "failed": failed}) });
+    }
+
     async fn deliver(&self, a: &Automation, text: &str) -> PmResult<()> {
         match &a.delivery {
             Delivery::Session { .. } | Delivery::None => Ok(()),
             Delivery::Notification => {
-                // not a `Notice`: those belong to a chat, and this result has none
-                self.events.emit(AgentEvent::Status { topic: crate::AUTOMATION_NOTICE.into(), payload: json!({"id": a.id, "name": a.name, "text": truncate(text, 600)}) });
+                self.emit_app_notice(a, &truncate(text, 600), false);
                 Ok(())
             }
             Delivery::Channel { channel_id, to } => self.send_to_channel(channel_id, to.as_deref(), text).await,
@@ -766,6 +775,49 @@ mod tests {
         assert!(!runs[0].delivered);
         assert_eq!(gw.get_automation("enginestop").unwrap().last_result.as_deref(), Some("stopped"));
         gw.shutdown().await;
+    }
+
+    /// S2-188: a failed run is announced only where its result would have been an app notification; a stopped run
+    /// is not announced.
+    #[tokio::test]
+    async fn a_failed_run_with_notification_delivery_is_announced() {
+        use crate::tests_support::*;
+        struct FailingRunner;
+        #[async_trait]
+        impl crate::HeadlessRunner for FailingRunner {
+            async fn run(&self, _: &str, _: Option<RouteTarget>, _: Option<&str>, _: Option<PathBuf>, _: Option<String>) -> PmResult<(String, String)> {
+                Err(PmError::Other("no model answered".into()))
+            }
+        }
+        let run = |runner: Arc<dyn crate::HeadlessRunner>, delivery: Delivery| async move {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+            let out = seen.clone();
+            let sink = EventSink::new(move |e| {
+                if let AgentEvent::Status { topic, payload } = e {
+                    if topic == crate::AUTOMATION_NOTICE {
+                        out.lock().unwrap().push(payload);
+                    }
+                }
+            });
+            let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), sink, runner);
+            let mut a = automation("note", "s", None);
+            a.delivery = delivery;
+            let res = gw.run_inner(&a, None, true).await;
+            assert!(!res.delivered || res.outcome.is_ok());
+            let seen = seen.lock().unwrap().clone();
+            seen
+        };
+        let told = run(Arc::new(FailingRunner), Delivery::Notification).await;
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!((&told[0]["id"], &told[0]["failed"]), (&json!("note"), &json!(true)));
+        assert!(told[0]["text"].as_str().unwrap().contains("no model answered"), "{told:?}");
+        assert!(run(Arc::new(FailingRunner), Delivery::None).await.is_empty());
+        assert!(run(Arc::new(FailingRunner), Delivery::Session { session_id: None }).await.is_empty());
+        let told = run(Arc::new(EchoRunner::default()), Delivery::Notification).await;
+        assert_eq!((told.len(), &told[0]["failed"]), (1, &json!(false)), "{told:?}");
+        let stopped = EchoRunner::default();
+        *stopped.report_cancelled.lock().unwrap() = true;
+        assert!(run(Arc::new(stopped), Delivery::Notification).await.is_empty());
     }
 
     /// S2-173: a webhook whose public host name resolves to a link-local or private address is refused when the

@@ -208,7 +208,7 @@ pub const EVENTS: &[&str] = &[
     "polymind.update.progress", // POLYMIND: updates
     "talk.event", // POLYMIND: talk
     "cron", // automation runs
-    "polymind.automation.notice", // the result of an automation delivered as an app notification
+    "polymind.automation.notice", // the result or failure of an automation delivered as an app notification
     "cron.inventory.changed", // automation jobs added, changed or removed
     "polymind.grants.changed", // changes.rs: standing grants (local windows only)
     "polymind.templates.changed",

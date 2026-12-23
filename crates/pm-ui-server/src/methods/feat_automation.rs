@@ -899,14 +899,21 @@ fn cron_frame(action: &str, a: &Automation, state: Value) -> crate::hub::OutFram
     crate::translate::in_both(crate::hub::OutFrame::new("cron", payload), false, |v| localize_seeded_name(&mut v["job"], a, true))
 }
 
-/// The result of an automation delivered as an app notification (`Delivery::Notification`), for a toast: `{jobId, name,
-/// text, ts}`. It belongs to no chat, and only the windows of this computer get it.
+/// The outcome of an automation with app notification delivery (`Delivery::Notification`), for a toast: `{jobId, name,
+/// status, text, ts}`. `status` is `ok` (`text` is the answer) or `error` (`text` is why the run failed, worded as in
+/// the run history and in each window's language). It belongs to no chat, and only the windows of this computer get it.
 pub(crate) fn notice_frame(p: &Value) -> crate::hub::OutFrame {
-    let payload = json!({ "jobId": p["id"], "name": p["name"], "text": p["text"], "ts": now_ms() });
+    let failure = p["text"].as_str().filter(|_| p["failed"] == true);
+    let text = failure.map_or_else(|| p["text"].clone(), |e| json!(run_error_text(e, false)));
+    let status = if failure.is_some() { "error" } else { "ok" };
+    let payload = json!({ "jobId": p["id"], "name": p["name"], "status": status, "text": text, "ts": now_ms() });
     let seeded = p["id"] == "heartbeat" && p["name"] == "Proactive check";
     crate::translate::in_both(crate::hub::OutFrame::new("polymind.automation.notice", payload), false, |v| {
         if seeded {
             v["name"] = json!("Proaktif kontrol");
+        }
+        if let Some(e) = failure {
+            v["text"] = json!(run_error_text(e, true));
         }
     })
 }

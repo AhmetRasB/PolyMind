@@ -114,6 +114,8 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
             "Usage: /team [parallel|council|pipeline|coordinator] @agent1 @agent2 ... : task",
             "Kullanım: /team [parallel|council|pipeline|coordinator] @ajan1 @ajan2 ... : görev\nÖrnek: /team @claude @gemini : bu hatayı birlikte incele\nEn az bir ajan veya model (@ ile) ve bir görev yazmalısınız.",
         ),
+        (pm_engine::slash_text::STOPPED, "Çalışan yanıt durduruldu."),
+        (pm_engine::slash_text::NOTHING_TO_STOP, "Bu sohbette çalışan bir yanıt yok."),
     ];
     for (en, trm) in exact {
         if msg == en {
@@ -146,7 +148,8 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         return format!("Kullanım: /model <takma ad veya sağlayıcı/model>. Takma adlar: {rest}");
     }
     if let Some(rest) = msg.strip_prefix("Commands:\n") {
-        return format!("Komutlar:\n{rest}");
+        let lines: Vec<String> = rest.lines().map(help_line_tr).collect();
+        return format!("Komutlar:\n{}", lines.join("\n"));
     }
     if let Some(rest) = msg.strip_prefix("Switched to ") {
         if let Some(mode) = rest.strip_suffix(" mode") {
@@ -159,6 +162,33 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         }
     }
     engine_notice_text(msg).unwrap_or_else(|| msg.to_string())
+}
+
+/// Turkish descriptions of pm-engine's built-in commands (slash.rs BUILTINS), by name and English text. A workflow or
+/// skill with the same name keeps its own description: only the exact built-in text is replaced.
+const BUILTIN_HELP_TR: &[(&str, &str, &str)] = &[
+    ("plan", "Switch to Plan mode (read-only exploration)", "Plan moduna geç (yalnızca okuyarak inceleme)"),
+    ("act", "Switch to Act mode (execute)", "Uygulama moduna geç (çalıştır)"),
+    ("compact", "Summarize older turns to free context (alias /smol)", "Bağlamda yer açmak için eski konuşmaları özetle (diğer adı /smol)"),
+    ("smol", "Alias of /compact", "/compact komutunun diğer adı"),
+    ("clear", "Start fresh: open a new chat", "Baştan başla: yeni bir sohbet aç"),
+    ("deep-planning", "Explore the codebase thoroughly and write an implementation plan", "Kod tabanını ayrıntılı incele ve bir uygulama planı yaz"),
+    ("newtask", "Summarize this chat into a new sub-chat", "Bu sohbeti özetleyip yeni bir alt sohbet başlat"),
+    ("review", "Review the uncommitted git changes", "Commit edilmemiş git değişikliklerini incele"),
+    ("init", "Create AGENTS.md from the codebase", "Kod tabanından AGENTS.md oluştur"),
+    ("model", "Switch this chat's model: /model <alias or provider/model>", "Bu sohbetin modelini değiştir: /model <takma ad veya sağlayıcı/model>"),
+    ("council", "Ask several models and compare: /council <question>", "Birkaç modele sorup karşılaştır: /council <soru>"),
+    ("team", "Run an agent team: /team [parallel|council|pipeline|coordinator] @a @b : task", "Bir ajan ekibi çalıştır: /team [parallel|council|pipeline|coordinator] @a @b : görev"),
+    ("stop", "Stop the reply that is running in this chat", "Bu sohbette çalışan yanıtı durdur"),
+    ("help", "List available commands", "Kullanılabilir komutları listele"),
+];
+
+/// One `/name - description` line of the `/help` answer in Turkish (built-in commands only).
+fn help_line_tr(line: &str) -> String {
+    let tr = line.strip_prefix('/').and_then(|l| l.split_once(" - ")).and_then(|(name, desc)| {
+        BUILTIN_HELP_TR.iter().find(|(n, en, _)| *n == name && *en == desc).map(|(_, _, t)| format!("/{name} - {t}"))
+    });
+    tr.unwrap_or_else(|| line.to_string())
 }
 
 /// Turkish for the notices the engine and the scheduler raise outside slash commands (edit, restore, compaction,
@@ -217,8 +247,10 @@ fn engine_notice_text(msg: &str) -> Option<String> {
 /// a free-form notice.
 pub(crate) fn notice_code(msg: &str) -> Option<&'static str> {
     let bare = msg.strip_prefix("invalid: ").unwrap_or(msg);
-    let codes: [(&str, &str); 14] = [
+    let codes: [(&str, &str); 16] = [
         ("Usage: /", "slash_usage"),
+        (pm_engine::slash_text::STOPPED, "stopped"),
+        (pm_engine::slash_text::NOTHING_TO_STOP, "nothing_to_stop"),
         ("Nothing to compact yet.", "nothing_to_compact"),
         ("Conversation compacted", "compacted"),
         ("Compaction failed: ", "compaction_failed"),
@@ -392,6 +424,53 @@ fn tags_of(msg: &str) -> Vec<String> {
     msg[start + 1..start + end].split(',').map(|t| t.trim().trim_matches('"').to_string()).filter(|t| !t.is_empty()).collect()
 }
 
+/// Change events a router / MCP status topic is announced with. `router.models`: the router finished a model listing
+/// on its own (a new key, a background refresh), so the chat picker and the Accounts page re-read their lists.
+fn status_change_events(topic: &str) -> Vec<(&'static str, Value)> {
+    if topic.starts_with("mcp") {
+        vec![("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }))]
+    } else if topic == "router.models" {
+        vec![
+            ("chat.metadata.changed", json!({ "agentId": MAIN_AGENT })),
+            ("polymind.accounts.changed", json!({ "scope": "models", "ts": now() })),
+        ]
+    } else if topic == "catalog" || topic.starts_with("model") || topic.starts_with("provider") {
+        vec![("chat.metadata.changed", json!({ "agentId": MAIN_AGENT }))]
+    } else {
+        Vec::new()
+    }
+}
+
+/// The marker pm-router puts after a routing dead end: `" Blocking routing filter: only, free-only."`.
+const BLOCKING_FILTER: &str = "Blocking routing filter: ";
+
+/// `" Turn off this routing filter: free models only."` in the reader's language for the filters pm-router named in
+/// `msg`, or empty. Unknown names are left out.
+fn blocking_filter_text(msg: &str, tr: bool) -> String {
+    let Some(start) = msg.find(BLOCKING_FILTER) else { return String::new() };
+    let rest = &msg[start + BLOCKING_FILTER.len()..];
+    let list = rest.split_once('.').map_or(rest, |(names, _)| names);
+    let names: Vec<&str> = list
+        .split(',')
+        .filter_map(|n| match (n.trim(), tr) {
+            ("only", false) => Some("only these providers"),
+            ("only", true) => Some("yalnızca bu sağlayıcılar"),
+            ("ignore", false) => Some("ignored providers"),
+            ("ignore", true) => Some("yok sayılan sağlayıcılar"),
+            ("free-only", false) => Some("free models only"),
+            ("free-only", true) => Some("yalnızca ücretsiz modeller"),
+            ("capabilities", false) => Some("required capabilities"),
+            ("capabilities", true) => Some("gerekli yetenekler"),
+            _ => None,
+        })
+        .collect();
+    match (names.is_empty(), tr) {
+        (true, _) => String::new(),
+        (false, true) => format!(" Şu yönlendirme filtresini kapatın: {}.", names.join(", ")),
+        (false, false) => format!(" Turn off this routing filter: {}.", names.join(", ")),
+    }
+}
+
 /// Engine / router error text without internal jargon, with a hint on what to do. Provider text that did not pass
 /// through the router (a CLI agent, a local runtime, a compaction call) is redacted here too: no account ids, e-mails,
 /// key fragments or billing links reach a screen or the history.
@@ -404,7 +483,24 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
         }
     }
     let l = msg.to_lowercase();
+    // S1-30: a key is saved but the keychain did not give it back (pm-router routing.rs); never "add a key"
+    if l.contains("could not be read from the system keychain") {
+        return if tr {
+            "Anahtar okunamadı. Anahtar zincirinin kilidini açın ya da anahtarı yeniden ekleyin.".into()
+        } else {
+            "Key could not be read. Unlock the keychain or add the key again.".into()
+        };
+    }
+    // S2-94: the routing filters that removed every candidate, named by pm-router (routing.rs blocking_filter_note)
+    let blocking = blocking_filter_text(msg, tr);
     if l.contains("passed the routing filters") {
+        if !blocking.is_empty() {
+            return if tr {
+                format!("Seçtiğiniz model yönlendirme filtrelerinize takılıyor.{blocking}")
+            } else {
+                format!("Your routing filters leave out the model you picked.{blocking}")
+            };
+        }
         return if tr {
             "Seçtiğiniz model bu sohbeti işleyemiyor: görselleri okuyamıyor, araç desteği yok ya da şu an kullanılamıyor. Görselli bir sohbette görsel destekli bir model seçin ya da modeli Otomatik'e alın.".into()
         } else {
@@ -433,6 +529,11 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
         } else if l.contains("trial providers are used by auto") {
             extra_tr.push_str(" Deneme sağlayıcılarını Otomatik yalnızca Yönlendirme bölümünde izin verirseniz kullanır; ya da modellerinden birini seçin.");
             extra_en.push_str(" Trial providers are used by Auto only when you allow them under Routing, or pick one of their models.");
+        }
+        if tr {
+            extra_tr.push_str(&blocking);
+        } else {
+            extra_en.push_str(&blocking);
         }
         return match (local, tr) {
             (true, true) => format!("Yerel model bulunamadı. Ayarlar'dan bir yerel çalışma zamanı başlatın ve bir model indirin, sonra tekrar deneyin.{extra_tr}"),
@@ -937,10 +1038,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             } else if topic == "media_job" {
                 ctx.emit_event("polymind.media.job", payload.clone());
             }
-            if topic.starts_with("mcp") {
-                ctx.emit_event("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }));
-            } else if topic == "catalog" || topic.starts_with("model") || topic.starts_with("provider") {
-                ctx.emit_event("chat.metadata.changed", json!({ "agentId": MAIN_AGENT }));
+            for (event, payload) in status_change_events(&topic) {
+                ctx.emit_event(event, payload);
             }
         }
         AgentEvent::Notice { level, message } => {
@@ -1252,6 +1351,17 @@ fn apply_route(r: &mut RunState, from: &ModelRef, to: &ModelRef, code: &'static 
     r.model = Some(to.clone());
 }
 
+/// The decisions an approval card offers, and whether it stands apart from any chat (no session key, so no "New
+/// session" label). "Always allow" is never remembered for a dangerous action (the engine asks again every time), an
+/// install of a local runtime (each install is its own decision) or a council step (a council run has no chat to
+/// remember it for): not offered (S2-142).
+fn approval_scope(req: &PermissionRequest) -> (Value, bool) {
+    let council = req.input.get("council").and_then(Value::as_bool) == Some(true);
+    let once_only = council || req.risk == RiskLevel::Dangerous || req.tool == LOCAL_INSTALL_TOOL;
+    let allowed = if once_only { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
+    (allowed, council || req.tool == LOCAL_INSTALL_TOOL)
+}
+
 async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     let meta = ctx.deps.store.get_session(&req.session_id).await.ok().flatten();
     let known = {
@@ -1277,10 +1387,7 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
     } else {
         req.summary.clone()
     };
-    // "Always allow" is never remembered for a dangerous action (the engine asks again every time), nor for an
-    // install of a local runtime (each install is its own decision): not offered
-    let once_only = req.risk == RiskLevel::Dangerous || req.tool == LOCAL_INSTALL_TOOL;
-    let allowed = if once_only { json!(["allow-once", "deny"]) } else { json!(["allow-once", "allow-always", "deny"]) };
+    let (allowed, detached) = approval_scope(&req);
     let (kind, request) = match &req.diff {
         // an install from the Local models page: an exec card showing the exact install command, named after what it
         // installs and not tied to a chat it does not belong to (no "New session" label)
@@ -1307,7 +1414,7 @@ async fn on_permission_requested(ctx: &Arc<UiCtx>, req: PermissionRequest) {
         ),
         _ => {
             let mut r = json!({
-                "command": command, "sessionKey": key, "agentId": agent, "runId": oc_run,
+                "command": command, "sessionKey": if detached { Value::Null } else { json!(key) }, "agentId": agent, "runId": oc_run,
                 "host": "gateway", "allowedDecisions": allowed, "acceptsNote": true, "toolName": req.tool,
                 "risk": serde_json::to_value(req.risk).unwrap_or(Value::Null),
             });
@@ -1815,6 +1922,89 @@ mod tests {
         assert_eq!(notice_code("Nothing to compact yet."), Some("nothing_to_compact"));
         assert_eq!(notice_code("Stopped after 40 turns (limit reached). Send a new message to continue."), Some("turn_limit"));
         assert_eq!(notice_code("something else"), None);
+    }
+
+    #[test]
+    fn stop_notices_are_coded_and_translated() {
+        // S2-30: `/stop` answers without a model call; the answer follows the window and carries a code
+        let (stopped, idle) = (pm_engine::slash_text::STOPPED, pm_engine::slash_text::NOTHING_TO_STOP);
+        assert_eq!(slash_notice_text(stopped, true), "Çalışan yanıt durduruldu.");
+        assert_eq!(slash_notice_text(idle, true), "Bu sohbette çalışan bir yanıt yok.");
+        assert_eq!(slash_notice_text(stopped, false), stopped);
+        assert_eq!(notice_code(stopped), Some("stopped"));
+        assert_eq!(notice_code(idle), Some("nothing_to_stop"));
+        // `/help`: a Turkish heading and Turkish built-in descriptions; a workflow's own text stays as written
+        let help = "Commands:\n/stop - Stop the reply that is running in this chat\n/help - List available commands\n/stop-all - my workflow\n/plan - Mine";
+        assert_eq!(
+            slash_notice_text(help, true),
+            "Komutlar:\n/stop - Bu sohbette çalışan yanıtı durdur\n/help - Kullanılabilir komutları listele\n/stop-all - my workflow\n/plan - Mine"
+        );
+        assert_eq!(slash_notice_text(help, false), help);
+    }
+
+    #[test]
+    fn a_routing_dead_end_names_the_filter_to_turn_off() {
+        // S2-94: the texts pm-router routing.rs writes, with its blocking_filter_note
+        let auto = "model not found: no usable model matches tags [] + tool support. Enable a provider and add a key (or start a local runtime) in Settings. Blocking routing filter: only, free-only.";
+        let en = friendly_error(auto, false);
+        assert!(en.starts_with("No usable model matches") && en.ends_with(" Turn off this routing filter: only these providers, free models only."), "{en}");
+        let tr = friendly_error(auto, true);
+        assert!(tr.ends_with(" Şu yönlendirme filtresini kapatın: yalnızca bu sağlayıcılar, yalnızca ücretsiz modeller."), "{tr}");
+        assert!(!tr.contains("Blocking") && !tr.contains("free-only"), "{tr}");
+        let picked = "Model error: model not found: none of the requested models passed the routing filters (only/ignore/free-only/capabilities) Blocking routing filter: ignore, capabilities.";
+        let en = friendly_error(picked, false);
+        assert_eq!(en, "Your routing filters leave out the model you picked. Turn off this routing filter: ignored providers, required capabilities.");
+        let tr = friendly_error(picked, true);
+        assert!(tr.contains("yok sayılan sağlayıcılar, gerekli yetenekler") && !tr.contains("only/ignore"), "{tr}");
+        // no filter named: the old texts stay
+        let plain = "none of the requested models passed the routing filters (only/ignore/free-only/capabilities)";
+        assert!(friendly_error(plain, false).contains("images"));
+        assert!(!friendly_error("model not found: no usable model matches tags [] + tool support.", false).contains("routing filter"));
+        // an unknown name is left out, not shown raw
+        assert_eq!(blocking_filter_text("x Blocking routing filter: price-cap.", false), "");
+    }
+
+    #[test]
+    fn a_key_the_keychain_cannot_read_is_not_a_missing_key() {
+        // S1-30: pm-router routing.rs words the Auth error so; the summary before it may quote providers
+        let raw = "All 1 providers failed: groq/x (auth). The saved key could not be read from the system keychain; unlock the keychain or allow Polymind to read it, or add the key again in Settings.";
+        assert_eq!(friendly_error(raw, false), "Key could not be read. Unlock the keychain or add the key again.");
+        assert_eq!(friendly_error(raw, true), "Anahtar okunamadı. Anahtar zincirinin kilidini açın ya da anahtarı yeniden ekleyin.");
+        assert!(slash_notice_text(&format!("Model error: {raw}"), true).starts_with("Model hatası: Anahtar okunamadı."));
+    }
+
+    #[test]
+    fn a_finished_model_listing_reaches_the_picker_and_accounts() {
+        // the router lists a new key's models in the background and says `router.models` when done
+        let names = |t: &str| status_change_events(t).into_iter().map(|(e, _)| e).collect::<Vec<_>>();
+        assert_eq!(names("router.models"), ["chat.metadata.changed", "polymind.accounts.changed"]);
+        assert_eq!(status_change_events("router.models")[1].1["scope"], "models");
+        assert_eq!(names("catalog"), ["chat.metadata.changed"]);
+        assert_eq!(names("mcp.server"), ["config.changed"]);
+        assert!(names("media_job").is_empty());
+    }
+
+    #[test]
+    fn a_council_approval_is_once_only_and_not_tied_to_a_chat() {
+        // S2-142: polymind_council.rs UiGate::ask marks its requests with `council: true`
+        let req = |tool: &str, input: Value, risk: RiskLevel| PermissionRequest {
+            id: "a".into(),
+            session_id: "council:r".into(),
+            run_id: "r".into(),
+            tool: tool.into(),
+            input,
+            risk,
+            summary: String::new(),
+            diff: None,
+        };
+        let (allowed, detached) = approval_scope(&req("test", json!({ "action": "test", "detail": "x", "council": true }), RiskLevel::Execute));
+        assert_eq!(allowed, json!(["allow-once", "deny"]));
+        assert!(detached);
+        let (allowed, detached) = approval_scope(&req("bash", json!({ "command": "ls" }), RiskLevel::Execute));
+        assert_eq!(allowed, json!(["allow-once", "allow-always", "deny"]));
+        assert!(!detached);
+        assert_eq!(approval_scope(&req("bash", json!({}), RiskLevel::Dangerous)), (json!(["allow-once", "deny"]), false));
+        assert_eq!(approval_scope(&req(LOCAL_INSTALL_TOOL, json!({}), RiskLevel::Execute)), (json!(["allow-once", "deny"]), true));
     }
 
     #[test]

@@ -54,6 +54,7 @@ pub const METHODS: &[&str] = &[
     "polymind.meetings.transcribe",
     "polymind.meetings.cancelTranscription",
     "polymind.meetings.summarize",
+    "polymind.meetings.cancelSummary",
     "polymind.meetings.export",
     "polymind.meetings.sendActionItems",
     "transcripts.list",
@@ -65,7 +66,10 @@ pub const METHODS: &[&str] = &[
 
 const KV_PREFIX: &str = "meetings/m/";
 const PROVIDER_ID: &str = "polymind-meetings";
-const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// The largest file `transcribe` takes as `audioBase64`: what still fits in one WebSocket frame once base64-encoded,
+/// with room for the rest of the request. A bigger frame closes the connection before this method sees it (S2-80);
+/// bigger files are picked by path.
+const MAX_UPLOAD_BYTES: usize = (crate::conn::MAX_PAYLOAD - 65_536) * 3 / 4;
 const MAX_TRANSCRIPT_CHARS: usize = 2_000_000;
 /// Transcripts longer than this are summarized in pieces first (small models have small context windows).
 const CHUNK_CHARS: usize = 14_000;
@@ -776,13 +780,14 @@ fn summary_prefs(models: &[ModelInfo], target: &RouteTarget) -> RoutingPrefs {
 }
 
 /// One tool-less model call returning the full text and the model that answered.
-async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, system: &str, prompt: String, max_tokens: u32) -> Result<(String, Option<ModelRef>), RpcError> {
+/// `stop` cancels the call (the user pressed Cancel on the summary): the answer is `SUMMARY_CANCELLED`.
+async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, system: &str, prompt: String, max_tokens: u32, stop: &CancellationToken) -> Result<(String, Option<ModelRef>), RpcError> {
     let model = match target {
         RouteTarget::Model { model, .. } => model.model.clone(),
         _ => String::new(),
     };
     let req = ChatRequest { model, system: Some(system.to_string()), messages: vec![Message::user_text(prompt)], max_tokens: Some(max_tokens), temperature: Some(0.2), ..Default::default() };
-    let cancel = CancellationToken::new();
+    let cancel = stop.child_token();
     let run = async {
         let (used, mut stream) = ctx.deps.router.chat_stream(target, prefs, req, cancel.clone()).await.map_err(|e| match (target, &e) {
             // Automatic choice with no free model left once subscriptions are set aside: say what to do instead.
@@ -802,13 +807,27 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, syst
         }
         Ok((text, Some(used)))
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(SUMMARY_TIMEOUT_SECS), run).await {
-        Ok(r) => r,
-        Err(_) => {
-            cancel.cancel();
-            Err(RpcError::unavailable("the model took too long to answer").with_detail_code("MODEL_TIMEOUT"))
-        }
+    let timed = tokio::time::timeout(std::time::Duration::from_secs(SUMMARY_TIMEOUT_SECS), run);
+    tokio::select! {
+        r = timed => match r {
+            Ok(r) => r,
+            Err(_) => {
+                cancel.cancel();
+                Err(RpcError::unavailable("the model took too long to answer").with_detail_code("MODEL_TIMEOUT"))
+            }
+        },
+        _ = stop.cancelled() => Err(summary_cancelled()),
     }
+}
+
+fn summary_cancelled() -> RpcError {
+    RpcError::invalid("the summary was cancelled").with_detail_code("SUMMARY_CANCELLED")
+}
+
+/// Tell the meeting's windows how far its summary is: model call `part` of `parts` (a long transcript is summarized
+/// in pieces first, then the pieces are combined: "part 3/9"), or how it ended (`done`, `cancelled`, `failed`).
+fn summary_progress(ctx: &UiCtx, id: &str, state: &str, part: usize, parts: usize) {
+    ctx.emit_event(rec::EVENT, json!({ "kind": "summary", "meetingId": id, "state": state, "part": part, "parts": parts, "ts": now() }));
 }
 
 const SUMMARY_SYSTEM: &str = "You turn meeting transcripts into structured notes. You never invent facts: every decision and action item must be stated in the transcript. Speakers may be unlabeled; do not guess who spoke.";
@@ -839,8 +858,8 @@ fn summary_prompt(m: &Meeting, body: &str, language: &str, partial: bool) -> Str
 }
 
 /// Summarizes the meeting through the user's chosen model (or the automatic route). Long transcripts are reduced in
-/// pieces first.
-async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &str) -> Result<Summary, RpcError> {
+/// pieces first. Each model call is reported as a progress event; `stop` ends it at the next await.
+async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &str, stop: &CancellationToken) -> Result<Summary, RpcError> {
     let target = target_of(model)?;
     let prefs = summary_prefs(&ctx.deps.router.list_models().await, &target);
     let full = transcript_text(m);
@@ -856,15 +875,18 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
         let total = chunks.len();
         let mut notes = String::new();
         for (i, c) in chunks.iter().enumerate() {
-            let (t, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, c, language, true), 900).await?;
+            summary_progress(ctx, &m.id, "running", i + 1, total + 1);
+            let (t, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, c, language, true), 900, stop).await?;
             used = u.or(used);
             notes.push_str(&format!("Part {}/{}:\n{}\n\n", i + 1, total, t.trim()));
         }
+        summary_progress(ctx, &m.id, "running", total + 1, total + 1);
         notes
     } else {
+        summary_progress(ctx, &m.id, "running", 1, 1);
         full
     };
-    let (reply, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, &body, language, false), 1500).await?;
+    let (reply, u) = ask_model(ctx, &target, &prefs, SUMMARY_SYSTEM, summary_prompt(m, &body, language, false), 1500, stop).await?;
     used = u.or(used);
     let mut s = match extract_json(&reply).as_ref().and_then(summary_from_json) {
         Some(s) => s,
@@ -999,7 +1021,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         (PathBuf::from(&a.path), a.name)
     } else if let Some(b64) = p_str(p, "audioBase64").filter(|s| !s.is_empty()) {
         if b64.len() > MAX_UPLOAD_BYTES * 4 / 3 + 16 {
-            return Err(RpcError::invalid("the file is too large (64 MB limit); pick it by path instead").with_detail_code("FILE_TOO_LARGE"));
+            return Err(too_large());
         }
         let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|_| RpcError::invalid("the file data is not valid base64"))?;
         // Checked here, before anything is sent to a cloud model: a text or image file renamed to .wav only wastes
@@ -1040,7 +1062,7 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
         language: p_str(p, "language").map(str::to_string).filter(|s| s != "auto"),
         ..Default::default()
     };
-    let jobs = hub.generate(req).await?;
+    let jobs = hub.generate_checked(req).await.map_err(transcribe_refused)?;
     // Copying a large file and queueing take a while: the record is read again under the write lock, so an edit
     // saved meanwhile is kept, and a second transcription started meanwhile (double click) is not doubled.
     let rec = rec::recorder(ctx);
@@ -1068,6 +1090,22 @@ async fn transcribe(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.updated_at = now();
     save(ctx, &m).await?;
     Ok(json!({ "meeting": full_view(&m), "jobs": pm_media::jobs_json(&jobs) }))
+}
+
+/// The refusal of an upload over [`MAX_UPLOAD_BYTES`] (the limit in MB is in the text and in `details.max`).
+fn too_large() -> RpcError {
+    RpcError::invalid(format!("the file is too large to send ({} MB limit); pick it by path instead", MAX_UPLOAD_BYTES / 1_000_000))
+        .with_details(json!({ "code": "FILE_TOO_LARGE", "reason": "FILE_TOO_LARGE", "max": MAX_UPLOAD_BYTES }))
+}
+
+/// A transcription the media hub refused before any job started: a silent recording is `NO_SPEECH` (the UI words it
+/// in its own language), any other refusal keeps the hub's stable code.
+fn transcribe_refused(e: pm_media::GenerateError) -> RpcError {
+    match e {
+        pm_media::GenerateError::Invalid(i) if i.code == "no_speech" => RpcError::invalid(i.message).with_detail_code("NO_SPEECH"),
+        pm_media::GenerateError::Invalid(i) => RpcError::invalid(i.message).with_details(json!({ "code": i.code, "reason": i.code })),
+        pm_media::GenerateError::Other(e) => e.into(),
+    }
 }
 
 /// Folders a meeting recording may be picked from by path: the user's home folder, the temp folder and removable
@@ -1496,10 +1534,30 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     let id = need(p, "id")?;
     let m = load(ctx, id).await?;
     let language = p_str(p, "language").unwrap_or("en").to_string();
-    let mut s = run_summary(ctx, &m, p_str(p, "model"), &language).await?;
+    let rec = rec::recorder(ctx);
+    // one summary per meeting at a time; `cancelSummary` stops it
+    let Some(running) = rec.start_summary(id) else {
+        return Err(RpcError::invalid("a summary of this meeting is already being written").with_detail_code("SUMMARY_RUNNING"));
+    };
+    // the model calls are counted in Usage under "meetings", not as chat (S2-155)
+    let usage = pm_types::usage_ctx::UsageCtx { session_id: None, source: "meetings".into() };
+    let out = pm_types::usage_ctx::scope(usage, run_summary(ctx, &m, p_str(p, "model"), &language, &running.stop)).await;
+    let mut s = match out {
+        Ok(s) => s,
+        Err(e) => {
+            let state = if running.stop.is_cancelled() { "cancelled" } else { "failed" };
+            summary_progress(ctx, id, state, 0, 0);
+            return Err(if running.stop.is_cancelled() { summary_cancelled() } else { e });
+        }
+    };
+    if running.stop.is_cancelled() {
+        // cancelled while the last answer was being read: nothing is saved
+        summary_progress(ctx, id, "cancelled", 0, 0);
+        return Err(summary_cancelled());
+    }
+    drop(running);
     // The model call can take minutes: the record is read again under the write lock, so segments recorded and
     // edits saved meanwhile are kept.
-    let rec = rec::recorder(ctx);
     let _w = rec.write.lock().await;
     let mut m = load(ctx, id).await?;
     // Only the AI items are replaced: hand-added ones stay and done states carry over (matched by text).
@@ -1509,7 +1567,15 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     m.summary = Some(s);
     m.updated_at = now();
     save(ctx, &m).await?;
+    summary_progress(ctx, id, "done", 0, 0);
     Ok(json!({ "meeting": full_view(&m) }))
+}
+
+/// `polymind.meetings.cancelSummary {id}`: stop the summary being written for this meeting. `cancelled` is false when
+/// none was running (it had finished, or never started).
+async fn cancel_summary(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let id = need(p, "id")?;
+    Ok(json!({ "cancelled": rec::recorder(ctx).cancel_summary(id) }))
 }
 
 // ------------------------------------------------------------------ export
@@ -1806,6 +1872,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.meetings.transcribe" => transcribe(ctx, p).await,
         "polymind.meetings.cancelTranscription" => cancel_transcription(ctx, p).await,
         "polymind.meetings.summarize" => summarize(ctx, p).await,
+        "polymind.meetings.cancelSummary" => cancel_summary(ctx, p).await,
         "polymind.meetings.export" => export(ctx, p).await,
         "polymind.meetings.sendActionItems" => send_action_items(ctx, p).await,
         "transcripts.list" => transcripts_list(ctx, p).await,

@@ -249,6 +249,65 @@ async fn mcp_catalog_preview_confirm_and_import() {
 }
 
 #[tokio::test]
+async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
+    // S2-157: edit a server without removing it; nothing starts (both servers are switched off)
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let doc = r#"{"mcpServers":{"editme":{"command":"definitely-not-installed","args":["--old"],"env":{"API_KEY":"top-secret","ROOT":"/a"},"disabled":true},"web":{"url":"https://example.invalid/mcp?token=abc&x=1","headers":{"Authorization":"Bearer hdr-secret"},"disabled":true}}}"#;
+    c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["definitely-not-installed --old"] })).await;
+    c.request("polymind.mcp.setAutoApprove", json!({ "name": "editme", "tools": ["read"] })).await;
+    let list = c.request("polymind.mcp.list", json!({})).await;
+    let s0 = list["servers"].as_array().unwrap().iter().find(|s| s["name"] == "editme").unwrap().clone();
+    // the edit form gets command, args and env with the secret masked
+    assert_eq!(s0["edit"]["command"], "definitely-not-installed");
+    assert_eq!(s0["edit"]["args"], json!(["--old"]));
+    let mask = s0["edit"]["env"].as_array().unwrap().iter().find(|e| e["key"] == "API_KEY").unwrap()["value"].as_str().unwrap().to_string();
+    assert!(!list.to_string().contains("top-secret") && !list.to_string().contains("hdr-secret") && !list.to_string().contains("token=abc"), "{list}");
+
+    // preview: the masked value is kept, nothing is saved yet
+    let edit = json!({ "name": "editme", "args": ["--new", "two words"], "env": { "API_KEY": mask, "ROOT": "/b" } });
+    let pv = c.request("polymind.mcp.updatePreview", edit.clone()).await;
+    assert_eq!(pv["commandLine"], "definitely-not-installed --new \"two words\"");
+    assert_eq!(pv["changed"], true);
+    assert_eq!(pv["restarts"], false, "a switched-off server stays off");
+    assert!(!pv.to_string().contains("top-secret"), "{pv}");
+    // the change needs the confirm with the exact command line
+    let mut r = edit.clone();
+    r["confirmed"] = json!(true);
+    r["confirmedCommand"] = json!("definitely-not-installed --old");
+    assert_eq!(c.request_raw("polymind.mcp.update", r.clone()).await["ok"], false, "a stale command line is refused");
+    r["confirmedCommand"] = pv["commandLine"].clone();
+    let up = c.request("polymind.mcp.update", r).await;
+    assert_eq!(up["changed"], true);
+    assert_eq!(up["server"]["edit"]["args"], json!(["--new", "two words"]));
+    assert_eq!(up["server"]["autoApprove"], json!(["read"]), "auto-approvals are kept");
+    assert_eq!(up["server"]["enabled"], false);
+    assert_eq!(up["server"]["envKeys"], json!(["API_KEY", "ROOT"]));
+    // the secret is still the old one: preview with the mask again shows no change to it
+    let again = c.request("polymind.mcp.updatePreview", json!({ "name": "editme", "args": ["--new", "two words"], "env": { "API_KEY": mask, "ROOT": "/b" } })).await;
+    assert_eq!(again["changed"], false, "{again}");
+    // a masked value the server does not have must be typed again
+    let r = c.request_raw("polymind.mcp.updatePreview", json!({ "name": "editme", "env": { "NEW_TOKEN": mask } })).await;
+    assert_eq!(r["error"]["details"]["code"], "MCP_VALUE_NEEDED", "{r}");
+    // a server not from the catalog cannot take catalog parameters
+    assert_eq!(c.request_raw("polymind.mcp.updatePreview", json!({ "name": "editme", "params": { "ROOT_DIR": "/x" } })).await["ok"], false);
+
+    // an address keeps its masked query value when sent back as it was shown
+    let web = c.request("polymind.mcp.list", json!({})).await["servers"].as_array().unwrap().iter().find(|s| s["name"] == "web").unwrap().clone();
+    let shown_url = web["edit"]["url"].as_str().unwrap().to_string();
+    assert!(!shown_url.contains("abc"), "{shown_url}");
+    let pv = c.request("polymind.mcp.updatePreview", json!({ "name": "web", "url": shown_url })).await;
+    assert_eq!(pv["changed"], false, "{pv}");
+    // changed around the masked part: must be typed again
+    let r = c.request_raw("polymind.mcp.updatePreview", json!({ "name": "web", "url": format!("{shown_url}&y=2") })).await;
+    assert_eq!(r["error"]["details"]["code"], "MCP_VALUE_NEEDED", "{r}");
+    let r = c.request_raw("polymind.mcp.updatePreview", json!({ "name": "web", "url": "ftp://example.invalid" })).await;
+    assert_eq!(r["ok"], false);
+    assert_eq!(c.request_raw("polymind.mcp.updatePreview", json!({ "name": "nope" })).await["ok"], false);
+    h.server.stop().await;
+}
+
+#[tokio::test]
 async fn media_models_generate_read_and_files_policy() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;

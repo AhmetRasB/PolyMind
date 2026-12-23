@@ -108,6 +108,45 @@ pub(super) struct Recorder {
     starting: AtomicBool,
     browser_note: Mutex<Option<String>>,
     warned: Mutex<HashSet<String>>,
+    /// The summary being written per meeting id, to cancel it (S2-112).
+    summaries: Mutex<HashMap<String, CancellationToken>>,
+}
+
+/// A running summary: its cancel token. Dropping it frees the meeting for the next summary.
+pub(super) struct RunningSummary {
+    rec: Arc<Recorder>,
+    id: String,
+    pub(super) stop: CancellationToken,
+}
+
+impl Drop for RunningSummary {
+    fn drop(&mut self) {
+        lock(&self.rec.summaries).remove(&self.id);
+    }
+}
+
+impl Recorder {
+    /// Start a summary of meeting `id`; `None` when one is already running.
+    pub(super) fn start_summary(self: &Arc<Self>, id: &str) -> Option<RunningSummary> {
+        let mut g = lock(&self.summaries);
+        if g.contains_key(id) {
+            return None;
+        }
+        let stop = CancellationToken::new();
+        g.insert(id.to_string(), stop.clone());
+        Some(RunningSummary { rec: self.clone(), id: id.to_string(), stop })
+    }
+
+    /// Cancel the running summary of `id`; false when none runs.
+    pub(super) fn cancel_summary(&self, id: &str) -> bool {
+        match lock(&self.summaries).get(id) {
+            Some(t) => {
+                t.cancel();
+                true
+            }
+            None => false,
+        }
+    }
 }
 
 static REG: OnceLock<Mutex<HashMap<String, Arc<Recorder>>>> = OnceLock::new();
@@ -126,6 +165,7 @@ pub(super) fn recorder(ctx: &UiCtx) -> Arc<Recorder> {
                 starting: AtomicBool::new(false),
                 browser_note: Mutex::new(None),
                 warned: Mutex::new(HashSet::new()),
+                summaries: Mutex::new(HashMap::new()),
             })
         })
         .clone()

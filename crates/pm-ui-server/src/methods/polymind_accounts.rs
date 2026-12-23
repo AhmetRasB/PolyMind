@@ -141,17 +141,26 @@ fn delisted_of(delisted: &[(String, i64)], provider: &str) -> Vec<Value> {
         .collect()
 }
 
-/// A provider as the Accounts page reads it, with its allowance, experimental flag and delisted models, so a
-/// provider with no listed models still gets its badge.
+/// A provider as the Accounts page reads it, with its allowance, experimental flag, media-only flag and delisted
+/// models, so a provider with no listed models still gets its badge.
 fn provider_out(ctx: &UiCtx, st: &ProviderStatus) -> Value {
-    provider_with(st, &ctx.deps.router.delisted_models())
+    provider_with(st, &ctx.deps.router.delisted_models(), ctx.deps.router.provider_terms(&st.config.id))
 }
 
-fn provider_with(st: &ProviderStatus, delisted: &[(String, i64)]) -> Value {
+/// `terms` are the router's own (`None` for a provider the router does not know: the catalog fallback, not media-only).
+fn provider_with(st: &ProviderStatus, delisted: &[(String, i64)], terms: Option<pm_router::ProviderTerms>) -> Value {
     let mut v = provider_value(st);
-    let (allowance, experimental) = provider_terms(builtin_extras(), &st.config);
+    let (allowance, experimental, media_only) = match terms {
+        Some(t) => (t.allowance, t.experimental, t.media_only),
+        None => {
+            let (a, e) = provider_terms(builtin_extras(), &st.config);
+            (a, e, false)
+        }
+    };
     v["allowance"] = enum_str(allowance);
     v["experimental"] = json!(experimental);
+    // holds a key for Studio's media models only: no chat models, not a chat provider in the setup wizard (S2-127)
+    v["mediaOnly"] = json!(media_only);
     v["delistedModels"] = json!(delisted_of(delisted, &st.config.id));
     v
 }
@@ -194,7 +203,8 @@ fn provider_value(st: &ProviderStatus) -> Value {
 async fn providers_list(ctx: &Arc<UiCtx>) -> RpcResult {
     let list = ctx.deps.router.list_providers().await;
     let delisted = ctx.deps.router.delisted_models();
-    Ok(json!({ "ts": now(), "providers": list.iter().map(|st| provider_with(st, &delisted)).collect::<Vec<_>>() }))
+    let router = &ctx.deps.router;
+    Ok(json!({ "ts": now(), "providers": list.iter().map(|st| provider_with(st, &delisted, router.provider_terms(&st.config.id))).collect::<Vec<_>>() }))
 }
 
 async fn set_enabled(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -964,7 +974,7 @@ mod tests {
         let delisted = vec![("groq/old-a".to_string(), 20), ("groq/old-b".to_string(), 10), ("other/x".to_string(), 30)];
         let v = delisted_of(&delisted, "groq");
         assert_eq!(v, vec![json!({ "id": "old-a", "ref": "groq/old-a", "since": 20 }), json!({ "id": "old-b", "ref": "groq/old-b", "since": 10 })]);
-        let p = provider_with(&status("groq", ProviderTier::Free, true), &delisted);
+        let p = provider_with(&status("groq", ProviderTier::Free, true), &delisted, None);
         assert_eq!(p["allowance"], "free");
         assert_eq!(p["experimental"], false);
         assert_eq!(p["delistedModels"].as_array().unwrap().len(), 2);

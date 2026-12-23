@@ -161,7 +161,13 @@ async fn badges_delisted_models_and_one_listing_per_new_key() {
     assert_eq!(groq["delistedModels"], json!([]));
     for p in list["providers"].as_array().unwrap() {
         assert!(matches!(p["allowance"].as_str(), Some("free" | "trial" | "paid")), "{}: {}", p["id"], p["allowance"]);
+        assert!(p["mediaOnly"].is_boolean(), "{}: {}", p["id"], p["mediaOnly"]);
     }
+    // S2-127: a provider that only holds a key for Studio's media models says so; a chat provider does not
+    assert_eq!(groq["mediaOnly"], false);
+    assert_eq!(grok["mediaOnly"], false);
+    let media_only: Vec<&str> = list["providers"].as_array().unwrap().iter().filter(|p| p["mediaOnly"] == true).filter_map(|p| p["id"].as_str()).collect();
+    assert!(media_only.contains(&"fal"), "{media_only:?}");
 
     let before = h.listings.load(Ordering::SeqCst);
     let others_before: usize = h.counts.lock().unwrap().iter().filter(|(k, _)| *k != "groq").map(|(_, v)| v).sum();

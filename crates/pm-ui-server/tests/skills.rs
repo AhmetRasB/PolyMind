@@ -329,9 +329,24 @@ async fn folder_import_mcp_review_and_git_restrictions() {
     assert_eq!(r["error"]["details"]["code"], "folder_not_found");
     assert!(!r["error"]["message"].as_str().unwrap().contains("~/"), "{r}");
 
+    // S2-62: another folder with a plugin of the same name is not installed over it silently; the refusal carries a
+    // code the page acts on (offer Replace), and `replace: true` replaces it
+    let other = std::env::temp_dir().join(format!("pm-skills-other-{}", new_id()));
+    write(&other.join(".claude-plugin/plugin.json"), r#"{"name":"acme","version":"9.0.0","description":"Another acme"}"#);
+    write(&other.join("skills/acme-other/SKILL.md"), "---\nname: acme-other\ndescription: the other acme\n---\nx");
+    let r = c.request_raw("polymind.skills.install", json!({ "path": other.display().to_string() })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["details"]["code"], "NAME_TAKEN", "{r}");
+    let r = c.request("polymind.skills.install", json!({ "path": other.display().to_string(), "replace": true })).await;
+    assert_eq!(r["plugin"]["name"], "acme");
+    let st = c.request("skills.status", json!({})).await;
+    assert!(find(&st["skills"], "skillKey", "acme-other").is_some(), "{st}");
+    assert!(find(&st["skills"], "skillKey", "acme-report").is_none(), "{st}");
+
     c.request("polymind.skills.uninstall", json!({ "name": "acme" })).await;
     assert!(h.engine.skills(None).await.is_empty());
     let _ = std::fs::remove_dir_all(&src);
+    let _ = std::fs::remove_dir_all(&other);
     let _ = std::fs::remove_dir_all(&mk);
     let _ = std::fs::remove_dir_all(&h.home);
 }

@@ -31,9 +31,7 @@ fn stale(id: &str) -> RpcError {
     RpcError::invalid(format!("unknown or expired approval id: {id}")).with_details(json!({ "reason": "APPROVAL_NOT_FOUND", "code": "APPROVAL_NOT_FOUND" }))
 }
 
-/// Who answered an approval (`resolver` of the history row). The phone's name is not part of the history row (the
-/// schema has no field for it) but is kept here for when it gets one.
-#[allow(dead_code)]
+/// Who answered an approval (`resolver` of the history row).
 enum Resolver<'a> {
     /// A window of this computer (the loopback principal).
     Local,
@@ -45,13 +43,19 @@ enum Resolver<'a> {
 
 impl Resolver<'_> {
     /// The history row's `resolver`. The approval history schema is closed (`kind` is device, channel, runtime or
-    /// system, plus an optional `id`): an unknown kind or extra field made the UI drop the whole history after a
-    /// phone answered. A phone is a `device` with its id; the phone's name is kept server side for the audit log.
+    /// system, plus an optional `id` and `label`): an unknown kind or extra field made the UI drop the whole history
+    /// after a phone answered. A phone is a `device` with its id and, when it has one, its name as `label` (S2-37).
     fn to_value(&self) -> Value {
         match self {
             Resolver::Local => json!({ "kind": "device" }),
-            Resolver::Remote { device_id, .. } | Resolver::RemoteConfirmed { device_id, .. } if !device_id.is_empty() => {
-                json!({ "kind": "device", "id": device_id })
+            Resolver::Remote { device_id, device_name } | Resolver::RemoteConfirmed { device_id, device_name } if !device_id.is_empty() => {
+                let mut v = json!({ "kind": "device", "id": device_id });
+                // the schema wants a non-empty string; a name is at most 80 characters (the rename rule)
+                let name: String = device_name.trim().chars().take(80).collect();
+                if !name.is_empty() {
+                    v["label"] = json!(name);
+                }
+                v
             }
             Resolver::Remote { .. } | Resolver::RemoteConfirmed { .. } => json!({ "kind": "device" }),
         }
@@ -213,6 +217,39 @@ fn emit_confirmation(ctx: &UiCtx, approval_id: &str, state: &str, confirmation: 
     ctx.emit_event("polymind.remote.confirmation", p);
 }
 
+/// The "pending" confirmation event, in English and Turkish: each window gets its own language (S2-144).
+fn emit_pending(ctx: &UiCtx, approval_id: &str, en: Value, tr: Value) {
+    let ts = now();
+    let payload = json!({ "approvalId": approval_id, "state": "pending", "ts": ts, "confirmation": en });
+    let other = json!({ "approvalId": approval_id, "state": "pending", "ts": ts, "confirmation": tr });
+    let f = crate::hub::OutFrame::new("polymind.remote.confirmation", payload);
+    ctx.emit(crate::translate::in_both(f, false, |p| *p = other));
+}
+
+/// The dialog's summary and detail of a dangerous approval, from the approval request as a reader in `turkish` (or
+/// English) sees it: the title of a local install and the note on an edit that will fail follow that language.
+fn confirmation_texts(info: &crate::translate::ApprovalInfo, turkish: bool) -> (String, Option<String>) {
+    let payload = info.payload_in(turkish);
+    let req = &payload["request"];
+    let (summary, detail) = match info.kind {
+        ApprovalKind::Exec => (req["command"].as_str().unwrap_or(""), req["detail"].as_str()),
+        ApprovalKind::Plugin => (req["title"].as_str().unwrap_or(""), req["detail"].as_str()),
+    };
+    // Never an empty dialog: without a command or title the tool name is what the user can judge.
+    let summary = if summary.trim().is_empty() { req["toolName"].as_str().unwrap_or("") } else { summary };
+    let detail = detail.filter(|d| !d.trim().is_empty());
+    (clip(summary, 500), detail.map(|d| d.chars().take(2000).collect()))
+}
+
+/// A confirmation as a reader in `turkish` (or English) sees it.
+fn confirmation_value_from(info: &crate::translate::ApprovalInfo, c: &Confirmation, turkish: bool) -> Value {
+    let mut v = c.to_value();
+    let (summary, detail) = confirmation_texts(info, turkish);
+    v["summary"] = json!(summary);
+    v["detail"] = json!(detail.unwrap_or_default());
+    v
+}
+
 fn needs_confirm(approval_id: &str, expires_ms: i64) -> RpcError {
     RpcError::new(codes::NEEDS_DESKTOP_CONFIRM, "waiting for confirmation on your computer")
         .with_details(json!({ "code": codes::NEEDS_DESKTOP_CONFIRM, "reason": codes::NEEDS_DESKTOP_CONFIRM, "approvalId": approval_id, "expiresAtMs": expires_ms }))
@@ -230,13 +267,8 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
         return Err(needs_confirm(id, existing.expires_ms));
     }
     let req = &info.payload["request"];
-    let (summary, detail) = match info.kind {
-        ApprovalKind::Exec => (req["command"].as_str().unwrap_or(""), req["detail"].as_str()),
-        ApprovalKind::Plugin => (req["title"].as_str().unwrap_or(""), req["detail"].as_str()),
-    };
-    // Never an empty dialog: without a command or title the tool name is what the user can judge.
-    let summary = if summary.trim().is_empty() { req["toolName"].as_str().unwrap_or("") } else { summary };
-    let detail = detail.filter(|d| !d.trim().is_empty());
+    // stored in English; each window gets the dialog text in its own language (see `confirmation_value`)
+    let (summary, detail) = confirmation_texts(&info, false);
     let timeout = ctx.confirm_timeout_ms.load(std::sync::atomic::Ordering::SeqCst) as i64;
     let t = now();
     let c = Confirmation {
@@ -246,8 +278,8 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
         device_name: device_name.to_string(),
         decision: wire.to_string(),
         note: note.map(str::to_string),
-        summary: clip(summary, 500),
-        detail: detail.map(|d| d.chars().take(2000).collect()),
+        summary,
+        detail,
         cwd: req["cwd"].as_str().map(str::to_string),
         tool: req["toolName"].as_str().unwrap_or("").to_string(),
         agent_id: req["agentId"].as_str().unwrap_or("").to_string(),
@@ -256,7 +288,8 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
         expires_ms: t + timeout,
     };
     let expires = c.expires_ms;
-    let value = c.to_value();
+    let value = confirmation_value_from(&info, &c, false);
+    let value_tr = confirmation_value_from(&info, &c, true);
     {
         let mut m = lk(&ctx.confirmations);
         if let Some(existing) = m.get(id) {
@@ -265,7 +298,7 @@ fn request_confirmation(ctx: &Arc<UiCtx>, device_id: &str, device_name: &str, id
         m.insert(id.to_string(), c);
     }
     audit(ctx, Some((device_id, device_name)), "approval_needs_confirm", None, Some(id));
-    emit_confirmation(ctx, id, "pending", Some(value));
+    emit_pending(ctx, id, value, value_tr);
     let weak = Arc::downgrade(ctx);
     let approval_id = id.to_string();
     tokio::spawn(async move {
@@ -314,10 +347,18 @@ pub(crate) fn pending_confirmation_count(ctx: &UiCtx) -> usize {
     lk(&ctx.confirmations).len()
 }
 
+/// The waiting confirmations, oldest first, in the language of the window that asks.
 pub(crate) fn pending_confirmations(ctx: &UiCtx) -> Vec<Value> {
     let mut v: Vec<Confirmation> = lk(&ctx.confirmations).values().cloned().collect();
     v.sort_by_key(|c| c.requested_ms);
-    v.iter().map(Confirmation::to_value).collect()
+    let tr = crate::translate::prefers_turkish(ctx);
+    let approvals = lk(&ctx.approvals);
+    v.iter()
+        .map(|c| match approvals.get(&c.approval_id) {
+            Some(info) => confirmation_value_from(info, c, tr),
+            None => c.to_value(),
+        })
+        .collect()
 }
 
 /// `polymind.remote.confirmApproval` (local principal only): the user at the computer answers a phone's dangerous allow.
@@ -429,7 +470,9 @@ pub(crate) fn list(ctx: &Arc<UiCtx>, kind: &str) -> RpcResult {
     let mut items: Vec<_> = g.values().filter(|a| a.kind.prefix() == kind).collect();
     items.sort_by_key(|a| a.created_at);
     let tr = crate::translate::prefers_turkish(ctx);
-    Ok(Value::Array(items.into_iter().map(|a| crate::translate::localize_approval_payload(&a.payload, tr)).collect()))
+    // the whole request in the reader's language (warning line, install title, note on an edit that will fail): a
+    // phone in Turkish gets Turkish while the computer shows English (S2-144)
+    Ok(Value::Array(items.into_iter().map(|a| a.payload_in(tr)).collect()))
 }
 
 pub(crate) fn exec_approvals_get(ctx: &Arc<UiCtx>) -> RpcResult {
@@ -462,9 +505,58 @@ mod tests {
     #[test]
     fn a_phone_resolver_fits_the_history_schema() {
         let r = Resolver::Remote { device_id: "dev-1", device_name: "Phone" }.to_value();
-        assert_eq!(r, json!({ "kind": "device", "id": "dev-1" }));
+        assert_eq!(r, json!({ "kind": "device", "id": "dev-1", "label": "Phone" }));
         let c = Resolver::RemoteConfirmed { device_id: "dev-1", device_name: "Phone" }.to_value();
-        assert_eq!(c, json!({ "kind": "device", "id": "dev-1" }));
+        assert_eq!(c, json!({ "kind": "device", "id": "dev-1", "label": "Phone" }));
         assert_eq!(Resolver::Local.to_value(), json!({ "kind": "device" }));
+    }
+
+    #[test]
+    fn the_history_names_the_phone_that_answered() {
+        // S2-37: the name is the label; a blank name sends no label (the schema wants a non-empty string)
+        let r = Resolver::Remote { device_id: "dev-1", device_name: "  " }.to_value();
+        assert_eq!(r, json!({ "kind": "device", "id": "dev-1" }));
+        let long = "ş".repeat(120);
+        let r = Resolver::Remote { device_id: "dev-1", device_name: &long }.to_value();
+        assert_eq!(r["label"].as_str().unwrap().chars().count(), 80);
+        let r = Resolver::Remote { device_id: "", device_name: "Phone" }.to_value();
+        assert_eq!(r, json!({ "kind": "device" }));
+    }
+
+    fn info(kind: ApprovalKind, en: Value, tr: Value) -> crate::translate::ApprovalInfo {
+        crate::translate::ApprovalInfo {
+            id: "a1".into(),
+            kind,
+            payload: en,
+            engine_run_id: String::new(),
+            session_key: String::new(),
+            created_at: 0,
+            expires_at: 0,
+            full_diff: None,
+            dangerous: true,
+            turkish: false,
+            payload_other: tr,
+        }
+    }
+
+    #[test]
+    fn the_confirmation_text_follows_the_reader() {
+        // S2-144: the note on an edit that will fail, and an install title, are in the reader's language
+        let en = json!({ "request": { "command": "edit_file a.txt", "detail": "Text to replace: x", "toolName": "edit_file" } });
+        let tr = json!({ "request": { "command": "edit_file a.txt", "detail": "Değiştirilecek metin: x", "toolName": "edit_file" } });
+        let i = info(ApprovalKind::Exec, en, tr);
+        assert_eq!(confirmation_texts(&i, false), ("edit_file a.txt".to_string(), Some("Text to replace: x".to_string())));
+        assert_eq!(confirmation_texts(&i, true), ("edit_file a.txt".to_string(), Some("Değiştirilecek metin: x".to_string())));
+
+        let en = json!({ "request": { "title": "Install Ollama", "detail": "  ", "toolName": "local_install" } });
+        let tr = json!({ "request": { "title": "Ollama kurulumu", "detail": "", "toolName": "local_install" } });
+        let i = info(ApprovalKind::Plugin, en, tr);
+        assert_eq!(confirmation_texts(&i, true), ("Ollama kurulumu".to_string(), None));
+        assert_eq!(confirmation_texts(&i, false), ("Install Ollama".to_string(), None));
+
+        // never an empty dialog
+        let bare = json!({ "request": { "command": "", "toolName": "shell" } });
+        let i = info(ApprovalKind::Exec, bare.clone(), bare);
+        assert_eq!(confirmation_texts(&i, true).0, "shell");
     }
 }

@@ -38,6 +38,8 @@ pub const METHODS: &[&str] = &[
     "polymind.mcp.install",
     "polymind.mcp.importPreview",
     "polymind.mcp.import",
+    "polymind.mcp.updatePreview",
+    "polymind.mcp.update",
     // media
     "polymind.media.models",
     "polymind.media.generate",
@@ -82,6 +84,8 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.mcp.install" => mcp_install(ctx, p).await,
         "polymind.mcp.importPreview" => mcp_import_preview(ctx, p).await,
         "polymind.mcp.import" => mcp_import(ctx, p).await,
+        "polymind.mcp.updatePreview" => mcp_update_preview(ctx, p).await,
+        "polymind.mcp.update" => mcp_update(ctx, p).await,
         "polymind.media.models" => media_models(ctx).await,
         "polymind.media.generate" => media_generate(ctx, p).await,
         "polymind.media.jobs" => media_jobs(ctx, p).await,
@@ -228,7 +232,18 @@ fn server_json(st: &McpServerStatus) -> Value {
         "catalogId": c.catalog_id,
         "autoApprove": c.auto_approve,
         "timeoutSecs": c.timeout_secs,
+        // what an edit form starts from (S2-157): secret values are masked; sending the mask back keeps them
+        "edit": edit_view(&c.transport),
     })
+}
+
+/// The editable parts of a transport: command and args, or address; env / header lines with secrets masked.
+fn edit_view(t: &McpTransport) -> Value {
+    let env = env_view(t, &[]);
+    match t {
+        McpTransport::Stdio { command, args, .. } => json!({ "command": command, "args": args, "env": env }),
+        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => json!({ "url": mask_url(url), "headers": env }),
+    }
 }
 
 async fn mcp_list(ctx: &UiCtx) -> RpcResult {
@@ -531,6 +546,172 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     let cfgs = pm_mcp::parse_import(json_text)?;
     let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
     Ok(json!({ "servers": cfgs.iter().map(|c| import_entry(c, &existing)).collect::<Vec<_>>() }))
+}
+
+// ------------------------------------------------------------------ edit in place (S2-157)
+
+/// A `{key: value}` object of strings (env or headers); a missing object is `None`.
+fn str_map(p: &Value, key: &str) -> Result<Option<BTreeMap<String, String>>, RpcError> {
+    let Some(v) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
+    let o = v.as_object().ok_or_else(|| RpcError::invalid(format!("`{key}` must be an object of strings")))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in o {
+        let s = v.as_str().ok_or_else(|| RpcError::invalid(format!("`{key}.{k}` must be a string")))?;
+        let k = k.trim();
+        if k.is_empty() || k.chars().any(is_hidden_or_bidi) {
+            return Err(RpcError::invalid(format!("`{key}` has an empty or unreadable name")));
+        }
+        out.insert(k.to_string(), s.to_string());
+    }
+    Ok(Some(out))
+}
+
+/// `new` with every masked value (the mask, as `server_json` sends it) replaced by the current value of that name.
+/// A masked name the server does not have is refused: the mask itself must never be saved as a value.
+fn keep_masked(new: BTreeMap<String, String>, old: &BTreeMap<String, String>, what: &str) -> Result<BTreeMap<String, String>, RpcError> {
+    new.into_iter()
+        .map(|(k, v)| {
+            if v == MASK {
+                let kept = old.get(&k).cloned().ok_or_else(|| RpcError::invalid(format!("enter the value of {what} {k} again")).with_detail_code("MCP_VALUE_NEEDED"))?;
+                Ok((k, kept))
+            } else {
+                Ok((k, v))
+            }
+        })
+        .collect()
+}
+
+/// An address as sent back from an edit form: a masked query value keeps the current one (see `mask_url`).
+fn keep_masked_url(new: &str, old: &str) -> Result<String, RpcError> {
+    if new == mask_url(old) {
+        Ok(old.to_string())
+    } else if new.contains(MASK) {
+        // the address was changed around a masked value: the real value cannot be put back in the right place
+        Err(RpcError::invalid("enter the hidden parts of the address again").with_detail_code("MCP_VALUE_NEEDED"))
+    } else {
+        Ok(new.trim().to_string())
+    }
+}
+
+/// The server `name` as it will be after the edit in `p`, plus the values of the secret catalog parameters (masked in
+/// the preview). Command servers take `command`, `args`, `env`; HTTP and SSE servers `url`, `headers`; a server from
+/// the catalog may instead take the catalog's `params` again. Name, switch, auto-approvals, catalog id and timeout
+/// are kept.
+fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<String>), RpcError> {
+    let old = &st.config;
+    let mut cfg = old.clone();
+    if p.get("params").is_some_and(|v| !v.is_null()) {
+        let id = old.catalog_id.clone().ok_or_else(|| RpcError::invalid("this server was not installed from the catalog; edit its command or address instead"))?;
+        let mut q = json!({ "catalogId": id, "params": p["params"].clone() });
+        // a secret parameter sent back masked keeps its current value, read from the env or header it fills
+        let entry = catalog_entries().into_iter().find(|e| e.id == id).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {id}")))?;
+        let (tmpl, cur): (&BTreeMap<String, String>, &BTreeMap<String, String>) = match (&entry.transport, &old.transport) {
+            (McpTransport::Stdio { env: t, .. }, McpTransport::Stdio { env: c, .. }) => (t, c),
+            (McpTransport::StreamableHttp { headers: t, .. } | McpTransport::Sse { headers: t, .. }, McpTransport::StreamableHttp { headers: c, .. } | McpTransport::Sse { headers: c, .. }) => (t, c),
+            _ => return Err(RpcError::invalid("this server no longer matches its catalog entry; edit its command or address instead")),
+        };
+        if let Some(given) = q["params"].as_object_mut() {
+            for (k, v) in given.iter_mut() {
+                if v.as_str() == Some(MASK) {
+                    let slot = tmpl.iter().find(|(_, t)| t.as_str() == format!("{{{k}}}")).map(|(name, _)| name);
+                    let kept = slot.and_then(|n| cur.get(n)).cloned().ok_or_else(|| RpcError::invalid(format!("enter {k} again")).with_detail_code("MCP_VALUE_NEEDED"))?;
+                    *v = json!(kept);
+                }
+            }
+        }
+        let plan = plan_install(&q)?;
+        let secrets = plan.entry.params.iter().filter(|(k, d)| param_json(k, d)["secret"].as_bool().unwrap_or(false)).filter_map(|(k, _)| plan.params.get(k).cloned()).collect();
+        cfg.transport = resolve_transport(&plan.entry.transport, &plan.params);
+        return Ok((cfg, secrets));
+    }
+    cfg.transport = match &old.transport {
+        McpTransport::Stdio { command, args, env } => {
+            let command = p_str(p, "command").map(str::trim).unwrap_or(command).to_string();
+            if command.is_empty() {
+                return Err(RpcError::invalid("the command must not be empty"));
+            }
+            let args = if p.get("args").is_some_and(|v| !v.is_null()) {
+                let a = p["args"].as_array().ok_or_else(|| RpcError::invalid("`args` must be a list of strings"))?;
+                a.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| RpcError::invalid("`args` must be a list of strings"))).collect::<Result<Vec<_>, _>>()?
+            } else {
+                args.clone()
+            };
+            let env = match str_map(p, "env")? {
+                Some(e) => keep_masked(e, env, "env")?,
+                None => env.clone(),
+            };
+            McpTransport::Stdio { command, args, env }
+        }
+        McpTransport::StreamableHttp { url, headers } | McpTransport::Sse { url, headers } => {
+            let new_url = match p_str(p, "url") {
+                Some(u) => keep_masked_url(u, url)?,
+                None => url.clone(),
+            };
+            if !(new_url.starts_with("https://") || new_url.starts_with("http://")) {
+                return Err(RpcError::invalid("the address must start with https:// or http://"));
+            }
+            let headers = match str_map(p, "headers")? {
+                Some(h) => keep_masked(h, headers, "header")?,
+                None => headers.clone(),
+            };
+            match &old.transport {
+                McpTransport::Sse { .. } => McpTransport::Sse { url: new_url, headers },
+                _ => McpTransport::StreamableHttp { url: new_url, headers },
+            }
+        }
+    };
+    Ok((cfg, vec![]))
+}
+
+fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig, secrets: &[String]) -> Value {
+    let (kind, line, url, _, _) = transport_view(&cfg.transport);
+    json!({
+        "name": cfg.name,
+        "transport": kind,
+        "commandLine": mask_secrets(&line, secrets),
+        "url": url,
+        "env": env_view(&cfg.transport, secrets),
+        "commandAvailable": match &cfg.transport { McpTransport::Stdio { command, .. } => Some(on_path(command)), _ => None },
+        "changed": cfg.transport != st.config.transport,
+        // the server starts again with the new settings only when it is switched on
+        "restarts": cfg.enabled && !demo_no_spawn(),
+    })
+}
+
+/// `line` with each secret value replaced by the mask (a catalog secret that ends up in the arguments).
+fn mask_secrets(line: &str, secrets: &[String]) -> String {
+    secrets.iter().filter(|s| !s.is_empty()).fold(line.to_string(), |l, s| l.replace(s.as_str(), MASK))
+}
+
+/// `polymind.mcp.updatePreview {name, ...}`: what an edit would run, without saving anything.
+async fn mcp_update_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let st = status_of(ctx, need(p, "name")?).await?;
+    let (cfg, secrets) = plan_update(&st, p)?;
+    Ok(update_preview_value(&st, &cfg, &secrets))
+}
+
+/// `polymind.mcp.update {name, confirmed: true, confirmedCommand, ...}`: save the edit (the same fields as the
+/// preview). The caller echoes the preview's `commandLine`, so nothing runs that the user did not see. A server that
+/// is switched on starts again with the new settings; a switched-off one stays off.
+async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let st = status_of(ctx, need(p, "name")?).await?;
+    let (mut cfg, secrets) = plan_update(&st, p)?;
+    if p_bool(p, "confirmed") != Some(true) {
+        return Err(RpcError::invalid("the change must be confirmed (`confirmed: true`)"));
+    }
+    let preview = update_preview_value(&st, &cfg, &secrets);
+    if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() {
+        return Err(RpcError::invalid("the confirmed command line does not match the one that will run; review it again"));
+    }
+    if cfg.transport == st.config.transport {
+        return Ok(json!({ "server": server_json(&st), "changed": false }));
+    }
+    // Demo servers never start programs or connect anywhere: the edit is saved switched off (as `mcp.import`).
+    if demo_no_spawn() {
+        cfg.enabled = false;
+    }
+    let st = ctx.deps.mcp.clone().save(cfg).await?;
+    Ok(json!({ "server": server_json(&st), "changed": true }))
 }
 
 /// `PM_UI_DEMO_NO_SPAWN=1` (set by the demo server): imported command servers are stored but not started.

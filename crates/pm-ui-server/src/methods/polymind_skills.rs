@@ -431,13 +431,26 @@ struct Installed {
     plugin: PluginInfo,
 }
 
-async fn install_from_dir(roots: &Roots, dir: PathBuf, hint: Option<String>, source: String) -> Result<Installed, RpcError> {
+/// `replace` = the user confirmed replacing a plugin of the same name installed from another source. Without it such
+/// an install is refused with `details.code` `NAME_TAKEN`, so the page can ask and send it again (S2-62).
+async fn install_from_dir(roots: &Roots, dir: PathBuf, hint: Option<String>, source: String, replace: bool) -> Result<Installed, RpcError> {
     let roots = roots.clone();
-    let plugin = tokio::task::spawn_blocking(move || sk::install_plugin_dir(&roots, &dir, hint.as_deref(), &source)).await.map_err(blocking_err)??;
+    let plugin = tokio::task::spawn_blocking(move || sk::install_plugin_dir_with(&roots, &dir, hint.as_deref(), &source, replace)).await.map_err(blocking_err)?.map_err(name_taken)?;
     Ok(Installed { plugin })
 }
 
-async fn install_catalog_entry(ctx: &UiCtx, roots: &Roots, rf: &str) -> Result<Installed, RpcError> {
+/// An install refused because the name is taken carries a code the page can act on (offer Replace).
+fn name_taken(e: PmError) -> RpcError {
+    let taken = e.to_string().contains(sk::NAME_TAKEN);
+    let r: RpcError = e.into();
+    if taken {
+        r.with_detail_code("NAME_TAKEN")
+    } else {
+        r
+    }
+}
+
+async fn install_catalog_entry(ctx: &UiCtx, roots: &Roots, rf: &str, replace: bool) -> Result<Installed, RpcError> {
     let r2 = roots.clone();
     let cols = tokio::task::spawn_blocking(move || load_collections(&r2)).await.map_err(blocking_err)?;
     let (c, p) = find_entry(&cols, rf).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {rf}")))?;
@@ -446,13 +459,13 @@ async fn install_catalog_entry(ctx: &UiCtx, roots: &Roots, rf: &str) -> Result<I
     match &p.source {
         PluginSource::Local(_) => {
             let dir = sk::resolve_local(&c.dir, p).ok_or_else(|| RpcError::invalid("this plugin is not part of the bundled copy"))?;
-            install_from_dir(roots, dir, Some(p.name.clone()), source).await
+            install_from_dir(roots, dir, Some(p.name.clone()), source, replace).await
         }
         PluginSource::Git { url, subdir, git_ref } => {
             let tmp = TempDir(temp_clone_dir());
             git_clone(url, git_ref.as_deref(), &tmp.0).await?;
             let dir = join_subdir(&tmp.0, subdir.as_deref())?;
-            install_from_dir(roots, dir, Some(p.name.clone()), source).await
+            install_from_dir(roots, dir, Some(p.name.clone()), source, replace).await
         }
         PluginSource::Unsupported(k) => Err(RpcError::invalid(format!("plugin source type '{k}' is not supported (only folders in the collection and git URLs)"))),
     }
@@ -542,7 +555,8 @@ async fn reinstall_plugins(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         let meta = sk::read_install_meta(&info.dir).unwrap_or_default();
         let res = match meta.source.strip_prefix("catalog:") {
-            Some(rf) => install_catalog_entry(ctx, &r, rf).await.map(|_| ()),
+            // an update comes from the same source: never a same-name conflict
+            Some(rf) => install_catalog_entry(ctx, &r, rf, false).await.map(|_| ()),
             None => Err(RpcError::invalid(format!("{} was imported from {}; import it again to update", info.name, meta.source))),
         };
         match res {
@@ -734,7 +748,7 @@ async fn skills_install(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let rf = split_ref(p_str(p, "slug").ok_or_else(|| RpcError::invalid("slug required"))?).to_string();
     let r = roots(ctx, None);
-    let inst = install_catalog_entry(ctx, &r, &rf).await?;
+    let inst = install_catalog_entry(ctx, &r, &rf, p_bool(p, "replace") == Some(true)).await?;
     changed(ctx);
     let warnings = warnings_for(&inst.plugin);
     Ok(json!({
@@ -871,10 +885,11 @@ fn is_marketplace_root(dir: &Path) -> bool {
 
 async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let r = roots(ctx, None);
+    let replace = p_bool(p, "replace") == Some(true);
     // `{url, ref?}`: `ref` is then the git branch / tag, not a catalog entry, so the URL form is checked first.
     let url_given = p_str(p, "url").is_some();
     let result = if let Some(rf) = p_str(p, "ref").filter(|_| !url_given) {
-        install_catalog_entry(ctx, &r, split_ref(rf)).await?.plugin
+        install_catalog_entry(ctx, &r, split_ref(rf), replace).await?.plugin
     } else if let Some(path) = p_str(p, "path").filter(|_| !url_given) {
         // `~/skills/my-skill` (the hint the page shows) means the home folder: there is no shell to expand it
         let path = pm_media::expand_home(path);
@@ -887,7 +902,7 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             return register_marketplace(ctx, &r, "folder", None, dir).await;
         }
         let hint = dir.file_name().and_then(|n| n.to_str()).map(String::from);
-        install_from_dir(&r, dir.clone(), hint, format!("folder:{}", dir.display())).await?.plugin
+        install_from_dir(&r, dir.clone(), hint, format!("folder:{}", dir.display()), replace).await?.plugin
     } else if let Some(url) = p_str(p, "url") {
         let url = valid_git_url(url)?;
         let tmp = TempDir(temp_clone_dir());
@@ -898,7 +913,7 @@ async fn install_method(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             return marketplace_add(ctx, &json!({ "url": url, "ref": p_str(p, "ref") })).await;
         }
         let hint = url.trim_end_matches(".git").rsplit('/').next().map(String::from);
-        install_from_dir(&r, dir, hint, format!("git:{url}")).await?.plugin
+        install_from_dir(&r, dir, hint, format!("git:{url}"), replace).await?.plugin
     } else {
         return Err(RpcError::invalid("one of `ref`, `path` or `url` is required"));
     };

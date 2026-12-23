@@ -283,12 +283,18 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
             if blocks.is_empty() {
                 blocks.push(text_block(""));
             }
-            vec![json!({
+            let mut v = json!({
                 "role": "user",
                 "content": blocks,
                 "timestamp": m.created_at,
                 "__openclaw": openclaw_meta(&m.id, o.seq_start.max(1), o, true),
-            })]
+            });
+            // S1-33: the user stopped the run before any answer was stored (pm_engine::msgmeta::UNANSWERED); the chat
+            // shows "Stopped before an answer" with a Retry under this message, also after a reload
+            if let Some(why) = o.meta.as_ref().and_then(|m| m[pm_engine::msgmeta::UNANSWERED].as_str()) {
+                v["polymindUnanswered"] = json!(why);
+            }
+            vec![v]
         }
         Role::Assistant => {
             let mut blocks = Vec::new();
@@ -780,6 +786,20 @@ mod tests {
         let mut c = Message::assistant_text("x");
         c.parts.push(ContentPart::ToolCall { id: "c".into(), name: "bash".into(), arguments: json!({}) });
         assert_eq!(convert_message(&c, &ConvertOpts { meta: Some(json!({ "stop": "aborted" })), ..Default::default() })[0]["stopReason"], "aborted");
+    }
+
+    #[test]
+    fn a_question_stopped_before_its_answer_says_so_after_a_reload() {
+        // S1-33: pm-engine stores `unanswered: "stopped"` on the user message when Stop came before any answer
+        let q = Message::new(Role::User, vec![ContentPart::Text { text: "why?".into() }]);
+        assert_eq!(pm_engine::msgmeta::UNANSWERED, "unanswered");
+        let meta = json!({ "unanswered": "stopped" });
+        let v = &convert_message(&q, &ConvertOpts { meta: Some(meta), ..Default::default() })[0];
+        assert_eq!(v["role"], "user");
+        assert_eq!(v["polymindUnanswered"], "stopped");
+        assert_eq!(v["content"][0]["text"], "why?");
+        // an answered question carries no marker
+        assert!(convert_message(&q, &ConvertOpts::default())[0].get("polymindUnanswered").is_none());
     }
 
     #[test]

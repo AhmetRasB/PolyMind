@@ -494,6 +494,8 @@ async fn a_dangerous_approval_stays_pending_until_the_desktop_confirms() {
     let hist = local.request("approval.history", json!({})).await;
     assert_eq!(hist["items"][0]["resolver"]["kind"], "device");
     assert!(hist["items"][0]["resolver"]["id"].as_str().is_some_and(|i| !i.is_empty()), "{}", hist["items"][0]);
+    // S2-37: and by its name, which the history shows instead of the id
+    assert_eq!(hist["items"][0]["resolver"]["label"], "Phone t-approve", "{}", hist["items"][0]);
     assert!(hist["items"][0]["resolver"].get("confirmedAtComputer").is_none());
 }
 

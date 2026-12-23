@@ -516,7 +516,37 @@ async fn availability(ctx: &Arc<UiCtx>, env: &CouncilEnv) -> Availability {
         models.models.push((format!("model:{prov}/{id}"), free, m["local"] == true));
     }
     let cli = futures::future::join_all(agent_metas().iter().map(|m| async move { (m.id.to_string(), cli_usable(env, m.id).await) })).await;
+    // The router's own check of the same CLI (Accounts, the chat picker) knows an expired login or an account that may
+    // not use it: Council says the same, so the pages cannot disagree (S1-24).
+    let bridges: Vec<(String, String)> = ctx
+        .deps
+        .router
+        .list_providers()
+        .await
+        .into_iter()
+        .filter(|st| st.config.auth == AuthMethod::CliLogin)
+        .map(|st| (st.config.cli_command.clone().unwrap_or_else(|| st.config.id.clone()), st.config.id))
+        .collect();
+    let cli = cli
+        .into_iter()
+        .map(|(id, r)| {
+            let problem = bridges.iter().find(|(cmd, _)| *cmd == id).and_then(|(_, prov)| ctx.deps.router.cli_problem(prov));
+            let r = with_router_problem(r, problem);
+            (id, r)
+        })
+        .collect();
     Availability { check_models, models, cli }
+}
+
+/// A CLI agent's own check, overruled by the router's known problem with the same CLI: `sign_in_again` (its login
+/// expired) or `not_eligible` (the account may not use it). A CLI that does not start keeps its own reason.
+fn with_router_problem(own: Result<(), String>, problem: Option<&str>) -> Result<(), String> {
+    match (own, problem) {
+        (Ok(()), Some("sign_in_again")) => Err("Sign in again.".into()),
+        (Ok(()), Some(_)) => Err("Not available for this account.".into()),
+        (Err(e), Some("sign_in_again")) if e == "Not signed in." => Err("Sign in again.".into()),
+        (r, _) => r,
+    }
 }
 
 impl Availability {
@@ -586,6 +616,8 @@ fn reason_text(reason: &str, lang: Lang) -> String {
         "Not installed." => "Yüklü değil.",
         "Installed, but it does not start. Reinstall it." => "Yüklü ama başlamıyor. Yeniden yükleyin.",
         "Not signed in." => "Oturum açılmamış.",
+        "Sign in again." => "Yeniden oturum açın.",
+        "Not available for this account." => "Bu hesapla kullanılamıyor.",
         "It did not answer when checked." => "Denetlenirken yanıt vermedi.",
         "Not set up. Add its key or sign in under Settings." => "Kurulmamış. Ayarlar'dan anahtarını ekleyin ya da oturum açın.",
         "Not a valid model." => "Geçerli bir model değil.",
@@ -1431,6 +1463,17 @@ mod tests {
     }
 
     #[test]
+    fn the_routers_cli_problem_overrules_the_councils_own_check() {
+        // S1-24: Accounts and the chat picker read the router's problem; Council must not call the same CLI ready
+        assert_eq!(with_router_problem(Ok(()), None), Ok(()));
+        assert_eq!(with_router_problem(Ok(()), Some("sign_in_again")), Err("Sign in again.".to_string()));
+        assert_eq!(with_router_problem(Ok(()), Some("not_eligible")), Err("Not available for this account.".to_string()));
+        assert_eq!(with_router_problem(Err("Not signed in.".into()), Some("sign_in_again")), Err("Sign in again.".to_string()));
+        // a CLI that is missing or does not start keeps its own, more basic reason
+        assert_eq!(with_router_problem(Err("Not installed.".into()), Some("not_eligible")), Err("Not installed.".to_string()));
+    }
+
+    #[test]
     fn every_cannot_run_reason_has_a_turkish_text() {
         // every reason literal produced by `cli_usable` / `Availability::check`
         let reasons = [
@@ -1439,6 +1482,8 @@ mod tests {
             "Not installed.",
             "Installed, but it does not start. Reinstall it.",
             "Not signed in.",
+            "Sign in again.",
+            "Not available for this account.",
             "It did not answer when checked.",
             "Not set up. Add its key or sign in under Settings.",
             "Not a valid model.",

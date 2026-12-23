@@ -33,6 +33,10 @@ impl Provider for ScriptedChat {
     }
     async fn chat_stream(&self, req: ChatRequest, _c: CancellationToken) -> Result<ChatStream, ProviderError> {
         let prompt = req.messages.last().map(|m| m.text()).unwrap_or_default();
+        // a model that never answers, to cancel a summary while it runs
+        if prompt.contains("HANG-UNTIL-CANCELLED") {
+            return Ok(Box::pin(futures::stream::pending()));
+        }
         let text = if prompt.contains("Reply with ONLY one JSON object") && self.reply_json { SUMMARY_JSON.to_string() } else if prompt.contains("Reply with ONLY one JSON object") { "I cannot do JSON today.".to_string() } else { "Part notes.".to_string() };
         Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::TextDelta { text }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
     }
@@ -376,4 +380,122 @@ async fn files_that_are_not_audio_are_refused_and_saved_audio_can_be_transcribed
     let again = c.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "existingAudio": true })).await;
     assert_eq!(again["meeting"]["status"], "transcribing");
     assert_eq!(again["meeting"]["audio"]["name"], "call.wav");
+}
+
+/// A silent recording (16 kHz mono, two seconds of zeros) as a WAV file.
+fn silent_wav() -> Vec<u8> {
+    let mut data = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    data.extend_from_slice(&16u32.to_le_bytes());
+    for x in [1u16, 1] {
+        data.extend_from_slice(&x.to_le_bytes());
+    }
+    data.extend_from_slice(&16_000u32.to_le_bytes());
+    data.extend_from_slice(&32_000u32.to_le_bytes());
+    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&16u16.to_le_bytes());
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&64_000u32.to_le_bytes());
+    data.extend(std::iter::repeat_n(0u8, 64_000));
+    data
+}
+
+#[tokio::test]
+async fn a_silent_recording_is_no_speech_and_the_upload_limit_fits_one_frame() {
+    let h = harness(true).await;
+    let mut c = Client::open(&h).await;
+    // S2-80: the advertised upload limit, base64-encoded, fits in the connection's frame limit
+    let hello_max = 26_214_400u64;
+    let caps = c.request("polymind.meetings.capabilities", json!({})).await;
+    let up = caps["limits"]["uploadBytes"].as_u64().expect("uploadBytes");
+    assert!(up > 1_000_000 && up.div_ceil(3) * 4 < hello_max, "{up}");
+
+    // S1-46 / pm-media: a silent recording is refused before any job starts, with a code the UI words itself
+    let id = c.request("polymind.meetings.create", json!({ "title": "Quiet" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(silent_wav());
+    let r = c.request_raw("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "audioBase64": b64, "fileName": "quiet.wav" })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"]["details"]["code"], "NO_SPEECH", "{r}");
+    // nothing started: the meeting is not left "transcribing"
+    let g = c.request("polymind.meetings.get", json!({ "id": id })).await;
+    assert_ne!(g["meeting"]["status"], "transcribing", "{g}");
+}
+
+impl Client {
+    /// The next event (already read or arriving) that `pick` accepts.
+    async fn event_where(&mut self, pick: impl Fn(&Value) -> bool) -> Value {
+        if let Some(i) = self.events.iter().position(&pick) {
+            return self.events.remove(i).unwrap();
+        }
+        loop {
+            let f = self.read().await;
+            if f["type"] == "event" && pick(&f) {
+                return f;
+            }
+            if f["type"] == "event" {
+                self.events.push_back(f);
+            }
+        }
+    }
+}
+
+fn summary_event(id: &str, state: &str) -> impl Fn(&Value) -> bool {
+    let (id, state) = (id.to_string(), state.to_string());
+    move |f: &Value| f["event"] == "polymind.meetings.event" && f["payload"]["kind"] == "summary" && f["payload"]["meetingId"] == id.as_str() && f["payload"]["state"] == state.as_str()
+}
+
+#[tokio::test]
+async fn a_long_summary_reports_its_parts_and_can_be_cancelled() {
+    // S2-112: a chunked summary says "part n of m" per model call, ends with "done"
+    let h = harness(true).await;
+    let mut a = Client::open(&h).await;
+    let sentence = "We decided to launch on Friday and Can will send the deck before the review. ";
+    let long = sentence.repeat(14_000 / sentence.len() * 2 + 10);
+    let id = a.request("polymind.meetings.create", json!({ "title": "Long", "transcript": long })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let s = a.request("polymind.meetings.summarize", json!({ "id": id, "language": "en" })).await;
+    assert!(s["meeting"]["summary"]["overview"].is_string(), "{s}");
+    let mut parts = vec![];
+    while let Some(i) = a.events.iter().position(summary_event(&id, "running")) {
+        let e = a.events.remove(i).unwrap();
+        parts.push((e["payload"]["part"].as_u64().unwrap(), e["payload"]["parts"].as_u64().unwrap()));
+    }
+    let n = parts.len() as u64;
+    assert!(n >= 3, "two or more pieces and the combining call: {parts:?}");
+    assert_eq!(parts, (1..=n).map(|i| (i, n)).collect::<Vec<_>>());
+    a.event_where(summary_event(&id, "done")).await;
+    // S2-155: the summary's model calls are counted in Usage as "meetings" (the router writes them in the background)
+    let mut channels = vec![];
+    for _ in 0..100 {
+        let u = a.request("sessions.usage", json!({ "range": "30d", "mode": "utc", "projection": "overview" })).await;
+        channels = u["aggregates"]["byChannel"].as_array().unwrap().iter().filter_map(|p| p["channel"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        if channels.iter().any(|c| c == "meetings") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(channels.iter().any(|c| c == "meetings"), "{channels:?}");
+    assert!(!channels.iter().any(|c| c == "chat"), "{channels:?}");
+
+    // a summary that is running can be cancelled from another window; nothing is saved
+    let id = a.request("polymind.meetings.create", json!({ "title": "Stuck", "transcript": "HANG-UNTIL-CANCELLED. We met." })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let mut b = Client::open(&h).await;
+    assert_eq!(b.request("polymind.meetings.cancelSummary", json!({ "id": id })).await["cancelled"], false, "nothing runs yet");
+    a.ws.send(WsMsg::Text(json!({ "type": "req", "id": "sum-1", "method": "polymind.meetings.summarize", "params": { "id": id } }).to_string().into())).await.unwrap();
+    b.event_where(summary_event(&id, "running")).await;
+    // one summary per meeting at a time
+    let again = b.request_raw("polymind.meetings.summarize", json!({ "id": id })).await;
+    assert_eq!(again["error"]["details"]["code"], "SUMMARY_RUNNING", "{again}");
+    assert_eq!(b.request("polymind.meetings.cancelSummary", json!({ "id": id })).await["cancelled"], true);
+    let r = loop {
+        let f = a.read().await;
+        if f["type"] == "res" && f["id"] == "sum-1" {
+            break f;
+        }
+    };
+    assert_eq!(r["error"]["details"]["code"], "SUMMARY_CANCELLED", "{r}");
+    b.event_where(summary_event(&id, "cancelled")).await;
+    let g = b.request("polymind.meetings.get", json!({ "id": id })).await;
+    assert!(g["meeting"]["summary"].is_null(), "{g}");
+    // and the meeting is free for the next summary
+    assert_eq!(b.request("polymind.meetings.cancelSummary", json!({ "id": id })).await["cancelled"], false);
 }

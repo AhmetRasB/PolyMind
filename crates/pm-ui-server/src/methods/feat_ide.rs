@@ -1568,7 +1568,9 @@ async fn checkpoint_take_rpc(ctx: &Arc<UiCtx>, sc: &Scope, p: &Value) -> RpcResu
     if !available {
         return Ok(json!({ "available": false, "checkpoint": null }));
     }
-    let cp = take_checkpoint(ctx, sc, p_str(p, "label").map(str::to_string)).await?;
+    // the shared name rule; a label with nothing to see counts as none
+    let label = p_str(p, "label").map(super::sessions::clean_label).filter(|l| !l.is_empty());
+    let cp = take_checkpoint(ctx, sc, label).await?;
     let v = match &cp {
         Some(c) => {
             let n = ctx.deps.store.list_checkpoints(&c.session_id).await.map(|l| l.len()).unwrap_or(1);

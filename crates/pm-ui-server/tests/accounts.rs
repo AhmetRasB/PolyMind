@@ -438,7 +438,7 @@ async fn key_labels_and_orders_are_checked_before_anything_changes() {
     c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": "gsk_two_0123456789abcdef", "label": " two " })).await;
     for bad in [
         json!({ "provider": "groq", "apiKey": "gsk_x_0123456789abcdef", "label": "ENV" }),
-        json!({ "provider": "groq", "apiKey": "gsk_x_0123456789abcdef", "label": "a/b" }),
+        json!({ "provider": "groq", "apiKey": "gsk_x_0123456789abcdef", "label": "a\u{200B}b" }),
         json!({ "provider": "groq", "apiKey": "gsk_x\u{0}0123456789abcdef" }),
     ] {
         assert_eq!(c.request_raw("polymind.keys.add", bad.clone()).await["ok"], false, "{bad}");
@@ -1066,4 +1066,70 @@ async fn keys_that_could_never_be_used_are_refused() {
     c.request("polymind.keys.add", json!({ "provider": "lab", "apiKey": "fake-qa-1" })).await;
     let list = c.request("polymind.providers.list", json!({})).await;
     assert_eq!(provider(&list, "lab")["auth"], "api_key");
+}
+
+/// S2-203: the server is saved after the answer, so a name that save refuses must be refused before it.
+#[tokio::test]
+async fn config_writes_refuse_a_bad_tool_server_name_before_answering() {
+    let h = harness().await;
+    let (mut en, _) = Client::open_in(&h, "en").await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let before = en.request("config.get", json!({})).await;
+    for (name, code, en_text, tr_text) in [
+        ("b\u{202E}d", "server_name_hidden", "hidden characters", "görünmeyen karakterler"),
+        ("  ", "server_name_empty", "empty name", "adı boş"),
+    ] {
+        // the setting next to it must not be saved either
+        let doc = json!({ "polymind": { "maxTurns": 7 }, "mcp": { "servers": { name: { "command": "definitely-not-installed", "enabled": false } } } });
+        for (c, text) in [(&mut en, en_text), (&mut tr, tr_text)] {
+            let r = c.request_raw("config.patch", json!({ "raw": doc.to_string(), "baseHash": before["hash"] })).await;
+            assert_eq!((r["ok"].as_bool(), r["error"]["details"]["code"].as_str()), (Some(false), Some(code)), "{r}");
+            assert!(r["error"]["message"].as_str().unwrap().contains(text), "{r}");
+            assert!(!r.to_string().contains('\u{202E}'), "the hidden character is written out: {r}");
+            // config.set (the whole document) takes the same way
+            let mut whole = before["config"].clone();
+            whole["mcp"] = doc["mcp"].clone();
+            let r = c.request_raw("config.set", json!({ "raw": whole.to_string(), "baseHash": before["hash"] })).await;
+            assert_eq!(r["error"]["details"]["code"], code, "{r}");
+        }
+    }
+    assert_eq!(en.request("config.get", json!({})).await["hash"], before["hash"], "nothing was applied");
+    // a name with an emoji is fine
+    let doc = json!({ "mcp": { "servers": { "\u{2764}\u{FE0F} notlar": { "command": "definitely-not-installed", "enabled": false } } } });
+    en.request("config.patch", json!({ "raw": doc.to_string(), "baseHash": before["hash"] })).await;
+}
+
+/// S2-18: a key label is a name like any other: Unicode letters pass, what cannot be seen is refused with a code.
+#[tokio::test]
+async fn key_labels_take_unicode_letters_and_refuse_hidden_characters() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let fake = "fake-qa-label-1";
+    for l in ["kişisel", "İş anahtarı"] {
+        let r = c.request("polymind.keys.add", json!({ "provider": "groq", "apiKey": fake, "label": l, "isNew": true })).await;
+        assert_eq!(r["key"]["label"], l);
+    }
+    // the second way to save a key, and the Secrets page's Replace
+    assert_eq!(c.request("models.authSetApiKey", json!({ "provider": "mistral", "apiKey": fake, "profileId": "yedek ğ" })).await["profileId"], "yedek ğ");
+    c.request("polymind.secrets.set", json!({ "provider": "groq", "apiKey": "fake-qa-label-2", "label": "kişisel", "replace": true })).await;
+    let again = c.request_raw("polymind.keys.add", json!({ "provider": "groq", "apiKey": fake, "label": "kişisel", "isNew": true })).await;
+    assert_eq!(again["error"]["details"]["code"], "key_exists", "{again}");
+
+    // the time a key was set is found again, order and removal work by the same label
+    let list = c.request("polymind.secrets.list", json!({})).await;
+    let groq = list["providers"].as_array().unwrap().iter().find(|p| p["provider"] == "groq").unwrap();
+    let key = groq["keys"].as_array().unwrap().iter().find(|k| k["label"] == "kişisel").unwrap();
+    assert!(key["updatedAt"].is_i64(), "{key}");
+    c.request("polymind.keys.setPriority", json!({ "provider": "groq", "order": ["İş anahtarı", "kişisel"] })).await;
+    c.request("polymind.keys.remove", json!({ "provider": "groq", "label": "kişisel" })).await;
+    let list = c.request("polymind.secrets.list", json!({})).await;
+    let groq = list["providers"].as_array().unwrap().iter().find(|p| p["provider"] == "groq").unwrap();
+    assert_eq!(groq["keys"].as_array().unwrap().iter().map(|k| k["label"].as_str().unwrap()).collect::<Vec<_>>(), ["İş anahtarı"]);
+
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    for l in ["wo\u{200B}rk", "\u{202E}krow", "\u{3164}", "ENV", &"ş".repeat(41)] {
+        let r = tr.request_raw("polymind.keys.add", json!({ "provider": "groq", "apiKey": fake, "label": l })).await;
+        assert_eq!(r["error"]["details"]["code"], "key_label_invalid", "{l:?}: {r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("Anahtarın adı"), "{r}");
+    }
 }

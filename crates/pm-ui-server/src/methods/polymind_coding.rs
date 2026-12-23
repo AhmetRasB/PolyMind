@@ -707,6 +707,14 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 const MAX_COMPARE_MODELS: usize = 4;
 
+/// The title of a comparison by the shared name rule: the given one, else the start of the prompt. `None` when neither
+/// has anything to see; the engine then names it like any new chat.
+fn compare_title(given: Option<&str>, prompt: &str) -> Option<String> {
+    use super::sessions::clean_label;
+    let shown = |t: String| Some(t).filter(|t| !t.is_empty());
+    given.and_then(|t| shown(clean_label(t))).or_else(|| shown(clean_label(prompt)).and_then(|_| shown(clean_label(&excerpt(prompt, 48)))))
+}
+
 async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let prompt = p_str(p, "prompt").ok_or_else(|| RpcError::invalid("prompt required"))?.to_string();
     let raw = p_str_list(p, "models");
@@ -733,7 +741,7 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .create_session(pm_engine::CreateSessionArgs {
             project_id: p_str(p, "projectId").map(str::to_string),
             cwd: p_str(p, "cwd").map(str::to_string),
-            title: Some(p_str(p, "title").map(str::to_string).unwrap_or_else(|| excerpt(&prompt, 48))),
+            title: compare_title(p_str(p, "title"), &prompt),
             kind: Some(SessionKind::Compare),
             compare_models: models,
             ..Default::default()
@@ -877,6 +885,15 @@ mod tests {
     fn excerpt_collapses_whitespace_and_cuts_on_chars() {
         assert_eq!(excerpt("  a\n\tb  c ", 10), "a b c");
         assert_eq!(excerpt("çğüşöıİ", 3), "çğü…");
+    }
+
+    #[test]
+    fn compare_titles_have_no_hidden_characters() {
+        assert_eq!(compare_title(Some("\u{202E}Hız\u{200B} testi"), "p").as_deref(), Some("Hız testi"));
+        assert_eq!(compare_title(None, "Which\u{2066} is\nbest?").as_deref(), Some("Which is best?"));
+        // nothing to see in the given title: the prompt names it
+        assert_eq!(compare_title(Some("\u{200B}\u{3164}"), "Which is best?").as_deref(), Some("Which is best?"));
+        assert_eq!(compare_title(Some("\u{200B}"), "\u{2060}"), None);
     }
 
     #[test]

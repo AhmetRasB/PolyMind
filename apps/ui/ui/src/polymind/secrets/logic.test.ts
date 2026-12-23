@@ -44,8 +44,12 @@ describe("validateSecretForm", () => {
     expect(validateSecretForm({ ...base, label: "my key_2.b-c" })).toBeNull();
     expect(validateSecretForm({ ...base, label: "env" })).toBe("dlgLabelBad");
     expect(validateSecretForm({ ...base, label: "ENV" })).toBe("dlgLabelBad");
-    expect(validateSecretForm({ ...base, label: "anahtar-ş" })).toBe("dlgLabelBad");
-    expect(validateSecretForm({ ...base, label: "a/b" })).toBe("dlgLabelBad");
+    expect(validateSecretForm({ ...base, label: "kişisel" })).toBeNull();
+    expect(validateSecretForm({ ...base, label: "ş".repeat(40) })).toBeNull();
+    expect(validateSecretForm({ ...base, label: "😀".repeat(40) })).toBeNull();
+    expect(validateSecretForm({ ...base, label: "wo\u200brk" })).toBe("dlgLabelBad");
+    expect(validateSecretForm({ ...base, label: "\u202ekrow" })).toBe("dlgLabelBad");
+    expect(validateSecretForm({ ...base, label: "\u3164" })).toBe("dlgLabelBad");
     expect(validateSecretForm({ ...base, label: "x".repeat(41) })).toBe("dlgLabelBad");
   });
 
@@ -71,7 +75,6 @@ describe("withoutResult", () => {
 describe("knownServerError", () => {
   it("maps the refusals of polymind.keys.add to translated messages", () => {
     expect(knownServerError("that does not look like an API key (no spaces or line breaks allowed)")).toBe("dlgValueSpace");
-    expect(knownServerError("invalid params: label may use letters, digits, space, '-', '_' and '.' (max 40)")).toBe("dlgLabelBad");
     expect(knownServerError("CLI providers use their own sign-in; Polymind never stores their credentials")).toBe("dlgCliProvider");
     expect(knownServerError("apiKey required")).toBe("dlgValuePh");
   });
@@ -101,6 +104,7 @@ describe("hasKey", () => {
 describe("secrets server codes (S2-171, S2-92)", () => {
   it("maps the key codes to the page's own translated messages", () => {
     expect(knownServerCode("key_exists")).toBe("dlgLabelTaken");
+    expect(knownServerCode("key_label_invalid")).toBe("dlgLabelBad");
     expect(knownServerCode("key_too_long")).toBe("dlgValueLong");
     expect(knownServerCode("key_invisible_chars")).toBe("dlgValueChars");
     expect(knownServerCode("key_not_ascii")).toBe("dlgValueChars");

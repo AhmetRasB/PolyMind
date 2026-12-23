@@ -97,9 +97,23 @@ fn provider_param(p: &Value) -> Result<&str, RpcError> {
 /// The label of the key the router reads from the provider's environment variable.
 pub(crate) const ENV_LABEL: &str = "env";
 
-/// A saved key's label (shared with `polymind.keys.add`). The caller trims it first; "env" in any case is reserved.
+/// Most characters (not bytes) in the label of a saved key.
+const KEY_LABEL_MAX: usize = 40;
+
+/// A saved key's label (shared with `polymind.keys.add`), by the shared name rule. The caller trims it first; "env" in
+/// any case is reserved. The label is only a lookup name (keychain item, router state, key-value store: all of them
+/// take any Unicode text); it is never a file name or a part of a request.
 pub(crate) fn valid_label(l: &str) -> bool {
-    !l.is_empty() && !l.eq_ignore_ascii_case(ENV_LABEL) && l.len() <= 40 && l.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ' '))
+    !l.eq_ignore_ascii_case(ENV_LABEL) && pm_remote_proto::names::valid_name(l, KEY_LABEL_MAX).as_deref() == Some(l)
+}
+
+fn label_error(ctx: &UiCtx) -> RpcError {
+    let msg = if crate::translate::prefers_turkish(ctx) {
+        format!("Anahtarın adı en çok {KEY_LABEL_MAX} karakter olabilir, görünmeyen karakter içeremez ve \"env\" olamaz.")
+    } else {
+        format!("The name of a key can have at most {KEY_LABEL_MAX} characters, no invisible characters, and cannot be \"env\".")
+    };
+    RpcError::invalid(msg).with_detail_code("key_label_invalid")
 }
 
 /// An API key as pasted: one token, no spaces, line breaks, control or invisible characters.
@@ -208,7 +222,7 @@ pub(crate) async fn save_key(ctx: &Arc<UiCtx>, provider: &str, key: &str, slot: 
     if let KeySlot::New(l) | KeySlot::Existing(l) | KeySlot::Any(l) = slot {
         // "env" is the key read from the environment variable; a saved key must not take its place.
         if !valid_label(l) {
-            return Err(RpcError::invalid("label may use letters, digits, space, '-', '_' and '.' (max 40)"));
+            return Err(label_error(ctx));
         }
     }
     let info = match ctx.deps.router.save_key(provider, slot, key).await? {
@@ -342,8 +356,18 @@ mod tests {
     #[test]
     fn saved_keys_cannot_take_the_env_label() {
         assert!(valid_label("key-1") && valid_label("work key.2"));
-        for bad in ["env", "ENV", "Env", "", "a/b", "x\ny", "ç", &"k".repeat(41)] {
+        for bad in ["env", "ENV", "Env", "", " ", " work", "x\ny", &"k".repeat(41)] {
             assert!(!valid_label(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn key_labels_follow_the_shared_name_rule() {
+        for ok in ["kişisel", "Çalışma anahtarı", "ключ", "仕事", "👩\u{200D}💻", &"ş".repeat(40)] {
+            assert!(valid_label(ok), "{ok:?}");
+        }
+        for bad in ["\u{202E}krow", "wo\u{200B}rk", "en\u{2060}v", "\u{3164}", "\u{301}", &"ş".repeat(41)] {
+            assert!(!valid_label(bad), "{bad:?}");
         }
     }
 

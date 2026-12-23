@@ -1,4 +1,5 @@
 // POLYMIND: pure helpers for the Accounts & models page (no Solid, no i18n: easy to test).
+import { badKeyLabel } from "../secrets/logic.ts";
 
 /** Sentences that talk about money: amounts, credits, balances, cards, billing. Polymind does not feature billing. */
 const MONEY =
@@ -292,7 +293,6 @@ export function nextCooldownEnd(keys: { cooldownUntil: number | null }[], now = 
 // `routing.presets.save` in pm-ui-server polymind_accounts.rs and pm-router) so the reader gets a translated message
 // before the call, and they stop an "add" form from silently replacing something that already exists.
 
-const KEY_LABEL_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
 const ID_RE = /^[A-Za-z0-9._-]{1,48}$/;
 const HANDLE_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
@@ -306,7 +306,7 @@ export function keyFormProblem(input: { value: string; label: string; existingLa
   }
   const label = input.label.trim();
   if (label) {
-    if (label === "env" || !KEY_LABEL_RE.test(label)) {
+    if (badKeyLabel(label)) {
       return "keyLabelBad";
     }
     if (input.existingLabels.includes(label)) {

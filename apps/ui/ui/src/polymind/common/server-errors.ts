@@ -216,6 +216,10 @@ const CODE_TEXT: Record<string, Text> = {
     "The outgoing address must be on the public internet, not this computer or a private network.",
     "Giden adres genel internette olmalı; bu bilgisayar ya da özel bir ağ olamaz.",
   ],
+  key_label_invalid: [
+    "The name of a key can have at most 40 characters, no invisible characters, and cannot be \"env\".",
+    "Anahtarın adı en çok 40 karakter olabilir, görünmeyen karakter içeremez ve \"env\" olamaz.",
+  ],
   address_masked: [
     "Part of this address is hidden (••••••), so a changed address cannot be saved. Type the whole address again.",
     "Bu adresin bir bölümü gizli (••••••); bu yüzden değiştirilen adres kaydedilemiyor. Adresin tamamını yeniden yazın.",

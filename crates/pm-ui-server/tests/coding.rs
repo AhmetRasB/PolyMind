@@ -528,7 +528,7 @@ async fn compare_runs_models_side_by_side() {
         .await
         .contains("2 to 4"));
 
-    let start = c.request("polymind.compare.start", json!({ "prompt": "which is best?", "models": ["ovh/gpt-oss-120b", "@claude"], "cwd": h.dir.path().display().to_string() })).await;
+    let start = c.request("polymind.compare.start", json!({ "prompt": "which is best?", "models": ["ovh/gpt-oss-120b", "@claude"], "cwd": h.dir.path().display().to_string(), "title": "Hı\u{200B}z\u{202E} testi" })).await;
     let key = start["sessionKey"].as_str().unwrap().to_string();
     let mut got = Value::Null;
     for _ in 0..100 {
@@ -550,6 +550,8 @@ async fn compare_runs_models_side_by_side() {
     // it is a Compare session in the sidebar rows, and a normal chat is not comparable
     let row = c.request("sessions.describe", json!({ "key": key })).await;
     assert_eq!(row["session"]["polymindKind"], "compare");
+    let id = row["session"]["sessionId"].as_str().unwrap();
+    assert_eq!(h.store.get_session(id).await.unwrap().unwrap().title, "Hız testi", "hidden characters are dropped");
     let (plain, _) = new_session(&mut c, &h).await;
     assert!(c.error_of("polymind.compare.get", json!({ "sessionKey": plain })).await.contains("not a compare session"));
     h.server.stop().await;

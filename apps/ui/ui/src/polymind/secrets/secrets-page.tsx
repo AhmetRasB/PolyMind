@@ -21,7 +21,7 @@ import { CodingDialog } from "../coding/dialog.tsx";
 import { createLoader, errText, refreshOnEvents, useHubGateway } from "../common/rpc.ts";
 import "../common/hub.css";
 import { serverDetailCode } from "../common/server-errors.ts";
-import { cleanSecretValue, hasKey, knownServerCode, knownServerError, secretSetParams, validateSecretForm, withoutResult } from "./logic.ts";
+import { cleanSecretValue, hasKey, knownServerCode, knownServerError, LABEL_MAX_UNITS, secretSetParams, validateSecretForm, withoutResult } from "./logic.ts";
 import { tsec } from "./strings.ts";
 
 type KeyRow = {
@@ -466,7 +466,7 @@ export function SecretsPage() {
                 <input
                   class="settings-input"
                   type="text"
-                  maxlength="40"
+                  maxlength={LABEL_MAX_UNITS}
                   disabled={f().labelLocked}
                   value={f().label}
                   autocomplete="off"

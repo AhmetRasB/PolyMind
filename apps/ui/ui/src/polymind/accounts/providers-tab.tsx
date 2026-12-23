@@ -53,6 +53,7 @@ import {
   testFailureText,
   type StatusKey,
 } from "./logic.ts";
+import { LABEL_MAX_UNITS } from "../secrets/logic.ts";
 import { localizeName, providerDescription, providerFreeNote } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
@@ -362,7 +363,7 @@ function KeyPanel(props: { p: ProviderView; now: number }) {
           <input
             class="settings-input"
             type="text"
-            maxlength={40}
+            maxlength={LABEL_MAX_UNITS}
             placeholder={ta("keyLabelPlaceholder")}
             value={label()}
             disabled={busy()}

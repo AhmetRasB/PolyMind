@@ -50,6 +50,7 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "collection_indexing",
     "unknown_collection",
     "address_masked",
+    "key_label_invalid",
     "MCP_VALUE_NEEDED",
     "MODEL_NAME_TAKEN",
     "NOT_AUDIO",

@@ -542,6 +542,14 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<Vec<String>
             continue;
         }
         let prev = existing.iter().find(|s| &s.config.name == name).map(|s| &s.config);
+        // The save below runs after the answer, so a name it would refuse is refused here. (A server an older version
+        // saved with such a name can still be edited.)
+        if prev.is_none() {
+            pm_mcp::check_name(name).map_err(|why| {
+                let text = super::polymind_studio::bad_server_text(&why, crate::translate::prefers_turkish(ctx));
+                RpcError::invalid(text).with_detail_code(why.code())
+            })?;
+        }
         let shown = pm_mcp::escape_hidden(name);
         let masked = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| s.contains(pm_mcp::MASK));
         if masked(entry.get("url")) || entry.get("args").and_then(Value::as_array).is_some_and(|a| a.iter().any(|x| masked(Some(x)))) {

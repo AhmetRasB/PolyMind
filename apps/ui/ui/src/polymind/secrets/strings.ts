@@ -83,8 +83,8 @@ const S = {
     "Bu bir API anahtarına benzemiyor: anahtarlar yalnızca düz Latin harfleri, rakamlar ve simgeler içerir.",
   ],
   dlgLabelBad: [
-    "The name may use Latin letters (a-z), digits, space, '-', '_' and '.' (at most 40), and cannot be \"env\".",
-    "Ad yalnızca Latin harfleri (a-z, Türkçe karakter olmadan), rakam, boşluk, '-', '_' ve '.' içerebilir (en çok 40) ve \"env\" olamaz.",
+    "The name can have at most 40 characters, no invisible characters, and cannot be \"env\".",
+    "Ad en çok 40 karakter olabilir, görünmeyen karakter içeremez ve \"env\" olamaz.",
   ],
   dlgLabelTaken: [
     "This provider already has a key with that name. Pick another name, or use Replace on that key.",

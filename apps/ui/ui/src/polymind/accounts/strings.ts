@@ -132,7 +132,7 @@ const S = {
   keyAdded: ["Key added.", "Anahtar eklendi."],
   keyRemoved: ["Key removed.", "Anahtar kaldırıldı."],
   keyValueBad: ["That does not look like an API key: no spaces or line breaks, at most 4096 characters.", "Bu bir API anahtarına benzemiyor: boşluk veya satır sonu olmamalı, en çok 4096 karakter."],
-  keyLabelBad: ["A name may use plain letters (A–Z), digits, spaces, - _ and . (at most 40 characters) and cannot be “env”.", "Ad yalnızca Türkçe karakter içermeyen harfler, rakamlar, boşluk, - _ ve . içerebilir (en çok 40 karakter) ve “env” olamaz."],
+  keyLabelBad: ["A name can have at most 40 characters, no invisible characters, and cannot be “env”.", "Ad en çok 40 karakter olabilir, görünmeyen karakter içeremez ve “env” olamaz."],
   keyLabelTaken: ["This provider already has a key named “{name}”. Remove it first or pick another name.", "Bu sağlayıcıda “{name}” adlı bir anahtar zaten var. Önce onu kaldırın ya da başka bir ad seçin."],
   // cli
   cliTitle: ["Sign in from your terminal", "Terminalinizden oturum açın"],

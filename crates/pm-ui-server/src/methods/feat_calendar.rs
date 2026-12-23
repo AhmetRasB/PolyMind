@@ -114,6 +114,32 @@ fn clip(s: &str, max: usize) -> String {
     }
 }
 
+/// Longest calendar name kept (characters).
+const MAX_NAME: usize = 80;
+
+/// The name of a calendar in one line, by the shared name rule: hidden characters are dropped and a long name is cut.
+/// `None` when nothing that can be seen is left.
+fn clean_calendar_name(raw: &str) -> Option<String> {
+    use pm_remote_proto::names::clean_name;
+    let one_line = raw.replace(['\n', '\r', '\t', '\u{2028}', '\u{2029}'], " ");
+    let name = clean_name(&one_line, usize::MAX)?;
+    if name.chars().count() <= MAX_NAME {
+        return Some(name);
+    }
+    // cut by the rule too, so that no half of a joined emoji stays behind
+    clean_name(&name, MAX_NAME).map(|n| format!("{n}…"))
+}
+
+/// The typed `name`, cleaned. One with nothing to see is refused: dropped without a word it would look like a rename
+/// that did nothing.
+fn typed_calendar_name(ctx: &UiCtx, p: &Value) -> Result<Option<String>, RpcError> {
+    let Some(raw) = p_str(p, "name") else { return Ok(None) };
+    clean_calendar_name(raw).map(Some).ok_or_else(|| {
+        let msg = if crate::translate::prefers_turkish(ctx) { "Adda görünen bir karakter yok." } else { "The name has no visible characters." };
+        RpcError::invalid(msg).with_detail_code("name_invisible")
+    })
+}
+
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
@@ -414,7 +440,7 @@ fn calendar_name(text: &str) -> Option<String> {
                 None => {}
             }
         }
-        Some(out.trim().to_string()).filter(|n| !n.is_empty())
+        clean_calendar_name(&out)
     })
 }
 
@@ -793,6 +819,7 @@ async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // Trimmed before it is stored, so the duplicate check below matches a link pasted with a trailing space.
     let link = p_str(p, "url").ok_or_else(|| invalid("paste the calendar link first"))?.trim().to_string();
     let url = normalize_url(&link).map_err(invalid)?;
+    let typed = typed_calendar_name(ctx, p)?;
     let store = secrets(ctx);
     for s in all_sources(ctx).await.into_iter().filter(|s| s.kind == "ics-url") {
         if store.get(SECRET_PROVIDER, &s.id).await.is_some_and(|x| same_link(&x, &url)) {
@@ -803,7 +830,7 @@ async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let (events, cal_name) = fetch_events(&link, from, from + 30 * DAY_MS).await.map_err(invalid)?;
     let id = new_id();
     store.set(SECRET_PROVIDER, &id, &link).await.map_err(|_| RpcError::unavailable("the keychain refused to store the link").with_detail_code("KEYCHAIN_FAILED"))?;
-    let name = p_str(p, "name").map(|n| clip(n, 80)).or(cal_name.map(|n| clip(&n, 80))).unwrap_or_else(|| url.host_str().unwrap_or("Calendar").to_string());
+    let name = typed.or(cal_name).unwrap_or_else(|| url.host_str().unwrap_or("Calendar").to_string());
     let t = now();
     let src = Source { id: id.clone(), kind: "ics-url".into(), name, enabled: true, url_hint: Some(url_hint(&link)), created_at: t, last_sync_at: Some(t), last_attempt_at: Some(t), last_ok: Some(true), event_count: events.len() as u32, ..Default::default() };
     if let Err(e) = save_source(ctx, &src).await {
@@ -819,8 +846,8 @@ async fn sources_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn sources_update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| RpcError::invalid("id is required"))?;
     let mut s = load_source(ctx, id).await.ok_or_else(|| invalid("calendar not found"))?;
-    if let Some(n) = p_str(p, "name") {
-        s.name = clip(n, 80);
+    if let Some(n) = typed_calendar_name(ctx, p)? {
+        s.name = n;
     }
     if let Some(e) = p_bool(p, "enabled") {
         s.enabled = e;
@@ -884,11 +911,10 @@ async fn import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let id = new_id();
     // The calendar's own name first: the page sends the file name ("work.ics") only as a fallback.
-    let given = p_str(p, "name").map(file_stem).filter(|n| !n.is_empty());
+    let given = p_str(p, "name").and_then(|n| clean_calendar_name(&file_stem(n)));
     let tr = p_str(p, "language").map(|l| l.to_ascii_lowercase().starts_with("tr")).unwrap_or_else(|| crate::translate::prefers_turkish(ctx));
     let name = calendar_name(text)
         .or(given)
-        .map(|n| clip(&n, 80))
         .unwrap_or_else(|| if tr { "İçe aktarılan takvim".into() } else { "Imported calendar".into() });
     let t = now();
     let src = Source { id: id.clone(), kind: "ics-file".into(), name, enabled: true, created_at: t, last_sync_at: Some(t), last_attempt_at: Some(t), last_ok: Some(true), event_count: events.len() as u32, content_hash: Some(hash), ..Default::default() };
@@ -1174,6 +1200,18 @@ mod tests {
         assert_eq!(calendar_name("X-WR-CALNAME:A\r\n").as_deref(), Some("A"));
         assert_eq!(calendar_name("X-WR-CALNAMEX:nope\r\n"), None);
         assert_eq!(calendar_name("x-wr-calname:küçük\r\n").as_deref(), Some("küçük"));
+    }
+
+    #[test]
+    fn calendar_names_follow_the_shared_name_rule() {
+        assert_eq!(calendar_name("X-WR-CALNAME:\u{202E}Ki\u{200B}şisel\r\n").as_deref(), Some("Kişisel"));
+        assert_eq!(calendar_name("X-WR-CALNAME:\u{200B}\u{3164}\r\n"), None);
+        assert_eq!(clean_calendar_name("İş\ntakvimi").as_deref(), Some("İş takvimi"));
+        assert_eq!(clean_calendar_name(&"ş".repeat(80)), Some("ş".repeat(80)));
+        assert_eq!(clean_calendar_name(&"ş".repeat(81)), Some(format!("{}…", "ş".repeat(80))));
+        // the cut falls inside a joined emoji: its joiner goes too
+        let long = format!("{}👩\u{200D}💻", "a".repeat(78));
+        assert_eq!(clean_calendar_name(&long), Some(format!("{}👩…", "a".repeat(78))));
     }
 
     #[test]

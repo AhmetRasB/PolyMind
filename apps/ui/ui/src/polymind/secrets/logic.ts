@@ -2,6 +2,8 @@
 // `polymind.keys.add` (pm-ui-server polymind_accounts.rs) so the reader gets a translated message before the call, and
 // they stop "Add" from silently overwriting an existing key that has the same name.
 
+import { nameProblem } from "../../lib/name-rule.ts";
+
 export type SecretFormInput = {
   mode: "add" | "replace";
   provider: string;
@@ -21,7 +23,10 @@ export type SecretFormError =
   | "dlgLabelTaken"
   | "dlgReplaceGone";
 
-const LABEL_RE = /^[A-Za-z0-9 ._-]{1,40}$/;
+/** Most characters in the name of a key (auth.rs KEY_LABEL_MAX). */
+const LABEL_MAX_CHARS = 40;
+/** For `maxlength`, which counts UTF-16 units: an emoji takes two, so the field lets more in and the check decides. */
+export const LABEL_MAX_UNITS = 2 * LABEL_MAX_CHARS;
 /** The server's limit is in UTF-8 bytes (Rust `str::len`), not UTF-16 code units. */
 const MAX_KEY_BYTES = 4096;
 /** Rust `char::is_whitespace` also counts U+0085 (NEL), which JavaScript's `\s` does not. */
@@ -61,9 +66,12 @@ export function apiKeyProblem(value: string): ApiKeyProblem | null {
   return null;
 }
 
-/** Labels are case-insensitively distinct from the reserved "env" (environment-variable keys). */
-function reservedLabel(label: string): boolean {
-  return label.toLowerCase() === "env";
+/**
+ * Whether a typed key name (not blank) breaks the shared name rule or is the reserved "env" (environment-variable keys)
+ * in any letter case. Shared with the "Add key" form on the Accounts page.
+ */
+export function badKeyLabel(label: string): boolean {
+  return label.toLowerCase() === "env" || nameProblem(label, LABEL_MAX_CHARS) !== null;
 }
 
 export function validateSecretForm(input: SecretFormInput): SecretFormError | null {
@@ -80,7 +88,7 @@ export function validateSecretForm(input: SecretFormInput): SecretFormError | nu
     return label && !input.existingLabels.includes(label) ? "dlgReplaceGone" : null;
   }
   if (label) {
-    if (reservedLabel(label) || !LABEL_RE.test(label)) {
+    if (badKeyLabel(label)) {
       return "dlgLabelBad";
     }
     if (input.existingLabels.includes(label)) {
@@ -101,6 +109,8 @@ export function knownServerCode(code: string | null, mode: "add" | "replace" | n
   switch (code) {
     case "key_exists":
       return "dlgLabelTaken";
+    case "key_label_invalid":
+      return "dlgLabelBad";
     case "key_empty":
       return "dlgValuePh";
     case "key_has_spaces":
@@ -126,9 +136,6 @@ export function knownServerError(text: string): ServerErrorKey | null {
   const t = text.toLowerCase();
   if (t.includes("does not look like an api key")) {
     return "dlgValueSpace";
-  }
-  if (t.includes("label may use letters")) {
-    return "dlgLabelBad";
   }
   if (t.includes("cli providers use their own sign-in")) {
     return "dlgCliProvider";

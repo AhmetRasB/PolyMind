@@ -187,6 +187,8 @@ describe("keyFormProblem", () => {
   it("accepts a plain key with or without a free name", () => {
     expect(keyFormProblem(ok)).toBeNull();
     expect(keyFormProblem({ ...ok, label: "my key_2.b-c" })).toBeNull();
+    expect(keyFormProblem({ ...ok, label: "kişisel" })).toBeNull();
+    expect(keyFormProblem({ ...ok, label: "ş".repeat(40) })).toBeNull();
     expect(keyFormProblem({ ...ok, value: "x".repeat(4096) })).toBeNull();
   });
   it("refuses what the server refuses, in the reader's language", () => {
@@ -194,7 +196,9 @@ describe("keyFormProblem", () => {
     expect(keyFormProblem({ ...ok, value: "sk-\nabc" })).toBe("keyValueBad");
     expect(keyFormProblem({ ...ok, value: "x".repeat(4097) })).toBe("keyValueBad");
     expect(keyFormProblem({ ...ok, label: "env" })).toBe("keyLabelBad");
-    expect(keyFormProblem({ ...ok, label: "kişisel" })).toBe("keyLabelBad");
+    expect(keyFormProblem({ ...ok, label: "ENV" })).toBe("keyLabelBad");
+    expect(keyFormProblem({ ...ok, label: "wo\u200brk" })).toBe("keyLabelBad");
+    expect(keyFormProblem({ ...ok, label: "\u202ekrow" })).toBe("keyLabelBad");
     expect(keyFormProblem({ ...ok, label: "x".repeat(41) })).toBe("keyLabelBad");
   });
   it("never silently replaces a key with the same name", () => {

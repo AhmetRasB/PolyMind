@@ -224,8 +224,13 @@ pub fn escape_hidden(s: &str) -> String {
     s.chars().map(|c| if is_hidden_char(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect()
 }
 
-/// Refuse a server name nobody can read (see [`is_hidden_char`]).
-pub(crate) fn check_name(name: &str) -> Result<(), BadServer> {
+/// Refuse the name of a new server when it is empty or nobody can read it (see [`is_hidden_char`]). Spaces around the
+/// name do not count: saving removes them.
+pub fn check_name(name: &str) -> Result<(), BadServer> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err(BadServer::EmptyName);
+    }
     if unreadable_name(name) {
         return Err(BadServer::HiddenName(name.to_string()));
     }
@@ -304,9 +309,6 @@ pub fn mask_urls_in(text: &str) -> String {
 fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
     // Checked here, before anything is saved: a blank name failing later would leave half of the import applied.
     let name = name.trim();
-    if name.is_empty() {
-        return Err(BadServer::EmptyName);
-    }
     check_name(name)?;
     let obj = v.as_object().ok_or_else(|| BadServer::NotAnObject(name.into()))?;
     let ty = obj
@@ -441,6 +443,7 @@ mod tests {
         let fine = "\u{2764}\u{FE0F} notlar";
         assert_eq!(check_name(fine), Ok(()), "an emoji is no hidden character");
         assert!(check_name("\u{0301}").is_err(), "an accent alone is no name");
+        assert_eq!(check_name("  "), Err(BadServer::EmptyName));
         for bad in ["evil\u{202E}exe.txt", "ctl\u{7}name", "zero\u{200B}width", "a\u{3164}b", "a\u{AD}b", "a\u{34F}b", "a\u{2028}b", "a\u{E0020}b", "a\u{E0041}b", "a\u{FE0F}b"] {
             let j = serde_json::json!({ "mcpServers": { bad: { "command": "echo" } } }).to_string();
             let e = parse_import(&j).unwrap_err().to_string();

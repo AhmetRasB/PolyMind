@@ -401,3 +401,39 @@ async fn a_slow_refresh_keeps_a_rename_made_meanwhile_and_never_brings_back_a_re
     let u = c.request_raw("polymind.calendar.sources.update", json!({ "id": id, "enabled": true })).await;
     assert_eq!(u["error"]["details"]["code"], "SOURCE_NOT_FOUND", "{u}");
 }
+
+/// S2-205: names typed, sent by a feed or taken from a file go through the shared name rule.
+#[tokio::test]
+async fn calendar_names_lose_hidden_characters_and_are_never_empty() {
+    let (ics, _) = feed();
+    let port = feed_server(ics.replace("X-WR-CALNAME:Work", "X-WR-CALNAME:\u{202E}Wo\u{200B}rk")).await;
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let link = |q: &str| format!("http://127.0.0.1:{port}/cal.ics?{q}");
+    assert_eq!(c.request("polymind.calendar.sources.test", json!({ "url": link("a") })).await["name"], "Work");
+    let added = c.request("polymind.calendar.sources.add", json!({ "url": link("a") })).await;
+    assert_eq!(added["source"]["name"], "Work");
+    let typed = c.request("polymind.calendar.sources.add", json!({ "url": link("b"), "name": "Ki\u{2066}şisel" })).await;
+    assert_eq!(typed["source"]["name"], "Kişisel");
+
+    // nothing to see: refused, and the old name stays
+    let r = c.request_raw("polymind.calendar.sources.add", json!({ "url": link("c"), "name": "\u{200B}" })).await;
+    assert_eq!(r["error"]["details"]["code"], "name_invisible", "{r}");
+    let id = &added["source"]["id"];
+    let r = c.request_raw("polymind.calendar.sources.update", json!({ "id": id, "name": "\u{3164}\u{200B}" })).await;
+    assert_eq!(r["error"]["details"]["code"], "name_invisible", "{r}");
+    let u = c.request("polymind.calendar.sources.update", json!({ "id": id, "name": "Ekip\u{202E} takvimi" })).await;
+    assert_eq!(u["source"]["name"], "Ekip takvimi");
+    let list = c.request("polymind.calendar.sources.list", json!({})).await;
+    let mut names: Vec<&str> = list["sources"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
+    names.sort();
+    assert_eq!(names, ["Ekip takvimi", "Kişisel"]);
+
+    // a file: its own name has nothing to see, so the file name is used; without that, the default
+    let hidden = ics.replace("X-WR-CALNAME:Work", "X-WR-CALNAME:\u{200B}");
+    let r = c.request("polymind.calendar.import", json!({ "text": hidden, "name": "Pl\u{200B}an.ics" })).await;
+    assert_eq!(r["source"]["name"], "Plan");
+    let other = hidden.replace("SUMMARY:Team sync", "SUMMARY:Other");
+    let r = c.request("polymind.calendar.import", json!({ "text": other, "name": "\u{200B}.ics", "language": "en" })).await;
+    assert_eq!(r["source"]["name"], "Imported calendar");
+}

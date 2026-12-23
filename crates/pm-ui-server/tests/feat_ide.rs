@@ -543,8 +543,9 @@ async fn changes_list_what_changed_since_a_checkpoint_and_review_marks() {
     let ch = c.ide("polymind.ide.changes", json!({})).await;
     assert_eq!((ch["checkpoints"].as_array().unwrap().len(), ch["files"].as_array().unwrap().len()), (0, 0));
 
-    let cp = c.ide("polymind.ide.checkpoint.take", json!({ "label": "base" })).await;
+    let cp = c.ide("polymind.ide.checkpoint.take", json!({ "label": "\u{202E}ba\u{200B}se" })).await;
     assert_eq!(cp["available"], true);
+    assert_eq!(cp["checkpoint"]["label"], "base", "hidden characters are dropped");
     assert_eq!(cp["checkpoint"]["number"], 1);
     // unchanged project: no second checkpoint
     assert!(c.ide("polymind.ide.checkpoint.take", json!({})).await["checkpoint"].is_null());
@@ -863,4 +864,16 @@ async fn parallel_writes_with_one_expected_hash_and_parallel_creates_let_only_on
     let exists = answers.iter().filter(|a| a["error"]["details"]["code"] == "EXISTS").count();
     assert_eq!((ok, exists), (1, 19), "{answers:?}");
     h.server.stop().await;
+}
+
+#[tokio::test]
+async fn a_checkpoint_label_with_nothing_to_see_is_not_saved() {
+    if !git_available() {
+        return;
+    }
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    std::fs::write(h.project.path().join("a.txt"), "one\n").unwrap();
+    let cp = c.ide("polymind.ide.checkpoint.take", json!({ "label": "\u{200B}\u{3164}" })).await;
+    assert_eq!(cp["checkpoint"]["label"], "ide", "{cp}");
 }

@@ -80,6 +80,11 @@ pub struct Labels {
     pub help: &'static str,
     /// First line of the dialog shown when the app cannot start; the technical reason follows it.
     pub startup_failed: &'static str,
+    /// Debug builds only: the dialog that asks before the QA browser link is printed (see `qa_link.rs`).
+    pub qa_link_title: &'static str,
+    pub qa_link_ask: &'static str,
+    pub qa_link_yes: &'static str,
+    pub qa_link_no: &'static str,
 }
 
 pub fn labels(lang: Lang, app: &str) -> Labels {
@@ -112,6 +117,10 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             maximize: "Zoom",
             help: "Help",
             startup_failed: "Polymind could not start. The reason is below; after fixing it, open the app again.",
+            qa_link_title: "Browser access for testing",
+            qa_link_ask: "POLYMIND_QA_BROWSER is set. Print a link to the terminal that lets a browser on this computer use this Polymind until it quits? Anyone who sees the link can use the app.",
+            qa_link_yes: "Print the link",
+            qa_link_no: "Don't print",
         },
         Lang::Tr => Labels {
             // macOS wording ("Safari'yi Gizle", "Safari'den Çık"); "Polymind" takes front-vowel suffixes like the UI.
@@ -142,6 +151,10 @@ pub fn labels(lang: Lang, app: &str) -> Labels {
             maximize: "Büyüt",
             help: "Yardım",
             startup_failed: "Polymind başlatılamadı. Nedeni aşağıda; sorunu giderdikten sonra uygulamayı yeniden açın.",
+            qa_link_title: "Test için tarayıcı erişimi",
+            qa_link_ask: "POLYMIND_QA_BROWSER ayarlı. Bu bilgisayardaki bir tarayıcının, Polymind kapanana kadar onu kullanabilmesini sağlayan bağlantı terminale yazdırılsın mı? Bağlantıyı gören herkes uygulamayı kullanabilir.",
+            qa_link_yes: "Bağlantıyı yazdır",
+            qa_link_no: "Yazdırma",
         },
     }
 }
@@ -328,7 +341,7 @@ mod tests {
         let en = format!("{:?}", labels(Lang::En, "Polymind"));
         let tr = format!("{:?}", labels(Lang::Tr, "Polymind"));
         // Every English label word must be gone in Turkish (only the product name may repeat).
-        for word in ["Open", "Quit", "Zoom", "About", "Hide", "Window", "Edit", "Help", "Select", "Paste", "Close", "Minimize", "Size", "could not start"] {
+        for word in ["Open", "Quit", "Zoom", "About", "Hide", "Window", "Edit", "Help", "Select", "Paste", "Close", "Minimize", "Size", "could not start", "Browser access", "Print the link", "Don't print"] {
             assert!(en.contains(word), "{word}");
             assert!(!tr.contains(word), "{word} left in Turkish: {tr}");
         }

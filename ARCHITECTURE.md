@@ -1,6 +1,6 @@
 # Polymind — architecture
 
-Open-source desktop AI workbench (macOS + Windows). One app that:
+Open-source desktop AI workbench (macOS, Windows and Linux). One app that:
 
 - **pools free model APIs** (NVIDIA NIM, Groq, Gemini, OpenRouter `:free`, Cerebras, Mistral, GitHub Models, Cloudflare, Hugging Face, SambaNova, …) and routes/falls back between them like OpenRouter;
 - lets users **connect every account they have**: API keys (OpenAI, Anthropic, DeepSeek, xAI, …) and subscriptions through the official CLIs they are already logged into (`claude`, `codex`, `gemini`);
@@ -14,9 +14,9 @@ No billing, credits or subscriptions inside the app. Providers/tools link out to
 
 ## Tech
 
-- Rust core (Cargo workspace), Tauri 2 desktop shell, React 19 + TypeScript + Tailwind v4 UI.
+- Rust core (Cargo workspace), Tauri 2 desktop shell, SolidJS 2 + TypeScript UI (a fork of the MIT OpenClaw Control UI).
 - SQLite (rusqlite, bundled) for state; OS keychain (`keyring`) for secrets.
-- CLI is phase 2 (`crates/pm-cli`), reusing the same crates.
+- `polymind` command-line tool (`crates/pm-cli`), reusing the same crates.
 
 ## Layout
 
@@ -33,7 +33,17 @@ crates/
   pm-gateway    local OpenAI-compatible HTTP API, webhooks, channels (Telegram/Discord/Slack), automations scheduler
   pm-compact    token saver: terse replies, recoverable tool-output compaction
   pm-ui-server  Axum server that speaks the UI's gateway protocol (v4) and serves the built UI; our own methods are `polymind.*`
-  pm-cli        headless smoke runner (models, chat, run, keys)
+  pm-council    multi-agent council deliberation and plan execution (port of AgentCouncil, MIT)
+  pm-knowledge  memory, knowledge library (RAG with citations) and project instruction files
+  pm-artifacts  renders office documents (DOCX, XLSX, PPTX, PDF, ICS, EML) from JSON specs
+  pm-local      local models: hardware detection, recommendations, Ollama / LM Studio control
+  pm-calendar   iCalendar reader for meetings
+  pm-audio-capture  microphone and system audio capture for meetings
+  pm-meet-probe throwaway probe that lists audio devices
+  pm-remote     remote access, desktop side (see docs/REMOTE_ACCESS.md)
+  pm-remote-proto  remote access protocol shared by desktop, relay and phone (native + WASM)
+  pm-relay      relay server for remote access
+  pm-cli        `polymind` command-line tool (models, chat, run, ask, providers, keys, doctor)
 apps/ui/        the UI (SolidJS, rebranded fork of the MIT OpenClaw Control UI; see LICENSE.openclaw)
 apps/desktop/
   src-tauri/    composition root: builds everything and hosts pm-ui-server + the UI in a webview (runtime.rs)
@@ -54,8 +64,9 @@ Dependency rule: every library crate depends on `pm-types` (+ third-party crates
   something extra, define it inside your own crate. If a change is unavoidable, make it additive
   (new optional field with `#[serde(default)]`) and report it.
 - UI ↔ backend: WebSocket protocol v4 served by `pm-ui-server` (see `docs/OPENCLAW_PROTOCOL.md`). Our own
-  methods are `polymind.<area>.*` in `crates/pm-ui-server/src/methods/polymind_*.rs`. There is no Tauri IPC for the UI;
-  the only native hook is the `FolderPicker` trait.
+  methods are `polymind.<area>.*` in `crates/pm-ui-server/src/methods/` (`polymind_*.rs`, `feat_*.rs`). There is no
+  Tauri IPC for the UI; the desktop shell plugs native parts in through traits (`FolderPicker`, `UrlOpener`,
+  `AppUpdater`).
 - JSON: structs camelCase; tagged enums `type` + snake_case variants.
 
 ## Key flows

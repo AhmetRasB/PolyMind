@@ -6,7 +6,9 @@
 mod instance;
 mod menu;
 mod power;
+mod qa_link;
 mod runtime;
+mod window_size;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -240,6 +242,8 @@ pub fn run() {
             let labels = menu::labels(menu::system_lang(), &handle.package_info().name);
             app.set_menu(menu::app_menu(&handle, &labels)?)?;
             app.manage(Mutex::new(load_zoom(&handle)));
+            app.manage(window_size::Latest::default());
+            let (width, height) = window_size::load(&data_dir);
             let core = match tauri::async_runtime::block_on(runtime::start(handle.clone(), &data_dir, ui_dir(&handle))) {
                 Ok(core) => core,
                 Err(e) => {
@@ -262,6 +266,8 @@ pub fn run() {
             let can_hide = has_tray || cfg!(target_os = "macos");
             spawn_keep_awake(remote.clone());
             tracing::info!("Polymind UI server on {}", core.server.url());
+            // Debug builds with POLYMIND_QA_BROWSER=1 only: asks first, then prints the link for a browser once.
+            qa_link::offer(&handle, &labels, url);
             let nav_handle = handle.clone();
             let window_handle = handle.clone();
             let download_handle = handle.clone();
@@ -304,8 +310,8 @@ pub fn run() {
                     true
                 })
                 .title("Polymind")
-                .inner_size(1360.0, 880.0)
-                .min_inner_size(900.0, 600.0)
+                .inner_size(width, height)
+                .min_inner_size(window_size::MIN.0, window_size::MIN.1)
                 .build()?;
             // Closing the window hides it when the user chose "keep running when I close the window" (agents,
             // automations and the phone link keep going); otherwise closing quits as before. The switch works on its
@@ -313,14 +319,27 @@ pub fn run() {
             // still quit.
             if let Some(w) = app.get_webview_window("main") {
                 let hide_handle = w.clone();
-                w.on_window_event(move |event| {
-                    if let WindowEvent::CloseRequested { api, .. } = event {
+                let size_dir = data_dir.clone();
+                w.on_window_event(move |event| match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        hide_handle.state::<window_size::Latest>().save(&size_dir);
                         let s = remote.settings_snapshot();
                         if hide_on_close(can_hide, s.close_to_tray) {
                             api.prevent_close();
                             let _ = hide_handle.hide();
                         }
                     }
+                    // Remember the normal size only: not a maximized, full-screen or minimized window.
+                    WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
+                        let maximized = hide_handle.is_maximized().unwrap_or(false) || hide_handle.is_fullscreen().unwrap_or(false);
+                        if !maximized {
+                            if let Ok(scale) = hide_handle.scale_factor() {
+                                let l = size.to_logical::<f64>(scale);
+                                hide_handle.state::<window_size::Latest>().set((l.width, l.height));
+                            }
+                        }
+                    }
+                    _ => {}
                 });
             }
             if let Some(w) = app.get_webview_window("main") {
@@ -339,6 +358,9 @@ pub fn run() {
             return;
         }
         if let tauri::RunEvent::Exit = event {
+            if let (Some(latest), Ok(dir)) = (handle.try_state::<window_size::Latest>(), handle.path().app_data_dir()) {
+                latest.save(&dir);
+            }
             if let Some(core) = handle.try_state::<Arc<runtime::Core>>() {
                 let core: Arc<runtime::Core> = core.inner().clone();
                 tauri::async_runtime::block_on(async move {

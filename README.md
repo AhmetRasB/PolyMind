@@ -74,8 +74,8 @@ to download new `.dmg` files.
 Requires Rust 1.85+ (rustup), Node 24 and pnpm. On macOS also the Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
-cargo test --workspace
 cd apps/ui && pnpm install && pnpm build && cd ../..   # UI -> apps/ui/dist/control-ui
+cargo test --workspace --locked                         # Rust tests (CI also runs clippy, vitest and the phone client)
 cargo run -p polymind-desktop                           # the desktop app from the checkout
 cd apps/desktop && pnpm install && pnpm tauri build     # a local .app / .dmg under target/release/bundle
 ```

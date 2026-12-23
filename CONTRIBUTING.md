@@ -6,19 +6,37 @@ Build requirements and the crate layout are in the [README](README.md); the arch
 
 ## Build and test
 
+These are the steps CI runs (`.github/workflows/ci.yml`):
+
 ```sh
-cargo test --workspace --locked              # all Rust tests (what CI runs)
-cd apps/ui && pnpm install && pnpm build     # the UI, into apps/ui/dist/control-ui
-cd apps/ui/ui && npx --yes vitest@5.1.2 run  # UI unit tests (vitest is not a dependency; CI pins this version)
+mkdir -p apps/ui/dist/control-ui                                # see the note below
+cargo test --workspace --locked --no-fail-fast                  # all Rust tests
+cargo clippy --workspace --all-targets --locked -- -D warnings  # CI runs this on Linux
+sh scripts/check-release-version.sh "v$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")"
+sh scripts/prepush-check.test.sh                                # tests of the pre-push check
+cd apps/ui && pnpm install --frozen-lockfile
+cd apps/ui/ui && npx --yes vitest@5.1.2 run                     # UI unit tests (vitest is not a dependency; CI pins this version)
+cd apps/ui && pnpm test:remote                                  # phone client unit tests
+cd apps/ui && pnpm build                                        # the UI, into apps/ui/dist/control-ui
+cd apps/ui && pnpm build:remote                                 # the phone client
 ```
 
 - The desktop crate bundles the built UI. To run the Rust tests without building the UI first, create the empty
   folder like CI does: `mkdir -p apps/ui/dist/control-ui`.
-- For a single crate use `cargo test -p <crate>`.
-- Tests must not reach the network or real providers.
+- For a single crate use `cargo test -p <crate>` and `cargo clippy -p <crate> --all-targets --locked -- -D warnings`.
+  Never run `cargo clean`; the target folder may be shared, so if you see "Blocking waiting for file lock", wait.
+- Tests must not reach the network, real providers, the real OS keychain or programs on your `PATH`.
+- Code used only on one OS (for example under `cfg(target_os = "macos")`) must be gated the same way everywhere it is
+  used, or clippy fails on Linux.
+- Before a push, run `sh scripts/prepush-check.sh` (key-shaped strings, a private word list, matching versions).
 - To click through the UI without your real keys, use the demo server (needs the built UI):
   `cargo run -p pm-ui-server --example ui_dev -- --demo --port 18999`. It uses a fake provider and in-memory secrets.
-  Without `--demo` it reads the real OS keychain.
+  Without `--demo` it reads the real OS keychain. Until roadmap tasks S2-12 and S2-13 are done, approving a local
+  runtime install or toggling an MCP server in demo mode can still run real commands, so do not approve those.
+- To test the real desktop app from a browser (debug builds only), start it from a terminal with
+  `POLYMIND_QA_BROWSER=1 cargo run -p polymind-desktop`. The app asks first; if you agree it prints its local link
+  with this run's access token to that terminal once. Anyone with the link can use the app until it quits, so do not
+  share it. Release builds ignore the variable.
 
 ## Where things live
 
@@ -39,6 +57,8 @@ Every text a user can see needs an English and a Turkish version.
 - Notices that the Rust side sends into a chat are translated in `crates/pm-ui-server/src/translate.rs`.
 
 ## Rules for every change
+
+The full rule list, including the git rules, is in [docs/AGENT_RULES.md](docs/AGENT_RULES.md). In short:
 
 - **Licences.** Only add code or dependencies under MIT, Apache-2.0, BSD or a similarly permissive licence. If you port
   or copy code from another project, add it to [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) with a file in

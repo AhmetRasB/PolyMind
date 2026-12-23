@@ -12,6 +12,7 @@
 
 pub mod anthropic;
 pub mod cli_bridge;
+pub mod cli_path;
 pub mod codex_app;
 pub mod gemini;
 pub mod http;

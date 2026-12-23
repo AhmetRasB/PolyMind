@@ -718,10 +718,10 @@
   {
     "id": "brave-search",
     "name": "Brave Search",
-    "description": "Web, local and news search. Needs a Brave Search API key.",
+    "description": "Web, local and news search. Needs a Brave Search API key; Brave now asks for a card at sign-up.",
     "category": "search",
     "replaces": null,
-    "free": true,
+    "free": false,
     "requiresKey": "BRAVE_API_KEY",
     "transport": {
       "type": "stdio",

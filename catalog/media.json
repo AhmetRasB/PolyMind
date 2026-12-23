@@ -1397,6 +1397,8 @@
   "sizes": [],
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
+  "retires": "2027-01-06",
+  "successor": null,
   "default": false,
   "languages": [
    "*"
@@ -1431,6 +1433,8 @@
   "sizes": [],
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
+  "retires": "2027-02-26",
+  "successor": "openai/gpt-transcribe",
   "default": false,
   "languages": [
    "*"
@@ -1448,6 +1452,8 @@
   "sizes": [],
   "signupUrl": "https://platform.openai.com/api-keys",
   "keyNote": "API key",
+  "retires": "2027-02-26",
+  "successor": "openai/gpt-transcribe",
   "default": false,
   "languages": [
    "*"

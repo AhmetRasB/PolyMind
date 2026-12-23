@@ -91,9 +91,39 @@ pub(crate) fn env_key(cfg: &ProviderConfig) -> Option<String> {
 
 pub(crate) fn cli_installed(cfg: &ProviderConfig) -> bool {
     match cfg.cli_command.as_deref() {
-        Some(c) => which::which(c).is_ok(),
+        Some(c) => which::which_in(c, Some(cli_search_path()), std::env::current_dir().unwrap_or_default()).is_ok(),
         None => false,
     }
+}
+
+/// The inherited PATH plus the usual CLI install folders that exist. A Finder-launched app gets only
+/// `/usr/bin:/bin:/usr/sbin:/sbin`, so without this a Homebrew or npm CLI reads "not installed" (S1-25).
+/// Same folders as `pm_providers::cli_path`, which runs the CLI: keep the two lists equal.
+pub(crate) fn cli_search_path() -> std::ffi::OsString {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).filter(|h| !h.is_empty()).map(std::path::PathBuf::from);
+    augment_cli_path(std::env::var_os("PATH").as_deref(), home.as_deref())
+}
+
+pub(crate) fn augment_cli_path(base: Option<&std::ffi::OsStr>, home: Option<&std::path::Path>) -> std::ffi::OsString {
+    use std::path::PathBuf;
+    let mut dirs: Vec<PathBuf> = base.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if cfg!(not(windows)) {
+        extra.extend(["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin"].iter().map(PathBuf::from));
+    }
+    if let Some(h) = home {
+        let home_dirs = [".local/bin", ".cargo/bin", ".bun/bin", ".deno/bin", ".volta/bin", "go/bin", ".npm-global/bin", ".claude/local", "Library/pnpm", ".local/share/pnpm"];
+        extra.extend(home_dirs.iter().map(|d| h.join(d)));
+        if cfg!(windows) {
+            extra.extend(["AppData/Roaming/npm", "AppData/Local/pnpm"].iter().map(|d| h.join(d)));
+        }
+    }
+    for d in extra {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| base.map(std::ffi::OsStr::to_os_string).unwrap_or_default())
 }
 
 /// How a stored key is shown: a long key as its first and last four characters, a shorter one (under 24 characters)
@@ -459,5 +489,44 @@ mod chat_filter_tests {
         // or with metadata that says the answer is audio/image/video
         assert!(!is_chat_model(&model("x/some-model", serde_json::json!(["text", "audio"]))));
         assert!(!is_chat_model(&model("x/other", serde_json::json!(["image"]))));
+    }
+}
+
+#[cfg(test)]
+mod cli_path_tests {
+    use super::augment_cli_path;
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_outside_the_short_launcher_path_counts_as_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("pm-router-cli-path-{}", std::process::id()));
+        let bin = home.join(".local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let cli = bin.join("pm-fake-agent-cli");
+        std::fs::write(&cli, "#!/bin/sh\necho ok\n").unwrap();
+        std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let short = home.join("empty");
+        std::fs::create_dir_all(&short).unwrap();
+        let short = short.into_os_string();
+        let find = |p: &std::ffi::OsStr| which::which_in("pm-fake-agent-cli", Some(p), &home).ok();
+        assert_eq!(find(&short), None);
+        let long = augment_cli_path(Some(&short), Some(&home));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&long).collect();
+        assert_eq!(dirs[0], PathBuf::from(&short), "the inherited PATH stays first");
+        assert!(!dirs.contains(&home.join(".cargo/bin")), "missing folders are not added");
+        assert_eq!(find(&long), Some(cli));
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn no_folder_is_listed_twice() {
+        let home = std::env::temp_dir().join(format!("pm-router-cli-dup-{}", std::process::id()));
+        std::fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let base = std::env::join_paths([home.join(".local/bin")]).unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&augment_cli_path(Some(&base), Some(&home))).collect();
+        assert_eq!(dirs.iter().filter(|d| **d == home.join(".local/bin")).count(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

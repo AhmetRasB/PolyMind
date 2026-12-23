@@ -242,6 +242,61 @@ async fn catalog_is_valid() {
     }
 }
 
+/// True when `text` says a card is needed ("asks for a card", "card required"), not "no card".
+fn needs_card(text: &str) -> bool {
+    let t = text.to_lowercase();
+    t.match_indices("card").any(|(i, _)| !t[..i].ends_with("no ") && !t[..i].ends_with("without a "))
+}
+
+#[test]
+fn card_gated_catalog_entries_are_not_shown_as_free() {
+    assert!(needs_card("Brave now asks for a card at sign-up") && !needs_card("free tier, no card"));
+    let mcp: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../catalog/mcp.json")).unwrap();
+    let brave = mcp.iter().find(|e| e["id"] == "brave-search").unwrap();
+    assert_eq!(brave["free"], false, "Brave Search needs a card now");
+    for e in &mcp {
+        if needs_card(e["description"].as_str().unwrap_or_default()) {
+            assert_eq!(e["free"], false, "{}", e["id"]);
+        }
+    }
+    let providers: Vec<serde_json::Value> = serde_json::from_str(Router::builtin_catalog()).unwrap();
+    for p in &providers {
+        let text = format!("{} {}", p["description"].as_str().unwrap_or_default(), p["freeTierNotes"].as_str().unwrap_or_default());
+        if needs_card(&text) {
+            let shown_free = p["tier"] == "free" && !matches!(p["allowance"].as_str(), Some("trial" | "paid"));
+            assert!(!shown_free, "{} needs a card but is shown as free", p["id"]);
+        }
+    }
+}
+
+#[test]
+fn media_models_with_a_shutdown_date_carry_retires_and_a_known_successor() {
+    let media: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../catalog/media.json")).unwrap();
+    let ids: Vec<&str> = media.iter().filter_map(|e| e["model"].as_str()).collect();
+    let mut dated = 0;
+    for e in &media {
+        let desc = e["description"].as_str().unwrap_or_default();
+        let retires = e["retires"].as_str();
+        if let Some(date) = desc.strip_prefix("Scheduled to shut down ") {
+            assert_eq!(retires, Some(date), "{}", e["model"]);
+        }
+        if let Some(d) = retires {
+            dated += 1;
+            assert!(d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-', "{}: {d}", e["model"]);
+            // `successor` is present (null when there is no drop-in model on the same endpoint)
+            assert!(e.get("successor").is_some(), "{}", e["model"]);
+        }
+        if let Some(s) = e["successor"].as_str() {
+            assert!(ids.contains(&s), "{} names unknown successor {s}", e["model"]);
+            let next = media.iter().find(|x| x["model"] == s).unwrap();
+            assert!(next["retires"].is_null() && next["kind"] == e["kind"], "{s}");
+        }
+    }
+    assert!(dated >= 3);
+    let whisper = media.iter().find(|e| e["model"] == "openai/whisper-1").unwrap();
+    assert_eq!(whisper["successor"], "openai/gpt-transcribe");
+}
+
 #[tokio::test]
 async fn key_rotation_and_cooldown() {
     let (r, calls) = setup(|_, key, _| match key {
@@ -1351,6 +1406,13 @@ async fn a_trial_provider_is_not_free_and_auto_uses_it_only_when_allowed() {
     assert_eq!(st_allowance("groq"), Allowance::Free);
     assert_eq!(st_allowance("cerebras"), Allowance::Trial);
     assert_eq!(st_allowance("openai"), Allowance::Paid);
+    // the public getter Accounts reads gives the same answer, also for a provider with no listed models
+    let terms = |id: &str| r.provider_terms(id).map(|t| (t.allowance, t.experimental, t.media_only));
+    assert_eq!(terms("cerebras"), Some((Allowance::Trial, false, false)));
+    assert_eq!(terms("groq"), Some((Allowance::Free, false, false)));
+    assert_eq!(terms("no-such-provider"), None);
+    assert_eq!(terms("grok-cli").map(|t| t.1), Some(true), "experimental CLI bridge");
+    assert_eq!(terms("fal").map(|t| t.2), Some(true), "media-only provider");
     // trial models are labelled and never free; free and paid ones keep their flags
     assert!(models_of(&r, "cerebras").iter().all(|m| tagged(m, model_label::TRIAL) && !m.free));
     assert!(models_of(&r, "groq").iter().any(|m| m.free && !tagged(m, model_label::TRIAL)));
@@ -1556,4 +1618,71 @@ fn short_keys_show_only_their_last_characters() {
     assert_eq!(mask_key("abcdefgh"), "••••fgh");
     assert_eq!(mask_key("sk-0123456789abcdef"), "••••def");
     assert_eq!(mask_key("gsk_abcdefghijklmnop1234"), "gsk_…1234");
+}
+
+/// S2-94: when routing filters remove every candidate, the error names the filter to turn off.
+#[tokio::test]
+async fn a_routing_dead_end_names_the_blocking_filter() {
+    let (r, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    r.add_key("groq", "a", "k").await.unwrap();
+    r.add_key("openai", "a", "k").await.unwrap();
+    let err = |t: RouteTarget, p: RoutingPrefs| {
+        let r = r.clone();
+        async move { r.chat_stream(&t, &p, req("x"), CancellationToken::new()).await.err().unwrap().to_string() }
+    };
+    let auto = RouteTarget::Auto { tags: vec![] };
+    // an "only" list naming a provider that has nothing usable
+    let e = err(auto.clone(), RoutingPrefs { only: vec!["no-such-provider".into()], ..prefs() }).await;
+    assert!(e.contains("no usable model matches") && e.contains("Blocking routing filter: only."), "{e}");
+    // free-only with a paid model picked
+    let e = err(model_target("openai/gpt-6.3-astra", &[]), RoutingPrefs { free_only: true, ..prefs() }).await;
+    assert!(e.contains("passed the routing filters") && e.contains("Blocking routing filter: free-only."), "{e}");
+    // two filters that each block alone are both named
+    let p = RoutingPrefs { free_only: true, ignore: vec!["openai".into()], ..prefs() };
+    let e = err(model_target("openai/gpt-6.3-astra", &[]), p).await;
+    assert!(e.contains("Blocking routing filter: free-only, ignore.") || e.contains("Blocking routing filter: ignore, free-only."), "{e}");
+    // no filter is to blame: a tag no model has
+    let e = err(RouteTarget::Auto { tags: vec!["no-such-tag".into()] }, RoutingPrefs { only: vec!["groq".into()], ..prefs() }).await;
+    assert!(!e.contains("Blocking routing filter"), "{e}");
+}
+
+/// S1-30: a saved key the keychain does not give back is "could not be read", never "add a key".
+#[tokio::test]
+async fn a_saved_key_the_keychain_cannot_read_is_not_reported_as_missing() {
+    #[derive(Default)]
+    struct Lockable(MemorySecrets, std::sync::atomic::AtomicBool);
+    #[async_trait]
+    impl SecretStore for Lockable {
+        async fn get(&self, p: &str, l: &str) -> Option<String> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
+            self.0.get(p, l).await
+        }
+        async fn set(&self, p: &str, l: &str, s: &str) -> Result<(), String> {
+            self.0.set(p, l, s).await
+        }
+        async fn delete(&self, p: &str, l: &str) -> Result<(), String> {
+            self.0.delete(p, l).await
+        }
+    }
+    let secrets = Arc::new(Lockable::default());
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let r = Router::build(Arc::new(MemStore::default()), secrets.clone(), factory, Router::builtin_catalog(), false).await.unwrap();
+    r.add_key("groq", "a", "gsk_abcdefghijklmnop").await.unwrap();
+    secrets.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let p = RoutingPrefs { only: vec!["groq".into()], ..prefs() };
+    let e = r.chat_stream(&model_target("groq/openai/gpt-oss-120b", &[]), &p, req("x"), CancellationToken::new()).await.err().unwrap();
+    let text = e.to_string();
+    assert!(matches!(e, ProviderError::Auth { .. }), "{e:?}");
+    assert!(text.contains("could not be read from the system keychain"), "{text}");
+    assert!(!text.contains("Add an API key"), "{text}");
+    // the Accounts test says the same (health detail with a stable code)
+    let st = r.test_provider("groq").await.unwrap();
+    assert_eq!(st.health, ProviderHealth::NoKey);
+    assert_eq!(st.last_error.as_deref(), Some(crate::KEY_UNREADABLE));
+    // with no key at all the old advice stays
+    let (r2, _c) = setup(|_, _, _| Behavior::Ok("x")).await;
+    let e = r2.chat_stream(&model_target("openai/gpt-6.3-astra", &[]), &RoutingPrefs { only: vec!["openai".into()], ..prefs() }, req("x"), CancellationToken::new()).await.err().unwrap();
+    assert!(!e.to_string().contains("keychain"), "{e}");
 }

@@ -3674,7 +3674,7 @@
     "auth": "none",
     "signupUrl": "https://github.com/ggml-org/llama.cpp",
     "docsUrl": "https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md",
-    "description": "Local models through llama.cpp's llama-server.",
+    "description": "Local models through llama.cpp's llama-server. Start it with --port 9931; its own default, 8080, is used by the Whisper server.",
     "defaultModels": [],
     "baseUrl": "http://localhost:9931/v1"
   },

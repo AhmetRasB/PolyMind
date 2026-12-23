@@ -451,6 +451,8 @@ async fn spawn_conn(program: &PathBuf) -> Result<Arc<Conn>, String> {
             cmd.env(k, v);
         }
     }
+    // codex is a Node script: it needs `node`, which a Finder-launched app's PATH does not have
+    cmd.env("PATH", crate::cli_path::augmented_path());
     #[cfg(windows)]
     cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
     let mut child = cmd.spawn().map_err(|e| format!("cannot start {} app-server: {e}", program.display()))?;

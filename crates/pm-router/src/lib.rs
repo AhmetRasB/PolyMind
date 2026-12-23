@@ -31,6 +31,20 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 /// A sign-in CLI check runs the tool (`--version`, `auth status`): slower than an HTTP probe.
 const CLI_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Health detail of a provider whose saved key the keychain did not give back (locked, access denied).
+pub const KEY_UNREADABLE: &str = "key_unreadable: the saved key could not be read from the system keychain";
+
+/// Catalog terms of one provider (see [`Router::provider_terms`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderTerms {
+    /// `free`, `trial` or `paid`.
+    pub allowance: Allowance,
+    /// An experimental CLI bridge: labelled, never used by Auto.
+    pub experimental: bool,
+    /// Only holds a key for media models (Studio); no chat models.
+    pub media_only: bool,
+}
+
 /// The model router. Implements [`ModelRouter`].
 pub struct Router {
     pub(crate) store: Arc<dyn Store>,
@@ -484,6 +498,15 @@ impl Router {
         diff
     }
 
+    /// A provider's catalog terms as the router applies them: catalog extras for builtin providers, else what the
+    /// tier implies. `None` for an unknown id. Lets Accounts badge a provider that has no listed models without
+    /// reading the catalog again (S1-60), and label media-only providers (S2-127).
+    pub fn provider_terms(&self, provider_id: &str) -> Option<ProviderTerms> {
+        let st = self.st.read().unwrap();
+        let cfg = st.config(provider_id)?;
+        Some(ProviderTerms { allowance: st.allowance(&cfg), experimental: st.is_experimental(&cfg), media_only: st.is_media_only(&cfg) })
+    }
+
     /// Models a live listing stopped showing (`provider/model`, since when, unix ms), newest first.
     pub fn delisted_models(&self) -> Vec<(String, i64)> {
         let st = self.st.read().unwrap();
@@ -586,11 +609,12 @@ impl Router {
             None if need_key => {
                 self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::NoKey, None));
             }
-            None | Some(None) => {
-                self.st.write().unwrap().health.insert(
-                    cfg.id.clone(),
-                    (ProviderHealth::NoKey, Some("stored secret is missing".into())),
-                );
+            None => {
+                self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::NoKey, None));
+            }
+            Some(None) => {
+                // a key is saved but the keychain did not give it back (S1-30): say so, not just "no key"
+                self.st.write().unwrap().health.insert(cfg.id.clone(), (ProviderHealth::NoKey, Some(KEY_UNREADABLE.into())));
             }
             Some(Some(cred)) => {
                 let provider = self.factory.build(&cfg, cred.secret.clone());

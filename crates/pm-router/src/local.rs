@@ -36,11 +36,12 @@ const SPECS: &[Spec] = &[
     Spec {
         id: "llamacpp",
         name: "llama.cpp server",
-        default_base: "http://localhost:8080/v1",
+        // not llama-server's own 8080: the Whisper server uses that port (pm-local whisper.rs)
+        default_base: "http://localhost:9931/v1",
         install_url: "https://github.com/ggml-org/llama.cpp/releases",
     },
     Spec { id: "vllm", name: "vLLM", default_base: "http://localhost:8000/v1", install_url: "https://docs.vllm.ai/en/latest/getting_started/installation.html" },
-    Spec { id: "jan", name: "Jan", default_base: "http://localhost:1337/v1", install_url: "https://jan.ai" },
+    Spec { id: "jan", name: "Jan", default_base: "http://127.0.0.1:1337/v1", install_url: "https://jan.ai" },
 ];
 
 fn env_dir(var: &str) -> Option<PathBuf> {
@@ -297,5 +298,18 @@ mod target_tests {
         ids.sort();
         ids.dedup();
         assert_eq!(ids.len(), n);
+    }
+
+    #[test]
+    fn known_runtime_defaults_match_the_catalog() {
+        // one default per runtime: the probe fallback and the catalog entry must agree
+        let cfgs: Vec<ProviderConfig> = serde_json::from_str(crate::Router::builtin_catalog()).unwrap();
+        for s in super::SPECS {
+            let c = cfgs.iter().find(|c| c.id == s.id).unwrap_or_else(|| panic!("{} missing from the catalog", s.id));
+            assert_eq!(c.base_url.as_deref(), Some(s.default_base), "{}", s.id);
+        }
+        let llama = super::SPECS.iter().find(|s| s.id == "llamacpp").unwrap();
+        // llama-server's own default, 8080, is where the Whisper server listens
+        assert!(!llama.default_base.contains(":8080"), "{}", llama.default_base);
     }
 }

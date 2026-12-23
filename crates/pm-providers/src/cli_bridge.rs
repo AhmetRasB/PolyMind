@@ -155,8 +155,9 @@ fn classify_stderr(stderr: &str, code: Option<i32>) -> ProviderError {
     classify_message(&tail)
 }
 
+/// Find a CLI on the augmented PATH, so it is also found when the app was started from Finder (S1-25).
 fn resolve(command: &str) -> Result<PathBuf, ProviderError> {
-    which::which(command).map_err(|_| ProviderError::Unsupported { message: format!("'{command}' CLI not found in PATH (install it and log in)") })
+    crate::cli_path::resolve(command).ok_or_else(|| ProviderError::Unsupported { message: format!("'{command}' CLI not found in PATH (install it and log in)") })
 }
 
 /// Environment variables forwarded to coding-agent CLIs (everything else is dropped, so a CLI -- or a prompt-injected
@@ -191,6 +192,8 @@ fn make_command(program: &Path, args: &[String], cwd: Option<&Path>) -> Command 
             c.env(k, v);
         }
     }
+    // a CLI that is a Node script needs `node`, which a Finder-launched app's PATH does not have
+    c.env("PATH", crate::cli_path::augmented_path());
     if let Some(d) = cwd {
         c.current_dir(d);
     }

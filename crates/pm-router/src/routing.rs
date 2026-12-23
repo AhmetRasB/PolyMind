@@ -161,6 +161,58 @@ fn passes(m: &ModelInfo, prefs: &RoutingPrefs, needs: &Needs) -> bool {
     true
 }
 
+/// Names the routing filters that removed every candidate (S2-94): each active filter that, turned off alone,
+/// leaves a candidate; else all active filters when only turning them all off does. `found(prefs)` says whether
+/// routing with those prefs has a candidate. Empty when no filter is to blame (no provider, no key, no model).
+/// Names: `only`, `ignore`, `free-only`, `capabilities`. A cost cap is not named (no money wording in the app).
+pub(crate) fn blocking_filters(prefs: &RoutingPrefs, needs: &Needs, found: impl Fn(&RoutingPrefs) -> bool) -> Vec<&'static str> {
+    type Relax = fn(&mut RoutingPrefs);
+    let mut active: Vec<(&'static str, Relax)> = Vec::new();
+    if !prefs.only.is_empty() {
+        active.push(("only", |p| p.only.clear()));
+    }
+    if !prefs.ignore.is_empty() {
+        active.push(("ignore", |p| p.ignore.clear()));
+    }
+    if prefs.free_only {
+        active.push(("free-only", |p| p.free_only = false));
+    }
+    if prefs.require_capabilities && (needs.tools || needs.vision) {
+        active.push(("capabilities", |p| p.require_capabilities = false));
+    }
+    let alone: Vec<&'static str> = active
+        .iter()
+        .filter(|(_, relax)| {
+            let mut p = prefs.clone();
+            relax(&mut p);
+            found(&p)
+        })
+        .map(|(name, _)| *name)
+        .collect();
+    if !alone.is_empty() || active.len() < 2 {
+        return alone;
+    }
+    let mut p = prefs.clone();
+    for (_, relax) in &active {
+        relax(&mut p);
+    }
+    if found(&p) {
+        active.iter().map(|(name, _)| *name).collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// `" Blocking routing filter: only, free-only."`, or empty (see [`blocking_filters`]).
+fn blocking_filter_note(prefs: &RoutingPrefs, needs: &Needs, found: impl Fn(&RoutingPrefs) -> bool) -> String {
+    let names = blocking_filters(prefs, needs, found);
+    if names.is_empty() {
+        String::new()
+    } else {
+        format!(" Blocking routing filter: {}.", names.join(", "))
+    }
+}
+
 fn has_tag(m: &ModelInfo, tag: &str) -> bool {
     m.tags.iter().any(|t| t == tag)
 }
@@ -788,9 +840,12 @@ impl Router {
         let needs = Needs::of(&req);
         let mut prefs = prefs.clone();
 
+        // the requested models before the routing filters, to name the filter that removed them all
+        let mut requested: Vec<ModelRef> = Vec::new();
         let (list, explicit): (Vec<ModelRef>, bool) = match target {
             RouteTarget::Model { model, fallbacks } => {
                 let chain: Vec<ModelRef> = std::iter::once(model.clone()).chain(fallbacks.iter().cloned()).collect();
+                requested = chain.clone();
                 (self.filter_explicit(chain, &prefs, &needs), true)
             }
             RouteTarget::Auto { tags } => (self.auto_candidates(tags, &prefs, &needs), false),
@@ -812,6 +867,7 @@ impl Router {
                 if req.max_tokens.is_none() {
                     req.max_tokens = preset.max_tokens;
                 }
+                requested = preset.models.clone();
                 (self.filter_explicit(preset.models.clone(), &prefs, &needs), true)
             }
         };
@@ -827,12 +883,16 @@ impl Router {
         if list.is_empty() {
             let why = match target {
                 RouteTarget::Auto { tags } => format!(
-                    "no usable model matches tags {tags:?}{}{}. Enable a provider and add a key (or start a local runtime) in Settings.{}",
+                    "no usable model matches tags {tags:?}{}{}. Enable a provider and add a key (or start a local runtime) in Settings.{}{}",
                     if needs.tools { " + tool support" } else { "" },
                     if needs.vision { " + vision" } else { "" },
-                    self.auto_left_out_hint(tags, &prefs)
+                    self.auto_left_out_hint(tags, &prefs),
+                    blocking_filter_note(&prefs, &needs, |p| !self.auto_candidates(tags, p, &needs).is_empty()),
                 ),
-                _ => "none of the requested models passed the routing filters (only/ignore/free-only/capabilities)".to_string(),
+                _ => format!(
+                    "none of the requested models passed the routing filters (only/ignore/free-only/capabilities){}",
+                    blocking_filter_note(&prefs, &needs, |p| !self.filter_explicit(requested.clone(), p, &needs).is_empty()),
+                ),
             };
             return Err(ProviderError::ModelNotFound { message: why });
         }
@@ -1056,6 +1116,15 @@ impl Router {
             }
             None if tried.iter().any(|t| t.contains("no longer available")) && !tried.iter().any(|t| t.contains("no usable key")) => {
                 ProviderError::ModelNotFound { message: format!("{summary}. Pick another model.") }
+            }
+            // S1-30: a key is saved but the keychain did not give it back (locked, access denied). "Add a key" would be
+            // wrong: the user has one.
+            None if tried.iter().any(|t| t.contains("stored key secret missing")) && !tried.iter().any(|t| t.contains("no usable key")) => {
+                ProviderError::Auth {
+                    message: format!(
+                        "{summary}. The saved key could not be read from the system keychain; unlock the keychain or allow Polymind to read it, or add the key again in Settings."
+                    ),
+                }
             }
             None => ProviderError::Auth {
                 message: format!("{summary}. Add an API key for one of these providers in Settings."),

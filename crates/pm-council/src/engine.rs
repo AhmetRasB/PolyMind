@@ -129,18 +129,18 @@ impl CoderPool {
         (old, self.current().clone())
     }
 
-    /// `swap_to_next(reason)` + the swap notice.
-    pub fn swap_to_next(&mut self, reason: &str, lang: Lang, events: &CouncilEvents) -> Member {
+    /// `swap_to_next(reason)` + the swap notice. `reason` gives the reason in a language (S2-174).
+    pub fn swap_to_next(&mut self, reason: impl Fn(Lang) -> String, lang: Lang, events: &CouncilEvents) -> Member {
         let (old, new) = self.advance();
-        events.emit(CouncilEvent::CoderSwapped { from: old.name(), to: new.name(), reason: reason.to_string() });
-        events.message(
-            "warn",
+        events.emit_in(lang, |l| CouncilEvent::CoderSwapped { from: old.name(), to: new.name(), reason: reason(l) });
+        events.message_in("warn", lang, |l| {
+            let reason = reason(l);
             t(
-                lang,
+                l,
                 format!("⚠️ {reason}\n\n🔄 Developer Swapped: {} ➔ {}", old.name(), new.name()),
                 format!("⚠️ {reason}\n\n🔄 Geliştirici Değiştirildi: {} ➔ {}", old.name(), new.name()),
-            ),
-        );
+            )
+        });
         new
     }
 }
@@ -484,19 +484,20 @@ impl PlanExecutor {
         true
     }
 
-    fn finish(&self, events: &CouncilEvents, mut o: ExecutionOutcome, msg: String) -> ExecutionOutcome {
-        o.message = msg.clone();
+    /// Ends the run: `msg` gives the closing text in a language; the outcome keeps it in `lang`.
+    fn finish(&self, events: &CouncilEvents, mut o: ExecutionOutcome, lang: Lang, msg: impl Fn(Lang) -> String) -> ExecutionOutcome {
+        o.message = msg(lang);
         if o.status.is_empty() {
             o.status = if o.cancelled { "cancelled" } else if o.success { "completed" } else { "failed" }.to_string();
         }
-        events.emit(CouncilEvent::Finished { mode: "execute".into(), success: o.success, message: msg, status: o.status.clone() });
+        events.emit_in(lang, |l| CouncilEvent::Finished { mode: "execute".into(), success: o.success, message: msg(l), status: o.status.clone() });
         o
     }
 
     fn cancelled(&self, events: &CouncilEvents, mut o: ExecutionOutcome, lang: Lang) -> ExecutionOutcome {
         o.success = false;
         o.cancelled = true;
-        self.finish(events, o, t(lang, "Execution cancelled.", "Uygulama iptal edildi."))
+        self.finish(events, o, lang, |l| t(l, "Execution cancelled.", "Uygulama iptal edildi."))
     }
 
     /// Execute the 5-stage autonomous pipeline.
@@ -520,12 +521,12 @@ impl PlanExecutor {
         let mut out = ExecutionOutcome::new();
         let cfg = self.role_config.clone();
 
-        events.emit(CouncilEvent::Started {
+        events.emit_in(lang, |l| CouncilEvent::Started {
             mode: "execute".into(),
             project_name: project_name.into(),
             project_path: project_path.into(),
             message: t(
-                lang,
+                l,
                 format!(
                     "🚀 Autonomous Plan Execution Pipeline Starting\nProject: {project_name}\nDirectory: {project_path}\nCoder: {} | Reviewer: {} | Tester: {}\n\n1. Code Implementation ➔ 2. Code Review (Loop) ➔ 3. Test Suite ➔ 4. UI Build Check ➔ 5. Deploy",
                     cfg.coder.to_uppercase(),
@@ -553,15 +554,15 @@ impl PlanExecutor {
             let max_review_attempts: u32 = 3;
             let mut current_feedback = String::new();
 
-            events.message("info", t(lang, "═══ [1/5] CODE IMPLEMENTATION STAGE ═══", "═══ [1/5] KOD YAZMA AŞAMASI ═══"));
-            events.message("info", t(lang, format!("Active Developer: {} ({})", coder.name(), coder.provider()), format!("Aktif Geliştirici: {} ({})", coder.name(), coder.provider())));
+            events.message_in("info", lang, |l| t(l, "═══ [1/5] CODE IMPLEMENTATION STAGE ═══", "═══ [1/5] KOD YAZMA AŞAMASI ═══"));
+            events.message_in("info", lang, |l| t(l, format!("Active Developer: {} ({})", coder.name(), coder.provider()), format!("Aktif Geliştirici: {} ({})", coder.name(), coder.provider())));
 
             while review_attempt <= max_review_attempts {
                 if cancel.is_cancelled() {
                     return self.cancelled(events, out, lang);
                 }
                 let cn = coder.name();
-                let (code_prompt, status_msg) = if review_attempt == 1 && current_feedback.is_empty() {
+                let (code_prompt, fixing) = if review_attempt == 1 && current_feedback.is_empty() {
                     (
                         t(
                             lang,
@@ -586,7 +587,7 @@ impl PlanExecutor {
                                  İşlem bitince hangi dosyaları düzenlediğini ve yaptığın değişiklikleri listele."
                             ),
                         ),
-                        t(lang, format!("💻 {cn} is applying the plan and writing code to files..."), format!("💻 {cn} planı dosyalara uyguluyor ve kod yazıyor...")),
+                        None,
                     )
                 } else {
                     (
@@ -605,21 +606,25 @@ impl PlanExecutor {
                                  TALİMAT: Lütfen ilgili dosyaları açarak bu hataları doğrudan DÜZELT ve kodları güncelle."
                             ),
                         ),
-                        t(
-                            lang,
-                            format!("🔧 {cn} is fixing review findings (Attempt {review_attempt}/{max_review_attempts})..."),
-                            format!("🔧 {cn} inceleme bulgularını düzeltiyor (Deneme {review_attempt}/{max_review_attempts})..."),
-                        ),
+                        Some(review_attempt),
                     )
                 };
-                events.emit(CouncilEvent::PhaseStarted {
+                let status_msg = |l: Lang| match fixing {
+                    None => t(l, format!("💻 {cn} is applying the plan and writing code to files..."), format!("💻 {cn} planı dosyalara uyguluyor ve kod yazıyor...")),
+                    Some(n) => t(
+                        l,
+                        format!("🔧 {cn} is fixing review findings (Attempt {n}/{max_review_attempts})..."),
+                        format!("🔧 {cn} inceleme bulgularını düzeltiyor (Deneme {n}/{max_review_attempts})..."),
+                    ),
+                };
+                events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                     phase: 1,
-                    name: t(lang, "Code Implementation", "Kod Yazımı"),
+                    name: t(l, "Code Implementation", "Kod Yazımı"),
                     attempt: review_attempt,
                     max_attempts: max_review_attempts,
                     agent_id: coder.id(),
                     agent_name: cn.clone(),
-                    message: status_msg,
+                    message: status_msg(l),
                 });
                 let mut code_resp = self.exec(&coder, &code_prompt, path, true, "coder", lang, cancel).await;
                 if cancel.is_cancelled() && !code_resp.usable() {
@@ -631,23 +636,23 @@ impl PlanExecutor {
                 }
                 if self.write_denied_for(&coder, path) {
                     // One refusal ends the run: asking again for every retry or developer swap only produces more cards.
-                    let msg = t(
-                        lang,
+                    let msg = |l: Lang| t(
+                        l,
                         "Write access was not allowed, so nothing was changed. The run stopped here.",
                         "Yazma izni verilmedi, bu yüzden hiçbir şey değiştirilmedi. Çalıştırma burada durdu.",
                     );
-                    events.message("warn", msg.clone());
+                    events.message_in("warn", lang, msg);
                     out.write_denied = true;
                     out.success = false;
-                    return self.finish(events, out, msg);
+                    return self.finish(events, out, lang, msg);
                 }
                 if !code_resp.usable() {
                     // The developer itself failed (not installed, signed out, crashed, timed out): there is nothing to
                     // review, and it is not a review verdict. Hand over to the next developer, if there is one.
                     let why = code_resp.error.clone().unwrap_or_default();
-                    events.message(
+                    events.message_in(
                         "error",
-                        t(lang, format!("✗ {cn} could not carry out the plan. {why}"), format!("✗ {cn} planı uygulayamadı. {why}")),
+                        lang, |l| t(l, format!("✗ {cn} could not carry out the plan. {why}"), format!("✗ {cn} planı uygulayamadı. {why}")),
                     );
                     current_feedback = why;
                     break;
@@ -655,10 +660,10 @@ impl PlanExecutor {
 
                 let (status_text, diff_text) = get_git_diff_summary(path, lang).await;
                 events.emit(CouncilEvent::ModifiedFiles { status: status_text.clone() });
-                events.message(
+                events.message_in(
                     "info",
-                    t(
-                        lang,
+                    lang, |l| t(
+                        l,
                         format!("📂 Modified Files:\n{}", if status_text.is_empty() { "No changed or new files found in git" } else { &status_text }),
                         format!("📂 Değiştirilen Dosyalar:\n{}", if status_text.is_empty() { "Git'te değişen ya da yeni dosya bulunamadı" } else { &status_text }),
                     ),
@@ -673,21 +678,21 @@ impl PlanExecutor {
                 let mut reviewed: Option<(Member, AgentResponse)> = None;
                 for reviewer in candidates.iter().take(3) {
                     let rn = reviewer.name();
-                    let status_msg = t(
-                        lang,
+                    let status_msg = |l: Lang| t(
+                        l,
                         format!("═══ [2/5] CODE REVIEW ({rn} - Attempt {review_attempt}/{max_review_attempts}) ═══"),
                         format!("═══ [2/5] KOD İNCELEMESİ ({rn} - Deneme {review_attempt}/{max_review_attempts}) ═══"),
                     );
                     // the stage header in the run log too, like the other stages
-                    events.message("info", status_msg.clone());
-                    events.emit(CouncilEvent::PhaseStarted {
+                    events.message_in("info", lang, status_msg);
+                    events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                         phase: 2,
-                        name: "Code Review".to_string(),
+                        name: t(l, "Code Review", "Kod İncelemesi"),
                         attempt: review_attempt,
                         max_attempts: max_review_attempts,
                         agent_id: reviewer.id(),
                         agent_name: rn.clone(),
-                        message: status_msg,
+                        message: status_msg(l),
                     });
                     let changes = if diff_text.is_empty() { head(&code_resp.content, 4000) } else { head(&diff_text, 6000) };
                     let review_prompt = t(
@@ -717,7 +722,7 @@ impl PlanExecutor {
                              Eğer kod doğru, eksiksiz ve sorunsuzsa ilk satıra 'STATUS: APPROVED' yaz."
                         ),
                     );
-                    events.message("info", t(lang, format!("🔍 {rn} is reviewing the code..."), format!("🔍 {rn} kodu denetliyor...")));
+                    events.message_in("info", lang, |l| t(l, format!("🔍 {rn} is reviewing the code..."), format!("🔍 {rn} kodu denetliyor...")));
                     let mut review_resp = self.exec(reviewer, &review_prompt, path, false, "reviewer", lang, cancel).await;
                     if cancel.is_cancelled() && !review_resp.usable() {
                         review_resp.cancelled = true;
@@ -741,18 +746,18 @@ impl PlanExecutor {
                         unavailable: true,
                         error: Some(why.clone()),
                     });
-                    events.message(
+                    events.message_in(
                         "warn",
-                        t(lang, format!("Reviewer {rn} is unavailable. {why}"), format!("İnceleyici {rn} kullanılamıyor. {why}")),
+                        lang, |l| t(l, format!("Reviewer {rn} is unavailable. {why}"), format!("İnceleyici {rn} kullanılamıyor. {why}")),
                     );
                 }
                 let Some((reviewer, review_resp)) = reviewed else {
                     review_skipped = true;
                     code_approved = true;
-                    events.message(
+                    events.message_in(
                         "warn",
-                        t(
-                            lang,
+                        lang, |l| t(
+                            l,
                             "No reviewer was available, so the code was not reviewed. Continuing with the tests.",
                             "Kullanılabilir bir inceleyici yoktu, bu yüzden kod incelenmedi. Testlerle devam ediliyor.",
                         ),
@@ -773,10 +778,10 @@ impl PlanExecutor {
                     error: None,
                 });
                 if approved {
-                    events.message(
+                    events.message_in(
                         "success",
-                        t(
-                            lang,
+                        lang, |l| t(
+                            l,
                             format!("✓ Code Review APPROVED!\nReviewer: {rn}\nAttempt: {review_attempt}/{max_review_attempts}"),
                             format!("✓ Kod incelemesi onaylandı!\nİnceleyen: {rn}\nDeneme: {review_attempt}/{max_review_attempts}"),
                         ),
@@ -784,10 +789,10 @@ impl PlanExecutor {
                     code_approved = true;
                     break;
                 } else {
-                    events.message(
+                    events.message_in(
                         "error",
-                        t(
-                            lang,
+                        lang, |l| t(
+                            l,
                             format!("✗ Code Review Rejected (Attempt {review_attempt}/{max_review_attempts})"),
                             format!("✗ Kod incelemesi reddedildi (Deneme {review_attempt}/{max_review_attempts})"),
                         ),
@@ -805,7 +810,7 @@ impl PlanExecutor {
                 }
                 let fb = head(&current_feedback, 200);
                 coder = self.coder_pool.swap_to_next(
-                    &t(lang, format!("The developer's work was not approved. Last feedback: {fb}"), format!("Geliştiricinin işi onaylanmadı. Son geri bildirim: {fb}")),
+                    |l| t(l, format!("The developer's work was not approved. Last feedback: {fb}"), format!("Geliştiricinin işi onaylanmadı. Son geri bildirim: {fb}")),
                     lang,
                     events,
                 );
@@ -813,16 +818,16 @@ impl PlanExecutor {
         }
 
         if !code_approved {
-            let msg = t(lang, "ERROR: Code implementation and review reached maximum retry limit.", "HATA: Kod yazma ve inceleme en fazla deneme sayısına ulaştı.");
-            events.message("error", msg.clone());
+            let msg = |l: Lang| t(l, "ERROR: Code implementation and review reached maximum retry limit.", "HATA: Kod yazma ve inceleme en fazla deneme sayısına ulaştı.");
+            events.message_in("error", lang, msg);
             out.success = false;
-            return self.finish(events, out, msg);
+            return self.finish(events, out, lang, msg);
         }
         out.code_approved = !review_skipped;
         out.review_skipped = review_skipped;
 
         // ============ STAGE 3: TEST SUITE CREATION & EXECUTION (max 3 retries / swap) ============
-        events.message("info", t(lang, "═══ [3/5] TEST WRITING & EXECUTION STAGE ═══", "═══ [3/5] TEST YAZMA VE ÇALIŞTIRMA AŞAMASI ═══"));
+        events.message_in("info", lang, |l| t(l, "═══ [3/5] TEST WRITING & EXECUTION STAGE ═══", "═══ [3/5] TEST YAZMA VE ÇALIŞTIRMA AŞAMASI ═══"));
         let test_cmd = detect_test_command(path);
         let mut test_approved = false;
         let mut test_attempt: u32 = 1;
@@ -868,14 +873,14 @@ impl PlanExecutor {
                     format!("\n\nÖnceki test çalıştırmasında alınan hatalar:\n{test_feedback}\nLütfen hem kodu hem testleri buna göre düzelt."),
                 ));
             }
-            events.emit(CouncilEvent::PhaseStarted {
+            events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                 phase: 3,
-                name: t(lang, "Tests", "Test"),
+                name: t(l, "Tests", "Test"),
                 attempt: test_attempt,
                 max_attempts: max_test_attempts,
                 agent_id: test_engineer.id(),
                 agent_name: ten.clone(),
-                message: t(lang, format!("🧪 {ten} is writing/updating test cases..."), format!("🧪 {ten} test kodlarını yazıyor/güncelliyor...")),
+                message: t(l, format!("🧪 {ten} is writing/updating test cases..."), format!("🧪 {ten} test kodlarını yazıyor/güncelliyor...")),
             });
             let mut test_write_resp = self.exec(&test_engineer, &test_prompt, path, true, "tester", lang, cancel).await;
             if cancel.is_cancelled() && !test_write_resp.usable() {
@@ -889,7 +894,7 @@ impl PlanExecutor {
             }
 
             if let Some(cmd) = &test_cmd {
-                events.message("info", t(lang, format!("⚙️ Running Tests: {cmd}"), format!("⚙️ Testler çalıştırılıyor: {cmd}")));
+                events.message_in("info", lang, |l| t(l, format!("⚙️ Running Tests: {cmd}"), format!("⚙️ Testler çalıştırılıyor: {cmd}")));
                 match self.run_gated("run_tests", cmd, path, self.env.test_timeout, cancel).await {
                     Gated::Denied => {
                         events.emit(CouncilEvent::TestResult {
@@ -902,7 +907,7 @@ impl PlanExecutor {
                             max_attempts: max_test_attempts,
                             not_available: false,
                         });
-                        events.message("warn", t(lang, "Test run was not confirmed; test stage skipped.", "Test çalıştırma onaylanmadı; test aşaması atlandı."));
+                        events.message_in("warn", lang, |l| t(l, "Test run was not confirmed; test stage skipped.", "Test çalıştırma onaylanmadı; test aşaması atlandı."));
                         tests_denied = true;
                         test_approved = true;
                         break;
@@ -922,10 +927,10 @@ impl PlanExecutor {
                                 max_attempts: max_test_attempts,
                                 not_available: true,
                             });
-                            events.message(
+                            events.message_in(
                                 "warn",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("Test command not available ({cmd}). The tests were not run."),
                                     format!("Test komutu bulunamadı ({cmd}). Testler çalıştırılmadı."),
                                 ),
@@ -945,10 +950,10 @@ impl PlanExecutor {
                                 max_attempts: max_test_attempts,
                                 not_available: false,
                             });
-                            events.message(
+                            events.message_in(
                                 "success",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("✓ All Tests Passed!\n\nCommand: {cmd}\nOutput:\n{}", tail(&test_output, 1500)),
                                     format!("✓ Testler Başarıyla Geçti!\n\nKomut: {cmd}\nÇıktı:\n{}", tail(&test_output, 1500)),
                                 ),
@@ -967,10 +972,10 @@ impl PlanExecutor {
                                 max_attempts: max_test_attempts,
                                 not_available: false,
                             });
-                            events.message(
+                            events.message_in(
                                 "error",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("✗ Tests Failed (Exit Code: {})\n\n{}", run.code, tail(&test_output, 2000)),
                                     format!("✗ Testler Başarısız Oldu (Çıkış Kodu: {})\n\n{}", run.code, tail(&test_output, 2000)),
                                 ),
@@ -981,7 +986,7 @@ impl PlanExecutor {
                     }
                     Gated::Done(Err(e)) => {
                         let et = proc_err_text(&e, cmd, secs);
-                        events.message("warn", t(lang, format!("Exception while running tests: {et}"), format!("Test çalıştırılırken istisna oluştu: {et}")));
+                        events.message_in("warn", lang, |l| t(l, format!("Exception while running tests: {et}"), format!("Test çalıştırılırken istisna oluştu: {et}")));
                         // the next tester / the fixing developer must see why the run failed (not an empty block)
                         test_feedback = et;
                         test_attempt += 1;
@@ -998,9 +1003,9 @@ impl PlanExecutor {
                     max_attempts: max_test_attempts,
                     not_available: false,
                 });
-                events.message(
+                events.message_in(
                     "info",
-                    t(lang, "No automated test runner detected; static verification passed.", "Otomatik test komutu bulunamadı; statik test ve doğrulama onaylandı kabul ediliyor."),
+                    lang, |l| t(l, "No automated test runner detected; static verification passed.", "Otomatik test komutu bulunamadı; statik test ve doğrulama onaylandı kabul ediliyor."),
                 );
                 test_approved = true;
                 break;
@@ -1012,25 +1017,25 @@ impl PlanExecutor {
             let fb = head(&test_feedback, 200);
             let swapped = self.coder_pool.candidates.len() > 1;
             if swapped {
-                coder = self.coder_pool.swap_to_next(&t(lang, format!("Tests failed after 3 attempts: {fb}"), format!("Testler 3 denemede geçmedi: {fb}")), lang, events);
+                coder = self.coder_pool.swap_to_next(|l| t(l, format!("Tests failed after 3 attempts: {fb}"), format!("Testler 3 denemede geçmedi: {fb}")), lang, events);
             }
             let cn = coder.name();
-            events.message(
+            events.message_in(
                 "warn",
-                if swapped {
-                    t(lang, format!("New Coder ({cn}) is stepping in to resolve test failures..."), format!("Yeni Coder ({cn}) test hatalarını çözmek için devreye giriyor..."))
+                lang, |l| if swapped {
+                    t(l, format!("New Coder ({cn}) is stepping in to resolve test failures..."), format!("Yeni Coder ({cn}) test hatalarını çözmek için devreye giriyor..."))
                 } else {
-                    t(lang, format!("{cn} is stepping in to resolve test failures..."), format!("{cn} test hatalarını çözmek için devreye giriyor..."))
+                    t(l, format!("{cn} is stepping in to resolve test failures..."), format!("{cn} test hatalarını çözmek için devreye giriyor..."))
                 },
             );
-            events.emit(CouncilEvent::PhaseStarted {
+            events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                 phase: 3,
-                name: t(lang, "Test fix", "Test düzeltme"),
+                name: t(l, "Test fix", "Test düzeltme"),
                 attempt: 1,
                 max_attempts: 1,
                 agent_id: coder.id(),
                 agent_name: cn.clone(),
-                message: t(lang, format!("🔧 {cn} is resolving test failures..."), format!("🔧 {cn} test hatalarını gideriyor...")),
+                message: t(l, format!("🔧 {cn} is resolving test failures..."), format!("🔧 {cn} test hatalarını gideriyor...")),
             });
             let fix_resp = self
                 .exec(
@@ -1059,11 +1064,11 @@ impl PlanExecutor {
         }
 
         // ============ STAGE 4: UI / FRONTEND BUILD CHECK (max 3 retries) ============
-        events.message("info", t(lang, "═══ [4/5] UI & FRONTEND BUILD VERIFICATION ═══", "═══ [4/5] ARAYÜZ DERLEME DOĞRULAMASI ═══"));
+        events.message_in("info", lang, |l| t(l, "═══ [4/5] UI & FRONTEND BUILD VERIFICATION ═══", "═══ [4/5] ARAYÜZ DERLEME DOĞRULAMASI ═══"));
         let ui_cmd = detect_ui_build_command(path);
 
         if let Some(ui_cmd) = &ui_cmd {
-            events.message("info", t(lang, format!("📱 UI Build Command Detected: {ui_cmd}"), format!("📱 Arayüz derleme komutu bulundu: {ui_cmd}")));
+            events.message_in("info", lang, |l| t(l, format!("📱 UI Build Command Detected: {ui_cmd}"), format!("📱 Arayüz derleme komutu bulundu: {ui_cmd}")));
             let mut ui_attempt: u32 = 1;
             let max_ui_attempts: u32 = 3;
             let mut ui_approved = false;
@@ -1071,15 +1076,15 @@ impl PlanExecutor {
                 if cancel.is_cancelled() {
                     return self.cancelled(events, out, lang);
                 }
-                events.emit(CouncilEvent::PhaseStarted {
+                events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                     phase: 4,
-                    name: "UI Build".to_string(),
+                    name: t(l, "UI Build", "Arayüz Derlemesi"),
                     attempt: ui_attempt,
                     max_attempts: max_ui_attempts,
                     agent_id: String::new(),
                     agent_name: String::new(),
                     message: t(
-                        lang,
+                        l,
                         format!("🖥️ Running UI / frontend build test ({ui_attempt}/{max_ui_attempts})..."),
                         format!("🖥️ Arayüz derlemesi çalıştırılıyor ({ui_attempt}/{max_ui_attempts})..."),
                     ),
@@ -1096,7 +1101,7 @@ impl PlanExecutor {
                             max_attempts: max_ui_attempts,
                             not_available: false,
                         });
-                        events.message("warn", t(lang, "UI build was not confirmed; UI stage skipped.", "Arayüz derlemesi onaylanmadı; bu aşama atlandı."));
+                        events.message_in("warn", lang, |l| t(l, "UI build was not confirmed; UI stage skipped.", "Arayüz derlemesi onaylanmadı; bu aşama atlandı."));
                         ui_denied = true;
                         ui_approved = true;
                     }
@@ -1114,10 +1119,10 @@ impl PlanExecutor {
                                 max_attempts: max_ui_attempts,
                                 not_available: true,
                             });
-                            events.message(
+                            events.message_in(
                                 "warn",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("UI build command not available ({ui_cmd}). The build was not run."),
                                     format!("Arayüz derleme komutu bulunamadı ({ui_cmd}). Derleme çalıştırılmadı."),
                                 ),
@@ -1137,10 +1142,10 @@ impl PlanExecutor {
                                 max_attempts: max_ui_attempts,
                                 not_available: false,
                             });
-                            events.message(
+                            events.message_in(
                                 "success",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("✓ UI / Frontend Build Passed!\n\nCommand: {ui_cmd}\n{}", tail(&ui_output, 1000)),
                                     format!("✓ Arayüz derlemesi başarılı!\n\nKomut: {ui_cmd}\n{}", tail(&ui_output, 1000)),
                                 ),
@@ -1158,16 +1163,16 @@ impl PlanExecutor {
                                 max_attempts: max_ui_attempts,
                                 not_available: false,
                             });
-                            events.message(
+                            events.message_in(
                                 "error",
-                                t(
-                                    lang,
+                                lang, |l| t(
+                                    l,
                                     format!("✗ UI Build Failed (Attempt {ui_attempt}/{max_ui_attempts})\n\n{}", tail(&ui_output, 1500)),
                                     format!("✗ Arayüz derlemesi başarısız (Deneme {ui_attempt}/{max_ui_attempts})\n\n{}", tail(&ui_output, 1500)),
                                 ),
                             );
                             let cn = coder.name();
-                            events.message("warn", t(lang, format!("🔧 {cn} is fixing the UI build error..."), format!("🔧 {cn} arayüz derleme hatasını düzeltiyor...")));
+                            events.message_in("warn", lang, |l| t(l, format!("🔧 {cn} is fixing the UI build error..."), format!("🔧 {cn} arayüz derleme hatasını düzeltiyor...")));
                             let r = self
                                 .exec(
                                     &coder,
@@ -1189,20 +1194,20 @@ impl PlanExecutor {
                     }
                     Gated::Done(Err(e)) => {
                         let et = proc_err_text(&e, ui_cmd, secs);
-                        events.message("warn", t(lang, format!("Error during UI check: {et}"), format!("UI testinde hata: {et}")));
+                        events.message_in("warn", lang, |l| t(l, format!("Error during UI check: {et}"), format!("UI testinde hata: {et}")));
                         ui_attempt += 1;
                     }
                 }
             }
             if !ui_approved {
                 out.ui_build_passed = Some(false);
-                events.message("error", t(lang, "⚠️ UI build check did not pass after 3 attempts.", "⚠️ Arayüz derlemesi 3 denemede geçemedi."));
+                events.message_in("error", lang, |l| t(l, "⚠️ UI build check did not pass after 3 attempts.", "⚠️ Arayüz derlemesi 3 denemede geçemedi."));
             }
         } else {
-            events.message(
+            events.message_in(
                 "info",
-                t(
-                    lang,
+                lang, |l| t(
+                    l,
                     "No separate UI build script found; UI stage complete.",
                     "Bu projede ayrı bir arayüz derleme komutu bulunamadı; arayüz aşaması tamamlandı.",
                 ),
@@ -1215,20 +1220,24 @@ impl PlanExecutor {
         }
 
         // A run whose tests or build failed (or could not run) is not a success, and nothing unverified is deployed.
-        let mut problems: Vec<String> = vec![];
-        if out.tests_passed == Some(false) {
-            problems.push(t(lang, "the tests failed", "testler geçmedi"));
-        }
-        if out.tests_not_run {
-            problems.push(t(lang, "the test command is not available, so the tests did not run", "test komutu bulunamadığı için testler çalışmadı"));
-        }
-        if out.ui_build_passed == Some(false) {
-            problems.push(t(lang, "the UI build failed", "arayüz derlemesi başarısız oldu"));
-        }
-        if out.ui_build_not_run {
-            problems.push(t(lang, "the UI build command is not available, so the build did not run", "arayüz derleme komutu bulunamadığı için derleme çalışmadı"));
-        }
-        if !problems.is_empty() {
+        let (tests_failed, tests_not_run, ui_failed, ui_not_run) = (out.tests_passed == Some(false), out.tests_not_run, out.ui_build_passed == Some(false), out.ui_build_not_run);
+        let problems = |l: Lang| {
+            let mut problems: Vec<String> = vec![];
+            if tests_failed {
+                problems.push(t(l, "the tests failed", "testler geçmedi"));
+            }
+            if tests_not_run {
+                problems.push(t(l, "the test command is not available, so the tests did not run", "test komutu bulunamadığı için testler çalışmadı"));
+            }
+            if ui_failed {
+                problems.push(t(l, "the UI build failed", "arayüz derlemesi başarısız oldu"));
+            }
+            if ui_not_run {
+                problems.push(t(l, "the UI build command is not available, so the build did not run", "arayüz derleme komutu bulunamadığı için derleme çalışmadı"));
+            }
+            problems
+        };
+        if !problems(lang).is_empty() {
             let deploy_cmd = detect_deploy_command(path);
             if deploy_cmd.is_some() {
                 events.emit(CouncilEvent::DeployResult { success: false, skipped: true, command: deploy_cmd, exit_code: None, output_tail: String::new() });
@@ -1236,106 +1245,113 @@ impl PlanExecutor {
             out.success = false;
             out.deploy_skipped = true;
             out.status = "partial".into();
-            let list = problems.join("; ");
-            let msg = t(
-                lang,
+            let msg = |l: Lang| {
+                let list = problems(l).join("; ");
+                t(
+                l,
                 format!("Finished with problems: {list}. The changes are saved in the project but not verified, and nothing was deployed."),
                 format!("Sorunlarla tamamlandı: {list}. Değişiklikler projede kayıtlı ancak doğrulanmadı; hiçbir şey yayınlanmadı."),
-            );
-            events.message("warn", msg.clone());
-            return self.finish(events, out, msg);
+            )
+            };
+            events.message_in("warn", lang, msg);
+            return self.finish(events, out, lang, msg);
         }
 
         // ============ STAGE 5: DEPLOYMENT (always behind the confirmation gate) ============
-        events.message("info", t(lang, "═══ [5/5] DEPLOYMENT STAGE ═══", "═══ [5/5] YAYINLAMA AŞAMASI ═══"));
+        events.message_in("info", lang, |l| t(l, "═══ [5/5] DEPLOYMENT STAGE ═══", "═══ [5/5] YAYINLAMA AŞAMASI ═══"));
         let deploy_cmd = detect_deploy_command(path);
         // What really happened in each stage (a skipped review or test run is never reported as passed).
-        let stages = stage_report(lang, out.review_skipped, out.tests_passed == Some(true), tests_denied, out.ui_build_passed == Some(true), ui_denied);
+        let (review_skipped, tests_passed, ui_passed) = (out.review_skipped, out.tests_passed == Some(true), out.ui_build_passed == Some(true));
+        let stages = |l: Lang| stage_report(l, review_skipped, tests_passed, tests_denied, ui_passed, ui_denied);
         let fully_verified = !out.review_skipped && out.tests_passed == Some(true) && out.ui_build_passed != Some(false) && !ui_denied;
 
         if let Some(deploy_cmd) = deploy_cmd {
-            events.message(
-                "success",
+            events.message_in("success", lang, |l| {
+                let stages = stages(l);
                 t(
-                    lang,
+                    l,
                     format!("✓ Verification stages finished.\n{stages}\n\nDeploy Command: `{deploy_cmd}`\n\nStarting deployment..."),
                     format!("✓ Doğrulama aşamaları tamamlandı.\n{stages}\n\nYayınlama komutu: `{deploy_cmd}`\n\nYayınlama başlatılıyor..."),
-                ),
-            );
-            events.emit(CouncilEvent::PhaseStarted {
+                )
+            });
+            events.emit_in(lang, |l| CouncilEvent::PhaseStarted {
                 phase: 5,
-                name: "Deploy".to_string(),
+                name: t(l, "Deploy", "Yayınlama"),
                 attempt: 1,
                 max_attempts: 1,
                 agent_id: String::new(),
                 agent_name: String::new(),
-                message: t(lang, format!("🚀 Running deploy command ({deploy_cmd})..."), format!("🚀 Yayınlama komutu çalıştırılıyor ({deploy_cmd})...")),
+                message: t(l, format!("🚀 Running deploy command ({deploy_cmd})..."), format!("🚀 Yayınlama komutu çalıştırılıyor ({deploy_cmd})...")),
             });
             match self.run_gated("deploy", &deploy_cmd, path, self.env.deploy_timeout, cancel).await {
                 Gated::Denied => {
                     events.emit(CouncilEvent::DeployResult { success: false, skipped: true, command: Some(deploy_cmd.clone()), exit_code: None, output_tail: String::new() });
                     out.success = true;
                     out.deploy_skipped = true;
-                    let msg = if fully_verified {
+                    let msg = |l: Lang| if fully_verified {
                         t(
-                            lang,
+                            l,
                             "Deployment was not confirmed and has been skipped. All changes are saved and verified locally.",
                             "Yayınlama onaylanmadı ve atlandı. Değişiklikler yerel olarak kayıtlı ve doğrulanmış durumda.",
                         )
                     } else {
+                        let stages = stages(l);
                         t(
-                            lang,
+                            l,
                             format!("Deployment was not confirmed and has been skipped. The changes are saved in the project.\n{stages}"),
                             format!("Yayınlama onaylanmadı ve atlandı. Değişiklikler projede kayıtlı.\n{stages}"),
                         )
                     };
-                    events.message("warn", msg.clone());
-                    self.finish(events, out, msg)
+                    events.message_in("warn", lang, msg);
+                    self.finish(events, out, lang, msg)
                 }
                 Gated::Done(Err(ProcError::Cancelled)) => self.cancelled(events, out, lang),
                 Gated::Done(Ok(run)) => {
                     let o = combined(&run);
                     if run.code == 0 {
                         events.emit(CouncilEvent::DeployResult { success: true, skipped: false, command: Some(deploy_cmd), exit_code: Some(0), output_tail: tail(&o, 2000) });
-                        let msg = t(lang, format!("🎉 DEPLOYMENT COMPLETED SUCCESSFULLY!\n\n{}", tail(&o, 2000)), format!("🎉 YAYINLAMA BAŞARIYLA TAMAMLANDI!\n\n{}", tail(&o, 2000)));
-                        events.message("success", msg.clone());
+                        let msg = |l: Lang| t(l, format!("🎉 DEPLOYMENT COMPLETED SUCCESSFULLY!\n\n{}", tail(&o, 2000)), format!("🎉 YAYINLAMA BAŞARIYLA TAMAMLANDI!\n\n{}", tail(&o, 2000)));
+                        events.message_in("success", lang, msg);
                         out.success = true;
                         out.deployed = true;
-                        self.finish(events, out, msg)
+                        self.finish(events, out, lang, msg)
                     } else {
                         events.emit(CouncilEvent::DeployResult { success: false, skipped: false, command: Some(deploy_cmd), exit_code: Some(run.code), output_tail: tail(&o, 2000) });
-                        let msg = t(lang, format!("❌ Deployment Failed (Exit Code: {})\n\n{}", run.code, tail(&o, 2000)), format!("❌ Yayınlama başarısız (Çıkış kodu: {})\n\n{}", run.code, tail(&o, 2000)));
-                        events.message("error", msg.clone());
+                        let msg = |l: Lang| t(l, format!("❌ Deployment Failed (Exit Code: {})\n\n{}", run.code, tail(&o, 2000)), format!("❌ Yayınlama başarısız (Çıkış kodu: {})\n\n{}", run.code, tail(&o, 2000)));
+                        events.message_in("error", lang, msg);
                         out.success = false;
-                        self.finish(events, out, msg)
+                        self.finish(events, out, lang, msg)
                     }
                 }
                 Gated::Done(Err(e)) => {
                     let et = proc_err_text(&e, &deploy_cmd, self.env.deploy_timeout.as_secs());
                     events.emit(CouncilEvent::DeployResult { success: false, skipped: false, command: Some(deploy_cmd), exit_code: None, output_tail: et.clone() });
-                    let msg = t(lang, format!("Deployment execution error: {et}"), format!("Yayınlama çalıştırılamadı: {et}"));
-                    events.message("error", msg.clone());
+                    let msg = |l: Lang| t(l, format!("Deployment execution error: {et}"), format!("Yayınlama çalıştırılamadı: {et}"));
+                    events.message_in("error", lang, msg);
                     out.success = false;
-                    self.finish(events, out, msg)
+                    self.finish(events, out, lang, msg)
                 }
             }
         } else {
-            let msg = if fully_verified {
+            let msg = |l: Lang| {
+                let stages = stages(l);
+                if fully_verified {
                 t(
-                    lang,
+                    l,
                     format!("🎉 ALL IMPLEMENTATION, REVIEW, AND TEST STAGES COMPLETED!\n\n{stages}\n• Status: All changes are saved and verified in your project workspace.\n(No deploy.sh found in project root; finalized with local verification.)"),
                     format!("🎉 GELİŞTİRME, İNCELEME VE TEST AŞAMALARININ HEPSİ TAMAMLANDI!\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı ve doğrulanmış durumdadır.\n(Projede deploy.sh olmadığı için yayınlama adımı yerel onayla tamamlandı.)"),
                 )
             } else {
                 t(
-                    lang,
+                    l,
                     format!("Implementation finished.\n\n{stages}\n• Status: The changes are saved in your project workspace; the stages marked above were not verified.\n(No deploy.sh found in project root.)"),
                     format!("Uygulama tamamlandı.\n\n{stages}\n• Durum: Değişiklikler projenizde kayıtlı; yukarıda belirtilen aşamalar doğrulanmadı.\n(Projede deploy.sh bulunmadı.)"),
                 )
+            }
             };
-            events.message("success", msg.clone());
+            events.message_in("success", lang, msg);
             out.success = true;
-            self.finish(events, out, msg)
+            self.finish(events, out, lang, msg)
         }
     }
 }

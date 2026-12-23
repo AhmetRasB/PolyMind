@@ -53,6 +53,15 @@ Frame payloads (Noise bytes) are opaque to the relay.
 `0 NORMAL`, `1 REVOKED`, `2 UNAUTHORIZED`, `3 NOT_FOUND`, `4 RATE_LIMITED`, `5 PROTOCOL`, `6 OVERLOADED` (same intent as
 WebSocket 1013: the peer resyncs), `7 TIMEOUT`, `8 REPLACED`. Unknown reason bytes are rejected.
 
+Phone-removed notice (relay -> desktop): when a phone is revoked for the first time (account page, the phone itself, or
+`DELETE /v1/devices/{id}`), the relay sends the account's connected desktop one `CLOSE` with the zero sid and reason
+`REVOKED`. It is not a new frame type and has no payload beyond the reason byte. No session ever uses the zero sid (the
+relay refuses `OPEN` on it), so the frame closes nothing; the desktop reads it as "a phone of this account was removed",
+re-reads the relay's device list (`include_revoked=true`) and revokes on its side every phone the relay lists as revoked
+(within seconds, even when that phone had no live session). A second delete of the same phone sends nothing. Older desktops ignore a `CLOSE` for an unknown sid
+and still catch up on their next device-list check. Code: `Hub::notify_phone_revoked` (`crates/pm-relay/src/ws.rs`),
+`is_revocation_notice` (`crates/pm-remote/src/link.rs`).
+
 ### 1.4 Layers inside DATA
 
 * Tunnel record (Noise plaintext): `[flags u8][chunk]`. `flags` bit 0 = more chunks follow; any other bit set is an error. A chunk is
@@ -199,7 +208,8 @@ desktop, and for devices that existed before migration 0002).
 * `PATCH /v1/devices/{id}` `{"name"}` -> `{"ok":true}`.
 * `DELETE /v1/devices/{id}` -> `{"revoked":true,"id"}`. Idempotent. Sets `revoked_at`, deletes the device's push tokens, destroys its
   open offers and closes its live sockets and sessions immediately (WebSocket close 4004; peers get CLOSE `REVOKED`); measured well
-  under the 5 s target. A revoked key can never log in or be enrolled again.
+  under the 5 s target. A newly revoked phone also sends the account's desktop the phone-removed notice (1.3). A revoked key can
+  never log in or be enrolled again.
 
 ### 2.6 Pairing offers (bearer, terms accepted)
 

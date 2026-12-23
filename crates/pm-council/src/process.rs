@@ -83,7 +83,7 @@ fn env_allowed(name: &str) -> bool {
 
 /// `path` plus the usual user-level tool folders that exist under `home`. An app started from Finder or the Start
 /// menu gets a short PATH without `~/.cargo/bin` or Homebrew, so test and build commands would not find their tools.
-/// Same folder list as `pm_mcp::conn::augmented_path`.
+/// Same folder list as `pm_mcp::conn::HOME_TOOL_DIRS` (and `pm_providers::cli_path`).
 pub fn augmented_path_from(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
     let mut extra: Vec<PathBuf> = Vec::new();
@@ -93,11 +93,12 @@ pub fn augmented_path_from(path: Option<&std::ffi::OsStr>, home: Option<&Path>) 
         }
     }
     if let Some(h) = home {
-        for d in [".cargo/bin", ".local/bin", ".bun/bin", ".deno/bin", ".volta/bin", "go/bin"] {
+        for d in [".cargo/bin", ".local/bin", ".bun/bin", ".deno/bin", ".volta/bin", "go/bin", ".npm-global/bin", ".claude/local", "Library/pnpm", ".local/share/pnpm"] {
             extra.push(h.join(d));
         }
         if cfg!(windows) {
             extra.push(h.join("AppData").join("Roaming").join("npm"));
+            extra.push(h.join("AppData").join("Local").join("pnpm"));
             extra.push(h.join("AppData").join("Local").join("Programs").join("Python").join("Launcher"));
         }
     }
@@ -307,6 +308,15 @@ mod tests {
         assert_eq!(dirs.iter().filter(|d| **d == cargo_bin).count(), 1);
         // folders that do not exist are not added
         assert!(!dirs.contains(&home.path().join(".bun").join("bin")));
+        // npm, pnpm and Claude Code install folders, as for MCP servers and coding-agent CLIs
+        for d in [".npm-global/bin", ".claude/local", ".local/share/pnpm"] {
+            std::fs::create_dir_all(home.path().join(d)).unwrap();
+        }
+        let p3 = augmented_path_from(Some(&short), Some(home.path()));
+        let dirs3: Vec<PathBuf> = std::env::split_paths(&p3).collect();
+        for d in [".npm-global/bin", ".claude/local", ".local/share/pnpm"] {
+            assert!(dirs3.contains(&home.path().join(d)), "{d}");
+        }
         // already present: not added twice
         let with = std::env::join_paths([cargo_bin.clone()]).unwrap();
         let p2 = augmented_path_from(Some(&with), Some(home.path()));

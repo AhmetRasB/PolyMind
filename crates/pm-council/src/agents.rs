@@ -244,19 +244,27 @@ fn fallback_candidates(p: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// Binary discovery exactly like `config.py`: `shutil.which(...)` for each name, else
-/// `~/<fallback>`. `overrides` (agent id -> path) takes precedence.
+/// Binary discovery like `config.py`: `shutil.which(...)` for each name, else `~/<fallback>`. `overrides` (agent id
+/// -> path) takes precedence. The lookup uses the augmented PATH (the process PATH plus the usual install folders),
+/// so an app started from Finder finds the same CLIs as Accounts and the CLI providers (S1-24, S1-25).
 pub fn discover_bin(id: &str, overrides: &HashMap<String, PathBuf>) -> Option<BinLocation> {
+    let home = dirs::home_dir().unwrap_or_default();
+    let path = crate::process::augmented_path_from(std::env::var_os("PATH").as_deref(), Some(&home));
+    discover_bin_in(id, overrides, &path, &home)
+}
+
+/// [`discover_bin`] with the search PATH and home folder given.
+pub fn discover_bin_in(id: &str, overrides: &HashMap<String, PathBuf>, path: &std::ffi::OsStr, home: &Path) -> Option<BinLocation> {
     let meta = agent_meta(id)?;
     if let Some(p) = overrides.get(id) {
         return Some(BinLocation { found: p.exists(), path: p.clone() });
     }
+    let cwd = std::env::current_dir().unwrap_or_default();
     for name in meta.bin_names {
-        if let Ok(p) = which::which(name) {
+        if let Ok(p) = which::which_in(name, Some(path), &cwd) {
             return Some(BinLocation { path: p, found: true });
         }
     }
-    let home = dirs::home_dir().unwrap_or_default();
     let fb = home.join(meta.fallback_bin);
     for c in fallback_candidates(&fb) {
         if c.is_file() {
@@ -885,5 +893,31 @@ mod tests {
             assert!(l.path.ends_with(".grok/bin/grok") || l.path.ends_with(".grok\\bin\\grok"));
         }
         assert!(discover_bin("unknown", &ov).is_none());
+    }
+
+    /// An app started from Finder has a short PATH; a CLI that npm put in `~/.npm-global/bin` is still found, the
+    /// same way Accounts and the CLI providers find it (S1-24).
+    #[cfg(unix)]
+    #[test]
+    fn a_cli_outside_the_short_launcher_path_is_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".npm-global").join("bin");
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("codex");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let empty = home.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let short = std::env::join_paths([empty]).unwrap();
+        // the short PATH alone does not have it
+        assert!(!discover_bin_in("codex", &HashMap::new(), &short, home.path()).unwrap().found);
+        // the augmented PATH adds the npm folder (process::tests checks the folder list); only these two folders here,
+        // so a codex installed on this machine does not count
+        assert!(std::env::split_paths(&crate::process::augmented_path_from(Some(&short), Some(home.path()))).any(|d| d == dir));
+        let path = std::env::join_paths([home.path().join("empty"), dir.clone()]).unwrap();
+        let l = discover_bin_in("codex", &HashMap::new(), &path, home.path()).unwrap();
+        assert!(l.found);
+        assert_eq!(l.path, bin);
     }
 }

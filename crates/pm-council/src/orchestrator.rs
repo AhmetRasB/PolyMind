@@ -75,12 +75,12 @@ impl Council {
         let mut responses: Vec<AgentResponse> = Vec::new();
         let context_str = previous_rounds_context(previous_turns, lang);
         let p = P { name: project_name, path: project_path, ctx: &context_str, task: user_prompt };
-        events.emit(CouncilEvent::Started {
+        events.emit_in(lang, |l| CouncilEvent::Started {
             mode: "discuss".into(),
             project_name: project_name.into(),
             project_path: project_path.into(),
             message: t(
-                lang,
+                l,
                 format!("🚀 Council Convening: Starting analysis and coding plan for {project_name}..."),
                 format!("🚀 Takım Toplanıyor: {project_name} için analiz ve kodlama başlıyor..."),
             ),
@@ -115,16 +115,18 @@ impl Council {
                 "security" => security_prompt(lang, &p, &name, &analyst_section, &coder_section, &reviewer_section),
                 _ => tester_prompt(lang, &p, &name, &analyst_section, &coder_section, &reviewer_section, &security_section),
             };
-            let info = role_info(role, lang);
-            events.emit(CouncilEvent::StageStarted {
-                stage,
-                total: 5,
-                role: role.to_string(),
-                role_title: info.title.clone(),
-                agent_id: member.id(),
-                agent_name: name.clone(),
-                icon: info.icon.clone(),
-                message: stage_status(lang, stage, &name),
+            events.emit_in(lang, |l| {
+                let info = role_info(role, l);
+                CouncilEvent::StageStarted {
+                    stage,
+                    total: 5,
+                    role: role.to_string(),
+                    role_title: info.title,
+                    agent_id: member.id(),
+                    agent_name: name.clone(),
+                    icon: info.icon,
+                    message: stage_status(l, stage, &name),
+                }
             });
             let mut resp = member.execute(&self.env, &prompt, Path::new(project_path), false, lang, role, cancel).await;
             if resp.success && resp.content.trim().is_empty() {
@@ -162,20 +164,19 @@ impl Council {
             }
         }
 
-        let summary = CouncilSummary::from_responses_min(&responses, lang, self.env.min_stages);
-        let ready = summary.ready;
-        let not_ready = summary.message.clone();
-        events.emit(CouncilEvent::Summary { summary });
-        events.emit(CouncilEvent::Finished {
+        let summary = |l: Lang| CouncilSummary::from_responses_min(&responses, l, self.env.min_stages);
+        let ready = summary(lang).ready;
+        events.emit_in(lang, |l| CouncilEvent::Summary { summary: summary(l) });
+        events.emit_in(lang, |l| CouncilEvent::Finished {
             mode: "discuss".into(),
             success: ready && !cancelled,
             status: if cancelled { "cancelled" } else if ready { "completed" } else { "failed" }.into(),
             message: if cancelled {
-                t(lang, "Interrupted.", "İşlem durduruldu.")
+                t(l, "Interrupted.", "İşlem durduruldu.")
             } else if ready {
-                t(lang, "Council deliberation finished.", "Konsey görüşmesi tamamlandı.")
+                t(l, "Council deliberation finished.", "Konsey görüşmesi tamamlandı.")
             } else {
-                not_ready
+                summary(l).message
             },
         });
         responses

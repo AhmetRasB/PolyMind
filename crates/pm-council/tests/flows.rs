@@ -745,3 +745,71 @@ async fn stop_while_the_developer_fixes_failing_tests_is_a_stop_not_a_partial_ru
     assert!(fix.prompt.contains("LAST ERROR LINE") && fix.prompt.chars().count() < 13_000, "{}", fix.prompt.len());
     assert!(calls.iter().filter(|c| c.model == "fake/tester").all(|c| c.prompt.chars().count() < 20_000));
 }
+
+/// Every event whose text the council writes itself, with that text in the other language (S2-174).
+fn texts_in_both(got: &Arc<Mutex<Vec<serde_json::Value>>>) -> Vec<(serde_json::Value, serde_json::Value)> {
+    got.lock().unwrap().iter().filter_map(|p| p.get(OTHER_LANGUAGE).map(|o| (p.clone(), o.clone()))).collect()
+}
+
+/// S2-174: a Turkish run's own texts also reach an English window in English, and the other way round.
+#[tokio::test]
+async fn an_execute_run_sends_its_own_texts_in_both_languages() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("go.mod"), "").unwrap();
+    let r = runner(approving_script());
+    // the tests fail: the "finished with problems" text is built from a list in each language
+    let shell = Arc::new(FakeShell { calls: Mutex::new(vec![]), code: Box::new(|c| if c.starts_with("go test") { 1 } else { 0 }) });
+    let env = env_with(r, Some(shell), d.path());
+    let gate = Arc::new(RecordingGate { allow: true, log: Mutex::new(vec![]) });
+    let mut ex = PlanExecutor::new(env, gate, exec_roles());
+    let (ev, got) = collector();
+    let out = ex.execute_plan("Proj", d.path().to_str().unwrap(), "PLAN", "görev", None, Lang::Tr, &ev, &CancellationToken::new()).await;
+    assert_eq!(out.status, "partial");
+    assert!(out.message.starts_with("Sorunlarla tamamlandı: testler geçmedi."), "{}", out.message);
+
+    let both = texts_in_both(&got);
+    for kind in ["started", "phaseStarted", "message", "finished"] {
+        assert!(both.iter().any(|(p, _)| p["kind"] == kind), "{kind} has no English copy");
+    }
+    for (p, o) in &both {
+        assert_eq!(o["lang"], "en");
+        assert_eq!(o["payload"]["kind"], p["kind"]);
+        assert_eq!(o["payload"]["runId"], "run-1");
+    }
+    let (fin, other) = both.iter().find(|(p, _)| p["kind"] == "finished").unwrap();
+    assert_eq!(fin["message"], out.message);
+    assert_eq!(other["payload"]["message"], "Finished with problems: the tests failed. The changes are saved in the project but not verified, and nothing was deployed.");
+    assert_eq!(other["payload"]["status"], "partial");
+    let phase_names: Vec<_> = both.iter().filter(|(p, _)| p["kind"] == "phaseStarted").map(|(p, o)| (p["name"].clone(), o["payload"]["name"].clone())).collect();
+    assert!(phase_names.contains(&(serde_json::json!("Kod İncelemesi"), serde_json::json!("Code Review"))), "{phase_names:?}");
+    // an event with no text of its own carries no copy
+    assert!(got.lock().unwrap().iter().filter(|p| p["kind"] == "testResult").all(|p| p.get(OTHER_LANGUAGE).is_none()));
+
+    // the server takes the copy out and is left with the plain event
+    let mut plain = fin.clone();
+    let (payload_is_turkish, english) = take_other_language(&mut plain).unwrap();
+    assert!(payload_is_turkish);
+    assert!(plain.get(OTHER_LANGUAGE).is_none());
+    assert_eq!(english["message"], other["payload"]["message"]);
+}
+
+/// S2-174: a discussion's stage lines, summary and closing text come in both languages.
+#[tokio::test]
+async fn a_discussion_sends_its_stage_lines_summary_and_end_in_both_languages() {
+    let d = tempfile::tempdir().unwrap();
+    let r = runner(|m, _| Ok(format!("answer from {m}")));
+    let council = Council::new(env_with(r, None, d.path()));
+    let (ev, got) = collector();
+    council.discuss("P", "/p", "task", &roles5(), &[], Lang::En, &ev, &CancellationToken::new()).await;
+    let both = texts_in_both(&got);
+    for kind in ["started", "stageStarted", "summary", "finished"] {
+        assert!(both.iter().any(|(p, _)| p["kind"] == kind), "{kind} has no Turkish copy");
+    }
+    let (fin, other) = both.iter().find(|(p, _)| p["kind"] == "finished").unwrap();
+    assert_eq!(fin["message"], "Council deliberation finished.");
+    assert_eq!(other["lang"], "tr");
+    assert_eq!(other["payload"]["message"], "Konsey görüşmesi tamamlandı.");
+    let (stage, other) = both.iter().find(|(p, _)| p["kind"] == "stageStarted" && p["stage"] == 1).unwrap();
+    assert_eq!(stage["roleTitle"], "Architect & System Analyst");
+    assert_eq!(other["payload"]["roleTitle"], "Mimar & Sistem Analisti");
+}

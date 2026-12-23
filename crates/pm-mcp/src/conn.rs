@@ -50,24 +50,36 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from)
 }
 
-/// PATH of this process plus the usual user-level tool dirs that GUI apps
-/// (launched from Finder / the Start menu) often miss.
-pub fn augmented_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
+/// Folders under the home folder where tools are commonly installed. The same list as `pm_providers::cli_path` and
+/// `pm_council::process`, so MCP servers, coding-agent CLIs and council commands find the same programs.
+pub const HOME_TOOL_DIRS: &[&str] = &[
+    ".cargo/bin",
+    ".local/bin",
+    ".bun/bin",
+    ".deno/bin",
+    ".volta/bin",
+    "go/bin",
+    ".npm-global/bin",
+    ".claude/local",
+    "Library/pnpm",
+    ".local/share/pnpm",
+];
+
+/// `path` plus the usual user-level tool dirs that exist and that GUI apps (launched from Finder / the Start menu)
+/// often miss. The original PATH stays first; nothing is added twice.
+pub fn augment_path_from(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> OsString {
+    let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
     let mut extra: Vec<PathBuf> = Vec::new();
     if cfg!(not(windows)) {
         for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin"] {
             extra.push(PathBuf::from(d));
         }
     }
-    if let Some(h) = home_dir() {
-        for d in [".cargo/bin", ".local/bin", ".bun/bin", ".deno/bin", ".volta/bin", "go/bin"] {
-            extra.push(h.join(d));
-        }
+    if let Some(h) = home {
+        extra.extend(HOME_TOOL_DIRS.iter().map(|d| h.join(d)));
         if cfg!(windows) {
             extra.push(h.join("AppData").join("Roaming").join("npm"));
+            extra.push(h.join("AppData").join("Local").join("pnpm"));
             extra.push(h.join("AppData").join("Local").join("Programs").join("Python").join("Launcher"));
         }
     }
@@ -76,7 +88,12 @@ pub fn augmented_path() -> OsString {
             dirs.push(d);
         }
     }
-    std::env::join_paths(dirs).unwrap_or_default()
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.map(|p| p.to_os_string()).unwrap_or_default())
+}
+
+/// PATH of this process plus the user tool folders (see [`augment_path_from`]).
+pub fn augmented_path() -> OsString {
+    augment_path_from(std::env::var_os("PATH").as_deref(), home_dir().as_deref())
 }
 
 /// Resolve `command` through PATH (honouring PATHEXT on Windows so that `npx`
@@ -394,6 +411,28 @@ mod tests {
         assert_eq!(b.len(), STDERR_RING);
         assert_eq!(b.front().unwrap(), "line 10");
         assert_eq!(b.back().unwrap(), &format!("line {}", STDERR_RING + 9));
+    }
+
+    /// npm, pnpm and Claude Code install folders are found too, like the coding-agent CLIs find them.
+    #[test]
+    fn install_folders_of_npm_pnpm_and_claude_are_added_once() {
+        // a fresh folder of this test (no tempfile dev-dependency in this crate)
+        let home = std::env::temp_dir().join(format!("pm-mcp-path-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let want: Vec<PathBuf> = [".npm-global/bin", ".claude/local", "Library/pnpm", ".local/share/pnpm", ".cargo/bin"].iter().map(|d| home.join(d)).collect();
+        for d in &want {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let first = home.join("first");
+        let short = std::env::join_paths([first.clone(), want[0].clone()]).unwrap();
+        let p = augment_path_from(Some(&short), Some(&home));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
+        assert_eq!(dirs[0], first, "the original PATH stays first");
+        for d in &want {
+            assert_eq!(dirs.iter().filter(|x| *x == d).count(), 1, "{}", d.display());
+        }
+        // a folder that does not exist is not added
+        assert!(!dirs.contains(&home.join(".bun/bin")));
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]

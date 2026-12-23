@@ -29,7 +29,7 @@ pub use engine::{
     detect_deploy_command, detect_test_command, detect_ui_build_command, get_git_diff_summary, plan_from_responses, CoderPool, ExecutionGate,
     ExecutionOutcome, AllowAllGate, DenyAllGate, PlanExecutor,
 };
-pub use events::{CouncilEnvelope, CouncilEvent, CouncilEvents, TOPIC};
+pub use events::{take_other_language, CouncilEnvelope, CouncilEvent, CouncilEvents, OTHER_LANGUAGE, TOPIC};
 pub use history::{list_history, save_session, save_session_history, session_status, task_title, HistoryEntry, SavedHistory};
 pub use i18n::{t, Lang};
 pub use member::{CouncilEnv, INTERNAL_SESSION_TITLE, Member, ModelMember, ModelMemberRunner, Roster, ShellRunner, SystemShell};

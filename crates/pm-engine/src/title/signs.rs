@@ -21,7 +21,7 @@ const NAMES: &[&str] = &[
 /// Names only when a value is set with ":" or "=".
 const SET_NAMES: &[&str] = &["user", "uid", "usr", "login", "logon", "signin", "auth", "account", "acct", "admin", "root", "hesap", "hesabim", "kullanici", "pin", "pass", "seed"];
 /// Everyday words before a colon ("Session: plan the week"): names only with "=", or when one word is all that follows.
-const EQUALS_NAMES: &[&str] = &["session", "sid", "code", "sig", "signature", "ticket", "kod", "api", "webhook", "enc", "encryption"];
+const EQUALS_NAMES: &[&str] = &["session", "sid", "code", "sig", "signature", "ticket", "kod", "api", "webhook", "enc", "encryption", "hash", "mdp", "clave", "recovery", "kurtarma"];
 
 /// Parts of the name of a setting (`PHPSESSID=x`, `primaryKey: x`) that make its value a secret.
 const SETTING_STEMS: &[&str] = &[
@@ -38,6 +38,21 @@ const OTHER_SETTINGS: &[&str] = &[
 
 /// Words before "code" that make it a number everybody may see.
 const PUBLIC_CODES: &[&str] = &["error", "status", "exit", "http", "zip", "postal", "area", "hata", "posta", "durum"];
+
+/// Words before "hash" that make it the name of a version or a file.
+const PUBLIC_HASHES: &[&str] = &["commit", "git", "file", "content", "image", "block", "build"];
+
+/// Services whose name alone, in upper case, is used for the key to them (`OPENAI=x`).
+const PROVIDERS: &[&str] = &[
+    "openai", "anthropic", "claude", "gemini", "groq", "mistral", "cohere", "openrouter", "huggingface", "deepseek", "xai", "together", "fireworks", "perplexity", "cerebras", "nvidia", "replicate",
+    "elevenlabs", "deepl", "tavily", "pinecone", "github", "gitlab", "stripe", "twilio", "sendgrid", "slack", "discord", "telegram", "aws", "azure", "cloudflare", "supabase", "sentry",
+];
+
+/// Ends of the names of files and computers ("auth.rs: fix it", "auth.example.com: is it down?").
+const FILE_AND_HOST_ENDS: &[&str] = &[
+    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "swift", "rb", "php", "cs", "cpp", "cc", "c", "h", "hpp", "css", "html", "vue", "svelte", "sql", "sh", "ps1", "json", "yaml",
+    "yml", "toml", "xml", "ini", "conf", "env", "md", "txt", "log", "csv", "pdf", "docx", "service", "com", "net", "org", "io", "dev", "ai", "app", "tr", "de", "uk", "eu", "local", "test", "invalid", "example",
+];
 
 /// A word that holds a code or a list of words, and the words before it that make it a secret.
 const CODES: &[&str] = &["code", "codes", "phrase", "phrases", "words", "number", "combination"];
@@ -305,7 +320,8 @@ fn sets_a_number(words: &[Word], i: usize) -> bool {
     near.iter().any(|w| w.raw.split(|c: char| !c.is_ascii_digit()).any(|d| d.len() >= 4))
 }
 
-/// `user=x`, `login: x`, `?sig=x`: a name that only a sign makes one, anywhere in the word.
+/// `user=x`, `login: x`, `?sig=x`: a name that only a sign makes one, anywhere in the word. The name is everything that
+/// stands before the sign: `app.salt.value=x`, `salt[id]=x`, `SALT ?= x`, `let salt: string = "x"`.
 fn sets_value(words: &[Word], i: usize) -> bool {
     let raw = &words[i].raw;
     raw.char_indices().filter(|(_, c)| matches!(c, ':' | '=')).any(|(at, sign)| {
@@ -314,24 +330,122 @@ fn sets_value(words: &[Word], i: usize) -> bool {
         if sign == ':' && (tail.starts_with("//") || tail.starts_with(':') || head.ends_with(':')) {
             return false;
         }
-        let quoted = head.ends_with(['"', '\'']);
-        let head = head.trim_end_matches(['"', '\'', ']', ')', '*']);
-        let ident = |head: &str| head.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default().to_string();
-        let full = if at == 0 { words[..i].iter().rev().find(|w| !w.squash.is_empty()).map(|w| ident(w.raw.trim_end_matches(|c: char| !c.is_alphanumeric()))).unwrap_or_default() } else { ident(head) };
+        let in_link = head.contains("://");
+        // "a.b == c" asks and sets nothing: only the word next to the sign counts there
+        let sets = sign == '=' && !in_link && !compares(head, tail);
+        let own = match sign {
+            _ if in_link => head,
+            // "?=", "+=", ":=", "||="
+            '=' if sets => head.trim_end_matches(|c: char| "?+:-*/%|&^~.<>".contains(c)),
+            ':' => head.trim_end_matches(['?', '!']),
+            _ => head,
+        };
+        let marks = |c: char| matches!(c, '"' | '\'' | ']' | ')' | '*' | '”');
+        // with a blank before the sign the name is in the word before
+        let apart = own.trim_end_matches(marks).is_empty();
+        let name_at = if apart { words[..i].iter().rposition(|w| !w.squash.is_empty()) } else { Some(i) };
+        let Some(name_at) = name_at else { return false };
+        let written = if apart { words[name_at].raw.as_str() } else { own };
+        let quoted = written.ends_with(['"', '\'', '”']);
+        let written = if apart { written.trim_end_matches(|c: char| !c.is_alphanumeric()) } else { written.trim_end_matches(marks) };
+        let full = written.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default();
+
         let glued = tail.contains(char::is_alphanumeric);
-        if is_setting(&full) && (glued || value_after(words, i, sign == '=' || quoted || (parts(&full).len() > 1 && !full.contains('-')))) {
+        if is_setting(full) {
+            let joined = parts(full).len() > 1 && (!full.contains('-') || full.to_lowercase().starts_with("x-"));
+            if glued || value_after(words, i, sign == '=' || quoted || joined) || value_ends(words, i) || in_braces(words, i, head) {
+                return true;
+            }
+        }
+        if sets && (glued || value_after(words, i, true)) && (is_setting(&path(written)) || typed_name(words, i, own)) {
             return true;
         }
-        let name = parts(&ident(head));
-        let name = match name.last() {
-            Some(n) => n.as_str(),
-            None if at == 0 => before(words, i),
-            None => return false,
-        };
-        // "Error code: 1045"
-        let public = ["code", "kod"].contains(&name) && PUBLIC_CODES.contains(&before(words, i));
+        if sign == ':' && !in_link && !is_file_or_host(written, tail) && is_setting(&path(written)) && (glued || value_after(words, i, false) || value_ends(words, i)) {
+            return true;
+        }
+        let name = parts(full);
+        let Some(name) = name.last().map(String::as_str) else { return false };
+        // `OPENAI=x`
+        if sets && PROVIDERS.contains(&name) && !full.contains(char::is_lowercase) {
+            let value = if glued { Some(tail) } else { words.get(i + 1).filter(|_| value_after(words, i, false)).map(|w| w.raw.as_str()) };
+            if value.is_some_and(|v| !is_switch(v)) {
+                return true;
+            }
+        }
+        // "Error code: 1045", "Commit hash: abc", "Palabras clave: rust"
+        let public = match name {
+            "code" | "kod" => PUBLIC_CODES,
+            "hash" => PUBLIC_HASHES,
+            "clave" => &["palabra", "palabras"],
+            _ => &[],
+        }
+        .contains(&before(words, name_at));
         SET_NAMES.contains(&name) || (EQUALS_NAMES.contains(&name) && (sign == '=' || (!public && (glued || value_after(words, i, false)))))
     })
+}
+
+/// Whether the "=" between `head` and `tail` is a part of "==", "!=", "<=" or ">=", but not of `<salt>=x`.
+fn compares(head: &str, tail: &str) -> bool {
+    let less_or_more = head.ends_with(['<', '>']) && !head.ends_with("<<") && !head.ends_with(">>") && !(head.ends_with('>') && head.contains('<'));
+    tail.starts_with('=') || head.ends_with(['=', '!']) || less_or_more
+}
+
+/// The whole name at the end of `text`: `config["salt"].value`, `$app->salt`, `App::salt`.
+fn path(text: &str) -> String {
+    let text = text.replace("->", ".").replace("::", ".").replace("?.", ".");
+    let from = text.char_indices().rev().take_while(|(_, c)| c.is_alphanumeric() || "_-.[]\"'$".contains(*c)).last().map_or(text.len(), |(at, _)| at);
+    text[from..].to_string()
+}
+
+/// `let salt: string =`, `salt: Optional[str] =`, `var salt string =`: a type stands between the name and the "=" in
+/// the word at `i`. `own`: what that word has before the sign.
+fn typed_name(words: &[Word], i: usize, own: &str) -> bool {
+    let from = words[..=i].iter().rposition(|w| w.starts_line).unwrap_or(0);
+    let line = &words[from..i];
+    let declared = line.iter().rposition(|w| ["let", "var", "const", "val", "static", "final", "dim", "declare"].contains(&w.lower.as_str()));
+    if declared.is_some_and(|at| line.len() - at <= 5 && line[at + 1..].iter().any(|w| is_setting(&path(w.raw.trim_end_matches([':', '?', '!', ',']))))) {
+        return true;
+    }
+    let text = line[line.len().saturating_sub(8)..].iter().map(|w| w.raw.as_str()).chain([own]).collect::<Vec<_>>().join(" ");
+    // a name and its type are short, and a long line without blanks must not take long
+    let text: String = text.chars().skip(text.chars().count().saturating_sub(120)).collect();
+    text.match_indices(':').any(|(at, _)| {
+        let name = text[..at].trim_end().trim_end_matches(['?', '!', '"', '\'']);
+        is_type(text[at + 1..].trim()) && is_setting(&path(name))
+    })
+}
+
+/// One word, or more that signs or brackets hold together: `string | null`, `&'static str`, `dict[str, str]`.
+fn is_type(text: &str) -> bool {
+    let mut depth = 0usize;
+    let mut outside = String::new();
+    for c in text.chars() {
+        if matches!(c, ']' | '>' | ')' | '}') {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 {
+            outside.push(c);
+        }
+        if matches!(c, '[' | '<' | '(' | '{') {
+            depth += 1;
+        }
+    }
+    let one = outside.replace("'static ", "").replace("mut ", "").replace("const ", "").replace(" | ", "|").replace(" & ", "&");
+    let one = one.trim();
+    // "Session: x = 5" is a sum
+    !one.contains(' ') && (one.starts_with(['&', '*', '[', '(', '?']) || (one.starts_with(char::is_alphabetic) && one.chars().count() >= 2))
+}
+
+/// `auth.rs:42`, `session.test.ts: fix it`, `auth.example.com:8080`: a dotted name that is no setting.
+fn is_file_or_host(name: &str, tail: &str) -> bool {
+    let last = name.rsplit('.').next().unwrap_or_default().to_lowercase();
+    let number = tail.starts_with(|c: char| c.is_ascii_digit()) && !tail.contains(char::is_alphabetic);
+    number || FILE_AND_HOST_ENDS.contains(&last.as_str())
+}
+
+/// Values that only switch something on or off, small numbers and links.
+fn is_switch(value: &str) -> bool {
+    let v = value.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    v.is_empty() || value.contains("://") || (v.len() <= 4 && v.bytes().all(|b| b.is_ascii_digit())) || ["true", "false", "on", "off", "yes", "no", "null", "none", "enabled", "disabled"].contains(&v.as_str())
 }
 
 /// Whether a setting with this name holds a secret.
@@ -346,6 +460,31 @@ fn is_setting(name: &str) -> bool {
 fn value_after(words: &[Word], i: usize, any_length: bool) -> bool {
     let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
     any_length || words.get(at + 1).is_none_or(|w| w.starts_line)
+}
+
+/// Whether what follows the sign in the word at `i` is one value of a mapping: a word or a quoted text, and then the
+/// end, a comment, a closing bracket or the next name (`salt: "x", n: 10`, `salt: x # prod`).
+fn value_ends(words: &[Word], i: usize) -> bool {
+    let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
+    let quotes = ['"', '\'', '“', '”'];
+    let closing = |c: char| matches!(c, ',' | ';' | '}' | ')' | ']');
+    let mut last = at;
+    if words[at].raw.starts_with(quotes) {
+        let line_end = (at + 1..words.len()).find(|j| words[*j].starts_line).unwrap_or(words.len());
+        let ends_quote = |j: &usize| words[*j].raw.trim_end_matches(closing).strip_suffix(quotes).is_some_and(|w| !w.is_empty());
+        last = (at..line_end).find(ends_quote).unwrap_or(at);
+    }
+    let is_key = |w: &Word| w.raw.contains([':', '=']) && !w.raw.contains("://");
+    let next = words.get(last + 1);
+    next.is_none_or(|w| w.starts_line || w.raw.chars().all(closing) || w.raw.starts_with(['#', '}']) || w.raw.starts_with("//") || w.raw.starts_with("/*"))
+        || words[last].raw.ends_with('}')
+        || (words[last].raw.ends_with([',', ';']) && (next.is_some_and(is_key) || words.get(last + 2).is_some_and(|w| w.raw.starts_with([':', '=']))))
+}
+
+/// Whether the sign after `head` in the word at `i` stands inside `{ … }` and a value follows it.
+fn in_braces(words: &[Word], i: usize, head: &str) -> bool {
+    let count = |c: char| words[..i].iter().map(|w| w.raw.as_str()).chain([head]).map(|w| w.matches(c).count()).sum::<usize>();
+    count('{') > count('}') && value_after(words, i, true)
 }
 
 // ------------------------------------------------------------------------------------------------ logins and commands

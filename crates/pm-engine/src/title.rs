@@ -402,6 +402,221 @@ mod tests {
         ]);
     }
 
+    /// QA16-C 1: whatever stands between the name of a setting and its value.
+    #[test]
+    fn a_setting_in_any_notation_gives_no_title() {
+        for name in ["salt", "sess", "csrf", "nonce", "dsn", "license", "lisans", "oturum", "auth", "key", "token", "pass"] {
+            let upper = name.to_uppercase();
+            gives_none([
+                format!("{upper} ?= swordfish"),
+                format!("{upper}?=swordfish"),
+                format!("{upper} += swordfish"),
+                format!("app.{name}.value=swordfish"),
+                format!("{name}[id]=swordfish"),
+                format!("config[\"{name}\"][\"v\"]=\"swordfish\""),
+                format!("<{name}>=swordfish"),
+                format!("let {name}: string = \"swordfish\""),
+                format!("{name}: str = \"swordfish\""),
+                format!("let {name}: &str = \"swordfish\";"),
+                format!("{{\"{name}\" : \"swordfish\", \"n\" : 10}}"),
+                format!("{{'{name}' : 'swordfish', 'n' : 10}}"),
+                format!("{{ {name}: \"swordfish\", n: 10 }}"),
+                format!("{name}: \"swordfish\", n: 10"),
+                format!("{name}: swordfish # prod"),
+                format!("{name}: 'swordfish' // do not share"),
+                format!("fix this config: {name}: swordfish, port: 80"),
+                format!("X-{name}: swordfish header fails"),
+            ]);
+        }
+        gives_none([
+            "salt : string = \"swordfish\"",
+            "let salt: Option<&'static str> = Some(\"swordfish\");",
+            "salt: Optional[str] = \"swordfish\"",
+            "salt: dict[str, str] = \"swordfish\"",
+            "let salt: string | null = \"swordfish\"",
+            "var salt string = \"swordfish\"",
+            "val salt: String = \"swordfish\"",
+            "def f(a: int = 1, salt: str = \"swordfish\")",
+            "class A { salt?: string = \"swordfish\" }",
+            "$app->salt->value = \"swordfish\"",
+            "App::salt::value = swordfish",
+            "app.salt.value = swordfish fish",
+            "app.salt.value: swordfish",
+            "SALT ??= swordfish",
+            "salt ||= \"swordfish\"",
+            "SALT := swordfish fish",
+            "{ n: 10, salt: swordfish }",
+            "{ salt: sword fish, n: 10 }",
+            "salt: \"sword fish\", n : 10",
+            "salt: \"sword fish\" # prod",
+            "salt: swordfish; port: 80",
+            "{ \"salt\" : { \"value\" : \"swordfish\", \"n\" : 1 } }",
+            "API ?= swordfish",
+            "salt[0] = swordfish",
+            "settings['salt']['v'] = 'swordfish'",
+            "salt: swordfish /* prod */",
+        ]);
+    }
+
+    /// The forms with a sign from the notes of QA16-C.
+    #[test]
+    fn other_names_with_one_value_give_no_title() {
+        gives_none(["hash: swordfish", "OPENAI=swordfish", "GROQ = swordfish", "mdp: swordfish", "clave: swordfish", "recovery: swordfish", "kurtarma: kedibalık"]);
+    }
+
+    #[test]
+    fn a_long_line_of_signs_is_read_quickly() {
+        let start = std::time::Instant::now();
+        for piece in ["a:b=", "a:b= ", "{ salt: ", "a.b[c]= ", "::=", "let x: y "] {
+            read(&piece.repeat(MAX_READ_CHARS));
+        }
+        // far above what it needs, also on a slow machine
+        assert!(start.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    /// QA16-C: 60 ordinary messages, then sentences and code close to the rules for settings.
+    #[test]
+    fn ordinary_messages_near_the_setting_rules_keep_their_words() {
+        for s in [
+            "Write a farewell email to my team",
+            "How long should I boil an egg?",
+            "Plan a budget weekend in Prague",
+            "Explain recursion with a simple example",
+            "What are the symptoms of a cold?",
+            "Suggest a name for my grey kitten",
+            "Rewrite this paragraph in a friendlier tone",
+            "Why is the sky blue at noon?",
+            "Make a packing list for a ski trip",
+            "Debug: TypeError undefined is not a function",
+            "Compare Postgres and SQLite for a small app",
+            "Write unit tests for my date parser",
+            "Can you help me learn Spanish verbs?",
+            "What does HTTP status code 404 mean?",
+            "Convert 3 cups of flour to grams",
+            "Give me a 20 minute yoga routine",
+            "Session notes: what we discussed on Monday",
+            "Summarise https://example.invalid/blog/rust-traits for me",
+            "Author biography for my new novel",
+            "How do I change the oil in my car?",
+            "Error code: 1045 when I start MySQL",
+            "git rebase or merge, which is cleaner?",
+            "Meeting at 10:30 with Anna, draft an agenda",
+            "npm install fails with ERESOLVE",
+            "Create a keyboard layout for left handed users",
+            "Tell me a joke about penguins",
+            "Is a passive house worth the money?",
+            "User story: as a teacher I want to grade faster",
+            "Best books about the Roman Empire",
+            "Draw an ASCII cat",
+            "Yarın için hızlı bir kahvaltı öner",
+            "Bilgisayarım neden yavaşladı?",
+            "Kızıma uyku masalı yaz",
+            "İstanbul Ankara arası kaç kilometre?",
+            "Rust öğrenmek için nereden başlamalıyım?",
+            "Sunumum için üç ana başlık bul",
+            "Bu metni İngilizceye çevir: hava çok güzel",
+            "Düğün konuşması yazmama yardım et",
+            "Docker nedir, kısaca anlat",
+            "Haftalık yemek listesi hazırla",
+            "Ev arkadaşı arıyorum, ilan yaz",
+            "Müşteriye nazik bir özür e-postası yaz",
+            "JavaScript dizisini nasıl sıralarım?",
+            "Hata: dosya bulunamadı ne demek?",
+            "Çiçeklerim neden soluyor?",
+            "Kitap kulübü için soru hazırla",
+            "Yüzde 18 KDV nasıl hesaplanır?",
+            "Spor salonuna başlamak istiyorum",
+            "Fransa Devrimi neden başladı?",
+            "Bana bir bilmece sor",
+            "CSV dosyasını Excel ile aç",
+            "Toplantı notlarını özetle",
+            "Kapadokya balon turu için öneriler",
+            "Kış lastiği ne zaman takılır?",
+            "SQL ile en çok satan ürünü bul",
+            "Bisiklet mi scooter mı almalıyım?",
+            "Türkçe klavye kısayolları listesi",
+            "Eski telefonumu nasıl satarım?",
+            "Gitar akorlarını öğret",
+            "Saat 09:15 trenine yetişir miyim?",
+            "Write a thank you note to my neighbour",
+            "What is the capital of Australia?",
+            "Refactor this React component into hooks",
+            "Why does my bread not rise?",
+            "Explain quantum entanglement like I am ten",
+            "Draft a cover letter for a data analyst job",
+            "Translate \"good morning\" into Japanese",
+            "Give me 5 dinner ideas with lentils",
+            "How do I center a div in CSS?",
+            "Compare electric and hybrid cars in 2026",
+            "Summarize the French Revolution in 200 words",
+            "What is the best way to learn piano?",
+            "Convert 72 fahrenheit to celsius",
+            "Create a workout plan for 3 days a week",
+            "Fix the off by one error in my loop",
+            "Which laptop should I buy for video editing?",
+            "Write a haiku about winter rain",
+            "How much water should a cactus get?",
+            "Docker compose file for postgres and redis",
+            "Difference between TCP and UDP",
+            "Name ideas for a coffee shop",
+            "Rename all .jpeg files to .jpg with bash",
+            "My flight is at 07:45 on 12 March, what should I pack?",
+            "Turn this table into JSON: a,b,c",
+            "Bana kısa bir masal anlat",
+            "Python ile basit bir hesap makinesi yaz",
+            "Evde yoğurt nasıl yapılır?",
+            "Ankara mı İstanbul mu, hangisi daha pahalı?",
+            "Osmanlı tarihini 10 maddede özetle",
+            "İngilizce özgeçmiş hazırlamama yardım et",
+            "Bu cümleyi daha resmi yaz: yarın gelemem",
+            "Çocuklar için 5 bilim deneyi öner",
+            "Kedim neden sürekli miyavlıyor?",
+            "React ile Vue arasındaki farklar neler?",
+            "Bahçeme hangi çiçekleri ekmeliyim?",
+            "Annem için doğum günü mesajı yaz",
+            "Koşuya yeni başlayanlar için plan",
+            "Excel'de iki sütunu nasıl birleştiririm?",
+            "15 Mart 2026 hangi güne denk geliyor?",
+            "Balıkesir'de gezilecek yerler",
+            "Session: plan the week",
+            "Session: \"Rust for beginners\" by Anna",
+            "Session (Monday): plan the week",
+            "src/auth.rs: fix the login bug",
+            "auth.rs:42 does not compile",
+            "session.test.ts: fix it",
+            "auth.example.com:8080 is down",
+            "auth.example.com: is it down?",
+            "if salt.length >= 16 is it safe?",
+            "Why is session.count != 3 here?",
+            "session.start: what does it do in PHP?",
+            "Recovery: how long after a marathon?",
+            "Hash: how does a hash table work?",
+            "Commit hash: abc1234",
+            "MDP: explain it with a small example",
+            "Palabras clave: rust",
+            "Kurtarma: diski nasıl geri getiririm?",
+            "OPENAI=true turns it on, why?",
+            "AWS = what does it stand for?",
+            "openai=good or bad?",
+            "Let x: number = 5 and explain it",
+            "const total: number = 10; what is wrong?",
+            "What does x += 1 do in C?",
+            "Author: \"Dune\" is by whom?",
+            "Oturum: haftayı planla",
+            "Lisans: hangi bölümü seçmeliyim?",
+            "Set margin.top = 5 in my CSS",
+            "Use CC ?= gcc in the Makefile",
+            "{ name: \"Ali\", n: 10 } is this JSON?",
+            "for item in items: total += item",
+            "Session: rust; tauri and more",
+            "Agenda: intro, session: rust, end",
+        ] {
+            // a longer one is cut between words
+            let title = t(s);
+            assert!(title == s || title.strip_suffix('…').is_some_and(|head| s.starts_with(head)), "{s:?} -> {title:?}");
+        }
+    }
+
     /// QA15-C 5.
     #[test]
     fn an_identity_number_gives_no_title() {

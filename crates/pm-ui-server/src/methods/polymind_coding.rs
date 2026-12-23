@@ -24,7 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
-use super::sessions::{inherit_rules_from, lock_parent, only_fields, rules_lock, say, set_rules_from, RulesFrom};
+use super::sessions::{inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -687,14 +687,29 @@ async fn checkpoints_restore(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 /// from the highest one, so a deleted fork's number is not given to a second chat. A fork of a fork does not stack the
 /// suffix.
 pub(crate) async fn fork_title(ctx: &UiCtx, parent: &SessionMeta) -> String {
-    let word = if crate::translate::prefers_turkish(ctx) { "çatal" } else { "fork" };
-    let base = strip_fork_suffix(&parent.title);
+    let tr = crate::translate::prefers_turkish(ctx);
+    let word = if tr { "çatal" } else { "fork" };
+    let base = fork_base(&parent.title, tr);
     let all = ctx.deps.store.list_sessions(None, true).await.unwrap_or_default();
     match next_fork_number(&all, parent) {
         1 => format!("{base} ({word})"),
         n => format!("{base} ({word} {n})"),
     }
 }
+
+/// The name a fork of a chat called `title` starts with. A chat nobody has named is stored as "New chat" and shown in the
+/// language of the window: its fork has that name in the same language as the word "fork".
+fn fork_base(title: &str, turkish: bool) -> String {
+    let base = strip_fork_suffix(title);
+    let is_fork = base.len() < title.trim_end().len();
+    // "Yeni sohbet" alone is a name somebody typed
+    let unnamed = base == UNNAMED || (is_fork && crate::ctx::seeded_title(UNNAMED, true).as_deref() == Some(base));
+    let base = if unnamed { UNNAMED } else { base };
+    crate::ctx::seeded_title(base, turkish).unwrap_or_else(|| base.to_string())
+}
+
+/// What the engine calls a chat without a name.
+const UNNAMED: &str = "New chat";
 
 /// The chat at the top of `id`'s parent chain. Cycle-safe.
 fn family_root<'a>(parents: &std::collections::HashMap<&'a str, Option<&'a str>>, id: &'a str) -> &'a str {
@@ -712,10 +727,11 @@ fn next_fork_number(all: &[SessionMeta], parent: &SessionMeta) -> u32 {
     let mut parents: std::collections::HashMap<&str, Option<&str>> = all.iter().map(|s| (s.id.as_str(), s.parent_id.as_deref())).collect();
     parents.entry(parent.id.as_str()).or_insert(parent.parent_id.as_deref());
     let root = family_root(&parents, &parent.id);
-    let base = strip_fork_suffix(&parent.title);
+    // in one language, or the forks made in an English and in a Turkish window would be counted apart
+    let base = fork_base(&parent.title, false);
     std::iter::once(parent)
         .chain(all)
-        .filter(|s| strip_fork_suffix(&s.title) == base && family_root(&parents, &s.id) == root)
+        .filter(|s| fork_base(&s.title, false) == base && family_root(&parents, &s.id) == root)
         .filter_map(|s| fork_number(&s.title))
         .max()
         .map_or(1, |n| n.saturating_add(1))
@@ -832,11 +848,12 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if models.len() < 2 {
         return Err(RpcError::invalid("pick at least 2 different models"));
     }
+    let project_id = project_param(ctx, p).await?;
     let meta = ctx
         .deps
         .engine
         .create_session(pm_engine::CreateSessionArgs {
-            project_id: p_str(p, "projectId").map(str::to_string),
+            project_id,
             cwd: p_str(p, "cwd").map(str::to_string),
             title: compare_title(p_str(p, "title"), &prompt),
             kind: Some(SessionKind::Compare),
@@ -949,6 +966,17 @@ mod tests {
     }
 
     #[test]
+    fn a_fork_of_an_unnamed_chat_is_in_one_language() {
+        for title in ["New chat", "New chat (fork)", "New chat (çatal 2)", "Yeni sohbet (çatal)"] {
+            assert_eq!((fork_base(title, false).as_str(), fork_base(title, true).as_str()), ("New chat", "Yeni sohbet"), "{title}");
+        }
+        // names somebody gave stay
+        for title in ["Plan", "Yeni sohbet", "New chat plan"] {
+            assert_eq!((fork_base(title, false).as_str(), fork_base(title, true).as_str()), (title, title));
+        }
+    }
+
+    #[test]
     fn forks_of_forks_get_their_own_number() {
         let chat = |id: &str, parent: Option<&str>, title: &str| {
             let v = json!({
@@ -967,6 +995,11 @@ mod tests {
         // the first fork was deleted, the third is still there
         let all = vec![p.clone(), chat("f3", Some("p"), "Plan (çatal 3)")];
         assert_eq!(next_fork_number(&all, &p), 4);
+        // an unnamed chat: the forks of an English and a Turkish window are one row of numbers
+        let n = chat("n", None, "New chat");
+        let all = vec![n.clone(), chat("n1", Some("n"), "New chat (fork)"), chat("n2", Some("n"), "Yeni sohbet (çatal 2)")];
+        assert_eq!(next_fork_number(&all, &n), 3);
+        assert_eq!(next_fork_number(&all, &all[2]), 3);
         // a broken parent chain (a cycle) ends
         let (a, b) = (chat("a", Some("b"), "X"), chat("b", Some("a"), "X"));
         assert!(next_fork_number(&[a.clone(), b], &a) >= 1);

@@ -349,8 +349,18 @@ const KV_RULES_FROM: &str = "access/rules-from/";
 pub(crate) enum RulesFrom {
     /// Chosen for this chat by the user.
     User,
-    /// Put there by a role, with the rules it wrote. A chat that has other rules now was changed after that.
-    Role(AutoApprove),
+    /// Put there by a role, with the rules it wrote and the project the chat belonged to then (`None`: no project, or a
+    /// note from before it was kept). A chat that has other rules now was changed after that.
+    Role(AutoApprove, Option<String>),
+}
+
+impl RulesFrom {
+    pub(crate) fn project(&self) -> Option<&str> {
+        match self {
+            RulesFrom::User => None,
+            RulesFrom::Role(_, project) => project.as_deref(),
+        }
+    }
 }
 
 /// Held while the rules of a chat and the note about who set them change together. Taken after every other lock of this
@@ -365,7 +375,10 @@ pub(crate) async fn rules_from(ctx: &UiCtx, id: &str) -> Result<Option<RulesFrom
     let v = ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{id}")).await?.unwrap_or(Value::Null);
     Ok(match v.get("by").and_then(Value::as_str) {
         Some("user") => Some(RulesFrom::User),
-        Some("role") => v.get("rules").and_then(|r| serde_json::from_value(r.clone()).ok()).map(RulesFrom::Role),
+        Some("role") => {
+            let rules = v.get("rules").and_then(|r| serde_json::from_value(r.clone()).ok());
+            rules.map(|r| RulesFrom::Role(r, p_str(&v, "project").map(str::to_string)))
+        }
         _ => None,
     })
 }
@@ -374,7 +387,7 @@ pub(crate) async fn set_rules_from(ctx: &UiCtx, id: &str, from: Option<&RulesFro
     let k = format!("{KV_RULES_FROM}{id}");
     match from {
         Some(RulesFrom::User) => ctx.deps.store.kv_set(&k, &json!({ "by": "user" })).await?,
-        Some(RulesFrom::Role(r)) => ctx.deps.store.kv_set(&k, &json!({ "by": "role", "rules": r })).await?,
+        Some(RulesFrom::Role(r, project)) => ctx.deps.store.kv_set(&k, &json!({ "by": "role", "rules": r, "project": project })).await?,
         None => ctx.deps.store.kv_delete(&k).await?,
     }
     Ok(())
@@ -432,6 +445,25 @@ fn check_create_types(ctx: &UiCtx, p: &Value) -> Result<(), RpcError> {
     })
 }
 
+pub(crate) fn project_not_found(ctx: &UiCtx, id: &str) -> RpcError {
+    let id: String = clean_label(id).chars().take(80).collect();
+    RpcError::invalid(say(ctx, &format!("project not found: {id}"), &format!("Proje bulunamadı: {id}"))).with_detail_code("project_not_found")
+}
+
+/// The `projectId` of a call that makes a chat. One that is not registered (any more) is refused: the chat would be in no
+/// project, without the project's role and perhaps in another folder.
+pub(crate) async fn project_param(ctx: &UiCtx, p: &Value) -> Result<Option<String>, RpcError> {
+    if p.get("projectId").is_some_and(|v| !v.is_null() && !v.is_string()) {
+        let msg = say(ctx, "projectId has a value of the wrong type", "projectId türü yanlış bir değer içeriyor");
+        return Err(RpcError::invalid(msg).with_detail_code(super::feat_channels::WRONG_TYPE));
+    }
+    let Some(id) = p_str(p, "projectId") else { return Ok(None) };
+    if !ctx.deps.store.list_projects().await?.iter().any(|x| x.id == id) {
+        return Err(project_not_found(ctx, id));
+    }
+    Ok(Some(id.to_string()))
+}
+
 /// Where a fork "from the last completed message" ends. While a run is active (`busy`) the question it answers is left
 /// out with everything after it: in the fork nothing would answer it. `None`: nothing is completed yet.
 fn last_completed(msgs: &[Message], busy: bool) -> Option<&Message> {
@@ -474,6 +506,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             }
         }
     }
+    let project_id = project_param(ctx, p).await?;
     let agents = ctx.load_agents().await;
     let agent = sanitize_agent_id(p_str(p, "agentId").unwrap_or(MAIN_AGENT));
     let profile = if agent == MAIN_AGENT { None } else { ctx.find_profile(&agents, &agent) };
@@ -551,7 +584,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         .deps
         .engine
         .create_session(CreateSessionArgs {
-            project_id: p_str(p, "projectId").map(str::to_string),
+            project_id,
             parent_id: parent.as_ref().map(|m| m.id.clone()),
             title: title.or(fork_name),
             kind,

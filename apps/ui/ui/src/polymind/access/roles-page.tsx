@@ -3,6 +3,7 @@
 import { createMemo, createSignal, For, Show } from "solid-js";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { SettingsRow, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
+import { showToast } from "../../lib/toast.ts";
 import { MATRIX_KEYS, presetKey, setMatrixKey, toolChoices, type MatrixKey } from "./logic.ts";
 import { call, createNotice, loadOnce } from "./rpc.ts";
 import { ta, type AccessStringKey } from "./strings.ts";
@@ -38,6 +39,17 @@ export function roleName(r: Role): string {
 }
 export function roleDesc(r: Role): string {
   return r.builtin ? ta(presetKey(r.id, "desc") as AccessStringKey) : r.description;
+}
+
+/**
+ * A role was deleted or taken off. What the server adds (YOLO stayed off) is also a toast: the notice of the page is at
+ * the top, far above the list the user is in.
+ */
+export function sayRoleGone(say: (tone: "success", text: string) => void, done: string, notice?: string) {
+  say("success", [done, notice].filter(Boolean).join(" "));
+  if (notice) {
+    showToast({ message: notice, severity: "warning" });
+  }
 }
 
 function MatrixView(props: { aa: Matrix }) {
@@ -106,7 +118,7 @@ export function RolesPage() {
   const del = async (id: string) => {
     try {
       const r = await call<{ notice?: string }>("polymind.roles.delete", { id });
-      n.say("success", [ta("rolDeleted"), r?.notice].filter(Boolean).join(" "));
+      sayRoleGone(n.say, ta("rolDeleted"), r?.notice);
       await o.reload(true);
     } catch (e) {
       n.fail(e);
@@ -121,7 +133,7 @@ export function RolesPage() {
       } else {
         // the server says when YOLO stayed off after the role went
         const r = await call<{ notice?: string }>("polymind.roles.unassign", { kind, target });
-        n.say("success", [ta("rolRemoved"), r?.notice].filter(Boolean).join(" "));
+        sayRoleGone(n.say, ta("rolRemoved"), r?.notice);
       }
     } catch (e) {
       n.fail(e);

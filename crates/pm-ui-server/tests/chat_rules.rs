@@ -781,3 +781,190 @@ async fn sessions_create_refuses_what_it_would_not_do() {
     assert_eq!(c.code_of("sessions.patch", json!({ "key": key, "permission_mode": "guarded" })).await, "unknown_field");
     h.server.stop().await;
 }
+
+/// A role put on another target and taken off again: nothing about the chats of `pr1`.
+async fn unrelated_role_change(c: &mut Client) {
+    c.assign("coder", "agent", "ag1").await;
+    c.unassign("agent", "ag1").await;
+}
+
+async fn effective(c: &mut Client, key: &str) -> Value {
+    c.request("polymind.autoApprove.get", json!({ "sessionKey": key })).await["effective"].clone()
+}
+
+/// A role with every tool, so that the dangerous one is there to ask.
+async fn strict_role(c: &mut Client) -> String {
+    let saved = c.request("polymind.roles.save", json!({ "name": "Strict", "autoApprove": { "readProject": true } })).await;
+    saved["role"]["id"].as_str().unwrap().to_string()
+}
+
+fn project(id: &str, path: &Path) -> Project {
+    Project { id: id.into(), name: id.into(), path: path.to_path_buf(), created_at: 1, last_opened_at: None }
+}
+
+/// QA15 B 1: a chat opened by folder keeps the role of its project when a closer project is registered later, whatever
+/// happens to other roles. Only a role put on the closer project replaces it, and that one gives way to the first again.
+#[tokio::test]
+async fn a_closer_project_registered_later_takes_no_role_away() {
+    let h = harness().await;
+    let sub = h._dir.path().join("src");
+    std::fs::create_dir(&sub).unwrap();
+    let mut c = Client::open(&h).await;
+    let role = strict_role(&mut c).await;
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "editProject": true } })).await;
+    c.assign(&role, "project", "pr1").await;
+    let (key, id) = c.chat(json!({ "cwd": sub })).await;
+    h.store.upsert_project(&project("pr2", &sub)).await.unwrap();
+    for yolo in [false, true] {
+        c.global_yolo(yolo).await;
+        unrelated_role_change(&mut c).await;
+        c.global_yolo(true).await;
+        assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()), "YOLO {yolo}");
+        let now = effective(&mut c, &key).await;
+        assert_eq!((&now["yolo"], &now["editProject"]), (&json!(false), &json!(false)));
+        assert!(c.asks(&key).await, "YOLO {yolo}");
+    }
+    // it still follows the role it has
+    c.request("polymind.roles.save", json!({ "id": role, "name": "Strict", "autoApprove": { "readProject": true, "network": true } })).await;
+    assert!(rules(&h, &id).await.unwrap().network);
+    // a role of the closer project comes first, and the other one is back when it goes
+    c.assign("coder", "project", "pr2").await;
+    assert!(rules(&h, &id).await.unwrap().edit_project);
+    c.unassign("project", "pr2").await;
+    let back = rules(&h, &id).await.unwrap();
+    assert!(back.network && !back.edit_project);
+    // taking its own role away reaches it too
+    c.global_yolo(false).await;
+    c.unassign("project", "pr1").await;
+    assert_eq!(rules(&h, &id).await, None);
+    h.server.stop().await;
+}
+
+/// QA15 B 1: the same while the folder of the chat cannot be found (a missing link, a drive that is not there).
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chat_keeps_its_role_while_its_folder_is_missing() {
+    let h = harness().await;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let link = elsewhere.path().join("link");
+    std::os::unix::fs::symlink(h._dir.path(), &link).unwrap();
+    let mut c = Client::open(&h).await;
+    let role = strict_role(&mut c).await;
+    c.assign(&role, "project", "pr1").await;
+    let (key, id) = c.chat(json!({ "cwd": link })).await;
+    assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()));
+    std::fs::remove_file(&link).unwrap();
+    unrelated_role_change(&mut c).await;
+    assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()));
+    // an edit of its own role reaches it all the same
+    c.request("polymind.roles.save", json!({ "id": role, "name": "Strict", "autoApprove": { "readProject": true, "network": true } })).await;
+    assert!(rules(&h, &id).await.unwrap().network);
+    std::os::unix::fs::symlink(h._dir.path(), &link).unwrap();
+    c.global_yolo(true).await;
+    unrelated_role_change(&mut c).await;
+    assert_eq!(effective(&mut c, &key).await["yolo"], false);
+    assert!(c.asks(&key).await);
+    h.server.stop().await;
+}
+
+/// Rules a role left on a chat stay as they are at a change that is not about it, also in a chat made under it: the global
+/// rules may be looser by then.
+#[tokio::test]
+async fn an_unrelated_change_does_not_loosen_a_chat_that_lost_its_role() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    c.assign("read-only", "project", "pr1").await;
+    let (key, id) = c.chat(json!({ "projectId": "pr1" })).await;
+    c.unassign("project", "pr1").await;
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "yolo": false, "editProject": true } })).await;
+    unrelated_role_change(&mut c).await;
+    let (_, child) = c.chat(json!({ "parentSessionKey": key, "label": "sub" })).await;
+    for s in [&id, &child] {
+        assert_eq!(rules(&h, s).await, Some(AutoApprove::default()));
+    }
+    h.server.stop().await;
+}
+
+/// QA15 B 2: the id of a project that is not there (any more) does not hide the folder: the call is refused.
+#[tokio::test]
+async fn a_chat_in_an_unknown_project_is_refused() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    let role = strict_role(&mut c).await;
+    c.assign(&role, "project", "pr1").await;
+    let count = h.store.list_sessions(None, true).await.unwrap().len();
+    let dir = h._dir.path();
+    let models = json!(["ovh/gpt-oss-120b", "ovh/other"]);
+    for (id, code) in [(json!("nope"), "project_not_found"), (json!("PR1"), "project_not_found"), (json!(5), "wrong_type")] {
+        assert_eq!(c.code_of("sessions.create", json!({ "cwd": dir, "projectId": id })).await, code);
+        assert_eq!(c.code_of("sessions.create", json!({ "projectId": id, "message": "wipe it" })).await, code);
+        assert_eq!(c.code_of("polymind.compare.start", json!({ "prompt": "hi", "models": models, "cwd": dir, "projectId": id })).await, code);
+    }
+    assert_eq!(h.store.list_sessions(None, true).await.unwrap().len(), count, "nothing was made");
+    let (_, id) = c.chat(json!({ "cwd": dir, "projectId": null })).await;
+    assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()));
+    let mut tr = Client::open_in(&h, "tr-TR").await;
+    let r = tr.request_raw("sessions.create", json!({ "cwd": dir, "projectId": "nope" })).await;
+    assert_eq!(r["error"]["message"], "Proje bulunamadı: nope");
+    h.server.stop().await;
+}
+
+/// QA15 B 2: a chat that has such an id from before gets the role of the project of its folder when it is put on.
+#[tokio::test]
+async fn a_role_reaches_a_chat_with_an_outdated_project_id() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    let role = strict_role(&mut c).await;
+    let (key, id) = c.chat(json!({ "cwd": h._dir.path() })).await;
+    let mut old = h.store.get_session(&id).await.unwrap().unwrap();
+    old.project_id = Some("gone".into());
+    h.store.upsert_session(&old).await.unwrap();
+    assert!(!c.asks(&key).await);
+    assert_eq!(c.assign(&role, "project", "pr1").await["sessionsUpdated"], 1);
+    assert_eq!(effective(&mut c, &key).await["yolo"], false);
+    assert!(c.asks(&key).await);
+    h.server.stop().await;
+}
+
+/// QA15 B 5: taking a role off a project that does not exist is refused and changes nothing.
+#[tokio::test]
+async fn a_role_is_not_taken_off_an_unknown_project() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.assign("read-only", "project", "pr1").await;
+    for target in ["nope", "acme", "PR1"] {
+        for method in ["polymind.roles.unassign", "polymind.roles.assign"] {
+            assert_eq!(c.code_of(method, json!({ "kind": "project", "target": target, "roleId": "coder" })).await, "project_not_found");
+        }
+    }
+    assert_eq!(c.request("polymind.roles.list", json!({})).await["projects"][0]["roleId"], "read-only");
+    c.unassign("project", "pr1").await;
+    c.unassign("project", "pr1").await;
+    // the row of a project that was removed can go
+    c.assign("read-only", "project", "pr1").await;
+    h.store.delete_project("pr1").await.unwrap();
+    c.unassign("project", "pr1").await;
+    assert_eq!(c.code_of("polymind.roles.unassign", json!({ "kind": "project", "target": "pr1" })).await, "project_not_found");
+    h.server.stop().await;
+}
+
+/// QA15 C 6: the fork of a chat without a name is named in one language, that of the window.
+#[tokio::test]
+async fn a_fork_of_an_unnamed_chat_is_named_in_the_language_of_the_window() {
+    let h = harness().await;
+    for (locale, names) in [("tr-TR", ["Yeni sohbet (çatal)", "Yeni sohbet (çatal 2)"]), ("en", ["New chat (fork)", "New chat (fork 2)"])] {
+        let mut c = Client::open_in(&h, locale).await;
+        let (key, id) = c.chat(json!({})).await;
+        h.store.append_message(&id, &Message::assistant_text("answer")).await.unwrap();
+        let entry = h.store.list_messages(&id).await.unwrap()[0].id.clone();
+        let (_, first) = c.chat(json!({ "parentSessionKey": key, "fork": true })).await;
+        assert_eq!(h.store.get_session(&first).await.unwrap().unwrap().title, names[0]);
+        let forked = c.request("sessions.fork", json!({ "sessionKey": key, "entryId": entry })).await;
+        let row = c.request("sessions.describe", json!({ "key": forked["sessionKey"] })).await;
+        assert_eq!(row["session"]["label"], names[1]);
+    }
+    h.server.stop().await;
+}

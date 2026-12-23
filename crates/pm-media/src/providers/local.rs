@@ -9,7 +9,8 @@ use serde_json::{json, Value};
 
 use crate::util::*;
 
-pub const WHISPER: &str = "http://127.0.0.1:8080";
+/// Same port as `pm_local::whisper::PORT` (not whisper-server's own 8080, which other local servers use too).
+pub const WHISPER: &str = "http://127.0.0.1:9932";
 pub const KOKORO: &str = "http://127.0.0.1:8880";
 pub const COMFY: &str = "http://127.0.0.1:8188";
 

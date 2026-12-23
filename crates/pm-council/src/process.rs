@@ -81,6 +81,40 @@ fn env_allowed(name: &str) -> bool {
     ENV_ALLOW.iter().any(|k| if cfg!(windows) { k.eq_ignore_ascii_case(name) } else { *k == name }) || name.starts_with("LC_")
 }
 
+/// `path` plus the usual user-level tool folders that exist under `home`. An app started from Finder or the Start
+/// menu gets a short PATH without `~/.cargo/bin` or Homebrew, so test and build commands would not find their tools.
+/// Same folder list as `pm_mcp::conn::augmented_path`.
+pub fn augmented_path_from(path: Option<&std::ffi::OsStr>, home: Option<&Path>) -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = path.map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+    let mut extra: Vec<PathBuf> = Vec::new();
+    if cfg!(not(windows)) {
+        for d in ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/usr/bin", "/bin"] {
+            extra.push(PathBuf::from(d));
+        }
+    }
+    if let Some(h) = home {
+        for d in [".cargo/bin", ".local/bin", ".bun/bin", ".deno/bin", ".volta/bin", "go/bin"] {
+            extra.push(h.join(d));
+        }
+        if cfg!(windows) {
+            extra.push(h.join("AppData").join("Roaming").join("npm"));
+            extra.push(h.join("AppData").join("Local").join("Programs").join("Python").join("Launcher"));
+        }
+    }
+    for d in extra {
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| path.map(|p| p.to_os_string()).unwrap_or_default())
+}
+
+/// PATH of this process plus the user tool folders (see [`augmented_path_from`]).
+pub fn augmented_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH");
+    augmented_path_from(path.as_deref(), dirs::home_dir().as_deref())
+}
+
 fn base_command(program: &Path, args: &[String], cwd: &Path) -> Command {
     let mut c = Command::new(program);
     c.args(args).current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
@@ -90,6 +124,10 @@ fn base_command(program: &Path, args: &[String], cwd: &Path) -> Command {
         if k.to_str().is_some_and(env_allowed) {
             c.env(k, v);
         }
+    }
+    let path = augmented_path();
+    if !path.is_empty() {
+        c.env("PATH", path);
     }
     c.env("GIT_TERMINAL_PROMPT", "0");
     #[cfg(windows)]
@@ -255,6 +293,47 @@ mod tests {
     fn env_is_allowlisted() {
         assert!(env_allowed("PATH") && env_allowed("ANTHROPIC_API_KEY") && env_allowed("LC_CTYPE"));
         assert!(!env_allowed("AWS_SECRET_ACCESS_KEY") && !env_allowed("GITHUB_TOKEN") && !env_allowed("NPM_TOKEN"));
+    }
+
+    #[test]
+    fn augmented_path_adds_user_tool_folders_once() {
+        let home = tempfile::tempdir().unwrap();
+        let cargo_bin = home.path().join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let short = std::env::join_paths([home.path().join("only")]).unwrap();
+        let p = augmented_path_from(Some(&short), Some(home.path()));
+        let dirs: Vec<PathBuf> = std::env::split_paths(&p).collect();
+        assert_eq!(dirs[0], home.path().join("only"), "the original PATH stays first");
+        assert_eq!(dirs.iter().filter(|d| **d == cargo_bin).count(), 1);
+        // folders that do not exist are not added
+        assert!(!dirs.contains(&home.path().join(".bun").join("bin")));
+        // already present: not added twice
+        let with = std::env::join_paths([cargo_bin.clone()]).unwrap();
+        let p2 = augmented_path_from(Some(&with), Some(home.path()));
+        assert_eq!(std::env::split_paths(&p2).filter(|d| *d == cargo_bin).count(), 1);
+    }
+
+    /// A tool that only lives in `~/.cargo/bin` (an app started from Finder has a short PATH) is found by the
+    /// shell line the test stage runs.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_line_finds_tools_in_user_folders() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let cargo_bin = home.path().join(".cargo").join("bin");
+        std::fs::create_dir_all(&cargo_bin).unwrap();
+        let tool = cargo_bin.join("pm-fake-cargo");
+        std::fs::write(&tool, "#!/bin/sh\necho fake-cargo-ran\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // every command gets the augmented PATH, not the short one the app started with
+        let base = base_command(Path::new("sh"), &[], home.path());
+        let set = base.as_std().get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v.map(|v| v.to_os_string()));
+        assert_eq!(set, Some(augmented_path()));
+        let path = augmented_path_from(Some(std::ffi::OsStr::new("/usr/bin:/bin")), Some(home.path()));
+        let mut cmd = base_command(Path::new("sh"), &["-c".to_string(), "pm-fake-cargo".to_string()], home.path());
+        cmd.env("PATH", path);
+        let out = collect(cmd, Duration::from_secs(20), &CancellationToken::new()).await.unwrap();
+        assert_eq!((out.stdout.trim(), out.code), ("fake-cargo-ran", 0), "{}", out.stderr);
     }
 
     #[tokio::test]

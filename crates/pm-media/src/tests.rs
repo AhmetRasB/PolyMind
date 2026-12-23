@@ -80,6 +80,8 @@ enum Mode {
     /// Ignores the cancellation token and takes long.
     Deaf,
     Panic,
+    /// First call is rate limited (retry after 30 s), then each picture takes this many seconds, one after another.
+    SlowEachAfterRateLimit(u64),
 }
 
 struct Fake {
@@ -104,7 +106,7 @@ impl MediaProvider for Fake {
     async fn models(&self) -> Vec<MediaModelInfo> {
         vec![util::model_info(self.id, "m1", MediaKind::Image, "Fake", true).done(), util::model_info(self.id, "voice", MediaKind::Speech, "FakeTTS", true).done()]
     }
-    async fn generate(&self, _m: &str, _r: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+    async fn generate(&self, _m: &str, r: &MediaRequest, out_dir: &Path, cancel: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
         let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
         self.peak.fetch_max(now, Ordering::SeqCst);
@@ -129,6 +131,15 @@ impl MediaProvider for Fake {
                 Err(ProviderError::other("too late"))
             }
             Mode::Panic => panic!("provider bug"),
+            Mode::SlowEachAfterRateLimit(_) if n == 0 => Err(ProviderError::RateLimited { retry_after_ms: Some(30_000), message: "slow down".into() }),
+            Mode::SlowEachAfterRateLimit(secs) => {
+                let mut out = vec![];
+                for _ in 0..util::count(r) {
+                    tokio::time::sleep(Duration::from_secs(secs)).await;
+                    out.push(util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await?);
+                }
+                Ok(out)
+            }
             _ => {
                 let a = util::save_bytes(out_dir, vec![0x89, b'P', b'N', b'G', 1, 2, 3], "png").await?;
                 let b = util::save_bytes(out_dir, b"hello".to_vec(), "txt").await?;
@@ -276,6 +287,79 @@ async fn timeout_fails_job() {
     let done = wait_done(&hub, 1).await;
     assert_eq!(done[0].status, MediaJobStatus::Failed);
     assert!(done[0].error.as_deref().unwrap().contains("timed out"));
+}
+
+/// Waits on the paused test clock (it moves forward by itself while every task is idle).
+async fn wait_done_virtual(hub: &Arc<MediaHub>) -> MediaJob {
+    for _ in 0..20_000 {
+        let js = hub.list_jobs(5).await;
+        if let Some(j) = js.into_iter().find(|j| !matches!(j.status, MediaJobStatus::Queued | MediaJobStatus::Running)) {
+            return j;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    panic!("job did not finish");
+}
+
+/// S1-45: 4 pictures at 100 s each (400 s) after a 30 s rate-limit wait finish; the image limit is per attempt and
+/// grows with the count, and the wait between attempts is not counted.
+#[tokio::test(start_paused = true)]
+async fn slow_provider_with_count_4_outlives_the_3_minute_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Fake::new("a", Mode::SlowEachAfterRateLimit(100));
+    let (hub, _) = hub_with(p.clone(), dir.path(), None);
+    let mut r = req(&["a/m1"]);
+    r.count = Some(4);
+    hub.generate(r).await.unwrap();
+    let job = wait_done_virtual(&hub).await;
+    assert_eq!(job.status, MediaJobStatus::Succeeded, "{:?}", job.error);
+    assert_eq!(job.assets.len(), 4);
+    assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+
+    // one picture: 170 s after the 30 s wait still fits the 180 s limit (the wait does not eat into it)
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::SlowEachAfterRateLimit(170)), dir.path(), None);
+    hub.generate(req(&["a/m1"])).await.unwrap();
+    let job = wait_done_virtual(&hub).await;
+    assert_eq!(job.status, MediaJobStatus::Succeeded, "{:?}", job.error);
+}
+
+/// S1-46: a silent WAV is refused with `no_speech` before any job starts (nothing is uploaded).
+#[tokio::test]
+async fn silent_wav_is_refused_before_upload() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = Fake::new("a", Mode::Ok);
+    let (hub, _) = hub_with(p.clone(), dir.path(), None);
+    let mut data = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+    data.extend_from_slice(&16u32.to_le_bytes());
+    for x in [1u16, 1] {
+        data.extend_from_slice(&x.to_le_bytes());
+    }
+    data.extend_from_slice(&16_000u32.to_le_bytes());
+    data.extend_from_slice(&32_000u32.to_le_bytes());
+    data.extend_from_slice(&2u16.to_le_bytes());
+    data.extend_from_slice(&16u16.to_le_bytes());
+    data.extend_from_slice(b"data");
+    data.extend_from_slice(&64_000u32.to_le_bytes());
+    data.extend(std::iter::repeat_n(0u8, 64_000));
+    let wav = dir.path().join("silent.wav");
+    std::fs::write(&wav, &data).unwrap();
+    let r = MediaRequest { kind: Some(MediaKind::Transcription), models: vec!["a/m1".parse().unwrap()], input_path: Some(wav.to_string_lossy().into_owned()), ..Default::default() };
+    let e = check_request(&r).unwrap_err();
+    assert_eq!(e.code, "no_speech");
+    assert!(matches!(hub.generate_checked(r).await, Err(GenerateError::Invalid(InvalidRequest { code: "no_speech", .. }))));
+    assert_eq!(p.calls.load(Ordering::SeqCst), 0);
+    assert!(hub.list_jobs(5).await.is_empty());
+}
+
+#[test]
+fn attempt_limit_grows_with_image_count_only() {
+    let base = timeout_for(MediaKind::Image);
+    assert_eq!(attempt_limit(base, MediaKind::Image, None), base);
+    assert_eq!(attempt_limit(base, MediaKind::Image, Some(4)), base * 4);
+    assert_eq!(attempt_limit(base, MediaKind::Image, Some(50)), base * 8);
+    let speech = timeout_for(MediaKind::Speech);
+    assert_eq!(attempt_limit(speech, MediaKind::Speech, Some(4)), speech);
 }
 
 #[tokio::test]
@@ -660,6 +744,29 @@ async fn keys_added_in_accounts_unlock_media_models() {
     // an explicit "default" key still wins
     inner.set("fal", "default", "explicit").await.unwrap();
     assert_eq!(view.get("fal", "default").await.as_deref(), Some("explicit"));
+}
+
+/// S1-43: with a local whisper.cpp server answering, a short file transcribes with no key stored anywhere.
+#[tokio::test]
+async fn local_whisper_transcribes_without_any_key() {
+    use crate::mockhttp::{serve, Canned};
+    let (base, seen) = serve(vec![Canned { status: 200, headers: vec![], body: b"ok".to_vec() }, Canned::json(serde_json::json!({ "text": " Merhaba dünya " }))]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let hub = MediaHub::build(Arc::new(MemStore::default()), Arc::new(Secrets::default()), dir.path().into(), EventSink::noop(), Tuning { backoff: vec![], timeout: None });
+    hub.register(Arc::new(providers::local::Local::with_urls(&base, "http://127.0.0.1:1", "http://127.0.0.1:1")));
+    // half a second of a quiet tone: short, but not silent
+    let pcm: Vec<u8> = (0..8000i32).flat_map(|i| (((f64::from(i) * 0.2).sin() * 3000.0) as i16).to_le_bytes()).collect();
+    let input = dir.path().join("short.wav");
+    std::fs::write(&input, util::pcm_to_wav(&pcm, 16000)).unwrap();
+    let r = MediaRequest { kind: Some(MediaKind::Transcription), models: vec!["local/whisper.cpp".parse().unwrap()], input_path: Some(input.to_string_lossy().into_owned()), ..Default::default() };
+    let jobs = hub.generate_checked(r).await.map_err(|e| format!("{e:?}")).unwrap();
+    assert_eq!(jobs.len(), 1);
+    let done = wait_done(&hub, 1).await;
+    assert_eq!(done[0].status, MediaJobStatus::Succeeded, "{:?}", done[0].error);
+    assert_eq!(done[0].assets[0].text.as_deref(), Some("Merhaba dünya"));
+    let seen = seen.lock().unwrap();
+    assert!(seen[1].request_line.starts_with("POST /inference"));
+    assert!(seen.iter().all(|c| c.header("authorization").is_none()), "no key is sent");
 }
 
 /// S1-40: an Accounts key with a label the user picked (not `key-1`, not "default") unlocks the provider's models.

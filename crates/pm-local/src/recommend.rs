@@ -243,7 +243,11 @@ pub struct Recommendation {
     pub embedding: bool,
     pub uncensored: bool,
     pub license: String,
+    /// Turkish licence text (`licenseTr`); the page picks it for a Turkish window.
+    pub license_tr: String,
     pub note: String,
+    /// Turkish note (`noteTr`).
+    pub note_tr: String,
     pub use_cases: Vec<UseCase>,
     pub quality: u8,
     pub quality_chat: u8,
@@ -315,7 +319,9 @@ fn recommendation(hw: &HardwareInfo, b: &Budget, e: &ModelEntry, ctx: u32, insta
         embedding: e.embedding,
         uncensored: e.uncensored,
         license: e.license.into(),
+        license_tr: e.license_tr.into(),
         note: e.note.into(),
+        note_tr: e.note_tr.into(),
         use_cases: e.usecases(),
         quality: e.q_chat.max(e.q_code),
         quality_chat: e.q_chat,
@@ -487,6 +493,19 @@ mod tests {
     }
     fn uc(s: &RecommendationSet, u: UseCase) -> &UseCaseSet {
         s.use_cases.iter().find(|x| x.id == u).unwrap()
+    }
+
+    /// The page reads noteTr / licenseTr from each recommendation instead of an English-keyed map.
+    #[test]
+    fn recommendations_carry_turkish_note_and_licence() {
+        let s = recommend(&HardwareInfo::profile(16 * 1024, vec![], 100.0), None, &[]);
+        let v = serde_json::to_value(get(&s, "bge-m3")).unwrap();
+        assert_eq!(v["noteTr"], "çok dilli (Türkçe için iyi), uzun girdiler");
+        assert_eq!(v["licenseTr"], "MIT");
+        for m in &s.models {
+            assert_eq!(m.note.is_empty(), m.note_tr.is_empty(), "{}", m.id);
+            assert!(!m.license_tr.is_empty(), "{}", m.id);
+        }
     }
 
     #[test]

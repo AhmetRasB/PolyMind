@@ -9,6 +9,7 @@
 pub mod lang;
 pub mod oneshot;
 pub mod providers;
+pub mod silence;
 pub mod util;
 
 use std::collections::HashMap;
@@ -69,6 +70,16 @@ pub fn timeout_for(kind: MediaKind) -> Duration {
         MediaKind::Transcription => Duration::from_secs(600),
         MediaKind::Music => Duration::from_secs(600),
         MediaKind::Video => Duration::from_secs(20 * 60),
+    }
+}
+
+/// Time one attempt may take. Image providers make `count` pictures one after another, so the image limit grows with
+/// the count. Each retry gets the full limit again and the backoff or rate-limit wait between attempts is not counted:
+/// a slow provider asked for 4 pictures must not fail at 3 minutes because an earlier attempt was rate limited.
+pub fn attempt_limit(base: Duration, kind: MediaKind, count: Option<u32>) -> Duration {
+    match kind {
+        MediaKind::Image => base.saturating_mul(count.unwrap_or(1).clamp(1, 8)),
+        _ => base,
     }
 }
 
@@ -172,6 +183,10 @@ fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> 
         let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).unwrap_or_default();
         if !TRANSCRIBE_EXTS.contains(&ext.as_str()) {
             return Err(InvalidRequest::new("input_not_audio", format!("not an audio or video file: {p}")));
+        }
+        // A silent recording is refused here, before it is sent to any model (they answer silence with made-up text).
+        if matches!(ext.as_str(), "wav" | "wave") && silence::wav_is_silent(path) == Some(true) {
+            return Err(InvalidRequest::new("no_speech", "no speech was found: the recording is silent"));
         }
     }
     Ok(())
@@ -502,11 +517,11 @@ impl MediaHub {
         let mut one = req.clone();
         one.models = vec![job.model.clone()];
         let kind = job.kind;
-        let limit = self.tuning.timeout.unwrap_or_else(|| timeout_for(kind));
-        let started = std::time::Instant::now();
+        let limit = attempt_limit(self.tuning.timeout.unwrap_or_else(|| timeout_for(kind)), kind, req.count);
+        let started = tokio::time::Instant::now();
         let mut attempt = 0usize;
         let assets = loop {
-            let fut = tokio::time::timeout(limit.saturating_sub(started.elapsed()), provider.generate(&job.model.model, &one, scratch, cancel.clone()));
+            let fut = tokio::time::timeout(limit, provider.generate(&job.model.model, &one, scratch, cancel.clone()));
             tokio::pin!(fut);
             let mut tick = tokio::time::interval(Duration::from_secs(2));
             let res = loop {

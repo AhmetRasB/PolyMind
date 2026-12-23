@@ -1,14 +1,17 @@
 //! whisper.cpp speech-to-text server: which ggml model fits this machine, and the exact commands to install and start it.
 //!
 //! Nothing here runs anything. The commands are text for the user to read, copy and run themselves (the project rule
-//! is that installs go through the user). The Talk page shows them and watches 127.0.0.1:8080 for the server.
+//! is that installs go through the user). The Talk page shows them and watches 127.0.0.1:9932 for the server.
 //! Licences: whisper.cpp is MIT, the OpenAI Whisper weights are MIT.
 
 use serde::Serialize;
 
 use crate::hardware::HardwareInfo;
 
-pub const PORT: u16 = 8080;
+/// Not whisper-server's own default (8080): llama-server, LocalAI and many dev servers use 8080 too, and any answer
+/// there would look like a running Whisper server. Next to llama.cpp's 9931 (pm-router local.rs).
+/// Keep in step with `pm_media::providers::local::WHISPER`.
+pub const PORT: u16 = 9932;
 const HF: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -118,7 +121,7 @@ pub fn guide(os: &str, has_brew: bool, model: &WhisperModel) -> Vec<Step> {
         id: "start",
         title: "Start the server".into(),
         command: Some(format!("{bin} -m \"{path}\" --host 127.0.0.1 --port {PORT} -l auto")),
-        note: Some("Keep it running. Polymind finds it on 127.0.0.1:8080 by itself; no key is needed and the audio never leaves this computer.".into()),
+        note: Some(format!("Keep it running. Polymind finds it on 127.0.0.1:{PORT} by itself; no key is needed and the audio never leaves this computer.")),
     });
     steps
 }
@@ -137,6 +140,12 @@ mod tests {
         assert!(p.model.url.starts_with("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-"));
     }
 
+    /// 8080 is whisper-server's own default and is shared with llama-server and LocalAI; 9931 is llama.cpp here.
+    #[test]
+    fn whisper_port_does_not_clash() {
+        assert!(![8080, 9931, 11434, 1234, 8000, 1337, 8880, 8188].contains(&PORT));
+    }
+
     #[test]
     fn no_english_only_models() {
         assert!(models().iter().all(|m| !m.file.contains(".en")));
@@ -148,7 +157,8 @@ mod tests {
         let mac = guide("macos", true, &model);
         assert_eq!(mac[0].command.as_deref(), Some("brew install whisper-cpp"));
         assert!(mac[1].command.as_ref().unwrap().contains("curl -fL -o"));
-        assert!(mac[2].command.as_ref().unwrap().contains("--port 8080"));
+        assert!(mac[2].command.as_ref().unwrap().contains("--port 9932"));
+        assert!(mac[2].note.as_ref().unwrap().contains("127.0.0.1:9932"));
         assert_eq!(mac.iter().map(|s| s.id).collect::<Vec<_>>(), ["install", "download", "start"]);
         let win = guide("windows", false, &model);
         assert!(win[0].command.is_none());

@@ -48,7 +48,7 @@ var External = [
     /(^sessionKey$|^sourceSessionKey$|^updatedAtMs$|^phase$|^approval$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^decision$|^reason$)/u,
     /(^agentId$|^sessionKey$)/u,
-    /(^kind$|^id$)/u,
+    /(^kind$|^id$|^label$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^decision$|^reason$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^reason$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^reason$)/u,
@@ -438,7 +438,8 @@ var External = [
       (unique_26, unique_27) => External[12].test(unique_26) || !1,
     ) &&
     check_75(value.kind) &&
-    (value.id === void 0 || !("id" in value) || check_4(value.id)),
+    (value.id === void 0 || !("id" in value) || check_4(value.id)) &&
+    (value.label === void 0 || !("label" in value) || check_4(value.label)),
   check_75 = (value) => check_76(value) || check_77(value) || check_78(value) || check_79(value),
   check_76 = (value) => typeof value == "string" && value === "device",
   check_77 = (value) => typeof value == "string" && value === "channel",

@@ -634,7 +634,7 @@ var External = [
     /^[a-f0-9]{64}$/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^decision$|^reason$)/u,
     /(^agentId$|^sessionKey$)/u,
-    /(^kind$|^id$)/u,
+    /(^kind$|^id$|^label$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^decision$|^reason$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^reason$)/u,
     /(^turnActor$|^id$|^urlPath$|^createdAtMs$|^expiresAtMs$|^presentation$|^resolvedAtMs$|^source$|^resolver$|^status$|^reason$)/u,
@@ -1820,7 +1820,8 @@ var External = [
       (unique_24, unique_25) => External[11].test(unique_24) || !1,
     ) &&
     check_72(value.kind) &&
-    (value.id === void 0 || !("id" in value) || check_68(value.id)),
+    (value.id === void 0 || !("id" in value) || check_68(value.id)) &&
+    (value.label === void 0 || !("label" in value) || check_68(value.label)),
   check_72 = (value) => check_73(value) || check_74(value) || check_75(value) || check_76(value),
   check_73 = (value) => typeof value == "string" && value === "device",
   check_74 = (value) => typeof value == "string" && value === "channel",

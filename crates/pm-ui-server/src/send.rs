@@ -354,13 +354,140 @@ async fn drain_locked(ctx: &Arc<UiCtx>, session_id: &str) {
             Err(e) => {
                 tracing::warn!("queued send failed: {e}");
                 let key = ctx.key_for_id(session_id).await;
-                ctx.emit(crate::hub::OutFrame::new(
-                    "chat",
-                    json!({ "runId": q.run_id, "sessionKey": key, "seq": 0, "state": "error", "errorMessage": e.message, "errorKind": "unknown" }),
-                ));
+                ctx.emit(queued_failure_frame(&q.run_id, &key, &e));
             }
         }
     }
+}
+
+/// Why a queued message did not start, for its window: `(stable code, text)`. The raw text of an unknown failure (a
+/// database or file error, in English) stays in the log.
+fn queued_failure_text(e: &RpcError, tr: bool) -> (String, String) {
+    let code = e.details.as_ref().and_then(|d| d["code"].as_str());
+    if code == Some("session_not_found") {
+        let text = if tr { "Bu sohbet artık yok. Başka bir pencerede silinmiş olabilir." } else { "This chat no longer exists. It may have been deleted in another window." };
+        return ("session_not_found".into(), text.into());
+    }
+    let code = code.unwrap_or("queued_send_failed").to_string();
+    let (en_text, tr_text) = (crate::translate::friendly_error(&e.message, false), crate::translate::friendly_error(&e.message, true));
+    if en_text != tr_text {
+        return (code, if tr { tr_text } else { en_text });
+    }
+    let text = if tr { "Sırada bekleyen bu mesaj gönderilemedi. Yeniden gönderin." } else { "This waiting message could not be sent. Send it again." };
+    (code, text.into())
+}
+
+/// The `chat` error event of a queued message that could not start, in each window's language (S2-174).
+fn queued_failure_frame(run_id: &str, key: &str, e: &RpcError) -> crate::hub::OutFrame {
+    let (code, text) = queued_failure_text(e, false);
+    let f = crate::hub::OutFrame::new(
+        "chat",
+        json!({ "runId": run_id, "sessionKey": key, "seq": 0, "state": "error", "errorMessage": text, "errorKind": "unknown", "errorCode": code }),
+    );
+    crate::translate::in_both(f, false, |p| p["errorMessage"] = json!(queued_failure_text(e, true).1))
+}
+
+/// A `chat.send` that answers a stored message again instead of adding one.
+pub(crate) struct RetryRequest {
+    pub run_id: String,
+    pub message_id: String,
+    /// How many stored messages after it the user agreed to remove (`details.removes` of the refusal).
+    pub removes: Option<u64>,
+}
+
+fn retry_refused(code: &str, tr: bool, en_text: &str, tr_text: &str) -> RpcError {
+    RpcError::invalid(if tr { tr_text } else { en_text }).with_detail_code(code)
+}
+
+/// Retry in place (S2-29): drop everything after the user message `message_id` and answer it again. The message keeps
+/// its id, text and attachments; nothing is added to the chat. Files in the project are not touched. Returns the run
+/// id the events of the new answer carry.
+///
+/// Nothing is removed unasked: when messages follow, the call is refused with `retry_removes_messages` and their
+/// number, and the caller repeats it with that number once the user agreed. A message that arrived in between changes
+/// the number, so it is never removed unseen.
+pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req: RetryRequest) -> Result<(String, SendStatus), RpcError> {
+    let sid = &session.id;
+    let claim = (sid.clone(), req.run_id.clone());
+    if !lk(&ctx.sending).insert(claim.clone()) {
+        return Ok((req.run_id, SendStatus::InFlight));
+    }
+    let _claim = Claim(ctx, claim);
+    let tr = crate::translate::prefers_turkish(ctx);
+    let lock = session_lock(ctx, sid);
+    let _g = lock.lock().await;
+    if let Some(s) = known_status(ctx, sid, &req.run_id) {
+        return Ok((req.run_id, s));
+    }
+    if is_busy(ctx, sid) || lk(&ctx.queue).get(sid).is_some_and(|q| !q.is_empty()) {
+        return Err(retry_refused(
+            "session_active",
+            tr,
+            "This chat is still answering. Wait until it is done or stop it, then try again.",
+            "Bu sohbette yanıt sürüyor. Bitmesini bekleyin ya da durdurun, sonra yeniden deneyin.",
+        ));
+    }
+    let store = &ctx.deps.store;
+    let msgs = store.list_messages(sid).await?;
+    let Some(idx) = msgs.iter().position(|m| m.id == req.message_id && m.role == Role::User) else {
+        return Err(retry_refused("retry_message_gone", tr, "This message is no longer in the chat.", "Bu mesaj artık sohbette yok."));
+    };
+    // `@model`, a comparison and a command pick who answers when the message is sent; answering the stored message
+    // again would silently ask the chat's own model instead.
+    let text = msgs[idx].text();
+    if session.kind == SessionKind::Compare || text.trim_start().starts_with(['@', '/']) {
+        return Err(retry_refused(
+            "retry_needs_new_message",
+            tr,
+            "A message to chosen models (@) or a command can only be sent again as a new message.",
+            "Seçilen modellere (@) yazılan bir mesaj ya da bir komut ancak yeni bir mesaj olarak yeniden gönderilebilir.",
+        ));
+    }
+    let removes = (msgs.len() - idx - 1) as u64;
+    if removes > 0 && req.removes != Some(removes) {
+        let e = retry_refused(
+            "retry_removes_messages",
+            tr,
+            "Answering this message again removes everything after it in this chat.",
+            "Bu mesajı yeniden yanıtlamak, sohbette ondan sonra gelen her şeyi siler.",
+        );
+        return Err(e.with_details(json!({ "code": "retry_removes_messages", "reason": "retry_removes_messages", "removes": removes })));
+    }
+
+    // A summary that covers the message or something after it would bring removed text back to the model.
+    let summary_key = format!("engine:summary:{sid}");
+    if let Some(sum) = store.kv_get(&summary_key).await? {
+        let upto = sum["uptoMessageId"].as_str().unwrap_or_default();
+        if !msgs[..idx].iter().any(|m| m.id == upto) {
+            store.kv_delete(&summary_key).await?;
+        }
+    }
+    store.truncate_after(sid, &req.message_id).await?;
+    // "Stopped before an answer" is no longer true
+    let _ = store.kv_delete(&format!("{}{sid}/{}/{}", pm_engine::msgmeta::PREFIX, req.message_id, pm_engine::msgmeta::UNANSWERED)).await;
+    lk(&ctx.seq).remove(sid);
+    lk(&ctx.status).remove(sid);
+    // The transcript changed under every window: they reload it (a new wire session id), like after a restore.
+    ctx.bump_epoch(sid).await;
+    ctx.emit_session_changed(session, "rewind").await;
+
+    let engine_run = ctx.deps.engine.regenerate(sid, None).await?;
+    // The engine names this run itself, so its first event may have been seen already; then it keeps that id.
+    // (runs before pending: the order `ensure_run` locks them in)
+    let run_id = {
+        let runs = lk(&ctx.runs);
+        if runs.contains_key(&engine_run) || !ctx.deps.engine.active_runs().iter().any(|(e, _)| *e == engine_run) {
+            engine_run
+        } else {
+            lk(&ctx.pending).entry(sid.clone()).or_default().push_back((engine_run, req.run_id.clone()));
+            req.run_id.clone()
+        }
+    };
+    if run_id != req.run_id {
+        ctx.remember_done(sid, &req.run_id);
+    }
+    lk(&ctx.user_idem).insert(req.message_id, run_id.clone());
+    Ok((run_id, SendStatus::Started))
 }
 
 /// What [`abort_session`] stopped.
@@ -483,6 +610,21 @@ mod tests {
         assert_eq!(decode_b64("data:text/plain;base64,aGk=").unwrap(), b"hi");
         assert_eq!(decode_b64("aGk").unwrap(), b"hi");
         assert!(decode_b64("***").is_none());
+    }
+
+    #[test]
+    fn a_queued_failure_is_worded_in_both_languages_without_the_raw_text() {
+        let raw: RpcError = PmError::other("db: disk I/O error at /somewhere").into();
+        let f = queued_failure_frame("r1", "agent:main:x", &raw);
+        assert_eq!(f.payload_for(false)["errorMessage"], "This waiting message could not be sent. Send it again.");
+        assert_eq!(f.payload_for(true)["errorMessage"], "Sırada bekleyen bu mesaj gönderilemedi. Yeniden gönderin.");
+        assert_eq!(f.payload_for(true)["errorCode"], "queued_send_failed");
+        assert_eq!((&f.payload_for(true)["runId"], &f.payload_for(true)["state"]), (&json!("r1"), &json!("error")));
+        // a failure the server knows keeps its own sentence
+        let known: RpcError = PmError::other("preset 'fast' not found").into();
+        let f = queued_failure_frame("r1", "k", &known);
+        assert!(f.payload_for(false)["errorMessage"].as_str().unwrap().starts_with("The model preset 'fast'"));
+        assert!(f.payload_for(true)["errorMessage"].as_str().unwrap().starts_with("'fast' adlı"));
     }
 
     #[test]

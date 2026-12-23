@@ -1,6 +1,11 @@
 import { createMemo, createRoot, flush } from "solid-js";
 import { describe, expect, it, vi } from "vitest";
-import { canResend, registerResendHandler, resendMessage } from "./resend.ts";
+
+const dialog = vi.hoisted(() => ({ show: vi.fn<(options: { title: string }) => Promise<boolean>>() }));
+vi.mock("../../components/confirm-dialog.ts", () => ({ showConfirmDialog: dialog.show }));
+
+import { ct } from "./i18n.ts";
+import { canResend, messageIdOf, registerResendHandler, resendMessage, retryInPlace } from "./resend.ts";
 
 describe("resend registry", () => {
   it("routes a message to the handler of its session", () => {
@@ -66,5 +71,108 @@ describe("resend registry", () => {
     dispose();
     expect(canResend("s5")).toBe(true);
     again();
+  });
+});
+
+describe("retry in place (S2-29)", () => {
+  const refusal = (code: string, more: object = {}) =>
+    Object.assign(new Error("server text"), { details: { code, ...more } });
+  const target = { sessionKey: "retry", messageId: "m2", text: "two" };
+  type Params = Record<string, unknown>;
+
+  it("answers the stored message and never sends its text as a new one", async () => {
+    dialog.show.mockReset();
+    const pane = vi.fn();
+    const dispose = registerResendHandler("retry", pane);
+    const request = vi.fn(async (_method: string, _params: Params) => ({}));
+    expect(await retryInPlace(request, target)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request.mock.calls[0]![0]).toBe("chat.send");
+    expect(request.mock.calls[0]![1]).toMatchObject({ sessionKey: "retry", message: "", retryMessageId: "m2" });
+    expect(request.mock.calls[0]![1]).not.toHaveProperty("retryRemoves");
+    expect(dialog.show).not.toHaveBeenCalled();
+    expect(pane).not.toHaveBeenCalled();
+    dispose();
+  });
+
+  it("asks before anything is removed, and again when more arrived meanwhile", async () => {
+    dialog.show.mockReset().mockResolvedValue(true);
+    let count = 3;
+    const request = vi.fn(async (_method: string, params: Params) => {
+      if (params.retryRemoves === undefined || params.retryRemoves !== count) {
+        throw refusal("retry_removes_messages", { removes: count });
+      }
+      return {};
+    });
+    expect(await retryInPlace(request, target)).toBeNull();
+    expect(dialog.show).toHaveBeenCalledTimes(1);
+    expect(dialog.show.mock.calls[0]![0].title).toBe(ct("retry.title"));
+    expect(request.mock.calls.at(-1)![1]).toMatchObject({ retryRemoves: 3 });
+
+    dialog.show.mockReset().mockImplementationOnce(async () => {
+      count = 5;
+      return true;
+    }).mockResolvedValue(true);
+    expect(await retryInPlace(request, target)).toBeNull();
+    expect(dialog.show).toHaveBeenCalledTimes(2);
+    expect(request.mock.calls.at(-1)![1]).toMatchObject({ retryRemoves: 5 });
+  });
+
+  it("does nothing when the user says no", async () => {
+    dialog.show.mockReset().mockResolvedValue(false);
+    const request = vi.fn(async () => {
+      throw refusal("retry_removes_messages", { removes: 1 });
+    });
+    expect(await retryInPlace(request, target)).toBeNull();
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("sends a message to chosen models as a new one only after asking", async () => {
+    const pane = vi.fn();
+    const dispose = registerResendHandler("retry", pane);
+    const request = vi.fn(async () => {
+      throw refusal("retry_needs_new_message");
+    });
+    dialog.show.mockReset().mockResolvedValue(false);
+    await retryInPlace(request, target);
+    expect(pane).not.toHaveBeenCalled();
+    dialog.show.mockResolvedValue(true);
+    await retryInPlace(request, target);
+    expect(pane).toHaveBeenCalledExactlyOnceWith("two", "send");
+    dispose();
+  });
+
+  it("says why it did not start", async () => {
+    const request = vi.fn(async () => {
+      throw refusal("retry_message_gone");
+    });
+    expect(await retryInPlace(request, target)).toBe("server text");
+    expect(await retryInPlace(request, { ...target, messageId: null })).toBe(ct("retry.notStored"));
+    expect(await retryInPlace(undefined, target)).toContain("not connected");
+  });
+
+  it("starts one retry for a double click", async () => {
+    let finish = () => {};
+    const request = vi.fn(() => new Promise((resolve) => (finish = () => resolve({}))));
+    const first = retryInPlace(request, target);
+    await retryInPlace(request, target);
+    finish();
+    await first;
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("takes the id of the last bubble of the group", () => {
+    const button = (ids: (string | undefined)[]) =>
+      ({
+        closest: () => ({
+          // reaction chips carry a data-message-id too, but no stored id: only bubbles count
+          querySelectorAll: (selector: string) =>
+            selector.startsWith(".chat-bubble") ? ids.map((entryId) => ({ dataset: { entryId } })) : [],
+        }),
+      }) as unknown as Element;
+    expect(messageIdOf(button(["m1", "m2"]))).toBe("m2");
+    // the last one is not stored yet: never the one before it
+    expect(messageIdOf(button(["m1", undefined]))).toBeNull();
+    expect(messageIdOf(button([]))).toBeNull();
   });
 });

@@ -793,7 +793,7 @@ var External = [
     /(^sessionKey$|^inputId$|^agentId$|^before$|^inputIds$)/u,
     /(^sessionKey$|^agentId$|^sessionId$|^inputIds$)/u,
     /(^sessionKey$|^agentId$|^sessionId$|^runId$|^retryQueued$)/u,
-    /(^sessionKey$|^agentId$|^sessionId$|^expectedSessionId$|^requireIdle$|^retryAbortedAttempt$|^message$|^mentions$|^appContext$|^workContext$|^intent$|^useTalkSettings$|^thinking$|^fastMode$|^fastAutoOnSeconds$|^queueMode$|^deliver$|^originatingChannel$|^originatingTo$|^originatingAccountId$|^originatingThreadId$|^replyToId$|^attachments$|^toolBindings$|^timeoutMs$|^systemInputProvenance$|^systemProvenanceReceipt$|^suppressCommandInterpretation$|^widgetPrompt$|^expectedLeafEntryId$|^expectedSessionRoutingContract$|^expectedPermissionMode$|^expectedToolOverrides$|^idempotencyKey$)/u,
+    /(^sessionKey$|^agentId$|^sessionId$|^expectedSessionId$|^requireIdle$|^retryAbortedAttempt$|^retryMessageId$|^retryRemoves$|^message$|^mentions$|^appContext$|^workContext$|^intent$|^useTalkSettings$|^thinking$|^fastMode$|^fastAutoOnSeconds$|^queueMode$|^deliver$|^originatingChannel$|^originatingTo$|^originatingAccountId$|^originatingThreadId$|^replyToId$|^attachments$|^toolBindings$|^timeoutMs$|^systemInputProvenance$|^systemProvenanceReceipt$|^suppressCommandInterpretation$|^widgetPrompt$|^expectedLeafEntryId$|^expectedSessionRoutingContract$|^expectedPermissionMode$|^expectedToolOverrides$|^idempotencyKey$)/u,
     /(^profileId$|^access$|^start$|^end$)/u,
     /(^title$|^uri$|^icon$|^description$)/u,
     /(^page$|^title$|^sessionKey$|^sessionId$|^agentId$|^workspace$|^file$|^selection$|^detail$)/u,
@@ -5819,6 +5819,12 @@ var External = [
     (value.retryAbortedAttempt === void 0 ||
       !("retryAbortedAttempt" in value) ||
       check_68(value.retryAbortedAttempt)) &&
+    (value.retryMessageId === void 0 ||
+      !("retryMessageId" in value) ||
+      check_68(value.retryMessageId)) &&
+    (value.retryRemoves === void 0 ||
+      !("retryRemoves" in value) ||
+      check_411(value.retryRemoves)) &&
     check_12(value.message) &&
     (value.mentions === void 0 || !("mentions" in value) || check_858(value.mentions)) &&
     (value.appContext === void 0 || !("appContext" in value) || check_861(value.appContext)) &&

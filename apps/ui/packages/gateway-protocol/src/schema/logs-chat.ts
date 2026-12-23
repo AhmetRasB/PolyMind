@@ -423,6 +423,9 @@ export const ChatSendParamsSchema = closedObject({
   expectedSessionId: Type.Optional(NonEmptyString),
   requireIdle: Type.Optional(Type.Literal(true)),
   retryAbortedAttempt: Type.Optional(NonEmptyString),
+  // POLYMIND: answer a stored user message again in place; retryRemoves confirms how many later messages go.
+  retryMessageId: Type.Optional(NonEmptyString),
+  retryRemoves: Type.Optional(Type.Integer({ minimum: 0 })),
   message: Type.String(),
   mentions: Type.Optional(HumanMentionsSchema),
   appContext: Type.Optional(
@@ -620,6 +623,7 @@ export const ChatErrorEventSchema = closedObject({
   ...ChatEventBaseSchema,
   state: Type.Literal("error"),
   message: Type.Optional(Type.Unknown()),
+  errorCode: Type.Optional(Type.String()),
   errorMessage: Type.Optional(Type.String()),
   errorKind: Type.Optional(ChatEventErrorKindSchema),
   suppressErrorNotice: Type.Optional(Type.Boolean()),

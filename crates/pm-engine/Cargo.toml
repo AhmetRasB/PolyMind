@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 pm-types.workspace = true
 pm-compact = { path = "../pm-compact" }
+pm-remote-proto = { path = "../pm-remote-proto" } # the shared name rule
 tokio.workspace = true
 futures.workspace = true
 async-trait.workspace = true

@@ -40,6 +40,20 @@ export function assistantMessageIsInterrupted(message: unknown): boolean {
   );
 }
 
+/** POLYMIND: the reply ended early because it was stopped, not because of a timeout or an error. */
+export function assistantMessageIsStopped(message: unknown): boolean {
+  const disposition = readLiveTerminalDisposition(message);
+  if (disposition !== null) {
+    return disposition === "aborted";
+  }
+  const record = asRecord(message);
+  const stopReason = typeof record?.stopReason === "string" ? record.stopReason.toLowerCase() : "";
+  return (
+    asRecord(record?.openclawAbort)?.aborted === true ||
+    ["aborted", "cancelled", "canceled"].includes(stopReason)
+  );
+}
+
 export function resolveAssistantReplyPhase(message: unknown) {
   if (isKeyedAssistantStreamFallbackMessage(message)) {
     return "commentary";

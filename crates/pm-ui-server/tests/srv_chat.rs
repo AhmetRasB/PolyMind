@@ -954,3 +954,99 @@ async fn a_typed_stop_with_a_file_stops_the_reply() {
     assert_eq!(chat_end(&mut c, "slow").await["payload"]["state"], "aborted");
     chat_end(&mut c, "stop").await;
 }
+
+async fn ask(c: &mut Client, key: &str, text: &str, run: &str) {
+    c.request("chat.send", json!({ "sessionKey": key, "message": text, "idempotencyKey": run })).await;
+    chat_end(c, run).await;
+    wait_idle(c, key).await;
+}
+
+/// S2-29: Retry on an older message answers it in place. Nothing is added at the end, and what follows is removed only
+/// after the user agreed to exactly that.
+#[tokio::test]
+async fn retry_on_an_older_message_answers_it_in_place() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let key = new_chat(&mut c, "Retry").await;
+    let sid = session_id_titled(&h.store, "Retry").await;
+    for (n, text) in ["one", "two", "three"].iter().enumerate() {
+        ask(&mut c, &key, text, &format!("k{n}")).await;
+    }
+    let before = h.store.list_messages(&sid).await.unwrap();
+    assert_eq!(before.len(), 6);
+    let two = before[2].id.clone();
+    pm_engine::msgmeta::mark_unanswered(&*h.store, &sid, &two).await;
+    h.store.kv_set(&format!("engine:summary:{sid}"), &json!({ "summary": "all of it", "uptoMessageId": before[3].id })).await.unwrap();
+
+    // not without asking: the refusal says how many messages would go, and nothing changed
+    let retry = |run: &str, removes: Option<u64>| json!({ "sessionKey": key, "message": "", "idempotencyKey": run, "retryMessageId": two, "retryRemoves": removes });
+    let r = c.request_raw("chat.send", retry("r0", None)).await;
+    assert_eq!((&r["error"]["details"]["code"], &r["error"]["details"]["removes"]), (&json!("retry_removes_messages"), &json!(3)), "{r}");
+    // an outdated number (something arrived since the user was asked) is refused as well
+    assert_eq!(c.request_raw("chat.send", retry("r1", Some(2))).await["error"]["details"]["code"], "retry_removes_messages");
+    assert_eq!(h.store.list_messages(&sid).await.unwrap().len(), 6);
+
+    let r = c.request("chat.send", retry("r2", Some(3))).await;
+    assert_eq!(r["status"], "started", "{r}");
+    let run = r["runId"].as_str().unwrap().to_string();
+    assert_eq!(chat_end(&mut c, &run).await["payload"]["state"], "final");
+    let changed = c.wait_event(|e| e["event"] == "sessions.changed" && e["payload"]["reason"] == "rewind").await;
+    assert!(changed.is_some(), "other windows reload the chat");
+    wait_idle(&mut c, &key).await;
+
+    let after = h.store.list_messages(&sid).await.unwrap();
+    assert_eq!(user_texts(&h, &sid).await, ["one", "two"], "no copy at the end");
+    assert_eq!(after.len(), 4);
+    assert_eq!(after[2].id, two, "the message itself stays");
+    assert!(before.iter().all(|m| m.id != after[3].id), "the answer is a new one");
+    let hist = c.request("chat.history", json!({ "sessionKey": key })).await;
+    assert!(!hist.to_string().contains("polymindUnanswered"), "the question has an answer now: {hist}");
+    assert!(h.store.kv_get(&format!("engine:summary:{sid}")).await.unwrap().is_none(), "a summary of removed messages is dropped");
+}
+
+/// S2-29: a message without anything after it needs no question; what cannot be answered in place says why.
+#[tokio::test]
+async fn retry_in_place_is_refused_with_a_code_when_it_cannot_be_done() {
+    let h = harness().await;
+    let mut c = Client::open_in(&h, "tr").await;
+    let key = new_chat(&mut c, "Codes").await;
+    let sid = session_id_titled(&h.store, "Codes").await;
+    let (last, picked) = (Message::user_text("unanswered"), Message::user_text("@groq hello"));
+    h.store.append_message(&sid, &picked).await.unwrap();
+    h.store.append_message(&sid, &last).await.unwrap();
+    let retry = |id: &str, run: &str| json!({ "sessionKey": key, "message": "", "idempotencyKey": run, "retryMessageId": id });
+
+    let r = c.request_raw("chat.send", retry("nope", "a")).await;
+    assert_eq!((&r["error"]["details"]["code"], &r["error"]["message"]), (&json!("retry_message_gone"), &json!("Bu mesaj artık sohbette yok.")));
+    let r = c.request_raw("chat.send", retry(&picked.id, "b")).await;
+    assert_eq!(r["error"]["details"]["code"], "retry_needs_new_message", "the chosen model would not be asked: {r}");
+
+    let r = c.request("chat.send", retry(&last.id, "c")).await;
+    chat_end(&mut c, r["runId"].as_str().unwrap()).await;
+    wait_idle(&mut c, &key).await;
+    assert_eq!(user_texts(&h, &sid).await, ["@groq hello", "unanswered"]);
+
+    c.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "busy" })).await;
+    let r = c.request_raw("chat.send", retry(&last.id, "d")).await;
+    assert_eq!(r["error"]["details"]["code"], "session_active", "{r}");
+}
+
+/// S2-174: a queued message that cannot start is reported to each window in its own language, with a stable code.
+#[tokio::test]
+async fn a_queued_message_that_cannot_start_is_reported_in_each_windows_language() {
+    let h = harness().await;
+    let mut tr = Client::open_in(&h, "tr").await;
+    let mut en = Client::open(&h).await; // connected last
+    let key = new_chat(&mut en, "Vanishes").await;
+    let sid = session_id_titled(&h.store, "Vanishes").await;
+    en.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "first" })).await;
+    en.request("chat.send", json!({ "sessionKey": key, "message": "waiting", "idempotencyKey": "later" })).await;
+    // the chat goes away under the queue (not through the server, which would drop the queue first)
+    h.store.delete_session(&sid).await.unwrap();
+    let (a, b) = (chat_end(&mut en, "later").await, chat_end(&mut tr, "later").await);
+    for e in [&a, &b] {
+        assert_eq!((&e["payload"]["state"], &e["payload"]["errorCode"]), (&json!("error"), &json!("session_not_found")), "{e}");
+    }
+    assert!(a["payload"]["errorMessage"].as_str().unwrap().starts_with("This chat no longer exists"), "{a}");
+    assert!(b["payload"]["errorMessage"].as_str().unwrap().starts_with("Bu sohbet artık yok"), "{b}");
+}

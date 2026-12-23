@@ -37,6 +37,7 @@ import type { ChatHistoryCursor } from "./chat-history-pagination.ts";
 import { matchesCompactionOperation } from "./chat-progress.ts";
 import { reconcileChatReasoning, type ChatReasoningHost } from "./chat-reasoning.ts";
 import { isPendingSendMessage, transcriptMessageSourceKey } from "./chat-thread-item-identity.ts";
+import { markStoppedReplies } from "./stopped-replies.ts";
 import { steerTargetRunId } from "./stream-causal-boundary.ts";
 import type {
   ChatContextHandoff,
@@ -568,6 +569,8 @@ export function publishChatSessionProjection(
       projection = { ...projection, entries, messages: entries.map((entry) => entry.message) };
     }
   }
+  // POLYMIND: replies and questions of runs the user stopped keep their mark in every published list
+  projection = markStoppedReplies(owner, projection);
   const runId = current?.runId;
   const previousScope = current?.projection?.scope;
   const scopeChanged = previousScope && chatProjectionScopeChanged(previousScope, projection.scope);
@@ -606,6 +609,15 @@ export function publishChatSessionProjection(
     owner.chatMessages.some((message, index) => message !== projection.messages[index])
   ) {
     owner.chatMessages = [...projection.messages];
+  }
+}
+
+/** POLYMIND: marks the messages of a run that was just found to be stopped, without waiting for a history load. */
+export function publishStoppedReplies(owner: ChatSessionProjectionOwner): void {
+  const projection = chatSessionProjections.get(owner)?.projection;
+  const marked = projection && markStoppedReplies(owner, projection);
+  if (marked && marked !== projection) {
+    publishChatSessionProjection(owner, marked);
   }
 }
 

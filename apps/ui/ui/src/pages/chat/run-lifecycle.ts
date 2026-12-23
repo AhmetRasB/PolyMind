@@ -50,11 +50,13 @@ import { formatConnectError } from "./connect-error.ts";
 import {
   getChatSessionProjection,
   publishChatSessionProjectionMessages,
+  publishStoppedReplies,
   reduceChatSessionProjection,
   setActiveChatRun,
   setChatRunOwner,
 } from "./history-merge.ts";
 import { resetChatInputHistoryNavigation, type ChatInputHistoryState } from "./input-history.ts";
+import { rememberStoppedRun } from "./stopped-replies.ts";
 import {
   materializeVisibleStreamState,
   type ToolStreamReconciliationState,
@@ -317,6 +319,12 @@ async function settleChatAbortResponse(
   result: ChatAbortRequestResult,
   stopTiming?: ControlUiInteractionHandle | null,
 ): Promise<boolean> {
+  // POLYMIND: the server took this stop, so the reply reads "Stopped" even if its text was complete by then
+  const runId = intent.runId;
+  if (result.ok && !result.refreshHistory && runId && state.chatRunError?.runId !== runId) {
+    rememberStoppedRun(state, runId, state.chatRunId !== runId);
+    publishStoppedReplies(state as Parameters<typeof publishStoppedReplies>[0]);
+  }
   if (ownsChatAbortIntent(state, intent)) {
     if (!result.ok) {
       const message = formatConnectError(result.error);

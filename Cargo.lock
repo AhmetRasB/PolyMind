@@ -4584,6 +4584,7 @@ dependencies = [
  "chrono",
  "futures",
  "pm-compact",
+ "pm-remote-proto",
  "pm-tools",
  "pm-types",
  "serde",

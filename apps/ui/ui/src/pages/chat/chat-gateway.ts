@@ -32,6 +32,7 @@ import {
   readChatSessionProjectionScope,
   setChatRunOwner,
   publishChatSessionProjection,
+  publishStoppedReplies,
   reduceChatSessionProjection,
   setActiveChatRun,
 } from "./history-merge.ts";
@@ -40,6 +41,7 @@ import {
   reconcileChatRunLifecycle,
   setChatRunError,
 } from "./run-lifecycle.ts";
+import { forgetStoppedRun, isStoppedRun, rememberStoppedRun } from "./stopped-replies.ts"; // POLYMIND
 import { appendChatMessageToCache, readChatMessagesFromCache } from "./session-message-cache.ts";
 import {
   knownStreamCausalInterval,
@@ -143,7 +145,33 @@ function replaceProvisionalReply(
   return retained;
 }
 
+/** POLYMIND: applies a chat event, then marks what a stopped run left behind (see stopped-replies.ts). */
 export function handleChatGatewayEvent(
+  state: ChatState,
+  incoming?: ChatEventPayload,
+  eventSeq?: number,
+) {
+  const result = applyChatGatewayEvent(state, incoming, eventSeq);
+  const runId = incoming?.runId;
+  if (!incoming || !runId) {
+    return result;
+  }
+  if (incoming.state === "error") {
+    forgetStoppedRun(state, runId);
+  } else if (
+    (incoming.state === "aborted" &&
+      incoming.stopReason !== "auth-revoked" &&
+      incoming.stopReason !== "restart") ||
+    // the stop came while the last words were on their way: the run ends as a finished one
+    (incoming.state === "final" && isStoppedRun(state, runId))
+  ) {
+    rememberStoppedRun(state, runId, true);
+    publishStoppedReplies(state);
+  }
+  return result;
+}
+
+function applyChatGatewayEvent(
   state: ChatState,
   incoming?: ChatEventPayload,
   eventSeq?: number,
@@ -493,6 +521,16 @@ export function handleChatGatewayEvent(
     if (payload.state === "status") {
       adoptStartedChatRun(state, payload.runId, Date.now());
     } else {
+      // POLYMIND: a run that starts by itself (a queued message, another window) soon after the last one: the end
+      // of that one must not hide Stop, and Esc with it
+      const shown = (state as { chatRunStatus?: { runId: string | null } | null }).chatRunStatus;
+      if (shown && shown.runId !== payload.runId) {
+        reconcileChatRunLifecycle(state, {
+          clearRunStatus: true,
+          clearIndicators: false,
+          publishRunState: false,
+        });
+      }
       setActiveChatRun(state, payload.runId);
       setChatRunOwner(state, payload.runId);
       state.chatRunError = null;

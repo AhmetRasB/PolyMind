@@ -28,8 +28,24 @@ import { findPane, visiblePanesOf } from "./split-layout.ts";
 
 export const QUEUED_EDIT_RETENTION_CHANGE_EVENT = "openclaw:queued-edit-retention-change";
 
-const RETAINED_SESSIONS_PER_PANE = 3;
 const SESSION_NAVIGATION_PREVIEW_TIMEOUT_MS = 5_000;
+
+/** Mounted chats by slot. A chat keeps its slot while it is mounted, so it is not rendered anew. */
+function slotsOf(retained: ReadonlyMap<string, number>): (string | undefined)[] {
+  const slots: (string | undefined)[] = Array.from(
+    { length: Math.max(0, ...[...retained.values()].map((slot) => slot + 1)) },
+    () => undefined,
+  );
+  for (const [key, slot] of retained) {
+    slots[slot] = key;
+  }
+  return slots;
+}
+
+function freeSlot(slots: readonly (string | undefined)[]): number {
+  const free = slots.indexOf(undefined);
+  return free < 0 ? slots.length : free;
+}
 
 type RetentionBindings = {
   context: () => ApplicationContext | undefined;
@@ -248,23 +264,32 @@ export class ChatPageRetainedSessions {
     return new Map(bound.map((pane) => [pane.id, this.retainPane(pane)]));
   }
 
+  /** The panes while a chat is still being created: its key is not kept, the previous chat is unmounted. */
   retainProvisional(
     panes: readonly ChatSplitPane[],
   ): ReadonlyMap<string, readonly (string | undefined)[]> {
     return new Map(
       panes.map((pane) => {
-        const slots: (string | undefined)[] = Array.from(
-          { length: RETAINED_SESSIONS_PER_PANE },
-          () => undefined,
-        );
-        for (const [key, slot] of this.sessionsByPane.get(pane.id) ?? []) {
-          slots[slot] = key;
-        }
+        const retained = this.sessionsByPane.get(pane.id) ?? new Map<string, number>();
+        this.unmountOthers(pane.id, retained, pane.sessionKey);
+        const slots = slotsOf(retained);
         if (!slots.some((key) => key && areUiSessionKeysEquivalent(key, pane.sessionKey))) {
-          const emptySlot = slots.indexOf(undefined);
-          slots[emptySlot < 0 ? slots.length : emptySlot] = pane.sessionKey;
+          slots[freeSlot(slots)] = pane.sessionKey;
         }
         return [pane.id, slots];
+      }),
+    );
+  }
+
+  /** The panes while another page (New chat, Settings) is shown: nothing stays mounted but an open queued edit. */
+  retainHidden(
+    panes: readonly ChatSplitPane[],
+  ): ReadonlyMap<string, readonly (string | undefined)[]> {
+    return new Map(
+      panes.map((pane) => {
+        const retained = this.sessionsByPane.get(pane.id) ?? new Map<string, number>();
+        this.unmountOthers(pane.id, retained);
+        return [pane.id, slotsOf(retained)];
       }),
     );
   }
@@ -275,52 +300,31 @@ export class ChatPageRetainedSessions {
       retained = new Map();
       this.sessionsByPane.set(pane.id, retained);
     }
-    const slots: (string | undefined)[] = Array.from(
-      { length: RETAINED_SESSIONS_PER_PANE },
-      () => undefined,
-    );
-    for (const [key, slot] of retained) {
-      slots[slot] = key;
-    }
-    const retainedKey =
-      [...retained.keys()].find(
-        (key) => key === pane.sessionKey || areUiSessionKeysEquivalent(key, pane.sessionKey),
-      ) ?? pane.sessionKey;
-    let slot = retained.get(retainedKey);
-    if (slot === undefined) {
-      slot = slots.indexOf(undefined);
-      if (slot < 0) {
-        const candidate = [...retained].find(
-          ([key]) => !this.findPane(pane.id, key)?.hasQueuedMessageEdit,
-        );
-        if (candidate) {
-          const [evictedKey, evictedSlot] = candidate;
-          this.findPane(pane.id, evictedKey)?.prepareForEviction?.();
-          retained.delete(evictedKey);
-          slot = evictedSlot;
-        } else {
-          slot = slots.length;
-        }
-      }
-      slots[slot] = retainedKey;
-    }
-    retained.delete(retainedKey);
-    retained.set(retainedKey, slot);
-    for (const [key, retainedSlot] of retained) {
-      if (retained.size <= RETAINED_SESSIONS_PER_PANE) {
-        break;
-      }
-      if (key === retainedKey || this.findPane(pane.id, key)?.hasQueuedMessageEdit) {
-        continue;
-      }
-      this.findPane(pane.id, key)?.prepareForEviction?.();
-      retained.delete(key);
-      slots[retainedSlot] = undefined;
-    }
-    while (slots.length > RETAINED_SESSIONS_PER_PANE && slots.at(-1) === undefined) {
-      slots.pop();
+    this.unmountOthers(pane.id, retained, pane.sessionKey);
+    const slots = slotsOf(retained);
+    if (!slots.some((key) => key && areUiSessionKeysEquivalent(key, pane.sessionKey))) {
+      const slot = freeSlot(slots);
+      retained.set(pane.sessionKey, slot);
+      slots[slot] = pane.sessionKey;
     }
     return slots;
+  }
+
+  /**
+   * Drops every chat of a pane but `keep`, so only the chat on screen has a composer in the page. The draft is saved
+   * first. A chat whose queued message is being edited stays: that edit lives only in its composer.
+   */
+  private unmountOthers(paneId: string, retained: Map<string, number>, keep?: string): void {
+    for (const key of retained.keys()) {
+      if (keep !== undefined && areUiSessionKeysEquivalent(key, keep)) {
+        continue;
+      }
+      const mounted = this.findPane(paneId, key);
+      if (!mounted?.hasQueuedMessageEdit) {
+        mounted?.prepareForEviction?.();
+        retained.delete(key);
+      }
+    }
   }
 
   discardPane(paneId: string): void {

@@ -33,6 +33,7 @@ import { assistantMediaPolicyKey } from "./chat-message-media.ts";
 import type { StreamGroupOptions } from "./chat-message-stream-view.tsx";
 import { projectRealtimeTalkConversation } from "./chat-realtime-controls.ts";
 import { createReplyPreviewResolver } from "./chat-reply-preview.ts";
+import { lastStoppedReply } from "./chat-stopped-reply.ts";
 import {
   getTranscriptState,
   transcriptRewindOptions,
@@ -370,6 +371,8 @@ export function projectChatTranscript(
     ...messageDisclosures,
   } satisfies StreamGroupOptions;
   const pendingSteerForMessage = createPendingSteerLookup(props.pendingInputs, props.messages);
+  // POLYMIND: the last reply was stopped: its marker offers Continue and Retry (S1-32)
+  const stoppedReply = props.runActive || props.runWorking ? null : lastStoppedReply(props.messages);
   const renderGroupOptions = (item: MessageGroup) => {
     const continuation = continuations.get(item.key);
     return {
@@ -420,6 +423,10 @@ export function projectChatTranscript(
         : undefined,
       turnDurations: transcriptChain.runDurations,
       latestAssistant: item.key === latestAssistantItemKey,
+      stoppedQuestion:
+        stoppedReply && item.messages.some(({ message }) => stoppedReply.owns(message))
+          ? stoppedReply.question
+          : undefined,
       searchResult: searchFiltering,
     } satisfies NativeMessageGroupOptions;
   };
@@ -470,6 +477,8 @@ export function projectChatTranscript(
     props.inlineCommands,
     props.chatBubbleMode,
     Boolean(props.runActive),
+    stoppedReply?.question.text,
+    stoppedReply?.question.messageId,
     [...transcriptChain.interruptedRunIds].join(" "),
     activityRunId,
     activityGroupKey,

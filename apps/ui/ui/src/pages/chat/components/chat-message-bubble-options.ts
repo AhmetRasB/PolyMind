@@ -75,6 +75,8 @@ export type MessageRenderOptions = {
   onOpenWorkspaceFile?: (target: { path: string; line?: number | null }) => void;
   onFindWorkspaceFile?: ImageRenderOptions["onFindWorkspaceFile"];
   onPermissionRetry?: (message: string) => void;
+  /** POLYMIND: set for the last reply of the chat when it was stopped: what Retry asks again. */
+  stoppedQuestion?: import("./chat-stopped-note.tsx").StoppedReplyQuestion;
 };
 
 export type GroupedMessageOptions = MessageRenderOptions & {

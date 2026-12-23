@@ -591,7 +591,9 @@ export function createChatPageState(
     const layout = pendingCreate() ? classicLayout() : routeLayout();
     const retained = pendingCreate()
       ? retention.read().retainProvisional(panesOf(layout))
-      : retention.read().retain(panesOf(layout));
+      : props.presented
+        ? retention.read().retain(panesOf(layout))
+        : retention.read().retainHidden(panesOf(layout));
     const nextPaneKeys = chatPagePaneOwnerKeys(context(), layout, retained);
     const renderValue = () => {
       const snapshotLayout: ChatSplitLayout = layout;

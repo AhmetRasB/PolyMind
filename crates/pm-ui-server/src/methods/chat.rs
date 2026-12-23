@@ -8,12 +8,19 @@ use serde_json::{json, Value};
 use super::Reply;
 use crate::convert::*;
 use crate::ctx::{lk, UiCtx};
-use crate::send::{abort_session, queued_items, send_message, session_lock, Aborted, SendRequest};
+use crate::send::{abort_session, queued_items, retry_in_place, send_message, session_lock, Aborted, RetryRequest, SendRequest};
 use crate::wire::*;
 
 pub(crate) async fn send(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
     let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
     let idem = p_str(p, "idempotencyKey").ok_or_else(|| RpcError::invalid("idempotencyKey required"))?.to_string();
+    if let Some(message_id) = p_str(p, "retryMessageId") {
+        // answer a message of this chat again, in place (S2-29); `retryRemoves` = the user agreed to remove that many
+        let session = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
+        let req = RetryRequest { run_id: idem, message_id: message_id.to_string(), removes: p_u64(p, "retryRemoves") };
+        let (run_id, status) = retry_in_place(ctx, &session, req).await?;
+        return Ok(json!({ "runId": run_id, "status": status.wire() }).into());
+    }
     let message = p.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
     let session = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     let mentions: Vec<String> = p

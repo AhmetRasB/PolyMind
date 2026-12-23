@@ -59,6 +59,14 @@ describe("failed runs", () => {
       expect(failureNote(m.lines[0])!.key).toBe("chat.failed");
     }
   });
+  it("shows why a queued message could not start, as the computer words it for this phone", () => {
+    const m = new ChatModel(K);
+    m.addOptimistic("q1", "later");
+    const reason = "Sırada bekleyen bu mesaj gönderilemedi. Yeniden gönderin.";
+    m.apply("chat", { sessionKey: K, runId: "q1", seq: 0, state: "error", errorMessage: reason, errorKind: "unknown", errorCode: "queued_send_failed" });
+    expect(m.lines[0]).toMatchObject({ role: "user", state: "error" });
+    expect(failureNote(m.lines[1]!)).toEqual({ key: "chat.replyFailedWhy", vars: { reason } });
+  });
   it("leaves a message that did run alone when its reply is stopped", () => {
     const m = new ChatModel(K);
     m.addOptimistic("i1", "hello");

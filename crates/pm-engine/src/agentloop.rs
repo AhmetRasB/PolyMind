@@ -152,6 +152,9 @@ impl Engine {
         // A run whose future is dropped (a sub-agent whose tool task was aborted on cancel, a headless caller that
         // gave up) must still leave `runs` and report its end; otherwise the chat stays "busy" forever.
         let mut guard = RunGuard { engine: self, rp: &rp, done: false };
+        if rp.depth == 0 {
+            self.title_from_first_message(&rp.session_id).await;
+        }
         let out = match self.agent_loop(&rp).await {
             Ok(o) => o,
             Err(e) => LoopOutcome::error(e.to_string()),
@@ -159,13 +162,6 @@ impl Engine {
         guard.done = true;
         drop(guard);
         self.finish_run(&rp, &out);
-        if rp.depth == 0 && out.error.is_none() && out.stop != StopReason::Cancelled {
-            let e = self.clone();
-            let sid = rp.session_id.clone();
-            tokio::spawn(async move {
-                let _ = tokio::time::timeout(Duration::from_secs(45), e.maybe_title(&sid)).await;
-            });
-        }
         out
     }
 
@@ -1020,64 +1016,6 @@ impl Engine {
             Err(e) => tracing::warn!("checkpoint failed: {e}"),
         }
     }
-
-    // ------------------------------------------------------------ titles
-
-    pub(crate) async fn maybe_title(self: &Arc<Self>, session_id: &str) {
-        let Ok(s) = self.load_session(session_id).await else { return };
-        if !matches!(s.kind, SessionKind::Chat | SessionKind::SubChat) {
-            return;
-        }
-        if !is_placeholder_title(&s.title) {
-            return;
-        }
-        let Ok(msgs) = self.deps.store.list_messages(session_id).await else { return };
-        let first_user = msgs.iter().find(|m| m.role == Role::User).map(|m| m.text());
-        let first_asst = msgs.iter().find(|m| m.role == Role::Assistant && !m.text().is_empty()).map(|m| m.text());
-        let (Some(u), Some(a)) = (first_user, first_asst) else { return };
-        let target = self.config().title_model.unwrap_or(RouteTarget::Auto { tags: vec!["free".into(), "fast".into()] });
-        let prompt = format!(
-            "Write a title of at most 6 words for this conversation. Reply with ONLY the title, no quotes, no punctuation at the end.\n\nUser: {}\n\nAssistant: {}",
-            clip(&u, 500),
-            clip(&a, 500)
-        );
-        let sys = Some("You write very short conversation titles.".to_string());
-        let r = self.one_shot(&target, sys, vec![Message::user_text(prompt)], &CancellationToken::new(), "chat", Some(session_id)).await;
-        let Ok(r) = r else { return };
-        let title: String = r
-            .text
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim()
-            .trim_matches(|c: char| c == '"' || c == '\'' || c == '*' || c == '`' || c == '.')
-            .split_whitespace()
-            .take(8)
-            .collect::<Vec<_>>()
-            .join(" ");
-        if title.is_empty() {
-            return;
-        }
-        let named = self
-            .update_session(session_id, |s| {
-                // the user may have named the chat while the model was thinking about a title
-                let free = is_placeholder_title(&s.title);
-                if free {
-                    s.title = title.chars().take(80).collect();
-                    s.updated_at = now_ms();
-                }
-                free
-            })
-            .await;
-        if let Ok((s, true)) = named {
-            self.emit(AgentEvent::SessionUpdated { session: s });
-        }
-    }
-}
-
-/// A chat nobody has named yet.
-fn is_placeholder_title(title: &str) -> bool {
-    matches!(title.trim(), "" | "New chat" | "New session" | "Untitled")
 }
 
 /// Ends a run whose future was dropped before it finished: cancels its token (tool tasks it spawned stop), forgets

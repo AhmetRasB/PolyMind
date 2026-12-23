@@ -73,6 +73,7 @@ import {
 import { ReplyLineView } from "./chat-reply-attribution.tsx";
 import { ChatRowDisplayContext } from "./chat-row-display-context.ts";
 import type { SidebarContent } from "./chat-sidebar-content-types.ts";
+import { StoppedNote } from "./chat-stopped-note.tsx";
 import { TranscriptMessageElementsContext } from "./chat-transcript-message-elements.ts";
 import { WorkspaceConflictTranscriptMessage } from "./chat-workspace-conflict.tsx";
 import { SubmittedAppContext } from "./submitted-app-context.tsx";
@@ -216,12 +217,12 @@ export function GroupedMessage(props: {
                         assistantMessageIsInterrupted(state().message)
                       }
                     >
-                      <div
-                        class="chat-tasks-status chat-turn-recap chat-turn-recap--continuation"
-                        role="status"
-                      >
-                        {t("chat.composer.runInterrupted")}
-                      </div>
+                      {/* POLYMIND: "Stopped" with Continue and Retry for a reply the user stopped (S1-32) */}
+                      <StoppedNote
+                        message={state().message}
+                        sessionKey={props.options.sessionKey}
+                        question={props.options.stoppedQuestion}
+                      />
                     </Show>
                     {props.reactions}
                   </div>

@@ -429,19 +429,38 @@ async fn simple_text_run() {
     assert!(sys.contains("You are Polymind") && sys.contains("ACT MODE") && sys.contains("Working directory"));
 }
 
+/// The title is the first message: no model is asked for it, and it is there before the answer, also when that fails.
 #[tokio::test]
-async fn title_is_generated_after_first_exchange() {
-    let h = simple(|_, req, _| if is_title(req) { text_events("\"Greeting chat\"") } else { text_events("hello") });
-    let s = new_session(&h).await;
-    let run = h.engine.send(SendArgs::text(&s.id, "hi")).await.unwrap();
-    wait_finished(&h, &run).await;
-    for _ in 0..200 {
-        if h.store.get_session(&s.id).await.unwrap().unwrap().title == "Greeting chat" {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+async fn a_new_chat_is_named_after_its_first_message_without_a_model_call() {
+    let h = simple(|_, _, n| if n == 0 { text_events("hello") } else { vec![] });
+    let mut titles = Vec::new();
+    for text in ["Plan a trip\nto Izmir", "plan a trip to Izmir", "Something else"] {
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+        wait_finished(&h, &run).await;
+        titles.push(h.engine.load_session(&s.id).await.unwrap().title);
+        assert!(h.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::SessionUpdated { session } if session.id == s.id && session.title == *titles.last().unwrap())));
     }
-    panic!("title not generated");
+    assert_eq!(titles, ["Plan a trip to Izmir", "plan a trip to Izmir (2)", "Something else"]);
+    let asked = h.router.recorded();
+    assert!(asked.iter().all(|(_, req)| !req.system.as_deref().unwrap_or_default().contains("title")), "a model was asked for a title");
+}
+
+/// Two chats that start with the same words at the same moment.
+#[tokio::test]
+async fn chats_named_at_the_same_moment_get_different_titles() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let mut runs = Vec::new();
+    for _ in 0..8 {
+        let s = new_session(&h).await;
+        runs.push((s.id.clone(), h.engine.send(SendArgs::text(&s.id, "Hi")).await.unwrap()));
+    }
+    let mut titles = std::collections::HashSet::new();
+    for (id, run) in &runs {
+        wait_finished(&h, run).await;
+        titles.insert(h.engine.load_session(id).await.unwrap().title);
+    }
+    assert_eq!(titles.len(), runs.len(), "{titles:?}");
 }
 
 fn tool_script(req: &ChatRequest) -> Vec<StreamEvent> {
@@ -2287,27 +2306,19 @@ async fn changes_to_one_chat_record_are_applied_one_after_the_other() {
     assert!(matches!(h.engine.create_session(sub).await, Err(PmError::NotFound(_))));
 }
 
-/// A name the user gives while the model thinks about a title is kept.
+/// A name the user gave is never replaced, also one that only looks like a default.
 #[tokio::test]
-async fn a_generated_title_does_not_replace_a_name_given_meanwhile() {
-    let store: Arc<Mutex<Option<Arc<MemStore>>>> = Arc::new(Mutex::new(None));
-    let st = store.clone();
-    let h = simple(move |_, req, _| {
-        if is_title(req) {
-            // the rename arrives while the title is being made
-            for s in st.lock().unwrap().as_ref().unwrap().0.lock().unwrap().sessions.values_mut() {
-                s.title = "Mine".into();
-            }
-            return text_events("Generated");
+async fn a_name_the_user_gave_is_kept() {
+    for name in ["Mine", "Untitled", "Yeni sohbet"] {
+        let h = simple(|_, _, _| text_events("ok"));
+        let s = new_session(&h).await;
+        h.engine.update_session(&s.id, |s| s.title = name.into()).await.unwrap();
+        for text in ["first", "second"] {
+            let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+            wait_finished(&h, &run).await;
         }
-        text_events("ok")
-    });
-    *store.lock().unwrap() = Some(h.store.clone());
-    let s = new_session(&h).await;
-    h.store.append_message(&s.id, &Message::user_text("q")).await.unwrap();
-    h.store.append_message(&s.id, &Message::assistant_text("a")).await.unwrap();
-    h.engine.maybe_title(&s.id).await;
-    assert_eq!(h.engine.load_session(&s.id).await.unwrap().title, "Mine");
+        assert_eq!(h.engine.load_session(&s.id).await.unwrap().title, name);
+    }
 }
 
 // ------------------------------------------------------------------ Stop during a command (qa9 A1, A7)

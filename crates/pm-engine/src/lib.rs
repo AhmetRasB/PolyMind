@@ -17,6 +17,7 @@ pub mod slash_text {
     pub use crate::slash::{is_stop_command, NOTHING_TO_STOP, NO_PROJECT, STOPPED, UNKNOWN_COMMAND, UNKNOWN_MODEL};
 }
 pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
+mod title;
 #[cfg(test)]
 mod tests;
 

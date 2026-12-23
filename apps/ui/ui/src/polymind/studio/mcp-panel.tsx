@@ -35,6 +35,8 @@ import {
   switchBlocked,
   type ParsedImport,
 } from "./mcp-logic.ts";
+import { EditServerDialog } from "./mcp-edit-dialog.tsx";
+import type { McpEditSource } from "./mcp-edit.ts";
 import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.tsx";
 
 type McpTool = { name: string; description: string; autoApprove: boolean };
@@ -57,6 +59,8 @@ type McpServer = {
   error: string | null;
   stderrTail: string[];
   catalogId: string | null;
+  /** What the Edit form starts from, secrets masked (newer servers). */
+  edit?: McpEditSource;
 };
 type CatalogParam = {
   name: string;
@@ -175,6 +179,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   const [busy, setBusy] = createSignal<ReadonlyMap<string, number>>(new Map());
   const [installing, setInstalling] = createSignal<CatalogEntry | null>(null);
   const [importing, setImporting] = createSignal(false);
+  const [editing, setEditing] = createSignal<McpServer | null>(null);
   const [query, setQuery] = createSignal("");
   const [category, setCategory] = createSignal("all");
 
@@ -371,6 +376,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
                       onToggleOpen={() => setOpen(open() === server().name ? null : server().name)}
                       onToggle={(on) => void toggle(server(), on)}
                       onRestart={() => void restart(server())}
+                      onEdit={() => setEditing(server())}
                       onRemove={() => void remove(server())}
                       onAuto={(tool, on) => void setAuto(server(), tool, on)}
                       onApproveChanged={() => void approveChanged(server())}
@@ -407,6 +413,24 @@ export function McpPanel(props: { gateway: StudioGateway }) {
               setView("installed");
               setOpen(name);
               showToast({ message: ps("mcp.installed.ok", { name }), severity: "success" });
+              void reload();
+              void loadCatalog();
+            }}
+          />
+        )}
+      </Show>
+      <Show when={editing()}>
+        {(server) => (
+          <EditServerDialog
+            gateway={gw}
+            name={server().name}
+            shownName={shownName(server())}
+            source={server().edit ?? {}}
+            onClose={() => setEditing(null)}
+            onStale={() => void reload()}
+            onSaved={() => {
+              showToast({ message: ps("mcp.edit.saved", { name: shownName(server()) }), severity: "success" });
+              setEditing(null);
               void reload();
               void loadCatalog();
             }}
@@ -460,6 +484,7 @@ function ServerRow(props: {
   onToggleOpen: () => void;
   onToggle: (enabled: boolean) => void;
   onRestart: () => void;
+  onEdit: () => void;
   onRemove: () => void;
   onAuto: (tool: string, on: boolean) => void;
   onApproveChanged: () => void;
@@ -667,6 +692,11 @@ function ServerRow(props: {
               <button type="button" class="btn btn--sm" onClick={() => props.onToggle(false)}>
                 <Icon name="square" />
                 {ps("mcp.stopStarting")}
+              </button>
+            </Show>
+            <Show when={s().edit}>
+              <button type="button" class="btn btn--sm" disabled={props.busy} onClick={() => props.onEdit()}>
+                {ps("common.edit")}
               </button>
             </Show>
             <CopyButton text={s().commandLine} idleLabel={ps("common.copy")} iconFeedback />

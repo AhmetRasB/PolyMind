@@ -300,7 +300,8 @@ async fn revoke(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
     auth.require_terms(&st.cfg.terms_version)?;
     let now = st.clock.now();
     let (acc, did, ip_s) = (auth.account_id.clone(), id.clone(), ip.to_string());
-    st.db
+    let newly_revoked_phone = st
+        .db
         .call(move |c| {
             let tx = c.transaction()?;
             let row: Option<(String, Option<i64>)> = tx
@@ -309,17 +310,21 @@ async fn revoke(State(st): State<Arc<AppState>>, ClientIp(ip): ClientIp, auth: A
             let Some((kind, revoked)) = row else {
                 return Err(ApiError::not_found("DEVICE_NOT_FOUND", "no such device"));
             };
-            if revoked.is_none() {
+            let newly = revoked.is_none();
+            if newly {
                 tx.execute("UPDATE devices SET revoked_at = ?2 WHERE id = ?1", params![did, now])?;
                 tx.execute("DELETE FROM push_tokens WHERE device_id = ?1", [&did])?;
                 tx.execute("UPDATE offers SET destroyed_at = ?2 WHERE desktop_id = ?1 AND destroyed_at IS NULL", params![did, now])?;
                 record_event(&tx, &acc, "device_revoked", Some(&kind), Some(&ip_s), now)?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(newly && kind == "phone")
         })
         .await?;
     // Live sockets and sessions close right away (well inside the 5 s target).
     st.hub.kick_device(&id);
+    if newly_revoked_phone {
+        st.hub.notify_phone_revoked(&auth.account_id);
+    }
     Ok(Json(json!({ "revoked": true, "id": id })))
 }

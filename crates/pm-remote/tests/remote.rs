@@ -534,6 +534,69 @@ async fn revoking_at_the_relay_closes_the_session_and_is_mirrored_on_the_desktop
 }
 
 #[tokio::test]
+async fn a_phone_removed_at_the_relay_without_a_session_is_mirrored_on_the_desktop_within_ten_seconds() {
+    // S2-101: the relay tells the computer at once, so nobody has to open the phone list for it to notice.
+    let (relay, d) = ready().await;
+    let (phone, dev_id) = pair_phone(&relay, &d, "Idle phone", chat()).await;
+    let t = Instant::now();
+    let (s, _) = relay.call(reqwest::Method::DELETE, &format!("/v1/devices/{dev_id}"), Some(&phone.access), None).await;
+    assert_eq!(s, 200);
+    // read the store directly: list_devices would ask the relay itself and hide a missing notice
+    let store = d.store.clone();
+    let id = dev_id.clone();
+    wait_until(Duration::from_secs(10), || {
+        let (store, id) = (store.clone(), id.clone());
+        async move { store.remote_devices_list().await.unwrap().iter().any(|r| r.id == id && r.revoked_ms.is_some()) }
+    })
+    .await;
+    assert!(t.elapsed() < Duration::from_secs(10), "took {:?}", t.elapsed());
+    wait_until(Duration::from_secs(5), || async { d.link.audit_list(50, None).await.unwrap().iter().any(|a| a.event == "revoked") }).await;
+}
+
+#[tokio::test]
+async fn a_phone_removed_only_on_this_computer_pairs_again_with_the_same_key_and_stays_paired() {
+    // S2-182: the removal's relay call fails, so only this computer forgets the phone; the same phone (same keys)
+    // pairs again, and the queued relay removal must not cut the new pairing on the next connect.
+    use std::sync::atomic::Ordering::SeqCst;
+    let relay = Relay::start().await;
+    let gate = DeleteBlocker::start(relay.addr).await;
+    let d = Desktop::new(&format!("http://{}", gate.addr)).await;
+    d.sign_in(&relay, EMAIL).await;
+    d.enable().await;
+    let (phone, dev_id) = pair_phone(&relay, &d, "Same phone", chat()).await;
+
+    gate.block_device_delete.store(true, SeqCst);
+    d.link.revoke_device(&dev_id).await.unwrap();
+    assert!(gate.blocked.load(SeqCst) >= 1, "the relay call was not attempted");
+    assert!(d.link.list_devices().await.unwrap().is_empty(), "removed on this computer");
+    assert_eq!(d.store.remote_setting_get("pending_revokes").await.unwrap().as_deref(), Some(dev_id.as_str()), "queued for the relay");
+    let still = relay.devices(&phone.access).await;
+    assert!(still.iter().find(|x| x["id"] == dev_id.as_str()).unwrap()["revoked_at"].is_null(), "the relay was not told");
+    gate.block_device_delete.store(false, SeqCst);
+
+    // the same phone pairs again with the same keys
+    let offer = d.link.pairing_start(PairMode::Qr).await.unwrap();
+    let mut conn = phone.pair_qr(&offer.url).await;
+    wait_pairing(&d, &offer.pair_id, PairingState::NeedsApproval).await;
+    let dev = d.link.pairing_approve(&offer.pair_id, chat(), None).await.unwrap();
+    assert_eq!(dev.id, dev_id);
+    assert_eq!(conn.recv_json().await.unwrap()["status"], "approved");
+    assert_eq!(d.store.remote_setting_get("pending_revokes").await.unwrap(), None, "pairing again leaves the removal queue");
+
+    // a reconnect runs the queued relay removals; the phone must stay paired on both sides
+    let mut relay = relay;
+    relay.restart().await;
+    wait_until(Duration::from_secs(10), || async { relay.state.hub.conn_count() > 0 }).await;
+    d.wait_link(LinkState::Connected).await;
+    let (desktop_id, key) = desktop_of(&relay, &phone).await;
+    let (_p, hello) = phone.open_gateway(&desktop_id, &key).await;
+    assert!(hello.is_object(), "{hello}");
+    let devs = relay.devices(&phone.access).await;
+    assert!(devs.iter().find(|x| x["id"] == dev_id.as_str()).unwrap()["revoked_at"].is_null(), "the queued removal cut the new pairing");
+    assert_eq!(d.link.list_devices().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn a_revoked_or_unknown_key_is_refused_by_the_desktop_even_when_the_relay_lets_it_through() {
     let (relay, d) = ready().await;
     let (phone, dev_id) = pair_phone(&relay, &d, "Phone", chat()).await;

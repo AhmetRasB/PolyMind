@@ -10,7 +10,7 @@ use pm_ui_server::{
 use serde_json::{json, Value};
 
 use crate::api::relay_authority;
-use crate::core::{lk, Dev, Inner};
+use crate::core::{lk, Dev, Inner, K_PENDING_REVOKES};
 use crate::link::{ConnState, Entry, OutHandle};
 
 pub(crate) struct RelayPhone {
@@ -443,6 +443,16 @@ pub(crate) async fn approve(inner: &Inner, pair_id: &str, grant: DeviceGrant, na
         let mut g = inner.devices.write().unwrap_or_else(|e| e.into_inner());
         g.retain(|d| d.id != dev.id && d.x_bytes != dev.x_bytes);
         g.push(dev.clone());
+    }
+    // A phone removed here while the relay could not be told is queued for removal there. Paired again, it must leave
+    // that queue, or the next connect would remove it at the relay and cut the new pairing (S2-182).
+    if let Some(list) = inner.kv_get(K_PENDING_REVOKES) {
+        let left = list.split(',').filter(|s| !s.is_empty() && *s != dev.id).collect::<Vec<_>>().join(",");
+        if left.is_empty() {
+            inner.kv_del(K_PENDING_REVOKES).await;
+        } else if left != list {
+            inner.kv_put(K_PENDING_REVOKES, &left).await;
+        }
     }
     let public = inner.dev_to_public(&dev);
     {

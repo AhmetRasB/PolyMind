@@ -378,8 +378,19 @@ fn on_close(cs: &mut ConnState, f: Frame) {
         }
         Some(Entry::PairHs { pair, .. }) => crate::pairing::pair_failed(&cs.inner, &pair, "PHONE_CLOSED"),
         Some(Entry::PairWait) => crate::pairing::phone_gone(&cs.inner, f.sid),
-        None => {}
+        None => {
+            if is_revocation_notice(&f) {
+                // a phone was removed at the relay while it had no session here: mirror it now
+                let inner = cs.inner.clone();
+                tokio::spawn(async move { sync_revoked_from_relay(&inner).await });
+            }
+        }
     }
+}
+
+/// The relay's "a phone of this account was removed" notice: CLOSE with the zero session id and reason REVOKED.
+fn is_revocation_notice(f: &Frame) -> bool {
+    f.sid == Sid::ZERO && matches!(f.close_reason(), Ok(CloseReason::Revoked))
 }
 
 /// After every (re)connect: retry relay revocations that failed earlier and learn about phones revoked elsewhere.
@@ -393,6 +404,11 @@ async fn retry_pending_revokes(inner: &Arc<Inner>) {
     let Some(list) = inner.kv_get(K_PENDING_REVOKES) else { return };
     let mut done = Vec::new();
     for id in list.split(',').filter(|s| !s.is_empty()) {
+        if inner.find_device(id).is_some_and(|d| d.revoked_ms.is_none()) {
+            // paired again since the removal: removing it at the relay now would cut the new pairing
+            done.push(id.to_string());
+            continue;
+        }
         match inner.authed(reqwest::Method::DELETE, &format!("/v1/devices/{id}"), None).await {
             Ok(_) => done.push(id.to_string()),
             Err(e) if e.code == codes::DEVICE_NOT_FOUND => done.push(id.to_string()),
@@ -464,6 +480,13 @@ mod tests {
         assert_eq!(pending_without("a,c", &done), "");
         assert_eq!(pending_without("", &done), "");
         assert_eq!(pending_without(",a,,e,", &done), "e");
+    }
+
+    #[test]
+    fn only_a_revoked_close_on_the_zero_session_is_a_revocation_notice() {
+        assert!(is_revocation_notice(&Frame::close(Sid::ZERO, CloseReason::Revoked)));
+        assert!(!is_revocation_notice(&Frame::close(Sid::ZERO, CloseReason::Normal)));
+        assert!(!is_revocation_notice(&Frame::close(Sid([7; pm_remote_proto::constants::SID_LEN]), CloseReason::Revoked)));
     }
 
     #[test]

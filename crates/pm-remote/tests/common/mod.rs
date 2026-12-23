@@ -716,6 +716,66 @@ impl Proxy {
     }
 }
 
+// ---------------------------------------------------------------- proxy that can fail phone removals
+
+/// Forwards everything to `target`, except that while `block_device_delete` is set an HTTP request that starts with
+/// `DELETE /v1/devices/` drops its connection (the desktop's relay call fails, its link socket stays up).
+pub struct DeleteBlocker {
+    pub addr: SocketAddr,
+    pub block_device_delete: Arc<std::sync::atomic::AtomicBool>,
+    pub blocked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl DeleteBlocker {
+    pub async fn start(target: SocketAddr) -> DeleteBlocker {
+        use std::sync::atomic::Ordering::SeqCst;
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let block = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let blocked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (b2, n2) = (block.clone(), blocked.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((client, _)) = l.accept().await else { return };
+                let (b3, n3) = (b2.clone(), n2.clone());
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let Ok(server) = tokio::net::TcpStream::connect(target).await else { return };
+                    let (mut cr, mut cw) = client.into_split();
+                    let (mut sr, mut sw) = server.into_split();
+                    let up = tokio::spawn(async move {
+                        let mut buf = vec![0u8; 16384];
+                        while let Ok(n) = cr.read(&mut buf).await {
+                            if n == 0 {
+                                break;
+                            }
+                            if b3.load(SeqCst) && buf[..n].starts_with(b"DELETE /v1/devices/") {
+                                n3.fetch_add(1, SeqCst);
+                                break;
+                            }
+                            if sw.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    });
+                    let mut buf = vec![0u8; 16384];
+                    loop {
+                        tokio::select! {
+                            r = sr.read(&mut buf) => match r {
+                                Ok(n) if n > 0 && cw.write_all(&buf[..n]).await.is_ok() => {}
+                                _ => break,
+                            },
+                            _ = tokio::time::sleep(Duration::from_millis(50)), if up.is_finished() => break,
+                        }
+                    }
+                    up.abort();
+                });
+            }
+        });
+        DeleteBlocker { addr, block_device_delete: block, blocked }
+    }
+}
+
 pub fn text_of(v: &Value) -> String {
     v.to_string()
 }

@@ -170,6 +170,15 @@ impl Hub {
         }
     }
 
+    /// Tells the account's computer that one of its phones was removed here (account page, the phone itself), so it can
+    /// mirror the removal within seconds even when that phone has no live session. Sent as a CLOSE frame with the zero
+    /// session id and reason REVOKED: no session ever uses that id, and older computers ignore a CLOSE for an unknown id.
+    pub fn notify_phone_revoked(&self, account_id: &str) {
+        let g = self.lock();
+        let Some(c) = g.desktops.get(account_id).and_then(|id| g.conns.get(id)) else { return };
+        let _ = c.tx.try_send(Out::Frame { data: close_bytes(Sid::ZERO, CloseReason::Revoked), acct: None });
+    }
+
     pub fn kick_account(&self, account_id: &str) {
         let g = self.lock();
         for c in g.conns.values().filter(|c| c.account == account_id) {

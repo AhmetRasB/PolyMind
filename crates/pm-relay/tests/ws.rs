@@ -604,6 +604,22 @@ async fn open_on_the_control_sid_is_refused() {
 }
 
 #[tokio::test]
+async fn removing_a_phone_without_a_session_tells_the_computer_at_once() {
+    // S2-101: the computer mirrors a removal made elsewhere without waiting for a session or a list refresh.
+    let h = Harness::start().await;
+    let s = setup_pair(&h, "notice@example.org").await;
+    let mut desk = ws_login(&h, &s.desktop).await.unwrap();
+    let (st, _) = h.delete(&format!("/v1/devices/{}", s.phone.id), Some(&s.session.access)).await;
+    assert_eq!(st, 200);
+    let f = recv_frame(&mut desk).await.expect("the removal notice");
+    assert_eq!((f.ty, f.sid, f.close_reason().unwrap()), (FrameType::Close, Sid::ZERO, CloseReason::Revoked));
+    // removing it again changes nothing and sends nothing
+    let (st, _) = h.delete(&format!("/v1/devices/{}", s.phone.id), Some(&s.session.access)).await;
+    assert_eq!(st, 200);
+    assert!(tokio::time::timeout(Duration::from_millis(200), recv_frame(&mut desk)).await.is_err(), "no second notice");
+}
+
+#[tokio::test]
 async fn purged_waiting_phones_lose_their_socket() {
     let h = Harness::start_cfg(|c| c.unpaired_phone_ttl_secs = 60).await;
     let s = setup_pair(&h, "purge@example.org").await;

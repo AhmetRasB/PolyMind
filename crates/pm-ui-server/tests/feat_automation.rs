@@ -513,6 +513,17 @@ async fn the_token_of_a_webhook_address_is_masked_and_kept() {
     c.request("cron.update", json!({ "id": id, "patch": { "name": "y", "delivery": { "mode": "webhook", "to": shown } } })).await;
     assert!(h._store.kv_get(&key).await.unwrap().unwrap().to_string().contains(url));
     assert!(!c.request("cron.list", json!({})).await.to_string().contains("abc"));
+    // the same for a name in Turkish capitals and for a secret inside a JSON value
+    for (url, shown) in [("https://hooks.example.org/in?ŞİFRE=gizli1", "https://hooks.example.org/in?ŞİFRE=••••••"), (r#"https://hooks.example.org/in?q={"token":"gizli1"}"#, "https://hooks.example.org/in?q=••••••")] {
+        let u = c.request("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": url } } })).await;
+        assert_eq!(u["delivery"]["to"], shown);
+        c.request("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": shown } } })).await;
+        assert_eq!(h._store.kv_get(&key).await.unwrap().unwrap()["delivery"]["url"], url);
+        for m in ["cron.list", "polymind.automation.board"] {
+            assert!(!c.request(m, json!({})).await.to_string().contains("gizli1"), "{m}");
+        }
+    }
+    c.request("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": url } } })).await;
     // an edited address that still has the hidden part cannot be put together again
     let r = tr.request_raw("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": shown.replace("room=1", "room=2") } } })).await;
     assert_eq!(r["error"]["details"]["code"], "address_masked", "{r}");
@@ -585,10 +596,16 @@ async fn bad_settings_are_refused_when_saved() {
         assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{bad}: {r}");
     }
     // a run mode nobody knows does not start a run
-    for mode in [json!(5), json!("dew")] {
+    for mode in [json!(5), json!("dew"), json!(""), json!(" "), json!("\t\n")] {
         let r = c.request_raw("cron.run", json!({ "id": job["id"], "mode": mode })).await;
         assert_eq!(r["error"]["details"]["code"], "CRON_BAD_FIELD", "{mode}: {r}");
     }
+    let r = tr.request_raw("cron.run", json!({ "id": job["id"], "mode": " " })).await;
+    assert_eq!(r["error"]["message"], "Bilinmeyen çalıştırma biçimi: ''.");
+    let ran = c.request("cron.runs", json!({ "id": job["id"] })).await;
+    assert_eq!(ran["total"], 0, "{ran}");
+    let r = tr.request_raw("cron.update", json!({ "id": job["id"], "patch": { "delivery": { "mode": "webhook", "to": "https://example.com/?to\u{200B}ken=abc" } } })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("url_hidden_chars"), Some("Webhook adresi görünmeyen karakter ya da yazı yönü karakteri içermemeli.")));
     let lines = c.request("cron.update", json!({ "id": job["id"], "patch": { "description": "one\n\ttwo", "wakeMode": "next-heartbeat" } })).await;
     assert_eq!(lines["description"], "one\n\ttwo", "a description may have several lines");
     // a revision that cannot be read does not switch the check off

@@ -1053,11 +1053,27 @@ async fn a_discussion_is_not_started_for_the_whole_disk_or_with_unbounded_rounds
         ("polymind.council.abort", json!({ "runId": 7, "projectPath": proj_s }), "COUNCIL_INVALID_RUN_ID"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "sessionId": 7 }), "COUNCIL_SESSION_ID_REQUIRED"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "runId": 12345678 }), "COUNCIL_INVALID_RUN_ID"),
+        // blank is refused like a wrong type: it stopped every run, started a new session or listed every project
+        ("polymind.council.abort", json!({ "runId": " ", "projectPath": proj_s }), "COUNCIL_INVALID_RUN_ID"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "sessionId": " " }), "COUNCIL_SESSION_ID_REQUIRED"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "sessionId": "" }), "COUNCIL_SESSION_ID_REQUIRED"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "runId": "" }), "COUNCIL_INVALID_RUN_ID"),
+        ("polymind.council.history.list", json!({ "project": " " }), "COUNCIL_PROJECT_REQUIRED"),
+        // an option of the wrong type does not start another run than the one asked for
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": "x" }), "wrong_type"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": [5] }), "wrong_type"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "minStages": "x" }), "wrong_type"),
+        ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "takeover": "x" }), "wrong_type"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "minStages": 0.5 }), "wrong_type"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": "x", "roles": model_roles(), "allowUnavailable": 1 }), "wrong_type"),
+        ("polymind.council.execute", json!({ "projectPath": proj_s, "plan": 5, "roles": model_roles() }), "wrong_type"),
         ("polymind.council.discuss", json!({ "projectPath": proj_s, "prompt": "x", "roles": model_roles(), "turns": vec![round; 101] }), "COUNCIL_TOO_MANY_ROUNDS"),
     ] {
         let r = c.request_raw(method, params).await;
         assert_eq!(r["error"]["details"]["code"], code, "{method}: {r}");
     }
+    let runs = c.request("polymind.council.runs", json!({ "projectPath": proj_s })).await;
+    assert_eq!(runs["runs"], json!([]), "nothing was started");
 }
 
 #[tokio::test]

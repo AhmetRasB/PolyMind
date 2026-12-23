@@ -101,6 +101,8 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("An allowed sender is not valid: at most 128 characters, without control or text-direction characters.", "İzinli gönderenlerden biri geçerli değil: en fazla 128 karakter olmalı, kontrol ya da yazı yönü karakteri içermemeli."),
     ("At most {} allowed senders.", "En fazla {} izinli gönderen eklenebilir."),
     ("The outgoing address must start with http:// or https:// and name a host.", "Giden adres http:// veya https:// ile başlamalı ve bir sunucu adı içermeli."),
+    ("The outgoing address must not contain invisible or text-direction characters.", "Giden adres görünmeyen karakter ya da yazı yönü karakteri içermemeli."),
+    ("{} must not be empty", "{} boş olmamalı"),
     ("The outgoing address must not contain a user name or password.", "Giden adres kullanıcı adı ya da parola içermemeli."),
     ("That model is not known to Polymind. Pick one from the list.", "Bu model Polymind'da tanımlı değil. Listeden bir model seçin."),
     ("The outgoing address must be on the public internet, not this computer or a private network.", "Giden adres bu bilgisayarda ya da özel bir ağda değil, genel internette olmalı."),
@@ -461,6 +463,8 @@ pub(super) fn url_has_login(s: &str) -> bool {
 /// Stands for a secret part of an address that is shown or sent back.
 pub(super) const ADDRESS_MASK: &str = "••••••";
 pub(super) const ADDRESS_MASKED_CODE: &str = "address_masked";
+/// Code of an address with characters nobody can see (the UI words it, as on the Accounts page).
+pub(super) const ADDRESS_HIDDEN_CODE: &str = "url_hidden_chars";
 
 /// `%74oken` -> `token`, also when it was escaped more than once. For looking at a part of an address, never for sending.
 fn unescape(s: &str) -> String {
@@ -491,15 +495,50 @@ fn unescape(s: &str) -> String {
     cur
 }
 
-/// `name` of a `name=value` pair in an address whose value is a secret (`?token=...`, a signature).
+/// A part of an address as its receiver reads it, for looking only: unescaped, without hidden characters (`to<U+200B>ken`)
+/// and with full-width letters and signs as the plain ones.
+fn readable(s: &str) -> String {
+    unescape(s)
+        .chars()
+        .filter(|c| !pm_remote_proto::names::is_hidden_char(*c))
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            c => c,
+        })
+        .collect()
+}
+
+/// `name` of a `name=value` pair in an address whose value is a secret (`?token=...`, a signature). Case and accents do
+/// not matter, and all four Turkish i letters are one: a plain `to_lowercase` makes two characters of `İ`, so `ŞİFRE`
+/// was not found.
 fn secret_query_name(name: &str) -> bool {
-    let n = unescape(name).to_lowercase();
+    let n = super::sessions::fold_with(&readable(name), true).0;
+    // a Greek or Cyrillic letter among Latin ones is there to look like another name
+    let mixed = n.chars().any(|c| c.is_ascii_alphabetic()) && n.chars().any(|c| matches!(c, '\u{370}'..='\u{52F}'));
     [
-        "key", "token", "secret", "pass", "pwd", "auth", "signature", "credential", "jwt", "bearer", "access", "session", "cookie", "ticket", "parola", "sifre", "şifre", "anahtar",
+        "key", "token", "secret", "pass", "pwd", "auth", "signature", "credential", "jwt", "bearer", "access", "session", "cookie", "ticket", "parola", "sifre", "anahtar", "kimlik",
     ]
     .iter()
     .any(|w| n.contains(w))
-        || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac" | "sid" | "otp" | "pin" | "hash")
+        || mixed
+        || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac" | "sid" | "otp" | "pin" | "hash" | "tok" | "pw")
+}
+
+/// Whether a text holds a named secret of its own: `token:abc`, `{"token":"abc"}`, `["token","abc"]`, `Bearer abc`, also
+/// escaped.
+fn holds_named_secret(s: &str) -> bool {
+    let text = readable(s);
+    let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '+' | '[' | ']');
+    let ends_name = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '+' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | '/' | ':' | '=');
+    let named = text.char_indices().filter(|(_, c)| matches!(c, ':' | '=')).any(|(i, _)| {
+        let name = text[..i].trim_end_matches(edge).rsplit(ends_name).next().unwrap_or("");
+        let value = text[i + 1..].trim_matches(edge);
+        !value.is_empty() && secret_query_name(name)
+    });
+    // a list has no signs between a name and its value
+    let listed = || text.trim_start().starts_with('[') && text.split(ends_name).any(secret_query_name);
+    let scheme = || text.to_ascii_lowercase().split_once("bearer").is_some_and(|(_, v)| v.starts_with(|c: char| c.is_whitespace() || c == '+') && !v.trim_matches(edge).is_empty());
+    named || listed() || scheme()
 }
 
 /// Whether a value under a harmless name reads like a key: a long run of letters and digits, not words or a date.
@@ -513,22 +552,30 @@ fn looks_random(v: &str) -> bool {
     })
 }
 
+/// Whether a part of an address without a name has to be hidden.
+fn hides_secret(part: &str) -> bool {
+    looks_random(part) || looks_random(&readable(part)) || holds_named_secret(part)
+}
+
 /// One `name=value` setting of an address (or a part without `=`) as it is shown. A value that holds more settings
 /// (`a=1;token=x`) is read on.
 fn mask_param(piece: &str) -> String {
     let Some((name, value)) = piece.split_once('=').filter(|(_, v)| !v.is_empty()) else {
-        return if looks_random(piece) { ADDRESS_MASK.to_string() } else { piece.to_string() };
+        return if hides_secret(piece) { ADDRESS_MASK.to_string() } else { piece.to_string() };
     };
-    if looks_random(name) {
+    if hides_secret(name) {
         return ADDRESS_MASK.to_string();
     }
     let plain = unescape(value);
     // another address, or settings packed into the value, can carry a login or a key of its own
     let packed = plain.contains("://") || (plain != value && plain.contains('='));
-    if secret_query_name(name) || packed || looks_random(value) {
+    // `;` and `?` start another setting, but inside a JSON value they are part of a text
+    let structured = readable(value).trim_start().starts_with(['{', '[']);
+    let next = value.find([';', '?']).filter(|_| !structured);
+    if secret_query_name(name) || packed || looks_random(value) || hides_secret(&value[..next.unwrap_or(value.len())]) {
         return format!("{name}={ADDRESS_MASK}");
     }
-    match value.find([';', '?']) {
+    match next {
         Some(i) => format!("{name}={}{}", &value[..=i], mask_param(&value[i + 1..])),
         None => piece.to_string(),
     }
@@ -542,7 +589,7 @@ fn plain_segment(seg: &str) -> bool {
 }
 
 /// The path of an address as it is shown. Most webhook services put the secret there (`/services/T../B../<secret>`,
-/// `/api/webhooks/<id>/<token>`): all that follows a hook word is hidden, and elsewhere every segment that is not words.
+/// `/api/webhooks/<id>/<token>`): all that follows a hook word or the word for a key is hidden, and elsewhere every segment that is not words.
 fn mask_path(path: &str) -> String {
     let mut out = String::new();
     let (mut after_hook, mut after_key) = (false, false);
@@ -550,7 +597,7 @@ fn mask_path(path: &str) -> String {
         let seg = part.trim_end_matches(['/', '\\']);
         if !seg.is_empty() {
             let (head, params) = seg.split_once(';').map_or((seg, None), |(h, p)| (h, Some(p)));
-            if after_hook || after_key || !plain_segment(head) {
+            if after_hook || after_key || !plain_segment(head) || looks_random(&readable(head)) {
                 out.push_str(ADDRESS_MASK);
             } else {
                 out.push_str(&mask_param(head));
@@ -559,9 +606,9 @@ fn mask_path(path: &str) -> String {
                 out.push(';');
                 out.push_str(&mask_param(p));
             }
-            let word = unescape(head).to_lowercase();
+            let word = super::sessions::fold_with(&readable(head), true).0;
             after_hook |= word.contains("hook") || matches!(word.as_str(), "services" | "catch");
-            after_key = matches!(word.as_str(), "key" | "keys" | "apikey" | "api-key" | "api_key" | "token" | "tokens" | "secret" | "secrets");
+            after_key |= matches!(word.as_str(), "key" | "keys" | "apikey" | "api-key" | "api_key" | "token" | "tokens" | "secret" | "secrets" | "sifre" | "parola" | "anahtar");
         }
         out.push_str(&part[seg.len()..]);
     }
@@ -677,8 +724,17 @@ async fn save_warnings(ctx: &Arc<UiCtx>, cfg: &ChannelConfig) -> Vec<&'static st
     v
 }
 
+/// Code of a channel id that is blank.
+const BLANK_ID: &str = "CHANNEL_ID_REQUIRED";
+
 /// Code of a setting that has the wrong type (the UI words it).
 pub(super) const WRONG_TYPE: &str = "wrong_type";
+
+/// An id that is there but blank is refused: it is a mistake of the caller, and reading it as "not given" does something
+/// else than was asked (a new channel instead of a change, every run of a project instead of one).
+pub(super) fn blank(k: &str, code: &str) -> RpcError {
+    RpcError::invalid(format!("{k} must not be empty")).with_detail_code(code)
+}
 
 /// A setting of the wrong type is refused. It used to be ignored, or to count as "clear this": `allowFrom: "ali"` emptied
 /// the allowed senders and answered ok.
@@ -691,6 +747,9 @@ fn check_types(p: &Value) -> Result<(), RpcError> {
         if p.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
             return Err(wrong_type(k, "text"));
         }
+    }
+    if p.get("id").and_then(Value::as_str).is_some_and(|id| id.trim().is_empty()) {
+        return Err(blank("id", BLANK_ID));
     }
     for k in ["enabled", "requireMention", "rotateSecret"] {
         if p.get(k).is_some_and(|v| !v.is_null() && !v.is_boolean()) {
@@ -793,6 +852,10 @@ async fn build_cfg(ctx: &Arc<UiCtx>, p: &Value, existing: Option<&Row>) -> Resul
                     let v = v.as_str();
                     if k == "url" && v.contains(ADDRESS_MASK) {
                         return Err(RpcError::invalid("The outgoing address has a hidden part. Type the whole address again.").with_detail_code(ADDRESS_MASKED_CODE));
+                    }
+                    // an address an earlier version saved must not block the other changes of the form
+                    if k == "url" && v.chars().any(pm_remote_proto::names::is_hidden_char) && cfg.settings.get(k).map(String::as_str) != Some(v) {
+                        return Err(RpcError::invalid("The outgoing address must not contain invisible or text-direction characters.").with_detail_code(ADDRESS_HIDDEN_CODE));
                     }
                     if k == "url" && !http_url(v) {
                         return Err(RpcError::invalid("The outgoing address must start with http:// or https:// and name a host."));
@@ -1274,6 +1337,62 @@ mod tests {
             assert_eq!(unmask_address(&shown, Some(&url)), url);
         }
         for plain in ["https://example.com/api/v1/prod-orders?room=5&lang=tr", "https://example.com/in?since=2026-01-02T03:04:05Z", "https://example.com/api/hook", "https://example.com/a//b/#top"] {
+            assert_eq!(mask_address(plain), plain);
+        }
+    }
+
+    /// QA13 B 3: names in Turkish capitals, JSON and colon forms, hidden characters.
+    #[test]
+    fn a_secret_is_masked_however_its_name_is_written() {
+        let m = ADDRESS_MASK;
+        for (tail, shown) in [
+            // every way to type the Turkish letters, also escaped or as a letter and its accent
+            ("?ŞİFRE=abc", format!("?ŞİFRE={m}")),
+            ("?ŞIFRE=abc&şifre=abc&sifre=abc&SİFRE=abc", format!("?ŞIFRE={m}&şifre={m}&sifre={m}&SİFRE={m}")),
+            ("?%C5%9E%C4%B0FRE=abc", format!("?%C5%9E%C4%B0FRE={m}")),
+            ("?S\u{327}I\u{307}FRE=abc", format!("?S\u{327}I\u{307}FRE={m}")),
+            ("?KİMLİK=abc&APİ_KEY=abc&PAROLA=abc", format!("?KİMLİK={m}&APİ_KEY={m}&PAROLA={m}")),
+            ("/şifre/abc", format!("/şifre/{m}")),
+            ("/token/x/abc", format!("/token/{m}/{m}")),
+            // hidden, full-width and look-alike letters
+            ("?to\u{200B}ken=abc", format!("?to\u{200B}ken={m}")),
+            ("?to%E2%80%8Bken=abc", format!("?to%E2%80%8Bken={m}")),
+            ("?ｔｏｋｅｎ=abc", format!("?ｔｏｋｅｎ={m}")),
+            ("?apik\u{435}y=abc", format!("?apik\u{435}y={m}")),
+            // JSON and colon forms
+            (r#"?q={"token":"abc"}"#, format!("?q={m}")),
+            (r#"?q={"a":"x;y","ŞİFRE" : "a?b;c"}"#, format!("?q={m}")),
+            (r#"?q={"auth":{"v":"abc"}}"#, format!("?q={m}")),
+            (r#"?q={\"token\":\"abc\"}"#, format!("?q={m}")),
+            (r#"?q=["token","abc"]"#, format!("?q={m}")),
+            ("?q=%7B%22token%22%3A%22abc%22%7D", format!("?q={m}")),
+            ("?q=token:abc&room=5", format!("?q={m}&room=5")),
+            ("?q=a:1,token:abc", format!("?q={m}")),
+            ("?q=token%3Aabc", format!("?q={m}")),
+            ("?q=token=abc", format!("?q={m}")),
+            ("?h=Bearer%20abc", format!("?h={m}")),
+            ("?token:abc", format!("?{m}")),
+            ("?token:abc=1", format!("?{m}")),
+            ("#token:abc", format!("#{m}")),
+            ("/key:abc/in", format!("/{m}/in")),
+            ("/in;token:abc", format!("/in;{m}")),
+        ] {
+            let url = format!("https://example.com{tail}");
+            let want = format!("https://example.com{shown}");
+            assert_eq!(mask_address(&url), want, "{url}");
+            assert_eq!(mask_address(&want), want, "masking twice changes nothing");
+            assert_eq!(unmask_address(&want, Some(&url)), url);
+        }
+        // a hidden character does not break a key into harmless pieces
+        let split = ["https://example.com/in?x=a1B2c3", "\u{200B}", "D4e5F6", "\u{200B}", "g7H8i9"].concat();
+        assert_eq!(mask_address(&split), format!("https://example.com/in?x={m}"));
+        for plain in [
+            "https://example.com/in?at=03:04:05&range=1:5",
+            r#"https://example.com/in?q={"room":5,"lang":"tr"}"#,
+            "https://example.com/in?ids=[1,2]&ŞEHİR=İzmir",
+            "https://example.com/oda:5/liste?q=dil:tr",
+            "https://example.com/in?город=5&q=forbearer",
+        ] {
             assert_eq!(mask_address(plain), plain);
         }
     }

@@ -146,6 +146,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("a webhook address is required", "Bir webhook adresi gerekli."),
     ("the webhook address must start with http:// or https://", "Webhook adresi http:// veya https:// ile başlamalı."),
     ("the webhook address must name a host", "Webhook adresi bir sunucu adı içermeli."),
+    ("the webhook address must not contain invisible or text-direction characters", "Webhook adresi görünmeyen karakter ya da yazı yönü karakteri içermemeli."),
     ("the webhook address must not contain a user name or password", "Webhook adresi kullanıcı adı ya da parola içermemeli."),
     ("the webhook address must be on the public internet, not this computer or a private network", "Webhook adresi bu bilgisayarda ya da özel bir ağda değil, genel internette olmalı."),
     // delivery errors of a run (pm-gateway outbound.rs)
@@ -1127,7 +1128,7 @@ async fn resolve_delivery(ctx: &UiCtx, session_target: &str, session_key: Option
 /// The address a run's result is sent to. The same rules as an outgoing address on the Channels page, checked when the
 /// automation is saved and not only when its first run fails to deliver.
 fn check_webhook_url(url: &str) -> Result<(), RpcError> {
-    use super::feat_channels::{http_url, private_network_url, url_has_login, ADDRESS_MASK, ADDRESS_MASKED_CODE};
+    use super::feat_channels::{http_url, private_network_url, url_has_login, ADDRESS_HIDDEN_CODE, ADDRESS_MASK, ADDRESS_MASKED_CODE};
     if url.contains(ADDRESS_MASK) {
         return Err(RpcError::invalid("the webhook address has a hidden part; type the whole address again").with_detail_code(ADDRESS_MASKED_CODE));
     }
@@ -1139,7 +1140,7 @@ fn check_webhook_url(url: &str) -> Result<(), RpcError> {
         return Err(RpcError::invalid("the webhook address must name a host"));
     }
     if url.chars().any(pm_remote_proto::names::is_hidden_char) {
-        return Err(RpcError::invalid("the webhook address is not a valid URL"));
+        return Err(RpcError::invalid("the webhook address must not contain invisible or text-direction characters").with_detail_code(ADDRESS_HIDDEN_CODE));
     }
     if url_has_login(url) {
         return Err(RpcError::invalid("the webhook address must not contain a user name or password"));
@@ -1538,19 +1539,24 @@ async fn stop_removed_run(ctx: Arc<UiCtx>, gw: Arc<Gateway>, id: String) {
     REMOVED_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
 }
 
+/// How `cron.run` was asked to run. Only a mode that is absent or null means "now": one that is there but blank or
+/// unknown is a mistake, and must not start a run.
+fn run_mode(p: &Value) -> Result<&str, RpcError> {
+    match text_param(p, "mode")? {
+        None => Ok("force"),
+        Some(m @ ("force" | "due" | "if-enabled")) => Ok(m),
+        Some(other) => Err(bad_field(format!("unknown run mode '{}'", truncate_chars(other, 40)))),
+    }
+}
+
 async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     let id = id_param(p)?;
+    let mode = run_mode(p)?;
     let a = gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
     if gw.running_automations().contains_key(&id) {
         return Ok(json!({ "ok": true, "ran": false, "reason": "already-running" }));
     }
-    let mode = match text_param(p, "mode")? {
-        None | Some("") => "force",
-        Some(m @ ("force" | "due" | "if-enabled")) => m,
-        // it used to run at once, whatever was asked
-        Some(other) => return Err(bad_field(format!("unknown run mode '{}'", truncate_chars(other, 40)))),
-    };
     if mode == "due" && !a.next_run_at.is_some_and(|n| n <= now_ms()) {
         return Ok(json!({ "ok": true, "ran": false, "reason": "not-due" }));
     }

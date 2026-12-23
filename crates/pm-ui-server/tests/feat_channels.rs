@@ -159,6 +159,10 @@ async fn a_wrong_type_never_clears_a_channel_setting() {
     }
     let r = c.request_raw("polymind.channels.save", json!({ "id": 5, "kind": "webhook", "name": "New" })).await;
     assert_eq!(r["error"]["details"]["code"], "wrong_type", "an id that is not text must not make a new channel: {r}");
+    for id in ["", "  "] {
+        let r = c.request_raw("polymind.channels.save", json!({ "id": id, "kind": "webhook", "name": "New" })).await;
+        assert_eq!(r["error"]["details"]["code"], "CHANNEL_ID_REQUIRED", "a blank id must not make a new channel: {r}");
+    }
     assert_eq!(h.store.kv_get(&key).await.unwrap(), before);
     assert_eq!(c.request("polymind.channels.list", json!({})).await["channels"].as_array().unwrap().len(), 1);
     // null and empty text still clear what may be cleared
@@ -282,6 +286,19 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     assert_eq!(t["channel"]["settings"]["url"], "https://hooks.example.com/services/••••••/••••••/••••••");
     c.request("polymind.channels.save", json!({ "id": wid, "settings": { "url": t["channel"]["settings"]["url"] } })).await;
     assert_eq!(h.store.kv_get(&format!("gateway/channels/{wid}")).await.unwrap().unwrap()["settings"]["url"], url);
+    // a hidden character is refused in a new address; one an earlier version saved is masked and can stay
+    let hidden = "https://example.com/in?to\u{200B}ken=abc";
+    let r = c.request_raw("polymind.channels.save", json!({ "id": wid, "settings": { "url": hidden } })).await;
+    assert_eq!(r["error"]["details"]["code"], "url_hidden_chars", "{r}");
+    let key = format!("gateway/channels/{wid}");
+    let mut old = h.store.kv_get(&key).await.unwrap().unwrap();
+    old["settings"]["url"] = json!(hidden);
+    h.store.kv_set(&key, &old).await.unwrap();
+    let list = c.request("polymind.channels.list", json!({})).await;
+    let shown = channel(&list, &wid)["settings"]["url"].clone();
+    assert_eq!(shown, "https://example.com/in?to\u{200B}ken=••••••");
+    c.request("polymind.channels.save", json!({ "id": wid, "name": "Kept", "settings": { "url": shown } })).await;
+    assert_eq!(h.store.kv_get(&key).await.unwrap().unwrap()["settings"]["url"], hidden);
     // two windows at once: both changes stay
     let (mut other, _) = Client::open(&h).await;
     for i in 0..10 {

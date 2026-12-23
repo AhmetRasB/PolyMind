@@ -508,13 +508,34 @@ fn project_param(p: &Value) -> Result<Option<&str>, RpcError> {
     }
 }
 
-/// An optional text of a request: absent or null is `None`, and so is blank text. Another type is refused with `code`:
-/// it must not count as "not given".
+/// An optional id or name of a request: absent or null is `None`. Blank text and another type are refused with `code`:
+/// they must not count as "not given" (a blank `runId` stopped every run of the project, a blank `sessionId` started a
+/// new session without the earlier rounds).
 fn text_param<'a>(p: &'a Value, k: &str, code: &str) -> Result<Option<&'a str>, RpcError> {
     if p.get(k).is_some_and(|v| !v.is_null() && !v.is_string()) {
         return Err(RpcError::invalid(format!("{k} must be text")).with_detail_code(code));
     }
+    if p.get(k).is_some_and(Value::is_string) && p_str(p, k).is_none() {
+        return Err(super::feat_channels::blank(k, code));
+    }
     Ok(p_str(p, k))
+}
+
+/// The options of a start (`discuss`, `execute`) have the type they should. A wrong one used to count as "not given":
+/// the run started, but not the one that was asked for.
+fn check_start_options(p: &Value) -> Result<(), RpcError> {
+    use super::feat_channels::wrong_type;
+    let given = |k: &str| p.get(k).filter(|v| !v.is_null());
+    if let Some(k) = ["takeover", "allowUnavailable"].into_iter().find(|k| given(k).is_some_and(|v| !v.is_boolean())) {
+        return Err(wrong_type(k, "true or false"));
+    }
+    if let Some(k) = ["projectName", "prompt", "plan"].into_iter().find(|k| given(k).is_some_and(|v| !v.is_string())) {
+        return Err(wrong_type(k, "text"));
+    }
+    if given("minStages").is_some_and(|v| !v.as_u64().is_some_and(|n| n >= 1)) {
+        return Err(wrong_type("minStages", "a whole number from 1"));
+    }
+    Ok(())
 }
 
 fn project_name_of(path: &Path, given: Option<&str>) -> String {
@@ -769,6 +790,10 @@ fn default_roles(av: &Availability) -> RoleConfig {
 /// sentence for most codes; every other reader gets the text from here.
 const TR_MESSAGES: &[(&str, &str)] = &[
     ("{} must be text", "{} metin olmalı"),
+    ("{} must not be empty", "{} boş olmamalı"),
+    ("{} must be true or false", "{} true ya da false olmalı"),
+    ("{} must be a whole number from 1", "{} 1 ya da daha büyük bir tam sayı olmalı"),
+    ("{} must be a list of rounds", "{} bir tur listesi olmalı"),
     ("runId already used", "Bu çalıştırma kimliği zaten kullanıldı."),
     ("invalid runId", "Çalıştırma kimliği geçerli değil."),
     ("runId required", "Çalıştırma kimliği gerekli."),
@@ -1331,8 +1356,8 @@ async fn claim_project(ctx: &Arc<UiCtx>, project_path: &str, takeover: bool) -> 
 }
 
 fn pick_run_id(p: &Value) -> Result<String, RpcError> {
-    // a run id that is not text is refused too: with a new id the page could not follow its own run
-    if p.get("runId").is_some_and(|v| !v.is_null() && !v.is_string()) {
+    // a run id that is blank or not text is refused too: with a new id the page could not follow its own run
+    if p.get("runId").is_some_and(|v| !v.is_null()) && p_str(p, "runId").is_none() {
         return Err(RpcError::invalid("invalid runId").with_detail_code("COUNCIL_INVALID_RUN_ID"));
     }
     match p_str(p, "runId") {
@@ -1354,7 +1379,8 @@ fn seed_rounds(p: &Value) -> Result<Vec<CouncilTurn>, RpcError> {
     if v.as_array().is_some_and(|a| a.len() > MAX_SEED_ROUNDS) || v.to_string().len() > MAX_SEED_BYTES {
         return Err(RpcError::invalid("too many earlier rounds").with_detail_code("COUNCIL_TOO_MANY_ROUNDS"));
     }
-    Ok(serde_json::from_value(v.clone()).unwrap_or_default())
+    // rounds that cannot be read must not be left out without a word: the members would not know them
+    serde_json::from_value(v.clone()).map_err(|_| super::feat_channels::wrong_type("turns", "a list of rounds"))
 }
 
 /// `minStages` (optional): members that must answer for a discussion to count as ready.
@@ -1370,6 +1396,9 @@ fn env_with_min(env: Arc<CouncilEnv>, p: &Value) -> Arc<CouncilEnv> {
 }
 
 async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    check_start_options(p)?;
+    // a saved report can seed the new session with its earlier rounds
+    let seed = seed_rounds(p)?;
     let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"))?;
     let path = check_project_dir(path_s)?;
     let prompt = p_str(p, "prompt").ok_or_else(|| RpcError::invalid("prompt required").with_detail_code("COUNCIL_PROMPT_REQUIRED"))?.to_string();
@@ -1413,8 +1442,6 @@ async fn discuss(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         None => {
             let id = new_id();
-            // a saved report can seed the new session with its earlier rounds
-            let seed = seed_rounds(p)?;
             let rec = SessionRec {
                 id: id.clone(), project_name: name.clone(), project_path: path_s.to_string(), lang, turns: seed.clone(), roles: None, min_stages: env.min_stages, saved: vec![], used: next_use(),
             };
@@ -1526,6 +1553,7 @@ async fn finish_discussion(ctx: &Arc<UiCtx>, run_id: &str, session_id: &str, pro
 }
 
 async fn execute(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
+    check_start_options(p)?;
     let path_s = p_str(p, "projectPath").ok_or_else(|| RpcError::invalid("projectPath required").with_detail_code("COUNCIL_PROJECT_REQUIRED"))?;
     let path = check_project_dir(path_s)?;
     let lang = lang_of(p);

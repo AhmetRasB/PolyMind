@@ -408,6 +408,7 @@ impl Engine {
                 id
             }
         };
+        self.title_from_first_message(&session.id).await;
         let members = self.default_council_members().await;
         let mut answers = self.council_answers(question, members, None, &rp.cancel, Some(&session.id)).await;
         if rp.cancel.is_cancelled() {

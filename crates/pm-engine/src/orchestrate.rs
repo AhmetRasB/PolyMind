@@ -62,13 +62,13 @@ impl Engine {
             return Err(PmError::Invalid(format!("maximum sub-agent depth ({MAX_AGENT_DEPTH}) reached")));
         }
         let last = self.deps.store.list_messages(&parent.id).await.ok().and_then(|m| m.last().map(|x| x.id.clone()));
-        let title: String = spec.task.lines().next().unwrap_or("").chars().take(60).collect();
         let child = self
             .create_session(crate::CreateSessionArgs {
                 project_id: parent.project_id.clone(),
                 parent_id: Some(parent.id.clone()),
                 parent_message_id: last,
-                title: Some(format!("{}: {}", spec.label, title)),
+                // a task that shows a sign of a secret is not in the name of the chat
+                title: Some(crate::safe_title(&spec.task).map_or_else(|| spec.label.clone(), |t| format!("{}: {t}", spec.label))),
                 kind: Some(spec.kind),
                 target: Some(spec.target.clone()),
                 agent_profile_id: spec.profile.as_ref().map(|p| p.id.clone()),
@@ -409,6 +409,7 @@ impl Engine {
         let mode_name = format!("{:?}", args.mode).to_lowercase();
         let um = Message::user_text(format!("[Team: {mode_name}] {}", args.task));
         self.deps.store.append_message(&parent.id, &um).await?;
+        self.title_from_first_message(&parent.id).await;
         let task_id = um.id.clone();
         self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: um });
 

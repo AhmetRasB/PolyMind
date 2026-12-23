@@ -18,6 +18,7 @@ pub mod slash_text {
 }
 pub mod skills; // POLYMIND: skills (Agent Skills + plugins)
 mod title;
+pub use title::safe_title;
 #[cfg(test)]
 mod tests;
 
@@ -1150,9 +1151,9 @@ impl Engine {
         let session = match session_id {
             Some(id) => self.load_session(&id).await?,
             None => {
-                let title: String = prompt.chars().take(60).collect();
                 self.create_session(CreateSessionArgs {
-                    title: Some(title),
+                    // `None` (a sign of a secret in it): the neutral name stays
+                    title: safe_title(prompt),
                     target: target.clone().or_else(|| profile.as_ref().map(|p| p.target.clone())),
                     agent_profile_id: profile.as_ref().map(|p| p.id.clone()),
                     cwd: cwd.map(|p| p.display().to_string()),

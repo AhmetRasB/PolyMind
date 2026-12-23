@@ -14,7 +14,7 @@ use pm_router::KeySlot;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
-use super::auth::{check_order, key_error, opt_text, save_key, stamp_key, unstamp_key, unstamp_provider, ENV_LABEL};
+use super::auth::{check_order, key_error, opt_text, save_key, saved_label, saved_order, stamp_key, unstamp_key, unstamp_provider, ENV_LABEL};
 use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::wire::*;
@@ -684,6 +684,9 @@ async fn keys_add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 async fn keys_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "provider")?;
     let label = req_str(p, "label")?;
+    // the key may be named in another spelling that looks the same
+    let keys = status_of(ctx, id).await?.keys;
+    let label = saved_label(&keys, label).unwrap_or(label);
     if label == ENV_LABEL {
         return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
     }
@@ -699,12 +702,15 @@ async fn keys_set_priority(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // Either one key + priority, or the whole order (first = tried first).
     let order = p_str_list(p, "order");
     if !order.is_empty() {
-        check_order(&order, &status_of(ctx, id).await?.keys)?;
+        let keys = status_of(ctx, id).await?.keys;
+        let order = saved_order(order, &keys);
+        check_order(&order, &keys)?;
         ctx.deps.router.set_key_order(id, &order).await?;
     } else {
         let label = req_str(p, "label")?;
         let prio = p.get("priority").and_then(Value::as_i64).ok_or_else(|| RpcError::invalid("priority required"))?;
-        ctx.deps.router.set_key_priority(id, label, prio.clamp(-10_000, 10_000) as i32).await?;
+        let keys = status_of(ctx, id).await?.keys;
+        ctx.deps.router.set_key_priority(id, saved_label(&keys, label).unwrap_or(label), prio.clamp(-10_000, 10_000) as i32).await?;
     }
     changed(ctx, "keys");
     Ok(provider_out(ctx, &status_of(ctx, id).await?))

@@ -1309,3 +1309,40 @@ async fn key_labels_that_look_the_same_are_one_label() {
         assert_eq!([&ra, &rb].iter().filter(|r| r["ok"] == true).count(), 1, "{ra} {rb}");
     }
 }
+
+/// qa14 C 7: spaces of another kind or number make no new name. qa14 A 10: a key is found by its other spelling.
+#[tokio::test]
+async fn a_key_is_found_by_every_spelling_of_its_label() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let add = |label: &str| json!({ "provider": "groq", "apiKey": "fake-qa-space-1", "label": label, "isNew": true });
+    let (one, two) = ("work ş1", "work\u{A0} s\u{327}1");
+    c.request("polymind.keys.add", add(one)).await;
+    for space in ["\u{A0}", "  ", "\u{2009}", "\u{3000}"] {
+        let r = c.request_raw("polymind.keys.add", add(&format!("work{space}ş1"))).await;
+        assert_eq!(r["error"]["details"]["code"], "key_exists", "{space:?} {r}");
+    }
+    c.request("polymind.keys.add", add("b")).await;
+    let labels = || async {
+        let mut keys = h.router.list_providers().await.into_iter().find(|s| s.config.id == "groq").unwrap().keys;
+        keys.sort_by_key(|k| k.priority);
+        keys.into_iter().map(|k| k.label).collect::<Vec<_>>()
+    };
+
+    c.request("polymind.keys.setPriority", json!({ "provider": "groq", "order": ["b", two] })).await;
+    assert_eq!(labels().await, ["b", one]);
+    c.request("polymind.keys.setPriority", json!({ "provider": "groq", "label": two, "priority": -5 })).await;
+    assert_eq!(labels().await, [one, "b"]);
+    c.request("models.authOrderSet", json!({ "provider": "groq", "profileIds": ["b", two] })).await;
+    assert_eq!(labels().await, ["b", one]);
+    let r = c.request_raw("polymind.keys.setPriority", json!({ "provider": "groq", "order": [one, two] })).await;
+    assert_eq!(r["ok"], false, "two spellings of one key: {r}");
+
+    let r = c.request("polymind.keys.remove", json!({ "provider": "groq", "label": two })).await;
+    assert_eq!(r["label"], one);
+    assert_eq!(labels().await, ["b"]);
+    c.request("polymind.keys.add", add(one)).await;
+    let r = c.request("models.authLogout", json!({ "provider": "groq", "profileIds": [two, one] })).await;
+    assert_eq!(r["removedProfiles"], json!([one]));
+    assert_eq!(labels().await, ["b"]);
+}

@@ -160,11 +160,12 @@ fn take_apart(c: char, out: &mut Vec<char>) {
 }
 
 /// The form two key labels are compared in: "ş" typed as one character or as "s" and a cedilla is the same letter. Only
-/// for comparing, never saved. Covers the letters of [`COMPOSED`]; other scripts compare as they were typed.
+/// for comparing, never saved. Covers the letters of [`COMPOSED`]; other scripts compare as they were typed. Spaces of
+/// any kind and number are one space.
 fn label_form(label: &str) -> Vec<char> {
     let class = |c: &char| COMPOSED.iter().find(|(mark, ..)| mark == c).map(|(_, class, _)| *class);
     let mut out = Vec::new();
-    label.chars().for_each(|c| take_apart(c, &mut out));
+    label.split_whitespace().collect::<Vec<_>>().join(" ").chars().for_each(|c| take_apart(c, &mut out));
     for marks in out.chunk_by_mut(|a, b| class(a).is_some() && class(b).is_some()) {
         marks.sort_by_key(|c| class(c));
     }
@@ -181,12 +182,17 @@ fn label_form(label: &str) -> Vec<char> {
 }
 
 /// The label of the saved key that `label` names: the same text, or else one that looks the same (see [`label_form`]).
-fn saved_label<'a>(keys: &'a [KeyInfo], label: &str) -> Option<&'a str> {
+pub(crate) fn saved_label<'a>(keys: &'a [KeyInfo], label: &str) -> Option<&'a str> {
     let labels = || keys.iter().map(|k| k.label.as_str());
     labels().find(|l| *l == label).or_else(|| {
         let form = label_form(label);
         labels().find(|l| label_form(l) == form)
     })
+}
+
+/// The labels in `order` as they are saved. One that names no saved key stays as it is, for [`check_order`] to refuse.
+pub(crate) fn saved_order(order: Vec<String>, keys: &[KeyInfo]) -> Vec<String> {
+    order.into_iter().map(|l| saved_label(keys, &l).map(str::to_string).unwrap_or(l)).collect()
 }
 
 /// Held from "is there a key that looks like this one?" to the save, so two windows cannot both add one name in two
@@ -378,11 +384,17 @@ pub(crate) async fn set_api_key(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 pub(crate) async fn logout(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let mut labels = p_str_list(p, "profileIds");
-    if labels.iter().any(|l| l == ENV_LABEL) {
-        return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
-    }
+    let keys = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).map(|s| s.keys).unwrap_or_default();
     if labels.is_empty() {
-        labels = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).map(|s| s.keys.into_iter().filter(|k| k.label != ENV_LABEL).map(|k| k.label).collect()).unwrap_or_default();
+        labels = keys.into_iter().filter(|k| k.label != ENV_LABEL).map(|k| k.label).collect();
+    } else {
+        labels = saved_order(labels, &keys);
+        if labels.iter().any(|l| l == ENV_LABEL) {
+            return Err(RpcError::invalid("this key comes from an environment variable; remove it there"));
+        }
+        // two spellings of one key
+        let mut seen = std::collections::HashSet::new();
+        labels.retain(|l| seen.insert(l.clone()));
     }
     let mut removed = Vec::new();
     let mut failed = None;
@@ -413,6 +425,7 @@ pub(crate) async fn order_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let provider = provider_param(p)?;
     let ids = p_str_list(p, "profileIds");
     let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
+    let ids = saved_order(ids, &st.keys);
     check_order(&ids, &st.keys)?;
     // an empty list names no order: nothing changes
     if !ids.is_empty() {
@@ -482,10 +495,15 @@ mod tests {
             ("ệ", "ẹ\u{302}"),
             ("ệ", "e\u{302}\u{323}"),
             ("a\u{327}\u{301}", "á\u{327}"),
+            // spaces of another kind or number
+            ("work key", "work\u{A0}key"),
+            ("work key", "work  key"),
+            ("work key", "work\u{2009}key"),
+            ("work key", "work\u{3000} key"),
         ] {
             assert_eq!(label_form(a), label_form(b), "{a:?} {b:?}");
         }
-        for (a, b) in [("kişisel", "kisisel"), ("iş", "İŞ"), ("ı", "i"), ("ş", "ș"), ("i\u{307}\u{301}", "í"), ("e\u{302}\u{301}", "e\u{301}\u{302}"), ("work", "Work")] {
+        for (a, b) in [("kişisel", "kisisel"), ("iş", "İŞ"), ("ı", "i"), ("ş", "ș"), ("i\u{307}\u{301}", "í"), ("e\u{302}\u{301}", "e\u{301}\u{302}"), ("work", "Work"), ("work key", "workkey")] {
             assert_ne!(label_form(a), label_form(b), "{a:?} {b:?}");
         }
         for (_, _, pairs) in COMPOSED {

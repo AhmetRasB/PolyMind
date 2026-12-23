@@ -1,0 +1,539 @@
+//! The signs of a secret in a message. Every rule here only says "there may be one"; none says where it starts or ends.
+//! When in doubt a rule says yes: the chat then has no title from this message, nothing else happens.
+
+/// Parts of a word that name a secret wherever they stand ("clientSecret", "ŞİFREMİZ"). Folded, see [`plain_letters`].
+const NAME_STEMS: &[&str] = &[
+    "password", "passwor", "pasword", "passwrd", "passwd", "passphrase", "passcode", "passkey", "credential", "secret", "username", "userid", "mnemonic", "apikey",
+    "privatekey", "accesskey", "sessionid", "otpauth", "token", // Turkish
+    "sifre", "parola", "anahtar", // other languages
+    "passwort", "kennwort", "contrasen", "motdepasse", "wachtwoord", "losenord", "парол", "密码", "密碼", "口令", "パスワード", "비밀번호",
+];
+
+/// Words that hold one of the stems above and mean something else: encryption, an office job, a part of a text.
+const OTHER_WORDS: &[&str] = &["sifreleme", "sifrelen", "passwordless", "secretar", "secretion", "tokeniz"];
+
+/// Whole words, or parts of a joined name ("DB_PW"), that name a secret.
+const NAMES: &[&str] = &[
+    "pw", "pwd", "pwds", "psw", "psk", "otp", "totp", "mfa", "jwt", "iban", "cvv", "cvc", "bearer", "authorization", "cred", "creds", "tckn", "ssn", "senha", "haslo", "heslo",
+];
+
+/// Names only when a value is set with ":" or "=".
+const SET_NAMES: &[&str] = &["user", "uid", "usr", "login", "logon", "signin", "auth", "account", "acct", "admin", "root", "hesap", "hesabim", "kullanici", "pin", "pass", "seed"];
+/// Everyday words before a colon ("Session: plan the week"): names only with "=".
+const EQUALS_NAMES: &[&str] = &["session", "sid", "code", "sig", "signature", "ticket", "kod"];
+
+/// A word that holds a code or a list of words, and the words before it that make it a secret.
+const CODES: &[&str] = &["code", "codes", "phrase", "phrases", "words", "number", "combination"];
+const CODE_KINDS: &[&str] = &[
+    "recovery", "security", "verification", "backup", "seed", "sms", "access", "login", "door", "gate", "alarm", "unlock", "activation", "license", "licence", "lock", "pairing",
+    "authentication", "auth", "confirmation", "safe", "time", "wallet", "card", "account", "dogrulama", "guvenlik", "onay", "kurtarma", "erisim", "giris", "kapi", "aktivasyon",
+    "lisans", "kilit", "eslestirme", "gizli", "yedek", "kasa", "cuzdan", "kart", "karti", "kimlik", "hesap",
+];
+
+/// "login details", "giriş bilgilerim": the word, and what stands before it.
+const DETAILS: &[&str] = &["detail", "details", "info", "information"];
+const DETAIL_KINDS: &[&str] = &[
+    "login", "logon", "signin", "account", "access", "bank", "card", "user", "giris", "kimlik", "hesap", "oturum", "banka", "kart", "karti", "erisim", "uyelik", "kullanici",
+];
+
+/// Starts of API keys and tokens (lower case).
+const KEY_PREFIXES: &[&str] = &[
+    "sk-", "sk_", "pk-", "pk_", "rk_", "gsk_", "xai-", "hf_", "nvapi-", "r8_", "csk-", "pplx-", "fw_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_",
+    "github_pat_", "glpat-", "xoxb-", "xoxp-", "xoxa-", "xoxs-", "xapp-", "aiza", "akia", "asia", "eyj",
+];
+
+/// Addresses of databases, directories and file servers: connection strings, which mostly hold a login.
+const CONNECTIONS: &[&str] = &[
+    "postgres", "postgresql", "mysql", "mariadb", "mongodb", "srv", "redis", "rediss", "amqp", "amqps", "mssql", "sqlserver", "oracle", "clickhouse", "snowflake", "ldap", "ldaps", "smb",
+];
+
+/// Programs that are started with a login.
+const LOGIN_PROGRAMS: &[&str] = &["sqlplus", "sqlcl", "sqlldr", "expdp", "impdp", "sshpass"];
+
+/// One word of the message in the forms the rules read.
+struct Word {
+    /// Plain letters, upper and lower case kept.
+    raw: String,
+    lower: String,
+    /// Lower case, letters and digits only, without a Turkish or English ending after an apostrophe.
+    squash: String,
+    /// The pieces of a joined name: "clientSecret", "TOKEN2" and "GITHUB_TOKEN_OLD" are two, two and three.
+    parts: Vec<String>,
+    starts_line: bool,
+}
+
+/// Whether the message shows any sign of a secret.
+pub(super) fn any(lines: &[String]) -> bool {
+    let text = plain_letters(&lines.join("\n"));
+    let lower = text.to_lowercase();
+    if ["-----begin", "jdbc:", "connection string", "connectionstring", "mot de passe", "social security", "كلمة المرور", "كلمة السر"].iter().any(|s| lower.contains(s))
+        // the text of a Wi-Fi QR code
+        || (lower.contains("wifi:") && lower.contains(';'))
+    {
+        return true;
+    }
+    if card_number(&text) || account_number(&lower) {
+        return true;
+    }
+    let mut words = Vec::new();
+    // a command may go on in the next line
+    let mut goes_on = false;
+    for line in text.lines() {
+        for (i, w) in line.split_whitespace().enumerate() {
+            words.push(Word::new(w, i == 0 && !goes_on));
+        }
+        goes_on = line.trim_end().ends_with(['\\', '\'', '^']);
+    }
+    (0..words.len()).any(|i| {
+        let w = &words[i];
+        looks_secret(&w.raw) || looks_typed_in(&w.raw) || login_in(&words, i) || option(&words, i) || names_secret(&words, i) || sets_value(&words, i)
+    })
+}
+
+/// The letters of `text` without what makes one word look different: marks on Turkish letters however they were typed,
+/// all four Turkish i, wide letters and digits, long dashes. Upper and lower case stay (they part "clientSecret").
+fn plain_letters(text: &str) -> String {
+    text.chars()
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36F}'))
+        .map(|c| match c {
+            '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+            '\u{660}'..='\u{669}' => char::from(b'0' + (c as u32 - 0x660) as u8),
+            '\u{6F0}'..='\u{6F9}' => char::from(b'0' + (c as u32 - 0x6F0) as u8),
+            'ı' | 'î' | 'í' => 'i',
+            'İ' | 'Î' | 'Í' => 'I',
+            'ş' | 'ș' | 'ś' => 's',
+            'Ş' | 'Ș' | 'Ś' => 'S',
+            'ç' => 'c',
+            'Ç' => 'C',
+            'ğ' => 'g',
+            'Ğ' => 'G',
+            'ö' | 'ó' => 'o',
+            'Ö' | 'Ó' => 'O',
+            'ü' | 'û' | 'ú' => 'u',
+            'Ü' | 'Û' | 'Ú' => 'U',
+            'â' | 'á' | 'ä' => 'a',
+            'Â' | 'Á' | 'Ä' => 'A',
+            'ñ' => 'n',
+            'Ñ' => 'N',
+            'ł' => 'l',
+            '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+            '’' | '‘' | '`' | '´' => '\'',
+            c => c,
+        })
+        .collect()
+}
+
+impl Word {
+    fn new(raw: &str, starts_line: bool) -> Self {
+        let lower = raw.to_lowercase();
+        // "API'nin", "key'im", "password's"
+        let bare = lower.trim_end_matches(|c: char| !c.is_alphanumeric());
+        let bare = match bare.rsplit_once('\'') {
+            Some((stem, end)) if stem.ends_with(char::is_alphanumeric) && end.chars().count() <= 5 && end.chars().all(char::is_alphabetic) => stem,
+            _ => bare,
+        };
+        Word { raw: raw.to_string(), squash: bare.chars().filter(|c| c.is_alphanumeric()).collect(), parts: parts(raw), lower, starts_line }
+    }
+}
+
+fn parts(raw: &str) -> Vec<String> {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = vec![String::new()];
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            out.push(String::new());
+            continue;
+        }
+        if let Some(&prev) = i.checked_sub(1).and_then(|p| chars.get(p)).filter(|p| p.is_alphanumeric()) {
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if (prev.is_lowercase() && c.is_uppercase()) || (prev.is_uppercase() && c.is_uppercase() && next_is_lower) || prev.is_numeric() != c.is_numeric() {
+                out.push(String::new());
+            }
+        }
+        if let Some(last) = out.last_mut() {
+            last.extend(c.to_lowercase());
+        }
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
+/// The word before (or after) the one at `i`, signs standing alone left out.
+fn before(words: &[Word], i: usize) -> &str {
+    words[..i].iter().rev().map(|w| w.squash.as_str()).find(|s| !s.is_empty()).unwrap_or_default()
+}
+
+fn after(words: &[Word], i: usize) -> &str {
+    words[i + 1..].iter().map(|w| w.squash.as_str()).find(|s| !s.is_empty()).unwrap_or_default()
+}
+
+/// Whether ":" or "=" follows the word.
+fn has_sign(words: &[Word], i: usize) -> bool {
+    let quotes = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '”' | '»' | '*');
+    words[i].raw.trim_end_matches(quotes).ends_with([':', '=']) || words.get(i + 1).is_some_and(|n| n.raw.starts_with([':', '=']))
+}
+
+// ------------------------------------------------------------------------------------------------ names
+
+fn names_secret(words: &[Word], i: usize) -> bool {
+    let w = &words[i];
+    if w.squash.is_empty() {
+        return false;
+    }
+    let (prev, next) = (before(words, i), after(words, i));
+    let sign = has_sign(words, i);
+    let without_others = |w: &str| OTHER_WORDS.iter().fold(w.to_string(), |w, other| w.replace(other, " "));
+    let (rest, read_as_letters) = (without_others(&w.squash), without_others(&unleet(&w.lower)));
+    if NAME_STEMS.iter().any(|n| rest.contains(n)) || ["password", "passwor", "sifre", "parola"].iter().any(|n| read_as_letters.contains(n)) {
+        return sign || w.parts.len() > 1 || !everyday(&w.squash, prev, next);
+    }
+    let is = |list: &[&str]| w.parts.iter().map(String::as_str).chain([w.squash.as_str()]).any(|p| list.contains(&p));
+    if is(NAMES) || w.squash.contains("2fa") || (w.raw.contains("PAT") && is(&["pat"])) || (is(&["pat"]) && ["my", "github", "gitlab", "access"].contains(&prev)) {
+        return true;
+    }
+    // "key", "pass" and "pin" alone are everyday words too; as a part of a name they are not
+    let joined = w.parts.len() > 1;
+    let key = |p: &str| (p.ends_with("key") || p.ends_with("keys")) && !["monkey", "turkey", "donkey", "hockey", "jockey", "whiskey", "hotkey", "turnkey", "mickey", "smokey"].contains(&p.trim_end_matches('s'));
+    if w.parts.iter().any(|p| key(p)) || key(&w.squash) {
+        let plain = joined && w.parts.iter().any(|p| ["primary", "foreign", "composite", "partition", "sort", "arrow", "hot", "cache", "low", "off", "turn", "value", "on", "code", "event", "board", "word", "frame"].contains(&p.as_str()));
+        return sign && !plain || !plain && (joined || !everyday(&w.squash, prev, next));
+    }
+    let pass = |p: &str| p.ends_with("pass") && !["bypass", "compass", "trespass", "surpass", "overpass", "underpass", "encompass"].contains(&p);
+    if w.parts.iter().any(|p| pass(p)) {
+        return sign || joined || w.squash != "pass" || w.raw.starts_with('-') || !everyday(&w.squash, prev, next);
+    }
+    if ["pin", "pini", "pinim", "pinimi", "pinimiz", "pinin"].iter().any(|p| w.squash == *p) || (joined && is(&["pin"])) {
+        return sign || joined || !everyday(&w.squash, prev, next);
+    }
+    if is(&["cookie", "cookies"]) {
+        return sign || !everyday(&w.squash, prev, next);
+    }
+    // Turkish endings: "kodum", "kodları", "kelimelerim", "bilgileriniz"
+    let code = CODES.contains(&w.squash.as_str()) || ["kod", "kelimeler", "kelimesi", "ifade", "cumle", "numara"].iter().any(|s| w.squash.starts_with(s));
+    let kod = ["kod", "kodu", "kodum", "kodumu", "kodumuz", "kodun", "kodunuz", "kodlar", "kodlari", "kodlarim"];
+    let one_code = ["code", "codes"].contains(&w.squash.as_str()) || kod.contains(&w.squash.as_str());
+    if code && (CODE_KINDS.contains(&prev) || (one_code && sets_a_number(words, i) && !["error", "status", "exit", "http", "zip", "postal", "area", "hata", "posta", "durum"].contains(&prev))) {
+        return true;
+    }
+    if (DETAILS.contains(&w.squash.as_str()) || w.squash.starts_with("bilgi")) && DETAIL_KINDS.contains(&prev) {
+        return true;
+    }
+    match w.squash.as_str() {
+        "adi" | "adim" => prev == "kullanici",
+        "name" | "id" => prev == "user",
+        "kimlik" => prev == "tc",
+        "no" => ["card", "kart", "karti", "hesap", "kimlik"].contains(&prev),
+        "yap" => prev == "giris" && sign,
+        "dizesi" | "dizem" | "dizgisi" | "cumlesi" => prev == "baglanti",
+        "login" | "signin" | "logon" => ["as", "with", "is", "ile"].contains(&next) || words.get(i + 1).is_some_and(|n| n.raw.starts_with('-')),
+        "as" | "with" => prev == "in" && i >= 2 && ["log", "sign", "logged", "signed"].contains(&words[i - 2].squash.as_str()),
+        _ => false,
+    }
+}
+
+/// Uses of "key", "token", "pass", "pin", "cookie" and "anahtar" that have nothing to do with a login.
+fn everyday(word: &str, prev: &str, next: &str) -> bool {
+    match word {
+        "key" | "keys" => {
+            [
+                "points", "point", "takeaways", "takeaway", "ideas", "idea", "differences", "difference", "features", "feature", "concepts", "concept", "metrics", "findings", "steps",
+                "events", "players", "role", "roles", "factors", "facts", "messages", "themes", "terms", "components", "benefits", "issues", "insights", "questions", "results", "trends",
+                "person", "bindings", "binding", "presses",
+            ]
+            .contains(&next)
+                || ["primary", "foreign", "composite", "arrow", "escape", "shift", "piano", "minor", "major", "shortcut", "partition", "sort"].contains(&prev)
+        }
+        "token" | "tokens" => {
+            ["limit", "limits", "count", "counts", "usage", "bucket", "window", "budget", "budgets", "per", "counter", "counting", "sayisi", "siniri", "limiti", "kullanimi", "sayaci", "tuketimi"].contains(&next)
+                || ["many", "kac", "max", "maximum", "input", "output", "context", "fewer", "design", "milyon", "million", "bin"].contains(&prev)
+                || (word == "tokens" && prev.starts_with(|c: char| c.is_ascii_digit()))
+        }
+        "pass" => {
+            ["to", "i", "we", "you", "not", "cant", "cannot", "can", "could", "should", "must", "will", "tests", "test", "dont", "doesnt", "didnt", "boarding", "ski", "mountain"].contains(&prev)
+                || ["argument", "arguments", "args", "props", "parameter", "parameters", "variables", "through"].contains(&next)
+        }
+        "pin" => {
+            !["my", "the", "card", "sim", "kart", "your", "our", "bank", "phone", "door", "new"].contains(&prev)
+                && ["the", "a", "an", "this", "these", "to", "chat", "chats", "it", "them", "message", "messages", "dependencies", "versions", "version", "tabs"].contains(&next)
+        }
+        "cookie" | "cookies" => ["recipe", "recipes", "dough", "banner", "jar", "policy", "tarifi"].contains(&next) || ["chocolate", "chip", "oatmeal", "butter", "christmas"].contains(&prev),
+        "anahtar" => ["kelime", "kelimeler", "nokta", "noktalar", "teslim", "sozcuk", "sozcukler", "rol", "fikirler", "kavramlar"].contains(&next),
+        "anahtari" => prev == "ingiliz",
+        _ => false,
+    }
+}
+
+/// "p@ssw0rd", "$ifre".
+fn unleet(lower: &str) -> String {
+    lower
+        .chars()
+        .filter_map(|c| match c {
+            '@' | '4' => Some('a'),
+            '$' | '5' => Some('s'),
+            '0' => Some('o'),
+            '1' | '!' => Some('i'),
+            '3' => Some('e'),
+            c => c.is_alphanumeric().then_some(c),
+        })
+        .collect()
+}
+
+/// A number of four digits or more within three words of the one at `i` ("kodum 482913").
+fn sets_a_number(words: &[Word], i: usize) -> bool {
+    let near = &words[i.saturating_sub(3)..(i + 4).min(words.len())];
+    near.iter().any(|w| w.raw.split(|c: char| !c.is_ascii_digit()).any(|d| d.len() >= 4))
+}
+
+/// `user=x`, `login: x`, `?sig=x`: a name that only a sign makes one, anywhere in the word.
+fn sets_value(words: &[Word], i: usize) -> bool {
+    let raw = &words[i].raw;
+    raw.char_indices().filter(|(_, c)| matches!(c, ':' | '=')).any(|(at, sign)| {
+        let (head, tail) = (&raw[..at], &raw[at + 1..]);
+        // "https://", "std::string"
+        if sign == ':' && (tail.starts_with("//") || tail.starts_with(':') || head.ends_with(':')) {
+            return false;
+        }
+        let head = head.trim_end_matches(['"', '\'', ']', ')', '*']);
+        let name = parts(head.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default());
+        let name = match name.last() {
+            Some(n) => n.as_str(),
+            None if at == 0 => before(words, i),
+            None => return false,
+        };
+        SET_NAMES.contains(&name) || (sign == '=' && EQUALS_NAMES.contains(&name))
+    })
+}
+
+// ------------------------------------------------------------------------------------------------ logins and commands
+
+/// A login in a link, an address or a pair ("ali:pw@host", "ali/pw@db", "admin/pw").
+fn login_in(words: &[Word], i: usize) -> bool {
+    let raw = words[i].raw.as_str();
+    let lower = words[i].lower.as_str();
+    if raw.contains("://") {
+        return link_with_login(lower);
+    }
+    if ["admin", "root", "administrator", "sa", "scott"].iter().any(|u| lower.trim_start_matches(['"', '\'', '(']).strip_prefix(u).and_then(|r| r.strip_prefix('/')).is_some_and(|r| !r.is_empty())) {
+        return true;
+    }
+    let address = lower.strip_prefix("mailto:").unwrap_or(lower);
+    let pair = |w: &str| w.split_once(':').is_some_and(|(user, pw)| !user.is_empty() && pw.chars().any(|c| !matches!(c, ',' | '.' | ';' | ')' | '"' | '\'')));
+    if let Some((who, host)) = address.rsplit_once('@') {
+        if !host.is_empty() && pair(who) {
+            return true;
+        }
+        // not a package or an action with its version (`tool/name@v4`, `@scope/name@1.2`)
+        let version = host.trim_start_matches('v').starts_with(|c: char| c.is_ascii_digit()) || ["main", "master", "latest", "next", "beta", "canary"].contains(&host);
+        if !who.starts_with('@') && !who.ends_with('/') && who.contains('/') && !version {
+            return true;
+        }
+        // "ali@example.com / password"
+        if !who.is_empty() && words.get(i + 1).is_some_and(|n| n.raw.starts_with(['/', '|', ':'])) {
+            return true;
+        }
+    }
+    // not the address of a repository (`git@host:owner/name`)
+    if address.split_once('@').is_some_and(|(who, rest)| !who.is_empty() && who != "git" && pair(rest)) {
+        return true;
+    }
+    // "basic auth ali:pw"
+    if pair(address) && words[i.saturating_sub(2)..i].iter().any(|w| w.squash == "basic") {
+        return true;
+    }
+    bot_token(raw)
+}
+
+fn link_with_login(lower: &str) -> bool {
+    // the user of a repository address is always "git"
+    let link = lower.replace("//git@", "//");
+    let schemes_and_rests = link.match_indices("://").map(|(at, _)| (&link[..at], &link[at + 3..]));
+    for (head, rest) in schemes_and_rests {
+        let scheme = head.rsplit(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+        if CONNECTIONS.contains(&scheme) {
+            return true;
+        }
+        let authority = rest.split(['/', '?', '#', ',', ';']).next().unwrap_or_default();
+        let authority = authority.trim_end_matches(|c: char| !c.is_alphanumeric() && c != ':');
+        let port_only = |a: &str| a.starts_with('[') || a.split_once(':').is_none_or(|(_, port)| port.len() <= 5 && port.chars().all(|c| c.is_ascii_digit()));
+        if !port_only(authority) {
+            return true;
+        }
+        // "/@name" is a path of many sites; any other "@" ends a login
+        let is_path = |at: usize| rest[..at].ends_with('/') && !authority.contains(':') && at > authority.len();
+        if rest.match_indices('@').any(|(at, _)| !is_path(at)) {
+            return true;
+        }
+    }
+    link.contains("webhook") || link.contains("hooks.slack") || link.contains("%40") || bot_token(&link) || link.split(['/', '?', '&', '=', '#']).any(looks_secret)
+}
+
+/// `<digits>:<letters>`, the form of a chat bot's token.
+fn bot_token(word: &str) -> bool {
+    word.match_indices(':').any(|(at, _)| {
+        let digits = word[..at].chars().rev().take_while(char::is_ascii_digit).count();
+        let rest = word[at + 1..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).count();
+        digits >= 6 && rest >= 10
+    })
+}
+
+/// An option of a command that takes a user name or a password.
+fn option(words: &[Word], i: usize) -> bool {
+    let w = &words[i];
+    let program = |w: &Word| w.lower.rsplit(['/', '\\']).next().unwrap_or_default().trim_matches(|c: char| !c.is_ascii_alphanumeric()).trim_end_matches(".exe").to_string();
+    if LOGIN_PROGRAMS.contains(&program(w).as_str()) {
+        return true;
+    }
+    let raw = w.raw.trim_start_matches(['"', '\'', '(', '`', '[']);
+    if raw.starts_with("--") {
+        return w.parts.iter().take(3).any(|p| ["user", "login", "auth", "p", "u"].contains(&p.as_str()));
+    }
+    let uses = |name: &str| words[..i].iter().any(|w| program(w).starts_with(name));
+    let Some(rest) = raw.strip_prefix('-') else { return false };
+    let mut chars = rest.chars();
+    let (letter, value) = (chars.next().unwrap_or_default(), chars.as_str().trim_end_matches(['"', '\'', ')', ',', '.', '`', ']']));
+    let next = words.get(i + 1).map(|n| n.raw.as_str()).unwrap_or_default();
+    match letter {
+        'a' => uses("redis"),
+        'w' | 'W' => uses("ldap"),
+        'p' | 'P' | 'u' | 'U' if value.is_empty() => {
+            let harmless = match letter {
+                'p' => before(words, i) == "mkdir" || uses("cargo") || is_port_map(next),
+                'u' => ["push", "sort", "python", "python3"].contains(&before(words, i)),
+                _ => false,
+            };
+            !harmless
+        }
+        'p' | 'P' | 'u' | 'U' => {
+            let known = ["path", "print", "print0", "prune", "perm", "profile", "project", "process", "property", "preset", "update", "upgrade", "utf8", "unique", "url", "uri"];
+            // "-plan the trip": a list without a space after its mark
+            let list = w.starts_line && value.chars().all(char::is_alphabetic) && !next.is_empty();
+            !(list || known.contains(&rest.to_lowercase().as_str()) || is_port_map(value))
+        }
+        _ => false,
+    }
+}
+
+/// `8080:80`, `127.0.0.1:53:53/udp`.
+fn is_port_map(value: &str) -> bool {
+    let v = value.trim_end_matches("/udp").trim_end_matches("/tcp");
+    v.contains(':') && v.split([':', '.', '-']).all(|n| !n.is_empty() && n.len() <= 5 && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// ------------------------------------------------------------------------------------------------ keys and numbers
+
+/// A text made by a machine: a known start of a key, or a long run of mixed letters and digits.
+fn looks_secret(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+    let lower = w.to_ascii_lowercase();
+    // anywhere in the word: `key=<key>`, `"<key>"`, `(<key>)`
+    let prefixed = lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).any(|part| {
+        KEY_PREFIXES.iter().any(|p| part.strip_prefix(p).is_some_and(|rest| rest.len() >= 16 || (rest.len() >= 6 && rest.chars().any(|c| c.is_ascii_digit()))))
+    });
+    let runs = || w.split(|c: char| !c.is_ascii_alphanumeric()).filter(|r| !r.is_empty());
+    let mixed = |r: &str| r.bytes().any(|b| b.is_ascii_digit()) && r.bytes().any(|b| b.is_ascii_alphabetic());
+    // upper and lower case change more often than in a joined name
+    let shuffled = |r: &str| r.as_bytes().windows(2).filter(|p| p[0].is_ascii_lowercase() && p[1].is_ascii_uppercase()).count() * 4 >= r.len();
+    let random = runs().any(|r| {
+        let digits_only = r.bytes().all(|b| b.is_ascii_digit());
+        (r.len() >= 16 && (mixed(r) || shuffled(r))) || (r.len() >= 13 && digits_only) || r.len() >= 32
+    });
+    // a key in groups ("ab12-cd34-..."), but not a path with numbered folders
+    let grouped = w.len() >= 19 && !w.contains('/') && runs().filter(|r| r.len() >= 4 && mixed(r)).count() >= 2;
+    // the end of an encoded text ("Basic ...==")
+    let padded = word.match_indices("==").any(|(at, _)| {
+        let run = word[..at].rsplit(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '/'))).next().unwrap_or_default();
+        run.len() >= 6 && run.contains(|c: char| c.is_ascii_uppercase()) && run.contains(|c: char| c.is_ascii_lowercase()) && !word[at + 2..].starts_with(|c: char| c.is_alphanumeric())
+    });
+    prefixed || random || grouped || padded
+}
+
+/// A password a person made up: letters, digits and a sign inside one word ("abc4def&3").
+fn looks_typed_in(word: &str) -> bool {
+    let w = word.trim_matches(|c: char| !c.is_alphanumeric());
+    !w.contains("://")
+        && w.chars().count() >= 8
+        && w.chars().any(|c| "!#$%^&*".contains(c))
+        && w.chars().any(char::is_alphabetic)
+        && w.chars().any(|c| c.is_ascii_digit())
+}
+
+/// A payment card number, whatever stands between its groups (also a line break) and whatever follows it.
+fn card_number(text: &str) -> bool {
+    // runs of digit groups with no letter and at most five signs between them
+    let mut chains: Vec<Vec<String>> = vec![Vec::new()];
+    let mut between = 0;
+    for c in text.chars() {
+        let chain = chains.last_mut().expect("never empty");
+        if c.is_ascii_digit() {
+            match chain.last_mut() {
+                Some(group) if between == 0 => group.push(c),
+                _ => chain.push(c.to_string()),
+            }
+            between = 0;
+        } else {
+            between += 1;
+            if (c.is_alphanumeric() || between > 5) && !chain.is_empty() {
+                chains.push(Vec::new());
+            }
+        }
+    }
+    chains.iter().any(|chain| {
+        (0..chain.len()).any(|from| {
+            let digits = |to: usize| chain[from..to].iter().map(String::len).sum::<usize>();
+            (from + 1..=chain.len()).take_while(|to| digits(*to) <= 19).any(|to| digits(to) >= 13 && is_card(&chain[from..to]))
+        })
+    })
+}
+
+fn is_card(groups: &[String]) -> bool {
+    let lens: Vec<usize> = groups.iter().map(String::len).collect();
+    // years, and round numbers ("1000, 2000, 3000, 4000")
+    if groups.iter().all(|g| g.len() == 4 && (g.starts_with("19") || g.starts_with("20"))) || groups.iter().all(|g| g.len() <= 4 && g.ends_with("00")) {
+        return false;
+    }
+    let usual = matches!(lens[..], [4, 4, 4, 4] | [4, 4, 4, 4, 1..=3] | [4, 6, 4 | 5]);
+    let (last, first) = lens.split_last().expect("at least one group");
+    let even = first.iter().all(|l| *l >= 4) || (*last <= 2 && first.iter().all(|l| l == last) && groups[0].starts_with(['3', '4', '5', '6']));
+    usual || (even && check_digit_fits(&groups.concat()))
+}
+
+/// The check digit every card number ends with.
+fn check_digit_fits(digits: &str) -> bool {
+    let sum: u32 = digits
+        .bytes()
+        .rev()
+        .enumerate()
+        .map(|(i, b)| {
+            let d = u32::from(b - b'0') * if i % 2 == 1 { 2 } else { 1 };
+            if d > 9 { d - 9 } else { d }
+        })
+        .sum();
+    sum % 10 == 0
+}
+
+/// An IBAN in one piece or in groups, in upper or lower case. `lower`: the text in lower case.
+fn account_number(lower: &str) -> bool {
+    let tokens: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|t| !t.is_empty()).collect();
+    let digits = |t: &str| t.bytes().filter(u8::is_ascii_digit).count();
+    (0..tokens.len()).any(|i| {
+        let b = tokens[i].as_bytes();
+        if b.len() < 4 || !b[..2].iter().all(u8::is_ascii_alphabetic) || !b[2..4].iter().all(u8::is_ascii_digit) || !tokens[i].is_ascii() {
+            return false;
+        }
+        let (mut len, mut numbers) = (b.len(), digits(tokens[i]));
+        let mut next = i + 1;
+        loop {
+            if (15..=34).contains(&len) && numbers >= 10 {
+                return true;
+            }
+            let Some(t) = tokens.get(next).filter(|t| t.is_ascii() && len <= 34) else { return false };
+            let bank = next == i + 1 && t.len() == 4 && digits(t) == 0;
+            if !(bank || digits(t) == t.len() || (t.len() <= 4 && digits(t) > 0)) {
+                return false;
+            }
+            len += t.len();
+            numbers += digits(t);
+            next += 1;
+        }
+    })
+}

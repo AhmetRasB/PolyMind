@@ -463,6 +463,51 @@ async fn chats_named_at_the_same_moment_get_different_titles() {
     assert_eq!(titles.len(), runs.len(), "{titles:?}");
 }
 
+/// Any sign of a secret: the chat keeps its neutral name and is named after a later message (QA14-C 1, 2).
+#[tokio::test]
+async fn a_message_with_a_sign_of_a_secret_names_no_chat() {
+    for kind in [SessionKind::Chat, SessionKind::Compare] {
+        let h = simple(|_, _, _| text_events("ok"));
+        let s = h.engine.create_session(CreateSessionArgs { kind: Some(kind), ..Default::default() }).await.unwrap();
+        for (text, want) in [("ŞİFREM: kedibalık yardım et", "New chat"), ("docker login -u ali -p swordfish", "New chat"), ("Plan a trip to Izmir", "Plan a trip to Izmir")] {
+            let run = h.engine.send(SendArgs::text(&s.id, text)).await.unwrap();
+            wait_finished(&h, &run).await;
+            assert_eq!(h.engine.load_session(&s.id).await.unwrap().title, want, "{kind:?} {text}");
+        }
+    }
+}
+
+/// The chats of an automation, a channel or the gateway.
+#[tokio::test]
+async fn a_headless_chat_is_named_without_secrets() {
+    let h = simple(|_, _, _| text_events("ok"));
+    for (prompt, want) in [("my password is cronfish9, say hi", "New chat"), ("Write the daily report", "Write the daily report")] {
+        let out = h.engine.run_headless_outcome(prompt, None, None, None, None, None).await.unwrap();
+        assert_eq!(h.engine.load_session(&out.session_id).await.unwrap().title, want);
+    }
+}
+
+/// `/team` and `/council` in a new chat: it is named at once, the chats of the members have no secret in their names
+/// (QA14-C 1, 8).
+#[tokio::test]
+async fn team_and_council_chats_are_named_without_secrets() {
+    for (command, want, members) in [
+        ("/team parallel @claude @gpt : my password is teamfish9, say hi", "New chat", vec!["claude", "gpt"]),
+        ("/team parallel @claude @gpt : write a plan", "write a plan", vec!["claude: write a plan", "gpt: write a plan"]),
+        ("/council my password is teamfish9, is it good?", "New chat", vec![]),
+        ("/council Should we use Rust?", "Should we use Rust?", vec![]),
+    ] {
+        let h = simple(|_, _, _| text_events("ok"));
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, command)).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(h.engine.load_session(&s.id).await.unwrap().title, want, "{command}");
+        let mut names: Vec<String> = h.store.child_sessions(&s.id).await.unwrap().into_iter().map(|c| c.title).collect();
+        names.sort();
+        assert_eq!(names, members, "{command}");
+    }
+}
+
 fn tool_script(req: &ChatRequest) -> Vec<StreamEvent> {
     if is_title(req) {
         text_events("t")

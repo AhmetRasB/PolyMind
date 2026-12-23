@@ -434,7 +434,7 @@ async fn cmd_run(app: &mut App, cwd: &Path, model: Option<&str>, plan: bool, tas
     let session = app
         .engine
         .create_session(CreateSessionArgs {
-            title: Some(one_line(task, 50)),
+            title: pm_engine::safe_title(task),
             target: Some(target),
             cwd: Some(cwd.display().to_string()),
             ..Default::default()

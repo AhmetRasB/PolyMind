@@ -525,6 +525,10 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             let _g = ctx.config_lock.lock().await;
             let mut cfg = ctx.deps.engine.config();
             cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch)? };
+            // before the change: a global role must not take away what the user chooses here
+            if reset || patch.as_object().is_some_and(|o| !o.is_empty()) {
+                super::feat_access::roles::note_global_choice(ctx).await?;
+            }
             ctx.deps.engine.update_config(cfg.clone());
             let mut settings = match ctx.deps.store.kv_get(KV_SETTINGS).await? {
                 Some(Value::Object(m)) => m,
@@ -785,6 +789,8 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let _rules = rules_lock().lock().await;
         inherit_rules_from(ctx, &child).await?;
     }
+    super::feat_access::roles::apply_to_new_session(ctx, &child.id).await;
+    let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
     ctx.emit_session_changed(&child, "created").await;
     let agents = ctx.load_agents().await;
     let mut out = json!({ "sessionKey": ctx.key_of(&child, &agents) });
@@ -798,12 +804,12 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 const MAX_COMPARE_MODELS: usize = 4;
 
-/// The title of a comparison by the shared name rule: the given one, else the start of the prompt. `None` when neither
-/// has anything to see; the engine then names it like any new chat.
+/// The title of a comparison by the shared name rule: the given one, else a title from the prompt. `None` when neither
+/// has anything to see or the prompt shows a sign of a secret; the engine then names it like any new chat.
 fn compare_title(given: Option<&str>, prompt: &str) -> Option<String> {
     use super::sessions::clean_label;
     let shown = |t: String| Some(t).filter(|t| !t.is_empty());
-    given.and_then(|t| shown(clean_label(t))).or_else(|| shown(clean_label(prompt)).and_then(|_| shown(clean_label(&excerpt(prompt, 48)))))
+    given.and_then(|t| shown(clean_label(t))).or_else(|| pm_engine::safe_title(prompt))
 }
 
 async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
@@ -838,6 +844,8 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             ..Default::default()
         })
         .await?;
+    super::feat_access::roles::apply_to_new_session(ctx, &meta.id).await;
+    let meta = ctx.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
     let run_id = new_id();
     let req = SendRequest { run_id: run_id.clone(), message: prompt, attachments: vec![], queue_mode: None, require_idle: false, mentions: vec![] };
     if let Err(e) = send_message(ctx, &meta, req, false).await {
@@ -845,6 +853,7 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if let Err(de) = ctx.deps.store.delete_session(&meta.id).await {
             tracing::warn!("could not remove the unused compare chat {}: {de}", meta.id);
         }
+        let _ = set_rules_from(ctx, &meta.id, None).await;
         return Err(e);
     }
     ctx.emit_session_changed(&meta, "created").await;
@@ -985,6 +994,8 @@ mod tests {
         // nothing to see in the given title: the prompt names it
         assert_eq!(compare_title(Some("\u{200B}\u{3164}"), "Which is best?").as_deref(), Some("Which is best?"));
         assert_eq!(compare_title(Some("\u{200B}"), "\u{2060}"), None);
+        // a prompt that names a secret gives no title
+        assert_eq!(compare_title(None, "ŞİFREM: kedibalık yardım et"), None);
     }
 
     #[test]

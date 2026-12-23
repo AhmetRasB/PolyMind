@@ -397,6 +397,7 @@ const S = {
   ev_method_denied_plain: ["request refused", "istek reddedildi"],
   ev_rate_limited: ["too many requests, slowed down", "çok fazla istek, yavaşlatıldı"],
   ev_approval_resolved_remote: ["answered an approval", "bir onayı yanıtladı"],
+  ev_approval_dangerous_remote: ["allowed a dangerous action without asking here", "tehlikeli bir işleme burada sormadan izin verdi"],
   ev_approval_needs_confirm: ["asked to allow a dangerous action (needed your OK here)", "tehlikeli bir işleme izin istedi (burada onayınız gerekti)"],
   ev_approval_confirmed: ["dangerous action: you allowed it here", "tehlikeli işlem: burada siz izin verdiniz"],
   ev_approval_declined: ["dangerous action: you declined it here", "tehlikeli işlem: burada siz reddettiniz"],
@@ -556,6 +557,8 @@ export function auditEventText(event: string, method: string | null): string {
       return rs("ev_rate_limited");
     case "approval_resolved_remote":
       return rs("ev_approval_resolved_remote");
+    case "approval_dangerous_remote":
+      return rs("ev_approval_dangerous_remote");
     case "approval_needs_confirm":
       return rs("ev_approval_needs_confirm");
     case "approval_confirmed":

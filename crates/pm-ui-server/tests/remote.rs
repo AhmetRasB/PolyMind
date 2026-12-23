@@ -563,7 +563,14 @@ async fn deny_the_flag_and_non_dangerous_approvals_apply_directly() {
     let r = trusted.request("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
     assert_eq!(r["applied"], true);
     assert!(!tool_result_is_error(&local.collect_run("run-flag").await));
-    assert!(h.remote.audit_events().contains(&"approval_resolved_remote".to_string()));
+    // S2-186: the dangerous allow has its own event, not the plain "answered an approval"
+    let answers = |id: &str| -> Vec<String> { h.remote.audit_rows().into_iter().filter(|a| a.approval_id.as_deref() == Some(id)).map(|a| a.event).collect() };
+    assert_eq!(answers(&id), ["approval_dangerous_remote"]);
+    // the same phone denying a dangerous action is a plain answer
+    let id = start_danger_run(&mut local, "run-flag-deny").await;
+    trusted.request("approval.resolve", json!({ "id": id, "decision": "deny" })).await;
+    assert!(tool_result_is_error(&local.collect_run("run-flag-deny").await));
+    assert_eq!(answers(&id), ["approval_resolved_remote"]);
 
     // a deny from a phone without the flag applies at once (denying is always safe)
     let (mut plain, _) = Phone::open(&h, dev("t-plain", Scope::Approve, false)).await;
@@ -579,6 +586,7 @@ async fn deny_the_flag_and_non_dangerous_approvals_apply_directly() {
     assert_eq!(req["payload"]["request"]["severity"], "warning");
     plain.request("approval.resolve", json!({ "id": id, "decision": "allow-once" })).await;
     assert!(!tool_result_is_error(&local.collect_run("run-edit").await));
+    assert_eq!(answers(&id), ["approval_resolved_remote"]);
 }
 
 #[tokio::test]

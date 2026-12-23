@@ -118,7 +118,7 @@ pub(crate) async fn resolve_as(ctx: &Arc<UiCtx>, principal: &Principal, p: &Valu
         if out.is_ok() {
             // e.g. a phone denies what another phone asked the computer to confirm: that dialog is moot now
             close_confirmation(ctx, id, ConfirmEnd::Closed);
-            audit(ctx, Some((device_id, device_name)), "approval_resolved_remote", None, Some(id));
+            audit(ctx, Some((device_id, device_name)), phone_answer_event(wire, dangerous), None, Some(id));
         }
         return out;
     }
@@ -237,6 +237,16 @@ fn unanswered_reason(now_ms: i64, expires_at: i64) -> &'static str {
 /// Activity row: a phone's request ended without an answer to it (the chat was stopped, another phone answered, or the
 /// phone lost its access).
 const CONFIRM_CLOSED: &str = "approval_confirm_closed";
+
+/// Activity row of a phone's answer that applied at once. A dangerous action the phone allowed without a confirmation at
+/// the computer has its own event, so the owner can tell it from an ordinary answer (S2-186).
+fn phone_answer_event(wire: &str, dangerous: bool) -> &'static str {
+    if dangerous && wire != "deny" {
+        "approval_dangerous_remote"
+    } else {
+        "approval_resolved_remote"
+    }
+}
 
 fn audit(ctx: &UiCtx, device: Option<(&str, &str)>, event: &'static str, method: Option<&str>, approval_id: Option<&str>) {
     ctx.remote().record_audit(AuditRecord {

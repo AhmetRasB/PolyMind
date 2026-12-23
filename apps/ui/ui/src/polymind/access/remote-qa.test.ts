@@ -67,6 +67,13 @@ describe("activity rows and wording", () => {
     expect(auditEventText("dangerous_blocked", null)).not.toBe("dangerous_blocked");
   });
 
+  it("a dangerous action a phone allowed by itself is not worded as a plain answer (S2-186)", () => {
+    expect(auditGroup("approval_dangerous_remote")).toBe("approvals");
+    expect(auditEventText("approval_dangerous_remote", null)).toBe("allowed a dangerous action without asking here");
+    locale = "tr";
+    expect(auditEventText("approval_dangerous_remote", null)).toBe("tehlikeli bir işleme burada sormadan izin verdi");
+  });
+
   it("Turkish: no 'tarih' after a clock time, the pairing day is a label", () => {
     locale = "tr";
     const now = new Date(2026, 11, 22, 16, 54).getTime();

@@ -292,7 +292,8 @@ pub struct RemoteAuditEntry {
     pub ts_ms: i64,
     pub device_id: Option<String>,
     pub device_name: Option<String>,
-    /// `connected`, `disconnected`, `method_denied`, `rate_limited`, `approval_resolved_remote`, `approval_needs_confirm`,
+    /// `connected`, `disconnected`, `method_denied`, `rate_limited`, `approval_resolved_remote`, `approval_dangerous_remote`,
+    /// `approval_needs_confirm`,
     /// `approval_confirmed`, `approval_declined`, `approval_confirm_expired`,
     /// `approval_confirm_closed` (ended without an answer here), `scope_changed`, `paired`, `revoked`.
     pub event: String,

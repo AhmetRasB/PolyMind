@@ -2,13 +2,13 @@ import { createSignal } from "solid-js";
 import type {
   ApprovalAllowDecision,
   ApprovalKind,
-  ApprovalTerminalReason,
   TerminalApprovalSnapshot,
 } from "../../../../packages/gateway-protocol/src/schema/approvals.js";
 import { grantsForSession } from "../../app/approval-presentation.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { t } from "../../lib/reactive/i18n.ts";
+import { approvalReasonLabel } from "./approval-reason-label.ts"; // POLYMIND
 import { approvalResolverLabel } from "./approval-resolver-label.ts"; // POLYMIND
 import { localizeApprovalSummary } from "../../polymind/common/approval-summary.ts"; // POLYMIND: Turkish request summaries
 
@@ -36,16 +36,6 @@ const APPROVAL_ALLOW_LABELS = {
   "allow-once": "approvalHistory.decisions.allowOnce",
   "allow-always": "approvalHistory.decisions.allowAlways",
 } satisfies Record<ApprovalAllowDecision, string>;
-
-const APPROVAL_REASON_LABELS = {
-  user: "approvalHistory.reasons.user",
-  timeout: "approvalHistory.reasons.timeout",
-  "malformed-verdict": "approvalHistory.reasons.malformedVerdict",
-  "no-route": "approvalHistory.reasons.noRoute",
-  "run-aborted": "approvalHistory.reasons.runAborted",
-  "gateway-restart": "approvalHistory.reasons.gatewayRestart",
-  "storage-corrupt": "approvalHistory.reasons.storageCorrupt",
-} satisfies Record<ApprovalTerminalReason, string>;
 
 function requestLabel(item: TerminalApprovalSnapshot): string {
   const presentation = item.presentation;
@@ -137,7 +127,7 @@ export function HistoryRow(props: {
             <DetailRow label="approvalHistory.fields.resolver" value={resolverLabel(props.item)} />
             <DetailRow
               label="approvalHistory.fields.reason"
-              value={t(APPROVAL_REASON_LABELS[props.item.reason])}
+              value={approvalReasonLabel(props.item)}
             />
           </dl>
         </div>

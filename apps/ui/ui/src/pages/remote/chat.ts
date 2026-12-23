@@ -2,7 +2,7 @@ import type { App } from "../../remote/app.ts";
 import { ChatModel, capabilities, linesFromHistory, type ChatLine } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { tr } from "../../remote/i18n.ts";
-import { foldedText, singleFlight } from "../../remote/page-logic.ts";
+import { foldedText, isStopCommand, singleFlight, stopChat } from "../../remote/page-logic.ts";
 import { RelayError } from "../../remote/relay-client.ts";
 import { h, replace } from "./dom.ts";
 import { banner, describeClose, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
@@ -147,6 +147,18 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     const text = input.value.trim();
     const g = app.gateway;
     if (!text || !g || app.state.gateway !== "ready" || app.state.activeComputer !== computerId) return;
+    if (isStopCommand(text)) {
+      const out = await stopChat((m, p) => g.request(m, p), model.sessionKey);
+      if (disposed) return;
+      if (out !== "failed" && input.value.trim() === text) {
+        input.value = "";
+        app.drafts.delete(computerId);
+        fitInput();
+      }
+      sendNote = out === "nothing" ? tr("chat.stopNothing") : out === "failed" ? tr("chat.stopFailed") : "";
+      drawState();
+      return;
+    }
     const idem = crypto.randomUUID();
     sendNote = "";
     input.value = "";

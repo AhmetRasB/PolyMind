@@ -11,6 +11,7 @@ use axum::extract::{Path, Query, State};
 use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use ed25519_dalek::VerifyingKey;
+use pm_remote_proto::names;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -93,15 +94,10 @@ struct ListQuery {
     include_revoked: Option<bool>,
 }
 
+/// The shared rule for device names (`pm_remote_proto::names`): a hidden or direction-changing character could make the
+/// name in the "new device" mail and in the device list read as something else.
 fn clean_name(name: &str) -> ApiResult<String> {
-    let n = name.trim();
-    // Bidi overrides and isolates are refused too: they could make the name in the "new device" mail and in
-    // the device list read as something else (emoji joiners and other format characters stay allowed).
-    let bidi = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}');
-    if n.is_empty() || n.chars().count() > 64 || n.chars().any(|c| c.is_control() || bidi(c)) {
-        return Err(ApiError::bad_request("device name must be 1 to 64 printable characters"));
-    }
-    Ok(n.to_string())
+    names::valid_name(name, names::DEVICE_NAME_MAX).ok_or_else(|| ApiError::bad_request("device name must be 1 to 64 printable characters"))
 }
 
 fn key32(s: &str, what: &str) -> ApiResult<Vec<u8>> {

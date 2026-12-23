@@ -84,3 +84,18 @@ export function computerCardState(d: { online: boolean }, pinned: { removedAt?: 
   if (pinned?.removedAt) return { status: "removed", action: "pairAgain" };
   return { status: d.online ? "online" : "offline", action: pinned ? "chat" : "pair" };
 }
+
+/** `/stop` typed in the composer. Sent as a message it would wait in the queue until the very reply it should stop is done. */
+export function isStopCommand(text: string): boolean {
+  return text.trim().toLowerCase() === "/stop";
+}
+
+/** Stops what runs in a chat. No run id: after a reconnect this phone may not know the run yet. */
+export async function stopChat(request: (method: string, params: unknown) => Promise<unknown>, sessionKey: string): Promise<"stopped" | "nothing" | "failed"> {
+  try {
+    const r = (await request("chat.abort", { sessionKey })) as { aborted?: boolean } | null;
+    return r?.aborted === false ? "nothing" : "stopped";
+  } catch {
+    return "failed";
+  }
+}

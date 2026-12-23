@@ -1,6 +1,7 @@
 //! Pairing a phone: offer at the relay, QR link, Noise XXpsk3 (or XX for the short code) as responder, the desktop user's
 //! approval, and the stored device. The phone learns the result through one sealed JSON message inside the tunnel.
 
+use pm_remote_proto::names::DEVICE_NAME_MAX;
 use pm_remote_proto::pairing::{b64url, format_comparison_number, format_short_code};
 use pm_remote_proto::{CloseReason, DeviceGrant, Frame, FrameType, Handshake, Pattern, Session, Sid};
 use pm_types::now_ms;
@@ -59,25 +60,14 @@ fn app_host(inner: &Inner) -> String {
     }
 }
 
-/// Characters a device name may not hold: control characters, the bidi overrides and isolates the relay refuses too
-/// (they make a name read as something else, "\u{202E}enohp" shows as "phone"), and invisible spaces that make a name
-/// look like another one. Emoji joiners (U+200D) stay allowed.
-pub(crate) fn name_char_refused(c: char) -> bool {
-    c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{061C}' | '\u{FEFF}')
-}
-
+/// The name a phone announced, without the characters the shared rule refuses.
 fn sanitize_name(raw: &str) -> String {
-    let n: String = raw.chars().filter(|c| !name_char_refused(*c)).collect::<String>().trim().chars().take(64).collect();
-    if n.is_empty() {
-        "Phone".to_string()
-    } else {
-        n
-    }
+    pm_remote_proto::names::clean_name(raw, DEVICE_NAME_MAX).unwrap_or_else(|| "Phone".to_string())
 }
 
+/// A name typed on this computer: 1 to 64 characters, nothing invisible (the shared rule of `pm_remote_proto::names`).
 pub(crate) fn valid_name(raw: &str) -> Option<String> {
-    let n = raw.trim();
-    (!n.is_empty() && n.chars().count() <= 64 && !n.chars().any(name_char_refused)).then(|| n.to_string())
+    pm_remote_proto::names::valid_name(raw, DEVICE_NAME_MAX)
 }
 
 pub(crate) async fn start(inner: &Inner, mode: PairMode) -> RemoteResult<PublicOffer> {
@@ -548,7 +538,7 @@ mod tests {
         assert_eq!(valid_name("   "), None);
         assert_eq!(sanitize_name("\u{7}Pixel\u{1b} 8"), "Pixel 8");
         // bidi overrides and invisible spaces would let a name pose as another one (the relay refuses them too)
-        for spoof in ["\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2066}b", "\u{FEFF}Mac"] {
+        for spoof in ["\u{202E}enohp tseT", "Pix\u{200B}el 8", "a\u{2066}b", "\u{FEFF}Mac", "\u{2060}", "\u{3164}", "iPhone\u{2060}15"] {
             assert_eq!(valid_name(spoof), None, "{spoof:?}");
         }
         assert_eq!(sanitize_name("\u{202E}Pix\u{200B}el"), "Pixel");

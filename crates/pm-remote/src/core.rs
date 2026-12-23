@@ -250,7 +250,14 @@ impl Inner {
         let relay_url = kv.get(K_RELAY_URL).and_then(|u| normalize_relay_url(u).ok()).unwrap_or_else(|| DEFAULT_RELAY_URL.to_string());
         let settings = RemoteSettings {
             enabled: flag(K_ENABLED),
-            device_name: kv.get(K_DEVICE_NAME).cloned().unwrap_or_else(|| opts.default_device_name.clone().unwrap_or_else(default_device_name)),
+            // cleaned: the relay refuses a host name (or a name saved by an older version) with invisible characters
+            device_name: kv
+                .get(K_DEVICE_NAME)
+                .cloned()
+                .or_else(|| opts.default_device_name.clone())
+                .or_else(|| Some(default_device_name()))
+                .and_then(|n| pm_remote_proto::names::clean_name(&n, pm_remote_proto::names::DEVICE_NAME_MAX))
+                .unwrap_or_else(|| "This computer".to_string()),
             relay_url,
             close_to_tray: flag(K_CLOSE_TO_TRAY),
             keep_awake: flag(K_KEEP_AWAKE),

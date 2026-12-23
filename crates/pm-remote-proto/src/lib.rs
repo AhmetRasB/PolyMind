@@ -13,6 +13,7 @@ pub mod auth;
 pub mod constants;
 pub mod error;
 pub mod frame;
+pub mod names;
 pub mod noise;
 pub mod pairing;
 pub mod scope;

@@ -784,7 +784,7 @@ async fn device_names_refuse_bidi_overrides_but_keep_unicode() {
         let key = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
         json!({"kind": "desktop", "name": name, "ed25519_pub": pm_relay::util::b64(key.verifying_key().as_bytes()), "x25519_pub": pm_relay::util::b64(&[1u8; 32])})
     };
-    for bad in ["PC\u{202E}gpj.exe", "a\u{2066}b", "x\u{200F}", "line\nbreak", "   "] {
+    for bad in ["PC\u{202E}gpj.exe", "a\u{2066}b", "x\u{200F}", "line\nbreak", "   ", "\u{2060}", "\u{3164}", "iPhone\u{2060}15"] {
         let (st, v) = h.post("/v1/devices", Some(&s.access), body(bad, 41)).await;
         assert_eq!((st, code_of(&v)), (400, "BAD_REQUEST"), "{bad:?}");
     }
